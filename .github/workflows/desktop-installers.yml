@@ -136,13 +136,22 @@ jobs:
           Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER' -Wait
           if (-not (Test-Path $py)) { throw "not installed" }
 
-          # A fresh install with no setup reports `critical`, with an error
-          # status: read the body whatever the status (the version is in it).
+          # Read health's body whatever its status, and say each time what
+          # answered: the HTTP status, the body's `role` (agent = the brain;
+          # otherwise the node answered) and where the version was found. The
+          # first run's "never reported" was read either as an error status
+          # or as `version` under `data`; this records which.
+          $script:lastSeen = ''
           function Health-Version {
             try {
               $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8080/v1/system/health' -TimeoutSec 5 -SkipHttpErrorCheck
               $j = $r.Content | ConvertFrom-Json
-              if ($j.version) { $j.version } elseif ($j.data -and $j.data.version) { $j.data.version } else { $null }
+              $role = if ($j.role) { $j.role } elseif ($j.data -and $j.data.role) { "data.$($j.data.role)" } else { '-' }
+              $v = $null; $where = '-'
+              if ($j.version) { $v = $j.version; $where = 'version' } elseif ($j.data -and $j.data.version) { $v = $j.data.version; $where = 'data.version' }
+              $seen = "health: http=$($r.StatusCode) role=$role version=$v at=$where"
+              if ($seen -ne $script:lastSeen) { Write-Host $seen; $script:lastSeen = $seen }
+              $v
             } catch { $null }
           }
           function Wait-Version([string]$want, [int]$secs) {
