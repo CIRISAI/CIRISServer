@@ -63,6 +63,14 @@ mkdir -p "$out"
 arch=$(python3 -c "import json;print(json.load(open('$payload/payload.json'))['target'])")
 dmg="$out/CIRIS-$version-$arch.dmg"
 ln -s /Applications "$work/Applications"
-hdiutil create -volname "CIRIS $version" -srcfolder "$work" -ov -format UDZO "$dmg" >/dev/null
+# `hdiutil create` fails now and then with "Resource busy" on CI runners
+# (a transient lock on the scratch image): try a few times.
+n=0
+until hdiutil create -volname "CIRIS $version" -srcfolder "$work" -ov -format UDZO "$dmg" >/dev/null; do
+  n=$((n + 1))
+  [ "$n" -lt 4 ] || { echo "build_app.sh: hdiutil create failed $n times" >&2; exit 1; }
+  echo "build_app.sh: hdiutil create failed (try $n), retrying" >&2
+  sleep $((n * 10))
+done
 rm -rf "$work"
 echo "$dmg"
