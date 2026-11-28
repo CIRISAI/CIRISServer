@@ -1674,7 +1674,21 @@ AV MESH — {n_members} members, relay={'on' if relay else 'off'}, all publishin
                 if not parents[n.name] or parents[n.name][-1][1] != par:
                     parents[n.name].append([round(now - t_start, 1), par])
         step("trace", heard=trace)
-        return {k: {"max_gap_s": round(v, 1), "parents": parents[k]} for k, v in gaps.items()}
+
+        # Of the frames heard in this phase, how many arrived within 800 ms
+        # (edge 45.3's stale bound; DELAY_EDGES_MS buckets 0..3 are <=800 ms).
+        def within_800(rows: List[Any]) -> Optional[Dict[str, Any]]:
+            hs = [r[2] for r in rows if len(r) > 2 and r[2]]
+            if not hs:
+                return None
+            first, last = hs[0], hs[-1]
+            heard = sum(last) - sum(first)
+            fast = sum(last[:4]) - sum(first[:4])
+            return {"heard": heard, "within_800ms": fast,
+                    "share": round(fast / heard, 3) if heard else None}
+
+        return {k: {"max_gap_s": round(v, 1), "parents": parents[k], "late": within_800(trace[k])}
+                for k, v in gaps.items()}
 
     def watch_pairs(seconds: float) -> Dict[str, Dict[str, Any]]:
         """EVERY ordered pair from the moment streaming starts: how long until the
@@ -1834,7 +1848,10 @@ AV MESH — {n_members} members, relay={'on' if relay else 'off'}, all publishin
             # seen before the cap would hide every later one.
             if torn > 0 or before.get("ChannelExhausted", 0) >= 3:
                 failures.append(f"capped:{name}:links_torn_down_ChannelExhausted:at_least_{max(torn, 1)}")
-    verdict = "PASS" if not failures else "FAIL"
+    # A run whose cap never happened proved only the baseline: never a PASS
+    # (2026-11-28: four "PASS" cells were baseline only, without HARNESS_DOCKER=1).
+    capped_ran = "capped" in phases
+    verdict = "FAIL" if failures else ("PASS" if capped_ran else "BASELINE_ONLY")
     record = {"scenario": "av_mesh", "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "versions": _versions(), "docker": bool(mesh.docker), "members": n_members,
               "relay": relay, "rate_hz": rate, "frame_bytes": size, "cap_kbit": cap_kbit if capping else None,
