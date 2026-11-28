@@ -96,6 +96,18 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
     steps:
+      # 0.5.255 (edge 45.3.1): the job builds every test binary twice (plain, then
+      # --features test-anchor) and ran the ubuntu runner out of disk mid-link
+      # ("No space left on device", then ld's Bus error). Drop the preinstalled
+      # toolchains this job never uses (about 30 GB) before anything builds.
+      - name: Free runner disk (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h / | tail -1
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.0
         with:
