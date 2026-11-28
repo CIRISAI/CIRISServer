@@ -2193,7 +2193,26 @@ AV RING — ring, decline (busy), ring again, answer.
         ws2.close()
     except Exception:  # noqa: BLE001
         pass
-    ok = ring_s <= bar and decline_s <= bar and ring2_s <= bar and answer_s <= bar
+    # 3. A call AFTER bob answered one and both left must ring again: the call
+    #    id is the room's, and its attendance record keeps every earlier
+    #    leaver (client 2026-11-28: a second call never rang).
+    time.sleep(3)
+    t3, ws3, got3 = call_alone()
+    if t3 is None:
+        return fail("third_join_refused", "alice's third join was refused", status=got3[0], body=got3[1])
+    try:
+        wait_for("bob's node to be rung after an answered call", bob_ring, max(bar * 4, 30), every=0.1)
+    except Exception as e:  # noqa: BLE001
+        return fail("no_ring_after_answered_call", "a call after an answered one must ring", error=str(e))
+    ring3_s = round(time.time() - t3, 2)
+    record["ring3_s"] = ring3_s
+    step("rung_after_answered_call", seconds=ring3_s)
+    a.api("DELETE", f"/v1/chat/{room}/call")
+    try:
+        ws3.close()
+    except Exception:  # noqa: BLE001
+        pass
+    ok = ring_s <= bar and decline_s <= bar and ring2_s <= bar and answer_s <= bar and ring3_s <= bar + 3
     record["verdict"] = "PASS" if ok else "FAIL"
     _evidence(record, "av_ring")
     if not ok:

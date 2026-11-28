@@ -53,6 +53,9 @@ use serde_json::json;
 /// The server's opaque kind for ringing (its own range: 1 mesh control, 2
 /// device join).
 pub const RING_KIND: u32 = 0x0000_0003;
+/// How long a join waits for a media leg before deciding the call was not
+/// live and alerting the room.
+pub const ALERT_SETTLE: Duration = Duration::from_millis(2500);
 /// How long a call rings before the caller is told `no_answer` and the call
 /// is left.
 pub const RING_TIMEOUT: Duration = Duration::from_secs(45);
@@ -491,6 +494,24 @@ pub fn start(
         return;
     }
     tokio::spawn(async move {
+        // Was the call live already? A leg to someone within ALERT_SETTLE
+        // says so (the record of who attended cannot: it keeps every earlier
+        // call's leavers). Then this join alerts nobody.
+        let settle = Instant::now();
+        while settle.elapsed() < ALERT_SETTLE {
+            match crate::call_routes::legs_of(&room).await {
+                None => return,
+                Some(l) if !l.is_empty() => {
+                    tracing::info!(room = %room, "call: joined a live call; alerting nobody");
+                    crate::call_routes::notify_caller(
+                        &room,
+                        json!({ "type": "not_alerted", "why": "call_live" }),
+                    );
+                    return;
+                }
+                Some(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+            }
+        }
         let to = targets(&engine, &room).await;
         if to.is_empty() {
             return;
@@ -572,13 +593,20 @@ async fn watch(edge: Arc<Edge>, engine: Arc<Engine>, room: String, call_id: Stri
         if over {
             return;
         }
-        match crate::call_routes::attendees_of(&room).await {
+        // Answered = a media leg is up to someone else's node. Not the
+        // attendance record: it keeps every earlier call's leavers.
+        match crate::call_routes::legs_of(&room).await {
             None => break ("cancelled", None),
-            Some(a) => {
-                if let Some(j) = a
-                    .into_iter()
-                    .find(|m| *m != me && my_person.as_deref() != Some(m.as_str()))
-                {
+            Some(legs) => {
+                let mut by = None;
+                for l in legs.iter().filter(|l| **l != me) {
+                    let p = crate::call_routes::person_of_node(&engine, l).await;
+                    if p.is_none() || p != my_person {
+                        by = Some(p.unwrap_or_else(|| l.clone()));
+                        break;
+                    }
+                }
+                if let Some(j) = by {
                     break ("answered", Some(j));
                 }
             }

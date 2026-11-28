@@ -217,6 +217,13 @@ pub async fn attendees_of(room: &str) -> Option<Vec<String>> {
     Some(g.as_ref()?.attendees().await)
 }
 
+/// The legs of this node's call in `room`, or `None` when it is in no call.
+pub async fn legs_of(room: &str) -> Option<Vec<String>> {
+    let j = current(room)?;
+    let g = j.call.lock().await;
+    Some(g.as_ref()?.legs())
+}
+
 /// The person a node belongs to (cached), for ringing.
 pub async fn person_of_node(engine: &Engine, node: &str) -> Option<String> {
     person_of(engine, node).await
@@ -462,6 +469,46 @@ pub async fn room_people(engine: &Engine, room: &str) -> Vec<(String, Vec<String
     out
 }
 
+/// The keys with an attendance row in `room` from the last
+/// [`LIVE_WINDOW_SECS`]: who joined a call here just now. Rows are written
+/// once, at join, and never ended, so this is "joining", not "still in".
+pub async fn recent_attendees(engine: &Engine, room: &str) -> Vec<String> {
+    let rows = engine
+        .federation_directory()
+        .list_targeted_by_dimension_prefix(
+            &[ciris_persist::federation::types::cohort_scope::COMMUNITY],
+            room,
+            ciris_edge::chat::CALL_DIMENSION,
+        )
+        .await
+        .unwrap_or_default();
+    let now = chrono::Utc::now();
+    let mut seen: Vec<String> = rows
+        .iter()
+        .filter(|r| (now - r.asserted_at).num_seconds() <= LIVE_WINDOW_SECS)
+        .flat_map(|r| {
+            if r.subject_key_ids.is_empty() {
+                vec![r.attesting_key_id.clone()]
+            } else {
+                r.subject_key_ids.clone()
+            }
+        })
+        .collect();
+    seen.sort();
+    seen.dedup();
+    seen
+}
+
+/// [`people_view`] over who is in the call NOW: the nodes this call has a
+/// leg to, and anyone whose attendance row is from the last
+/// [`LIVE_WINDOW_SECS`] (still connecting). Never the whole attendance
+/// record, which keeps every earlier call's leavers.
+pub async fn in_call_view(engine: &Engine, room: &str, call: &Call) -> serde_json::Value {
+    let legs = call.legs();
+    let recent = recent_attendees(engine, room).await;
+    people_view(engine, &recent, &legs).await
+}
+
 /// Who is in the call, ONE ENTRY PER PERSON, for a client's tiles
 /// (client 2026-11-27: a two-person call drew three tiles). Edge's `attendees`
 /// is the call's attendance RECORD: the subjects of its rows, which are the
@@ -569,7 +616,10 @@ async fn with_person(engine: &Engine, mut v: serde_json::Value) -> serde_json::V
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
     {
-        let p = person_of(engine, &m).await;
+        // Edge names attendees by the key that signed their attendance row,
+        // which is the PERSON; a node names its owner. A key with no owner is
+        // its own person (an unbound node counts as one person).
+        let p = person_of(engine, &m).await.unwrap_or(m);
         v["person"] = json!(p);
     }
     if let Some(t) = v
@@ -849,15 +899,12 @@ async fn join(
     // Ringing (`call_ring`): this device answering a ring stops it ringing
     // here; a call nobody else is in yet rings the room.
     crate::call_ring::answered_here(&room);
-    // Attendance rows are authored by the PERSON, so "nobody else is in it"
-    // means no attendee but this node or its own person.
-    let me = crate::node_key::wire_identity().unwrap_or_default();
-    let my_person = person_of(&st.engine, me).await;
-    let first = call
-        .attendees()
-        .await
-        .iter()
-        .all(|m| m == me || my_person.as_deref() == Some(m.as_str()));
+    // Whether this join OPENS the call is not read off `attendees`: a call's
+    // id is its room's, so the record keeps every leaver of every earlier call
+    // here, and rows are never ended (client 2026-11-28: a second call never
+    // rang). `call_ring::start` decides from the call itself: a media leg up
+    // to someone within ALERT_SETTLE means the call was live, and alerts no
+    // one; a receiver already in the call answers `in_call` and stays silent.
     let call_id = hex::encode(call.id().0);
     joined()
         .lock()
@@ -877,23 +924,19 @@ async fn join(
             }),
         );
     // The alert mode: the opener's choice, or the room's size.
-    let alert = if first {
-        let in_room = room_people(&st.engine, &room).await.len() + 1;
-        let a = asked_alert.unwrap_or_else(|| crate::call_ring::Alert::default_for(in_room));
-        crate::call_ring::start(
-            Arc::clone(&st.edge),
-            Arc::clone(&st.engine),
-            room.clone(),
-            call_id,
-            body.video,
-            a,
-        );
-        Some(a.token())
-    } else {
-        None
-    };
-    // null: this device joined a call already live, and alerted nobody.
-    view["alert"] = json!(alert);
+    let in_room = room_people(&st.engine, &room).await.len() + 1;
+    let alert = asked_alert.unwrap_or_else(|| crate::call_ring::Alert::default_for(in_room));
+    crate::call_ring::start(
+        Arc::clone(&st.edge),
+        Arc::clone(&st.engine),
+        room.clone(),
+        call_id,
+        body.video,
+        alert,
+    );
+    // The mode asked for (or the room's default). If the call turns out to be
+    // live already, the socket says `not_alerted {why: "call_live"}`.
+    view["alert"] = json!(alert.token());
     if let Some(mine) = current(&room) {
         tokio::spawn(hold_to_call_size(
             Arc::clone(&st.engine),
@@ -931,7 +974,7 @@ async fn join_view(
         "state": state_view(&call.state()),
         "attendees": attendees,
         "attendee_people": people,
-        "in_call": people_view(engine, &attendees, &call.legs()).await,
+        "in_call": in_call_view(engine, room, call).await,
         "reach": reach_view(engine, room, &attendees).await,
         "legs": call.legs(),
         "relay": relay_view(engine, call, is_serve_seat(engine).await).await,
@@ -1070,7 +1113,7 @@ async fn state(
                 Some(c) => Some(json!({
                     "attendee_people": people_of(&st.engine, &c.attendees().await).await,
                     "reach": reach_view(&st.engine, &room, &c.attendees().await).await,
-                    "in_call": people_view(&st.engine, &c.attendees().await, &c.legs()).await,
+                    "in_call": in_call_view(&st.engine, &room, c).await,
                     "stream_id": hex::encode(c.stream().0),
                     "state": state_view(&c.state()),
                     "frame_budget_bytes": c.chunk_plaintext_budget(),
@@ -1602,6 +1645,7 @@ async fn pump(
         let mut last_budget: Option<usize> = None;
         let mut legs_seen: HashMap<String, Option<std::time::Instant>> = HashMap::new();
         let mut last_video: Option<bool> = None;
+        let mut last_in_call: Option<serde_json::Value> = None;
         let mut tick: u32 = 0;
         loop {
             let due = match connecting_sent {
@@ -1667,6 +1711,31 @@ async fn pump(
                         .is_err()
                     {
                         break;
+                    }
+                }
+            }
+            // Once a second: who is in the call, one entry per person; sent
+            // when it changes (`in_call`).
+            if tick % 4 == 2 {
+                let now = {
+                    let g = jw.call.lock().await;
+                    match g.as_ref() {
+                        Some(c) => Some(in_call_view(&eng_w, &room_w, c).await),
+                        None => None,
+                    }
+                };
+                if let Some(v) = now {
+                    if last_in_call.as_ref() != Some(&v) {
+                        let mut m = v.clone();
+                        m["type"] = json!("in_call");
+                        last_in_call = Some(v);
+                        if out_w
+                            .send(Message::Text(m.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
