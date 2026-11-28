@@ -574,16 +574,53 @@ pub async fn reach_view(engine: &Engine, room: &str, attendees: &[String]) -> se
         let heard = crate::contacts_chat::last_heard_from(engine, &person, &nodes).await;
         let ago = heard.map(|at| u64::try_from((now - at).num_milliseconds()).unwrap_or(0));
         let in_call = attendees.contains(&person) || nodes.iter().any(|n| attendees.contains(n));
+        // Edge 45.3 `peer_reach`, per node; the person's reach is their best
+        // node's. Unknown everywhere (the pair read errored, or no transport)
+        // stays null: never shown as unreachable.
+        let (state, reachable) = best_reach(&nodes).await;
         out.push(json!({
             "member": person,
             "person": person,
             "nodes": nodes,
             "in_call": in_call,
             "last_heard_ms_ago": ago,
-            "reachable_now": serde_json::Value::Null,
+            "reachable_now": reachable,
+            "reach_state": state,
         }));
     }
     json!({ "view": "this_node", "members": out })
+}
+
+/// The edge this node runs, for [`best_reach`]; set by [`router`].
+static REACH_EDGE: OnceLock<Arc<Edge>> = OnceLock::new();
+
+/// The best of `nodes`' reach, as edge 45.3 reads it from THIS node:
+/// `(reach_state, reachable_now)` with `live | dialable` → `true`,
+/// `unreachable` → `false`, and `unknown` (or no node) → `null`.
+async fn best_reach(nodes: &[String]) -> (serde_json::Value, serde_json::Value) {
+    use ciris_edge::transport::peer_reach::ReachState;
+    let Some(edge) = REACH_EDGE.get() else {
+        return (json!("unknown"), serde_json::Value::Null);
+    };
+    let rank = |s: ReachState| match s {
+        ReachState::Live => 3,
+        ReachState::Dialable => 2,
+        ReachState::Unreachable => 1,
+        ReachState::Unknown => 0,
+    };
+    let mut best = ReachState::Unknown;
+    for n in nodes {
+        let r = edge.peer_reach(n).await;
+        if rank(r.state) > rank(best) {
+            best = r.state;
+        }
+    }
+    let reachable = match best {
+        ReachState::Live | ReachState::Dialable => json!(true),
+        ReachState::Unreachable => json!(false),
+        ReachState::Unknown => serde_json::Value::Null,
+    };
+    (json!(best.token()), reachable)
 }
 
 /// How long after the socket opens, with no `ready`, `connecting` is sent again.
@@ -1425,6 +1462,12 @@ fn event_json(e: &CallEvent) -> serde_json::Value {
                 "peer_nat": peer_nat,
             },
         }),
+        // Edge 45.3: a receiver wants a keyframe on one of THIS device's own
+        // streams (the camera or a share); the client's encoder forces one on
+        // its next frame. At most once a second per stream (edge's bound).
+        CallEvent::KeyframeWanted { stream } => {
+            json!({ "type": "keyframe_wanted", "stream_id": hex::encode(stream.0) })
+        }
         other => json!({ "type": "event", "detail": format!("{other:?}") }),
     }
 }
@@ -2190,6 +2233,7 @@ pub fn router(engine: Arc<Engine>, edge: Arc<Edge>) -> Router {
     if let Ok(h) = tokio::runtime::Handle::try_current() {
         let _ = runtime().set(h);
     }
+    let _ = REACH_EDGE.set(Arc::clone(&edge));
     // Ringing's receiver (`call_ring`): rings, ends and declines from the
     // room's other member nodes.
     crate::call_ring::register(&edge, Arc::clone(&engine));
@@ -2483,6 +2527,7 @@ mod tests {
                 new: StreamId([2; 32]),
             },
             CallEvent::EpochRolled { from: 1, to: 2 },
+            CallEvent::KeyframeWanted { stream: s },
             CallEvent::LoadTier { tier: 1 },
             CallEvent::KeepRefused {
                 epoch: 1,
