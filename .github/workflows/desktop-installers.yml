@@ -26,6 +26,14 @@ on:
         description: "CIRISAgent ref (branch, tag or SHA) to build the payload from"
         required: true
         default: release/2.24.0
+      upgrade_from:
+        description: "Windows upgrade leg: agent version installed first (pip)"
+        required: false
+        default: "2.23.1"
+      upgrade_to:
+        description: "Windows upgrade leg: version `ciris-agent upgrade --to` installs while CIRIS runs"
+        required: false
+        default: "2.23.2"
   push:
     tags: ['v*']
   # A PR that touches the shells runs them (5 legs, 2 macOS: only then).
@@ -96,6 +104,88 @@ jobs:
           name: ciris-installer-windows-x86_64
           path: dist/*.exe
           if-no-files-found: error
+
+  # The condition for retiring the frozen installers (Eric 2026-11-27, via the
+  # agent): an install that starts on FROM, upgraded IN PLACE through the
+  # payload's own `ciris-agent upgrade` WHILE CIRIS RUNS, back up on TO. That
+  # is the WinError 32 / half-install case a frozen build cannot do.
+  # 2.23.1 -> 2.23.2 runs the very upgrade code 2.23.2 -> 2.24.0 will
+  # (CIRISAgent: upgrade.py and _upgrade_helper.py are byte-identical; the
+  # code that runs is FROM's); FROM=2.23.2 TO=2.24.0 once 2.24.0 is on PyPI.
+  windows-upgrade:
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      FROM: ${{ inputs.upgrade_from || '2.23.1' }}
+      TO: ${{ inputs.upgrade_to || '2.23.2' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ciris-installer-windows-x86_64
+          path: dist
+      - name: Install, move to FROM, run, upgrade to TO while running, uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Get-ChildItem dist\CIRIS-Setup-*.exe)[0].FullName
+          $app = "$env:LOCALAPPDATA\Programs\CIRIS"
+          $py = "$app\python\python.exe"
+          $env:CIRIS_HOME = "$env:RUNNER_TEMP\ciris-home"
+          New-Item -ItemType Directory -Force $env:CIRIS_HOME | Out-Null
+          Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER' -Wait
+          if (-not (Test-Path $py)) { throw "not installed" }
+
+          function Health-Version {
+            try { (Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/system/health' -TimeoutSec 5).version } catch { $null }
+          }
+          function Wait-Version([string]$want, [int]$secs) {
+            $deadline = (Get-Date).AddSeconds($secs)
+            while ((Get-Date) -lt $deadline) {
+              $v = Health-Version
+              if ($v -and ($v -replace '-(stable|rc\d*|beta\d*|alpha\d*)$','') -eq $want) { return $v }
+              Start-Sleep -Seconds 5
+            }
+            throw "CIRIS did not report version $want within $secs s (last: $(Health-Version))"
+          }
+
+          Push-Location $app
+          & $py -m pip install --disable-pip-version-check -q "ciris-agent==$env:FROM"
+          if ($LASTEXITCODE -ne 0) { throw "pip install ciris-agent==$env:FROM failed" }
+          # launch_argv + headless, with CIRIS_HOME in the environment: the
+          # run file and stop flag live there, and the relaunch inherits it.
+          Start-Process $py -ArgumentList '-m','ciris_engine.cli','--adapter','api' -WorkingDirectory $app
+          $v0 = Wait-Version $env:FROM 300
+          Write-Host "running: $v0"
+
+          & $py -m ciris_engine.cli upgrade --to $env:TO
+          if ($LASTEXITCODE -ne 0) { throw "upgrade --to $env:TO returned $LASTEXITCODE" }
+          $v1 = Wait-Version $env:TO 900
+          Write-Host "after the upgrade, running: $v1"
+          $tilde = Get-ChildItem "$app\python\Lib\site-packages" -Filter '~iris*' -ErrorAction SilentlyContinue
+          if ($tilde) { throw "pip left $($tilde.Name -join ', ')" }
+          Pop-Location
+
+          # The relaunched CIRIS is the helper's child, not ours: stop it by
+          # the run file's pid before uninstalling.
+          $run = Join-Path $env:CIRIS_HOME 'run\ciris-agent.json'
+          if (Test-Path $run) {
+            $agentPid = (Get-Content $run | ConvertFrom-Json).pid
+            if ($agentPid) { Stop-Process -Id $agentPid -Force -ErrorAction SilentlyContinue }
+          }
+          Start-Sleep -Seconds 5
+          $un = (Get-ChildItem "$app\unins*.exe")[0].FullName
+          Start-Process $un -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+          Start-Sleep -Seconds 5
+          if (Test-Path "$app\python") { throw "uninstall left $app\python" }
+          Write-Host "install, $env:FROM -> $env:TO upgrade while running, uninstall: OK"
+      - name: Keep the upgrade helper's log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-upgrade-log
+          path: ${{ runner.temp }}/ciris-home/logs/
+          if-no-files-found: warn
 
   macos:
     needs: payload
