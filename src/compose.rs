@@ -142,6 +142,18 @@ fn direct_links(
         Some(v) if !v.eq_ignore_ascii_case("bootstrap") => Some(v.to_owned()),
         _ => bootstrap.first().map(std::string::ToString::to_string),
     };
+    // Edge 45.3: the second NAT observer is the bundle's serve node at its
+    // dial's port + 1 (`second_observer_of`, derived from the signed dial, so
+    // not a new observer under CC 5.4.6). Only for the bootstrap facilitator:
+    // a facilitator named by hand has none unless one is named.
+    let by_hand = matches!(chosen, Some(v) if !v.eq_ignore_ascii_case("bootstrap"));
+    let facilitator2 = if by_hand {
+        None
+    } else {
+        facilitator
+            .as_deref()
+            .and_then(ciris_edge::transport::direct_path::second_observer_of)
+    };
     if !transport_node {
         tracing::info!(
             facilitator = ?facilitator,
@@ -151,6 +163,7 @@ fn direct_links(
         return DirectLinksConfig {
             proposing,
             facilitator,
+            facilitator2,
             ..DirectLinksConfig::default()
         };
     }
@@ -179,7 +192,11 @@ fn direct_links(
     DirectLinksConfig {
         proposing,
         facilitator,
+        facilitator2,
         serve_facilitator,
+        // The transport turns the second probe port on for the genesis
+        // bundle's serve nodes itself.
+        serve_second_port: false,
         accept: DirectAccept::RoomPeers,
     }
 }

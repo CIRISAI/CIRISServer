@@ -56,7 +56,9 @@ const MAX_SAMPLES: usize = 8192;
 /// reached this node's app, counted for EVERY frame (the samples above stop at
 /// MAX_SAMPLES). Cumulative, so a harness diffs two reads for a window. The
 /// last bucket is everything later.
-const DELAY_EDGES_MS: [u64; 8] = [100, 250, 500, 1000, 2000, 5000, 10_000, u64::MAX];
+// 800 ms is edge 45.3's stale bound: a frame later than that end to end is
+// dropped, so "heard within 800 ms" is the 45.3 measure (edge 2026-11-28).
+const DELAY_EDGES_MS: [u64; 8] = [100, 250, 500, 800, 1000, 2000, 5000, u64::MAX];
 /// Events kept per call.
 const MAX_EVENTS: usize = 64;
 
