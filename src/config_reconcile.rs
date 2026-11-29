@@ -56,9 +56,15 @@ use crate::graph_config;
 /// Default for `transport.node` — a public fabric node binding `0.0.0.0:4242`
 /// SHOULD relay (it IS the NAT-traversal infra). Was `CIRIS_SERVER_TRANSPORT_NODE`.
 pub const DEFAULT_TRANSPORT_NODE: bool = true;
-/// Default for `transport.store_and_forward` — hold mail for asleep edges. Was
-/// `CIRIS_SERVER_STORE_AND_FORWARD`.
-pub const DEFAULT_STORE_AND_FORWARD: bool = true;
+/// Default for `transport.store_and_forward`: OFF (edge 2026-11-29, retiring
+/// it at the steward's word: "superseded by native design"). Edge's in-memory
+/// queue is never drained (no caller of `drain`, no wire message asks for it),
+/// yet a queued durable envelope is marked transport-delivered: it is lost at
+/// eviction, at its 7-day TTL or at restart while the sender believes it was
+/// sent. Off, a send to a peer with no dial candidate answers NoDialCandidate
+/// and the durable row stays queued and is retried. Edge 46 removes the API.
+/// Was `CIRIS_SERVER_STORE_AND_FORWARD`.
+pub const DEFAULT_STORE_AND_FORWARD: bool = false;
 /// Default for `scorer.cadence_secs` — hourly (the score→emit pass is negligible
 /// load, short enough that a fresh corpus produces a capacity row promptly).
 /// How often the capacity scorer sweeps the corpus.

@@ -101,7 +101,7 @@ async fn resolve_empty_corpus_is_baked_defaults() {
 
     // Spot-check the documented defaults explicitly.
     assert!(resolved.transport_node);
-    assert!(resolved.store_and_forward);
+    assert!(!resolved.store_and_forward, "store-and-forward defaults OFF (edge retires it)");
     // Against the CONSTANT, not a frozen copy of it — this literal was a THIRD
     // copy of the cadence default (config_reconcile, scorer.rs, here), and a
     // spot-check that restates the value it checks can only ever agree with it.

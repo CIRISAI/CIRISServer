@@ -40,8 +40,9 @@ fn transport_and_saf_default_on_in_resolved_config() {
         "transport-node must DEFAULT ON for a fabric node (CIRISServer#24)"
     );
     assert!(
-        d.store_and_forward,
-        "store-and-forward must DEFAULT ON for a fabric node (CIRISServer#24)"
+        !d.store_and_forward,
+        "store-and-forward DEFAULTS OFF: edge's queue is never drained, so a queued \
+         durable envelope was marked delivered and lost (edge 2026-11-29)"
     );
 }
 
