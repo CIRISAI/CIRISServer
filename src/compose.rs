@@ -2756,9 +2756,13 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         }
     }
 
+    // Long-lived responses (the ring SSE, call sockets) end on this, so the
+    // drain below has nothing that never finishes.
+    crate::node_control::begin_stopping();
     if let Some(read) = read {
         // Drains: every request already inside completes and its response is
-        // written before the listener closes; the handle logs the count.
+        // written before the listener closes (bounded: lens-core DRAIN_BUDGET);
+        // the handle logs the count.
         read.shutdown().await.context("shutdown lens read API")?;
     }
     // The listener is closed and nothing is in flight: this stop went through

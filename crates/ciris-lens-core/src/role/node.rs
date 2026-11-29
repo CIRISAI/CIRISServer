@@ -943,6 +943,10 @@ impl NodeHandle {
     }
 }
 
+/// How long [`ReadApiHandle::shutdown`] lets the requests already inside
+/// finish before it cuts them and closes the listener.
+pub const DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Handle to a running read-API HTTP server (the frozen `GET /lens/api/v1/*`).
 ///
 /// Dropping the handle does **not** stop the server — call
@@ -982,13 +986,31 @@ impl ReadApiHandle {
              and their responses are written before the listener closes"
         );
         let _ = self.http_shutdown_tx.send(true);
-        let _ = self.http_join.await;
+        // BOUNDED (client 2026-11-29): a request that never ends on its own (an
+        // SSE stream, a WebSocket) held the drain, the port and the process
+        // until SIGKILL, 30 s later. Past DRAIN_BUDGET what is still inside is
+        // cut, said so at ERROR with the count, and the listener closes.
+        let mut join = self.http_join;
+        let cut = tokio::time::timeout(DRAIN_BUDGET, &mut join).await.is_err();
+        if cut {
+            tracing::error!(
+                listen_addr = %self.listen_addr,
+                still_in_flight = self.in_flight.get(),
+                budget_ms = DRAIN_BUDGET.as_millis() as u64,
+                "lens read API drain over its budget: cutting the requests still inside \
+                 (long-lived streams that did not end on the stop) and closing the listener"
+            );
+            join.abort();
+            let _ = join.await;
+        }
         tracing::info!(
             listen_addr = %self.listen_addr,
             drained = inside,
             still_in_flight = self.in_flight.get(),
             took_ms = t0.elapsed().as_millis() as u64,
-            "lens read API stopped — listener closed; no response was cut"
+            cut,
+            "lens read API stopped — listener closed (cut = requests still inside at the \
+             drain budget were ended; false = every response was written)"
         );
         Ok(())
     }

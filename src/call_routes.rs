@@ -2339,6 +2339,9 @@ async fn ring_events(State(st): State<CallState>, headers: HeaderMap) -> Respons
         };
         Some((e, rx))
     });
+    // Ends when the node begins to stop, so the read API's drain is not held
+    // by a stream that never finishes on its own.
+    let live = live.take_until(Box::pin(crate::node_control::stopping()));
     Sse::new(first.chain(live).map(Ok::<Event, std::convert::Infallible>))
         .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
         .into_response()
