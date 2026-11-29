@@ -34,6 +34,29 @@ on:
         description: "Windows upgrade leg: version `ciris-agent upgrade --to` installs while CIRIS runs"
         required: false
         default: "2.23.2"
+  # THE AGENT'S RELEASE calls this (Eric 2026-11-29: the installers are agent
+  # release assets). CIRISAgent's release job calls
+  #   uses: CIRISAI/CIRISServer/.github/workflows/desktop-installers.yml@main
+  #   with: { agent_ref: <its tag> }
+  # then downloads the `ciris-installer-<target>` artifacts and attaches them
+  # to its own release with its own token. Both repos are public, so no
+  # cross-repo token is needed.
+  workflow_call:
+    inputs:
+      agent_ref:
+        description: "CIRISAgent ref to build the payload from (the release tag)"
+        type: string
+        required: true
+      run_upgrade:
+        description: "also run the Windows running-upgrade leg"
+        type: boolean
+        default: false
+      upgrade_from:
+        type: string
+        default: ""
+      upgrade_to:
+        type: string
+        default: ""
   push:
     tags: ['v*']
   # A PR that touches the shells runs them (5 legs, 2 macOS: only then).
@@ -47,9 +70,9 @@ permissions:
 
 jobs:
   payload:
-    uses: CIRISAI/CIRISAgent/.github/workflows/desktop-payload.yml@release/2.24.0
+    uses: CIRISAI/CIRISAgent/.github/workflows/desktop-payload.yml@main
     with:
-      agent_ref: ${{ inputs.agent_ref || 'release/2.24.0' }}
+      agent_ref: ${{ inputs.agent_ref || 'main' }}
 
   windows:
     needs: payload
@@ -114,6 +137,7 @@ jobs:
   # code that runs is FROM's); FROM=2.23.2 TO=2.24.0 once 2.24.0 is on PyPI.
   windows-upgrade:
     needs: windows
+    if: inputs.run_upgrade != false
     runs-on: windows-latest
     timeout-minutes: 45
     env:
