@@ -124,8 +124,10 @@ requires-python = ">=3.10"
 # KNOWN_UNLOCALIZED. call.full and call.shaped_only stay queued for 0.5.243.
 # FLOOR 0.5.243 (2026-11-27, for 0.5.255): the first client whose bundle
 # carries call.full and call.shaped_only, so they leave KNOWN_UNLOCALIZED.
+# FLOOR 0.5.244 (2026-11-29): the first client carrying call.alert_unknown and
+# call.decline_reason_unknown (ringing), so they leave KNOWN_UNLOCALIZED.
 dependencies = [
-    "ciris-client>=0.5.243,<0.6",
+    "ciris-client>=0.5.244,<0.6",
 ]
 
 [project.urls]
