@@ -120,6 +120,14 @@ async fn stop_step<T>(name: &'static str, fut: impl std::future::Future<Output =
     }
 }
 
+/// The `--listen` serve flag (0.6: until `config set` is ported).
+static LISTEN_OVERRIDE: std::sync::OnceLock<std::net::SocketAddr> = std::sync::OnceLock::new();
+
+/// Set the `--listen` override for this process (first call wins).
+pub fn set_listen_override(addr: std::net::SocketAddr) {
+    let _ = LISTEN_OVERRIDE.set(addr);
+}
+
 pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) -> Result<()> {
     // A node its owner's roster released wipes itself here, before any key is
     // opened, and boots as a new node (crate::device_release).
@@ -250,9 +258,6 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // `start_federation_delivery`'s reuse. `embedded` then also drives the edge reuse
     // + skip-run below. The standalone binary (no embedded engine → `None`) builds
     // fresh, byte-for-byte unchanged.
-    #[cfg(feature = "python")]
-    let embedded_engine = crate::gone::persist::ffi::pyo3::current_rust_engine();
-    #[cfg(not(feature = "python"))]
     let embedded_engine: Option<Arc<Engine>> = None;
     let embedded = embedded_engine.is_some();
     let engine = match embedded_engine {
@@ -775,7 +780,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // now config:* objects with baked defaults. A malformed listen_addr falls back
     // to the value `from_home` already baked in (never wedge boot on a bad row).
     let mut cfg = cfg;
-    match initial_config.listen_addr.parse::<std::net::SocketAddr>() {
+    match LISTEN_OVERRIDE
+        .get()
+        .copied()
+        .map_or_else(|| initial_config.listen_addr.parse::<std::net::SocketAddr>(), Ok)
+    {
         Ok(addr) => cfg.listen_addr = addr,
         Err(e) => tracing::warn!(
             value = %initial_config.listen_addr,
@@ -838,18 +847,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // node's rows — the held node key record (CIRISServer#563, Codex on #564).
     let minted_self_record = match crate::node_key::held_node_key_record_json() {
         Some(node_record) => node_record,
-        None => self_key_record_json(&engine, &cfg).await?,
+        None => self_key_record_json_not_ported(),
     };
-    // SERVE THE REGISTERED RECORD, not a fresh mint. `build_self_key_record`
-    // stamps `valid_from = now` on every call, and registration is first-seen:
-    // a reboot (or the seconds between the register and this line) leaves the
-    // directory holding one version while the route handed peers another. A
-    // peer that admitted the served copy then refused the canonical's relay of
-    // the registered one as `conflicting_version` (terminal) — every peering
-    // forked the record the rest of the mesh carries (CIRISEdge, 2026-10-21).
-    let self_key_record_json = registered_self_record_json(&engine, &minted_self_record)
-        .await
-        .unwrap_or(minted_self_record);
+    let self_key_record_json = minted_self_record;
 
     // THIS node's own NodeCode (the QR-able federation-key bootstrap handle, CEG
     // §0.10) — built ONCE at boot from the node's steward key_id + the raw Ed25519
@@ -2853,10 +2853,22 @@ async fn build_engine(
     let pqc_key_id = format!("{}-pqc", cfg.keystore_alias);
     #[cfg(feature = "test-anchor")]
     install_test_genesis_bundle()?;
-    let engine =
-        Engine::with_hardware_signer_hybrid(signer, Some(pqc), Some(pqc_key_id), &cfg.dsn())
-            .await
-            .context("build shared persist Engine (hybrid hardware signer)")?;
+    // 0.6: the engine opens with the node's composite signer (sealed Ed25519
+    // half + ML-DSA-65 half) through `Engine::with_signer`, which imports the
+    // baked 11-21 genesis at open. Its `composite_signer` is what persist's
+    // emitters (`register_self_federation_key` first) sign with.
+    let key_id = signer.current_alias().to_owned();
+    let local = crate::gone::persist::prelude::LocalSigner::from_hardware_parts(
+        signer,
+        key_id,
+        Some(pqc),
+        Some(pqc_key_id),
+    )
+    .await
+    .context("compose the node's composite signer (sealed Ed25519 + ML-DSA-65)")?;
+    let engine = Engine::with_signer(Arc::new(local), &cfg.dsn())
+        .await
+        .context("build shared persist Engine (composite signer)")?;
     Ok(Arc::new(engine))
 }
 
@@ -3031,105 +3043,47 @@ async fn arm_backend_node_key(engine: &Arc<Engine>) -> Result<()> {
     }
 }
 
-/// On success the (verified) record is **logged at info as JSON** so an operator
-/// can hand A's self-signed `SignedKeyRecord` to peer B — see [`build_self_key_record`].
+/// Register this node's own key: persist v62's `register_self_federation_key`
+/// drafts the self-signed `key:record` statement (CC 2.4.1.1), signs it with the
+/// engine's composite signer and admits it through the statement door. persist
+/// is the only writer of the key-record payload; the server only asks. A restart
+/// re-registers nothing when the held record still stands (CIRISPersist#1146).
 async fn register_self_key(engine: &Arc<Engine>, cfg: &ServerConfig) -> Result<()> {
-    use crate::gone::persist::federation::Error as FederationError;
-    use crate::gone::persist::federation::SignedKeyRecord;
-
-    let record = build_self_key_record(engine, cfg).await?;
-
-    // Export A's own signed record for the operator to hand to peer B (the
-    // cross-repo peering contract: CIRIS_PEER_B_KEY_RECORD = the peer's
-    // SignedKeyRecord as serde_json). Both nodes on persist v8.8.0, so the serde
-    // shape matches byte-for-byte. Logged BEFORE the (idempotent) register so it
-    // is emitted even when the directory row already exists.
-    match serde_json::to_string(&SignedKeyRecord {
-        record: record.clone(),
-    }) {
-        Ok(json) => tracing::info!(
-            key_id = %cfg.key_id,
-            self_key_record = %json,
-            "Node A's self-signed SignedKeyRecord (hand this JSON to peer B as CIRIS_PEER_B_KEY_RECORD)"
-        ),
-        Err(e) => {
-            tracing::warn!(error = %e, "could not serialize Node A's self key record for export")
-        }
-    }
-
-    // CC 4.2.2.1 (CIRISServer#159) — the node's OWN key goes through the same
-    // hardware-class chokepoint as a peer's: a node does not get to believe its own
-    // unproven class claim either (today it makes none → `SoftwareUnattested`).
-    match crate::hardware_attestation::register_attested_federation_key(
-        engine,
-        SignedKeyRecord { record },
-    )
-    .await
-    {
-        Ok(()) => {
-            tracing::info!(
-                key_id = %cfg.key_id,
-                "registered Node A's own node key via register_federation_key \
-                 (fail-secure admission gate; hybrid, PQC-complete)"
-            );
-            Ok(())
-        }
-        // Conflict = a differing row already holds this key_id. Benign on a
-        // trust-root self-registration (edge_runtime.py:148 treats it the same):
-        // do not fail boot.
-        Err(FederationError::Conflict(msg)) => {
-            tracing::debug!(
-                key_id = %cfg.key_id,
-                conflict = %msg,
-                "self-registration is a benign conflict (key already present) — continuing"
-            );
-            Ok(())
-        }
-        Err(e) => Err(anyhow::anyhow!("self-register Node A federation key: {e}")),
-    }
-}
-
-/// Serialize THIS node's own self-signed `SignedKeyRecord` to JSON — the public
-/// record `GET /v1/federation/self-key-record` serves and a peer registers (via
-/// its own `POST /v1/federation/peering`) to admit this node's replicated rows.
-/// Built from the SAME [`build_self_key_record`] assembly `register_self_key`
-/// uses, so the GET output round-trips byte-identically through a peer's
-/// `register_federation_key`.
-/// The directory's REGISTERED record for the key `minted_json` names, as the
-/// `SignedKeyRecord` JSON the self-key-record route serves — `None` when the key
-/// is not (yet) registered or the read fails, so the caller keeps the mint.
-async fn registered_self_record_json(engine: &Arc<Engine>, minted_json: &str) -> Option<String> {
-    use crate::gone::persist::federation::SignedKeyRecord;
-    let key_id = serde_json::from_str::<SignedKeyRecord>(minted_json)
-        .ok()?
-        .record
-        .key_id;
-    match engine
-        .federation_directory()
-        .lookup_public_key(&key_id)
+    let identity_ref = engine
+        .register_self_federation_key(
+            configured_key_identity_type(),
+            crate::identity_ttl::valid_until(),
+            None,
+        )
         .await
-    {
-        Ok(Some(record)) => serde_json::to_string(&SignedKeyRecord { record }).ok(),
-        Ok(None) => None,
-        Err(e) => {
-            tracing::warn!(key_id = %key_id, error = %format!("{e:#}"),
-                "self-key-record: could not read the registered record — serving the fresh mint");
-            None
-        }
+        .map_err(|e| anyhow::anyhow!("self-register the node key (key:record): {e}"))?;
+    if identity_ref != cfg.key_id {
+        anyhow::bail!(
+            "the registered key:record names {identity_ref}, but the engine's derived key id \
+             is {}: one identity or no boot",
+            cfg.key_id
+        );
     }
+    tracing::info!(
+        key_id = %identity_ref,
+        identity_type = configured_key_identity_type(),
+        "registered this node's own key:record (persist register_self_federation_key)"
+    );
+    Ok(())
 }
 
-async fn self_key_record_json(engine: &Arc<Engine>, cfg: &ServerConfig) -> Result<String> {
-    use crate::gone::persist::federation::SignedKeyRecord;
-    let record = build_self_key_record(engine, cfg).await?;
-    serde_json::to_string(&SignedKeyRecord { record })
-        .context("serialize this node's self-signed SignedKeyRecord")
+/// 0.6: the v39 `SignedKeyRecord` JSON that `GET /v1/federation/self-key-record`
+/// served is gone (the record is a `key:record` statement now) and the peering
+/// door that read it is not day one. The route serves `null` until it is ported.
+fn self_key_record_json_not_ported() -> String {
+    tracing::info!("0.6: self-key-record route not ported (serves null)");
+    "null".to_owned()
 }
 
 /// Build THIS node's own [`NodeCode`](crate::nodecode::NodeCode) (CEG §0.10).
-/// Sourced from the SAME [`build_self_key_record`] assembly the self-key-record +
-/// steward registration use, so the embedded Ed25519 pubkey is exactly this node's
-/// federation signing-key pubkey. The alias hint is the resolved config:*
+/// The key id and Ed25519 half are the engine's composite signer's, the key
+/// [`register_self_key`] registered, so the embedded pubkey is exactly this
+/// node's federation signing-key pubkey. The alias hint is the resolved config:*
 /// `node.alias` (Server 0.5 — no env). Built once at boot.
 async fn node_self_code(
     engine: &Arc<Engine>,
@@ -3140,86 +3094,31 @@ async fn node_self_code(
     // NODE's key (the transport identity peers dial), not the actor's.
     let record = match crate::node_key::held_node_key_record_json() {
         Some(json) => {
-            serde_json::from_str::<crate::gone::persist::federation::SignedKeyRecord>(&json)
-                .context("parse the held node SignedKeyRecord")?
-                .record
+            let r = serde_json::from_str::<crate::gone::persist::federation::SignedKeyRecord>(
+                &json,
+            )
+            .context("parse the held node SignedKeyRecord")?
+            .record;
+            (r.key_id, r.pubkey_ed25519_base64)
         }
-        None => build_self_key_record(engine, cfg).await?,
+        None => {
+            // 0.6: the key id and the Ed25519 half come from the engine's
+            // composite signer, the same key `register_self_key` registered.
+            let signer = engine
+                .composite_signer("node_self_code")
+                .map_err(|e| anyhow::anyhow!("node self code: {e}"))?;
+            (cfg.key_id.clone(), signer.public_key_b64())
+        }
     };
     Ok(crate::federation_nodecode::build_node_code(
-        &record.key_id,
-        &record.pubkey_ed25519_base64,
+        &record.0,
+        &record.1,
         alias_hint,
         // No transport hint on the zero-env boot path (the prior CIRIS_TRANSPORT_HINT
         // / CIRIS_PUBLIC_BASE_URL envs are deleted; Edge resolves real transports
         // via its own discovery). A future config:* key can carry it if needed.
         None,
     ))
-}
-
-/// Build Node A's self-signed [`KeyRecord`](ciris_persist::federation::types::KeyRecord)
-/// — `scrub_key_id == key_id`, a bound-hybrid proof-of-possession over the
-/// JCS-canonicalized registration envelope. This is the exact record the admission
-/// gate verifies and that A exports for peer B to register.
-///
-/// Produced by verify's single-source [`produce_self_key_record`] over this node's
-/// own hardware/sealed federation signers wrapped as a [`HardwareRootedIdentity`]
-/// (a verify `SelfSigner`) — the SAME producer identity.rs / accord.rs /
-/// accord_provision.rs use, whose JCS canonicalization + bound-hybrid signature are
-/// byte-exact to what persist's `register_federation_key` recanonicalizes and
-/// verifies. (verify's `ceg_produce_canonicalize` **is** its own JCS, so the row
-/// round-trips the gate by construction.) The signed envelope binds the pubkeys +
-/// identity_type + validity, not just `{key_id}` — a strictly richer, harder-to-
-/// replay PoP than the prior hand-rolled minimal envelope.
-/// A verify [`SelfSigner`](ciris_verify_core::self_at_login::SelfSigner) backed by
-/// the running [`Engine`]'s OWN composed signer — the SAME key
-/// [`Engine::emit_attestation_self`] stamps as the attester on every CEG row this
-/// node authors.
-///
-/// CIRISServer#315 residual fork: [`build_self_key_record`] used to re-open
-/// `federation_signer(cfg)` (the compose-path seed) to sign the node's own
-/// self-key-record, stamping `cfg.key_id` (the engine identity) onto a record
-/// signed by a DIFFERENT key whenever the embedded fold's `cfg.identity_dir`
-/// didn't resolve to the agent engine's `ed25519.seed` — a silently-minted
-/// phantom key (or a boot-rejecting admission failure). Signing through the
-/// engine removes the seed-sameness deployment invariant entirely: the record is
-/// signed by, and carries the pubkeys of, the node's ONE identity, by
-/// construction, on every path.
-///
-/// `sign_bound` maps directly onto [`Engine::sign_hybrid`], whose `LocalSigner`
-/// produces the identical bound construction the trait specifies (Ed25519 over
-/// `bytes`, ML-DSA-65 over `bytes ‖ ed25519_sig`). The pubkeys are captured once
-/// from a probe signature so they are exactly the keys that sign.
-struct EngineSelfSigner {
-    engine: Arc<Engine>,
-    key_id: String,
-    ed_pub: Vec<u8>,
-    pqc_pub: Vec<u8>,
-}
-
-impl EngineSelfSigner {
-    async fn new(engine: &Arc<Engine>) -> Result<Self> {
-    todo!("0.6 rev1: new used a substrate API that is gone ([E0599] no method named sign_hybrid found for reference &Arc<ciris_persist::Engine> in the current scope: method not found in &Arc<ciris_per)")
-}
-}
-
-#[async_trait::async_trait]
-impl crate::gone::verify::self_at_login::SelfSigner for EngineSelfSigner {
-    fn key_id(&self) -> &str {
-        &self.key_id
-    }
-    async fn ed25519_public_key(&self) -> Result<Vec<u8>, crate::gone::verify::VerifyError> {
-        Ok(self.ed_pub.clone())
-    }
-    async fn mldsa65_public_key(&self) -> Result<Vec<u8>, crate::gone::verify::VerifyError> {
-        Ok(self.pqc_pub.clone())
-    }
-    async fn sign_bound(
-        &self,
-        bytes: &[u8],
-    ) -> Result<(String, String), crate::gone::verify::VerifyError> {
-    todo!("0.6 rev1: sign_bound used a substrate API that is gone ([E0599] no method named sign_hybrid found for struct Arc<ciris_persist::Engine> in the current scope: method not found in Arc<ciris_persist:)")
-}
 }
 
 /// The `identity_type` the configured key registers under: `node`. A
@@ -3243,56 +3142,6 @@ fn configured_key_identity_type() -> &'static str {
     }
     identity_type::NODE
 }
-
-pub(crate) async fn build_self_key_record(
-    engine: &Arc<Engine>,
-    _cfg: &ServerConfig,
-) -> Result<crate::gone::persist::federation::types::KeyRecord> {
-    use crate::gone::verify::federation_self_record::produce_self_key_record;
-
-    // Sign the node's own self-key-record with the ENGINE's identity (#315
-    // residual-fork fix) — NOT a re-opened compose-path seed. `key_id`, both
-    // pubkeys, and the PoP signature therefore all come from the ONE identity the
-    // node authors everything else under, with no seed-sameness dependency.
-    let identity = EngineSelfSigner::new(engine).await?;
-
-    // CC 1.13.5 / CC 3.4.7.1: a fabric node is `node`-role (infrastructure, NO
-    // agency) — NOT a trust-root steward. No transport hints in the node's own
-    // self record (Edge discovers real transports); `&[]` keeps the pre-#172
-    // envelope shape.
-    let valid_from = chrono::Utc::now().to_rfc3339();
-    let v_rec = produce_self_key_record(
-        &identity,
-        configured_key_identity_type(),
-        &valid_from,
-        crate::identity_ttl::valid_until_str().as_deref(),
-        &[],
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("produce node self-signed key record: {e}"))?;
-
-    // Bridge the verify `SignedKeyRecord` into persist's `SignedKeyRecord` via the
-    // structurally-identical JSON shape (the exact bridge the portable-mint path in
-    // identity.rs uses), then hand back the inner persist `KeyRecord`.
-    let signed: crate::gone::persist::federation::SignedKeyRecord =
-        serde_json::from_value(serde_json::to_value(&v_rec)?)
-            .map_err(|e| anyhow::anyhow!("bridge verify→persist self SignedKeyRecord: {e}"))?;
-    let mut record = signed.record;
-    // Row metadata, NOT part of the signed envelope (as accord.rs attaches real
-    // custody evidence): under a live TEST anchor this node may be a root's
-    // charter holder, and persist v47.3.0 reads a holder with no evidence as
-    // an invalid root (CIRISPersist#901). Honest about what it is.
-    if crate::test_anchor_marker_active() {
-        record.attestation_evidence = Some(crate::software_only_test_marker());
-        tracing::info!(
-            key_id = %record.key_id,
-            "self key record carries the SoftwareOnly_TEST custody marker — a TEST trust \
-             anchor is live (test-anchor build + CIRIS_TEST_TRUST_ROOT); never in production"
-        );
-    }
-    Ok(record)
-}
-
 
 /// Assemble the per-peer [`ReplicationPeer`] coordinator set from a set of
 /// admitted peer `key_id`s: one coordinator per `(peer, kind)` for every kind in
@@ -3642,9 +3491,6 @@ mod self_key_record_identity_tests {
     use super::*;
     use crate::gone::persist::prelude::{Engine, LocalSigner};
 
-    /// Build a software Engine whose signer alias is `alias` — so
-    /// `local_derived_key_id()` = `derive_key_id(alias, pubkey)` is a DIFFERENT
-    /// string than `alias` (the base-vs-derived gap that IS the fold's seam).
     async fn engine_with_alias(alias: &str) -> Arc<Engine> {
         use ciris_keyring::MlDsa65SoftwareSigner;
         use ed25519_dalek::SigningKey;
@@ -3660,56 +3506,59 @@ mod self_key_record_identity_tests {
             Some(format!("{alias}-pqc")),
         ));
         Arc::new(
-            Engine::with_signer(signer, "sqlite::memory:")
+            Engine::with_signer_pre_genesis(signer, "sqlite::memory:")
                 .await
-                .expect("Engine::with_signer"),
+                .expect("Engine::with_signer_pre_genesis"),
         )
     }
 
-    /// **CIRISServer#315 residual-fork regression.** The node's self-key-record
-    /// must be signed by, and carry the pubkeys of, the ENGINE's identity — the
-    /// same key `local_derived_key_id()` names — with NO dependency on re-opening a
-    /// compose-path seed. Proven by having the REAL admission gate
-    /// (`register_federation_key`, the FSD-003 key_id⟷pubkey binding) accept the
-    /// record: if the label and the signing pubkey disagreed (the phantom-key
-    /// fork), the gate would reject and boot would fail.
+    /// 0.6: the node's own `key:record` is persist's statement
+    /// (`register_self_federation_key`), and it reads Valid under Verify's
+    /// family reader (`verify_row_in_family_with`, the `key:record` vendored
+    /// family) with only the node's own composite key known: a self-signed
+    /// record of the engine's ONE identity.
     #[tokio::test]
-    async fn self_key_record_is_engine_signed_and_admission_passes() {
-        let engine = engine_with_alias("qa-fold-node").await;
+    async fn self_key_record_statement_reads_valid_in_its_family() {
+        use crate::gone::persist::federation::edition2::produce::composite_public_key;
+        use crate::gone::verify::edition2::family::{
+            verify_row_in_family_with, FamilyVerdict, SelectContext, VendoredFamilyModel,
+        };
+        use crate::gone::verify::edition2::{identity_ref, thumbprint};
+
+        let engine = engine_with_alias("qa-node").await;
         let derived = engine.local_derived_key_id().await.expect("derived id");
-        assert_ne!(derived, "qa-fold-node", "precondition: alias != derived id");
+        let mut cfg = crate::config::ServerConfig::defaults().expect("cfg");
+        cfg.key_id = derived.clone();
+        register_self_key(&engine, &cfg).await.expect("register_self_key");
+        // A restart re-registers the same key: Ok, and nothing new is signed.
+        register_self_key(&engine, &cfg).await.expect("re-register");
 
-        let cfg = crate::config::ServerConfig::defaults().expect("cfg");
-        let record = build_self_key_record(&engine, &cfg)
+        let key = composite_public_key(engine.composite_signer("test").expect("signer"))
             .await
-            .expect("build the node self-key-record via the engine");
+            .expect("composite key");
+        let kid = thumbprint(&key);
+        assert_eq!(identity_ref(&kid), derived, "the record's identity is the engine's");
 
-        // Label == the ONE identity.
-        assert_eq!(
-            record.key_id, derived,
-            "self-record key_id must be local_derived_key_id(), not the alias"
-        );
-        // The embedded pubkey is the ENGINE's actual ed pubkey — not a re-opened seed.
-        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-        let engine_ed = engine
-            .signer()
-            .public_key()
+        let statements = engine
+            .federation_directory()
+            .edition2_statements_about("key:record", &derived)
             .await
-            .expect("engine ed pubkey");
-        assert_eq!(
-            record.pubkey_ed25519_base64,
-            B64.encode(&engine_ed),
-            "self-record must carry the engine's ed pubkey (the key that signs everything else)"
-        );
-        // The REAL admission gate accepts it — the FSD-003 binding holds, so a
-        // fold node boots (register_self_key would not `?`-fail) AND peers store
-        // the correct pubkey (no verify_unknown_key on this node's envelopes).
-        engine
-            .register_federation_key(crate::gone::persist::federation::SignedKeyRecord {
-                record: record.clone(),
-            })
-            .await
-            .expect("the engine-signed self-record passes the admission gate");
+            .expect("read the held key:record statements");
+        assert_eq!(statements.len(), 1, "one self-signed record, a restart signs none");
+
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(kid, key);
+        match verify_row_in_family_with(
+            &statements[0],
+            &keys,
+            &VendoredFamilyModel,
+            &SelectContext::default(),
+        ) {
+            FamilyVerdict::Valid { row, .. } => {
+                assert_eq!(row.author.as_deref(), Some(derived.as_str()));
+            }
+            other => panic!("the self key:record must read Valid in its family: {other:?}"),
+        }
     }
 }
 

@@ -750,9 +750,20 @@ pub fn parse_serve_flags(
             "--home" => home = Some(take_value("--home", eq_value, &mut it)?),
             "--key-id" => key_id = Some(take_value("--key-id", eq_value, &mut it)?),
             "--diagnostics" if eq_value.is_none() => diagnostics = true,
+            // 0.6: `config set` (the config:* writer) is not ported, so a
+            // harness cannot move `net.listen_addr` off the baked default.
+            // `--listen <host:port>` overrides it for this process; the read
+            // API binds the next port, as always.
+            "--listen" => {
+                let v = take_value("--listen", eq_value, &mut it)?;
+                let addr: std::net::SocketAddr = v
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("--listen {v}: not a host:port ({e})"))?;
+                crate::compose::set_listen_override(addr);
+            }
             other => {
                 return Err(anyhow::anyhow!(
-                    "unknown serve arg: {other} (usage: ciris-server [--home <path>] [--key-id <name>] [--diagnostics])"
+                    "unknown serve arg: {other} (usage: ciris-server [--home <path>] [--key-id <name>] [--diagnostics] [--listen <host:port>])"
                 ))
             }
         }
