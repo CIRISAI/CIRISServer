@@ -121,10 +121,80 @@ CIRISVerify v23.8.1 (ciris-kernel follows to kernel-v0.5.1).
   `contacts_chat::drive_pair_rooms` drives none (`MembershipWidener` and the
   v39 room-membership producers are gone). Calls/rooms are day one: these
   return with the room port.
-- `self_room_drive::drive_once` is still `todo!` (`PersistLens` is gone); the
-  self-room loop's `catch_unwind` logs one ERROR per tick and boot carries on.
+- `self_room_drive::drive_once` is a no-op since rev 3 (see Rev 3).
 - Nothing binds `net.listen_addr` itself (no edge runtime in this rev);
   `/health` is on the read API, `listen_addr` port + 1.
+
+## Rev 3: CLAIM and OWN (one node, persist v62)
+
+Rev 3 gives a node an owner through the existing routes
+(`POST /v1/self/identity`, `POST /v1/setup/root`), on persist's producers
+(`FSD/PERSIST_V62_PRODUCERS_AUDIT.md` USE list). No mesh: everything is
+local to one node. `tests/claim_v62.rs` boots an engine on an empty home,
+mints a software owner key through `/v1/self/identity`, claims through
+`/v1/setup/root`, and reads the person's `key:record` and both statements of
+the owner binding Valid under Verify's `verify_row_in_family_with`.
+
+### Ported
+
+- Person key record (claim: key record + person roster founding):
+  `ownership::ensure_person_key_record`. Persist drafts
+  (`ceremony::key_record_draft`, identity set `user`, no end), the person's
+  composite key signs, `Engine::put_edition2_statement` admits it. A held
+  record is reused. `/v1/self/identity` calls it after the mint and answers
+  `key_id` = the person's identity-ref (`urn:ietf:params:oauth:ckt:sha-256:...`),
+  not the v39 derived `<alias>-<fp>`.
+- Owner binding (own): `ownership::build_signed_owner_binding(engine, signer,
+  node, scopes, cohort)`: `Engine::owner_binding_draft`, the person's key
+  signs. `apply_signed_owner_binding`: admits the carried key record, then
+  `Engine::submit_owner_binding` (adds the node's own statement, iss = the
+  row's `sub`), requires `Seated`, and reads `Engine::node_owner_binding` back
+  naming the person. One `delegates_to` row of the ownership family, two
+  statements, no `refs`.
+- `verify_signed_owner_binding`: persist's pure
+  `self_at_login::check_owner_binding_statement` (shape against this node);
+  the signature is the door's at apply.
+- `is_steward_bound` reads `Engine::node_owner_binding` (the revocation-bound
+  check `owner_binding_stands` is unchanged).
+- `rebind_owner_key_record`: the v39 unbound-record heal is gone; held =>
+  `Bound`, absent with the owner's pen in hand => made (`Rebound`).
+- `claim_remote::{build_claim_for_target, claim_remote, stage_owner_binding}`
+  take the claiming node's engine (persist drafts there). The CLI claim drafts
+  in an in-memory engine of the owner's key.
+- `self_room_drive::drive_once` is a no-op answering `Idle`; compose logs
+  `0.6: self-room drive not ported` once at startup. Boot logs no per-tick
+  ERROR (100 s boot on an empty home: 0 ERROR lines).
+
+### Wire shape change
+
+`POST /v1/setup/root` keeps its request and response fields; the
+`owner_binding` object inside it is now
+`{attesting_key_id, key_record_statement_hex, statement_hex}` (two
+`COSE_Sign1` statements, hex). The v39 JSON envelope and its JCS hybrid
+signatures do not exist in v62.
+
+### Still stubbed / skipped on these paths
+
+- persist v62 places every owner binding at `cohort_scope: federation`; the
+  claim's `cohort_scope` (`self` by default) is validated and echoed, not
+  applied.
+- `owner_roster_proof` (v39 roster proof): ignored at `/v1/setup/root`;
+  `claim_remote::roster_proof_for` answers `None`.
+- `claimer_key_record` (`/v1/setup/root`) and `self_key_record` in
+  claim-remote are still the v39 `SignedKeyRecord` (claim-remote logs it does
+  not parse); a remote claim introduces no claimer key.
+- `mint_user_identity` still runs verify's `create_federation_identity_in`
+  for the key material and the fedcode; the fedcode names the classical
+  derived id, not the identity-ref.
+- `peer::signer_holds` compares the pen's v39 `key_id()` to the owner's
+  identity-ref, so `owner_consent_pen` resolves no pen for a v62 owner.
+- Add-device (`add_device::preflight`) still checks v39 occurrence rows; with
+  the binding's JSON pubkeys gone its threshold check refuses. Not ported.
+- Root acceptance at claim stays skipped (accept-root emits rows Verify
+  refuses). Split-home anchor stays skipped.
+- `ownership::{persist_user_signed_owner_binding, emit_steward_binding,
+  promote_owner_binding_to_federation, announce_bundle}` are v39 and unused on
+  the claim path.
 
 ## todo! stubs
 
@@ -209,12 +279,6 @@ CIRISVerify v23.8.1 (ciris-kernel follows to kernel-v0.5.1).
 ### `src/auth/consent.rs` (1)
 
 - `consent`: 0.6: the v39 tier crossing (attestation_crossing::enter_mesh_at) is gone; port promotion to edition2 statements
-
-### `src/auth/ownership.rs` (3)
-
-- `build_signed_owner_binding`: no method named sign_hybrid found for reference &ciris_persist::prelude::LocalSigner in the current scope: method not found in &ciri
-- `rebind_owner_key_record`: no method named sign_hybrid found for reference &ciris_persist::prelude::LocalSigner in the current scope: method not found in &ciri
-- `verify_signed_owner_binding`: expected function, found module verify_hybrid: not a function
 
 ### `src/auth/portable_occurrence.rs` (1)
 
@@ -515,14 +579,13 @@ CIRISVerify v23.8.1 (ciris-kernel follows to kernel-v0.5.1).
 
 - `scrub_batch`: pattern does not mention field statement: missing field statement
 
-### `src/self_room_drive.rs` (15)
+### `src/self_room_drive.rs` (14)
 
 - `add_members`: the size for values of type [u8] cannot be known at compilation time: doesn't have a size known at compile-time
 - `apply_remote_commits`: this function takes 0 arguments but 3 arguments were supplied
 - `claim_of`: this function takes 0 arguments but 3 arguments were supplied
 - `create_room`: no associated function or constant named new found for struct mls::CommitClaim in the current scope: associated function or constant
 - `cross`: struct attestation_bind::Signers has no field named node: attestation_bind::Signers does not have this field
-- `drive_once`: no associated function or constant named new found for struct PersistLens in the current scope: associated function or constant not 
 - `first_rival`: this function takes 0 arguments but 3 arguments were supplied
 - `install_or_advance`: ScopeRoom doesn't implement std::fmt::Display: unsatisfied trait bound
 - `join_if_welcomed`: no method named content_group_id found for reference &ScopeRoom in the current scope: method not found in &ScopeRoom
