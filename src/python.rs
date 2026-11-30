@@ -16,9 +16,10 @@
 //!    runtime: no second engine, pool or runtime.
 //!
 //! Errors never panic across the boundary: a read persist does not have yet
-//! raises `NotImplementedError("0.6: <read> not yet in persist")`; the mesh
-//! verbs, which come over edge 47's `MeshHandle` (not in this edge rev), raise
-//! `NotImplementedError("0.6: mesh not started in this build")`.
+//! raises `NotImplementedError("0.6: <read> not yet in persist")`. The mesh
+//! verbs read edge 47's `MeshHandle` (`crate::mesh_runtime::current`): the
+//! server's boot or `start_mesh` starts it; before that they raise
+//! `NotImplementedError("0.6: mesh not started")`.
 
 use std::sync::Arc;
 
@@ -31,7 +32,7 @@ use ciris_persist::Engine;
 
 const NO_ENGINE: &str = "ciris_server: no persist Engine is open in this process; \
                          construct ciris_server.Engine(...) first";
-const MESH_NOT_STARTED: &str = "0.6: mesh not started in this build";
+const MESH_NOT_STARTED: &str = "0.6: mesh not started";
 
 // ── plumbing ─────────────────────────────────────────────────────────────────
 
@@ -103,29 +104,15 @@ fn hybrid_ok(msg: &[u8], ed_sig: &[u8], pqc_sig: &[u8], ed_pub: &[u8], pqc_pub: 
         .unwrap_or(false)
 }
 
-/// The two public halves persist holds for `key_id`, decoded. `Ok(None)`: no
-/// record; a record with no ML-DSA-65 half yields `pqc = None`.
+/// The two public halves of the newest `key:record` statement held about
+/// `key_id` (`crate::held_key::held`: persist's new door writes no key table,
+/// so the record is read from the held statements). `Ok(None)`: no record.
+/// A v62 record is composite, so the ML-DSA-65 half is always present.
 async fn held_keys(engine: &Engine, key_id: &str) -> PyResult<Option<(Vec<u8>, Option<Vec<u8>>)>> {
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let Some(rec) = engine
-        .federation_directory()
-        .lookup_public_key(key_id)
+    let held = crate::held_key::held(engine.federation_directory().as_ref(), key_id)
         .await
-        .map_err(|e| fed_err("lookup_public_key", e))?
-    else {
-        return Ok(None);
-    };
-    let ed = b64
-        .decode(rec.pubkey_ed25519_base64.as_bytes())
-        .map_err(|e| PyValueError::new_err(format!("key record {key_id}: ed25519 key: {e}")))?;
-    let pqc = match rec.pubkey_ml_dsa_65_base64.as_deref().filter(|s| !s.is_empty()) {
-        Some(s) => Some(
-            b64.decode(s.as_bytes())
-                .map_err(|e| PyValueError::new_err(format!("key record {key_id}: ml_dsa_65 key: {e}")))?,
-        ),
-        None => None,
-    };
-    Ok(Some((ed, pqc)))
+        .map_err(|e| fed_err("edition2_statements_about(key:record)", e))?;
+    Ok(held.map(|h| (h.ed25519, Some(h.ml_dsa_65))))
 }
 
 // ── the server's functions ───────────────────────────────────────────────────
@@ -223,35 +210,23 @@ fn public_keys(py: Python<'_>, key_id: &str) -> PyResult<Option<Py<PyDict>>> {
 
 /// `key_record(key_id) -> {ed25519, ml_dsa_65, identity_type} | None` — the
 /// held key record's raw public keys plus its identity type (the agent's
-/// emergency-shutdown check refuses accord holders by it). 0.6 rev 4a reads
-/// the directory's key table; at the persist-switch re-pin this moves to
-/// `ask::held` (that table is no longer written for new statements).
+/// emergency-shutdown check refuses accord holders by it). Rev 5 reads the
+/// held `key:record` statements (`crate::held_key::held`); `identity_type` is
+/// the record's roles joined by `,`, as the old key table spelled it.
 #[pyfunction]
 fn key_record(py: Python<'_>, key_id: &str) -> PyResult<Option<Py<PyDict>>> {
     let engine = engine()?;
     let key_id = key_id.to_owned();
     let rec = block(py, async move {
-        engine
-            .federation_directory()
-            .lookup_public_key(&key_id)
+        crate::held_key::held(engine.federation_directory().as_ref(), &key_id)
             .await
-            .map_err(|e| fed_err("lookup_public_key", e))
+            .map_err(|e| fed_err("edition2_statements_about(key:record)", e))
     })?;
     let Some(rec) = rec else { return Ok(None) };
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let ed = b64
-        .decode(rec.pubkey_ed25519_base64.as_bytes())
-        .map_err(|e| PyValueError::new_err(format!("key record {}: ed25519 key: {e}", rec.key_id)))?;
-    let pqc = match rec.pubkey_ml_dsa_65_base64.as_deref().filter(|s| !s.is_empty()) {
-        Some(s) => Some(b64.decode(s.as_bytes()).map_err(|e| {
-            PyValueError::new_err(format!("key record {}: ml_dsa_65 key: {e}", rec.key_id))
-        })?),
-        None => None,
-    };
     let d = PyDict::new(py);
-    d.set_item("ed25519", PyBytes::new(py, &ed))?;
-    d.set_item("ml_dsa_65", pqc.map(|p| PyBytes::new(py, &p)))?;
-    d.set_item("identity_type", rec.identity_type)?;
+    d.set_item("ed25519", PyBytes::new(py, &rec.ed25519))?;
+    d.set_item("ml_dsa_65", PyBytes::new(py, &rec.ml_dsa_65))?;
+    d.set_item("identity_type", rec.identity_type.join(","))?;
     Ok(Some(d.unbind()))
 }
 
@@ -343,7 +318,7 @@ fn audit_canonicalize_for_signing(py: Python<'_>, entry: &Bound<'_, PyAny>) -> P
     Ok(bytes(py, &pre))
 }
 
-// ── the mesh verbs (edge 47's MeshHandle; not in this edge rev) ──────────────
+// ── identity and the mesh verbs (edge 47's MeshHandle) ──────────────────────
 
 /// `signer_key_id() -> str` — this node's identity-ref (the open engine's
 /// composite key).
@@ -364,40 +339,138 @@ fn crate_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-#[pyfunction]
-#[pyo3(signature = (*_args, **_kwargs))]
-fn knows_peer(_args: &Bound<'_, pyo3::types::PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
-    Err(PyNotImplementedError::new_err(MESH_NOT_STARTED))
+fn mesh() -> PyResult<Arc<crate::mesh_runtime::MeshRuntime>> {
+    crate::mesh_runtime::current().ok_or_else(|| PyNotImplementedError::new_err(MESH_NOT_STARTED))
 }
 
+/// `start_mesh(home, listen=None, bootstrap=None, announced=False) -> str` —
+/// start edge 47's mesh on the open Engine (its key record and route row are
+/// put first, as at the server's boot); returns the node's destination hash
+/// (hex). `home` holds the transport identity and the sealed room-key store.
+/// Raises `RuntimeError` when edge refuses the start (its token is in the log).
 #[pyfunction]
-#[pyo3(signature = (*_args, **_kwargs))]
-fn resolve_peer_kex_pubkeys(
-    _args: &Bound<'_, pyo3::types::PyTuple>,
-    _kwargs: Option<&Bound<'_, PyDict>>,
-) -> PyResult<()> {
-    Err(PyNotImplementedError::new_err(MESH_NOT_STARTED))
+#[pyo3(signature = (home, listen=None, bootstrap=None, announced=false))]
+fn start_mesh(
+    py: Python<'_>,
+    home: &str,
+    listen: Option<&str>,
+    bootstrap: Option<Vec<String>>,
+    announced: bool,
+) -> PyResult<String> {
+    if let Some(m) = crate::mesh_runtime::current() {
+        return Ok(hex::encode(m.destination()));
+    }
+    let engine = engine()?;
+    let parse = |a: &str| {
+        a.parse::<std::net::SocketAddr>()
+            .map_err(|e| PyValueError::new_err(format!("{a}: not a host:port ({e})")))
+    };
+    let listen = listen.map(parse).transpose()?;
+    let bootstrap = bootstrap
+        .unwrap_or_default()
+        .iter()
+        .map(|a| parse(a))
+        .collect::<PyResult<Vec<_>>>()?;
+    let home = std::path::PathBuf::from(home);
+    block(py, async move {
+        let key_id = engine
+            .register_self_federation_key("node", None, None)
+            .await
+            .map_err(|e| fed_err("register_self_federation_key", e))?;
+        let owned = engine
+            .node_owner_binding(&key_id)
+            .await
+            .map(|b| b.is_some())
+            .unwrap_or(false);
+        let start = crate::mesh_runtime::MeshStart {
+            identity_dir: home.join("identity"),
+            data_dir: home.join("data"),
+            key_id,
+            listen,
+            bootstrap,
+            announced,
+            owned,
+        };
+        match crate::mesh_runtime::MeshRuntime::start(engine, start).await {
+            Ok(Some(m)) => Ok(hex::encode(m.destination())),
+            Ok(None) => Err(PyRuntimeError::new_err("start_mesh: edge refused the start (see the log)")),
+            Err(e) => Err(PyRuntimeError::new_err(format!("start_mesh: {e:#}"))),
+        }
+    })
 }
 
+/// `knows_peer(key_id) -> bool` — a link is attributed to that node now (or
+/// a replication session for it is kept).
 #[pyfunction]
-#[pyo3(signature = (*_args, **_kwargs))]
-fn list_peers(_args: &Bound<'_, pyo3::types::PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
-    Err(PyNotImplementedError::new_err(MESH_NOT_STARTED))
+fn knows_peer(key_id: &str) -> PyResult<bool> {
+    Ok(mesh()?.knows_peer(key_id))
 }
 
+/// `resolve_peer_kex_pubkeys(key_id) -> {transit_xwing, reticulum_x25519,
+/// reticulum_ed25519, destination} | None` — the keys of the node's route in
+/// force, read from the store now; `None` when no route is usable.
 #[pyfunction]
-#[pyo3(signature = (*_args, **_kwargs))]
-fn metrics_snapshot(
-    _args: &Bound<'_, pyo3::types::PyTuple>,
-    _kwargs: Option<&Bound<'_, PyDict>>,
-) -> PyResult<()> {
-    Err(PyNotImplementedError::new_err(MESH_NOT_STARTED))
+fn resolve_peer_kex_pubkeys(py: Python<'_>, key_id: &str) -> PyResult<Option<Py<PyDict>>> {
+    let m = mesh()?;
+    let peer = key_id.to_owned();
+    let ans = block(py, async move {
+        m.route_of(&peer)
+            .await
+            .map_err(|e| PyRuntimeError::new_err(format!("resolve_peer_kex_pubkeys: {e}")))
+    })?;
+    let ciris_edge::store_port::RouteAnswer::Usable { route, .. } = ans else {
+        return Ok(None);
+    };
+    let d = PyDict::new(py);
+    d.set_item("transit_xwing", PyBytes::new(py, &route.transit_xwing_pubkey[..]))?;
+    d.set_item("reticulum_x25519", PyBytes::new(py, &route.reticulum_x25519_pubkey))?;
+    d.set_item("reticulum_ed25519", PyBytes::new(py, &route.reticulum_ed25519_pubkey))?;
+    d.set_item("destination", hex::encode(route.destination_hash))?;
+    Ok(Some(d.unbind()))
 }
 
+/// `list_peers() -> [ {peer, destination, attributed, state, since_ms} ]` —
+/// every keyed link.
 #[pyfunction]
-#[pyo3(signature = (*_args, **_kwargs))]
-fn close(_args: &Bound<'_, pyo3::types::PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
-    Err(PyNotImplementedError::new_err(MESH_NOT_STARTED))
+fn list_peers(py: Python<'_>) -> PyResult<Vec<Py<PyDict>>> {
+    let m = mesh()?;
+    let mut out = Vec::new();
+    for p in m.peers_json() {
+        let d = PyDict::new(py);
+        if let Some(o) = p.as_object() {
+            for (k, v) in o {
+                match v {
+                    serde_json::Value::Null => d.set_item(k, py.None())?,
+                    serde_json::Value::Bool(b) => d.set_item(k, *b)?,
+                    serde_json::Value::Number(n) => d.set_item(k, n.as_u64().unwrap_or(0))?,
+                    serde_json::Value::String(s) => d.set_item(k, s)?,
+                    other => d.set_item(k, other.to_string())?,
+                }
+            }
+        }
+        out.push(d.unbind());
+    }
+    Ok(out)
+}
+
+/// `metrics_snapshot() -> {token: int}` — every mesh counter, summed over
+/// its scopes.
+#[pyfunction]
+fn metrics_snapshot() -> PyResult<std::collections::BTreeMap<String, u64>> {
+    Ok(mesh()?.metrics_totals())
+}
+
+/// `close() -> None` — stop the mesh (bounded: tasks get 5 s, then are
+/// aborted). A no-op when no mesh runs.
+#[pyfunction]
+fn close(py: Python<'_>) -> PyResult<()> {
+    let Some(m) = crate::mesh_runtime::current() else {
+        return Ok(());
+    };
+    block(py, async move {
+        m.shutdown(crate::mesh_runtime::SHUTDOWN_DEADLINE).await;
+        Ok(())
+    })
 }
 
 // ── the module ───────────────────────────────────────────────────────────────
@@ -438,6 +511,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(signer_key_id, m)?)?;
     m.add_function(wrap_pyfunction!(crate_version, m)?)?;
+    m.add_function(wrap_pyfunction!(start_mesh, m)?)?;
     m.add_function(wrap_pyfunction!(knows_peer, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_peer_kex_pubkeys, m)?)?;
     m.add_function(wrap_pyfunction!(list_peers, m)?)?;
