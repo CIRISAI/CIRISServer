@@ -474,7 +474,7 @@ dependencies = [
  "bitflags 2.13.1",
  "cexpr",
  "clang-sys",
- "itertools 0.12.1",
+ "itertools 0.10.5",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -879,8 +879,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-crypto"
-version = "23.8.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.8.0#d0e20f2292ffb9cd97254e724d0281dcb65b53e7"
+version = "23.8.1"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.8.1#3c7237108f600d437d8144203e63f790c209351e"
 dependencies = [
  "aes-gcm 0.10.3",
  "chacha20poly1305 0.10.1",
@@ -909,7 +909,7 @@ dependencies = [
 [[package]]
 name = "ciris-edge"
 version = "45.3.1"
-source = "git+https://github.com/CIRISAI/CIRISEdge?rev=f75ea1c8#f75ea1c847d0fcf82c1a69e38540567e38b56661"
+source = "git+https://github.com/CIRISAI/CIRISEdge?rev=8c705286#8c70528603fea9b4c12bee28db67c64a50764c9d"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -953,13 +953,13 @@ source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.2.2#08028c41a
 
 [[package]]
 name = "ciris-kernel"
-version = "0.5.0"
-source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.5.0#7c83fd7184533e25de81b48d8f0942cdbefa0e0d"
+version = "0.5.1"
+source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.5.1#7ef837cd14432c1a9a055bca6e838a8107b95e67"
 
 [[package]]
 name = "ciris-keyring"
-version = "23.8.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.8.0#d0e20f2292ffb9cd97254e724d0281dcb65b53e7"
+version = "23.8.1"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.8.1#3c7237108f600d437d8144203e63f790c209351e"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -996,7 +996,7 @@ dependencies = [
 [[package]]
 name = "ciris-persist"
 version = "61.4.2"
-source = "git+https://github.com/CIRISAI/CIRISPersist?rev=b4f1a919b25a3b46bf7bdd7252ff074d03fc03f5#b4f1a919b25a3b46bf7bdd7252ff074d03fc03f5"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=76ec0c574b6c7f3c33a587582478e522496a6f44#76ec0c574b6c7f3c33a587582478e522496a6f44"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1007,7 +1007,7 @@ dependencies = [
  "chrono",
  "ciris-crypto",
  "ciris-kernel 0.2.2",
- "ciris-kernel 0.5.0",
+ "ciris-kernel 0.5.1",
  "ciris-keyring",
  "ciris-verify-core",
  "deadpool-postgres",
@@ -1091,8 +1091,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-verify-core"
-version = "23.8.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.8.0#d0e20f2292ffb9cd97254e724d0281dcb65b53e7"
+version = "23.8.1"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.8.1#3c7237108f600d437d8144203e63f790c209351e"
 dependencies = [
  "android_system_properties",
  "async-trait",
