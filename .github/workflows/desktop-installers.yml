@@ -142,7 +142,10 @@ jobs:
   # code that runs is FROM's); FROM=2.23.2 TO=2.24.0 once 2.24.0 is on PyPI.
   windows-upgrade:
     needs: windows
-    if: inputs.run_upgrade != false
+    # run_upgrade exists only under workflow_call; on a direct dispatch it is null, and
+    # `null != false` is false in Actions (both coerce to 0), which skipped the leg
+    # (run 46354294185). Compare its text instead: only an explicit false skips.
+    if: format('{0}', inputs.run_upgrade) != 'false'
     runs-on: windows-latest
     timeout-minutes: 45
     env:
