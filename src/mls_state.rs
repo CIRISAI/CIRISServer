@@ -80,7 +80,13 @@ pub async fn open_for_node(
     wire_key_id: &str,
     path: &Path,
 ) -> Posture {
-    todo!("0.6 rev1: open_for_node used a substrate API that is gone ([E0423] expected function, found module open_mls_state: not a function)")
+    // 0.6: edge owns room crypto; its MLS store opener (`open_mls_state`) is
+    // gone and the room port brings the store back. Until then: no store.
+    let _ = (engine, node_key_id, wire_key_id, path);
+    tracing::info!("0.6: MLS state store not ported (rooms have no store)");
+    Posture::Ephemeral {
+        reason: "0.6: MLS state store not ported".to_owned(),
+    }
 }
 
 fn explicit_posture(node_key_id: &str) -> Option<Posture> {

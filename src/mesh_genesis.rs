@@ -1333,7 +1333,12 @@ pub fn announce_no_trust_root(detail: &str) {
 pub async fn install_baked_trust_root(
     engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>,
 ) -> Result<(), GenesisError> {
-    todo!("0.6 rev1: install_baked_trust_root used a substrate API that is gone ([E0308] mismatched types: expected &GenesisBundle, found ())")
+    // 0.6: persist v62 imports the baked genesis itself at open
+    // (`Engine::with_signer` → `import_baked_genesis_at_boot`), through its
+    // import door. The server installs nothing.
+    let _ = engine;
+    tracing::info!("0.6: baked genesis is imported by persist at open (Engine::with_signer)");
+    Ok(())
 }
 
 /// **Stage 1a** — verify a bundle and install its records into the directory.

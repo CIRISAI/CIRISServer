@@ -735,13 +735,10 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // second, dedicated key. Minted+sealed at boot, registered through the same
     // canonical admission gate as the node key. The duty-HOLDER authorizes the
     // flag at the HTTP layer; THIS key SIGNS it.
-    let (substrate_signer, substrate_identity) = substrate_persist_signer(&cfg).await?;
-    let substrate_key_id = register_substrate_key(&engine, &substrate_identity).await?;
-    tracing::info!(
-        substrate_key_id = %substrate_key_id,
-        "registered node substrate_persist identity (content_class flag producer; \
-         CIRISServer#181)"
-    );
+    // 0.6: its one consumer (the content_class flag, `safety`) was deleted in
+    // rev 1, and its registration went through the v39 KeyRecord admission
+    // (`register_attested_federation_key`). Neither minted nor registered.
+    tracing::info!("0.6: substrate_persist key not ported (no consumer; v39 KeyRecord admission)");
 
     // Seed the node's federation identity into the graph so the client's Graph page
     // is never empty on a fresh install (mirrors the agent's agent/identity seed).
@@ -927,7 +924,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     )
     .await
     .context("assemble /v1/identity aggregate")?;
-    crate::mesh_genesis::carry_allegiance_from_canonicals(&engine, &[]).await;
+    // 0.6: the allegiance carry fetches rows from the baked canonicals over
+    // HTTP and adopts the v39 shapes; rev 2 dials no peer. Not run at boot.
+    tracing::info!("0.6: allegiance carry from canonicals not ported (no outbound dial)");
     let config_notify = Arc::new(tokio::sync::Notify::new());
 
     crate::compose_status::phase("read_api_bind");

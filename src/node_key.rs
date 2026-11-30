@@ -1504,7 +1504,21 @@ pub async fn reaffirm_node_occurrence(engine: &crate::gone::persist::prelude::En
 async fn anchor_agent_to_owner_inner(
     engine: &crate::gone::persist::prelude::Engine,
 ) -> Result<Option<String>> {
-    todo!("0.6 rev1: anchor_agent_to_owner_inner used a substrate API that is gone ([E0063] missing fields identity_key_id, occurrence_signer and transport in initializer of SelfAtLoginOccurrence: missing identity_key_id, oc)")
+    // 0.6: the standalone guards are ported (no split, or the node key is the
+    // engine's: nothing to anchor). The split-home anchor ceremony built a
+    // v39 `SelfAtLoginOccurrence`, which is gone: still a port item.
+    let engine_key = engine
+        .local_derived_key_id()
+        .await
+        .map_err(|e| anyhow::anyhow!("resolve the engine's derived key_id: {e}"))?;
+    let Some(held) = held_node_signer() else {
+        return Ok(None);
+    };
+    if held.derived_key_id() == engine_key {
+        return Ok(None);
+    }
+    tracing::info!("0.6: split-home agent anchor to owner not ported");
+    Ok(None)
 }
 
 /// Heal the OWNER's registration record if it predates persist #659
@@ -1681,10 +1695,11 @@ pub async fn accept_roots_as_owner(
         );
         return Ok(None);
     };
-    let accepted = crate::mesh_genesis::accept_trust_roots_as_owner(engine, signer, &pen.key_id)
-        .await
-        .map_err(|e| anyhow::anyhow!("owner root acceptance: {e}"))?;
-    Ok(Some(accepted))
+    // 0.6: persist's accept-root producer emits rows Verify refuses (the v62
+    // producer audit); the owner's root acceptance is skipped until it is fixed.
+    let _ = signer;
+    tracing::info!("0.6: owner root acceptance not ported (accept-root producer)");
+    Ok(None)
 }
 
 const REPRODUCIBLE_PAYLOAD_MEMBERS: &[&str] = &[
@@ -2183,7 +2198,13 @@ pub async fn this_node_id(engine: &crate::gone::persist::prelude::Engine) -> Res
 /// [`held_node_edge_signer`]). On a standalone node, `engine` itself.
 #[must_use]
 pub fn node_engine(engine: &crate::gone::persist::prelude::Engine) -> crate::gone::persist::prelude::Engine {
-    todo!("0.6 rev1: node_engine used a substrate API that is gone ([E0599] no associated function or constant named from_shared_with_local found for struct ciris_persist::Engine in the current scope: associa)")
+    // 0.6: the standalone node (no split) is the engine itself, ported. A
+    // split home's node-signed engine used `Engine::from_shared_with_local`,
+    // which persist v62 does not have: still a port item.
+    match held_node_signer() {
+        None => engine.clone(),
+        Some(_) => todo!("0.6: split-home node engine not ported (persist v62 has no Engine::from_shared_with_local)"),
+    }
 }
 
 /// The node key's self-signed `SignedKeyRecord` JSON, if this process split one

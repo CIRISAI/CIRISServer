@@ -1712,7 +1712,12 @@ pub fn router(engine: Arc<Engine>) -> Router {
 /// The accord router with an explicit [`AccordHalt`] (the prod entry — disk latch
 /// under `home`, replication to `peers`, process-exit on a verified halt).
 pub fn router_with_halt(engine: Arc<Engine>, halt: AccordHalt) -> Router {
-    todo!("0.6 rev1: router_with_halt used a substrate API that is gone ([E0599] no associated function or constant named new found for struct InvocationDedup in the current scope: associated function or constant )")
+    // 0.6: the accord invocation surface (`InvocationDedup`, the v39
+    // invocation shape) is gone; the halt routes are not mounted until the
+    // accord port.
+    let _ = (engine, halt);
+    tracing::info!("0.6: accord halt routes not ported (not mounted)");
+    Router::new()
 }
 
 #[cfg(test)]
