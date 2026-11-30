@@ -1742,6 +1742,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // room this node held before a restart is listening again on its derived
     // address without waiting for a local operation to revisit it (#623).
     // Nothing to do on an ephemeral store; logged either way.
+    tracing::info!("0.6: self-room drive not ported");
     let self_room_join = {
         let drive_state = crate::self_room_drive::SelfRoomState {
             engine: Arc::clone(&engine),

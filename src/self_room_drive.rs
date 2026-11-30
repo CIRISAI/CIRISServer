@@ -123,8 +123,13 @@ impl SelfRoomState {
 
 /// One tick of the self-room drive. Idempotent: every branch is safe to run
 /// again, because `decide` re-reads the world each time.
+///
+/// 0.6: a no-op until rooms are ported (the v39 `PersistLens` / MLS cohort
+/// path is gone; compose logs "0.6: self-room drive not ported" once at
+/// startup). Every tick answers [`SelfRoomTick::Idle`].
 pub async fn drive_once(st: &SelfRoomState) -> SelfRoomTick {
-    todo!("0.6 rev1: drive_once used a substrate API that is gone ([E0599] no associated function or constant named new found for struct PersistLens in the current scope: associated function or constant not )")
+    let _ = st;
+    SelfRoomTick::Idle
 }
 
 /// The oldest rival claim among the identity's other nodes, if any.
