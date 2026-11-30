@@ -815,7 +815,7 @@ dependencies = [
 [[package]]
 name = "ciris-edge"
 version = "47.0.0"
-source = "git+https://github.com/CIRISAI/CIRISEdge?rev=ae8f53acbbe4ce2759e9601828669b8ab40666bb#ae8f53acbbe4ce2759e9601828669b8ab40666bb"
+source = "git+https://github.com/CIRISAI/CIRISEdge?rev=05f4804b00195bb0e4a7241e58bf8216226d88ad#05f4804b00195bb0e4a7241e58bf8216226d88ad"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -849,8 +849,8 @@ source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.2.2#08028c41a
 
 [[package]]
 name = "ciris-kernel"
-version = "0.5.3"
-source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.5.3#bf07825af635bda9a81553299d92e22b684c417e"
+version = "0.5.5"
+source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.5.5#93c6a8109ffcfa837c78a1c9aab5659d192ebbec"
 
 [[package]]
 name = "ciris-keyring"
@@ -892,7 +892,7 @@ dependencies = [
 [[package]]
 name = "ciris-persist"
 version = "61.4.2"
-source = "git+https://github.com/CIRISAI/CIRISPersist?rev=38155d63dd36e1147d9fb8e659d7b5106e0c8fc4#38155d63dd36e1147d9fb8e659d7b5106e0c8fc4"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=d5c98b1113d904c25d5ba08ef84b5bf24dc4f83f#d5c98b1113d904c25d5ba08ef84b5bf24dc4f83f"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -903,7 +903,7 @@ dependencies = [
  "chrono",
  "ciris-crypto",
  "ciris-kernel 0.2.2",
- "ciris-kernel 0.5.3",
+ "ciris-kernel 0.5.5",
  "ciris-keyring",
  "ciris-verify-core",
  "deadpool-postgres",
