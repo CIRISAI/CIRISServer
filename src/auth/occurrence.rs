@@ -48,9 +48,9 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::federation::types::IdentityOccurrence;
-use ciris_persist::federation::{EncryptionPubkeys, SignedKeyRecord};
-use ciris_persist::prelude::{Engine, HybridPolicy};
+use crate::gone::persist::federation::types::IdentityOccurrence;
+use crate::gone::persist::federation::{EncryptionPubkeys, SignedKeyRecord};
+use crate::gone::persist::prelude::{Engine, HybridPolicy};
 use serde::{Deserialize, Serialize};
 
 use super::verify::{self, VerifyError};
@@ -241,7 +241,7 @@ pub async fn bind_occurrence_core(
     // agent's own self (`register_actor_occurrence`) only by the agent — the
     // node does not speak for it (`node_key`'s "which key signs what").
     let owner_of_this_node = match crate::node_key::wire_identity() {
-        Some(node) => ciris_persist::federation::admission::owner_of(
+        Some(node) => crate::gone::persist::federation::admission::owner_of(
             engine.federation_directory().as_ref(),
             node,
         )
@@ -386,7 +386,7 @@ async fn add_occurrence(
     let mut transport_rows = 0usize;
     for (kind, dest) in &req.occurrence.transport_destinations {
         if let Err(e) = directory
-            .put_transport_destination(&ciris_persist::federation::TransportDestination {
+            .put_transport_destination(&crate::gone::persist::federation::TransportDestination {
                 occurrence_key_id: req.occurrence.occurrence_key_id.clone(),
                 transport_kind: kind.clone(),
                 destination: dest.clone(),
@@ -401,7 +401,7 @@ async fn add_occurrence(
                 // The occurrence-bind is a federation-key-signed identity_occurrence
                 // (part_3 §1054) — an authoritative binding, not an unverified announce.
                 binding_provenance:
-                    ciris_persist::federation::self_at_login::BindingProvenance::Rooted,
+                    crate::gone::persist::federation::self_at_login::BindingProvenance::Rooted,
                 epoch: 0,
                 retired_at: None,
             })

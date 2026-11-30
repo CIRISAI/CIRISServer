@@ -39,7 +39,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -274,7 +274,7 @@ async fn link_handler(
             }
         },
         None => {
-            match store::list_by_role(&st.engine, ciris_persist::wa_cert::WaRole::Root, 1).await {
+            match store::list_by_role(&st.engine, crate::gone::persist::wa_cert::WaRole::Root, 1).await {
                 Ok(v) if !v.is_empty() => v.into_iter().next().expect("non-empty"),
                 Ok(_) => {
                     return refuse(

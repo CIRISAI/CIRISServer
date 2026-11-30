@@ -57,10 +57,10 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde::Deserialize;
 
-use ciris_persist::federation::admission::{is_owner_binding_envelope, nodes_owned_by, owner_of};
-use ciris_persist::federation::envelope::paths;
-use ciris_persist::federation::types::{attestation_type, cohort_scope, Attestation};
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::federation::admission::{is_owner_binding_envelope, nodes_owned_by, owner_of};
+use crate::gone::persist::federation::envelope::paths;
+use crate::gone::persist::federation::types::{attestation_type, cohort_scope, Attestation};
+use crate::gone::persist::prelude::Engine;
 
 use crate::family_api::{owner_caller, GateRefusal, OwnerCaller};
 use crate::owner_signer_capsule::{self, OwnerSignerCapsule};
@@ -308,12 +308,12 @@ async fn withdraw_occurrence(
              to withdraw"
         ));
     };
-    let row = ciris_persist::federation::key_plane::occurrence_row(signed)
+    let row = crate::gone::persist::federation::key_plane::occurrence_row(signed)
         .map_err(|e| format!("re-derive {occurrence}'s identity:occurrence:v1 row: {e:#}"))?;
     let spec = crate::attest::Spec::new(
         attestation_type::WITHDRAWS,
         row.cohort_scope.clone(),
-        ciris_persist::federation::withdraws_attestation_envelope(
+        crate::gone::persist::federation::withdraws_attestation_envelope(
             &row.attestation_id,
             &row.attestation_type,
         ),
@@ -558,7 +558,7 @@ async fn withdraw_bindings(
         let spec = crate::attest::Spec::new(
             attestation_type::WITHDRAWS,
             b.cohort_scope.clone(),
-            ciris_persist::federation::withdraws_attestation_envelope(
+            crate::gone::persist::federation::withdraws_attestation_envelope(
                 &b.attestation_id,
                 attestation_type::DELEGATES_TO,
             ),
@@ -781,7 +781,7 @@ async fn release_node(
     // who owns what.
     match owner_of(dir.as_ref(), &node_key_id).await {
         Ok(Some(o)) if o == caller.owner_key_id => {}
-        Ok(_) | Err(ciris_persist::federation::Error::AmbiguousNodeOwner { .. }) => {
+        Ok(_) | Err(crate::gone::persist::federation::Error::AmbiguousNodeOwner { .. }) => {
             return refuse_with(
                 StatusCode::FORBIDDEN,
                 "self.not_your_node",
@@ -1017,7 +1017,7 @@ async fn announce_node(
     // unowned node, a key never heard of) so the route is not an oracle.
     match owner_of(dir.as_ref(), &node_key_id).await {
         Ok(Some(o)) if o == caller.owner_key_id => {}
-        Ok(_) | Err(ciris_persist::federation::Error::AmbiguousNodeOwner { .. }) => {
+        Ok(_) | Err(crate::gone::persist::federation::Error::AmbiguousNodeOwner { .. }) => {
             return refuse_with(
                 StatusCode::FORBIDDEN,
                 "self.announce_not_your_node",
@@ -1268,7 +1268,7 @@ async fn contact_code(
     headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<ContactCodeQuery>,
 ) -> Response {
-    use ciris_verify_core::fedcode;
+    use crate::gone::verify::fedcode;
     // A read of public material: a delegated session may read it too.
     let caller = match gate(owner_caller(&st.engine, &headers, true).await) {
         Ok(c) => c,
@@ -1290,8 +1290,8 @@ async fn contact_code(
     };
     // A person's code, and only a person's: a code of any other kind resolves
     // to `NotContactable` at the adder (edge `resolve_contact`).
-    let types = ciris_persist::federation::types::identity_type::parse_set(&record.identity_type);
-    if !types.contains(&ciris_persist::federation::types::identity_type::USER) {
+    let types = crate::gone::persist::federation::types::identity_type::parse_set(&record.identity_type);
+    if !types.contains(&crate::gone::persist::federation::types::identity_type::USER) {
         return refuse_with(
             StatusCode::CONFLICT,
             "self.contact_code_not_a_person",
@@ -1508,7 +1508,7 @@ async fn contact_code(
 // and the device revoke ARE the proposals when they are held.
 
 /// One held change as the owner's devices see it.
-fn standing_view(st: &ciris_persist::federation::self_roster::Standing) -> serde_json::Value {
+fn standing_view(st: &crate::gone::persist::federation::self_roster::Standing) -> serde_json::Value {
     let mut v = serde_json::to_value(st).unwrap_or(serde_json::Value::Null);
     if let Some(o) = v.as_object_mut() {
         o.insert("outcome".into(), st.decision.token().into());
@@ -1526,7 +1526,7 @@ async fn roster_proposals(State(st): State<SelfState>, headers: HeaderMap) -> Re
     };
     let owner = &caller.owner_key_id;
     let dir = st.engine.federation_directory();
-    let roster = match ciris_persist::federation::self_roster::roster_now(dir.as_ref(), owner).await
+    let roster = match crate::gone::persist::federation::self_roster::roster_now(dir.as_ref(), owner).await
     {
         Ok(r) => r,
         Err(e) => return store_unavailable(format!("self_roster::roster_now: {e:#}")),
@@ -1545,7 +1545,7 @@ async fn roster_proposals(State(st): State<SelfState>, headers: HeaderMap) -> Re
         "identity_key_id": owner,
         "released_nodes": released,
         "roster": roster,
-        "w_self_secs": ciris_persist::federation::self_roster::W_SELF_SECS,
+        "w_self_secs": crate::gone::persist::federation::self_roster::W_SELF_SECS,
         "proposals": standing.iter().map(standing_view).collect::<Vec<_>>(),
     }))
     .into_response()
@@ -1582,7 +1582,7 @@ async fn answer_proposal(
     proposal_id: String,
     assent: bool,
 ) -> Response {
-    use ciris_persist::federation::self_roster;
+    use crate::gone::persist::federation::self_roster;
     let caller = match gate(owner_caller(&st.engine, &headers, false).await) {
         Ok(c) => c,
         Err(r) => return r,

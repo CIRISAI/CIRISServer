@@ -175,7 +175,7 @@ async fn get_logs(State(st): State<LogsState>, Query(p): Query<LogsParams>) -> R
 
 /// The `/v1/telemetry/logs` router. `log_dir` is `<home>/logs`.
 pub fn router(
-    engine: std::sync::Arc<ciris_persist::prelude::Engine>,
+    engine: std::sync::Arc<crate::gone::persist::prelude::Engine>,
     log_dir: PathBuf,
 ) -> axum::Router {
     axum::Router::new()

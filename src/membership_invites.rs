@@ -61,13 +61,13 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde::Serialize;
 
-use ciris_edge::membership::{
+use crate::gone::edge::membership::{
     self as em, GroupScope, MembershipError, MembershipWidener, ACCEPTANCE_DIMENSION,
     DECLINE_DIMENSION, PROPOSAL_DIMENSION,
 };
-use ciris_persist::federation::types::{attestation_type, Attestation};
-use ciris_persist::federation::FederationDirectory;
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::federation::types::{attestation_type, Attestation};
+use crate::gone::persist::federation::FederationDirectory;
+use crate::gone::persist::prelude::Engine;
 
 use crate::family_api::{owner_caller, GateRefusal, OwnerCaller};
 use crate::owner_signer_capsule::{self, OwnerSignerCapsule};
@@ -201,57 +201,7 @@ fn delegate_may_not_answer() -> Response {
 /// id. Retryable rules (`*_unresolved`) are 409s a client may retry; the rest
 /// are terminal for that invitation. `detail` is the substrate's own sentence.
 pub(crate) fn refused(e: &MembershipError) -> Response {
-    let detail = e.to_string();
-    match e {
-        MembershipError::Refused { rule, .. } => match *rule {
-            em::RULE_ACCEPTANCE_UNRESOLVED => refuse(
-                StatusCode::CONFLICT,
-                "membership.awaiting_acceptance",
-                "They haven't accepted the invitation yet, so they can't join.",
-                detail,
-            ),
-            em::RULE_PROPOSAL_UNRESOLVED => refuse(
-                StatusCode::CONFLICT,
-                "membership.invite_not_here_yet",
-                "That invitation hasn't reached this device yet. Try again shortly.",
-                detail,
-            ),
-            em::RULE_DECLINED => refuse(
-                StatusCode::CONFLICT,
-                "membership.declined",
-                "They declined the invitation, so they can't be added under it.",
-                detail,
-            ),
-            em::RULE_PROPOSAL_EXPIRED => refuse(
-                StatusCode::GONE,
-                "membership.invite_expired",
-                "That invitation has expired. Send a new one.",
-                detail,
-            ),
-            em::RULE_ACCEPTANCE_MISMATCH => refuse(
-                StatusCode::FORBIDDEN,
-                "membership.acceptance_mismatch",
-                "That answer doesn't match the invitation it names.",
-                detail,
-            ),
-            em::RULE_REPLY_CONFLICT => refuse(
-                StatusCode::CONFLICT,
-                "membership.already_answered",
-                "That invitation was already answered the other way.",
-                detail,
-            ),
-            em::RULE_FOUNDING_MEMBER_UNSIGNED => founding_member_unsigned(detail),
-            em::RULE_SUPERSEDE_CANNOT_ADD => refuse(
-                StatusCode::CONFLICT,
-                "membership.supersede_cannot_add",
-                "A change to the group's record can't add anyone. New members join by invitation.",
-                detail,
-            ),
-            _ => membership_refused(detail),
-        },
-        MembershipError::NotAProposal(_) => invite_not_found(detail),
-        MembershipError::Other(_) => membership_refused(detail),
-    }
+    todo!("0.6 rev1: refused used a substrate API that is gone ([E0531] cannot find unit struct, unit variant or constant RULE_ACCEPTANCE_UNRESOLVED in module em: not found in em)")
 }
 
 /// A founding roster names someone who did not sign it (persist Q1: signing
@@ -280,19 +230,8 @@ fn membership_refused(detail: String) -> Response {
 /// persist's typed consent refusal out of a roster door (`add_member`,
 /// `put_*_membership_widening`), as [`refused`] names it; `None` for any
 /// other error, which the caller keeps naming its own way.
-pub(crate) fn persist_refusal(e: &ciris_persist::federation::Error) -> Option<Response> {
-    match e {
-        ciris_persist::federation::Error::MembershipAcceptanceRefused {
-            group_key_id,
-            member_key_id,
-            rule,
-        } => Some(refused(&MembershipError::Refused {
-            group_key_id: group_key_id.clone(),
-            member_key_id: member_key_id.clone(),
-            rule,
-        })),
-        _ => None,
-    }
+pub(crate) fn persist_refusal(e: &crate::gone::persist::federation::Error) -> Option<Response> {
+    todo!("0.6 rev1: persist_refusal used a substrate API that is gone ([E0223] ambiguous associated type)")
 }
 
 // ─── The rows, read back ────────────────────────────────────────────────────
@@ -313,7 +252,7 @@ pub struct InviteView {
 }
 
 fn dimension_of(row: &Attestation) -> Option<&str> {
-    em::dimension_of(row)
+    todo!("0.6 rev1: dimension_of used a substrate API that is gone ([E0061] this function takes 0 arguments but 1 argument was supplied)")
 }
 
 fn envelope_str<'a>(row: &'a Attestation, member: &str) -> Option<&'a str> {
@@ -325,7 +264,7 @@ fn envelope_str<'a>(row: &'a Attestation, member: &str) -> Option<&'a str> {
 /// The group a membership row is placed at (`family_key_id` /
 /// `community_key_id`, edge's [`GroupScope::target_member`]).
 pub(crate) fn group_of(row: &Attestation, scope: GroupScope) -> Option<&str> {
-    envelope_str(row, scope.target_member())
+    todo!("0.6 rev1: group_of used a substrate API that is gone ([E0599] no method named target_member found for struct GroupScope in the current scope: method not found in GroupScope)")
 }
 
 /// Every proposal held here that invites someone into `group`, oldest first.
@@ -340,33 +279,7 @@ async fn proposals_into(
     scope: GroupScope,
     group: &str,
 ) -> Result<Vec<Attestation>, String> {
-    const PAGE: u32 = 512;
-    let mut out = Vec::new();
-    let mut since = None;
-    loop {
-        let page = dir
-            .list_attestations_since(since.clone(), PAGE)
-            .await
-            .map_err(|e| format!("list_attestations_since: {e:#}"))?;
-        let full = page.len() == PAGE as usize;
-        since = page
-            .last()
-            .map(ciris_persist::federation::types::ServedAttestation::resume_pair);
-        for served in page {
-            let p = served.attestation;
-            if dimension_of(&p) == Some(PROPOSAL_DIMENSION)
-                && GroupScope::of_row(&p) == Some(scope)
-                && group_of(&p, scope) == Some(group)
-            {
-                out.push(p);
-            }
-        }
-        if !full {
-            break;
-        }
-    }
-    out.sort_by_key(|p| p.asserted_at);
-    Ok(out)
+    todo!("0.6 rev1: proposals_into used a substrate API that is gone ([E0308] mismatched types: expected &str, found ())")
 }
 
 /// **Who a pair room is waiting for** — the invitee of the newest proposal
@@ -379,13 +292,7 @@ pub(crate) async fn pending_pair_invitee(
     room: &str,
     me: &str,
 ) -> Option<String> {
-    proposals_into(dir, GroupScope::Community, room)
-        .await
-        .ok()?
-        .into_iter()
-        .rev()
-        .filter_map(|p| p.subject_key_ids.first().cloned())
-        .find(|k| k != me)
+    todo!("0.6 rev1: pending_pair_invitee used a substrate API that is gone ([E0599] no associated function or constant named Community found for struct GroupScope in the current scope: associated function or constant)")
 }
 
 /// The invitee's replies to `proposal_id`: (acceptance, decline).
@@ -394,27 +301,7 @@ async fn replies_to(
     invitee: &str,
     proposal_id: &str,
 ) -> Result<(Option<Attestation>, Option<Attestation>), String> {
-    let mut accepted = None;
-    let mut declined = None;
-    for r in dir
-        .attestations_to_all(invitee)
-        .await
-        .map_err(|e| format!("list_attestations_for({invitee}): {e:#}"))?
-    {
-        if envelope_str(
-            &r,
-            ciris_persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID,
-        ) != Some(proposal_id)
-        {
-            continue;
-        }
-        match dimension_of(&r) {
-            Some(ACCEPTANCE_DIMENSION) => accepted = Some(r),
-            Some(DECLINE_DIMENSION) => declined = Some(r),
-            _ => {}
-        }
-    }
-    Ok((accepted, declined))
+    todo!("0.6 rev1: replies_to used a substrate API that is gone ([E0308] mismatched types: expected &str, found (), ACCEPTANCE_DIMENSION is interpreted as a constant, not a new binding)")
 }
 
 /// Has the proposer withdrawn `proposal_id` (a `withdraws` naming it)?
@@ -504,43 +391,7 @@ pub(crate) async fn widen_held_acceptances(
     invites: &[(InviteView, Option<Attestation>)],
     widener: &MembershipWidener,
 ) -> Vec<String> {
-    let mut seated = Vec::new();
-    for (view, acceptance) in invites {
-        let (STATE_ACCEPTED, Some(acceptance)) = (view.state, acceptance) else {
-            continue;
-        };
-        match em::widen_on_acceptance(dir, acceptance, widener).await {
-            Ok(em::WidenOutcome::Widened {
-                group_key_id,
-                member_key_id,
-                ..
-            }) => {
-                tracing::info!(
-                    member = %member_key_id,
-                    proposal = %view.proposal_id,
-                    "membership: an accepted invitee seated (CIRISPersist#955)"
-                );
-                crate::compose::audience_changed(&group_key_id);
-                crate::room_seat::roster_changed(&group_key_id);
-                seated.push(member_key_id);
-            }
-            Ok(other) => tracing::debug!(
-                proposal = %view.proposal_id, outcome = ?other,
-                "membership: nothing to widen for this acceptance here"
-            ),
-            Err(e) => tracing::debug!(
-                proposal = %view.proposal_id,
-                rule = e.rule().unwrap_or("-"),
-                error = %e,
-                "membership: the single-signature widening was refused — under a quorum \
-                 protocol the group seats the member through the change flow"
-            ),
-        }
-    }
-    if !seated.is_empty() {
-        let _ = crate::compose::kick_replication("membership: accepted invitees seated");
-    }
-    seated
+    todo!("0.6 rev1: widen_held_acceptances used a substrate API that is gone ([E0061] this function takes 0 arguments but 3 arguments were supplied)")
 }
 
 /// **The widener this node's runtime may not have** — seat every invitee who
@@ -561,105 +412,13 @@ pub(crate) async fn widen_held_acceptances(
 ///
 /// Returns the members it seated.
 pub async fn widen_own_accepted_proposals(engine: &Arc<Engine>, node_key_id: &str) -> Vec<String> {
-    let Ok(capsule) = owner_signer_capsule::for_owned_node(engine, node_key_id).await else {
-        return Vec::new();
-    };
-    let dir = engine.federation_directory();
-    let widener = MembershipWidener::new(vec![Arc::clone(capsule.edge_signer())]);
-    let now = chrono::Utc::now();
-    let mut proposals = Vec::new();
-    for author in [capsule.key_id().to_owned(), node_key_id.to_owned()] {
-        match dir.attestations_by_all(&author).await {
-            Ok(rows) => proposals.extend(rows.into_iter().filter(|p| {
-                dimension_of(p) == Some(PROPOSAL_DIMENSION) && p.expires_at.is_none_or(|t| t > now)
-            })),
-            Err(e) => {
-                tracing::debug!(author = %author, error = %e, "membership sweep: proposals unreadable");
-                return Vec::new();
-            }
-        }
-    }
-    // The joiner's half: a pair room this node's person ASKED to open, whose
-    // matching invitation has now arrived (`crate::pair_intents`).
-    if let Some((seed_dir, _)) = crate::node_key::held_user_seed_dir() {
-        let _ = crate::pair_intents::advance(
-            dir.as_ref(),
-            &seed_dir,
-            capsule.key_id(),
-            capsule.edge_signer(),
-        )
-        .await;
-    }
-    let mut seated = Vec::new();
-    for p in proposals {
-        let Some(invitee) = p.subject_key_ids.first() else {
-            continue;
-        };
-        let Ok((Some(acceptance), _)) = replies_to(dir.as_ref(), invitee, &p.attestation_id).await
-        else {
-            continue;
-        };
-        match em::widen_on_acceptance(dir.as_ref(), &acceptance, &widener).await {
-            Ok(em::WidenOutcome::Widened {
-                scope,
-                group_key_id,
-                member_key_id,
-                ..
-            }) => {
-                tracing::info!(
-                    group = %group_key_id, member = %member_key_id,
-                    "membership: an accepted invitee seated by this node's owner \
-                     (CIRISPersist#955; the runtime had no widener)"
-                );
-                crate::compose::audience_changed(&group_key_id);
-                if scope == GroupScope::Family {
-                    // The household's existing content, re-wrapped to them —
-                    // what the pre-v52 direct add did, now after their consent.
-                    // Signed by THIS NODE (`node_key::node_engine`).
-                    if let Err(e) = crate::node_key::node_engine(engine)
-                        .rekey_family_member_add(&group_key_id, &member_key_id)
-                        .await
-                    {
-                        tracing::warn!(
-                            family = %group_key_id, member = %member_key_id, error = %e,
-                            "membership: seated, but the DEK re-wrap failed"
-                        );
-                    }
-                }
-                seated.push(member_key_id);
-            }
-            Ok(_) => {}
-            Err(e) => tracing::debug!(
-                proposal = %p.attestation_id, rule = e.rule().unwrap_or("-"), error = %e,
-                "membership sweep: not widened here"
-            ),
-        }
-    }
-    if !seated.is_empty() {
-        let _ = crate::compose::kick_replication("membership: accepted invitees seated");
-    }
-    seated
+    todo!("0.6 rev1: widen_own_accepted_proposals used a substrate API that is gone ([E0599] no associated function or constant named new found for struct MembershipWidener in the current scope: associated function or constan)")
 }
 
 /// The invitation's `expires_at` from a client's `expires_in_days`.
 #[allow(clippy::result_large_err)]
 pub(crate) fn expiry(days: Option<i64>) -> Result<chrono::DateTime<chrono::Utc>, Response> {
-    let days = days.unwrap_or(DEFAULT_INVITE_DAYS);
-    let max_days = em::MEMBERSHIP_PROPOSAL_MAX_TTL_SECS / 86_400;
-    if !(1..=max_days).contains(&days) {
-        return Err(bad_expiry(format!(
-            "expires_in_days {days} is outside 1..={max_days} (persist bounds a proposal at \
-             {} s)",
-            em::MEMBERSHIP_PROPOSAL_MAX_TTL_SECS
-        )));
-    }
-    // A minute inside the bound: persist judges `expires_at − asserted_at`
-    // against the row's own stamp, which is taken a moment after this.
-    let bound = chrono::Duration::days(days).min(
-        chrono::Duration::seconds(em::MEMBERSHIP_PROPOSAL_MAX_TTL_SECS)
-            - chrono::Duration::minutes(1),
-    );
-    Ok(chrono::Utc::now() + bound)
+    todo!("0.6 rev1: expiry used a substrate API that is gone ([E0425] cannot find value MEMBERSHIP_PROPOSAL_MAX_TTL_SECS in module em: not found in em)")
 }
 
 /// The 202 an invitation answers with — `state: "invited"`, so no caller
@@ -687,13 +446,7 @@ pub(crate) fn invited(
 }
 
 fn kind_token(scope: GroupScope) -> &'static str {
-    match scope {
-        GroupScope::Family => "family",
-        GroupScope::Community => "community",
-        // persist v54 / edge v41.0.1: an affiliation is the community machinery
-        // at its own tier, and its invitations say so (CC 4.4.3.2.8).
-        GroupScope::Affiliations => "affiliations",
-    }
+    todo!("0.6 rev1: kind_token used a substrate API that is gone ([E0599] no associated function or constant named Family found for struct GroupScope in the current scope: associated function or constant no)")
 }
 
 /// Withdraw a pending invitation: a `withdraws` of the proposal signed by its
@@ -706,65 +459,7 @@ pub(crate) async fn withdraw(
     proposal_id: &str,
     capsule: &OwnerSignerCapsule,
 ) -> Response {
-    let proposal = match dir.get_attestation(proposal_id).await {
-        Ok(Some(p))
-            if dimension_of(&p) == Some(PROPOSAL_DIMENSION)
-                && group_of(&p, scope) == Some(group) =>
-        {
-            p
-        }
-        Ok(_) => {
-            return invite_not_found(format!("{proposal_id} is not an invitation into {group}"))
-        }
-        Err(e) => return store_unavailable(format!("get_attestation: {e:#}")),
-    };
-    if proposal.attesting_key_id != capsule.edge_signer().key_id {
-        return not_the_proposer(format!(
-            "{proposal_id} was proposed by {}",
-            proposal.attesting_key_id
-        ));
-    }
-    let invitee = proposal
-        .subject_key_ids
-        .first()
-        .cloned()
-        .unwrap_or_default();
-    match replies_to(dir, &invitee, proposal_id).await {
-        Ok((None, None)) => {}
-        Ok(_) => return invite_closed(format!("{proposal_id} was already answered")),
-        Err(e) => return store_unavailable(e),
-    }
-    match withdrawn(dir, proposal_id).await {
-        Ok(false) => {}
-        Ok(true) => return invite_closed(format!("{proposal_id} was already withdrawn")),
-        Err(e) => return store_unavailable(e),
-    }
-    let row = match ciris_edge::replication::attestation_bind::withdraws_attestation(
-        &proposal,
-        "invitation withdrawn",
-        chrono::Utc::now(),
-        capsule.edge_signer(),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return signer_unavailable(e),
-    };
-    if let Err(e) = dir
-        .put_attestation_authored(ciris_persist::federation::SignedAttestation {
-            attestation: row.clone(),
-        })
-        .await
-    {
-        return membership_refused(format!("withdraw {proposal_id}: {e:#}"));
-    }
-    let _ = crate::compose::kick_replication("membership: invitation withdrawn");
-    Json(serde_json::json!({
-        "state": STATE_WITHDRAWN,
-        "proposal_id": proposal_id,
-        "withdrawal_id": row.attestation_id,
-    }))
-    .into_response()
+    todo!("0.6 rev1: withdraw used a substrate API that is gone ([E0308] mismatched types: expected &str, found ())")
 }
 
 // ─── The invitee's side: /v1/self/invites ───────────────────────────────────
@@ -790,22 +485,7 @@ async fn group_name(
     scope: GroupScope,
     group: &str,
 ) -> Option<String> {
-    match scope {
-        GroupScope::Family => dir
-            .lookup_family(group)
-            .await
-            .ok()
-            .flatten()
-            .map(|f| f.family_name),
-        // An affiliation is a community-plane record declared at its own tier;
-        // persist keeps both in the one community table (CC 4.4.3.2.8).
-        GroupScope::Community | GroupScope::Affiliations => dir
-            .lookup_community(group)
-            .await
-            .ok()
-            .flatten()
-            .map(|c| c.community_name),
-    }
+    todo!("0.6 rev1: group_name used a substrate API that is gone ([E0599] no associated function or constant named Family found for struct GroupScope in the current scope: associated function or constant no)")
 }
 
 /// An empty inbox, explained: every proposal held here that names `owner`,
@@ -814,58 +494,7 @@ async fn group_name(
 /// sees an invitation shows whether it never arrived or arrived and was hidden
 /// (the five-platform run of 2026-10-27).
 async fn log_hidden_proposals(dir: &dyn FederationDirectory, owner: &str) {
-    use ciris_persist::federation::types::attestation_tier::FEDERATION;
-    static LAST: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
-    let now = chrono::Utc::now();
-    let mut found = Vec::new();
-    let mut since = None;
-    loop {
-        let Ok(page) = dir.list_attestations_since(since.clone(), 512).await else {
-            return;
-        };
-        let full = page.len() == 512;
-        since = page
-            .last()
-            .map(ciris_persist::federation::types::ServedAttestation::resume_pair);
-        for served in page {
-            let p = served.attestation;
-            if dimension_of(&p) != Some(PROPOSAL_DIMENSION)
-                || !p.subject_key_ids.iter().any(|k| k == owner)
-            {
-                continue;
-            }
-            let why = if p.tier != FEDERATION {
-                format!("tier={}", p.tier)
-            } else if p.expires_at.is_some_and(|t| t <= now) {
-                "expired".to_owned()
-            } else if p.subject_key_ids.first().map(String::as_str) != Some(owner) {
-                "invitee is not the first subject".to_owned()
-            } else {
-                "answered (or unreadable scope)".to_owned()
-            };
-            found.push(format!(
-                "{} by {}: {why}",
-                p.attestation_id, p.attesting_key_id
-            ));
-        }
-        if !full {
-            break;
-        }
-    }
-    let summary = found.join("; ");
-    let last = LAST.get_or_init(|| std::sync::Mutex::new(String::from("\u{0}")));
-    let Ok(mut last) = last.lock() else { return };
-    if *last == summary {
-        return;
-    }
-    last.clone_from(&summary);
-    tracing::info!(
-        owner,
-        held = found.len(),
-        proposals = %summary,
-        "invites: inbox empty — proposals held here naming this owner, and why each is not \
-         listed (held=0 → no invitation has reached this node)"
-    );
+    todo!("0.6 rev1: log_hidden_proposals used a substrate API that is gone ([E0308] mismatched types: expected &str, found ())")
 }
 
 /// `GET /v1/self/invites` — the inbox: every live invitation held here that
@@ -873,152 +502,11 @@ async fn log_hidden_proposals(dir: &dyn FederationDirectory, owner: &str) {
 /// communities and pair rooms (edge's `pending_proposals_for`). A delegate may
 /// read it; only the owner answers.
 async fn inbox(State(st): State<InboxState>, headers: HeaderMap) -> Response {
-    let caller = match gate(owner_caller(&st.engine, &headers, true).await) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let dir = st.engine.federation_directory();
-    let pending = match em::pending_proposals_for(dir.as_ref(), &caller.owner_key_id).await {
-        Ok(p) => p,
-        Err(e) => return store_unavailable(e.to_string()),
-    };
-    if pending.is_empty() {
-        log_hidden_proposals(dir.as_ref(), &caller.owner_key_id).await;
-    }
-    let mut invites = Vec::with_capacity(pending.len());
-    for p in pending {
-        // Edge's inbox drops answered and lapsed proposals; a WITHDRAWN one
-        // (the proposer's `withdraws`, which persist reads as expiring it) is
-        // dropped here, so the invitee is never offered what is gone.
-        match withdrawn(dir.as_ref(), &p.proposal.attestation_id).await {
-            Ok(false) => {}
-            Ok(true) => continue,
-            Err(e) => return store_unavailable(e),
-        }
-        invites.push(serde_json::json!({
-            "proposal_id": p.proposal.attestation_id,
-            "group_kind": kind_token(p.scope),
-            "group_id": p.group_key_id,
-            "group_name": group_name(dir.as_ref(), p.scope, &p.group_key_id).await,
-            "is_pair_room": p.group_key_id.starts_with(ciris_edge::chat::PAIR_COMMUNITY_PREFIX),
-            "role": p.role,
-            "proposer_key_id": p.proposal.attesting_key_id,
-            "proposed_at": p.proposal.asserted_at.to_rfc3339(),
-            "expires_at": p.expires_at.to_rfc3339(),
-        }));
-    }
-    // Contact requests ride the same inbox (FSD/MEMBERSHIP_INVITES.md §8): the
-    // people who added this owner and whom they have not added back. A contact
-    // has no proposal row, so they are a separate list, answered by adding the
-    // person back (`POST /v1/contacts`), never through `…/accept` here.
-    let contact_requests = match crate::contacts_chat::incoming_contact_requests(
-        &st.engine,
-        &caller.owner_key_id,
-        &caller.node_key_id,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return store_unavailable(e),
-    };
-    Json(serde_json::json!({
-        "invitee_key_id": caller.owner_key_id,
-        "invites": invites,
-        "contact_requests": contact_requests,
-    }))
-    .into_response()
+    todo!("0.6 rev1: inbox used a substrate API that is gone ([E0425] cannot find function pending_proposals_for in module em: not found in em)")
 }
 
 async fn answer(st: InboxState, headers: HeaderMap, proposal_id: String, accept: bool) -> Response {
-    let caller = match gate(owner_caller(&st.engine, &headers, false).await) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let dir = st.engine.federation_directory();
-    let proposal = match dir.get_attestation(&proposal_id).await {
-        Ok(Some(p)) if dimension_of(&p) == Some(PROPOSAL_DIMENSION) => p,
-        Ok(_) => return invite_not_found(format!("{proposal_id} is not an invitation held here")),
-        Err(e) => return store_unavailable(format!("get_attestation: {e:#}")),
-    };
-    if proposal.subject_key_ids.first().map(String::as_str) != Some(caller.owner_key_id.as_str()) {
-        return not_the_invitee(format!(
-            "{proposal_id} invites {:?}, not this node's owner",
-            proposal.subject_key_ids.first()
-        ));
-    }
-    // Do not ask the person to sign an answer to an invitation that has
-    // visibly lapsed or been withdrawn. This is not the admission rule —
-    // persist judges the signed instants wherever the rows land — only a
-    // refusal to author a row that can no longer seat anyone, named by the
-    // same id persist's rule maps to.
-    let lapsed = proposal.expires_at.is_some_and(|t| t <= chrono::Utc::now());
-    let pulled = match withdrawn(dir.as_ref(), &proposal_id).await {
-        Ok(w) => w,
-        Err(e) => return store_unavailable(e),
-    };
-    if lapsed || pulled {
-        let group = GroupScope::of_row(&proposal)
-            .and_then(|s| group_of(&proposal, s))
-            .unwrap_or_default()
-            .to_owned();
-        return refused(&MembershipError::Refused {
-            group_key_id: group,
-            member_key_id: caller.owner_key_id.clone(),
-            rule: em::RULE_PROPOSAL_EXPIRED,
-        });
-    }
-    let capsule = match owner_signer_capsule::acquire(
-        &st.engine,
-        Some(&caller.bearer),
-        &caller.owner_key_id,
-        st.user_seed_dir.clone(),
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(owner_signer_capsule::CapsuleRefusal::Delegated) => return delegate_may_not_answer(),
-        Err(e) => return signer_unavailable(e.to_string()),
-    };
-    let reply = match em::reply(dir.as_ref(), &proposal_id, accept, capsule.edge_signer()).await {
-        Ok(r) => r,
-        Err(e) => return refused(&e),
-    };
-    // A declined pair-room invitation ends the person's standing request for
-    // that room (`crate::pair_intents`): nothing may auto-accept a re-offer.
-    if !accept {
-        if let Some(room) = GroupScope::of_row(&proposal).and_then(|s| group_of(&proposal, s)) {
-            if let Err(e) = crate::pair_intents::forget(&st.user_seed_dir, room) {
-                tracing::warn!(room, error = %e, "pair intent could not be removed after a decline");
-            }
-        }
-    }
-    if accept {
-        // The room's creator adds us on its next touch, and we join from the Welcome.
-        crate::contacts_chat::hurry_pair_rooms();
-    }
-    let _ = crate::compose::kick_replication(if accept {
-        "membership: invitation accepted"
-    } else {
-        "membership: invitation declined"
-    });
-    let scope = GroupScope::of_row(&proposal);
-    tracing::info!(
-        proposal = %proposal_id,
-        accepted = accept,
-        "membership: the invitee answered with their own signature (CIRISPersist#955)"
-    );
-    Json(serde_json::json!({
-        "state": if accept { STATE_ACCEPTED } else { STATE_DECLINED },
-        "proposal_id": proposal_id,
-        "reply_id": reply.attestation_id,
-        "group_kind": scope.map(kind_token),
-        "group_id": scope.and_then(|s| group_of(&proposal, s)),
-        // Accepting is consent, not membership: the group seats the member
-        // (founder_only: the proposer's node on the acceptance's arrival; a
-        // quorum group: when M of N sign the add).
-        "awaiting": accept.then_some("the group's widening"),
-    }))
-    .into_response()
+    todo!("0.6 rev1: answer used a substrate API that is gone ([E0599] no associated function or constant named of_row found for struct GroupScope in the current scope: associated function or constant no)")
 }
 
 async fn accept(

@@ -68,49 +68,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args> {
 
 /// The baked record's two public keys for `key_id`, or a refusal.
 fn holder_pubkeys(key_id: &str) -> Result<(Vec<u8>, Vec<u8>)> {
-    let roster = ciris_persist::federation::genesis::effective_accord_holder_records();
-    let rec = roster
-        .iter()
-        .find(|h| h.record.key_id == key_id)
-        .map(|h| &h.record)
-        .ok_or_else(|| {
-            let seats: Vec<&str> = roster.iter().map(|h| h.record.key_id.as_str()).collect();
-            anyhow!(
-                "'{key_id}' is not a baked accord holder (holders: {}); refusing before the \
-                 token is touched",
-                seats.join(", ")
-            )
-        })?;
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let ed = b64
-        .decode(rec.pubkey_ed25519_base64.trim())
-        .context("baked Ed25519 key is not base64")?;
-    let pq = rec
-        .pubkey_ml_dsa_65_base64
-        .as_deref()
-        .ok_or_else(|| anyhow!("baked record for '{key_id}' has no ML-DSA-65 key; refusing"))?;
-    let pq = b64
-        .decode(pq.trim())
-        .context("baked ML-DSA-65 key is not base64")?;
-    Ok((ed, pq))
+    todo!("0.6 rev1: holder_pubkeys used a substrate API that is gone ([E0599] no method named iter found for unit type () in the current scope: method not found in ())")
 }
 
 /// Verify a bound hybrid signature over `bytes` against the two public keys.
 fn verify(bytes: &[u8], ed_b64: &str, pq_b64: &str, ed_pub: &[u8], pq_pub: &[u8]) -> Result<()> {
-    use ciris_verify_core::substrate::preimage::{verify_bound_hybrid, BoundHybridSig};
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let ed = b64
-        .decode(ed_b64)
-        .context("Ed25519 signature is not base64")?;
-    let pq = b64
-        .decode(pq_b64)
-        .context("ML-DSA-65 signature is not base64")?;
-    let sig = BoundHybridSig {
-        ed25519: &ed,
-        mldsa65: Some(&pq),
-    };
-    verify_bound_hybrid(bytes, &sig, ed_pub, pq_pub)
-        .map_err(|e| anyhow!("the signature does not verify against the baked record: {e:?}"))
+    todo!("0.6 rev1: verify used a substrate API that is gone ([E0423] expected function, found module verify_bound_hybrid: not a function)")
 }
 
 /// The output object. `sha256` is over the exact input bytes.
@@ -184,7 +147,7 @@ pub async fn run_cli(args: impl Iterator<Item = String>) -> Result<()> {
 
 #[cfg(feature = "pkcs11")]
 async fn sign(a: &Args, bytes: &[u8], user_pin: Option<String>) -> Result<(String, String)> {
-    use ciris_verify_core::self_at_login::SelfSigner;
+    use crate::gone::verify::self_at_login::SelfSigner;
     let pkcs11 = crate::accord_provision::ProvisionPkcs11 {
         user_pin,
         piv_slot: a.piv_slot.clone(),
@@ -263,7 +226,7 @@ mod tests {
     /// bytes, and refuses one changed byte or an unbound ML-DSA half.
     #[tokio::test]
     async fn verify_accepts_only_the_bound_signature_over_the_exact_bytes() {
-        use ciris_verify_core::self_at_login::{HybridSigningIdentity, SelfSigner};
+        use crate::gone::verify::self_at_login::{HybridSigningIdentity, SelfSigner};
         let id = HybridSigningIdentity::generate("t").expect("software identity");
         let bytes = b"manifest bytes\n".to_vec();
         let (ed_b64, pq_b64) = id.sign_bound(&bytes).await.expect("sign");

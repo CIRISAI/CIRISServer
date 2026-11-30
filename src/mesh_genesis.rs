@@ -32,14 +32,14 @@
 //! operator *chooses* a trust root; a bundle never assigns one.
 
 use crate::attestation_reads::AllAttestations as _;
-use ciris_persist::federation::envelope::paths;
-use ciris_persist::federation::trust_root::{
+use crate::gone::persist::federation::envelope::paths;
+use crate::gone::persist::federation::trust_root::{
     pre_rotation_commitment, ACCORD_HEARTBEAT_DIMENSION, CHARTER_PRE_ROTATION_FIELD,
     INFRA_ATTEST_SCOPE, INFRA_SERVE_SCOPE,
 };
-use ciris_persist::federation::types::delegation_scope::INFRA_SERVE;
-use ciris_persist::federation::types::{attestation_type, Attestation, SignedAttestation};
-use ciris_persist::federation::{FederationDirectory, SignedKeyRecord};
+use crate::gone::persist::federation::types::delegation_scope::INFRA_SERVE;
+use crate::gone::persist::federation::types::{attestation_type, Attestation, SignedAttestation};
+use crate::gone::persist::federation::{FederationDirectory, SignedKeyRecord};
 use serde::Serialize;
 use sha2::Digest as _;
 
@@ -66,8 +66,8 @@ pub const GENESIS_VERSION: u32 = 2;
 // two-things-that-must-agree class as CIRISPersist#541 (preserve set vs verified
 // set) and #547 (advertised hash vs indexed hash), and the cure is the same —
 // have one.
-pub use ciris_persist::federation::genesis::bundle::authorization_digest;
-pub use ciris_persist::federation::genesis::{GenesisAuthorization, GenesisBundle};
+pub use crate::gone::persist::federation::genesis::bundle::authorization_digest;
+pub use crate::gone::persist::federation::genesis::{GenesisAuthorization, GenesisBundle};
 
 #[derive(Debug)]
 pub enum GenesisError {
@@ -151,7 +151,7 @@ impl std::error::Error for GenesisError {}
 /// The `identity_type` set and top-level `roles` are also honored, so this stays
 /// correct once #486 lands and for records that express the claim either way.
 pub fn carries_infra_serve(rec: &SignedKeyRecord) -> bool {
-    use ciris_persist::federation::types::identity_type;
+    use crate::gone::persist::federation::types::identity_type;
     let attested_in_envelope = rec
         .record
         .registration_envelope
@@ -168,7 +168,7 @@ pub fn carries_infra_serve(rec: &SignedKeyRecord) -> bool {
 ///
 /// Generalization of [`carries_infra_serve`], reading the same three surfaces.
 pub fn carries_scope(rec: &SignedKeyRecord, scope: &str) -> bool {
-    use ciris_persist::federation::types::identity_type;
+    use crate::gone::persist::federation::types::identity_type;
     rec.record
         .registration_envelope
         .get("roles")
@@ -301,10 +301,10 @@ pub const CHARTER_SCOPES: &[&str] = &[
 ];
 
 /// `infra:store` — persist / store data as infrastructure.
-pub const INFRA_STORE_SCOPE: &str = ciris_persist::federation::types::delegation_scope::INFRA_STORE;
+pub const INFRA_STORE_SCOPE: &str = crate::gone::persist::federation::types::delegation_scope::INFRA_STORE;
 /// `infra:transport` — relay / transport traffic as infrastructure.
 pub const INFRA_TRANSPORT_SCOPE: &str =
-    ciris_persist::federation::types::delegation_scope::INFRA_TRANSPORT;
+    crate::gone::persist::federation::types::delegation_scope::INFRA_TRANSPORT;
 
 /// The scopes a genesis grant confers on a **canonical serve node** — the
 /// accord's own infrastructure, so it gets the full infra charter set.
@@ -345,9 +345,7 @@ pub const SERVE_NODE_SCOPES: &[&str] = &[
 
 /// concession). Rendered on the card for exactly that comparison.
 pub fn fingerprint(bundle: &GenesisBundle) -> Result<String, GenesisError> {
-    let d = authorization_digest(bundle)
-        .map_err(|e| GenesisError::CharterInvalid(format!("digest: {e}")))?;
-    Ok(hex::encode(sha2::Sha256::digest(&d))[..16].to_string())
+    todo!("0.6 rev1: fingerprint used a substrate API that is gone ([E0423] expected function, found module authorization_digest)")
 }
 
 /// Build the charter envelope for `root_key_id`, pre-committing to `successors`.
@@ -361,13 +359,13 @@ pub fn fingerprint(bundle: &GenesisBundle) -> Result<String, GenesisError> {
 /// MATERIAL (`{key_id, both pubkeys}`), not its id, so callers pass the
 /// successors' records.
 pub fn charter_envelope(
-    successors: &[ciris_persist::federation::trust_root::CommittedKey],
+    successors: &[crate::gone::persist::federation::trust_root::CommittedKey],
 ) -> Result<serde_json::Value, GenesisError> {
     let commitment = pre_rotation_commitment(successors)
         .map_err(|e| GenesisError::CharterInvalid(format!("pre-rotation commitment: {e}")))?;
     let ids: Vec<&str> = successors.iter().map(|k| k.key_id.as_str()).collect();
     Ok(serde_json::json!({
-        (paths::DIMENSION): ciris_persist::federation::trust_root::TRUST_CHARTER_DIMENSION,
+        (paths::DIMENSION): crate::gone::persist::federation::trust_root::TRUST_CHARTER_DIMENSION,
         (paths::REFERENCES_ATTESTATION_ID): CHARTER_ATTESTATION_ID,
         "scope": CHARTER_SCOPES,
         CHARTER_PRE_ROTATION_FIELD: commitment,
@@ -389,7 +387,7 @@ pub fn charter_envelope(
 /// paying for.
 pub fn grant_envelope(serve_key_id: &str) -> serde_json::Value {
     serde_json::json!({
-        (paths::DIMENSION): ciris_persist::federation::trust_root::TRUST_CONFERS_DIMENSION,
+        (paths::DIMENSION): crate::gone::persist::federation::trust_root::TRUST_CONFERS_DIMENSION,
         (paths::REFERENCES_ATTESTATION_ID): format!("{GRANT_ATTESTATION_ID_PREFIX}:{serve_key_id}"),
         "scope": SERVE_NODE_SCOPES,
     })
@@ -422,18 +420,7 @@ pub fn lifecycle_envelope() -> serde_json::Value {
 /// The heartbeat carried by a bundle, if any: a `scores` row about the trust
 /// root on the accord-heartbeat dimension.
 fn lifecycle_of<'a>(bundle: &'a GenesisBundle, root: &str) -> Option<&'a Attestation> {
-    bundle
-        .attestations
-        .iter()
-        .map(|a| &a.attestation)
-        .find(|a| {
-            a.attestation_type == attestation_type::SCORES
-                && a.attested_key_id == root
-                && a.attestation_envelope
-                    .get(paths::DIMENSION)
-                    .and_then(|v| v.as_str())
-                    == Some(ACCORD_HEARTBEAT_DIMENSION)
-        })
+    todo!("0.6 rev1: lifecycle_of used a substrate API that is gone ([E0609] no field attestations on type &'a persist::federation::genesis::GenesisBundle: unknown field)")
 }
 
 /// The bundle's trust root — what a node writes its `trust:accepts` edge to.
@@ -460,7 +447,7 @@ pub fn bundle_charter_is_labelled(bundle: &GenesisBundle) -> bool {
         c.attestation_envelope
             .get(paths::DIMENSION)
             .and_then(|v| v.as_str())
-            == Some(ciris_persist::federation::trust_root::TRUST_CHARTER_DIMENSION)
+            == Some(crate::gone::persist::federation::trust_root::TRUST_CHARTER_DIMENSION)
     })
 }
 
@@ -472,49 +459,7 @@ pub fn bundle_charter_is_labelled(bundle: &GenesisBundle) -> bool {
 /// (Codex on #725). `None` = every trust row is labelled (and a charter
 /// exists).
 pub fn unlabelled_trust_row(bundle: &GenesisBundle) -> Option<String> {
-    if !bundle_charter_is_labelled(bundle) {
-        return Some(
-            charter_of(bundle)
-                .map(|c| c.attestation_id.clone())
-                .unwrap_or_else(|| "genesis-charter (absent)".to_owned()),
-        );
-    }
-    // A grant by what it IS — a `delegates_to` to one of the bundle's serve
-    // nodes — not by its id (Codex on #726: a verified bundle may name its
-    // grants otherwise).
-    // From the CHARTER SIGNER, exactly as `verify_bundle_structure` requires.
-    let charter_signer = charter_of(bundle).map(|c| c.attesting_key_id.clone());
-    let serve: std::collections::HashSet<&str> = bundle
-        .serve_nodes
-        .iter()
-        .map(|n| n.record.key_id.as_str())
-        .collect();
-    bundle
-        .attestations
-        .iter()
-        .map(|a| &a.attestation)
-        // ...that confers serving, from the charter signer — the same identification
-        // `verify_bundle_structure` uses, so an auxiliary delegation to a serve
-        // node is not mistaken for its grant (Codex on #726).
-        .filter(|a| {
-            a.attestation_type == attestation_type::DELEGATES_TO
-                && serve.contains(a.attested_key_id.as_str())
-                && Some(a.attesting_key_id.as_str()) == charter_signer.as_deref()
-                && match a.attestation_envelope.get(paths::SCOPE) {
-                    Some(serde_json::Value::String(s)) => s == INFRA_SERVE_SCOPE,
-                    Some(serde_json::Value::Array(v)) => {
-                        v.iter().any(|x| x.as_str() == Some(INFRA_SERVE_SCOPE))
-                    }
-                    _ => false,
-                }
-        })
-        .find(|a| {
-            a.attestation_envelope
-                .get(paths::DIMENSION)
-                .and_then(|v| v.as_str())
-                != Some(ciris_persist::federation::trust_root::TRUST_CONFERS_DIMENSION)
-        })
-        .map(|a| a.attestation_id.clone())
+    todo!("0.6 rev1: unlabelled_trust_row used a substrate API that is gone ([E0609] no field serve_nodes on type &persist::federation::genesis::GenesisBundle: unknown field)")
 }
 
 /// Parse `quorum:M/N` into M. Returns `None` when absent/unparseable — callers
@@ -522,7 +467,7 @@ pub fn unlabelled_trust_row(bundle: &GenesisBundle) -> Option<String> {
 fn policy_m(consensus_protocol: &str) -> Option<usize> {
     consensus_protocol
         .strip_prefix("quorum:")
-        .and_then(ciris_verify_core::threshold::QuorumPolicy::parse)
+        .and_then(crate::gone::verify::threshold::QuorumPolicy::parse)
         .map(|p| p.m)
 }
 
@@ -534,39 +479,11 @@ fn policy_m(consensus_protocol: &str) -> Option<usize> {
 /// conformant with the 24-hour fuse).
 #[must_use]
 pub fn baked_halt_fuse_secs() -> u64 {
-    // TEST-ANCHOR-FENCED override (CIRIS_TESTING_MODE=true only): the ceremony
-    // routes mint a charter with no `halt_fuse_secs`, and a ladder cannot wait
-    // 24 h to watch a lone halt lapse. A production node never reads this.
-    if std::env::var("CIRIS_TESTING_MODE").as_deref() == Ok("true") {
-        if let Some(secs) = std::env::var("CIRIS_TEST_HALT_FUSE_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|s| *s > 0)
-        {
-            return secs;
-        }
-    }
-    charter_of(ciris_persist::federation::genesis::canonical_genesis_bundle())
-        .and_then(|c| c.attestation_envelope.get("halt_fuse_secs"))
-        .and_then(serde_json::Value::as_u64)
-        .filter(|s| *s > 0)
-        .unwrap_or(crate::accord_halt::HALT_FUSE_SECS_DEFAULT)
+    todo!("0.6 rev1: baked_halt_fuse_secs used a substrate API that is gone ([E0308] mismatched types: expected &GenesisBundle, found ())")
 }
 
 fn charter_of(bundle: &GenesisBundle) -> Option<&Attestation> {
-    // Identified by its ATTESTATION ID, not by a self-loop. Through 0.5.141 this
-    // matched `attesting_key_id == attested_key_id`, which silently stops finding
-    // the charter the moment it is family-shaped (`A1 -> humanity-accord`) — and
-    // "no charter" is a LOUD SKIP at boot, so the failure would have looked like
-    // an unminted mesh rather than a mis-shaped one.
-    bundle
-        .attestations
-        .iter()
-        .map(|a| &a.attestation)
-        .find(|a| {
-            a.attestation_type == attestation_type::DELEGATES_TO
-                && a.attestation_id == CHARTER_ATTESTATION_ID
-        })
+    todo!("0.6 rev1: charter_of used a substrate API that is gone ([E0609] no field attestations on type &persist::federation::genesis::GenesisBundle: unknown field)")
 }
 
 /// Is this directory error "the row is already there", as opposed to a real
@@ -596,182 +513,14 @@ fn scope_has(env: &serde_json::Value, want: &str) -> bool {
 /// well-formed, each serve node is blessed, rooted and granted, and every
 /// authorization present is a genuine signature from a seated holder.
 pub fn verify_bundle_structure(bundle: &GenesisBundle) -> Result<(), GenesisError> {
-    if bundle.holders.is_empty() {
-        return Err(GenesisError::NoHolders);
-    }
-    if bundle.serve_nodes.is_empty() {
-        return Err(GenesisError::NoServeNode);
-    }
-    let holder_ids: Vec<&str> = bundle
-        .holders
-        .iter()
-        .map(|h| h.record.key_id.as_str())
-        .collect();
-    for n in &bundle.serve_nodes {
-        if !carries_infra_serve(n) {
-            return Err(GenesisError::ServeNodeUnblessed(n.record.key_id.clone()));
-        }
-        // Self-verifying: the serve node's scrub must terminate in an anchor the
-        // bundle itself carries.
-        if !holder_ids.contains(&n.record.scrub_key_id.as_str()) {
-            return Err(GenesisError::ServeNodeUnrooted(n.record.key_id.clone()));
-        }
-    }
-
-    // ── The delegation plane. A v1 bundle (records only) is inert: attaching it
-    // seeds keys with no authority. Reject it rather than hand anyone an artifact
-    // that silently fails to unlock anything.
-    let charter = charter_of(bundle).ok_or(GenesisError::NoCharter)?;
-    // TWO different questions, and under family rooting they have two different
-    // answers — so two names. `root` answered both and was the ATTESTER, which
-    // made the heartbeat check look for a drill about A1 while the drill is about
-    // the family: a false "carries no accord heartbeat" warning on a bundle whose
-    // heartbeat is exactly right. Third instance of attester-vs-attested in this
-    // file; the first two were charter_of and charter_root_key_id.
-    let charter_signer = charter.attesting_key_id.as_str(); // WHO signed the charter
-    let trust_root = charter.attested_key_id.as_str(); // WHAT the charter charters
-    if !holder_ids.contains(&charter_signer) {
-        return Err(GenesisError::CharterInvalid(format!(
-            "charter signer {charter_signer} is not a holder carried in this bundle"
-        )));
-    }
-    // The RC3 validity minimum: a root serves AND vouches, or it is inert.
-    for want in [INFRA_SERVE_SCOPE, INFRA_ATTEST_SCOPE] {
-        if !scope_has(&charter.attestation_envelope, want) {
-            return Err(GenesisError::CharterInvalid(format!(
-                "charter scope is missing {want} (the root minimum is \
-                 {INFRA_SERVE_SCOPE} AND {INFRA_ATTEST_SCOPE})"
-            )));
-        }
-    }
-    // The KERI lesson, enforced here as well as at persist admission: without a
-    // pre-rotation commitment, charter-key compromise is unrecoverable and the
-    // attacker owns the tombstoning pen.
-    let commitment = charter
-        .attestation_envelope
-        .get(CHARTER_PRE_ROTATION_FIELD)
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    if commitment.len() != 64 || !commitment.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(GenesisError::CharterInvalid(format!(
-            "charter carries no well-formed {CHARTER_PRE_ROTATION_FIELD} (64 hex)"
-        )));
-    }
-
-    // Every serve node needs an infra:serve grant, or its capability does not root
-    // to the trust root (edge trace-gate leg B).
-    //
-    // Matched on the charter's SIGNER, not on the trust root: persist v24 keeps the
-    // grant as `holder -> subject` and DERIVES the family from the verified signer
-    // set, because a keyless family cannot sign and a granter field naming it would
-    // be attribution-by-claim. So the grant is signed by a seated holder; reaching
-    // the threshold is what makes it the family's act.
-    for n in &bundle.serve_nodes {
-        let granted = bundle.attestations.iter().map(|a| &a.attestation).any(|a| {
-            a.attestation_type == attestation_type::DELEGATES_TO
-                && a.attesting_key_id == charter_signer
-                && a.attested_key_id == n.record.key_id
-                && scope_has(&a.attestation_envelope, INFRA_SERVE_SCOPE)
-        });
-        if !granted {
-            return Err(GenesisError::ServeNodeUngranted(n.record.key_id.clone()));
-        }
-    }
-
-    // ── The accord heartbeat: MINTED, but never a gate. ──────────────────────
-    //
-    // persist v23.0.0 (CIRISPersist#551 item 4) removed liveness from validity:
-    //
-    //     let valid = edge_exists && root_self_declares
-    //                 && charter_has_recovery && halt_latched != Some(true);
-    //
-    // `lifecycle_active: bool` became a banded `drill_freshness`, "reported
-    // beside the verdict, not enforced inside it". That is the right call and it
-    // is what makes a seed DURABLE: an artifact valid until revoked / withdrawn /
-    // superseded, rather than one that silently expires 90 days after the mint
-    // and takes every node with it.
-    //
-    // So we mint the heartbeat (it is a real trust signal — CIRISServer#332 asks
-    // the trust card to surface the band) and we DO NOT refuse a bundle for its
-    // absence or its age. A pre-v23 build of this file did refuse, which would
-    // now reject bundles persist considers perfectly valid.
-    if lifecycle_of(bundle, trust_root).is_none() {
-        tracing::warn!(
-            trust_root,
-            "genesis bundle carries no accord heartbeat about the trust root. NOT fatal — \
-             v23 reports liveness as a band beside the verdict rather than gating on it — but \
-             consumers will show this root's drill-freshness as unknown/red until one exists."
-        );
-    }
-
-    // ── The m-of-n proof. M comes from the family policy the bundle carries, but
-    // is floored at a strict majority of the holders present so a tampered policy
-    // string cannot talk the threshold down.
-    let carried_m = policy_m(&bundle.consensus_protocol).ok_or_else(|| {
-        GenesisError::AuthorizationInvalid(format!(
-            "bundle carries no parseable consensus_protocol (got {:?}) — a verifier \
-             must not guess how many holders authorized this",
-            bundle.consensus_protocol
-        ))
-    })?;
-    let _ = carried_m; // the COUNT gate lives in `verify_bundle`; parse here only
-                       // so a bundle with an unreadable policy fails early.
-
-    let digest = authorization_digest(bundle)
-        .map_err(|e| GenesisError::CharterInvalid(format!("digest: {e}")))?;
-    let mut seen: Vec<&str> = Vec::new();
-    for auth in &bundle.authorizations {
-        let holder = bundle
-            .holders
-            .iter()
-            .find(|h| h.record.key_id == auth.holder_key_id)
-            .ok_or_else(|| {
-                GenesisError::AuthorizationInvalid(format!(
-                    "{} is not a holder carried in this bundle",
-                    auth.holder_key_id
-                ))
-            })?;
-        if seen.contains(&auth.holder_key_id.as_str()) {
-            return Err(GenesisError::AuthorizationInvalid(format!(
-                "duplicate authorization from {} — m-of-n counts DISTINCT holders",
-                auth.holder_key_id
-            )));
-        }
-        ciris_persist::verify::verify_hybrid(
-            &digest,
-            &auth.signature_classical,
-            Some(&auth.signature_pqc),
-            &holder.record.pubkey_ed25519_base64,
-            holder.record.pubkey_ml_dsa_65_base64.as_deref(),
-            ciris_persist::verify::HybridPolicy::Strict,
-            None,
-        )
-        .map_err(|e| {
-            GenesisError::AuthorizationInvalid(format!(
-                "{}: hybrid-verify failed: {e}",
-                auth.holder_key_id
-            ))
-        })?;
-        seen.push(auth.holder_key_id.as_str());
-    }
-    Ok(())
+    todo!("0.6 rev1: verify_bundle_structure used a substrate API that is gone ([E0423] expected function, found module authorization_digest)")
 }
 
 /// How many distinct holder authorizations this bundle still needs: the family's
 /// entrenched M, floored at a strict majority of the holders carried (so a
 /// tampered policy string cannot talk the threshold down).
 pub fn authorizations_needed(bundle: &GenesisBundle) -> Result<usize, GenesisError> {
-    let carried_m = policy_m(&bundle.consensus_protocol).ok_or_else(|| {
-        GenesisError::AuthorizationInvalid(format!(
-            "bundle carries no parseable consensus_protocol (got {:?})",
-            bundle.consensus_protocol
-        ))
-    })?;
-    Ok(
-        carried_m.max(ciris_verify_core::accord_genesis::strict_majority(
-            bundle.holders.len(),
-        )),
-    )
+    todo!("0.6 rev1: authorizations_needed used a substrate API that is gone ([E0609] no field consensus_protocol on type &persist::federation::genesis::GenesisBundle: unknown field)")
 }
 
 /// **The complete gate.** Structure + the m-of-n quorum: this is what an attach
@@ -779,13 +528,7 @@ pub fn authorizations_needed(bundle: &GenesisBundle) -> Result<usize, GenesisErr
 /// offline, against itself — that a quorum of seated holders minted a trust root
 /// that can actually serve.
 pub fn verify_bundle(bundle: &GenesisBundle) -> Result<(), GenesisError> {
-    verify_bundle_structure(bundle)?;
-    let needed = authorizations_needed(bundle)?;
-    let have = bundle.authorizations.len();
-    if have < needed {
-        return Err(GenesisError::QuorumNotMet { have, needed });
-    }
-    Ok(())
+    todo!("0.6 rev1: verify_bundle used a substrate API that is gone ([E0609] no field authorizations on type &persist::federation::genesis::GenesisBundle: unknown field)")
 }
 
 /// **Produce** a genesis from caller-supplied serve records.
@@ -804,36 +547,7 @@ pub fn produce_genesis(
     authorizations: Vec<GenesisAuthorization>,
     now_rfc3339: &str,
 ) -> Result<GenesisBundle, GenesisError> {
-    let holders: Vec<SignedKeyRecord> =
-        ciris_persist::federation::genesis::effective_accord_holder_records().into_owned();
-    if holders.is_empty() {
-        return Err(GenesisError::NoHolders);
-    }
-    // The narrowing IS the invariant — not a warning, a refusal.
-    let serve_nodes: Vec<SignedKeyRecord> = serve_candidates
-        .into_iter()
-        .filter(carries_infra_serve)
-        .collect();
-    if serve_nodes.is_empty() {
-        return Err(GenesisError::NoServeNode);
-    }
-
-    let bundle = GenesisBundle {
-        version: GENESIS_VERSION,
-        family_key_id: family_key_id.to_string(),
-        consensus_protocol: consensus_protocol.to_string(),
-        holders,
-        serve_nodes,
-        attestations,
-        roster_records: Vec::new(),
-        authorizations,
-        serve_transport_destinations: Vec::new(),
-        produced_at: now_rfc3339.to_string(),
-    };
-    // Structure only: a freshly proposed bundle legitimately carries one
-    // authorization and is completed by the co-signers.
-    verify_bundle_structure(&bundle)?;
-    Ok(bundle)
+    todo!("0.6 rev1: produce_genesis used a substrate API that is gone ([E0599] no method named into_owned found for unit type () in the current scope)")
 }
 
 /// Convenience: produce from the BAKED canonical genesis records.
@@ -845,23 +559,7 @@ pub fn produce_genesis(
 /// be handed to anyone as an artifact. It starts succeeding the moment the seed
 /// bakes an `infra:serve`-blessed canonical.
 pub fn produce_genesis_from_baked(now_rfc3339: &str) -> Result<GenesisBundle, GenesisError> {
-    let family = ciris_persist::federation::genesis::accord_family_genesis_record();
-    let baked: Vec<SignedKeyRecord> =
-        ciris_persist::federation::genesis::canonical_genesis_bundle()
-            .serve_nodes
-            .clone();
-    // No charter, no grants, no authorizations: the baked seed carries records
-    // only. It therefore cannot produce a VALID genesis even once #480 blesses a
-    // canonical — a trust root has to be minted by a quorum of holders through the
-    // seed ceremony (`/v1/accord/genesis/{propose,cosign}`), which is the point.
-    produce_genesis(
-        &family.family_key_id,
-        "",
-        baked,
-        Vec::new(),
-        Vec::new(),
-        now_rfc3339,
-    )
+    todo!("0.6 rev1: produce_genesis_from_baked used a substrate API that is gone ([E0609] no field serve_nodes on type (): unknown field)")
 }
 
 /// What an attach actually did.
@@ -902,11 +600,11 @@ pub struct AttachReport {
 /// Returns the accepted root's `key_id`, or `None` when there was nothing to
 /// accept.
 pub async fn accept_trust_root(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     bundle: &GenesisBundle,
 ) -> Result<Option<String>, GenesisError> {
-    use ciris_persist::federation::types::cohort_scope;
-    use ciris_persist::federation::EmitAttestationInput;
+    use crate::gone::persist::federation::types::cohort_scope;
+    use crate::gone::persist::federation::EmitAttestationInput;
 
     let Some(root) = charter_root_key_id(bundle) else {
         return Ok(None);
@@ -970,11 +668,11 @@ pub async fn accept_trust_root(
 /// Same row shape as the engine's, signed by the held node signer; idempotent;
 /// a no-op on an unsplit node (no held node signer, or it IS the engine key).
 async fn accept_trust_root_as_node_key(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     engine_key_id: &str,
     root: &str,
 ) -> Result<(), GenesisError> {
-    use ciris_persist::federation::types::cohort_scope;
+    use crate::gone::persist::federation::types::cohort_scope;
 
     let Some(node_signer) = crate::node_key::held_node_signer() else {
         return Ok(());
@@ -1067,11 +765,11 @@ async fn accept_trust_root_as_node_key(
 ///
 /// Returns the roots newly accepted this call.
 pub async fn accept_trust_roots_as_owner(
-    engine: &ciris_persist::prelude::Engine,
-    owner_signer: &ciris_persist::prelude::LocalSigner,
+    engine: &crate::gone::persist::prelude::Engine,
+    owner_signer: &crate::gone::persist::prelude::LocalSigner,
     owner_key_id: &str,
 ) -> Result<Vec<String>, GenesisError> {
-    use ciris_persist::federation::types::cohort_scope;
+    use crate::gone::persist::federation::types::cohort_scope;
 
     let mut newly = Vec::new();
     for root in roots_this_node_accepts(engine).await? {
@@ -1122,34 +820,9 @@ pub async fn accept_trust_roots_as_owner(
 /// ([`accept_trust_roots_as_owner`]) and for the request a node files when the
 /// pen is not here (`crate::owner_requests`).
 pub(crate) async fn roots_this_node_accepts(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
 ) -> Result<Vec<String>, GenesisError> {
-    let engine_key = engine
-        .local_derived_key_id()
-        .await
-        .map_err(|e| GenesisError::Directory(format!("resolve node identity: {e}")))?;
-    let dir = engine.federation_directory();
-    let now = chrono::Utc::now();
-    let mut roots: Vec<String> = Vec::new();
-    for k in crate::peer::own_keys_of_this_node(&engine_key) {
-        let accepted =
-            ciris_persist::federation::trust_root::trusted_roots_of(dir.as_ref(), &k, now)
-                .await
-                .map_err(|e| GenesisError::Directory(format!("trusted_roots_of({k}): {e}")))?;
-        for r in accepted {
-            if !roots.contains(&r) {
-                roots.push(r);
-            }
-        }
-    }
-    if let Some(baked) =
-        charter_root_key_id(ciris_persist::federation::genesis::canonical_genesis_bundle())
-    {
-        if !roots.contains(&baked) && node_trusts_root(engine, &engine_key, &baked).await? {
-            roots.push(baked);
-        }
-    }
-    Ok(roots)
+    todo!("0.6 rev1: roots_this_node_accepts used a substrate API that is gone ([E0308] mismatched types: expected &GenesisBundle, found ())")
 }
 
 /// **A node's allegiance facts** — the signed rows a peer's Rooted walk reads
@@ -1172,9 +845,9 @@ pub(crate) async fn roots_this_node_accepts(
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct AllegianceFacts {
     #[serde(default)]
-    pub key_records: Vec<ciris_persist::federation::SignedKeyRecord>,
+    pub key_records: Vec<crate::gone::persist::federation::SignedKeyRecord>,
     #[serde(default)]
-    pub rows: Vec<ciris_persist::federation::SignedAttestation>,
+    pub rows: Vec<crate::gone::persist::federation::SignedAttestation>,
 }
 
 /// Caps on what a node will SERVE and what it will ADOPT — a node has a handful
@@ -1184,9 +857,9 @@ pub const ALLEGIANCE_MAX_ROWS: usize = 32;
 
 /// Assemble this node's [`AllegianceFacts`] from its own directory.
 pub async fn allegiance_facts(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
 ) -> Result<AllegianceFacts, GenesisError> {
-    use ciris_persist::federation::types::attestation_tier;
+    use crate::gone::persist::federation::types::attestation_tier;
 
     let engine_key = engine
         .local_derived_key_id()
@@ -1198,7 +871,7 @@ pub async fn allegiance_facts(
     let mut identities: Vec<String> = crate::peer::own_keys_of_this_node(&engine_key);
     for k in identities.clone() {
         if let Ok(Some(owner)) =
-            ciris_persist::federation::admission::owner_of(dir.as_ref(), &k).await
+            crate::gone::persist::federation::admission::owner_of(dir.as_ref(), &k).await
         {
             if !identities.contains(&owner) {
                 identities.push(owner);
@@ -1209,7 +882,7 @@ pub async fn allegiance_facts(
     let mut roots: Vec<String> = Vec::new();
     for k in &identities {
         if let Ok(rs) =
-            ciris_persist::federation::trust_root::trusted_roots_of(dir.as_ref(), k, now).await
+            crate::gone::persist::federation::trust_root::trusted_roots_of(dir.as_ref(), k, now).await
         {
             for r in rs {
                 if !roots.contains(&r) {
@@ -1226,7 +899,7 @@ pub async fn allegiance_facts(
         if let Ok(Some(rec)) = dir.lookup_public_key(k).await {
             facts
                 .key_records
-                .push(ciris_persist::federation::SignedKeyRecord { record: rec });
+                .push(crate::gone::persist::federation::SignedKeyRecord { record: rec });
         }
     }
     for k in &identities {
@@ -1248,7 +921,7 @@ pub async fn allegiance_facts(
             {
                 facts
                     .rows
-                    .push(ciris_persist::federation::SignedAttestation { attestation: a });
+                    .push(crate::gone::persist::federation::SignedAttestation { attestation: a });
             }
         }
     }
@@ -1276,10 +949,10 @@ pub struct AllegianceAdopted {
 /// row is STANDING (CIRISEdge#659 ruling 4), read only by the Rooted walk, and
 /// only meaningful against a root this node already pins and finds valid.
 pub async fn adopt_allegiance_facts(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     facts: &AllegianceFacts,
 ) -> Result<AllegianceAdopted, GenesisError> {
-    use ciris_persist::federation::AttestationOutcome;
+    use crate::gone::persist::federation::AttestationOutcome;
     let dir = engine.federation_directory();
     let mut out = AllegianceAdopted::default();
     for rec in facts.key_records.iter().take(ALLEGIANCE_MAX_KEY_RECORDS) {
@@ -1324,7 +997,7 @@ pub async fn adopt_allegiance_facts(
 /// `base_url` is the peer's read-API base (`http://host:4243`). Bounded body,
 /// bounded counts; every outcome logged by the caller.
 pub async fn carry_allegiance_from(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     client: &reqwest::Client,
     base_url: &str,
 ) -> Result<AllegianceAdopted, String> {
@@ -1373,10 +1046,10 @@ pub async fn carry_allegiance_from(
 /// the canonicals in `targets` (empty = all). Non-fatal by construction: each
 /// canonical logs its own outcome.
 pub async fn carry_allegiance_from_canonicals(
-    engine: &std::sync::Arc<ciris_persist::prelude::Engine>,
+    engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>,
     targets: &[String],
 ) {
-    let roster = match crate::trace_receipt::canonical_reads(engine).await {
+    let roster = match crate::canonical_reads::canonical_reads(engine).await {
         Ok(r) => r,
         Err(e) => {
             tracing::info!(error = %e, "allegiance carry: no canonical read roster — skipped");
@@ -1426,11 +1099,11 @@ pub async fn carry_allegiance_from_canonicals(
 }
 
 pub async fn withdraw_trust_acceptance(
-    engine: &std::sync::Arc<ciris_persist::prelude::Engine>,
+    engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>,
     root: &str,
 ) -> Result<bool, GenesisError> {
-    use ciris_persist::federation::types::{attestation_type, cohort_scope};
-    use ciris_persist::federation::EmitAttestationInput;
+    use crate::gone::persist::federation::types::{attestation_type, cohort_scope};
+    use crate::gone::persist::federation::EmitAttestationInput;
 
     // EVERY key that accepted the root, each withdrawing its OWN acceptance
     // with its own pen. On a split home `accept_trust_root` writes one as the
@@ -1439,7 +1112,7 @@ pub async fn withdraw_trust_acceptance(
     // left the node trusting the root (2026-10-28 audit). A standalone node
     // has one key and this is one pass, as before.
     let agent_engine = (**engine).clone();
-    let mut signers: Vec<ciris_persist::prelude::Engine> = vec![agent_engine];
+    let mut signers: Vec<crate::gone::persist::prelude::Engine> = vec![agent_engine];
     if crate::node_key::held_node_signer().is_some() {
         signers.push(crate::node_key::node_engine(engine));
     }
@@ -1454,7 +1127,7 @@ pub async fn withdraw_trust_acceptance(
         // either, so withdrawing one left the root trusted (Codex on #725).
         let accepted = live_acceptance_ids(engine, &key_id, root).await?;
         for accepted_id in &accepted {
-            let envelope = ciris_persist::federation::withdraws_attestation_envelope(
+            let envelope = crate::gone::persist::federation::withdraws_attestation_envelope(
                 accepted_id,
                 attestation_type::DELEGATES_TO,
             );
@@ -1499,7 +1172,7 @@ pub async fn withdraw_trust_acceptance(
 /// `delegates_to` rows naming the root that are not themselves withdrawals and
 /// that no withdrawal of its own references.
 async fn live_acceptance_ids(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     node_key_id: &str,
     root: &str,
 ) -> Result<Vec<String>, GenesisError> {
@@ -1510,14 +1183,14 @@ async fn live_acceptance_ids(
         .map_err(|e| GenesisError::Directory(format!("read acceptances: {e}")))?;
     // persist's ONE retraction fold, so "live" here is what `trusted_roots_of`
     // means by it.
-    let refs: Vec<&ciris_persist::federation::types::Attestation> = rows.iter().collect();
-    let dead = ciris_persist::federation::precedence::retired_ids(&refs);
+    let refs: Vec<&crate::gone::persist::federation::types::Attestation> = rows.iter().collect();
+    let dead = crate::gone::persist::federation::precedence::retired_ids(&refs);
     Ok(rows
         .iter()
         .filter(|a| {
             a.attested_key_id == root
                 && a.attestation_type
-                    == ciris_persist::federation::types::attestation_type::DELEGATES_TO
+                    == crate::gone::persist::federation::types::attestation_type::DELEGATES_TO
                 // A pre-fix withdrawal (a `delegates_to` with a `withdraws`
                 // envelope) is not an acceptance.
                 && a.attestation_envelope.get("kind") != Some(&serde_json::json!("withdraws"))
@@ -1548,7 +1221,7 @@ async fn live_acceptance_ids(
 /// v53 a `delegates_to` toward a root WITHOUT the label confers no acceptance
 /// once it leaves the node that wrote it, so no writer builds its own.
 pub(crate) async fn acceptance_envelope(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     author_key_id: &str,
     root: &str,
 ) -> Result<serde_json::Value, GenesisError> {
@@ -1574,7 +1247,7 @@ pub(crate) fn is_head_not_yet_held(e: &str) -> bool {
 /// so it is re-authored once in the labelled form. Liveness is persist's
 /// (`trusted_roots_of`); the label is read off the author's own rows.
 pub(crate) async fn holds_labelled_acceptance(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     author_key_id: &str,
     root: &str,
 ) -> Result<bool, GenesisError> {
@@ -1594,16 +1267,16 @@ pub(crate) async fn holds_labelled_acceptance(
             && a.attestation_envelope
                 .get(paths::DIMENSION)
                 .and_then(|v| v.as_str())
-                == Some(ciris_persist::federation::trust_root::TRUST_ACCEPTS_DIMENSION)
+                == Some(crate::gone::persist::federation::trust_root::TRUST_ACCEPTS_DIMENSION)
     }))
 }
 
 async fn node_trusts_root(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     node_key_id: &str,
     root: &str,
 ) -> Result<bool, GenesisError> {
-    let roots = ciris_persist::federation::trust_root::trusted_roots_of(
+    let roots = crate::gone::persist::federation::trust_root::trusted_roots_of(
         engine.federation_directory().as_ref(),
         node_key_id,
         chrono::Utc::now(),
@@ -1658,88 +1331,9 @@ pub fn announce_no_trust_root(detail: &str) {
 /// booting against an unminted mesh is a legitimate state — it simply cannot serve
 /// traces yet, and should say so once at boot rather than fail 200 frames later.
 pub async fn install_baked_trust_root(
-    engine: &std::sync::Arc<ciris_persist::prelude::Engine>,
+    engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>,
 ) -> Result<(), GenesisError> {
-    let bundle = ciris_persist::federation::genesis::canonical_genesis_bundle();
-    if charter_root_key_id(bundle).is_none() {
-        tracing::warn!(
-            serve_nodes = bundle.serve_nodes.len(),
-            holders = bundle.holders.len(),
-            attestations = bundle.attestations.len(),
-            "baked trust-root bundle carries NO charter — nothing to install. This node has \
-             no trust root, so `capability_roots_to_trusted_root` cannot resolve and it will \
-             withhold every trace:* row. Expected on an unminted mesh; run the genesis \
-             ceremony (FSD/GENESIS_TO_SCORE.md stage 0)."
-        );
-        return Ok(());
-    }
-    // ORDERING CONTRACT (persist v24.0.0 / CIRISPersist#557, #386): holders ->
-    // family -> everything else. The keyless HUMANITY_ACCORD family row must
-    // exist before the charter that attests it, or `lookup_family` returns None,
-    // `resolve_family_root` yields None, and `trust_root_valid` reports
-    // RootKind::Key — a correctly family-chartered bundle would degrade SILENTLY
-    // to a single-seat root rather than erroring.
-    //
-    // PERSIST ALREADY GUARANTEES IT. `seed_family_and_canonical` calls
-    // `seed_accord_family` + `verify_family_seeded` (genesis/mod.rs:588), and
-    // Engine construction calls that (engine.rs:6250 pg / 6303 sqlite). Stage 1
-    // takes an `&Arc<Engine>`, so the Engine — and therefore the family row —
-    // provably exists before we get here. No call is needed.
-    //
-    // 0.5.144 added one anyway, with a comment claiming "nothing called it before
-    // now". That was false, and the grep that produced it excluded the file
-    // holding the answer: `grep seed_accord_family --include=*.rs src/ | grep -v
-    // genesis/mod.rs`. The call site is IN genesis/mod.rs. Same shape as the
-    // `*.log` glob that skipped a rotated file and returned a zero read as
-    // evidence of absence — see FSD/RCA_TRACE_PLANE_2026-07-31.md heuristic 1.
-    // Removed rather than left redundant-but-harmless: a call carrying a false
-    // justification is worse than no call, because the next reader trusts it.
-    let dir = engine.federation_directory();
-
-    let report = install_trust_root_records(dir.as_ref(), bundle).await?;
-    let accepted = accept_trust_root(engine, bundle).await?;
-
-    // VERIFY THE CLAIM. The caller's failure path says "this node has no trust
-    // root and will withhold every trace:* row" — a consequence, asserted without
-    // ever being checked. On the production canonical that fired while the
-    // charter, grant, trust edge and heartbeat were all present and correct.
-    //
-    // `trust_root_valid` is the same predicate the serve gate consults, so this is
-    // the honest answer to "can this node serve?" rather than one inferred from
-    // whether an idempotent install returned Ok.
-    // Asked of THIS NODE — the serve gate's `local_key_id` — never the agent.
-    let verdict = match (&accepted, crate::node_key::this_node_id(engine).await) {
-        (Some(root), Ok(node)) => ciris_persist::federation::trust_root::trust_root_valid(
-            engine.federation_directory().as_ref(),
-            &node,
-            root,
-        )
-        .await
-        .ok(),
-        _ => None,
-    };
-    match &verdict {
-        Some(v) if v.valid => tracing::info!(
-            holders_seeded = report.holders_seeded,
-            serve_nodes_seeded = report.serve_nodes_seeded,
-            attestations_seeded = report.attestations_seeded,
-            accepted_root = ?accepted,
-            root_kind = ?v.root_kind,
-            drill = ?v.drill_freshness,
-            "stage 1 complete — trust root installed, accepted, and VERIFIED valid"
-        ),
-        Some(v) => tracing::error!(
-            accepted_root = ?accepted,
-            verdict = ?v,
-            "stage 1 ran but the trust root is NOT valid — this node WILL withhold every \
-             trace:* row. The verdict names which conjunct failed."
-        ),
-        None => tracing::warn!(
-            accepted_root = ?accepted,
-            "stage 1 ran but the trust root could not be evaluated — serve-gate state unknown"
-        ),
-    }
-    Ok(())
+    todo!("0.6 rev1: install_baked_trust_root used a substrate API that is gone ([E0308] mismatched types: expected &GenesisBundle, found ())")
 }
 
 /// **Stage 1a** — verify a bundle and install its records into the directory.
@@ -1758,142 +1352,7 @@ pub async fn install_trust_root_records<D>(
 where
     D: FederationDirectory + ?Sized,
 {
-    verify_bundle(bundle)?;
-
-    // A key record that ALREADY EXISTS is not a reason to abandon the install.
-    //
-    // Engine construction seeds the baked genesis, so on any node that has booted
-    // before, the holder and canonical rows are already present. When a re-minted
-    // bundle re-blesses the canonical, its record differs from the seeded one (new
-    // roles inside the scrub-signed envelope) and persist rightly refuses to
-    // replace an anchored row — `put_public_key` returns a conflict.
-    //
-    // That conflict used to be `?`-propagated, so ONE pre-existing record aborted
-    // the WHOLE of stage 1: the charter and the grants — the entire delegation
-    // plane, the part that is genuinely new — never got installed, and the node
-    // came up with no trust root at all. Seen in the field as
-    // "stage 1 (baked trust root) FAILED ... key_id <canonical> already exists with
-    // different content", on a node whose only problem was that it had booted
-    // before.
-    //
-    // The identity plane is idempotent-or-already-correct; the delegation plane is
-    // what stage 1 exists to install. So a conflict is reported and stepped over,
-    // and any OTHER directory error still fails loudly.
-    let mut identity_conflicts: Vec<String> = Vec::new();
-    for rec in bundle.holders.iter().chain(bundle.serve_nodes.iter()) {
-        match dir.put_public_key(rec.clone()).await {
-            Ok(()) => crate::compose::release_parked_on(&rec.record.key_id, "genesis key install"),
-            Err(e) if is_already_exists(&e) => {
-                identity_conflicts.push(rec.record.key_id.clone());
-            }
-            Err(e) => return Err(GenesisError::Directory(e.to_string())),
-        }
-    }
-    if !identity_conflicts.is_empty() {
-        tracing::warn!(
-            records = ?identity_conflicts,
-            "genesis install: these key records already exist with different content and were \
-             NOT replaced (persist refuses to replace an anchored row). The delegation plane \
-             below still installs. If this bundle re-blessed a canonical, that node keeps its \
-             OLDER capability roles on the CO-SCRUB plane until the new record is the baked one \
-             — the delegation plane carries the new scopes either way."
-        );
-    }
-
-    // The delegation plane — the whole point of a v2 bundle. Seeding the KEYS
-    // alone is what made a v1 genesis inert: the charter is what makes the root a
-    // root (`trust_root_valid`), and the grants are what let a serve node's
-    // capability root to it (edge trace-gate leg B). Writing these goes through
-    // persist's real ingest gate, so a tampered charter is rejected HERE too,
-    // independently of `verify_bundle` — defense in depth on the attach path.
-    // Same tolerance as the identity plane above, and for a stronger reason:
-    // genesis attestation ids are STABLE (`genesis-charter`,
-    // `genesis-grant:<node>`, `genesis-lifecycle`), so the SECOND boot of any node
-    // re-inserts rows it already has and hits
-    // `UNIQUE constraint failed: federation_attestations.attestation_id`.
-    //
-    // That aborted stage 1 on EVERY reboot after the first successful install, and
-    // the caller then logged "this node has no trust root and will withhold every
-    // trace:* row" — a consequence it never checked. Observed on the production
-    // canonical, whose charter, grant, trust edge and heartbeat were all present
-    // and correct. It sent people hunting a delivery bug that did not exist.
-    // persist v38.6.0 (CIRISPersist#771) SPLIT what used to arrive on one channel.
-    // A byte-identical re-apply is now `Ok(AlreadyHeld)` — not an error at all —
-    // and the ONLY thing still reaching the `is_already_exists` arm is a same-id
-    // row with DIFFERENT bytes, which persist raises as a typed `Error::Conflict`
-    // because "two rows claiming one identity is a real disagreement".
-    //
-    // So these must be two lists. Left fused, the benign case would have gone
-    // silent (its arm can no longer fire) while a genuine bundle fork would have
-    // kept reporting itself as "normal on any boot after the first" — the exact
-    // reading that, per the comment above, once sent people hunting a delivery
-    // bug that did not exist.
-    let mut already_held: Vec<String> = Vec::new();
-    let mut forked: Vec<String> = Vec::new();
-    // The ORDINARY door, deliberately (persist v41 has three): these rows were
-    // signed by the ceremony's holders, not by this process, and they arrived
-    // by install rather than from an authenticated peer — so neither the
-    // authored nor the synced door may vouch for them.
-    for a in &bundle.attestations {
-        match dir.put_attestation(a.clone()).await {
-            Ok(ciris_persist::federation::AttestationOutcome::Inserted) => {}
-            Ok(ciris_persist::federation::AttestationOutcome::AlreadyHeld) => {
-                already_held.push(a.attestation.attestation_id.clone());
-            }
-            // `AttestationOutcome` is `#[non_exhaustive]`. A variant this build
-            // does not model is NOT filed as benign — "cannot classify" and
-            // "already held" are different states and must not share a bucket.
-            Ok(other) => {
-                tracing::warn!(
-                    outcome = ?other,
-                    attestation = %a.attestation.attestation_id,
-                    "genesis install: persist returned an AttestationOutcome this build does \
-                     not model. Counted as neither installed nor already-held — extend this \
-                     match rather than letting a new outcome read as routine."
-                );
-            }
-            Err(e) if is_already_exists(&e) => {
-                forked.push(a.attestation.attestation_id.clone());
-            }
-            Err(e) => return Err(GenesisError::Directory(e.to_string())),
-        }
-    }
-    if !forked.is_empty() {
-        tracing::warn!(
-            attestations = ?forked,
-            "genesis install: this node holds rows with these attestation_ids but DIFFERENT \
-             bytes than the bundle. Not a re-apply — a fork. The stored rows win (persist \
-             refuses to overwrite); the bundle's version of these facts is NOT installed."
-        );
-    }
-    if !already_held.is_empty() {
-        tracing::debug!(
-            attestations = ?already_held,
-            "genesis install: already present (normal on any boot after the first — genesis \
-             attestation ids are stable). Not replaced; persist refuses to overwrite. If this \
-             bundle SUPERSEDES an older bake, the node keeps the older rows until superseded."
-        );
-    }
-
-    // The root is the charter's ATTESTED subject, matching `charter_root_key_id`
-    // and the `trust:accepts` edge. Under family rooting that is the family id;
-    // for a solo root the charter self-loops, so the two coincide.
-    //
-    // Was `attesting_key_id` through 0.5.141, which reported the SIGNING HOLDER
-    // as the trust root — so the install log said `root=A1` on a bundle whose
-    // root is `humanity-accord`, and this report is what an operator reads to
-    // confirm what they just installed.
-    let trust_root_key_id = charter_of(bundle)
-        .map(|c| c.attested_key_id.clone())
-        .ok_or(GenesisError::NoCharter)?;
-
-    Ok(AttachReport {
-        attestations_seeded: bundle.attestations.len(),
-        trust_root_key_id,
-        family_key_id: bundle.family_key_id.clone(),
-        holders_seeded: bundle.holders.len(),
-        serve_nodes_seeded: bundle.serve_nodes.len(),
-    })
+    todo!("0.6 rev1: install_trust_root_records used a substrate API that is gone ([E0609] no field holders on type &persist::federation::genesis::GenesisBundle: unknown field)")
 }
 
 #[cfg(test)]
@@ -1939,7 +1398,7 @@ mod tests {
     /// darkness is closed at the source.
     #[test]
     fn baked_canonical_now_carries_infra_serve() {
-        let baked = ciris_persist::federation::genesis::canonical_genesis_bundle()
+        let baked = crate::gone::persist::federation::genesis::canonical_genesis_bundle()
             .serve_nodes
             .as_slice();
         let Some(rec) = baked.first().cloned() else {
@@ -1960,7 +1419,7 @@ mod tests {
     /// record so it stays true regardless of what the baked seed carries.
     #[test]
     fn envelope_attested_role_is_seen_though_top_level_roles_is_empty() {
-        let baked = ciris_persist::federation::genesis::canonical_genesis_bundle()
+        let baked = crate::gone::persist::federation::genesis::canonical_genesis_bundle()
             .serve_nodes
             .as_slice();
         let Some(mut rec) = baked.first().cloned() else {
@@ -1997,7 +1456,7 @@ mod tests {
         // A bundle whose serve node scrubs to someone not in the bundle is not
         // self-verifying and must be refused.
         let holders =
-            ciris_persist::federation::genesis::effective_accord_holder_records().into_owned();
+            crate::gone::persist::federation::genesis::effective_accord_holder_records().into_owned();
         if holders.is_empty() {
             return; // no anchors compiled in this build; nothing to assert
         }
@@ -2116,7 +1575,7 @@ mod v2_tests {
         );
     }
 
-    use ciris_persist::federation::types::attestation_type;
+    use crate::gone::persist::federation::types::attestation_type;
 
     /// Build records/attestations through serde rather than enumerating every
     /// substrate field — these fixtures exist to exercise the REFUSALS, and the
@@ -2219,8 +1678,8 @@ mod v2_tests {
     }
 
     /// A successor as committed key material (v53 commitments bind keys, not ids).
-    fn ck(id: &str) -> ciris_persist::federation::trust_root::CommittedKey {
-        ciris_persist::federation::trust_root::CommittedKey {
+    fn ck(id: &str) -> crate::gone::persist::federation::trust_root::CommittedKey {
+        crate::gone::persist::federation::trust_root::CommittedKey {
             key_id: id.to_string(),
             pubkey_ed25519_base64: format!("{id}-ed"),
             pubkey_ml_dsa_65_base64: format!("{id}-mldsa"),

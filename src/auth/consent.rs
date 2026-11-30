@@ -19,14 +19,13 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::federation::envelope::paths;
-use ciris_persist::federation::types::{cohort_scope, LocalAttestationInput};
-use ciris_persist::prelude::{Engine, HybridPolicy};
+use crate::gone::persist::federation::envelope::paths;
+use crate::gone::persist::federation::types::{cohort_scope, LocalAttestationInput};
+use crate::gone::persist::prelude::{Engine, HybridPolicy};
 use serde::{Deserialize, Serialize};
 
 use super::verify::{self, VerifyError};
-use crate::attestation_crossing;
-use ciris_persist::federation::{Audience, CrossingBasis};
+use crate::gone::persist::federation::{Audience, CrossingBasis};
 
 #[derive(Clone)]
 struct ConsentState {
@@ -116,7 +115,7 @@ async fn consent(State(st): State<ConsentState>, headers: HeaderMap, body: Bytes
         // CC 2.4 (CIRISConstitution#137, CIRISServer#713): the row-type slot is
         // closed at the five primitives plus two carriers. A consent is a CLAIM
         // — it rides `scores`, and the dimension says it is a consent.
-        attestation_type: ciris_persist::federation::types::attestation_type::SCORES.to_string(),
+        attestation_type: crate::gone::persist::federation::types::attestation_type::SCORES.to_string(),
         weight: None,
         expires_at: None,
         attestation_envelope,
@@ -143,18 +142,7 @@ async fn consent(State(st): State<ConsentState>, headers: HeaderMap, body: Bytes
         // v39.0.0 — see `attestation_crossing`. The grant is the CONSENTING
         // key's claim, so that key signs it; this node does not sign it into the
         // mesh on their behalf. Without their signer the grant waits.
-        match attestation_crossing::enter_mesh_at(
-            &st.engine,
-            &attestation_id,
-            &Audience::Federation,
-            &CrossingBasis::ProducerAuthority,
-            None,
-        )
-        .await
-        {
-            Ok(o) => attestation_crossing::is_placed(&o),
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("promote: {e}")),
-        }
+        todo!("0.6: the v39 tier crossing (attestation_crossing::enter_mesh_at) is gone; port promotion to edition2 statements")
     } else {
         false
     };

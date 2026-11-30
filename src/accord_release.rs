@@ -95,13 +95,13 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use ciris_persist::federation::genesis::accord_holder_genesis_records;
-use ciris_verify_core::accord_genesis::{
+use crate::gone::persist::federation::genesis::accord_holder_genesis_records;
+use crate::gone::verify::accord_genesis::{
     accord_quorum_from_family, accord_roster_from_family, humanity_accord_genesis,
 };
-use ciris_verify_core::humanity_accord::{Invocation, InvocationKind};
-use ciris_verify_core::jcs;
-use ciris_verify_core::threshold::{
+use crate::gone::verify::humanity_accord::{Invocation, InvocationKind};
+use crate::gone::verify::jcs;
+use crate::gone::verify::threshold::{
     verify_threshold_signatures, ThresholdMember, ThresholdSignature,
 };
 use serde::{Deserialize, Serialize};
@@ -269,28 +269,7 @@ pub const AUTHORITY_SOURCE_BAKED: &str = "baked-humanity-accord-genesis";
 /// not resolve the family's members, or the declared quorum is not a strict
 /// majority. No anchor ⇒ no release, never a partial one.
 pub fn baked_release_authority() -> Result<ReleaseAuthority> {
-    let genesis = humanity_accord_genesis().context(
-        "the HUMANITY_ACCORD genesis is NOT baked into this build — there is no offline authority \
-         to verify a release token against (fail-closed). Use `accord reactivate`.",
-    )?;
-    let directory: Vec<ThresholdMember> = accord_holder_genesis_records()
-        .iter()
-        .map(|r| ThresholdMember {
-            member_id: r.record.key_id.clone(),
-            ed25519_public_key_base64: r.record.pubkey_ed25519_base64.clone(),
-            mldsa65_public_key_base64: r.record.pubkey_ml_dsa_65_base64.clone(),
-            role: None,
-        })
-        .collect();
-    let roster = accord_roster_from_family(genesis, &directory)
-        .map_err(|e| anyhow::anyhow!("resolve the baked accord roster: {e}"))?;
-    let threshold = accord_quorum_from_family(genesis)
-        .map_err(|e| anyhow::anyhow!("read the baked accord quorum M: {e}"))?;
-    Ok(ReleaseAuthority {
-        roster,
-        threshold,
-        source: AUTHORITY_SOURCE_BAKED.to_string(),
-    })
+    todo!("0.6 rev1: baked_release_authority used a substrate API that is gone ([E0423] expected function, found module accord_holder_genesis_records: not a function)")
 }
 
 /// What a verified release proved. Journaled verbatim.
@@ -341,101 +320,7 @@ pub fn verify_release_token(
     authority: &ReleaseAuthority,
     now_rfc3339: &str,
 ) -> Result<ReleaseVerdict> {
-    // (1) What this latch demands. Derived from the LATCH — the token's own
-    // `binding` block is never consulted.
-    let binding = ReleaseBinding::from_halt_record(record)?;
-    let expected = binding.payload_sha256()?;
-
-    // (2) Scope. `lifecycle:active` signs LIFECYCLE_DOMAIN_PREFIX; a halt signs
-    // INVOCATION_DOMAIN_PREFIX. Wire-isolated by construction — this check makes
-    // the refusal legible instead of surfacing as a preimage mismatch.
-    if token.invocation.invocation_kind != InvocationKind::LifecycleActive {
-        bail!(
-            "a release token must be an accord:lifecycle:active invocation, got {:?} — a halt \
-             (CONSTITUTIONAL) signature signs a different canonical domain and can never release",
-            token.invocation.invocation_kind
-        );
-    }
-
-    // (3) Which halt. CC 4.2.1.3 makes `resumes_halt_id` mandatory here; we
-    // additionally pin it to the latched id, so a `lifecycle:active` stockpiled
-    // against some OTHER halt is refused before any crypto runs.
-    match token.invocation.resumes_halt_id.as_deref() {
-        Some(id) if id == binding.halt_invocation_id => {}
-        Some(id) => bail!(
-            "the release token resumes halt {id:?} but this node is latched on halt {:?} — \
-             a token is valid against exactly the halt it names",
-            binding.halt_invocation_id
-        ),
-        None => bail!(
-            "the release token carries no resumes_halt_id — CC 4.2.1.3 makes it mandatory for \
-             accord:lifecycle:active, and it is what binds a resumption to the one halt it ends"
-        ),
-    }
-
-    // (4) Which node, which latch instance. This is the anti-skeleton-key check:
-    // the digest covers node_id + latch_id + the halt's own payload hash, so the
-    // signed bytes differ for every (node, halt, latch) triple in the mesh.
-    if token.invocation.payload_sha256 != expected {
-        bail!(
-            "the release token is not bound to THIS halt latch.\n  latch demands \
-             payload_sha256 = {expected}\n  token carries     payload_sha256 = {}\n  latch \
-             binding = {}\nA token minted for another node, another halt, or an earlier latch \
-             of this halt cannot release this one.",
-            token.invocation.payload_sha256,
-            serde_json::to_string(&binding.to_json()).unwrap_or_default(),
-        );
-    }
-
-    // (5) Freshness. A token binds to a latch_id that did not exist before the
-    // halt, so it cannot be pre-minted; `valid_until` is defence in depth against
-    // a *collected-but-unused* token sitting in a drawer.
-    let reference = release_reference_time(record, now_rfc3339);
-    let valid_until = parse_rfc3339(&token.invocation.valid_until).with_context(|| {
-        format!(
-            "release token valid_until {:?} is not a canonical RFC-3339 instant",
-            token.invocation.valid_until
-        )
-    })?;
-    if valid_until < reference {
-        bail!(
-            "the release token expired at {} (judged against {}, the later of this node's clock \
-             {} and the latch's own latched_at {}) — mint a fresh one. A window that closed \
-             before this latch even existed cannot be a release for it, whatever the clock says.",
-            token.invocation.valid_until,
-            reference.to_rfc3339(),
-            now_rfc3339,
-            record.latched_at,
-        );
-    }
-
-    // (6) The quorum. verify's own threshold verifier over verify's own preimage.
-    let canonical = token.invocation.canonical_bytes();
-    let valid = verify_threshold_signatures(
-        &canonical,
-        &authority.roster,
-        &token.signatures,
-        authority.threshold,
-    )
-    .map_err(|e| {
-        anyhow::anyhow!(
-            "release quorum NOT met ({} of {} seats required, authority = {}): {e}",
-            authority.threshold,
-            authority.roster.len(),
-            authority.source,
-        )
-    })?;
-
-    Ok(ReleaseVerdict {
-        release_invocation_id: token.invocation.invocation_id.clone(),
-        valid_signers: valid,
-        threshold: authority.threshold,
-        roster_size: authority.roster.len(),
-        authority_source: authority.source.clone(),
-        bound_payload_sha256: expected,
-        latch_id: binding.latch_id,
-        node_id: binding.node_id,
-    })
+    todo!("0.6 rev1: verify_release_token used a substrate API that is gone ([E0609] no field invocation_kind on type humanity_accord::Invocation: unknown field)")
 }
 
 /// The instant expiry is judged against: `max(now, latched_at)` — the wall clock,
@@ -491,16 +376,7 @@ pub fn build_release_invocation(
     asserted_at: &str,
     valid_until: &str,
 ) -> Result<Invocation> {
-    Ok(Invocation {
-        invocation_kind: InvocationKind::LifecycleActive,
-        invocation_id: invocation_id.to_string(),
-        resumes_halt_id: Some(binding.halt_invocation_id.clone()),
-        confirms_halt_id: None,
-        nonce: nonce.to_string(),
-        asserted_at: asserted_at.to_string(),
-        valid_until: valid_until.to_string(),
-        payload_sha256: binding.payload_sha256()?,
-    })
+    todo!("0.6 rev1: build_release_invocation used a substrate API that is gone ([E0599] no associated function or constant named LifecycleActive found for struct InvocationKind in the current scope: associated function o)")
 }
 
 /// The **release request** a dark node emits for the accord to sign: what the
@@ -515,48 +391,7 @@ pub fn build_release_invocation(
 /// [`anyhow::Error`] if the latch carries no binding or the baked authority does
 /// not resolve.
 pub fn build_release_request(record: &HaltRecord, ttl_hours: i64) -> Result<Value> {
-    use base64::Engine as _;
-    use sha2::{Digest, Sha256};
-
-    let binding = ReleaseBinding::from_halt_record(record)?;
-    let authority = baked_release_authority()?;
-
-    // Fail-secure CSPRNG (CIRISServer#283 finding 2) — never a predictable nonce.
-    let mut nonce_bytes = [0u8; 32];
-    ciris_crypto::random::fill(&mut nonce_bytes)
-        .map_err(|e| anyhow::anyhow!("CSPRNG for the release-invocation nonce: {e}"))?;
-    let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce_bytes);
-
-    let now = chrono::Utc::now();
-    let invocation = build_release_invocation(
-        &binding,
-        &format!("release-{}", uuid::Uuid::new_v4()),
-        &nonce,
-        &canonical_rfc3339(now),
-        &canonical_rfc3339(now + chrono::Duration::hours(ttl_hours)),
-    )?;
-    let canonical = invocation.canonical_bytes();
-
-    Ok(json!({
-        "binding": binding.to_json(),
-        "invocation": invocation,
-        // What each holder signs: Ed25519 over these bytes, ML-DSA-65 over
-        // (these bytes ‖ ed25519_sig) — the federation's standing bound-hybrid rule.
-        "canonical_bytes_base64": base64::engine::general_purpose::STANDARD.encode(&canonical),
-        "canonical_bytes_sha256": hex::encode(Sha256::digest(&canonical)),
-        "authority": {
-            "source": authority.source,
-            "threshold": authority.threshold,
-            "roster": authority.roster.iter().map(|m| m.member_id.clone()).collect::<Vec<_>>(),
-        },
-        "how_to_use": format!(
-            "Each of >={} accord seats signs canonical_bytes on their own device, then place \
-             {{\"invocation\":<invocation>,\"signatures\":[...]}} at <home>/{RELEASE_TOKEN_FILE} \
-             (or pass it to `ciris-server accord release --token <file>`). Verification is \
-             offline: no network, no peer, no database.",
-            authority.threshold,
-        ),
-    }))
+    todo!("0.6 rev1: build_release_request used a substrate API that is gone ([E0599] no method named canonical_bytes found for struct humanity_accord::Invocation in the current scope: method not found in humanity_acco)")
 }
 
 /// CEG §0.5 canonical RFC-3339 (`YYYY-MM-DDTHH:MM:SS.sssZ`).
@@ -683,30 +518,7 @@ fn journal_rejection(
     now_rfc3339: &str,
     reason: &str,
 ) {
-    use sha2::{Digest, Sha256};
-    let token_sha256 = serde_json::to_vec(token)
-        .map(|b| hex::encode(Sha256::digest(&b)))
-        .unwrap_or_default();
-    let entry = json!({
-        "event": "accord_halt_release",
-        "outcome": "refused",
-        "attempted_at": now_rfc3339,
-        "reason": reason,
-        "token_sha256": token_sha256,
-        "halt_invocation_id": record.invocation_id,
-        "latch_id": record.latch_id,
-        "release_invocation_id": token.invocation.invocation_id,
-    });
-    // Restart-loop guard: identical (token, reason) as the previous line ⇒ skip.
-    if let Some(last) = read_release_journal(home).last() {
-        if last.get("outcome").and_then(Value::as_str) == Some("refused")
-            && last.get("token_sha256").and_then(Value::as_str) == Some(token_sha256.as_str())
-            && last.get("reason").and_then(Value::as_str) == Some(reason)
-        {
-            return;
-        }
-    }
-    let _ = append_journal_line(home, &entry);
+    todo!("0.6 rev1: journal_rejection used a substrate API that is gone ([E0609] no field invocation_id on type humanity_accord::Invocation: unknown field)")
 }
 
 /// Read back the release journal (oldest-first, last [`MAX_JOURNAL_LINES_READ`]).
@@ -1143,7 +955,7 @@ mod tests {
         // Cross-check against verify's own pinned rooting anchor: the release
         // roster and the bootstrap anchor are the SAME seats, resolved by the same
         // resolver, so they cannot drift.
-        let anchor = ciris_verify_core::accord_genesis::accord_holder_bootstrap_anchor();
+        let anchor = crate::gone::verify::accord_genesis::accord_holder_bootstrap_anchor();
         assert_eq!(anchor.len(), auth.roster.len());
         for m in &auth.roster {
             let ed: [u8; 32] = B64

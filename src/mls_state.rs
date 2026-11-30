@@ -33,8 +33,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use ciris_edge::mls::cohort_group::{CohortKeyMaterial, CommitClaim};
-use ciris_edge::mls::{CohortGroup, ScopeStateProvider};
+use crate::gone::edge::mls::cohort_group::{CohortKeyMaterial, CommitClaim};
+use crate::gone::edge::mls::{CohortGroup, ScopeStateProvider};
 
 /// The retained-epoch window every room here opens with (the value both
 /// drives already used).
@@ -75,85 +75,12 @@ fn registry() -> &'static Mutex<Registry> {
 /// registered under `node_key_id` too, so the rooms use it rather than a
 /// second store opened beside it.
 pub async fn open_for_node(
-    engine: &ciris_persist::Engine,
+    engine: &crate::gone::persist::Engine,
     node_key_id: &str,
     wire_key_id: &str,
     path: &Path,
 ) -> Posture {
-    use ciris_edge::mls::scope_state::{open_mls_state, MlsStateUnavailable};
-    set_claims_path(node_key_id, path.with_file_name(CLAIMS_FILE));
-    // A store the embedding host registered ON PURPOSE (an operator
-    // passphrase store, edge FSD §1) is kept: opening over it would replace a
-    // durable store with an ephemeral one on a host with no hardware seed, and
-    // record a posture that skips the boot re-address (Codex, #689).
-    if let Some(p) = explicit_posture(node_key_id) {
-        tracing::info!(posture = ?p, "MLS state: keeping the store the host registered for this node");
-        return p;
-    }
-    if wire_key_id != node_key_id {
-        let found = registry()
-            .lock()
-            .ok()
-            .and_then(|r| r.get(wire_key_id).filter(|e| e.2).cloned());
-        if let Some((store, posture, _)) = found {
-            tracing::info!(
-                posture = ?posture, wire = %wire_key_id, rooms = %node_key_id,
-                "MLS state: keeping the store the host registered under the wire node"
-            );
-            register_for_node(node_key_id, store, posture.clone());
-            return posture;
-        }
-    }
-    let (store, posture) = match open_mls_state(engine, path).await {
-        Ok((store, custody)) => {
-            let custody_kind = custody.kind.as_str().to_owned();
-            let posture = Posture::Durable {
-                path: path.display().to_string(),
-                custody: custody_kind.clone(),
-            };
-            tracing::info!(
-                path = %path.display(),
-                custody = %custody_kind,
-                descriptor = %custody.descriptor,
-                "MLS state DURABLE — every room's group state is sealed on disk under persist's \
-                 content master; rooms survive a restart (CIRISServer#630)"
-            );
-            (store, posture)
-        }
-        Err(MlsStateUnavailable::HardwareCustodyUnavailable(detail)) => {
-            tracing::warn!(
-                detail = %detail,
-                "MLS state EPHEMERAL — this host has no hardware-sealed seed to root the store in, \
-                 so room state lives in memory: a restart loses every group, and this device \
-                 rejoins its rooms by publishing a fresh KeyPackage (tracked: CIRISServer#630)"
-            );
-            (
-                ScopeStateProvider::ephemeral(),
-                Posture::Ephemeral {
-                    reason: format!("hardware custody unavailable: {detail}"),
-                },
-            )
-        }
-        Err(e) => {
-            tracing::error!(
-                path = %path.display(),
-                error = %e,
-                "MLS state store EXISTS and will NOT open (wrong key, tampered rows or a backend \
-                 fault) — running with EPHEMERAL room state rather than overwrite it. Inspect \
-                 the store before deleting anything (tracked: CIRISServer#630)"
-            );
-            (
-                ScopeStateProvider::ephemeral(),
-                Posture::Ephemeral {
-                    reason: format!("store refused to open: {e}"),
-                },
-            )
-        }
-    };
-    if let Ok(mut r) = registry().lock() {
-        r.insert(node_key_id.to_owned(), (store, posture.clone(), false));
-    }
-    posture
+    todo!("0.6 rev1: open_for_node used a substrate API that is gone ([E0423] expected function, found module open_mls_state: not a function)")
 }
 
 fn explicit_posture(node_key_id: &str) -> Option<Posture> {
@@ -289,10 +216,7 @@ pub fn forget_claim(node_key_id: &str, room: &str) {
 /// the room held and retries, rather than dropping it in memory and letting
 /// the next reload restore it.
 pub async fn forget(store: &ScopeStateProvider, room: &str) -> Result<(), String> {
-    store
-        .forget_room(room)
-        .await
-        .map_err(|e| format!("delete the dropped room {room}'s durable MLS state: {e}"))
+    todo!("0.6 rev1: forget used a substrate API that is gone ([E0599] no method named forget_room found for reference &ScopeStateProvider in the current scope: method not found in &ScopeStateProvider)")
 }
 
 /// Register `store` for `node_key_id` directly: an operator-passphrase store
@@ -307,22 +231,7 @@ pub fn register_for_node(node_key_id: &str, store: ScopeStateProvider, posture: 
 /// This node's store. A node that registered none gets its own ephemeral one,
 /// created on first use and kept for the process's life.
 pub fn store_for(node_key_id: &str) -> ScopeStateProvider {
-    let mut r = match registry().lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    r.entry(node_key_id.to_owned())
-        .or_insert_with(|| {
-            (
-                ScopeStateProvider::ephemeral(),
-                Posture::Ephemeral {
-                    reason: "no store opened for this node (in-process)".to_owned(),
-                },
-                false,
-            )
-        })
-        .0
-        .clone()
+    todo!("0.6 rev1: store_for used a substrate API that is gone ([E0599] no associated function or constant named ephemeral found for struct ScopeStateProvider in the current scope: associated function or )")
 }
 
 /// This node's posture, when a store has been opened or created for it.
@@ -344,29 +253,14 @@ pub fn posture_for(node_key_id: &str) -> Option<Posture> {
 /// reading of the N=6/250 run that never formed, 0.5.254). Every chat room
 /// group is now taken from, or handed to, this one registry, which the Edge's
 /// calls read too ([`CohortGroup`] clones share one state).
-pub fn groups_for(node_key_id: &str) -> std::sync::Arc<ciris_edge::mls::CohortGroups> {
-    type Groups = HashMap<String, std::sync::Arc<ciris_edge::mls::CohortGroups>>;
-    static G: OnceLock<Mutex<Groups>> = OnceLock::new();
-    let mut g = match G.get_or_init(|| Mutex::new(HashMap::new())).lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    std::sync::Arc::clone(g.entry(node_key_id.to_owned()).or_insert_with(|| {
-        std::sync::Arc::new(ciris_edge::mls::CohortGroups::with_retention(
-            store_for(node_key_id),
-            node_key_id.to_owned(),
-            RETAINED_EPOCHS,
-        ))
-    }))
+pub fn groups_for(node_key_id: &str) -> std::sync::Arc<crate::gone::edge::mls::CohortGroups> {
+    todo!("0.6 rev1: groups_for used a substrate API that is gone ([E0599] no associated function or constant named with_retention found for struct CohortGroups in the current scope: associated function or c)")
 }
 
 /// `room`'s live group from the node's registry, reloading it from the store
 /// if no handle is live: [`load`] through [`groups_for`].
 pub async fn load_shared(node_key_id: &str, room: &str) -> Result<Option<CohortGroup>, String> {
-    groups_for(node_key_id)
-        .open_existing(room)
-        .await
-        .map_err(|e| format!("reload the MLS group for {room}: {e}"))
+    todo!("0.6 rev1: load_shared used a substrate API that is gone ([E0599] no method named open_existing found for struct Arc<CohortGroups> in the current scope: method not found in Arc<CohortGroups>)")
 }
 
 /// Hand a group the chat driver just created or joined (and so persisted) to
@@ -378,27 +272,18 @@ pub async fn share(
     room: &str,
     fresh: CohortGroup,
 ) -> Result<CohortGroup, String> {
-    drop(fresh);
-    let groups = groups_for(node_key_id);
-    groups.evict(room).await;
-    groups
-        .open_existing(room)
-        .await
-        .map_err(|e| format!("reopen the MLS group for {room}: {e}"))?
-        .ok_or_else(|| format!("the MLS group for {room} was not persisted"))
+    todo!("0.6 rev1: share used a substrate API that is gone ([E0599] no method named evict found for struct Arc<CohortGroups> in the current scope: method not found in Arc<CohortGroups>)")
 }
 
 /// Drop the registry's live handle for `room` (its stored state was forgotten).
 pub async fn evict(node_key_id: &str, room: &str) {
-    groups_for(node_key_id).evict(room).await;
+    todo!("0.6 rev1: evict used a substrate API that is gone ([E0599] no method named evict found for struct Arc<CohortGroups> in the current scope: method not found in Arc<CohortGroups>)")
 }
 
 /// Reload `room`'s group from the store, if this node persisted one — the
 /// restart path. `Ok(None)`: this node never had the room (or runs ephemeral).
 pub async fn load(store: &ScopeStateProvider, room: &str) -> Result<Option<CohortGroup>, String> {
-    CohortGroup::load(store.clone(), room, RETAINED_EPOCHS)
-        .await
-        .map_err(|e| format!("reload the MLS group for {room}: {e}"))
+    todo!("0.6 rev1: load used a substrate API that is gone ([E0599] no associated function or constant named load found for struct mls::CohortGroup in the current scope: associated function or constan)")
 }
 
 /// Keep a published KeyPackage's private material across a restart, so the
@@ -413,12 +298,7 @@ pub async fn stash_pending(
     room: &str,
     material: &CohortKeyMaterial,
 ) -> Result<(), String> {
-    let bytes = ciris_edge::mls::key_material_to_bytes(material)
-        .map_err(|e| format!("encode the pending-join material for {room}: {e}"))?;
-    store
-        .pending_join_put(room, &bytes)
-        .await
-        .map_err(|e| format!("stash the pending-join material for {room}: {e}"))
+    todo!("0.6 rev1: stash_pending used a substrate API that is gone ([E0061] this function takes 0 arguments but 1 argument was supplied)")
 }
 
 /// The stashed material for `room`, if a KeyPackage was published and no
@@ -427,30 +307,13 @@ pub async fn restore_pending(
     store: &ScopeStateProvider,
     room: &str,
 ) -> Result<Option<CohortKeyMaterial>, String> {
-    // A backend fault is an ERROR, not an empty slot (Codex, #689): read as
-    // absent, the caller would mint and publish replacement material, and a
-    // creator that already consumed the original KeyPackage would hold a
-    // Welcome this device can never open.
-    let bytes = store
-        .pending_join_get(room)
-        .await
-        .map_err(|e| format!("read the pending-join material for {room}: {e}"))?;
-    Ok(bytes.and_then(|b| match ciris_edge::mls::key_material_from_bytes(&b) {
-        Ok(m) => Some(m),
-        // Undecodable bytes do not become readable on a retry.
-        Err(e) => {
-            tracing::warn!(%room, error = %e, "stashed pending-join material is undecodable — minting a fresh KeyPackage");
-            None
-        }
-    }))
+    todo!("0.6 rev1: restore_pending used a substrate API that is gone ([E0599] no method named pending_join_get found for reference &ScopeStateProvider in the current scope: method not found in &ScopeStateProvid)")
 }
 
 /// The room's state now supersedes the pending material (edge's
 /// `CohortGroups::join` does the same).
 pub async fn clear_pending(store: &ScopeStateProvider, room: &str) {
-    if let Err(e) = store.pending_join_delete(room).await {
-        tracing::debug!(%room, error = %e, "pending-join material not cleared after the join");
-    }
+    todo!("0.6 rev1: clear_pending used a substrate API that is gone ([E0599] no method named pending_join_delete found for reference &ScopeStateProvider in the current scope: method not found in &ScopeStatePro)")
 }
 
 #[cfg(test)]
@@ -462,22 +325,22 @@ mod tests {
     /// open of the same file, which is exactly what a durable node does.
     fn disk_store(path: &Path) -> ScopeStateProvider {
         ScopeStateProvider::new(Arc::new(
-            ciris_persist::encrypted_kv::XChaChaKvStore::open(path, b"mls-state-test-passphrase")
+            crate::gone::persist::encrypted_kv::XChaChaKvStore::open(path, b"mls-state-test-passphrase")
                 .expect("open the on-disk sealed store"),
         ))
     }
 
     /// An in-memory engine for `open_for_node`, which reads persist's content
     /// master to open the store (persist v50 #920).
-    async fn test_engine() -> ciris_persist::Engine {
+    async fn test_engine() -> crate::gone::persist::Engine {
         let key = ed25519_dalek::SigningKey::from_bytes(&[0x51; 32]);
-        let signer = std::sync::Arc::new(ciris_persist::prelude::LocalSigner::from_parts(
+        let signer = std::sync::Arc::new(crate::gone::persist::prelude::LocalSigner::from_parts(
             key,
             "mls-state-unit".to_string(),
             None,
             None,
         ));
-        ciris_persist::Engine::with_signer(signer, "sqlite::memory:")
+        crate::gone::persist::Engine::with_signer(signer, "sqlite::memory:")
             .await
             .expect("in-memory engine")
     }
@@ -520,7 +383,7 @@ mod tests {
             .expect("held");
         let before = call.epoch().await;
         let (_m, kp) =
-            ciris_edge::mls::cohort_group::mint_cohort_key_material("node-b").expect("mint");
+            crate::gone::edge::mls::cohort_group::mint_cohort_key_material("node-b").expect("mint");
         let _commit = chat.add_member("node-b", kp).await.expect("add node-b");
         assert!(
             call.epoch().await > before,
@@ -551,7 +414,7 @@ mod tests {
             // map (only commits do), so a creator alone in its room reloads
             // with no recorded instant — see `reloaded_claim`'s fallback.
             let (_m, kp) =
-                ciris_edge::mls::cohort_group::mint_cohort_key_material("node-b").expect("mint");
+                crate::gone::edge::mls::cohort_group::mint_cohort_key_material("node-b").expect("mint");
             let _commit = group.add_member("node-b", kp).await.expect("add node-b");
             (group.epoch().await, group.member_key_ids().await)
         };
@@ -586,7 +449,7 @@ mod tests {
         {
             let store = disk_store(&path);
             let (material, _kp) =
-                ciris_edge::mls::cohort_group::mint_cohort_key_material("node-b").expect("mint");
+                crate::gone::edge::mls::cohort_group::mint_cohort_key_material("node-b").expect("mint");
             stash_pending(&store, room, &material).await.expect("stash");
         }
         let store = disk_store(&path);

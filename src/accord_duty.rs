@@ -61,15 +61,15 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::federation::admission::{
+use crate::gone::persist::federation::admission::{
     DELEGATION_VALID_UNTIL_FIELD, MAX_MODERATION_DELEGATION_DEPTH,
 };
-use ciris_persist::federation::envelope::paths;
-use ciris_persist::federation::trust_root::TRUST_CONFERS_DIMENSION;
-use ciris_persist::federation::types::{attestation_type, cohort_scope, Attestation, ScrubSig};
-use ciris_persist::federation::SignedAttestation;
-use ciris_persist::prelude::Engine;
-use ciris_persist::verify::canonical::ceg_produce_canonicalize;
+use crate::gone::persist::federation::envelope::paths;
+use crate::gone::persist::federation::trust_root::TRUST_CONFERS_DIMENSION;
+use crate::gone::persist::federation::types::{attestation_type, cohort_scope, Attestation, ScrubSig};
+use crate::gone::persist::federation::SignedAttestation;
+use crate::gone::persist::prelude::Engine;
+use crate::gone::persist::verify::canonical::ceg_produce_canonicalize;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -95,7 +95,7 @@ use sha2::{Digest, Sha256};
 /// (they now compare the substrate against itself, which is cheap and still
 /// catches a future re-hand-rolling), and drops the source-grep that stood in for
 /// this import.
-pub const CONFERRABLE_DUTIES: &[&str] = ciris_persist::federation::admission::DELEGATED_DUTY_SCOPES;
+pub const CONFERRABLE_DUTIES: &[&str] = crate::gone::persist::federation::admission::DELEGATED_DUTY_SCOPES;
 
 /// How long a conferral runs. CC 2.4 refuses a perpetual duty edge and caps the
 /// term at a year from its signed start; a day under the cap keeps the end inside
@@ -247,7 +247,7 @@ async fn sign_as_holder(
     holder: &HolderRef,
     canonical: &[u8],
 ) -> Result<(String, String, String), Response> {
-    use ciris_verify_core::self_at_login::SelfSigner as _;
+    use crate::gone::verify::self_at_login::SelfSigner as _;
     let pk: crate::accord_provision::ProvisionPkcs11 =
         serde_json::from_value(holder.pkcs11.clone()).unwrap_or_default();
     let identity = crate::accord_provision::open_holder_identity(
@@ -607,7 +607,7 @@ pub async fn test_support_build_partial(
     duties: &[String],
     sub_delegation: bool,
     depth: Option<u32>,
-    holders: &[&ciris_persist::federation::operational::test_support::Identity],
+    holders: &[&crate::gone::persist::federation::operational::test_support::Identity],
 ) -> Attestation {
     assert!(!holders.is_empty(), "a conferral needs at least one scrub");
 

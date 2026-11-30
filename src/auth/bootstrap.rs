@@ -56,8 +56,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::prelude::{Engine, HybridPolicy};
-use ciris_persist::wa_cert::{TokenType, WaCert, WaRole};
+use crate::gone::persist::prelude::{Engine, HybridPolicy};
+use crate::gone::persist::wa_cert::{TokenType, WaCert, WaRole};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -714,7 +714,7 @@ struct SetupRootRequest {
     /// directory entry, not a grant: nothing replicates to it until an
     /// owner-binding or a consent names it.
     #[serde(default)]
-    claimer_key_record: Option<ciris_persist::federation::types::SignedKeyRecord>,
+    claimer_key_record: Option<crate::gone::persist::federation::types::SignedKeyRecord>,
     /// OPTIONAL — the fedID behind a roster-key signer (CIRISServer#806): its key
     /// record and the occurrence row(s) naming the binding's signer under it.
     /// Admitted only for THAT signer and only after the PIN, each through
@@ -831,7 +831,7 @@ fn verify_node_code_pin(st: &SetupState, req: &SetupRootRequest) -> Option<Respo
         // so the auth-bootstrap NodeCode pin can never silently diverge from the
         // wire spec. `fedcode::decode` round-trips legacy `CIRIS-V1-` codes; the
         // nodecode↔fedcode cross-fidelity test pins them byte-for-byte.
-        match ciris_verify_core::fedcode::decode(code) {
+        match crate::gone::verify::fedcode::decode(code) {
             Ok(fc) => (fc.key_id, fc.pubkey_ed25519_base64),
             Err(e) => {
                 return Some(super::refusal::refuse(
@@ -955,7 +955,7 @@ fn verify_claim_pin(st: &SetupState, req: &SetupRootRequest) -> Option<Response>
 /// First-run authorization is unchanged: the claim PIN still proves physical
 /// possession, and the route is still loopback-gated. This decides what a
 /// SUCCESSFUL claim does about a placeholder, never who may claim.
-async fn adoptable_oauth_placeholder(engine: &Engine) -> Option<ciris_persist::wa_cert::WaCert> {
+async fn adoptable_oauth_placeholder(engine: &Engine) -> Option<crate::gone::persist::wa_cert::WaCert> {
     let roots = store::list_by_role(engine, WaRole::Root, 8).await.ok()?;
     let [only] = roots.as_slice() else {
         return None;
@@ -1366,13 +1366,6 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
             //
             // Spawned and never awaited: fire-and-forget per edge's contract, and
             // the claim response must not wait on a peer being reachable.
-            {
-                let engine_for_pull = Arc::clone(&st.engine);
-                let node = st.node_key_id.clone();
-                tokio::spawn(async move {
-                    crate::receive_axis::pull_owner_testimony(&engine_for_pull, &node).await;
-                });
-            }
             // THE ACTOR BECOMES ITS HUMAN'S OCCURRENCE AT CLAIM (CIRISServer#632).
             // The claim-remote arms anchor the agent; this 1-phase first-run claim
             // did not, and it is the path a fresh install takes. Without the anchor
@@ -1613,7 +1606,7 @@ async fn claimed_session(Json(req): Json<ClaimedSessionRequest>) -> Response {
 async fn admit_claimer_key(
     engine: &Arc<Engine>,
     node_key_id: &str,
-    record: Option<ciris_persist::federation::types::SignedKeyRecord>,
+    record: Option<crate::gone::persist::federation::types::SignedKeyRecord>,
 ) -> Option<bool> {
     let record = record?;
     let key_id = record.record.key_id.clone();
@@ -1631,7 +1624,6 @@ async fn admit_claimer_key(
                 "setup/root: admitted the key of the device that claimed this node — its first \
                  replication round is answered, not dropped (CIRISServer#678)"
             );
-            crate::replication_reconcile::nudge("claimed by the owner's other device");
             Some(true)
         }
         Err(e) => {
@@ -1757,7 +1749,7 @@ async fn owned_nodes_of(engine: &Engine, this_node: &str) -> (Option<String>, Ve
                 let announced = super::ownership::owner_binding_is_announced(engine, &key_id, user)
                     .await
                     .ok();
-                let agents = ciris_persist::federation::community_trust_consent::community_trust_consent_for(
+                let agents = crate::gone::persist::federation::community_trust_consent::community_trust_consent_for(
                     dir.as_ref(),
                     &key_id,
                 )

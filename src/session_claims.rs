@@ -145,13 +145,13 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::federation::admission::{envelope_dimension, nodes_stewarded_by, owner_of};
-use ciris_persist::federation::envelope::paths;
-use ciris_persist::federation::session_claim::{
+use crate::gone::persist::federation::admission::{envelope_dimension, nodes_stewarded_by, owner_of};
+use crate::gone::persist::federation::envelope::paths;
+use crate::gone::persist::federation::session_claim::{
     claim_from_envelope, handler_for, SessionClaim, SESSION_CLAIM_DIMENSION,
 };
-use ciris_persist::federation::types::{attestation_type, cohort_scope};
-use ciris_persist::prelude::{Engine, LocalSigner};
+use crate::gone::persist::federation::types::{attestation_type, cohort_scope};
+use crate::gone::persist::prelude::{Engine, LocalSigner};
 
 // ─── The horizons ───────────────────────────────────────────────────────────
 
@@ -213,9 +213,7 @@ pub fn rewrap_session(occurrence_key_id: &str) -> String {
 /// room" (`ciris_edge::self_room::room`). Never re-derived here.
 #[must_use]
 pub fn self_community(owner_key_id: &str) -> String {
-    ciris_edge::self_room::room(owner_key_id)
-        .content_group_id()
-        .to_owned()
+    todo!("0.6 rev1: self_community used a substrate API that is gone ([E0061] this function takes 0 arguments but 1 argument was supplied)")
 }
 
 // The three signed members of a claim (CC 2.1 / CC 3.1.3.1). Persist exports
@@ -555,7 +553,7 @@ pub fn renewal_lease(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
     let cap = claimed_at
-        + chrono::Duration::seconds(ciris_persist::federation::admission::SESSION_LEASE_MAX_SECS);
+        + chrono::Duration::seconds(crate::gone::persist::federation::admission::SESSION_LEASE_MAX_SECS);
     let wanted = now + ttl();
     (wanted <= cap).then_some(wanted)
 }
@@ -1153,7 +1151,7 @@ mod tests {
     fn a_written_claim_is_one_persist_can_read() {
         let (claimed_at, valid_until) = lease_for(None, at(NOW));
         let env = claim_envelope("c1", SELF_ROOM_MEMBERSHIP_SESSION, claimed_at, valid_until);
-        ciris_persist::federation::admission::check_session_lease_bound(
+        crate::gone::persist::federation::admission::check_session_lease_bound(
             SESSION_CLAIM_DIMENSION,
             &env,
         )
@@ -1162,7 +1160,7 @@ mod tests {
         let mut bare = env.clone();
         bare.as_object_mut().expect("object").remove(VALID_UNTIL);
         assert!(
-            ciris_persist::federation::admission::check_session_lease_bound(
+            crate::gone::persist::federation::admission::check_session_lease_bound(
                 SESSION_CLAIM_DIMENSION,
                 &bare,
             )
@@ -1191,7 +1189,7 @@ mod tests {
             let (c, v) = lease_for(Some(original), now);
             assert_eq!(c, original, "renewal {hours} keeps claimed_at");
             assert_eq!(v, now + ttl(), "renewal {hours} leases a full TTL from now");
-            ciris_persist::federation::admission::check_session_lease_bound(
+            crate::gone::persist::federation::admission::check_session_lease_bound(
                 SESSION_CLAIM_DIMENSION,
                 &claim_envelope("c1", "s", c, v),
             )
@@ -1200,7 +1198,7 @@ mod tests {
         // The last renewal the cap allows: exactly at the bound.
         let cap = original
             + chrono::Duration::seconds(
-                ciris_persist::federation::admission::SESSION_LEASE_MAX_SECS,
+                crate::gone::persist::federation::admission::SESSION_LEASE_MAX_SECS,
             );
         let last = cap - ttl();
         assert_eq!(lease_for(Some(original), last), (original, cap));

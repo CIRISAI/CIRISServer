@@ -46,7 +46,7 @@
 
 use std::sync::Arc;
 
-use ciris_persist::prelude::{Engine, LocalSigner};
+use crate::gone::persist::prelude::{Engine, LocalSigner};
 
 /// Why a capsule request was refused. Typed so a caller can tell "you are not
 /// the owner" from "you are acting FOR the owner" — different remedies, and
@@ -134,7 +134,7 @@ impl std::fmt::Display for CapsuleRefusal {
 pub struct OwnerSignerCapsule {
     signer: Arc<LocalSigner>,
     /// The SAME identity as `signer`, in edge's type — see the type docs.
-    edge_signer: Arc<ciris_edge::identity::LocalSigner>,
+    edge_signer: Arc<crate::gone::edge::identity::LocalSigner>,
 }
 
 /// One hybrid signature over caller-supplied canonical bytes.
@@ -162,7 +162,7 @@ impl OwnerSignerCapsule {
     /// Use it where edge needs the AUTHOR: `chat::chat_message_attestation`, and
     /// the `actor` half of `attestation_bind::Signers`. Everywhere else, prefer
     /// [`Self::sign_hybrid`], which keeps the bytes under the caller's control.
-    pub(crate) fn edge_signer(&self) -> &Arc<ciris_edge::identity::LocalSigner> {
+    pub(crate) fn edge_signer(&self) -> &Arc<crate::gone::edge::identity::LocalSigner> {
         &self.edge_signer
     }
 
@@ -189,17 +189,8 @@ impl OwnerSignerCapsule {
     /// Propagates the signer's own failure (sealed seed unavailable, PQC half
     /// missing).
     pub async fn sign_hybrid(&self, canonical: &[u8]) -> Result<HybridSignature, String> {
-        let sig = self
-            .signer
-            .sign_hybrid(canonical)
-            .await
-            .map_err(|e| format!("owner fed-ID hybrid sign: {e}"))?;
-        Ok(HybridSignature {
-            key_id: self.signer.key_id().to_owned(),
-            classical_signature: sig.classical.signature.clone(),
-            pqc_signature: sig.pqc.signature.clone(),
-        })
-    }
+    todo!("0.6 rev1: sign_hybrid used a substrate API that is gone ([E0599] no method named sign_hybrid found for struct Arc<ciris_persist::prelude::LocalSigner> in the current scope: method not found in Arc<)")
+}
 }
 
 /// Acquire the capsule for a bearer token, or say precisely why not.
@@ -305,7 +296,7 @@ pub async fn for_owned_node(
     engine: &Arc<Engine>,
     node_key_id: &str,
 ) -> Result<OwnerSignerCapsule, CapsuleRefusal> {
-    let owner = match ciris_persist::federation::admission::owner_of(
+    let owner = match crate::gone::persist::federation::admission::owner_of(
         engine.federation_directory().as_ref(),
         node_key_id,
     )
@@ -340,7 +331,7 @@ pub async fn for_owned_node_in(
     node_key_id: &str,
     seed_dir: std::path::PathBuf,
 ) -> Result<OwnerSignerCapsule, CapsuleRefusal> {
-    let owner = match ciris_persist::federation::admission::owner_of(
+    let owner = match crate::gone::persist::federation::admission::owner_of(
         engine.federation_directory().as_ref(),
         node_key_id,
     )

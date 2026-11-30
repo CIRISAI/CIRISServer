@@ -146,13 +146,13 @@
 
 use chrono::{DateTime, Utc};
 use ciris_keyring::{HardwareType, PlatformAttestation};
-use ciris_persist::federation::hardware_attestation::{
+use crate::gone::persist::federation::hardware_attestation::{
     AttestationEvidence, HardwareAttestationPolicy,
 };
-use ciris_persist::federation::types::{KeyRecord, SignedKeyRecord};
-use ciris_persist::federation::Error as FederationError;
-use ciris_persist::prelude::Engine;
-use ciris_verify_core::accord_custody_attestation::verify_yubikey_piv_attestation;
+use crate::gone::persist::federation::types::{KeyRecord, SignedKeyRecord};
+use crate::gone::persist::federation::Error as FederationError;
+use crate::gone::persist::prelude::Engine;
+use crate::gone::verify::accord_custody_attestation::verify_yubikey_piv_attestation;
 
 use crate::accord::YUBICO_ATTESTATION_ROOT_1_DER;
 
@@ -259,179 +259,7 @@ pub fn admit_hardware_class_against_root(
     now: DateTime<Utc>,
     ese_root_der: &[u8],
 ) -> Result<AdmittedHardwareClass, FederationError> {
-    // No evidence ⇒ no hardware-class claim ⇒ software-class. Note we treat an
-    // explicit JSON `null` the same as absent: both are "claims nothing". (A
-    // *null* on an accord_holder row is still refused — by persist, whose gate
-    // REQUIRES the evidence for that identity type. We do not need to duplicate
-    // that rule here, and duplicating it would be the parallel checker we are
-    // avoiding.)
-    let Some(evidence_value) = record
-        .attestation_evidence
-        .as_ref()
-        .filter(|v| !v.is_null())
-    else {
-        return Ok(AdmittedHardwareClass::SoftwareUnattested);
-    };
-
-    // ── Layer A: the substrate policy. persist authors it; we only apply it. ──
-    let policy = server_policy();
-    // persist v49.0.0 (#915): the policy also takes the record's own Ed25519
-    // key, the key an Android generation-custody chain must attest. Decoded by
-    // persist's helper, never re-implemented here.
-    policy.check(
-        &record.key_id,
-        ciris_persist::federation::hardware_attestation::record_ed25519(record).as_deref(),
-        Some(evidence_value),
-        now,
-    )?;
-
-    // The body deserialized cleanly inside `check` (it would have errored
-    // otherwise); re-read it here to get the verified variant for Layer B and for
-    // the returned verdict. Cloning the Value is fine — key records are small and
-    // this runs once per admission, never on a hot path.
-    let evidence: AttestationEvidence =
-        serde_json::from_value(evidence_value.clone()).map_err(|e| {
-            FederationError::InvalidArgument(format!(
-                "attestation_evidence for {} is malformed: {e}",
-                record.key_id
-            ))
-        })?;
-
-    // ── Layer B: the cryptographic binding persist defers to the consumer. ──
-    // persist v22.0.1 (CIRISPersist#545) made the evidence an explicit two-arm
-    // enum, so the software test marker is representable by construction instead
-    // of being a shape the parser could not express. Match it honestly:
-    //
-    //  * `Hardware`         → there IS a platform attestation; verify the chain
-    //                         and the key binding, and report the proven class.
-    //  * `SoftwareOnlyTest` → there is NO platform attestation to bind. Layer A
-    //                         (persist's policy) has already refused this arm
-    //                         unless a live test anchor is armed, so reaching
-    //                         here means the marker is legitimately admitted —
-    //                         but it is SOFTWARE, and Layer B must never invent a
-    //                         hardware class for it. `SoftwareUnattested` is the
-    //                         truthful verdict, and it is what every downstream
-    //                         hardware-class gate already fails closed against.
-    //  * `GenerationCustody` → attestation-at-GENERATION (persist v23.1.0 /
-    //                         CIRISPersist#554). THIS is where the chain walk
-    //                         belongs — see below.
-    let class = match &evidence {
-        AttestationEvidence::Hardware(hw) => {
-            verify_class_binding(record, &hw.platform_attestation, ese_root_der)?
-        }
-        // The real YubiKey PIV custody attestation the accord ceremony produces.
-        // The device attests once, at key generation, so there is no nonce and
-        // nothing to age — a ceremony run in June is still the custody proof in
-        // December.
-        //
-        // Persist verifies the contract identity, the holder binding, the tier
-        // allowlist and the sha256 certificate commitments, and DELIBERATELY
-        // defers four things to us, saying so in
-        // `HardwareAttestationPolicy::check_generation_custody`: the holder's
-        // hybrid signature over the envelope, the `9c → f9 → pinned Yubico root`
-        // path, that the attested key IS the holder's federation Ed25519, and the
-        // FIPS / touch-policy floor. It defers them because it holds neither the
-        // directory-resolved holder pubkeys nor a pinned root — "verify provides
-        // the verification, not the trust root" — and it refused to fake the
-        // depth. This node holds BOTH, so the deferral lands exactly here.
-        //
-        // The holder member is built from the RECORD's own pubkeys — the key
-        // being admitted — NOT from the pubkey inside the envelope. That is the
-        // whole point: checking the envelope against itself would prove internal
-        // consistency, not that this custody object belongs to this key. A real
-        // YubiKey attestation lifted onto someone else's record fails here.
-        AttestationEvidence::GenerationCustody(att) => {
-            let obj: ciris_verify_core::ceg_outbox::SignedCegObject =
-                serde_json::to_value(att.as_ref())
-                    .and_then(serde_json::from_value)
-                    .map_err(|e| {
-                        FederationError::InvalidArgument(format!(
-                            "hardware_class claim for {} REFUSED (CC 4.2.2.1): its \
-                             GenerationCustody evidence is not a well-formed signed CEG object: {e}",
-                            record.key_id
-                        ))
-                    })?;
-            let holder_member = ciris_verify_core::threshold::ThresholdMember {
-                member_id: record.key_id.clone(),
-                ed25519_public_key_base64: record.pubkey_ed25519_base64.clone(),
-                mldsa65_public_key_base64: record.pubkey_ml_dsa_65_base64.clone(),
-                role: None,
-            };
-            let verdict =
-                ciris_verify_core::accord_custody_attestation::verify_accord_custody_attestation(
-                    &obj,
-                    &holder_member,
-                    ese_root_der,
-                )
-                .map_err(|e| {
-                    FederationError::InvalidArgument(format!(
-                        "hardware_class claim for {} REFUSED (CC 4.2.2.1): its YubiKey PIV custody \
-                         attestation does not verify against the pinned Yubico Attestation Root 1, \
-                         does not meet the FIPS + touch-always floor, or is not bound to this \
-                         key: {e:?}",
-                        record.key_id
-                    ))
-                })?;
-            tracing::info!(
-                key_id = %record.key_id,
-                custody_tier = %verdict.custody_tier,
-                "CC 4.2.2.1: attestation-at-generation custody VERIFIED — PIV chain walked to the \
-                 pinned Yubico Attestation Root 1 and bound to this record's Ed25519 key"
-            );
-            HardwareType::ExternalSecureElement
-        }
-        // persist v49.0.0 (CIRISPersist#915, CIRISServer#339) — Android custody
-        // attested at key GENERATION. Layer A (`policy.check` above) already
-        // walked the Android Key Attestation chain to a Google anchor from
-        // verify's baked set and proved the attested key IS this record's
-        // Ed25519 (anti-lift). The class is persist's MEASUREMENT of that chain
-        // (`check_structure` returns it), read here rather than re-derived: a
-        // second walker would be the parallel checker this module refuses to be.
-        // A software-level chain claims no hardware class, so it reports as
-        // `SoftwareUnattested`, never as a class the device does not have.
-        AttestationEvidence::AndroidGenerationCustody(_) => {
-            let measured = server_policy()
-                .check_structure(
-                    &record.key_id,
-                    ciris_persist::federation::hardware_attestation::record_ed25519(record)
-                        .as_deref(),
-                    Some(evidence_value),
-                )?
-                .unwrap_or(HardwareType::SoftwareOnly);
-            if matches!(measured, HardwareType::SoftwareOnly) {
-                tracing::info!(
-                    key_id = %record.key_id,
-                    "Android generation-custody chain verified at SOFTWARE security level — \
-                     reporting SoftwareUnattested, not a hardware class"
-                );
-                return Ok(AdmittedHardwareClass::SoftwareUnattested);
-            }
-            tracing::info!(
-                key_id = %record.key_id,
-                hardware_class = ?measured,
-                "CC 4.2.2.1: Android generation custody VERIFIED by persist — chain walked to a \
-                 Google anchor and bound to this record's Ed25519 key"
-            );
-            measured
-        }
-        AttestationEvidence::SoftwareOnlyTest(_) => {
-            tracing::warn!(
-                key_id = %record.key_id,
-                identity_type = %record.identity_type,
-                "SoftwareOnly_TEST custody marker admitted (test anchor armed) — reporting                  SoftwareUnattested, NOT a hardware class. This MUST NOT appear in production."
-            );
-            return Ok(AdmittedHardwareClass::SoftwareUnattested);
-        }
-    };
-
-    tracing::info!(
-        key_id = %record.key_id,
-        identity_type = %record.identity_type,
-        hardware_class = ?class,
-        "CC 4.2.2.1: hardware-class claim ADMITTED — attestation chain verified to a \
-         pinned root and bound to this record's Ed25519 key"
-    );
-    Ok(AdmittedHardwareClass::Attested(class))
+    todo!("0.6 rev1: admit_hardware_class_against_root used a substrate API that is gone ([E0061] this function takes 0 arguments but 3 arguments were supplied)")
 }
 
 /// Layer B — prove the attestation is (a) issued by real hardware (its chain

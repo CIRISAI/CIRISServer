@@ -29,7 +29,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 
 use crate::attestation_reads::AllAttestations as _;
 use serde::{Deserialize, Serialize};
@@ -107,7 +107,7 @@ pub async fn released_by(
 /// # Errors
 /// A directory read failed.
 pub async fn released_by_keys(
-    dir: &dyn ciris_persist::federation::FederationDirectory,
+    dir: &dyn crate::gone::persist::federation::FederationDirectory,
     mine: &[String],
 ) -> anyhow::Result<Option<Released>> {
     // WHOSE release counts: the node's owner, never a former one (CC 3.2, the
@@ -128,7 +128,7 @@ pub async fn released_by_keys(
     // was asked, so a node now owned by B was wiped by A's old revocations.
     let mut live: Vec<String> = Vec::new();
     for key in mine {
-        match ciris_persist::federation::admission::owner_of(dir, key).await {
+        match crate::gone::persist::federation::admission::owner_of(dir, key).await {
             Ok(Some(o)) => {
                 if !live.contains(&o) {
                     live.push(o);
@@ -144,7 +144,7 @@ pub async fn released_by_keys(
         }
     }
     let attesters: Vec<String> = if live.is_empty() {
-        let mut latest: Option<ciris_persist::federation::types::Attestation> = None;
+        let mut latest: Option<crate::gone::persist::federation::types::Attestation> = None;
         for key in mine {
             let rows = dir
                 .attestations_to_all(key)
@@ -152,7 +152,7 @@ pub async fn released_by_keys(
                 .map_err(|e| anyhow::anyhow!("attestations_to_all({key}): {e}"))?;
             for r in rows.into_iter().filter(|r| {
                 r.attestation_type
-                    == ciris_persist::federation::types::attestation_type::DELEGATES_TO
+                    == crate::gone::persist::federation::types::attestation_type::DELEGATES_TO
                     && r.attestation_envelope
                         .get("delegation_purpose")
                         .and_then(serde_json::Value::as_str)
@@ -173,7 +173,7 @@ pub async fn released_by_keys(
     // The owner as the self it signed for (a roster key resolves to its fedID).
     let mut owners: Vec<String> = Vec::new();
     for a in attesters {
-        let me = ciris_persist::federation::self_roster::self_of_at(dir, &a, chrono::Utc::now())
+        let me = crate::gone::persist::federation::self_roster::self_of_at(dir, &a, chrono::Utc::now())
             .await
             .unwrap_or(a);
         if !owners.contains(&me) {

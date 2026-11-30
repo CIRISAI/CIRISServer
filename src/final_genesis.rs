@@ -40,11 +40,11 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use ciris_persist::federation::genesis::ceremony::{
+use crate::gone::persist::federation::genesis::ceremony::{
     CeremonyError, CeremonyInputs, CeremonyState, CommunityInput, ServeNodeInput,
 };
-use ciris_persist::federation::trust_root::CommittedKey;
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::federation::trust_root::CommittedKey;
+use crate::gone::persist::prelude::Engine;
 
 /// The `ciris-canonical` community's display name.
 pub const COMMUNITY_NAME: &str = "CIRIS Canonical Services";
@@ -70,8 +70,8 @@ struct FinalGenesisState {
 /// Where a genesis door replays a bundle (persist v60): a throwaway in-memory
 /// database, on any backend this node stores to. It holds only what a fresh node
 /// holds, and the replay is a verification, so it need not be the live backend.
-async fn replay_scratch() -> Result<ciris_persist::store::SqliteBackend, Response> {
-    ciris_persist::store::SqliteBackend::open_in_memory()
+async fn replay_scratch() -> Result<crate::gone::persist::store::SqliteBackend, Response> {
+    crate::gone::persist::store::SqliteBackend::open_in_memory()
         .await
         .map_err(|e| {
             (
@@ -220,46 +220,15 @@ fn refuse(code: StatusCode, reason: &str, detail: impl Into<String>) -> Response
 }
 
 fn ceremony_refusal(e: &CeremonyError) -> Response {
-    let status = match e.as_str() {
-        "ceremony_incomplete" | "ceremony_item_not_ready" => StatusCode::CONFLICT,
-        "ceremony_outputs_refused" => StatusCode::UNPROCESSABLE_ENTITY,
-        _ => StatusCode::BAD_REQUEST,
-    };
-    refuse(status, e.as_str(), format!("{e}"))
+    todo!("0.6 rev1: ceremony_refusal used a substrate API that is gone ([E0599] no method named as_str found for reference &CeremonyError in the current scope: method not found in &CeremonyError)")
 }
 
 fn load(home: &std::path::Path) -> Result<CeremonyState, Response> {
-    let raw = std::fs::read_to_string(state_path(home)).map_err(|_| {
-        refuse(
-            StatusCode::NOT_FOUND,
-            "final_genesis.not_planned",
-            "no ceremony is planned on this node — POST /v1/accord/final-genesis/plan first",
-        )
-    })?;
-    CeremonyState::from_json(&raw).map_err(|e| ceremony_refusal(&e))
+    todo!("0.6 rev1: load used a substrate API that is gone ([E0599] no associated function or constant named from_json found for struct CeremonyState in the current scope: associated function or const)")
 }
 
 fn store(home: &std::path::Path, state: &CeremonyState) -> Result<(), Response> {
-    let json = state.to_json().map_err(|e| ceremony_refusal(&e))?;
-    let d = dir(home);
-    std::fs::create_dir_all(&d).map_err(|e| {
-        refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "final_genesis.store_failed",
-            format!("create {}: {e}", d.display()),
-        )
-    })?;
-    // Write-then-rename: a crash mid-write never leaves half a state.
-    let tmp = d.join("state.json.tmp");
-    std::fs::write(&tmp, json)
-        .and_then(|()| std::fs::rename(&tmp, state_path(home)))
-        .map_err(|e| {
-            refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "final_genesis.store_failed",
-                format!("write the ceremony state: {e}"),
-            )
-        })
+    todo!("0.6 rev1: store used a substrate API that is gone ([E0599] no method named to_json found for reference &CeremonyState in the current scope: method not found in &CeremonyState)")
 }
 
 // ─── plan ───────────────────────────────────────────────────────────────────
@@ -312,7 +281,7 @@ struct PlanRequest {
     /// decides admissibility (`genesis_serve_transport_destination_invalid`).
     #[serde(default)]
     serve_transport_destinations:
-        Vec<ciris_persist::federation::self_at_login::SignedTransportDestination>,
+        Vec<crate::gone::persist::federation::self_at_login::SignedTransportDestination>,
 }
 
 /// Is this host's clock NTP-synchronized? `Some(answer)` where it can be read
@@ -337,69 +306,7 @@ async fn serve_node_input(
     spec: ServeNodeSpec,
     produced_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<ServeNodeInput, Response> {
-    let (key_id, hints) = match spec {
-        ServeNodeSpec::Full(mut input) => {
-            stamp_valid_from(&mut input.registration_envelope, produced_at);
-            return require_dial_hint(input);
-        }
-        ServeNodeSpec::Id(k) => (k, None),
-        ServeNodeSpec::WithHints {
-            key_id,
-            transport_hints,
-        } => (key_id, Some(transport_hints)),
-    };
-    let rec = match engine
-        .federation_directory()
-        .lookup_public_key(&key_id)
-        .await
-    {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return Err(refuse(
-                StatusCode::BAD_REQUEST,
-                "final_genesis.serve_node_unknown",
-                format!(
-                    "{key_id} has no key record on this node — pass its full record \
-                     ({{key_id, identity_type, pubkey_ed25519_base64, pubkey_ml_dsa_65_base64, \
-                     capability_roles, registration_envelope}}) instead of its id"
-                ),
-            ))
-        }
-        Err(e) => {
-            return Err(refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "final_genesis.store_unavailable",
-                format!("lookup_public_key({key_id}): {e:#}"),
-            ))
-        }
-    };
-    let Some(pqc) = rec.pubkey_ml_dsa_65_base64.clone() else {
-        return Err(refuse(
-            StatusCode::BAD_REQUEST,
-            "final_genesis.serve_node_no_pqc",
-            format!("{key_id}'s record carries no ML-DSA-65 key; a genesis node needs both halves"),
-        ));
-    };
-    // The envelope the node registered under, carried; the roles are the
-    // genesis set (persist adds the #659 subject binding).
-    let mut envelope = rec.registration_envelope.clone();
-    if !envelope.is_object() {
-        envelope = serde_json::json!({});
-    }
-    envelope["roles"] = serde_json::json!(SERVE_NODE_ROLES);
-    stamp_valid_from(&mut envelope, produced_at);
-    if let Some(h) = hints {
-        envelope["transport_hints"] = serde_json::Value::Array(h);
-    }
-    require_dial_hint(ServeNodeInput {
-        key_id,
-        identity_type: "canonical,node".to_string(),
-        pubkey_ed25519_base64: rec.pubkey_ed25519_base64.clone(),
-        pubkey_ml_dsa_65_base64: pqc,
-        capability_roles: SERVE_NODE_ROLES.iter().map(|s| (*s).to_string()).collect(),
-        registration_envelope: envelope,
-        attestation_evidence: rec.attestation_evidence.clone(),
-    })
+    todo!("0.6 rev1: serve_node_input used a substrate API that is gone ([E0609] no field registration_envelope on type ServeNodeInput: unknown field)")
 }
 
 /// A seated serve node's registration envelope carries the CEREMONY instant
@@ -422,175 +329,12 @@ fn stamp_valid_from(envelope: &mut serde_json::Value, produced_at: chrono::DateT
 /// from a node's own directory row has none (found by the dry run: the
 /// people's nodes never treated the minted canonical as one).
 fn require_dial_hint(input: ServeNodeInput) -> Result<ServeNodeInput, Response> {
-    // Judged by the dialer itself (`compose::ip_addrs_from_hints`, what a
-    // booting node bootstraps from): at least one `ip` hint whose destination
-    // parses as `ip:port`. A non-empty string is not an address (Codex on
-    // #726: `{"kind":"ip","destination":"not-an-address"}` passed).
-    let hints: Vec<(String, ciris_persist::federation::types::TransportHint)> = input
-        .registration_envelope
-        .get("transport_hints")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|h| serde_json::from_value(h.clone()).ok())
-                .map(|h| (input.key_id.clone(), h))
-                .collect()
-        })
-        .unwrap_or_default();
-    let has_hint = !crate::compose::ip_addrs_from_hints(&hints).is_empty();
-    if has_hint {
-        Ok(input)
-    } else {
-        Err(refuse(
-            StatusCode::BAD_REQUEST,
-            "final_genesis.serve_node_no_dial_hint",
-            format!(
-                "{} carries no dialable transport hint (an `ip` hint whose destination is \
-                 `ip:port`) — pass {{\"key_id\": \"{}\", \"transport_hints\": \
-                 [{{\"kind\": \"ip\", \"destination\": \"<host>:4242\"}}]}}; a canonical the \
-                 bundle seats without one is a canonical no fresh node can find",
-                input.key_id, input.key_id
-            ),
-        ))
-    }
+    todo!("0.6 rev1: require_dial_hint used a substrate API that is gone ([E0609] no field registration_envelope on type ServeNodeInput: unknown field)")
 }
 
 /// `POST /v1/accord/final-genesis/plan` — stamp the ceremony once and store it.
 async fn plan(State(st): State<FinalGenesisState>, body: axum::body::Bytes) -> Response {
-    let _ceremony = CEREMONY_LOCK.lock().await;
-    let req: PlanRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "final_genesis.bad_request",
-                e.to_string(),
-            )
-        }
-    };
-    if state_path(&st.home).exists() && !req.replace {
-        return refuse(
-            StatusCode::CONFLICT,
-            "final_genesis.already_planned",
-            "a ceremony is already planned on this node; pass \"replace\": true to discard it",
-        );
-    }
-    match (clock_synchronized(), req.clock_checked) {
-        (Some(false), _) => {
-            return refuse(
-                StatusCode::PRECONDITION_FAILED,
-                "final_genesis.clock_not_synchronized",
-                "this host's clock is not NTP-synchronized; every instant in the genesis is \
-                 stamped from it, and a receiver refuses one more than 300 s in its future",
-            )
-        }
-        (None, false) => {
-            return refuse(
-                StatusCode::PRECONDITION_FAILED,
-                "final_genesis.clock_unverified",
-                "this server cannot read the host's clock-sync state; confirm the clock is \
-                 synchronized and pass \"clock_checked\": true",
-            )
-        }
-        _ => {}
-    }
-    if req.serve_nodes.is_empty() {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "final_genesis.no_serve_nodes",
-            "a genesis seats at least one canonical",
-        );
-    }
-    // Stamped ONCE: the serve records' signed `valid_from` and every row's
-    // instant come from it.
-    let produced_at = chrono::Utc::now();
-    let mut serve_nodes = Vec::with_capacity(req.serve_nodes.len());
-    for spec in req.serve_nodes {
-        match serve_node_input(&st.engine, spec, produced_at).await {
-            Ok(n) => serve_nodes.push(n),
-            Err(r) => return r,
-        }
-    }
-    // Recovery keys: the request's; else, per holder, the key read off that
-    // holder's spare on this node (`POST /recovery-key`) over the original
-    // ceremony's record of the spares (A2/B2/C2), when the roster is A1/B1/C1.
-    let roster_ids: Vec<String> =
-        ciris_persist::federation::genesis::effective_accord_holder_records()
-            .iter()
-            .map(|h| h.record.key_id.clone())
-            .collect();
-    let recovery_keys = if !req.recovery_keys.is_empty() {
-        req.recovery_keys
-    } else {
-        effective_recovery_keys(&st.home, &roster_ids)
-            .into_iter()
-            .map(|(h, (k, _))| (h, k))
-            .collect()
-    };
-    if let Err(r) = check_recovery_keys(&recovery_keys) {
-        return r;
-    }
-    let serve_keys: Vec<String> = serve_nodes.iter().map(|n| n.key_id.clone()).collect();
-    let transit_rows = match gather_serve_transport_destinations(
-        &st.engine,
-        &serve_keys,
-        req.serve_transport_destinations,
-    )
-    .await
-    {
-        Ok(rows) => rows,
-        Err(r) => return r,
-    };
-    if let Err(r) = check_serve_transport_destinations(&serve_keys, &transit_rows) {
-        return r;
-    }
-    let inputs = CeremonyInputs {
-        family_key_id: ciris_verify_core::accord_genesis::HUMANITY_ACCORD_FAMILY_KEY_ID.to_owned(),
-        consensus_protocol: ciris_verify_core::accord_genesis::ACCORD_CONSENSUS_PROTOCOL.to_owned(),
-        holders: ciris_persist::federation::genesis::effective_accord_holder_records().to_vec(),
-        serve_nodes,
-        successor_keys: if req.successor_keys.is_empty() {
-            recovery_keys.values().cloned().collect()
-        } else {
-            req.successor_keys
-        },
-        recovery_keys,
-        scope: GENESIS_SCOPE.iter().map(|s| (*s).to_string()).collect(),
-        community: CommunityInput {
-            community_key_id: COMMUNITY_KEY_ID.to_owned(),
-            community_name: COMMUNITY_NAME.to_owned(),
-            consensus_protocol: "quorum:2/3".to_owned(),
-            policy_blob: serde_json::json!({
-                "cohort_subkind": "infrastructure",
-                "cohort_subkind_payload": {
-                    "infrastructure_constraint": {
-                        "service_class": "canonical",
-                        "admission_quorum_basis": "founders",
-                    }
-                },
-                "consensus_protocol_entrenched": true,
-            }),
-        },
-        produced_at,
-        serve_transport_destinations: transit_rows,
-        // `None` = persist's GENESIS_BUNDLE_VERSION (4): the rows are inside
-        // the authorization digest.
-        bundle_version: None,
-    };
-    let state = match CeremonyState::plan(inputs) {
-        Ok(s) => s,
-        Err(e) => return ceremony_refusal(&e),
-    };
-    if let Err(r) = store(&st.home, &state) {
-        return r;
-    }
-    let _ = std::fs::remove_file(bundle_path(&st.home));
-    tracing::warn!(
-        state = %state_path(&st.home).display(),
-        "FINAL GENESIS planned — every holder now signs twice (records and rows, then the \
-         genesis records and the authorization)"
-    );
-    status_body(&state).into_response()
+    todo!("0.6 rev1: plan used a substrate API that is gone ([E0599] no method named iter found for unit type () in the current scope: method not found in ())")
 }
 
 /// Each serve node's current signed row: the one the request carries, else
@@ -601,8 +345,8 @@ async fn plan(State(st): State<FinalGenesisState>, body: axum::body::Bytes) -> R
 async fn gather_serve_transport_destinations(
     engine: &Engine,
     serve_keys: &[String],
-    supplied: Vec<ciris_persist::federation::self_at_login::SignedTransportDestination>,
-) -> Result<Vec<ciris_persist::federation::self_at_login::SignedTransportDestination>, Response> {
+    supplied: Vec<crate::gone::persist::federation::self_at_login::SignedTransportDestination>,
+) -> Result<Vec<crate::gone::persist::federation::self_at_login::SignedTransportDestination>, Response> {
     let mut rows = supplied;
     for key in serve_keys {
         if rows
@@ -635,9 +379,9 @@ async fn gather_serve_transport_destinations(
 /// persist's to judge (at `plan` and again at `finish`).
 fn check_serve_transport_destinations(
     serve_keys: &[String],
-    rows: &[ciris_persist::federation::self_at_login::SignedTransportDestination],
+    rows: &[crate::gone::persist::federation::self_at_login::SignedTransportDestination],
 ) -> Result<(), Response> {
-    let about = |r: &ciris_persist::federation::self_at_login::SignedTransportDestination| {
+    let about = |r: &crate::gone::persist::federation::self_at_login::SignedTransportDestination| {
         r.transport_destination.occurrence_key_id.clone()
     };
     let missing: Vec<&str> = serve_keys
@@ -726,129 +470,13 @@ async fn record_recovery_key_impl(_st: FinalGenesisState, _req: RecoveryKeyReque
 
 #[cfg(feature = "pkcs11")]
 async fn record_recovery_key_impl(st: FinalGenesisState, req: RecoveryKeyRequest) -> Response {
-    use base64::Engine as _;
-    let holder = req.holder_key_id.trim().to_string();
-    let spare = req.recovery_key_id.trim().to_string();
-    let roster = ciris_persist::federation::genesis::effective_accord_holder_records();
-    if !roster.iter().any(|h| h.record.key_id == holder) {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "final_genesis.not_a_holder",
-            format!("{holder} is not a seated accord holder"),
-        );
-    }
-    if roster.iter().any(|h| h.record.key_id == spare) {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "final_genesis.recovery_key_is_a_holder",
-            format!("{spare} is a seated holder's signing key; a recovery key must be a spare"),
-        );
-    }
-    // The pairing is checked before any hardware is opened.
-    if let Err(r) = check_recovery_keys(&BTreeMap::from([(
-        holder.clone(),
-        CommittedKey {
-            key_id: spare.clone(),
-            pubkey_ed25519_base64: String::new(),
-            pubkey_ml_dsa_65_base64: String::new(),
-        },
-    )])) {
-        return r;
-    }
-    let (ed, pqc) = match crate::accord_provision::open_holder_signers(
-        &spare,
-        req.mldsa_usb_path.trim(),
-        &req.pkcs11,
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err((code, msg)) => return refuse(code, "final_genesis.signer_unavailable", msg),
-    };
-    let (ed_pub, pqc_pub) = match (ed.public_key().await, pqc.public_key().await) {
-        (Ok(e), Ok(p)) => (e, p),
-        (Err(e), _) | (_, Err(e)) => {
-            return refuse(
-                StatusCode::BAD_GATEWAY,
-                "final_genesis.signer_unavailable",
-                format!("read {spare}'s public keys: {e}"),
-            )
-        }
-    };
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let key = CommittedKey {
-        key_id: spare.clone(),
-        pubkey_ed25519_base64: b64.encode(ed_pub),
-        pubkey_ml_dsa_65_base64: b64.encode(pqc_pub),
-    };
-    // A spare the original ceremony recorded must be the SAME key: this route is
-    // then a check that the right YubiKey + USB is in hand, not a new source.
-    if let Some(recorded) = accord_ceremony_keys().get(&spare) {
-        if recorded != &key {
-            return refuse(
-                StatusCode::CONFLICT,
-                "final_genesis.recovery_key_mismatch",
-                format!(
-                    "the token opened as {spare} does not hold the key the accord ceremony \
-                     recorded for {spare} — wrong YubiKey or USB"
-                ),
-            );
-        }
-    }
-    let mut all = load_recovery(&st.home);
-    all.insert(holder.clone(), key.clone());
-    // Checked over what plan will merge (the record under the token reads), so
-    // a spare already standing for another holder there is refused here.
-    let roster_ids: Vec<String> = roster.iter().map(|h| h.record.key_id.clone()).collect();
-    let mut merged: BTreeMap<String, CommittedKey> = recorded_ceremony_recovery_keys(&roster_ids);
-    merged.extend(all.clone());
-    if let Err(r) = check_recovery_keys(&merged) {
-        return r;
-    }
-    let d = dir(&st.home);
-    if let Err(e) = std::fs::create_dir_all(&d).and_then(|()| {
-        std::fs::write(
-            recovery_path(&st.home),
-            serde_json::to_string_pretty(&all).unwrap_or_default(),
-        )
-    }) {
-        return refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "final_genesis.store_failed",
-            format!("record the recovery key: {e}"),
-        );
-    }
-    tracing::warn!(holder = %holder, recovery_key = %spare, "FINAL GENESIS: recovery key recorded");
-    Json(serde_json::json!({
-        "holder_key_id": holder,
-        "recovery_key": key,
-        "recorded": all.keys().collect::<Vec<_>>(),
-    }))
-    .into_response()
+    todo!("0.6 rev1: record_recovery_key_impl used a substrate API that is gone ([E0599] no method named iter found for unit type () in the current scope: method not found in ())")
 }
 
 // ─── status ─────────────────────────────────────────────────────────────────
 
 fn status_body(state: &CeremonyState) -> Response {
-    let owed = match state.status() {
-        Ok(o) => o,
-        Err(e) => return ceremony_refusal(&e),
-    };
-    let ready: Vec<String> = match state.next_items() {
-        Ok(items) => items
-            .into_iter()
-            .filter(|i| i.waits_on.is_empty())
-            .map(|i| i.id)
-            .collect(),
-        Err(e) => return ceremony_refusal(&e),
-    };
-    let complete = owed.values().all(Vec::is_empty);
-    Json(serde_json::json!({
-        "complete": complete,
-        "signable_now": ready,
-        "owed": owed,
-    }))
-    .into_response()
+    todo!("0.6 rev1: status_body used a substrate API that is gone ([E0599] no method named status found for reference &CeremonyState in the current scope: method not found in &CeremonyState)")
 }
 
 /// `GET /v1/accord/final-genesis` — what is owed, by whom, and what can be
@@ -905,9 +533,9 @@ async fn sign(State(st): State<FinalGenesisState>, body: axum::body::Bytes) -> R
 #[cfg(feature = "test-anchor")]
 fn sign_software(st: FinalGenesisState, req: SignRequest) -> Response {
     use base64::Engine as _;
-    use ciris_persist::federation::accord_test_support::Identity;
-    use ciris_persist::federation::genesis::ceremony::Partial;
-    use ciris_persist::federation::genesis::test_anchor_mldsa_seed;
+    use crate::gone::persist::federation::accord_test_support::Identity;
+    use crate::gone::persist::federation::genesis::ceremony::Partial;
+    use crate::gone::persist::federation::genesis::test_anchor_mldsa_seed;
 
     if std::env::var("CIRIS_TESTING_MODE").ok().as_deref() != Some("true") {
         return refuse(
@@ -998,82 +626,7 @@ async fn sign_impl(_st: FinalGenesisState, _req: SignRequest) -> Response {
 
 #[cfg(feature = "pkcs11")]
 async fn sign_impl(st: FinalGenesisState, req: SignRequest) -> Response {
-    use ciris_persist::federation::genesis::ceremony::Partial;
-    use ciris_verify_core::self_at_login::SelfSigner;
-
-    let mut state = match load(&st.home) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let items = match state.next_items() {
-        Ok(items) => items,
-        Err(e) => return ceremony_refusal(&e),
-    };
-    let holder = req.key_id.trim().to_string();
-    let mine: Vec<_> = items
-        .into_iter()
-        .filter(|i| i.waits_on.is_empty() && i.owed.iter().any(|h| h == &holder))
-        .collect();
-    if mine.is_empty() {
-        return refuse(
-            StatusCode::CONFLICT,
-            "final_genesis.nothing_to_sign",
-            format!(
-                "{holder} owes nothing signable right now — either every item it owes is \
-                 signed, or the next round waits on another holder signing the charter \
-                 (GET /v1/accord/final-genesis)"
-            ),
-        );
-    }
-    // ONE YubiKey + USB session for the whole batch.
-    let identity = match crate::accord_provision::open_holder_identity(
-        &holder,
-        req.mldsa_usb_path.trim(),
-        &req.pkcs11,
-    )
-    .await
-    {
-        Ok(i) => i,
-        Err((code, msg)) => return refuse(code, "final_genesis.signer_unavailable", msg),
-    };
-    let mut signed = Vec::with_capacity(mine.len());
-    for item in mine {
-        let (ed, pqc) = match identity.sign_bound(&item.bytes).await {
-            Ok(s) => s,
-            Err(e) => {
-                // Keep what was already signed: each partial is verified and
-                // stored as it lands, so a retry signs only the rest.
-                let _ = store(&st.home, &state);
-                return refuse(
-                    StatusCode::BAD_GATEWAY,
-                    "final_genesis.sign_failed",
-                    format!("sign {}: {e}", item.id),
-                );
-            }
-        };
-        if let Err(e) = state.add_partial(Partial {
-            item: item.id.clone(),
-            holder_key_id: holder.clone(),
-            signature_classical: ed,
-            signature_pqc: pqc,
-        }) {
-            let _ = store(&st.home, &state);
-            return ceremony_refusal(&e);
-        }
-        signed.push(item.id);
-        if let Err(r) = store(&st.home, &state) {
-            return r;
-        }
-    }
-    tracing::warn!(holder = %holder, items = ?signed, "FINAL GENESIS: a holder signed");
-    let mut body = match state.status() {
-        Ok(owed) => serde_json::json!({ "signed": signed, "owed": owed }),
-        Err(e) => return ceremony_refusal(&e),
-    };
-    body["complete"] = serde_json::json!(body["owed"]
-        .as_object()
-        .is_some_and(|o| o.values().all(|v| v.as_array().is_some_and(Vec::is_empty))));
-    Json(body).into_response()
+    todo!("0.6 rev1: sign_impl used a substrate API that is gone ([E0599] no method named next_items found for struct CeremonyState in the current scope: method not found in CeremonyState)")
 }
 
 // ─── finish ─────────────────────────────────────────────────────────────────
@@ -1081,58 +634,7 @@ async fn sign_impl(st: FinalGenesisState, req: SignRequest) -> Response {
 /// `POST /v1/accord/final-genesis/finish` — assemble, verify (the same doors a
 /// booting node runs), and write the bundle.
 async fn finish(State(st): State<FinalGenesisState>) -> Response {
-    let _ceremony = CEREMONY_LOCK.lock().await;
-    let state = match load(&st.home) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let scratch = match replay_scratch().await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let done = match state.finish(&scratch).await {
-        Ok(d) => d,
-        Err(e) => return ceremony_refusal(&e),
-    };
-    let path = bundle_path(&st.home);
-    if let Err(e) = std::fs::write(&path, &done.bundle_json) {
-        return refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "final_genesis.store_failed",
-            format!("write {}: {e}", path.display()),
-        );
-    }
-    let fingerprint = {
-        use sha2::{Digest, Sha256};
-        format!(
-            "sha256:{}",
-            hex::encode(Sha256::digest(done.bundle_json.as_bytes()))
-        )
-    };
-    tracing::warn!(
-        bundle = %path.display(),
-        %fingerprint,
-        "FINAL GENESIS complete and verified — hand canonical_seed.json to persist to bake"
-    );
-    Json(serde_json::json!({
-        "complete": true,
-        "bundle_path": path.display().to_string(),
-        "bundle_sha256": fingerprint,
-        // The artifact itself, VERBATIM — the exact bytes `bundle_sha256`
-        // covers and `bundle_path` holds — so a client that drove the ceremony
-        // can hand it on without this host's filesystem (Codex on #725) and an
-        // operator can check it against the fingerprint (a re-serialized Value
-        // reorders keys and would not hash to it; CIRISClient#154).
-        "bundle_json": done.bundle_json,
-        "verified": {
-            "quorum_verified": done.verified.quorum_verified,
-            "serve_nodes": done.verified.serve_nodes,
-            "attestations": done.verified.attestations,
-            "community_key_id": done.verified.community_key_id,
-            "founders": done.verified.founders,
-        },
-    }))
-    .into_response()
+    todo!("0.6 rev1: finish used a substrate API that is gone ([E0599] no method named finish found for struct CeremonyState in the current scope: method not found in CeremonyState)")
 }
 
 /// `POST /v1/accord/genesis/{propose,cosign}` — the retired 2-of-3 re-mint.
@@ -1156,39 +658,7 @@ pub(crate) async fn remint_superseded() -> Response {
 /// read off the spare's token on this node). `complete` once every holder on
 /// the roster has one.
 async fn recovery_keys(State(st): State<FinalGenesisState>) -> Response {
-    // Read under the same lock `/recovery-key` writes under, so a poll never
-    // reads a half-written file as "nothing recorded" (Codex on #726).
-    let _ceremony = CEREMONY_LOCK.lock().await;
-    let roster: Vec<String> = ciris_persist::federation::genesis::effective_accord_holder_records()
-        .iter()
-        .map(|h| h.record.key_id.clone())
-        .collect();
-    let keys = effective_recovery_keys(&st.home, &roster);
-    let mut rows = Vec::with_capacity(roster.len());
-    for holder in &roster {
-        let Some((k, source)) = keys.get(holder) else {
-            rows.push(serde_json::json!({ "holder_key_id": holder, "recovery_key_id": null }));
-            continue;
-        };
-        let commitment = match ciris_persist::federation::trust_root::recovery_commitment(k) {
-            Ok(c) => c,
-            Err(e) => {
-                return refuse(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "final_genesis.store_failed",
-                    format!("recovery commitment for {holder}: {e}"),
-                )
-            }
-        };
-        rows.push(serde_json::json!({
-            "holder_key_id": holder,
-            "recovery_key_id": k.key_id,
-            "commitment": commitment,
-            "source": source,
-        }));
-    }
-    let complete = roster.iter().all(|h| keys.contains_key(h));
-    Json(serde_json::json!({ "complete": complete, "recovery_keys": rows })).into_response()
+    todo!("0.6 rev1: recovery_keys used a substrate API that is gone ([E0599] no method named iter found for unit type () in the current scope: method not found in ())")
 }
 
 // ─── amend (CC 5.3.4, persist v59 #1106) ────────────────────────────────────
@@ -1211,32 +681,12 @@ fn amend_path(home: &std::path::Path) -> std::path::PathBuf {
 struct AmendStored {
     pinned_json: String,
     serve_transport_destinations:
-        Vec<ciris_persist::federation::self_at_login::SignedTransportDestination>,
-    authorizations: Vec<ciris_persist::federation::genesis::GenesisAuthorization>,
+        Vec<crate::gone::persist::federation::self_at_login::SignedTransportDestination>,
+    authorizations: Vec<crate::gone::persist::federation::genesis::GenesisAuthorization>,
 }
 
-fn amend_refusal(e: &ciris_persist::federation::genesis::amend::AmendRefused) -> Response {
-    use ciris_persist::federation::genesis::amend as a;
-    // Each id spelled at its call, so the localization guard sees all three.
-    if e.token == a::AMEND_CARRIED_BYTES_CHANGED {
-        refuse(
-            StatusCode::CONFLICT,
-            "final_genesis.amend_carried_bytes_changed",
-            e.to_string(),
-        )
-    } else if e.token == a::AMEND_QUORUM_NOT_MET {
-        refuse(
-            StatusCode::CONFLICT,
-            "final_genesis.amend_quorum_not_met",
-            e.to_string(),
-        )
-    } else {
-        refuse(
-            StatusCode::BAD_REQUEST,
-            "final_genesis.amend_input_refused",
-            e.to_string(),
-        )
-    }
+fn amend_refusal(e: &crate::gone::persist::federation::genesis::amend::AmendRefused) -> Response {
+    todo!("0.6 rev1: amend_refusal used a substrate API that is gone ([E0425] cannot find value AMEND_CARRIED_BYTES_CHANGED in module a: not found in a)")
 }
 
 fn amend_load(home: &std::path::Path) -> Result<AmendStored, Response> {
@@ -1274,46 +724,14 @@ fn amend_store(home: &std::path::Path, stored: &AmendStored) -> Result<(), Respo
 /// re-verified) and every stored authorization re-added.
 async fn amend_state(
     stored: &AmendStored,
-) -> Result<ciris_persist::federation::genesis::amend::AmendState, Response> {
-    let scratch = replay_scratch().await?;
-    let mut state = ciris_persist::federation::genesis::amend::AmendState::plan(
-        &stored.pinned_json,
-        stored.serve_transport_destinations.clone(),
-        &scratch,
-    )
-    .await
-    .map_err(|e| amend_refusal(&e))?;
-    for auth in &stored.authorizations {
-        state
-            .add_authorization(auth.clone())
-            .map_err(|e| amend_refusal(&e))?;
-    }
-    Ok(state)
+) -> Result<crate::gone::persist::federation::genesis::amend::AmendState, Response> {
+    todo!("0.6 rev1: amend_state used a substrate API that is gone ([E0599] no associated function or constant named plan found for struct AmendState in the current scope: associated function or constant not )")
 }
 
 fn amend_status_body(
-    state: &ciris_persist::federation::genesis::amend::AmendState,
+    state: &crate::gone::persist::federation::genesis::amend::AmendState,
 ) -> serde_json::Value {
-    let mut signed: Vec<String> = state
-        .authorizations
-        .iter()
-        .map(|a| a.holder_key_id.clone())
-        .collect();
-    signed.sort();
-    signed.dedup();
-    let needed = state.needed();
-    serde_json::json!({
-        "mode": "amend",
-        "needed": needed,
-        "signed": signed,
-        "status": format!("{} of {needed}", signed.len()),
-        "complete": signed.len() >= needed,
-        "serve_transport_destinations": state
-            .serve_transport_destinations
-            .iter()
-            .map(|r| r.transport_destination.occurrence_key_id.clone())
-            .collect::<Vec<_>>(),
-    })
+    todo!("0.6 rev1: amend_status_body used a substrate API that is gone ([E0609] no field authorizations on type &AmendState: unknown field)")
 }
 
 #[derive(Debug, Deserialize)]
@@ -1326,7 +744,7 @@ struct AmendPlanRequest {
     /// from this directory (as the full plan does).
     #[serde(default)]
     serve_transport_destinations:
-        Vec<ciris_persist::federation::self_at_login::SignedTransportDestination>,
+        Vec<crate::gone::persist::federation::self_at_login::SignedTransportDestination>,
     /// Replace an amend already planned on this node.
     #[serde(default)]
     replace: bool,
@@ -1334,83 +752,7 @@ struct AmendPlanRequest {
 
 /// `POST /v1/accord/final-genesis/amend/plan`.
 async fn amend_plan(State(st): State<FinalGenesisState>, body: axum::body::Bytes) -> Response {
-    let _ceremony = CEREMONY_LOCK.lock().await;
-    let req: AmendPlanRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "final_genesis.bad_request",
-                e.to_string(),
-            )
-        }
-    };
-    if amend_path(&st.home).exists() && !req.replace {
-        return refuse(
-            StatusCode::CONFLICT,
-            "final_genesis.amend_already_planned",
-            "an amend is already planned on this node; pass \"replace\": true to discard it",
-        );
-    }
-    let pinned_json = match req.pinned_bundle {
-        Some(j) => j,
-        None => match serde_json::to_string(
-            ciris_persist::federation::genesis::canonical_genesis_bundle(),
-        ) {
-            Ok(j) => j,
-            Err(e) => {
-                return refuse(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "final_genesis.store_failed",
-                    e.to_string(),
-                )
-            }
-        },
-    };
-    let base = match ciris_persist::federation::genesis::parse_genesis_bundle(&pinned_json) {
-        Ok(b) => b,
-        Err(e) => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "final_genesis.amend_input_refused",
-                format!("the pinned bundle: {e}"),
-            )
-        }
-    };
-    let serve_keys: Vec<String> = base
-        .serve_nodes
-        .iter()
-        .map(|n| n.record.key_id.clone())
-        .collect();
-    let rows = match gather_serve_transport_destinations(
-        &st.engine,
-        &serve_keys,
-        req.serve_transport_destinations,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
-    if let Err(r) = check_serve_transport_destinations(&serve_keys, &rows) {
-        return r;
-    }
-    let stored = AmendStored {
-        pinned_json,
-        serve_transport_destinations: rows,
-        authorizations: Vec::new(),
-    };
-    let state = match amend_state(&stored).await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    if let Err(r) = amend_store(&st.home, &stored) {
-        return r;
-    }
-    tracing::warn!(needed = state.needed(), serve_nodes = ?serve_keys,
-        "FINAL GENESIS AMEND planned — the pinned bundle carried byte for byte, each canonical's \
-         transit row added; any holders up to the charter's quorum authorize the new digest");
-    Json(amend_status_body(&state)).into_response()
+    todo!("0.6 rev1: amend_plan used a substrate API that is gone ([E0308] mismatched types: expected &_, found ())")
 }
 
 /// `GET /v1/accord/final-genesis/amend`.
@@ -1428,48 +770,7 @@ async fn amend_status(State(st): State<FinalGenesisState>) -> Response {
 /// `POST /v1/accord/final-genesis/amend/sign` — one holder authorizes the
 /// amended bundle's digest (the amend's only signing item).
 async fn amend_sign(State(st): State<FinalGenesisState>, body: axum::body::Bytes) -> Response {
-    let _ceremony = CEREMONY_LOCK.lock().await;
-    let req: SignRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "final_genesis.bad_request",
-                e.to_string(),
-            )
-        }
-    };
-    let mut stored = match amend_load(&st.home) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let mut state = match amend_state(&stored).await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let bytes = match state.authz_bytes() {
-        Ok(b) => b,
-        Err(e) => return amend_refusal(&e),
-    };
-    let holder = req.key_id.trim().to_string();
-    let (classical, pqc) = match sign_amend_bytes(&req, &bytes).await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let auth = ciris_persist::federation::genesis::GenesisAuthorization {
-        holder_key_id: holder.clone(),
-        signature_classical: classical,
-        signature_pqc: pqc,
-    };
-    if let Err(e) = state.add_authorization(auth.clone()) {
-        return amend_refusal(&e);
-    }
-    stored.authorizations.push(auth);
-    if let Err(r) = amend_store(&st.home, &stored) {
-        return r;
-    }
-    tracing::warn!(holder = %holder, "FINAL GENESIS AMEND: a holder authorized");
-    Json(amend_status_body(&state)).into_response()
+    todo!("0.6 rev1: amend_sign used a substrate API that is gone ([E0599] no method named authz_bytes found for struct AmendState in the current scope: method not found in AmendState)")
 }
 
 /// The amend's one signature, by the holder `req` names: the YubiKey + USB
@@ -1478,8 +779,8 @@ async fn sign_amend_bytes(req: &SignRequest, bytes: &[u8]) -> Result<(String, St
     #[cfg(feature = "test-anchor")]
     if let Some(seed_b64) = req.test_holder_seed_b64.as_deref() {
         use base64::Engine as _;
-        use ciris_persist::federation::accord_test_support::Identity;
-        use ciris_persist::federation::genesis::test_anchor_mldsa_seed;
+        use crate::gone::persist::federation::accord_test_support::Identity;
+        use crate::gone::persist::federation::genesis::test_anchor_mldsa_seed;
         if std::env::var("CIRIS_TESTING_MODE").ok().as_deref() != Some("true") {
             return Err(refuse(
                 StatusCode::FORBIDDEN,
@@ -1529,7 +830,7 @@ async fn sign_amend_hardware(
     req: &SignRequest,
     bytes: &[u8],
 ) -> Result<(String, String), Response> {
-    use ciris_verify_core::self_at_login::SelfSigner;
+    use crate::gone::verify::self_at_login::SelfSigner;
     let identity = crate::accord_provision::open_holder_identity(
         req.key_id.trim(),
         req.mldsa_usb_path.trim(),
@@ -1549,58 +850,7 @@ async fn sign_amend_hardware(
 /// `POST /v1/accord/final-genesis/amend/finish` — assemble at the quorum,
 /// verify with the doors a booting node runs, write the v4 bundle.
 async fn amend_finish(State(st): State<FinalGenesisState>) -> Response {
-    let _ceremony = CEREMONY_LOCK.lock().await;
-    let stored = match amend_load(&st.home) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let state = match amend_state(&stored).await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let scratch = match replay_scratch().await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let done = match state.finish(&scratch).await {
-        Ok(d) => d,
-        Err(e) => return amend_refusal(&e),
-    };
-    let path = bundle_path(&st.home);
-    if let Err(e) = std::fs::write(&path, &done.bundle_json) {
-        return refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "final_genesis.store_failed",
-            format!("write {}: {e}", path.display()),
-        );
-    }
-    let fingerprint = {
-        use sha2::{Digest, Sha256};
-        format!(
-            "sha256:{}",
-            hex::encode(Sha256::digest(done.bundle_json.as_bytes()))
-        )
-    };
-    tracing::warn!(bundle = %path.display(), %fingerprint,
-        "FINAL GENESIS AMEND complete and verified — the v4 bundle seeds every canonical's transit pair");
-    Json(serde_json::json!({
-        "mode": "amend",
-        "complete": true,
-        "version": done.bundle.version,
-        "bundle_path": path.display().to_string(),
-        "bundle_sha256": fingerprint,
-        "bundle_json": done.bundle_json,
-        "serve_transport_destinations": done.bundle.serve_transport_destinations.iter()
-            .map(|r| r.transport_destination.occurrence_key_id.clone()).collect::<Vec<_>>(),
-        "verified": {
-            "quorum_verified": done.verified.quorum_verified,
-            "serve_nodes": done.verified.serve_nodes,
-            "attestations": done.verified.attestations,
-            "community_key_id": done.verified.community_key_id,
-            "founders": done.verified.founders,
-        },
-    }))
-    .into_response()
+    todo!("0.6 rev1: amend_finish used a substrate API that is gone ([E0599] no method named finish found for struct AmendState in the current scope: method not found in AmendState)")
 }
 
 /// The routes, loopback-only (merged into the accord router's loopback half).

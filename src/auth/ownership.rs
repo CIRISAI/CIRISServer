@@ -88,12 +88,12 @@
 use crate::attestation_reads::AllAttestations as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
-use ciris_persist::federation::envelope::paths;
-use ciris_persist::federation::types::{
+use crate::gone::persist::federation::envelope::paths;
+use crate::gone::persist::federation::types::{
     algorithm, attestation_type, cohort_scope, identity_type, Attestation, KeyRecord,
     SignedKeyRecord,
 };
-use ciris_persist::prelude::{verify_hybrid, Engine, HybridPolicy, LocalSigner};
+use crate::gone::persist::prelude::{verify_hybrid, Engine, HybridPolicy, LocalSigner};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -106,7 +106,7 @@ pub const INFRA_SCOPE_PREFIX: &str = "infra:";
 
 /// The brain-only scope prefix — `agency:*` is FORBIDDEN on a pure `node`-role
 /// delegate (CC 1.13.5). A verifier MUST reject it on a node-key delegation.
-pub use ciris_persist::federation::types::delegation_scope::AGENCY_PREFIX as AGENCY_SCOPE_PREFIX;
+pub use crate::gone::persist::federation::types::delegation_scope::AGENCY_PREFIX as AGENCY_SCOPE_PREFIX;
 
 /// `infra:hold_community_membership` — occupy a member seat on **community**
 /// rosters under the owner's standing. Membership is STANDING, not judgment:
@@ -124,18 +124,18 @@ pub use ciris_persist::federation::types::delegation_scope::AGENCY_PREFIX as AGE
 /// verify's copy of this very vocabulary fell a whole RC behind (CIRISVerify#217)
 /// while the shared-import vocabularies (attestation_type / cohort_scope /
 /// identity_type) produced zero drift findings. One source; imports don't drift.
-pub use ciris_persist::federation::types::delegation_scope::INFRA_HOLD_COMMUNITY_MEMBERSHIP;
+pub use crate::gone::persist::federation::types::delegation_scope::INFRA_HOLD_COMMUNITY_MEMBERSHIP;
 /// `infra:hold_family_membership` — occupy a member seat on **family** rosters
 /// under the owner's standing. Split from the community twin because family and
 /// community are distinct CEG objects in different sensitivity classes — an
 /// owner can give a node community standing while keeping it out of the family.
-pub use ciris_persist::federation::types::delegation_scope::INFRA_HOLD_FAMILY_MEMBERSHIP;
+pub use crate::gone::persist::federation::types::delegation_scope::INFRA_HOLD_FAMILY_MEMBERSHIP;
 /// `infra:network_presence` — announce/resolve the node's reachability (the
 /// CC 3.3.6.2 `transport_destination`) under the owner's authority.
-pub use ciris_persist::federation::types::delegation_scope::INFRA_NETWORK_PRESENCE;
+pub use crate::gone::persist::federation::types::delegation_scope::INFRA_NETWORK_PRESENCE;
 /// `infra:serve` — serve reads / relay / store / transport (the serve-only
 /// floor an unowned node is limited to).
-pub use ciris_persist::federation::types::delegation_scope::INFRA_SERVE;
+pub use crate::gone::persist::federation::types::delegation_scope::INFRA_SERVE;
 
 /// **Now, truncated to microseconds** (persist v31.0.0, CIRISPersist#598).
 ///
@@ -190,14 +190,14 @@ const LEGACY_AGENCY_KINDS: &[&str] = &[
 /// Sourced from the substrate so the wire contract can never drift: persist keys
 /// its single-owner gate + `owner_of` on this exact pair (its docs pin these to
 /// be byte-identical to ours).
-pub const OWNER_BINDING_PURPOSE: &str = ciris_persist::federation::types::owner_binding::PURPOSE;
+pub const OWNER_BINDING_PURPOSE: &str = crate::gone::persist::federation::types::owner_binding::PURPOSE;
 
 /// `dimension` for the owner-binding `delegates_to` envelope. Versioned (`:v1`)
 /// to satisfy the substrate's `require_version_segment` dimension gate. Sourced
 /// from the substrate ([`owner_binding::DIMENSION`](ciris_persist::federation::types::owner_binding::DIMENSION))
 /// — the exact string persist's `owner_of` / single-owner gate key on.
 pub const DIMENSION_OWNER_BINDING: &str =
-    ciris_persist::federation::types::owner_binding::DIMENSION;
+    crate::gone::persist::federation::types::owner_binding::DIMENSION;
 
 // ─── The CC 1.13.5 verifier — infra-only scope gate ─────────────────────────
 
@@ -230,7 +230,7 @@ pub const DIMENSION_OWNER_BINDING: &str =
 pub fn scopes_are_infra_only(scopes: &[String]) -> bool {
     let set: std::collections::HashSet<String> =
         scopes.iter().map(|s| s.trim().to_owned()).collect();
-    ciris_persist::federation::admission::scopes_are_infra_only(&set)
+    crate::gone::persist::federation::admission::scopes_are_infra_only(&set)
 }
 
 // ─── identity_type set membership (CC 3.4.7.1) ──────────────────────────────
@@ -249,7 +249,7 @@ pub fn scopes_are_infra_only(scopes: &[String]) -> bool {
 /// set identically (e.g. the duplicate-token `"node,node"` robustness from
 /// SecReview F1).
 pub fn identity_type_contains(identity_type: &str, role: &str) -> bool {
-    ciris_persist::federation::types::identity_type::set_contains(identity_type, role)
+    crate::gone::persist::federation::types::identity_type::set_contains(identity_type, role)
 }
 
 /// The scope set declared by a `delegates_to` envelope's `scope` field (bare
@@ -328,7 +328,7 @@ pub fn build_owner_binding_envelope(
 pub fn canonicalize_owner_binding_envelope(
     envelope: &serde_json::Value,
 ) -> Result<Vec<u8>, OwnershipError> {
-    ciris_persist::verify::canonical::ceg_produce_canonicalize(envelope)
+    crate::gone::persist::verify::canonical::ceg_produce_canonicalize(envelope)
         .map_err(|e| OwnershipError::Canonicalize(e.to_string()))
 }
 
@@ -565,99 +565,7 @@ pub async fn build_signed_owner_binding(
     infra_scopes: &[String],
     cohort_scope: &str,
 ) -> Result<SignedOwnerBinding, OwnershipError> {
-    let user_key_id = user_signer.key_id().to_string();
-
-    // ── ONE AUTHOR FOR THE ROW AND ITS ENVELOPE (CIRISServer#402) ─────────────
-    //
-    // This used to build the envelope here and the row on the RECEIVING side,
-    // independently, and require them to agree. persist v31 refuses every way
-    // they can disagree and found four of them on this one claim: the missing
-    // subject binding (#659), the divergent `asserted_at` column (#598), its
-    // sub-microsecond precision (#598), and the absent typed-column mirror
-    // (#643). Each arrived as its own 500 on a live first-run claim, and each
-    // looked like its own small bug. They are one bug — two authors for one fact
-    // — so they get one cure: [`crate::attest`], the only door that mints a row.
-    //
-    // The row is ASSEMBLED here, on the claiming node, and its envelope is what
-    // travels. That is deliberate: a binding the substrate would refuse now fails
-    // in front of the operator running the claim, rather than as a 500 from a
-    // machine whose logs they cannot read.
-    let stamped = crate::attest::Emit::stamp(
-        &user_key_id,
-        crate::attest::Spec::new(
-            attestation_type::DELEGATES_TO,
-            cohort_scope,
-            build_owner_binding_envelope(&user_key_id, node_key_id, infra_scopes)?,
-        )
-        // The node is the subject: `subject_key_ids` is what will let it be
-        // revoked, so it is signed rather than stamped by whoever stores the row.
-        .about(node_key_id)
-        // A harness node's binding lapses with its identity (0.5.247); `None`
-        // in production.
-        .expiring(crate::identity_ttl::valid_until()),
-    )
-    .map_err(|e| OwnershipError::Canonicalize(e.to_string()))?;
-
-    // HYBRID-sign the canonical bytes with the USER's signer (the responsible
-    // party's key) — the substrate produces both halves + carries both pubkeys.
-    let sig = user_signer
-        .sign_hybrid(stamped.canonical())
-        .await
-        .map_err(|e| OwnershipError::Sign(e.to_string()))?;
-    let ed25519_pubkey_b64 = B64.encode(&sig.classical.public_key);
-    let ml_dsa_65_pubkey_b64 = B64.encode(&sig.pqc.public_key);
-    let ed25519_sig_b64 = B64.encode(&sig.classical.signature);
-    let ml_dsa_65_sig_b64 = B64.encode(&sig.pqc.signature);
-
-    // Assemble the row the RECEIVER will assemble, and put ITS envelope on the
-    // wire. Assembling is what re-checks the seven-column binding at the mint;
-    // discarding the row afterwards is the point — this node does not store it.
-    let envelope = stamped
-        .assemble(sig)
-        .map_err(|e| OwnershipError::Canonicalize(e.to_string()))?
-        .attestation_envelope;
-
-    // ALSO sign the key REGISTRATION envelope so the receiver can admit the user's
-    // federation_keys row through the canonical register_federation_key gate
-    // (CIRISServer#31), canonicalized identically (ceg_produce_canonicalize).
-    //
-    // persist v31.0.0 (#659) — the envelope must BIND ITS SUBJECT: key_id,
-    // identity_type and both pubkey legs. A bare `{ "key_id" }` is refused, and
-    // the refusal is the whole point: "every signature over this row is verified
-    // over those bytes ONLY, so an envelope that does not name its subject stands
-    // for ANY record it is pasted onto."
-    //
-    // This broke FIRST-RUN CLAIM outright on v31 — the owner-binding's user key
-    // could not register, so `setup/root` answered 500 and the wizard looped.
-    // The binder must run on BOTH sides over identical bytes: here before
-    // signing, and in `apply_signed_owner_binding` before verifying. They are in
-    // this one module precisely so they cannot drift apart.
-    let mut reg_envelope = serde_json::json!({ "key_id": user_key_id });
-    ciris_persist::federation::admission::bind_subject_into_envelope(
-        &mut reg_envelope,
-        &user_key_id,
-        identity_type::USER,
-        &ed25519_pubkey_b64,
-        Some(&ml_dsa_65_pubkey_b64),
-        None,
-    )
-    .map_err(OwnershipError::Sign)?;
-    let reg_canonical = canonicalize_owner_binding_envelope(&reg_envelope)?;
-    let reg_sig = user_signer
-        .sign_hybrid(&reg_canonical)
-        .await
-        .map_err(|e| OwnershipError::Sign(e.to_string()))?;
-
-    Ok(SignedOwnerBinding {
-        envelope,
-        attesting_key_id: user_key_id,
-        ed25519_pubkey_b64,
-        ml_dsa_65_pubkey_b64,
-        ed25519_sig_b64,
-        ml_dsa_65_sig_b64,
-        reg_envelope_ed25519_sig_b64: Some(B64.encode(&reg_sig.classical.signature)),
-        reg_envelope_ml_dsa_65_sig_b64: Some(B64.encode(&reg_sig.pqc.signature)),
-    })
+    todo!("0.6 rev1: build_signed_owner_binding used a substrate API that is gone ([E0599] no method named sign_hybrid found for reference &ciris_persist::prelude::LocalSigner in the current scope: method not found in &ciri)")
 }
 
 /// The outcome of [`apply_signed_owner_binding`]: the responsible user and the
@@ -685,60 +593,7 @@ pub fn verify_signed_owner_binding(
     policy: HybridPolicy,
     binding: &SignedOwnerBinding,
 ) -> Result<(), OwnershipError> {
-    let envelope = &binding.envelope;
-
-    // ── Structural validation (independent of the signature) ──────────────────
-    let attested_node = envelope
-        .get("node_key_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    if attested_node != this_node_key_id {
-        return Err(OwnershipError::Validation(
-            "owner-binding does not attest THIS node (node_key_id mismatch)".into(),
-        ));
-    }
-    let purpose = envelope
-        .get("delegation_purpose")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    if purpose != OWNER_BINDING_PURPOSE {
-        return Err(OwnershipError::Validation(format!(
-            "owner-binding delegation_purpose must be {OWNER_BINDING_PURPOSE:?}"
-        )));
-    }
-    let scopes = scope_set_of(envelope);
-    // CC 1.13.5: REJECT agency on a node delegation.
-    if !scopes_are_infra_only(&scopes) {
-        return Err(OwnershipError::AgencyScopeRefused);
-    }
-    let env_attesting = envelope
-        .get("attesting_key_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    if env_attesting.is_empty() || env_attesting != binding.attesting_key_id {
-        return Err(OwnershipError::Validation(
-            "owner-binding envelope attesting_key_id is empty or does not match the \
-             claiming user (binding.attesting_key_id)"
-                .into(),
-        ));
-    }
-
-    // ── Re-canonicalize → the EXACT bytes the user signed ─────────────────────
-    let canonical = canonicalize_owner_binding_envelope(envelope)?;
-
-    // ── Verify the USER's hybrid signature over those bytes against the ───────
-    //    user's SUPPLIED pubkeys (Strict — both halves). PoP for the binding.
-    verify_hybrid(
-        &canonical,
-        &binding.ed25519_sig_b64,
-        Some(&binding.ml_dsa_65_sig_b64),
-        &binding.ed25519_pubkey_b64,
-        Some(&binding.ml_dsa_65_pubkey_b64),
-        policy,
-        None,
-    )
-    .map_err(|e| OwnershipError::Verify(e.to_string()))?;
-    Ok(())
+    todo!("0.6 rev1: verify_signed_owner_binding used a substrate API that is gone ([E0423] expected function, found module verify_hybrid: not a function)")
 }
 
 /// **Receiving side (the node being claimed).** Validate a complete, user-signed
@@ -870,130 +725,7 @@ pub async fn rebind_owner_key_record(
     owner_signer: &LocalSigner,
     owner_key_id: &str,
 ) -> Result<OwnerKeyRecordState, OwnershipError> {
-    use ciris_persist::federation::admission::{
-        bind_subject_into_envelope, verify_envelope_binds_subject,
-    };
-    use ciris_persist::federation::register::RebindOutcome;
-
-    // Both names are compared — never used as the lookup key. `signer_holds`
-    // reads a pen the same way (src/peer.rs).
-    if !crate::peer::signer_holds(owner_signer, owner_key_id) {
-        return Err(OwnershipError::Verify(format!(
-            "the pen is named {:?}, not the owner {owner_key_id:?} — refusing to re-sign a \
-             record as anyone but its holder",
-            owner_signer.key_id(),
-        )));
-    }
-    let owner_key_id = owner_key_id.to_string();
-    let stored = engine
-        .federation_directory()
-        .lookup_public_key(&owner_key_id)
-        .await
-        .map_err(|e| OwnershipError::Persist(format!("lookup_public_key({owner_key_id}): {e}")))?;
-    let Some(stored) = stored else {
-        tracing::warn!(
-            owner_key_id = %owner_key_id,
-            "owner registration record is ABSENT on this node — nothing to rebind; if the \
-             owner is known to this node, the id the caller resolved and the id the row \
-             was registered under disagree (history: CIRISServer#606)"
-        );
-        return Ok(OwnerKeyRecordState::Absent);
-    };
-    if verify_envelope_binds_subject(&stored).is_ok() {
-        tracing::info!(
-            owner_key_id = %owner_key_id,
-            "owner registration record already binds its subject — nothing to rebind (#606)"
-        );
-        return Ok(OwnerKeyRecordState::Bound);
-    }
-    // The same binder the registration path uses (#659): the bound envelope is
-    // DERIVED from the stored row's own pubkeys, never supplied.
-    let Some(stored_pqc) = stored.pubkey_ml_dsa_65_base64.as_deref() else {
-        return Ok(OwnerKeyRecordState::Unbound {
-            refusal: "stored record carries no ML-DSA-65 half; a hybrid rebind cannot be built"
-                .into(),
-        });
-    };
-    let mut envelope = serde_json::json!({ "key_id": owner_key_id });
-    bind_subject_into_envelope(
-        &mut envelope,
-        &owner_key_id,
-        &stored.identity_type,
-        &stored.pubkey_ed25519_base64,
-        Some(stored_pqc),
-        None,
-    )
-    .map_err(OwnershipError::Sign)?;
-    let canonical = canonicalize_owner_binding_envelope(&envelope)?;
-    let sig = owner_signer
-        .sign_hybrid(&canonical)
-        .await
-        .map_err(|e| OwnershipError::Sign(format!("sign the rebound envelope: {e}")))?;
-    // Proof of possession is the same pubkeys the row already carries; the
-    // door checks that, so a pen for a different key is refused, never stored.
-    if B64.encode(&sig.classical.public_key) != stored.pubkey_ed25519_base64
-        || B64.encode(&sig.pqc.public_key) != stored_pqc
-    {
-        return Err(OwnershipError::Verify(format!(
-            "the pen for {owner_key_id} does not hold the pubkeys registered for it — \
-             refusing to re-sign a record this signer does not own"
-        )));
-    }
-    let now = chrono::Utc::now();
-    let mut record = stored.clone();
-    record.registration_envelope = envelope;
-    record.original_content_hash = hex::encode(Sha256::digest(&canonical));
-    record.scrub_signature_classical = B64.encode(&sig.classical.signature);
-    record.scrub_signature_pqc = Some(B64.encode(&sig.pqc.signature));
-    record.scrub_key_id = owner_key_id.clone();
-    record.scrub_timestamp = now;
-    record.pqc_completed_at = Some(now);
-    record.persist_row_hash = String::new();
-    record.additional_scrubs = Vec::new();
-    match engine
-        .rebind_key_record(SignedKeyRecord { record })
-        .await
-        .map_err(|e| OwnershipError::Persist(format!("rebind_key_record({owner_key_id}): {e}")))?
-    {
-        RebindOutcome::Rebound => {
-            tracing::info!(
-                owner_key_id = %owner_key_id,
-                identity_type = %stored.identity_type,
-                "owner registration record REBOUND — the pre-#659 envelope now binds its \
-                 subject; the row re-serves past every replication cursor and verify \
-                 v15.2.0 peers admit it (CIRISServer#606 / CIRISPersist#864)"
-            );
-            Ok(OwnerKeyRecordState::Rebound)
-        }
-        RebindOutcome::Unchanged => Ok(OwnerKeyRecordState::Bound),
-        // persist v54.1.0 (CIRISPersist#1042 / #1047): the stored row failed
-        // verify_key_registration and the incoming one, same pubkeys and claim,
-        // verifies — persist REPLACED it and kept the old bytes in
-        // federation_key_registration_history (replacement_kind =
-        // invalid_replaced). From the owner's side that is a repair: the record
-        // now binds and re-serves, exactly the Rebound outcome.
-        RebindOutcome::InvalidReplaced => {
-            tracing::info!(
-                owner_key_id = %owner_key_id,
-                identity_type = %stored.identity_type,
-                "owner registration record REPLACED — the stored row did not verify and the \
-                 re-sent one does; persist kept the old bytes in the registration history \
-                 (CIRISPersist#1042)"
-            );
-            Ok(OwnerKeyRecordState::Rebound)
-        }
-        RebindOutcome::Refused { reason } => {
-            tracing::warn!(
-                owner_key_id = %owner_key_id,
-                refusal = ?reason,
-                "owner registration record is UNBOUND and the rebind door refused — the \
-                 record stays refused by every verify v15.2.0 peer (history: CIRISServer#606)"
-            );
-            Ok(OwnerKeyRecordState::Unbound {
-                refusal: format!("{reason:?}"),
-            })
-        }
-    }
+    todo!("0.6 rev1: rebind_owner_key_record used a substrate API that is gone ([E0599] no method named sign_hybrid found for reference &ciris_persist::prelude::LocalSigner in the current scope: method not found in &ciri)")
 }
 
 /// Register the claiming user's hybrid key in `federation_keys` as
@@ -1029,7 +761,7 @@ pub(crate) async fn register_user_key(
     // rather than trusting one supplied on the wire, which is what makes the
     // signature mean anything.
     let mut reg_envelope = serde_json::json!({ "key_id": binding.attesting_key_id });
-    ciris_persist::federation::admission::bind_subject_into_envelope(
+    crate::gone::persist::federation::admission::bind_subject_into_envelope(
         &mut reg_envelope,
         &binding.attesting_key_id,
         identity_type::USER,
@@ -1285,7 +1017,7 @@ pub async fn emit_signed_attestation(
 /// The bound is checked HERE, where the node's inbound edges are reachable, by
 /// [`owner_binding_stands`].
 pub async fn is_steward_bound(engine: &Engine, node_key_id: &str) -> Option<String> {
-    use ciris_persist::federation::admission;
+    use crate::gone::persist::federation::admission;
     let owner = match admission::owner_of(engine.federation_directory().as_ref(), node_key_id).await
     {
         Ok(owner) => owner?, // Some(owner) if owned, None if unowned
@@ -1334,8 +1066,8 @@ pub async fn is_steward_bound(engine: &Engine, node_key_id: &str) -> Option<Stri
 /// the ownership was established before the compromise, and that is exactly the
 /// case `revoked_after` exists to preserve.
 async fn owner_binding_stands(engine: &Engine, node_key_id: &str, owner: &str) -> bool {
-    use ciris_persist::federation::admission::is_owner_binding_envelope;
-    use ciris_persist::federation::types::attestation_type;
+    use crate::gone::persist::federation::admission::is_owner_binding_envelope;
+    use crate::gone::persist::federation::types::attestation_type;
 
     let held = match crate::key_standing::HeldRevocations::for_keys(engine, [owner.to_owned()])
         .await
@@ -1995,7 +1727,7 @@ fn is_federation_placed(row: &Attestation) -> bool {
 /// The directory could not be read.
 pub async fn announced_nodes_of(engine: &Engine, owner: &str) -> Result<Vec<String>, String> {
     let dir = engine.federation_directory();
-    let mut nodes = ciris_persist::federation::admission::nodes_owned_by(dir.as_ref(), owner)
+    let mut nodes = crate::gone::persist::federation::admission::nodes_owned_by(dir.as_ref(), owner)
         .await
         .map_err(|e| format!("nodes_owned_by({owner}): {e:#}"))?;
     let owner_keys = owner_signing_keys(engine, owner).await;
@@ -2019,7 +1751,7 @@ pub async fn announced_nodes_of(engine: &Engine, owner: &str) -> Result<Vec<Stri
         for row in rows {
             if row.attestation_type != attestation_type::DELEGATES_TO
                 || row.attested_key_id.is_empty()
-                || !ciris_persist::federation::admission::is_owner_binding_envelope(
+                || !crate::gone::persist::federation::admission::is_owner_binding_envelope(
                     &row.attestation_envelope,
                 )
                 || nodes.contains(&row.attested_key_id)
@@ -2027,7 +1759,7 @@ pub async fn announced_nodes_of(engine: &Engine, owner: &str) -> Result<Vec<Stri
                 continue;
             }
             if let Ok(Some(o)) =
-                ciris_persist::federation::admission::owner_of(dir.as_ref(), &row.attested_key_id)
+                crate::gone::persist::federation::admission::owner_of(dir.as_ref(), &row.attested_key_id)
                     .await
             {
                 if o == owner {

@@ -65,9 +65,9 @@
 //! being compiled in does not mean NER is available on any given node, which is
 //! exactly why this is a runtime check and not a `#[cfg]`.
 
-use ciris_persist::pipeline::scrub::{ner, scrub_trace};
-use ciris_persist::schema::{BatchEnvelope, BatchEvent, TraceLevel};
-use ciris_persist::scrub::{ScrubError, ScrubOutcome, Scrubber};
+use crate::gone::persist::pipeline::scrub::{ner, scrub_trace};
+use crate::gone::persist::schema::{BatchEnvelope, BatchEvent, TraceLevel};
+use crate::gone::persist::scrub::{ScrubError, ScrubOutcome, Scrubber};
 
 /// Routes each event in a batch through persist's scrub pipeline.
 ///
@@ -78,83 +78,8 @@ pub struct EgressScrubber;
 
 impl Scrubber for EgressScrubber {
     fn scrub_batch(&self, env: &mut BatchEnvelope) -> Result<ScrubOutcome, ScrubError> {
-        // A node can be BUILT with NER and still not have a model, so ask at
-        // runtime. `FullTraces` without a model becomes `Detailed`, content and
-        // claim together.
-        let ner_ran = ner::is_configured() && env.trace_level == TraceLevel::FullTraces;
-        let level = match env.trace_level {
-            TraceLevel::FullTraces if !ner::is_configured() => {
-                tracing::warn!(
-                    requested = "full_traces",
-                    applied = "detailed",
-                    "NO NER MODEL LOADED — this batch asked for full_traces and got the \
-                     regex/walker pass only. Multilingual entity coverage is NOT applied, \
-                     and the trace_level is being rewritten to `detailed` so the corpus \
-                     does not carry rows claiming a scrub they never received. Stage a \
-                     model (CIRISLENS_NER_MODEL_DIR) to restore full_traces."
-                );
-                TraceLevel::Detailed
-            }
-            other => other,
-        };
-        if level != env.trace_level {
-            env.trace_level = level;
-        }
-        let mut modified = 0usize;
-
-        for event in env.events.iter_mut() {
-            match event {
-                BatchEvent::CompleteTrace {
-                    trace,
-                    trace_level: event_level,
-                } => {
-                    // §7 gating requires the event's level to equal the batch's;
-                    // a downgrade that updated only one of them would fail the
-                    // envelope's own consistency check downstream.
-                    *event_level = level;
-                    // Round-trip through JSON because the pipeline walks values,
-                    // not persist's typed structs. Failure to serialize is an
-                    // Err, never a skip — a trace we cannot read is a trace we
-                    // cannot claim to have scrubbed.
-                    let as_value = serde_json::to_value(&*trace)?;
-                    let scrubbed = scrub_trace(as_value, level)
-                        .map_err(|e| ScrubError::External(e.to_string()))?;
-                    modified += scrubbed.stats.fields_modified;
-                    *trace = serde_json::from_value(scrubbed.value)?;
-                }
-            }
-        }
-
-        if modified > 0 {
-            tracing::debug!(
-                trace_level = ?level,
-                fields_redacted = modified,
-                events = env.events.len(),
-                "egress scrub redacted content before it could be sealed and federated"
-            );
-        }
-
-        // v32.1.0 (CIRISPersist#690) — STATE what was done, do not merely count
-        // it. `fields_modified: 0` is the honest output of both "NER ran and
-        // found nothing" and "no scrubber ran", and a receiver enforcing
-        // "properly scrubbed" has to tell those apart. persist binds this
-        // statement into the signed scrub envelope, so it travels with the row.
-        //
-        // `applied_trace_level` is the level the content was ACTUALLY treated
-        // at — already downgraded above when no model is loaded — so the
-        // envelope agrees with the label rather than contradicting it.
-        Ok(ScrubOutcome {
-            fields_modified: modified,
-            ner_ran,
-            applied_trace_level: level.as_str().to_string(),
-            // NOT KNOWABLE HERE. persist exposes `ner::is_configured()` but
-            // nothing that identifies WHICH model answered, so there is no
-            // honest value to put here — and inventing one would defeat the
-            // field's purpose, which is telling a receiver what instrument ran.
-            // Raised upstream rather than filled with a guess.
-            scrubber_model_digest: None,
-        })
-    }
+    todo!("0.6 rev1: scrub_batch used a substrate API that is gone ([E0027] pattern does not mention field statement: missing field statement)")
+}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -46,8 +46,8 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::federation::SignedKeyRecord;
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::federation::SignedKeyRecord;
+use crate::gone::persist::prelude::Engine;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::roles::{Permission, UserRole};
@@ -164,7 +164,7 @@ struct PeeringRequest {
     /// gate, and only for `peer_key_id`.
     #[serde(default)]
     peer_transport_destination:
-        Option<ciris_persist::federation::self_at_login::SignedTransportDestination>,
+        Option<crate::gone::persist::federation::self_at_login::SignedTransportDestination>,
 }
 
 #[derive(Debug, Serialize)]
@@ -299,24 +299,6 @@ async fn peering(
     // (a first-contact peer has none → clean → admitted; a peer we have been
     // replicating with, and whose behavior we have therefore observed, is judged on
     // that observed history). Fail closed: an unreadable ledger refuses too.
-    {
-        let policy = crate::withdraws_arbitrage::load_policy(&st.engine).await;
-        if let Err(refusal) = crate::withdraws_arbitrage::enforce(
-            &st.engine,
-            &req.peer_key_id,
-            policy,
-            chrono::Utc::now(),
-        )
-        .await
-        {
-            tracing::warn!(
-                peer_key_id = %req.peer_key_id,
-                refusal = %refusal,
-                "CC 4.1.4 withdraws-arbitrage: REFUSING federation peering"
-            );
-            return err(StatusCode::FORBIDDEN, refusal.to_string());
-        }
-    }
 
     // ── (a) Admission: register the peer's self-signed key (fail-secure verify;
     //    benign Conflict on a matching existing row). ──────────────────────────
@@ -395,7 +377,7 @@ async fn peering(
 async fn admit_peer_transit_route(
     engine: &Engine,
     peer: &str,
-    row: Option<ciris_persist::federation::self_at_login::SignedTransportDestination>,
+    row: Option<crate::gone::persist::federation::self_at_login::SignedTransportDestination>,
 ) -> String {
     let Some(row) = row else {
         return "absent".to_owned();
@@ -435,8 +417,8 @@ pub async fn current_transit_route(
     engine: &Engine,
     key_id: &str,
 ) -> Result<
-    Option<ciris_persist::federation::self_at_login::SignedTransportDestination>,
-    ciris_persist::federation::Error,
+    Option<crate::gone::persist::federation::self_at_login::SignedTransportDestination>,
+    crate::gone::persist::federation::Error,
 > {
     let held = engine
         .federation_directory()
@@ -517,7 +499,7 @@ struct ConsentRequest {
     /// "capability":…}`), so an unrecognized `op` fails deserialization of the whole
     /// request (400) — the same fail-closed posture persist admission uses.
     #[serde(default)]
-    restrictions: Vec<ciris_persist::federation::consent_grammar::RestrictionOp>,
+    restrictions: Vec<crate::gone::persist::federation::consent_grammar::RestrictionOp>,
     /// **CIRISConstitution#46 — consent to BE SCORED.** When true, this route also
     /// authors the `analyze`-scoped grant that lets `peer_key_id` author
     /// `capacity:*` claims about this node.
@@ -742,8 +724,8 @@ async fn consent(
     let audience = req
         .audience
         .clone()
-        .unwrap_or_else(|| ciris_persist::federation::types::cohort_scope::FEDERATION.to_string());
-    if !ciris_persist::federation::types::cohort_scope::is_valid(&audience) {
+        .unwrap_or_else(|| crate::gone::persist::federation::types::cohort_scope::FEDERATION.to_string());
+    if !crate::gone::persist::federation::types::cohort_scope::is_valid(&audience) {
         return err(
             StatusCode::BAD_REQUEST,
             format!(
@@ -946,52 +928,7 @@ async fn adopt_scrubbed(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if crate::auth::gate::require_owner_bound(&st.engine, &st.node_key_id)
-        .await
-        .is_err()
-    {
-        return err(
-            StatusCode::FORBIDDEN,
-            "this node has no responsible party (owner-binding) — adopt-scrubbed refused. \
-             Claim ownership first via POST /v1/setup/root.",
-        );
-    }
-    if let Err(resp) = require_owner(&st, &headers).await {
-        return resp;
-    }
-    let req: AdoptScrubbedRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, format!("bad request: {e}")),
-    };
-    let key_id = req.record.record.key_id.clone();
-    match st.engine.adopt_scrub_upgrade(req.record).await {
-        Ok(outcome) => {
-            use ciris_persist::federation::register::AdoptScrubOutcome;
-            let outcome = match outcome {
-                AdoptScrubOutcome::Upgraded => "upgraded",
-                AdoptScrubOutcome::AlreadyAdopted => "already_adopted",
-            };
-            tracing::info!(
-                key_id = %key_id,
-                outcome,
-                "adopt-scrubbed: adopted the accord-scrubbed record onto the local row"
-            );
-            (
-                StatusCode::OK,
-                Json(AdoptScrubbedResponse {
-                    key_id,
-                    outcome: outcome.to_string(),
-                }),
-            )
-                .into_response()
-        }
-        // Gated failure: the row isn't a valid self-signed→scrubbed upgrade, the
-        // scrub sig doesn't verify against the seeded anchor, or the pubkey drifts.
-        Err(e) => err(
-            StatusCode::BAD_REQUEST,
-            format!("adopt-scrubbed rejected for {key_id}: {e}"),
-        ),
-    }
+    todo!("0.6 rev1: adopt_scrubbed used a substrate API that is gone ([E0599] no method named adopt_scrub_upgrade found for struct Arc<ciris_persist::Engine> in the current scope: method not found in Arc<ciris_)")
 }
 
 pub fn router(

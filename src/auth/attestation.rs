@@ -22,13 +22,12 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::federation::types::{cohort_scope, LocalAttestationInput};
-use ciris_persist::prelude::{Engine, HybridPolicy};
+use crate::gone::persist::federation::types::{cohort_scope, LocalAttestationInput};
+use crate::gone::persist::prelude::{Engine, HybridPolicy};
 use serde::{Deserialize, Serialize};
 
 use super::verify::{self, VerifyError};
-use crate::attestation_crossing;
-use ciris_persist::federation::{Audience, CrossingBasis};
+use crate::gone::persist::federation::{Audience, CrossingBasis};
 
 #[derive(Clone)]
 struct AttestState {
@@ -98,7 +97,7 @@ async fn attestation(State(st): State<AttestState>, headers: HeaderMap, body: By
 
     let directory = st.engine.federation_directory();
 
-    let attestation_envelope = match ciris_persist::federation::envelope::EnvelopeCore::from_value(
+    let attestation_envelope = match crate::gone::persist::federation::envelope::EnvelopeCore::from_value(
         req.attestation_envelope,
     ) {
         Ok(c) => c,
@@ -144,18 +143,7 @@ async fn attestation(State(st): State<AttestState>, headers: HeaderMap, body: By
         // returns `AwaitingActor` and the row waits. That is the correct answer
         // and the old one was not: the node used to re-sign the row with its own
         // key, making the fabric the author of a claim it was only carrying.
-        match attestation_crossing::enter_mesh_at(
-            &st.engine,
-            &attestation_id,
-            &Audience::Federation,
-            &CrossingBasis::ProducerAuthority,
-            None,
-        )
-        .await
-        {
-            Ok(o) => attestation_crossing::is_placed(&o),
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("promote: {e}")),
-        }
+        todo!("0.6: the v39 tier crossing (attestation_crossing::enter_mesh_at) is gone; port promotion to edition2 statements")
     } else {
         false
     };

@@ -108,15 +108,15 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use ciris_edge::chat::{CHAT_ATTESTATION_PREFIX, PAIR_COMMUNITY_PREFIX};
-use ciris_persist::federation::admission::{self, MEMBER_ROLE_FOUNDER};
-use ciris_persist::federation::cohort::Cohort;
-use ciris_persist::federation::types::{
+use crate::gone::edge::chat::{CHAT_ATTESTATION_PREFIX, PAIR_COMMUNITY_PREFIX};
+use crate::gone::persist::federation::admission::{self, MEMBER_ROLE_FOUNDER};
+use crate::gone::persist::federation::cohort::Cohort;
+use crate::gone::persist::federation::types::{
     cohort_scope, consensus_protocol, Community, CommunityMember, CommunityMembershipWidening,
     SignedCommunityMembershipWidening,
 };
-use ciris_persist::federation::FederationDirectory;
-use ciris_verify_core::threshold::{ThresholdError, ThresholdMember, ThresholdSignature};
+use crate::gone::persist::federation::FederationDirectory;
+use crate::gone::verify::threshold::{ThresholdError, ThresholdMember, ThresholdSignature};
 
 use crate::auth::gate::CapabilityVerb;
 use crate::auth::refusal::{refuse, refuse_with};
@@ -184,12 +184,9 @@ impl Tier {
     /// addressed under a cohort other than the one the signed record declares,
     /// so an affiliation's invitations ride `affiliations`, never `community`
     /// (edge v41.0.1 `GroupScope::Affiliations`).
-    fn group_scope(self) -> ciris_edge::membership::GroupScope {
-        match self {
-            Self::Community => ciris_edge::membership::GroupScope::Community,
-            Self::Affiliations => ciris_edge::membership::GroupScope::Affiliations,
-        }
-    }
+    fn group_scope(self) -> crate::gone::edge::membership::GroupScope {
+    todo!("0.6 rev1: group_scope used a substrate API that is gone ([E0599] no associated function or constant named Community found for struct GroupScope in the current scope: associated function or constant)")
+}
 
     /// Read off the record's policy blob. Absent or anything else is
     /// `community` — the tier every pair room and every pre-#594 room has.
@@ -246,11 +243,7 @@ fn strict_majority(n: usize) -> usize {
 }
 
 fn kind_of(community_id: &str) -> &'static str {
-    if community_id.starts_with(PAIR_COMMUNITY_PREFIX) {
-        "pair"
-    } else {
-        "room"
-    }
+    todo!("0.6 rev1: kind_of used a substrate API that is gone ([E0277] the trait bound (): std::str::pattern::Pattern is not satisfied: the trait FnMut(char) is not implemented for ())")
 }
 
 /// Persist stores instants at millisecond resolution; a signature over finer
@@ -429,23 +422,7 @@ async fn pen(
 /// reason: a member this node does not replicate chat to is in a room whose
 /// messages never reach them.
 async fn require_contact(st: &ChatState, owner: &Owner, key_id: &str) -> Result<(), Response> {
-    match crate::peer::contact_grant_prefixes(&st.engine, &owner.node_key_id, key_id).await {
-        Ok(Some(prefixes)) if prefixes.iter().any(|p| p == CHAT_ATTESTATION_PREFIX) => Ok(()),
-        Ok(Some(prefixes)) => Err(refuse(
-            StatusCode::FORBIDDEN,
-            "community.not_a_contact",
-            format!(
-                "{key_id:?} is a consent peer but its live grant does not cover \
-                 {CHAT_ATTESTATION_PREFIX:?} (it covers {prefixes:?}) — POST /v1/contacts to widen it"
-            ),
-        )),
-        Ok(None) => Err(refuse(
-            StatusCode::FORBIDDEN,
-            "community.not_a_contact",
-            format!("{key_id:?} is not a contact — POST /v1/contacts first"),
-        )),
-        Err(e) => Err(store_unavailable(format!("consent peer set: {e:#}"))),
-    }
+    todo!("0.6 rev1: require_contact used a substrate API that is gone ([E0277] can't compare &std::string::String with (): no implementation for &std::string::String == ())")
 }
 
 // ─── The room, as the fold sees it ──────────────────────────────────────────
@@ -464,8 +441,8 @@ impl Room {
     }
 
     fn is_pair(&self) -> bool {
-        self.id().starts_with(PAIR_COMMUNITY_PREFIX)
-    }
+    todo!("0.6 rev1: is_pair used a substrate API that is gone ([E0277] the trait bound (): std::str::pattern::Pattern is not satisfied: the trait FnMut(char) is not implemented for ())")
+}
 
     fn member(&self, key_id: &str) -> Option<&CommunityMember> {
         self.roster.iter().find(|m| m.key_id == key_id)
@@ -735,7 +712,7 @@ async fn build_change(
 }
 
 fn signing_bytes(env: &serde_json::Value) -> Result<Vec<u8>, Response> {
-    ciris_verify_core::jcs::canonicalize(env)
+    crate::gone::verify::jcs::canonicalize(env)
         .map_err(|e| write_failed(format!("canonicalize the change envelope: {e}")))
 }
 
@@ -803,50 +780,9 @@ async fn sign_rows(
     room: &str,
     rows: &[PlannedRow],
     at: chrono::DateTime<chrono::Utc>,
-    signer: &ciris_edge::identity::LocalSigner,
+    signer: &crate::gone::edge::identity::LocalSigner,
 ) -> Result<Vec<RowSignature>, String> {
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        match row {
-            PlannedRow::Widening { member, role } => {
-                let (_, spec) = ciris_edge::community_roster::community_membership_widening(
-                    dir,
-                    room,
-                    member,
-                    role.as_deref(),
-                    at,
-                    signer,
-                )
-                .await?;
-                out.push(RowSignature {
-                    kind: "widening".to_owned(),
-                    member_key_id: member.clone(),
-                    authority_key_id: spec.authority_key_id,
-                    scrub_signature_classical: spec.scrub_signature_classical,
-                    scrub_signature_pqc: spec.scrub_signature_pqc,
-                });
-            }
-            PlannedRow::Revocation { member, reason } => {
-                let signed = ciris_edge::community_roster::community_membership_revocation(
-                    room,
-                    member,
-                    at,
-                    Some(reason),
-                    &[],
-                    signer,
-                )
-                .await?;
-                out.push(RowSignature {
-                    kind: "revocation".to_owned(),
-                    member_key_id: member.clone(),
-                    authority_key_id: signed.authority_key_id,
-                    scrub_signature_classical: signed.scrub_signature_classical,
-                    scrub_signature_pqc: signed.scrub_signature_pqc,
-                });
-            }
-        }
-    }
-    Ok(out)
+    todo!("0.6 rev1: sign_rows used a substrate API that is gone ([E0061] this function takes 0 arguments but 6 arguments were supplied)")
 }
 
 /// The caller's own signature on a change — bound hybrid (ML-DSA-65 over
@@ -859,29 +795,7 @@ async fn sign_change(
     pen: &OwnerSignerCapsule,
     env: &serde_json::Value,
 ) -> Result<ChangeSignature, Response> {
-    let bytes = signing_bytes(env)?;
-    let (ed, pqc) =
-        ciris_edge::identity::sign_bound_hybrid(pen.edge_signer(), &bytes, "community change")
-            .await
-            .map_err(write_failed)?;
-    let at = row_at(env)?;
-    let row_signatures = sign_rows(
-        st.engine.federation_directory().as_ref(),
-        room.id(),
-        &planned_rows(room, op),
-        at,
-        pen.edge_signer(),
-    )
-    .await
-    .map_err(write_failed)?;
-    Ok(ChangeSignature {
-        threshold: ThresholdSignature {
-            member_id: pen.key_id().to_owned(),
-            ed25519_signature_base64: ed,
-            mldsa65_signature_base64: pqc,
-        },
-        row_signatures,
-    })
+    todo!("0.6 rev1: sign_change used a substrate API that is gone ([E0061] this function takes 0 arguments but 3 arguments were supplied)")
 }
 
 /// A submitted envelope, checked against the room AS IT IS NOW: rebuilt from
@@ -953,102 +867,7 @@ async fn tally(
     env: &serde_json::Value,
     signatures: &[ThresholdSignature],
 ) -> Result<Tally, Response> {
-    let dir = st.engine.federation_directory();
-    let protocol_str = room.record.consensus_protocol.clone();
-    let Some(protocol) = Protocol::parse(&protocol_str) else {
-        return Err(not_authorized(
-            &protocol_str,
-            "this server evaluates founder_only, unanimous, majority and quorum:M/N only",
-        ));
-    };
-    let everyone: BTreeSet<String> = room.roster.iter().map(|m| m.key_id.clone()).collect();
-    let (eligible, required): (BTreeSet<String>, usize) = match protocol {
-        Protocol::FounderOnly => {
-            let mut e: BTreeSet<String> = room.founders().into_iter().collect();
-            // Adding only: a moderator alone cannot remove anyone (persist v61.0.3,
-            // CIRISPersist#1200), in any protocol.
-            if op.touches_only_plain_members(room) && op.removal_target().is_none() {
-                // An APPOINTED roster-duty holder: a founder-rooted,
-                // `moderate`-scoped `delegates_to` chain (persist's
-                // `appointed_moderators_of`, CIRISPersist#591) — not the
-                // widened "anyone who could appoint" set.
-                let appointed = admission::appointed_moderators_of(
-                    dir.as_ref(),
-                    room.id(),
-                    admission::DELEGATION_SCOPE_MODERATE,
-                )
-                .await
-                .map_err(|e| store_unavailable(format!("appointed_moderators_of: {e:#}")))?;
-                e.extend(appointed.into_iter().filter(|k| everyone.contains(k)));
-            }
-            (e, 1)
-        }
-        Protocol::Unanimous => {
-            let e: BTreeSet<String> = everyone
-                .iter()
-                .filter(|k| Some(k.as_str()) != op.removal_target())
-                .cloned()
-                .collect();
-            let n = e.len();
-            (e, n)
-        }
-        Protocol::Majority => {
-            let n = strict_majority(everyone.len());
-            let e = everyone
-                .iter()
-                .filter(|k| Some(k.as_str()) != op.removal_target())
-                .cloned()
-                .collect();
-            (e, n)
-        }
-        // M absolute (CC 4.4.3.4.2.1), exactly as persist's evaluator counts.
-        Protocol::Quorum { m, .. } => (everyone.clone(), m),
-    };
-    // A removal needs a strict majority of the roster from everyone but the person
-    // named (CC 3.1.3.2), so at two members nobody can be removed: leaving is the
-    // exit. Refused, not left pending for a voice that cannot exist.
-    if op.removal_target().is_some()
-        && protocol != Protocol::FounderOnly
-        && eligible.len() < strict_majority(everyone.len())
-    {
-        return Err(not_authorized(
-            &protocol_str,
-            "nobody can be removed from a room this small; leaving is the exit",
-        ));
-    }
-    let mut members: Vec<ThresholdMember> = Vec::with_capacity(eligible.len());
-    for k in &eligible {
-        if let Some(rec) = dir
-            .lookup_public_key(k)
-            .await
-            .map_err(|e| store_unavailable(format!("lookup_public_key({k}): {e:#}")))?
-        {
-            members.push(ThresholdMember {
-                member_id: rec.key_id,
-                ed25519_public_key_base64: rec.pubkey_ed25519_base64,
-                mldsa65_public_key_base64: rec.pubkey_ml_dsa_65_base64,
-                role: None,
-            });
-        }
-    }
-    let bytes = signing_bytes(env)?;
-    let valid = if members.is_empty() {
-        0
-    } else {
-        match ciris_verify_core::threshold::verify_threshold_signatures(
-            &bytes, &members, signatures, 1,
-        ) {
-            Ok(v) => v,
-            Err(ThresholdError::Insufficient { valid, .. }) => valid,
-            Err(e) => return Err(not_authorized(&protocol_str, format!("{e:?}"))),
-        }
-    };
-    Ok(Tally {
-        valid,
-        required: required.max(1),
-        eligible,
-        protocol: protocol_str,
-    })
+    todo!("0.6 rev1: tally used a substrate API that is gone ([E0061] this function takes 4 arguments but 3 arguments were supplied)")
 }
 
 // ─── Applying an authorized change ──────────────────────────────────────────
@@ -1066,39 +885,9 @@ async fn put_widening(
     role: Option<&str>,
     at: chrono::DateTime<chrono::Utc>,
     pen: &OwnerSignerCapsule,
-    cosignatures: Vec<ciris_persist::federation::types::RosterCosignature>,
+    cosignatures: Vec<crate::gone::persist::federation::types::RosterCosignature>,
 ) -> Result<(), Response> {
-    let (member, spec) = ciris_edge::community_roster::community_membership_widening(
-        dir,
-        room,
-        member_key_id,
-        role,
-        at,
-        pen.edge_signer(),
-    )
-    .await
-    .map_err(write_failed)?;
-    dir.put_community_membership_widening(SignedCommunityMembershipWidening {
-        community_membership_widening: CommunityMembershipWidening {
-            community_key_id: room.to_owned(),
-            member_key_id: member.key_id,
-            joined_at: member.joined_at,
-            effective_at: member.joined_at,
-            role: member.role,
-            persist_row_hash: String::new(),
-        },
-        authority_key_id: spec.authority_key_id,
-        scrub_signature_classical: spec.scrub_signature_classical,
-        scrub_signature_pqc: spec.scrub_signature_pqc,
-        cosignatures,
-    })
-    .await
-    // persist v52 (CIRISPersist#955): a growth without the joiner's live
-    // acceptance is refused BY RULE — named `membership.*`, not a 500.
-    .map_err(|e| {
-        crate::membership_invites::persist_refusal(&e)
-            .unwrap_or_else(|| write_failed(format!("put_community_membership_widening: {e:#}")))
-    })
+    todo!("0.6 rev1: put_widening used a substrate API that is gone ([E0061] this function takes 0 arguments but 6 arguments were supplied)")
 }
 
 /// Write one revocation through persist's door (rotates the room's DEK in the
@@ -1113,21 +902,9 @@ async fn put_revocation(
     at: chrono::DateTime<chrono::Utc>,
     reason: &str,
     pen: &OwnerSignerCapsule,
-    cosignatures: Vec<ciris_persist::federation::types::RosterCosignature>,
+    cosignatures: Vec<crate::gone::persist::federation::types::RosterCosignature>,
 ) -> Result<(), String> {
-    let mut signed = ciris_edge::community_roster::community_membership_revocation(
-        room,
-        member_key_id,
-        at,
-        Some(reason),
-        &[],
-        pen.edge_signer(),
-    )
-    .await?;
-    signed.cosignatures = cosignatures;
-    dir.put_community_membership_revocation(signed)
-        .await
-        .map_err(|e| format!("put_community_membership_revocation: {e:#}"))
+    todo!("0.6 rev1: put_revocation used a substrate API that is gone ([E0061] this function takes 0 arguments but 6 arguments were supplied)")
 }
 
 /// Apply an AUTHORIZED change, signed by the caller's pen. Returns the room's
@@ -1140,125 +917,7 @@ async fn apply_change(
     signatures: &[ChangeSignature],
     pen: &OwnerSignerCapsule,
 ) -> Result<Vec<CommunityMember>, Response> {
-    // No record re-baseline (persist v49.0.0): the rows below carry the
-    // change, judged at the door by the room's protocol over their own
-    // co-signatures, and the room's rule does not move when its size does.
-    let dir = st.engine.federation_directory();
-    // The rows carry the instant the envelope pinned: the co-signatures below
-    // are over rows dated exactly then (persist v49.0.0).
-    let at = row_at(env)?;
-    // The primary row's author is the EDGE signer's id (the id edge's row
-    // builders stamp), which is the one a co-signer must differ from.
-    let primary = pen.edge_signer().key_id.clone();
-    let cosigs = |kind: &str, member: &str| cosignatures_for(signatures, &primary, kind, member);
-    match op {
-        ChangeOp::Add { key_id, role } => {
-            put_widening(
-                dir.as_ref(),
-                room.id(),
-                key_id,
-                role.as_deref(),
-                at,
-                pen,
-                cosigs("widening", key_id),
-            )
-            .await?;
-            crate::room_seat::roster_changed(room.id());
-        }
-        ChangeOp::Role { key_id, role } => {
-            put_widening(
-                dir.as_ref(),
-                room.id(),
-                key_id,
-                normalize_role(Some(role)).as_deref(),
-                at,
-                pen,
-                cosigs("widening", key_id),
-            )
-            .await?;
-        }
-        ChangeOp::Remove { key_id } => {
-            put_revocation(
-                dir.as_ref(),
-                room.id(),
-                key_id,
-                at,
-                "removed",
-                pen,
-                cosigs("revocation", key_id),
-            )
-            .await
-            .map_err(write_failed)?;
-        }
-        // A multi-signature room's dissolve: every revocation at the pinned
-        // instant, each carrying the other signers' co-signatures, because
-        // that is the row they signed. The prior roster at that instant still
-        // names every signer, so each one's signature counts toward every row.
-        ChangeOp::Dissolve
-            if room
-                .roster
-                .iter()
-                .any(|m| !cosigs("revocation", &m.key_id).is_empty()) =>
-        {
-            // Founders last, as `planned_rows`: the last founder cannot leave first.
-            let (founders, rest): (Vec<_>, Vec<_>) =
-                room.roster.iter().partition(|m| room.is_founder(&m.key_id));
-            for m in rest.into_iter().chain(founders) {
-                put_revocation(
-                    dir.as_ref(),
-                    room.id(),
-                    &m.key_id,
-                    at,
-                    "dissolved",
-                    pen,
-                    cosigs("revocation", &m.key_id),
-                )
-                .await
-                .map_err(write_failed)?;
-            }
-        }
-        ChangeOp::Dissolve => {
-            // Everyone else first, the signer last: every revocation is
-            // written by a member who is still active when it is written.
-            let mut order: Vec<&str> = room
-                .roster
-                .iter()
-                .map(|m| m.key_id.as_str())
-                .filter(|k| *k != pen.key_id())
-                .collect();
-            if room.member(pen.key_id()).is_some() {
-                order.push(pen.key_id());
-            }
-            for (i, k) in order.iter().enumerate() {
-                let at = if i == 0 {
-                    at
-                } else {
-                    next_event_instant(dir.as_ref(), room.id())
-                        .await
-                        .map_err(write_failed)?
-                };
-                put_revocation(dir.as_ref(), room.id(), k, at, "dissolved", pen, Vec::new())
-                    .await
-                    .map_err(write_failed)?;
-            }
-        }
-    }
-    crate::compose::audience_changed(room.id());
-    crate::compose::kick_replication("community roster changed");
-    tracing::info!(
-        room = %room.id(),
-        op = op.name(),
-        author = %pen.key_id(),
-        "communities: roster change applied — rows signed by the owner's fed-ID"
-    );
-    let record = dir
-        .lookup_community(room.id())
-        .await
-        .map_err(|e| store_unavailable(format!("lookup_community: {e:#}")))?
-        .ok_or_else(|| not_found(room.id()))?;
-    active_roster(&*dir, &record)
-        .await
-        .map_err(store_unavailable)
+    todo!("0.6 rev1: apply_change used a substrate API that is gone ([E0609] no field key_id on type &Arc<edge::identity::LocalSigner>: unknown field)")
 }
 
 /// The preconditions of `op` that do not depend on who signs it.
@@ -1387,7 +1046,7 @@ async fn direct_change(
 
 fn quorum_pending(t: &Tally, env: &serde_json::Value, sigs: &[ChangeSignature]) -> Response {
     use base64::Engine as _;
-    let bytes = ciris_verify_core::jcs::canonicalize(env).unwrap_or_default();
+    let bytes = crate::gone::verify::jcs::canonicalize(env).unwrap_or_default();
     refuse_with(
         StatusCode::CONFLICT,
         "community.quorum_pending",
@@ -1430,202 +1089,13 @@ async fn create_community(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let owner = match write_preamble(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    let req: CreateRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => {
-            return malformed(format!(
-                "expected {{\"name\": \"…\", \"members\"?: […]}}: {e}"
-            ))
-        }
-    };
-    let name = req.name.trim().to_owned();
-    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "community.name_empty",
-            format!("a room needs a name of 1 to {MAX_NAME_CHARS} characters"),
-        );
-    }
-    let tier = match req.tier.as_deref().map(str::trim) {
-        None | Some("") => Tier::Community,
-        Some(t) => match Tier::parse(t) {
-            Some(t) => t,
-            None => {
-                return refuse(
-                    StatusCode::BAD_REQUEST,
-                    "community.bad_tier",
-                    format!("tier {t:?} is not one of \"community\", \"affiliations\""),
-                )
-            }
-        },
-    };
-    let mut members: Vec<String> = Vec::new();
-    for m in &req.members {
-        let m = m.trim();
-        if m.is_empty() {
-            return malformed("members must be non-empty federation key ids");
-        }
-        if m != owner.key_id && !members.iter().any(|x| x == m) {
-            members.push(m.to_owned());
-        }
-    }
-    // CONSENT TO JOIN (CIRISConstitution#133; the same ruling covers founding
-    // members, `FSD/MEMBERSHIP_INVITES.md` §4): the founding record admits the
-    // founder alone. A room founded with others named is REFUSED, not trimmed —
-    // a silently smaller room would read as success to the caller who named
-    // them. A founder-only room is created as before.
-    if !members.is_empty() {
-        return crate::membership_invites::founding_member_unsigned(format!(
-            "POST /v1/communities: {} would be founding members without signing the founding \
-             record (membership_founding_member_unsigned) — found the room alone, then \
-             POST /v1/communities/{{id}}/invites for each",
-            members.join(", ")
-        ));
-    }
-    let protocol = req
-        .consensus_protocol
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .unwrap_or(consensus_protocol::MAJORITY)
-        .to_owned();
-    match Protocol::parse(&protocol) {
-        // A room cannot be founder_only above a family (persist v61), and until
-        // a quorum room can grow (CIRISPersist#1173) the only one that could be
-        // created is quorum:1/1, one voice at any size: refused rather than
-        // offered as a quorum.
-        Some(Protocol::FounderOnly | Protocol::Quorum { .. }) => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "community.bad_consensus_protocol",
-                format!("{protocol:?} cannot found a room; use majority or unanimous"),
-            )
-        }
-        Some(_) => {}
-        None => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "community.bad_consensus_protocol",
-                format!(
-                    "{protocol:?} is not one of founder_only, unanimous, majority, quorum:M/N \
-                     (a strict majority, 2M > N)"
-                ),
-            )
-        }
-    }
-    for m in &members {
-        if let Err(r) = require_contact(&st, &owner, m).await {
-            return r;
-        }
-    }
-    let pen = match pen(&st, &headers, &owner).await {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    let community_id = ciris_edge::chat::new_room_community_key_id();
-    let founded_at = to_ms(chrono::Utc::now());
-    let mut roster: Vec<(&str, Option<&str>)> =
-        vec![(owner.key_id.as_str(), Some(MEMBER_ROLE_FOUNDER))];
-    roster.extend(members.iter().map(|m| (m.as_str(), None)));
-    let mut record =
-        match ciris_edge::chat::community(&community_id, &name, &roster, &protocol, founded_at) {
-            Ok(r) => r,
-            Err(e) => return malformed(e),
-        };
-    if tier == Tier::Affiliations {
-        record.policy_blob = Some(serde_json::json!({ TIER_POLICY_FIELD: tier.as_str() }));
-    }
-    let signed = match ciris_edge::chat::signed_community(record, pen.edge_signer()).await {
-        Ok(s) => s,
-        Err(e) => return write_failed(e),
-    };
-    let dir = st.engine.federation_directory();
-    if let Err(e) = dir.put_community(signed).await {
-        return write_failed(format!("put_community: {e:#}"));
-    }
-    ensure_owner_content_occurrence(&st, &owner.key_id).await;
-    crate::compose::audience_changed(&community_id);
-    crate::compose::kick_replication("community room founded");
-    let Ok(Some(room)) = load_room(&st, &community_id).await else {
-        return store_unavailable("the room was written and could not be read back");
-    };
-    tracing::info!(
-        room = %community_id,
-        founder = %owner.key_id,
-        members = room.roster.len(),
-        tier = tier.as_str(),
-        protocol = %protocol,
-        "communities: room founded — record signed by the owner's fed-ID"
-    );
-    (
-        StatusCode::CREATED,
-        Json(room_json(&st, &room, &owner, false).await),
-    )
-        .into_response()
+    todo!("0.6 rev1: create_community used a substrate API that is gone ([E0061] this function takes 0 arguments but 5 arguments were supplied)")
 }
 
 /// The room as the client renders it. `detail` adds the appointed moderators
 /// and the plane counts.
 async fn room_json(st: &ChatState, room: &Room, owner: &Owner, detail: bool) -> serde_json::Value {
-    let mut roles: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for m in &room.roster {
-        roles
-            .entry(role_token(m.role.as_deref()))
-            .or_default()
-            .push(m.key_id.as_str());
-    }
-    let mut v = serde_json::json!({
-        "community_id": room.id(),
-        "name": room.record.community_name,
-        "kind": kind_of(room.id()),
-        "tier": room.tier.as_str(),
-        // The row envelope's visibility (FSD §1 rule 8): a room's messages are
-        // placed at the `community` tier; an affiliations room's label rides
-        // the record, and edge v31's chat producer places its rows at the
-        // community tier too (no affiliations placement exists in `ScopeRoom`).
-        "cohort_scope": room.tier.as_str(),
-        "consensus_protocol": room.record.consensus_protocol,
-        "founded_at": room.record.founded_at.to_rfc3339(),
-        "member_count": room.roster.len(),
-        // The most people this node seats in the room (0.5.246: two, until
-        // members' approvals combine in the mesh, CIRISPersist#1252). A
-        // client hides Invite when members plus open invitations reach it;
-        // a node that sends no field has no such limit.
-        "max_people": max_people_of(room.id()),
-        "my_role": room.member(&owner.key_id).map(|m| role_token(m.role.as_deref())),
-        "members": room.roster.iter().map(member_json).collect::<Vec<_>>(),
-        "roles": roles,
-    });
-    if detail {
-        let dir = st.engine.federation_directory();
-        let moderators = admission::appointed_moderators_of(
-            dir.as_ref(),
-            room.id(),
-            admission::DELEGATION_SCOPE_MODERATE,
-        )
-        .await
-        .unwrap_or_default();
-        let widenings = dir
-            .list_community_membership_widenings_for(room.id())
-            .await
-            .map(|w| w.len())
-            .unwrap_or(0);
-        let revocations = dir
-            .list_community_membership_revocations_for(room.id())
-            .await
-            .map(|r| r.len())
-            .unwrap_or(0);
-        if let Some(obj) = v.as_object_mut() {
-            obj.insert("moderators".to_owned(), serde_json::json!(moderators));
-            obj.insert("widenings".to_owned(), serde_json::json!(widenings));
-            obj.insert("revocations".to_owned(), serde_json::json!(revocations));
-        }
-    }
-    v
+    todo!("0.6 rev1: room_json used a substrate API that is gone ([E0061] this function takes 4 arguments but 3 arguments were supplied)")
 }
 
 #[derive(Debug, Deserialize)]
@@ -1862,112 +1332,7 @@ async fn invite(
     Path(community_id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    let owner = match write_preamble(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    let room = match load_room_as_member(&st, &owner, &community_id).await {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
-    if room.is_pair() {
-        return pair_room_fixed(room.id());
-    }
-    let req: InviteRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => {
-            return malformed(format!(
-                "expected {{\"key_id\": \"…\", \"role\"?: \"…\", \"expires_in_days\"?: n}}: {e}"
-            ))
-        }
-    };
-    let key_id = req.key_id.trim().to_owned();
-    if key_id.is_empty() {
-        return malformed("key_id must be a non-empty federation key id");
-    }
-    if room.member(&key_id).is_some() {
-        return already_member(&key_id);
-    }
-    // TWO PEOPLE PER ROOM in 0.5.246 (Eric, 2026-11-11). Seating a third
-    // person needs two members' signatures, and members' approvals only
-    // combine in the mesh with persist 61.3.0 (CIRISPersist#1252, ruled for
-    // 0.6): a third invitee would accept and never be seated. So a room takes
-    // a new invitation only while its members plus its open invitations
-    // (pending or accepted, not yet seated) are fewer than two.
-    let active: std::collections::HashSet<String> =
-        room.roster.iter().map(|m| m.key_id.clone()).collect();
-    let open = match crate::membership_invites::group_invites(
-        st.engine.federation_directory().as_ref(),
-        room.tier.group_scope(),
-        room.id(),
-        &active,
-    )
-    .await
-    {
-        Ok(v) => v
-            .iter()
-            .filter(|(i, _)| {
-                matches!(
-                    i.state,
-                    crate::membership_invites::STATE_PENDING
-                        | crate::membership_invites::STATE_ACCEPTED
-                ) && i.invitee_key_id != key_id
-            })
-            .count(),
-        Err(e) => return store_unavailable(format!("group_invites: {e}")),
-    };
-    if let Some(max) = max_people_of(room.id()) {
-        if active.len() + open >= max {
-            return room_full(max, active.len(), open);
-        }
-    }
-    let protocol = room.record.consensus_protocol.clone();
-    if Protocol::parse(&protocol) == Some(Protocol::FounderOnly) && !room.is_founder(&owner.key_id)
-    {
-        return not_authorized(
-            &protocol,
-            "under founder_only only a founder invites (CIRISPersist#955)",
-        );
-    }
-    let role = normalize_role(req.role.as_deref());
-    let expires_at = match crate::membership_invites::expiry(req.expires_in_days) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let pen = match pen(&st, &headers, &owner).await {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    let dir = st.engine.federation_directory();
-    match ciris_edge::membership::propose(
-        dir.as_ref(),
-        room.tier.group_scope(),
-        room.id(),
-        &key_id,
-        role.as_deref(),
-        expires_at,
-        pen.edge_signer(),
-    )
-    .await
-    {
-        Ok(proposal) => {
-            tracing::info!(
-                room = %room.id(), invitee = %key_id, proposal = %proposal.attestation_id,
-                "communities: invitation sent — the invitee joins only on their own acceptance"
-            );
-            // The invitee's KeyPackage lands after this; keep the room driver hurried.
-            crate::contacts_chat::hurry_pair_rooms();
-            crate::compose::kick_replication("community invitation sent");
-            crate::membership_invites::invited(
-                room.tier.group_scope(),
-                room.id(),
-                &proposal,
-                &key_id,
-                role.as_deref(),
-            )
-        }
-        Err(e) => crate::membership_invites::refused(&e),
-    }
+    todo!("0.6 rev1: invite used a substrate API that is gone ([E0061] this function takes 0 arguments but 7 arguments were supplied)")
 }
 
 /// `GET /v1/communities/{id}/invites` — every invitation into the room, with
@@ -1979,81 +1344,7 @@ async fn list_invites(
     headers: HeaderMap,
     Path(community_id): Path<String>,
 ) -> Response {
-    let owner = match read_preamble(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    let mut room = match load_room_as_member(&st, &owner, &community_id).await {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
-    let dir = st.engine.federation_directory();
-    let scope = room.tier.group_scope();
-    let active = |r: &Room| -> std::collections::HashSet<String> {
-        r.roster.iter().map(|m| m.key_id.clone()).collect()
-    };
-    let mut invites = match crate::membership_invites::group_invites(
-        dir.as_ref(),
-        scope,
-        room.id(),
-        &active(&room),
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => return store_unavailable(e),
-    };
-    let accepted = invites
-        .iter()
-        .any(|(v, _)| v.state == crate::membership_invites::STATE_ACCEPTED);
-    let mut seated = Vec::new();
-    if accepted
-        // One signature seats: the founder of a room of one, whose acceptance is the
-        // second voice, or a family's founder. Past that it takes the protocol's
-        // signatures, through changes/envelope.
-        && (Protocol::parse(&room.record.consensus_protocol) == Some(Protocol::FounderOnly)
-            || room.roster.len() == 1)
-        && room.is_founder(&owner.key_id)
-        && require_verb(
-            &owner,
-            CapabilityVerb::ChatAuthor,
-            "community.delegate_may_not_author",
-        )
-        .is_none()
-    {
-        if let Ok(pen) = pen(&st, &headers, &owner).await {
-            let widener =
-                ciris_edge::membership::MembershipWidener::new(vec![std::sync::Arc::clone(
-                    pen.edge_signer(),
-                )]);
-            seated =
-                crate::membership_invites::widen_held_acceptances(dir.as_ref(), &invites, &widener)
-                    .await;
-        }
-    }
-    if !seated.is_empty() {
-        room = match load_room_as_member(&st, &owner, &community_id).await {
-            Ok(r) => r,
-            Err(r) => return r,
-        };
-        invites = match crate::membership_invites::group_invites(
-            dir.as_ref(),
-            scope,
-            room.id(),
-            &active(&room),
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(e) => return store_unavailable(e),
-        };
-    }
-    Json(serde_json::json!({
-        "community_id": room.id(),
-        "invites": invites.into_iter().map(|(v, _)| v).collect::<Vec<_>>(),
-        "seated_now": seated,
-    }))
-    .into_response()
+    todo!("0.6 rev1: list_invites used a substrate API that is gone ([E0599] no associated function or constant named new found for struct MembershipWidener in the current scope: associated function or constan)")
 }
 
 /// `DELETE /v1/communities/{id}/invites/{proposal_id}` — the proposer
@@ -2216,67 +1507,11 @@ async fn leave_room(st: &ChatState, headers: &HeaderMap, owner: &Owner, room: Ro
 /// # Errors
 /// The directory could not be read. One room's refusal is logged and skipped.
 pub async fn escape_founder_only_rooms(
-    engine: &std::sync::Arc<ciris_persist::prelude::Engine>,
+    engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>,
     node_key_id: &str,
     seed_dir: std::path::PathBuf,
 ) -> Result<usize, String> {
-    let dir = engine.federation_directory();
-    let Some(owner) = admission::owner_of(dir.as_ref(), node_key_id)
-        .await
-        .map_err(|e| format!("owner_of: {e:#}"))?
-    else {
-        return Ok(0);
-    };
-    let rooms = dir
-        .list_communities_for_member(&owner)
-        .await
-        .map_err(|e| format!("list_communities_for_member: {e:#}"))?;
-    // The live roster: a founder who left is still on the record, and persist would
-    // refuse their signature.
-    let mut stored = Vec::new();
-    for room in &rooms {
-        if Protocol::parse(&room.consensus_protocol) != Some(Protocol::FounderOnly) {
-            continue;
-        }
-        let active = crate::contacts_chat::active_roster(dir.as_ref(), room).await?;
-        if active
-            .iter()
-            .any(|m| m.key_id == owner && m.role.as_deref() == Some(MEMBER_ROLE_FOUNDER))
-        {
-            stored.push(room);
-        }
-    }
-    if stored.is_empty() {
-        return Ok(0);
-    }
-    let pen = crate::owner_signer_capsule::for_owned_node_in(engine, node_key_id, seed_dir)
-        .await
-        .map_err(|e| format!("open the founder's pen: {e:?}"))?;
-    let mut moved = 0;
-    for room in stored {
-        let mut next = room.clone();
-        next.consensus_protocol = consensus_protocol::MAJORITY.to_owned();
-        next.prev_head_digest = room.persist_row_hash.clone();
-        next.persist_row_hash = String::new();
-        let id = room.community_key_id.clone();
-        let outcome = match ciris_edge::chat::signed_community(next, pen.edge_signer()).await {
-            Ok(signed) => dir
-                .supersede_community(signed, None)
-                .await
-                .map_err(|e| format!("{e:#}")),
-            Err(e) => Err(e),
-        };
-        match outcome {
-            Ok(_) => {
-                moved += 1;
-                tracing::info!(room = %id, "communities: room moved from founder_only to majority");
-            }
-            Err(e) => {
-                tracing::warn!(room = %id, error = %e, "communities: founder_only room did not move");
-            }
-        }
-    }
-    Ok(moved)
+    todo!("0.6 rev1: escape_founder_only_rooms used a substrate API that is gone ([E0061] this function takes 0 arguments but 2 arguments were supplied)")
 }
 
 /// `DELETE /v1/communities/{id}` — dissolve: every active member revoked, the
@@ -2553,11 +1788,11 @@ async fn open_seat_hold(
     Option<(
         String,
         String,
-        ciris_persist::federation::group_plane::GroupSigned,
+        crate::gone::persist::federation::group_plane::GroupSigned,
     )>,
     String,
 > {
-    use ciris_persist::federation::{cosign, group_plane::GroupSigned};
+    use crate::gone::persist::federation::{cosign, group_plane::GroupSigned};
     let open = dir
         .list_open_cosign_receipts()
         .await
@@ -2597,112 +1832,7 @@ async fn cosign_seat(
     owner: &Owner,
     item: &serde_json::Value,
 ) -> Result<CosignedSeat, Response> {
-    use ciris_persist::federation::{cosign, group_plane::GroupSigned};
-    let room_id = item["circle"].as_str().unwrap_or_default().to_owned();
-    let member = item["subject"].as_str().unwrap_or_default().to_owned();
-    let room = load_room_as_member(st, owner, &room_id).await?;
-    let dir = st.engine.federation_directory();
-    let pen = pen(st, headers, owner).await?;
-    let seated = |dir: std::sync::Arc<dyn FederationDirectory>, room: String, member: String| async move {
-        dir.active_community_members(&room)
-            .await
-            .is_ok_and(|ms| ms.iter().any(|m| m.key_id == member))
-    };
-    let held = open_seat_hold(dir.as_ref(), room.id(), &member)
-        .await
-        .map_err(store_unavailable)?;
-    let Some((quorum_key, proposer, event)) = held else {
-        // No hold yet: only the inviter proposes (the listing shows the
-        // decision to nobody else until the hold is here).
-        if item["proposed_by"].as_str() != Some(owner.key_id.as_str()) {
-            return Err(refuse(
-                StatusCode::NOT_FOUND,
-                "decisions.not_found",
-                "That decision isn't open for you any more.",
-            ));
-        }
-        // This approver proposes. Their widening of THIS
-        // decision's invite reaches persist's local door, which seats at once
-        // where one voice meets the rule and otherwise holds it.
-        let active: std::collections::HashSet<String> =
-            room.roster.iter().map(|m| m.key_id.clone()).collect();
-        let invites = crate::membership_invites::group_invites(
-            dir.as_ref(),
-            room.tier.group_scope(),
-            room.id(),
-            &active,
-        )
-        .await
-        .map_err(|e| store_unavailable(format!("group_invites: {e}")))?;
-        let this: Vec<_> = invites
-            .into_iter()
-            .filter(|(v, _)| seat_decision_id(&v.proposal_id) == item["decision_id"])
-            .collect();
-        let widener = ciris_edge::membership::MembershipWidener::new(vec![std::sync::Arc::clone(
-            pen.edge_signer(),
-        )]);
-        crate::membership_invites::widen_held_acceptances(dir.as_ref(), &this, &widener).await;
-        if seated(std::sync::Arc::clone(&dir), room_id.clone(), member.clone()).await {
-            return Ok(CosignedSeat::Landed);
-        }
-        return match open_seat_hold(dir.as_ref(), room.id(), &member)
-            .await
-            .map_err(store_unavailable)?
-        {
-            Some(_) => Ok(CosignedSeat::Held { signers: 1 }),
-            None => Err(write_failed(
-                "the seat could not be proposed: persist neither seated nor held it \
-                 (another open proposal of yours in this room, or the invitee's acceptance \
-                 is not held here yet)",
-            )),
-        };
-    };
-    let signer = pen.key_id().to_owned();
-    let mut signers: Vec<String> = dir
-        .list_cosign_signatures(&quorum_key)
-        .await
-        .map_err(|e| store_unavailable(format!("list_cosign_signatures: {e:#}")))?
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect();
-    signers.push(proposer.clone());
-    if signers.iter().any(|k| *k == signer || *k == owner.key_id) {
-        return Ok(CosignedSeat::Held {
-            signers: signers.len(),
-        });
-    }
-    let GroupSigned::CommunityWidening(w) = &event else {
-        return Err(write_failed("the held seat is not a widening"));
-    };
-    let ev = &w.community_membership_widening;
-    // The same builder, the same instant and role: the cosignature is over the
-    // bytes the proposer signed (the signer is not in them).
-    let (_, spec) = ciris_edge::community_roster::community_membership_widening(
-        dir.as_ref(),
-        room.id(),
-        &member,
-        ev.role.as_deref(),
-        ev.joined_at,
-        pen.edge_signer(),
-    )
-    .await
-    .map_err(write_failed)?;
-    let cosignature = ciris_persist::federation::types::RosterCosignature {
-        authority_key_id: spec.authority_key_id,
-        scrub_signature_classical: spec.scrub_signature_classical,
-        scrub_signature_pqc: spec.scrub_signature_pqc,
-    };
-    let row = cosign::signature_row(&event, &cosignature)
-        .map_err(|e| write_failed(format!("cosign signature row: {e:#}")))?;
-    dir.put_attestation(ciris_persist::federation::SignedAttestation { attestation: row })
-        .await
-        .map_err(|e| write_failed(format!("put cosign signature: {e:#}")))?;
-    if seated(std::sync::Arc::clone(&dir), room_id, member).await {
-        return Ok(CosignedSeat::Landed);
-    }
-    Ok(CosignedSeat::Held {
-        signers: signers.len() + 1,
-    })
+    todo!("0.6 rev1: cosign_seat used a substrate API that is gone ([E0599] no associated function or constant named new found for struct MembershipWidener in the current scope: associated function or constan)")
 }
 
 /// The id of a seat decision: stable across nodes, from the proposal row.
@@ -2835,63 +1965,9 @@ async fn deferral_decisions(
     owner: &Owner,
     only: Option<&str>,
 ) -> Result<Vec<serde_json::Value>, Response> {
-    use crate::agent_deferral::{
-        dimension_of, DEFERRAL_APPROVED, DEFERRAL_REJECTED, DEFERRAL_REQUEST,
-    };
-    use crate::attestation_reads::AllAttestations as _;
-    use ciris_persist::federation::envelope::paths;
-    let dir = st.engine.federation_directory();
-    let agent = st
-        .engine
-        .local_derived_key_id()
-        .await
-        .map_err(|e| store_unavailable(format!("this engine's key: {e:#}")))?;
-    // Answered already: a response the owner signed, naming the request.
-    let answered: BTreeSet<String> = dir
-        .attestations_by_all(&owner.key_id)
-        .await
-        .map_err(|e| store_unavailable(format!("attestations_by_all(owner): {e:#}")))?
-        .into_iter()
-        .filter(|r| matches!(dimension_of(r), Some(DEFERRAL_APPROVED | DEFERRAL_REJECTED)))
-        .filter_map(|r| {
-            r.attestation_envelope
-                .get(paths::REFERENCES_ATTESTATION_ID)
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .collect();
-    let mut out = Vec::new();
-    for r in dir
-        .attestations_by_all(&agent)
-        .await
-        .map_err(|e| store_unavailable(format!("attestations_by_all(agent): {e:#}")))?
-    {
-        if dimension_of(&r) != Some(DEFERRAL_REQUEST) || answered.contains(&r.attestation_id) {
-            continue;
-        }
-        let env = &r.attestation_envelope;
-        let room = env
-            .get(crate::agent_deferral::ROOM_FIELD)
-            .and_then(serde_json::Value::as_str);
-        if only.is_some_and(|o| room != Some(o)) {
-            continue;
-        }
-        out.push(serde_json::json!({
-            "decision_id": format!("{DEFERRAL_DECISION_PREFIX}{}", r.attestation_id),
-            "kind": "deferral",
-            "circle": room,
-            "subject": r.attested_key_id,
-            "deferral_id": env.get("deferral_id"),
-            "task_id": env.get("task_id"),
-            "domain_hint": env.get("domain_hint"),
-            "reason_digest": env.get("reason_digest"),
-            "proposed_at": r.asserted_at,
-            "request_attestation_id": r.attestation_id,
-            "reason_id": "decisions.deferral.answer",
-            "says": "Your agent is waiting for your decision.",
-        }));
-    }
-    Ok(out)
+    // 0.6 rev1: agent deferrals are deleted (not day one); none are ever open.
+    let _ = (st, owner, only);
+    Ok(Vec::new())
 }
 
 #[derive(Deserialize, Default)]
@@ -2941,180 +2017,7 @@ async fn answer_decision(
     Path(decision_id): Path<String>,
     Json(b): Json<AnswerBody>,
 ) -> Response {
-    let owner = match read_preamble(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    let answer: &'static str = match b.answer.as_str() {
-        "approve" => "approve",
-        "decline" => "decline",
-        _ => {
-            return malformed("expected {\"answer\": \"approve\" | \"decline\"}".to_owned());
-        }
-    };
-    // A deferral: the node's owner answers their agent, signed with their own
-    // pen (`agent_deferral::emit_deferral_response`, the same door the agent's
-    // own UI uses).
-    if let Some(request_id) = decision_id.strip_prefix(DEFERRAL_DECISION_PREFIX) {
-        let open = match deferral_decisions(&st, &owner, None).await {
-            Ok(v) => v.iter().any(|d| d["decision_id"] == decision_id),
-            Err(r) => return r,
-        };
-        if !open {
-            return refuse(
-                StatusCode::NOT_FOUND,
-                "decisions.not_found",
-                "That decision isn't open for you any more.",
-            );
-        }
-        return match crate::agent_deferral::emit_deferral_response(
-            &st.engine,
-            bearer_of(&headers),
-            &owner.key_id,
-            st.user_seed_dir.clone(),
-            request_id,
-            answer == "approve",
-            b.amendment_digest.as_deref(),
-        )
-        .await
-        {
-            Ok(response_id) => (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "decision_id": decision_id,
-                    "answer": answer,
-                    "state": "applied",
-                    "response_attestation_id": response_id,
-                })),
-            )
-                .into_response(),
-            Err(e) => {
-                use crate::agent_deferral::AgentRowError as E;
-                let status = match &e {
-                    E::BadInput(_) => StatusCode::BAD_REQUEST,
-                    E::UnknownDeferral(_) => StatusCode::NOT_FOUND,
-                    E::NotSignedIn => StatusCode::UNAUTHORIZED,
-                    E::Delegated | E::ResolverHasNoKey => StatusCode::FORBIDDEN,
-                    E::NoIdentity | E::ResponseAlreadyUsed(_) => StatusCode::CONFLICT,
-                    E::Unauthorized(_) | E::AmendmentDigestMismatch(_) => StatusCode::FORBIDDEN,
-                    E::Store(_) => StatusCode::SERVICE_UNAVAILABLE,
-                };
-                refuse(status, e.reason_id(), e.to_string())
-            }
-        };
-    }
-    let items = match seat_decisions(&st, &owner, None).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let Some(item) = items.into_iter().find(|d| d["decision_id"] == decision_id) else {
-        return refuse(
-            StatusCode::NOT_FOUND,
-            "decisions.not_found",
-            "That decision isn't open for you any more.",
-        );
-    };
-    my_answers()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert((owner.key_id.clone(), decision_id.clone()), answer);
-    let required = item["required"].as_u64().unwrap_or(0);
-    if answer == "approve" && required <= 1 {
-        // This one signature meets the room's rule: seat now, the same widening
-        // the invites route performs for a room of one.
-        let room_id = item["circle"].as_str().unwrap_or_default().to_owned();
-        if let Ok(room) = load_room_as_member(&st, &owner, &room_id).await {
-            let dir = st.engine.federation_directory();
-            let active: std::collections::HashSet<String> =
-                room.roster.iter().map(|m| m.key_id.clone()).collect();
-            if let (Ok(invites), Ok(pen)) = (
-                crate::membership_invites::group_invites(
-                    dir.as_ref(),
-                    room.tier.group_scope(),
-                    room.id(),
-                    &active,
-                )
-                .await,
-                pen(&st, &headers, &owner).await,
-            ) {
-                let widener =
-                    ciris_edge::membership::MembershipWidener::new(vec![std::sync::Arc::clone(
-                        pen.edge_signer(),
-                    )]);
-                // THIS decision's invite only. Before 0.5.247 every accepted
-                // invite of the room was widened, so approving one person
-                // seated everyone waiting (kernel census, risk 1).
-                let this: Vec<_> = invites
-                    .into_iter()
-                    .filter(|(v, _)| seat_decision_id(&v.proposal_id) == decision_id)
-                    .collect();
-                let seated = crate::membership_invites::widen_held_acceptances(
-                    dir.as_ref(),
-                    &this,
-                    &widener,
-                )
-                .await;
-                if !seated.is_empty() {
-                    crate::compose::wrote_rows("decisions: a member seated");
-                    return (
-                        StatusCode::OK,
-                        Json(
-                            serde_json::json!({ "decision_id": decision_id, "answer": answer,
-                                                 "state": "applied", "seated": seated }),
-                        ),
-                    )
-                        .into_response();
-                }
-            }
-        }
-    }
-    // A room whose rule needs more than this one voice (0.5.247, persist 61.4.0,
-    // CIRISPersist#1252): the approval is a SIGNED cosignature on the seat,
-    // held in the mesh until the room's rule is met, never process memory.
-    if answer == "approve" {
-        match cosign_seat(&st, &headers, &owner, &item).await {
-            Ok(CosignedSeat::Landed) => {
-                crate::compose::wrote_rows("decisions: a member seated by cosignature");
-                crate::room_seat::roster_changed(item["circle"].as_str().unwrap_or_default());
-                return (
-                    StatusCode::OK,
-                    Json(serde_json::json!({
-                        "decision_id": decision_id, "answer": answer, "state": "applied",
-                        "seated": [item["subject"].clone()],
-                    })),
-                )
-                    .into_response();
-            }
-            Ok(CosignedSeat::Held { signers }) => {
-                crate::compose::wrote_rows("decisions: a seat cosigned");
-                return refuse_with(
-                    StatusCode::ACCEPTED,
-                    "decisions.awaiting_members",
-                    "Your answer is recorded. The other members still need to approve before this takes effect.",
-                    serde_json::json!({
-                        "decision_id": decision_id,
-                        "answer": answer,
-                        "state": "awaiting_members",
-                        "required": item["required"],
-                        "signed": signers,
-                    }),
-                );
-            }
-            Err(r) => return r,
-        }
-    }
-    refuse_with(
-        StatusCode::ACCEPTED,
-        "decisions.awaiting_members",
-        "Your answer is recorded. The other members still need to approve before this takes effect.",
-        serde_json::json!({
-            "decision_id": decision_id,
-            "answer": answer,
-            "state": "awaiting_members",
-            "required": item["required"],
-            "consensus_protocol": item["consensus_protocol"],
-        }),
-    )
+    todo!("0.6 rev1: answer_decision used a substrate API that is gone ([E0599] no associated function or constant named new found for struct MembershipWidener in the current scope: associated function or constan)")
 }
 
 /// The community routes, merged into the chat router (same state, same owner

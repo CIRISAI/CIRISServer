@@ -17,8 +17,8 @@ use crate::attestation_reads::AllAttestations as _;
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
-use ciris_persist::federation::types::{attestation_type, cohort_scope};
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::federation::types::{attestation_type, cohort_scope};
+use crate::gone::persist::prelude::Engine;
 
 use crate::config::ServerConfig;
 
@@ -28,7 +28,7 @@ use crate::config::ServerConfig;
 /// ML-DSA seed is derived from the Ed seed (domain-separated SHA-256) so the
 /// whole root comes from ONE env. Shared by the boot self-bless below and the
 /// harness `test-admit-peer` bless-then-register endpoint.
-pub(crate) fn mint_test_root() -> Result<ciris_verify_core::self_at_login::HybridSigningIdentity> {
+pub(crate) fn mint_test_root() -> Result<crate::gone::verify::self_at_login::HybridSigningIdentity> {
     use ciris_crypto::{Ed25519Signer, MlDsa65Signer};
 
     let (ed_seed, ml_seed) = test_root_seeds()?;
@@ -42,13 +42,13 @@ pub(crate) fn mint_test_root() -> Result<ciris_verify_core::self_at_login::Hybri
 /// pre-rotation commitment binds `{key_id, both pubkeys}`, not an id). The
 /// harness root commits to itself: it never runs the recovery ceremony.
 pub(crate) fn test_root_committed_key(
-) -> Result<ciris_persist::federation::trust_root::CommittedKey> {
+) -> Result<crate::gone::persist::federation::trust_root::CommittedKey> {
     use ciris_crypto::{ClassicalSigner as _, Ed25519Signer, MlDsa65Signer, PqcSigner as _};
     let (ed_seed, ml_seed) = test_root_seeds()?;
     let ed = Ed25519Signer::from_seed(&ed_seed).map_err(|e| anyhow!("test-root ed25519: {e}"))?;
     let mldsa =
         MlDsa65Signer::from_seed(&ml_seed).map_err(|e| anyhow!("test-root ml-dsa-65: {e}"))?;
-    Ok(ciris_persist::federation::trust_root::CommittedKey {
+    Ok(crate::gone::persist::federation::trust_root::CommittedKey {
         key_id: "test-accord-holder-0".to_string(),
         pubkey_ed25519_base64: B64.encode(
             ed.public_key()
@@ -85,9 +85,9 @@ fn test_root_seeds() -> Result<([u8; 32], [u8; 32])> {
 fn mint_test_root_from(
     ed: ciris_crypto::Ed25519Signer,
     mldsa: ciris_crypto::MlDsa65Signer,
-) -> Result<ciris_verify_core::self_at_login::HybridSigningIdentity> {
+) -> Result<crate::gone::verify::self_at_login::HybridSigningIdentity> {
     use ciris_crypto::ClassicalSigner as _;
-    use ciris_verify_core::self_at_login::HybridSigningIdentity;
+    use crate::gone::verify::self_at_login::HybridSigningIdentity;
     let root_pub_b64 = B64.encode(
         ed.public_key()
             .map_err(|e| anyhow!("test-root pubkey: {e}"))?,
@@ -123,7 +123,7 @@ fn mint_test_root_from(
 /// the fence — the exact "two hand-maintained lists" class we keep closing.
 fn test_anchor_root_or_skip(
     context: &str,
-) -> Result<Option<ciris_verify_core::self_at_login::HybridSigningIdentity>> {
+) -> Result<Option<crate::gone::verify::self_at_login::HybridSigningIdentity>> {
     if std::env::var("CIRIS_TESTING_MODE").ok().as_deref() != Some("true") {
         return Ok(None);
     }
@@ -180,8 +180,8 @@ pub(crate) async fn maybe_test_bless_self(
         return Ok(());
     };
 
-    use ciris_persist::federation::SignedKeyRecord;
-    use ciris_verify_core::federation_self_record::{produce_scrubbed_key_record, ScrubTarget};
+    use crate::gone::persist::federation::SignedKeyRecord;
+    use crate::gone::verify::federation_self_record::{produce_scrubbed_key_record, ScrubTarget};
 
     let root_pub_b64 = std::env::var("CIRIS_TEST_TRUST_ROOT").unwrap_or_default();
     let valid_from = chrono::Utc::now().to_rfc3339();
@@ -224,10 +224,10 @@ pub(crate) async fn maybe_test_bless_self(
             Vec::new()
         },
     };
-    let hints: Vec<ciris_verify_core::federation_self_record::TransportHint> = if bless_canonical {
+    let hints: Vec<crate::gone::verify::federation_self_record::TransportHint> = if bless_canonical {
         let dial = std::env::var("CIRIS_TEST_CANONICAL_DIAL")
             .unwrap_or_else(|_| cfg.listen_addr.to_string());
-        vec![ciris_verify_core::federation_self_record::TransportHint {
+        vec![crate::gone::verify::federation_self_record::TransportHint {
             kind: "ip".to_string(),
             destination: dial,
         }]
@@ -369,10 +369,10 @@ pub(crate) async fn maybe_test_bless_delivery_self(engine: &std::sync::Arc<Engin
 /// the consent that authorizes it — the CIRISPersist#528 G2 shape.
 #[cfg(feature = "python")]
 async fn grant_analyze_consent_to_canonicals(engine: &std::sync::Arc<Engine>) -> Result<()> {
-    use ciris_persist::federation::admission::ANALYZE_CONSENT_SCOPE;
-    use ciris_persist::federation::consent::consent_dimension;
-    use ciris_persist::federation::envelope::paths;
-    use ciris_persist::federation::hard_case::ConsentState;
+    use crate::gone::persist::federation::admission::ANALYZE_CONSENT_SCOPE;
+    use crate::gone::persist::federation::consent::consent_dimension;
+    use crate::gone::persist::federation::envelope::paths;
+    use crate::gone::persist::federation::hard_case::ConsentState;
 
     let self_key_id = engine
         .local_derived_key_id()
@@ -418,8 +418,8 @@ async fn grant_analyze_consent_to_canonicals(engine: &std::sync::Arc<Engine>) ->
             (paths::DIMENSION): dimension,
             "scope": ANALYZE_CONSENT_SCOPE,
         });
-        let mut input = ciris_persist::federation::EmitAttestationInput::with_envelope(
-            ciris_persist::federation::types::attestation_type::SCORES,
+        let mut input = crate::gone::persist::federation::EmitAttestationInput::with_envelope(
+            crate::gone::persist::federation::types::attestation_type::SCORES,
             crate::attest::envelope_core(envelope)
                 .map_err(|e| anyhow!("analyze-consent: EnvelopeCore: {e}"))?,
             // FEDERATION, not self: it is read on the SCORING node, not here.
@@ -529,12 +529,12 @@ async fn grant_analyze_consent_to_canonicals(engine: &std::sync::Arc<Engine>) ->
 /// suppress `holds_bytes` and stay local — `cohort_scope::is_structurally_invisible`).
 async fn perform_trust_root_ceremony(
     engine: &std::sync::Arc<Engine>,
-    test_root: &ciris_verify_core::self_at_login::HybridSigningIdentity,
+    test_root: &crate::gone::verify::self_at_login::HybridSigningIdentity,
     bless_canonical: bool,
 ) -> Result<()> {
-    use ciris_persist::federation::delegates_to_envelope;
-    use ciris_persist::federation::envelope::paths;
-    use ciris_persist::federation::trust_root::{
+    use crate::gone::persist::federation::delegates_to_envelope;
+    use crate::gone::persist::federation::envelope::paths;
+    use crate::gone::persist::federation::trust_root::{
         pre_rotation_commitment, ACCORD_HEARTBEAT_DIMENSION, INFRA_ATTEST_SCOPE, INFRA_SERVE_SCOPE,
     };
 
@@ -578,7 +578,7 @@ async fn perform_trust_root_ceremony(
         // persist v53 (CC 3.2 T4a "bundle only"): a charter written outside a
         // pinned bundle is a charter only with its job label.
         envelope[paths::DIMENSION] =
-            serde_json::json!(ciris_persist::federation::trust_root::TRUST_CHARTER_DIMENSION);
+            serde_json::json!(crate::gone::persist::federation::trust_root::TRUST_CHARTER_DIMENSION);
         put_root_signed_attestation(
             engine,
             test_root,
@@ -632,7 +632,7 @@ async fn perform_trust_root_ceremony(
         let envelope = crate::mesh_genesis::acceptance_envelope(engine, &self_key_id, &root_key_id)
             .await
             .map_err(|e| anyhow!("ceremony: {e}"))?;
-        let mut input = ciris_persist::federation::EmitAttestationInput::with_envelope(
+        let mut input = crate::gone::persist::federation::EmitAttestationInput::with_envelope(
             attestation_type::DELEGATES_TO,
             crate::attest::envelope_core(envelope)
                 .map_err(|e| anyhow!("ceremony: trust-edge EnvelopeCore: {e}"))?,
@@ -667,7 +667,7 @@ async fn perform_trust_root_ceremony(
         let grant_scopes = vec![INFRA_SERVE_SCOPE.to_string()];
         let mut envelope = delegates_to_envelope(&self_key_id, &grant_scopes, false);
         envelope[paths::DIMENSION] =
-            serde_json::json!(ciris_persist::federation::trust_root::TRUST_CONFERS_DIMENSION);
+            serde_json::json!(crate::gone::persist::federation::trust_root::TRUST_CONFERS_DIMENSION);
         put_root_signed_attestation(
             engine,
             test_root,
@@ -701,7 +701,7 @@ async fn perform_trust_root_ceremony(
     // grant) is legitimately absent from the sender's directory until the mesh
     // replicates it, so a `None` there at bless time is expected, not a failure.
     // The four rows minted above must make this verdict green on BOTH nodes now.
-    let verdict = ciris_persist::federation::trust_root::trust_root_valid(
+    let verdict = crate::gone::persist::federation::trust_root::trust_root_valid(
         &*engine.federation_directory(),
         &self_key_id,
         &root_key_id,
@@ -751,14 +751,14 @@ async fn perform_trust_root_ceremony(
 /// failures reached a live claim with the bless path green (CIRISServer#402).
 async fn put_root_signed_attestation(
     engine: &std::sync::Arc<Engine>,
-    root: &ciris_verify_core::self_at_login::HybridSigningIdentity,
+    root: &crate::gone::verify::self_at_login::HybridSigningIdentity,
     attestation_type_str: &str,
     attested_key_id: &str,
     envelope: serde_json::Value,
     subject_key_ids: Vec<String>,
     cohort_scope_str: &str,
 ) -> Result<String> {
-    use ciris_verify_core::self_at_login::SelfSigner as _;
+    use crate::gone::verify::self_at_login::SelfSigner as _;
 
     let root_key_id = root.key_id().to_string();
     let mut spec = crate::attest::Spec::new(attestation_type_str, cohort_scope_str, envelope);
@@ -786,7 +786,7 @@ async fn put_root_signed_attestation(
 /// two wire shapes persist's `trust_root::scope_contains` accepts)? Idempotency-read
 /// helper; mirrors persist's parse so a mint is skipped iff the walk would see it.
 fn envelope_scope_contains(envelope: &serde_json::Value, token: &str) -> bool {
-    match envelope.get(ciris_persist::federation::envelope::paths::SCOPE) {
+    match envelope.get(crate::gone::persist::federation::envelope::paths::SCOPE) {
         Some(serde_json::Value::String(s)) => s == token,
         Some(serde_json::Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(token)),
         _ => false,
@@ -797,7 +797,7 @@ fn envelope_scope_contains(envelope: &serde_json::Value, token: &str) -> bool {
 /// `pre_rotation_commitment` already present in THIS directory? (Federation-tier
 /// only — `list_attestations_by` filters to it, exactly as the walk does.)
 async fn has_live_charter(engine: &std::sync::Arc<Engine>, root_key_id: &str) -> Result<bool> {
-    use ciris_persist::federation::envelope::paths;
+    use crate::gone::persist::federation::envelope::paths;
     let rows = engine
         .federation_directory()
         .attestations_by_all(root_key_id)
@@ -813,7 +813,7 @@ async fn has_live_charter(engine: &std::sync::Arc<Engine>, root_key_id: &str) ->
             // bundle, so a test node upgraded from a release that minted the
             // unlabelled one re-authors it once (Codex on #725).
             && a.attestation_envelope.get(paths::DIMENSION).and_then(|v| v.as_str())
-                == Some(ciris_persist::federation::trust_root::TRUST_CHARTER_DIMENSION)
+                == Some(crate::gone::persist::federation::trust_root::TRUST_CHARTER_DIMENSION)
     }))
 }
 
@@ -821,8 +821,8 @@ async fn has_live_charter(engine: &std::sync::Arc<Engine>, root_key_id: &str) ->
 /// root (within the same freshness window `trust_root_valid` uses)? A stale one is
 /// treated as absent so a fresh liveness score is (re)minted.
 async fn has_accord_heartbeat(engine: &std::sync::Arc<Engine>, root_key_id: &str) -> Result<bool> {
-    use ciris_persist::federation::envelope::paths;
-    use ciris_persist::federation::trust_root::ACCORD_HEARTBEAT_DIMENSION;
+    use crate::gone::persist::federation::envelope::paths;
+    use crate::gone::persist::federation::trust_root::ACCORD_HEARTBEAT_DIMENSION;
     let rows = engine
         .federation_directory()
         .attestations_to_all(root_key_id)
@@ -849,7 +849,7 @@ async fn has_capability_grant(
     root_key_id: &str,
     subject_key_id: &str,
 ) -> Result<bool> {
-    use ciris_persist::federation::trust_root::INFRA_SERVE_SCOPE;
+    use crate::gone::persist::federation::trust_root::INFRA_SERVE_SCOPE;
     let rows = engine
         .federation_directory()
         .attestations_to_all(subject_key_id)
@@ -861,8 +861,8 @@ async fn has_capability_grant(
             && envelope_scope_contains(&a.attestation_envelope, INFRA_SERVE_SCOPE)
             // Same as the charter: an unlabelled grant is no grant on v53.
             && a.attestation_envelope
-                .get(ciris_persist::federation::envelope::paths::DIMENSION)
+                .get(crate::gone::persist::federation::envelope::paths::DIMENSION)
                 .and_then(|v| v.as_str())
-                == Some(ciris_persist::federation::trust_root::TRUST_CONFERS_DIMENSION)
+                == Some(crate::gone::persist::federation::trust_root::TRUST_CONFERS_DIMENSION)
     }))
 }

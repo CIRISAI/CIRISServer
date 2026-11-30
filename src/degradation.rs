@@ -1386,7 +1386,7 @@ const fn window(now: u64, then: u64) -> u64 {
 /// call establishes the baseline and raises nothing: with no previous snapshot
 /// the only available window is "since process start", which is the lifetime
 /// total this function exists to avoid.
-pub fn report_edge_metrics(bundle: &ciris_edge::observability::EdgeMetricsBundle) {
+pub fn report_edge_metrics(bundle: &crate::gone::edge::observability::EdgeMetricsBundle) {
     report_edge_metrics_with_topology(bundle, None);
 }
 
@@ -1410,10 +1410,10 @@ pub fn report_edge_metrics(bundle: &ciris_edge::observability::EdgeMetricsBundle
 /// no one to fail with — and it clears. Any other count leaves the no-evidence
 /// rule intact. `None` means the caller could not say, which is neither.
 pub fn report_edge_metrics_with_topology(
-    bundle: &ciris_edge::observability::EdgeMetricsBundle,
+    bundle: &crate::gone::edge::observability::EdgeMetricsBundle,
     consent_peers: Option<usize>,
 ) {
-    use ciris_edge::observability::RoundOutcome;
+    use crate::gone::edge::observability::RoundOutcome;
 
     let at = |o: RoundOutcome| -> u64 {
         bundle
@@ -1601,11 +1601,11 @@ mod tests {
     /// health read and stay raised, because the lifetime total is not a window.
     #[test]
     fn the_first_edge_report_establishes_a_baseline_and_raises_nothing() {
-        use ciris_edge::observability::RoundOutcome;
+        use crate::gone::edge::observability::RoundOutcome;
         let _g = exclusive();
         *LAST_EDGE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
-        let mut bundle = ciris_edge::observability::EdgeMetrics::new().snapshot();
+        let mut bundle = crate::gone::edge::observability::EdgeMetrics::new().snapshot();
         // A long, ugly history: 90 of 100 rounds timed out before we ever looked.
         bundle
             .replication_round_outcomes_total
@@ -1676,11 +1676,11 @@ mod tests {
     /// metrics. The window must not underflow into a colossal false alarm.
     #[test]
     fn a_counter_reset_does_not_underflow_into_a_false_alarm() {
-        use ciris_edge::observability::RoundOutcome;
+        use crate::gone::edge::observability::RoundOutcome;
         let _g = exclusive();
         *LAST_EDGE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
-        let mut bundle = ciris_edge::observability::EdgeMetrics::new().snapshot();
+        let mut bundle = crate::gone::edge::observability::EdgeMetrics::new().snapshot();
         bundle
             .replication_round_outcomes_total
             .insert(RoundOutcome::Completed, 5_000);
@@ -1688,7 +1688,7 @@ mod tests {
         report_edge_metrics(&bundle);
 
         // Edge restarted: every counter is back to zero.
-        let fresh = ciris_edge::observability::EdgeMetrics::new().snapshot();
+        let fresh = crate::gone::edge::observability::EdgeMetrics::new().snapshot();
         report_edge_metrics(&fresh);
         assert!(
             snapshot().is_empty(),
@@ -1855,7 +1855,7 @@ mod tests {
     /// 50% failure over a window in which everything succeeded.
     #[test]
     fn a_restart_rebases_every_counter_together_not_one_at_a_time() {
-        use ciris_edge::observability::{EdgeMetrics, RoundOutcome};
+        use crate::gone::edge::observability::{EdgeMetrics, RoundOutcome};
         let _g = exclusive();
         *LAST_EDGE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
@@ -1929,7 +1929,7 @@ mod tests {
     /// healthy is one people learn to ignore.
     #[test]
     fn removing_every_peer_clears_a_timeout_alarm_but_going_idle_does_not() {
-        use ciris_edge::observability::{EdgeMetrics, RoundOutcome};
+        use crate::gone::edge::observability::{EdgeMetrics, RoundOutcome};
         let _g = exclusive();
         *LAST_EDGE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
@@ -2064,7 +2064,7 @@ mod tests {
     /// half-failing reads CLEAN.
     #[test]
     fn a_reset_is_detected_even_when_the_aggregate_grew_through_it() {
-        use ciris_edge::observability::{EdgeMetrics, RoundOutcome};
+        use crate::gone::edge::observability::{EdgeMetrics, RoundOutcome};
         let _g = exclusive();
         *LAST_EDGE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
@@ -2344,7 +2344,7 @@ mod tests {
     /// opposite.
     #[test]
     fn a_reset_counter_reports_everything_since_the_restart() {
-        use ciris_edge::observability::{EdgeMetrics, RoundOutcome};
+        use crate::gone::edge::observability::{EdgeMetrics, RoundOutcome};
         let _g = exclusive();
         *LAST_EDGE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 

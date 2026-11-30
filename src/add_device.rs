@@ -33,8 +33,8 @@ use axum::extract::{Path as AxPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::federation::{EncryptionPubkeys, SignedIdentityOccurrence, SignedKeyRecord};
-use ciris_persist::prelude::{Engine, HybridPolicy};
+use crate::gone::persist::federation::{EncryptionPubkeys, SignedIdentityOccurrence, SignedKeyRecord};
+use crate::gone::persist::prelude::{Engine, HybridPolicy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -198,12 +198,8 @@ pub fn match_code(sender_key_id: &str, challenge: &str) -> String {
     format!("{n:06}")
 }
 
-fn opaque(status: u16, answer: &JoinAnswer) -> ciris_edge::OpaqueResponse {
-    ciris_edge::OpaqueResponse {
-        kind: DEVICE_JOIN_KIND,
-        status,
-        payload: serde_json::to_vec(answer).unwrap_or_default(),
-    }
+fn opaque(status: u16, answer: &JoinAnswer) -> crate::gone::edge::OpaqueResponse {
+    todo!("0.6 rev1: opaque used a substrate API that is gone ([E0560] struct OpaqueResponse has no field named kind: OpaqueResponse does not have this field)")
 }
 
 // ─── A: the host side ──────────────────────────────────────────────────────
@@ -227,11 +223,11 @@ struct Held {
 /// How long an approval the self roster holds stays resumable: the lone
 /// path's window and an hour's margin for the sweep that lands it.
 fn held_ttl() -> Duration {
-    Duration::from_secs(ciris_persist::federation::self_roster::W_SELF_SECS as u64 + 3600)
+    Duration::from_secs(crate::gone::persist::federation::self_roster::W_SELF_SECS as u64 + 3600)
 }
 
 enum Decision {
-    Approved(Box<Approval>, ciris_edge::Introductions),
+    Approved(Box<Approval>, crate::gone::edge::Introductions),
     Denied,
 }
 
@@ -281,153 +277,22 @@ impl Host {
 }
 
 /// The synchronous edge answerer for [`DEVICE_JOIN_KIND`].
-fn answer(ctx: ciris_edge::OpaqueRequestContext) -> ciris_edge::OpaqueAnswer {
-    let op: JoinOp = match serde_json::from_slice(&ctx.payload) {
-        Ok(op) => op,
-        Err(_) => return opaque(400, &JoinAnswer::Unknown).into(),
-    };
-    let mut h = match host().lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    h.sweep();
-    match op {
-        JoinOp::Join(req) => {
-            // N2: held only inside the owner's window; otherwise refused, not queued.
-            if !h.open() {
-                tracing::info!(sender = %ctx.sender_key_id, "device-join: refused — the owner has not opened \"add a device\"");
-                return opaque(403, &JoinAnswer::NotAccepting).into();
-            }
-            // The binding the owner will sign pins this node, and nobody may ask
-            // on another node's behalf. The answer stays generic (#554 D3), so the
-            // reason goes to the owner's log.
-            let node = request_node(&req, &ctx.sender_key_id);
-            let Some(node) = node.filter(|_| req.challenge.len() >= 32) else {
-                tracing::warn!(
-                    sender = %ctx.sender_key_id,
-                    "device-join: refused with the window open — the node code names another \
-                     key and carries no valid proof, or there is no challenge"
-                );
-                return opaque(400, &JoinAnswer::NotAccepting).into();
-            };
-            // One per sender: a repeat returns the held request (idempotent).
-            if let Some(held) = h.pending.iter().find(|p| p.sender == ctx.sender_key_id) {
-                return opaque(
-                    202,
-                    &JoinAnswer::Pending {
-                        request_id: held.id.clone(),
-                        match_code: held.code.clone(),
-                    },
-                )
-                .into();
-            }
-            if h.pending.len() >= PENDING_CEILING {
-                tracing::warn!(
-                    ceiling = PENDING_CEILING,
-                    "device-join: refused — pending ceiling reached"
-                );
-                return opaque(503, &JoinAnswer::NotAccepting).into();
-            }
-            let code = match_code(&ctx.sender_key_id, &req.challenge);
-            let id = uuid::Uuid::new_v4().to_string();
-            tracing::info!(
-                sender = %ctx.sender_key_id, request_id = %id, label = %req.label,
-                first_contact = ctx.first_contact,
-                "device-join: request held — waiting for the owner's consent"
-            );
-            h.pending.push(Held {
-                id: id.clone(),
-                sender: ctx.sender_key_id,
-                node,
-                req: *req,
-                code: code.clone(),
-                at: Instant::now(),
-                held_since: None,
-            });
-            opaque(
-                202,
-                &JoinAnswer::Pending {
-                    request_id: id,
-                    match_code: code,
-                },
-            )
-            .into()
-        }
-        JoinOp::Withdraw {
-            request_id,
-            challenge,
-        } => {
-            let before = h.pending.len();
-            h.pending.retain(|p| {
-                !(p.id == request_id
-                    && p.sender == ctx.sender_key_id
-                    && p.req.challenge == challenge)
-            });
-            if h.pending.len() != before {
-                tracing::info!(request_id = %request_id, node = %ctx.sender_key_id, "device-join: the requester WITHDREW its pending request");
-                return opaque(200, &JoinAnswer::Unknown).into();
-            }
-            let ours = h
-                .decided
-                .get(&request_id)
-                .is_some_and(|d| d.sender == ctx.sender_key_id && d.challenge == challenge);
-            if ours {
-                if let Some(Decided {
-                    decision: Decision::Approved(a, _),
-                    ..
-                }) = h.decided.remove(&request_id)
-                {
-                    undo_approval(*a, request_id.clone());
-                }
-                return opaque(200, &JoinAnswer::Unknown).into();
-            }
-            opaque(404, &JoinAnswer::Unknown).into()
-        }
-        JoinOp::Status {
-            request_id,
-            challenge,
-        } => {
-            if let Some(d) = h.decided.get(&request_id) {
-                if d.sender != ctx.sender_key_id || d.challenge != challenge {
-                    return opaque(404, &JoinAnswer::Unknown).into();
-                }
-                return match &d.decision {
-                    Decision::Approved(a, intro) => ciris_edge::OpaqueAnswer {
-                        response: opaque(200, &JoinAnswer::Approved(a.clone())),
-                        introductions: intro.clone(),
-                    },
-                    Decision::Denied => opaque(200, &JoinAnswer::Denied).into(),
-                };
-            }
-            match h.pending.iter().find(|p| {
-                p.id == request_id && p.sender == ctx.sender_key_id && p.req.challenge == challenge
-            }) {
-                Some(p) => opaque(
-                    202,
-                    &JoinAnswer::Pending {
-                        request_id,
-                        match_code: p.code.clone(),
-                    },
-                )
-                .into(),
-                None => opaque(404, &JoinAnswer::Unknown).into(),
-            }
-        }
-    }
+fn answer(ctx: crate::gone::edge::OpaqueRequestContext) -> crate::gone::edge::OpaqueAnswer {
+    todo!("0.6 rev1: answer used a substrate API that is gone ([E0609] no field payload on type OpaqueRequestContext: unknown field)")
 }
 
 /// Register the device-join answerer on this node's edge. Called once at compose.
-pub fn register_answerer(edge: &ciris_edge::Edge) {
-    edge.register_opaque_answerer(DEVICE_JOIN_KIND, answer);
+pub fn register_answerer(edge: &crate::gone::edge::Edge) {
+    todo!("0.6 rev1: register_answerer used a substrate API that is gone ([E0599] no method named register_opaque_answerer found for reference &edge::Edge in the current scope: method not found in &edge::Edge)")
 }
 
 // ─── B: the requester side ─────────────────────────────────────────────────
 
 /// The live edge, for B's sends. Set once at compose.
-static EDGE: OnceLock<Arc<ciris_edge::Edge>> = OnceLock::new();
+static EDGE: OnceLock<Arc<crate::gone::edge::Edge>> = OnceLock::new();
 
 /// Hand this module the composition root's edge (B sends through it).
-pub fn set_edge(edge: Arc<ciris_edge::Edge>) {
+pub fn set_edge(edge: Arc<crate::gone::edge::Edge>) {
     let _ = EDGE.set(edge);
 }
 
@@ -497,314 +362,7 @@ struct StartRequest {
 
 /// `POST /v1/setup/add-device` — B asks the person's existing device to add it.
 async fn start(State(st): State<AddDeviceState>, Json(req): Json<StartRequest>) -> Response {
-    if !crate::auth::bootstrap::is_first_run(&st.engine).await {
-        return refuse(
-            StatusCode::CONFLICT,
-            "add_device.already_owned",
-            "this device already has an owner",
-        );
-    }
-    let Some(edge) = EDGE.get().cloned() else {
-        return refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "add_device.no_transport",
-            "this device has no mesh transport running, so it cannot reach your other device",
-        );
-    };
-    // 1. Who: resolve the person's code (QR / long form / short form) to their nodes.
-    let directory = st.engine.federation_directory();
-    let lens = ciris_edge::contact::PersistLens::new(&*directory);
-    use ciris_edge::contact::{ContactResolution, LadderStall};
-    let (fed_id, known_nodes) =
-        match ciris_edge::contact::resolve_contact(&lens, req.contact.trim()).await {
-            Ok(ContactResolution::Known(s)) => (s.fed_id, s.nodes),
-            Ok(ContactResolution::ReadyFromCode { subject, .. }) => (subject.fed_id, subject.nodes),
-            // A bare fedID this device has never heard of. A fresh device knows
-            // nobody, so this is the normal case, not a refusal: the canonical
-            // knows the person's announced nodes (steward 2026-11-04).
-            Err(LadderStall::NotYetDiscovered { fed_id } | LadderStall::Unreachable { fed_id }) => {
-                (fed_id, Vec::new())
-            }
-            Err(stall) => {
-                return refuse(
-                    StatusCode::NOT_FOUND,
-                    "add_device.unknown_identity",
-                    format!("could not find that identity: {stall:?}"),
-                )
-            }
-        };
-    // Every node of the person's, not the first: the list is sorted, and a
-    // node they stopped running still has a live owner-binding until they
-    // release it (Eric's laptop, 2026-11-03: `ciris-client-…` sorts before the
-    // real `ciris-node-…`, so the join never reached the node holding the
-    // window open). Each is asked in turn below, and each attempt is logged.
-    // The union of what the code named, what this directory holds, and what the
-    // canonicals have registered for the person.
-    let registered = canonical_nodes_of(&st.engine, &fed_id).await;
-    let targets = other_nodes(&union_nodes(known_nodes, registered), &st.node_key_id);
-    tracing::info!(fed_id = %fed_id, targets = ?targets, "add-device: the nodes to ask");
-    if targets.is_empty() {
-        return refuse(
-            StatusCode::NOT_FOUND,
-            "add_device.no_device",
-            "that code names no device to ask — open Share my ID on your other device and use its QR or long form",
-        );
-    }
-    // 1a. Wait, bounded, for ANY of the other devices' ROUTES (edge v43, CC 5.3.3.5 E1):
-    // every link is sealed, so B can reach A only once it holds A's signed
-    // route row with A's transit pair. An ANNOUNCED node's identity rows reach
-    // everyone on their bootstrap planes, so the canonical B already dials
-    // (sealed to the pair the bundle seeded) serves A's row; B asks for a
-    // round now rather than waiting the cadence. Not here yet is RETRYABLE
-    // (503 + Retry-After), never a refusal: a 502 means A refused. BEFORE the
-    // mint, so a retry after the 503 has nothing of its own to collide with.
-    if let Err(r) = await_owner_route(&st.engine, &targets, &fed_id).await {
-        return r;
-    }
-    // 1b. An approval already held names the key an earlier ask minted; minting
-    //     again would strand it. Complete first run, or cancel and ask again.
-    if pending().lock().map(|g| g.is_some()).unwrap_or(false) {
-        return refuse(
-            StatusCode::CONFLICT,
-            "add_device.approval_held",
-            "this device already holds your other device's approval — finish setting it up, or cancel and ask again",
-        );
-    }
-    // 2. Mint B's own ROSTER KEY for the person's fedID (public halves travel;
-    //    N6). New key material, the SAME fedID: the key is named
-    //    `<fedID>-<fingerprint of its own Ed25519 key>` (CC 3.3.6.3,
-    //    `CLM-self-roster-key-id`) — the whole fedID as the CC 2.6.8 label, so
-    //    the alias IS the fedID and `derive_key_id` appends the key's own
-    //    fingerprint. Never a device name: the device name (`label`) belongs to
-    //    the NODE key, and `device-<hex>-<fp>` is refused (history: CIRISServer#793).
-    let label = req.label.unwrap_or_else(|| "new device".into());
-    let alias = fed_id.clone();
-    let occurrence_dir = st.identity_dir.join("user");
-    // An earlier ask from this device (unanswered, or failed after its mint)
-    // left never-approved keys under this alias; this ask supersedes it. The
-    // mint refuses a live alias, so they are retired first, as `cancel` does.
-    GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let _ = current().lock().map(|mut c| c.take());
-    remove_alias_files(
-        &crate::identity::sealed_keys_dir_for(&occurrence_dir, &alias),
-        &alias,
-    );
-    remove_alias_files(&occurrence_dir, &alias);
-    let keyset = match crate::identity::mint_local_device_occurrence(&occurrence_dir, &alias).await
-    {
-        Ok(k) => k,
-        Err(e) => {
-            return refuse_with(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "add_device.mint_failed",
-                "could not mint this device's keys",
-                serde_json::json!({ "detail": format!("mint device keys: {e:#}") }),
-            )
-        }
-    };
-    // The occurrence the owner will sign references this key: register it here
-    // now (proof of possession through the fail-secure gate), or B's own
-    // directory refuses the owner-signed occurrence on a foreign key.
-    if directory
-        .lookup_public_key(&keyset.key_id)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        if let Err(e) = crate::hardware_attestation::register_attested_federation_key(
-            &st.engine,
-            keyset.key_record.clone(),
-        )
-        .await
-        {
-            return refuse_with(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "add_device.mint_failed",
-                "could not mint this device's keys",
-                serde_json::json!({ "detail": format!("register this device's new occurrence key: {e:#}") }),
-            );
-        }
-    }
-    let Some(enc) = keyset.encryption_pubkeys.clone() else {
-        return refuse_with(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "add_device.mint_failed",
-            "could not mint this device's keys",
-            serde_json::json!({ "detail": "device keys carry no encryption keys" }),
-        );
-    };
-    let mut ch = [0u8; 32];
-    if ciris_crypto::random::fill(&mut ch).is_err() {
-        return refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "add_device.rng",
-            "no randomness for the challenge",
-        );
-    }
-    let challenge = hex::encode(ch);
-    // On a split home the agent is on the wire, so the node vouches for it.
-    let sender = edge.signer_key_id().to_owned();
-    let (node_proof, node_key_record) = if st.node_key_id == sender {
-        (None, None)
-    } else {
-        use base64::Engine as _;
-        let signed = match crate::node_key::held_node_signer() {
-            Some(node) => node
-                .sign_hybrid(&node_proof_message(&sender, &challenge))
-                .await
-                .map_err(|e| e.to_string()),
-            None => Err("this node holds no node key".to_owned()),
-        };
-        let record = directory
-            .lookup_public_key(&st.node_key_id)
-            .await
-            .ok()
-            .flatten();
-        match (signed, record) {
-            (Ok(sig), Some(record)) => (
-                Some(base64::engine::general_purpose::STANDARD.encode(&sig.classical.signature)),
-                Some(SignedKeyRecord { record }),
-            ),
-            (signed, record) => {
-                return refuse_with(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "add_device.node_proof",
-                    "this device could not prove which node it is",
-                    serde_json::json!({
-                        "detail": signed.err().unwrap_or_else(|| "no key record".to_owned()),
-                        "node_key_record": record.is_some(),
-                    }),
-                )
-            }
-        }
-    };
-    let join = JoinOp::Join(Box::new(JoinRequest {
-        v: 1,
-        node_code: st.node_code.clone(),
-        challenge: challenge.clone(),
-        label,
-        // The HOST's class (desktop launcher: laptop; mobile: phone; headless:
-        // server), not a constant: it is what the owner sees and what the
-        // occurrence records (CIRISClient#189).
-        device_class: crate::backend::host_device_class().into(),
-        occurrence_key_record: keyset.key_record.clone(),
-        encryption_pubkeys: enc,
-        node_proof,
-        node_key_record,
-    }));
-    // 3. Ask — a first contact: the request carries this node's own key record.
-    //    Each of the person's nodes in turn, until one holds the window open: a
-    //    node that is gone, or that is up but not accepting, must not end the
-    //    join while another of theirs is waiting for it.
-    let payload = serde_json::to_vec(&join).unwrap_or_default();
-    let mut outcomes: Vec<AskOutcome> = Vec::with_capacity(targets.len());
-    let mut held = None;
-    for node in &targets {
-        if !matches!(
-            ciris_persist::federation::self_at_login::transit_kex_pair_for(
-                directory.as_ref(),
-                node
-            )
-            .await,
-            Ok(Some(_))
-        ) {
-            tracing::info!(node = %node, "add-device: skipping — no route to this node yet");
-            outcomes.push(AskOutcome::NoRoute);
-            continue;
-        }
-        tracing::info!(node = %node, "add-device: asking this node");
-        let sent = edge
-            .send_opaque_request_introducing(
-                node,
-                DEVICE_JOIN_KIND,
-                payload.clone(),
-                ROUND_TIMEOUT_MS,
-            )
-            .await;
-        match sent {
-            Err(e) => {
-                tracing::info!(node = %node, error = %e, "add-device: this node could not be reached");
-                outcomes.push(AskOutcome::Unreachable(format!("{node}: {e}")));
-            }
-            Ok(x) => {
-                match serde_json::from_slice(&x.response.payload).unwrap_or(JoinAnswer::Unknown) {
-                    JoinAnswer::Pending {
-                        request_id,
-                        match_code,
-                    } => {
-                        held = Some((node.clone(), request_id, match_code));
-                        break;
-                    }
-                    JoinAnswer::NotAccepting => {
-                        tracing::info!(node = %node, "add-device: this node is not accepting new devices");
-                        outcomes.push(AskOutcome::NotAccepting);
-                    }
-                    other => {
-                        tracing::info!(node = %node, answer = ?other, "add-device: unexpected answer");
-                        outcomes.push(AskOutcome::Unexpected(format!("{node}: {other:?}")));
-                    }
-                }
-            }
-        }
-    }
-    let Some((target, request_id, code)) = held else {
-        return match summarize_asks(&outcomes) {
-            AskVerdict::NotAccepting => refuse(
-                StatusCode::CONFLICT,
-                "add_device.not_accepting",
-                "your other device is not accepting new devices — open Add a device on it, then try again",
-            ),
-            AskVerdict::Unreachable(detail) => refuse(
-                StatusCode::BAD_GATEWAY,
-                "add_device.unreachable",
-                format!("could not reach your other device: {detail}"),
-            ),
-            AskVerdict::Unexpected(detail) => refuse(
-                StatusCode::BAD_GATEWAY,
-                "add_device.unexpected",
-                format!("unexpected answer: {detail}"),
-            ),
-        };
-    };
-    set_progress(|p| {
-        *p = JoinProgress {
-            state: "requested".into(),
-            match_code: Some(code.clone()),
-            target_node: Some(target.clone()),
-            occurrence_key_id: Some(keyset.key_id.clone()),
-            owner_key_id: None,
-            detail: None,
-        }
-    });
-    tracing::info!(target = %target, request_id = %request_id, "add-device: request sent — waiting for the owner's consent");
-    let gen = GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    if let Ok(mut c) = current().lock() {
-        *c = Some(CurrentAsk {
-            target: target.clone(),
-            request_id: request_id.clone(),
-            challenge: challenge.clone(),
-            alias: alias.clone(),
-        });
-    }
-    tokio::spawn(poll_until_answered(
-        st,
-        edge,
-        Asked {
-            target: target.clone(),
-            request_id,
-            challenge,
-            alias,
-            expected_owner: fed_id.clone(),
-            occurrence_key: keyset.key_id.clone(),
-            gen,
-        },
-    ));
-    (
-        StatusCode::ACCEPTED,
-        Json(progress().lock().map(|p| p.clone()).unwrap_or_default()),
-    )
-        .into_response()
+    todo!("0.6 rev1: start used a substrate API that is gone ([E0599] the associated function or constant new exists for struct PersistLens, but its trait bounds were not satisfied: associated function )")
 }
 
 /// Ask each canonical which nodes `fed_id` announced
@@ -812,30 +370,7 @@ async fn start(State(st): State<AddDeviceState>, Json(req): Json<StartRequest>) 
 /// canonical, or one too old to serve the read, contributes nothing and the
 /// code's nodes still stand.
 pub(crate) async fn canonical_nodes_of(engine: &Engine, fed_id: &str) -> Vec<String> {
-    let hints = engine.canonical_bootstrap_hints().await.unwrap_or_default();
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .unwrap_or_default();
-    let mut nodes = Vec::new();
-    for read in crate::trace_receipt::roster_from_hints(hints) {
-        let url = format!("{}/v1/federation/people/{fed_id}/nodes", read.url);
-        let body = match http.get(&url).send().await {
-            Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
-            Ok(r) => {
-                tracing::info!(url = %url, status = %r.status(), "this canonical serves no node list");
-                None
-            }
-            Err(e) => {
-                tracing::info!(url = %url, error = %e, "could not ask this canonical for the person's nodes");
-                None
-            }
-        };
-        let found = body.as_ref().map(nodes_from_body).unwrap_or_default();
-        tracing::info!(canonical = %read.key_id, nodes = ?found, "nodes registered with this canonical");
-        nodes = union_nodes(nodes, found);
-    }
-    nodes
+    todo!("0.6 rev1: canonical_nodes_of used a substrate API that is gone ([E0308] mismatched types: expected Vec<(String, TransportHint)>, found Vec<(String, Hint)>)")
 }
 
 /// The `nodes` array of the canonical's answer.
@@ -927,103 +462,8 @@ struct Asked {
 }
 
 /// B's poll: ask until the owner answers, then verify and hold (§2.1).
-async fn poll_until_answered(st: AddDeviceState, edge: Arc<ciris_edge::Edge>, asked: Asked) {
-    let Asked {
-        target,
-        request_id,
-        challenge,
-        alias,
-        expected_owner,
-        occurrence_key,
-        gen,
-    } = asked;
-    let deadline = Instant::now() + REQUEST_TTL;
-    while Instant::now() < deadline {
-        if GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
-            return; // cancelled, or replaced by a newer request
-        }
-        tokio::time::sleep(POLL_EVERY).await;
-        let op = JoinOp::Status {
-            request_id: request_id.clone(),
-            challenge: challenge.clone(),
-        };
-        let x = match edge
-            .send_opaque_request_introducing(
-                &target,
-                DEVICE_JOIN_KIND,
-                serde_json::to_vec(&op).unwrap_or_default(),
-                ROUND_TIMEOUT_MS,
-            )
-            .await
-        {
-            Ok(x) => x,
-            Err(e) => {
-                tracing::debug!(error = %e, "add-device: status poll failed; retrying");
-                continue;
-            }
-        };
-        match serde_json::from_slice::<JoinAnswer>(&x.response.payload) {
-            Ok(JoinAnswer::Pending { .. }) => continue,
-            Ok(JoinAnswer::Approved(a)) => {
-                // VALIDATE now, APPLY at the end of the wizard: the claim then
-                // lands at the same point in first run as a new identity's.
-                match preflight(&st, &a, &expected_owner, &occurrence_key) {
-                    Ok(owner) => {
-                        let held = Pending {
-                            approval: *a,
-                            alias: alias.clone(),
-                            owner: owner.clone(),
-                            target: target.clone(),
-                            request_id: request_id.clone(),
-                            challenge: challenge.clone(),
-                        };
-                        if let Err(e) = hold(&st, held) {
-                            tracing::warn!(error = %e, "add-device: verified approval could not be kept on disk; held in memory only");
-                        }
-                        set_progress(|p| {
-                            p.state = "approved".into();
-                            p.owner_key_id = Some(owner.clone());
-                        });
-                        tracing::info!(owner = %owner, "add-device: the owner's approval VERIFIED offline and HELD — the claim applies when first run completes (POST /v1/setup/add-device/complete)");
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "add-device: the owner's approval did NOT verify — nothing applied");
-                        set_progress(|p| {
-                            p.state = "failed".into();
-                            p.detail = Some(e);
-                        });
-                    }
-                }
-                return;
-            }
-            Ok(JoinAnswer::Denied) => {
-                set_progress(|p| p.state = "denied".into());
-                return;
-            }
-            // The approving device no longer holds this request: it expired
-            // there (15 min undecided, or an approval not collected within 15
-            // min of the decision). Name it `expired`, not `failed`, so the
-            // wizard can say why (CIRISClient#189).
-            Ok(JoinAnswer::Unknown) => {
-                set_progress(|p| {
-                    p.state = "expired".into();
-                    p.detail = Some(
-                        "your other device no longer holds this request — send a new one".into(),
-                    );
-                });
-                return;
-            }
-            Ok(other) => {
-                set_progress(|p| {
-                    p.state = "failed".into();
-                    p.detail = Some(format!("{other:?}"));
-                });
-                return;
-            }
-            Err(e) => tracing::debug!(error = %e, "add-device: unreadable status answer; retrying"),
-        }
-    }
-    set_progress(|p| p.state = "expired".into());
+async fn poll_until_answered(st: AddDeviceState, edge: Arc<crate::gone::edge::Edge>, asked: Asked) {
+    todo!("0.6 rev1: poll_until_answered used a substrate API that is gone ([E0599] no method named send_opaque_request_introducing found for struct Arc<edge::Edge> in the current scope: method not found in Arc<edge:)")
 }
 
 // ─── withdraw / cancel ──────────────────────────────────────────────────────
@@ -1110,66 +550,7 @@ fn remove_alias_files(dir: &std::path::Path, alias: &str) {
 /// the other device to drop (or undo) it. Answers `idle`. Refused once the
 /// claim has been applied.
 async fn cancel(State(st): State<AddDeviceState>) -> Response {
-    if !crate::auth::bootstrap::is_first_run(&st.engine).await {
-        return refuse(
-            StatusCode::CONFLICT,
-            "add_device.already_owned",
-            "this device already has an owner",
-        );
-    }
-    GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let cur = current().lock().ok().and_then(|mut c| c.take());
-    let held = pending().lock().ok().and_then(|mut g| g.take());
-    let _ = std::fs::remove_file(pending_path(&st));
-    let (target, request_id, challenge, alias) = match (cur, held) {
-        (Some(c), _) => (c.target, c.request_id, c.challenge, c.alias),
-        (None, Some(p)) => (p.target, p.request_id, p.challenge, p.alias),
-        (None, None) => Default::default(),
-    };
-    if !alias.is_empty() {
-        let user = st.identity_dir.join("user");
-        remove_alias_files(&crate::identity::sealed_keys_dir_for(&user, &alias), &alias);
-        remove_alias_files(&user, &alias);
-    }
-    if !target.is_empty() && !request_id.is_empty() {
-        if let Some(edge) = EDGE.get().cloned() {
-            let op = JoinOp::Withdraw {
-                request_id: request_id.clone(),
-                challenge,
-            };
-            tokio::spawn(async move {
-                match edge
-                    .send_opaque_request_introducing(
-                        &target,
-                        DEVICE_JOIN_KIND,
-                        serde_json::to_vec(&op).unwrap_or_default(),
-                        ROUND_TIMEOUT_MS,
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        tracing::info!(request_id = %request_id, "add-device: withdrawal delivered to the other device")
-                    }
-                    Err(e) => {
-                        tracing::info!(request_id = %request_id, error = %e, "add-device: withdrawal not delivered; the other device's entry lapses on its own")
-                    }
-                }
-            });
-        }
-    }
-    set_progress(|p| {
-        *p = JoinProgress {
-            state: "idle".into(),
-            detail: Some("cancelled".into()),
-            ..Default::default()
-        }
-    });
-    tracing::info!("add-device: request CANCELLED by the person");
-    (
-        StatusCode::OK,
-        Json(progress().lock().map(|p| p.clone()).unwrap_or_default()),
-    )
-        .into_response()
+    todo!("0.6 rev1: cancel used a substrate API that is gone ([E0599] no method named send_opaque_request_introducing found for struct Arc<edge::Edge> in the current scope: method not found in Arc<edge:)")
 }
 
 // ─── B: validate now, apply at the end of first run ────────────────────────
@@ -1263,7 +644,7 @@ fn preflight(
     occurrence_key: &str,
 ) -> Result<String, String> {
     use base64::Engine as _;
-    use ciris_verify_core::fedcode;
+    use crate::gone::verify::fedcode;
     let b64 = base64::engine::general_purpose::STANDARD;
     if a.node_code != st.node_code {
         return Err("the approval pins a different node than this one".into());
@@ -1312,20 +693,20 @@ fn preflight(
     if row.occurrence_key_id != occurrence_key {
         return Err("the occurrence names a different key than this device minted".into());
     }
-    let bytes = ciris_persist::verify::canonical::ceg_produce_canonicalize(&occ.signed_envelope)
+    let bytes = crate::gone::persist::verify::canonical::ceg_produce_canonicalize(&occ.signed_envelope)
         .map_err(|e| format!("the occurrence envelope: {e}"))?;
-    let members = [ciris_verify_core::threshold::ThresholdMember {
+    let members = [crate::gone::verify::threshold::ThresholdMember {
         member_id: fc.key_id.clone(),
         ed25519_public_key_base64: fc.pubkey_ed25519_base64.clone(),
         mldsa65_public_key_base64: Some(b.ml_dsa_65_pubkey_b64.clone()),
         role: None,
     }];
-    let sigs = [ciris_verify_core::threshold::ThresholdSignature {
+    let sigs = [crate::gone::verify::threshold::ThresholdSignature {
         member_id: fc.key_id.clone(),
         ed25519_signature_base64: occ.signature.ed25519_signature_base64.clone(),
         mldsa65_signature_base64: occ.signature.mldsa65_signature_base64.clone(),
     }];
-    ciris_verify_core::threshold::verify_threshold_signatures(&bytes, &members, &sigs, 1)
+    crate::gone::verify::threshold::verify_threshold_signatures(&bytes, &members, &sigs, 1)
         .map_err(|e| format!("the occurrence signature: {e}"))?;
     let pin = std::fs::read_to_string(&st.claim_pin_file).unwrap_or_default();
     if pin.trim().is_empty() {
@@ -1388,7 +769,7 @@ async fn complete(State(st): State<AddDeviceState>, body: axum::body::Bytes) -> 
 /// (approving) node's transport key, so B can verify and reach A offline.
 async fn owner_code(st: &AddDeviceState, owner: &str) -> Result<String, String> {
     use base64::Engine as _;
-    use ciris_verify_core::fedcode;
+    use crate::gone::verify::fedcode;
     let directory = st.engine.federation_directory();
     let rec = directory
         .lookup_public_key(owner)
@@ -1435,7 +816,7 @@ pub fn roster_key_named_under(fed_id: &str, record: &SignedKeyRecord) -> Result<
     let ed = base64::engine::general_purpose::STANDARD
         .decode(&record.record.pubkey_ed25519_base64)
         .map_err(|e| format!("the roster key's Ed25519 key is not base64: {e}"))?;
-    let want = ciris_verify_core::fedcode::derive_key_id(fed_id, &ed);
+    let want = crate::gone::verify::fedcode::derive_key_id(fed_id, &ed);
     if record.record.key_id != want {
         return Err(format!(
             "a roster key of {fed_id} must be named {want:?} (the fedID, then its own Ed25519 \
@@ -1490,7 +871,6 @@ async fn apply(
     // room, consent, re-wraps) signs as the occurrence the owner admitted.
     crate::write_active_user_alias(&st.identity_dir.join("user"), alias)
         .map_err(|e| format!("make the occurrence this device's active identity: {e}"))?;
-    crate::replication_reconcile::nudge("add-device: applied the owner's approval");
     Ok(())
 }
 
@@ -1696,7 +1076,7 @@ fn record_approved(
     sender: &str,
     req: &JoinRequest,
     code: &str,
-    (approval, intro, granted): (Approval, ciris_edge::Introductions, usize),
+    (approval, intro, granted): (Approval, crate::gone::edge::Introductions, usize),
 ) -> (StatusCode, Json<serde_json::Value>) {
     // The node the owner approved, which on a split home is not the wire signer.
     let node =
@@ -1764,7 +1144,7 @@ async fn resume_when_landed(st: AddDeviceState, id: String, owner: String, occ_k
         let Some((sender, node, req, code)) = held else {
             return;
         };
-        match ciris_persist::federation::self_roster::roster_now(dir.as_ref(), &owner).await {
+        match crate::gone::persist::federation::self_roster::roster_now(dir.as_ref(), &owner).await {
             Ok(r) if r.contains(&occ_key) => {}
             Ok(_) => continue,
             Err(e) => {
@@ -1797,60 +1177,11 @@ const OWNER_ROUTE_WAIT: std::time::Duration = std::time::Duration::from_secs(25)
 /// never leave its owner's nodes, so only the pairing QR / LAN reaches it
 /// (CC 3.2 (f)).
 async fn await_owner_route(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     targets: &[String],
     fed_id: &str,
 ) -> Result<(), Response> {
-    let dir = engine.federation_directory();
-    let deadline = std::time::Instant::now() + OWNER_ROUTE_WAIT;
-    let mut kicked_at: Option<std::time::Instant> = None;
-    loop {
-        for target in targets {
-            if let Ok(Some(_)) =
-                ciris_persist::federation::self_at_login::transit_kex_pair_for(dir.as_ref(), target)
-                    .await
-            {
-                return Ok(());
-            }
-        }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            let mut r = refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "add_device.owner_route_pending",
-                "your other device's address has not reached this one yet — try again in a moment. \
-                 If your other device is not announced, it cannot be reached this way: use the \
-                 pairing QR or the same local network",
-            );
-            r.headers_mut().insert(
-                axum::http::header::RETRY_AFTER,
-                axum::http::HeaderValue::from_static("10"),
-            );
-            return Err(r);
-        }
-        if kicked_at.is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(5)) {
-            crate::compose::kick_replication("add_device:owner_route");
-            // An UNCLAIMED device has no consent peers, so its rounds run with
-            // nobody: ask each canonical (sealed to the pair the bundle seeded)
-            // for the records bearing on the other device — its route among
-            // them (CIRISEdge#462's subject Pull, the receive axis's verb).
-            if let Some(runtime) = crate::compose::held_replication_runtime() {
-                let hints = engine.canonical_bootstrap_hints().await.unwrap_or_default();
-                for canonical in crate::federation_delivery::distinct_canonical_key_ids(&hints) {
-                    // The person's own key too: from a bare fedID this device
-                    // holds nothing to verify the owner's answer against.
-                    for target in targets.iter().map(String::as_str).chain([fed_id]) {
-                        if let Err(e) = runtime.pull_subject_testimony(&canonical, target).await {
-                            tracing::debug!(canonical = %canonical, target = %target, error = %e,
-                                "add-device: subject Pull for the other device's route not sent yet");
-                        }
-                    }
-                }
-            }
-            kicked_at = Some(now);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
+    todo!("0.6 rev1: await_owner_route used a substrate API that is gone ([E0308] mismatched types: expected &[(String, TransportHint)], found &Vec<(String, Hint)>)")
 }
 
 /// The marker [`sign_and_record`] puts on an addition the self roster's door
@@ -1863,176 +1194,8 @@ async fn sign_and_record(
     st: &AddDeviceState,
     node: &str,
     req: &JoinRequest,
-) -> Result<(Approval, ciris_edge::Introductions, usize), String> {
-    let alias = crate::active_user_alias(&st.user_seed_dir, &st.user_key_id);
-    let (pen, _edge_pen) = crate::compose::resolve_user_signers(
-        &st.engine,
-        crate::compose::FedIdUse::OwnerSession,
-        &alias,
-        st.user_seed_dir.clone(),
-    )
-    .await
-    .map_err(|e| format!("open the owner's pen: {e:#}"))?
-    .ok_or_else(|| "no owner pen on this device".to_string())?;
-    // `key_id()` IS the registered id; `derived_key_id()` re-derives a
-    // `<alias>-<fp>-<fp>` that is registered nowhere (pen-named-by-derived-id).
-    let owner = pen.key_id().to_string();
-    let cohort = "self".to_string();
-    // The roster key the owner is asked to sign in must be named under THIS
-    // fedID, checked before anything is signed or recorded (CC 3.3.6.3).
-    roster_key_named_under(&owner, &req.occurrence_key_record)?;
-
-    // (1) The owner-binding owner → B-node, pinned to B's NodeCode.
-    let (nc, owner_binding) =
-        crate::claim_remote::build_claim_for_target(&pen, &req.node_code, &cohort)
-            .await
-            .map_err(|e| format!("build the owner-binding: {e}"))?;
-    if nc.key_id != node {
-        return Err("the request's NodeCode does not name the node that asked".into());
-    }
-    // A split home's first contact introduced its agent, so its node key comes
-    // with the request (already checked against the NodeCode by `request_node`).
-    if let Some(record) = &req.node_key_record {
-        let known = st
-            .engine
-            .federation_directory()
-            .lookup_public_key(node)
-            .await
-            .map_err(|e| e.to_string())?;
-        if known.is_none() {
-            crate::hardware_attestation::register_attested_federation_key(
-                &st.engine,
-                record.clone(),
-            )
-            .await
-            .map_err(|e| format!("register the asking node's key: {e}"))?;
-        }
-    }
-    // Recorded HERE too, so this node knows its owner's new device.
-    crate::auth::ownership::apply_signed_owner_binding(
-        &st.engine,
-        &nc.key_id,
-        &cohort,
-        st.policy,
-        &owner_binding,
-    )
-    .await
-    .map_err(|e| format!("record the owner-binding locally: {e}"))?;
-    crate::compose::audience_changed(&owner);
-
-    // (2) B's occurrence key, then the occurrence signed by the owner.
-    let occ_key = req.occurrence_key_record.record.key_id.clone();
-    let directory = st.engine.federation_directory();
-    if directory
-        .lookup_public_key(&occ_key)
-        .await
-        .map_err(|e| e.to_string())?
-        .is_none()
-    {
-        crate::hardware_attestation::register_attested_federation_key(
-            &st.engine,
-            req.occurrence_key_record.clone(),
-        )
-        .await
-        .map_err(|e| format!("register the device occurrence key: {e}"))?;
-    }
-    let asserted_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        chrono::Utc::now().timestamp_millis(),
-    )
-    .unwrap_or_else(chrono::Utc::now);
-    let envelope = serde_json::json!({
-        "attesting_key_id": owner,
-        "identity_key_id": owner,
-        "occurrence_key_id": occ_key,
-        "device_class": req.device_class,
-        "encryption_pubkeys": {
-            "x25519_base64": req.encryption_pubkeys.x25519_base64,
-            "ml_kem_768_base64": req.encryption_pubkeys.ml_kem_768_base64,
-        },
-        "asserted_at": asserted_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        "valid_until": serde_json::Value::Null,
-        "hardware_attestation": serde_json::Value::Null,
-    });
-    let (signed_envelope, signature) =
-        ciris_verify_core::transport_binding::produce_signed_identity_occurrence(
-            &ciris_persist::signing::LocalSelfSigner::new(&pen),
-            envelope,
-        )
-        .await
-        .map_err(|e| format!("sign the occurrence: {e}"))?;
-    let occurrence = SignedIdentityOccurrence {
-        identity_occurrence: ciris_persist::federation::IdentityOccurrence {
-            identity_key_id: owner.clone(),
-            occurrence_key_id: occ_key.clone(),
-            device_class: req.device_class.clone(),
-            hardware_attestation: None,
-            asserted_at,
-            valid_until: None,
-            encryption_pubkeys: Some(req.encryption_pubkeys.clone()),
-            transport_binding: None,
-            persist_row_hash: String::new(),
-        },
-        attesting_key_id: owner.clone(),
-        signed_envelope,
-        signature,
-    };
-    directory
-        .put_identity_occurrence(occurrence.clone())
-        .await
-        .map_err(|e| {
-            // persist v59 (CC 3.3.6.3): from a roster of two keys an addition
-            // is a PROPOSAL the self roster's door holds — it lands by the
-            // quorum or the lone path, whose routes are CIRISServer#794. The
-            // owner-binding above stands (owning a node is not a roster change).
-            if e.kind() == "federation_self_roster_not_landed" {
-                format!("{ROSTER_CHANGE_HELD}: {e}")
-            } else {
-                format!("record the occurrence: {e}")
-            }
-        })?;
-
-    // (3) The self DEKs, re-wrapped to B's occurrence (the owner's act).
-    // Signed by THIS NODE, the owner's device (`node_key::node_engine`).
-    let granted = match crate::node_key::node_engine(&st.engine)
-        .rekey_self_occurrence_add(&owner, std::slice::from_ref(&occ_key))
-        .await
-    {
-        Ok(r) => r.granted.len(),
-        Err(e) => {
-            tracing::warn!(error = %e, "device-join: self-DEK re-wrap to the new occurrence failed (retried by self_rewrap)");
-            0
-        }
-    };
-
-    // (4) What B needs beside the signed rows: the owner's key and the owner's
-    //     binding to THIS node (I14), so B links its sibling.
-    let mut intro = ciris_edge::Introductions::default();
-    if let Ok(Some(rec)) = directory.lookup_public_key(&owner).await {
-        intro.keys.push(SignedKeyRecord { record: rec });
-    }
-    let own = ciris_edge::first_contact::DirectoryOwnerBinding::new(
-        Arc::clone(&directory),
-        st.node_key_id.clone(),
-    );
-    if let Some(att) = own.own_owner_binding().await {
-        intro
-            .attestations
-            .push(ciris_persist::federation::SignedAttestation { attestation: att });
-    }
-    crate::replication_reconcile::nudge("device-join: the owner added a device");
-
-    Ok((
-        Approval {
-            node_code: req.node_code.clone(),
-            cohort_scope: cohort,
-            owner_binding,
-            claimer_key_record: st.self_key_record.clone(),
-            occurrence,
-            owner_code: Some(owner_code(st, &owner).await?),
-        },
-        intro,
-        granted,
-    ))
+) -> Result<(Approval, crate::gone::edge::Introductions, usize), String> {
+    todo!("0.6 rev1: sign_and_record used a substrate API that is gone ([E0061] this function takes 0 arguments but 2 arguments were supplied)")
 }
 
 /// The routes. B's are loopback-only (first-run, no session); A's are

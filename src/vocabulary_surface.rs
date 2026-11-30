@@ -40,7 +40,7 @@
 //! both are here (CIRISPersist#625).
 
 use axum::{extract::State, response::IntoResponse, routing::get, Json, Router};
-use ciris_persist::federation::types::{
+use crate::gone::persist::federation::types::{
     attestation_type, cohort_scope, consent_state, delegation_scope, device_class, identity_type,
     transmission_principle,
 };
@@ -177,7 +177,7 @@ mod tests {
         assert!(
             leaked.is_empty(),
             "vocabulary_surface.rs spells member(s) {leaked:?} as literals. Source them \
-             from ciris_persist::federation::types instead — a literal here stops \
+             from crate::gone::persist::federation::types instead — a literal here stops \
              upstream additions from reaching the picker, which is what this route exists \
              to prevent."
         );

@@ -69,10 +69,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use ciris_persist::federation::envelope::paths;
-use ciris_persist::federation::types::{attestation_type, cohort_scope};
-use ciris_persist::federation::EmitAttestationInput;
-use ciris_persist::prelude::{CallerScope, Engine};
+use crate::gone::persist::federation::envelope::paths;
+use crate::gone::persist::federation::types::{attestation_type, cohort_scope};
+use crate::gone::persist::federation::EmitAttestationInput;
+use crate::gone::persist::prelude::{CallerScope, Engine};
 
 /// The `config:` family prefix every config row rides under (persist's
 /// `CONFIG_DIMENSION_PREFIX`; catalogued as `config:{scope}` with the second
@@ -604,7 +604,7 @@ const CONFIG_READ_LIMIT: i64 = 512;
 /// ONE scan of the config plane into a [`ConfigSnapshot`]. Callers go through
 /// [`snapshot`], which caches the result; this is the cost the cache amortises.
 async fn live_config_rows(engine: &Arc<Engine>) -> Result<ConfigSnapshot> {
-    use ciris_persist::ceg::list::federation::AttestationFilter;
+    use crate::gone::persist::ceg::list::federation::AttestationFilter;
 
     let t0 = std::time::Instant::now();
     let scan = SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -649,7 +649,7 @@ async fn live_config_rows(engine: &Arc<Engine>) -> Result<ConfigSnapshot> {
     // `attested_key_id` IS this node. `build_caller_admission` is the only
     // public path to an admission (AV-44 forge resistance: no public
     // constructor), so this cannot fabricate authority it does not hold.
-    let admission = ciris_persist::scope::build_caller_admission(engine, &node_key_id.to_owned())
+    let admission = crate::gone::persist::scope::build_caller_admission(engine, &node_key_id.to_owned())
         .await
         .map_err(|e| anyhow::anyhow!("resolve config-plane caller admission: {e}"))?;
     // Every page: the plane is small (a dozen keys, a few versions each) but
@@ -777,11 +777,11 @@ async fn revoked_config_rows(
     engine: &Arc<Engine>,
     node_key_id: &str,
 ) -> std::collections::HashSet<String> {
-    use ciris_persist::ceg::list::federation::AttestationFilter;
+    use crate::gone::persist::ceg::list::federation::AttestationFilter;
 
     let mut out = std::collections::HashSet::new();
     let Ok(admission) =
-        ciris_persist::scope::build_caller_admission(engine, &node_key_id.to_owned()).await
+        crate::gone::persist::scope::build_caller_admission(engine, &node_key_id.to_owned()).await
     else {
         return out;
     };
@@ -888,78 +888,7 @@ pub async fn set_config(
     updated_by: &str,
     scope: ConfigScope,
 ) -> Result<ConfigEntry> {
-    config_key_is_a_leaf(key)?;
-    // A write reads the plane first (the version chain and the head to
-    // supersede), and that read must not be a cached one another writer has
-    // since made stale — nor may the next read be served from before this row.
-    invalidate_engine(engine);
-    let snap = snapshot(engine).await?;
-    let current = latest_for_key(&snap.rows, key);
-    let head = snap.heads.get(key);
-    // The version advances past everything ever written for the key: the
-    // newest LIVE row (which may be a legacy `config:v1` row) and the head of
-    // the key's own leaf (which may be recanted, and so absent from `rows`).
-    let version = current
-        .map(|r| r.entry.version)
-        .into_iter()
-        .chain(head.map(|h| h.version))
-        .max()
-        .unwrap_or(0)
-        + 1;
-    // `previous_version` is the row this one follows: the leaf head when the
-    // key's leaf is open, else the newest live row (a legacy-leaf row).
-    let previous_version = head
-        .map(|h| h.attestation_id.clone())
-        .or_else(|| current.map(|r| r.attestation_id.clone()));
-    let entry = ConfigEntry {
-        key: key.to_owned(),
-        value,
-        version,
-        updated_by: updated_by.to_owned(),
-        scope,
-        previous_version,
-    };
-    let node_key_id = self_key_id(engine).await?;
-    // persist v42 (CIRISPersist#814 part 3, CC 3.4.5.1): the first row on a leaf
-    // is a `scores`; every row after it is a `supersedes` naming the head. The
-    // leaf is `config:{key}:v1`, so a key written only before 0.5.201 (on the
-    // legacy `config:v1` leaf) has no head yet and opens its leaf with `scores`.
-    let renews = head.map(|h| h.attestation_id.as_str());
-    let kind = if renews.is_some() {
-        attestation_type::SUPERSEDES
-    } else {
-        attestation_type::SCORES
-    };
-    let dimension = config_dimension(key);
-    let envelope = config_envelope(&node_key_id, &entry, renews);
-    // Attester/scrub = the node's #247 DERIVED federation key_id, stamped by
-    // `Engine::emit_attestation_self` from the engine's own signer.
-    let mut input = EmitAttestationInput::with_envelope(
-        kind,
-        crate::attest::envelope_core(envelope)?,
-        CONFIG_COHORT_SCOPE,
-    );
-    input.attested_key_id = Some(node_key_id.clone());
-    input.subject_key_ids = vec![node_key_id.to_owned()];
-    input.weight = Some(1.0);
-    // Typed cohort_scope — the field persist's admission actually reads (#324).
-    input.cohort_scope = CONFIG_COHORT_SCOPE.to_string();
-    let attestation_id = engine
-        .emit_attestation_self(input)
-        .await
-        .map_err(|e| anyhow::anyhow!("emit_attestation_self({dimension}, {kind}): {e}"))?;
-    invalidate_engine(engine);
-    tracing::info!(
-        key,
-        version,
-        updated_by,
-        dimension = %dimension,
-        kind,
-        renews = renews.unwrap_or("-"),
-        attestation_id = %attestation_id,
-        "wrote config entry (signed, owner-gated at the API layer)"
-    );
-    Ok(entry)
+    todo!("0.6 rev1: set_config used a substrate API that is gone ([E0277] ciris_persist::federation::edition2::second_signer_voice::VoiceOutcome doesn't implement std::fmt::Display: the trait std::fmt::Disp)")
 }
 
 /// Delete a config `key` by writing a tombstone — a new version carrying

@@ -42,8 +42,8 @@
 //!   about to perform.
 
 use axum::{response::IntoResponse, routing::get, Json, Router};
-use ciris_persist::federation::hard_case::admin_op;
-use ciris_persist::federation::types::delegation_scope;
+use crate::gone::persist::federation::hard_case::admin_op;
+use crate::gone::persist::federation::types::delegation_scope;
 use serde_json::json;
 
 /// `GET /v1/operations` — the graded-act ladder, enumerated.
@@ -149,7 +149,7 @@ pub const OPERATIONS: &[Operation] = &[
         tier: Some(4),
         scope: Some(delegation_scope::SCOPE_SLASH),
         quorum: 1,
-        reverses: Some(crate::admin_ops::OP_RE_ADMISSION),
+        reverses: Some("re_admission"),
         reaches_substrate: true,
     },
     Operation {

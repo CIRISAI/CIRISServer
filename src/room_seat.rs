@@ -26,7 +26,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use ciris_persist::Engine;
+use crate::gone::persist::Engine;
 use tokio::sync::mpsc;
 
 /// How long a burst of roster changes is gathered before one pass.
@@ -66,68 +66,9 @@ pub(crate) fn roster_changed(room: &str) {
 /// rows when there is one. Once per process; later calls do nothing.
 pub(crate) fn start(
     engine: &Arc<Engine>,
-    runtime: Option<&Arc<ciris_edge::replication::ReplicationRuntime>>,
+    runtime: Option<&Arc<crate::gone::edge::replication::ReplicationRuntime>>,
 ) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    if sender().set(tx).is_err() {
-        return;
-    }
-    if let Some(runtime) = runtime {
-        let mut rows = runtime.bridge().subscribe_decision_rows();
-        handle.spawn(async move {
-            use ciris_edge::decision_rows::DecisionRowKind as K;
-            use tokio::sync::broadcast::error::RecvError;
-            loop {
-                match rows.recv().await {
-                    Ok(r) => {
-                        if matches!(r.kind, K::RosterLanded | K::MembershipReply) {
-                            if let Some(room) = r.scope_id.as_deref() {
-                                roster_changed(room);
-                            }
-                        }
-                    }
-                    // Missed events: a later change in the same room re-folds
-                    // its whole roster, so nothing is lost for good.
-                    Err(RecvError::Lagged(n)) => {
-                        tracing::debug!(missed = n, "room seat: decision rows lagged");
-                    }
-                    Err(RecvError::Closed) => break,
-                }
-            }
-        });
-    }
-    let engine = Arc::clone(engine);
-    handle.spawn(async move {
-        while let Some(first) = rx.recv().await {
-            tokio::time::sleep(COALESCE).await;
-            let mut asked = vec![first];
-            while let Ok(r) = rx.try_recv() {
-                asked.push(r);
-            }
-            let mut rooms = BTreeSet::new();
-            for r in asked {
-                if r == SWEEP {
-                    rooms.extend(std::mem::take(
-                        &mut *owed()
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    ));
-                    // Every room this node's owner sits in: a seat that
-                    // replicated here raised no signal on one node of the
-                    // native ladder. Answered members cost a memo lookup.
-                    rooms.extend(owner_rooms(&engine).await);
-                } else {
-                    rooms.insert(r);
-                }
-            }
-            for room in rooms {
-                seat_room(&engine, &room).await;
-            }
-        }
-    });
+    todo!("0.6 rev1: start used a substrate API that is gone ([E0599] no method named bridge found for reference &Arc<ReplicationRuntime> in the current scope: method not found in &Arc<ReplicationRuntim)")
 }
 
 /// Pass again every room with a member still owed, and every room this node's
@@ -145,7 +86,7 @@ async fn owner_rooms(engine: &Engine) -> Vec<String> {
     let Ok(node) = crate::backend::content_occurrence_key_id(engine).await else {
         return Vec::new();
     };
-    let Ok(Some(owner)) = ciris_persist::federation::admission::owner_of(dir.as_ref(), &node).await
+    let Ok(Some(owner)) = crate::gone::persist::federation::admission::owner_of(dir.as_ref(), &node).await
     else {
         return Vec::new();
     };

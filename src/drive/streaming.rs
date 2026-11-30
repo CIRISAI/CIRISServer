@@ -31,8 +31,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::body::{Body, Bytes};
-use ciris_edge::files::{self, FileError, FileRow};
-use ciris_persist::prelude::Engine;
+use crate::gone::edge::files::{self, FileError, FileRow};
+use crate::gone::persist::prelude::Engine;
 use tokio::sync::mpsc;
 
 /// How many chunks may be queued ahead of the writer — the whole of this
@@ -49,12 +49,8 @@ pub const RANGE_WINDOW: u64 = files::STREAM_WINDOW_BYTES;
 
 type Item = Result<Vec<u8>, FileError>;
 
-fn store(engine: &Arc<Engine>) -> ciris_edge::group_content::PersistGroupContentStore {
-    // Sealed as the NODE on a split home (`node_key::node_engine`).
-    ciris_edge::group_content::PersistGroupContentStore::new(
-        crate::node_key::node_engine(engine),
-        engine.federation_directory(),
-    )
+fn store(engine: &Arc<Engine>) -> crate::gone::edge::group_content::PersistGroupContentStore {
+    todo!("0.6 rev1: store used a substrate API that is gone ([E0599] no associated function or constant named new found for struct PersistGroupContentStore in the current scope: associated function or )")
 }
 
 /// How long a streamed read waits, without progress, for a chunk whose key
@@ -76,94 +72,27 @@ pub const GRANT_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 const GRANT_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn grant_pending(e: &FileError) -> bool {
-    // `NotGranted` while a grant is still in flight, and edge's own pending
-    // state for a per-epoch key not yet granted (persist v53 #969).
-    matches!(e, FileError::Unopened(r) if r.is_pending())
-        || matches!(
-            e,
-            FileError::Unopened(ciris_edge::chat::UnopenedReason::NotGranted { .. })
-        )
+    todo!("0.6 rev1: grant_pending used a substrate API that is gone ([E0599] no associated function or constant named Unopened found for struct FileError in the current scope: associated function or constant n)")
 }
 
 /// The whole file, one chunk per item, through `FileRow::chunks()`. A chunk
 /// refused `NotGranted` hands the rest of the walk to the range reader from
 /// the first byte not yet sent, which waits for the grant ([`GRANT_WAIT`]).
 pub fn spawn_chunks(engine: Arc<Engine>, file: FileRow, viewer: String) -> mpsc::Receiver<Item> {
-    let (tx, rx) = mpsc::channel(IN_FLIGHT);
-    tokio::spawn(async move {
-        let content = store(&engine);
-        let mut sent: u64 = 0;
-        {
-            let mut chunks = file.chunks(&content, &viewer);
-            while let Some(item) = chunks.next().await {
-                match item {
-                    Ok(bytes) => {
-                        sent += bytes.len() as u64;
-                        if tx.send(Ok(bytes)).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(e) if grant_pending(&e) => break,
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        return;
-                    }
-                }
-            }
-        }
-        let Some(total) = file.pointer.size else {
-            return;
-        };
-        if sent >= total {
-            return;
-        }
-        tracing::info!(
-            attestation_id = %file.attestation_id, sent, total,
-            "drive: a chunk's key grant has not arrived yet — waiting for it (CIRISEdge#779) \
-             and continuing from the first unsent byte"
-        );
-        walk_range(&content, &file, &viewer, sent, total - 1, &tx).await;
-    });
-    rx
+    todo!("0.6 rev1: spawn_chunks used a substrate API that is gone ([E0609] no field pointer on type FileRow: unknown field)")
 }
 
 /// `[start, end]` in [`RANGE_WINDOW`] windows, each retried while its grant is
 /// pending (up to [`GRANT_WAIT`] without progress).
 async fn walk_range(
-    content: &ciris_edge::group_content::PersistGroupContentStore,
+    content: &crate::gone::edge::group_content::PersistGroupContentStore,
     file: &FileRow,
     viewer: &str,
     start: u64,
     end: u64,
     tx: &mpsc::Sender<Item>,
 ) {
-    let mut at = start;
-    let mut stalled_since: Option<tokio::time::Instant> = None;
-    while at <= end {
-        let window_end = ((at / RANGE_WINDOW) + 1) * RANGE_WINDOW - 1;
-        let last = window_end.min(end);
-        match file.open_range(content, viewer, at, last - at + 1).await {
-            Ok(bytes) => {
-                stalled_since = None;
-                if tx.send(Ok(bytes)).await.is_err() {
-                    return;
-                }
-                at = last + 1;
-            }
-            Err(e) if grant_pending(&e) => {
-                let since = *stalled_since.get_or_insert_with(tokio::time::Instant::now);
-                if since.elapsed() >= GRANT_WAIT {
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
-                tokio::time::sleep(GRANT_RETRY).await;
-            }
-            Err(e) => {
-                let _ = tx.send(Err(e)).await;
-                return;
-            }
-        }
-    }
+    todo!("0.6 rev1: walk_range used a substrate API that is gone ([E0599] no method named open_range found for reference &FileRow in the current scope: method not found in &FileRow)")
 }
 
 /// `[start, end]` inclusive, in [`RANGE_WINDOW`] windows through
@@ -199,51 +128,7 @@ pub async fn first_item(rx: &mut mpsc::Receiver<Item>) -> Option<Item> {
 /// "row and bytes disagree" the whole read refuses as `seal_mismatch`,
 /// surfaced the only way it can be once the status line is out.
 pub fn body(first: Vec<u8>, rx: mpsc::Receiver<Item>, expect: Option<u64>) -> Body {
-    struct Walk {
-        first: Option<Vec<u8>>,
-        rx: mpsc::Receiver<Item>,
-        sent: u64,
-        expect: Option<u64>,
-    }
-    let walk = Walk {
-        sent: 0,
-        first: Some(first),
-        rx,
-        expect,
-    };
-    let stream = futures_util::stream::unfold(walk, |mut w| async move {
-        let item = match w.first.take() {
-            Some(b) => Some(Ok(b)),
-            None => w.rx.recv().await,
-        };
-        match item {
-            Some(Ok(b)) => {
-                w.sent += b.len() as u64;
-                if w.expect.is_some_and(|n| w.sent > n) {
-                    let e = std::io::Error::other("the file yielded more bytes than its size");
-                    return Some((Err(e), w));
-                }
-                Some((Ok(Bytes::from(b)), w))
-            }
-            Some(Err(e)) => {
-                tracing::warn!(error = %e, "drive: a streamed read failed mid-transfer");
-                // After an Err the producer has stopped; end after this.
-                w.expect = None;
-                Some((Err(std::io::Error::other(e.to_string())), w))
-            }
-            None => match w.expect.take() {
-                Some(n) if n != w.sent => Some((
-                    Err(std::io::Error::other(format!(
-                        "the file yielded {} bytes and its row declares {n}",
-                        w.sent
-                    ))),
-                    w,
-                )),
-                _ => None,
-            },
-        }
-    });
-    Body::from_stream(stream)
+    todo!("0.6 rev1: body used a substrate API that is gone ([E0277] FileError doesn't implement std::fmt::Display: unsatisfied trait bound)")
 }
 
 /// One file's chunks as an `AsyncRead` — `move`'s source for
@@ -307,32 +192,6 @@ impl tokio::io::AsyncRead for ChunkReader {
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-        loop {
-            if this.at < this.pending.len() {
-                let n = (this.pending.len() - this.at).min(buf.remaining());
-                buf.put_slice(&this.pending[this.at..this.at + n]);
-                this.at += n;
-                return Poll::Ready(Ok(()));
-            }
-            if let Some(e) = &this.failure {
-                return Poll::Ready(Err(std::io::Error::other(e.to_string())));
-            }
-            if this.done {
-                return Poll::Ready(Ok(()));
-            }
-            match this.rx.poll_recv(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => this.done = true,
-                Poll::Ready(Some(Ok(b))) => {
-                    this.pending = b;
-                    this.at = 0;
-                }
-                Poll::Ready(Some(Err(e))) => {
-                    this.done = true;
-                    this.failure = Some(e);
-                }
-            }
-        }
-    }
+    todo!("0.6 rev1: poll_read used a substrate API that is gone ([E0599] the method to_string exists for reference &FileError, but its trait bounds were not satisfied: method cannot be called on &FileError)")
+}
 }

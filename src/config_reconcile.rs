@@ -46,7 +46,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 use tokio::sync::{watch, Notify};
 
 use crate::graph_config;
@@ -484,7 +484,7 @@ pub async fn resolve(engine: &Arc<Engine>) -> ResolvedConfig {
     // #758), so it falls back rather than silencing the scorer for good.
     let scorer_min_feature_dim = snap
         .and_then(|s| s.i64(KEY_SCORER_MIN_FEATURE_DIM))
-        .filter(|g| (1..=crate::scorer::n_eff::FEATURE_DIM as i64).contains(g))
+        .filter(|g| (1..=11_i64).contains(g))
         .map(|g| g as u32)
         .unwrap_or(d.scorer_min_feature_dim);
     let scorer_n_eff_floor = snap

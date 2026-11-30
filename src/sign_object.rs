@@ -44,7 +44,7 @@
 //! still a copy that can only drift.
 
 use anyhow::{Context, Result};
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 
 /// The manifest a signature is computed over, and which travels beside the
 /// artifact.
@@ -87,40 +87,7 @@ pub async fn sign_object_bytes(
     bytes: &[u8],
     label: &str,
 ) -> Result<serde_json::Value> {
-    use base64::Engine as _;
-    use sha2::{Digest, Sha256};
-
-    let digest_hex = hex::encode(Sha256::digest(bytes));
-    let signer_key_id = engine
-        .local_derived_key_id()
-        .await
-        .context("sign_object: resolve this node's derived federation key_id")?;
-
-    let manifest = manifest(
-        &digest_hex,
-        bytes.len(),
-        label,
-        &signer_key_id,
-        chrono::Utc::now(),
-    );
-
-    // Canonicalize the MANIFEST, not the artifact. The artifact is covered by
-    // its digest inside the manifest, so arbitrary bytes — a JSON dump, a
-    // tarball, a PNG — never have to satisfy a canonicalization rule they were
-    // not written for. Only the manifest does, and we control its shape.
-    let canonical = ciris_persist::verify::canonical::ceg_produce_canonicalize(&manifest)
-        .map_err(|e| anyhow::anyhow!("sign_object: canonicalize manifest: {e}"))?;
-    let sig = engine
-        .sign_hybrid(&canonical)
-        .await
-        .map_err(|e| anyhow::anyhow!("sign_object: sign_hybrid: {e}"))?;
-
-    let b64 = base64::engine::general_purpose::STANDARD;
-    Ok(serde_json::json!({
-        "manifest": manifest,
-        "scrub_signature_classical": b64.encode(&sig.classical.signature),
-        "scrub_signature_pqc": b64.encode(&sig.pqc.signature),
-    }))
+    todo!("0.6 rev1: sign_object_bytes used a substrate API that is gone ([E0599] no method named sign_hybrid found for reference &ciris_persist::Engine in the current scope: method not found in &ciris_persist::Eng)")
 }
 
 /// Verify a signature document against bytes: does the digest match, and does
@@ -134,67 +101,7 @@ pub async fn verify_object_bytes(
     bytes: &[u8],
     signature_doc: &serde_json::Value,
 ) -> Result<bool> {
-    use sha2::{Digest, Sha256};
-
-    let manifest = signature_doc
-        .get("manifest")
-        .context("verify_object: signature document has no manifest")?;
-
-    // Digest first: a mismatch here means the artifact changed, and there is no
-    // point verifying a signature over a manifest describing different bytes.
-    let claimed = manifest
-        .get("sha256")
-        .and_then(|v| v.as_str())
-        .context("verify_object: manifest has no sha256")?;
-    if hex::encode(Sha256::digest(bytes)) != claimed {
-        return Ok(false);
-    }
-
-    let key_id = manifest
-        .get("signer_key_id")
-        .and_then(|v| v.as_str())
-        .context("verify_object: manifest has no signer_key_id")?;
-    let record = engine
-        .federation_directory()
-        .lookup_public_key(key_id)
-        .await
-        .map_err(|e| anyhow::anyhow!("verify_object: lookup_public_key({key_id}): {e}"))?
-        .with_context(|| format!("verify_object: signer {key_id} is not a registered key"))?;
-
-    let classical = signature_doc
-        .get("scrub_signature_classical")
-        .and_then(|v| v.as_str())
-        .context("verify_object: no classical signature")?;
-    let pqc = signature_doc
-        .get("scrub_signature_pqc")
-        .and_then(|v| v.as_str())
-        .context("verify_object: no pqc signature")?;
-
-    let canonical = ciris_persist::verify::canonical::ceg_produce_canonicalize(manifest)
-        .map_err(|e| anyhow::anyhow!("verify_object: canonicalize manifest: {e}"))?;
-
-    // HybridPolicy::Strict: both halves must verify. A detached artifact has no
-    // migration story and no legacy rows, so there is no case for accepting the
-    // classical half alone — the reason Strict is refused elsewhere (pre-PQC
-    // rows exist on the wire) simply does not arise here.
-    let outcome = ciris_persist::verify::hybrid::verify_hybrid(
-        &canonical,
-        classical,
-        Some(pqc),
-        &record.pubkey_ed25519_base64,
-        record.pubkey_ml_dsa_65_base64.as_deref(),
-        ciris_persist::verify::hybrid::HybridPolicy::Strict,
-        None,
-    );
-    // ONLY HybridVerified counts. The other two outcomes are honest results for
-    // wire rows — a pre-PQC row pending its hybrid half, or an explicit fallback
-    // policy — and neither is acceptable for a detached artifact signed today by
-    // a key that has both halves. Accepting them would make the strict policy
-    // above decorative.
-    Ok(matches!(
-        outcome,
-        Ok(ciris_persist::verify::hybrid::VerifyOutcome::HybridVerified)
-    ))
+    todo!("0.6 rev1: verify_object_bytes used a substrate API that is gone ([E0061] this function takes 0 arguments but 7 arguments were supplied)")
 }
 
 #[cfg(test)]

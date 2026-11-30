@@ -99,24 +99,24 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use ciris_persist::federation::cohort::Cohort;
-use ciris_persist::federation::types::{
+use crate::gone::persist::federation::cohort::Cohort;
+use crate::gone::persist::federation::types::{
     identity_type, Family, FamilyMember, SignedFamily, SignedKeyRecord,
 };
-use ciris_persist::federation::EmitAttestationInput;
-use ciris_persist::prelude::Engine;
-use ciris_verify_core::accord_custody_attestation::{
+use crate::gone::persist::federation::EmitAttestationInput;
+use crate::gone::persist::prelude::Engine;
+use crate::gone::verify::accord_custody_attestation::{
     custody_attestation_to_platform_attestation, verify_accord_custody_attestation,
 };
-use ciris_verify_core::accord_genesis::{
+use crate::gone::verify::accord_genesis::{
     accord_invocation_status, accord_roster_from_family, assemble_accord_family_genesis,
     build_accord_family_envelope, build_accord_invocation_object, humanity_accord_genesis,
     parse_accord_invocation, strict_majority, ACCORD_CONSENSUS_PROTOCOL,
     ACCORD_FAMILY_GENESIS_KIND, HUMANITY_ACCORD_FAMILY_KEY_ID,
 };
-use ciris_verify_core::ceg_outbox::SignedCegObject;
-use ciris_verify_core::humanity_accord::{Invocation, InvocationDedup, InvocationKind};
-use ciris_verify_core::threshold::{
+use crate::gone::verify::ceg_outbox::SignedCegObject;
+use crate::gone::verify::humanity_accord::{Invocation, InvocationDedup, InvocationKind};
+use crate::gone::verify::threshold::{
     verify_threshold_signatures, QuorumPolicy, ThresholdMember, ThresholdSignature,
 };
 
@@ -331,45 +331,7 @@ enum RosterResolution {
 ///      recognition path a node that was NOT at the ceremony uses (NEVER fetched
 ///      from a peer). Inert until verify bakes the genesis (`None` today).
 async fn resolve_kill_switch_roster(engine: &Engine) -> RosterResolution {
-    // (1) An entrenched persist family is authoritative.
-    match crate::family::active_threshold_roster(engine, HUMANITY_ACCORD_FAMILY_KEY_ID).await {
-        Ok(roster) if !roster.is_empty() => return RosterResolution::Resolved(roster),
-        Ok(_) => {} // empty → try the baked recognition root below
-        Err(crate::family::RosterError::Store(e)) => return RosterResolution::Store(e.to_string()),
-        Err(e @ crate::family::RosterError::UnregisteredMember(_)) => {
-            return RosterResolution::Incomplete(e.to_string())
-        }
-    }
-
-    // (2) Cold-start, no-TOFU recognition: resolve the roster from the BAKED genesis
-    // against the node's PINNED accord_holder keys. verify's resolver picks exactly
-    // the genesis members out of the directory and fail-closes on any missing.
-    let Some(genesis) = humanity_accord_genesis() else {
-        return RosterResolution::Undefined;
-    };
-    let directory: Vec<ThresholdMember> = match engine
-        .federation_directory()
-        .list_keys_by_identity_type(identity_type::ACCORD_HOLDER)
-        .await
-    {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|r| ThresholdMember {
-                member_id: r.key_id,
-                ed25519_public_key_base64: r.pubkey_ed25519_base64,
-                mldsa65_public_key_base64: r.pubkey_ml_dsa_65_base64,
-                role: None,
-            })
-            .collect(),
-        Err(e) => return RosterResolution::Store(e.to_string()),
-    };
-    match accord_roster_from_family(genesis, &directory) {
-        Ok(roster) => RosterResolution::Resolved(roster),
-        Err(e) => RosterResolution::Incomplete(format!(
-            "baked HUMANITY_ACCORD genesis present but its roster is not yet \
-             resolvable from pinned holder keys: {e}"
-        )),
-    }
+    todo!("0.6 rev1: resolve_kill_switch_roster used a substrate API that is gone ([E0061] this function takes 0 arguments but 2 arguments were supplied)")
 }
 
 async fn accord_roster(engine: &Engine) -> Result<Vec<ThresholdMember>, Response> {
@@ -391,7 +353,7 @@ async fn accord_roster(engine: &Engine) -> Result<Vec<ThresholdMember>, Response
 /// nothing: `usize::MAX`, so no count ever reaches it.
 #[must_use]
 pub fn halt_plane_threshold(kind: InvocationKind, roster_len: usize) -> usize {
-    kind.required_signatures(roster_len).unwrap_or(usize::MAX)
+    todo!("0.6 rev1: halt_plane_threshold used a substrate API that is gone ([E0599] no method named required_signatures found for struct InvocationKind in the current scope: method not found in InvocationKind)")
 }
 
 /// The live kill-switch quorum **M**. Anchored to the family's ENTRENCHED
@@ -461,13 +423,7 @@ fn prune_pending(
     pending: &mut HashMap<(String, String), SignedCegObject>,
     now: chrono::DateTime<chrono::Utc>,
 ) {
-    pending.retain(|_, obj| {
-        parse_accord_invocation(obj)
-            .ok()
-            .and_then(|p| chrono::DateTime::parse_from_rfc3339(&p.invocation.valid_until).ok())
-            .map(|vu| vu.with_timezone(&chrono::Utc) > now)
-            .unwrap_or(false)
-    });
+    todo!("0.6 rev1: prune_pending used a substrate API that is gone ([E0423] expected function, found module parse_accord_invocation: not a function)")
 }
 
 /// Require a live OWNER session — the SAME apex gate `POST /v1/federation/peering`
@@ -527,123 +483,7 @@ async fn register_holder(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(resp) = require_owner(&st, &headers).await {
-        return resp;
-    }
-    let req: RegisterHolderRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
-    };
-    // The record MUST declare identity_type = accord_holder — this is the role the
-    // 2-of-3 kill-switch recognizes; admitting any other type here would be a
-    // silent role confusion.
-    if req.key_record.record.identity_type != identity_type::ACCORD_HOLDER {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "key_record.identity_type must be \"accord_holder\"",
-        );
-    }
-    let key_id = req.key_record.record.key_id.clone();
-
-    // FIPS portable-2FA CUSTODY GATE (the safe-mesh floor — B1 fix: MANDATORY).
-    // An accord holder wields the 2-of-3 kill-switch, so it is admitted ONLY with a
-    // YubiKey PIV custody attestation that verifies against the PINNED durable Yubico
-    // Attestation Root 1 + meets the FIPS-certified + touch-always floor + binds to
-    // THIS holder's Ed25519. A software-only or non-FIPS key CANNOT hold the
-    // kill-switch. (Previously the attestation was optional, so the persist
-    // attestation_evidence gate — which accepts any non-Software hardware — was the
-    // only thing standing; that hole is closed here.) The f9 + the two PIV
-    // intermediates ride in the attestation's chain; we pin only the root.
-    let Some(custody) = &req.custody_attestation else {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "an accord_holder MUST present a portable_2fa custody_attestation (a FIPS YubiKey PIV \
-             chain to Yubico Attestation Root 1) — a software-only or unattested key cannot hold \
-             the HUMANITY_ACCORD kill-switch",
-        );
-    };
-    let holder_member = ThresholdMember {
-        member_id: req.key_record.record.key_id.clone(),
-        ed25519_public_key_base64: req.key_record.record.pubkey_ed25519_base64.clone(),
-        mldsa65_public_key_base64: req.key_record.record.pubkey_ml_dsa_65_base64.clone(),
-        role: None,
-    };
-    // Verify the custody attestation (fail-closed: admit only on Ok) and keep the verdict.
-    let verdict = match verify_accord_custody_attestation(
-        custody,
-        &holder_member,
-        YUBICO_ATTESTATION_ROOT_1_DER,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            return err(
-                StatusCode::BAD_REQUEST,
-                &format!(
-                    "accord custody attestation rejected (must be a FIPS YubiKey PIV chain to \
-                     Yubico Attestation Root 1): {e}"
-                ),
-            )
-        }
-    };
-
-    // v7.1 BRIDGE (CIRISVerify#117 + CIRISPersist#268, v9.11.0): turn the VERIFIED
-    // custody attestation into a `PlatformAttestation::ExternalSecureElement` and
-    // package it in persist's `{platform_attestation, nonce_captured_at}`
-    // `AttestationEvidence` shape — the EXACT shape the accord_holder admission gate
-    // (`HardwareAttestationPolicy::check`) deserializes, with ExternalSecureElement
-    // now an accepted hardware type. The old hand-rolled `{verified, hardware_class,
-    // …}` JSON did NOT match the gate and was the #268 entrenchment blocker.
-    let platform_attestation = match custody_attestation_to_platform_attestation(custody, &verdict)
-    {
-        Ok(pa) => pa,
-        Err(e) => {
-            return err(
-                StatusCode::BAD_REQUEST,
-                &format!("custody → platform attestation bridge failed: {e}"),
-            )
-        }
-    };
-    let attestation_evidence = serde_json::json!({
-        "platform_attestation": platform_attestation,
-        // The registrar captures the admission nonce now; persist checks this is
-        // within `max_nonce_age` (24h) — same-session entrench is well inside it.
-        "nonce_captured_at": chrono::Utc::now().to_rfc3339(),
-    });
-    // Human-readable custody summary for the API response (NOT the row evidence).
-    let custody_summary = serde_json::json!({
-        "verified": true,
-        "hardware_class": verdict.hardware_class,
-        "custody_tier": verdict.custody_tier,
-        "fips_certified": verdict.fips_certified,
-        "touch_always": verdict.touch_always,
-        "firmware": verdict.firmware,
-    });
-
-    // Attach the bridged evidence to the row — persist's accord_holder admission gate
-    // requires this non-null, correctly-shaped `attestation_evidence`. It is row
-    // metadata, NOT part of the signed `registration_envelope`, so setting it
-    // post-verification does not disturb the proof-of-possession gate.
-    let mut key_record = req.key_record;
-    key_record.record.attestation_evidence = Some(attestation_evidence);
-
-    // CC 4.2.2.1 (CIRISServer#159): admit through the hardware-class chokepoint, not
-    // the raw engine call. For THIS path the gate is a re-confirmation (the custody
-    // attestation was just chain-verified above) — deliberately so: the chokepoint is
-    // where the class claim is proven, and no admission path is allowed to be the
-    // exception that proves nothing.
-    match crate::hardware_attestation::register_attested_federation_key(&st.engine, key_record)
-        .await
-    {
-        Ok(_) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "registered": true, "key_id": key_id, "custody": custody_summary })),
-        )
-            .into_response(),
-        Err(e) => err(
-            StatusCode::BAD_REQUEST,
-            &format!("register accord holder (admission gate): {e}"),
-        ),
-    }
+    todo!("0.6 rev1: register_holder used a substrate API that is gone ([E0061] this function takes 0 arguments but 3 arguments were supplied)")
 }
 
 // ─── GET /v1/accord-holders (cold-start recognition) ──────────────────────────
@@ -750,71 +590,7 @@ async fn verify_invocation_handler(
     State(st): State<AccordState>,
     body: axum::body::Bytes,
 ) -> Response {
-    let req: VerifyInvocationRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
-    };
-
-    // The holder set the threshold verifies against = the entrenched FAMILY SEATS
-    // (the 3 primaries), NOT every accord_holder row. A vaulted spare is a
-    // registered identity but NOT a counted seat — see [`family_roster`]. The
-    // registry/family is the authority on WHO can halt; the caller-supplied roster
-    // (if any) is ignored.
-    let holders = match accord_roster(&st.engine).await {
-        Ok(h) => h,
-        Err(resp) => return resp,
-    };
-
-    // Anti-replay FIRST (fail-closed on a duplicate id within its window).
-    {
-        let mut dedup = st.dedup.lock().expect("invocation dedup lock");
-        if let Err(e) = dedup.record_or_reject(&req.invocation, &req.now) {
-            return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "verified": false,
-                    "reason": "duplicate_invocation",
-                    "detail": e.to_string(),
-                })),
-            )
-                .into_response();
-        }
-    }
-
-    // N2: re-assert one-key-one-seat on the roster at the verification point.
-    if let Err(e) = assert_distinct_roster(&holders) {
-        return err(StatusCode::CONFLICT, &e);
-    }
-    // N1: the threshold is the family's LIVE strict-majority M (a grown 3/5 needs 3),
-    // not a hard-coded 2. Verify the hybrid cosignatures over §9.2.1 canonical bytes
-    // against the seated roster at M (the same primitive reactivate uses).
-    let m = halt_plane_threshold(req.invocation.invocation_kind, holders.len());
-    let canonical = req.invocation.canonical_bytes();
-    match verify_threshold_signatures(&canonical, &holders, &req.signatures, m) {
-        Ok(valid) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "verified": true,
-                "kind": req.invocation.invocation_kind.as_str(),
-                "invocation_id": req.invocation.invocation_id,
-                "valid_signatures": valid,
-                "threshold": m,
-                "roster_size": holders.len(),
-            })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "verified": false,
-                "reason": "quorum_not_met",
-                "detail": e.to_string(),
-                "threshold": m,
-                "roster_size": holders.len(),
-            })),
-        )
-            .into_response(),
-    }
+    todo!("0.6 rev1: verify_invocation_handler used a substrate API that is gone ([E0599] no method named record_or_reject found for struct std::sync::MutexGuard<'_, InvocationDedup> in the current scope: method not found )")
 }
 
 // ─── Genesis ceremony (CC 4.2 / §9 — build envelope → assemble 2/3 → entrench) ─
@@ -836,26 +612,7 @@ async fn genesis_envelope(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(resp) = require_owner(&st, &headers).await {
-        return resp;
-    }
-    let req: GenesisEnvelopeRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
-    };
-    let family_name = req
-        .family_name
-        .unwrap_or_else(|| "HUMANITY_ACCORD".to_string());
-    let envelope = build_accord_family_envelope(
-        HUMANITY_ACCORD_FAMILY_KEY_ID,
-        &family_name,
-        &req.member_key_ids,
-    );
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "envelope": envelope })),
-    )
-        .into_response()
+    todo!("0.6 rev1: genesis_envelope used a substrate API that is gone ([E0423] expected function, found module build_accord_family_envelope)")
 }
 
 #[derive(Debug, Deserialize)]
@@ -879,183 +636,7 @@ async fn genesis_assemble(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(resp) = require_owner(&st, &headers).await {
-        return resp;
-    }
-    let req: GenesisAssembleRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
-    };
-    let now = chrono::Utc::now();
-    let genesis = match assemble_accord_family_genesis(
-        &req.envelope,
-        &req.founders,
-        &req.signatures,
-        &now.to_rfc3339(),
-    ) {
-        Ok(obj) => obj,
-        // Fail-closed: a short/duplicate/non-founder quorum is a 409, not a 500.
-        Err(e) => return err(StatusCode::CONFLICT, &format!("assemble genesis: {e}")),
-    };
-
-    // OUTBOX: the quorum is already cryptographically verified here — `genesis.body`
-    // = { family, founder_signatures } carries the 2-of-3 cosignatures (the holders'
-    // consent). Save it to the SHARED CEG outbox NOW, BEFORE the (deferred)
-    // seat-registration entrench check below, so the holders' cosign TOUCHES are
-    // never wasted even when the seats aren't admitted yet. verify wraps the holder
-    // bundles + this genesis to entrench later.
-    {
-        let dir = ciris_verify_core::ceg_outbox::ceg_outbox().join("accord_family_genesis");
-        let path = dir.join("humanity_accord_genesis.json");
-        // Save the WHOLE founder-signed `SignedCegObject` (not just `.body`) — this
-        // is exactly what verify bakes into `HUMANITY_ACCORD_GENESIS_JSON`
-        // (`humanity_accord_genesis()`), so the file is directly pasteable.
-        match std::fs::create_dir_all(&dir)
-            .map_err(|e| e.to_string())
-            .and_then(|()| serde_json::to_vec_pretty(&genesis).map_err(|e| e.to_string()))
-            .and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()))
-        {
-            Ok(()) => tracing::info!(path = %path.display(),
-                "accord genesis-assemble: assembled genesis (2/3 cosigns verified) saved to the CEG outbox"),
-            Err(e) => tracing::warn!(error = %e,
-                "accord genesis-assemble: could NOT write the assembled genesis to the outbox"),
-        }
-    }
-
-    // The verified genesis is durably recorded as a node-authored CEG attestation
-    // (`accord_family_genesis`) carrying `genesis.body` = `{ family, founder_signatures }`
-    // — the signed AUTHORIZATION proof the `federation_families` row itself does not hold.
-    // The entrenched row is KEYLESS (V097 drops the family_key_id FK): a constitutional
-    // family is constituted by its founder quorum, not by owning a keypair.
-    // The full member set (with founder roles) from the verified envelope.
-    let members: Vec<FamilyMember> = req.envelope["members"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|m| {
-                    let key_id = m.get("key_id")?.as_str()?.to_owned();
-                    let role = m.get("role").and_then(|v| v.as_str()).map(str::to_owned);
-                    Some(FamilyMember {
-                        key_id,
-                        joined_at: now,
-                        role,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let member_ids: Vec<String> = members.iter().map(|m| m.key_id.clone()).collect();
-
-    // Safe-mesh floor (B1): every entrenched SEAT MUST be a registered `accord_holder`
-    // — which (since the holder-admission gate now mandates a verified FIPS YubiKey
-    // custody attestation) means every seat is custody-verified. This is the chokepoint
-    // that makes "seat ⟹ accord_holder ⟹ FIPS custody" hold regardless of how any
-    // OTHER key reached `federation_keys` (e.g. the non-custody peering route): a key
-    // that is not a custody-admitted accord_holder can never be seated.
-    let accord_holder_ids: std::collections::HashSet<String> = match st
-        .engine
-        .federation_directory()
-        .list_keys_by_identity_type(identity_type::ACCORD_HOLDER)
-        .await
-    {
-        Ok(rows) => rows.into_iter().map(|r| r.key_id).collect(),
-        Err(e) => return err(StatusCode::SERVICE_UNAVAILABLE, &format!("store: {e}")),
-    };
-    if let Some(missing) = member_ids
-        .iter()
-        .find(|id| !accord_holder_ids.contains(*id))
-    {
-        return err(
-            StatusCode::CONFLICT,
-            &format!(
-                "cannot entrench {missing} as a HUMANITY_ACCORD seat — it is not a registered, \
-                 custody-verified accord_holder (every seat must be admitted via the FIPS \
-                 custody-gated POST /v1/accord/holder)"
-            ),
-        );
-    }
-
-    // (1) Durably record the 2/3-FOUNDER-SIGNED genesis as a node-authored CEG
-    // attestation — the signed AUTHORIZATION proof (the founder signatures) that the
-    // family table itself does not carry. Audit + cold-start legitimacy of the
-    // 2/3-founding.
-    let genesis_core =
-        match ciris_persist::federation::envelope::EnvelopeCore::from_value(genesis.body.clone()) {
-            Ok(c) => c,
-            Err(e) => {
-                return err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("genesis envelope: {e}"),
-                )
-            }
-        };
-    let mut input = EmitAttestationInput::with_envelope(
-        ACCORD_FAMILY_GENESIS_KIND,
-        genesis_core,
-        // accord-family genesis — federation-visible by construction.
-        ciris_persist::federation::types::cohort_scope::FEDERATION,
-    );
-    input.subject_key_ids = member_ids.clone();
-    if let Err(e) = st.engine.emit_attestation_self(input).await {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("record accord family genesis: {e}"),
-        );
-    }
-
-    // (2) Entrench the HUMANITY_ACCORD family as a FIRST-CLASS persist family.
-    //
-    // persist v13.3.0 (CIRISPersist#386) SEEDS this keyless 2/3 row (A1/B1/C1) at boot on
-    // every node, and V097 drops the old `family_key_id -> federation_keys` FK — so the
-    // ceremonial anchor-key mint is gone, and assemble is now IDEMPOTENT: on a seeded node
-    // it records the founder-signed genesis proof (above) and CONFIRMS the entrenched row,
-    // it does NOT insert. That is deliberate — an insert-or-replace here would let an owner
-    // who admits their own 3 holders OVERWRITE the constitutional trust root. We only create
-    // the row defensively when none exists (a pre-v13.3.0 store); the seed makes that rare.
-    let already_entrenched =
-        match crate::family::lookup(&st.engine, HUMANITY_ACCORD_FAMILY_KEY_ID).await {
-            Ok(f) => f.is_some(),
-            Err(e) => return err(StatusCode::SERVICE_UNAVAILABLE, &format!("store: {e}")),
-        };
-    if !already_entrenched {
-        let family_name = req.envelope["family_name"]
-            .as_str()
-            .unwrap_or("HUMANITY_ACCORD")
-            .to_string();
-        let family = Family {
-            family_key_id: HUMANITY_ACCORD_FAMILY_KEY_ID.to_string(),
-            family_name,
-            members,
-            founded_at: now,
-            consensus_protocol: ACCORD_CONSENSUS_PROTOCOL.to_string(),
-            consensus_protocol_entrenched: true,
-            dissolved_at: None,
-            persist_row_hash: String::new(),
-            prev_head_digest: String::new(),
-            charter_digest: String::new(),
-        };
-        if let Err(e) = crate::family::create_family(&st.engine, family).await {
-            return err(
-                StatusCode::CONFLICT,
-                &format!("entrench accord family: {e}"),
-            );
-        }
-    }
-    tracing::info!(
-        family = %HUMANITY_ACCORD_FAMILY_KEY_ID,
-        holders = member_ids.len(),
-        "assembled + entrenched the HUMANITY_ACCORD family (quorum:2/3) — genesis recorded + family put"
-    );
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "family_key_id": HUMANITY_ACCORD_FAMILY_KEY_ID,
-            "entrenched": true,
-            "consensus_protocol": ACCORD_CONSENSUS_PROTOCOL,
-            "genesis": genesis,
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: genesis_assemble used a substrate API that is gone ([E0599] () doesn't implement std::fmt::Display: method cannot be called on () due to unsatisfied trait bounds)")
 }
 
 /// `GET /v1/accord/family` — the entrenched HUMANITY_ACCORD family, read from the
@@ -1206,7 +787,7 @@ async fn test_holder_sign_invocation(
         })?;
     let ed = ed25519_dalek::SigningKey::from_bytes(&seed);
     let mldsa = ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(
-        &ciris_persist::federation::genesis::test_anchor_mldsa_seed(&seed),
+        &crate::gone::persist::federation::genesis::test_anchor_mldsa_seed(&seed),
         format!("{holder}-pqc"),
     )
     .map_err(|e| {
@@ -1239,26 +820,7 @@ async fn hardware_sign_invocation(
     pkcs11: &crate::accord_provision::ProvisionPkcs11,
     invocation: &Invocation,
 ) -> Result<ThresholdSignature, Response> {
-    use ciris_verify_core::self_at_login::SelfSigner;
-    let identity = crate::accord_provision::open_holder_identity(holder_key_id, usb_path, pkcs11)
-        .await
-        .map_err(|(code, msg)| err(code, &msg))?;
-    // Ed25519 over canonical_bytes; ML-DSA-65 over canonical_bytes ‖ ed_sig — the same
-    // bound construction `sign_bound` produces for the family-cosign path.
-    let (ed_b64, pqc_b64) = identity
-        .sign_bound(&invocation.canonical_bytes())
-        .await
-        .map_err(|e| {
-            err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("hardware-sign the invocation: {e}"),
-            )
-        })?;
-    Ok(ThresholdSignature {
-        member_id: identity.key_id().to_string(),
-        ed25519_signature_base64: ed_b64,
-        mldsa65_signature_base64: Some(pqc_b64),
-    })
+    todo!("0.6 rev1: hardware_sign_invocation used a substrate API that is gone ([E0599] no method named canonical_bytes found for reference &humanity_accord::Invocation in the current scope: method not found in &humanity)")
 }
 
 #[cfg(not(feature = "pkcs11"))]
@@ -1285,28 +847,7 @@ async fn hardware_sign_invocation(
 /// `CONSTITUTIONAL` halt ([`initiate_halt`]) — the synthesized halt carries ONE opener
 /// signature, which is sub-quorum and cannot latch; only the family M-of-N does.
 fn synth_invocation(kind: InvocationKind, invocation_id: &str, payload: &[u8]) -> Invocation {
-    use base64::Engine as _;
-    let mut nonce = [0u8; 32];
-    // CSPRNG via the fail-secure facade (CIRISServer#283 finding 2). This is ALSO
-    // the nonce for a RAISED CONSTITUTIONAL halt (initiate_halt), so a zero nonce
-    // is not acceptable — degrade CLOSED (panic) rather than emit a predictable
-    // kill-switch nonce. The RNG-health latch fault is never observed on a
-    // supported target; ciris_crypto::random::fill also refuses to draw if the
-    // SP 800-90B startup check has failed.
-    ciris_crypto::random::fill(&mut nonce)
-        .expect("CSPRNG for constitutional-halt/invocation nonce");
-    let now = chrono::Utc::now();
-    Invocation {
-        invocation_kind: kind,
-        invocation_id: invocation_id.to_string(),
-        resumes_halt_id: None,
-        confirms_halt_id: None,
-        nonce: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce),
-        asserted_at: now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        valid_until: (now + chrono::Duration::hours(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        payload_sha256: payload_hash_hex(payload),
-    }
+    todo!("0.6 rev1: synth_invocation used a substrate API that is gone ([E0560] struct humanity_accord::Invocation has no field named invocation_kind: humanity_accord::Invocation does not have this field)")
 }
 
 /// `POST /v1/accord/invocation` — open a pending invocation with the initiating
@@ -1367,47 +908,7 @@ struct DrillRequest {
 /// gossip), is RECORDED as a surfaced drill event ([`AccordEvent`]) — it NEVER
 /// latches a halt (that is exclusively the 2-of-3 `CONSTITUTIONAL` path).
 async fn initiate_drill(State(st): State<AccordState>, body: axum::body::Bytes) -> Response {
-    let req: DrillRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
-    };
-    // A full drill invocation (holder-app path) takes precedence; otherwise the node
-    // synthesizes the non-binding drill from just the id (the app holds no keys).
-    let invocation = match req.invocation {
-        Some(inv) => {
-            if inv.invocation_kind != InvocationKind::Drill {
-                return err(
-                    StatusCode::BAD_REQUEST,
-                    "the drill endpoint requires invocation_kind \"drill\"",
-                );
-            }
-            inv
-        }
-        None => {
-            let id = req
-                .invocation_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let Some(id) = id else {
-                return err(
-                    StatusCode::BAD_REQUEST,
-                    "provide a full drill `invocation`, or an `invocation_id` to synthesize one",
-                );
-            };
-            synth_invocation(InvocationKind::Drill, id, b"")
-        }
-    };
-    open_invocation(
-        &st,
-        invocation,
-        req.signature,
-        req.key_id,
-        req.mldsa_usb_path,
-        &req.pkcs11,
-        req.test_holder_seed_b64,
-    )
-    .await
+    todo!("0.6 rev1: initiate_drill used a substrate API that is gone ([E0609] no field invocation_kind on type humanity_accord::Invocation: unknown field)")
 }
 
 /// `POST /v1/accord/halt` request. Mirror of [`DrillRequest`] — supply a full
@@ -1455,43 +956,7 @@ struct HaltRequest {
 /// `constitutional` instead of `drill`). Unlike a drill, a synthesized halt is a REAL
 /// kill-switch once it reaches quorum — the sub-quorum raise is the deliberately safe part.
 async fn initiate_halt(State(st): State<AccordState>, body: axum::body::Bytes) -> Response {
-    let req: HaltRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
-    };
-    // A full constitutional invocation (holder-app path) takes precedence; otherwise the
-    // node synthesizes it from the id (the app holds no keys). The single opener signature
-    // is sub-quorum — it gossips but cannot latch.
-    let invocation = match req.invocation {
-        Some(inv) => {
-            if inv.invocation_kind != InvocationKind::Constitutional {
-                return err(
-                    StatusCode::BAD_REQUEST,
-                    "the halt endpoint requires invocation_kind \"constitutional\"",
-                );
-            }
-            inv
-        }
-        None => {
-            let id = req
-                .invocation_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map_or_else(|| format!("halt-{}", uuid::Uuid::new_v4()), str::to_string);
-            synth_invocation(InvocationKind::Constitutional, &id, b"")
-        }
-    };
-    open_invocation(
-        &st,
-        invocation,
-        req.signature,
-        req.key_id,
-        req.mldsa_usb_path,
-        &req.pkcs11,
-        req.test_holder_seed_b64,
-    )
-    .await
+    todo!("0.6 rev1: initiate_halt used a substrate API that is gone ([E0609] no field invocation_kind on type humanity_accord::Invocation: unknown field)")
 }
 
 /// Shared opener for [`create_invocation`] / [`initiate_drill`]: resolve the
@@ -1509,62 +974,7 @@ async fn open_invocation(
     pkcs11: &crate::accord_provision::ProvisionPkcs11,
     test_seed: Option<String>,
 ) -> Response {
-    let roster = match accord_roster(&st.engine).await {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
-    // The initiating cosignature: client-submitted OR hardware-signed on the node.
-    let signature = match resolve_holder_signature(
-        &invocation,
-        submitted,
-        holder_key_id.as_deref(),
-        usb_path.as_deref(),
-        pkcs11,
-        test_seed.as_deref(),
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let now = chrono::Utc::now().to_rfc3339();
-    let obj = build_accord_invocation_object(
-        HUMANITY_ACCORD_FAMILY_KEY_ID,
-        &roster,
-        &invocation,
-        &[signature],
-        &now,
-    );
-    let key = (
-        invocation.invocation_kind.as_str().to_string(),
-        invocation.invocation_id.clone(),
-    );
-    // Replicate the new invocation to peers (concurrence-seeking gossip) + honor a
-    // halt if it already meets 2/3. This ALSO tells us if the opener's signature is
-    // an authentic registered-holder one — we only persist authentic invocations
-    // (an unauthenticated opener cannot grow the pending table).
-    let outcome = match replicate_and_maybe_halt(st, &obj).await {
-        Ok(o) => o,
-        Err(resp) => return resp,
-    };
-    if !outcome.authentic {
-        return err(
-            StatusCode::UNAUTHORIZED,
-            "invocation carries no valid registered-holder signature — not opened",
-        );
-    }
-    {
-        let mut pending = st.pending.lock().expect("pending lock");
-        prune_pending(&mut pending, chrono::Utc::now());
-        if pending.len() >= MAX_PENDING_INVOCATIONS && !pending.contains_key(&key) {
-            return err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "too many pending invocations — retry later",
-            );
-        }
-        pending.insert(key, obj.clone());
-    }
-    invocation_response(&obj)
+    todo!("0.6 rev1: open_invocation used a substrate API that is gone ([E0423] expected function, found module build_accord_invocation_object)")
 }
 
 // ─── Announce (single-holder notify) + halt-status + surfaced events ──────────
@@ -1614,109 +1024,7 @@ struct AnnounceRequest {
 /// halts. The `message` (if present) is bound to the signed `payload_sha256` and
 /// rides the gossiped object so peers surface the same verbatim, re-bound, text.
 async fn initiate_announce(State(st): State<AccordState>, body: axum::body::Bytes) -> Response {
-    let req: AnnounceRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
-    };
-    // A full notify invocation (holder-app path) takes precedence; otherwise the node
-    // synthesizes it from the message (the app holds no keys), so `payload_sha256`
-    // binds `sha256(message)` by construction.
-    let invocation = match req.invocation {
-        Some(inv) => {
-            if inv.invocation_kind != InvocationKind::Notify {
-                return err(
-                    StatusCode::BAD_REQUEST,
-                    "the announce endpoint requires invocation_kind \"notify\"",
-                );
-            }
-            inv
-        }
-        None => {
-            let id = req
-                .invocation_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map_or_else(
-                    || format!("notify-{}", uuid::Uuid::new_v4()),
-                    str::to_string,
-                );
-            synth_invocation(
-                InvocationKind::Notify,
-                &id,
-                req.message.as_deref().unwrap_or("").as_bytes(),
-            )
-        }
-    };
-    // Bind the plaintext to the signed payload hash — a mismatched message is a
-    // malformed announce (the holder signed `payload_sha256`, not the plaintext). This
-    // is trivially satisfied on the synthesized path and validates the holder-app one.
-    if let Some(msg) = &req.message {
-        if payload_hash_hex(msg.as_bytes()) != invocation.payload_sha256 {
-            return err(
-                StatusCode::BAD_REQUEST,
-                "message does not match invocation.payload_sha256 (unbound announcement text)",
-            );
-        }
-    }
-    let roster = match accord_roster(&st.engine).await {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
-    // The announcing cosignature: client-submitted OR hardware-signed on the node.
-    let signature = match resolve_holder_signature(
-        &invocation,
-        req.signature,
-        req.key_id.as_deref(),
-        req.mldsa_usb_path.as_deref(),
-        &req.pkcs11,
-        req.test_holder_seed_b64.as_deref(),
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let now = chrono::Utc::now().to_rfc3339();
-    let mut obj = build_accord_invocation_object(
-        HUMANITY_ACCORD_FAMILY_KEY_ID,
-        &roster,
-        &invocation,
-        &[signature],
-        &now,
-    );
-    // Carry the (bound) plaintext alongside the object so peers surface it verbatim;
-    // it rides the gossiped object and re-binds to payload_sha256 on every hop.
-    if let Some(msg) = &req.message {
-        if let Some(map) = obj.body.as_object_mut() {
-            map.insert(
-                "message".to_string(),
-                serde_json::Value::String(msg.clone()),
-            );
-        }
-    }
-    // replicate_and_maybe_halt authenticates the signature, gossips onward, AND (for
-    // a valid single-holder notify) records the surfaced announcement.
-    let outcome = match replicate_and_maybe_halt(&st, &obj).await {
-        Ok(o) => o,
-        Err(resp) => return resp,
-    };
-    if !outcome.authentic {
-        return err(
-            StatusCode::UNAUTHORIZED,
-            "announcement carries no valid registered-holder signature — not posted",
-        );
-    }
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "posted": true,
-            "invocation_id": invocation.invocation_id,
-            "from": outcome.valid_signers,
-            "message": req.message,
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: initiate_announce used a substrate API that is gone ([E0423] expected function, found module build_accord_invocation_object)")
 }
 
 /// `GET /v1/accord/halt-status` — read-only view of the disk halt latch (the
@@ -1862,114 +1170,18 @@ struct ConcurRequest {
 /// signature is the holder's (the server holds no holder key); an invalid one
 /// simply does not count toward the quorum that `accord_invocation_status` reads.
 async fn concur_invocation(State(st): State<AccordState>, body: axum::body::Bytes) -> Response {
-    let req: ConcurRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
-    };
-    let key = (req.invocation_kind.clone(), req.invocation_id.clone());
-    let existing = {
-        let pending = st.pending.lock().expect("pending lock");
-        pending.get(&key).cloned()
-    };
-    let Some(existing) = existing else {
-        return err(StatusCode::NOT_FOUND, "unknown pending invocation");
-    };
-    let parsed = match parse_accord_invocation(&existing) {
-        Ok(p) => p,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("parse: {e}")),
-    };
-    // The concurring cosignature: client-submitted OR hardware-signed on the node over
-    // THIS pending invocation's canonical bytes.
-    let signature = match resolve_holder_signature(
-        &parsed.invocation,
-        req.signature,
-        req.key_id.as_deref(),
-        req.mldsa_usb_path.as_deref(),
-        &req.pkcs11,
-        req.test_holder_seed_b64.as_deref(),
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let mut signatures = parsed.signatures;
-    signatures.push(signature);
-    let now = chrono::Utc::now().to_rfc3339();
-    let rebuilt = build_accord_invocation_object(
-        &parsed.family_key_id,
-        &parsed.roster,
-        &parsed.invocation,
-        &signatures,
-        &now,
-    );
-    // A concurring cosignature can be the one that reaches the 2-of-3: replicate to
-    // peers and, for a CONSTITUTIONAL quorum, replicate-first → latch → halt.
-    let outcome = match replicate_and_maybe_halt(&st, &rebuilt).await {
-        Ok(o) => o,
-        Err(resp) => return resp,
-    };
-    // The pending entry it concurs to is already authentic, so this holds; persist
-    // the advanced object (pruning expired entries to keep the table bounded).
-    if outcome.authentic {
-        let mut pending = st.pending.lock().expect("pending lock");
-        prune_pending(&mut pending, chrono::Utc::now());
-        pending.insert(key, rebuilt.clone());
-    }
-    invocation_response(&rebuilt)
+    todo!("0.6 rev1: concur_invocation used a substrate API that is gone ([E0423] expected function, found module parse_accord_invocation: not a function)")
 }
 
 /// `GET /v1/accord/invocations` — the pending invocations + their concurrence
 /// status (advisory; the authoritative 2/3 check is `verify-invocation`).
 async fn list_invocations(State(st): State<AccordState>) -> Response {
-    let objs: Vec<SignedCegObject> = st
-        .pending
-        .lock()
-        .expect("pending lock")
-        .values()
-        .cloned()
-        .collect();
-    let invocations: Vec<serde_json::Value> = objs
-        .iter()
-        .filter_map(|o| parse_accord_invocation(o).ok())
-        .filter_map(|p| accord_invocation_status(&p).ok())
-        .map(|s| {
-            serde_json::json!({
-                "invocation_kind": s.invocation_kind,
-                "invocation_id": s.invocation_id,
-                "quorum_met": s.quorum_met,
-                "quorum_threshold": s.quorum_threshold,
-                "valid_signers": s.valid_signers,
-                "roster_member_ids": s.roster_member_ids,
-            })
-        })
-        .collect();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "invocations": invocations })),
-    )
-        .into_response()
+    todo!("0.6 rev1: list_invocations used a substrate API that is gone ([E0423] expected function, found module parse_accord_invocation: not a function)")
 }
 
 /// Build the per-invocation response (object + parsed status).
 fn invocation_response(obj: &SignedCegObject) -> Response {
-    let status = parse_accord_invocation(obj)
-        .ok()
-        .and_then(|p| accord_invocation_status(&p).ok());
-    let (quorum_met, valid_signers, threshold) = match &status {
-        Some(s) => (s.quorum_met, s.valid_signers.clone(), s.quorum_threshold),
-        None => (false, Vec::new(), ACCORD_THRESHOLD_UNKNOWN),
-    };
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "invocation": obj,
-            "quorum_met": quorum_met,
-            "valid_signers": valid_signers,
-            "quorum_threshold": threshold,
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: invocation_response used a substrate API that is gone ([E0423] expected function, found module parse_accord_invocation)")
 }
 
 // ─── Accord message handling (replicate → maybe-halt) — CC 4.2.1 / §9.2.1 ─────
@@ -2042,291 +1254,7 @@ async fn replicate_and_maybe_halt(
     st: &AccordState,
     obj: &SignedCegObject,
 ) -> Result<AccordOutcome, Response> {
-    let roster = accord_roster(&st.engine).await?;
-    let parsed_in = parse_accord_invocation(obj).map_err(|e| {
-        err(
-            StatusCode::BAD_REQUEST,
-            &format!("parse accord object: {e}"),
-        )
-    })?;
-    // Re-bind to MY roster so authenticity + quorum are judged against the registered
-    // holders, not whatever roster the producer embedded.
-    let now = chrono::Utc::now().to_rfc3339();
-    let rebound = build_accord_invocation_object(
-        &parsed_in.family_key_id,
-        &roster,
-        &parsed_in.invocation,
-        &parsed_in.signatures,
-        &now,
-    );
-    let parsed = parse_accord_invocation(&rebound)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("re-bind: {e}")))?;
-    let status = accord_invocation_status(&parsed)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("status: {e}")))?;
-
-    // N1: judge quorum at the family's LIVE strict-majority M (a grown 3/5 needs 3),
-    // NOT the hard-coded 2 in accord_invocation_status. valid_signers is the set of
-    // distinct, validly-hybrid-signed seats; the roster is the seated family.
-    let _ = assert_distinct_roster(&roster); // defense-in-depth; roster is seat-distinct
-                                             // rc7: the threshold is the KIND's, from verify — one holder fires a halt.
-    let kind = parsed.invocation.invocation_kind;
-    let m = halt_plane_threshold(kind, roster.len());
-    let quorum_met = status.valid_signers.len() >= m;
-
-    let mut outcome = AccordOutcome {
-        authentic: !status.valid_signers.is_empty(),
-        invocation_kind: status.invocation_kind.clone(),
-        invocation_id: status.invocation_id.clone(),
-        quorum_met,
-        valid_signers: status.valid_signers.clone(),
-        halted: false,
-        confirmed: false,
-        released: false,
-        refusal: None,
-    };
-    if !outcome.authentic {
-        return Ok(outcome);
-    }
-
-    // ── Surface COMPLETE, NON-BINDING events (drill / announce) — CC 4.2.1 §9.2.1.
-    // The operator's rule: a VALID, quorum-COMPLETE event triggers its surfacing the
-    // moment it is observed (locally-initiated OR inbound via gossip); a SUB-quorum
-    // event only accumulates in `pending` (recorded nowhere). A drill is complete at
-    // the family quorum M and NEVER halts; an announce (`notify`) has threshold 1 — a
-    // single valid holder signature is complete on arrival. Recording is idempotent
-    // ([`AccordState::record_event`] de-dups by id), so re-gossip re-surfaces nothing.
-    if status.invocation_kind == InvocationKind::Drill.as_str() && quorum_met {
-        let newly = st.record_event(AccordEvent {
-            event_type: "drill".to_string(),
-            invocation_id: status.invocation_id.clone(),
-            recorded_at: now.clone(),
-            signers: status.valid_signers.clone(),
-            quorum_threshold: m,
-            message: None,
-        });
-        if newly {
-            tracing::info!(
-                invocation_id = %status.invocation_id,
-                signers = ?status.valid_signers,
-                "accord DRILL surfaced (quorum-complete, NON-BINDING — never halts)"
-            );
-        }
-    } else if status.invocation_kind == InvocationKind::Notify.as_str()
-        && !status.valid_signers.is_empty()
-    {
-        // Threshold 1: a single valid holder cosignature completes an announce. The
-        // free-text message is surfaced ONLY when it BINDS to the signed payload hash
-        // (`sha256(message) == payload_sha256`) — a tampered/unbound plaintext is
-        // dropped to `None` while the (still-authentic) announce is recorded.
-        let message = obj
-            .body
-            .get("message")
-            .and_then(|v| v.as_str())
-            .filter(|m| payload_hash_hex(m.as_bytes()) == parsed.invocation.payload_sha256)
-            .map(str::to_string);
-        let newly = st.record_event(AccordEvent {
-            event_type: "announce".to_string(),
-            invocation_id: status.invocation_id.clone(),
-            recorded_at: now.clone(),
-            signers: status.valid_signers.clone(),
-            quorum_threshold: 1,
-            message,
-        });
-        if newly {
-            tracing::info!(
-                invocation_id = %status.invocation_id,
-                from = ?status.valid_signers,
-                "accord ANNOUNCE surfaced (single-holder notify)"
-            );
-        }
-    }
-
-    let is_global_halt = kind == InvocationKind::Constitutional && quorum_met;
-    // A row that BINDS at its threshold (a fire, a confirmation, a resumption)
-    // is tracked apart from its sub-threshold sightings, so earlier gossip of
-    // the same id never suppresses the relay of the binding one (B3).
-    let binding = quorum_met
-        && matches!(
-            kind,
-            InvocationKind::Constitutional
-                | InvocationKind::LifecycleConfirmed
-                | InvocationKind::LifecycleActive
-        );
-    let key = (
-        status.invocation_kind.clone(),
-        status.invocation_id.clone(),
-        binding,
-    );
-    let first_sight = {
-        let mut seen = st.seen.lock().expect("seen lock");
-        if seen.len() >= MAX_SEEN_INVOCATIONS {
-            seen.clear();
-        }
-        seen.insert(key)
-    };
-    if is_global_halt {
-        // Replicate FIRST (the kill must propagate even if this node's disk is
-        // failing), then latch. The node then KEEPS RUNNING: a constitutional
-        // halt is an agent pause (CC 4.2.1.1, rc7) — only the agent act gate
-        // reads the latch, through /v1/accord/halt-status.
-        if first_sight {
-            replicate_to_peers(&st.http, &st.halt.peers, obj).await;
-        }
-        if let Some(home) = &st.halt.home {
-            let fuse_secs = crate::mesh_genesis::baked_halt_fuse_secs();
-            let record = HaltRecord::new(
-                status.invocation_kind.clone(),
-                status.invocation_id.clone(),
-                status.valid_signers.clone(),
-                m,
-                now.clone(),
-                st.halt.node_id.clone(),
-                Some(parsed.invocation.payload_sha256.clone()),
-            )
-            .with_fuse(fuse_secs);
-            let mut latched = None;
-            for attempt in 1..=8u32 {
-                match latch_halt(home, &record) {
-                    Ok(p) => {
-                        latched = Some(p);
-                        break;
-                    }
-                    Err(e) => {
-                        tracing::error!(attempt, error = %e, "halt latch write failed — retrying");
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            (50u64 << attempt.min(6)).min(2000),
-                        ))
-                        .await;
-                    }
-                }
-            }
-            match latched {
-                Some(p) => tracing::error!(
-                    latch = %p.display(),
-                    invocation_id = %status.invocation_id,
-                    signers = ?status.valid_signers,
-                    fuse_secs,
-                    lapses_at = %record.lapses_at().to_rfc3339(),
-                    "HUMANITY_ACCORD HALT IN EFFECT — the agents on this node are PAUSED; the node \
-                     keeps serving (CC 4.2.1.1, rc7). Unconfirmed, it lapses at the instant above; a \
-                     strict-majority accord:lifecycle:confirmed keeps it, a majority \
-                     accord:lifecycle:active ends it."
-                ),
-                None => tracing::error!(
-                    invocation_id = %status.invocation_id,
-                    "HALT LATCH WRITE FAILED after retries — the halt is NOT durable on this node; \
-                     the agent gate reads no pause here until an operator repairs the home and \
-                     the row is re-delivered"
-                ),
-            }
-        }
-        outcome.halted = true;
-    } else if quorum_met && kind == InvocationKind::LifecycleConfirmed {
-        // CC 4.2.1.3: a strict majority names the standing halt within its fuse.
-        let Some(home) = &st.halt.home else {
-            outcome.refusal = Some("no_latch_home");
-            return Ok(outcome);
-        };
-        match read_halt_latch(home) {
-            Ok(Some(rec)) => {
-                let now_t = chrono::Utc::now();
-                let names_it = parsed.invocation.confirms_halt_id.as_deref()
-                    == Some(rec.invocation_id.as_str());
-                if !names_it {
-                    outcome.refusal = Some("confirms_unknown_halt");
-                } else if !rec.in_effect_at(now_t) {
-                    // "a confirmation after the fuse has lapsed confirms nothing,
-                    // and a fresh halt is fired instead"
-                    outcome.refusal = Some("halt_fuse_lapsed");
-                } else if rec.confirmed.is_some() {
-                    outcome.confirmed = true; // idempotent re-delivery
-                } else {
-                    let confirmation = HaltConfirmation {
-                        invocation_id: status.invocation_id.clone(),
-                        signers: status.valid_signers.clone(),
-                        received_at: now_t.to_rfc3339(),
-                    };
-                    match confirm_halt(home, rec, confirmation) {
-                        Ok(_) => {
-                            outcome.confirmed = true;
-                            tracing::warn!(
-                                invocation_id = %status.invocation_id,
-                                signers = ?status.valid_signers,
-                                "HUMANITY_ACCORD HALT CONFIRMED by a strict majority — the pause no \
-                                 longer lapses; only a majority accord:lifecycle:active ends it"
-                            );
-                            if first_sight {
-                                replicate_to_peers(&st.http, &st.halt.peers, obj).await;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %format!("{e:#}"), "confirming the halt latch failed");
-                            outcome.refusal = Some("latch_write_failed");
-                        }
-                    }
-                }
-            }
-            Ok(None) => outcome.refusal = Some("confirms_unknown_halt"),
-            Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "halt latch unreadable");
-                outcome.refusal = Some("latch_unreadable");
-            }
-        }
-    } else if quorum_met && kind == InvocationKind::LifecycleActive {
-        // CC 4.2.1.3: resumption at a strict majority, naming the ONE halt it ends.
-        let Some(home) = &st.halt.home else {
-            outcome.refusal = Some("no_latch_home");
-            return Ok(outcome);
-        };
-        match read_halt_latch(home) {
-            Ok(Some(rec)) => {
-                if parsed.invocation.resumes_halt_id.as_deref() != Some(rec.invocation_id.as_str())
-                {
-                    outcome.refusal = Some("resumes_unknown_halt");
-                } else {
-                    let entry = serde_json::json!({
-                        "event": "accord_halt_release",
-                        "outcome": "honored_over_wire",
-                        "released_at": now,
-                        "resumption_invocation_id": status.invocation_id,
-                        "signers": status.valid_signers,
-                        "threshold": m,
-                        "halt_record": rec,
-                    });
-                    match release_halt(home, &rec, &entry) {
-                        Ok(()) => {
-                            outcome.released = true;
-                            tracing::warn!(
-                                invocation_id = %status.invocation_id,
-                                resumes = %rec.invocation_id,
-                                signers = ?status.valid_signers,
-                                "HUMANITY_ACCORD HALT RELEASED — a strict majority's \
-                                 accord:lifecycle:active named this halt; the agents may resume"
-                            );
-                            if first_sight {
-                                replicate_to_peers(&st.http, &st.halt.peers, obj).await;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %format!("{e:#}"), "releasing the halt latch failed");
-                            outcome.refusal = Some("latch_write_failed");
-                        }
-                    }
-                }
-            }
-            Ok(None) => outcome.refusal = Some("resumes_unknown_halt"),
-            Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "halt latch unreadable");
-                outcome.refusal = Some("latch_unreadable");
-            }
-        }
-    } else if first_sight {
-        let http = st.http.clone();
-        let peers = st.halt.peers.clone();
-        let obj = obj.clone();
-        tokio::spawn(async move { replicate_to_peers(&http, &peers, &obj).await });
-    }
-    Ok(outcome)
+    todo!("0.6 rev1: replicate_and_maybe_halt used a substrate API that is gone ([E0423] expected function, found module parse_accord_invocation)")
 }
 
 /// `POST /v1/accord/message` — the inbound accord-message sink a peer (or a holder
@@ -2417,7 +1345,7 @@ async fn family_change_envelope(
         Ok(v) => v,
         Err(e) => return err(StatusCode::CONFLICT, &format!("build change envelope: {e}")),
     };
-    let signing_bytes = match ciris_verify_core::jcs::canonicalize(&change) {
+    let signing_bytes = match crate::gone::verify::jcs::canonicalize(&change) {
         Ok(b) => b,
         Err(e) => {
             return err(
@@ -2549,79 +1477,7 @@ async fn family_supersede(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(resp) = require_owner(&st, &headers).await {
-        return resp;
-    }
-    let req: SupersedeRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
-    };
-    let new = match signed_family_from_envelope(&req.change_envelope) {
-        Ok(f) => f,
-        Err(resp) => return resp,
-    };
-    // ── THE CONSTITUTIONAL FAMILY CANNOT BE SUPERSEDED (CIRISPersist#648) ────
-    //
-    // v31 reserves `humanity-accord` at every ordinary door — including the
-    // QUORUM door, because `supersede_family` now runs `verify_family_admission`
-    // too (#651: supersede previously "ran NOTHING", so the table had a second
-    // write path that re-baselined a roster on FK-existence alone). The id enters
-    // a directory through the genesis seeder and the assemble ceremony
-    // (`put_family_local`) and through nothing else. That single-door property is
-    // what stops a registered peer declaring itself the sole seat of the
-    // constitutional root and chartering the mesh with one signature.
-    //
-    // These endpoints are hardcoded to that family, so seat rotation here is now
-    // impossible BY DESIGN. Refusing at this layer rather than passing persist's
-    // message through is not cosmetic: persist correctly says the id "is
-    // established by the genesis ceremony, never by a peer declaration", which
-    // tells an operator what is forbidden and not what to DO. On a mesh with no
-    // support channel the refusal is the whole interface, so it names the remedy.
-    if new.family.family_key_id == HUMANITY_ACCORD_FAMILY_KEY_ID {
-        return err(
-            StatusCode::CONFLICT,
-            "the constitutional accord family cannot be superseded — it is established by the \
-             genesis ceremony and by nothing else (CIRISPersist#648), and that single door is \
-             what stops one signature chartering the root of the mesh. To change a seat, run the \
-             ceremony again with the roster you want and adopt the bundle it produces: \
-             POST /v1/accord/provision, then POST /v1/trust-root/import on each node.",
-        );
-    }
-
-    let new_count = new.family.members.len();
-    let new_protocol = new.family.consensus_protocol.clone();
-    match st
-        .engine
-        .federation_directory()
-        .supersede_family_with_quorum(new, req.change_envelope, req.signatures)
-        .await
-    {
-        Ok(valid) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "superseded": true,
-                "valid_signatures": valid,
-                "consensus_protocol": new_protocol,
-                "member_count": new_count,
-            })),
-        )
-            .into_response(),
-        // Fail-closed ⇒ 409, and persist leaves the live family row untouched.
-        //
-        // The cause list is NOT exhaustive, and saying so matters: at our pin
-        // `supersede_family` also runs `verify_family_admission` before any write
-        // (CIRISPersist#651), so an admission refusal — including the empty
-        // authority scrub this handler constructs — arrives here too. Naming only
-        // quorum/anti-replay/one-seat would send an operator hunting for a missing
-        // cosignature when persist actually refused the record's shape.
-        //
-        // persist's own message is the accurate one, so it is surfaced verbatim
-        // rather than summarised.
-        Err(e) => err(
-            StatusCode::CONFLICT,
-            &format!("supersede rejected by the substrate: {e}"),
-        ),
-    }
+    todo!("0.6 rev1: family_supersede used a substrate API that is gone ([E0308] mismatched types: expected Vec<RetiredMemberPairSignature>, found Vec<ThresholdSignature>)")
 }
 
 /// `GET /v1/accord/family/history` — the family's supersede chain (audit: who
@@ -2773,7 +1629,7 @@ async fn update_canonical_address(
     let m = canonical_op_quorum_m(&st.engine, &roster, CanonicalOpClass::Operational).await;
 
     // Verify the hybrid cosignatures over the JCS-canonical invocation bytes.
-    let canonical = match ciris_verify_core::jcs::canonicalize(
+    let canonical = match crate::gone::verify::jcs::canonicalize(
         &serde_json::to_value(inv).unwrap_or(serde_json::Value::Null),
     ) {
         Ok(b) => b,
@@ -2798,7 +1654,7 @@ async fn update_canonical_address(
     if let Err(e) = st
         .engine
         .federation_directory()
-        .put_transport_destination(&ciris_persist::federation::TransportDestination {
+        .put_transport_destination(&crate::gone::persist::federation::TransportDestination {
             occurrence_key_id: inv.canonical_key_id.trim().to_string(),
             transport_kind: inv.transport_kind.trim().to_string(),
             destination: inv.destination.trim().to_string(),
@@ -2811,7 +1667,7 @@ async fn update_canonical_address(
             // v13.8.0 (#411): the transport-tier X25519 KEX pubkey — carried so a
             // peer can seal to the canonical after the move.
             transport_x25519_pubkey_base64: inv.transport_x25519_pubkey_base64.clone(),
-            binding_provenance: ciris_persist::federation::self_at_login::BindingProvenance::Rooted,
+            binding_provenance: crate::gone::persist::federation::self_at_login::BindingProvenance::Rooted,
             epoch: 0,
             retired_at: None,
         })
@@ -2856,83 +1712,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
 /// The accord router with an explicit [`AccordHalt`] (the prod entry — disk latch
 /// under `home`, replication to `peers`, process-exit on a verified halt).
 pub fn router_with_halt(engine: Arc<Engine>, halt: AccordHalt) -> Router {
-    let state = AccordState {
-        engine,
-        dedup: Arc::new(Mutex::new(InvocationDedup::new())),
-        pending: Arc::new(Mutex::new(HashMap::new())),
-        seen: Arc::new(Mutex::new(HashSet::new())),
-        // A hung peer MUST NOT block the local halt — bound every replication request.
-        http: reqwest::Client::builder()
-            .timeout(REPLICATION_TIMEOUT)
-            .connect_timeout(REPLICATION_CONNECT_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new()),
-        halt,
-        events: Arc::new(Mutex::new(Vec::new())),
-    };
-    Router::new()
-        .route("/v1/accord/holder", axum::routing::post(register_holder))
-        .route("/v1/accord-holders", axum::routing::get(list_holders))
-        .route(
-            "/v1/accord/verify-invocation",
-            axum::routing::post(verify_invocation_handler),
-        )
-        .route("/v1/accord/message", axum::routing::post(ingest_message))
-        // drill (non-binding rehearsal) + announce (single-holder notify) + the
-        // read-only halt-status + the surfaced non-binding events log
-        .route("/v1/accord/drill", axum::routing::post(initiate_drill))
-        .route(
-            "/v1/accord/announce",
-            axum::routing::post(initiate_announce),
-        )
-        // RAISE a 2-of-3 CONSTITUTIONAL halt (one opener signature — sub-quorum, cannot
-        // latch; the family M-of-N cosign latches). The binding twin of /drill.
-        .route("/v1/accord/halt", axum::routing::post(initiate_halt))
-        .route("/v1/accord/halt-status", axum::routing::get(halt_status))
-        .route("/v1/accord/events", axum::routing::get(list_events))
-        // genesis ceremony
-        .route(
-            "/v1/accord/genesis/envelope",
-            axum::routing::post(genesis_envelope),
-        )
-        .route(
-            "/v1/accord/genesis/assemble",
-            axum::routing::post(genesis_assemble),
-        )
-        .route("/v1/accord/family", axum::routing::get(get_family))
-        // Trust Root — canonical-server ops (accord-authorized; quorum via
-        // canonical_op_quorum_m so they scale to m-of-n as the founder set grows).
-        .route(
-            "/v1/accord/canonical/address",
-            axum::routing::post(update_canonical_address),
-        )
-        // family membership change — supersede / reconstitute (2/3-authorized)
-        .route(
-            "/v1/accord/family/change/envelope",
-            axum::routing::post(family_change_envelope),
-        )
-        .route(
-            "/v1/accord/family/supersede",
-            axum::routing::post(family_supersede),
-        )
-        .route(
-            "/v1/accord/family/history",
-            axum::routing::get(family_history),
-        )
-        // invocation concurrence
-        .route(
-            "/v1/accord/invocation",
-            axum::routing::post(create_invocation),
-        )
-        .route(
-            "/v1/accord/invocation/concur",
-            axum::routing::post(concur_invocation),
-        )
-        .route(
-            "/v1/accord/invocations",
-            axum::routing::get(list_invocations),
-        )
-        .with_state(state)
+    todo!("0.6 rev1: router_with_halt used a substrate API that is gone ([E0599] no associated function or constant named new found for struct InvocationDedup in the current scope: associated function or constant )")
 }
 
 #[cfg(test)]

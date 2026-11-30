@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 use std::sync::Mutex;
 
-use ciris_edge::mls::cohort_group::{key_package_from_bytes, CohortCommit, CohortGroup};
+use crate::gone::edge::mls::cohort_group::{key_package_from_bytes, CohortCommit, CohortGroup};
 use futures_util::FutureExt as _;
 use sha2::{Digest, Sha256};
 
@@ -71,32 +71,7 @@ pub async fn add_member_guarded(
     member: &str,
     kp_bytes: &[u8],
 ) -> Result<GuardedAdd, String> {
-    if is_poisoned(kp_bytes) {
-        return Ok(GuardedAdd::Poisoned);
-    }
-    let attempt = std::panic::AssertUnwindSafe(async {
-        let kp = key_package_from_bytes(kp_bytes).map_err(|e| format!("KeyPackage: {e}"))?;
-        group
-            .add_member(member, kp)
-            .await
-            .map_err(|e| format!("add_member({member}): {e}"))
-    })
-    .catch_unwind()
-    .await;
-    match attempt {
-        Ok(Ok(commit)) => Ok(GuardedAdd::Added(commit)),
-        Ok(Err(e)) => Err(e),
-        Err(_panic) => {
-            poison(kp_bytes);
-            tracing::error!(
-                member,
-                "MLS: adding this KeyPackage PANICKED (openmls/libcrux, RUSTSEC-2026-0330/0331) \
-                 — the package is poisoned for this process and the member skipped until it \
-                 publishes a fresh one (history: CIRISEdge#823)"
-            );
-            Ok(GuardedAdd::Poisoned)
-        }
-    }
+    todo!("0.6 rev1: add_member_guarded used a substrate API that is gone ([E0423] expected function, found module key_package_from_bytes)")
 }
 
 #[cfg(test)]

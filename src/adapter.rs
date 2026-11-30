@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use crate::config::ServerConfig;
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 
 /// The shared-core handle an [`Adapter`] receives — the Rust mirror of the
 /// agent adapter's `runtime` argument. Carries the ONE persist [`Engine`] (the

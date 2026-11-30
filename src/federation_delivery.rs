@@ -71,9 +71,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use ciris_edge::replication::ReplicationRuntime;
-use ciris_edge::Edge;
-use ciris_persist::prelude::Engine;
+use crate::gone::edge::replication::ReplicationRuntime;
+use crate::gone::edge::Edge;
+use crate::gone::persist::prelude::Engine;
 use tokio::sync::watch;
 
 /// A started delivery controller. Holding this keeps the `ReplicationRuntime`
@@ -176,11 +176,11 @@ pub fn start_and_hold(cadence_seconds: Option<u64>, announce_logger: bool) -> Re
     // The in-process embedded handles: persist's engine static (pyo3) + edge's
     // downstream `current_edge()` accessor (CIRISEdge#289). A clear error (not a
     // panic) if the agent calls this before its engine/edge are up.
-    let engine: Arc<Engine> = ciris_persist::ffi::pyo3::current_rust_engine().context(
+    let engine: Arc<Engine> = crate::gone::persist::ffi::pyo3::current_rust_engine().context(
         "federation delivery: no in-process persist Engine (current_rust_engine() is None) — call \
          after the embedded engine is initialized",
     )?;
-    let edge: Arc<Edge> = ciris_edge::current_edge().map_err(|e| {
+    let edge: Arc<Edge> = crate::gone::edge::current_edge().map_err(|e| {
         anyhow::anyhow!(
             "federation delivery: no in-process embedded Edge (current_edge() failed: {e}) — call \
              after init_edge_runtime()"
@@ -282,11 +282,11 @@ pub fn reprime_and_hold(cadence_seconds: Option<u64>, announce_logger: bool) -> 
         // Never started (e.g. reprime called on a cold path) → a normal first start.
         return start_and_hold(cadence_seconds, announce_logger);
     }
-    let engine: Arc<Engine> = ciris_persist::ffi::pyo3::current_rust_engine().context(
+    let engine: Arc<Engine> = crate::gone::persist::ffi::pyo3::current_rust_engine().context(
         "reprime: no in-process persist Engine (current_rust_engine() is None) — call after the \
          embedded engine is initialized",
     )?;
-    let edge: Arc<Edge> = ciris_edge::current_edge().map_err(|e| {
+    let edge: Arc<Edge> = crate::gone::edge::current_edge().map_err(|e| {
         anyhow::anyhow!("reprime: no in-process embedded Edge (current_edge() failed: {e})")
     })?;
     let node_key_id = edge.signer_key_id().to_string();
@@ -373,11 +373,11 @@ impl AdvertiseVerdict {
 /// row IS advertised, by its own producer.
 #[must_use]
 pub fn advertise_verdict(
-    projection: &ciris_persist::federation::namespace::Projection,
+    projection: &crate::gone::persist::federation::namespace::Projection,
     attesting_key_id: &str,
     node_key_id: &str,
 ) -> AdvertiseVerdict {
-    use ciris_persist::federation::namespace::Projection;
+    use crate::gone::persist::federation::namespace::Projection;
     match projection {
         Projection::Global | Projection::Cohort => AdvertiseVerdict::Offered,
         Projection::Capability(_) => AdvertiseVerdict::OfferedPendingRecipientServeGate,
@@ -409,53 +409,10 @@ pub fn advertise_verdict(
 /// can be read against its neighbours: who scrubbed it, whether it is
 /// self-signed, and whether both halves of the hybrid scrub are present.
 async fn rooting_report(
-    directory: &dyn ciris_persist::federation::FederationDirectory,
+    directory: &dyn crate::gone::persist::federation::FederationDirectory,
     peer_key_id: &str,
 ) -> serde_json::Value {
-    use ciris_persist::federation::rooting::{provenance_chain, root_binding, RootingVerdict};
-    use serde_json::json;
-    let claimed = match directory.lookup_public_key(peer_key_id).await {
-        Ok(Some(rec)) => rec.pubkey_ed25519_base64,
-        Ok(None) => {
-            return json!({ "verdict": "no_record", "hint": "the directory holds no key record for this peer — nothing to root; the Key plane has not delivered it yet" })
-        }
-        Err(e) => return json!({ "verdict": "directory_error", "error": e.to_string() }),
-    };
-    let chain = match provenance_chain(directory, peer_key_id).await {
-        Ok(c) => c
-            .chain
-            .iter()
-            .map(|l| {
-                json!({
-                    "key_id": l.key_id,
-                    "identity_type": l.identity_type,
-                    "scrub_key_id": l.scrub_key_id,
-                    "is_self_signed": l.is_self_signed,
-                    "scrub_sig_classical_len": l.scrub_signature_classical.len(),
-                    "scrub_sig_pqc_len": l.scrub_signature_pqc.as_ref().map_or(0, String::len),
-                    "envelope_keys": l.registration_envelope.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
-                    "original_content_hash": l.original_content_hash.get(..12).unwrap_or(""),
-                })
-            })
-            .collect::<Vec<_>>(),
-        Err(rej) => vec![json!({ "chain_error": rej.kind(), "detail": format!("{rej:?}") })],
-    };
-    match root_binding(directory, peer_key_id, &claimed).await {
-        RootingVerdict::Confirmed { .. } => json!({ "verdict": "confirmed", "chain": chain }),
-        RootingVerdict::Rejected { rejection } => json!({
-            "verdict": "rejected",
-            "kind": rejection.kind(),
-            // THE LINE THIS EXISTS FOR: persist's `detail` names the failing
-            // link and carries verify's own error text.
-            "detail": format!("{rejection:?}"),
-            "chain": chain,
-            "hint": "kind names the gate: unknown_key_id = the Key plane has not delivered the record; \
-                     not_rooted_at_steward = the chain's terminus is not a steward/accord_holder; \
-                     terminus_not_in_anchor = the terminus pubkey is not in CIRIS_TEST_TRUST_ROOT (six-var block incomplete or stale); \
-                     unsigned_provenance_link = a link's hybrid scrub does not verify against its scrubber's pubkey — \
-                     compare that link's envelope_keys and scrub_key_id with the copy on the node that produced it",
-        }),
-    }
+    todo!("0.6 rev1: rooting_report used a substrate API that is gone ([E0423] expected function, found module root_binding: not a function)")
 }
 
 /// Gather the live, per-canonical-peer delivery state — the queryable half of
@@ -514,7 +471,7 @@ async fn gather_delivery_status(
                     let mut audiences: Vec<String> = Vec::new();
                     for g in &grants {
                         for p in
-                            ciris_persist::federation::consent_grammar::grant_attestation_prefixes(
+                            crate::gone::persist::federation::consent_grammar::grant_attestation_prefixes(
                                 &g.attestation_envelope,
                             )
                         {
@@ -539,7 +496,7 @@ async fn gather_delivery_status(
                     // sweep uses, so this can never disagree with it (the
                     // trailing colon is significant: `trace:` does not cover
                     // `trace_summary:v1`).
-                    let covers_trace = ciris_persist::federation::consent_grammar::covers(
+                    let covers_trace = crate::gone::persist::federation::consent_grammar::covers(
                         &prefixes,
                         "trace:complete:v1",
                     );
@@ -598,7 +555,7 @@ async fn gather_delivery_status(
                     // `FederationDirectoryReplicationBridge` (edge v20.0.0
                     // `replication/bridge.rs:4552` / `:4727`). The right fix is
                     // upstream — one exported predicate, and this block calls it.
-                    use ciris_persist::federation::namespace as ns;
+                    use crate::gone::persist::federation::namespace as ns;
                     let mut covered_rows = 0usize;
                     let mut stranded = 0usize;
                     // Rows the projection filter OFFERS and the per-recipient
@@ -616,11 +573,11 @@ async fn gather_delivery_status(
                             for a in &mine {
                                 let dim = a
                                     .attestation_envelope
-                                    .get(ciris_persist::federation::envelope::paths::DIMENSION)
+                                    .get(crate::gone::persist::federation::envelope::paths::DIMENSION)
                                     .and_then(|d| d.as_str())
                                     .unwrap_or_default();
                                 if dim.is_empty()
-                                    || !ciris_persist::federation::consent_grammar::covers(
+                                    || !crate::gone::persist::federation::consent_grammar::covers(
                                         &prefixes, dim,
                                     )
                                 {
@@ -798,8 +755,8 @@ async fn gather_delivery_status(
         // drift on what reachable means.
         let knows_peer = match edge.reticulum_transport() {
             Some(tr) => {
-                use ciris_edge::contact::RouteLens as _;
-                ciris_edge::contact::ReticulumRoutes::new(&tr)
+                use crate::gone::edge::contact::RouteLens as _;
+                crate::gone::edge::contact::ReticulumRoutes::new(&tr)
                     .has_destination(t)
                     .await
             }
@@ -959,214 +916,12 @@ async fn gather_delivery_status(
 /// (`tests/delivery_round_diagnostics.rs`).
 #[must_use]
 pub fn round_diagnostics_json(
-    snap: &ciris_edge::observability::EdgeMetricsBundle,
+    snap: &crate::gone::edge::observability::EdgeMetricsBundle,
     started: bool,
     any_knows_peer: bool,
     any_kex_missing: bool,
 ) -> serde_json::Value {
-    use crate::operator_surface::{carriage_standing, receive_standing};
-    use serde_json::json;
-
-    // ── application plane (edge.rs `send_*` / `dispatch_inbound`) ────────────
-    let mut failures_by_class: std::collections::BTreeMap<String, u64> = Default::default();
-    for ((_transport, class), n) in &snap.send_failures_total {
-        *failures_by_class.entry(class.clone()).or_insert(0) += n;
-    }
-    let app_sent_total: u64 = snap.envelopes_sent_total.values().sum();
-    let app_recv_total: u64 = snap.envelopes_received_total.values().sum();
-
-    // ── replication plane (bridge serve exit / apply choke point) ────────────
-    // CIRISEdge#370 Ask 2 (edge v13.5.0): anti-entropy round outcomes are
-    // counted in EdgeMetrics — so the round-not-completing case is queryable
-    // (round_timed_out climbing) instead of a log grep.
-    let mut round_outcomes: std::collections::BTreeMap<String, u64> = Default::default();
-    for (outcome, n) in &snap.replication_round_outcomes_total {
-        round_outcomes.insert(outcome.as_str().to_string(), *n);
-    }
-    let rounds_total: u64 = snap.replication_round_outcomes_total.values().sum();
-    let round_timed_out = round_outcomes.get("timed_out").copied().unwrap_or(0);
-    let round_completed = round_outcomes.get("completed").copied().unwrap_or(0);
-    let round_no_route = round_outcomes.get("no_route").copied().unwrap_or(0);
-    // CIRISEdge#373 (edge v13.6.0): inbound frames dropped because a stalled
-    // responder reply parked the coordinator drain. The tripwire — should sit at
-    // 0. Non-zero = the trace is being actively LOST (a reply is still stalling
-    // long enough to fill the channel), even for a deliverable peer.
-    let backpressure_drops = snap.replication_inbound_backpressure_drops;
-
-    // CIRISEdge#433 — THE send counter for this plane. Keyed by the same
-    // `EnvelopeKind` the replication wire uses, rendered through edge's own
-    // `as_wire_str` so the token here is the token on the wire (one vocabulary,
-    // never a hand-mirrored copy — SRV-1/#322).
-    let served_total: u64 = snap.replication_envelopes_served_total.values().sum();
-    let mut served_by_kind: std::collections::BTreeMap<String, u64> = Default::default();
-    for (kind, n) in &snap.replication_envelopes_served_total {
-        served_by_kind.insert(kind.as_wire_str().to_string(), *n);
-    }
-    // CIRISEdge#433 — the withhold ledger: "served nothing" vs "REFUSED to serve"
-    // reported identically before this existed, and the difference is the whole
-    // diagnosis when a trace does not cross.
-    let withholds_total: u64 = snap.withholds_by_reason.values().sum();
-    let mut withholds_by_reason: std::collections::BTreeMap<String, u64> = Default::default();
-    for (reason, n) in &snap.withholds_by_reason {
-        withholds_by_reason.insert(reason.as_str().to_string(), *n);
-    }
-    // persist v24.2.0 / CIRISPersist#565 — the receive-plane refusal axes. THIS
-    // is the classification the #377 report asked for: the WARN it quoted
-    // (`delivered envelope REFUSED — not applied`, CIRISEdge#425 choke point)
-    // books here, on the replication plane, next to the rounds that carried it.
-    let apply_refusals_total: u64 = snap.apply_refusals_by_kind.values().sum();
-    let mut apply_refusals_by_kind: std::collections::BTreeMap<String, u64> = Default::default();
-    for (kind, n) in &snap.apply_refusals_by_kind {
-        apply_refusals_by_kind.insert(kind.as_wire_str().to_string(), *n);
-    }
-    let key_refusals: std::collections::BTreeMap<String, u64> = snap
-        .key_apply_refusals_by_reason
-        .iter()
-        .map(|(k, v)| (k.clone(), *v))
-        .collect();
-    // CIRISEdge#457 — the accepted-apply axes. THE thing this surface could not
-    // say until edge v15.20.1: whether anything a peer offered actually landed.
-    // Two maps, never one: an admit changed local state and a duplicate did not.
-    let applied_total: u64 = snap.replication_applied_total.values().sum();
-    let mut applied_by_kind: std::collections::BTreeMap<String, u64> = Default::default();
-    for (kind, n) in &snap.replication_applied_total {
-        applied_by_kind.insert(kind.as_wire_str().to_string(), *n);
-    }
-    let duplicate_total: u64 = snap.replication_duplicate_total.values().sum();
-    let mut duplicate_by_kind: std::collections::BTreeMap<String, u64> = Default::default();
-    for (kind, n) in &snap.replication_duplicate_total {
-        duplicate_by_kind.insert(kind.as_wire_str().to_string(), *n);
-    }
-
-    let carriage = carriage_standing(Some(snap));
-    let receive = receive_standing(Some(snap));
-    // The receive denominator, from `operator_surface` — NOT re-summed here.
-    // #377 was two readers of one bundle, one right and one wrong; a second
-    // definition of "offered" would be that defect with a new name.
-    let decided_total = crate::operator_surface::receive_decided_total(snap);
-
-    // The differential — read straight off the counters. Each branch names the
-    // layer + the doc to open, so an operator doesn't re-derive the ladder.
-    let hint = if !started {
-        "delivery not started — call start_federation_delivery / reprime_federation_delivery"
-    } else if !any_knows_peer {
-        "no peer rooted (knows_peer all false) — prime never seeded a canonical; check canonical_bootstrap_hints + prime_canonicals"
-    } else if backpressure_drops > 0 {
-        // The #373 backstop is firing: a responder reply stalled long enough to
-        // fill the coordinator drain, so inbound TRACE frames are being dropped.
-        // Highest-signal failure when present — the trace is actively being lost
-        // even if the peer is deliverable.
-        "inbound frames DROPPED (round_diagnostics.replication_plane.inbound_backpressure_drops > 0, CIRISEdge#373) — a responder reply is stalling long enough to park the coordinator drain and the trace is being LOST. The reverse-path reply is not reaching the peer's current live link (#353); escalate (reply-over-arrival-link is the held follow-up). Watch replication_plane.round_outcomes.timed_out and the node log for `responder reply send TIMED OUT`"
-    } else if withholds_total > 0 {
-        // CIRISEdge#433 — the loudest thing a node can say about its own
-        // carriage, and it outranks every transport branch below: nothing left
-        // because THIS node declined to serve it. No transport fix applies.
-        "this node WITHHELD rows it holds (replication_plane.withholds.total > 0, CIRISEdge#433) — carriage is being refused at a serving-path gate, not lost in transport. `withholds.by_reason` names the branch that decided; the serve gate's legs A+B (#379/#386: the role on the key record AND the delegates_to trust-root walk) are the usual pair"
-    } else if !any_kex_missing {
-        "peers deliverable (or no kex gap) — if a deliverable peer still isn't receiving, grep the node log for `frames=` (leviculum#25 in-flight loss)"
-    } else if round_timed_out > 0 && round_timed_out >= round_completed {
-        // The direct signal now that edge v13.5.0 counts round outcomes: rounds
-        // are timing out more than completing → the reverse IdentityOccurrence
-        // round isn't being serviced. This is the FSD KEX-none RCA (canonical
-        // round contention under concurrent-peer load, transport-layer ceiling —
-        // CIRISEdge#370 / leviculum concurrency).
-        "kex missing + round_timed_out >= round_completed — the reverse IdentityOccurrence round is TIMING OUT, not completing. This is canonical round contention under concurrent-peer load (FSD/RNS_LIFECYCLE_STATES.md KEX-none RCA; transport-layer ceiling per CIRISEdge#370). Check the canonical's live peer count — advisory/low-legitimacy peers starving real ones"
-    } else if round_no_route > 0 && round_completed == 0 {
-        // Nothing failed: a peer with no live link and no path has nowhere to send
-        // to, and comes back by dialing in.
-        "kex missing + rounds found NO ROUTE (edge v44.1) — these peers have no live link and no path; check whether they dial this node"
-    } else if failures_by_class.get("timeout").copied().unwrap_or(0) > 0 {
-        "kex missing + transport send timeouts — reverse round transport timing out; likely canonical round contention (FSD KEX-none RCA). Corroborate with replication_plane.round_outcomes.timed_out. NOTE the plane: send_failures_by_class is the APPLICATION plane (announce/durable sends), so it corroborates transport health, it does not measure replication carriage"
-    } else if failures_by_class.get("unreachable").copied().unwrap_or(0) > 0 {
-        "kex missing + unreachable — transport/routing gap: the responder has no Reticulum destination for us (not rooted at the peer, or path lost), NOT a round-servicing problem"
-    } else if served_total > 0 && decided_total == 0 {
-        // CIRISServer#377 — the plane-correct form of the old `sent_total > 0 &&
-        // recv_total == 0` branch, which asked the APPLICATION plane a question
-        // only the replication plane could answer and so never fired on a real
-        // carriage stall. The receive half used to be unassertable — edge counted
-        // apply refusals and not accepted applies — so "none received" was not a
-        // statement this node could make. CIRISEdge#457 made it one, and this is
-        // the branch that needed it: rows out, NOTHING in, is one-way carriage.
-        "kex missing: this node's replication plane HAS served rows (replication_plane.carriage.envelopes_served_total > 0) and NOTHING has been offered back to its apply path (replication_plane.receive.decided_total == 0, CIRISEdge#457) — carriage is one-way. The reverse IdentityOccurrence round is not landing back at all (reverse-path to a NAT'd peer; see #353 / leviculum#27)"
-    } else if served_total > 0 {
-        // Rows moved BOTH ways, so the reverse path is not dead — which makes
-        // this a different diagnosis from the branch above and, before #457, an
-        // indistinguishable one.
-        "kex missing, but rows have moved in BOTH directions (carriage.envelopes_served_total > 0 and receive.decided_total > 0) — the transport is not one-way, so this is the IdentityOccurrence round specifically failing to complete rather than a reverse-path gap. Read replication_plane.receive.standing: `applying`/`converged` means peers are reaching us; check round_outcomes.timed_out for contention"
-    } else {
-        "kex missing, peer rooted, no round timeouts, withholds or send failures yet — round may be mid-first-cycle; if it persists, watch replication_plane.round_outcomes for timed_out (contention) vs refused (malformed/out-of-state peer)"
-    };
-
-    json!({
-        // ── the plane that carries `trace:*` to a canonical ──────────────────
-        // Read THIS to answer "did this node ship anything?". CIRISEdge#433/#434.
-        "replication_plane": {
-            "carriage": {
-                // Standing FIRST: the count below is uninterpretable without it.
-                // `idle` (rounds ran, nothing was owed) and `not_exercised` (no
-                // round has ever finished) both show 0 and are different facts.
-                "standing": carriage.as_str(),
-                "envelopes_served_total": served_total,
-                "by_kind": served_by_kind,
-                // The denominator. A zero served count against zero rounds is
-                // not a carriage statement at all.
-                "rounds_total": rounds_total,
-            },
-            "withholds": {
-                "total": withholds_total,
-                "by_reason": withholds_by_reason,
-            },
-            "receive": {
-                // Standing FIRST, same as carriage: `idle` (rounds ran, nothing
-                // was offered), `converged` (offered, all already held) and
-                // `applying` (offered, admitted here) all report zero refusals
-                // and are three different facts — one token until CIRISEdge#457.
-                "standing": receive.as_str(),
-                "apply_refusals_total": apply_refusals_total,
-                "by_kind": apply_refusals_by_kind,
-                "key_refusals_by_reason": key_refusals,
-                // CIRISEdge#457 — the accepted-apply axes, kept apart because an
-                // admit changed local state and a duplicate did not.
-                "applied_total": applied_total,
-                "applied_by_kind": applied_by_kind,
-                "duplicate_total": duplicate_total,
-                "duplicate_by_kind": duplicate_by_kind,
-                // The denominator the three counts above divide up: every offered
-                // row that reached an apply decision. Undecodable bytes reach no
-                // decision and edge books them nowhere, so they are absent from
-                // this rather than folded into it.
-                "decided_total": decided_total,
-                // The outer denominator — whether this node was ever asked.
-                "rounds_total": rounds_total,
-            },
-            // CIRISEdge#370 Ask 2 (v13.5.0): anti-entropy round outcome counts —
-            // timed_out climbing vs completed is the direct KEX-none signal.
-            "round_outcomes": round_outcomes,
-            // CIRISEdge#373 (v13.6.0): the trace-loss tripwire — should be 0.
-            "inbound_backpressure_drops": backpressure_drops,
-            // CIRISServer#612 / CIRISEdge#634 (edge v26.0.0): where each inbound
-            // CRPL frame went now that the registry is keyed by role. Both
-            // `routed_to_*` climb on both nodes of a healthy pair; a
-            // `reply_dropped` names the drop that used to masquerade as "a
-            // responder reply stalled" and misdirected the #607/#609 RCA twice.
-            "round_routing": {
-                "routed_to_responder": snap.replication_routed_to_responder_total,
-                "routed_to_initiator": snap.replication_routed_to_initiator_total,
-                "reply_dropped": snap.replication_reply_dropped_total,
-            },
-        },
-        // ── the application/durable plane (edge.rs `send_*`) ─────────────────
-        // These counters do NOT observe replication carriage. Keying trace-plane
-        // health on them is the #377 defect; the `note` travels with them so a
-        // reader who arrives at this object alone cannot repeat it.
-        "application_plane": {
-            "envelopes_sent_total": app_sent_total,
-            "envelopes_received_total": app_recv_total,
-            "send_failures_by_class": failures_by_class,
-            "note": "APPLICATION plane only (edge.rs send_*/dispatch_inbound). Anti-entropy replication — the plane that carries trace:* — increments none of these, so 0 here says nothing about carriage. Read replication_plane.carriage instead (CIRISEdge#434).",
-        },
-        "hint": hint,
-    })
+    todo!("0.6 rev1: round_diagnostics_json used a substrate API that is gone ([E0433] cannot find operator_surface in crate: could not find operator_surface in the crate root)")
 }
 
 /// `ciris_server.delivery_status()` backing fn (CIRISServer#294) — a one-shot
@@ -1199,10 +954,10 @@ pub fn analyze_consent_stance(
     attester_key_id: &str,
     subject_key_id: Option<&str>,
 ) -> Result<String> {
-    use ciris_persist::federation::admission::ANALYZE_CONSENT_SCOPE;
-    use ciris_persist::federation::hard_case::ConsentState;
+    use crate::gone::persist::federation::admission::ANALYZE_CONSENT_SCOPE;
+    use crate::gone::persist::federation::hard_case::ConsentState;
 
-    let engine: Arc<Engine> = ciris_persist::ffi::pyo3::current_rust_engine()
+    let engine: Arc<Engine> = crate::gone::persist::ffi::pyo3::current_rust_engine()
         .context("analyze_consent_stance: no in-process persist Engine")?;
     let (rt, _controller) = HELD
         .get()
@@ -1300,7 +1055,7 @@ pub async fn author_community_trust(engine: &Engine) -> Result<Option<String>> {
     // its node waited on the canonical, CIRISAgent 2.22.1 macOS) filled the
     // store and the canonical's send set with duplicates of one consent.
     if let Some(live) =
-        ciris_persist::federation::community_trust_consent::community_trust_consent_for(
+        crate::gone::persist::federation::community_trust_consent::community_trust_consent_for(
             engine.federation_directory().as_ref(),
             &node,
         )
@@ -1346,14 +1101,14 @@ pub async fn author_community_trust(engine: &Engine) -> Result<Option<String>> {
 /// # Errors
 /// Stamping or signing failed.
 pub async fn community_trust_grant(
-    signer: &ciris_persist::prelude::LocalSigner,
+    signer: &crate::gone::persist::prelude::LocalSigner,
     attester: &str,
     node: &str,
     owner: &str,
     agent: Option<&str>,
-) -> Result<ciris_persist::federation::types::Attestation> {
-    use ciris_persist::federation::community_trust_consent::COMMUNITY_TRUST_DIMENSION;
-    use ciris_persist::federation::types::{attestation_type, cohort_scope};
+) -> Result<crate::gone::persist::federation::types::Attestation> {
+    use crate::gone::persist::federation::community_trust_consent::COMMUNITY_TRUST_DIMENSION;
+    use crate::gone::persist::federation::types::{attestation_type, cohort_scope};
     let mut subjects = vec![node.to_owned(), owner.to_owned()];
     if let Some(agent) = agent.filter(|a| *a != node && *a != owner) {
         subjects.push(agent.to_owned());
@@ -1362,7 +1117,7 @@ pub async fn community_trust_grant(
         "id": uuid::Uuid::new_v4().to_string(),
         "score": 1.0,
     });
-    envelope[ciris_persist::federation::envelope::paths::DIMENSION] =
+    envelope[crate::gone::persist::federation::envelope::paths::DIMENSION] =
         serde_json::Value::from(COMMUNITY_TRUST_DIMENSION);
     crate::attest::Emit::stamp(
         attester,
@@ -1379,7 +1134,7 @@ pub async fn community_trust_grant(
 /// instead of authoring the grant under its own key.
 #[cfg(feature = "python")]
 pub fn author_community_trust_embedded() -> Result<Option<String>> {
-    let engine: Arc<Engine> = ciris_persist::ffi::pyo3::current_rust_engine()
+    let engine: Arc<Engine> = crate::gone::persist::ffi::pyo3::current_rust_engine()
         .context("author_community_trust: no in-process persist Engine")?;
     let (rt, _controller) = HELD
         .get()
@@ -1393,7 +1148,7 @@ pub fn author_consent_embedded(
     prefixes: &[String],
     analyze: bool,
 ) -> Result<String> {
-    let engine: Arc<Engine> = ciris_persist::ffi::pyo3::current_rust_engine()
+    let engine: Arc<Engine> = crate::gone::persist::ffi::pyo3::current_rust_engine()
         .context("author_federation_consent: no in-process persist Engine")?;
 
     // Claimed-node gate. `CIRIS_TESTING_MODE` is the harness's alternative — it
@@ -1405,7 +1160,7 @@ pub fn author_consent_embedded(
             .context("author_federation_consent: federation delivery not started")?;
         let claimed = rt_probe.block_on(crate::auth::store::list_by_role(
             &engine,
-            ciris_persist::wa_cert::WaRole::Root,
+            crate::gone::persist::wa_cert::WaRole::Root,
             1,
         ));
         let has_owner = matches!(claimed, Ok(ref v) if !v.is_empty());
@@ -1418,7 +1173,7 @@ pub fn author_consent_embedded(
         }
     }
 
-    let edge: Arc<Edge> = ciris_edge::current_edge()
+    let edge: Arc<Edge> = crate::gone::edge::current_edge()
         .map_err(|e| anyhow::anyhow!("author_federation_consent: no embedded Edge: {e}"))?;
     let node_key_id = edge.signer_key_id().to_string();
     let (rt, _controller) = HELD
@@ -1571,9 +1326,9 @@ pub fn author_consent_testing(peer_key_id: &str, prefixes: &[String]) -> Result<
              consent is the owner-gated POST /v1/federation/peering only"
         );
     }
-    let engine: Arc<Engine> = ciris_persist::ffi::pyo3::current_rust_engine()
+    let engine: Arc<Engine> = crate::gone::persist::ffi::pyo3::current_rust_engine()
         .context("author_consent_testing: no in-process persist Engine")?;
-    let edge: Arc<Edge> = ciris_edge::current_edge()
+    let edge: Arc<Edge> = crate::gone::edge::current_edge()
         .map_err(|e| anyhow::anyhow!("author_consent_testing: no embedded Edge: {e}"))?;
     let node_key_id = edge.signer_key_id().to_string();
     let (rt, _controller) = HELD
@@ -1597,7 +1352,7 @@ pub fn author_consent_testing(peer_key_id: &str, prefixes: &[String]) -> Result<
 #[cfg(feature = "python")]
 pub fn delivery_status_json() -> String {
     let started = is_started();
-    let edge = match ciris_edge::current_edge() {
+    let edge = match crate::gone::edge::current_edge() {
         Ok(e) => e,
         Err(e) => {
             return serde_json::json!({
@@ -1609,7 +1364,7 @@ pub fn delivery_status_json() -> String {
             .to_string()
         }
     };
-    let engine = ciris_persist::ffi::pyo3::current_rust_engine();
+    let engine = crate::gone::persist::ffi::pyo3::current_rust_engine();
     let held_targets = HELD.get().map(|(_, c)| c.canonical_targets.clone());
     let fut = gather_delivery_status(engine, edge, started, held_targets);
     // Run on the held delivery runtime when we have one; else a throwaway
@@ -1635,14 +1390,14 @@ pub fn delivery_status_json() -> String {
 /// ([`crate::config_reconcile::DEFAULT_REPLICATION_RECONCILE_SECS`]).
 #[cfg(feature = "python")]
 pub fn delivery_receipt_json(agent_id_hash: Option<String>) -> String {
-    let Some(engine) = ciris_persist::ffi::pyo3::current_rust_engine() else {
+    let Some(engine) = crate::gone::persist::ffi::pyo3::current_rust_engine() else {
         return serde_json::json!({
             "error": "no engine handle — this node's own trace store is not readable here",
         })
         .to_string();
     };
     let fut = async move {
-        let roster = crate::trace_receipt::canonical_reads(&engine).await;
+        let roster = crate::canonical_reads::canonical_reads(&engine).await;
         crate::trace_receipt::delivery_receipt(&engine, roster, agent_id_hash.as_deref()).await
     };
     let value = match HELD.get() {
@@ -1685,164 +1440,7 @@ async fn prime_canonicals(
     edge: &Arc<Edge>,
     node_key_id: &str,
 ) -> Result<Vec<String>> {
-    // 2. Read the baked canonical record(s): key_ids (replication targets) + ip
-    //    hints (dial addresses — logged; see the dial-set caveat in the module
-    //    doc). Subsumes #204's read of the transport_hints.
-    let hints = engine
-        .canonical_bootstrap_hints()
-        .await
-        .map_err(|e| anyhow::anyhow!("read canonical bootstrap hints: {e}"))?;
-    let canonical_key_ids = distinct_canonical_key_ids(&hints);
-    let dial_addrs = crate::compose::ip_addrs_from_hints(&hints);
-    tracing::info!(
-        node_key_id = %node_key_id,
-        canonical_targets = ?canonical_key_ids,
-        dial_addrs = ?dial_addrs,
-        "federation delivery: seeding from the baked canonical record(s) (transport dial set is \
-         fixed at init — see #204; delivery reaches Node A once the address is in the edge's init \
-         bootstrap_peers or reachable via an announce)"
-    );
-
-    // 3. Determine which baked canonicals are ADMITTED (have a federation_keys
-    //    row) so step 3b can ROOT a transport path to them. This authors NO
-    //    consent. `consent:replication` is ALWAYS an explicit owner act — authored
-    //    via `POST /v1/federation/peering` by the agent's setup wizard when the
-    //    owner opts into sharing (e.g. "Send traces to CIRIS L3C"). A pure server
-    //    generates no traces and so never auto-consents to replicate them; rooting
-    //    here is pure REACHABILITY ("this node CAN dial the canonical") and moves
-    //    nothing until an owner-authored consent grant exists — the reconcile loop
-    //    reads that grant via `list_consent_peers` and converges the runtime to it.
-    let directory = engine.federation_directory();
-    let mut admitted_targets: Vec<String> = Vec::with_capacity(canonical_key_ids.len());
-    // Never ourselves: a node that is itself a canonical hint must not become
-    // its own peer (CIRISServer#607 — every inbound link would attribute to us
-    // and the responder would reply to our own key). Same rule as compose's
-    // boot primes (`own_key_ids`).
-    let own_key = edge.signer_key_id().to_string();
-    for canonical in &canonical_key_ids {
-        if canonical == &own_key || crate::node_key::actor_identity() == Some(canonical.as_str()) {
-            tracing::info!(
-                canonical = %canonical,
-                "federation delivery: this node IS that canonical — not priming itself (CIRISServer#607)"
-            );
-            continue;
-        }
-        match directory.lookup_public_key(canonical).await {
-            Ok(Some(_)) => admitted_targets.push(canonical.clone()),
-            Ok(None) => tracing::warn!(
-                canonical = %canonical,
-                "federation delivery: baked canonical key is NOT an admitted federation_keys row — \
-                 skipping (nothing to root)"
-            ),
-            Err(e) => tracing::warn!(
-                canonical = %canonical,
-                error = %e,
-                "federation delivery: directory lookup for canonical failed — skipping"
-            ),
-        }
-    }
-
-    // 3b. PRIME the admitted explicit-hash canonical peers (history: CIRISServer#205 gap #1).
-    //    `ciris-canonical-1` is a v7.0.0 EXPLICIT-HASH destination that CANNOT
-    //    announce (Leviculum `ExplicitHashCannotAnnounce`), so `knows_peer(canonical)`
-    //    stays false and sends can't address it — zero delivery — until the peer is
-    //    ROOTED out-of-band via edge's prime mechanism. persist v13.5.0 (#397) now
-    //    carries the transport-tier `(dest-hash, transport-Ed25519)` binding in the
-    //    directory, so we resolve + prime each admitted canonical here (mirrors edge
-    //    v9.3.0's `PyEdge::prime_peer`; since edge v43.1.0 the production
-    //    `ReticulumTransport::prime_peer`, which refuses an identity that does not
-    //    reproduce the destination).
-    //    Best-effort: a missing/undecodable binding WARNs and skips (the expected
-    //    state until Node A publishes its transport binding via the canonical
-    //    address-update) — never fatal. `reticulum_transport()` is `None` on a
-    //    transport-less build → warn + skip the whole prime step (targets stay
-    //    admitted). Matches the crate's reticulum surface (compose/holonomic call
-    //    `reticulum_transport()` unconditionally — the edge dep always pins
-    //    `transport-reticulum`, so no server-side cfg gate is needed).
-    match edge.reticulum_transport() {
-        Some(transport) => {
-            for canonical in &admitted_targets {
-                match directory.list_transport_destinations_for(canonical).await {
-                    Ok(dests) => match resolve_reticulum_prime_binding(&dests) {
-                        Ok(Some((dest_hash, identity))) => {
-                            let before = transport.knows_peer(canonical).await;
-                            if let Err(e) =
-                                transport.prime_peer(canonical, dest_hash, identity).await
-                            {
-                                tracing::warn!(
-                                    canonical = %canonical,
-                                    error = %e,
-                                    "federation delivery: {canonical}: edge REFUSED the prime — \
-                                     the published identity does not reproduce its destination \
-                                     (peer_binding_prime_refused); it stays unrooted"
-                                );
-                                continue;
-                            }
-                            let after = transport.knows_peer(canonical).await;
-                            tracing::info!(
-                                canonical = %canonical,
-                                dest_hash = %hex::encode(dest_hash),
-                                knows_peer_before = before,
-                                knows_peer_after = after,
-                                "federation delivery: primed {canonical}"
-                            );
-                        }
-                        Ok(None) => tracing::warn!(
-                            canonical = %canonical,
-                            "federation delivery: {canonical}: no reticulum transport-tier binding \
-                             in directory — cannot prime (explicit-hash canonical stays unrooted; \
-                             publish it via the canonical address-update)"
-                        ),
-                        Err(e) => tracing::warn!(
-                            canonical = %canonical,
-                            error = %e,
-                            "federation delivery: {canonical}: reticulum transport binding failed \
-                             to decode — cannot prime, skipping this target"
-                        ),
-                    },
-                    Err(e) => tracing::warn!(
-                        canonical = %canonical,
-                        error = %e,
-                        "federation delivery: directory transport-destination lookup for \
-                         {canonical} failed — cannot prime, skipping this target"
-                    ),
-                }
-            }
-        }
-        None => tracing::warn!(
-            "federation delivery: embedded edge has no Reticulum transport — cannot prime the \
-             explicit-hash canonicals (they stay unrooted until announce-reachable)"
-        ),
-    }
-    if admitted_targets.is_empty() {
-        // The same class as "0 consent peers", one layer earlier: a node with no
-        // admitted canonical has nowhere to send even before consent is asked
-        // about, and every later stage reports a plausible-looking nothing.
-        tracing::warn!(
-            node_key_id = %node_key_id,
-            canonical_key_ids = ?canonical_key_ids,
-            dial_addrs = ?dial_addrs,
-            "federation delivery: NO canonical was admitted, so this node has no \
-             replication target at all. If canonical_key_ids is empty the baked \
-             canonical record was not read — the seed bundle is missing or this \
-             node booted without it. If it is NON-empty, the canonicals are known \
-             but none admitted: each is admitted by reading its key record back \
-             out of the directory, so the failure is admission (an unregistered or \
-             unverifiable canonical key), not transport. Fix that before reading \
-             anything downstream: rooting, consent and delivery will all report \
-             quiet, healthy-looking zeroes"
-        );
-    }
-    // THE FIRST-CONTACT CARRY (CIRISServer#632 / CIRISEdge#671): a canonical's own
-    // allegiance facts — its owner-binding and root acceptance(s) — are what
-    // this node's Rooted walk reads about it, and edge's send-set gate withholds
-    // them from any peer the canonical has not consented to (production's
-    // canonical consents to nobody). So this node carries them itself, over the
-    // canonical's read API, the moment the canonical is primed. Signed rows,
-    // admitted through persist's doors; standing, never authority.
-    crate::mesh_genesis::carry_allegiance_from_canonicals(engine, &admitted_targets).await;
-
-    Ok(admitted_targets)
+    todo!("0.6 rev1: prime_canonicals used a substrate API that is gone ([E0308] mismatched types: expected &[(String, TransportHint)], found &Vec<(String, Hint)>)")
 }
 
 /// Whether delivery is held at "waiting for claim".
@@ -1905,279 +1503,7 @@ pub async fn run_federation_delivery(
     cadence_seconds: Option<u64>,
     announce_logger: bool,
 ) -> Result<DeliveryController> {
-    let node_key_id = edge.signer_key_id().to_string();
-
-    // 2-3b. Prime the admitted canonical peers (read baked hints → ROOT each
-    //    canonical's transport binding — reachability only, NO consent). The
-    //    post-restart reprime re-drives exactly this (CIRISServer#288).
-    let admitted_targets = prime_canonicals(&engine, &edge, &node_key_id).await?;
-
-    // 4. Start (or receive — single composition, #312) the ONE ReplicationRuntime
-    //    over the shared transport. No seed set: a canonical enters the REPLICATION
-    //    topology only once an owner has authored a consent:replication grant to it
-    //    (POST /v1/federation/peering, post-claim); rooting above just makes it
-    //    dialable. The runtime's one hot path reads that CEG consent state back.
-    let runtime = crate::compose::start_replication_runtime(&engine, &edge, &node_key_id)
-        .await?
-    .context(
-        "federation delivery: the embedded Edge has no Reticulum transport — cannot deliver (boot \
-         the edge with disable_reticulum=false)",
-    )?;
-
-    // 5. Announce logger — RNS rooting visibility over the edge's event bus.
-    if announce_logger {
-        crate::compose::spawn_announce_logger(edge.events());
-        crate::compose::spawn_event_bus_logger(edge.events());
-        tracing::info!("federation delivery: announce logger subscribed to the edge event bus");
-    }
-
-    // 6. The reconcile loop — converge the live runtime to the corpus's
-    //    consent:replication topology on a cadence tick. Uses `reconcile_once`
-    //    directly (this controller has no ResolvedConfig watch; the cadence is the
-    //    fixed `cadence_seconds` param, defaulting to the compose default).
-    let cadence = Duration::from_secs(
-        cadence_seconds
-            .unwrap_or(DEFAULT_DELIVERY_CADENCE_SECS)
-            .max(1),
-    );
-    let (reconcile_shutdown, mut shutdown_rx) = watch::channel(false);
-    let reconcile_engine = Arc::clone(&engine);
-    let reconcile_runtime = Arc::clone(&runtime);
-    let reconcile_node_key = node_key_id.clone();
-    let reconcile_join = crate::workload::spawn_loop("federation_delivery", async move {
-        // Phased (see `loop_cadence`, CIRISServer#575).
-        let mut schedule = crate::loop_cadence::Cadence::new("federation_delivery", cadence);
-        tracing::info!(
-            cadence_secs = cadence.as_secs(),
-            phase_secs = schedule.phase().as_secs_f64(),
-            "federation-delivery reconcile loop started (consent:replication topology → set_peers)"
-        );
-        // The SET, not its size: this loop must make the same gain/loss
-        // decision the composed controller makes, because on an embedded agent
-        // it is the only one of the two that runs.
-        let mut last_logged: Option<crate::replication_reconcile::Reconciled> = None;
-        let mut rooting_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        // Decay a failing reconcile instead of re-running it at full cadence
-        // forever. Resets to the floor on the first success, so a peer that
-        // recovers is not still being punished for an earlier blip.
-        let mut backoff =
-            crate::backoff::Backoff::new(cadence, Duration::from_secs(MAX_RECONCILE_BACKOFF_SECS));
-        // The same nudge the composed controller waits on. Without this arm an
-        // embedded agent that authors a grant through the fold's author door
-        // converges the new peer only on the next cadence tick, so the kick that
-        // follows the grant has nobody new to round toward.
-        let reconcile_nudge = crate::replication_reconcile::nudge_handle();
-        loop {
-            tokio::select! {
-                _ = schedule.tick() => {}
-                _ = reconcile_nudge.notified() => {
-                    tracing::debug!(
-                        "federation-delivery reconcile woken by a nudge (a grant was just authored)"
-                    );
-                }
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        tracing::info!("federation-delivery reconcile loop shutting down");
-                        return;
-                    }
-                    continue;
-                }
-            }
-            match crate::replication_reconcile::reconcile_once(
-                &reconcile_engine,
-                &reconcile_node_key,
-                &reconcile_runtime,
-            )
-            .await
-            {
-                Ok(reconciled) => {
-                    backoff.succeed();
-                    // THIS LOOP KICKS TOO. An earlier revision left the kick to
-                    // `replication_reconcile::spawn` and said so in a comment —
-                    // but a bare embedded agent reaches delivery only through
-                    // `run_federation_delivery` and never runs compose's
-                    // controller at all, so on exactly the path that authors a
-                    // grant and then reconciles, nobody carried it and the new
-                    // peer waited a full cadence. `note_convergence` owns the
-                    // decision for both callers; kicks coalesce per coordinator
-                    // in edge's scheduler, so a node running both loops still
-                    // rounds once.
-                    let count = reconciled.count();
-                    // BEFORE THE HOUSEKEEPING PAUSE, because this is the only
-                    // place that kicks. The stall branch below sleeps a whole
-                    // cadence to leave the node scheduling headroom — correct in
-                    // itself, and it sat between `reconcile_once` adding a newly
-                    // granted peer and the kick that carries the grant to them.
-                    // So the immediate-delivery path degraded to the cadence
-                    // exactly on loaded hosts, where the cadence may be far
-                    // longer than 30s. Record the convergence and kick first;
-                    // the pause then costs only what it is meant to cost.
-                    if let Some((gained, lost)) =
-                        crate::replication_reconcile::note_convergence(&mut last_logged, reconciled)
-                    {
-                        if !gained.is_empty() {
-                            crate::receive_axis::spawn_pull_on_peers_gained(
-                                &reconcile_engine,
-                                &reconcile_runtime,
-                                &reconcile_node_key,
-                                &gained,
-                            );
-                        }
-                        if count == 0 {
-                            // ZERO IS NOT CONVERGENCE. This read "converged to 0
-                            // consent peers" at info, which is what a healthy
-                            // node says — while meaning that nothing this node
-                            // ever authors can sail, to anyone, for any reason.
-                            // It is the trace plane's empty transcript.
-                            tracing::warn!(
-                                consent_peers = 0,
-                                "federation delivery has NO consent peers — nothing \
-                                 will replicate off this node, and no error will be \
-                                 raised because there is nobody to fail to reach. \
-                                 Rooting is not enough: a canonical becomes a \
-                                 REPLICATION peer only once an owner authors a \
-                                 `consent:replication` grant to it (POST \
-                                 /v1/federation/peering, after the claim). If a \
-                                 grant does exist, it is not being read back as \
-                                 live — check it is not withdrawn, that its \
-                                 audience covers the peer, and that the peer key \
-                                 in the grant is the peer's NODE key: a grant \
-                                 naming a PERSON is not routable, because a \
-                                 person's fed-ID carries no transport binding"
-                            );
-                        } else {
-                            tracing::info!(
-                                consent_peers = count,
-                                gained = ?gained,
-                                lost = ?lost,
-                                "federation delivery converged to {count} consent peers",
-                            );
-                        }
-                    }
-                    // ROOTING, per consent peer, on BOTH nodes — the ladder's
-                    // `arrive` diagnosis needs the canonical's view of the agent
-                    // as much as the agent's view of the canonical, and only
-                    // the agent prints a delivery status. Logged on CHANGE so a
-                    // stalled root is one line, not one per tick.
-                    if let Ok(peers) = crate::peer::replication_peers_from_consent(
-                        &reconcile_engine,
-                        &reconcile_node_key,
-                    )
-                    .await
-                    {
-                        let dir = reconcile_engine.federation_directory();
-                        for peer in peers {
-                            let report = rooting_report(&*dir, &peer).await;
-                            let verdict = report["verdict"].as_str().unwrap_or("?").to_owned();
-                            let key = format!(
-                                "{peer}:{verdict}:{}",
-                                report["kind"].as_str().unwrap_or("")
-                            );
-                            if rooting_seen.insert(key) {
-                                if verdict == "confirmed" {
-                                    tracing::info!(peer = %peer, "rooting verdict: CONFIRMED — this node roots the peer through the pinned anchor");
-                                } else {
-                                    // NOT the standing that gates the attributed
-                                    // planes. This is the key-registration chain
-                                    // to a pinned accord-holder anchor (AV-42); an
-                                    // owner-claimed node registers its own key, so
-                                    // it is advisory here by design. What gates
-                                    // Attestation/Community toward a peer is the
-                                    // mutual-root walk through the owner-bindings
-                                    // (CIRISEdge#659), and edge logs its own
-                                    // "Attributed but not Rooted" line whenever
-                                    // that withholds (2026-10-28: this line
-                                    // claimed a withholding that never happened).
-                                    tracing::info!(
-                                        peer = %peer,
-                                        verdict = %verdict,
-                                        report = %report,
-                                        "key-registration rooting: the peer's key does not chain to a pinned accord-holder anchor (advisory — expected for an owner-claimed node). Attributed planes are gated separately by the owner-binding mutual-root walk; edge logs 'Attributed but not Rooted' if that withholds"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    // SELF-PROTECTION, not shedding. Reconcile is this node's own
-                    // optional housekeeping; the accept loop and the read API are
-                    // not. #501 was a node that measured its own CPU stall, raised
-                    // the warning correctly, and kept doing background work at full
-                    // cadence until HTTP became unschedulable. When the node is
-                    // starving it now does less of what only it cares about.
-                    //
-                    // Deliberately NOT a load-shed declaration: this changes only
-                    // our own pacing, is invisible to peers, and asserts nothing on
-                    // anyone's behalf. Refusing a peer's work is an attributed act.
-                    if crate::degradation::under_resource_stall() {
-                        tracing::debug!(
-                            "federation-delivery: resource stall — pausing one reconcile cadence \
-                             to leave scheduling headroom"
-                        );
-                        tokio::select! {
-                            () = tokio::time::sleep(cadence) => {}
-                            changed = shutdown_rx.changed() => {
-                                if changed.is_err() || *shutdown_rx.borrow() {
-                                    return;
-                                }
-                            }
-                        }
-                        // RESET, or the pause buys nothing (Codex, PR #502). The
-                        // schedule's next deadline elapses DURING the sleep, so the
-                        // following `tick()` is already ready and fires at once —
-                        // the stall branch would shift a reconcile by a couple of
-                        // seconds rather than omitting one, on exactly the hosts
-                        // with no headroom to spare. `reset` puts the next deadline
-                        // a full cadence from now, so a stalled node genuinely
-                        // halves its reconcile rate.
-                        schedule.reset();
-                    }
-                }
-                Err(e) => {
-                    let wait = backoff.fail();
-                    tracing::warn!(
-                        error = %e,
-                        consecutive_failures = backoff.consecutive_failures(),
-                        backoff_secs = wait.as_secs(),
-                        at_ceiling = backoff.at_ceiling(),
-                        "federation-delivery reconcile tick failed — backing off. This \
-                         tick reads the consent topology back out of the CEG and \
-                         applies it to the live runtime, so a persistent failure \
-                         here freezes the peer set at whatever it last was: rows \
-                         keep being authored and none of the topology changes take. \
-                         A directory error points at the substrate; a runtime error \
-                         points at the transport (an edge booted with \
-                         disable_reticulum, or a dead link)"
-                    );
-                    // Stay interruptible while waiting: a node shutting down must
-                    // not have to sit through a ceiling-length backoff first.
-                    tokio::select! {
-                        () = tokio::time::sleep(wait) => {}
-                        changed = shutdown_rx.changed() => {
-                            if changed.is_err() || *shutdown_rx.borrow() {
-                                tracing::info!(
-                                    "federation-delivery reconcile loop shutting down (during backoff)"
-                                );
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    tracing::info!(
-        canonical_targets = admitted_targets.len(),
-        "federation delivery controller started (embedded edge now drives replication + rooting to \
-         the canonical mesh)"
-    );
-
-    Ok(DeliveryController {
-        runtime,
-        canonical_targets: admitted_targets,
-        reconcile_shutdown,
-        _reconcile_join: reconcile_join,
-    })
+    todo!("0.6 rev1: run_federation_delivery used a substrate API that is gone ([E0599] no method named signer_key_id found for struct Arc<edge::Edge> in the current scope: method not found in Arc<edge::Edge>)")
 }
 
 /// The distinct canonical `key_id`s carried by the `(key_id, TransportHint)` pairs
@@ -2185,7 +1511,7 @@ pub async fn run_federation_delivery(
 /// is preserved by first appearance; duplicates (a canonical with multiple hints)
 /// collapse to one. Pure so it is unit-testable without an engine.
 pub(crate) fn distinct_canonical_key_ids(
-    hints: &[(String, ciris_persist::federation::types::TransportHint)],
+    hints: &[(String, crate::gone::persist::federation::types::TransportHint)],
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (key_id, _hint) in hints {
@@ -2218,7 +1544,7 @@ pub(crate) fn distinct_canonical_key_ids(
 /// without a live directory or transport (the actual `prime_peer`
 /// needs a live edge — covered by the native harness, whose canonical prime every topology rides).
 pub(crate) fn resolve_reticulum_prime_binding(
-    dests: &[ciris_persist::federation::TransportDestination],
+    dests: &[crate::gone::persist::federation::TransportDestination],
 ) -> Result<Option<([u8; 16], [u8; 64])>> {
     use base64::Engine as _;
 
@@ -2282,7 +1608,7 @@ pub(crate) fn resolve_reticulum_prime_binding(
 /// Never heals — `node_key::heal_owner_key_record` does, from the owner's pen.
 #[cfg(feature = "python")]
 async fn owner_key_record_state(engine: &Engine, node_key_id: &str) -> String {
-    use ciris_persist::federation::admission::{owner_of, verify_envelope_binds_subject};
+    use crate::gone::persist::federation::admission::{owner_of, verify_envelope_binds_subject};
     let dir = engine.federation_directory();
     let owner = match owner_of(dir.as_ref(), node_key_id).await {
         Ok(Some(o)) => o,
@@ -2305,7 +1631,7 @@ async fn owner_key_record_state(engine: &Engine, node_key_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ciris_persist::federation::types::TransportHint;
+    use crate::gone::persist::federation::types::TransportHint;
 
     fn hint(dest: &str, kind: &str) -> TransportHint {
         TransportHint {
@@ -2333,7 +1659,7 @@ mod tests {
 
     #[test]
     fn build_replication_peers_wires_every_plane_per_target() {
-        use ciris_edge::replication::EnvelopeKind;
+        use crate::gone::edge::replication::EnvelopeKind;
         // The delivery controller hands the admitted canonical targets to the SAME
         // peer-assembly the compose boot path uses. Asserted as an exact ORDERED
         // list rather than a count: a count passes when a plane is swapped for
@@ -2400,7 +1726,7 @@ mod tests {
     /// gate compares two independent statements rather than one copied twice.
     #[test]
     fn every_envelope_kind_is_routed_or_excluded_by_name() {
-        use ciris_edge::replication::EnvelopeKind;
+        use crate::gone::edge::replication::EnvelopeKind;
         use std::collections::BTreeSet;
 
         let excluded: BTreeSet<EnvelopeKind> = crate::compose::NOT_REPLICATED_KINDS
@@ -2466,7 +1792,7 @@ mod tests {
     // ---- resolve_reticulum_prime_binding ----
 
     use base64::Engine as _;
-    use ciris_persist::federation::TransportDestination;
+    use crate::gone::persist::federation::TransportDestination;
 
     /// A `TransportDestination` fixture. `dest`/`ed_b64` are the raw address +
     /// transport-Ed25519 (already encoded as the store carries them).
@@ -2488,7 +1814,7 @@ mod tests {
             last_seen_at: None,
             transport_ed25519_pubkey_base64: ed_b64.map(str::to_string),
             transport_x25519_pubkey_base64: x_b64.map(str::to_string),
-            binding_provenance: ciris_persist::federation::self_at_login::BindingProvenance::Rooted,
+            binding_provenance: crate::gone::persist::federation::self_at_login::BindingProvenance::Rooted,
             epoch: 0,
             retired_at: None,
         }

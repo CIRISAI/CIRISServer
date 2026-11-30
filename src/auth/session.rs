@@ -27,8 +27,8 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::prelude::Engine;
-use ciris_persist::wa_cert::WaRole;
+use crate::gone::persist::prelude::Engine;
+use crate::gone::persist::wa_cert::WaRole;
 use serde::{Deserialize, Serialize};
 
 use super::refusal::refuse;
@@ -1128,7 +1128,7 @@ pub async fn owner_record(
     else {
         return Ok(None);
     };
-    let owner_key_id = ciris_persist::federation::admission::owner_of(
+    let owner_key_id = crate::gone::persist::federation::admission::owner_of(
         engine.federation_directory().as_ref(),
         node_key_id,
     )

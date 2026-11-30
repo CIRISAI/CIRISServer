@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{MatchedPath, Request};
 use axum::middleware::Next;
 use axum::response::Response;
-use ciris_persist::observe::{caller_scope, current_caller, Caller, MAX_CALLER_LABELS};
+use crate::gone::persist::observe::{caller_scope, current_caller, Caller, MAX_CALLER_LABELS};
 
 /// The persist caller-label cap at which the server interns its fine labels.
 pub const FINE_LABELS_FROM_CAP: usize = 64;
@@ -475,13 +475,13 @@ mod tests {
     #[test]
     fn every_label_fits_persists_grammar() {
         for (_, g) in ROUTE_GROUPS {
-            ciris_persist::observe::validate_caller_label(g).expect(g);
+            crate::gone::persist::observe::validate_caller_label(g).expect(g);
         }
-        ciris_persist::observe::validate_caller_label(OTHER_GROUP).unwrap();
-        ciris_persist::observe::validate_caller_label(COARSE_LABEL).unwrap();
+        crate::gone::persist::observe::validate_caller_label(OTHER_GROUP).unwrap();
+        crate::gone::persist::observe::validate_caller_label(COARSE_LABEL).unwrap();
         for name in crate::loop_cadence::LOOPS {
             let l = loop_label(name);
-            ciris_persist::observe::validate_caller_label(&l).expect(&l);
+            crate::gone::persist::observe::validate_caller_label(&l).expect(&l);
         }
         let groups: std::collections::BTreeSet<_> = ROUTE_GROUPS.iter().map(|(_, g)| *g).collect();
         assert!(groups.len() < 12, "the group budget: {groups:?}");

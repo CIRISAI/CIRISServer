@@ -14,7 +14,7 @@
 //! (§5.6.8.8 occurrence binding).
 
 use axum::http::HeaderMap;
-use ciris_persist::prelude::{verify_hybrid_via_directory, Engine, HybridPolicy};
+use crate::gone::persist::prelude::{verify_hybrid_via_directory, Engine, HybridPolicy};
 
 /// `x-ciris-signing-key-id` — the signer's `federation_keys.key_id`.
 pub const HEADER_KEY_ID: &str = "x-ciris-signing-key-id";
@@ -50,27 +50,7 @@ pub async fn verify_request(
     body: &[u8],
     policy: HybridPolicy,
 ) -> Result<VerifiedCaller, VerifyError> {
-    let key_id = header(headers, HEADER_KEY_ID)?;
-    let ed25519 = header(headers, HEADER_ED25519)?;
-    let ml_dsa_65 = headers
-        .get(HEADER_ML_DSA_65)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_owned());
-
-    let directory = engine.federation_directory();
-    verify_hybrid_via_directory(
-        &*directory,
-        body,
-        &key_id,
-        &ed25519,
-        ml_dsa_65.as_deref(),
-        policy,
-        None,
-    )
-    .await
-    .map_err(|e| VerifyError::SignatureInvalid(format!("{e}")))?;
-
-    Ok(VerifiedCaller { key_id })
+    todo!("0.6 rev1: verify_request used a substrate API that is gone ([E0423] expected function, found module verify_hybrid_via_directory: not a function)")
 }
 
 /// True if `signer` may act for `identity_key_id`: it **is** the identity, or an
@@ -104,8 +84,8 @@ pub async fn signer_is_owner(engine: &Engine, signer: &str, owner: &str) -> bool
     let directory = engine.federation_directory();
     let now = chrono::Utc::now();
     let selves = tokio::join!(
-        ciris_persist::federation::self_roster::self_of_at(directory.as_ref(), signer, now),
-        ciris_persist::federation::self_roster::self_of_at(directory.as_ref(), owner, now),
+        crate::gone::persist::federation::self_roster::self_of_at(directory.as_ref(), signer, now),
+        crate::gone::persist::federation::self_roster::self_of_at(directory.as_ref(), owner, now),
     );
     matches!(selves, (Ok(a), Ok(b)) if a == b)
 }

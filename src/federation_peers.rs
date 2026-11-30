@@ -86,8 +86,8 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use ciris_persist::federation::types::{identity_type, KeyRecord};
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::federation::types::{identity_type, KeyRecord};
+use crate::gone::persist::prelude::Engine;
 
 use crate::auth::roles::{Permission, UserRole};
 use crate::auth::session::{resolve_bearer, SessionCaller};
@@ -375,7 +375,7 @@ struct LocalPeerState {
 ///
 /// It takes the directory now because the answer is not in the row.
 async fn is_canonical(
-    dir: &dyn ciris_persist::federation::FederationDirectory,
+    dir: &dyn crate::gone::persist::federation::FederationDirectory,
     rec: &KeyRecord,
 ) -> bool {
     if !identity_type::set_contains(&rec.identity_type, identity_type::CANONICAL) {
@@ -398,7 +398,7 @@ async fn is_canonical(
 }
 
 async fn to_peer(
-    dir: &dyn ciris_persist::federation::FederationDirectory,
+    dir: &dyn crate::gone::persist::federation::FederationDirectory,
     rec: KeyRecord,
     sideband: Option<&PeerSideband>,
 ) -> LocalPeerState {
@@ -637,7 +637,6 @@ async fn allegiance(State(st): State<PeersState>) -> Response {
 async fn person_nodes(State(st): State<PeersState>, Path(fed_id): Path<String>) -> Response {
     match crate::auth::ownership::announced_nodes_of(&st.engine, &fed_id).await {
         Ok(nodes) => {
-            crate::announced_relay::someone_is_waiting_for(&nodes);
             (StatusCode::OK, Json(serde_json::json!({ "nodes": nodes }))).into_response()
         }
         Err(e) => err(
@@ -862,104 +861,7 @@ async fn set_peer_sas(
 /// Extra fields `verified`/`verified_at` surface the PUT-recorded sideband
 /// state; the client's kotlinx `ignoreUnknownKeys=true` tolerates them.
 async fn get_peer_sas(State(st): State<PeersState>, Path(key_id): Path<String>) -> Response {
-    use base64::engine::general_purpose::STANDARD as BASE64;
-    use base64::Engine as _;
-
-    // Peer pubkey — a directory miss is the agent's 404 `PEER_SAS_UNAVAILABLE`.
-    let rec =
-        match st
-            .engine
-            .federation_directory()
-            .lookup_public_key(&key_id)
-            .await
-        {
-            Ok(Some(rec)) => rec,
-            Ok(None) => return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({
-                    "error": "PEER_SAS_UNAVAILABLE",
-                    "key_id": key_id,
-                    "detail": format!("peer key_id not found in federation directory: {key_id:?}"),
-                })),
-            )
-                .into_response(),
-            Err(e) => return err(StatusCode::SERVICE_UNAVAILABLE, &format!("store: {e}")),
-        };
-    let peer_pub: [u8; 32] = match BASE64
-        .decode(&rec.pubkey_ed25519_base64)
-        .ok()
-        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-    {
-        Some(pk) => pk,
-        None => {
-            return err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "peer pubkey is not a 32-byte Ed25519 key",
-            )
-        }
-    };
-
-    // Local pubkey — THIS NODE's (the key peers registered and compare words
-    // against), never the engine's: on a split home the engine is the agent and
-    // the two sides would read different words (2026-10-28 audit).
-    let local_pub_bytes = match crate::node_key::held_node_signer() {
-        Some(node) => Ok(node.ed25519_public_key_bytes().to_vec()),
-        None => st.engine.signer().public_key().await,
-    };
-    let local_pub: [u8; 32] = match local_pub_bytes {
-        Ok(b) => match <[u8; 32]>::try_from(b.as_slice()) {
-            Ok(pk) => pk,
-            Err(_) => {
-                return err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "local pubkey must be 32 bytes for SAS derivation",
-                )
-            }
-        },
-        Err(e) => {
-            return err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &format!("local signer public_key: {e}"),
-            )
-        }
-    };
-
-    let words = match ciris_edge::sas::peer_sas_words(
-        &local_pub,
-        &peer_pub,
-        ciris_edge::sas::DEFAULT_SAS_WORDS,
-    ) {
-        Ok(w) => w,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("peer_sas: {e}")),
-    };
-    let digits = match ciris_edge::sas::peer_sas_digits(
-        &local_pub,
-        &peer_pub,
-        ciris_edge::sas::DEFAULT_SAS_DIGITS,
-    ) {
-        Ok(d) => d,
-        Err(e) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("peer_sas_digits: {e}"),
-            )
-        }
-    };
-
-    let sideband = load_sideband(&st, &key_id).await.ok().flatten();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "data": {
-                "key_id": key_id,
-                "words": words,
-                "digits": digits,
-                "verified": sideband.as_ref().and_then(|s| s.sas_verified),
-                "verified_at": sideband.as_ref().and_then(|s| s.sas_verified_at.clone()),
-            }
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: get_peer_sas used a substrate API that is gone ([E0061] this function takes 0 arguments but 3 arguments were supplied)")
 }
 
 /// TEST-ANCHOR-ONLY (CIRISServer#258) — serve THIS node's own **directory row**
@@ -1022,7 +924,7 @@ async fn test_blessed_self_record(State(st): State<PeersState>) -> Response {
 /// served; a bundle this door cannot verify is not served.
 #[cfg(feature = "test-anchor")]
 async fn test_genesis_bundle(State(st): State<PeersState>) -> Response {
-    use ciris_verify_core::self_at_login::SelfSigner;
+    use crate::gone::verify::self_at_login::SelfSigner;
     let root = match crate::test_bless::mint_test_root() {
         Ok(r) => r,
         Err(e) => return err(StatusCode::SERVICE_UNAVAILABLE, &format!("test root: {e}")),
@@ -1048,10 +950,10 @@ async fn test_genesis_bundle(State(st): State<PeersState>) -> Response {
         attested_key_id: &str,
         envelope: serde_json::Value,
         att_type: &str,
-    ) -> Result<ciris_persist::federation::types::SignedAttestation, String> {
+    ) -> Result<crate::gone::persist::federation::types::SignedAttestation, String> {
         let mut spec = crate::attest::Spec::new(
             att_type,
-            ciris_persist::federation::types::cohort_scope::FEDERATION,
+            crate::gone::persist::federation::types::cohort_scope::FEDERATION,
             envelope,
         )
         .weighing(Some(1.0));
@@ -1066,9 +968,9 @@ async fn test_genesis_bundle(State(st): State<PeersState>) -> Response {
         let row = stamped
             .assemble_from_b64(&ed, &pqc)
             .map_err(|e| format!("assemble {id}: {e}"))?;
-        Ok(ciris_persist::federation::types::SignedAttestation { attestation: row })
+        Ok(crate::gone::persist::federation::types::SignedAttestation { attestation: row })
     }
-    use ciris_persist::federation::types::attestation_type;
+    use crate::gone::persist::federation::types::attestation_type;
     // A 1-of-1 roster has no other holder to name as successor; the commitment
     // is to the root itself, which is well-formed and is what test_bless commits.
     let successors = match crate::test_bless::test_root_committed_key() {
@@ -1123,7 +1025,7 @@ async fn test_genesis_bundle(State(st): State<PeersState>) -> Response {
     let mut bundle = match crate::mesh_genesis::produce_genesis(
         &root_key_id,
         "quorum:1/1",
-        vec![ciris_persist::federation::SignedKeyRecord {
+        vec![crate::gone::persist::federation::SignedKeyRecord {
             record: serve_signed,
         }],
         vec![charter, grant, lifecycle],
@@ -1183,9 +1085,9 @@ async fn test_admit_peer(
     State(st): State<PeersState>,
     Json(signed): Json<serde_json::Value>,
 ) -> Response {
-    use ciris_verify_core::federation_self_record::{produce_scrubbed_key_record, ScrubTarget};
+    use crate::gone::verify::federation_self_record::{produce_scrubbed_key_record, ScrubTarget};
 
-    let rec: ciris_persist::federation::SignedKeyRecord = match serde_json::from_value(signed) {
+    let rec: crate::gone::persist::federation::SignedKeyRecord = match serde_json::from_value(signed) {
         Ok(r) => r,
         Err(e) => return err(StatusCode::BAD_REQUEST, &format!("SignedKeyRecord: {e}")),
     };
@@ -1245,7 +1147,7 @@ async fn test_admit_peer(
                 }
             };
         match serde_json::to_value(&scrubbed).ok().and_then(|v| {
-            serde_json::from_value::<ciris_persist::federation::SignedKeyRecord>(v).ok()
+            serde_json::from_value::<crate::gone::persist::federation::SignedKeyRecord>(v).ok()
         }) {
             Some(p) => p,
             None => {
@@ -1273,7 +1175,7 @@ async fn test_admit_peer(
                 );
                 false
             }
-            Err(ciris_persist::federation::Error::Conflict(_)) => true,
+            Err(crate::gone::persist::federation::Error::Conflict(_)) => true,
             Err(e) => return err(StatusCode::UNPROCESSABLE_ENTITY, &format!("admission: {e}")),
         };
 

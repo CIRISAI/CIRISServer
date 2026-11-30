@@ -48,10 +48,10 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use ciris_edge::files::{self, FileStreamWrite};
-use ciris_edge::scope_room::ScopeRoom;
-use ciris_persist::federation::{Attestation, BlobError};
-use ciris_persist::prelude::Engine;
+use crate::gone::edge::files::{self, FileStreamWrite};
+use crate::gone::edge::scope_room::ScopeRoom;
+use crate::gone::persist::federation::{Attestation, BlobError};
+use crate::gone::persist::prelude::Engine;
 
 /// What a note IS on the wire: a text file in the self room. One constant, so
 /// the writer and the reader cannot disagree about which files are notes.
@@ -81,7 +81,7 @@ mod streaming;
 /// (CIRISEdge#737 / #744) removed the reason: there is now a way back for
 /// every size the way in accepts.
 pub const WHOLE_READ_CAP: usize =
-    ciris_persist::federation::chunk_dag_cascade::DAG_WHOLE_READ_CAP_BYTES as usize;
+    crate::gone::persist::federation::chunk_dag_cascade::DAG_WHOLE_READ_CAP_BYTES as usize;
 
 /// The request-body ceiling for the JSON upload form: the cap, as base64 (the
 /// JSON form inflates by 4/3), plus 1 MiB for the form's other members. The
@@ -289,49 +289,8 @@ pub struct DriveEntry {
     /// `null` on a withdrawn row, or when the roster could not be read.
     /// `GET /v1/files/{id}/custody` is the full answer.
     pub custody: Option<crate::file_custody::CompactCustody>,
-    /// **What the room decided about this file** (CC 4.5.5;
-    /// [`crate::room_moderation`]): present once a holder of a community
-    /// room's `moderate` duty flagged it. While `withheld`, the bytes refuse
-    /// `drive.withheld_by_moderation` until the viewer reveals it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub moderation: Option<crate::room_moderation::ModerationView>,
-    /// **What the room did to this file's bytes** (CC 4.5.3;
-    /// [`crate::room_takedown`]): present once a moderator took them down.
-    /// While `withheld`, `bytes` is `taken_down` and nothing reveals them.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub takedown: Option<crate::room_takedown::TakedownView>,
 }
 
-/// The room's moderation decision about `attestation_id`, for `viewer`. Only a
-/// community room has moderators; every other room answers `None`.
-async fn moderation_of(
-    st: &DriveState,
-    duties: &mut crate::room_moderation::DutyCache,
-    room: &ScopeRoom,
-    attestation_id: &str,
-    author: &str,
-    viewer: &str,
-) -> Result<Option<crate::room_moderation::ModerationView>, Response> {
-    if room.row_scope_token() != ciris_persist::federation::types::cohort_scope::COMMUNITY {
-        return Ok(None);
-    }
-    crate::room_moderation::view_of(
-        &st.engine,
-        duties,
-        room.content_group_id(),
-        attestation_id,
-        author,
-        viewer,
-    )
-    .await
-    .map_err(|e| {
-        refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "drive.listing_failed",
-            format!("read the room's moderation of {attestation_id}: {e}"),
-        )
-    })
-}
 
 #[derive(Debug, Deserialize)]
 pub struct DriveQuery {
@@ -374,11 +333,11 @@ fn truthy(v: Option<&str>) -> bool {
 #[derive(Clone)]
 pub struct DriveState {
     pub engine: Arc<Engine>,
-    pub node_signer: Arc<ciris_edge::identity::LocalSigner>,
+    pub node_signer: Arc<crate::gone::edge::identity::LocalSigner>,
     pub user_seed_dir: std::path::PathBuf,
     /// The scope-address plane, so a write can SAY when the room it is sealing
     /// into has no derived destination. See `addressed_or_warn`.
-    pub scope_lifecycle: Option<Arc<ciris_edge::scope_lifecycle::ScopeLifecycle>>,
+    pub scope_lifecycle: Option<Arc<crate::gone::edge::scope_lifecycle::ScopeLifecycle>>,
 }
 
 /// `{error, reason_id, detail}` — the refusal shape every route here answers
@@ -473,23 +432,7 @@ async fn notes_author(
 #[allow(clippy::result_large_err)] // the Err IS an axum Response; boxing it would
                                    // only move the allocation and make every call site unwrap a Box to return it.
 fn room_for(cohort: Cohort, room_id: Option<&str>, owner: &str) -> Result<ScopeRoom, Response> {
-    match cohort {
-        Cohort::SelfCollective => Ok(ciris_edge::self_room::room(owner)),
-        Cohort::Family => room_id.map(ScopeRoom::family).ok_or_else(|| {
-            refuse(
-                StatusCode::BAD_REQUEST,
-                "drive.family_id_required",
-                "A family file needs to name its family. There is no default family.".into(),
-            )
-        }),
-        Cohort::Community => room_id.map(ScopeRoom::community).ok_or_else(|| {
-            refuse(
-                StatusCode::BAD_REQUEST,
-                "drive.community_id_required",
-                "A community file needs to name its room.".into(),
-            )
-        }),
-    }
+    todo!("0.6 rev1: room_for used a substrate API that is gone ([E0061] this function takes 0 arguments but 1 argument was supplied)")
 }
 
 /// The room a per-file route's query names, membership-checked. Named, not
@@ -529,23 +472,17 @@ async fn room_from_query(
 /// self-file ladder was green over this same code. One cohort exercised the
 /// widening and the other did not.
 fn readable_id(published: &files::PublishedFile) -> &str {
-    placed_or(&published.shared, &published.row.attestation_id)
+    todo!("0.6 rev1: readable_id used a substrate API that is gone ([E0609] no field shared on type &PublishedFile: unknown field)")
 }
 
 /// [`readable_id`] for any crossing: the placed row's id, or — when the
 /// crossing parked awaiting its actor — the authored row, the only row there
 /// is. `crossed: false` already tells the caller it reached nobody.
 fn placed_or<'a>(
-    shared: &'a ciris_edge::replication::attestation_bind::Shared,
+    shared: &'a crate::gone::edge::replication::attestation_bind::Shared,
     authored: &'a str,
 ) -> &'a str {
-    use ciris_edge::replication::attestation_bind::Shared;
-    match shared {
-        Shared::Placed { attestation_id } | Shared::AlreadyThere { attestation_id } => {
-            attestation_id
-        }
-        Shared::AwaitingActor { .. } => authored,
-    }
+    todo!("0.6 rev1: placed_or used a substrate API that is gone ([E0223] ambiguous associated type)")
 }
 
 /// **Does this owner belong to the cohort they named?** (Codex, CIRISServer#628)
@@ -572,38 +509,7 @@ async fn require_cohort_member(
     cohort: Cohort,
     room: &ScopeRoom,
 ) -> Result<(), Response> {
-    let scope_token = match cohort {
-        Cohort::SelfCollective => return Ok(()),
-        Cohort::Family => ciris_persist::federation::types::cohort_scope::FAMILY,
-        Cohort::Community => ciris_persist::federation::types::cohort_scope::COMMUNITY,
-    };
-    let group = room.content_group_id();
-    let admission =
-        match ciris_persist::scope::build_caller_admission(&st.engine, &owner.to_owned()).await {
-            Ok(a) => a,
-            Err(e) => {
-                return Err(refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "drive.store_unavailable",
-                    format!("build_caller_admission: {e:#}"),
-                ))
-            }
-        };
-    let scope = ciris_persist::prelude::CallerScope::Authenticated { admission };
-    // persist v47 (#893/#897): membership is the ROW's room against the caller's
-    // rooms — `cohort_target`; `target` is only read on the self arm.
-    if scope.admits(scope_token, owner, Some(group), None) {
-        return Ok(());
-    }
-    Err(refuse(
-        StatusCode::FORBIDDEN,
-        "drive.not_a_member",
-        format!(
-            "this identity is not a member of {scope_token} {group:?} — owning the node that \
-             relays a cohort's rows is not membership in it, and the listing would disclose \
-             its filenames, authors and timestamps"
-        ),
-    ))
+    todo!("0.6 rev1: require_cohort_member used a substrate API that is gone ([E0599] no method named content_group_id found for reference &ScopeRoom in the current scope: method not found in &ScopeRoom)")
 }
 
 /// **Is this room actually addressable?** (Codex, CIRISServer#628)
@@ -623,27 +529,7 @@ async fn require_cohort_member(
 /// WARNed with the room named. The repair belongs with whoever owns the
 /// group registry; tracked on CIRISServer#622.
 fn addressed_or_warn(st: &DriveState, room: &ScopeRoom, cohort: Cohort) -> bool {
-    if matches!(cohort, Cohort::SelfCollective) {
-        // The self room's driver installs its own addresses each tick.
-        return true;
-    }
-    let Some(life) = st.scope_lifecycle.as_ref() else {
-        return false;
-    };
-    let installed = life
-        .table()
-        .live_epochs(&room.scope(), &room.table_group_id())
-        .is_some();
-    if !installed {
-        tracing::warn!(
-            room = %room,
-            "drive: this room has NO derived destination in the scope-address table, so the \
-             file's bytes cannot be fetched by anyone even though the row crosses. The room \
-             is addressed when it is keyed (the chat flow does it); a community reached \
-             without that, or after a restart, seals bytes nobody can pull"
-        );
-    }
-    installed
+    todo!("0.6 rev1: addressed_or_warn used a substrate API that is gone ([E0599] no method named table found for reference &Arc<ScopeLifecycle> in the current scope: method not found in &Arc<ScopeLifecycle>)")
 }
 
 /// Every room this identity can reach: their own devices, plus each family and
@@ -658,33 +544,11 @@ async fn everything_reachable(
     st: &DriveState,
     owner: &str,
 ) -> Result<Vec<(Cohort, ScopeRoom)>, Response> {
-    let mut out = vec![(Cohort::SelfCollective, ciris_edge::self_room::room(owner))];
-    let admission =
-        match ciris_persist::scope::build_caller_admission(&st.engine, &owner.to_owned()).await {
-            Ok(a) => a,
-            Err(e) => {
-                return Err(refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "drive.store_unavailable",
-                    format!("build_caller_admission: {e:#}"),
-                ))
-            }
-        };
-    for fam in &admission.family_key_ids {
-        out.push((Cohort::Family, ScopeRoom::family(fam.as_str())));
-    }
-    for com in &admission.community_key_ids {
-        out.push((Cohort::Community, ScopeRoom::community(com.as_str())));
-    }
-    Ok(out)
+    todo!("0.6 rev1: everything_reachable used a substrate API that is gone ([E0061] this function takes 0 arguments but 1 argument was supplied)")
 }
 
-fn store(engine: &Arc<Engine>) -> ciris_edge::group_content::PersistGroupContentStore {
-    // Sealed as the NODE on a split home (`node_key::node_engine`).
-    ciris_edge::group_content::PersistGroupContentStore::new(
-        crate::node_key::node_engine(engine),
-        engine.federation_directory(),
-    )
+fn store(engine: &Arc<Engine>) -> crate::gone::edge::group_content::PersistGroupContentStore {
+    todo!("0.6 rev1: store used a substrate API that is gone ([E0599] no associated function or constant named new found for struct PersistGroupContentStore in the current scope: associated function or )")
 }
 
 /// What a file IS — its name and media type — as this read can say
@@ -707,46 +571,13 @@ struct Described {
 /// onto another row at that door — and returns no bytes. It still reads the
 /// blob to authenticate it, so a file whose bytes are not here lists `sealed`.
 async fn describe(st: &DriveState, file: &files::FileRow, viewer: &str) -> Described {
-    use ciris_edge::files::Descriptor;
-    let content = store(&st.engine);
-    let d = file
-        .describe(&content, viewer)
-        .await
-        .unwrap_or(Descriptor::Sealed);
-    match d {
-        Descriptor::Clear { format, name, .. } => Described {
-            filename: name,
-            media_type: Some(format),
-            how: "clear",
-        },
-        Descriptor::Opened { format, name, .. } => Described {
-            filename: name,
-            media_type: Some(format),
-            how: "opened",
-        },
-        Descriptor::Sealed => Described {
-            filename: None,
-            media_type: None,
-            how: "sealed",
-        },
-    }
+    todo!("0.6 rev1: describe used a substrate API that is gone ([E0599] no method named describe found for reference &FileRow in the current scope: method not found in &FileRow)")
 }
 
 /// [`describe`] as this node's content occurrence, for a path that has not
 /// resolved the viewer. No viewer key ⇒ the row's clear members only.
 async fn describe_here(st: &DriveState, file: &files::FileRow) -> Described {
-    match viewer_key(st).await {
-        Ok(v) => describe(st, file, &v).await,
-        Err(_) => Described {
-            filename: file.filename.clone(),
-            media_type: file.media_type.clone(),
-            how: if file.pointer.sealed_descriptor.is_some() {
-                "sealed"
-            } else {
-                "clear"
-            },
-        },
-    }
+    todo!("0.6 rev1: describe_here used a substrate API that is gone ([E0609] no field filename on type &FileRow: unknown field)")
 }
 
 /// **The key every file is opened AS** — the one this node's content-KEM
@@ -1158,44 +989,7 @@ fn write_gate(media_type: &str, head: &[u8], filename: Option<&str>) -> Result<G
     })
 }
 
-/// THE IMAGE INGEST (CIRISServer#614, Eric 2026-11-18): an image written into
-/// a SHARED room (family or community, so chat) is canonicalised here, at the
-/// sender's node, before it is hashed and sealed. Upright, re-encoded, no
-/// EXIF, GPS, XMP or ICC (`media_render::canonicalize`; CC 3.3.13 "sender
-/// canonicalises before hashing"). A photo's location never leaves the phone.
-/// A `self` file keeps its original bytes: it goes only to the owner's own
-/// devices, and a backup should be the photo as taken.
-fn canonicalizes(cohort: Cohort, essence: &str) -> Option<crate::media_render::Kind> {
-    if cohort == Cohort::SelfCollective {
-        return None;
-    }
-    crate::media_render::Kind::of(essence)
-}
 
-/// A refused decode, by name: not a rendered type 415, over a cap 413, bytes
-/// that do not decode 422.
-fn render_refusal(r: &crate::media_render::RenderRefusal) -> Response {
-    use crate::media_render::RenderRefusal as R;
-    // Each id spelled at the call, so the localization guard sees it
-    // (`tools/check_server_localization.py` reads `refuse(…, "<id>", …)`).
-    match r {
-        R::NotRenderable(_) => refuse(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "drive.no_rendition",
-            r.detail(),
-        ),
-        R::TooLarge { .. } => refuse(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "drive.image_too_large",
-            r.detail(),
-        ),
-        R::Undecodable(_) => refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "drive.image_undecodable",
-            r.detail(),
-        ),
-    }
-}
 
 /// `name` with the extension of `media_type`, when canonicalising changed the
 /// type (a WebP photo becomes a JPEG; an opaque PNG does too).
@@ -1238,40 +1032,6 @@ async fn publish_into(
     plane: Plane,
 ) -> Result<(files::PublishedFile, bool), Response> {
     let gated = write_gate(media_type, bytes, filename)?;
-    if canonicalizes(cohort, &gated.media_type).is_some() {
-        let (owned, essence) = (bytes.to_vec(), gated.media_type.clone());
-        let canonical = crate::media_render::decode_bounded(move || {
-            crate::media_render::canonicalize(&owned, &essence)
-        })
-        .await
-        .map_err(|r| render_refusal(&r))?;
-        let canonical_gate = Gated {
-            media_type: canonical.media_type.to_owned(),
-            filename: named_for(gated.filename.as_deref(), canonical.media_type),
-        };
-        tracing::info!(
-            room = %room,
-            from = %gated.media_type,
-            to = canonical.media_type,
-            bytes_in = bytes.len(),
-            bytes_out = canonical.bytes.len(),
-            width = canonical.width,
-            height = canonical.height,
-            "drive: an image entering a shared room was canonicalised (upright, no metadata)"
-        );
-        return publish_gated(
-            st,
-            headers,
-            owner_key_id,
-            cohort,
-            room,
-            &canonical_gate,
-            canonical.bytes.len() as u64,
-            canonical.bytes.as_slice(),
-            plane,
-        )
-        .await;
-    }
     publish_gated(
         st,
         headers,
@@ -1314,53 +1074,7 @@ async fn publish_gated<R>(
 where
     R: tokio::io::AsyncRead + Unpin + Send,
 {
-    ensure_owner_is_a_kem_target(st, owner_key_id).await;
-    let addressed = addressed_or_warn(st, room, cohort);
-    let capsule = author_capsule(st, headers, owner_key_id, plane).await?;
-    let dir = st.engine.federation_directory();
-    let content = store(&st.engine);
-    let published = files::publish_stream(
-        &*dir,
-        &content,
-        ciris_edge::replication::attestation_bind::Signers {
-            node: &st.node_signer,
-            actor: Some(capsule.edge_signer()),
-        },
-        &FileStreamWrite {
-            room,
-            declared_len,
-            media_type: &gated.media_type,
-            // The drive names a codec, if at all, in the media type's own
-            // parameters; edge's separate slot stays empty.
-            codec: None,
-            filename: gated.filename.as_deref(),
-            asserted_at: chrono::Utc::now(),
-        },
-        reader,
-    )
-    .await
-    .map_err(|e| file_error(&e, room))?;
-    // The row is written; make it cross now rather than on the next cadence.
-    crate::compose::kick_replication("file published in a cohort room");
-    if !published.crossed {
-        tracing::warn!(
-            room = %room,
-            attestation_id = %published.row.attestation_id,
-            "drive: the file was written but did NOT cross — it is local-tier, which persist's \
-             E5 invariant keeps out of every federation stream, so no other device and not \
-             even this node's own drive will list it. It parks only when the crossing awaits \
-             an actor signature"
-        );
-    }
-    if !published.excluded.is_empty() {
-        tracing::warn!(
-            room = %room,
-            excluded = ?published.excluded,
-            "drive: the file is only PARTIALLY readable — these occurrences hold no grant and \
-             will read not_granted"
-        );
-    }
-    Ok((published, addressed))
+    todo!("0.6 rev1: publish_gated used a substrate API that is gone ([E0425] cannot find function publish_stream in module files: not found in files)")
 }
 
 /// An upload's bytes → a new row: whole bytes through [`publish_into`], a
@@ -1404,52 +1118,6 @@ async fn publish_upload(
             // An image for a shared room is canonicalised whole, so collect it
             // (it is at most its type's published byte cap) and take the
             // in-hand path.
-            if let Some(kind) = canonicalizes(cohort, &gated.media_type) {
-                let (cap, _) = kind.caps();
-                if declared > cap {
-                    return Err(render_refusal(
-                        &crate::media_render::RenderRefusal::TooLarge {
-                            what: "bytes",
-                            got: declared,
-                            cap,
-                        },
-                    ));
-                }
-                use tokio::io::AsyncReadExt as _;
-                let mut whole = Vec::with_capacity(declared as usize);
-                let read = (&mut *body)
-                    .take(declared + 1)
-                    .read_to_end(&mut whole)
-                    .await;
-                if let Some(f) = body.failure() {
-                    return Err(multipart_refusal(f));
-                }
-                if let Err(e) = read {
-                    return Err(bad_body(format!("read the image part: {e}")));
-                }
-                if whole.len() as u64 != declared {
-                    return Err(refuse(
-                        StatusCode::BAD_REQUEST,
-                        "drive.declared_length_mismatch",
-                        format!(
-                            "declared {declared} bytes, the file part held {}",
-                            whole.len()
-                        ),
-                    ));
-                }
-                return publish_into(
-                    st,
-                    headers,
-                    owner_key_id,
-                    cohort,
-                    room,
-                    &whole,
-                    media_type,
-                    filename,
-                    Plane::Drive,
-                )
-                .await;
-            }
             let out = publish_gated(
                 st,
                 headers,
@@ -1478,18 +1146,7 @@ fn write_response(
     replaces: Option<String>,
     withdrawn: Vec<String>,
 ) -> FileWriteResponse {
-    FileWriteResponse {
-        attestation_id: readable_id(published).to_owned(),
-        addressed,
-        cohort: room.row_scope_token().to_owned(),
-        room: room.to_string(),
-        tier: format!("{:?}", published.tier),
-        crossed: published.crossed,
-        excluded: published.excluded.clone(),
-        granted: published.granted.len(),
-        replaces,
-        withdrawn,
-    }
+    todo!("0.6 rev1: write_response used a substrate API that is gone ([E0599] no method named row_scope_token found for reference &ScopeRoom in the current scope: method not found in &ScopeRoom)")
 }
 
 /// One file row as a route found it: edge's reading of it, and the row itself.
@@ -1515,104 +1172,7 @@ async fn find_file(
     attestation_id: &str,
     plane: Plane,
 ) -> Result<Found, Response> {
-    let listing_failed = |e: String| match plane {
-        Plane::Drive => refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "drive.listing_failed",
-            format!("list {room}: {e}"),
-        ),
-        Plane::Notes => refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "notes.listing_failed",
-            format!("read your self room: {e}"),
-        ),
-    };
-    let mut after = None;
-    loop {
-        // NOT an empty room on error (Codex, CIRISServer#628): a directory or
-        // store outage is "ask again shortly", never "your file is gone".
-        let page = files::in_room(&st.engine, room, owner, usize::MAX, after)
-            .await
-            .map_err(|e| listing_failed(format!("{e:#}")))?;
-        if let Some(file) = page
-            .files
-            .into_iter()
-            .find(|r| r.attestation_id == attestation_id)
-        {
-            let dir = st.engine.federation_directory();
-            let row = dir
-                .get_attestation(attestation_id)
-                .await
-                .map_err(|e| listing_failed(format!("read row {attestation_id}: {e:#}")))?
-                .ok_or_else(|| listing_failed(format!("row {attestation_id} vanished")))?;
-            let withdrawn_by = withdrawn_by(st, attestation_id)
-                .await
-                .map_err(listing_failed)?;
-            return Ok(Found {
-                file,
-                row,
-                withdrawn_by,
-            });
-        }
-        match page.resume {
-            Some(c) => after = Some(c),
-            None => {
-                // A WITHDRAWN row is not in the listing (edge v32 / persist
-                // v49 list only live rows — CIRISEdge#669), so "not listed"
-                // no longer means "never here". Read the row itself: a file
-                // row at this room's scope that a `withdraws` retired is
-                // answered as withdrawn (410 at the callers), exactly as when
-                // the listing still carried it. Anything else stays
-                // `not_in_room`, so the fallback reveals nothing a listing
-                // would not.
-                let dir = st.engine.federation_directory();
-                if let Ok(Some(row)) = dir.get_attestation(attestation_id).await {
-                    if let Some(file) = files::belongs_to(room, &row) {
-                        // Edge's lifecycle decides WHICH retirement (CIRISEdge#693):
-                        // a `withdraws` is still re-derived here; a `supersedes`
-                        // (a rename, edge v33.1 `files::rename`) or a `recants`
-                        // from the row's own attester retires it as well.
-                        let retired = match withdrawn_by(st, attestation_id)
-                            .await
-                            .map_err(listing_failed)?
-                        {
-                            Some(w) => Some(w),
-                            None => lifecycle_in_room(st, owner, room, attestation_id)
-                                .await
-                                .map_err(listing_failed)?
-                                .filter(|l| {
-                                    matches!(
-                                        l,
-                                        files::FileLifecycle::Superseded
-                                            | files::FileLifecycle::Recanted
-                                    )
-                                })
-                                .and(retired_by(st, &row).await),
-                        };
-                        if let Some(w) = retired {
-                            return Ok(Found {
-                                file,
-                                row,
-                                withdrawn_by: Some(w),
-                            });
-                        }
-                    }
-                }
-                return Err(match plane {
-                    Plane::Drive => refuse(
-                        StatusCode::NOT_FOUND,
-                        "drive.not_in_room",
-                        format!("{attestation_id} is not a file row in {room}"),
-                    ),
-                    Plane::Notes => refuse(
-                        StatusCode::NOT_FOUND,
-                        "notes.not_found",
-                        format!("{attestation_id} is not one of your notes"),
-                    ),
-                });
-            }
-        }
-    }
+    todo!("0.6 rev1: find_file used a substrate API that is gone ([E0277] ScopeRoom doesn't implement std::fmt::Display: ScopeRoom cannot be formatted with the default formatter)")
 }
 
 /// Edge's lifecycle for one row of `room`, as its `All` listing names it
@@ -1623,30 +1183,7 @@ async fn lifecycle_in_room(
     room: &ScopeRoom,
     attestation_id: &str,
 ) -> Result<Option<files::FileLifecycle>, String> {
-    let mut after = None;
-    loop {
-        let page = files::in_room_with(
-            &st.engine,
-            room,
-            caller,
-            usize::MAX,
-            after,
-            ciris_persist::ceg::LifecycleView::All,
-        )
-        .await
-        .map_err(|e| format!("{e:#}"))?;
-        if let Some(f) = page
-            .files
-            .into_iter()
-            .find(|f| f.attestation_id == attestation_id)
-        {
-            return Ok(Some(f.lifecycle));
-        }
-        match page.resume {
-            Some(c) => after = Some(c),
-            None => return Ok(None),
-        }
-    }
+    todo!("0.6 rev1: lifecycle_in_room used a substrate API that is gone ([E0425] cannot find function in_room_with in module files: not found in files)")
 }
 
 /// The RETIRED file rows of `room` this caller may see (CIRISEdge#693, edge
@@ -1658,39 +1195,14 @@ async fn withdrawn_in_room(
     room: &ScopeRoom,
     caller: &str,
 ) -> Result<Vec<files::FileRow>, String> {
-    let mut out = Vec::new();
-    let mut after = None;
-    loop {
-        let page = files::in_room_with(
-            &st.engine,
-            room,
-            caller,
-            usize::MAX,
-            after,
-            ciris_persist::ceg::LifecycleView::IncludeWithdrawn,
-        )
-        .await
-        .map_err(|e| format!("list withdrawn in {room}: {e:#}"))?;
-        for f in page.files {
-            if f.lifecycle == files::FileLifecycle::Withdrawn
-                && withdrawn_by(st, &f.attestation_id).await?.is_some()
-            {
-                out.push(f);
-            }
-        }
-        match page.resume {
-            Some(c) => after = Some(c),
-            None => break,
-        }
-    }
-    Ok(out)
+    todo!("0.6 rev1: withdrawn_in_room used a substrate API that is gone ([E0425] cannot find function in_room_with in module files: not found in files)")
 }
 
 /// The composer that retired `row` without a `withdraws` — the `supersedes`
 /// or `recants` from its own attester that edge's lifecycle named
 /// (`FileLifecycle::Superseded` / `Recanted`). Its id, for the 410's detail.
 async fn retired_by(st: &DriveState, row: &Attestation) -> Option<String> {
-    use ciris_persist::federation::types::attestation_type::{RECANTS, SUPERSEDES};
+    use crate::gone::persist::federation::types::attestation_type::{RECANTS, SUPERSEDES};
     st.engine
         .federation_directory()
         .list_attestations_referencing(&row.attestation_id)
@@ -1718,7 +1230,7 @@ async fn retired_by(st: &DriveState, row: &Attestation) -> Option<String> {
 /// predicate it contains is persist's.) A `withdraws` whose authority does not
 /// re-derive retires nothing — replication must not become a remote delete.
 async fn withdrawn_by(st: &DriveState, attestation_id: &str) -> Result<Option<String>, String> {
-    use ciris_persist::federation::types::attestation_type::WITHDRAWS;
+    use crate::gone::persist::federation::types::attestation_type::WITHDRAWS;
     let dir = st.engine.federation_directory();
     let refs = dir
         .list_attestations_referencing(attestation_id)
@@ -1728,11 +1240,11 @@ async fn withdrawn_by(st: &DriveState, attestation_id: &str) -> Result<Option<St
         if g.attestation_type != WITHDRAWS {
             continue;
         }
-        match ciris_persist::federation::admission::check_withdraws_admission_as_admitted(&*dir, &g)
+        match crate::gone::persist::federation::admission::check_withdraws_admission_as_admitted(&*dir, &g)
             .await
         {
             Ok(Some(_)) => return Ok(Some(g.attestation_id)),
-            Ok(None) | Err(ciris_persist::federation::Error::WithdrawsNotAdmitted { .. }) => {}
+            Ok(None) | Err(crate::gone::persist::federation::Error::WithdrawsNotAdmitted { .. }) => {}
             Err(e) => return Err(format!("re-derive {}: {e:#}", g.attestation_id)),
         }
     }
@@ -1744,29 +1256,12 @@ async fn withdrawn_by(st: &DriveState, attestation_id: &str) -> Result<Option<St
 /// rows its own key attested.
 #[allow(clippy::result_large_err)] // the Err IS an axum Response
 fn require_author(st: &DriveState, owner_key_id: &str, row: &Attestation) -> Result<(), Response> {
-    // Two authors a file can have (CIRISEdge#675, edge v33 `files::file_author`):
-    // the PERSON — any of their devices holds the pen — or, for a row written
-    // before a pen was in hand, this node.
-    if row.attesting_key_id == owner_key_id || row.attesting_key_id == st.node_signer.key_id {
-        return Ok(());
-    }
-    Err(refuse(
-        StatusCode::FORBIDDEN,
-        "drive.not_author",
-        format!(
-            "only the author may change or withdraw a file, and this row was written by {} — \
-             a change is a new claim only its author can sign. A file you wrote on another of \
-             your devices is changed from that device",
-            row.attesting_key_id
-        ),
-    ))
+    todo!("0.6 rev1: require_author used a substrate API that is gone ([E0609] no field key_id on type Arc<edge::identity::LocalSigner>: unknown field)")
 }
 
 /// The pointer's at-rest sha, as bytes.
 fn sha_of(file: &files::FileRow) -> Option<[u8; 32]> {
-    hex::decode(&file.pointer.content_sha256)
-        .ok()
-        .and_then(|v| v.try_into().ok())
+    todo!("0.6 rev1: sha_of used a substrate API that is gone ([E0609] no field pointer on type &FileRow: unknown field)")
 }
 
 /// What `withdraw_rows` did.
@@ -1797,103 +1292,7 @@ async fn withdraw_rows(
     file: &files::FileRow,
     reason: &str,
 ) -> Result<Withdrawal, String> {
-    use ciris_persist::federation::types::attestation_type::SUPERSEDES;
-    let dir = st.engine.federation_directory();
-    let mut chain = vec![listed.clone()];
-    let mut cur = listed.clone();
-    // Bounded: a widening chain is one hop per audience step, and there are
-    // four audiences a file row can be widened through.
-    while cur.attestation_type == SUPERSEDES && chain.len() < 8 {
-        let Some(prior_id) =
-            ciris_persist::federation::precedence::references_attestation_id_from_envelope(
-                &cur.attestation_envelope,
-            )
-            .map(str::to_owned)
-        else {
-            break;
-        };
-        let Some(prior) = dir
-            .get_attestation(&prior_id)
-            .await
-            .map_err(|e| format!("read prior {prior_id}: {e:#}"))?
-        else {
-            break;
-        };
-        if prior.attesting_key_id != st.node_signer.key_id && prior.attesting_key_id != owner_key_id
-        {
-            break;
-        }
-        chain.push(prior.clone());
-        cur = prior;
-    }
-    let now = chrono::Utc::now();
-    // The PERSON's pen, when a row in the chain is theirs (CIRISEdge#675): a
-    // `withdraws` is signed by the row's own attester (persist rule 1).
-    let pen = if chain.iter().any(|r| r.attesting_key_id == owner_key_id) {
-        Some(
-            author_capsule(st, headers, owner_key_id, plane)
-                .await
-                .map_err(|_| {
-                    format!(
-                        "the person's signer is unavailable to withdraw {}",
-                        listed.attestation_id
-                    )
-                })?,
-        )
-    } else {
-        None
-    };
-    let mut withdrawn = Vec::new();
-    for row in &chain {
-        if withdrawn_by(st, &row.attestation_id).await?.is_some() {
-            continue;
-        }
-        let signer: &ciris_edge::identity::LocalSigner = match &pen {
-            Some(p) if row.attesting_key_id == owner_key_id => p.edge_signer(),
-            _ => &st.node_signer,
-        };
-        let w = ciris_edge::replication::attestation_bind::withdraws_attestation(
-            row, reason, now, signer,
-        )
-        .await
-        .map_err(|e| format!("build withdraws for {}: {e}", row.attestation_id))?;
-        dir.put_attestation_authored(ciris_persist::federation::SignedAttestation {
-            attestation: w,
-        })
-        .await
-        .map_err(|e| format!("admit withdraws for {}: {e:#}", row.attestation_id))?;
-        withdrawn.push(row.attestation_id.clone());
-    }
-    crate::compose::kick_replication("file row withdrawn");
-
-    let mut evicted = false;
-    if let Some(sha) = sha_of(file) {
-        use ciris_persist::federation::blob_tombstone::{binding_state, BindingState};
-        match binding_state(&*dir, &sha).await {
-            // The NODE holds the bytes and signed their holding claim, so the
-            // node retracts it (`node_key::node_engine`).
-            Ok(BindingState::Withdrawn { .. }) => match crate::node_key::node_engine(&st.engine)
-                .evict_blob(&sha, now)
-                .await
-            {
-                Ok(report) => evicted = report.blob_deleted,
-                // Not fatal: the rows are withdrawn and persist already refuses
-                // every read of these bytes (CC 2.3). The copy is swept later.
-                Err(e) => tracing::warn!(
-                    sha = %file.pointer.content_sha256, error = %e,
-                    "drive: the file is withdrawn but its local copy could not be evicted \
-                     now — reads are refused regardless; the sweep will retry"
-                ),
-            },
-            Ok(BindingState::Live) | Ok(BindingState::Unbound) => {}
-            Err(e) => tracing::warn!(
-                sha = %file.pointer.content_sha256, error = %e,
-                "drive: could not fold the bytes' binding state after a withdrawal — the \
-                 local copy is kept until the sweep decides"
-            ),
-        }
-    }
-    Ok(Withdrawal { withdrawn, evicted })
+    todo!("0.6 rev1: withdraw_rows used a substrate API that is gone ([E0609] no field key_id on type Arc<edge::identity::LocalSigner>: unknown field)")
 }
 
 fn withdraw_failed(detail: String) -> Response {
@@ -1956,35 +1355,15 @@ fn blob_state(e: &BlobError) -> ByteState {
 /// `Withdrawn` into `substrate` (CIRISEdge `group_content/persist_store.rs`
 /// `map_err`'s catch-all), which is why every read here checks the ROW's
 /// withdrawal BEFORE it opens anything.
-fn unopened(reason: &ciris_edge::chat::UnopenedReason) -> ByteState {
-    let state = reason.kind();
-    ByteState::Absent {
-        state,
-        detail: match state {
-            "not_fetched" | "not_granted" | "awaiting_key" | "evicted" | "seal_mismatch" => {
-                state_detail(state).to_owned()
-            }
-            _ => format!("{}: {reason}", state_detail(state)),
-        },
-    }
+fn unopened(reason: &crate::gone::edge::chat::UnopenedReason) -> ByteState {
+    todo!("0.6 rev1: unopened used a substrate API that is gone ([E0599] no method named kind found for reference &UnopenedReason in the current scope: method not found in &UnopenedReason)")
 }
 
 /// The associated data the bytes were sealed under, rebuilt from the ROW with
 /// edge's own `aad_for_open` — `None` at the plaintext tier, which persist
 /// refuses AAD against (the same rule `PersistGroupContentStore::open` applies).
 fn aad_for(file: &files::FileRow) -> Option<Vec<u8>> {
-    use ciris_persist::federation::types::cohort_scope::CryptoTier;
-    match file.pointer.tier {
-        CryptoTier::Plaintext => None,
-        CryptoTier::InvisibleEncrypted | CryptoTier::CommunityDek => Some(
-            ciris_edge::group_content::aad_for_open(&ciris_edge::group_content::OpenRequest {
-                pointer: &file.pointer,
-                author_key_id: &file.attesting_key_id,
-                asserted_at: file.asserted_at,
-                viewer_key_id: "",
-            }),
-        ),
-    }
+    todo!("0.6 rev1: aad_for used a substrate API that is gone ([E0609] no field pointer on type &FileRow: unknown field)")
 }
 
 /// **Byte state WITHOUT opening the bytes.**
@@ -1999,48 +1378,7 @@ fn aad_for(file: &files::FileRow) -> Option<Vec<u8>> {
 /// decryption at all) and from the manifest for a chunk DAG (one small open,
 /// never a chunk). So one call yields presence, grant, withdrawal AND size.
 async fn probe(st: &DriveState, file: &files::FileRow, viewer: &str) -> ByteState {
-    let Some(sha) = sha_of(file) else {
-        return ByteState::Absent {
-            state: "malformed_row",
-            detail: format!(
-                "{}: the row's pointer is not a sha-256",
-                state_detail("malformed_row")
-            ),
-        };
-    };
-    let aad = aad_for(file);
-    let past_the_end = u64::MAX - 1;
-    match st
-        .engine
-        .read_blob_range_as(&sha, viewer, past_the_end, past_the_end, aad.as_deref())
-        .await
-    {
-        // A chunk-DAG pull adopts the MANIFEST first, as an inline envelope at
-        // the file's address, and flips it to `chunk_dag` only when every chunk
-        // is held (persist `promote_adopted_manifest_to_dag`, CIRISPersist#947).
-        // Mid-pull the range probe therefore answers with the MANIFEST's length
-        // — a few hundred bytes for a 256 MiB file — and reporting that as
-        // `here` sent a reader to a raw read that 416'd (found by the native
-        // `bigfile-quick` run on edge v38, 2026-10-01). The pointer declares the
-        // plaintext size (CIRISEdge#638): bytes of any other length are not this
-        // file yet, so they read `not_fetched` — "still arriving" — never `here`.
-        Err(BlobError::RangeNotSatisfiable { size, .. })
-            if file.pointer.size.is_some_and(|declared| declared != size) =>
-        {
-            ByteState::Absent {
-                state: "not_fetched",
-                detail: format!(
-                    "{} (the pull is in progress: {size} of {} bytes' worth is held — the \
-                     chunk DAG's manifest arrives before its chunks)",
-                    state_detail("not_fetched"),
-                    file.pointer.size.unwrap_or(0)
-                ),
-            }
-        }
-        Err(BlobError::RangeNotSatisfiable { size, .. }) => ByteState::Here { size: Some(size) },
-        Ok(_) => ByteState::Here { size: None },
-        Err(e) => blob_state(&e),
-    }
+    todo!("0.6 rev1: probe used a substrate API that is gone ([E0609] no field pointer on type &FileRow: unknown field)")
 }
 
 /// The refusal for a byte state — status and id chosen TOGETHER, both literal
@@ -2113,51 +1451,7 @@ async fn open_whole(
 /// [`WholeRead::AboveCap`] so `?raw=1` and `move` can stream.
 #[allow(clippy::result_large_err)] // the Err IS an axum Response
 async fn read_whole(st: &DriveState, found: &Found, viewer: &str) -> Result<WholeRead, Response> {
-    if let Some(w) = &found.withdrawn_by {
-        return Err(row_withdrawn_refusal(w));
-    }
-    let size = match probe(st, &found.file, viewer).await {
-        ByteState::Here { size } => size,
-        ByteState::Absent { state, detail } => return Err(refuse_state(state, detail)),
-    };
-    if let Some(n) = size.filter(|n| *n > WHOLE_READ_CAP as u64) {
-        return Ok(WholeRead::AboveCap(n));
-    }
-    let content = store(&st.engine);
-    match found.file.open(&content, viewer).await {
-        // THE BYTES MUST BE THE FILE (CIRISServer#697 selffiles byte probe,
-        // 2026-09-29): a second device that pulled a chunk-DAG file held its
-        // MANIFEST under the pointer's sha and served it as the file — 518
-        // bytes of `{"chunk_tier":…` for a 1 MiB video, status 200. The
-        // pointer declares the plaintext size (CIRISEdge#638), so a body of
-        // another length is row and bytes disagreeing, refused by name, never
-        // handed over as content.
-        Ok(b) if found.file.pointer.size.is_some_and(|n| n != b.len() as u64) => Err(refuse_state(
-            "seal_mismatch",
-            format!(
-                "{}: the row declares {} bytes and the bytes here are {} — a pulled chunk-DAG \
-                 stored as its manifest reads exactly like this (CIRISEdge#717)",
-                state_detail("seal_mismatch"),
-                found.file.pointer.size.unwrap_or(0),
-                b.len()
-            ),
-        )),
-        Ok(b) => Ok(WholeRead::Bytes(b, size)),
-        // edge v36 (CIRISEdge#737): `FileRow::open` answers `FileError`. The
-        // unopened reasons keep their byte-state words; the whole-read cap is
-        // edge's own check, reached here only when the pointer declared no size
-        // for the gate above to read.
-        Err(files::FileError::Unopened(reason)) => match unopened(&reason) {
-            ByteState::Absent { state, detail } => Err(refuse_state(state, detail)),
-            ByteState::Here { .. } => unreachable!("unopened always answers Absent"),
-        },
-        Err(files::FileError::AboveWholeReadCap { bytes, .. }) => Ok(WholeRead::AboveCap(bytes)),
-        Err(e) => Err(refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "drive.unopened",
-            format!("open the file's bytes: {e}"),
-        )),
-    }
+    todo!("0.6 rev1: read_whole used a substrate API that is gone ([E0599] no method named open found for struct FileRow in the current scope: method not found in FileRow)")
 }
 
 /// The row's CEG envelope, as a client's receipt sheet renders it (CSD-006,
@@ -2178,7 +1472,7 @@ fn envelope_of(row: &Attestation) -> serde_json::Value {
         "subject_key_ids": row.subject_key_ids,
         "cohort_scope": row.cohort_scope,
         "cohort_target": target,
-        (ciris_persist::federation::envelope::paths::DIMENSION): ciris_persist::federation::admission::envelope_dimension(env),
+        (crate::gone::persist::federation::envelope::paths::DIMENSION): crate::gone::persist::federation::admission::envelope_dimension(env),
         "tier": row.tier,
         "consent_scope": env.get("consent_scope"),
         "asserted_at": row.asserted_at.to_rfc3339(),
@@ -2197,48 +1491,7 @@ async fn renamed_from(
     room: &ScopeRoom,
     file: &files::FileRow,
 ) -> Option<String> {
-    use ciris_persist::federation::types::attestation_type::SUPERSEDES;
-    let dir = st.engine.federation_directory();
-    let mut after = None;
-    loop {
-        let page = files::in_room_with(
-            &st.engine,
-            room,
-            caller,
-            usize::MAX,
-            after,
-            ciris_persist::ceg::LifecycleView::All,
-        )
-        .await
-        .ok()?;
-        for prior in page.files.iter().filter(|f| {
-            f.lifecycle == files::FileLifecycle::Superseded
-                && f.attestation_id != file.attestation_id
-                && f.attesting_key_id == file.attesting_key_id
-                && f.pointer.content_sha256 == file.pointer.content_sha256
-        }) {
-            let Ok(composers) = dir
-                .list_attestations_referencing(&prior.attestation_id)
-                .await
-            else {
-                continue;
-            };
-            if composers.iter().any(|c| {
-                c.attestation_type == SUPERSEDES
-                    && c.attesting_key_id == prior.attesting_key_id
-                    && c.attestation_envelope
-                        .get("replacement_attestation_id")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(file.attestation_id.as_str())
-            }) {
-                return Some(prior.attestation_id.clone());
-            }
-        }
-        match page.resume {
-            Some(c) => after = Some(c),
-            None => return None,
-        }
-    }
+    todo!("0.6 rev1: renamed_from used a substrate API that is gone ([E0425] cannot find function in_room_with in module files: not found in files)")
 }
 
 fn replaces_of(row: &Attestation) -> Option<String> {
@@ -2335,11 +1588,11 @@ async fn write_file(
 struct DriveCursor {
     room: String,
     #[serde(default)]
-    at: Option<ciris_persist::ceg::AttestationCursor>,
+    at: Option<crate::gone::persist::ceg::AttestationCursor>,
 }
 
 fn room_key(room: &ScopeRoom) -> String {
-    format!("{}:{}", room.row_scope_token(), room.content_group_id())
+    todo!("0.6 rev1: room_key used a substrate API that is gone ([E0599] no method named row_scope_token found for reference &ScopeRoom in the current scope: method not found in &ScopeRoom)")
 }
 
 fn encode_cursor(c: &DriveCursor) -> String {
@@ -2363,313 +1616,7 @@ async fn read_drive(
     headers: HeaderMap,
     Query(q): Query<DriveQuery>,
 ) -> Response {
-    let Some(owner) = crate::drive_auth::owner(&st, &headers).await else {
-        return drive_no_session();
-    };
-    // NO FILTER MEANS THE WHOLE DRIVE. This route is "everything this identity
-    // can reach", and converting an absent `cohort` to `self` made it "your
-    // own devices" while still calling itself a drive — every family and
-    // community file silently missing, with a 200 (Codex, CIRISServer#628).
-    // The cohorts are not guessed: they are the ones persist's own admission
-    // says this caller is in, so the listing cannot reach past membership.
-    let rooms: Vec<(Cohort, ScopeRoom)> = match q.cohort.as_deref() {
-        Some("self") => vec![(
-            Cohort::SelfCollective,
-            ciris_edge::self_room::room(&owner.key_id),
-        )],
-        Some("family") | Some("community") => {
-            let cohort = if q.cohort.as_deref() == Some("family") {
-                Cohort::Family
-            } else {
-                Cohort::Community
-            };
-            let room = match room_for(cohort, q.room_id.as_deref(), &owner.key_id) {
-                Ok(r) => r,
-                Err(e) => return e,
-            };
-            if let Err(e) = require_cohort_member(&st, &owner.key_id, cohort, &room).await {
-                return e;
-            }
-            vec![(cohort, room)]
-        }
-        Some(other) => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "drive.unknown_cohort",
-                format!("unknown cohort {other:?} — use self | family | community"),
-            )
-        }
-        None => match everything_reachable(&st, &owner.key_id).await {
-            Ok(v) => v,
-            Err(e) => return e,
-        },
-    };
-    let include_withdrawn = truthy(q.include_withdrawn.as_deref());
-    // CLAMPED, not refused: "everything" is a page and a `resume`.
-    let limit = q.limit.clamp(1, MAX_PAGE);
-    // Where to start: the room the cursor names, at the cursor's place in it.
-    let (start, mut start_at) =
-        match q.after.as_deref() {
-            None => (0, None),
-            Some(s) => {
-                let Some(c) = decode_cursor(s) else {
-                    return refuse(
-                        StatusCode::BAD_REQUEST,
-                        "drive.bad_cursor",
-                        "`after` is not a cursor this drive issued — pass back a page's `resume` \
-                     verbatim"
-                            .into(),
-                    );
-                };
-                match rooms.iter().position(|(_, r)| room_key(r) == c.room) {
-                    Some(i) => (i, c.at),
-                    None => return refuse(
-                        StatusCode::BAD_REQUEST,
-                        "drive.bad_cursor",
-                        "`after` is not a cursor this drive issued — pass back a page's `resume` \
-                         verbatim"
-                            .into(),
-                    ),
-                }
-            }
-        };
-    // THE LIMIT IS A BUDGET ACROSS THE WHOLE DRIVE, not per room (Codex,
-    // CIRISServer#628) — and it counts rows READ, withdrawn ones included, so
-    // the work per page is bounded even when most of a room is withdrawn.
-    let mut rows: Vec<(String, String, files::FileRow)> = Vec::new();
-    let mut read = 0usize;
-    let mut resume: Option<DriveCursor> = None;
-    for (idx, (_, room)) in rooms.iter().enumerate().skip(start) {
-        let remaining = limit.saturating_sub(read);
-        if remaining == 0 {
-            resume = Some(DriveCursor {
-                room: room_key(room),
-                at: None,
-            });
-            break;
-        }
-        let after = if idx == start { start_at.take() } else { None };
-        // edge v30 (CIRISEdge#656/#657): the drive read is persist's GATED
-        // reader door — the caller is named and the substrate composes the
-        // §4.3 predicate in the same query; a page, not an iterator.
-        match files::in_room(&st.engine, room, &owner.key_id, remaining, after).await {
-            Ok(page) => {
-                read += page.files.len();
-                rows.extend(page.files.into_iter().map(|row| {
-                    (
-                        room.row_scope_token().to_owned(),
-                        room.content_group_id().to_owned(),
-                        row,
-                    )
-                }));
-                // The live listing does not carry withdrawn rows, so a history
-                // view asks edge's lifecycle listing for them (CIRISEdge#693).
-                if include_withdrawn {
-                    match withdrawn_in_room(&st, room, &owner.key_id).await {
-                        Ok(extra) => {
-                            for f in extra {
-                                if !rows
-                                    .iter()
-                                    .any(|(_, _, r)| r.attestation_id == f.attestation_id)
-                                {
-                                    rows.push((
-                                        room.row_scope_token().to_owned(),
-                                        room.content_group_id().to_owned(),
-                                        f,
-                                    ));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            return refuse(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "drive.listing_failed",
-                                format!("list {room}: {e}"),
-                            )
-                        }
-                    }
-                }
-                if let Some(c) = page.resume {
-                    resume = Some(DriveCursor {
-                        room: room_key(room),
-                        at: Some(c),
-                    });
-                    break;
-                }
-            }
-            Err(e) => {
-                return refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "drive.listing_failed",
-                    format!("list {room}: {e:#}"),
-                )
-            }
-        }
-    }
-    let viewer = match viewer_key(&st).await {
-        Ok(v) => v,
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "drive.no_node_key",
-                format!("resolve this node's key: {e}"),
-            )
-        }
-    };
-    let dir = st.engine.federation_directory();
-    // The person's devices, ONCE per page (the per-row custody summary below).
-    // A roster that cannot be read leaves `custody: null` on every row rather
-    // than failing a listing whose job is the files.
-    let devices = match crate::file_custody::owner_devices(&st.engine, &owner.key_id).await {
-        Ok(d) => Some(d),
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "drive: the device roster could not be read — rows list with `custody: null`"
-            );
-            None
-        }
-    };
-    let content = store(&st.engine);
-    let mut out = Vec::with_capacity(rows.len());
-    let mut moderation_duties = crate::room_moderation::DutyCache::default();
-    let mut takedown_notices = crate::room_takedown::NoticeCache::default();
-    for (cohort, room_id, file) in rows {
-        let withdrawn = match withdrawn_by(&st, &file.attestation_id).await {
-            Ok(w) => w,
-            Err(e) => {
-                return refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "drive.listing_failed",
-                    format!("list {room_id}: {e}"),
-                )
-            }
-        };
-        if withdrawn.is_some() && !include_withdrawn {
-            continue;
-        }
-        // Presence, grant and size WITHOUT decrypting the file — see `probe`.
-        let (bytes, detail, size) = if withdrawn.is_some() {
-            (
-                "withdrawn".to_owned(),
-                state_detail("withdrawn").to_owned(),
-                None,
-            )
-        } else {
-            match probe(&st, &file, &viewer).await {
-                ByteState::Here { size } => (
-                    BYTE_STATE_HERE.to_owned(),
-                    "the bytes are on this device".to_owned(),
-                    size,
-                ),
-                ByteState::Absent { state, detail } => (state.to_owned(), detail, None),
-            }
-        };
-        let row = dir
-            .get_attestation(&file.attestation_id)
-            .await
-            .ok()
-            .flatten();
-        let described = describe(&st, &file, &viewer).await;
-        let custody = match (&devices, withdrawn.is_some()) {
-            (Some(d), false) => Some(crate::file_custody::compact(
-                d,
-                &crate::file_custody::receipts_of(&file, &content).await,
-            )),
-            _ => None,
-        };
-        let moderation = if cohort == ciris_persist::federation::types::cohort_scope::COMMUNITY {
-            match moderation_of(
-                &st,
-                &mut moderation_duties,
-                &ScopeRoom::community(&room_id),
-                &file.attestation_id,
-                &file.attesting_key_id,
-                &owner.key_id,
-            )
-            .await
-            {
-                Ok(m) => m,
-                Err(e) => return e,
-            }
-        } else {
-            None
-        };
-        let takedown = if cohort == ciris_persist::federation::types::cohort_scope::COMMUNITY {
-            match crate::room_takedown::view_of(
-                &st.engine,
-                &mut takedown_notices,
-                &room_id,
-                &file.attesting_key_id,
-                &file.pointer.content_sha256,
-            )
-            .await
-            {
-                Ok(t) => t,
-                Err(e) => {
-                    return refuse(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "drive.listing_failed",
-                        format!("read the room's takedowns of {}: {e}", file.attestation_id),
-                    )
-                }
-            }
-        } else {
-            None
-        };
-        out.push(DriveEntry {
-            // THE ROOM THIS ROW CAME FROM. An unfiltered drive concatenates
-            // several rooms, and `GET /v1/files/{id}` needs the right `cohort`
-            // and `room_id` or it defaults to `self` and misses (Codex,
-            // CIRISServer#628).
-            cohort,
-            room_id,
-            attestation_id: file.attestation_id.clone(),
-            author_key_id: file.attesting_key_id.clone(),
-            asserted_at: file.asserted_at.to_rfc3339(),
-            filename: described.filename,
-            media_type: described.media_type,
-            description: described.how.to_owned(),
-            bytes,
-            detail,
-            size,
-            withdrawn: withdrawn.is_some(),
-            replaces: row.as_ref().and_then(replaces_of),
-            envelope: row
-                .as_ref()
-                .map(envelope_of)
-                .unwrap_or(serde_json::Value::Null),
-            custody,
-            moderation,
-            takedown,
-        });
-    }
-    // The ROOMS listed, not "the room" — an unfiltered drive spans several, and
-    // reporting one would name whichever happened to be first.
-    let mut body = serde_json::json!({
-            "rooms": rooms
-                .iter()
-                .map(|(_, r)| serde_json::json!({
-                    "cohort": r.row_scope_token(),
-                    "room": r.to_string(),
-                }))
-                .collect::<Vec<_>>(),
-            "entries": out,
-            "limit": limit,
-            // `null` means the drive is exhausted; anything else is passed back
-            // as `after` for the next page.
-            "resume": resume.as_ref().map(encode_cursor),
-    });
-    // One community room named → what this viewer may do to its files, from
-    // the same §11.10 walk the chat transcript uses. Absent on any other
-    // listing: duties are per room, and a drive spanning several has no one
-    // answer.
-    if let (Some("community"), Some(room_id)) = (q.cohort.as_deref(), q.room_id.as_deref()) {
-        body["viewer_duties"] = serde_json::json!(
-            crate::contacts_chat::viewer_duties(&*dir, &owner.key_id, room_id).await
-        );
-    }
-    (StatusCode::OK, Json(body)).into_response()
+    todo!("0.6 rev1: read_drive used a substrate API that is gone ([E0061] this function takes 0 arguments but 1 argument was supplied)")
 }
 
 /// `GET /v1/files/{attestation_id}/meta` — everything about a file except its
@@ -2680,102 +1627,7 @@ async fn file_meta(
     Path(attestation_id): Path<String>,
     Query(q): Query<FileQuery>,
 ) -> Response {
-    let Some(owner) = crate::drive_auth::owner(&st, &headers).await else {
-        return drive_no_session();
-    };
-    let (_, room) = match room_from_query(&st, &owner.key_id, &q).await {
-        Ok(r) => r,
-        Err(e) => return e,
-    };
-    let found = match find_file(&st, &owner.key_id, &room, &attestation_id, Plane::Drive).await {
-        Ok(f) => f,
-        Err(e) => return e,
-    };
-    let viewer = match viewer_key(&st).await {
-        Ok(v) => v,
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "drive.no_node_key",
-                format!("resolve this node's key: {e}"),
-            )
-        }
-    };
-    let (bytes, detail, size) = if found.withdrawn_by.is_some() {
-        (
-            "withdrawn".to_owned(),
-            state_detail("withdrawn").to_owned(),
-            None,
-        )
-    } else {
-        match probe(&st, &found.file, &viewer).await {
-            ByteState::Here { size } => (
-                BYTE_STATE_HERE.to_owned(),
-                "the bytes are on this device".to_owned(),
-                size,
-            ),
-            ByteState::Absent { state, detail } => (state.to_owned(), detail, None),
-        }
-    };
-    // The plaintext digest costs a whole read, so it is computed only here and
-    // on open — never per listed row — and only when the bytes are here.
-    let content_digest = if bytes == BYTE_STATE_HERE {
-        match open_whole(&st, &found, &viewer).await {
-            Ok((plain, _)) => Some(plaintext_digest(&plain)),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-    // HOLDER CLAIMS: CC 5.2 — `self` / `family` bytes are never advertised, so
-    // the substrate records no holder there and the count is not a count of
-    // devices. Said as such (`holder_claims_recorded: false`) rather than a
-    // bare 0 a client would render as "nobody has it".
-    let described = describe(&st, &found.file, &viewer).await;
-    let recorded =
-        room.row_scope_token() == ciris_persist::federation::types::cohort_scope::COMMUNITY;
-    let devices_holding = match (recorded, sha_of(&found.file)) {
-        (true, Some(sha)) => crate::backend::blob_holder_count(&st.engine, &sha)
-            .await
-            .ok(),
-        _ => None,
-    };
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "attestation_id": found.file.attestation_id,
-            "cohort": room.row_scope_token(),
-            "room_id": room.content_group_id(),
-            "filename": described.filename,
-            "media_type": described.media_type,
-            "description": described.how,
-            "author_key_id": found.file.attesting_key_id,
-            "asserted_at": found.file.asserted_at.to_rfc3339(),
-            "size": size,
-            "bytes": bytes,
-            "detail": detail,
-            // The PLAINTEXT digest, when the bytes open here (CIRISServer#641).
-            "content_digest": content_digest,
-            "content_digest_alg": "sha-256",
-            // The AT-REST hash of the sealed blob / chunk manifest — NOT a digest
-            // of the file's bytes; a client must not verify plaintext against it.
-            "at_rest_sha256": found.file.pointer.content_sha256,
-            // Deprecated name for `at_rest_sha256`, kept for 0.5.216 readers.
-            "content_sha256": found.file.pointer.content_sha256,
-            "chunked": found.file.pointer.stream_id.is_some(),
-            "tier": format!("{:?}", found.file.pointer.tier),
-            "withdrawn": found.withdrawn_by.is_some(),
-            "withdrawn_by": found.withdrawn_by,
-            "replaces": match replaces_of(&found.row) {
-                Some(r) => Some(r),
-                None => renamed_from(&st, &owner.key_id, &room, &found.file).await,
-            },
-            "devices_holding": devices_holding,
-            "holder_claims_recorded": recorded,
-            "envelope": envelope_of(&found.row),
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: file_meta used a substrate API that is gone ([E0599] no method named row_scope_token found for struct ScopeRoom in the current scope: method not found in ScopeRoom)")
 }
 
 /// `GET /v1/files/{attestation_id}/custody` — **which of my devices this file
@@ -2806,151 +1658,7 @@ async fn file_custody(
     Path(attestation_id): Path<String>,
     Query(q): Query<FileQuery>,
 ) -> Response {
-    let Some(owner) = crate::drive_auth::owner(&st, &headers).await else {
-        return drive_no_session();
-    };
-    let (_, room) = match room_from_query(&st, &owner.key_id, &q).await {
-        Ok(r) => r,
-        Err(e) => return e,
-    };
-    let found = match find_file(&st, &owner.key_id, &room, &attestation_id, Plane::Drive).await {
-        Ok(f) => f,
-        Err(e) => return e,
-    };
-    if let Some(w) = &found.withdrawn_by {
-        return row_withdrawn_refusal(w);
-    }
-    let viewer = match viewer_key(&st).await {
-        Ok(v) => v,
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "drive.no_node_key",
-                format!("resolve this node's key: {e}"),
-            )
-        }
-    };
-    let content = store(&st.engine);
-    // AUTHORIZED BY THE ROW (the maintainer's ruling on #704: "no copy here is
-    // a receipt (node responsive, no copy)"). Everything above — the session,
-    // the cohort's membership, edge's gated reader, the withdrawn row — is
-    // what lets this caller see the ROW, and that is the gate. Persist's
-    // custody door then answers from the blob's head row, which a device that
-    // has not pulled does not have: its `NotFetched` is not a refusal here but
-    // this device's own custody fact — it answered, and it holds no copy —
-    // reported as `holds: "none"` with the time it answered. Every OTHER
-    // refusal of that door (`not_granted` — this device's key holds no grant —
-    // an eviction, a seal fault) stays the byte read's refusal, by the same
-    // `refuse_state`.
-    let custody = match found.file.custody(&content, &viewer).await {
-        Ok(c) => Some(c),
-        Err(reason) if reason.kind() == "not_fetched" => None,
-        Err(reason) => {
-            return match unopened(&reason) {
-                ByteState::Absent { state, detail } => refuse_state(state, detail),
-                ByteState::Here { .. } => refuse_state("unopened", reason.to_string()),
-            }
-        }
-    };
-    let checked_at = chrono::Utc::now().to_rfc3339();
-    let devices = match crate::file_custody::owner_devices(&st.engine, &owner.key_id).await {
-        Ok(d) => d,
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "drive.store_unavailable",
-                format!("read your devices: {e}"),
-            )
-        }
-    };
-    let receipts = crate::file_custody::receipts_of(&found.file, &content).await;
-    // The AUTHOR DEVICE is the stream's producer — the node whose store holds
-    // the published root every receipt is admitted against. An inline file has
-    // no stream; its author device is the row's attester.
-    let author_device = ciris_edge::receipts::StreamSthClaim::from_row(&found.row)
-        .map(|c| c.producer_key_id)
-        .unwrap_or_else(|| found.file.attesting_key_id.clone());
-    let this_device_is_author = devices
-        .iter()
-        .any(|d| d.this_device && d.keys.contains(&author_device))
-        || author_device == st.node_signer.key_id;
-    let access = custody
-        .as_ref()
-        .map(crate::file_custody::access_device_keys);
-    let held_here = custody.as_ref().is_some_and(|c| c.held_here);
-    let half = crate::file_custody::device_half(
-        &devices,
-        access.as_ref(),
-        held_here,
-        &receipts,
-        this_device_is_author,
-        &checked_at,
-    );
-    // Without a copy here the tier comes from the ROW (the pointer names the
-    // tier the bytes were sealed at), and so does CC 5.2's observability: a
-    // self/family blob is never announced, whoever asks.
-    let (tier, size_bytes, at_rest, copies_known, copies_observable, announced) = match &custody {
-        Some(c) => (
-            c.tier.clone(),
-            Some(c.size_bytes),
-            c.sha256_hex.clone(),
-            c.copies_known,
-            c.copies_observable,
-            serde_json::to_value(&c.announced_holders).unwrap_or_default(),
-        ),
-        None => {
-            use ciris_persist::federation::types::cohort_scope::CryptoTier;
-            let tier = match found.file.pointer.tier {
-                CryptoTier::Plaintext => "plaintext",
-                CryptoTier::InvisibleEncrypted => "invisible_encrypted",
-                CryptoTier::CommunityDek => "community_dek",
-            };
-            (
-                tier.to_owned(),
-                None,
-                found.file.pointer.content_sha256.clone(),
-                0,
-                tier != "invisible_encrypted",
-                serde_json::json!([]),
-            )
-        }
-    };
-    let mut why = crate::file_custody::substrate_why(copies_observable, &tier);
-    why.extend(half.why);
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "attestation_id": found.file.attestation_id,
-            "cohort": room.row_scope_token(),
-            "room_id": room.content_group_id(),
-            "tier": tier,
-            // The stored length, from persist's custody; `null` when this
-            // device holds no copy (the row does not carry it).
-            "size_bytes": size_bytes,
-            "at_rest_sha256": at_rest,
-            "author_device": author_device,
-            "this_device_is_author": this_device_is_author,
-            "devices_total": half.devices.len(),
-            "devices": half.devices,
-            "held_here": held_here,
-            // A device with no copy is never counted as one.
-            "copies_known": copies_known,
-            "copies_observable": copies_observable,
-            "announced_holders": announced,
-            // `null` when this device holds no copy: who can open the blob is
-            // answered by persist from the blob's head row, which is not here.
-            "access": custody.as_ref().map(|c| &c.access),
-            "checked_at": checked_at,
-            // Every file is receiptable since edge v38.0.0 / persist v52 (an
-            // inline file has a one-leaf log, CIRISPersist#953): both fields
-            // stay on the wire for the client that reads them, constant.
-            "receipts_supported": true,
-            "receipts_unsupported_reason": serde_json::Value::Null,
-            "receipts_from_other_keys": half.other_receipts,
-            "why": why,
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: file_custody used a substrate API that is gone ([E0599] no method named custody found for struct FileRow in the current scope: method not found in FileRow)")
 }
 
 /// A single `Range: bytes=…` request, resolved against the plaintext size.
@@ -3080,208 +1788,7 @@ pub struct RenditionQuery {
     pub play: Option<String>,
 }
 
-/// The cache key of one rendition.
-fn rendition_key(size: crate::media_render::Size, play: crate::media_render::Play) -> String {
-    format!("{}:{}", size.as_str(), play.as_str())
-}
 
-/// `GET /v1/files/{attestation_id}/rendition` (CIRISServer#614): THIS node's
-/// rendition of an image file, so a client never decodes the original.
-///
-/// - `size=display` (default): ≤ 2048 px on the long edge;
-/// - `size=thumb`: ≤ 320 px;
-/// - `size=info`: JSON `{width, height, placeholder, animation, derived_from,
-///   renditions}`; `placeholder` is the CC 3.3.13 thumbhash (base64) of the
-///   first frame, and `renditions` lists each size's plays with the SHA-256 of
-///   any already made;
-/// - `play=loop` (default), `once` or `still`, for an animated GIF, WebP or
-///   APNG: an animated GIF that loops forever, one that plays once and stops
-///   on its last frame, or the first frame as a still. A still image ignores it.
-///
-/// The image answers are JPEG, PNG when any pixel is transparent, or GIF when
-/// animated. Headers: `X-Ciris-Width` / `X-Ciris-Height`,
-/// `X-Ciris-Rendition-Sha256` (hex of exactly these bytes, so a client checks
-/// them before any decoder sees them), `X-Ciris-Derived-From`
-/// (`sha-256=<hex>`, the original's plaintext digest) and `X-Ciris-Play`.
-/// A rendition is made synchronously, on the first GET, under the node's two
-/// decode slots: there is no pending state. Access is exactly
-/// `GET /v1/files/{id}`'s (session, room, membership, moderation, the whole
-/// read), and the in-memory cache is consulted only after that check.
-async fn file_rendition(
-    State(st): State<DriveState>,
-    headers: HeaderMap,
-    Path(attestation_id): Path<String>,
-    Query(rq): Query<RenditionQuery>,
-) -> Response {
-    use crate::media_render as mr;
-    // The guard first, before even the query is read (the drive's route gate:
-    // a route that answers on its own is how the read side drifted once).
-    let q = FileQuery {
-        cohort: rq.cohort.clone(),
-        room_id: rq.room_id.clone(),
-        raw: None,
-    };
-    let (found, described, viewer) = match open_for_viewer(&st, &headers, &attestation_id, &q).await
-    {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let size_token = rq.size.as_deref().unwrap_or("display");
-    let size = match size_token {
-        "info" => None,
-        other => match mr::Size::parse(other) {
-            Some(s) => Some(s),
-            None => {
-                return refuse(
-                    StatusCode::BAD_REQUEST,
-                    "drive.unknown_rendition",
-                    format!("size={other:?}: a rendition is display, thumb or info"),
-                )
-            }
-        },
-    };
-    let play = match rq.play.as_deref() {
-        None => mr::Play::Loop,
-        Some(p) => match mr::Play::parse(p) {
-            Some(p) => p,
-            None => {
-                return refuse(
-                    StatusCode::BAD_REQUEST,
-                    "drive.unknown_rendition",
-                    format!("play={p:?}: an animation plays loop, once or still"),
-                )
-            }
-        },
-    };
-    let (bytes, _) = match open_whole(&st, &found, &viewer).await {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
-    // CC 5.3.2.6: the sniffed type must BE the declared type. A row whose
-    // type stayed sealed is rendered as what its bytes are, if that is an
-    // image this node decodes.
-    let essence = match described.media_type.as_deref() {
-        Some(declared) => match crate::media_gate::check_format(declared, &bytes) {
-            Ok(e) => e,
-            Err(crate::media_gate::TypeRefusal::Mismatch { declared, sniffed }) => {
-                return refuse_with(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "drive.format_mismatch",
-                    format!("declared {declared}, but the bytes are {sniffed}"),
-                    serde_json::json!({ "declared": declared, "sniffed": sniffed }),
-                )
-            }
-            Err(crate::media_gate::TypeRefusal::BadEssence(d)) => {
-                return render_refusal(&mr::RenderRefusal::NotRenderable(d))
-            }
-        },
-        None => match crate::media_gate::sniff(&bytes) {
-            Some(s) => s.to_owned(),
-            None => {
-                return render_refusal(&mr::RenderRefusal::NotRenderable(
-                    "an unrecognised type".into(),
-                ))
-            }
-        },
-    };
-    if mr::Kind::of(&essence).is_none() {
-        return render_refusal(&mr::RenderRefusal::NotRenderable(essence));
-    }
-    let digest = plaintext_digest(&bytes);
-    let what = match size {
-        Some(s) => rendition_key(s, play),
-        None => "info".to_owned(),
-    };
-    let cached = match mr::CACHE.get(&digest, &what) {
-        Some(hit) => hit,
-        None => {
-            let (owned, ess) = (bytes, essence.clone());
-            let made = mr::decode_bounded(move || match size {
-                Some(s) => {
-                    mr::render(&owned, &ess, s, play).map(|e| mr::Cached::Image(Arc::new(e)))
-                }
-                None => mr::info(&owned, &ess).map(|i| mr::Cached::Info(Arc::new(i))),
-            })
-            .await;
-            match made {
-                Ok(c) => {
-                    mr::CACHE.put(&digest, &what, c.clone());
-                    // A still image plays one way: file it under `still` too,
-                    // so `info` can name its digest whatever play was asked.
-                    if let (Some(s), mr::Cached::Image(e)) = (size, &c) {
-                        if !e.animated && play != mr::Play::Still {
-                            mr::CACHE.put(&digest, &rendition_key(s, mr::Play::Still), c.clone());
-                        }
-                    }
-                    c
-                }
-                Err(r) => return render_refusal(&r),
-            }
-        }
-    };
-    let derived = format!("sha-256={digest}");
-    match cached {
-        mr::Cached::Info(i) => {
-            let plays: &[mr::Play] = if i.animation.is_some() {
-                &[mr::Play::Loop, mr::Play::Once, mr::Play::Still]
-            } else {
-                &[mr::Play::Still]
-            };
-            let size_entry = |s: mr::Size, max_edge: u32| {
-                let mut by_play = serde_json::Map::new();
-                for p in plays {
-                    let sha = match mr::CACHE.get(&digest, &rendition_key(s, *p)) {
-                        Some(mr::Cached::Image(e)) => Some(plaintext_digest(&e.bytes)),
-                        _ => None,
-                    };
-                    by_play.insert(p.as_str().to_owned(), serde_json::json!({ "sha256": sha }));
-                }
-                serde_json::json!({ "max_edge": max_edge, "plays": by_play })
-            };
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "attestation_id": found.file.attestation_id,
-                    "media_type": essence,
-                    "width": i.width,
-                    "height": i.height,
-                    "placeholder": i.placeholder,
-                    "placeholder_alg": "thumbhash",
-                    "animation": i.animation,
-                    "derived_from": {"content_digest": digest, "content_digest_alg": "sha-256"},
-                    "renditions": {
-                        "display": size_entry(mr::Size::Display, mr::DISPLAY_MAX_EDGE),
-                        "thumb": size_entry(mr::Size::Thumb, mr::THUMB_MAX_EDGE),
-                    },
-                })),
-            )
-                .into_response()
-        }
-        mr::Cached::Image(e) => {
-            let mut h = HeaderMap::new();
-            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(e.media_type));
-            h.insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=3600"),
-            );
-            h.insert("x-ciris-width", HeaderValue::from(e.width));
-            h.insert("x-ciris-height", HeaderValue::from(e.height));
-            if let Ok(v) = HeaderValue::from_str(&plaintext_digest(&e.bytes)) {
-                h.insert("x-ciris-rendition-sha256", v);
-            }
-            if let Ok(v) = HeaderValue::from_str(&derived) {
-                h.insert("x-ciris-derived-from", v);
-            }
-            let played = if e.animated { play } else { mr::Play::Still };
-            h.insert("x-ciris-play", HeaderValue::from_static(played.as_str()));
-            h.insert(
-                "x-content-type-options",
-                HeaderValue::from_static("nosniff"),
-            );
-            (StatusCode::OK, h, e.bytes.clone()).into_response()
-        }
-    }
-}
 
 /// The access every read of a file's bytes goes through: a session, the
 /// room, the row as the owner sees it, the room's moderation, this node's
@@ -3300,30 +1807,6 @@ async fn open_for_viewer(
     let found = find_file(st, &owner.key_id, &room, attestation_id, Plane::Drive).await?;
     // A FLAGGED FILE OPENS ONLY FOR A VIEWER WHO CHOSE TO SEE IT: whole, raw
     // or rendered, the bytes are the same bytes.
-    match moderation_of(
-        st,
-        &mut crate::room_moderation::DutyCache::default(),
-        &room,
-        attestation_id,
-        &found.file.attesting_key_id,
-        &owner.key_id,
-    )
-    .await
-    {
-        Ok(Some(m)) if m.withheld => {
-            return Err(refuse(
-                StatusCode::FORBIDDEN,
-                "drive.withheld_by_moderation",
-                format!(
-                    "a moderator of this room flagged this file as {}; reveal it \
-                     (POST /v1/chat/{{room}}/items/{{id}}/reveal) to open it",
-                    m.flag.unwrap_or("reported")
-                ),
-            ))
-        }
-        Ok(_) => {}
-        Err(e) => return Err(e),
-    }
     let viewer = viewer_key(st).await.map_err(|e| {
         refuse(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3341,163 +1824,13 @@ async fn read_file(
     Path(attestation_id): Path<String>,
     Query(q): Query<FileQuery>,
 ) -> Response {
-    let (found, described, viewer) = match open_for_viewer(&st, &headers, &attestation_id, &q).await
-    {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    if !truthy(q.raw.as_deref()) {
-        return match open_whole(&st, &found, &viewer).await {
-            Ok((bytes, _)) => (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "attestation_id": found.file.attestation_id,
-                    "media_type": described.media_type,
-                    "filename": described.filename,
-                    "size": bytes.len(),
-                    "content_digest": plaintext_digest(&bytes),
-                    "content_digest_alg": "sha-256",
-                    "bytes_base64": base64_encode(&bytes),
-                })),
-            )
-                .into_response(),
-            Err(e) => e,
-        };
-    }
-    // RAW: the bytes, typed and named, whole or by range.
-    if let Some(w) = &found.withdrawn_by {
-        return row_withdrawn_refusal(w);
-    }
-    let size = match probe(&st, &found.file, &viewer).await {
-        ByteState::Here { size } => size,
-        ByteState::Absent { state, detail } => return refuse_state(state, detail),
-    };
-    let media = described
-        .media_type
-        .clone()
-        .unwrap_or_else(|| "application/octet-stream".to_owned());
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_str(&media)
-            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
-    );
-    h.insert(
-        header::CONTENT_DISPOSITION,
-        content_disposition(described.filename.as_deref()),
-    );
-    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    h.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    let ask = match (range_header, size) {
-        (None, _) => RangeAsk::Whole,
-        (Some(r), Some(total)) => parse_range(Some(r), total),
-        // Size unknown (persist answered the probe with bytes): serve whole.
-        (Some(_), None) => RangeAsk::Whole,
-    };
-    match ask {
-        RangeAsk::Whole => match read_whole(&st, &found, &viewer).await {
-            Ok(WholeRead::Bytes(bytes, _)) => {
-                if let Some(v) = repr_digest(&bytes) {
-                    h.insert(header::HeaderName::from_static("repr-digest"), v);
-                }
-                (StatusCode::OK, h, bytes).into_response()
-            }
-            // Above the cap: the whole file, streamed. See the doc above for
-            // why there is no `Repr-Digest` here.
-            Ok(WholeRead::AboveCap(total)) => {
-                let mut rx = streaming::spawn_chunks(
-                    Arc::clone(&st.engine),
-                    found.file.clone(),
-                    viewer.clone(),
-                );
-                let first = match streaming::first_item(&mut rx).await {
-                    Some(Ok(b)) => b,
-                    Some(Err(e)) => return read_refusal(&e),
-                    None => Vec::new(),
-                };
-                if let Ok(v) = HeaderValue::from_str(&total.to_string()) {
-                    h.insert(header::CONTENT_LENGTH, v);
-                }
-                (StatusCode::OK, h, streaming::body(first, rx, Some(total))).into_response()
-            }
-            Err(e) => e,
-        },
-        RangeAsk::Unsatisfiable => {
-            let total = size.unwrap_or(0);
-            let mut resp = refuse(
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                "drive.range_not_satisfiable",
-                format!("the requested range is outside this {total}-byte file"),
-            );
-            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total}")) {
-                resp.headers_mut().insert(header::CONTENT_RANGE, v);
-            }
-            resp
-        }
-        RangeAsk::Part(start, end) => {
-            // Edge's range door (CIRISEdge#737) in windows: the row's own
-            // binding and AAD, only the covering chunks opened, no length cap.
-            let mut rx = streaming::spawn_range(
-                Arc::clone(&st.engine),
-                found.file.clone(),
-                viewer.clone(),
-                start,
-                end,
-            );
-            let first = match streaming::first_item(&mut rx).await {
-                Some(Ok(b)) => b,
-                Some(Err(e)) => return read_refusal(&e),
-                None => Vec::new(),
-            };
-            let len = end - start + 1;
-            if let Ok(v) =
-                HeaderValue::from_str(&format!("bytes {start}-{end}/{}", size.unwrap_or(0)))
-            {
-                h.insert(header::CONTENT_RANGE, v);
-            }
-            if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
-                h.insert(header::CONTENT_LENGTH, v);
-            }
-            (
-                StatusCode::PARTIAL_CONTENT,
-                h,
-                streaming::body(first, rx, Some(len)),
-            )
-                .into_response()
-        }
-    }
+    todo!("0.6 rev1: read_file used a substrate API that is gone ([E0609] no field attestation_id on type FileRow: unknown field)")
 }
 
 /// An edge read refusal on a raw read, before the status line: the byte-state
 /// words for an unopened file, 416 for a range edge found outside it.
 fn read_refusal(e: &files::FileError) -> Response {
-    match e {
-        files::FileError::Unopened(reason) => match unopened(reason) {
-            ByteState::Absent { state, detail } => refuse_state(state, detail),
-            ByteState::Here { .. } => unreachable!("unopened always answers Absent"),
-        },
-        files::FileError::RangeNotSatisfiable { size, .. } => {
-            let total = size.unwrap_or(0);
-            let mut resp = refuse(
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                "drive.range_not_satisfiable",
-                format!("the requested range is outside this {total}-byte file"),
-            );
-            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total}")) {
-                resp.headers_mut().insert(header::CONTENT_RANGE, v);
-            }
-            resp
-        }
-        other => refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "drive.unopened",
-            format!("open the file's bytes: {other}"),
-        ),
-    }
+    todo!("0.6 rev1: read_refusal used a substrate API that is gone ([E0599] no associated function or constant named Unopened found for struct FileError in the current scope: associated function or constant n)")
 }
 
 /// `PUT /v1/files/{attestation_id}` — replace a file's bytes. Author only.
@@ -3608,100 +1941,7 @@ async fn rename_file(
     Query(q): Query<FileQuery>,
     body: Result<Json<RenameRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let owner = match drive_author(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    if let Some(resp) =
-        crate::conformance::require_op(&st.engine, crate::auth::gate::CapabilityVerb::ChatAuthor)
-            .await
-    {
-        return resp;
-    }
-    let Json(req) = match body {
-        Ok(b) => b,
-        Err(e) => return bad_body(format!("not a rename body: {e}")),
-    };
-    let filename = req.filename.trim();
-    if filename.is_empty() {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "drive.filename_empty",
-            "a rename needs a name — an empty filename would leave the file unnamed rather \
-             than renamed"
-                .into(),
-        );
-    }
-    // Same display-only rule as the write gate (CIRISServer#642).
-    let Some((clean, _)) = crate::media_gate::sanitize_filename(filename) else {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "drive.bad_filename",
-            "nothing displayable is left of that filename once path components and control / \
-             bidi characters are removed (RFC 6266 §4.3)"
-                .into(),
-        );
-    };
-    let filename = clean.as_str();
-    let (_, room) = match room_from_query(&st, &owner.key_id, &q).await {
-        Ok(r) => r,
-        Err(e) => return e,
-    };
-    let found = match find_file(&st, &owner.key_id, &room, &attestation_id, Plane::Drive).await {
-        Ok(f) => f,
-        Err(e) => return e,
-    };
-    if let Err(e) = require_author(&st, &owner.key_id, &found.row) {
-        return e;
-    }
-    if let Some(w) = &found.withdrawn_by {
-        return row_withdrawn_refusal(w);
-    }
-    // EDGE'S RENAME (v33.1.0, CIRISEdge#702): a new row over the same bytes,
-    // the name re-sealed for it, authored by the old row's own signer and
-    // crossed like a publish; only once it crossed, a `supersedes` retires
-    // the old row. The owner's pen signs a person-authored row.
-    let capsule = match author_capsule(&st, &headers, &owner.key_id, Plane::Drive).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let dir = st.engine.federation_directory();
-    let content = store(&st.engine);
-    let renamed = match files::rename(
-        &*dir,
-        &content,
-        ciris_edge::replication::attestation_bind::Signers {
-            node: &st.node_signer,
-            actor: Some(capsule.edge_signer()),
-        },
-        &room,
-        &found.file,
-        Some(filename),
-        &attestation_id,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return file_error(&e, &room),
-    };
-    crate::compose::kick_replication("file renamed");
-    let new_id = placed_or(&renamed.shared, &renamed.row.attestation_id).to_owned();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "attestation_id": new_id,
-            "replaces": attestation_id,
-            "filename": filename,
-            "content_sha256": found.file.pointer.content_sha256,
-            "cohort": room.row_scope_token(),
-            "room": room.to_string(),
-            "crossed": renamed.crossed,
-            // The prior row is SUPERSEDED (edge's rename), not withdrawn: the
-            // bytes are the same bytes. Retired only once the new row crossed.
-            "superseded": renamed.crossed,
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: rename_file used a substrate API that is gone ([E0425] cannot find function rename in module files: not found in files)")
 }
 
 /// `DELETE /v1/files/{attestation_id}` — withdraw a file. Author only
@@ -3781,275 +2021,21 @@ async fn move_file(
     Query(q): Query<FileQuery>,
     body: Result<Json<MoveRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let owner = match drive_author(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    if let Some(resp) =
-        crate::conformance::require_op(&st.engine, crate::auth::gate::CapabilityVerb::ChatAuthor)
-            .await
-    {
-        return resp;
-    }
-    let Json(req) = match body {
-        Ok(b) => b,
-        Err(e) => return bad_body(format!("not a move body: {e}")),
-    };
-    // The TARGET, parsed before anything is read: a bad target is a 400 about
-    // the question, whatever the source turns out to be.
-    let target_cohort = match Cohort::parse(Some(req.cohort.as_str())) {
-        Ok(c) => c,
-        Err(e) => return refuse(StatusCode::BAD_REQUEST, "drive.bad_move_target", e),
-    };
-    if !matches!(target_cohort, Cohort::SelfCollective) && req.room_id.is_none() {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "drive.bad_move_target",
-            format!(
-                "a move to a {} must name its `room_id` — there is no default circle to move a \
-                 file into",
-                req.cohort
-            ),
-        );
-    }
-    let (_, source) = match room_from_query(&st, &owner.key_id, &q).await {
-        Ok(r) => r,
-        Err(e) => return e,
-    };
-    let target = match room_for(target_cohort, req.room_id.as_deref(), &owner.key_id) {
-        Ok(r) => r,
-        Err(e) => return e,
-    };
-    if target == source {
-        return refuse(
-            StatusCode::CONFLICT,
-            "drive.same_room",
-            "the file is already in that room — a move needs a different circle".into(),
-        );
-    }
-    if let Err(e) = require_cohort_member(&st, &owner.key_id, target_cohort, &target).await {
-        return e;
-    }
-    let found = match find_file(&st, &owner.key_id, &source, &attestation_id, Plane::Drive).await {
-        Ok(f) => f,
-        Err(e) => return e,
-    };
-    // A flag stays with the file: moving or copying it out of the room it was
-    // flagged in would shed the room's decision, so a live flag holds it
-    // there — revealed or not. An appeal is the way out
-    // (`POST /v1/chat/{room}/items/{flag}/reconsider`).
-    match moderation_of(
-        &st,
-        &mut crate::room_moderation::DutyCache::default(),
-        &source,
-        &attestation_id,
-        &found.file.attesting_key_id,
-        &owner.key_id,
-    )
-    .await
-    {
-        Ok(Some(m)) if m.flag.is_some() => {
-            return refuse(
-                StatusCode::CONFLICT,
-                "drive.flagged_by_moderation",
-                "a moderator of this room flagged this file; it stays in the room while the \
-                 flag stands"
-                    .into(),
-            )
-        }
-        Ok(_) => {}
-        Err(e) => return e,
-    }
-    if let Err(e) = require_author(&st, &owner.key_id, &found.row) {
-        return e;
-    }
-    let viewer = match viewer_key(&st).await {
-        Ok(v) => v,
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "drive.no_node_key",
-                format!("resolve this node's key: {e}"),
-            )
-        }
-    };
-    // A RESEAL, not a re-pointer: the target room's tier and group decide the
-    // seal (a community DEK is not a self wrap), so the bytes are opened here
-    // and sealed again there.
-    //
-    // ABOVE THE WHOLE-READ CAP (0.5.218): the reseal STREAMS — the source's
-    // `FileRow::chunks()` walk is the reader for the target's
-    // `files::publish_stream`, so a 2 GiB move holds a chunk on each side,
-    // never the file. The declared length is the probe's size (a chunk DAG's
-    // pointer declares it, or its manifest does); the gate reads the walk's
-    // first 64 KiB without consuming them, as it does on a streamed upload. A
-    // walk that fails mid-file fails the publish (edge: `FileError::Read`,
-    // nothing sealed, no row) and answers the walk's own refusal.
-    let old = describe(&st, &found.file, &viewer).await;
-    let media_type = old
-        .media_type
-        .clone()
-        .unwrap_or_else(|| "application/octet-stream".to_owned());
-    let published = match read_whole(&st, &found, &viewer).await {
-        Err(e) => return e,
-        Ok(WholeRead::Bytes(bytes, _)) => {
-            publish_into(
-                &st,
-                &headers,
-                &owner.key_id,
-                target_cohort,
-                &target,
-                &bytes,
-                &media_type,
-                old.filename.as_deref(),
-                Plane::Drive,
-            )
-            .await
-        }
-        Ok(WholeRead::AboveCap(total)) => {
-            let mut walk = streaming::ChunkReader::new(streaming::spawn_chunks(
-                Arc::clone(&st.engine),
-                found.file.clone(),
-                viewer.clone(),
-            ));
-            let gated = match walk.peek(crate::media_gate::FORMAT_HEAD_BYTES).await {
-                Ok(head) => match write_gate(&media_type, head, old.filename.as_deref()) {
-                    Ok(g) => g,
-                    Err(e) => return e,
-                },
-                Err(e) => return read_refusal(&e),
-            };
-            // Above the whole-read cap is above every image type's byte cap,
-            // so an image this size cannot enter a shared room canonicalised.
-            if let Some(kind) = canonicalizes(target_cohort, &gated.media_type) {
-                return render_refusal(&crate::media_render::RenderRefusal::TooLarge {
-                    what: "bytes",
-                    got: total,
-                    cap: kind.caps().0,
-                });
-            }
-            let out = publish_gated(
-                &st,
-                &headers,
-                &owner.key_id,
-                target_cohort,
-                &target,
-                &gated,
-                total,
-                &mut walk,
-                Plane::Drive,
-            )
-            .await;
-            match (out, walk.failure()) {
-                (Err(_), Some(e)) => Err(read_refusal(e)),
-                (out, _) => out,
-            }
-        }
-    };
-    let (published, addressed) = match published {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    let withdrawn = if req.keep_source {
-        Vec::new()
-    } else {
-        match withdraw_rows(
-            &st,
-            &headers,
-            &owner.key_id,
-            Plane::Drive,
-            &found.row,
-            &found.file,
-            "moved by its author",
-        )
-        .await
-        {
-            Ok(w) => w.withdrawn,
-            Err(e) => return withdraw_failed(e),
-        }
-    };
-    (
-        StatusCode::OK,
-        Json(write_response(
-            &published,
-            addressed,
-            &target,
-            (!req.keep_source).then_some(attestation_id),
-            withdrawn,
-        )),
-    )
-        .into_response()
+    todo!("0.6 rev1: move_file used a substrate API that is gone ([E0425] cannot find function canonicalizes in this scope: not found in this scope)")
 }
 
 fn file_error(e: &files::FileError, room: &ScopeRoom) -> Response {
-    use files::FileError as F;
-    match e {
-        // Unreachable from `files::publish` since CIRISEdge#633 (it seals above
-        // the 1 MiB envelope bound as a chunk DAG). Kept, under the same id as
-        // this node's own cap, for a store that implements only `seal`.
-        F::TooLargeForInline { size, .. } => too_large(*size as u64),
-        // CIRISEdge#744: the upload's body was not the length its `size` said.
-        // Nothing was sealed and there is no row; the remedy is to resend
-        // with the right count, so it is the CLIENT's 400, never a 500.
-        F::DeclaredLengthMismatch { declared, read } => refuse_with(
-            StatusCode::BAD_REQUEST,
-            "drive.declared_length_mismatch",
-            format!(
-                "the form declared `size` = {declared} bytes and the file part carried {} — \
-                 nothing was written; resend with `size` equal to the file's exact byte count",
-                if read > declared {
-                    format!("more than that (stopped at {read})")
-                } else {
-                    read.to_string()
-                }
-            ),
-            serde_json::json!({ "declared": declared, "read": read }),
-        ),
-        F::ReadableByNobody { .. } => refuse(
-            StatusCode::CONFLICT,
-            "drive.readable_by_nobody",
-            format!(
-                "nothing in {room} could be granted these bytes, so the write was refused \
-                 rather than sealing something no one can open"
-            ),
-        ),
-        // persist v53 S1: only a PERSONAL device (phone / laptop) is granted
-        // its owner's self and family content. A node that registered as
-        // anything else cannot seal into those rooms, and the substrate's
-        // error names a key_grant, never the cause (found by the client's
-        // matrix: a release binary started with no CIRIS_DEVICE_CLASS).
-        other if personal_room(room) && !personal_device_class() => {
-            let class = crate::backend::host_device_class();
-            refuse(
-                StatusCode::CONFLICT,
-                "drive.device_class_not_personal",
-                format!(
-                    "this node is registered as a `{class}` device, and only a person's own \
-                     device (phone or laptop) is given their self and family content — so it \
-                     cannot write into {room}. If this node is your own device, start it with \
-                     CIRIS_DEVICE_CLASS=laptop (the desktop launcher does). Detail: {other}"
-                ),
-            )
-        }
-        other => refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "drive.publish_failed",
-            format!("{other}"),
-        ),
-    }
+    todo!("0.6 rev1: file_error used a substrate API that is gone ([E0223] ambiguous associated type)")
 }
 
 /// A self or family room: the content S1 keeps on personal devices only.
 fn personal_room(room: &ScopeRoom) -> bool {
-    matches!(
-        room,
-        ScopeRoom::SelfCollective { .. } | ScopeRoom::Family { .. }
-    )
+    todo!("0.6 rev1: personal_room used a substrate API that is gone ([E0223] ambiguous associated type)")
 }
 
 /// Is this node a personal device (phone / laptop) under S1?
 fn personal_device_class() -> bool {
-    use ciris_persist::federation::types::device_class;
+    use crate::gone::persist::federation::types::device_class;
     matches!(
         crate::backend::host_device_class(),
         device_class::PHONE | device_class::LAPTOP
@@ -4153,35 +2139,7 @@ async fn publish_note(
     owner_key_id: &str,
     body: &str,
 ) -> Result<(files::PublishedFile, ScopeRoom), Response> {
-    let room = ciris_edge::self_room::room(owner_key_id);
-    // A NOTE IS A SELF-SCOPED TEXT FILE, through the same door as every other
-    // file. The first cut authored it with `chat_message_attestation_in`, and
-    // persist refused the seal by name: that builder stamps `cohort_scope:
-    // community` and hands persist the room id as a `community_key_id`, so a
-    // self room came back as `unknown community_key_id`. The refusal was right
-    // — the community-DEK path is not the self tier. `files::publish` seals at
-    // the ROOM's tier (a per-write DEK for self) and fills persist's group slot
-    // with the OWNER, which is what a self note is.
-    let (published, _) = publish_into(
-        st,
-        headers,
-        owner_key_id,
-        Cohort::SelfCollective,
-        &room,
-        body.as_bytes(),
-        NOTE_MEDIA_TYPE,
-        None,
-        Plane::Notes,
-    )
-    .await?;
-    if !published.crossed {
-        tracing::warn!(
-            attestation_id = %published.row.attestation_id,
-            "notes: the note was written but did NOT cross — it is local-tier, so this \
-             person's other devices will never see it"
-        );
-    }
-    Ok((published, room))
+    todo!("0.6 rev1: publish_note used a substrate API that is gone ([E0061] this function takes 0 arguments but 1 argument was supplied)")
 }
 
 /// `POST /v1/notes` — write a note to yourself.
@@ -4190,35 +2148,7 @@ async fn write_note(
     headers: HeaderMap,
     Json(req): Json<NoteWrite>,
 ) -> Response {
-    let owner = match notes_author(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    if let Err(e) = require_note_body(&req.body) {
-        return e;
-    }
-    // DECLARED-CONFORMANCE GATE — see `write_file`.
-    if let Some(resp) =
-        crate::conformance::require_op(&st.engine, crate::auth::gate::CapabilityVerb::ChatAuthor)
-            .await
-    {
-        return resp;
-    }
-    let (published, room) = match publish_note(&st, &headers, &owner.key_id, &req.body).await {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    crate::compose::kick_replication("note written in the self room");
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "attestation_id": readable_id(&published),
-            "room": room.to_string(),
-            "cohort": room.row_scope_token(),
-            "crossed": published.crossed,
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: write_note used a substrate API that is gone ([E0599] ScopeRoom doesn't implement std::fmt::Display: method cannot be called on ScopeRoom due to unsatisfied trait bounds)")
 }
 
 /// The note `attestation_id` in the owner's self room, author-checked — or
@@ -4229,18 +2159,7 @@ async fn find_own_note(
     owner_key_id: &str,
     attestation_id: &str,
 ) -> Result<Found, Response> {
-    let room = ciris_edge::self_room::room(owner_key_id);
-    let found = find_file(st, owner_key_id, &room, attestation_id, Plane::Notes).await?;
-    // A withdrawn note, or a file that is not a note, is not one of your notes.
-    if !is_note(&describe_here(st, &found.file).await) || found.withdrawn_by.is_some() {
-        return Err(refuse(
-            StatusCode::NOT_FOUND,
-            "notes.not_found",
-            format!("{attestation_id} is not one of your notes"),
-        ));
-    }
-    require_author(st, owner_key_id, &found.row)?;
-    Ok(found)
+    todo!("0.6 rev1: find_own_note used a substrate API that is gone ([E0061] this function takes 0 arguments but 1 argument was supplied)")
 }
 
 /// `PUT /v1/notes/{attestation_id}` — edit a note: the new text is a new note
@@ -4251,57 +2170,7 @@ async fn update_note(
     Path(attestation_id): Path<String>,
     body: Result<Json<NoteWrite>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let owner = match notes_author(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    let Json(req) = match body {
-        Ok(b) => b,
-        Err(e) => return bad_body(format!("not a note body: {e}")),
-    };
-    if let Err(e) = require_note_body(&req.body) {
-        return e;
-    }
-    if let Some(resp) =
-        crate::conformance::require_op(&st.engine, crate::auth::gate::CapabilityVerb::ChatAuthor)
-            .await
-    {
-        return resp;
-    }
-    let found = match find_own_note(&st, &owner.key_id, &attestation_id).await {
-        Ok(f) => f,
-        Err(e) => return e,
-    };
-    let (published, room) = match publish_note(&st, &headers, &owner.key_id, &req.body).await {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    let w = match withdraw_rows(
-        &st,
-        &headers,
-        &owner.key_id,
-        Plane::Notes,
-        &found.row,
-        &found.file,
-        "edited by its author",
-    )
-    .await
-    {
-        Ok(w) => w,
-        Err(e) => return withdraw_failed(e),
-    };
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "attestation_id": readable_id(&published),
-            "replaces": attestation_id,
-            "room": room.to_string(),
-            "cohort": room.row_scope_token(),
-            "crossed": published.crossed,
-            "withdrawn": w.withdrawn,
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: update_note used a substrate API that is gone ([E0599] ScopeRoom doesn't implement std::fmt::Display: method cannot be called on ScopeRoom due to unsatisfied trait bounds)")
 }
 
 /// `DELETE /v1/notes/{attestation_id}` — withdraw a note.
@@ -4355,100 +2224,7 @@ async fn read_notes(
     headers: HeaderMap,
     Query(q): Query<DriveQuery>,
 ) -> Response {
-    let Some(owner) = crate::drive_auth::owner(&st, &headers).await else {
-        return notes_no_session();
-    };
-    let room = ciris_edge::self_room::room(&owner.key_id);
-    let limit = q.limit.clamp(1, MAX_PAGE);
-    let viewer = match viewer_key(&st).await {
-        Ok(v) => v,
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "notes.no_node_key",
-                format!("resolve this node's key: {e}"),
-            )
-        }
-    };
-    let content = store(&st.engine);
-    // THE LIMIT COUNTS NOTES, NOT ROWS (Codex, CIRISServer#628). A limit on the
-    // room's rows bounds every FILE in the self room — photos, named uploads,
-    // anything — and the note filter runs after, so enough non-note rows at the
-    // head of the window and a person's notes simply vanish. Walk the room
-    // (edge bounds each walk, `resume` continues it) and stop once `limit`
-    // NOTES are collected.
-    let mut out: Vec<Note> = Vec::new();
-    let mut after = None;
-    'rooms: loop {
-        let page = match files::in_room(&st.engine, &room, &owner.key_id, usize::MAX, after).await {
-            Ok(p) => p,
-            Err(e) => {
-                return refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "notes.listing_failed",
-                    format!("read your self room: {e:#}"),
-                )
-            }
-        };
-        for row in page.files {
-            if out.len() >= limit {
-                break 'rooms;
-            }
-            if !is_note(&describe(&st, &row, &viewer).await) {
-                continue;
-            }
-            match withdrawn_by(&st, &row.attestation_id).await {
-                Ok(None) => {}
-                Ok(Some(_)) => continue,
-                Err(e) => {
-                    return refuse(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "notes.listing_failed",
-                        format!("read your self room: {e}"),
-                    )
-                }
-            }
-            let (body, state, detail) = match row.open(&content, &viewer).await {
-                Ok(bytes) => match String::from_utf8(bytes) {
-                    Ok(text) => (
-                        Some(text),
-                        BYTE_STATE_HERE.to_owned(),
-                        "readable on this device".to_owned(),
-                    ),
-                    Err(_) => (
-                        None,
-                        "unreadable".to_owned(),
-                        "the bytes opened but are not UTF-8 text".to_owned(),
-                    ),
-                },
-                Err(files::FileError::Unopened(reason)) => match unopened(&reason) {
-                    ByteState::Absent { state, detail } => (None, state.to_owned(), detail),
-                    ByteState::Here { .. } => unreachable!("unopened always answers Absent"),
-                },
-                // A note is text; one above the 64 MiB whole-read cap, or any
-                // other edge refusal, is reported as unreadable with the reason.
-                Err(e) => (None, "unreadable".to_owned(), e.to_string()),
-            };
-            out.push(Note {
-                attestation_id: row.attestation_id.clone(),
-                asserted_at: row.asserted_at.to_rfc3339(),
-                author_key_id: row.attesting_key_id.clone(),
-                body,
-                state,
-                detail,
-            });
-        }
-        match page.resume {
-            Some(c) => after = Some(c),
-            None => break,
-        }
-    }
-
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "room": room.to_string(), "notes": out })),
-    )
-        .into_response()
+    todo!("0.6 rev1: read_notes used a substrate API that is gone ([E0061] this function takes 0 arguments but 1 argument was supplied)")
 }
 
 /// `GET /v1/media/policy` — this node's media render policy (CIRISServer#643),
@@ -4459,13 +2235,13 @@ async fn media_policy() -> Response {
 
 pub fn router(
     engine: Arc<Engine>,
-    node_signer: Arc<ciris_edge::identity::LocalSigner>,
+    node_signer: Arc<crate::gone::edge::identity::LocalSigner>,
     user_seed_dir: std::path::PathBuf,
     // CIRISEdge#499 — the same plane the chat router is given. The drive does
     // not INSTALL rooms (that needs the group registry) but it must be able to
     // say whether one is addressed, or a write reports `crossed` for bytes
     // nobody can fetch.
-    scope_lifecycle: Option<Arc<ciris_edge::scope_lifecycle::ScopeLifecycle>>,
+    scope_lifecycle: Option<Arc<crate::gone::edge::scope_lifecycle::ScopeLifecycle>>,
 ) -> Router {
     let state = DriveState {
         engine,
@@ -4495,7 +2271,6 @@ pub fn router(
             get(read_file).put(replace_file).delete(withdraw_file),
         )
         .route("/v1/files/{attestation_id}/meta", get(file_meta))
-        .route("/v1/files/{attestation_id}/rendition", get(file_rendition))
         .route("/v1/files/{attestation_id}/custody", get(file_custody))
         .route("/v1/files/{attestation_id}/rename", post(rename_file))
         .route("/v1/files/{attestation_id}/move", post(move_file))

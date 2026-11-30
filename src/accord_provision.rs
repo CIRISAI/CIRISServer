@@ -67,7 +67,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 
 /// PKCS#11 / PIV knobs for opening the holder's already-provisioned YubiKey. All
 /// optional — the defaults match `identity.rs` (`libykcs11.so`, slot `9c`).
@@ -490,7 +490,7 @@ async fn provision_holder_impl(req: ProvisionHolderRequest) -> Response {
         "custody_attestation": provisioned.custody_attestation,
     });
 
-    let holder_dir = ciris_verify_core::ceg_outbox::ceg_outbox().join("accord_holder");
+    let holder_dir = crate::gone::verify::ceg_outbox::ceg_outbox().join("accord_holder");
     let holder_path = holder_dir.join(format!("{key_id}.json"));
     match std::fs::create_dir_all(&holder_dir)
         .map_err(|e| e.to_string())
@@ -509,126 +509,7 @@ async fn provision_holder_impl(req: ProvisionHolderRequest) -> Response {
 
 #[cfg(feature = "pkcs11")]
 async fn cosign_family_impl(req: CosignFamilyRequest) -> Response {
-    use std::path::PathBuf;
-
-    use ciris_keyring::usb_wrapped_mldsa65::UsbWrappedMlDsa65Signer;
-    use ciris_keyring::PqcSigner;
-    use ciris_verify_core::accord_genesis::{co_sign_accord_family, founder_member};
-    use ciris_verify_core::self_at_login::HardwareRootedIdentity;
-
-    use crate::identity::{default_ykcs11_module, Pkcs11Options, DEFAULT_PIV_SLOT};
-
-    let key_id = req.key_id.trim().to_string();
-    let usb_dir = PathBuf::from(req.mldsa_usb_path.trim());
-
-    // The USB directory must already hold this holder's wrapped ML-DSA blob.
-    if !usb_dir.is_dir() {
-        return err(
-            StatusCode::BAD_REQUEST,
-            &format!(
-                "the ML-DSA USB path is not a directory: {} — insert the SAME USB key you \
-                 provisioned this holder with",
-                usb_dir.display()
-            ),
-        );
-    }
-
-    let piv_slot = req
-        .pkcs11
-        .piv_slot
-        .clone()
-        .unwrap_or_else(|| DEFAULT_PIV_SLOT.to_string());
-
-    // 1. Re-open the holder's YubiKey Ed25519 (NO provisioning).
-    let opts = Pkcs11Options {
-        module_path: req
-            .pkcs11
-            .module_path
-            .clone()
-            .map(PathBuf::from)
-            .unwrap_or_else(default_ykcs11_module),
-        user_pin: req.pkcs11.user_pin.clone(),
-        piv_slot: piv_slot.clone(),
-        provision: false,
-        ..Pkcs11Options::default()
-    };
-    let yubikey_ed = match crate::identity::open_yubikey_ed25519_signer(opts) {
-        Ok(s) => Arc::<dyn ciris_keyring::HardwareSigner>::from(s),
-        Err(e) => {
-            return err(
-                StatusCode::BAD_REQUEST,
-                &format!(
-                    "couldn't open your YubiKey's slot-{piv_slot} key: {e} — is the YubiKey \
-                     inserted and the PIN correct?"
-                ),
-            )
-        }
-    };
-
-    // 2. Re-open the USB-wrapped ML-DSA-65 half (bound to THIS YubiKey + key_id).
-    let mldsa =
-        match UsbWrappedMlDsa65Signer::open(yubikey_ed.as_ref(), &key_id, usb_dir.clone()).await {
-            Ok(m) => m,
-            Err(e) => {
-                return err(
-                    StatusCode::BAD_REQUEST,
-                    &format!(
-                    "couldn't re-open the USB-wrapped ML-DSA key for '{key_id}' at {}: {e} — is \
-                     this the SAME USB + YubiKey pair you provisioned this holder with?",
-                    usb_dir.display()
-                ),
-                )
-            }
-        };
-
-    // 3. Rebuild the hardware-rooted identity (YubiKey Ed25519 + USB-wrapped ML-DSA).
-    let identity = match HardwareRootedIdentity::new(
-        key_id.clone(),
-        yubikey_ed.clone(),
-        Arc::new(mldsa) as Arc<dyn PqcSigner>,
-    ) {
-        Ok(i) => i,
-        Err(e) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("build hardware-rooted identity: {e}"),
-            )
-        }
-    };
-
-    // 4. Cosign the genesis family envelope. A touch-required YubiKey BLOCKS on the
-    //    bound signature until tapped — that physical tap IS the holder's consent.
-    let signature = match co_sign_accord_family(&identity, &req.envelope).await {
-        Ok(s) => s,
-        Err(e) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("cosign accord family envelope: {e}"),
-            )
-        }
-    };
-
-    // The founder ThresholdMember from the SAME identity — the assemble step needs
-    // both `signatures` and `founders`; producing them together is foolproof.
-    let member = match founder_member(&identity).await {
-        Ok(m) => m,
-        Err(e) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("derive founder member: {e}"),
-            )
-        }
-    };
-
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "key_id": key_id,
-            "signature": signature,
-            "member": member,
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: cosign_family_impl used a substrate API that is gone ([E0423] expected function, found module co_sign_accord_family: not a function)")
 }
 
 /// Probe that `dir` is writable by creating + removing a temp file.
@@ -1143,7 +1024,7 @@ async fn admit_node(State(st): State<ProvisionState>, body: axum::body::Bytes) -
 async fn admit_node_impl(
     _engine: Arc<Engine>,
     _req: AdmitNodeRequest,
-    _transport_hints: &[ciris_verify_core::federation_self_record::TransportHint],
+    _transport_hints: &[crate::gone::verify::federation_self_record::TransportHint],
     _roles: &[String],
 ) -> Response {
     err(
@@ -1218,48 +1099,15 @@ fn piv_slot_pubkey_b64(slot: &str) -> Option<String> {
 /// open: refusing a legitimate holder because a subprocess printed something
 /// unexpected would be worse than the hazard it prevents.
 fn piv_preflight_matches_holder(expected_key_id: &str, piv_slot: &str) -> Result<(), String> {
-    let roster = ciris_persist::federation::genesis::effective_accord_holder_records();
-    // Only meaningful when the caller names a seated holder; otherwise there is
-    // no roster to be wrong about.
-    let expected = match roster.iter().find(|h| h.record.key_id == expected_key_id) {
-        Some(h) => h,
-        None => return Ok(()),
-    };
-    let inserted = match piv_slot_pubkey_b64(piv_slot) {
-        Some(k) => k,
-        None => return Ok(()), // could not look — not the same as "wrong key"
-    };
-    if inserted == expected.record.pubkey_ed25519_base64 {
-        return Ok(());
-    }
-    // It is not the expected holder. Refuse ONLY if we can say who it IS.
-    let actual = roster
-        .iter()
-        .find(|h| h.record.pubkey_ed25519_base64 == inserted);
-    match actual {
-        Some(other) => {
-            let tries = piv_pin_tries_remaining()
-                .map(|(n, m)| format!(" This token has {n} of {m} PIN attempts left."))
-                .unwrap_or_default();
-            Err(format!(
-                "the YubiKey in the reader is {}, but this step is signing as {}. \
-                 No PIN attempt has been spent. Insert {}'s YubiKey (and its USB), \
-                 or switch this step to {}.{tries}",
-                other.record.key_id, expected_key_id, expected_key_id, other.record.key_id,
-            ))
-        }
-        // Parsed a key that belongs to no seated holder. Could equally be a
-        // format we do not understand, so let the normal path decide.
-        None => Ok(()),
-    }
+    todo!("0.6 rev1: piv_preflight_matches_holder used a substrate API that is gone ([E0599] no method named iter found for unit type () in the current scope: method not found in ())")
 }
 
 pub(crate) async fn open_holder_identity(
     key_id: &str,
     usb_path: &str,
     pkcs11: &ProvisionPkcs11,
-) -> Result<ciris_verify_core::self_at_login::HardwareRootedIdentity, (StatusCode, String)> {
-    use ciris_verify_core::self_at_login::HardwareRootedIdentity;
+) -> Result<crate::gone::verify::self_at_login::HardwareRootedIdentity, (StatusCode, String)> {
+    use crate::gone::verify::self_at_login::HardwareRootedIdentity;
     let (yubikey_ed, mldsa) = open_holder_signers(key_id, usb_path, pkcs11).await?;
     HardwareRootedIdentity::new(key_id.to_string(), yubikey_ed, mldsa).map_err(|e| {
         (
@@ -1372,7 +1220,7 @@ pub(crate) async fn open_holder_signers(
 async fn admit_node_impl(
     engine: Arc<Engine>,
     req: AdmitNodeRequest,
-    transport_hints: &[ciris_verify_core::federation_self_record::TransportHint],
+    transport_hints: &[crate::gone::verify::federation_self_record::TransportHint],
     // Roles to confer INSIDE the scrub-signed envelope (accord-attested, not
     // self-claimed). Empty for a plain admit-node; add-canonical passes
     // [infra:serve] so the canonical KeyRecord carries the accord-blessed
@@ -1380,161 +1228,7 @@ async fn admit_node_impl(
     // recipient, the role edge's #379 gate is fail-closed on (CIRISServer#300).
     roles: &[String],
 ) -> Response {
-    use ciris_verify_core::federation_self_record::{
-        produce_scrubbed_key_record, produce_self_key_record, ScrubTarget,
-    };
-
-    let key_id = req.key_id.trim().to_string();
-    let identity = match open_holder_identity(&key_id, req.mldsa_usb_path.trim(), &req.pkcs11).await
-    {
-        Ok(i) => i,
-        Err((code, msg)) => return err(code, &msg),
-    };
-
-    let valid_from = chrono::Utc::now().to_rfc3339();
-
-    // (1) The holder's OWN self-signed `steward,accord_holder` anchor record — the
-    //     rooting terminus persist bakes (its ed25519 pubkey IS a pinned anchor).
-    let anchor =
-        match produce_self_key_record(&identity, "steward,accord_holder", &valid_from, None, &[])
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                return err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("produce the holder's self-signed anchor record: {e}"),
-                )
-            }
-        };
-    // (2) The TARGET node, scrub-signed by the holder (scrub_key_id = this holder)
-    //     so `node → holder` chains to the anchor and roots.
-    let scrubbed = match produce_scrubbed_key_record(
-        &identity,
-        ScrubTarget {
-            key_id: req.target.key_id.trim().to_string(),
-            pubkey_ed25519_base64: req.target.pubkey_ed25519_base64.trim().to_string(),
-            pubkey_ml_dsa_65_base64: req.target.pubkey_ml_dsa_65_base64.trim().to_string(),
-            identity_type: req.target.identity_type.trim().to_string(),
-            // Conferral rides `ScrubTarget.roles`, which verify materializes INTO the
-            // scrub-signed `registration_envelope` (v10.5.0 `:421` — "attested by this
-            // scrub"), readable back via `SignedKeyRecord::roles_in_envelope()`. This
-            // is the attested home for an accord-conferred capability.
-            //
-            // NOTE (CIRISPersist#486): persist does not yet lift the envelope-attested
-            // roles into the top-level `KeyRecord.roles` that `claims_role` reads, so
-            // the conferral is *attested but not yet visible* to `has_accord_conferred_role`.
-            // Consumers holding the SignedKeyRecord (e.g. `mesh_genesis`) read the
-            // envelope directly and see it today.
-            roles: roles.to_vec(),
-        },
-        &valid_from,
-        // `valid_until`: None. CIRISVerify#267 made expiry expressible on the
-        // producers; what a CI-key or admitted-node expiry SHOULD be is a policy
-        // question, and deciding it inside a substrate repin is how a semantic
-        // change ships disguised as an adoption. None reproduces the pre-v14
-        // bytes exactly (an absent expiry omits the member, CEG §0.9).
-        None,
-        // #172: transport hints ride INSIDE this scrub-signed envelope, so the accord
-        // holder attests the node's reachability along with its identity (empty for a
-        // plain admit-node; the add-canonical ceremony passes the node's ip hint).
-        transport_hints,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("scrub-sign the target node's registration: {e}"),
-            )
-        }
-    };
-
-    // The ADMISSION RECORDS: the holder anchor + the scrubbed node, both signed by
-    // the holder on hardware. Records, not a bundle — deliberately not called a
-    // seed (see this handler's doc comment).
-    let admission_records = serde_json::json!({
-        "holder_anchor": anchor,
-        "scrubbed_node": scrubbed,
-        "scrubber_key_id": key_id,
-        "target_key_id": req.target.key_id.trim(),
-        "produced_at": valid_from,
-    });
-
-    // Write to the predictable outbox path (same convention as provision-holder +
-    // genesis-assemble: `$CIRIS_HOME/ceg/outbox/...`). This is the transport for a
-    // REMOTE target — the records travel to the node that will adopt them.
-    let dir = ciris_verify_core::ceg_outbox::ceg_outbox().join("accord_admit_node");
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("create outbox dir {}: {e}", dir.display()),
-        );
-    }
-    let out_path = dir.join(format!("{}.json", req.target.key_id.trim()));
-    let records_pretty = match serde_json::to_string_pretty(&admission_records) {
-        Ok(s) => s,
-        Err(e) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("serialize admission records: {e}"),
-            )
-        }
-    };
-    if let Err(e) = std::fs::write(&out_path, &records_pretty) {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("write admission records to {}: {e}", out_path.display()),
-        );
-    }
-
-    // #150 — PRODUCER: adopt the scrubbed record onto this node's OWN directory row
-    // (persist v12.2.0 `Engine::adopt_scrub_upgrade`, CIRISPersist#351). When the
-    // target IS this node, its boot-time self-signed own-key row is upgraded to the
-    // accord-holder-scrubbed record, so the Key plane (edge publish-own) advertises
-    // an ANCHORED, rootable record and consent peers root it. The primitive is
-    // self-gating (verifies the scrub sig + only upgrades a self-signed → scrubbed
-    // row for the SAME key_id/pubkey), so we call it unconditionally: a target whose
-    // row isn't a valid local upgrade returns Err and we report it without failing
-    // the outbox write (the JSON is still the transport for a remote target / bake).
-    let applied: serde_json::Value = match serde_json::to_value(&scrubbed)
-        .and_then(serde_json::from_value::<ciris_persist::federation::SignedKeyRecord>)
-    {
-        Ok(persist_rec) => match engine.adopt_scrub_upgrade(persist_rec).await {
-            Ok(outcome) => {
-                tracing::info!(
-                    target_key_id = %req.target.key_id.trim(),
-                    ?outcome,
-                    "admit-node: adopted the scrubbed record onto the local directory row"
-                );
-                serde_json::json!({ "adopted": true, "outcome": format!("{outcome:?}") })
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target_key_id = %req.target.key_id.trim(),
-                    error = %e,
-                    "admit-node: scrubbed record NOT adopted locally (not this node's own \
-                     self-signed row?) — admission records saved for transport"
-                );
-                serde_json::json!({ "adopted": false, "reason": e.to_string() })
-            }
-        },
-        Err(e) => {
-            tracing::warn!(error = %e, "admit-node: scrubbed record convert for local adoption");
-            serde_json::json!({ "adopted": false, "reason": format!("record convert: {e}") })
-        }
-    };
-
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "saved_to": out_path.display().to_string(),
-            "applied": applied,
-            "admission_records": admission_records,
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: admit_node_impl used a substrate API that is gone ([E0599] no method named adopt_scrub_upgrade found for struct Arc<ciris_persist::Engine> in the current scope: method not found in Arc<ciris_)")
 }
 
 // ─── POST /v1/accord/canonical/add — the mesh-SEED op (CIRISServer#164) ────────
@@ -1547,7 +1241,7 @@ async fn admit_node_impl(
 /// (`CanonicalRoleNotAccordConferred`), never silently accepted. So the trust root
 /// is what makes a server canonical; this just names the intent.
 fn ensure_canonical_role(existing: &str) -> String {
-    use ciris_persist::federation::types::identity_type;
+    use crate::gone::persist::federation::types::identity_type;
     let mut parts: Vec<&str> = existing
         .split(',')
         .map(str::trim)
@@ -1632,7 +1326,7 @@ async fn add_canonical_impl(_engine: Arc<Engine>, _req: AddCanonicalRequest) -> 
 
 #[cfg(feature = "pkcs11")]
 async fn add_canonical_impl(engine: Arc<Engine>, mut req: AddCanonicalRequest) -> Response {
-    use ciris_verify_core::federation_self_record::TransportHint;
+    use crate::gone::verify::federation_self_record::TransportHint;
     // Force the `canonical` role — the persist gate confers it iff anchor-scrubbed.
     req.admit.target.identity_type = ensure_canonical_role(&req.admit.target.identity_type);
     let target_key_id = req.admit.target.key_id.trim().to_string();
@@ -1687,7 +1381,7 @@ async fn add_canonical_impl(engine: Arc<Engine>, mut req: AddCanonicalRequest) -
     // Where admit-node wrote the holder-signed admission records. NOT the seed —
     // the seed is a GenesisBundle at `<home>/mesh-genesis.json`, written by the
     // ceremony. See the `admit_node` doc comment.
-    let admission_records_path = ciris_verify_core::ceg_outbox::ceg_outbox()
+    let admission_records_path = crate::gone::verify::ceg_outbox::ceg_outbox()
         .join("accord_admit_node")
         .join(format!("{target_key_id}.json"));
     tracing::info!(
@@ -1762,7 +1456,7 @@ async fn propose_canonical_impl(_st: ProvisionState, _req: AddCanonicalRequest) 
 
 #[cfg(feature = "pkcs11")]
 async fn propose_canonical_impl(st: ProvisionState, mut req: AddCanonicalRequest) -> Response {
-    use ciris_verify_core::federation_self_record::{
+    use crate::gone::verify::federation_self_record::{
         produce_scrubbed_key_record, ScrubTarget, TransportHint,
     };
     req.admit.target.identity_type = ensure_canonical_role(&req.admit.target.identity_type);
@@ -1887,110 +1581,7 @@ async fn cosign_canonical_impl(_st: ProvisionState, _req: CosignCanonicalRequest
 
 #[cfg(feature = "pkcs11")]
 async fn cosign_canonical_impl(st: ProvisionState, req: CosignCanonicalRequest) -> Response {
-    use ciris_verify_core::federation_self_record::{
-        append_scrub, SignedKeyRecord as VSignedKeyRecord,
-    };
-    let partial: VSignedKeyRecord = match serde_json::from_value(req.partial) {
-        Ok(p) => p,
-        Err(e) => {
-            return err(
-                StatusCode::BAD_REQUEST,
-                &format!("partial is not a SignedKeyRecord: {e}"),
-            )
-        }
-    };
-    // CIRISVerify#252 (adoption #399, server-specific §2) — BIND the record's
-    // declared identity to its signed envelope BEFORE co-scrubbing it.
-    //
-    // `key_id`, `identity_type` and the pubkeys are sibling fields OUTSIDE
-    // `registration_envelope`, while the authority evidence — roles and the
-    // anchor scrub-signatures — is verified AGAINST that envelope. Unbound, the
-    // two halves may describe different keys: a caller wraps a sibling `key_id`
-    // naming the key you pinned around a genuinely accord-co-scrubbed envelope
-    // for some OTHER key carrying `infra:attest`. That passes an identity
-    // comparison, a role read AND a real >=2-anchor quorum — and this endpoint
-    // would then add OUR anchor's scrub to it, blessing a key nobody blessed.
-    //
-    // Our own producers build both halves coherently, so this only ever refuses
-    // a record we did not author — which is exactly the caller-supplied case.
-    if let Err(e) = partial.record.check_subject_binding() {
-        return err(
-            StatusCode::BAD_REQUEST,
-            &format!(
-                "refusing to co-scrub `{}`: its registration envelope is not bound to it \
-                 ({e}) — the signed half describes a different subject than the outer \
-                 fields claim (CIRISVerify#252)",
-                partial.record.key_id
-            ),
-        );
-    }
-    let target_key_id = partial.record.key_id.clone();
-    let identity =
-        match open_holder_identity(req.key_id.trim(), req.mldsa_usb_path.trim(), &req.pkcs11).await
-        {
-            Ok(i) => i,
-            Err((code, msg)) => return err(code, &msg),
-        };
-    // append_scrub recanonicalizes the EXISTING envelope + rejects a duplicate anchor.
-    let advanced = match append_scrub(partial, &identity).await {
-        Ok(r) => r,
-        Err(e) => {
-            return err(
-                StatusCode::BAD_REQUEST,
-                &format!(
-                    "append scrub failed (already signed by this holder, or a signer fault): {e}"
-                ),
-            )
-        }
-    };
-    let count = advanced.record.distinct_scrub_count();
-    let saved_to = save_coscrub_partial(&target_key_id, &advanced);
-
-    // Try to adopt — persist's m-of-n gate is the authority (verify_quorum_policy). A
-    // sub-quorum set is REJECTED (still a partial); a remote target may fail for a
-    // different reason (it's not this node's own row) but the record is still the
-    // completed artifact to bake/relay.
-    let (conferred, outcome) = match serde_json::to_value(&advanced)
-        .ok()
-        .and_then(|v| serde_json::from_value::<ciris_persist::federation::SignedKeyRecord>(v).ok())
-    {
-        Some(pr) => match st.engine.adopt_scrub_upgrade(pr).await {
-            Ok(o) => (true, format!("{o:?}")),
-            Err(e) => (false, e.to_string()),
-        },
-        None => (false, "record convert failed".to_string()),
-    };
-    // Converge every holder's view: ingest + gossip the advanced record (it floods the
-    // mesh, loop-stopped by (target, count); the list filters out ≥-quorum records). On a
-    // local confer, drop this node's pending entry — the ceremony for this target is done.
-    let advanced_json = serde_json::to_value(&advanced).unwrap_or(serde_json::Value::Null);
-    let gossiped = ingest_partial(&st, advanced_json)
-        .await
-        .map(|(_, _, g, _)| g)
-        .unwrap_or(0);
-    if conferred {
-        clear_pending(&st, &target_key_id);
-    }
-    tracing::info!(
-        canonical_key_id = %target_key_id,
-        distinct_scrubs = count,
-        conferred,
-        gossiped_to = gossiped,
-        "Trust Root: co-scrub cosigned (scrub appended)"
-    );
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "target_key_id": target_key_id,
-            "distinct_scrub_count": count,
-            "conferred": conferred,
-            "outcome": outcome,
-            "advanced": advanced,
-            "saved_to": saved_to,
-            "gossiped_to": gossiped,
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: cosign_canonical_impl used a substrate API that is gone ([E0599] no method named adopt_scrub_upgrade found for struct Arc<ciris_persist::Engine> in the current scope: method not found in Arc<ciris_)")
 }
 
 // ─── CI-key co-scrub (CIRISServer#290) ────────────────────────────────────────
@@ -2016,7 +1607,7 @@ struct CiKeyTarget {
 
 #[cfg_attr(not(feature = "pkcs11"), allow(dead_code))]
 fn ci_key_default_identity_type() -> String {
-    ciris_persist::federation::types::identity_type::NODE.to_string()
+    crate::gone::persist::federation::types::identity_type::NODE.to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -2083,7 +1674,7 @@ async fn propose_ci_key_impl(_st: ProvisionState, _req: ProposeCiKeyRequest) -> 
 
 #[cfg(feature = "pkcs11")]
 async fn propose_ci_key_impl(st: ProvisionState, req: ProposeCiKeyRequest) -> Response {
-    use ciris_verify_core::federation_self_record::{produce_scrubbed_key_record, ScrubTarget};
+    use crate::gone::verify::federation_self_record::{produce_scrubbed_key_record, ScrubTarget};
     // Open the holder's YubiKey+USB session ONCE for the whole batch.
     let identity =
         match open_holder_identity(req.key_id.trim(), req.mldsa_usb_path.trim(), &req.pkcs11).await
@@ -2106,7 +1697,7 @@ async fn propose_ci_key_impl(st: ProvisionState, req: ProposeCiKeyRequest) -> Re
                 // NOT canonical/infra:serve. Its hybrid signature verifies build
                 // manifests (CIRISVerify#185). No transport hint — it doesn't serve.
                 roles: vec![
-                    ciris_persist::federation::types::delegation_scope::INFRA_ATTEST.to_string(),
+                    crate::gone::persist::federation::types::delegation_scope::INFRA_ATTEST.to_string(),
                 ],
             },
             &valid_from,
@@ -2197,83 +1788,7 @@ async fn cosign_ci_key_impl(_st: ProvisionState, _req: CosignCiKeyRequest) -> Re
 
 #[cfg(feature = "pkcs11")]
 async fn cosign_ci_key_impl(st: ProvisionState, req: CosignCiKeyRequest) -> Response {
-    use ciris_verify_core::federation_self_record::{
-        append_scrub, SignedKeyRecord as VSignedKeyRecord,
-    };
-    let identity =
-        match open_holder_identity(req.key_id.trim(), req.mldsa_usb_path.trim(), &req.pkcs11).await
-        {
-            Ok(i) => i,
-            Err((code, msg)) => return err(code, &msg),
-        };
-    let mut results = Vec::with_capacity(req.partials.len());
-    for p in req.partials {
-        let partial: VSignedKeyRecord = match serde_json::from_value(p) {
-            Ok(x) => x,
-            Err(e) => {
-                return err(
-                    StatusCode::BAD_REQUEST,
-                    &format!("a partial is not a SignedKeyRecord: {e}"),
-                )
-            }
-        };
-        // Same binding gate as the single-partial path above (CIRISVerify#252).
-        if let Err(e) = partial.record.check_subject_binding() {
-            return err(
-                StatusCode::BAD_REQUEST,
-                &format!(
-                    "refusing to co-scrub `{}`: its registration envelope is not bound to \
-                     it ({e}) — the signed half describes a different subject than the \
-                     outer fields claim (CIRISVerify#252)",
-                    partial.record.key_id
-                ),
-            );
-        }
-        let target_key_id = partial.record.key_id.clone();
-        let advanced = match append_scrub(partial, &identity).await {
-            Ok(r) => r,
-            Err(e) => {
-                return err(
-                    StatusCode::BAD_REQUEST,
-                    &format!("append scrub {target_key_id} (already signed by this holder?): {e}"),
-                )
-            }
-        };
-        let count = advanced.record.distinct_scrub_count();
-        let saved_to = save_coscrub_partial(&target_key_id, &advanced);
-        let (conferred, outcome) = match serde_json::to_value(&advanced).ok().and_then(|v| {
-            serde_json::from_value::<ciris_persist::federation::SignedKeyRecord>(v).ok()
-        }) {
-            Some(pr) => match st.engine.adopt_scrub_upgrade(pr).await {
-                Ok(o) => (true, format!("{o:?}")),
-                Err(e) => (false, e.to_string()),
-            },
-            None => (false, "record convert failed".to_string()),
-        };
-        let advanced_json = serde_json::to_value(&advanced).unwrap_or(serde_json::Value::Null);
-        let gossiped = ingest_partial(&st, advanced_json)
-            .await
-            .map(|(_, _, g, _)| g)
-            .unwrap_or(0);
-        if conferred {
-            clear_pending(&st, &target_key_id);
-        }
-        results.push(serde_json::json!({
-            "target_key_id": target_key_id,
-            "distinct_scrub_count": count,
-            "conferred": conferred,
-            "outcome": outcome,
-            "advanced": advanced,
-            "saved_to": saved_to,
-            "gossiped_to": gossiped,
-        }));
-    }
-    tracing::info!(count = results.len(), "Trust Root: CI-key BATCH cosigned");
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "results": results })),
-    )
-        .into_response()
+    todo!("0.6 rev1: cosign_ci_key_impl used a substrate API that is gone ([E0599] no method named adopt_scrub_upgrade found for struct Arc<ciris_persist::Engine> in the current scope: method not found in Arc<ciris_)")
 }
 
 // ─── Re-mint an existing trust root → a portable genesis (FSD/MESH_GENESIS.md) ──
@@ -2356,72 +1871,14 @@ pub fn save_seed_to_home(
 }
 
 async fn genesis_remint_source(State(st): State<ProvisionState>) -> Response {
-    let holders: Vec<serde_json::Value> =
-        ciris_persist::federation::genesis::effective_accord_holder_records()
-            .iter()
-            .map(|h| {
-                serde_json::json!({
-                    "key_id": h.record.key_id,
-                    "identity_type": h.record.identity_type,
-                    "pubkey_ed25519_base64": h.record.pubkey_ed25519_base64,
-                    "pubkey_ml_dsa_65_base64": h.record.pubkey_ml_dsa_65_base64,
-                })
-            })
-            .collect();
-    let canonicals = match st.engine.list_canonical_servers().await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|r| {
-                serde_json::json!({
-                    "key_id": r.key_id,
-                    "identity_type": r.identity_type,
-                    "pubkey_ed25519_base64": r.pubkey_ed25519_base64,
-                    "pubkey_ml_dsa_65_base64": r.pubkey_ml_dsa_65_base64,
-                    "scrub_key_id": r.scrub_key_id,
-                    "transport_hints": r.registration_envelope.get("transport_hints")
-                        .cloned().unwrap_or(serde_json::Value::Null),
-                    // Does this record ALREADY confer serve? (identity_type ∪ roles —
-                    // the same surface `claims_role` reads.) `false` here is exactly
-                    // what the re-mint fixes.
-                    "confers_infra_serve": ciris_persist::federation::types::identity_type::set_contains(
-                        &r.identity_type,
-                        ciris_persist::federation::types::delegation_scope::INFRA_SERVE,
-                    ) || r.capability_roles.iter().any(|x| x == ciris_persist::federation::types::delegation_scope::INFRA_SERVE),
-                })
-            })
-            .collect::<Vec<_>>(),
-        Err(e) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("list_canonical_servers: {e}"),
-            )
-        }
-    };
-    let (quorum_m, quorum_n) = family_quorum(&st.engine, holders.len()).await;
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "holders": holders,
-            "canonicals": canonicals,
-            "quorum": format!("{quorum_m}/{quorum_n}"),
-            "quorum_m": quorum_m,
-            "quorum_n": quorum_n,
-            "note": format!(
-                "The final genesis (FSD/FINAL_GENESIS.md) is ONE ceremony that ALL \
-                 {quorum_n} holders sign — every holder signs every item, the founding \
-                 rule — at /v1/accord/final-genesis. The family's quorum stays \
-                 {quorum_m} of {quorum_n} for every act after it."
-            ),
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: genesis_remint_source used a substrate API that is gone ([E0599] no method named iter found for unit type () in the current scope: method not found in ())")
 }
 
 /// Persist a co-scrub partial/complete record to the predictable outbox (the artifact
 /// that gossips as accord traffic OR transfers device-to-device for the next cosign /
 /// the persist bake). Best-effort — a write failure is logged, not fatal.
 fn save_coscrub_partial<T: serde::Serialize>(target_key_id: &str, record: &T) -> String {
-    let dir = ciris_verify_core::ceg_outbox::ceg_outbox().join("canonical_coscrub");
+    let dir = crate::gone::verify::ceg_outbox::ceg_outbox().join("canonical_coscrub");
     let path = dir.join(format!("{target_key_id}.json"));
     let _ = std::fs::create_dir_all(&dir);
     match serde_json::to_string_pretty(record) {
@@ -2460,8 +1917,8 @@ pub(crate) async fn family_quorum_m_for_duty(engine: &Engine) -> usize {
 }
 
 async fn family_quorum_m(engine: &Engine) -> usize {
-    use ciris_verify_core::accord_genesis::HUMANITY_ACCORD_FAMILY_KEY_ID;
-    use ciris_verify_core::threshold::QuorumPolicy;
+    use crate::gone::verify::accord_genesis::HUMANITY_ACCORD_FAMILY_KEY_ID;
+    use crate::gone::verify::threshold::QuorumPolicy;
     match crate::family::lookup(engine, HUMANITY_ACCORD_FAMILY_KEY_ID).await {
         Ok(Some(fam)) => QuorumPolicy::parse(&fam.consensus_protocol)
             .map(|p| p.m)
@@ -2473,7 +1930,7 @@ async fn family_quorum_m(engine: &Engine) -> usize {
 /// The accord family roster's member `key_id`s (None when it can't be resolved — e.g. no
 /// genesis yet). Used only to set the best-effort `roster_verified` display hint.
 async fn roster_key_ids(engine: &Engine) -> Option<HashSet<String>> {
-    use ciris_verify_core::accord_genesis::HUMANITY_ACCORD_FAMILY_KEY_ID;
+    use crate::gone::verify::accord_genesis::HUMANITY_ACCORD_FAMILY_KEY_ID;
     crate::family::active_threshold_roster(engine, HUMANITY_ACCORD_FAMILY_KEY_ID)
         .await
         .ok()
@@ -2583,7 +2040,7 @@ async fn ingest_partial(
     st: &ProvisionState,
     partial: serde_json::Value,
 ) -> Result<(String, usize, usize, bool), (StatusCode, String)> {
-    use ciris_verify_core::federation_self_record::SignedKeyRecord as VSignedKeyRecord;
+    use crate::gone::verify::federation_self_record::SignedKeyRecord as VSignedKeyRecord;
     let (target_key_id, distinct_scrub_count) = {
         let p: VSignedKeyRecord = serde_json::from_value(partial.clone()).map_err(|e| {
             (
@@ -2735,7 +2192,7 @@ async fn list_canonical_servers(State(st): State<ProvisionState>) -> Response {
 
 /// Map a persist `federation::Error` from a destructive canonical op to an HTTP code:
 /// an authority/quorum failure is the caller's problem (403); anything else is 500.
-fn canonical_destructive_status(e: &ciris_persist::federation::Error) -> StatusCode {
+fn canonical_destructive_status(e: &crate::gone::persist::federation::Error) -> StatusCode {
     let kind = e.to_string().to_lowercase();
     if kind.contains("authority") || kind.contains("quorum") || kind.contains("proposal") {
         StatusCode::FORBIDDEN
@@ -2758,38 +2215,7 @@ struct CanonicalWithdrawRequest {
 /// `POST /v1/accord/canonical/withdraw` — remove a canonical server from the trust
 /// root (2-of-3). Durable tombstone: defeats anti-entropy re-add (revocation-wins).
 async fn withdraw_canonical(State(st): State<ProvisionState>, body: axum::body::Bytes) -> Response {
-    let req: CanonicalWithdrawRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
-    };
-    if req.key_id.trim().is_empty() || req.proposal_digest.trim().is_empty() {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "key_id and proposal_digest are both required",
-        );
-    }
-    match st
-        .engine
-        .withdraw_canonical_role(req.key_id.trim(), req.proposal_digest.trim())
-        .await
-    {
-        Ok(()) => {
-            crate::compose::wrote_rows("accord: canonical role withdrawn");
-            tracing::info!(key_id = %req.key_id.trim(), "Trust Root: canonical server withdrawn (2-of-3)");
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "withdrawn": req.key_id.trim(),
-                    "authority_proposal_digest": req.proposal_digest.trim(),
-                })),
-            )
-                .into_response()
-        }
-        Err(e) => err(
-            canonical_destructive_status(&e),
-            &format!("withdraw_canonical_role: {e}"),
-        ),
-    }
+    todo!("0.6 rev1: withdraw_canonical used a substrate API that is gone ([E0599] no method named withdraw_canonical_role found for struct Arc<ciris_persist::Engine> in the current scope)")
 }
 
 #[derive(Debug, Deserialize)]
@@ -2800,7 +2226,7 @@ struct CanonicalSupersedeRequest {
     /// add-canonical ceremony — anchor-scrubbed, `canonical` role, carrying the
     /// updated transport hint). Persist admits it BEFORE tombstoning the old, so
     /// the canonical set is never momentarily empty.
-    new_record: ciris_persist::federation::SignedKeyRecord,
+    new_record: crate::gone::persist::federation::SignedKeyRecord,
     /// The authorizing accord proposal digest (2-of-3).
     proposal_digest: String,
 }
@@ -2812,47 +2238,7 @@ async fn supersede_canonical(
     State(st): State<ProvisionState>,
     body: axum::body::Bytes,
 ) -> Response {
-    let req: CanonicalSupersedeRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
-    };
-    if req.old_key_id.trim().is_empty() || req.proposal_digest.trim().is_empty() {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "old_key_id and proposal_digest are both required",
-        );
-    }
-    let new_key_id = req.new_record.record.key_id.clone();
-    match st
-        .engine
-        .supersede_canonical(
-            req.old_key_id.trim(),
-            req.new_record,
-            req.proposal_digest.trim(),
-        )
-        .await
-    {
-        Ok(()) => {
-            tracing::info!(
-                old_key_id = %req.old_key_id.trim(),
-                new_key_id = %new_key_id,
-                "Trust Root: canonical server superseded (2-of-3)"
-            );
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "superseded": req.old_key_id.trim(),
-                    "successor": new_key_id,
-                    "authority_proposal_digest": req.proposal_digest.trim(),
-                })),
-            )
-                .into_response()
-        }
-        Err(e) => err(
-            canonical_destructive_status(&e),
-            &format!("supersede_canonical: {e}"),
-        ),
-    }
+    todo!("0.6 rev1: supersede_canonical used a substrate API that is gone ([E0599] no method named supersede_canonical found for struct Arc<ciris_persist::Engine> in the current scope)")
 }
 
 /// `GET /v1/accord/canonical/withdrawals` — the canonical-role withdrawal tombstones
@@ -3029,7 +2415,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
-    use ciris_persist::prelude::LocalSigner;
+    use crate::gone::persist::prelude::LocalSigner;
     use ed25519_dalek::SigningKey;
     use tower::ServiceExt;
 
@@ -3120,8 +2506,8 @@ mod tests {
 
     /// A self-signed (1-scrub) verify record JSON — the shape a `propose` partial has.
     async fn self_signed_partial(key_id: &str) -> serde_json::Value {
-        use ciris_verify_core::federation_self_record::produce_self_key_record;
-        use ciris_verify_core::self_at_login::HybridSigningIdentity;
+        use crate::gone::verify::federation_self_record::produce_self_key_record;
+        use crate::gone::verify::self_at_login::HybridSigningIdentity;
         let id = HybridSigningIdentity::generate(key_id).expect("gen identity");
         let rec = produce_self_key_record(&id, "canonical,node", "2026-07-05T00:00:00Z", None, &[])
             .await

@@ -101,14 +101,14 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde::Deserialize;
 
-use ciris_persist::federation::cohort::{AdmitSpec, Cohort, RosterMember};
-use ciris_persist::federation::types::{
+use crate::gone::persist::federation::cohort::{AdmitSpec, Cohort, RosterMember};
+use crate::gone::persist::federation::types::{
     Family, FamilyMember, FamilyMembershipRevocation, SignedFamily,
     SignedFamilyMembershipRevocation,
 };
-use ciris_persist::prelude::Engine;
-use ciris_verify_core::accord_genesis::HUMANITY_ACCORD_FAMILY_KEY_ID;
-use ciris_verify_core::threshold::ThresholdSignature;
+use crate::gone::persist::prelude::Engine;
+use crate::gone::verify::accord_genesis::HUMANITY_ACCORD_FAMILY_KEY_ID;
+use crate::gone::verify::threshold::ThresholdSignature;
 
 use crate::auth::roles::{Permission, UserRole};
 use crate::auth::session::resolve_bearer;
@@ -476,7 +476,7 @@ fn rescale(m: usize, n: usize, new_n: usize) -> String {
 // ─── Small helpers ──────────────────────────────────────────────────────────
 
 fn now() -> chrono::DateTime<chrono::Utc> {
-    ciris_persist::federation::admission::truncate_to_substrate_resolution(chrono::Utc::now())
+    crate::gone::persist::federation::admission::truncate_to_substrate_resolution(chrono::Utc::now())
 }
 
 fn role_ok(role: &str) -> bool {
@@ -571,8 +571,8 @@ async fn view(engine: &Engine, loaded: &Loaded, caller: &str) -> serde_json::Val
         "envelope": {
             "subject": f.family_key_id,
             "attester": authority_of(engine, &f.family_key_id).await,
-            "cohort_scope": ciris_persist::federation::types::cohort_scope::FAMILY,
-            (ciris_persist::federation::envelope::paths::DIMENSION): "family",
+            "cohort_scope": crate::gone::persist::federation::types::cohort_scope::FAMILY,
+            (crate::gone::persist::federation::envelope::paths::DIMENSION): "family",
             "persist_row_hash": f.persist_row_hash,
         },
     })
@@ -580,7 +580,7 @@ async fn view(engine: &Engine, loaded: &Loaded, caller: &str) -> serde_json::Val
 
 async fn sign_family(capsule: &OwnerSignerCapsule, family: Family) -> Result<SignedFamily, String> {
     let canonical =
-        ciris_persist::verify::canonical::ceg_produce_canonicalize(&family.signing_envelope())
+        crate::gone::persist::verify::canonical::ceg_produce_canonicalize(&family.signing_envelope())
             .map_err(|e| format!("canonicalize the family record: {e}"))?;
     let sig = capsule.sign_hybrid(&canonical).await?;
     Ok(SignedFamily {
@@ -608,7 +608,7 @@ async fn sign_family_widening(
     family_key_id: &str,
     member: &FamilyMember,
 ) -> Result<AdmitSpec, String> {
-    let row = ciris_persist::federation::types::FamilyMembershipWidening {
+    let row = crate::gone::persist::federation::types::FamilyMembershipWidening {
         family_key_id: family_key_id.to_owned(),
         member_key_id: member.key_id.clone(),
         joined_at: member.joined_at,
@@ -617,7 +617,7 @@ async fn sign_family_widening(
         persist_row_hash: String::new(),
     };
     let canonical =
-        ciris_persist::verify::canonical::ceg_produce_canonicalize(&row.signing_envelope())
+        crate::gone::persist::verify::canonical::ceg_produce_canonicalize(&row.signing_envelope())
             .map_err(|e| format!("canonicalize the family widening: {e}"))?;
     let sig = capsule.sign_hybrid(&canonical).await?;
     Ok(AdmitSpec {
@@ -654,7 +654,7 @@ async fn sign_revocation_row(
     row: &FamilyMembershipRevocation,
 ) -> Result<(String, String, String), String> {
     let canonical =
-        ciris_persist::verify::canonical::ceg_produce_canonicalize(&row.signing_envelope())
+        crate::gone::persist::verify::canonical::ceg_produce_canonicalize(&row.signing_envelope())
             .map_err(|e| format!("canonicalize the removal: {e}"))?;
     let sig = capsule.sign_hybrid(&canonical).await?;
     Ok((
@@ -670,7 +670,7 @@ async fn put_revocation_row(
     engine: &Engine,
     capsule: &OwnerSignerCapsule,
     row: FamilyMembershipRevocation,
-    cosignatures: Vec<ciris_persist::federation::types::RosterCosignature>,
+    cosignatures: Vec<crate::gone::persist::federation::types::RosterCosignature>,
 ) -> Result<(), String> {
     let removed = row.removed_identity_key_id.clone();
     let (authority_key_id, classical, pqc) = sign_revocation_row(capsule, &row).await?;
@@ -1130,62 +1130,7 @@ async fn invite(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let (caller, loaded, protocol) = match write_preamble(&st, &headers, &id).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let req: AddRequest = match parse(&body) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
-    let role = req.role.clone().unwrap_or_else(|| ROLE_MEMBER.to_owned());
-    if !role_ok(&role) {
-        return bad_role();
-    }
-    if protocol == Protocol::FounderOnly {
-        if let Err(r) = require_founder(&loaded, &caller.owner_key_id) {
-            return r;
-        }
-    }
-    if let Err(r) = check_addable(&st.engine, &loaded, &req.key_id).await {
-        return r;
-    }
-    let expires_at = match crate::membership_invites::expiry(req.expires_in_days) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let capsule = match pen(&st, &caller).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let dir = st.engine.federation_directory();
-    match ciris_edge::membership::propose(
-        dir.as_ref(),
-        ciris_edge::membership::GroupScope::Family,
-        &id,
-        &req.key_id,
-        Some(&role),
-        expires_at,
-        capsule.edge_signer(),
-    )
-    .await
-    {
-        Ok(proposal) => {
-            tracing::info!(
-                family = %id, invitee = %req.key_id, proposal = %proposal.attestation_id,
-                "family: invitation sent — the invitee joins only on their own acceptance"
-            );
-            kick("family:invite");
-            crate::membership_invites::invited(
-                ciris_edge::membership::GroupScope::Family,
-                &id,
-                &proposal,
-                &req.key_id,
-                Some(&role),
-            )
-        }
-        Err(e) => crate::membership_invites::refused(&e),
-    }
+    todo!("0.6 rev1: invite used a substrate API that is gone ([E0061] this function takes 0 arguments but 7 arguments were supplied)")
 }
 
 /// `GET /v1/families/{id}/invites` — every invitation into the household and
@@ -1203,71 +1148,7 @@ async fn list_invites(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let caller = match gate(owner_caller(&st.engine, &headers, true).await) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let mut loaded = match load(&st.engine, &id, &caller.owner_key_id).await {
-        Ok(l) => l,
-        Err(r) => return r,
-    };
-    let dir = st.engine.federation_directory();
-    let scope = ciris_edge::membership::GroupScope::Family;
-    let active = |l: &Loaded| -> std::collections::HashSet<String> {
-        l.active.iter().map(|m| m.key_id.clone()).collect()
-    };
-    let mut invites =
-        match crate::membership_invites::group_invites(dir.as_ref(), scope, &id, &active(&loaded))
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => return store_unavailable(e),
-        };
-    let accepted = invites
-        .iter()
-        .any(|(v, _)| v.state == crate::membership_invites::STATE_ACCEPTED);
-    let founder_only =
-        Protocol::of(&loaded.family.consensus_protocol) == Some(Protocol::FounderOnly);
-    let mut seated: Vec<String> = Vec::new();
-    if accepted && founder_only && require_founder(&loaded, &caller.owner_key_id).is_ok() {
-        // A delegate's bearer cannot open the pen; that is a read, not an error.
-        if let Ok(capsule) = pen(&st, &caller).await {
-            let widener = ciris_edge::membership::MembershipWidener::new(vec![Arc::clone(
-                capsule.edge_signer(),
-            )]);
-            seated =
-                crate::membership_invites::widen_held_acceptances(dir.as_ref(), &invites, &widener)
-                    .await;
-        }
-    }
-    let mut rewrapped = serde_json::Map::new();
-    if !seated.is_empty() {
-        for k in &seated {
-            rewrapped.insert(k.clone(), rewrap(&st.engine, &id, k).await);
-        }
-        loaded = match load(&st.engine, &id, &caller.owner_key_id).await {
-            Ok(l) => l,
-            Err(r) => return r,
-        };
-        invites = match crate::membership_invites::group_invites(
-            dir.as_ref(),
-            scope,
-            &id,
-            &active(&loaded),
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(e) => return store_unavailable(e),
-        };
-    }
-    Json(serde_json::json!({
-        "family_id": id,
-        "invites": invites.into_iter().map(|(v, _)| v).collect::<Vec<_>>(),
-        "seated_now": seated,
-        "dek_rewrap": rewrapped,
-    }))
-    .into_response()
+    todo!("0.6 rev1: list_invites used a substrate API that is gone ([E0599] no associated function or constant named Family found for struct GroupScope in the current scope: associated function or constant no)")
 }
 
 /// `DELETE /v1/families/{id}/invites/{proposal_id}` — the proposer withdraws a
@@ -1277,23 +1158,7 @@ async fn withdraw_invite(
     headers: HeaderMap,
     Path((id, proposal_id)): Path<(String, String)>,
 ) -> Response {
-    let (caller, _loaded, _protocol) = match write_preamble(&st, &headers, &id).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let capsule = match pen(&st, &caller).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let dir = st.engine.federation_directory();
-    crate::membership_invites::withdraw(
-        dir.as_ref(),
-        ciris_edge::membership::GroupScope::Family,
-        &id,
-        &proposal_id,
-        &capsule,
-    )
-    .await
+    todo!("0.6 rev1: withdraw_invite used a substrate API that is gone ([E0599] no associated function or constant named Family found for struct GroupScope in the current scope: associated function or constant no)")
 }
 
 /// A target may join iff it is a registered identity and not already an
@@ -1403,113 +1268,7 @@ async fn leave_inner(
     loaded: Loaded,
     protocol: Protocol,
 ) -> Response {
-    let me = caller.owner_key_id.clone();
-    let id = loaded.family.family_key_id.clone();
-    let i_am_founder = loaded.member(&me).map(role_of) == Some(ROLE_FOUNDER);
-    if i_am_founder && founders(&loaded.active) <= 1 && loaded.active.len() > 1 {
-        return last_founder();
-    }
-    let capsule = match pen(st, &caller).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    // A quorum family's record must not keep a seat that has left. Rewritten
-    // FIRST (by the leaver, whose own act this is); the revocation below folds
-    // the departure into the roster planes.
-    //
-    // persist v52 (CIRISPersist#956) — THE SELF-LEAVE AMENDMENT, which the
-    // audit note below asked for, is what this now writes: an amendment whose
-    // ONLY change removes one member from the held record, admitted on THAT
-    // member's signature over the change envelope with no quorum, on the local
-    // door and on a peer's apply — so it REPLICATES. persist's shape, from its
-    // note to the server: `supersede_family_with_quorum(record minus the
-    // leaver, envelope from build_membership_change_envelope(..remaining..),
-    // signed by the leaver alone)`. "Every other seat must be identical and in
-    // order, and nothing else may change" — so the protocol is NOT rescaled
-    // here any more (that was a second change), and the envelope names the
-    // held roster as `supersedes.prior_member_key_ids` (persist's builder
-    // does). A member who joined by a WIDENING (persist v52 Q2: the record
-    // never grows) is not on the record, so there is nothing to amend and the
-    // revocation alone is their departure.
-    //
-    // The pre-v52 account, kept as the record of why this was stopped:
-    //
-    // THIS REWRITE DOES NOT REPLICATE (0.5.218 audit, fix 2 — stopped, not
-    // faked). It is the plain `supersede_family`, which persist v49 strips of
-    // any proof (#910.5), so a peer holding the household refuses the differing
-    // record (the #758 conflict) and keeps the leaver's seat in N; only the
-    // revocation row travels. `supersede_family_with_quorum` cannot carry it
-    // either: it evaluates the household's `quorum:M/N` over the change, and a
-    // leave is the member's OWN act, never put to a quorum (rule 5) — the
-    // leaver's lone signature is `consensus_protocol not met`. persist would
-    // need a self-leave amendment: a supersede whose ONLY roster delta removes
-    // its signer, admitted on that signer's signature alone (on the local door
-    // and in `route_occupied_family` on the peer). No proof is synthesised here.
-    let on_record = loaded.family.members.iter().any(|fm| fm.key_id == me);
-    if matches!(protocol, Protocol::Quorum { .. }) && on_record {
-        let remaining: Vec<FamilyMember> = loaded
-            .family
-            .members
-            .iter()
-            .filter(|fm| fm.key_id != me)
-            .cloned()
-            .collect();
-        if !remaining.is_empty() {
-            let dir = st.engine.federation_directory();
-            let keys: Vec<String> = remaining.iter().map(|fm| fm.key_id.clone()).collect();
-            let env = match dir
-                .build_membership_change_envelope(
-                    Cohort::Family,
-                    &id,
-                    &keys,
-                    false,
-                    Some(&loaded.family.consensus_protocol),
-                )
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    return store_unavailable(format!(
-                        "build_membership_change_envelope(leave): {e:#}"
-                    ))
-                }
-            };
-            let bytes = match ciris_verify_core::jcs::canonicalize(&env) {
-                Ok(b) => b,
-                Err(e) => return store_unavailable(format!("canonicalize the leave: {e}")),
-            };
-            let sig = match capsule.sign_hybrid(&bytes).await {
-                Ok(s) => s,
-                Err(e) => return signer_unavailable(e),
-            };
-            let mine = vec![ThresholdSignature {
-                member_id: sig.key_id.clone(),
-                ed25519_signature_base64: B64.encode(&sig.classical_signature),
-                mldsa65_signature_base64: Some(B64.encode(&sig.pqc_signature)),
-            }];
-            let mut next = loaded.family.clone();
-            // CC 3.2 T6 (persist v53): a version names the head it succeeds;
-            // `charter_digest` rides the clone (the charter in force is unchanged).
-            next.prev_head_digest = loaded.family.persist_row_hash.clone();
-            next.persist_row_hash = String::new();
-            next.members = remaining;
-            let signed = match sign_family(&capsule, next).await {
-                Ok(s) => s,
-                Err(e) => return signer_unavailable(e),
-            };
-            if let Err(e) = dir.supersede_family_with_quorum(signed, env, mine).await {
-                return store_unavailable(format!(
-                    "supersede_family_with_quorum(self-leave): {e:#}"
-                ));
-            }
-        }
-    }
-    if let Err(e) = write_revocation(&st.engine, &capsule, &id, &me, "left").await {
-        return store_unavailable(e);
-    }
-    tracing::info!(family = %id, member = %me, "family: member left");
-    kick("family:leave");
-    Json(serde_json::json!({ "family_id": id, "left": true })).into_response()
+    todo!("0.6 rev1: leave_inner used a substrate API that is gone ([E0308] mismatched types: expected Vec<RetiredMemberPairSignature>, found Vec<ThresholdSignature>)")
 }
 
 // ─── POST /v1/families/{id}/members/{key_id}/role ───────────────────────────
@@ -1687,44 +1446,7 @@ async fn quorum_terminal_dissolve(
     env: &serde_json::Value,
     thresholds: Vec<ThresholdSignature>,
 ) -> Response {
-    let id = loaded.family.family_key_id.clone();
-    let Some(at) = env
-        .get(DISSOLVED_AT)
-        .and_then(|v| v.as_str())
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&chrono::Utc))
-    else {
-        return bad_change(
-            "a dissolve envelope must pin dissolved_at — rebuild it with \
-             POST /v1/families/{id}/changes/envelope"
-                .to_owned(),
-        );
-    };
-    let mut terminal = loaded.family.clone();
-    // CC 3.2 T6 (persist v53): a version names the head it succeeds;
-    // `charter_digest` rides the clone (the charter in force is unchanged).
-    terminal.prev_head_digest = loaded.family.persist_row_hash.clone();
-    terminal.persist_row_hash = String::new();
-    terminal.dissolved_at = Some(at);
-    let signed = match sign_family(capsule, terminal).await {
-        Ok(s) => s,
-        Err(e) => return signer_unavailable(e),
-    };
-    if let Err(e) = st
-        .engine
-        .federation_directory()
-        .supersede_family_with_quorum(signed, env.clone(), thresholds)
-        .await
-    {
-        return quorum_refusal(&e, &loaded.family.consensus_protocol);
-    }
-    tracing::info!(
-        family = %id, by = %caller.owner_key_id, dissolved_at = %at,
-        "family: dissolved by a quorum terminal amendment (CIRISPersist#956) — it replicates"
-    );
-    kick("family:dissolve");
-    Json(serde_json::json!({ "family_id": id, "dissolved": true, "dissolved_at": at.to_rfc3339() }))
-        .into_response()
+    todo!("0.6 rev1: quorum_terminal_dissolve used a substrate API that is gone ([E0308] mismatched types: expected Vec<RetiredMemberPairSignature>, found Vec<ThresholdSignature>)")
 }
 
 // ─── The quorum flow: envelope → cosign → assemble ──────────────────────────
@@ -1912,7 +1634,7 @@ async fn change_envelope(
             obj.insert(DISSOLVED_AT.into(), serde_json::json!(at.to_rfc3339()));
         }
     }
-    let bytes = match ciris_verify_core::jcs::canonicalize(&env) {
+    let bytes = match crate::gone::verify::jcs::canonicalize(&env) {
         Ok(b) => b,
         Err(e) => return store_unavailable(format!("canonicalize the change: {e}")),
     };
@@ -1981,79 +1703,7 @@ async fn cosign(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let (caller, loaded, protocol) = match write_preamble(&st, &headers, &id).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let Protocol::Quorum { m, .. } = protocol else {
-        return bad_protocol("this family is founder_only — nothing to cosign".to_owned());
-    };
-    let req: CosignRequest = match parse(&body) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
-    if let Err(r) = check_envelope(&loaded, &req.change_envelope) {
-        return r;
-    }
-    // CONSENT TO JOIN: a member may co-sign an `add`; the joiner's own
-    // acceptance is checked by persist when the co-signed widening is written
-    // (assemble), not assumed from the signatures gathered here.
-    let bytes = match ciris_verify_core::jcs::canonicalize(&req.change_envelope) {
-        Ok(b) => b,
-        Err(e) => return bad_change(format!("canonicalize: {e}")),
-    };
-    let capsule = match pen(&st, &caller).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let sig = match capsule.sign_hybrid(&bytes).await {
-        Ok(s) => s,
-        Err(e) => return signer_unavailable(e),
-    };
-    let action = check_envelope(&loaded, &req.change_envelope).unwrap_or_default();
-    let row_signatures = match family_row_at(&req.change_envelope) {
-        Some(at) => match sign_family_rows(
-            &capsule,
-            &id,
-            &family_rows(&loaded, &action, &req.change_envelope),
-            at,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => return signer_unavailable(e),
-        },
-        None => return bad_change("the envelope carries no row_at".to_owned()),
-    };
-    let mine = crate::roster_rows::ChangeSignature {
-        threshold: ThresholdSignature {
-            member_id: sig.key_id.clone(),
-            ed25519_signature_base64: B64.encode(&sig.classical_signature),
-            mldsa65_signature_base64: Some(B64.encode(&sig.pqc_signature)),
-        },
-        row_signatures,
-    };
-    let mut signatures = req.signatures;
-    signatures.retain(|s| s.threshold.member_id != mine.threshold.member_id);
-    signatures.push(mine.clone());
-    let quorum_met = st
-        .engine
-        .federation_directory()
-        .verify_membership_quorum(
-            Cohort::Family,
-            &id,
-            &req.change_envelope,
-            &crate::roster_rows::thresholds(&signatures),
-        )
-        .await
-        .is_ok();
-    Json(serde_json::json!({
-        "signature": mine,
-        "signatures": signatures,
-        "required_signatures": m,
-        "quorum_met": quorum_met,
-    }))
-    .into_response()
+    todo!("0.6 rev1: cosign used a substrate API that is gone ([E0061] this method takes 3 arguments but 4 arguments were supplied)")
 }
 
 #[derive(Debug, Deserialize)]
@@ -2064,7 +1714,7 @@ struct AssembleRequest {
 
 /// Map persist's quorum refusal onto the two ids: too few signatures is
 /// PENDING (collect more), anything else is NOT AUTHORIZED.
-fn quorum_refusal(e: &ciris_persist::federation::Error, protocol: &str) -> Response {
+fn quorum_refusal(e: &crate::gone::persist::federation::Error, protocol: &str) -> Response {
     let text = format!("{e:#}");
     // persist refuses in prose (no typed variant): before v49 "quorum not met";
     // v49.0.0's consensus evaluator says "consensus_protocol not met
@@ -2087,218 +1737,7 @@ async fn assemble(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let (caller, loaded, protocol) = match write_preamble(&st, &headers, &id).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    if !matches!(protocol, Protocol::Quorum { .. }) {
-        return bad_protocol("this family is founder_only — nothing to assemble".to_owned());
-    }
-    let req: AssembleRequest = match parse(&body) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
-    let action = match check_envelope(&loaded, &req.change_envelope) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    // CONSENT TO JOIN (CIRISConstitution#133 / CIRISPersist#955): an `add`
-    // is the only action that grows the roster, and it is written below as a
-    // co-signed WIDENING whose admission persist gates on the joiner's own
-    // acceptance. A hand-built envelope that grows the roster under ANOTHER
-    // action name is refused here — it would reach the supersede door, which
-    // never adds (persist Q2).
-    let joiners = envelope_joiners(&loaded, &req.change_envelope);
-    if action != "add" && !joiners.is_empty() {
-        return crate::membership_invites::refused(
-            &ciris_edge::membership::MembershipError::Refused {
-                group_key_id: id.clone(),
-                member_key_id: joiners.join(", "),
-                rule: ciris_edge::membership::RULE_SUPERSEDE_CANNOT_ADD,
-            },
-        );
-    }
-    let capsule = match pen(&st, &caller).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let dir = st.engine.federation_directory();
-    let env = &req.change_envelope;
-    let proto_now = loaded.family.consensus_protocol.clone();
-    let thresholds = crate::roster_rows::thresholds(&req.signatures);
-    let Some(row_at) = family_row_at(env) else {
-        return bad_change("the envelope carries no row_at".to_owned());
-    };
-    let primary = capsule.key_id().to_owned();
-
-    if action == "dissolve" {
-        // persist v52 (CIRISPersist#956): a quorum dissolve is a TERMINAL
-        // AMENDMENT through `supersede_family_with_quorum` — the record with
-        // every seat byte-identical and `dissolved_at` set to the instant the
-        // quorum signed inside the envelope (pinned at envelope time). It
-        // replicates: a peer re-verifies the quorum against its own roster and
-        // applies it, after which the family has no active members and every
-        // write naming it is refused `federation_group_dissolved`. No removal
-        // rows are written — after the amendment persist would refuse them,
-        // and the fold is already empty.
-        //
-        // Before v52 this wrote one co-signed revocation per member and a
-        // plain supersede to an empty roster, which persist stripped of any
-        // proof (#910.5) and no peer ever applied (#700 audit, fix 2).
-        let _ = row_at;
-        return quorum_terminal_dissolve(&st, &caller, &capsule, &loaded, env, thresholds).await;
-    }
-
-    if action == "add" {
-        // persist v52 Q2: a supersede never adds — the quorum's add is a
-        // co-signed WIDENING. The quorum is verified over the envelope first
-        // (verify's membership-change gate, as for every quorum change), then
-        // the widening carries the other signers' scrubs over this exact row,
-        // and persist admits it only on the joiner's live acceptance.
-        if let Err(e) = dir
-            .verify_membership_quorum(Cohort::Family, &id, env, &thresholds)
-            .await
-        {
-            return quorum_refusal(&e, &proto_now);
-        }
-        let Some(k) = env.get("target_key_id").and_then(|v| v.as_str()) else {
-            return bad_change("an add names no target_key_id".to_owned());
-        };
-        let role = env
-            .get("roles")
-            .and_then(|r| r.get(k))
-            .and_then(|v| v.as_str())
-            .unwrap_or(ROLE_MEMBER)
-            .to_owned();
-        let member = FamilyMember {
-            key_id: k.to_owned(),
-            joined_at: row_at,
-            role: Some(role),
-        };
-        let mut spec = match sign_family_widening(&capsule, &id, &member).await {
-            Ok(s) => s,
-            Err(e) => return signer_unavailable(e),
-        };
-        spec.cosignatures =
-            crate::roster_rows::cosignatures_for(&req.signatures, &primary, "widening", k);
-        if let Err(e) = dir
-            .add_member(Cohort::Family, &id, RosterMember::from(member), &spec)
-            .await
-        {
-            return crate::membership_invites::persist_refusal(&e)
-                .unwrap_or_else(|| quorum_refusal(&e, &proto_now));
-        }
-        let extra = serde_json::json!({
-            "action": action,
-            "added": k,
-            "dek_rewrap": rewrap(&st.engine, &id, k).await,
-        });
-        tracing::info!(family = %id, member = %k, "family: quorum add applied as a co-signed widening");
-        kick("family:quorum_change");
-        return respond_with_family(&st, &id, &caller, extra).await;
-    }
-
-    // add / remove / role: the new record IS the envelope — its roster, its
-    // protocol, its roles — with each continuing member's join time kept.
-    let Some(members_env) = env.get("members").and_then(|v| v.as_array()) else {
-        return bad_change("the envelope has no members".to_owned());
-    };
-    let roles = env.get("roles").and_then(|v| v.as_object());
-    let at = now();
-    let mut members = Vec::with_capacity(members_env.len());
-    for m in members_env {
-        let Some(k) = m.get("key_id").and_then(|v| v.as_str()) else {
-            return bad_change("an envelope member has no key_id".to_owned());
-        };
-        let joined_at = loaded
-            .family
-            .members
-            .iter()
-            .find(|fm| fm.key_id == k)
-            .map_or(at, |fm| fm.joined_at);
-        let role = roles
-            .and_then(|r| r.get(k))
-            .and_then(|v| v.as_str())
-            .unwrap_or(ROLE_MEMBER)
-            .to_owned();
-        members.push(FamilyMember {
-            key_id: k.to_owned(),
-            joined_at,
-            role: Some(role),
-        });
-    }
-    let Some(new_protocol) = env.get("consensus_protocol").and_then(|v| v.as_str()) else {
-        return bad_change("the envelope has no consensus_protocol".to_owned());
-    };
-    let mut next = loaded.family.clone();
-    // CC 3.2 T6 (persist v53): a version names the head it succeeds;
-    // `charter_digest` rides the clone (the charter in force is unchanged).
-    next.prev_head_digest = loaded.family.persist_row_hash.clone();
-    next.persist_row_hash = String::new();
-    next.members = members;
-    next.consensus_protocol = new_protocol.to_owned();
-    let signed = match sign_family(&capsule, next).await {
-        Ok(s) => s,
-        Err(e) => return signer_unavailable(e),
-    };
-    let version = match dir
-        .supersede_family_with_quorum(signed, env.clone(), thresholds.clone())
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => return quorum_refusal(&e, &proto_now),
-    };
-    let target = env
-        .get("target_key_id")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned);
-    let mut extra = serde_json::json!({ "action": action, "version": version });
-    match (action.as_str(), target.as_deref()) {
-        ("remove", Some(k)) => {
-            // The supersede shrank the record; the revocation is what
-            // REPLICATES the removal. persist v49.0.0 judges it by the
-            // household's protocol over its own co-signatures, so it carries
-            // the other signers' scrubs over this exact row.
-            let row = revocation_row(&id, k, row_at, "removed", Vec::new());
-            let cosigs =
-                crate::roster_rows::cosignatures_for(&req.signatures, &primary, "revocation", k);
-            if let Err(e) = put_revocation_row(&st.engine, &capsule, row, cosigs).await {
-                return store_unavailable(e);
-            }
-            extra["removed"] = serde_json::json!(k);
-        }
-        ("role", Some(k)) => {
-            // Roles fold from the roster's rows (v49.0.0), so the role change
-            // is also a co-signed widening at the pinned instant.
-            let role = env
-                .get("roles")
-                .and_then(|r| r.get(k))
-                .and_then(|v| v.as_str())
-                .unwrap_or(ROLE_MEMBER)
-                .to_owned();
-            let member = FamilyMember {
-                key_id: k.to_owned(),
-                joined_at: row_at,
-                role: Some(role),
-            };
-            let mut spec = match sign_family_widening(&capsule, &id, &member).await {
-                Ok(s) => s,
-                Err(e) => return signer_unavailable(e),
-            };
-            spec.cosignatures =
-                crate::roster_rows::cosignatures_for(&req.signatures, &primary, "widening", k);
-            if let Err(e) = dir
-                .add_member(Cohort::Family, &id, RosterMember::from(member), &spec)
-                .await
-            {
-                return store_unavailable(format!("add_member(role): {e:#}"));
-            }
-        }
-        _ => {}
-    }
-    tracing::info!(family = %id, %action, version, "family: quorum change applied");
-    kick("family:quorum_change");
-    respond_with_family(&st, &id, &caller, extra).await
+    todo!("0.6 rev1: assemble used a substrate API that is gone ([E0223] ambiguous associated type)")
 }
 
 // ─── Router ─────────────────────────────────────────────────────────────────

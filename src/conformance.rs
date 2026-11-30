@@ -81,7 +81,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::gate::CapabilityVerb;
@@ -325,7 +325,7 @@ impl fmt::Display for WireVersion {
 /// hash vs the ratified constant); this is the RUNTIME half — the value we publish
 /// to peers and compare a peer's announcement against in [`negotiate`].
 pub fn wire_vocabulary_sha256() -> String {
-    hex::encode(ciris_edge::WIRE_VOCABULARY_HASH)
+    todo!("0.6 rev1: wire_vocabulary_sha256 used a substrate API that is gone ([E0277] the trait bound (): AsRef<[u8]> is not satisfied: the trait AsRef<[u8]> is not implemented for ())")
 }
 
 // ─── CC 2.6.4 — the persist-owned CEG contract-hash fingerprint (SRV-2) ──────
@@ -374,30 +374,30 @@ const CONTRACT_HASHES: &[ContractHash] = &[
     // v20.0.0 #495 — persist's doc asserts /v1/health serves this. `federation/envelope.rs`.
     ContractHash {
         key: "envelope_vocabulary_sha256",
-        pinned: ciris_persist::federation::envelope::ENVELOPE_VOCABULARY_SHA256,
-        recompute: ciris_persist::federation::envelope::envelope_vocabulary_sha256,
+        pinned: crate::gone::persist::federation::envelope::ENVELOPE_VOCABULARY_SHA256,
+        recompute: crate::gone::persist::federation::envelope::envelope_vocabulary_sha256,
     },
     // v20.0.0 #495 — persist's doc asserts /v1/health serves this; the Python
     // trace emitter binds the same manifest. `trace_summary_contract.rs`.
     ContractHash {
         key: "trace_summary_extraction_sha256",
-        pinned: ciris_persist::trace_summary_contract::TRACE_SUMMARY_EXTRACTION_SHA256,
-        recompute: ciris_persist::trace_summary_contract::extraction_manifest_sha256,
+        pinned: crate::gone::persist::trace_summary_contract::TRACE_SUMMARY_EXTRACTION_SHA256,
+        recompute: crate::gone::persist::trace_summary_contract::extraction_manifest_sha256,
     },
     // The consent grammar — how a `consent:*` envelope's directions/audiences/ops
     // are interpreted. A peer that reads it differently diverges on the SAME bytes.
     // `federation/consent_grammar.rs`.
     ContractHash {
         key: "consent_grammar_sha256",
-        pinned: ciris_persist::federation::consent_grammar::CONSENT_GRAMMAR_HASH,
-        recompute: ciris_persist::federation::consent_grammar::consent_grammar_sha256,
+        pinned: crate::gone::persist::federation::consent_grammar::CONSENT_GRAMMAR_HASH,
+        recompute: crate::gone::persist::federation::consent_grammar::consent_grammar_sha256,
     },
     // The transform algebra — the strictly-total opcode set disclosure transforms
     // compute in. Same-bytes-different-meaning risk as the grammar. `federation/transform.rs`.
     ContractHash {
         key: "transform_algebra_sha256",
-        pinned: ciris_persist::federation::transform::TRANSFORM_ALGEBRA_HASH,
-        recompute: ciris_persist::federation::transform::transform_algebra_sha256,
+        pinned: crate::gone::persist::federation::transform::TRANSFORM_ALGEBRA_HASH,
+        recompute: crate::gone::persist::federation::transform::transform_algebra_sha256,
     },
 ];
 
@@ -552,7 +552,7 @@ pub async fn prime_capabilities(engine: &Arc<Engine>) {
 ///
 /// `None` on any read failure, so the caller can say "unknown" rather than "none".
 async fn node_conferred_capabilities(engine: &Arc<Engine>) -> Option<Vec<String>> {
-    use ciris_persist::federation::SignedKeyRecord;
+    use crate::gone::persist::federation::SignedKeyRecord;
 
     let key_id = match crate::node_key::wire_identity() {
         Some(k) => k.to_string(),
@@ -640,10 +640,8 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
         wire_vocabulary_sha256: wire_vocabulary_sha256(),
         declared_by_config,
         capabilities: capabilities.clone(),
-        features: vec![
-            crate::call_routes::FEATURE.to_owned(),
-            crate::call_routes::FEATURE_RING.to_owned(),
-        ],
+        // 0.6 rev1: calls are deleted, so no call feature is declared.
+        features: vec![],
     };
     match crate::graph_config::get_config(engine, KEY_CONFORMANCE_PROFILES).await {
         Ok(None) => base(build.clone(), false),

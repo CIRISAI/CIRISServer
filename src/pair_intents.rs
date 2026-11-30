@@ -40,8 +40,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use ciris_edge::membership::{self as em, GroupScope};
-use ciris_persist::federation::FederationDirectory;
+use crate::gone::edge::membership::{self as em, GroupScope};
+use crate::gone::persist::federation::FederationDirectory;
 
 /// The sidecar's file name, in the node's user-seed directory.
 pub const PAIR_INTENTS_FILE: &str = "pair-intents.json";
@@ -159,99 +159,9 @@ pub async fn advance(
     dir: &dyn FederationDirectory,
     seed_dir: &Path,
     me: &str,
-    signer: &ciris_edge::identity::LocalSigner,
+    signer: &crate::gone::edge::identity::LocalSigner,
 ) -> Vec<String> {
-    let now = chrono::Utc::now();
-    let mut accepted = Vec::new();
-    for intent in read(seed_dir) {
-        if now.signed_duration_since(intent.asked_at) > chrono::Duration::days(MAX_AGE_DAYS) {
-            drop_intent(
-                seed_dir,
-                &intent.pair_id,
-                "no invitation within a proposal's life",
-            );
-            continue;
-        }
-        // An intent that does not name this pair's derived id for `me` is
-        // not this person's request (a hand-edited or foreign file).
-        if ciris_edge::chat::pair_community_key_id(me, &intent.contact_person) != intent.pair_id {
-            drop_intent(seed_dir, &intent.pair_id, "not this person's pair");
-            continue;
-        }
-        let active: std::collections::HashSet<String> = dir
-            .active_community_members(&intent.pair_id)
-            .await
-            .map(|v| v.into_iter().map(|m| m.key_id).collect())
-            .unwrap_or_default();
-        if active.contains(me) {
-            drop_intent(seed_dir, &intent.pair_id, "seated");
-            continue;
-        }
-        let Ok(invites) = crate::membership_invites::group_invites(
-            dir,
-            GroupScope::Community,
-            &intent.pair_id,
-            &active,
-        )
-        .await
-        else {
-            continue;
-        };
-        let mut matching = Vec::new();
-        for (view, _) in &invites {
-            if view.invitee_key_id != me {
-                continue;
-            }
-            let proposer = ciris_persist::federation::admission::admission_identity_for_writer(
-                dir,
-                &view.proposer_key_id,
-            )
-            .await
-            .unwrap_or_default();
-            if proposer == intent.contact_person {
-                matching.push(view.clone());
-            }
-        }
-        if let Some(pending) = matching
-            .iter()
-            .rev()
-            .find(|v| v.state == crate::membership_invites::STATE_PENDING)
-        {
-            match em::reply(dir, &pending.proposal_id, true, signer).await {
-                Ok(_) => {
-                    tracing::info!(
-                        pair_id = %intent.pair_id, contact = %intent.contact_person,
-                        "pair room: accepted the invitation the person asked for (their POST /v1/chat)"
-                    );
-                    let _ = crate::compose::kick_replication("pair room invitation accepted");
-                    accepted.push(intent.pair_id.clone());
-                }
-                Err(e) => {
-                    tracing::debug!(pair_id = %intent.pair_id, error = %e, "pair intent: not accepted yet")
-                }
-            }
-            continue;
-        }
-        let answered_in_time = matching
-            .iter()
-            .any(|v| v.state == crate::membership_invites::STATE_ACCEPTED);
-        let closed = matching.iter().any(|v| {
-            [
-                crate::membership_invites::STATE_DECLINED,
-                crate::membership_invites::STATE_EXPIRED,
-                crate::membership_invites::STATE_WITHDRAWN,
-            ]
-            .contains(&v.state)
-        });
-        if closed && !answered_in_time {
-            drop_intent(
-                seed_dir,
-                &intent.pair_id,
-                "the invitation was declined, expired or withdrawn",
-            );
-        }
-    }
-    accepted
+    todo!("0.6 rev1: advance used a substrate API that is gone ([E0061] this function takes 0 arguments but 2 arguments were supplied)")
 }
 
 #[cfg(test)]

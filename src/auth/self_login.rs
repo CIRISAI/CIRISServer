@@ -24,9 +24,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::engine::{SelfAtLoginInput, SelfAtLoginOccurrence};
-use ciris_persist::federation::EncryptionPubkeys;
-use ciris_persist::prelude::{Engine, HybridPolicy};
+use crate::gone::persist::engine::{SelfAtLoginInput, SelfAtLoginOccurrence};
+use crate::gone::persist::federation::EncryptionPubkeys;
+use crate::gone::persist::prelude::{Engine, HybridPolicy};
 use serde::{Deserialize, Serialize};
 
 use super::refusal::refuse;
@@ -72,14 +72,8 @@ struct OccurrenceDto {
 
 impl From<OccurrenceDto> for SelfAtLoginOccurrence {
     fn from(d: OccurrenceDto) -> Self {
-        SelfAtLoginOccurrence {
-            occurrence_key_id: d.occurrence_key_id,
-            device_class: d.device_class,
-            hardware_attestation: d.hardware_attestation,
-            encryption_pubkeys: d.encryption_pubkeys.map(Into::into),
-            transport_destinations: d.transport_destinations,
-        }
-    }
+    todo!("0.6 rev1: from used a substrate API that is gone ([E0063] missing fields identity_key_id, occurrence_signer and transport in initializer of SelfAtLoginOccurrence: missing identity_key_id, oc)")
+}
 }
 
 #[derive(Debug, Deserialize)]

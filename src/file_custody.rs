@@ -89,7 +89,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use serde::Serialize;
 
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 
 /// One reason the view is partial: a stable id and its English sentence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -181,7 +181,7 @@ pub struct Device {
 /// **The person's devices** — see the module doc, source 1. Sorted, this device
 /// first. `Err` only when the directory cannot be read.
 pub async fn owner_devices(engine: &Engine, owner: &str) -> Result<Vec<Device>, String> {
-    use ciris_persist::federation::admission::nodes_owned_by;
+    use crate::gone::persist::federation::admission::nodes_owned_by;
     let dir = engine.federation_directory();
     let owned = nodes_owned_by(dir.as_ref(), owner)
         .await
@@ -289,7 +289,7 @@ pub enum Receipts {
     /// The stream log could not be read.
     Unreadable,
     /// The receipts this node's stream log holds for the file.
-    Held(Vec<ciris_edge::receipts::Received>),
+    Held(Vec<crate::gone::edge::receipts::Received>),
 }
 
 /// The view's device half, computed without any I/O so it can be pinned.
@@ -299,12 +299,8 @@ pub struct DeviceHalf {
     pub why: Vec<Why>,
 }
 
-fn received_view(r: &ciris_edge::receipts::Received) -> ReceivedView {
-    ReceivedView {
-        epoch: r.epoch,
-        k: r.k,
-        at: r.at.to_rfc3339(),
-    }
+fn received_view(r: &crate::gone::edge::receipts::Received) -> ReceivedView {
+    todo!("0.6 rev1: received_view used a substrate API that is gone ([E0609] no field epoch on type &edge::receipts::Received: unknown field)")
 }
 
 /// **The per-device answer**: each device against the access list and the
@@ -321,87 +317,7 @@ pub fn device_half(
     this_device_is_author: bool,
     checked_at: &str,
 ) -> DeviceHalf {
-    let mut why = Vec::new();
-    let held: &[ciris_edge::receipts::Received] = match receipts {
-        Receipts::Held(r) => r,
-        Receipts::Unreadable => {
-            why.push(WHY_RECEIPTS_UNREADABLE);
-            &[]
-        }
-    };
-    let mut matched: HashSet<usize> = HashSet::new();
-    let rows = devices
-        .iter()
-        .map(|d| {
-            let received = held.iter().enumerate().find_map(|(i, r)| {
-                d.keys.contains(&r.node_key_id).then(|| {
-                    matched.insert(i);
-                    received_view(r)
-                })
-            });
-            // THIS device answers for itself: it holds the bytes or it does
-            // not, and either is a fact. A receipt this device once signed does
-            // not outrank its own "no copy" now (an eviction does not retract
-            // a receipt at this pin). Other devices: a receipt, or unknown.
-            let holds = match (d.this_device, held_here, received.is_some()) {
-                (true, true, _) => HOLDS_HERE,
-                (true, false, _) => HOLDS_NONE,
-                (false, _, true) => HOLDS_RECEIVED,
-                (false, _, false) => HOLDS_UNKNOWN,
-            };
-            DeviceCustody {
-                node_key_id: d.node_key_id.clone(),
-                label: d.label.clone(),
-                this_device: d.this_device,
-                can_open: access_devices.map(|a| d.keys.iter().any(|k| a.contains(k))),
-                received,
-                holds,
-                checked_at: d.this_device.then(|| checked_at.to_owned()),
-                reported_at: None,
-            }
-        })
-        .collect::<Vec<_>>();
-    // Mark every receipt a device answered to — a device may have receipted
-    // under two keys (a split install's actor and node), counted once above.
-    for (i, r) in held.iter().enumerate() {
-        if devices.iter().any(|d| d.keys.contains(&r.node_key_id)) {
-            matched.insert(i);
-        }
-    }
-    let other_receipts: Vec<OtherReceipt> = held
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !matched.contains(i))
-        .map(|(_, r)| OtherReceipt {
-            node_key_id: r.node_key_id.clone(),
-            epoch: r.epoch,
-            k: r.k,
-            at: r.at.to_rfc3339(),
-        })
-        .collect();
-    if matches!(receipts, Receipts::Held(_)) {
-        why.push(WHY_RECEIPT_IS_DELIVERY);
-        if !this_device_is_author {
-            why.push(WHY_RECEIPTS_ON_AUTHOR_DEVICE);
-        }
-        if !other_receipts.is_empty() {
-            why.push(WHY_RECEIPT_FROM_OTHER_KEY);
-        }
-    }
-    if access_devices.is_none() {
-        why.push(WHY_NO_COPY_HERE);
-    }
-    if rows
-        .iter()
-        .any(|d| !d.this_device && d.holds == HOLDS_UNKNOWN)
-    {
-        why.push(WHY_NO_COPY_REPORTS_PENDING);
-    }
-    DeviceHalf {
-        devices: rows,
-        other_receipts,
-        why,
-    }
+    todo!("0.6 rev1: device_half used a substrate API that is gone ([E0609] no field node_key_id on type &edge::receipts::Received: unknown field)")
 }
 
 /// The compact per-row summary `GET /v1/drive` carries: the device count and
@@ -417,44 +333,22 @@ pub struct CompactCustody {
 /// [`CompactCustody`] from the roster and the receipt read — one list query
 /// per CHUNKED row, none for an inline one, and no manifest read.
 pub fn compact(devices: &[Device], receipts: &Receipts) -> CompactCustody {
-    let received_on = match receipts {
-        Receipts::Held(held) => Some(
-            devices
-                .iter()
-                .filter(|d| held.iter().any(|r| d.keys.contains(&r.node_key_id)))
-                .count(),
-        ),
-        Receipts::Unreadable => None,
-    };
-    CompactCustody {
-        devices_total: devices.len(),
-        received_on,
-    }
+    todo!("0.6 rev1: compact used a substrate API that is gone ([E0609] no field node_key_id on type &edge::receipts::Received: unknown field)")
 }
 
 /// Read a file row's receipts through the drive's store — inline and chunked
 /// alike (edge names the stream, `receipts::receipt_stream_id`; this module
 /// never decides which files are receiptable).
 pub async fn receipts_of(
-    file: &ciris_edge::files::FileRow,
-    store: &dyn ciris_edge::group_content::GroupContentStore,
+    file: &crate::gone::edge::files::FileRow,
+    store: &dyn crate::gone::edge::group_content::GroupContentStore,
 ) -> Receipts {
-    match file.received_by(store).await {
-        Ok(r) => Receipts::Held(r),
-        Err(e) => {
-            tracing::warn!(
-                file = %file.attestation_id,
-                error = %e,
-                "custody: the file's delivery receipts could not be read — reported as unknown"
-            );
-            Receipts::Unreadable
-        }
-    }
+    todo!("0.6 rev1: receipts_of used a substrate API that is gone ([E0599] no method named received_by found for reference &FileRow in the current scope: method not found in &FileRow)")
 }
 
 /// The person-by-person access list, flattened to its device keys.
 pub fn access_device_keys(
-    custody: &ciris_persist::federation::blob_custody::BlobCustody,
+    custody: &crate::gone::persist::federation::blob_custody::BlobCustody,
 ) -> HashSet<String> {
     custody
         .access
@@ -491,8 +385,8 @@ mod tests {
         }
     }
 
-    fn rec(node: &str) -> ciris_edge::receipts::Received {
-        ciris_edge::receipts::Received {
+    fn rec(node: &str) -> crate::gone::edge::receipts::Received {
+        crate::gone::edge::receipts::Received {
             node_key_id: node.into(),
             epoch: 0,
             k: 25,

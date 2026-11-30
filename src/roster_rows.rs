@@ -18,7 +18,7 @@
 
 use std::collections::BTreeSet;
 
-use ciris_verify_core::threshold::ThresholdSignature;
+use crate::gone::verify::threshold::ThresholdSignature;
 use serde::{Deserialize, Serialize};
 
 /// One signer's signature over one ROW a change writes (persist v49.0.0,
@@ -64,7 +64,7 @@ pub(crate) fn cosignatures_for(
     primary: &str,
     kind: &str,
     member: &str,
-) -> Vec<ciris_persist::federation::types::RosterCosignature> {
+) -> Vec<crate::gone::persist::federation::types::RosterCosignature> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
     for s in sigs {
@@ -74,7 +74,7 @@ pub(crate) fn cosignatures_for(
                 && r.authority_key_id != primary
                 && seen.insert(r.authority_key_id.clone())
             {
-                out.push(ciris_persist::federation::types::RosterCosignature {
+                out.push(crate::gone::persist::federation::types::RosterCosignature {
                     authority_key_id: r.authority_key_id.clone(),
                     scrub_signature_classical: r.scrub_signature_classical.clone(),
                     scrub_signature_pqc: r.scrub_signature_pqc.clone(),

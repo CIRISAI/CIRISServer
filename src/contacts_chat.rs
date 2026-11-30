@@ -125,11 +125,10 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use ciris_persist::federation::precedence;
-use ciris_persist::federation::types::{attestation_type, cohort_scope, Attestation};
-use ciris_persist::prelude::{CallerScope, Engine};
+use crate::gone::persist::federation::precedence;
+use crate::gone::persist::federation::types::{attestation_type, cohort_scope, Attestation};
+use crate::gone::persist::prelude::{CallerScope, Engine};
 
-use crate::attestation_crossing;
 use crate::auth::refusal::refuse;
 use crate::auth::roles::{Permission, UserRole};
 use crate::auth::session::{resolve_bearer, SessionCaller};
@@ -153,7 +152,7 @@ use crate::auth::session::{resolve_bearer, SessionCaller};
 //
 // `pub use`, not re-declaration: a rename in edge is now a compile error here
 // instead of a silent divergence on the wire.
-pub use ciris_edge::chat::{
+pub use crate::gone::edge::chat::{
     pair_community_key_id, CHAT_ATTESTATION_PREFIX, CHAT_MESSAGE_DIMENSION, FIELD_COMMUNITY_ID,
     FIELD_CONTENT_TYPE, FIELD_ON_BEHALF_OF, PAIR_COMMUNITY_PREFIX,
 };
@@ -190,7 +189,7 @@ pub(crate) struct ChatState {
     /// the same sealed federation key the Engine holds, plus its ML-DSA-65 half,
     /// because from edge v20.0.0 there is no classical-only signing path
     /// anywhere in the chat plane.
-    pub(crate) node_signer: Arc<ciris_edge::identity::LocalSigner>,
+    pub(crate) node_signer: Arc<crate::gone::edge::identity::LocalSigner>,
     /// The live Reticulum transport, when this node has one.
     ///
     /// Only ever used through edge's [`RouteLens`](ciris_edge::contact::RouteLens):
@@ -198,7 +197,7 @@ pub(crate) struct ChatState {
     /// DIFFERENT question from "do they own nodes" and the one a caller acts on.
     /// `None` in-process (a single-node test has no mesh), where discovery is
     /// skipped rather than guessed at.
-    routes: Option<Arc<ciris_edge::transport::reticulum::ReticulumTransport>>,
+    routes: Option<Arc<crate::gone::edge::transport::reticulum::ReticulumTransport>>,
     /// CIRISEdge#499 — the scope-address plane, when the operator armed it.
     /// `compose` arms scope-native addressing for this node, which routes every
     /// community-blob fetch through edge's per-scope derived addresses and NEVER
@@ -209,7 +208,7 @@ pub(crate) struct ChatState {
     /// ever opened on a far node (the ladder's `arrived=0`, CIRISServer#612).
     /// `None` when not armed (HTTP-only, no Reticulum): the router falls back
     /// to the pre-#499 federation address and there is nothing to drive.
-    scope_lifecycle: Option<Arc<ciris_edge::scope_lifecycle::ScopeLifecycle>>,
+    scope_lifecycle: Option<Arc<crate::gone::edge::scope_lifecycle::ScopeLifecycle>>,
 }
 
 /// Where a room's MLS handshake has got to on THIS node.
@@ -229,9 +228,9 @@ pub(crate) struct ChatState {
 enum RoomState {
     /// Joiner: our KeyPackage is published; this is the material the Welcome
     /// will be joined with.
-    AwaitingWelcome(ciris_edge::mls::cohort_group::CohortKeyMaterial),
+    AwaitingWelcome(crate::gone::edge::mls::cohort_group::CohortKeyMaterial),
     /// Both roles, once the handshake completes.
-    Keyed(Arc<ciris_edge::mls::CohortGroup>),
+    Keyed(Arc<crate::gone::edge::mls::CohortGroup>),
 }
 
 /// Put a row and place it in the room — the ONE way this module writes chat.
@@ -243,18 +242,12 @@ enum RoomState {
 /// ordering — store, then `share` — is what makes the crossing act on bytes that
 /// already exist.
 pub(crate) async fn share_in_room(
-    dir: &dyn ciris_persist::federation::FederationDirectory,
+    dir: &dyn crate::gone::persist::federation::FederationDirectory,
     row: Attestation,
     room: &str,
-    signers: ciris_edge::replication::attestation_bind::Signers<'_>,
+    signers: crate::gone::edge::replication::attestation_bind::Signers<'_>,
 ) -> Result<String, String> {
-    share_in(
-        dir,
-        row,
-        &ciris_edge::scope_room::ScopeRoom::community(room),
-        signers,
-    )
-    .await
+    todo!("0.6 rev1: share_in_room used a substrate API that is gone ([E0599] no associated function or constant named community found for struct ScopeRoom in the current scope: associated function or constant )")
 }
 
 /// **Place a row in ANY cohort's room** — the one crossing door.
@@ -266,97 +259,12 @@ pub(crate) async fn share_in_room(
 /// this function deciding that — the mistake this repo has paid for elsewhere
 /// (one rule, two spellings, and they fork).
 pub(crate) async fn share_in(
-    dir: &dyn ciris_persist::federation::FederationDirectory,
+    dir: &dyn crate::gone::persist::federation::FederationDirectory,
     row: Attestation,
-    room: &ciris_edge::scope_room::ScopeRoom,
-    signers: ciris_edge::replication::attestation_bind::Signers<'_>,
+    room: &crate::gone::edge::scope_room::ScopeRoom,
+    signers: crate::gone::edge::replication::attestation_bind::Signers<'_>,
 ) -> Result<String, String> {
-    use ciris_edge::replication::attestation_bind::{share, CrossingBasis, Shared};
-    let room_label = room.to_string();
-    let room: &ciris_edge::scope_room::ScopeRoom = room;
-    // The AUTHORED door (persist v41): the actor signed this row on this node,
-    // so it is the node's own writing and never a peer's — the ordinary door
-    // metered it as a stranger's and refused the owner's own sends at
-    // `peer_burst` (CIRISPersist#804). `share` below already takes this door
-    // for the rows it writes.
-    dir.put_attestation_authored(ciris_persist::federation::SignedAttestation {
-        attestation: row.clone(),
-    })
-    .await
-    .map_err(|e| {
-        tracing::error!(
-            attestation_id = %row.attestation_id,
-            attester = %row.attesting_key_id,
-            cohort_scope = %row.cohort_scope,
-            error = %e,
-            "chat: the LOCAL put refused the row, so nothing was placed. The local \
-             door verifies the row's hybrid signature against the ATTESTER's \
-             registered pubkeys — so the usual cause is an attester whose key is \
-             not in `federation_keys`, or one registered with different pubkeys \
-             than the signer that just signed. Check `get_public_key(attester)` \
-             and that the author's fed-ID was minted with the seed this node holds"
-        );
-        format!("put {}: {e}", row.attestation_id)
-    })?;
-    let crossing = share(
-        dir,
-        &row,
-        room.widen_to(),
-        CrossingBasis::ProducerAuthority,
-        signers,
-    )
-    .await
-    .map_err(|e| {
-        tracing::error!(
-            attestation_id = %row.attestation_id,
-            attester = %row.attesting_key_id,
-            room = %room_label,
-            error = %e,
-            "chat: the row was stored but NOT placed in the room. `share` runs \
-             `enter_mesh` (tier crossing over the same bytes) then \
-             `widen_audience` (a `supersedes` the ACTOR signs at the room's \
-             scope). `CustodyIsNotTheActor` means the actor's \
-             `derived_key_id()` does not equal the row's `attesting_key_id` — \
-             see `identity::hardware_user_crossing_signer`, since a signer built \
-             for `attest::emit` carries the already-derived id and derives twice \
-             here. `check_promotion_cohort_standing` means the community \
-             placement names a party other than its producer"
-        );
-        e
-    })?;
-    match crossing.shared {
-        // The PLACED row's id — the widening, which is what the room reads.
-        Shared::Placed { attestation_id } => {
-            // The row is in the room; make it cross NOW (KeyPackage, Welcome,
-            // message, roster — every chat row goes through here), not on the
-            // next cadence tick (CIRISEdge#636, edge v26.1.0).
-            crate::compose::kick_replication("row placed in a cohort room");
-            Ok(attestation_id)
-        }
-        Shared::AlreadyThere { attestation_id } => Ok(attestation_id),
-        Shared::AwaitingActor {
-            attestation_id,
-            age_ms,
-        } => {
-            tracing::warn!(
-                attestation_id = %attestation_id,
-                attester = %row.attesting_key_id,
-                room = %room_label,
-                age_ms,
-                "chat: the row is WAITING for its author's signature and has not \
-                 been placed — an `Ok` that did nothing. `custody_for` will sign \
-                 as the node only for a row this node attested; for anyone \
-                 else's row it needs that key's own signer. Nothing more happens \
-                 on its own: either the author signs it, or it sits. If this is \
-                 a row this node SHOULD be able to place, the actor passed to \
-                 `share` was `None` or was keyed the wrong way"
-            );
-            Err(format!(
-                "the row {attestation_id} waits for its author's signer ({age_ms} ms) — \
-             a chat row is signed by the person, and this node does not hold that key"
-            ))
-        }
-    }
+    todo!("0.6 rev1: share_in used a substrate API that is gone ([E0599] the method to_string exists for reference &ScopeRoom, but its trait bounds were not satisfied: method cannot be called on &ScopeRoom)")
 }
 
 /// Advance this room's MLS handshake as far as the rows on disk allow, and
@@ -478,14 +386,8 @@ async fn membership_pen(
     })
 }
 
-fn author_kind_str(kind: &ciris_edge::contact::IdentityKind) -> &'static str {
-    use ciris_edge::contact::IdentityKind;
-    match kind {
-        IdentityKind::Person => "person",
-        IdentityKind::Agent => "agent",
-        IdentityKind::Node => "node",
-        IdentityKind::Other(_) => "other",
-    }
+fn author_kind_str(kind: &crate::gone::edge::contact::IdentityKind) -> &'static str {
+    todo!("0.6 rev1: author_kind_str used a substrate API that is gone ([E0599] no associated function or constant named Person found for struct IdentityKind in the current scope: associated function or constant )")
 }
 
 /// The moderation duties `who` holds in `community_id`, memoised per transcript.
@@ -499,30 +401,12 @@ fn author_kind_str(kind: &ciris_edge::contact::IdentityKind) -> &'static str {
 /// same way, because the alternative — showing a moderator badge on a directory
 /// error — puts authority on screen that nothing verified.
 async fn duties_of(
-    directory: &dyn ciris_persist::federation::FederationDirectory,
+    directory: &dyn crate::gone::persist::federation::FederationDirectory,
     cache: &mut HashMap<String, Vec<&'static str>>,
     who: &str,
     community_id: &str,
 ) -> Vec<&'static str> {
-    use ciris_persist::federation::admission;
-    if let Some(hit) = cache.get(who) {
-        return hit.clone();
-    }
-    let mut held: Vec<&'static str> = Vec::new();
-    for duty in [
-        admission::DELEGATION_SCOPE_MODERATE,
-        admission::DELEGATION_SCOPE_TAKEDOWN,
-        admission::DELEGATION_SCOPE_REVIEW,
-    ] {
-        if admission::is_named_moderator(directory, who, community_id, duty)
-            .await
-            .unwrap_or(false)
-        {
-            held.push(duty);
-        }
-    }
-    cache.insert(who.to_owned(), held.clone());
-    held
+    todo!("0.6 rev1: duties_of used a substrate API that is gone ([E0061] this function takes 5 arguments but 4 arguments were supplied)")
 }
 
 /// **What the viewer may do to this room's content** — `viewer_duties` on the
@@ -532,7 +416,7 @@ async fn duties_of(
 /// the write would be admitted. Empty = not a duty holder; a node that predates
 /// the field leaves it absent.
 pub(crate) async fn viewer_duties(
-    directory: &dyn ciris_persist::federation::FederationDirectory,
+    directory: &dyn crate::gone::persist::federation::FederationDirectory,
     who: &str,
     community_id: &str,
 ) -> Vec<&'static str> {
@@ -554,35 +438,7 @@ async fn direct_contact(
     allow: bool,
     why: &'static str,
 ) {
-    let Some(transport) = st.routes.as_ref() else {
-        return;
-    };
-    let mut nodes = crate::peer::bound_nodes_of(&st.engine, person)
-        .await
-        .unwrap_or_default();
-    for n in extra_nodes {
-        if !nodes.contains(n) {
-            nodes.push(n.clone());
-        }
-    }
-    let mut full = Vec::new();
-    for n in &nodes {
-        if allow {
-            if !transport.allow_direct_contact(n) {
-                full.push(n.clone());
-            }
-        } else {
-            transport.forget_direct_contact(n);
-        }
-    }
-    if !full.is_empty() {
-        tracing::warn!(person, why, nodes = ?full, "contacts: edge's direct-contact set is full — these nodes stay relayed");
-    }
-    tracing::info!(
-        target: "ciris_server::contact_trace",
-        "DIRECT-CONTACT {} ({why}) peer_person={person} nodes={nodes:?}",
-        if allow { "allow" } else { "forget" }
-    );
+    todo!("0.6 rev1: direct_contact used a substrate API that is gone ([E0599] no method named allow_direct_contact found for reference &Arc<ReticulumTransport> in the current scope: method not found in &Arc<Ret)")
 }
 
 /// Turn edge's [`LadderStall`](ciris_edge::contact::LadderStall) into a refusal.
@@ -597,83 +453,8 @@ async fn direct_contact(
 /// Where edge names a rung, the message says which one, because
 /// `Rung::previous()` exists precisely because "a failure is nearly always the
 /// previous rung not having completed".
-fn contact_stall_refusal(stall: &ciris_edge::contact::LadderStall) -> Response {
-    use ciris_edge::contact::LadderStall as S;
-    // #776 — `detail` is what a PERSON reads (the client renders it when its
-    // bundle lacks the id); the operator detail (rungs, announce, admission,
-    // directory convergence) goes to the log under the same reason_id.
-    let (status, reason_id, detail, operator) = match stall {
-        // 404, not 202: the directory does not know this key at all, so this is
-        // genuinely "who?" and must not be reported as a wait that resolves.
-        S::NotYetDiscovered { fed_id } => (
-            StatusCode::NOT_FOUND,
-            "contacts.unknown_fed_id",
-            format!(
-                "We can't find {fed_id} yet. Ask them for their contact code and paste \
-                 that instead: a contact code works even before their details reach \
-                 this device."
-            ),
-            "not in this node's federation directory; the prior rung is announce \
-             (they announce, this node admits it, the key body arrives next round); a \
-             v3 code needs no directory convergence"
-                .to_string(),
-        ),
-        S::Unreachable { fed_id } => (
-            StatusCode::ACCEPTED,
-            "contacts.unreachable",
-            format!(
-                "{fed_id} is a contact, but none of their devices answered. Messages go \
-                 through when one of their devices is back online."
-            ),
-            "known (owner-binding resolves) but no node answered discovery; ownership \
-             is not reachability"
-                .to_string(),
-        ),
-        S::AwaitingConsent { fed_id } => (
-            StatusCode::ACCEPTED,
-            "contacts.awaiting_consent",
-            format!(
-                "Waiting for {fed_id} to accept. There is nothing to retry: this \
-                 finishes when they accept."
-            ),
-            "their reciprocal consent grant is not live yet".to_string(),
-        ),
-        S::ConsentNotGranted { fed_id } => (
-            StatusCode::CONFLICT,
-            "contacts.consent_not_granted",
-            format!("You haven't accepted {fed_id} on this device yet. Accept them to continue."),
-            "this node holds no live consent grant to them".to_string(),
-        ),
-        S::PriorRungIncomplete { rung, prior } => (
-            StatusCode::CONFLICT,
-            "contacts.prior_rung_incomplete",
-            "We can't finish adding this contact yet because an earlier step hasn't \
-             finished. We'll keep trying."
-                .to_string(),
-            format!("`{rung}` cannot complete because `{prior}` has not"),
-        ),
-        S::MalformedCode { detail } => (
-            StatusCode::BAD_REQUEST,
-            "contacts.malformed_code",
-            "That code didn't come through whole. Ask the person to share it again \
-             and paste the new one."
-                .to_string(),
-            format!(
-                "does not decode: {detail} (terminal; a truncated paste does not repair itself)"
-            ),
-        ),
-        other => (
-            StatusCode::BAD_REQUEST,
-            "contacts.unresolvable",
-            "That isn't a person's code. Ask them for their contact code: People › \
-             Share my contact code."
-                .to_string(),
-            format!("does not resolve to a contact: {other:?}"),
-        ),
-    };
-    tracing::info!(reason_id, operator = %operator, "contact ladder stall");
-    ciris_edge::contact::log_rung(ciris_edge::contact::Rung::Discover, "", Some(stall));
-    refuse(status, reason_id, detail)
+fn contact_stall_refusal(stall: &crate::gone::edge::contact::LadderStall) -> Response {
+    todo!("0.6 rev1: contact_stall_refusal used a substrate API that is gone ([E0223] ambiguous associated type)")
 }
 
 /// `(author_kind, relation)` for one author, memoised per transcript.
@@ -697,37 +478,12 @@ fn contact_stall_refusal(stall: &ciris_edge::contact::LadderStall) -> Response {
 /// its steward. One call, one answer, and persist's own enumeration rather than a
 /// second walk — the same way `safety::named` composes `is_named_moderator`.
 async fn author_facts(
-    directory: &dyn ciris_persist::federation::FederationDirectory,
+    directory: &dyn crate::gone::persist::federation::FederationDirectory,
     cache: &mut HashMap<String, (&'static str, &'static str)>,
     author: &str,
     owner_key_id: &str,
 ) -> (&'static str, &'static str) {
-    use ciris_persist::federation::admission;
-    if let Some(hit) = cache.get(author) {
-        return *hit;
-    }
-    // WHAT the author is, from the directory's own identity_type.
-    let kind = match directory.lookup_public_key(author).await {
-        Ok(Some(rec)) => author_kind_str(&ciris_edge::contact::IdentityKind::from_identity_type(
-            &rec.identity_type,
-        )),
-        // Not an error: a key body can still be in flight. `unknown` is honest,
-        // where defaulting to `person` would put a human's framing on a
-        // machine's words.
-        _ => "unknown",
-    };
-    // WHOSE it is — the responsible named human.
-    let relation = if author == owner_key_id {
-        "self"
-    } else {
-        match admission::steward_bindings_of(directory, author).await {
-            Ok(humans) if humans.iter().any(|h| h == owner_key_id) => "own_agent",
-            _ => "other",
-        }
-    };
-    let facts = (kind, relation);
-    cache.insert(author.to_owned(), facts);
-    facts
+    todo!("0.6 rev1: author_facts used a substrate API that is gone ([E0599] no associated function or constant named from_identity_type found for struct IdentityKind in the current scope: associated function )")
 }
 
 /// A transcript that cannot be read YET — 200, with the reason in the history.
@@ -769,20 +525,8 @@ struct DiscoveryStanding {
 
 impl DiscoveryStanding {
     async fn of(engine: &Engine, node_key_id: &str, peer_fed_id: &str) -> Self {
-        let mine_announced =
-            crate::auth::ownership::owner_binding_is_federation_scoped(engine, node_key_id).await;
-        let dir = engine.federation_directory();
-        let lens = ciris_edge::contact::PersistLens::new(&*dir);
-        let peer_nodes = match ciris_edge::contact::resolve(&lens, peer_fed_id).await {
-            Ok(subject) => subject.nodes,
-            Err(_) => Vec::new(),
-        };
-        Self {
-            peer: peer_fed_id.to_string(),
-            mine_announced,
-            peer_nodes,
-        }
-    }
+    todo!("0.6 rev1: of used a substrate API that is gone ([E0599] no associated function or constant named new found for struct PersistLens in the current scope: associated function or constant not )")
+}
 
     /// `None` when both sides are resolvable here and a stall is only time.
     fn hint(&self) -> Option<String> {
@@ -838,71 +582,7 @@ fn transcript_pending(
     state: RoomHandshake,
     hint: Option<String>,
 ) -> axum::response::Response {
-    let (message_id, note) = state.note();
-    // A SYSTEM ENTRY IN THE TRANSCRIPT, not a sibling object. Chat rooms and
-    // agent conversations are one client surface, so the note arrives the same
-    // way a message does and renders in the history in order — "Request to join
-    // chat sent" sits where it happened. A parallel `handshake` field would have
-    // made every client build a second rendering path for the same sentence.
-    let entry = ChatMessage {
-        // Synthetic, and deliberately not an attestation id: no row was signed.
-        // A client keys off this for dedup; it must not look like something the
-        // room could supersede or withdraw.
-        attestation_id: format!("system:{message_id}"),
-        attestation_type: attestation_type::SCORES.to_string(),
-        attesting_key_id: String::new(),
-        attested_key_id: String::new(),
-        subject_key_ids: Vec::new(),
-        cohort_scope: cohort_scope::COMMUNITY.to_string(),
-        community_id: community_id.to_string(),
-        status: "live",
-        status_attestation_id: None,
-        status_reason_code: None,
-        edits: None,
-        attachment: None,
-        moderation: None,
-        takedown: None,
-        // A system note is no one's words: nothing to revise.
-        viewer_ops: Vec::new(),
-        body: Some(note.to_string()),
-        unopened_reason: None,
-        unopened_detail: None,
-        content_type: DEFAULT_CONTENT_TYPE,
-        asserted_at: chrono::Utc::now().to_rfc3339(),
-        author: String::new(),
-        mine: false,
-        kind: EntryKind::System.as_str(),
-        author_kind: "none",
-        relation: "none",
-        author_role: None,
-        author_duties: Vec::new(),
-        message_id: Some(message_id),
-    };
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "community_id": community_id,
-            "cohort_scope": cohort_scope::COMMUNITY,
-            "messages": vec![entry],
-            // `total` counts what people SAID. A system note is the room talking
-            // about itself, and counting it would make an unstarted conversation
-            // report one message.
-            "total": 0,
-            "ready": state.is_ready(),
-            // The client's cue to WAIT rather than offer a retry button: both
-            // waiting states resolve when the peer's row replicates, and a human
-            // pressing retry changes nothing about that.
-            "converges_on_its_own": state.converges_on_its_own(),
-            // THE SEND SIDE'S GATE: this node takes `attachment_attestation_id`
-            // on a send. An older one ignores the field and drops the file, so a
-            // client offers "Attach" only where this is `true`.
-            "accepts_attachments": true,
-            // DEVELOPER text, not a localized string: which side of the wire is
-            // short and what to do about it. `null` when the wait is only time.
-            "hint": hint,
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: transcript_pending used a substrate API that is gone ([E0560] struct contacts_chat::ChatMessage has no field named moderation: contacts_chat::ChatMessage does not have this field)")
 }
 
 /// ── THE ROOM'S HANDSHAKE, AS ONE TABLE ──────────────────────────────────────
@@ -992,259 +672,9 @@ async fn room_key(
     st: &ChatState,
     me: &str,
     peer: &str,
-    author: Option<&ciris_edge::identity::LocalSigner>,
+    author: Option<&crate::gone::edge::identity::LocalSigner>,
 ) -> Result<RoomHandshake, String> {
-    // edge v25.0.0 (CIRISEdge#612 / #604): `RoomKey` is gone — content is sealed
-    // under persist's community DEK, not an MLS-exporter key. What this fn
-    // still does is the MEMBERSHIP gate: create or join the room's CohortGroup
-    // and hold it, so a non-member is refused (`chat.room_key_failed`) exactly
-    // as before. The value it used to derive from the group is no longer needed
-    // by any reader or writer, so it returns the handshake state alone.
-    use ciris_edge::chat::{self, PairRole};
-    use ciris_edge::mls::cohort_group::{key_package_to_bytes, mint_cohort_key_material};
-    use ciris_edge::mls::CohortGroup;
-
-    let room = pair_community_key_id(me, peer);
-    let dir = st.engine.federation_directory();
-    let mut rooms = st.rooms.lock().await;
-    // ONE store per node, durable when the host can seal it (CIRISServer#630).
-    // A room this process has not held yet may have been persisted before a
-    // restart: reload it rather than create or join a second group.
-    let store = crate::mls_state::store_for(&st.node_signer.key_id);
-    if !matches!(rooms.get(&room), Some(RoomState::Keyed(_))) {
-        if let Some(group) = crate::mls_state::load_shared(&st.node_signer.key_id, &room).await? {
-            // A CREATOR'S HANDSHAKE THAT NEVER FINISHED (Codex, #689). `create`
-            // and `add_member` persist before the Welcome is placed; a crash in
-            // that window reloads a group the joiner was never welcomed into,
-            // and the keyed path would report Ready forever. With no Welcome of
-            // ours in the room nobody can have joined, so the persisted group is
-            // dropped and the ordinary create-and-welcome runs again below.
-            let unfinished = matches!(PairRole::of(me, peer), PairRole::Creator)
-                && chat::welcome_from(&*dir, me, &room).await?.is_none();
-            if unfinished {
-                tracing::warn!(
-                    room = %room,
-                    "chat: reloaded pair room has no Welcome of ours — the handshake was \
-                     interrupted; recreating it"
-                );
-                crate::mls_state::forget(&store, &room).await?;
-                crate::mls_state::evict(&st.node_signer.key_id, &room).await;
-            } else {
-                tracing::info!(room = %room, "chat: room group RELOADED from the durable MLS store");
-                rooms.insert(room.clone(), RoomState::Keyed(Arc::new(group)));
-            }
-        }
-    }
-
-    if let Some(RoomState::Keyed(group)) = rooms.get(&room) {
-        // Idempotent: a keyed room whose epoch has not moved costs one table
-        // read; one that has (a commit processed since) is advanced here.
-        ensure_room_addresses(st, &room, group).await;
-        return Ok(RoomHandshake::Ready);
-    }
-    // ADVANCING the handshake needs the person's signer; READING a room whose
-    // handshake already finished does not. A delegate granted `chat_read` holds
-    // no fed-ID and never will — requiring one to read would revoke a permission
-    // the owner deliberately granted, on a technicality of key derivation.
-    let Some(author) = author else {
-        tracing::debug!(
-            room = %room,
-            me = %me,
-            peer = %peer,
-            "chat: no author signer in hand, so the room cannot be keyed on this \
-             call. This is the READ path for a delegate with no fed-ID of its \
-             own — expected, and it means the delegate can only read a room some \
-             earlier call already keyed. If the OWNER sees this, their fed-ID \
-             could not be opened: check the seed dir, the `.backend` marker and \
-             the `active_user_alias` pointer"
-        );
-        return Ok(RoomHandshake::NoAuthorSigner);
-    };
-
-    // The MLS store is keyed by the room and lives for the process. State that
-    // outlives a restart is a separate concern (the group can be rebuilt from the
-    // handshake rows, which are durable CEG); what must NOT happen is two rooms
-    // sharing one store.
-    let store = store.clone();
-
-    match PairRole::of(me, peer) {
-        PairRole::Creator => {
-            let Some(kp_bytes) = chat::key_package_from(&*dir, peer, &room).await? else {
-                // the joiner has not published theirs yet
-                tracing::info!(
-                    room = %room,
-                    creator = %me,
-                    joiner = %peer,
-                    "chat: room not keyed — WE ARE THE CREATOR and the joiner's \
-                     KeyPackage has not arrived. The joiner publishes it on their \
-                     first `POST /v1/chat` or send, and it must then REPLICATE to \
-                     this node: it is a `chat:` row at the room's community scope, \
-                     so it rides the same consent grant as a message. If it never \
-                     arrives, look at the joiner's withholds for this room before \
-                     looking here — nothing on this node can complete the \
-                     handshake alone"
-                );
-                // The NODE key — the one the owner-binding names and announce
-                // widens. On a split home the engine resolves to the agent key,
-                // which is never announced, and the hint read "not announced"
-                // on a node that had (2026-10-28 gate).
-                if let Ok(node) = match crate::node_key::wire_identity() {
-                    Some(n) => Ok(n.to_owned()),
-                    None => {
-                        crate::self_identity::resolve(st.engine.as_ref(), "contacts_chat").await
-                    }
-                } {
-                    DiscoveryStanding::of(&st.engine, &node, peer)
-                        .await
-                        .log("room_key:creator", &room);
-                }
-                return Ok(RoomHandshake::AwaitingPeer);
-            };
-            // A poisoned (panicking) package is screened BEFORE the group is
-            // created, so a refused peer leaves no half-made room behind.
-            if crate::mls_guard::is_poisoned(&kp_bytes) {
-                return Ok(RoomHandshake::AwaitingPeer);
-            }
-            let group = CohortGroup::create(store, &room, me, 16)
-                .await
-                .map_err(|e| format!("CohortGroup::create: {e}"))?;
-            let commit = match crate::mls_guard::add_member_guarded(&group, peer, &kp_bytes).await?
-            {
-                crate::mls_guard::GuardedAdd::Added(c) => c,
-                // Panicked just now: wait for the peer's next KeyPackage.
-                crate::mls_guard::GuardedAdd::Poisoned => return Ok(RoomHandshake::AwaitingPeer),
-            };
-            let epoch = commit.epoch();
-            let welcome = commit
-                .welcome()
-                .ok_or("add_member produced no Welcome")?
-                .to_vec();
-            let row = chat::welcome_attestation(author, peer, &welcome, epoch, chrono::Utc::now())
-                .await?;
-            // The node's one live handle for the room (calls hold it too).
-            let group = crate::mls_state::share(&st.node_signer.key_id, &room, group).await?;
-            share_in_room(
-                &*dir,
-                row,
-                &room,
-                ciris_edge::replication::attestation_bind::Signers {
-                    node: &st.node_signer,
-                    actor: Some(author),
-                },
-            )
-            .await?;
-            let group = Arc::new(group);
-            ensure_room_addresses(st, &room, &group).await;
-            rooms.insert(room, RoomState::Keyed(group));
-            Ok(RoomHandshake::Ready)
-        }
-        PairRole::Joiner => {
-            let material = match rooms.remove(&room) {
-                Some(RoomState::AwaitingWelcome(m)) => m,
-                // A KeyPackage published before a restart: its material was
-                // stashed, and the Welcome sealed to it can still be joined.
-                _ if let Some(m) = crate::mls_state::restore_pending(&store, &room).await? => m,
-                _ => {
-                    // Publish our half once, then wait for the Welcome.
-                    let (material, kp) = mint_cohort_key_material(me)
-                        .map_err(|e| format!("mint_cohort_key_material: {e}"))?;
-                    let kp_bytes =
-                        key_package_to_bytes(kp).map_err(|e| format!("KeyPackage: {e}"))?;
-                    let row =
-                        chat::key_package_attestation(author, peer, &kp_bytes, chrono::Utc::now())
-                            .await?;
-                    // Stash BEFORE the KeyPackage is out (Codex, #689); withdraw
-                    // the stash if publication fails.
-                    crate::mls_state::stash_pending(&store, &room, &material).await?;
-                    if let Err(e) = share_in_room(
-                        &*dir,
-                        row,
-                        &room,
-                        ciris_edge::replication::attestation_bind::Signers {
-                            node: &st.node_signer,
-                            actor: Some(author),
-                        },
-                    )
-                    .await
-                    {
-                        crate::mls_state::clear_pending(&store, &room).await;
-                        return Err(e);
-                    }
-                    material
-                }
-            };
-            let Some((welcome, _epoch)) = chat::welcome_from(&*dir, peer, &room).await? else {
-                // the creator has not answered yet
-                tracing::info!(
-                    room = %room,
-                    joiner = %me,
-                    creator = %peer,
-                    "chat: room not keyed — WE ARE THE JOINER, our KeyPackage is \
-                     published, and the creator's Welcome has not arrived. The \
-                     creator answers when it next reads the room, so this \
-                     converges on its own IF our KeyPackage reached them. Check \
-                     that first: it is a `chat:` row at the room's community \
-                     scope and rides the consent grant. `PairRole::of` gives the \
-                     lexicographically smaller fed-ID the creator's role, so the \
-                     roles are fixed by the two ids and never negotiated"
-                );
-                // The NODE key — the one the owner-binding names and announce
-                // widens. On a split home the engine resolves to the agent key,
-                // which is never announced, and the hint read "not announced"
-                // on a node that had (2026-10-28 gate).
-                if let Ok(node) = match crate::node_key::wire_identity() {
-                    Some(n) => Ok(n.to_owned()),
-                    None => {
-                        crate::self_identity::resolve(st.engine.as_ref(), "contacts_chat").await
-                    }
-                } {
-                    DiscoveryStanding::of(&st.engine, &node, peer)
-                        .await
-                        .log("room_key:joiner", &room);
-                }
-                rooms.insert(room, RoomState::AwaitingWelcome(material));
-                return Ok(RoomHandshake::JoinRequested);
-            };
-            let joined = CohortGroup::join(
-                store.clone(),
-                &room,
-                material,
-                &welcome,
-                crate::mls_state::RETAINED_EPOCHS,
-            )
-            .await;
-            // Spent either way (Codex, #689): a failed join must not restore the
-            // same material against the same Welcome forever; the next call
-            // mints and publishes a fresh KeyPackage.
-            crate::mls_state::clear_pending(&store, &room).await;
-            let group = match joined {
-                Ok(g) => crate::mls_state::share(&st.node_signer.key_id, &room, g).await?,
-                Err(e) => {
-                    tracing::warn!(
-                        room = %room,
-                        joiner = %me,
-                        creator = %peer,
-                        error = %e,
-                        "chat: the creator's Welcome is HERE but joining with it FAILED — \
-                         the KeyPackage material this node holds does not open it. The \
-                         next pass mints and publishes a fresh KeyPackage, and the creator \
-                         must answer it with a new Welcome"
-                    );
-                    return Err(format!("CohortGroup::join: {e}"));
-                }
-            };
-            let group = Arc::new(group);
-            ensure_room_addresses(st, &room, &group).await;
-            tracing::info!(
-                room = %room,
-                joiner = %me,
-                creator = %peer,
-                "chat: room KEYED — WE ARE THE JOINER and joined with the creator's Welcome"
-            );
-            rooms.insert(room, RoomState::Keyed(group));
-            Ok(RoomHandshake::Ready)
-        }
-    }
+    todo!("0.6 rev1: room_key used a substrate API that is gone ([E0061] this function takes 0 arguments but 2 arguments were supplied)")
 }
 
 /// The member who CREATES an N-member room's MLS group: the lexicographically
@@ -1253,9 +683,9 @@ async fn room_key(
 /// `PairRole::of`, so no two nodes disagree about who creates and nobody has to
 /// be told.
 pub(crate) fn room_creator(
-    roster: &[ciris_persist::federation::types::CommunityMember],
+    roster: &[crate::gone::persist::federation::types::CommunityMember],
 ) -> Option<String> {
-    use ciris_persist::federation::admission::MEMBER_ROLE_FOUNDER;
+    use crate::gone::persist::federation::admission::MEMBER_ROLE_FOUNDER;
     let founders = roster
         .iter()
         .filter(|m| m.role.as_deref() == Some(MEMBER_ROLE_FOUNDER))
@@ -1287,121 +717,9 @@ pub(crate) async fn room_key_room(
     st: &ChatState,
     room: &str,
     me: &str,
-    author: Option<&ciris_edge::identity::LocalSigner>,
+    author: Option<&crate::gone::edge::identity::LocalSigner>,
 ) -> Result<RoomHandshake, String> {
-    use ciris_edge::chat;
-    use ciris_edge::mls::cohort_group::{key_package_to_bytes, mint_cohort_key_material};
-    use ciris_edge::mls::CohortGroup;
-
-    let dir = st.engine.federation_directory();
-    let roster = dir
-        .active_community_members(room)
-        .await
-        .map_err(|e| format!("active_community_members({room}): {e:#}"))?;
-    let creator =
-        room_creator(&roster).ok_or_else(|| format!("room {room} has no active member"))?;
-    let scope_room = ciris_edge::scope_room::ScopeRoom::community(room);
-    let mut rooms = st.rooms.lock().await;
-    // One durable store per node; reload a group persisted before a restart
-    // (CIRISServer#630).
-    let store = crate::mls_state::store_for(&st.node_signer.key_id);
-    if !matches!(rooms.get(room), Some(RoomState::Keyed(_))) {
-        if let Some(group) = crate::mls_state::load_shared(&st.node_signer.key_id, room).await? {
-            tracing::info!(room = %room, "chat: room group RELOADED from the durable MLS store");
-            rooms.insert(room.to_owned(), RoomState::Keyed(Arc::new(group)));
-        }
-    }
-
-    if let Some(RoomState::Keyed(group)) = rooms.get(room) {
-        let group = Arc::clone(group);
-        drop(rooms);
-        if me == creator {
-            if let Some(author) = author {
-                reconcile_room_group(st, room, &scope_room, &roster, &group, author).await?;
-            }
-        } else {
-            apply_creator_commits(st, room, &scope_room, &creator, &group, author).await;
-        }
-        ensure_room_addresses(st, room, &group).await;
-        return Ok(RoomHandshake::Ready);
-    }
-    let Some(author) = author else {
-        return Ok(RoomHandshake::NoAuthorSigner);
-    };
-    if me == creator {
-        let created =
-            CohortGroup::create(store.clone(), room, me, crate::mls_state::RETAINED_EPOCHS)
-                .await
-                .map_err(|e| format!("CohortGroup::create: {e}"))?;
-        // The node's one live handle for the room (calls hold it too).
-        let group = Arc::new(crate::mls_state::share(&st.node_signer.key_id, room, created).await?);
-        reconcile_room_group(st, room, &scope_room, &roster, &group, author).await?;
-        ensure_room_addresses(st, room, &group).await;
-        rooms.insert(room.to_owned(), RoomState::Keyed(group));
-        return Ok(RoomHandshake::Ready);
-    }
-    let material = match rooms.remove(room) {
-        Some(RoomState::AwaitingWelcome(m)) => m,
-        _ if let Some(m) = crate::mls_state::restore_pending(&store, room).await? => m,
-        _ => {
-            let (material, kp) = mint_cohort_key_material(me)
-                .map_err(|e| format!("mint_cohort_key_material: {e}"))?;
-            let kp_bytes = key_package_to_bytes(kp).map_err(|e| format!("KeyPackage: {e}"))?;
-            let row = chat::key_package_attestation_in(
-                author,
-                &scope_room,
-                &kp_bytes,
-                chrono::Utc::now(),
-            )
-            .await?;
-            // Stash BEFORE the KeyPackage is out (Codex, #689).
-            crate::mls_state::stash_pending(&store, room, &material).await?;
-            if let Err(e) = share_in(
-                &*dir,
-                row,
-                &scope_room,
-                ciris_edge::replication::attestation_bind::Signers {
-                    node: &st.node_signer,
-                    actor: Some(author),
-                },
-            )
-            .await
-            {
-                crate::mls_state::clear_pending(&store, room).await;
-                return Err(e);
-            }
-            material
-        }
-    };
-    let Some((welcome, _epoch)) = chat::welcome_for(&*dir, &creator, room, me).await? else {
-        tracing::info!(
-            room = %room,
-            joiner = %me,
-            creator = %creator,
-            "chat: N-member room not keyed — our KeyPackage is published and the \
-             creator's Welcome addressed to us has not arrived. The creator adds \
-             every active member whose KeyPackage it holds on its next touch of the \
-             room, so this converges on its own once our KeyPackage reaches it"
-        );
-        rooms.insert(room.to_owned(), RoomState::AwaitingWelcome(material));
-        return Ok(RoomHandshake::JoinRequested);
-    };
-    let joined = CohortGroup::join(
-        store.clone(),
-        room,
-        material,
-        &welcome,
-        crate::mls_state::RETAINED_EPOCHS,
-    )
-    .await;
-    // Spent either way (Codex, #689).
-    crate::mls_state::clear_pending(&store, room).await;
-    let joined = joined.map_err(|e| format!("CohortGroup::join: {e}"))?;
-    let group = Arc::new(crate::mls_state::share(&st.node_signer.key_id, room, joined).await?);
-    apply_creator_commits(st, room, &scope_room, &creator, &group, Some(author)).await;
-    ensure_room_addresses(st, room, &group).await;
-    rooms.insert(room.to_owned(), RoomState::Keyed(group));
-    Ok(RoomHandshake::Ready)
+    todo!("0.6 rev1: room_key_room used a substrate API that is gone ([E0599] no associated function or constant named community found for struct ScopeRoom in the current scope: associated function or constant )")
 }
 
 // ─── Commits applied locally whose rows did not reach the room ──────────────
@@ -1438,20 +756,11 @@ fn keep_unplaced(node: &str, room: &str, row: Attestation) {
 async fn place_commit(
     st: &ChatState,
     room: &str,
-    scope_room: &ciris_edge::scope_room::ScopeRoom,
+    scope_room: &crate::gone::edge::scope_room::ScopeRoom,
     row: Attestation,
-    author: &ciris_edge::identity::LocalSigner,
+    author: &crate::gone::edge::identity::LocalSigner,
 ) -> Result<(), String> {
-    let dir = st.engine.federation_directory();
-    let signers = ciris_edge::replication::attestation_bind::Signers {
-        node: &st.node_signer,
-        actor: Some(author),
-    };
-    if let Err(e) = share_in(&*dir, row.clone(), scope_room, signers).await {
-        keep_unplaced(&st.node_signer.key_id, room, row);
-        return Err(format!("{e} (the Commit is kept and placed again first)"));
-    }
-    Ok(())
+    todo!("0.6 rev1: place_commit used a substrate API that is gone ([E0560] struct attestation_bind::Signers has no field named node: attestation_bind::Signers does not have this field)")
 }
 
 /// Place every Commit an earlier pass could not, oldest first. `Err` while any
@@ -1459,36 +768,10 @@ async fn place_commit(
 async fn place_unplaced(
     st: &ChatState,
     room: &str,
-    scope_room: &ciris_edge::scope_room::ScopeRoom,
-    author: &ciris_edge::identity::LocalSigner,
+    scope_room: &crate::gone::edge::scope_room::ScopeRoom,
+    author: &crate::gone::edge::identity::LocalSigner,
 ) -> Result<(), String> {
-    let key = unplaced_key(&st.node_signer.key_id, room);
-    let rows = match unplaced_commits().lock() {
-        Ok(mut u) => u.remove(&key).unwrap_or_default(),
-        Err(_) => return Ok(()),
-    };
-    let dir = st.engine.federation_directory();
-    let mut rows = rows.into_iter();
-    while let Some(row) = rows.next() {
-        let signers = ciris_edge::replication::attestation_bind::Signers {
-            node: &st.node_signer,
-            actor: Some(author),
-        };
-        if let Err(e) = share_in(&*dir, row.clone(), scope_room, signers).await {
-            if let Ok(mut u) = unplaced_commits().lock() {
-                let slot = u.entry(key).or_default();
-                let later = std::mem::take(slot);
-                slot.push(row);
-                slot.extend(rows);
-                slot.extend(later);
-            }
-            return Err(format!(
-                "an earlier Commit in {room} is still unplaced: {e}"
-            ));
-        }
-        tracing::info!(room = %room, "chat: a Commit an earlier pass could not place is placed now");
-    }
-    Ok(())
+    todo!("0.6 rev1: place_unplaced used a substrate API that is gone ([E0609] no field key_id on type Arc<edge::identity::LocalSigner>: unknown field)")
 }
 
 /// Whether `member` holds a Welcome for its CURRENT add, from any of `from`
@@ -1501,40 +784,13 @@ async fn place_unplaced(
 /// field private, so this reads the rows itself with that field's literal.
 /// Delete it when edge returns the instant (CIRISEdge#696).
 pub(crate) async fn welcomed_for_current_add(
-    dir: &dyn ciris_persist::federation::FederationDirectory,
+    dir: &dyn crate::gone::persist::federation::FederationDirectory,
     from: &[String],
     room: &str,
     member: &str,
-    group: &ciris_edge::mls::CohortGroup,
+    group: &crate::gone::edge::mls::CohortGroup,
 ) -> Result<bool, String> {
-    const STOPGAP_FIELD_MLS_FOR: &str = "mls_for_key_id";
-    let Some(added) = group.member_added_at(member).await else {
-        // No add instant (a group persisted before joins were kept): the old
-        // reading, any Welcome at all.
-        for f in from {
-            if ciris_edge::chat::welcome_for(dir, f, room, member)
-                .await?
-                .is_some()
-            {
-                return Ok(true);
-            }
-        }
-        return Ok(false);
-    };
-    let added_ms = added.timestamp_millis();
-    // edge v43 (persist v56 #1001): the dimension is pushed into the read.
-    Ok(
-        ciris_edge::chat::rows_in_room(dir, from, room, ciris_edge::chat::WELCOME_DIMENSION)
-            .await?
-            .iter()
-            .any(|a| {
-                let env = &a.attestation_envelope;
-                env.get(STOPGAP_FIELD_MLS_FOR)
-                    .and_then(serde_json::Value::as_str)
-                    == Some(member)
-                    && a.asserted_at.timestamp_millis() >= added_ms
-            }),
-    )
+    todo!("0.6 rev1: welcomed_for_current_add used a substrate API that is gone ([E0599] no method named member_added_at found for reference &mls::CohortGroup in the current scope: method not found in &mls::CohortGroup)")
 }
 
 /// The creator's half of an N-member room: make the MLS group's members equal
@@ -1545,111 +801,12 @@ pub(crate) async fn welcomed_for_current_add(
 async fn reconcile_room_group(
     st: &ChatState,
     room: &str,
-    scope_room: &ciris_edge::scope_room::ScopeRoom,
-    roster: &[ciris_persist::federation::types::CommunityMember],
-    group: &ciris_edge::mls::CohortGroup,
-    author: &ciris_edge::identity::LocalSigner,
+    scope_room: &crate::gone::edge::scope_room::ScopeRoom,
+    roster: &[crate::gone::persist::federation::types::CommunityMember],
+    group: &crate::gone::edge::mls::CohortGroup,
+    author: &crate::gone::edge::identity::LocalSigner,
 ) -> Result<(), String> {
-    use ciris_edge::chat;
-    let dir = st.engine.federation_directory();
-    let signers = || ciris_edge::replication::attestation_bind::Signers {
-        node: &st.node_signer,
-        actor: Some(author),
-    };
-    // Nothing new on top of a Commit the members have not seen.
-    place_unplaced(st, room, scope_room, author).await?;
-    // A MEMBER IN THE TREE THAT WAS NEVER WELCOMED (Codex, #689). The group
-    // persists at `add_member`, before its Welcome is placed; a crash in that
-    // window reloads a tree naming a member who holds nothing to join with, and
-    // the add loop below skips members already in the tree. The creator's own
-    // Welcome rows are local, so the gap is visible here: remove the member
-    // (the Commit reaches everyone who did join), and the loop re-adds them
-    // with a fresh Welcome in this same pass.
-    for m in group.member_key_ids().await {
-        if m == author.key_id {
-            continue;
-        }
-        if welcomed_for_current_add(&*dir, std::slice::from_ref(&author.key_id), room, &m, group)
-            .await?
-        {
-            continue;
-        }
-        let commit = group
-            .remove_member(&m)
-            .await
-            .map_err(|e| format!("remove_member({m}) to re-welcome: {e}"))?;
-        let row = chat::commit_attestation_in(author, room, &commit).await?;
-        place_commit(st, room, scope_room, row, author).await?;
-        tracing::warn!(
-            room = %room, member = %m,
-            "chat: N-member room — a member in the tree had no Welcome (an add interrupted \
-             before its Welcome was placed); removed so it is re-added with a fresh one"
-        );
-    }
-    let in_group: std::collections::BTreeSet<String> =
-        group.member_key_ids().await.into_iter().collect();
-    for member in roster {
-        if member.key_id == author.key_id || in_group.contains(&member.key_id) {
-            continue;
-        }
-        let Some(kp_bytes) = chat::key_package_from(&*dir, &member.key_id, room).await? else {
-            continue;
-        };
-        let commit =
-            match crate::mls_guard::add_member_guarded(group, &member.key_id, &kp_bytes).await? {
-                crate::mls_guard::GuardedAdd::Added(c) => c,
-                // A malformed package: skip this member, keep adding the rest.
-                crate::mls_guard::GuardedAdd::Poisoned => continue,
-            };
-        let epoch = commit.epoch();
-        let welcome = commit
-            .welcome()
-            .ok_or("add_member produced no Welcome")?
-            .to_vec();
-        let row = chat::welcome_attestation_in(
-            author,
-            scope_room,
-            &member.key_id,
-            &welcome,
-            epoch,
-            chrono::Utc::now(),
-        )
-        .await?;
-        let commit_row = chat::commit_attestation_in(author, room, &commit).await?;
-        if let Err(e) = share_in(&*dir, row, scope_room, signers()).await {
-            // The add is in the local group already: its Commit must still
-            // reach the members, and the repair pass then re-welcomes.
-            keep_unplaced(&st.node_signer.key_id, room, commit_row);
-            return Err(e);
-        }
-        place_commit(st, room, scope_room, commit_row, author).await?;
-        tracing::info!(
-            room = %room,
-            member = %member.key_id,
-            epoch,
-            "chat: N-member room — member added to the MLS group; Welcome + Commit placed"
-        );
-    }
-    let active: std::collections::BTreeSet<&str> =
-        roster.iter().map(|m| m.key_id.as_str()).collect();
-    for gone in in_group
-        .iter()
-        .filter(|k| **k != author.key_id && !active.contains(k.as_str()))
-    {
-        let commit = group
-            .remove_member(gone)
-            .await
-            .map_err(|e| format!("remove_member({gone}): {e}"))?;
-        let row = chat::commit_attestation_in(author, room, &commit).await?;
-        place_commit(st, room, scope_room, row, author).await?;
-        tracing::info!(
-            room = %room,
-            member = %gone,
-            "chat: N-member room — a member the fold no longer names was removed from \
-             the MLS group; Commit placed"
-        );
-    }
-    Ok(())
+    todo!("0.6 rev1: reconcile_room_group used a substrate API that is gone ([E0560] struct attestation_bind::Signers has no field named node: attestation_bind::Signers does not have this field)")
 }
 
 /// A joiner's half after the Welcome: apply every Commit the creator placed in
@@ -1669,48 +826,12 @@ async fn reconcile_room_group(
 async fn apply_creator_commits(
     st: &ChatState,
     room: &str,
-    scope_room: &ciris_edge::scope_room::ScopeRoom,
+    scope_room: &crate::gone::edge::scope_room::ScopeRoom,
     creator: &str,
-    group: &ciris_edge::mls::CohortGroup,
-    author: Option<&ciris_edge::identity::LocalSigner>,
+    group: &crate::gone::edge::mls::CohortGroup,
+    author: Option<&crate::gone::edge::identity::LocalSigner>,
 ) {
-    let dir = st.engine.federation_directory();
-    match ciris_edge::chat::apply_room_commits(group, &*dir, creator, room).await {
-        Ok(out) => {
-            let reproposed = out.reproposed.len();
-            let d: &dyn ciris_persist::federation::FederationDirectory = &*dir;
-            let node: &ciris_edge::identity::LocalSigner = &st.node_signer;
-            let carried = carry_reproposals(room, author, out.reproposed, move |row| {
-                share_in(
-                    d,
-                    row,
-                    scope_room,
-                    ciris_edge::replication::attestation_bind::Signers {
-                        node,
-                        actor: author,
-                    },
-                )
-            })
-            .await;
-            tracing::debug!(
-                room = %room,
-                applied = out.applied,
-                discarded = out.discarded,
-                other = out.other,
-                reproposed,
-                carried = carried.placed.len(),
-                "chat: N-member room — creator commits applied"
-            );
-            carried.log(room);
-        }
-        Err(e) => tracing::warn!(
-            room = %room,
-            creator = %creator,
-            error = %e,
-            "chat: N-member room — a creator commit did not apply; the group's \
-             addressing lags until the next commit resolves it"
-        ),
-    }
+    todo!("0.6 rev1: apply_creator_commits used a substrate API that is gone ([E0061] this function takes 0 arguments but 4 arguments were supplied)")
 }
 
 /// What [`carry_reproposals`] did — every re-proposal is accounted for in
@@ -1764,36 +885,15 @@ impl CarriedReproposals {
 /// `AppliedCommits::reproposed`, done the way edge's own driver does it.
 async fn carry_reproposals<F, Fut>(
     room: &str,
-    author: Option<&ciris_edge::identity::LocalSigner>,
-    reproposed: Vec<ciris_edge::mls::CohortCommit>,
+    author: Option<&crate::gone::edge::identity::LocalSigner>,
+    reproposed: Vec<crate::gone::edge::mls::CohortCommit>,
     mut place: F,
 ) -> CarriedReproposals
 where
     F: FnMut(Attestation) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
-    let mut out = CarriedReproposals::default();
-    if reproposed.is_empty() {
-        return out;
-    }
-    let Some(author) = author else {
-        out.no_author = reproposed.len();
-        return out;
-    };
-    for commit in &reproposed {
-        if commit.welcome().is_some() {
-            out.welcome_not_carried += 1;
-        }
-        let placed = match ciris_edge::chat::commit_attestation_in(author, room, commit).await {
-            Ok(row) => place(row).await,
-            Err(e) => Err(e),
-        };
-        match placed {
-            Ok(id) => out.placed.push(id),
-            Err(e) => out.failed.push(format!("epoch {}: {e}", commit.epoch())),
-        }
-    }
-    out
+    todo!("0.6 rev1: carry_reproposals used a substrate API that is gone ([E0599] no method named welcome found for reference &mls::CohortCommit in the current scope: method not found in &mls::CohortCommit)")
 }
 
 /// CIRISEdge#499 — install (or advance) this room in the scope-address table.
@@ -1830,135 +930,8 @@ where
 /// reachable, and the symptom lands on the other node as a fetch that finds no
 /// holder. The fix is a boot-time rehydration pass, which wants a ladder run
 /// that actually restarts a node.
-async fn ensure_room_addresses(st: &ChatState, room: &str, group: &ciris_edge::mls::CohortGroup) {
-    use ciris_edge::cohort_addressing::{scope_for, snapshot_for_nodes};
-    let Some(life) = st.scope_lifecycle.as_ref() else {
-        tracing::debug!(
-            room = %room,
-            "chat: scope-native addressing not armed — community blobs ride the \
-             federation address (pre-CIRISEdge#499), nothing to install"
-        );
-        return;
-    };
-    let directory = st.engine.federation_directory();
-    let lens = ciris_edge::contact::PersistLens::new(&*directory);
-    let roster = match snapshot_for_nodes(group, &lens).await {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(
-                room = %room,
-                error = %e,
-                "chat: room snapshot for the scope-address table failed"
-            );
-            return;
-        }
-    };
-    if !roster.unresolved.is_empty() {
-        tracing::info!(
-            room = %room,
-            unresolved = ?roster.unresolved,
-            "chat: a room member does not resolve to a node here yet — their nodes \
-             get no scoped address until their announce lands; the rest of the \
-             roster is installed. NOT self-healing at the same epoch: see the \
-             membership check below (CIRISEdge#648)"
-        );
-    }
-    let installed = &roster.snapshot;
-    let scope = scope_for(room);
-    let verb = match life.table().live_epochs(&scope, &installed.group_id) {
-        None => "install",
-        Some(le) if le.current == installed.epoch || le.next == Some(installed.epoch) => {
-            // THE EPOCH IS NOT THE MEMBERSHIP. Returning here on epoch equality
-            // alone is right for the ordinary case — an MLS membership change
-            // rotates the epoch, so a moved roster arrives as `advance`. It is
-            // wrong for the one case that does not rotate: a member who did not
-            // resolve to a node on an earlier read (their announce had not
-            // landed) and resolves now. Nothing in MLS happened, so the epoch is
-            // unchanged, and without this check the newly resolved node is never
-            // addressed — its blobs stay unroutable for the life of the epoch
-            // while the room looks completely healthy from here.
-            //
-            // REPAIRED, since edge v29.2.0 (CIRISEdge#648, asked from here):
-            // `ScopeLifecycle::refresh_members` is the make-before-break verb
-            // for "same epoch, more members" — it derives and admits only the
-            // members the current slot lacks, re-derives every held member
-            // against the exporter secret (a mismatch refuses the whole call
-            // before anything moves), and never rotates. Before it existed the
-            // only door was remove + reinstall, which drops every member's
-            // address — including our own listen registration — in a window
-            // where a frame is simply lost, so this arm used to only NAME the
-            // dark member. Now it addresses them.
-            let missing: Vec<&str> = installed
-                .members
-                .iter()
-                .map(String::as_str)
-                .filter(|m| {
-                    life.table()
-                        .address_at(&scope, &installed.group_id, installed.epoch, m)
-                        .is_none()
-                })
-                .collect();
-            if missing.is_empty() {
-                tracing::debug!(
-                    room = %room,
-                    epoch = installed.epoch,
-                    "chat: room addresses current"
-                );
-            } else {
-                match life.refresh_members(&scope, installed) {
-                    Ok(o) => tracing::info!(
-                        room = %room,
-                        epoch = o.epoch,
-                        admitted = o.derived,
-                        members = ?missing,
-                        "chat: room membership REFRESHED at the same epoch — these members \
-                         resolved to a node after the install and MLS did not rotate; they \
-                         are addressed now, nothing else moved (CIRISEdge#648, edge v29.2.0)"
-                    ),
-                    Err(e) => tracing::warn!(
-                        room = %room,
-                        epoch = installed.epoch,
-                        missing = ?missing,
-                        error = %e,
-                        "chat: these room members resolve to a node NOW but hold no scoped \
-                         address at the installed epoch, and the same-epoch refresh was \
-                         REFUSED — bodies they hold cannot be fetched and bodies we send do \
-                         not reach them until the next real epoch change. `SelfNotInRoster` \
-                         means the roster no longer names this node (that is a leave, not a \
-                         refresh); `ExporterSecretMismatch` means the snapshot's secret is not \
-                         the one the table was installed with"
-                    ),
-                }
-            }
-            return;
-        }
-        Some(_) => "advance",
-    };
-    let out = if verb == "install" {
-        life.install(&scope, installed)
-    } else {
-        life.advance(&scope, installed, std::time::Instant::now())
-    };
-    match out {
-        Ok(o) => tracing::info!(
-            room = %room,
-            verb,
-            epoch = o.epoch,
-            derived = o.derived,
-            members = ?installed.members,
-            "chat: room addresses in the scope-address table — this node listens on \
-             its own derived address and dials the members' (CIRISEdge#499)"
-        ),
-        Err(e) => tracing::warn!(
-            room = %room,
-            verb,
-            epoch = installed.epoch,
-            members = ?installed.members,
-            error = %e,
-            "chat: the scope-address table refused the room — community blobs from \
-             this room read blob_holder_not_in_group until it is installed"
-        ),
-    }
+async fn ensure_room_addresses(st: &ChatState, room: &str, group: &crate::gone::edge::mls::CohortGroup) {
+    todo!("0.6 rev1: ensure_room_addresses used a substrate API that is gone ([E0599] no associated function or constant named new found for struct PersistLens in the current scope: associated function or constant not )")
 }
 
 /// The owner-authority context every route here runs under: WHICH node, and
@@ -2091,10 +1064,10 @@ pub(crate) fn require_verb(
 /// `is_active_community_member`; `tests/no_raw_roster_reads.rs` fails the
 /// build on a raw `.members` read.
 pub(crate) async fn active_roster(
-    directory: &dyn ciris_persist::federation::FederationDirectory,
-    community: &ciris_persist::federation::types::Community,
-) -> Result<Vec<ciris_persist::federation::types::CommunityMember>, String> {
-    ciris_persist::federation::effective_roster(directory, community)
+    directory: &dyn crate::gone::persist::federation::FederationDirectory,
+    community: &crate::gone::persist::federation::types::Community,
+) -> Result<Vec<crate::gone::persist::federation::types::CommunityMember>, String> {
+    crate::gone::persist::federation::effective_roster(directory, community)
         .await
         .map_err(|e| format!("effective_roster({}): {e:#}", community.community_key_id))
 }
@@ -2140,7 +1113,7 @@ pub(crate) fn bearer_of(headers: &HeaderMap) -> Option<&str> {
 /// The node has no owner yet, or the contact set could not be read.
 pub async fn widen_contact_grants(engine: &Engine, node_key_id: &str) -> Result<usize, String> {
     let dir = engine.federation_directory();
-    let Some(owner) = ciris_persist::federation::admission::owner_of(dir.as_ref(), node_key_id)
+    let Some(owner) = crate::gone::persist::federation::admission::owner_of(dir.as_ref(), node_key_id)
         .await
         .map_err(|e| format!("owner_of: {e:#}"))?
     else {
@@ -2170,93 +1143,7 @@ pub(crate) async fn contact_persons(
     owner_key_id: &str,
     node_key_id: &str,
 ) -> Result<(Vec<String>, HashMap<String, serde_json::Value>), String> {
-    // Persist's revocation-FOLDED consent peer set, WITH what each grant covers.
-    // A withdrawn grant is already gone here, so un-contacting needs no second
-    // code path — and the `chat:` filter below is why this reads prefixes rather
-    // than bare peer ids.
-    // The live grant ROWS, not just (peer, prefixes): CIRISServer#616 — every
-    // contact row carries the envelope of the grant that makes it a contact,
-    // so the client's receipt is sent, never inferred. Rows come back
-    // `asserted_at DESC`, so the first grant naming a peer is its live one.
-    let grant_rows = crate::peer::live_consent_grants_for_machine(engine, node_key_id)
-        .await
-        .map_err(|e| format!("consent peer set: {e}"))?;
-    // A CONTACT is a peer this node can actually MESSAGE, not merely one it
-    // replicates to. An ordinarily-federated peer carries the default
-    // `capacity:`/`trace:` grant and no `chat:`; listing them would offer the
-    // human a conversation that silently never leaves this node.
-    //
-    // #472 — a routable grant names the contact's NODE, but the contact IS the
-    // PERSON. EDGE RESOLVES THAT, we do not: `contact::resolve` takes any
-    // identifier (fedID, nodeID, agentID) and lands on the same `Subject`, so a
-    // node-subject grant and a person-subject grant fold to one contact without
-    // this module knowing which it held.
-    //
-    // This walked persist's `owner_of` itself. Never again: the reverse and
-    // forward owner walks handle an ambiguous node ASYMMETRICALLY on purpose
-    // (the reverse walk skips it, so one poisoned node cannot make its owner's
-    // every grant unroutable; the forward walk fails closed when asked about
-    // that node directly), and both directions are security-relevant. Two
-    // spellings of "who owns this key" are two answers that can disagree, in
-    // precisely the place where disagreement is an impersonation.
-    let directory = engine.federation_directory();
-    let lens = ciris_edge::contact::PersistLens::new(&*directory);
-    let mut peer_ids: Vec<String> = Vec::new();
-    let mut receipts: std::collections::HashMap<String, serde_json::Value> =
-        std::collections::HashMap::new();
-    // #775 — a contact is a PERSON other than the owner. Two kinds of live
-    // chat-covering grant are not: a canonical server (the mesh-participation
-    // consent "Send traces" covers edge's default prefixes, which include
-    // `chat:`, so every node that shares traces held a chat-covering grant to
-    // the canonical and listed infrastructure as a person), and the owner's OWN
-    // devices (a client key or second node resolves to the owner's fed-ID).
-    let mut infra_skipped: Vec<String> = Vec::new();
-    for grant in &grant_rows {
-        let receipt = crate::peer::grant_receipt(grant);
-        let covers_chat = receipt["consent_prefixes"].as_array().is_some_and(|a| {
-            a.iter()
-                .any(|p| p.as_str() == Some(CHAT_ATTESTATION_PREFIX))
-        });
-        if !covers_chat {
-            continue;
-        }
-        for subject in &grant.subject_key_ids {
-            if is_infrastructure_subject(engine, subject).await {
-                infra_skipped.push(subject.clone());
-                continue;
-            }
-            let person = match ciris_edge::contact::resolve(&lens, subject).await {
-                Ok(resolved) => resolved.fed_id,
-                Err(stall) => {
-                    tracing::info!(
-                        subject = %subject,
-                        stall = ?stall,
-                        "contacts: a chat-covering grant's subject does not resolve to a \
-                         person yet, so it is listed under the key the grant names. This \
-                         is the directory not having converged, not a broken grant — it \
-                         resolves itself once the subject's key body arrives"
-                    );
-                    subject.clone()
-                }
-            };
-            if person == owner_key_id {
-                // One of the owner's own devices — never a contact of themselves.
-                continue;
-            }
-            if !peer_ids.contains(&person) {
-                peer_ids.push(person.clone());
-                receipts.insert(person, receipt.clone());
-            }
-        }
-    }
-    if !infra_skipped.is_empty() {
-        tracing::debug!(
-            skipped = ?infra_skipped,
-            "contacts: chat-covering grants to infrastructure (canonical servers) are not \
-             people and are not listed"
-        );
-    }
-    Ok((peer_ids, receipts))
+    todo!("0.6 rev1: contact_persons used a substrate API that is gone ([E0599] no associated function or constant named new found for struct PersistLens in the current scope: associated function or constant not )")
 }
 
 /// **Contact requests waiting on this node's owner** — the people who added
@@ -2294,7 +1181,7 @@ async fn live_ignores(
     engine: &Engine,
     owner_key_id: &str,
 ) -> Result<HashMap<String, String>, String> {
-    use ciris_persist::federation::attestation_query::{AttestationQuery, QueryTier, FOLD_PAGE};
+    use crate::gone::persist::federation::attestation_query::{AttestationQuery, QueryTier, FOLD_PAGE};
     let dir = engine.federation_directory();
     let mut rows: Vec<Attestation> = Vec::new();
     let mut pages = AttestationQuery::by(owner_key_id, FOLD_PAGE)
@@ -2310,7 +1197,7 @@ async fn live_ignores(
     }
     let cited = |r: &Attestation| {
         r.attestation_envelope
-            .get(ciris_persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID)
+            .get(crate::gone::persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID)
             .and_then(|v| v.as_str())
             .map(str::to_owned)
     };
@@ -2335,36 +1222,7 @@ pub(crate) async fn contact_requests_split(
     owner_key_id: &str,
     node_key_id: &str,
 ) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String> {
-    let ignores = live_ignores(engine, owner_key_id).await?;
-    let mut pending = Vec::new();
-    let mut ignored = Vec::new();
-    for mut entry in all_contact_requests(engine, owner_key_id, node_key_id).await? {
-        let grant = entry["grant_attestation_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        match ignores.get(&grant) {
-            Some(ignore_id) => {
-                entry["ignore_id"] = serde_json::json!(ignore_id);
-                ignored.push(entry);
-            }
-            None => {
-                if let Some(from) = entry["requester_key_id"].as_str() {
-                    crate::contact_trace::contact_once(
-                        engine,
-                        "request-seen",
-                        owner_key_id,
-                        from,
-                        Some(&grant),
-                        Some(false),
-                    )
-                    .await;
-                }
-                pending.push(entry);
-            }
-        }
-    }
-    Ok((pending, ignored))
+    todo!("0.6 rev1: contact_requests_split used a substrate API that is gone ([E0433] cannot find contact_trace in crate: could not find contact_trace in the crate root)")
 }
 
 async fn all_contact_requests(
@@ -2402,100 +1260,7 @@ async fn inbound_chat_grants(
     owner_key_id: &str,
     node_key_id: &str,
 ) -> Result<Vec<(String, serde_json::Value)>, String> {
-    use ciris_persist::federation::attestation_query::{AttestationQuery, FOLD_PAGE};
-    let dir = engine.federation_directory();
-    let mut mine: Vec<String> = vec![owner_key_id.to_owned(), node_key_id.to_owned()];
-    if let Ok(engine_key) = engine.local_derived_key_id().await {
-        for k in crate::peer::own_keys_of_this_node(&engine_key) {
-            if !mine.contains(&k) {
-                mine.push(k);
-            }
-        }
-    }
-    let lens = ciris_edge::contact::PersistLens::new(&*dir);
-    let now = chrono::Utc::now();
-
-    let mut grants: Vec<Attestation> = Vec::new();
-    for k in &mine {
-        let mut pages = AttestationQuery::to(k, FOLD_PAGE)
-            .dimension(crate::peer::CONSENT_DIMENSION)
-            .pages();
-        while let Some(rows) = pages
-            .next(dir.as_ref())
-            .await
-            .map_err(|e| format!("consent grants naming {k}: {e:#}"))?
-        {
-            grants.extend(rows);
-        }
-    }
-    grants.sort_by_key(|g| std::cmp::Reverse(g.asserted_at));
-
-    let mut seen: Vec<String> = Vec::new();
-    let mut out = Vec::new();
-    for g in grants {
-        if mine.contains(&g.attesting_key_id) || g.expires_at.is_some_and(|t| t <= now) {
-            continue;
-        }
-        let receipt = crate::peer::grant_receipt(&g);
-        // The grant's own policy window (`valid_until`), not only the row's
-        // expiry: a time-boxed grant past its window is not a request.
-        let lapsed = receipt["valid_until"]
-            .as_str()
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-            .is_some_and(|t| t <= now);
-        if lapsed {
-            continue;
-        }
-        let covers_chat = receipt["consent_prefixes"].as_array().is_some_and(|a| {
-            a.iter()
-                .any(|p| p.as_str() == Some(CHAT_ATTESTATION_PREFIX))
-        });
-        if !covers_chat || is_infrastructure_subject(engine, &g.attesting_key_id).await {
-            continue;
-        }
-        let withdrawn = dir
-            .list_attestations_referencing(&g.attestation_id)
-            .await
-            .map_err(|e| format!("list_attestations_referencing({}): {e:#}", g.attestation_id))?
-            .iter()
-            .any(|r| {
-                r.attesting_key_id == g.attesting_key_id
-                    && (r.attestation_type == attestation_type::WITHDRAWS
-                        || r.attestation_type == attestation_type::RECANTS)
-            });
-        if withdrawn {
-            continue;
-        }
-        let person = match ciris_edge::contact::resolve(&lens, &g.attesting_key_id).await {
-            Ok(resolved) => resolved.fed_id,
-            Err(_) => g.attesting_key_id.clone(),
-        };
-        if person == owner_key_id || seen.contains(&person) {
-            continue;
-        }
-        seen.push(person.clone());
-        let entry = serde_json::json!({
-            "kind": "contact",
-            "requester_key_id": person,
-            "requester_label": self_label(&person),
-            "grant_attestation_id": g.attestation_id,
-            "granted_by_key_id": g.attesting_key_id,
-            "granted_to_key_id": g.attested_key_id,
-            "requested_at": g.asserted_at.to_rfc3339(),
-            "grant": receipt,
-            "accept": {
-                "method": "POST",
-                "path": "/v1/contacts",
-                "body": { "key_id": person },
-            },
-            "ignore": {
-                "method": "POST",
-                "path": format!("/v1/contacts/requests/{}/ignore", g.attestation_id),
-            },
-        });
-        out.push((person, entry));
-    }
-    Ok(out)
+    todo!("0.6 rev1: inbound_chat_grants used a substrate API that is gone ([E0599] no associated function or constant named new found for struct PersistLens in the current scope: associated function or constant not )")
 }
 
 /// `GET /v1/contacts/requests` — [`incoming_contact_requests`] for the owner.
@@ -2584,8 +1349,8 @@ async fn ignore_contact_request(
         direct_contact(&st, requester, &[], false, "ignored").await;
     }
     let envelope = serde_json::json!({
-        (ciris_persist::federation::envelope::paths::DIMENSION): CONTACT_IGNORED_DIMENSION,
-        (ciris_persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID): grant_id,
+        (crate::gone::persist::federation::envelope::paths::DIMENSION): CONTACT_IGNORED_DIMENSION,
+        (crate::gone::persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID): grant_id,
         "requester_key_id": entry["requester_key_id"],
     });
     match insert_local(
@@ -2647,8 +1412,8 @@ async fn unignore_contact_request(
         }
     };
     let envelope = serde_json::json!({
-        (ciris_persist::federation::envelope::paths::DIMENSION): CONTACT_IGNORED_DIMENSION,
-        (ciris_persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID): ignore_id,
+        (crate::gone::persist::federation::envelope::paths::DIMENSION): CONTACT_IGNORED_DIMENSION,
+        (crate::gone::persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID): ignore_id,
     });
     match insert_local(
         &st.engine,
@@ -2682,7 +1447,7 @@ async fn insert_local(
     attestation_type: &str,
     envelope: serde_json::Value,
 ) -> Result<String, String> {
-    let input = ciris_persist::federation::types::LocalAttestationInput {
+    let input = crate::gone::persist::federation::types::LocalAttestationInput {
         attestation_id: None,
         attesting_key_id: owner_key_id.to_owned(),
         attested_key_id: Some(owner_key_id.to_owned()),
@@ -2704,140 +1469,7 @@ async fn insert_local(
 }
 
 async fn list_contacts(State(st): State<ChatState>, headers: HeaderMap) -> Response {
-    let owner = match require_owner(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    if let Some(resp) = require_verb(
-        &owner,
-        crate::auth::gate::CapabilityVerb::ChatRead,
-        "contacts.delegation_denied",
-    ) {
-        return resp;
-    }
-    let (peer_ids, receipts) =
-        match contact_persons(&st.engine, &owner.key_id, &owner.node_key_id).await {
-            Ok(v) => v,
-            Err(e) => {
-                return refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "contacts.store_unavailable",
-                    e,
-                )
-            }
-        };
-    let directory = st.engine.federation_directory();
-    let inbound: Vec<String> =
-        match inbound_chat_grants(&st.engine, &owner.key_id, &owner.node_key_id).await {
-            Ok(v) => v.into_iter().map(|(person, _)| person).collect(),
-            Err(e) => {
-                return refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "contacts.store_unavailable",
-                    e,
-                )
-            }
-        };
-    let mut contacts = Vec::with_capacity(peer_ids.len());
-    for key_id in peer_ids {
-        // The SAME projection `GET /v1/federation/peers` serves, resolved one
-        // key at a time — see `peer_projection`'s doc for why the bulk listing
-        // cannot answer for a `user` identity.
-        let card =
-            match crate::federation_peers::peer_projection(Arc::clone(&st.engine), &key_id).await {
-                Ok(card) => card,
-                Err(e) => {
-                    return refuse(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "contacts.store_unavailable",
-                        format!("peer projection: {e}"),
-                    )
-                }
-            };
-        // A contact this node has consented to but whose key it can no longer
-        // project (a de-admitted key with the grant still standing) is STILL a
-        // contact: report it with what is known rather than dropping it, which
-        // would make a live grant invisible to the human who authored it.
-        let mut card = card.unwrap_or_else(|| {
-            serde_json::json!({
-                "key_id": key_id,
-                "canonical": false,
-                "trust": "unknown",
-            })
-        });
-        let community_id = pair_community_key_id(&owner.key_id, &key_id);
-        let chat_started = matches!(directory.lookup_community(&community_id).await, Ok(Some(_)));
-        let occurrence_key_ids: Vec<String> = directory
-            .list_identity_occurrences_active(&key_id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|o| o.occurrence_key_id)
-            .collect();
-        if let Some(obj) = card.as_object_mut() {
-            obj.insert("contact".into(), serde_json::json!(true));
-            // FSD/MEMBERSHIP_INVITES.md §8: whether THEY have added this owner
-            // back — `false` is the requester's "pending" row, `true` is a
-            // connection. A contact is consent each side authors.
-            obj.insert(
-                "mutual".into(),
-                serde_json::json!(inbound.contains(&key_id)),
-            );
-            if inbound.contains(&key_id) {
-                direct_contact(&st, &key_id, &[], true, "mutual").await;
-                crate::contact_trace::contact_once(
-                    &st.engine,
-                    "mutual",
-                    &owner.key_id,
-                    &key_id,
-                    receipts
-                        .get(&key_id)
-                        .and_then(|g| g["attestation_id"].as_str()),
-                    Some(true),
-                )
-                .await;
-            }
-            // CIRISServer#616 — the grant's envelope, per row: the receipt.
-            obj.insert(
-                "grant".into(),
-                receipts
-                    .get(&key_id)
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null),
-            );
-            obj.insert("chat_community_id".into(), serde_json::json!(community_id));
-            obj.insert("chat_started".into(), serde_json::json!(chat_started));
-            let nodes = crate::auth::ownership::announced_nodes_of(&st.engine, &key_id)
-                .await
-                .unwrap_or_default();
-            obj.insert(
-                "reach".into(),
-                serde_json::json!(contact_reach(inbound.contains(&key_id), !nodes.is_empty())),
-            );
-            let heard = last_heard_from(&st.engine, &key_id, &occurrence_key_ids).await;
-            obj.insert(
-                "last_heard_at".into(),
-                serde_json::json!(
-                    heard.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-                ),
-            );
-            obj.insert(
-                "stale".into(),
-                serde_json::json!(is_stale(heard, chrono::Utc::now())),
-            );
-            obj.insert(
-                "occurrence_key_ids".into(),
-                serde_json::json!(occurrence_key_ids),
-            );
-        }
-        contacts.push(card);
-    }
-    let total = contacts.len();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "contacts": contacts, "total": total })),
-    )
-        .into_response()
+    todo!("0.6 rev1: list_contacts used a substrate API that is gone ([E0061] this function takes 0 arguments but 2 arguments were supplied)")
 }
 
 /// A contact nothing has been heard from for this long is shown as stale. The
@@ -2872,7 +1504,7 @@ pub(crate) async fn last_heard_from(
     person: &str,
     occurrences: &[String],
 ) -> Option<chrono::DateTime<chrono::Utc>> {
-    use ciris_persist::federation::attestation_query::AttestationQuery;
+    use crate::gone::persist::federation::attestation_query::AttestationQuery;
     let dir = engine.federation_directory();
     let mut newest = None;
     for key in std::iter::once(person).chain(occurrences.iter().map(String::as_str)) {
@@ -3020,447 +1652,7 @@ async fn add_contact(
 /// `POST /v1/contacts`, and what [`pending_contacts`] re-runs when a v3 code's
 /// key body arrives (#777), so the completion is the same code path, not a copy.
 async fn add_contact_for_owner(st: ChatState, owner: Owner, key_id: String) -> Response {
-    // The pasted input, kept verbatim: a fedcode's commitment is checked
-    // against the CODE, not against the id it resolved to.
-    let pasted = key_id.clone();
-    if key_id.is_empty() {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "contacts.malformed_body",
-            "key_id must be a non-empty federation key id",
-        );
-    }
-    if key_id == owner.key_id || key_id == owner.node_key_id {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "contacts.self_contact",
-            "That's your own ID — you can't add yourself as a contact.",
-        );
-    }
-    let directory = st.engine.federation_directory();
-
-    // ── EDGE'S CONTACT LADDER, not a directory lookup ────────────────────────
-    //
-    // This asked `lookup_public_key` and, on a miss, told the caller to go admit
-    // the key via peering and come back. That is the shape edge documents as
-    // WRONG: "a re-resolve runs `nodes_owned_by(fed_id)` against the directory —
-    // and a stranger has no owner-binding attestations there, so the retry
-    // returned `NotYetDiscovered` forever. Admitting a key never creates an
-    // ownership graph. The code was always the contact."
-    //
-    // It is also why chat could not cross the mesh. An owner-binding is written
-    // at `cohort_scope: self`, and edge's audience gate correctly withholds a
-    // `self` row from every peer — a peer is not one of the owner's own nodes —
-    // so `nodes_owned_by(peer)` stays empty on the far side FOREVER. With no
-    // node behind the person, the community audience gate can place nothing, and
-    // every `chat:` row is withheld both ways, including the KeyPackage that
-    // would key the room. The mapping has to arrive some other way, and the
-    // fedcode is that way: a v3 code names the subject's own nodes with the
-    // transport pubkey a destination derives from.
-    let lens = ciris_edge::contact::PersistLens::new(&*directory);
-    let resolution = match ciris_edge::contact::resolve_contact(&lens, &key_id).await {
-        Ok(r) => r,
-        // OWNERSHIP IS NOT REACHABILITY, and a contact may legitimately be added
-        // before either exists. `resolve` stalls `NotYetDiscovered` when it can
-        // find no NODE behind the person — which is also the state of a real
-        // person who has been admitted here but has not claimed a node yet, and
-        // this surface has always supported that: the grant is recorded against
-        // the PERSON as intent, and starts routing when a node appears.
-        //
-        // So the stall is only a refusal when the directory does not know the
-        // key at ALL. That is the honest split: "who?" is a refusal, "where?" is
-        // a not-yet.
-        Err(stall) => {
-            let known = matches!(directory.lookup_public_key(&key_id).await, Ok(Some(_)));
-            if !known {
-                // A bare fedID this node has never met. The canonical knows
-                // whether the person announced a node; when they did, get the
-                // key and finish on its arrival rather than refuse a real
-                // person. Its answer only says where to look: everything that
-                // comes back is verified as any other row.
-                let named = crate::add_device::canonical_nodes_of(&st.engine, &key_id).await;
-                let asked = match crate::compose::held_replication_runtime() {
-                    Some(runtime) if !named.is_empty() => {
-                        ciris_edge::contact::DirectoryLens::request_key_body(
-                            &ciris_edge::contact::PersistLens::new(directory.as_ref())
-                                .with_replication(runtime.bridge()),
-                            &key_id,
-                        )
-                        .await
-                    }
-                    _ => false,
-                };
-                if !asked {
-                    return contact_stall_refusal(&stall);
-                }
-                pending_contacts::record(&st, &owner, &pasted, &key_id);
-                return crate::auth::refusal::refuse_with(
-                    StatusCode::ACCEPTED,
-                    "contacts.awaiting_key_body",
-                    "We're still getting this person's key. They'll be added once it \
-                     arrives — usually within a minute.",
-                    serde_json::json!({
-                        "key_id": key_id,
-                        "fed_id": key_id,
-                        "source": "federation",
-                        "converges_on_its_own": true,
-                    }),
-                );
-            }
-            tracing::info!(
-                key_id = %key_id,
-                stall = ?stall,
-                "contacts: adding a known person with no reachable node yet — the \
-                 grant records intent against the person and begins routing when \
-                 they claim one"
-            );
-            ciris_edge::contact::ContactResolution::Known(ciris_edge::contact::Subject {
-                fed_id: key_id.clone(),
-                nodes: Vec::new(),
-                resolved_from: ciris_edge::contact::IdentityKind::Person,
-            })
-        }
-    };
-    // HOW THIS CONTACT ARRIVED is a property of the CONTACT, not of any room —
-    // "did I get this keypair from the federation, or directly from them". Edge
-    // types it (`ContactInputSource`), and the two have genuinely different
-    // reachability stories: a directory contact is resolvable because they
-    // ANNOUNCED (their owner-binding is federation-scoped, so this node can
-    // resolve which person owns their nodes); a code contact is resolvable
-    // because the code carried it, with no directory involved and no announce
-    // required. An un-announced person is not unreachable — they are
-    // reachable ONLY directly, which is a supported mode and not a fault.
-    let source = match &resolution {
-        ciris_edge::contact::ContactResolution::Known(_) => "federation",
-        ciris_edge::contact::ContactResolution::ReadyFromCode { .. } => "direct",
-    };
-    // The nodes the code names (lightnet: the person's announced nodes). Their
-    // Key rows are what lets this node ADMIT the person's owner-binding once it
-    // arrives — persist refuses a binding whose attested node it has never met —
-    // so the resolve pass pulls them first (tracked: CIRISEdge#907).
-    let code_nodes: Vec<String> = match &resolution {
-        ciris_edge::contact::ContactResolution::ReadyFromCode { admission, .. } => admission
-            .owned_nodes
-            .iter()
-            .map(|n| n.key_id.clone())
-            .collect(),
-        ciris_edge::contact::ContactResolution::Known(_) => Vec::new(),
-    };
-    let key_id = match resolution {
-        // Already in the directory: nothing to admit, go straight to consent.
-        // Re-pasting a code for someone already known lands here too, which is
-        // what makes adding a contact twice idempotent instead of an error.
-        ciris_edge::contact::ContactResolution::Known(subject) => subject.fed_id,
-        // A stranger, and the code is SUFFICIENT — but admission stays OURS:
-        // edge hands over a verified `CodeAdmission` and never registers a key on
-        // the strength of a pasted string.
-        ciris_edge::contact::ContactResolution::ReadyFromCode { subject, admission } => {
-            // FEDCODE v3 ADMISSION (verify v14.2.0 / edge v20.2.0, CIRISVerify#272 —
-            // ours). A code names an Ed25519 key and persist takes `federation_keys`
-            // at `algorithm: hybrid` only, so the code carries a COMMITMENT —
-            // sha256 of the ML-DSA-65 pubkey — and the host binds the two before
-            // anything is trusted: the ML-DSA body (1952 bytes) is fetched through
-            // the existing Key Pull, then checked against the commitment. The
-            // classical and PQC halves are not cross-signed by anyone; joint
-            // control is proven at first use because every row must verify under
-            // both signatures. A code WITHOUT the commitment is not a hybrid
-            // registration path at all, and the check fails closed on it.
-            let Some(digest) = admission.ml_dsa_65_pubkey_sha256.as_deref() else {
-                return refuse(
-                    StatusCode::BAD_REQUEST,
-                    "contacts.code_without_pqc_commitment",
-                    format!(
-                        "this code names {} but carries no ML-DSA-65 commitment (a v1/v2 code, \
-                         or a v3 code minted before CIRISVerify#272). The federation directory \
-                         holds hybrid keys only, and a pulled post-quantum key with nothing to \
-                         bind it to must not be admitted — ask them for a code minted by \
-                         ciris-server 0.5.198 or later, or add them through peering",
-                        subject.fed_id
-                    ),
-                );
-            };
-            let code = match ciris_verify_core::fedcode::decode(&pasted) {
-                Ok(c) => c,
-                Err(e) => {
-                    return crate::auth::refusal::refuse_with(
-                        StatusCode::BAD_REQUEST,
-                        "contacts.malformed_code",
-                        "That code didn't come through whole. Ask the person to share it \
-                         again and paste the new one.",
-                        serde_json::json!({
-                            "detail": format!("decoded for resolution but not for verification: {e}")
-                        }),
-                    )
-                }
-            };
-            match directory.lookup_public_key(&admission.key_id).await {
-                // The body has arrived (a Key Pull answered, or a peer's
-                // anti-entropy carried it): bind it to the code before trusting it.
-                Ok(Some(rec)) if rec.pubkey_ml_dsa_65_base64.is_some() => {
-                    use base64::Engine as _;
-                    let pulled = rec
-                        .pubkey_ml_dsa_65_base64
-                        .as_deref()
-                        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
-                        .unwrap_or_default();
-                    // verify v15.0.0 (CIRISVerify#274): the ONLY constructor of a
-                    // hybrid registration input. It fails closed when the code
-                    // carries no commitment, and an unchecked input cannot exist
-                    // to be passed anywhere. Nothing is registered on this path
-                    // (the record is already held); the proof is what we want.
-                    if let Err(e) =
-                        ciris_verify_core::fedcode::AdmittedHybridKey::admit(&code, &pulled)
-                    {
-                        tracing::warn!(
-                            key_id = %admission.key_id,
-                            fed_id = %subject.fed_id,
-                            error = %e,
-                            "contacts: the ML-DSA-65 key the directory holds for this code's \
-                             subject does NOT match the code's commitment — refusing the \
-                             contact. Either the code was minted for a different PQC half or \
-                             the record that arrived was substituted; in neither case is this \
-                             the person the code names"
-                        );
-                        return refuse(
-                            StatusCode::CONFLICT,
-                            "contacts.code_commitment_mismatch",
-                            // #776: the person reads the first; the log above holds `{e}`.
-                            format!(
-                                "This code doesn't match the person it names, so it was not \
-                                 added. Ask them to send their contact code again. ({})",
-                                admission.key_id
-                            ),
-                        );
-                    }
-                    tracing::info!(
-                        key_id = %admission.key_id,
-                        fed_id = %subject.fed_id,
-                        owned_nodes = admission.owned_nodes.len(),
-                        digest = %digest,
-                        "contacts: fedcode v3 admitted — the pulled ML-DSA-65 key matches the \
-                         code's commitment; both halves are present and bound (CIRISVerify#272)"
-                    );
-                    subject.fed_id
-                }
-                // Not held yet: ask the mesh for the body. `request_key_body` rides
-                // edge's missing-signer recovery queue (bounded, shared) and, since
-                // edge v20.2.0 / CIRISEdge#568, is live at every tier — a conferred
-                // server answers an identifier Pull for any subject on a public plane.
-                Ok(_) => {
-                    let Some(runtime) = crate::compose::held_replication_runtime() else {
-                        // #776: the operator cause goes to the log; the person reads
-                        // the client bundle's text (the guard pins this fallback to it).
-                        tracing::warn!(
-                            key_id = %admission.key_id,
-                            "contacts: v3 key pull impossible — no replication runtime (no \
-                             Reticulum transport) in this process"
-                        );
-                        return refuse(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "contacts.key_pull_unavailable",
-                            "This device isn't connected to the CIRIS network right now, so it can't \
-                             look this person up. Try again when it's online, or add them from \
-                             another of your devices.",
-                        );
-                    };
-                    let pulling = ciris_edge::contact::PersistLens::new(directory.as_ref())
-                        .with_replication(runtime.bridge());
-                    if !ciris_edge::contact::DirectoryLens::request_key_body(
-                        &pulling,
-                        &admission.key_id,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            key_id = %admission.key_id,
-                            "contacts: the replication runtime refused to queue the Key Pull"
-                        );
-                        return refuse(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "contacts.key_pull_unavailable",
-                            "This device isn't connected to the CIRIS network right now, so it can't \
-                             look this person up. Try again when it's online, or add them from \
-                             another of your devices.",
-                        );
-                    }
-                    tracing::info!(
-                        key_id = %admission.key_id,
-                        fed_id = %subject.fed_id,
-                        digest = %digest,
-                        "contacts: fedcode v3 — key body requested from the mesh; the contact \
-                         completes when the record arrives and matches the commitment. \
-                         Paste the code again (or retry) after the next anti-entropy round"
-                    );
-                    // #777 — remember the owner's intent; the contact completes when the
-                    // record arrives and matches the commitment, with no second paste.
-                    pending_contacts::record(&st, &owner, &pasted, &admission.key_id);
-                    // Fallback text = the client bundle's (the localization guard pins it);
-                    // the person-facing rewrite lands in CIRISClient's en.json (#776).
-                    return crate::auth::refusal::refuse_with(
-                        StatusCode::ACCEPTED,
-                        "contacts.awaiting_key_body",
-                        "We're still getting this person's key. They'll be added once it \
-                         arrives — usually within a minute.",
-                        serde_json::json!({
-                            "key_id": admission.key_id,
-                            "fed_id": subject.fed_id,
-                            "ml_dsa_65_pubkey_sha256": digest,
-                            "source": "direct",
-                            // The client's cue to WAIT rather than offer a retry
-                            // button: the body arrives on the mesh's own cadence.
-                            "converges_on_its_own": true,
-                        }),
-                    );
-                }
-                Err(e) => {
-                    return refuse(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "contacts.store_unavailable",
-                        format!("look up {}: {e}", admission.key_id),
-                    )
-                }
-            }
-        }
-    };
-    // ── IS THERE SOMEWHERE TO SEND? ─────────────────────────────────────────
-    //
-    // `resolve` proved they own nodes; `discover` proves at least one can be
-    // reached, and edge is emphatic that these are different claims: "a person
-    // can own nodes this node has no route to, and reporting that as discovered
-    // hands the caller a `Subject` whose every send fails".
-    //
-    // Unreachable is NOT a refusal. RNS routes to a node when it comes back,
-    // however many hops away it is, so a contact added while their phone is off
-    // is a perfectly good contact. It is reported so the caller can say "added,
-    // not reachable yet" instead of discovering it at the first message.
-    let (reachable, reachable_nodes) = match st.routes.as_ref() {
-        Some(transport) => {
-            let route_lens = ciris_edge::contact::ReticulumRoutes::new(transport);
-            match ciris_edge::contact::discover(&lens, &route_lens, &key_id).await {
-                Ok(found) => (true, found.reachable.len()),
-                Err(stall) => {
-                    tracing::info!(
-                        key_id = %key_id,
-                        stall = ?stall,
-                        "contacts: added, but nothing answers for them yet — ownership is \
-                         not reachability. Their nodes may simply be offline; Reticulum \
-                         routes to them when they return"
-                    );
-                    (false, 0)
-                }
-            }
-        }
-        // No transport in this process (in-process tests, an HTTP-only node):
-        // report unknown rather than asserting either answer.
-        None => (false, 0),
-    };
-    // Every add, pasted once or completed by the pending pass: a person this
-    // node cannot resolve to a node is tracked until their owner-binding lands.
-    pending_contacts::track_until_resolved(&st, &owner, &key_id, &code_nodes).await;
-    // Whether "not reachable" is offline or STRUCTURAL: an un-announced peer
-    // has no node here to be reachable AT, and an un-announced self cannot be
-    // delivered to however reachable the peer is. Said now, at the contact,
-    // rather than at the first message that never arrives.
-    let hint = if reachable_nodes == 0 {
-        let standing = DiscoveryStanding::of(&st.engine, &owner.node_key_id, &key_id).await;
-        standing.log("contact", &pair_community_key_id(&owner.key_id, &key_id));
-        standing.hint()
-    } else {
-        None
-    };
-
-    // Resolve their identity occurrences — the devices this contact actually
-    // speaks from. Reported, never required: a peer NODE legitimately has none,
-    // and refusing on absence would make node contacts unaddable.
-    let occurrence_key_ids: Vec<String> = directory
-        .list_identity_occurrences_active(&key_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|o| o.occurrence_key_id)
-        .collect();
-
-    // THE contact object — ENSURED, not merely emitted (PR #464 P1).
-    //
-    // `emit_replication_consent` alone was wrong here in the one case that
-    // matters most: a peer this node had already FEDERATED with holds a grant
-    // covering `capacity:`/`trace:` only, and that function's guard matches on
-    // (subject, dimension) without ever comparing prefixes — so adding an
-    // already-peered key as a contact returned success while `chat:` rows
-    // stayed ineligible to replicate to them. The people you know best were
-    // exactly the people you could not message.
-    //
-    // `ensure_contact_consent_covers` asks BOTH questions the guard did not:
-    // does the LIVE grant cover `chat:`, and does it name a subject the WIRE
-    // can route (#472 — the contact's bound NODE, resolved through persist's
-    // own withdraws-aware nodes_stewarded_by; an unclaimed contact falls back
-    // to the person-subject grant as recorded intent).
-    // `contact_attestation_prefixes` is edge's default less traces and scores, so
-    // it carries `chat:`: the explicit push this used to do was covering for a
-    // divergence that no longer exists. Re-adding it would be the restated list, one
-    // element at a time.
-    let prefixes = crate::peer::contact_attestation_prefixes();
-    let (grant, _covered_subjects) = match crate::peer::ensure_contact_consent_covers(
-        &st.engine,
-        &owner.node_key_id,
-        &key_id,
-        &prefixes,
-    )
-    .await
-    {
-        Ok(g) => g,
-        Err(e) => {
-            return refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "contacts.consent_emit_failed",
-                format!(
-                    "ensure consent:replication:v1 grant covers {CHAT_ATTESTATION_PREFIX}: {e}"
-                ),
-            )
-        }
-    };
-    let chat_community_id = pair_community_key_id(&owner.key_id, &key_id);
-    // Add, or ACCEPT: the same route, told apart by whether their grant to us
-    // is already held (`inbound_chat_grants`) — which is also what makes the
-    // contact mutual on this side.
-    let theirs_held = inbound_chat_grants(&st.engine, &owner.key_id, &owner.node_key_id)
-        .await
-        .map(|g| g.iter().any(|(k, _)| *k == key_id))
-        .unwrap_or(false);
-    // DIRECT ONLY AFTER ACCEPTANCE (steward ruling 2026-10-31: "After contact
-    // is accepted"): the request crosses relayed; a contact is named to edge
-    // as a direct-link peer once BOTH sides consented — here, when this add
-    // accepts their request.
-    if theirs_held {
-        direct_contact(&st, &key_id, &code_nodes, true, "accept").await;
-    }
-    crate::contact_trace::contact(
-        &st.engine,
-        if theirs_held { "accept" } else { "add" },
-        &owner.key_id,
-        &key_id,
-        Some(&grant.attestation_id),
-        Some(theirs_held),
-        &code_nodes,
-    )
-    .await;
-    (
-        StatusCode::OK,
-        Json(AddContactResponse {
-            source,
-            reachable,
-            reachable_nodes,
-            hint,
-            key_id,
-            consent_attestation_id: grant.attestation_id,
-            freshly_emitted: grant.freshly_emitted,
-            superseded_attestation_id: grant.superseded_attestation_id,
-            consent_prefixes: grant.prefixes,
-            occurrence_key_ids,
-            chat_community_id,
-        }),
-    )
-        .into_response()
+    todo!("0.6 rev1: add_contact_for_owner used a substrate API that is gone ([E0599] no associated function or constant named new found for struct PersistLens in the current scope: associated function or constant not )")
 }
 
 // ─── Withdrawing consent (CIRISServer#657) ──────────────────────────────────
@@ -3488,7 +1680,7 @@ async fn add_contact_for_owner(st: ChatState, owner: Owner, key_id: String) -> R
 async fn withdraw_owner_grants(
     st: &ChatState,
     capsule: &crate::owner_signer_capsule::OwnerSignerCapsule,
-    grants: &[ciris_persist::federation::types::Attestation],
+    grants: &[crate::gone::persist::federation::types::Attestation],
 ) -> Result<Vec<serde_json::Value>, String> {
     let mut out = Vec::with_capacity(grants.len());
     for g in grants {
@@ -3497,9 +1689,9 @@ async fn withdraw_owner_grants(
         // subject: the owner is the grant's producer, not a subject revoking
         // someone else's claim (`attest::Spec::attested_to`).
         let spec = crate::attest::Spec::new(
-            ciris_persist::federation::types::attestation_type::WITHDRAWS,
+            crate::gone::persist::federation::types::attestation_type::WITHDRAWS,
             g.cohort_scope.clone(),
-            ciris_persist::federation::withdraws_attestation_envelope(
+            crate::gone::persist::federation::withdraws_attestation_envelope(
                 &g.attestation_id,
                 &g.attestation_type,
             ),
@@ -3849,455 +2041,7 @@ async fn start_chat(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let owner = match require_owner(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    if let Some(resp) = require_verb(
-        &owner,
-        crate::auth::gate::CapabilityVerb::ChatCreate,
-        "chat.delegation_denied",
-    ) {
-        return resp;
-    }
-    // The DECLARED-conformance gate, beside the delegation gate: ChatCreate is
-    // [Producer, Substrate] in conformance::required_profiles, and a
-    // declaration is only real if something REFUSES when it is absent — a node
-    // whose config:node.conformance_profiles does not claim those roles must
-    // not author a federation-wire Community. Same idiom as peering's gate.
-    if let Some(resp) =
-        crate::conformance::require_op(&st.engine, crate::auth::gate::CapabilityVerb::ChatCreate)
-            .await
-    {
-        return resp;
-    }
-    let req: StartChatRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "chat.malformed_body",
-                format!("expected {{\"key_id\": \"…\"}}: {e}"),
-            )
-        }
-    };
-    let key_id = req.key_id.trim().to_owned();
-    if key_id.is_empty() {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "chat.malformed_body",
-            "key_id must be a non-empty federation key id",
-        );
-    }
-    if key_id == owner.key_id {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "chat.self_chat",
-            "refusing to open a two-member chat with yourself",
-        );
-    }
-    // What a pair room is made of, said once when one is asked for — so a room
-    // that never keys names the missing fact here, not three stages later.
-    {
-        let theirs_held = inbound_chat_grants(&st.engine, &owner.key_id, &owner.node_key_id)
-            .await
-            .map(|g| g.iter().any(|(k, _)| *k == key_id))
-            .unwrap_or(false);
-        let path = DiscoveryStanding::of(&st.engine, &owner.node_key_id, &key_id)
-            .await
-            .hint();
-        crate::contact_trace::chat_readiness(
-            &st.engine,
-            &owner.key_id,
-            &key_id,
-            theirs_held,
-            path.as_deref(),
-        )
-        .await;
-    }
-    let directory = st.engine.federation_directory();
-
-    // The peer must be a CONTACT — meaning the LIVE grant covers `chat:`, not
-    // merely that a grant exists. Being federated with someone is not the same as
-    // being able to message them: an ordinarily-peered key carries `capacity:`/
-    // `trace:` only, and accepting it here opens a room whose messages are stored
-    // locally and never become eligible to replicate — a one-way plane that looks
-    // like a working conversation from this side, which is the worst way for it
-    // to fail.
-    match crate::peer::contact_grant_prefixes(&st.engine, &owner.node_key_id, &key_id).await {
-        Ok(Some(prefixes)) if prefixes.iter().any(|p| p == CHAT_ATTESTATION_PREFIX) => {}
-        Ok(Some(prefixes)) => {
-            return refuse(
-                StatusCode::FORBIDDEN,
-                "chat.not_a_contact",
-                format!(
-                    "{key_id:?} is a consent peer but its live grant does not cover \
-                     {CHAT_ATTESTATION_PREFIX:?} (it covers {prefixes:?}) — POST /v1/contacts \
-                     to widen it"
-                ),
-            )
-        }
-        Ok(None) => {
-            return refuse(
-                StatusCode::FORBIDDEN,
-                "chat.not_a_contact",
-                format!("{key_id:?} is not a contact — POST /v1/contacts first"),
-            )
-        }
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "chat.store_unavailable",
-                format!("consent peer set: {e}"),
-            )
-        }
-    }
-
-    // ── THE PAIR ROOM BY CONSENT (edge v38.0.0 / persist v52.0.0) ───────────
-    //
-    // Until 0.5.218 this route authored a TWO-founder `Community` record with
-    // both people on it, and "the pair room keeps its own consent — the contact
-    // grant each side authors". persist v52 (CIRISPersist#955, Q1) admits a
-    // founding record only for the members who SIGNED it, so that record is now
-    // refused `membership_founding_member_unsigned` at the door — and the
-    // ruling behind it says why that is right: a contact grant is OUR consent
-    // toward them, not theirs to share a room with us. So the room is opened the
-    // way edge's own harness opens it (`chat::open_pair_room`): the OPENER founds
-    // it alone as `founder`, and PROPOSES the other person at role `founder`; the
-    // other person's node holds the proposal (it reaches strangers under first
-    // contact, CIRISEdge#756), and when THEY call this route their node ACCEPTS
-    // it (`chat::accept_pair_proposal`); the opener's node then widens the roster
-    // on the acceptance's arrival (`ReplicationRuntimeConfig::membership_widener`)
-    // — or here, on the opener's next call, with the opener's own pen. The END
-    // STATE is the pre-v52 one: two founders, `unanimous`, each an authority
-    // root (CC 4.5.4).
-    //
-    // Who signs what: the RECORD and the PROPOSAL are the node signer acting
-    // for its owner (the record's bytes stay a function of (opener, peer,
-    // founded_at), as before); the ACCEPTANCE is the node acting for its owner
-    // too — persist admits a device's reply for its person (`signer_acts_for`),
-    // and this call IS the person's act; the WIDENING is the opener's PERSON key
-    // (the roster counts seat keys), which is why it needs their pen.
-    let community_id = pair_community_key_id(&owner.key_id, &key_id);
-    let mut pair_members = vec![owner.key_id.clone(), key_id.clone()];
-    pair_members.sort();
-    // Before the branch: an existing room needs this as much as a new one.
-    ensure_owner_content_occurrence(&st, &owner.key_id).await;
-
-    // 1. The other person already opened it and invited us: accepting IS
-    //    opening the chat from this side.
-    let pending =
-        match ciris_edge::chat::pair_proposal_for(&*directory, &owner.key_id, &key_id).await {
-            Ok(p) => p,
-            Err(e) => {
-                return refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "chat.store_unavailable",
-                    format!("pair_proposal_for: {e}"),
-                )
-            }
-        };
-    // THE PERSON'S ACT, KEPT (`crate::pair_intents`): written BEFORE anything
-    // depends on it — the joiner's `awaiting_invitation` below promises that
-    // the creator's invitation will be accepted when it lands, even across a
-    // restart, so an intent that could not be stored refuses here instead.
-    if let Err(e) = crate::pair_intents::record(&st.user_seed_dir, &community_id, &key_id) {
-        return refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "chat.store_unavailable",
-            format!("record the pair-room request: {e}"),
-        );
-    }
-    hurry_pair_rooms();
-    // Only an invitation FROM this contact's person is accepted here: the
-    // derived id names the pair, but anyone can propose into an id.
-    let pending = match pending {
-        Some(p) => {
-            let proposer = ciris_persist::federation::admission::admission_identity_for_writer(
-                &*directory,
-                &p.proposal.attesting_key_id,
-            )
-            .await
-            .unwrap_or_default();
-            (proposer == key_id).then_some(p)
-        }
-        None => None,
-    };
-    if let Some(pending) = pending {
-        let pen = match membership_pen(&st, &headers, &owner).await {
-            Ok(p) => p,
-            Err(r) => return r,
-        };
-        if let Err(e) = ciris_edge::chat::accept_pair_proposal(
-            &*directory,
-            &pending.proposal.attestation_id,
-            pen.edge_signer(),
-        )
-        .await
-        {
-            return crate::membership_invites::refused(&e);
-        }
-        crate::compose::kick_replication("pair room invitation accepted");
-        tracing::info!(
-            room = %community_id, peer = %key_id,
-            "chat: accepted the pair room's invitation — the opener's node seats us"
-        );
-        return pair_room_response(
-            &st,
-            &community_id,
-            &pair_members,
-            false,
-            PAIR_STATE_ACCEPTED,
-            Some(pending.proposal.attestation_id),
-        )
-        .await;
-    }
-
-    // 2. ONLY THE CREATOR FOUNDS. Two people opening the same pair at once
-    //    each founded their OWN record under the one derived id, each proposing
-    //    the other — two records, two invitations, and each node's
-    //    group-record gate then withheld its record AND its invitation from the
-    //    peer (the peer is a member of neither copy). Measured on the v38 chat
-    //    ladder: both rooms `member_count: 1`, both inboxes empty, the room
-    //    never keyed. `PairRole` is a function of the two fed-IDs (the
-    //    lexicographically smaller is the creator), so exactly one side ever
-    //    founds — edge's own harness rule for the same reason. The joiner, with
-    //    no invitation held yet, says so and founds nothing; its next call
-    //    accepts the creator's invitation once it arrives (step 1).
-    if ciris_edge::chat::PairRole::of(&owner.key_id, &key_id) == ciris_edge::chat::PairRole::Joiner
-    {
-        // A joiner ALREADY SEATED is not awaiting anything: once its acceptance
-        // was widened the invitation is consumed, so step 1 finds none and a
-        // re-open of the chat landed here and answered `awaiting_invitation` for
-        // a room it was a founder of (LTS log audit, 2026-11-21). The fold
-        // decides, as everywhere else on this route.
-        let state = if seated_in(&*directory, &community_id, &owner.key_id).await {
-            PAIR_STATE_OPEN
-        } else {
-            PAIR_STATE_AWAITING_INVITATION
-        };
-        return pair_room_response(&st, &community_id, &pair_members, false, state, None).await;
-    }
-
-    // 3. Open it (or re-open it) as the creator: found alone, propose the peer.
-    //    `founded_at` is DERIVED, not read from a clock: the later `valid_from`
-    //    of the two member key records — a community cannot predate its
-    //    members, and a re-open re-derives the same instant, so the idempotent
-    //    re-put is byte-identical.
-    let mut founded_at = None;
-    for member in [&owner.key_id, &key_id] {
-        match directory.lookup_public_key(member).await {
-            Ok(Some(rec)) => {
-                founded_at = Some(match founded_at {
-                    Some(prev) if prev > rec.valid_from => prev,
-                    _ => rec.valid_from,
-                });
-            }
-            Ok(None) => {
-                return refuse(
-                    StatusCode::NOT_FOUND,
-                    "chat.unknown_fed_id",
-                    format!("{member:?} is not in this node's federation directory"),
-                )
-            }
-            Err(e) => {
-                return refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "chat.store_unavailable",
-                    format!("directory lookup: {e}"),
-                )
-            }
-        }
-    }
-    let Some(founded_at) = founded_at else {
-        return refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "chat.store_unavailable",
-            "could not resolve either member's key record",
-        );
-    };
-    // THE ROSTER IS PART OF THE IDENTITY. The pair id is derivable by anyone,
-    // so a peer can pre-replicate a community under it carrying a third
-    // member — and a front door that opened any row at the derived id would
-    // open that room with a stowaway in it. The FOLD (never the record) must
-    // name no one outside the pair; since v52 a pending room names only its
-    // opener, which is a subset, not a conflict.
-    let held = match directory.lookup_community(&community_id).await {
-        Ok(h) => h,
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "chat.store_unavailable",
-                format!("lookup_community: {e}"),
-            )
-        }
-    };
-    if let Some(existing) = &held {
-        let roster: Vec<String> = match active_roster(&*directory, existing).await {
-            Ok(r) => r.into_iter().map(|m| m.key_id).collect(),
-            Err(e) => {
-                return refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "chat.store_unavailable",
-                    format!("active roster: {e}"),
-                )
-            }
-        };
-        if roster.iter().any(|k| !pair_members.contains(k)) {
-            return refuse(
-                StatusCode::CONFLICT,
-                "chat.community_shape_conflict",
-                format!(
-                    "a community already exists under the derived pair id but its roster is \
-                     not this pair ({} member(s), expected at most 2) — refusing to open it \
-                     as this chat",
-                    roster.len()
-                ),
-            );
-        }
-        // The other person founded it and their invitation has not reached
-        // this node yet: there is nothing to accept and nothing to found.
-        if !roster.iter().any(|k| k == &owner.key_id) && roster.iter().any(|k| k == &key_id) {
-            return pair_room_response(
-                &st,
-                &community_id,
-                &pair_members,
-                false,
-                PAIR_STATE_AWAITING_INVITATION,
-                None,
-            )
-            .await;
-        }
-    }
-    let expires_at =
-        chrono::Utc::now() + chrono::Duration::days(crate::membership_invites::DEFAULT_INVITE_DAYS);
-    let pen = match membership_pen(&st, &headers, &owner).await {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    let opened = match ciris_edge::chat::open_pair_room(
-        &*directory,
-        &owner.key_id,
-        &key_id,
-        founded_at,
-        expires_at,
-        pen.edge_signer(),
-    )
-    .await
-    {
-        Ok(o) => o,
-        Err(e) => {
-            return refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "chat.community_create_failed",
-                format!("open_pair_room: {e}"),
-            )
-        }
-    };
-    // Where the invitation can go, said once per open: the proposal, and
-    // persist's delivery verdict for each node the invitee announced. The
-    // 2026-10-27 run founded the room and the joiner never listed the invite;
-    // this line tells the two halves apart.
-    if let Some(p) = opened.proposal.as_ref() {
-        let nodes = crate::auth::ownership::announced_nodes_of(&st.engine, &key_id)
-            .await
-            .unwrap_or_default();
-        let mut verdicts = Vec::with_capacity(nodes.len());
-        for n in &nodes {
-            let v = ciris_persist::federation::replication_audience::may_receive(&*directory, n, p)
-                .await
-                .map_or_else(|e| format!("error: {e}"), |v| format!("{v:?}"));
-            verdicts.push(format!("{n}: {v}"));
-        }
-        tracing::info!(
-            room = %opened.room,
-            founded = opened.founded,
-            proposal_id = %p.attestation_id,
-            tier = %p.tier,
-            cohort_scope = %p.cohort_scope,
-            proposer = %p.attesting_key_id,
-            invitee = %key_id,
-            invitee_nodes = ?verdicts,
-            "chat: pair room invitation — the joiner lists it once this proposal is held on \
-             their node at federation tier; `invitee_nodes` is persist's verdict per node \
-             (no node → the invitee resolves to no node here)"
-        );
-    }
-    if opened.founded {
-        // The ROSTER is a row too — and so is the invitation. `share_in_room`
-        // kicks for every chat row that goes through it, but the record and
-        // the proposal are written straight to the directory here, so without
-        // this they would wait for a cadence tick while the KeyPackage sent
-        // milliseconds later did not.
-        crate::compose::kick_replication("chat room founded and peer invited");
-    }
-
-    // 4. The peer accepted and this node has not seated them yet (the bridge's
-    //    widener seats them on arrival; this covers a node whose runtime
-    //    started before its claim): the opener's own pen widens, now.
-    let state = match &opened.proposal {
-        None => PAIR_STATE_OPEN,
-        Some(proposal) => {
-            let invitee_accepted = directory
-                .attestations_to_all(&key_id)
-                .await
-                .map(|rows| {
-                    rows.into_iter().find(|r| {
-                        ciris_edge::membership::dimension_of(r)
-                            == Some(ciris_edge::membership::ACCEPTANCE_DIMENSION)
-                            && r.attestation_envelope
-                                .get(ciris_persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID)
-                                .and_then(serde_json::Value::as_str)
-                                == Some(proposal.attestation_id.as_str())
-                    })
-                })
-                .unwrap_or(None);
-            match invitee_accepted {
-                Some(acceptance) => {
-                    match crate::owner_signer_capsule::acquire(
-                        &st.engine,
-                        bearer_of(&headers),
-                        &owner.key_id,
-                        st.user_seed_dir.clone(),
-                    )
-                    .await
-                    {
-                        Ok(pen) => {
-                            let widener =
-                                ciris_edge::membership::MembershipWidener::new(vec![Arc::clone(
-                                    pen.edge_signer(),
-                                )]);
-                            match ciris_edge::membership::widen_on_acceptance(
-                                &*directory,
-                                &acceptance,
-                                &widener,
-                            )
-                            .await
-                            {
-                                Ok(_) => {
-                                    crate::compose::kick_replication("pair room peer seated");
-                                    PAIR_STATE_OPEN
-                                }
-                                Err(e) => return crate::membership_invites::refused(&e),
-                            }
-                        }
-                        // A delegate cannot open the pen: the bridge seats them.
-                        Err(_) => PAIR_STATE_ACCEPTED,
-                    }
-                }
-                None => PAIR_STATE_INVITED,
-            }
-        }
-    };
-    pair_room_response(
-        &st,
-        &community_id,
-        &pair_members,
-        opened.founded,
-        state,
-        opened.proposal.map(|p| p.attestation_id),
-    )
-    .await
+    todo!("0.6 rev1: start_chat used a substrate API that is gone ([E0433] cannot find contact_trace in crate: could not find contact_trace in the crate root)")
 }
 
 /// **Advance a pair room's two-step join on a read** — the joiner accepts a
@@ -4307,67 +2051,14 @@ async fn start_chat(
 /// soon as the other side's row arrives instead of on the next sweep. Every
 /// failure is logged and left for the next read: a read never fails on it.
 async fn advance_pair_join(st: &ChatState, headers: &HeaderMap, owner: &Owner, room: &str) {
-    let directory = st.engine.federation_directory();
-    // The joiner's half: accept ONLY an invitation that matches an intent the
-    // person recorded with their own `POST /v1/chat` (`crate::pair_intents`).
-    if let Ok(pen) = membership_pen(st, headers, owner).await {
-        let _ = crate::pair_intents::advance(
-            &*directory,
-            &st.user_seed_dir,
-            &owner.key_id,
-            pen.edge_signer(),
-        )
-        .await;
-    }
-    let Ok(Some(record)) = directory.lookup_community(room).await else {
-        return;
-    };
-    // A founder BY THE FOLD (an active `founder` seat), never the record.
-    let founder = active_roster(&*directory, &record).await.is_ok_and(|r| {
-        r.iter().any(|m| {
-            m.key_id == owner.key_id
-                && m.role.as_deref()
-                    == Some(ciris_persist::federation::admission::MEMBER_ROLE_FOUNDER)
-        })
-    });
-    if !founder {
-        return;
-    }
-    let Ok(pen) = crate::owner_signer_capsule::acquire(
-        &st.engine,
-        bearer_of(headers),
-        &owner.key_id,
-        st.user_seed_dir.clone(),
-    )
-    .await
-    else {
-        return;
-    };
-    let invites = match crate::membership_invites::group_invites(
-        &*directory,
-        ciris_edge::membership::GroupScope::Community,
-        room,
-        &active_roster(&*directory, &record)
-            .await
-            .map(|r| r.into_iter().map(|m| m.key_id).collect())
-            .unwrap_or_default(),
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    let widener =
-        ciris_edge::membership::MembershipWidener::new(vec![Arc::clone(pen.edge_signer())]);
-    let _ =
-        crate::membership_invites::widen_held_acceptances(&*directory, &invites, &widener).await;
+    todo!("0.6 rev1: advance_pair_join used a substrate API that is gone ([E0599] no associated function or constant named Community found for struct GroupScope in the current scope: associated function or constant)")
 }
 
 /// Whether `key_id` holds an active seat in `community_id`, by the FOLD (the
 /// active roster), never the record. A read failure is "not seated", which
 /// answers the pre-seat state rather than claiming a seat.
 async fn seated_in(
-    directory: &dyn ciris_persist::federation::FederationDirectory,
+    directory: &dyn crate::gone::persist::federation::FederationDirectory,
     community_id: &str,
     key_id: &str,
 ) -> bool {
@@ -4474,8 +2165,8 @@ const UNOPENED_POINTER: &str = "not_fetched";
 /// Edge's typed reason → `(token, detail)`: the token from `kind()` (the arm's
 /// stable label), the detail the substrate's own sentence. Never the `Display`
 /// rendering, which is the two glued together for a log line.
-fn unopened_token(reason: &ciris_edge::chat::UnopenedReason) -> (&'static str, String) {
-    (reason.kind(), reason.detail().to_owned())
+fn unopened_token(reason: &crate::gone::edge::chat::UnopenedReason) -> (&'static str, String) {
+    todo!("0.6 rev1: unopened_token used a substrate API that is gone ([E0599] no method named kind found for reference &UnopenedReason in the current scope: method not found in &UnopenedReason)")
 }
 
 /// One chat message, projected for the client with its CEG identity intact.
@@ -4520,19 +2211,6 @@ struct ChatMessage {
     /// edit keeps it.
     #[serde(skip_serializing_if = "Option::is_none")]
     attachment: Option<String>,
-    /// **What the room decided about this message** (CC 4.5.5): present once a
-    /// holder of the room's `moderate` duty flagged it (or an earlier version
-    /// of it). While `withheld`, `body` and `attachment` are absent and
-    /// `unopened_reason` is `withheld_by_moderation`;
-    /// `POST /v1/chat/{room}/items/{id}/reveal` is the viewer's consent to see it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    moderation: Option<crate::room_moderation::ModerationView>,
-    /// **What the room did to this message's body** (CC 4.5.3): present once
-    /// a moderator took it down. While `withheld`, `body` and `attachment` are
-    /// absent and `unopened_reason` is `taken_down`; nothing reveals it, and an
-    /// appeal (`…/items/{id}/reconsider`) names its notice.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    takedown: Option<crate::room_takedown::TakedownView>,
     /// **What THIS viewer may do to THIS row**: any of `supersede`, `withdraw`,
     /// `recant`, as the node judges it. Only the author, only while the row is
     /// live, and never a delegate (authoring is never delegable). Always
@@ -4658,7 +2336,7 @@ const REVISION_OPS: &[&str] = &["supersede", "withdraw", "recant"];
 /// the room, not a change to it).
 fn is_revision(row: &Attestation) -> bool {
     precedence::is_structural_composer(&row.attestation_type)
-        && !attestation_crossing::is_placement_widening(row)
+        && !crate::attest::is_placement_widening(row)
 }
 
 /// The `live`/`superseded`/`withdrawn`/`recanted` token for a composer type.
@@ -4733,7 +2411,7 @@ struct SendMessageRequest {
 /// resolved from the directory, never asserted by the caller.
 async fn caller_scope(engine: &Engine, identity_key_id: &str) -> Result<CallerScope, String> {
     let admission =
-        ciris_persist::scope::build_caller_admission(engine, &identity_key_id.to_owned())
+        crate::gone::persist::scope::build_caller_admission(engine, &identity_key_id.to_owned())
             .await
             .map_err(|e| e.to_string())?;
     Ok(CallerScope::Authenticated { admission })
@@ -4802,347 +2480,7 @@ async fn send_message(
     Path(community_id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    let owner = match require_owner(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    // NEVER-DELEGATABLE (see `CapabilityVerb::ChatAuthor`). Checked AHEAD of the
-    // membership read because it is a pure function of the session: a delegate
-    // must not learn whether a community exists from the shape of its refusal.
-    if let Some(resp) = require_verb(
-        &owner,
-        crate::auth::gate::CapabilityVerb::ChatAuthor,
-        "chat.delegate_may_not_author",
-    ) {
-        return resp;
-    }
-    // Declared-conformance gate (see start_chat's for the reasoning) — still
-    // AHEAD of the membership read: this too is a pure function of the node's
-    // own declaration and must not leak community existence.
-    if let Some(resp) =
-        crate::conformance::require_op(&st.engine, crate::auth::gate::CapabilityVerb::ChatAuthor)
-            .await
-    {
-        return resp;
-    }
-    if let Err(r) = require_member(&st, &owner, &community_id).await {
-        return r;
-    }
-    let req: SendMessageRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "chat.malformed_body",
-                format!("expected {{\"body\": \"…\"}}: {e}"),
-            )
-        }
-    };
-    if req.body.trim().is_empty() && req.attachment_attestation_id.is_none() {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "chat.empty_message",
-            "a message body must carry at least one non-whitespace character",
-        );
-    }
-    if req.body.len() > MAX_MESSAGE_BYTES {
-        return refuse(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "chat.message_too_large",
-            format!(
-                "message body is {} bytes; the ceiling is {MAX_MESSAGE_BYTES}",
-                req.body.len()
-            ),
-        );
-    }
-    // THE FILE MUST ALREADY BE IN THIS ROOM: every member who can read the
-    // message can then fetch it, under the room's own grants. A file in some
-    // other room (or the sender's own drive) is refused by name — share it
-    // into the room first (`POST /v1/files/{id}/move`).
-    let attachment = match req.attachment_attestation_id.as_deref() {
-        None => None,
-        Some(id) => {
-            let room = ciris_edge::scope_room::ScopeRoom::community(&community_id);
-            match st.engine.federation_directory().get_attestation(id).await {
-                Ok(Some(row)) if ciris_edge::files::belongs_to(&room, &row).is_some() => Some(row),
-                Ok(_) => {
-                    return refuse(
-                        StatusCode::CONFLICT,
-                        "chat.attachment_not_in_room",
-                        format!(
-                            "{id} is not a file in this room — share it into the room first, \
-                             then send it"
-                        ),
-                    )
-                }
-                Err(e) => {
-                    return refuse(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "chat.store_unavailable",
-                        format!("read the attached file {id}: {e:#}"),
-                    )
-                }
-            }
-        }
-    };
-    let content_type = req
-        .content_type
-        .as_deref()
-        .map_or(DEFAULT_CONTENT_TYPE, str::trim)
-        .to_owned();
-
-    // WHO THE ROOM IS, and from where. A PAIR room is keyed by the two people in
-    // it — the MLS handshake gates the send, and it needs the OTHER member. An
-    // N-member room (CIRISServer#594) has no "other member": its body is sealed
-    // under the room's DEK to every member the FOLD names, and its handshake is
-    // advanced best-effort below without gating the send.
-    //
-    // Both read the roster through persist's one fold (`active_roster`), never
-    // the record: v48 never grows the record, so a member added by a widening
-    // is not on it and a member removed by a revocation still is.
-    let contact_key_id = if community_id.starts_with(PAIR_COMMUNITY_PREFIX) {
-        match other_member(&st, &owner, &community_id).await {
-            Ok(peer) => Some(peer),
-            Err(r) => return r,
-        }
-    } else {
-        None
-    };
-    // Edge's row carries a body and no content type — the community tier is
-    // sealed text. Refusing an unsupported type is honest; accepting it and
-    // dropping it would tell the client something was stored that was not.
-    if content_type != DEFAULT_CONTENT_TYPE {
-        return refuse(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "chat.unsupported_content_type",
-            format!(
-                "the sealed community tier carries text only; got {content_type:?}, want \
-                 {DEFAULT_CONTENT_TYPE:?}"
-            ),
-        );
-    }
-    let bearer = bearer_of(&headers);
-
-    // ── THE MESSAGE IS EDGE'S ROW, SEALED, SIGNED BY THE PERSON ─────────────
-    //
-    // This built a plaintext `scores` row attested by the NODE and pushed it
-    // through persist's crossing directly. Three things were wrong with that,
-    // and only the wire could tell:
-    //
-    //   * the body was PLAINTEXT. From edge v20.0.0 the community tier is
-    //     encrypted, always — "there is no plaintext producer";
-    //   * the row was attested by the node, so the author rode in an envelope
-    //     member instead of in the signature, and a reader had to trust the box
-    //     about whose words these were;
-    //   * it was placed by calling persist, which skips the audience gate edge
-    //     applies per recipient — the row existed and was never served.
-    //
-    // Now: the OWNER signs at write, the body is sealed under the room's record
-    // secret, and `share` enters the mesh over those bytes (node co-scrub) and
-    // widens to the room with the owner's own `supersedes`.
-    let capsule = match crate::owner_signer_capsule::acquire(
-        &st.engine,
-        bearer,
-        &owner.key_id,
-        st.user_seed_dir.clone(),
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return refuse(
-                StatusCode::FORBIDDEN,
-                "chat.author_signer_unavailable",
-                format!(
-                    "a chat message is signed by the person who wrote it, and this node \
-                     cannot wield that identity right now: {e:?}"
-                ),
-            )
-        }
-    };
-    let author = capsule.edge_signer();
-
-    // The conversation key. `None` is the self-resolving stall: the peer's half
-    // of the MLS handshake has not replicated yet. Say so plainly — the mesh
-    // converges on its own, and a client that retries in a loop is the wrong
-    // answer (edge's `LadderStall` vocabulary, §3 of its integration guide).
-    match contact_key_id.as_deref() {
-        Some(contact_key_id) => {
-            match room_key(&st, &owner.key_id, contact_key_id, Some(author)).await {
-                Ok(RoomHandshake::Ready) => {}
-                Ok(state) => {
-                    // THE STATE, NOT A GENERIC STALL. Same table the transcript
-                    // renders, so the note the sender sees here is the note
-                    // already sitting in their chat history — one sentence, not
-                    // two descriptions of one situation that a client would have
-                    // to reconcile.
-                    let (reason_id, note) = state.note();
-                    tracing::info!(
-                        room = %pair_community_key_id(&owner.key_id, contact_key_id),
-                        state = ?state,
-                        converges_on_its_own = state.converges_on_its_own(),
-                        "chat: send refused — the room's handshake is not complete"
-                    );
-                    return refuse(StatusCode::SERVICE_UNAVAILABLE, reason_id, note);
-                }
-                Err(e) => {
-                    return refuse(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "chat.room_key_failed",
-                        format!("derive the room key: {e}"),
-                    )
-                }
-            }
-        }
-        None => {
-            // An N-member room. The body is sealed under the room's community
-            // DEK — the cascade wraps to every member the fold names at seal
-            // time — so the MLS group is not the membership gate here (persist's
-            // admission above is) and does not key the body. It is the room's
-            // CC 5.4 ADDRESSING root (`ensure_room_addresses`), and it is
-            // advanced on every touch, never waited on: a member whose
-            // KeyPackage has not arrived must not stop the others talking.
-            match room_key_room(&st, &community_id, &owner.key_id, Some(author)).await {
-                Ok(state) => tracing::debug!(
-                    room = %community_id,
-                    state = ?state,
-                    "chat: N-member room handshake advanced on send"
-                ),
-                Err(e) => tracing::warn!(
-                    room = %community_id,
-                    error = %e,
-                    "chat: the N-member room's MLS handshake did not advance — the \
-                     message is still sealed to the fold and sent; only the room's \
-                     scoped addresses lag until the next touch"
-                ),
-            }
-        }
-    }
-
-    // The grant set edge builds below is read from the directory NOW, so the
-    // owner's occurrence must be there first (edge flag #1 on the tag).
-    ensure_owner_content_occurrence(&st, &owner.key_id).await;
-    // edge v24.0.0 (CIRISEdge#586): the body goes to the room's encrypted blob
-    // store and the row carries a pointer. The store is built from the handles
-    // we already hold — `Engine` is Clone and the directory is the same
-    // substrate, so this is no second connection and no migration.
-    let content_store = ciris_edge::group_content::PersistGroupContentStore::new(
-        crate::node_key::node_engine(&st.engine),
-        st.engine.federation_directory(),
-    );
-    // ROOM-KEYED, for every room (CIRISEdge#608): the row names the room it was
-    // asked for, and the seal wraps to the room's fold. For a pair room the id
-    // is the derived pair id, so this is byte-for-byte the row the pair-form
-    // builder produced.
-    let built = match attachment.as_ref() {
-        None => {
-            ciris_edge::chat::chat_message_attestation_in(
-                author,
-                &community_id,
-                &req.body,
-                chrono::Utc::now(),
-                &content_store,
-            )
-            .await
-        }
-        Some(file) => {
-            ciris_edge::chat::chat_message_attachment_in(
-                author,
-                &community_id,
-                file,
-                Some(req.body.as_str()).filter(|b| !b.trim().is_empty()),
-                chrono::Utc::now(),
-                &content_store,
-            )
-            .await
-        }
-    };
-    let (row, sealed) = match built {
-        Ok(r) => r,
-        Err(e) => {
-            return refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "chat.emit_failed",
-                format!("build the message row: {e}"),
-            )
-        }
-    };
-    let attestation_id = match share_in_room(
-        &*st.engine.federation_directory(),
-        row,
-        &community_id,
-        ciris_edge::replication::attestation_bind::Signers {
-            node: &st.node_signer,
-            actor: Some(author),
-        },
-    )
-    .await
-    {
-        Ok(id) => id,
-        Err(e) => {
-            return refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "chat.emit_failed",
-                format!("share the message with the room: {e}"),
-            )
-        }
-    };
-    // Hoisted so BOTH responses below carry them: the row is written either
-    // way, and who cannot read it is a fact about the send, not the read-back.
-    let fully_readable = sealed.fully_readable();
-    let excluded_key_ids = sealed.excluded;
-    // The timeline's send mark: one line per message with what a peer must now
-    // do to read it — pull the body blob from this node (holds_bytes claim +
-    // key_grant wrap replicate with the row; the kick fired in share_in_room).
-    tracing::info!(
-        room = %community_id,
-        attestation_id = %attestation_id,
-        author = %owner.key_id,
-        fully_readable,
-        excluded = excluded_key_ids.len(),
-        "chat: message sent — row placed in the room and kicked; the body is a \
-         community-DEK blob this node holds and serves, so the recipient's puller \
-         must fetch it (holds_bytes → scoped route → BlobChunkFetch) before its \
-         transcript shows a body"
-    );
-    let message = match load_message(&st, &community_id, &attestation_id, &owner).await {
-        Ok(Some(m)) => m,
-        Ok(None) | Err(_) => {
-            // The row landed; only the read-back projection did not. Say so
-            // rather than reporting a failed send.
-            return (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "attestation_id": attestation_id,
-                    "community_id": community_id,
-                    "cohort_scope": cohort_scope::COMMUNITY,
-                    "message": serde_json::Value::Null,
-                    "fully_readable": fully_readable,
-                    "excluded_key_ids": excluded_key_ids,
-                })),
-            )
-                .into_response();
-        }
-    };
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "attestation_id": attestation_id,
-            "community_id": community_id,
-            "cohort_scope": cohort_scope::COMMUNITY,
-            "message": message,
-            // WHO CANNOT READ WHAT WAS JUST SENT (edge v24.0.0 / CIRISEdge#586).
-            // Members with no usable encryption pubkey are dropped FAIL-SECURE
-            // when the content is sealed — the message is written, they simply
-            // cannot open it, and that fact exists nowhere else. Reporting it is
-            // the difference between a sender who knows and a sender who thinks
-            // the room heard them. `excluded` empty is the ordinary case, and
-            // `fully_readable` says so without the client comparing lengths.
-            "fully_readable": fully_readable,
-            "excluded_key_ids": excluded_key_ids,
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: send_message used a substrate API that is gone ([E0599] no associated function or constant named community found for struct ScopeRoom in the current scope: associated function or constant )")
 }
 
 // ─── GET /v1/chat/{community_id}/messages ───────────────────────────────────
@@ -5162,433 +2500,7 @@ async fn collect_messages(
     // find it made every send linear in the transcript.
     resolve_only: Option<&str>,
 ) -> Result<Vec<ChatMessage>, String> {
-    let directory = st.engine.federation_directory();
-    let members = directory
-        .active_community_members(community_id)
-        .await
-        .map_err(|e| format!("active_community_members: {e}"))?;
-
-    // ── OPENING THE BODY NEEDS THE OCCURRENCE KEY, NOT THE IDENTITY KEY ─────
-    //
-    // edge v24.0.0 (CIRISEdge#586, CIRISServer#590): at-rest grants are wrapped
-    // PER OCCURRENCE, so passing an identity key returns `NotGranted` — for a
-    // FULL MEMBER of the room. `resolve_content` turns that refusal into
-    // `Body::Unopened { reason }` rather than an error, so the wrong key here
-    // does not fail loudly: it renders every message as not-yet-opened, which
-    // is indistinguishable from not calling it at all.
-    //
-    // Derived through the directory rather than by string convention
-    // (edge's own mesh binary uses `format!("{key_id}-occ")`, which is that
-    // binary's habit and not a contract). An owner with no ACTIVE occurrence
-    // gets `None` and every body reports why, which is the honest state — it is
-    // what a revoked or not-yet-registered occurrence actually means.
-    let viewer_occurrence: Option<String> = directory
-        .list_identity_occurrences_active(&owner.key_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|o| o.occurrence_key_id)
-        // THIS NODE's occurrence, not the first one listed. The private halves
-        // this process can unwrap with are derived from this node's sealed
-        // seed, and `ensure_owner_content_occurrence` registers exactly
-        // `node_signer.key_id` for them. An owner with a second device has a
-        // second active occurrence, and directory order would otherwise pick
-        // it — every body then reads "not granted" for a full member.
-        .find(|occ| *occ == st.node_signer.key_id);
-    let content_store = ciris_edge::group_content::PersistGroupContentStore::new(
-        crate::node_key::node_engine(&st.engine),
-        st.engine.federation_directory(),
-    );
-
-    // ── THE BODY IS OPENED BY EDGE, NOT READ BY US ──────────────────────────
-    //
-    // This walked the rows itself and copied `body` straight into the response.
-    // That was correct while the tier was plaintext and became a live defect the
-    // moment `send_message` started sealing: from edge v20.0.0 `FIELD_BODY` is
-    // base64 XChaCha20-Poly1305 ciphertext, so every transcript this route
-    // served was unreadable — and served without the `sealed` header a client
-    // would need to even try. `ChatMessage::from_row` is edge's opener; it
-    // reads the seal, derives the per-row key from the room secret, and returns
-    // `Body::Unopened { reason }` rather than guessing when it cannot.
-    //
-    // THREE THINGS WENT WITH IT, all dead rather than merely duplicated:
-    //
-    //  * the `node_key_ids` scan. Rows are attested by the HUMAN now
-    //    (`chat_message_attestation(author, ..)`), so walking the node's own
-    //    attestations found nothing a member walk did not.
-    //  * the `binding_edges` / `bound_member_of` owner-binding walk — ~50 lines
-    //    that existed to check a producer-asserted `on_behalf_of_key_id` against
-    //    a live binding. Edge documents that member as "Pre-v39 attribution
-    //    member. Read, never written", and `chat_message_attestation` does not
-    //    emit it, so the check always fell through to the attester. The author
-    //    is the ATTESTER now, verified by the signature rather than by us
-    //    re-deriving trust in a claim.
-    //  * `is_message_for`. `from_row` answers the same question — right room,
-    //    right dimension — against edge's own vocabulary.
-    let rows = rows_by(&*directory, members.iter().map(|m| m.key_id.as_str())).await?;
-
-    // Composers first, so a message's status is available when it is projected.
-    // A placement widening is NOT a status change — see `is_placement_widening`.
-    //
-    // ONLY THE AUTHOR REVISES. A composer naming a message this node holds counts
-    // only if it is the author's own act over it (edge's `composer_is_authors`:
-    // same attester, same room, names it). Anyone else's is dropped outright, as
-    // a status and as a row: persist screens a retraction's entitlement but not
-    // a `supersedes`, so a member's admitted "edit" of someone else's message
-    // would otherwise mark it superseded for everyone, or render as an empty
-    // message of its own (CIRISEdge#917).
-    let held: HashMap<&str, &Attestation> = rows
-        .iter()
-        .map(|r| (r.attestation_id.as_str(), r))
-        .collect();
-    let mut composers: HashMap<String, Vec<&Attestation>> = HashMap::new();
-    let mut foreign: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for row in &rows {
-        if !is_revision(row) {
-            continue;
-        }
-        if let Some(target) =
-            precedence::references_attestation_id_from_envelope(&row.attestation_envelope)
-        {
-            if let Some(t) = held.get(target) {
-                if !ciris_edge::chat::composer_is_authors(row, t) {
-                    foreign.insert(row.attestation_id.as_str());
-                    continue;
-                }
-            }
-            composers.entry(target.to_owned()).or_default().push(row);
-        }
-    }
-    // Revising is authoring, which a delegate never does.
-    let may_author = crate::auth::gate::authorize_delegated(
-        &owner.caller,
-        crate::auth::gate::CapabilityVerb::ChatAuthor,
-    )
-    .is_ok();
-
-    let mut out: Vec<ChatMessage> = Vec::new();
-    let mut who_cache: HashMap<String, (&'static str, &'static str)> = HashMap::new();
-    // The roster's roles, from the membership rows already read above. No extra
-    // query: this is the same list the transcript is anchored on.
-    let mut duty_cache: HashMap<String, Vec<&'static str>> = HashMap::new();
-    let mut moderation_duties = crate::room_moderation::DutyCache::default();
-    let mut takedown_notices = crate::room_takedown::NoticeCache::default();
-    let roles: HashMap<&str, Option<String>> = members
-        .iter()
-        .map(|m| (m.key_id.as_str(), m.role.clone()))
-        .collect();
-    // Counters, so an empty transcript says WHICH step emptied it. Every one of
-    // these has been the answer at least once: no members (roster never
-    // replicated), rows but none at community scope (the widening never ran),
-    // rows in the room that would not open (sealed at an epoch this member does
-    // not hold).
-    let mut not_community = 0usize;
-    let mut not_this_room = 0usize;
-    for row in &rows {
-        // THE PLACED ROW ONLY. A message the owner sent exists twice on their own
-        // node — the `self` original they signed, and the `community` widening
-        // that carries it to the room — and `from_row` opens either, because both
-        // name the room. The far side only ever receives the widening, so showing
-        // both here would render every one of your own messages twice, and only
-        // to you. The room's transcript is what the room can see.
-        if row.cohort_scope != cohort_scope::COMMUNITY {
-            not_community += 1;
-            continue;
-        }
-        // A retraction is a status of its target, never a message; a foreign
-        // composer is nobody's message at all.
-        if foreign.contains(row.attestation_id.as_str())
-            || row.attestation_type == attestation_type::WITHDRAWS
-            || row.attestation_type == attestation_type::RECANTS
-        {
-            continue;
-        }
-        // Edge decides whether this row belongs to the room AND opens it.
-        // Recognising a row needs no key and touches no store — that split is
-        // why listing a room no longer pays for content it will not show.
-        let Some(mut opened) = ciris_edge::chat::ChatMessage::from_row(row, community_id) else {
-            not_this_room += 1;
-            continue;
-        };
-        // …and THIS is what fetches it. Without this call every body is a
-        // `Pointer` and the whole transcript renders as not-yet-opened, with no
-        // error anywhere (CIRISServer#590).
-        // Fetch the body. Without this every message is a `Pointer` and the
-        // whole transcript renders as not-yet-opened, with no error anywhere
-        // (CIRISServer#590).
-        let wanted = resolve_only.is_none_or(|id| id == row.attestation_id);
-        if let (true, Some(occ)) = (wanted, viewer_occurrence.as_deref()) {
-            opened.resolve_content(&content_store, occ).await;
-        }
-        let who = author_facts(
-            &*directory,
-            &mut who_cache,
-            &opened.author_key_id,
-            &owner.key_id,
-        )
-        .await;
-        let (status, status_attestation_id) = fold_status(composers.get(&row.attestation_id));
-        let status_reason_code = status_attestation_id
-            .as_deref()
-            .and_then(|id| held.get(id))
-            .and_then(|c| {
-                c.attestation_envelope
-                    .get(ciris_edge::chat::FIELD_REASON_CODE)
-            })
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        let edits = opened.edits.clone();
-        let mut attachment = opened.attachment.clone();
-        // THE ROOM'S DECISION (CC 4.5.5): a moderator's flag on this row — or
-        // on any earlier version of it, so an edit does not shed a flag —
-        // withholds the body from a viewer who has not chosen to see it.
-        let moderation = {
-            let mut chain = vec![row.attestation_id.clone()];
-            let mut prior = edits.clone();
-            while let Some(id) = prior.take() {
-                if chain.len() >= MAX_EDIT_CHAIN || chain.contains(&id) {
-                    break;
-                }
-                prior = held
-                    .get(id.as_str())
-                    .and_then(|r| ciris_edge::chat::ChatMessage::from_row(r, community_id))
-                    .and_then(|m| m.edits);
-                chain.push(id);
-            }
-            let mut found = None;
-            for id in &chain {
-                found = crate::room_moderation::view_of(
-                    &st.engine,
-                    &mut moderation_duties,
-                    community_id,
-                    id,
-                    &opened.author_key_id,
-                    &owner.key_id,
-                )
-                .await?;
-                if found.is_some() {
-                    break;
-                }
-            }
-            found
-        };
-        let viewer_ops: Vec<&'static str> =
-            if may_author && status == "live" && row.attesting_key_id == owner.key_id {
-                REVISION_OPS.to_vec()
-            } else {
-                Vec::new()
-            };
-        let (body, unopened_reason, unopened_detail) = match opened.body {
-            ciris_edge::chat::Body::Text(text) => {
-                // The timeline's arrival mark: the FIRST time this node reads
-                // this row with its body open. Once per row per process — a
-                // transcript is re-read constantly and the fact is one-shot.
-                if first_open(&row.attestation_id) {
-                    tracing::info!(
-                        room = %community_id,
-                        attestation_id = %row.attestation_id,
-                        author = %opened.author_key_id,
-                        "chat: body opened — the row's pointer resolved to bytes this node \
-                         holds and the seal opened under this reader's grant; the message \
-                         is readable here from now on"
-                    );
-                }
-                (Some(text), None, None)
-            }
-            ciris_edge::chat::Body::Unopened { reason } => {
-                let (token, detail) = unopened_token(&reason);
-                (None, Some(token), Some(detail))
-            }
-            // Still a pointer AFTER `resolve_content` — so the fetch did not
-            // happen or did not succeed. The commonest cause is no active
-            // occurrence for this viewer; saying so beats a blank message.
-            // (edge v24.0.0; the row points at content in the
-            // room's encrypted blob store that this read has not fetched.
-            //
-            // Reported as NOT-YET-OPENED with that as the reason, rather than
-            // resolved here. Resolving needs a `GroupContentStore` and the
-            // viewer's OCCURRENCE key — and an identity key returns
-            // `NotGranted` for a full member of the room, a refusal that reads
-            // as a permissions problem and is really a wrong handle
-            // (CIRISServer#587). Guessing at that inside an urgent unbrick
-            // release is how the next incident starts; the honest state is
-            // cheap and the row is never silently dropped.
-            // The token is edge's own word for "not held here yet"
-            // (`UnopenedReason::NotFetched`), so a client branches one way on
-            // both shapes of the same fact.
-            ciris_edge::chat::Body::Pointer(_) => (
-                None,
-                Some(UNOPENED_POINTER),
-                Some(
-                    "content is in the room's blob store and was not fetched by this read"
-                        .to_owned(),
-                ),
-            ),
-        };
-        let (body, unopened_reason, unopened_detail) = match &moderation {
-            Some(m) if m.withheld => {
-                // The attachment goes with the words: a withheld message does
-                // not point at its file until the viewer reveals it.
-                attachment = None;
-                (
-                    None,
-                    Some(UNOPENED_WITHHELD),
-                    Some(format!(
-                        "a moderator of this room flagged it as {}; reveal to view",
-                        m.flag.unwrap_or("reported")
-                    )),
-                )
-            }
-            _ => (body, unopened_reason, unopened_detail),
-        };
-        // THE ROOM'S TAKEDOWN of the body's bytes (CC 4.5.3): withheld by
-        // every holder, no reveal. Checked after the flag: a takedown is the
-        // stronger act and names itself.
-        let takedown = match crate::room_takedown::content_sha_of(row, community_id) {
-            Some(sha) => crate::room_takedown::view_of(
-                &st.engine,
-                &mut takedown_notices,
-                community_id,
-                &opened.author_key_id,
-                &sha,
-            )
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "chat: the room's takedowns could not be read");
-                None
-            }),
-            None => None,
-        };
-        let (body, unopened_reason, unopened_detail) = match &takedown {
-            Some(t) if t.withheld => {
-                attachment = None;
-                (
-                    None,
-                    Some(UNOPENED_TAKEN_DOWN),
-                    Some(format!(
-                        "a moderator of this room took it down under {}",
-                        t.legal_basis
-                    )),
-                )
-            }
-            _ => (body, unopened_reason, unopened_detail),
-        };
-        out.push(ChatMessage {
-            attestation_id: row.attestation_id.clone(),
-            attesting_key_id: row.attesting_key_id.clone(),
-            attested_key_id: row.attested_key_id.clone(),
-            // THE CLAIM'S TYPE, NOT THE PLACEMENT'S — a widening is how the row
-            // reached the room, not what it is.
-            attestation_type: if attestation_crossing::is_placement_widening(row) {
-                attestation_type::SCORES.to_owned()
-            } else {
-                row.attestation_type.clone()
-            },
-            subject_key_ids: row.subject_key_ids.clone(),
-            cohort_scope: row.cohort_scope.clone(),
-            community_id: community_id.to_owned(),
-            status,
-            status_attestation_id,
-            status_reason_code,
-            edits,
-            attachment,
-            moderation,
-            takedown,
-            viewer_ops,
-            body,
-            unopened_reason,
-            unopened_detail,
-            content_type: DEFAULT_CONTENT_TYPE,
-            asserted_at: opened.asserted_at.to_rfc3339(),
-            // WHOSE WORDS — edge's, off the row's own attester. It is no longer
-            // a claim this projection has to weigh: the person signed the row.
-            // EDGE DECIDES, and from v20.1.0 it decides correctly.
-            mine: opened.author_key_id == owner.key_id,
-            kind: EntryKind::Message.as_str(),
-            // ONE resolve per distinct author, cached for this transcript. Edge
-            // answers both halves at once: `resolved_from` is what the author IS,
-            // and `fed_id` is the person behind it — so an agent's message is
-            // attributed to the agent AND placed relative to its owner without a
-            // second walk. A stall leaves it `unknown`, which is the truth.
-            author_kind: who.0,
-            relation: who.1,
-            author_role: roles.get(opened.author_key_id.as_str()).cloned().flatten(),
-            author_duties: duties_of(
-                &*directory,
-                &mut duty_cache,
-                &opened.author_key_id,
-                community_id,
-            )
-            .await,
-            message_id: None,
-            author: opened.author_key_id,
-        });
-    }
-    out.sort_by(|a, b| {
-        a.asserted_at
-            .cmp(&b.asserted_at)
-            .then_with(|| a.attestation_id.cmp(&b.attestation_id))
-    });
-
-    // ONE LINE THAT EXPLAINS AN EMPTY OR SEALED TRANSCRIPT — and it names the
-    // reading that matches THESE counts, not a legend of every reading. Every
-    // count here has been the answer to "why is the room blank" at least once,
-    // and each points somewhere different, which is why they are counted
-    // separately rather than summed. The unopened reasons come from edge's
-    // `Body::Unopened { reason }` and are printed by kind with a count, so a
-    // recipient that holds the row and not the bytes reads `not_fetched` here
-    // and the operator goes to the puller, not the roster.
-    let unopened = out.iter().filter(|m| m.body.is_none()).count();
-    if out.is_empty() || unopened > 0 {
-        // The token IS the kind now — no sentence to split (CIRISServer#602).
-        let mut reasons: std::collections::BTreeMap<&'static str, usize> = Default::default();
-        for m in out.iter().filter(|m| m.body.is_none()) {
-            *reasons
-                .entry(m.unopened_reason.unwrap_or("unknown"))
-                .or_insert(0) += 1;
-        }
-        let reading = if members.is_empty() {
-            "members=0: the community row never replicated here, so nothing is anchored \
-             — check the roster plane, not the message"
-        } else if rows.is_empty() {
-            "rows_by_members=0: the members are known but none of their rows are on this \
-             node — a DELIVERY problem; read the sender's withholds and the round outcomes"
-        } else if out.is_empty() && not_community > 0 {
-            "skipped_not_community_scope>0 with projected=0: the rows exist but sit at \
-             `self`, so `widen_audience` never placed them and only their author can see them"
-        } else if out.is_empty() && not_this_room > 0 {
-            "skipped_other_room>0: the rows carry a different `community_key_id` than the \
-             one asked for — the two sides derived different room ids"
-        } else if unopened > 0 {
-            "unopened>0: the rows arrived and belong here but the body did not open — \
-             `not_fetched` = the bytes are not here yet (the puller: NoHolders means no \
-             holds_bytes claim replicated, blob_holder_not_in_group means the room is not \
-             in this node's scope-address table, a fetch timeout means the holder did not \
-             serve); `not_granted` = no key_grant wrap for this occurrence; `swept` = the \
-             epoch was destroyed; `seal_mismatch` = row and bytes disagree"
-        } else {
-            "no rows projected for a reason these counts do not name — read them left to right"
-        };
-        tracing::warn!(
-            room = %community_id,
-            members = members.len(),
-            rows_by_members = rows.len(),
-            skipped_not_community_scope = not_community,
-            skipped_other_room = not_this_room,
-            projected = out.len(),
-            unopened,
-            unopened_reasons = ?reasons,
-            "chat: the transcript is empty or partly unreadable — {reading}"
-        );
-    } else {
-        tracing::debug!(
-            room = %community_id,
-            members = members.len(),
-            projected = out.len(),
-            "chat: transcript assembled"
-        );
-    }
-    Ok(out)
+    todo!("0.6 rev1: collect_messages used a substrate API that is gone ([E0609] no field key_id on type Arc<edge::identity::LocalSigner>: unknown field)")
 }
 
 /// Once-per-process gate for the "body opened" timeline mark: `true` the first
@@ -5616,61 +2528,7 @@ async fn other_member(
     owner: &Owner,
     community_id: &str,
 ) -> Result<String, Response> {
-    let directory = st.engine.federation_directory();
-    match directory.lookup_community(community_id).await {
-        // THE FOLD, NOT THE RECORD: the record is the founding roster and v48
-        // never rewrites it, so a member removed by a revocation would still be
-        // "the other person" here and the handshake would key a room to them.
-        Ok(Some(c)) => match active_roster(&*directory, &c)
-            .await
-            .map_err(|e| {
-                refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "chat.store_unavailable",
-                    format!("active roster: {e}"),
-                )
-            })?
-            .into_iter()
-            .map(|m| m.key_id)
-            .find(|k| *k != owner.key_id)
-        {
-            Some(peer) => Ok(peer),
-            // edge v38 / persist v52: a pair room between its two steps — the
-            // opener founded it alone and the other person has not been seated
-            // yet. The other person is named by the INVITATION, so the room
-            // reads as "waiting on the peer", not as a malformed room.
-            None if community_id.starts_with(ciris_edge::chat::PAIR_COMMUNITY_PREFIX) => {
-                crate::membership_invites::pending_pair_invitee(
-                    &*directory,
-                    community_id,
-                    &owner.key_id,
-                )
-                .await
-                .ok_or_else(|| {
-                    refuse(
-                        StatusCode::CONFLICT,
-                        "chat.not_a_pair_room",
-                        NOT_A_PAIR_ROOM,
-                    )
-                })
-            }
-            None => Err(refuse(
-                StatusCode::CONFLICT,
-                "chat.not_a_pair_room",
-                NOT_A_PAIR_ROOM,
-            )),
-        },
-        Ok(None) => Err(refuse(
-            StatusCode::NOT_FOUND,
-            "chat.unknown_community",
-            format!("no community {community_id:?} on this node"),
-        )),
-        Err(e) => Err(refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "chat.store_unavailable",
-            format!("lookup_community: {e}"),
-        )),
-    }
+    todo!("0.6 rev1: other_member used a substrate API that is gone ([E0277] the trait bound (): std::str::pattern::Pattern is not satisfied: the trait FnMut(char) is not implemented for ())")
 }
 
 /// The owner's signer plus the other member — the preamble a route needs when it
@@ -5733,130 +2591,7 @@ async fn list_messages(
     headers: HeaderMap,
     Path(community_id): Path<String>,
 ) -> Response {
-    let owner = match require_owner(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    if let Some(resp) = require_verb(
-        &owner,
-        crate::auth::gate::CapabilityVerb::ChatRead,
-        "chat.delegation_denied",
-    ) {
-        return resp;
-    }
-    // edge v38: a pair room joins in two steps; reading it advances whichever
-    // step this side holds (the joiner's acceptance, the creator's widening).
-    if community_id.starts_with(PAIR_COMMUNITY_PREFIX) {
-        advance_pair_join(&st, &headers, &owner, &community_id).await;
-    }
-    if let Err(r) = require_member(&st, &owner, &community_id).await {
-        return r;
-    }
-    // A member's read is a cheap moment to hand a newcomer this node's room
-    // key, should the roster signal have passed this node by (CC C559).
-    crate::room_seat::roster_changed(&community_id);
-    // A reader with no occurrence here is excluded from every FUTURE seal the
-    // far side builds; provisioning on read fixes the next message, not this one.
-    ensure_owner_content_occurrence(&st, &owner.key_id).await;
-    if !community_id.starts_with(PAIR_COMMUNITY_PREFIX) {
-        return list_room_messages(&st, &headers, &owner, &community_id).await;
-    }
-    let peer = match other_member(&st, &owner, &community_id).await {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    // The transcript is CIPHERTEXT on the wire; opening it needs the room key.
-    //
-    // Try the key WITHOUT the owner's signer first. A room whose handshake has
-    // finished is readable by anyone the owner let read it — including a
-    // `chat_read` delegate, which holds no fed-ID and could never acquire the
-    // capsule. Only ADVANCING an unfinished handshake needs the person, and a
-    // delegate cannot do that anyway; for them the honest answer is the same
-    // "not keyed yet" the owner would get, not a permission error.
-    'key: {
-        match room_key(&st, &owner.key_id, &peer, None).await {
-            Ok(RoomHandshake::Ready) => break 'key,
-            // NOT KEYED — and that is a 200, not an error. The room exists, the
-            // conversation has simply not finished starting, and the transcript
-            // says so in its own voice. A 503 here made every client invent its
-            // own wording for a state the server can name exactly, and gave the
-            // user a failure where the truth is "waiting for them".
-            Ok(first) => {
-                // One attempt to ADVANCE the handshake with the owner's signer:
-                // reading needs no fed-ID, authoring our half does. A delegate
-                // reaches neither, and gets the same note the owner would.
-                if let Ok(Some((capsule, _))) =
-                    room_context(&st, &headers, &owner, &community_id).await
-                {
-                    match room_key(&st, &owner.key_id, &peer, Some(capsule.edge_signer())).await {
-                        Ok(RoomHandshake::Ready) => break 'key,
-                        Ok(state) => {
-                            let standing =
-                                DiscoveryStanding::of(&st.engine, &owner.node_key_id, &peer).await;
-                            standing.log("transcript", &community_id);
-                            return transcript_pending(&community_id, state, standing.hint());
-                        }
-                        Err(e) => {
-                            return refuse(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "chat.room_key_failed",
-                                format!("derive the room key: {e}"),
-                            )
-                        }
-                    }
-                }
-                let standing = DiscoveryStanding::of(&st.engine, &owner.node_key_id, &peer).await;
-                standing.log("transcript", &community_id);
-                return transcript_pending(&community_id, first, standing.hint());
-            }
-            Err(e) => {
-                return refuse(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "chat.room_key_failed",
-                    format!("derive the room key: {e}"),
-                )
-            }
-        }
-    };
-    match collect_messages(&st, &community_id, &owner, None).await {
-        Ok(messages) => {
-            let messages = heads_only(messages);
-            let total = messages.len();
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "community_id": community_id,
-                    "cohort_scope": cohort_scope::COMMUNITY,
-                    "messages": messages,
-                    "total": total,
-                    // Stated on EVERY transcript, not only the pending one. A
-                    // reader that polls for the handshake keys on this field;
-                    // when only the pending shape carried it, a keyed room
-                    // answered with the field ABSENT and a poller reading
-                    // `ready == true` waited on a room that was already done
-                    // (measured 2026-09-04: 150 s of polling a ready room).
-                    "ready": true,
-                    "converges_on_its_own": false,
-                    // THE SEND SIDE'S GATE: this node takes `attachment_attestation_id`
-                    // on a send. An older one ignores the field and drops the file, so a
-                    // client offers "Attach" only where this is `true`.
-                    "accepts_attachments": true,
-                    "viewer_duties": viewer_duties(
-                        &*st.engine.federation_directory(),
-                        &owner.key_id,
-                        &community_id,
-                    )
-                    .await,
-                })),
-            )
-                .into_response()
-        }
-        Err(e) => refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "chat.store_unavailable",
-            format!("read transcript: {e}"),
-        ),
-    }
+    todo!("0.6 rev1: list_messages used a substrate API that is gone ([E0277] the trait bound (): std::str::pattern::Pattern is not satisfied: the trait FnMut(char) is not implemented for ())")
 }
 
 /// `GET /v1/chat/{id}/messages` for an N-member room (CIRISServer#594).
@@ -5947,7 +2682,7 @@ async fn list_room_messages(
 /// Every row the room's members have written, deduplicated, in id order: what
 /// a transcript, an edit chain and a revision all read from.
 async fn rows_by<'a>(
-    directory: &dyn ciris_persist::federation::FederationDirectory,
+    directory: &dyn crate::gone::persist::federation::FederationDirectory,
     members: impl Iterator<Item = &'a str>,
 ) -> Result<Vec<Attestation>, String> {
     let mut rows: Vec<Attestation> = Vec::new();
@@ -5977,9 +2712,7 @@ fn heads_only(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
 /// The author's own revisions of `target` among `rows` (edge's
 /// `composer_is_authors`): nobody else's act changes a message.
 fn authors_revisions<'a>(rows: &'a [Attestation], target: &Attestation) -> Vec<&'a Attestation> {
-    rows.iter()
-        .filter(|r| is_revision(r) && ciris_edge::chat::composer_is_authors(r, target))
-        .collect()
+    todo!("0.6 rev1: authors_revisions used a substrate API that is gone ([E0061] this function takes 0 arguments but 2 arguments were supplied)")
 }
 
 /// The author's edit of `target`, if any. Two edits naming one row are one to
@@ -6026,19 +2759,7 @@ fn resolve_head<'a>(rows: &'a [Attestation], id: &str) -> Option<&'a Attestation
 /// The first version of the chain `id` belongs to, walking back through the
 /// author's edits to the placed message.
 fn chain_root<'a>(rows: &'a [Attestation], id: &str) -> Option<&'a Attestation> {
-    let mut cur = rows.iter().find(|r| r.attestation_id == id)?;
-    for _ in 0..rows.len() {
-        if !(is_revision(cur) && cur.attestation_type == attestation_type::SUPERSEDES) {
-            break;
-        }
-        let prev = precedence::references_attestation_id_from_envelope(&cur.attestation_envelope)
-            .and_then(|p| rows.iter().find(|r| r.attestation_id == p));
-        match prev {
-            Some(p) if ciris_edge::chat::composer_is_authors(cur, p) => cur = p,
-            _ => break,
-        }
-    }
-    Some(cur)
+    todo!("0.6 rev1: chain_root used a substrate API that is gone ([E0061] this function takes 0 arguments but 2 arguments were supplied)")
 }
 
 /// `POST /v1/chat/{id}/messages/{attestation_id}/{supersede|withdraw|recant}`.
@@ -6067,250 +2788,7 @@ async fn revise_message(
     Path((community_id, attestation_id, action)): Path<(String, String, String)>,
     body: axum::body::Bytes,
 ) -> Response {
-    let op: &'static str = match action.as_str() {
-        "supersede" => attestation_type::SUPERSEDES,
-        "withdraw" => attestation_type::WITHDRAWS,
-        "recant" => attestation_type::RECANTS,
-        _ => {
-            return refuse(
-                StatusCode::NOT_FOUND,
-                "chat.unknown_revision_op",
-                "a message is revised by supersede, withdraw or recant",
-            )
-        }
-    };
-    let owner = match require_owner(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    if let Some(resp) = require_verb(
-        &owner,
-        crate::auth::gate::CapabilityVerb::ChatAuthor,
-        "chat.delegate_may_not_author",
-    ) {
-        return resp;
-    }
-    if let Some(resp) =
-        crate::conformance::require_op(&st.engine, crate::auth::gate::CapabilityVerb::ChatAuthor)
-            .await
-    {
-        return resp;
-    }
-    if let Err(r) = require_member(&st, &owner, &community_id).await {
-        return r;
-    }
-    let req: ReviseRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        ReviseRequest::default()
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(r) => r,
-            Err(e) => {
-                return refuse(
-                    StatusCode::BAD_REQUEST,
-                    "chat.malformed_body",
-                    format!("expected {{\"body\"?, \"reason\"?}}: {e}"),
-                )
-            }
-        }
-    };
-
-    let directory = st.engine.federation_directory();
-    let members = match directory.active_community_members(&community_id).await {
-        Ok(m) => m,
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "chat.store_unavailable",
-                format!("active_community_members: {e}"),
-            )
-        }
-    };
-    let rows = match rows_by(&*directory, members.iter().map(|m| m.key_id.as_str())).await {
-        Ok(r) => r,
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "chat.store_unavailable",
-                format!("read the room: {e}"),
-            )
-        }
-    };
-    // The head must be a message the room can see: a placed row or an edit of
-    // one. The author's `self` original is not what readers hold, and a
-    // composer naming it would retract nothing anyone sees.
-    let Some(head) = resolve_head(&rows, &attestation_id).filter(|h| {
-        h.cohort_scope == cohort_scope::COMMUNITY
-            && ciris_edge::chat::ChatMessage::from_row(h, &community_id).is_some()
-    }) else {
-        return refuse(
-            StatusCode::NOT_FOUND,
-            "chat.message_not_found",
-            "no message with that id in this room",
-        );
-    };
-    if head.attesting_key_id != owner.key_id {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            "chat.not_author",
-            "only the person who wrote a message may supersede, withdraw or recant it",
-        );
-    }
-    if retraction_of(&rows, head).is_some() {
-        return refuse(
-            StatusCode::CONFLICT,
-            "chat.message_not_live",
-            "this message was already withdrawn or recanted",
-        );
-    }
-    let head_id = head.attestation_id.clone();
-
-    let capsule = match crate::owner_signer_capsule::acquire(
-        &st.engine,
-        bearer_of(&headers),
-        &owner.key_id,
-        st.user_seed_dir.clone(),
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return refuse(
-                StatusCode::FORBIDDEN,
-                "chat.author_signer_unavailable",
-                format!(
-                    "a chat message is signed by the person who wrote it, and this node \
-                     cannot wield that identity right now: {e:?}"
-                ),
-            )
-        }
-    };
-    let author = capsule.edge_signer();
-    let now = chrono::Utc::now();
-
-    let (row, readable) = if op == attestation_type::SUPERSEDES {
-        let text = req.body.unwrap_or_default();
-        if text.trim().is_empty() {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "chat.empty_message",
-                "a message body must carry at least one non-whitespace character",
-            );
-        }
-        if text.len() > MAX_MESSAGE_BYTES {
-            return refuse(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "chat.message_too_large",
-                format!(
-                    "message body is {} bytes; the ceiling is {MAX_MESSAGE_BYTES}",
-                    text.len()
-                ),
-            );
-        }
-        let content_type = req
-            .content_type
-            .as_deref()
-            .map_or(DEFAULT_CONTENT_TYPE, str::trim);
-        if content_type != DEFAULT_CONTENT_TYPE {
-            return refuse(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "chat.unsupported_content_type",
-                format!(
-                    "the sealed community tier carries text only; got {content_type:?}, want \
-                     {DEFAULT_CONTENT_TYPE:?}"
-                ),
-            );
-        }
-        ensure_owner_content_occurrence(&st, &owner.key_id).await;
-        let content_store = ciris_edge::group_content::PersistGroupContentStore::new(
-            crate::node_key::node_engine(&st.engine),
-            st.engine.federation_directory(),
-        );
-        match ciris_edge::chat::chat_message_supersede_in(
-            author,
-            &community_id,
-            head,
-            &text,
-            now,
-            &content_store,
-        )
-        .await
-        {
-            Ok((row, sealed)) => (row, Some((sealed.fully_readable(), sealed.excluded))),
-            Err(e) => {
-                return refuse(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "chat.emit_failed",
-                    format!("chat_message_supersede_in: {e}"),
-                )
-            }
-        }
-    } else {
-        let reason =
-            ciris_edge::chat::ComposerReason::parse(req.reason.as_deref().unwrap_or("unspecified"));
-        if !reason.allowed_on(op) {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "chat.reason_invalid",
-                "that reason code does not apply to this revision",
-            );
-        }
-        let built = if op == attestation_type::WITHDRAWS {
-            ciris_edge::chat::chat_message_withdraw_in(author, &community_id, head, &reason, now)
-                .await
-        } else {
-            ciris_edge::chat::chat_message_recant_in(author, &community_id, head, &reason, now)
-                .await
-        };
-        match built {
-            Ok(row) => (row, None),
-            Err(e) => {
-                return refuse(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "chat.emit_failed",
-                    format!("build the {op}: {e}"),
-                )
-            }
-        }
-    };
-    let new_id = row.attestation_id.clone();
-    if let Err(e) = directory
-        .put_attestation_authored(ciris_persist::federation::SignedAttestation { attestation: row })
-        .await
-    {
-        tracing::error!(
-            room = %community_id,
-            target = %head_id,
-            op,
-            error = %e,
-            "chat: the revision was built and signed but the local put refused it"
-        );
-        return refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "chat.emit_failed",
-            format!("put the {op}: {e}"),
-        );
-    }
-    crate::compose::kick_replication("chat revision placed in a room");
-    tracing::info!(
-        room = %community_id,
-        op,
-        target = %head_id,
-        attestation_id = %new_id,
-        "chat: message revised by its author — born in the room, names the head"
-    );
-    let mut out = serde_json::json!({
-        "attestation_id": new_id,
-        "community_id": community_id,
-        "op": action,
-    });
-    // Named by the row's type, as the client contract reads it: `supersedes`,
-    // `withdraws` or `recants` → the head it revised.
-    out[op] = serde_json::json!(head_id);
-    if let Some((fully_readable, excluded)) = readable {
-        out["fully_readable"] = serde_json::json!(fully_readable);
-        out["excluded_key_ids"] = serde_json::json!(excluded);
-    }
-    (StatusCode::OK, Json(out)).into_response()
+    todo!("0.6 rev1: revise_message used a substrate API that is gone ([E0599] no associated function or constant named from_row found for struct chat::ChatMessage in the current scope: associated function or co)")
 }
 
 /// `GET /v1/chat/{id}/messages/{attestation_id}/history` → `{chain: [...]}`,
@@ -6321,118 +2799,7 @@ async fn message_history(
     headers: HeaderMap,
     Path((community_id, attestation_id, action)): Path<(String, String, String)>,
 ) -> Response {
-    if action != "history" {
-        return refuse(
-            StatusCode::NOT_FOUND,
-            "chat.unknown_revision_op",
-            "a message is revised by supersede, withdraw or recant",
-        );
-    }
-    let owner = match require_owner(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    if let Some(resp) = require_verb(
-        &owner,
-        crate::auth::gate::CapabilityVerb::ChatRead,
-        "chat.delegation_denied",
-    ) {
-        return resp;
-    }
-    if let Err(r) = require_member(&st, &owner, &community_id).await {
-        return r;
-    }
-    let directory = st.engine.federation_directory();
-    let rows = match directory.active_community_members(&community_id).await {
-        Ok(members) => rows_by(&*directory, members.iter().map(|m| m.key_id.as_str())).await,
-        Err(e) => Err(format!("active_community_members: {e}")),
-    };
-    let rows = match rows {
-        Ok(r) => r,
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "chat.store_unavailable",
-                format!("read the room: {e}"),
-            )
-        }
-    };
-    let Some(root) = chain_root(&rows, &attestation_id)
-        .filter(|r| ciris_edge::chat::ChatMessage::from_row(r, &community_id).is_some())
-    else {
-        return refuse(
-            StatusCode::NOT_FOUND,
-            "chat.message_not_found",
-            "no message with that id in this room",
-        );
-    };
-    // Bodies come from the transcript's own projection, so a version opens
-    // here exactly as it opened in the room.
-    let projected = match collect_messages(&st, &community_id, &owner, None).await {
-        Ok(m) => m,
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "chat.store_unavailable",
-                format!("read transcript: {e}"),
-            )
-        }
-    };
-    let version = |row: &Attestation, op: &str| {
-        let m = projected
-            .iter()
-            .find(|m| m.attestation_id == row.attestation_id);
-        serde_json::json!({
-            "attestation_id": row.attestation_id,
-            "op": op,
-            "attesting_key_id": row.attesting_key_id,
-            "author": m.map_or(row.attesting_key_id.as_str(), |m| m.author.as_str()),
-            "asserted_at": m.map_or_else(|| row.asserted_at.to_rfc3339(), |m| m.asserted_at.clone()),
-            "body": m.and_then(|m| m.body.clone()),
-            "unopened_reason": m.and_then(|m| m.unopened_reason),
-        })
-    };
-    let mut chain = vec![version(root, "post")];
-    let mut head = root;
-    for _ in 0..rows.len() {
-        match next_edit(&rows, head) {
-            Some(n) => {
-                chain.push(version(n, "supersede"));
-                head = n;
-            }
-            None => break,
-        }
-    }
-    let mut status = "live";
-    if let Some(r) = retraction_of(&rows, head) {
-        let op = if r.attestation_type == attestation_type::RECANTS {
-            "recant"
-        } else {
-            "withdraw"
-        };
-        status = status_token(&r.attestation_type);
-        chain.push(serde_json::json!({
-            "attestation_id": r.attestation_id,
-            "op": op,
-            "attesting_key_id": r.attesting_key_id,
-            "author": r.attesting_key_id,
-            "asserted_at": r.asserted_at.to_rfc3339(),
-            "reason_code": r
-                .attestation_envelope
-                .get(ciris_edge::chat::FIELD_REASON_CODE)
-                .and_then(serde_json::Value::as_str),
-        }));
-    }
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "community_id": community_id,
-            "head_attestation_id": head.attestation_id,
-            "status": status,
-            "chain": chain,
-        })),
-    )
-        .into_response()
+    todo!("0.6 rev1: message_history used a substrate API that is gone ([E0599] no associated function or constant named from_row found for struct chat::ChatMessage in the current scope: associated function or co)")
 }
 
 // ─── Router ─────────────────────────────────────────────────────────────────
@@ -6448,10 +2815,10 @@ async fn message_history(
 /// classical and ML-DSA-65 halves the edge transport signer wraps.
 pub fn router(
     engine: Arc<Engine>,
-    node_signer: Arc<ciris_edge::identity::LocalSigner>,
+    node_signer: Arc<crate::gone::edge::identity::LocalSigner>,
     user_seed_dir: std::path::PathBuf,
-    routes: Option<Arc<ciris_edge::transport::reticulum::ReticulumTransport>>,
-    scope_lifecycle: Option<Arc<ciris_edge::scope_lifecycle::ScopeLifecycle>>,
+    routes: Option<Arc<crate::gone::edge::transport::reticulum::ReticulumTransport>>,
+    scope_lifecycle: Option<Arc<crate::gone::edge::scope_lifecycle::ScopeLifecycle>>,
 ) -> Router {
     router_with_driver(engine, node_signer, user_seed_dir, routes, scope_lifecycle).0
 }
@@ -6461,10 +2828,10 @@ pub fn router(
 /// and a tick never key one room twice.
 pub fn router_with_driver(
     engine: Arc<Engine>,
-    node_signer: Arc<ciris_edge::identity::LocalSigner>,
+    node_signer: Arc<crate::gone::edge::identity::LocalSigner>,
     user_seed_dir: std::path::PathBuf,
-    routes: Option<Arc<ciris_edge::transport::reticulum::ReticulumTransport>>,
-    scope_lifecycle: Option<Arc<ciris_edge::scope_lifecycle::ScopeLifecycle>>,
+    routes: Option<Arc<crate::gone::edge::transport::reticulum::ReticulumTransport>>,
+    scope_lifecycle: Option<Arc<crate::gone::edge::scope_lifecycle::ScopeLifecycle>>,
 ) -> (Router, PairRoomDriver) {
     let state = ChatState {
         engine,
@@ -6511,14 +2878,6 @@ pub fn router_with_driver(
             "/v1/chat/{community_id}/messages/{attestation_id}/{action}",
             axum::routing::get(message_history).post(revise_message),
         )
-        // The room's moderation of one item — a message or a room file — by
-        // its attestation id (CC 4.5.5; `room_moderation`). `{action}` is
-        // `reveal` (the viewer's own consent to see what a moderator flagged),
-        // or `flag` / `clear` (a `moderate` holder's decision for the room).
-        .route(
-            "/v1/chat/{community_id}/items/{attestation_id}/{action}",
-            axum::routing::post(moderate_item),
-        )
         // CIRISServer#594 — N-member rooms and affiliations: the same state,
         // the same owner gate, the same signer.
         .merge(crate::communities::routes())
@@ -6526,820 +2885,13 @@ pub fn router_with_driver(
     (router, PairRoomDriver(state))
 }
 
-/// The body of `POST …/items/{id}/takedown`.
-#[derive(Debug, Default, Deserialize)]
-struct TakedownRequest {
-    /// Why, in the moderator's words (the notice's `claim_text`). Required.
-    #[serde(default)]
-    reason: Option<String>,
-    /// ISO 3166 code the room's standards are filed under; `ZZ` when absent.
-    #[serde(default)]
-    jurisdiction: Option<String>,
-}
 
-/// `takedown` on one item (CC 4.5.3, `community_standards`): **the room
-/// removes its bytes.** Every holder stops serving them at once, with no
-/// reveal, and deletes them when the 30-day window closes; the row stays. The
-/// notice is the moderator's own signature; persist admits it only from a
-/// `takedown` holder of the room (or the item's author). Other members' nodes
-/// apply it as it reaches them ([`crate::room_takedown::sweep`]).
-#[allow(clippy::too_many_arguments)] // the item, its room, its author and the asker, as found
-async fn takedown_decision(
-    st: &ChatState,
-    headers: &HeaderMap,
-    owner: &Owner,
-    community_id: &str,
-    attestation_id: &str,
-    author: &str,
-    content_sha: Option<&str>,
-    body: &[u8],
-    existing: Option<crate::room_takedown::TakedownView>,
-) -> Response {
-    use ciris_persist::federation::admission;
-    let req: TakedownRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        TakedownRequest::default()
-    } else {
-        match serde_json::from_slice(body) {
-            Ok(r) => r,
-            Err(e) => {
-                return refuse(
-                    StatusCode::BAD_REQUEST,
-                    "chat.malformed_body",
-                    format!("expected {{\"reason\", \"jurisdiction\"?}}: {e}"),
-                )
-            }
-        }
-    };
-    let Some(sha) = content_sha else {
-        return refuse(
-            StatusCode::CONFLICT,
-            "moderation.nothing_to_take_down",
-            "That item has no separate content to take down.",
-        );
-    };
-    if let Some(t) = existing.filter(|t| t.withheld) {
-        // Already down: nothing new to sign.
-        return (
-            StatusCode::OK,
-            Json(serde_json::json!({ "attestation_id": attestation_id, "takedown": t })),
-        )
-            .into_response();
-    }
-    let reason = req.reason.as_deref().map(str::trim).unwrap_or_default();
-    if reason.is_empty() {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "moderation.takedown_needs_reason",
-            "Say why you're taking this down, in your own words.",
-        );
-    }
-    let pen = match membership_pen(st, headers, owner).await {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    let signer = pen.local_signer();
-    let dir = st.engine.federation_directory();
-    let holds = match admission::is_named_moderator(
-        dir.as_ref(),
-        signer.key_id(),
-        community_id,
-        admission::DELEGATION_SCOPE_TAKEDOWN,
-    )
-    .await
-    {
-        Ok(h) => h,
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "chat.store_unavailable",
-                format!("is_named_moderator(takedown): {e}"),
-            )
-        }
-    };
-    if !holds && signer.key_id() != author {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            "moderation.not_a_moderator",
-            "Only someone who moderates this room can flag or clear what is in it.",
-        );
-    }
-    let jurisdiction = req
-        .jurisdiction
-        .as_deref()
-        .map(str::trim)
-        .filter(|j| !j.is_empty())
-        .unwrap_or(crate::room_takedown::DEFAULT_JURISDICTION);
-    let notice_id = match crate::room_takedown::take_down(
-        &st.engine,
-        signer,
-        community_id,
-        attestation_id,
-        author,
-        sha,
-        reason,
-        jurisdiction,
-    )
-    .await
-    {
-        Ok(id) => id,
-        Err(e) => {
-            return refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "moderation.takedown_failed",
-                format!("sign and apply the takedown: {e}"),
-            )
-        }
-    };
-    crate::compose::kick_replication("a room takedown");
-    let takedown = crate::room_takedown::view_of(
-        &st.engine,
-        &mut crate::room_takedown::NoticeCache::default(),
-        community_id,
-        author,
-        sha,
-    )
-    .await
-    .ok()
-    .flatten();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "attestation_id": attestation_id,
-            "notice_attestation_id": notice_id,
-            "takedown": takedown,
-        })),
-    )
-        .into_response()
-}
 
-/// The grounds CC 3.3 allows a `reconsideration:{grounds}` filing.
-const RECONSIDERATION_GROUNDS: [&str; 3] =
-    ["new_evidence", "procedural_error", "quorum_compromise"];
-/// The outcomes CC 3.3 allows a review holder's ruling.
-const RECONSIDERATION_OUTCOMES: [&str; 3] = ["upheld", "partial", "reversed"];
 
-/// The body of `POST …/items/{id}/reconsider` or `…/rule`.
-#[derive(Debug, Default, Deserialize)]
-struct AppealRequest {
-    #[serde(default)]
-    grounds: Option<String>,
-    #[serde(default)]
-    outcome: Option<String>,
-}
 
-/// `reconsider` / `rule` on one item's flag (CC 4.5.5): **the appeal.**
-///
-/// A filing (`reconsider {grounds}`) is the flagged item's author's — the
-/// subject of the flag — or a `review` holder's. A ruling (`rule {outcome}`)
-/// is a `review` holder's only. Both are `reconsideration:{grounds}` rows
-/// naming the FLAG row, signed by the person's own pen; persist admits them by
-/// the same rule, and [`crate::room_moderation::view_of`] folds them: a
-/// ruling `reversed` lifts the flag for everyone.
-#[allow(clippy::too_many_arguments)] // the item, its room, its author and the asker, as found
-#[allow(clippy::too_many_lines)] // the two acts' gates, in order, in one place
-async fn appeal_decision(
-    st: &ChatState,
-    headers: &HeaderMap,
-    owner: &Owner,
-    community_id: &str,
-    attestation_id: &str,
-    author: &str,
-    action: &str,
-    body: &[u8],
-    view: Option<crate::room_moderation::ModerationView>,
-    takedown: Option<crate::room_takedown::TakedownView>,
-) -> Response {
-    use ciris_persist::federation::admission;
-    let req: AppealRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        AppealRequest::default()
-    } else {
-        match serde_json::from_slice(body) {
-            Ok(r) => r,
-            Err(e) => {
-                return refuse(
-                    StatusCode::BAD_REQUEST,
-                    "chat.malformed_body",
-                    format!("expected {{\"grounds\"}} or {{\"outcome\"}}: {e}"),
-                )
-            }
-        }
-    };
-    // WHAT is appealed: a takedown of the item's bytes when there is one
-    // (its notice row, at `community` scope naming the room — where persist's
-    // reversal looks), else the room's flag (its flag row, as the flag is
-    // placed). `live`: still in force, so a filing is open to it.
-    let (target_id, live, filing, scope) =
-        match (&takedown, view.as_ref()) {
-            (Some(t), _) => (
-                t.notice_attestation_id.clone(),
-                t.appeal != Some(crate::room_takedown::Appeal::Reversed),
-                t.appeal_attestation_id.clone(),
-                cohort_scope::COMMUNITY,
-            ),
-            (None, Some(v)) => (
-                v.flag_attestation_id.clone(),
-                v.flag.is_some(),
-                v.reconsideration_attestation_id.clone(),
-                // FEDERATION, as the flag it answers (AV-84).
-                cohort_scope::FEDERATION,
-            ),
-            (None, None) => return refuse(
-                StatusCode::CONFLICT,
-                "moderation.nothing_to_appeal",
-                "No moderator of this room has flagged that item, so there is nothing to appeal.",
-            ),
-        };
-    let pen = match membership_pen(st, headers, owner).await {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    let signer = pen.local_signer();
-    let dir = st.engine.federation_directory();
-    let reviewer = match admission::is_named_moderator(
-        dir.as_ref(),
-        signer.key_id(),
-        community_id,
-        admission::DELEGATION_SCOPE_REVIEW,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "chat.store_unavailable",
-                format!("is_named_moderator(review): {e}"),
-            )
-        }
-    };
-    let (grounds, outcome) = if action == "reconsider" {
-        if !live {
-            return refuse(
-                StatusCode::CONFLICT,
-                "moderation.nothing_to_appeal",
-                "No moderator of this room has flagged that item, so there is nothing to appeal.",
-            );
-        }
-        if signer.key_id() != author && !reviewer {
-            return refuse(
-                StatusCode::FORBIDDEN,
-                "moderation.no_standing",
-                "Only the person whose item was flagged, or a reviewer of this room, can appeal it.",
-            );
-        }
-        let grounds = req.grounds.as_deref().map(str::trim).unwrap_or_default();
-        if !RECONSIDERATION_GROUNDS.contains(&grounds) {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "moderation.unknown_grounds",
-                "An appeal gives one of three grounds: there is new evidence, the process wasn't followed, or the people who decided weren't free to decide fairly.",
-            );
-        }
-        (grounds.to_owned(), None)
-    } else {
-        if !reviewer {
-            return refuse(
-                StatusCode::FORBIDDEN,
-                "moderation.not_a_reviewer",
-                "Only someone who reviews this room's moderation can rule on an appeal.",
-            );
-        }
-        let outcome = req.outcome.as_deref().map(str::trim).unwrap_or_default();
-        if !RECONSIDERATION_OUTCOMES.contains(&outcome) {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "moderation.unknown_outcome",
-                "A ruling says the flag stays, that the appeal is right in part, or that the flag is lifted.",
-            );
-        }
-        // A ruling answers a filing, under the filing's grounds.
-        let Some(filing_id) = filing.as_deref() else {
-            return refuse(
-                StatusCode::CONFLICT,
-                "moderation.nothing_to_rule",
-                "Nobody has appealed that item's flag, so there is nothing to rule on.",
-            );
-        };
-        let grounds = match dir.get_attestation(filing_id).await {
-            Ok(Some(row)) => row
-                .attestation_envelope
-                .get(ciris_persist::federation::envelope::paths::DIMENSION)
-                .and_then(serde_json::Value::as_str)
-                .and_then(|d| d.strip_prefix(admission::RECONSIDERATION_DIMENSION_PREFIX))
-                .and_then(|t| t.split(':').next())
-                .filter(|g| RECONSIDERATION_GROUNDS.contains(g))
-                .unwrap_or("new_evidence")
-                .to_owned(),
-            Ok(None) => "new_evidence".to_owned(),
-            Err(e) => {
-                return refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "chat.store_unavailable",
-                    format!("read the appeal {filing_id}: {e}"),
-                )
-            }
-        };
-        (grounds, Some(outcome.to_owned()))
-    };
-    let mut envelope = serde_json::json!({
-        (ciris_persist::federation::envelope::paths::DIMENSION):
-            format!("{}{grounds}:v1", admission::RECONSIDERATION_DIMENSION_PREFIX),
-        "community_id": community_id,
-        (ciris_persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID): target_id,
-    });
-    if let Some(o) = &outcome {
-        envelope[admission::RECONSIDERATION_OUTCOME_MEMBER] = serde_json::json!(o);
-    }
-    let spec = crate::attest::Spec::new(attestation_type::SCORES, scope, envelope);
-    // A flag's appeal is about the flagged author, as the flag is. A
-    // takedown's sits in the room at `community` scope, where a row naming a
-    // party other than its producer is refused (AV-84): it is about its signer.
-    let spec = if scope == cohort_scope::COMMUNITY {
-        spec.about(signer.key_id())
-    } else {
-        spec.about_all(author, &[author.to_owned()])
-    };
-    let appeal_id = match crate::attest::emit(
-        &st.engine,
-        crate::attest::KeySigner::Local(signer),
-        spec,
-    )
-    .await
-    {
-        Ok(id) => id,
-        Err(e) => {
-            return refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "moderation.appeal_failed",
-                format!("sign and record the appeal: {e:#}"),
-            )
-        }
-    };
-    tracing::info!(
-        room = community_id,
-        item = attestation_id,
-        action,
-        grounds,
-        outcome = outcome.as_deref().unwrap_or(""),
-        of_takedown = takedown.is_some(),
-        "moderation: an appeal recorded"
-    );
-    let takedown = match &takedown {
-        Some(t) => {
-            let sha = st
-                .engine
-                .federation_directory()
-                .get_attestation(&t.notice_attestation_id)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|r| {
-                    r.attestation_envelope
-                        .get("content_sha256")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                });
-            match sha {
-                Some(sha) => crate::room_takedown::view_of(
-                    &st.engine,
-                    &mut crate::room_takedown::NoticeCache::default(),
-                    community_id,
-                    author,
-                    &sha,
-                )
-                .await
-                .ok()
-                .flatten(),
-                None => None,
-            }
-        }
-        None => None,
-    };
-    let view = crate::room_moderation::view_of(
-        &st.engine,
-        &mut crate::room_moderation::DutyCache::default(),
-        community_id,
-        attestation_id,
-        author,
-        &owner.key_id,
-    )
-    .await
-    .ok()
-    .flatten();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "attestation_id": attestation_id,
-            "appeal_attestation_id": appeal_id,
-            "moderation": view,
-            "takedown": takedown,
-        })),
-    )
-        .into_response()
-}
 
-/// `flag` / `clear` on one item, once [`moderate_item`] found it in the room
-/// and read its moderation as it stands (`view`).
-#[allow(clippy::too_many_arguments)] // the item, its room, its author and the asker, as found
-async fn moderator_decision(
-    st: &ChatState,
-    headers: &HeaderMap,
-    owner: &Owner,
-    community_id: &str,
-    attestation_id: &str,
-    author: &str,
-    action: &str,
-    body: &[u8],
-    view: Option<crate::room_moderation::ModerationView>,
-) -> Response {
-    use crate::safety::infohazard::ContentFlag;
-    let req: FlagItemRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        FlagItemRequest::default()
-    } else {
-        match serde_json::from_slice(body) {
-            Ok(r) => r,
-            Err(e) => {
-                return refuse(
-                    StatusCode::BAD_REQUEST,
-                    "chat.malformed_body",
-                    format!("expected {{\"class\"?: \"reported\"|\"infohazard\"}}: {e}"),
-                )
-            }
-        }
-    };
-    let pen = match membership_pen(st, headers, owner).await {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    let signer = pen.local_signer();
-    // THE DUTY, as the read side will judge the row: the attester must hold
-    // `moderate` in this room.
-    let dir = st.engine.federation_directory();
-    match ciris_persist::federation::admission::is_named_moderator(
-        dir.as_ref(),
-        signer.key_id(),
-        community_id,
-        ciris_persist::federation::admission::DELEGATION_SCOPE_MODERATE,
-    )
-    .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
-            return refuse(
-                StatusCode::FORBIDDEN,
-                "moderation.not_a_moderator",
-                "Only someone who moderates this room can flag or clear what is in it.",
-            )
-        }
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "chat.store_unavailable",
-                format!("is_named_moderator: {e}"),
-            )
-        }
-    }
-    let live = view.as_ref().and_then(|v| v.flag);
-    let (class, target, withdrawn) = if action == "flag" {
-        let class = match req.class.as_deref().map(str::trim) {
-            None | Some("") => ContentFlag::Reported,
-            Some(t) => match ContentFlag::from_token(t) {
-                Some(c) => c,
-                None => return refuse(
-                    StatusCode::BAD_REQUEST,
-                    "moderation.unknown_class",
-                    "An item is flagged as reported or as potentially harmful, and nothing else.",
-                ),
-            },
-        };
-        if live == Some(class.as_str()) {
-            // Already flagged so: nothing new to sign.
-            return (
-                StatusCode::OK,
-                Json(serde_json::json!({ "attestation_id": attestation_id, "moderation": view })),
-            )
-                .into_response();
-        }
-        (class, attestation_id.to_owned(), false)
-    } else {
-        let Some(c) = live.and_then(ContentFlag::from_token) else {
-            return refuse(
-                StatusCode::CONFLICT,
-                "moderation.nothing_to_clear",
-                "No moderator of this room has flagged that item, so there is nothing to clear.",
-            );
-        };
-        // Clear what the flag names: an earlier version of a message, if that
-        // is where it sits.
-        let target = view.as_ref().map_or_else(
-            || attestation_id.to_owned(),
-            |v| v.item_attestation_id.clone(),
-        );
-        (c, target, true)
-    };
-    let mut envelope = serde_json::json!({
-        (ciris_persist::federation::envelope::paths::DIMENSION): format!("content_class:{}:v1", class.as_str()),
-        "content_class": class.as_str(),
-        "community_id": community_id,
-        (ciris_persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID): target,
-    });
-    if withdrawn {
-        envelope["withdrawn"] = serde_json::Value::Bool(true);
-    }
-    let spec = crate::attest::Spec::new(
-        attestation_type::SCORES,
-        // FEDERATION, not COMMUNITY: persist's community door refuses a row
-        // naming a party other than its producer (AV-84). The read side finds
-        // the room by `community_id`, not by the tier.
-        cohort_scope::FEDERATION,
-        envelope,
-    )
-    .about_all(author, &[author.to_owned()]);
-    let decision_id = match crate::attest::emit(
-        &st.engine,
-        crate::attest::KeySigner::Local(signer),
-        spec,
-    )
-    .await
-    {
-        Ok(id) => id,
-        Err(e) => {
-            return refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "moderation.flag_failed",
-                format!("sign and record the moderator's decision: {e:#}"),
-            )
-        }
-    };
-    tracing::info!(
-        room = community_id,
-        item = attestation_id,
-        action,
-        class = class.as_str(),
-        "moderation: a moderator's decision recorded"
-    );
-    let view = crate::room_moderation::view_of(
-        &st.engine,
-        &mut crate::room_moderation::DutyCache::default(),
-        community_id,
-        attestation_id,
-        author,
-        &owner.key_id,
-    )
-    .await
-    .ok()
-    .flatten();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "attestation_id": attestation_id,
-            "decision_attestation_id": decision_id,
-            "moderation": view,
-        })),
-    )
-        .into_response()
-}
 
-/// The body of `POST …/items/{id}/flag`: which class. Optional; `reported`
-/// when absent. `clear` takes no body (it clears the live flag's class).
-#[derive(Debug, Default, Deserialize)]
-struct FlagItemRequest {
-    #[serde(default)]
-    class: Option<String>,
-}
 
-/// `POST /v1/chat/{room}/items/{id}/{reveal|flag|clear}`.
-///
-/// **`reveal`: the viewer chooses to see what a moderator withheld.** `{id}`
-/// is the flagged item — a message or a room file; a message's
-/// `moderation.item_attestation_id` names it when the flag sits on an earlier
-/// version. The consent is the viewer's own signed act, kept on their devices
-/// ([`crate::room_moderation::reveal`]), so a delegate cannot give it for them.
-///
-/// **`flag` / `clear`: a moderator's decision for the room** (CC 4.5.5). The
-/// `content_class:{class}` row is signed by the person's own pen — never the
-/// node's — because the read side believes a flag only when its attester
-/// `is_named_moderator(attester, room, moderate)`. The same predicate is
-/// checked here first, so a non-holder is refused rather than writing a row
-/// every reader would ignore. A flag withholds the body or bytes from every
-/// member until they reveal it; `clear` lifts it and keeps the history.
-///
-/// Every action answers the item's moderation as it now stands.
-async fn moderate_item(
-    State(st): State<ChatState>,
-    headers: HeaderMap,
-    Path((community_id, attestation_id, action)): Path<(String, String, String)>,
-    body: axum::body::Bytes,
-) -> Response {
-    if !matches!(
-        action.as_str(),
-        "reveal" | "flag" | "clear" | "reconsider" | "rule" | "takedown"
-    ) {
-        return refuse(
-            StatusCode::NOT_FOUND,
-            "moderation.unknown_action",
-            "an item in a room is revealed with reveal",
-        );
-    }
-    let owner = match require_owner(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    // A delegate session acts for nobody here: revealing is the viewer's own
-    // consent, and a moderator's decision is the moderator's own signature.
-    let delegate_refused = if action == "reveal" {
-        require_verb(
-            &owner,
-            crate::auth::gate::CapabilityVerb::ChatAuthor,
-            "moderation.delegate_may_not_reveal",
-        )
-    } else {
-        require_verb(
-            &owner,
-            crate::auth::gate::CapabilityVerb::ChatAuthor,
-            "moderation.delegate_may_not_moderate",
-        )
-    };
-    if let Some(resp) = delegate_refused {
-        return resp;
-    }
-    if let Err(r) = require_member(&st, &owner, &community_id).await {
-        return r;
-    }
-    // THE ITEM, from this room: a message (`ChatMessage::from_row` reads its
-    // room) or a file (`files::belongs_to`). Its author is whom the room's
-    // moderation rows are about.
-    let room = ciris_edge::scope_room::ScopeRoom::community(&community_id);
-    let (author, content_sha) = match st
-        .engine
-        .federation_directory()
-        .get_attestation(&attestation_id)
-        .await
-    {
-        Ok(Some(row))
-            if ciris_edge::chat::ChatMessage::from_row(&row, &community_id).is_some()
-                || ciris_edge::files::belongs_to(&room, &row).is_some() =>
-        {
-            let sha = crate::room_takedown::content_sha_of(&row, &community_id);
-            (row.attesting_key_id, sha)
-        }
-        Ok(_) => {
-            return refuse(
-                StatusCode::NOT_FOUND,
-                "moderation.item_not_in_room",
-                "that is not a message or a file in this room",
-            )
-        }
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "chat.store_unavailable",
-                format!("read {attestation_id}: {e}"),
-            )
-        }
-    };
-    let mut duties = crate::room_moderation::DutyCache::default();
-    let view = match crate::room_moderation::view_of(
-        &st.engine,
-        &mut duties,
-        &community_id,
-        &attestation_id,
-        &author,
-        &owner.key_id,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "chat.store_unavailable",
-                format!("read the room's moderation of {attestation_id}: {e}"),
-            )
-        }
-    };
-    // What the room did to the item's BYTES, if anything (CC 4.5.3).
-    let takedown = match &content_sha {
-        Some(sha) => match crate::room_takedown::view_of(
-            &st.engine,
-            &mut crate::room_takedown::NoticeCache::default(),
-            &community_id,
-            &author,
-            sha,
-        )
-        .await
-        {
-            Ok(t) => t,
-            Err(e) => {
-                return refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "chat.store_unavailable",
-                    format!("read the room's takedowns of {attestation_id}: {e}"),
-                )
-            }
-        },
-        None => None,
-    };
-    if action == "takedown" {
-        return takedown_decision(
-            &st,
-            &headers,
-            &owner,
-            &community_id,
-            &attestation_id,
-            &author,
-            content_sha.as_deref(),
-            &body,
-            takedown,
-        )
-        .await;
-    }
-    if matches!(action.as_str(), "reconsider" | "rule") {
-        return appeal_decision(
-            &st,
-            &headers,
-            &owner,
-            &community_id,
-            &attestation_id,
-            &author,
-            &action,
-            &body,
-            view,
-            takedown,
-        )
-        .await;
-    }
-    if action != "reveal" {
-        return moderator_decision(
-            &st,
-            &headers,
-            &owner,
-            &community_id,
-            &attestation_id,
-            &author,
-            &action,
-            &body,
-            view,
-        )
-        .await;
-    }
-    let class = match view.as_ref().and_then(|v| v.flag) {
-        Some(c) => c,
-        None => {
-            return refuse(
-                StatusCode::CONFLICT,
-                "moderation.not_flagged",
-                "no moderator of this room has flagged that item — there is nothing to reveal",
-            )
-        }
-    };
-    if view.as_ref().is_some_and(|v| v.revealed) {
-        return (
-            StatusCode::OK,
-            Json(serde_json::json!({ "attestation_id": attestation_id, "moderation": view })),
-        )
-            .into_response();
-    }
-    let pen = match membership_pen(&st, &headers, &owner).await {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    let flag = crate::safety::infohazard::ContentFlag::from_token(class)
-        .unwrap_or(crate::safety::infohazard::ContentFlag::Reported);
-    let consent_attestation_id =
-        match crate::room_moderation::reveal(&st.engine, pen.local_signer(), &attestation_id, flag)
-            .await
-        {
-            Ok(id) => id,
-            Err(e) => {
-                return refuse(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "moderation.reveal_failed",
-                    format!("record the consent to view: {e}"),
-                )
-            }
-        };
-    let view = crate::room_moderation::view_of(
-        &st.engine,
-        &mut duties,
-        &community_id,
-        &attestation_id,
-        &author,
-        &owner.key_id,
-    )
-    .await
-    .ok()
-    .flatten();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "attestation_id": attestation_id,
-            "consent_attestation_id": consent_attestation_id,
-            "moderation": view,
-        })),
-    )
-        .into_response()
-}
 
 #[cfg(test)]
 mod tests {
@@ -7379,8 +2931,8 @@ mod tests {
 
     // ─── CIRISServer#602 — re-proposals are carried, reasons are tokens ─────
 
-    fn edge_signer(key_id: &str, seed: u8) -> ciris_edge::identity::LocalSigner {
-        ciris_edge::identity::LocalSigner::new(
+    fn edge_signer(key_id: &str, seed: u8) -> crate::gone::edge::identity::LocalSigner {
+        crate::gone::edge::identity::LocalSigner::new(
             key_id,
             Arc::new(
                 ciris_keyring::Ed25519SoftwareSigner::from_bytes(&[seed; 32], key_id)
@@ -7396,9 +2948,9 @@ mod tests {
         )
     }
 
-    fn mls_store(tag: &str) -> ciris_edge::mls::ScopeStateProvider {
-        ciris_edge::mls::ScopeStateProvider::new(Arc::new(
-            ciris_persist::encrypted_kv::XChaChaKvStore::open_in_memory(tag.as_bytes())
+    fn mls_store(tag: &str) -> crate::gone::edge::mls::ScopeStateProvider {
+        crate::gone::edge::mls::ScopeStateProvider::new(Arc::new(
+            crate::gone::persist::encrypted_kv::XChaChaKvStore::open_in_memory(tag.as_bytes())
                 .expect("in-memory MLS store"),
         ))
     }
@@ -7410,13 +2962,13 @@ mod tests {
     async fn lost_contest(
         room: &str,
     ) -> (
-        ciris_edge::mls::CohortGroup,
-        ciris_edge::mls::CohortGroup,
-        ciris_edge::mls::CohortCommit,
-        Vec<ciris_edge::mls::CohortCommit>,
+        crate::gone::edge::mls::CohortGroup,
+        crate::gone::edge::mls::CohortGroup,
+        crate::gone::edge::mls::CohortCommit,
+        Vec<crate::gone::edge::mls::CohortCommit>,
     ) {
-        use ciris_edge::mls::cohort_group::mint_cohort_key_material;
-        use ciris_edge::mls::{ClaimedApplyOutcome, CohortGroup};
+        use crate::gone::edge::mls::cohort_group::mint_cohort_key_material;
+        use crate::gone::edge::mls::{ClaimedApplyOutcome, CohortGroup};
         let t0 = chrono::Utc::now();
         let a = CohortGroup::create(mls_store("a"), room, "node-a", 16)
             .await
@@ -7455,7 +3007,7 @@ mod tests {
     /// contests — and a peer that applies it converges with this node.
     #[tokio::test]
     async fn a_reproposal_is_carried_as_a_commit_row_the_winner_can_apply() {
-        use ciris_edge::mls::{ClaimedApplyOutcome, CommitClaim};
+        use crate::gone::edge::mls::{ClaimedApplyOutcome, CommitClaim};
         let room = "room-602-carried";
         let (a, b, cb_lost, reproposed) = lost_contest(room).await;
         assert_eq!(reproposed.len(), 1, "B's rotate is re-proposed, not lost");
@@ -7561,7 +3113,7 @@ mod tests {
     /// [`UNOPENED_REASONS`]. The drive-shared four are the drive's words.
     #[test]
     fn every_unopened_arm_is_a_documented_token_not_a_sentence() {
-        use ciris_edge::chat::UnopenedReason as R;
+        use crate::gone::edge::chat::UnopenedReason as R;
         let d = || "the substrate's sentence: with a colon".to_owned();
         let arms = [
             R::NotFetched { detail: d() },
@@ -7737,145 +3289,11 @@ fn driver_says(key: &str, line: String, warn: bool) {
 /// roster that differs from the group's members (someone to add, someone to
 /// remove). One roster read; a quiet room does no MLS work and no further read.
 async fn room_has_pending_member(st: &ChatState, room: &str) -> bool {
-    let Ok(roster) = st
-        .engine
-        .federation_directory()
-        .active_community_members(room)
-        .await
-    else {
-        return false;
-    };
-    let group = match st.rooms.lock().await.get(room) {
-        Some(RoomState::Keyed(group)) => Arc::clone(group),
-        _ => return true,
-    };
-    let in_group: std::collections::BTreeSet<String> =
-        group.member_key_ids().await.into_iter().collect();
-    let named: std::collections::BTreeSet<String> = roster.into_iter().map(|m| m.key_id).collect();
-    in_group != named
+    todo!("0.6 rev1: room_has_pending_member used a substrate API that is gone ([E0599] no method named member_key_ids found for struct Arc<mls::CohortGroup> in the current scope: method not found in Arc<mls::CohortGroup)")
 }
 
 async fn drive_pair_rooms(st: &ChatState) -> Vec<(String, String)> {
-    let node = match crate::family_api::this_node_key(&st.engine).await {
-        Ok(n) => n,
-        Err(e) => {
-            driver_says("no node key", e, true);
-            return Vec::new();
-        }
-    };
-    let pen = match crate::owner_signer_capsule::for_owned_node_in(
-        &st.engine,
-        &node,
-        st.user_seed_dir.clone(),
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            driver_says(
-                "the owner's pen cannot be opened, so no pair room is advanced",
-                format!("node={node}: {e:?}"),
-                true,
-            );
-            return Vec::new();
-        }
-    };
-    let me = pen.key_id().to_owned();
-    // Edge's direct-contact set is in memory: name every contact on file once
-    // per process, so a restart does not leave consented contacts relayed.
-    {
-        static SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            // Mutual contacts only — direct after acceptance.
-            if let (Ok((contacts, _)), Ok(inbound)) = (
-                contact_persons(&st.engine, &me, &node).await,
-                inbound_chat_grants(&st.engine, &me, &node).await,
-            ) {
-                for person in contacts {
-                    if inbound.iter().any(|(k, _)| *k == person) {
-                        direct_contact(st, &person, &[], true, "boot").await;
-                    }
-                }
-            }
-        }
-    }
-    let dir = st.engine.federation_directory();
-    // 1. The joiner's acceptance of a requested room's invitation.
-    let _ = crate::pair_intents::advance(&*dir, &st.user_seed_dir, &me, pen.edge_signer()).await;
-    // 2. Every pair room this person is in: the record's members, plus the
-    //    rooms a widening seated them in (a joiner is seated by a widening —
-    //    the record never grows, persist Q2). Both from ONE member-indexed
-    //    read (`list_communities_for_member` covers the widenings by member,
-    //    V151), not a walk of every widening every tick.
-    let rooms: std::collections::BTreeSet<String> = dir
-        .list_communities_for_member(&me)
-        .await
-        .map(|v| v.into_iter().map(|c| c.community_key_id).collect())
-        .unwrap_or_default();
-    let widener =
-        ciris_edge::membership::MembershipWidener::new(vec![Arc::clone(pen.edge_signer())]);
-    let mut out = Vec::new();
-    let (pairs, groups): (Vec<String>, Vec<String>) = rooms
-        .into_iter()
-        .partition(|r| r.starts_with(PAIR_COMMUNITY_PREFIX));
-    // N-member rooms: the creator adds a member whose KeyPackage arrived, and a
-    // member joins from its Welcome, on a touch. Without this retry a KeyPackage
-    // that lands after the creator's last touch is never added, so the joiner
-    // never installs the room's address and opens nothing sent after it joined.
-    for room in groups {
-        if !room_has_pending_member(st, &room).await {
-            continue;
-        }
-        match room_key_room(st, &room, &me, Some(pen.edge_signer())).await {
-            Ok(state) => out.push((room, format!("{state:?}"))),
-            Err(e) => {
-                tracing::debug!(room = %room, error = %e, "room driver: handshake not advanced");
-                out.push((room, format!("error: {e}")));
-            }
-        }
-    }
-    for room in pairs {
-        let Ok(Some(record)) = dir.lookup_community(&room).await else {
-            continue;
-        };
-        let Ok(roster) = active_roster(&*dir, &record).await else {
-            continue;
-        };
-        let keys: std::collections::HashSet<String> =
-            roster.iter().map(|m| m.key_id.clone()).collect();
-        if !keys.contains(&me) {
-            continue;
-        }
-        // 3. The creator's widening on a held acceptance.
-        if keys.len() < 2 {
-            if let Ok(invites) = crate::membership_invites::group_invites(
-                &*dir,
-                ciris_edge::membership::GroupScope::Community,
-                &room,
-                &keys,
-            )
-            .await
-            {
-                let _ =
-                    crate::membership_invites::widen_held_acceptances(&*dir, &invites, &widener)
-                        .await;
-            }
-            continue;
-        }
-        // 4. The MLS handshake, as a read with the person's pen drives it.
-        let Some(peer) = keys.iter().find(|k| **k != me).cloned() else {
-            continue;
-        };
-        match room_key(st, &me, &peer, Some(pen.edge_signer())).await {
-            Ok(state) => out.push((room, format!("{state:?}"))),
-            Err(e) => {
-                tracing::debug!(room = %room, error = %e, "pair-room driver: handshake not advanced");
-                out.push((room, format!("error: {e}")));
-            }
-        }
-    }
-    driver_says("pass", format!("person={me} seated rooms: {out:?}"), false);
-    out
+    todo!("0.6 rev1: drive_pair_rooms used a substrate API that is gone ([E0599] no associated function or constant named new found for struct MembershipWidener in the current scope: associated function or constan)")
 }
 
 /// **Pending v3 contacts (#777).** `POST /v1/contacts` with a code whose key
@@ -7995,20 +3413,8 @@ pub(crate) mod pending_contacts {
         owner: &Owner,
         key_id: &str,
     ) -> (Vec<String>, Vec<String>) {
-        let Some(runtime) = crate::compose::held_replication_runtime() else {
-            return (Vec::new(), Vec::new());
-        };
-        let own = crate::receive_axis::own_keys(&owner.node_key_id);
-        let peers = crate::receive_axis::peers_to_ask(&st.engine, &own).await;
-        let mut failed = Vec::new();
-        for peer in &peers {
-            if let Err(e) = runtime.pull_subject_testimony(peer, key_id).await {
-                tracing::debug!(peer = %peer, key_id, error = %format!("{e:#}"), "contacts: person-records Pull not sent to this peer");
-                failed.push(format!("{peer}: {e:#}"));
-            }
-        }
-        (peers, failed)
-    }
+    todo!("0.6 rev1: pull_person_records used a substrate API that is gone ([E0433] cannot find receive_axis in crate: could not find receive_axis in the crate root)")
+}
 
     /// Hold `pasted` for the owner until `key_id`'s record arrives. Idempotent
     /// per (owner, code): a second paste changes nothing — the clock keeps the
@@ -8191,14 +3597,8 @@ pub(crate) mod pending_contacts {
     /// Re-queue the Key Pull for `key_id` in edge's recovery queue. `false`
     /// when there is no replication runtime or edge refused the name.
     async fn request_key_body(st: &ChatState, key_id: &str) -> bool {
-        let Some(runtime) = crate::compose::held_replication_runtime() else {
-            return false;
-        };
-        let directory = st.engine.federation_directory();
-        let lens = ciris_edge::contact::PersistLens::new(directory.as_ref())
-            .with_replication(runtime.bridge());
-        ciris_edge::contact::DirectoryLens::request_key_body(&lens, key_id).await
-    }
+    todo!("0.6 rev1: request_key_body used a substrate API that is gone ([E0599] no associated function or constant named new found for struct PersistLens in the current scope: associated function or constant not )")
+}
 
     /// How long one direct Key Pull waits for its reply. A pass repeats the ask, and
     /// one already in flight answers the repeat.
@@ -8220,49 +3620,8 @@ pub(crate) mod pending_contacts {
         owner: &Owner,
         key_id: &str,
     ) -> (Vec<String>, Vec<String>) {
-        use ciris_edge::replication::coordinator::PullDispatched;
-        use ciris_edge::replication::protocol::EnvelopeKind;
-        let Some(runtime) = crate::compose::held_replication_runtime() else {
-            return (Vec::new(), Vec::new());
-        };
-        let own = crate::receive_axis::own_keys(&owner.node_key_id);
-        let peers = crate::receive_axis::peers_to_ask(&st.engine, &own).await;
-        let mut failed = Vec::new();
-        for peer in &peers {
-            let sent = match runtime
-                .register_initiator_peer(peer.as_str(), EnvelopeKind::Key)
-                .await
-            {
-                Err(e) => Err(format!("{e:#}")),
-                Ok(()) => match runtime
-                    .registry()
-                    .get_initiator(peer, EnvelopeKind::Key)
-                    .await
-                {
-                    None => Err("Key initiator absent after register".to_owned()),
-                    // An exchange of its own, not `start_pull`: that takes the live
-                    // round's id, so on a node running back-to-back Key rounds a
-                    // reply slower than what's left of the round is dropped. Cost
-                    // most of two minutes per contact on cross-NAT runs.
-                    Some(coord) => {
-                        match coord.pull_exchange(key_id, KEY_PULL_REPLY_TIMEOUT).await {
-                            Err(e) => Err(format!("{e:#}")),
-                            // Nothing left: saying so keeps it in `direct_pull_failed`.
-                            Ok(PullDispatched::Throttled { retry_after_secs }) => {
-                                Err(format!("peer throttled Pulls for {retry_after_secs} s"))
-                            }
-                            Ok(_) => Ok(()),
-                        }
-                    }
-                },
-            };
-            if let Err(e) = sent {
-                tracing::debug!(peer = %peer, key_id, error = %e, "contacts: direct Key Pull not sent to this peer");
-                failed.push(format!("{peer}: {e}"));
-            }
-        }
-        (peers, failed)
-    }
+    todo!("0.6 rev1: pull_key_from_peers used a substrate API that is gone ([E0433] cannot find receive_axis in crate: could not find receive_axis in the crate root)")
+}
 
     /// The STALLED report: every fact this node holds about why a pasted
     /// person's key has not arrived, and where the rest of the evidence is.
@@ -8274,45 +3633,8 @@ pub(crate) mod pending_contacts {
         requeued: bool,
         (pulled_from, pull_failed): &(Vec<String>, Vec<String>),
     ) {
-        let runtime = crate::compose::held_replication_runtime();
-        let queued = runtime
-            .as_ref()
-            .map(|r| r.bridge().tracked_missing_signers());
-        let no_route: Vec<String> = runtime
-            .as_ref()
-            .map(|r| {
-                r.no_route_backoff()
-                    .into_iter()
-                    .map(|e| format!("{}({} failed probes)", e.peer_key_id, e.failed_probes))
-                    .collect()
-            })
-            .unwrap_or_default();
-        tracing::warn!(
-            owner = %owner.key_id,
-            key_id,
-            waited_secs = waited.as_secs(),
-            asked,
-            requeued,
-            replication_runtime = runtime.is_some(),
-            edge_recovery_queue = ?queued,
-            peers_with_no_route = ?no_route,
-            direct_pull_peers = ?pulled_from,
-            direct_pull_failed = ?pull_failed,
-            "contacts: KEY FETCH STALLED — a pasted person's key has not arrived. Every pass \
-             this node sends each consent peer a direct Key Pull for it (direct_pull_peers) \
-             and queues it in edge's recovery queue; a peer answers only if it holds the key \
-             AND shares a trust root with this node. Where to look: (1) requeued=false, \
-             replication_runtime=false or direct_pull_peers=[] → this node cannot ask at all; \
-             (2) peers_with_no_route lists peers the Pull cannot reach, direct_pull_failed \
-             the sends that did not go out; (3) here, a `subject_pull_exchange` span ending `subject Pull exchange ended short` \
-             means the ask left and no answer landed in time; `subject Pull held back` means \
-             the peer throttled it; \
-             (4) on the answering peer, `identifier lookup \
-             refused: no mutual trust root` (DEBUG) or `identifier lookup RATE LIMITED` means \
-             it declined; (5) on the peer, does it hold the key at all — `federation_keys` \
-             row for this key_id"
-        );
-    }
+    todo!("0.6 rev1: report_stall used a substrate API that is gone ([E0599] no method named bridge found for reference &Arc<ReplicationRuntime> in the current scope: method not found in &Arc<ReplicationRuntim)")
+}
 
     /// Track an added contact until their person resolves to a node here, and
     /// ask for their records now. A no-op when they already resolve.
@@ -8356,169 +3678,8 @@ pub(crate) mod pending_contacts {
     /// One pass over the unresolved contacts: drop the resolved and expired,
     /// re-ask for the rest, and say so out loud when one stalls.
     async fn resolve_pass() {
-        type ResolveDue = (Key, ChatState, Owner, Vec<String>, Instant);
-        let due: Vec<ResolveDue> = {
-            let t = unresolved().lock().expect("unresolved contacts lock");
-            t.iter()
-                .map(|(k, u)| {
-                    (
-                        k.clone(),
-                        u.st.clone(),
-                        u.owner.clone(),
-                        u.code_nodes.clone(),
-                        u.since,
-                    )
-                })
-                .collect()
-        };
-        for (k, st, owner, code_nodes, since) in due {
-            let key_id = &k.1;
-            if since.elapsed() > PENDING_TTL {
-                unresolved().lock().expect("lock").remove(&k);
-                tracing::info!(owner = %owner.key_id, key_id, "contacts: stopped asking for an unresolved contact's owner-binding after the pending TTL");
-                continue;
-            }
-            let nodes = nodes_of(&st, key_id).await;
-            if !nodes.is_empty() {
-                let asked = unresolved()
-                    .lock()
-                    .expect("lock")
-                    .remove(&k)
-                    .map_or(0, |u| u.asked);
-                tracing::info!(owner = %owner.key_id, key_id, nodes = %nodes.join(", "), waited_secs = since.elapsed().as_secs(), asked, "contacts: contact RESOLVED — their owner-binding arrived; the directed grant can now reach their node(s)");
-                // The node is not our peer yet and we hold no route to it: ask
-                // the peers we have for its key, occurrence and transport
-                // destination (public subject planes), so the grant can travel.
-                // RE-AIM THE GRANT AT THE NODE. A contact added before their
-                // owner-binding landed got the person-subject grant (#472's
-                // recorded intent): edge withholds that row from the node it
-                // must reach — "the recipient is not in the row's audience" —
-                // every round, and the request never arrives (cross-NAT run
-                // 41170418825, 2026-10-31: 180 s, home never saw it). Now that
-                // the node is known, ensure the grant names it.
-                match crate::peer::ensure_contact_consent_covers(
-                    &st.engine,
-                    &owner.node_key_id,
-                    key_id,
-                    &crate::peer::contact_attestation_prefixes(),
-                )
-                .await
-                {
-                    Ok((grant, subjects)) => {
-                        crate::contact_trace::contact(
-                            &st.engine,
-                            "re-aimed",
-                            &owner.key_id,
-                            key_id,
-                            Some(&grant.attestation_id),
-                            None,
-                            &subjects,
-                        )
-                        .await
-                    }
-                    Err(e) => {
-                        tracing::warn!(owner = %owner.key_id, key_id, error = %format!("{e:#}"), "contacts: the resolved contact's grant could not be re-aimed at their node")
-                    }
-                }
-                for node in &nodes {
-                    let _ = pull_person_records(&st, &owner, node).await;
-                }
-                crate::replication_reconcile::nudge("contact resolved to a node");
-                crate::compose::kick_replication("contact resolved to a node");
-                continue;
-            }
-            let code_nodes = if code_nodes.is_empty() {
-                nodes_from_canonical(&k, &st, since).await
-            } else {
-                code_nodes
-            };
-            // The node keys first: persist admits `delegates_to(owner → node)` only
-            // once it holds the node's Key row, so a binding that arrives before
-            // it is refused (`attested_key_id … resolves as neither`, the
-            // 2026-10-27 run) and only re-admitted when asked for again — which
-            // the person-records Pull below does every pass.
-            let mut missing_nodes = Vec::new();
-            for node in &code_nodes {
-                let held = matches!(
-                    st.engine
-                        .federation_directory()
-                        .lookup_public_key(node)
-                        .await,
-                    Ok(Some(_))
-                );
-                if !held {
-                    missing_nodes.push(node.clone());
-                    // A subject Pull runs through to the apply on its own round
-                    // (edge v44), and costs a peer's lookup limit once.
-                    let _ = pull_person_records(&st, &owner, node).await;
-                }
-            }
-            if !missing_nodes.is_empty() {
-                hurry("contact:node_key", since);
-            }
-            // Ask for the person in the same pass: a row that lands before the
-            // node's key is parked and released when the key lands (edge #679).
-            // Ask for the person's records only once the code's node keys are
-            // held: a binding refused for its unknown node is then held back by
-            // edge for a backoff window (CIRISEdge#544) before it is re-offered.
-            // A code naming a node no peer ever produces must not block forever,
-            // so after STALL_AFTER the person's records are asked for regardless.
-            let records_due = {
-                let mut t = unresolved().lock().expect("lock");
-                t.get_mut(&k).is_some_and(|u| {
-                    let every = if since.elapsed() < HURRY_FOR {
-                        AFTER_KEY_PULL
-                    } else {
-                        RECORDS_EVERY
-                    };
-                    let due = u.records_asked.is_none_or(|at| at.elapsed() >= every);
-                    if due {
-                        u.records_asked = Some(Instant::now());
-                    }
-                    due
-                })
-            };
-            let (peers, failed) = if records_due {
-                hurry("contact:records", since);
-                pull_person_records(&st, &owner, key_id).await
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let report = {
-                let mut t = unresolved().lock().expect("lock");
-                t.get_mut(&k).and_then(|u| {
-                    u.asked += 1;
-                    let due = since.elapsed() >= STALL_AFTER
-                        && u.last_report
-                            .is_none_or(|at| at.elapsed() >= STALL_REPORT_EVERY);
-                    if due {
-                        u.last_report = Some(Instant::now());
-                    }
-                    due.then_some(u.asked)
-                })
-            };
-            if let Some(asked) = report {
-                tracing::warn!(
-                    owner = %owner.key_id,
-                    key_id,
-                    waited_secs = since.elapsed().as_secs(),
-                    asked,
-                    pulled_from = ?peers,
-                    pull_failed = ?failed,
-                    code_nodes = ?code_nodes,
-                    code_node_keys_missing = ?missing_nodes,
-                    "contacts: CONTACT UNRESOLVED — the person is a contact but resolves to no node \
-                     here, so a grant or message naming them has nowhere to go. This node asks each \
-                     peer for their records every pass, and the code's nodes' keys first. Where to look: \
-                     (1) pulled_from=[] → no peer to ask; code_node_keys_missing non-empty → the \
-                     binding cannot be admitted until those keys land; (2) on the peer, `subject Pull refused … not publicly pullable` means \
-                     it will not serve their owner-binding on request (history: CIRISEdge#907); \
-                     (3) on the peer, is there a live federation `delegates_to` from this key_id to \
-                     a node at all — if not, they have not announced"
-                );
-            }
-        }
-    }
+    todo!("0.6 rev1: resolve_pass used a substrate API that is gone ([E0433] cannot find contact_trace in crate: could not find contact_trace in the crate root)")
+}
 
     /// One pass: complete, discard or expire every pending contact.
     pub(crate) async fn pass() {
@@ -8650,7 +3811,7 @@ mod contact_reach_tests {
 #[cfg(test)]
 mod refusal_copy_tests {
     use super::*;
-    use ciris_edge::contact::{LadderStall as S, Rung};
+    use crate::gone::edge::contact::{LadderStall as S, Rung};
 
     /// #776 — every contact-ladder refusal a person reads is plain language: no
     /// rung, announce, admit, peering, bookmark, directory, key body, ladder.

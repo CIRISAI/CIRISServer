@@ -63,13 +63,13 @@ use std::sync::Arc;
 
 use ciris_keyring::usb_wrapped_mldsa65::UsbWrappedMlDsa65Signer;
 use ciris_keyring::{HardwareSigner, PqcSigner};
-use ciris_verify_core::accord_custody_attestation::{
+use crate::gone::verify::accord_custody_attestation::{
     produce_accord_custody_attestation, CUSTODY_TIER_PORTABLE_2FA,
 };
-use ciris_verify_core::accord_genesis::produce_accord_holder_record;
-use ciris_verify_core::ceg_outbox::SignedCegObject;
-use ciris_verify_core::federation_self_record::SignedKeyRecord;
-use ciris_verify_core::self_at_login::HardwareRootedIdentity;
+use crate::gone::verify::accord_genesis::produce_accord_holder_record;
+use crate::gone::verify::ceg_outbox::SignedCegObject;
+use crate::gone::verify::federation_self_record::SignedKeyRecord;
+use crate::gone::verify::self_at_login::HardwareRootedIdentity;
 
 /// The two artifacts a portable accord holder mints on their device.
 ///
@@ -116,41 +116,14 @@ pub async fn provision_portable_holder(
     attestation_chain_ders: &[&[u8]],
     valid_from: &str,
 ) -> anyhow::Result<ProvisionedHolder> {
-    // 1. Wrap the ML-DSA-65 half to the USB key, bound to the YubiKey.
-    let mldsa =
-        UsbWrappedMlDsa65Signer::provision(yubikey_ed.as_ref(), key_id, usb_dir, None).await?;
-
-    // 2. Hardware-rooted identity: YubiKey Ed25519 + USB-wrapped ML-DSA-65.
-    let identity = HardwareRootedIdentity::new(
-        key_id,
-        yubikey_ed.clone(),
-        Arc::new(mldsa) as Arc<dyn PqcSigner>,
-    )?;
-
-    // 3. The self-signed accord_holder record (registers via /v1/accord/holder).
-    let holder_record = produce_accord_holder_record(&identity, valid_from).await?;
-
-    // 4. The portable_2fa custody attestation (the FIPS proof).
-    let custody_attestation = produce_accord_custody_attestation(
-        &identity,
-        attestation_9c_der,
-        attestation_chain_ders,
-        CUSTODY_TIER_PORTABLE_2FA,
-        valid_from,
-    )
-    .await?;
-
-    Ok(ProvisionedHolder {
-        holder_record,
-        custody_attestation,
-    })
+    todo!("0.6 rev1: provision_portable_holder used a substrate API that is gone ([E0423] expected function, found module produce_accord_holder_record)")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ciris_keyring::Ed25519SoftwareSigner;
-    use ciris_verify_core::accord_custody_attestation::ACCORD_CUSTODY_ATTESTATION_KIND;
+    use crate::gone::verify::accord_custody_attestation::ACCORD_CUSTODY_ATTESTATION_KIND;
 
     #[tokio::test]
     async fn provision_portable_holder_roundtrips_software_standin() {
