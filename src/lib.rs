@@ -393,6 +393,8 @@ pub mod key_convention;
 /// (`FSD/RNS_CONTROL_RELAY.md` + `FSD/EDGE_8_0_OPAQUE_MIGRATION.md` §6). Public
 /// so the mesh-seed TDD gate (`tests/mesh_seed_e2e.rs`) can drive both halves.
 /// Public mesh status — counts, cached, with an `as_of`.
+pub mod held_key;
+pub mod mesh_runtime;
 pub mod mesh_status;
 /// In-process node lifecycle control — the `shutdown_node()` stop handle that
 /// frees `:4243` deterministically on an embedded-fold restart (CIRISServer#276).
@@ -765,9 +767,23 @@ pub fn parse_serve_flags(
                     .map_err(|e| anyhow::anyhow!("--listen {v}: not a host:port ({e})"))?;
                 crate::compose::set_listen_override(addr);
             }
+            // 0.6 rev 5: `--bootstrap <host:port>[,<host:port>...]|none` IS the
+            // mesh dial set for this process (no baked canonical hints).
+            "--bootstrap" => {
+                let v = take_value("--bootstrap", eq_value, &mut it)?;
+                let mut peers = Vec::new();
+                if v != "none" {
+                    for p in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                        peers.push(p.parse::<std::net::SocketAddr>().map_err(|e| {
+                            anyhow::anyhow!("--bootstrap {p}: not a host:port ({e})")
+                        })?);
+                    }
+                }
+                crate::compose::set_bootstrap_override(peers);
+            }
             other => {
                 return Err(anyhow::anyhow!(
-                    "unknown serve arg: {other} (usage: ciris-server [--home <path>] [--key-id <name>] [--diagnostics] [--listen <host:port>])"
+                    "unknown serve arg: {other} (usage: ciris-server [--home <path>] [--key-id <name>] [--diagnostics] [--listen <host:port>] [--bootstrap <host:port,...|none>])"
                 ))
             }
         }

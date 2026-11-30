@@ -1,0 +1,533 @@
+//! 0.6 rev 5: the node's mesh at boot, on edge 47's host contract.
+//!
+//! Edge's `Mesh::start` reads, it does not publish. Before it runs, this
+//! module puts the node's own rows in the store, each produced by persist and
+//! signed with the engine's composite signer:
+//!
+//! 1. the node's `key:record` (`Engine::register_self_federation_key`,
+//!    already done by `compose::register_self_key`);
+//! 2. the node's route row: the self-pair `identity:occurrence` bind with the
+//!    transport members (persist `publish_bind`, NOT `publish_self_occurrence`,
+//!    which carries no transport). Its `refs.head` is the node's own key
+//!    record on a first bind, else the route row in force.
+//!
+//! Then `PersistStore::new(engine)`, the sealed room-key store
+//! (`SealedKv::open`), the Reticulum layer, and `Mesh::start`. A start error
+//! is logged by its token and the node runs on without a mesh; nothing here
+//! panics.
+//!
+//! The running handle is kept process-wide ([`current`]) so the read API
+//! (`GET /v1/mesh/node`) and the Python module's mesh verbs read the same
+//! one. [`MeshRuntime::shutdown`] is bounded ([`SHUTDOWN_DEADLINE`]).
+//!
+//! TODO(rev 6, `mesh_pairing_no_listener`): the server takes no
+//! `MeshHandle::pairing_events()` yet, so a device-join request (kind 2) is
+//! refused by edge with `mesh_pairing_no_listener` instead of being held for
+//! `confirm_pairing`.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use ciris_edge::mesh::admit::AdmitConfig;
+use ciris_edge::mesh::dialer::DialerConfig;
+use ciris_edge::mesh::driver::{Clock, DriverConfig, SystemClock};
+use ciris_edge::mesh::keys::{NodeLinkKeys, OwnRoute, StaticKeySource};
+use ciris_edge::mesh::link::LinkLayer;
+use ciris_edge::mesh::node::{MeshError, RequestSigner, WireConfig};
+use ciris_edge::mesh::peer::{LinkState, SessionConfig};
+use ciris_edge::mesh::request::{ProofVerifier, RequestDoorConfig};
+use ciris_edge::mesh::rns::{RnsConfig, RnsIdentity, RnsLink};
+use ciris_edge::mesh::{Mesh, MeshConfig, MeshHandle};
+use ciris_edge::store_port::persist::{PersistStore, SealedKv};
+use ciris_edge::store_port::{PeerRef, RouteAnswer, StorePort};
+use ciris_persist::prelude::Engine;
+
+/// The Reticulum app name and aspects the server has announced under since
+/// 0.5.100 (`ciris` / `["edge"]`; Reticulum refuses dots in an app name).
+pub const APP_NAME: &str = "ciris";
+/// See [`APP_NAME`].
+pub const ASPECTS: &[&str] = &["edge"];
+/// How long a stop waits for the mesh's tasks before aborting them.
+pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+/// The transit X-Wing seed file, beside the node's other identity files.
+const TRANSIT_SEED_FILE: &str = "transit.xwing.seed";
+/// The sealed store edge keeps room keys in.
+const ROOM_STATE_FILE: &str = "edge-room-state.db";
+
+/// What the mesh is started with.
+#[derive(Debug, Clone)]
+pub struct MeshStart {
+    /// The node's identity directory (Reticulum identity, transit seed).
+    pub identity_dir: PathBuf,
+    /// The node's data directory (sealed room-key store).
+    pub data_dir: PathBuf,
+    /// The node's key id (identity-ref of its composite key).
+    pub key_id: String,
+    /// TCP listen address for the Reticulum server interface.
+    pub listen: Option<SocketAddr>,
+    /// TCP bootstrap peers.
+    pub bootstrap: Vec<SocketAddr>,
+    /// An announced node hands its hello set to any dialler.
+    pub announced: bool,
+    /// The host holds an owner binding for this node.
+    pub owned: bool,
+}
+
+/// A running mesh, its store and its layer.
+pub struct MeshRuntime {
+    handle: Mutex<Option<MeshHandle>>,
+    store: Arc<PersistStore>,
+    clock: Arc<SystemClock>,
+    layer: Arc<RnsLink>,
+    key_id: String,
+    destination: [u8; 16],
+}
+
+static CURRENT: RwLock<Option<Arc<MeshRuntime>>> = RwLock::new(None);
+
+/// The running mesh of this process, if one started.
+#[must_use]
+pub fn current() -> Option<Arc<MeshRuntime>> {
+    CURRENT.read().ok().and_then(|g| g.clone())
+}
+
+fn set_current(rt: Option<Arc<MeshRuntime>>) {
+    if let Ok(mut g) = CURRENT.write() {
+        *g = rt;
+    }
+}
+
+fn wall_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Signs a request's proof with the engine's composite key.
+struct EngineSigner(Arc<Engine>);
+
+impl RequestSigner for EngineSigner {
+    fn sign(&self, preimage: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let engine = Arc::clone(&self.0);
+        let preimage = preimage.to_vec();
+        let run = move || {
+            tokio::runtime::Handle::current().block_on(async move {
+                let signer = engine
+                    .composite_signer("mesh_request")
+                    .map_err(|_| "signer_unavailable")?;
+                signer
+                    .sign_composite(&preimage)
+                    .await
+                    .map_err(|_| "signer_refused")
+            })
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(run)
+            }
+            _ => Err("signer_needs_multi_thread_runtime"),
+        }
+    }
+}
+
+/// Checks a request's proof: the key record is a self-signed, Valid
+/// `key:record` statement (Verify), and the proof is its key's composite
+/// signature over the preimage.
+struct RecordVerifier;
+
+impl ProofVerifier for RecordVerifier {
+    fn verify(
+        &self,
+        key_record: &[u8],
+        preimage: &[u8],
+        proof: &[u8],
+    ) -> Result<String, &'static str> {
+        use ciris_verify_core::edition2::{identity_ref, keys::check_key_record, Verdict};
+        let row = ciris_persist::ask::rows::decode_statement(key_record)
+            .map_err(|_| "key_record_undecodable")?;
+        let rec = check_key_record(&row.payload).map_err(|_| "key_record_invalid")?;
+        if rec.kid != row.kid {
+            return Err("key_record_not_self_signed");
+        }
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(rec.kid, rec.key.clone());
+        match ciris_verify_core::edition2::verify_row_statement(key_record, &keys) {
+            Verdict::Valid(_) => {}
+            _ => return Err("key_record_not_valid"),
+        }
+        rec.key.verify(preimage, proof).map_err(|_| "proof_invalid")?;
+        Ok(identity_ref(&rec.kid))
+    }
+}
+
+/// Put the node's route row in the store when the one in force is not ours
+/// (first boot, or new transport / transit keys). Persist produces and
+/// admits it; the server only supplies the terms.
+async fn ensure_own_route(
+    engine: &Arc<Engine>,
+    store: &PersistStore,
+    me: &PeerRef,
+    key_id: &str,
+    transport: ciris_persist::federation::edition2::occurrence::BindTransport,
+    listen: Option<SocketAddr>,
+) -> Result<()> {
+    use ciris_persist::federation::edition2::names::RowId as EngineRow;
+    use ciris_persist::federation::edition2::occurrence::{publish_bind, BindTerms};
+    use ciris_verify_core::edition2::fedcode::Hint;
+
+    let now = wall_now_ms();
+    let prior = match store.node_route(me, now).await {
+        Ok(RouteAnswer::Usable { route, .. }) => {
+            let same = route.reticulum_x25519_pubkey[..] == transport.reticulum_x25519_pubkey[..]
+                && route.reticulum_ed25519_pubkey[..] == transport.reticulum_ed25519_pubkey[..]
+                && transport
+                    .transit_xwing_pubkey
+                    .as_deref()
+                    .is_some_and(|t| t == &route.transit_xwing_pubkey[..]);
+            if same {
+                tracing::info!(row = %hex::encode(route.row_id.0), "mesh: own route in force, kept");
+                return Ok(());
+            }
+            Some(route.row_id.0)
+        }
+        Ok(other) => {
+            tracing::info!(answer = ?other, "mesh: no own route in force; publishing one");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "mesh: own route read failed; publishing one");
+            None
+        }
+    };
+    let dir = engine.federation_directory();
+    let head = match prior {
+        Some(id) => EngineRow(id),
+        None => {
+            let record = dir
+                .edition2_statements_about(
+                    ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY,
+                    key_id,
+                )
+                .await
+                .map_err(|e| anyhow!("read own key:record: {e}"))?
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("own key:record is not held (register_self_key first)"))?;
+            EngineRow::of_statement(&record).ok_or_else(|| anyhow!("own key:record is no row"))?
+        }
+    };
+    let dial_hints = match listen {
+        Some(a) if !a.ip().is_unspecified() => vec![Hint::Tcp {
+            host: a.ip().to_string(),
+            port: a.port(),
+        }],
+        _ => Vec::new(),
+    };
+    let terms = BindTerms {
+        author: key_id.to_owned(),
+        identity_key_id: key_id.to_owned(),
+        occurrence_key_id: key_id.to_owned(),
+        device_class: "server".into(),
+        asserted_at_ms: u64::try_from(now).unwrap_or(0),
+        transport: Some(transport),
+        head: Some(head),
+        dial_hints,
+        ..Default::default()
+    };
+    let signer = engine
+        .composite_signer("mesh_own_route")
+        .map_err(|e| anyhow!("composite signer: {e}"))?;
+    let out = publish_bind(dir.as_ref(), Some(signer), Some(signer), &terms)
+        .await
+        .map_err(|e| anyhow!("publish_bind (own route): {} / {e}", e.kind()))?;
+    tracing::info!(row = %out.row_id, landed = out.landed, "mesh: own route published (publish_bind)");
+    Ok(())
+}
+
+/// The token and a plain line for a start refusal.
+fn explain(e: &MeshError) -> &'static str {
+    match e {
+        MeshError::OwnRouteMissing => "the node's own route row is not in the store",
+        MeshError::OwnRouteWaiting(_) => {
+            "the node's own route waits on rows the store does not hold yet"
+        }
+        MeshError::OwnRouteContested(_) => "several rows contest the node's own route",
+        MeshError::OwnHelloSetOverBound => "the node's hello set is over the frame bounds",
+        MeshError::IdleTimeoutTooShort => {
+            "the layer's idle timeout is shorter than replication's quiet interval"
+        }
+        _ => "the mesh did not start",
+    }
+}
+
+impl MeshRuntime {
+    /// Start the mesh. `Ok(None)`: edge refused the start (logged by token);
+    /// the node runs on without a mesh. `Err`: a host-side step failed.
+    ///
+    /// # Errors
+    /// The Reticulum layer, the transit key or the own route could not be
+    /// set up.
+    pub async fn start(engine: Arc<Engine>, s: MeshStart) -> Result<Option<Arc<Self>>> {
+        std::fs::create_dir_all(&s.identity_dir).ok();
+        std::fs::create_dir_all(&s.data_dir).ok();
+        let me = PeerRef::new(&s.key_id);
+        let own_kid = ciris_verify_core::edition2::identity_ref_thumbprint(&s.key_id)
+            .ok_or_else(|| anyhow!("node key id {} is not an identity-ref", s.key_id))?;
+
+        // The Reticulum layer: its keys go into the route row.
+        let mut rns = RnsConfig::new(
+            RnsIdentity::File {
+                path: s.identity_dir.join("reticulum.identity"),
+            },
+            APP_NAME,
+            ASPECTS,
+        );
+        rns.listen = s.listen.into_iter().collect();
+        rns.bootstrap = s.bootstrap.clone();
+        let idle = rns.idle_timeout;
+        let layer = Arc::new(
+            RnsLink::new(rns)
+                .await
+                .map_err(|e| anyhow!("reticulum layer: {e}"))?,
+        );
+        let keys = layer.own_keys();
+
+        // The transit key (edge custody, a seed file beside the identity).
+        let transit = StaticKeySource::EdgeCustody {
+            path: s.identity_dir.join(TRANSIT_SEED_FILE),
+        }
+        .resolve()
+        .map_err(|e| anyhow!("transit key: {e}"))?;
+        let transit_pub = transit.public();
+
+        let store = Arc::new(PersistStore::new(Arc::clone(&engine)));
+        ensure_own_route(
+            &engine,
+            &store,
+            &me,
+            &s.key_id,
+            ciris_persist::federation::edition2::occurrence::BindTransport {
+                reticulum_x25519_pubkey: keys.reticulum_x25519.to_vec(),
+                reticulum_ed25519_pubkey: keys.reticulum_ed25519.to_vec(),
+                app_name: APP_NAME.into(),
+                aspects: ASPECTS.iter().map(|a| (*a).to_owned()).collect(),
+                transit_xwing_pubkey: Some(transit_pub.to_vec()),
+                onion_hop_xwing_pubkey: None,
+            },
+            s.listen,
+        )
+        .await
+        .context("mesh: the node's own route")?;
+
+        // Room keys: the engine's sealed key-value store.
+        let mut wire = WireConfig::default();
+        match SealedKv::open(&store, s.data_dir.join(ROOM_STATE_FILE)).await {
+            Ok(kv) => wire.room_state = Some(Arc::new(kv)),
+            Err(e) => tracing::warn!(error = %e, "mesh: sealed room-key store did not open; no rooms wire"),
+        }
+
+        let record = engine
+            .federation_directory()
+            .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, &s.key_id)
+            .await
+            .map_err(|e| anyhow!("read own key:record: {e}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("own key:record is not held"))?;
+        let clock = Arc::new(SystemClock::with_wall_base(wall_now_ms()));
+        let cfg = MeshConfig {
+            store: Arc::clone(&store) as Arc<dyn StorePort>,
+            layer: Arc::clone(&layer) as Arc<dyn LinkLayer>,
+            me: me.clone(),
+            own_kid,
+            link_keys: NodeLinkKeys {
+                transit: StaticKeySource::Custody(transit),
+                onion_hop: None,
+                own_route: OwnRoute::Publish,
+            },
+            prefer: Vec::new(),
+            dialer: DialerConfig::default(),
+            driver: DriverConfig::default(),
+            session: SessionConfig::default(),
+            request_door: RequestDoorConfig::default(),
+            admit: AdmitConfig::default(),
+            wire,
+            signer: Arc::new(EngineSigner(Arc::clone(&engine))),
+            verifier: Arc::new(RecordVerifier),
+            own_key_record: Arc::from(record),
+            clock: Arc::clone(&clock) as Arc<dyn Clock>,
+            layer_idle_timeout: Some(idle),
+            announced: s.announced,
+            owned: s.owned,
+            mail_opt_out: false,
+            shaping: None,
+        };
+        match Mesh::start(cfg).await {
+            Ok(handle) => {
+                let destination = handle.own_destination();
+                tracing::info!(
+                    destination = %hex::encode(destination),
+                    listen = ?s.listen,
+                    bootstrap = s.bootstrap.len(),
+                    announced = s.announced,
+                    "mesh started (edge 47)"
+                );
+                let rt = Arc::new(Self {
+                    handle: Mutex::new(Some(handle)),
+                    store,
+                    clock,
+                    layer,
+                    key_id: s.key_id,
+                    destination,
+                });
+                set_current(Some(Arc::clone(&rt)));
+                Ok(Some(rt))
+            }
+            Err(e) => {
+                tracing::error!(token = e.token(), error = %e, "{}; the node runs without a mesh", explain(&e));
+                layer.shutdown().await;
+                Ok(None)
+            }
+        }
+    }
+
+    fn with_handle<T>(&self, f: impl FnOnce(&MeshHandle) -> T) -> Option<T> {
+        let g = self.handle.lock().ok()?;
+        g.as_ref().map(f)
+    }
+
+    /// Whether a link is attributed to `peer` now (or a session is kept).
+    #[must_use]
+    pub fn knows_peer(&self, peer: &str) -> bool {
+        self.with_handle(|h| h.knows_peer(&PeerRef::new(peer)))
+            .unwrap_or(false)
+    }
+
+    /// Every keyed link, as JSON.
+    #[must_use]
+    pub fn peers_json(&self) -> Vec<serde_json::Value> {
+        self.with_handle(|h| {
+            h.peers()
+                .into_iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "peer": p.peer.as_ref().map(ToString::to_string),
+                        "destination": p.destination.map(hex::encode),
+                        "attributed": matches!(p.state, LinkState::Attributed { .. }),
+                        "state": format!("{:?}", p.state),
+                        "since_ms": p.since_ms,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The attributed peers' key ids.
+    #[must_use]
+    pub fn attributed_peers(&self) -> Vec<String> {
+        self.with_handle(|h| {
+            h.peers()
+                .into_iter()
+                .filter_map(|p| p.peer.map(|r| r.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Every counter summed over its scopes.
+    #[must_use]
+    pub fn metrics_totals(&self) -> std::collections::BTreeMap<String, u64> {
+        self.with_handle(|h| {
+            h.metrics_totals()
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The route in force for `peer`, read from the store now.
+    pub async fn route_of(&self, peer: &str) -> Result<RouteAnswer> {
+        self.store
+            .node_route(&PeerRef::new(peer), self.clock.wall_ms())
+            .await
+            .map_err(|e| anyhow!("node_route: {e}"))
+    }
+
+    /// The node's own destination hash.
+    #[must_use]
+    pub fn destination(&self) -> [u8; 16] {
+        self.destination
+    }
+
+    /// The node's key id.
+    #[must_use]
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    /// Whether the handle is still running.
+    #[must_use]
+    pub fn running(&self) -> bool {
+        self.handle.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    /// The status the read API serves: own destination, links, and whether
+    /// each attributed peer's route reads in force.
+    pub async fn status_json(&self) -> serde_json::Value {
+        let mut routes = serde_json::Map::new();
+        for p in self.attributed_peers() {
+            let ans = self.route_of(&p).await;
+            let v = match ans {
+                Ok(RouteAnswer::Usable { route, pinned }) => serde_json::json!({
+                    "in_force": true,
+                    "pinned": pinned,
+                    "destination": hex::encode(route.destination_hash),
+                    "row_id": hex::encode(route.row_id.0),
+                }),
+                Ok(other) => serde_json::json!({"in_force": false, "answer": format!("{other:?}")}),
+                Err(e) => serde_json::json!({"in_force": false, "error": e.to_string()}),
+            };
+            routes.insert(p, v);
+        }
+        serde_json::json!({
+            "started": self.running(),
+            "key_id": self.key_id,
+            "destination": hex::encode(self.destination),
+            "peers": self.peers_json(),
+            "routes": routes,
+        })
+    }
+
+    /// Stop the mesh (bounded by `deadline`), then the Reticulum layer.
+    pub async fn shutdown(&self, deadline: Duration) {
+        let handle = self.handle.lock().ok().and_then(|mut g| g.take());
+        if let Some(h) = handle {
+            h.shutdown(deadline).await;
+            let _ = tokio::time::timeout(deadline, self.layer.shutdown()).await;
+            tracing::info!("mesh stopped");
+        }
+        if let Ok(mut g) = CURRENT.write() {
+            if g.as_ref().is_some_and(|c| std::ptr::eq(Arc::as_ptr(c), self)) {
+                *g = None;
+            }
+        }
+    }
+}
+
+/// `GET /v1/mesh/node`: the running mesh, or `{"started": false}`.
+pub fn router() -> axum::Router {
+    axum::Router::new().route(
+        "/v1/mesh/node",
+        axum::routing::get(|| async {
+            match current() {
+                Some(rt) => axum::Json(rt.status_json().await),
+                None => axum::Json(serde_json::json!({"started": false})),
+            }
+        }),
+    )
+}

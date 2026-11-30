@@ -128,6 +128,17 @@ pub fn set_listen_override(addr: std::net::SocketAddr) {
     let _ = LISTEN_OVERRIDE.set(addr);
 }
 
+/// The `--bootstrap` serve flag (0.6 rev 5): when set, it IS the dial set
+/// (the baked canonical hints and `net.bootstrap_peers` are not added), so a
+/// harness on loopback never dials a public peer. Empty = dial no one.
+static BOOTSTRAP_OVERRIDE: std::sync::OnceLock<Vec<std::net::SocketAddr>> =
+    std::sync::OnceLock::new();
+
+/// Set the `--bootstrap` override for this process (first call wins).
+pub fn set_bootstrap_override(peers: Vec<std::net::SocketAddr>) {
+    let _ = BOOTSTRAP_OVERRIDE.set(peers);
+}
+
 pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) -> Result<()> {
     // A node its owner's roster released wipes itself here, before any key is
     // opened, and boots as a new node (crate::device_release).
@@ -794,7 +805,10 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // The baked hints are the primary source (self-describing seed, no compiled-in
     // IP); config is the break-glass. Returns empty until persist bakes the hints,
     // so this is a no-op on a substrate without the field (forward-compatible).
-    {
+    if let Some(peers) = BOOTSTRAP_OVERRIDE.get() {
+        tracing::info!(total = peers.len(), "bootstrap dial set = the --bootstrap override (no canonical hints)");
+        cfg.bootstrap_peers = peers.clone();
+    } else {
         let mut peers = canonical_bootstrap_addrs(&engine).await;
         let n_canonical = peers.len();
         peers.extend(crate::config::parse_bootstrap_peers(
@@ -929,6 +943,43 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     tracing::info!("0.6: allegiance carry from canonicals not ported (no outbound dial)");
     let config_notify = Arc::new(tokio::sync::Notify::new());
 
+    // ── The mesh (0.6 rev 5, edge 47) ─────────────────────────────────────────
+    // The node's key record is held (register_self_key above); mesh_runtime
+    // puts its route row (persist publish_bind) and starts edge's Mesh. A start
+    // edge refuses is logged by token and the node serves on without a mesh.
+    crate::compose_status::phase("mesh_start");
+    let mesh = {
+        let owned = match engine.node_owner_binding(&cfg.key_id).await {
+            Ok(b) => b.is_some(),
+            Err(e) => {
+                tracing::warn!(error = %e, "mesh: owner binding read failed; starting as unowned");
+                false
+            }
+        };
+        let start = crate::mesh_runtime::MeshStart {
+            identity_dir: cfg.identity_dir.clone(),
+            data_dir: cfg.data_dir.clone(),
+            key_id: cfg.key_id.clone(),
+            listen: Some(cfg.listen_addr),
+            bootstrap: cfg
+                .bootstrap_peers
+                .iter()
+                .copied()
+                .filter(|a| *a != cfg.listen_addr)
+                .collect(),
+            // The headless server serves its route to any dialler.
+            announced: true,
+            owned,
+        };
+        match crate::mesh_runtime::MeshRuntime::start(Arc::clone(&engine), start).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::error!(error = format!("{e:#}"), "mesh: host-side start step failed; the node runs without a mesh");
+                None
+            }
+        }
+    };
+
     crate::compose_status::phase("read_api_bind");
     // ── Lens read API (the 7 frozen endpoints) + the FULL fabric surface over
     //    the shared Engine. ALWAYS served (CIRISServer#279): this one listener
@@ -1018,6 +1069,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 );
                 crate::compose_status::mark("provision_built");
                 let r = identity_router(identity_json)
+                    // The mesh's status (0.6 rev 5): links, and each peer's route
+                    // read in force.
+                    .merge(crate::mesh_runtime::router())
                     // Server health — the node's OWN liveness (/health, /v1/health,
                     // /v1/system/health). Mandatory base; the agent enriches the
                     // /v1/system/health endpoint with optional cognitive health.
@@ -1975,6 +2029,14 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         // Drains: every request already inside completes and its response is
         // written before the listener closes; the handle logs the count.
         read.shutdown().await;
+    }
+    // The mesh: bounded (edge aborts what is left after the deadline).
+    if let Some(m) = &mesh {
+        stop_step(
+            "mesh",
+            m.shutdown(crate::mesh_runtime::SHUTDOWN_DEADLINE),
+        )
+        .await;
     }
     // The listener is closed and nothing is in flight: this stop went through
     // the door. Clear the marker so the next boot reads a clean home.
