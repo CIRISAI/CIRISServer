@@ -1,0 +1,99 @@
+# genesis-ceremony
+
+Mints the genesis bundle of a CIRIS federation trust root and every object it cites, as edition-2 CBOR/COSE
+statements (`ceg-row/2`, content type `application/vnd.ciris.row+cbor`, and `ceg-genesis-bundle/2`), which
+CIRISVerify v23.8.0's readers accept. It follows `CIRISConstitution/formal/ceremony/CEREMONY.md` and writes the
+same package layout as the record of the 21-Nov ceremony (`CIRISConstitution/genesis/humanity-accord-v1/package/`).
+
+This crate rebuilds the ceremony tool whose only copy was lost. It is a standalone crate with its own `[workspace]`
+table: it is not a member of the server's workspace and does not pull the server's edge / persist v61 graph. Its one
+CIRIS dependency is `ciris-verify-core` (with `ciris-crypto`) at git tag `v23.8.0`; it does not need ciris-persist.
+
+## Build and run
+
+Every cargo command on the shared box goes through the scheduler:
+
+    cd tools/genesis-ceremony
+    GRACE_SCHED_OWNER=cirisserver GRACE_SCHED_PRIORITY=critical CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 \
+      CARGO_TARGET_DIR=$HOME/.cache/cirisserver-ceremony-target \
+      ~/CIRISGrace/bin/cargo_guard.sh cargo test
+
+    # a dry run into an empty directory
+    ... ~/CIRISGrace/bin/cargo_guard.sh cargo run -- dry-run --out /tmp/genesis-dry-run
+
+`dry-run` options: `--family ID` (default `dry-run-accord`, deliberately not the production lineage's name),
+`--holders A1,B1,C1`, `--seat NAME=HOST:PORT[,HOST:PORT...]` (repeatable; default `canonical-1` at
+`seat1.genesis.example.net:4242` and `192.0.2.10:4242`), `--t0-ms MS`, `--prior-key-material FILE` (repeatable: a
+`key_material.json` of an earlier bundle whose recovery commitments must never return).
+
+Output:
+
+    <out>/package/                      the publishable package, file for file as 21-Nov's
+    <out>/sealed/halt-SEALED-<i>.cose   the pre-signed halts (never published; each holder keeps its own)
+    <out>/DRY-RUN-mock-attestation-root.der   the mock Yubico root the dry run's custody chains end at
+
+No private key or seed is ever written or printed. The dry run's keys exist only in memory for the run.
+
+## The steps against CEREMONY.md section 3
+
+| # | CEREMONY.md | Here | State |
+|---|---|---|---|
+| 1 | each holder's `key:record`: `identity_type` {`accord_holder`}, no `valid_until`, `attestation_evidence` with `hardware_class`, `pq_custody` `removable_offline` and the chain | `Ceremony::step1_holder_records` → `holder-record-<i>.cose`. Pins each holder's genesis key. Refuses a custody that is not `removable_offline` or has no chain, a repeated holder, fewer than two holders, and a recovery commitment that is shared, over the signing key, or carried by an earlier bundle | done (software key + mock chain) |
+| 2 | each seat's `key:record` {`node`}, `valid_until` ≤ 365 days, and its `identity:occurrence` binding with `transport_destination`, the two X-Wing keys at the payload's top level | `Ceremony::step2_seats` → `seat-record-<i>.cose`, `seat-binding-<i>.cose`, `<seat>.transport.json`. The binding: `refs.head` and `refs.also.cites` = the seat's own record; `dial_hints` with ≥ 1 tcp hint; `device_class` `server`; `identity_key_id` = `occurrence_key_id` = `author` = CWT `sub` = `iss` = the seat; X-Wing keys 1216 bytes, halves not reused on the row | done |
+| 3 | each holder's pre-signed halt, sealed; `author` = the holder, no row named | `Ceremony::step3_halt` → `sealed/halt-SEALED-<i>.cose`. Family `accord:invoke:constitutional:.halt_id`, `sub` = `accord_root` = `family_key_id`, closed payload (`author`, `accord_root`, `invocation_id` `genesis-halt-<name>`, 32-byte fresh `nonce`, `asserted_at`, `valid_until` = t0 + 365 d). Only under the holder's step-1 key; one per holder; nonces distinct | done; the trace carries the halts' decoding and hash with `cose_hex` null, as 21-Nov's |
+| 4 | the genesis: `ceg-genesis-bundle/2`, version 1, no `prev`, `holders`, `serve_nodes`, charter with `halt_fuse_secs` and one new `recovery_commitments` entry per holder; every holder signs | `Ceremony::bundle_payload`, `Ceremony::step4_voice` → `voice-<i>.cose`, `terms.json`, `ceremony.json`, `key_material.json`, `trace.json`, `SHA256SUMS`, `WITHHELD.txt`. Minted only once every halt exists (the `publish_ungated` plant); each voice under the holder's step-1 key, CWT `sub` = `family_key_id`, `iat` = ⌊t0/1000⌋ | done |
+| 5 | the anchor: holders' thumbprints; the object id once published | the object id is in `terms.json`; the self-check reads the bundle under the thumbprint anchor | publishing is the steward's, not the tool's |
+| 6 | release and upgrade | — | not the tool's |
+| 7 | every key's own `key:record` | — | not built |
+| 8 | each owner's acceptance edge (under the owner's GENESIS key) | — | not built |
+| 9 | each owner-binding; a canonical seat's at federation scope, `infra:attest`, its named operator's person key | — | not built |
+| 10 | each community's founding record (a grant names ONE duty) | — | not built |
+| 11 | the first drill within 7 days | — | not built |
+
+All statements of steps 1 to 4 carry the one agreed instant `t0` as `asserted_at` (and `iat` = ⌊t0/1000⌋), as the
+21-Nov ceremony did.
+
+### The 2026-11-29 ruling, where it is enforced
+
+| Constraint | Where |
+|---|---|
+| every holder accepts under its GENESIS key | steps 3 and 4 accept only a signer whose thumbprint is the step-1 key and the identity reference's thumbprint (`Ceremony::pinned`); the acceptance edges of step 8 are not built |
+| no holder key rotates beside an open bundle | the step-1 key is pinned until the bundle is minted; any other key under a holder's name is refused at steps 3 and 4 |
+| the halts are pre-signed under the keys the first bundle seats | step 3 uses the pinned keys; the self-check and the tests verify every halt with `verify_invocation_row` against `HaltRoster::from_placement` of the Valid bundle |
+| a serve seat's binding carries a `tcp` dial hint and cites its own key record | step 2 refuses a seat with no tcp hint; the binding names its record in `refs.head` and `refs.also.cites` |
+| a grant names ONE duty | belongs to steps 9 and 10, not built |
+| no bundle reuses a spent recovery commitment | step 1 refuses any commitment in `--prior-key-material` (stricter than spent: no earlier commitment returns), a shared one, one over the holder's own key; `bundle_payload` refuses one over any seated signing key; step 2 refuses a seat whose key a commitment commits to |
+| X-Wing keys at the top level of the seat's `identity:occurrence`; `device_class` `server`; `identity_key_id` = `occurrence_key_id` = `author` = CWT `sub` = the seat | step 2, and the test `the_seat_binding_is_the_seats_own_occurrence` |
+
+## What checks the output
+
+- The tool's own check (`check.rs`), run before anything is written: `read_genesis_bundles` (Verify v23.8.0) under a
+  thumbprint anchor must answer Valid with every holder counted; every halt must verify under the bundle's roster;
+  each holder's custody chain must verify, and no two leaves may name one device.
+- `cargo test`:
+  - `tests/dry_run.rs`: the dry run's package read back from disk, as a node would read it, through
+    `read_genesis_bundles` under both anchors (Valid), with no anchor (not anchored), and under the production
+    baked roots (`genesis_holder_custody` / `custody_chain_invalid`: a dry run seats nobody in production); every
+    halt through `verify_invocation_row`; the file layout and `SHA256SUMS`; each statement's protected header and
+    payload shape against the 21-Nov `trace.json`; `formal/ceremony/check_trace.py` (with `--plants`) over the
+    dry run's trace; and each constraint above refused at mint.
+  - `tests/join_vectors.rs`: Verify v23.8.0's `genesis_join_v1.json` (46 cases) and its four pool files, vendored
+    byte for byte from the tag and pinned by the same SHA-256 Verify's own test pins, each giving its declared
+    verdict.
+
+  The shape and check_trace tests read `../../../CIRISConstitution` (override with `CIRIS_GENESIS_RECORD` and
+  `CIRIS_CHECK_TRACE`) and skip, saying so, where it is absent.
+
+## Signers: what is done and what is not
+
+`signer.rs` defines `CeremonySigner` (`public_key`, `sign`, `custody`). Every step takes `&dyn CeremonySigner`.
+
+- Done: `SoftwareSigner`, a software composite key (dry-run test keys only), and the dry run's custody evidence from
+  CIRISVerify's `test_support::MockYubicoCa` (inert against the baked Yubico roots).
+- **Not done (out of scope for this run): the hardware signer.** A holder's Ed25519 half on a YubiKey 5 FIPS (PIV
+  slot 9c, via PKCS#11) and its ML-DSA-65 half on removable offline media, signing through
+  `ciris_crypto::composite::SplitCompositeSigner`, with the attestation chain exported fresh from that holder's own
+  token. The marked comment at the top of `signer.rs` states exactly what it must implement. Until it exists there
+  is no subcommand that signs a real ceremony.
+- Not done: a seat operator's offline signer for step 2 (the seat key is a software key in the dry run); a
+  multi-session flow (each holder signing on its own machine and the voices gathered); the steps 5 to 11 above.

@@ -1,0 +1,213 @@
+//! The dry run: the whole of steps 1 to 4 under freshly generated SOFTWARE
+//! test keys and a MOCK Yubico attestation root, written in the package
+//! layout, then read back through CIRISVerify. Never real keys.
+//!
+//! The mock root is CIRISVerify's `test_support::MockYubicoCa`: its chains are
+//! inert against the baked Yubico roots, so nothing a dry run mints can seat a
+//! holder for a production reader. The dry run writes the mock root's DER next
+//! to the package (`DRY-RUN-mock-attestation-root.der`) so a reader can be
+//! pointed at it; no private key or seed is ever written.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use crate::ceremony::{Ceremony, CeremonyError, HolderInput, SeatInput, Terms, Transport};
+use crate::check::{self, Checked};
+use crate::package;
+use crate::signer::{CeremonySigner, Custody, SoftwareSigner};
+use ciris_crypto::composite::CompositeSigningKey;
+use ciris_crypto::xwing::XWingSecretKey;
+use ciris_verify_core::accord_custody_attestation::test_support::MockYubicoCa;
+use ciris_verify_core::edition2::fedcode::Hint;
+use ciris_verify_core::edition2::Digest32;
+use rand_core::{OsRng, RngCore};
+use zeroize::Zeroizing;
+
+/// The dry run's parameters.
+#[derive(Debug, Clone)]
+pub struct DryRun {
+    /// The lineage name. The default is NOT the production lineage's.
+    pub family_key_id: String,
+    /// Holder names.
+    pub holders: Vec<String>,
+    /// Seats: name and tcp dial hints (host, port), most preferred first.
+    pub seats: Vec<(String, Vec<(String, u16)>)>,
+    /// `asserted_at` of every statement; `None`: now.
+    pub t0_ms: Option<u64>,
+    /// The charter's scope.
+    pub scope: Vec<String>,
+    /// Commitments of earlier bundles that must not return.
+    pub prior_commitments: BTreeSet<Digest32>,
+}
+
+impl Default for DryRun {
+    fn default() -> Self {
+        Self {
+            family_key_id: "dry-run-accord".into(),
+            holders: vec!["A1".into(), "B1".into(), "C1".into()],
+            seats: vec![(
+                "canonical-1".into(),
+                vec![("seat1.genesis.example.net".into(), 4242), ("192.0.2.10".into(), 4242)],
+            )],
+            t0_ms: None,
+            // The scope set of the 21-Nov charter.
+            scope: [
+                "assure:age",
+                "infra:serve",
+                "infra:attest",
+                "infra:detect",
+                "assure:capacity",
+                "infra:attest_assurance",
+            ]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+            prior_commitments: BTreeSet::new(),
+        }
+    }
+}
+
+/// What a dry run produced.
+pub struct DryRunOutput {
+    /// The ceremony, at stage Bundle.
+    pub ceremony: Ceremony,
+    /// What Verify read.
+    pub checked: Checked,
+    /// The mock attestation root's DER.
+    pub mock_root_der: Vec<u8>,
+}
+
+fn seed() -> Zeroizing<[u8; 32]> {
+    let mut s = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut s[..]);
+    s
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_millis() as u64
+}
+
+fn transport() -> Transport {
+    let x = x25519_dalek::StaticSecret::from(*seed());
+    let ed = ed25519_dalek::SigningKey::from_bytes(&seed());
+    let transit = XWingSecretKey::from_seed(*seed()).public_key();
+    let onion = XWingSecretKey::from_seed(*seed()).public_key();
+    Transport {
+        app_name: "ciris.federation".into(),
+        aspects: vec!["serve".into()],
+        reticulum_x25519_pubkey: *x25519_dalek::PublicKey::from(&x).as_bytes(),
+        reticulum_ed25519_pubkey: ed.verifying_key().to_bytes(),
+        transit_xwing_pubkey: transit.as_bytes().to_vec(),
+        onion_hop_xwing_pubkey: onion.as_bytes().to_vec(),
+    }
+}
+
+/// Run steps 1 to 4 under fresh software keys, check the result through
+/// Verify, and, where `out` is given, write the package there.
+///
+/// # Errors
+/// A ceremony refusal, a check failure, or I/O.
+pub fn run(p: &DryRun, out: Option<&Path>) -> Result<DryRunOutput, String> {
+    let ca = MockYubicoCa::new();
+    let t0 = p.t0_ms.unwrap_or_else(now_ms);
+
+    // The holders' genesis keys: Ed25519 attested by the mock CA (its 9c leaf
+    // attests exactly this Ed25519 key), ML-DSA-65 apart.
+    let holder_signers: Vec<SoftwareSigner> = p
+        .holders
+        .iter()
+        .map(|name| {
+            let ed = seed();
+            let ml = seed();
+            let m = ca.attest_member(*ed, name);
+            let mut chain = vec![m.attest_9c_der.clone()];
+            chain.extend(m.chain_ders.iter().cloned());
+            SoftwareSigner::from_seeds(
+                &ml,
+                &ed,
+                Some(Custody {
+                    hardware_class: "YubiKey_5_FIPS".into(),
+                    pq_custody: "removable_offline".into(),
+                    chain,
+                }),
+            )
+        })
+        .collect();
+    // Each holder's recovery key: only its public half is kept.
+    let recovery_keys: Vec<_> = p
+        .holders
+        .iter()
+        .map(|_| CompositeSigningKey::from_seeds(&seed(), &seed()).public_key().clone())
+        .collect();
+    let seat_signers: Vec<SoftwareSigner> =
+        p.seats.iter().map(|_| SoftwareSigner::from_seeds(&seed(), &seed(), None)).collect();
+
+    let mut c = Ceremony::open(Terms {
+        family_key_id: p.family_key_id.clone(),
+        t0_ms: t0,
+        scope: p.scope.clone(),
+        halt_fuse_secs: 86_400,
+        halt_validity_ms: 31_536_000_000,
+        seat_validity_ms: 31_536_000_000,
+        prior_commitments: p.prior_commitments.clone(),
+    })
+    .map_err(|e: CeremonyError| e.0)?;
+
+    let holders: Vec<HolderInput<'_>> = p
+        .holders
+        .iter()
+        .zip(&holder_signers)
+        .zip(&recovery_keys)
+        .map(|((name, s), rk)| HolderInput {
+            name: name.clone(),
+            signer: s,
+            recovery_key: rk.clone(),
+        })
+        .collect();
+    c.step1_holder_records(&holders).map_err(|e| e.0)?;
+
+    let seats: Vec<SeatInput<'_>> = p
+        .seats
+        .iter()
+        .zip(&seat_signers)
+        .map(|((name, hints), s)| SeatInput {
+            name: name.clone(),
+            signer: s,
+            transport: transport(),
+            dial_hints: hints
+                .iter()
+                .map(|(host, port)| Hint::Tcp {
+                    host: host.clone(),
+                    port: *port,
+                })
+                .collect(),
+        })
+        .collect();
+    c.step2_seats(&seats).map_err(|e| e.0)?;
+
+    for s in &holder_signers {
+        let mut nonce = [0u8; 32];
+        OsRng.fill_bytes(&mut nonce);
+        c.step3_halt(s, nonce).map_err(|e| e.0)?;
+    }
+    for s in &holder_signers {
+        c.step4_voice(s).map_err(|e| e.0)?;
+    }
+
+    let roots = check::store_of(ca.root_der());
+    let kids = holder_signers.iter().map(CeremonySigner::kid).collect();
+    let checked = check::check(&c.voices(), &c.named_rows(), &c.halts(), &kids, &roots)?;
+
+    if let Some(out) = out {
+        package::write(out, &c, &checked, true).map_err(|e| e.to_string())?;
+        std::fs::write(out.join("DRY-RUN-mock-attestation-root.der"), ca.root_der()).map_err(|e| e.to_string())?;
+    }
+    Ok(DryRunOutput {
+        ceremony: c,
+        checked,
+        mock_root_der: ca.root_der().to_vec(),
+    })
+}
