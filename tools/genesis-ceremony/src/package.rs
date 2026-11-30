@@ -255,3 +255,64 @@ pub fn write(out: &Path, c: &Ceremony, checked: &Checked, dry_run: bool) -> std:
     }
     fs::write(pkg.join("SHA256SUMS"), s)
 }
+
+/// A package as a reader holds it: the bundle's statements, the rows it
+/// names (by their own row ids), and its `terms.json`.
+pub struct Loaded {
+    /// `voice-<i>.cose`, in file order.
+    pub voices: Vec<Vec<u8>>,
+    /// `holder-record-*`, `seat-record-*`, `seat-binding-*`, by row id.
+    pub rows: BTreeMap<ciris_verify_core::edition2::Digest32, Vec<u8>>,
+    /// `terms.json`.
+    pub terms: J,
+}
+
+/// The row id of a row statement, from its own bytes.
+///
+/// # Errors
+/// Bytes that are not a row statement.
+pub fn row_id_of(bytes: &[u8]) -> Result<ciris_verify_core::edition2::Digest32, String> {
+    let Ok(Value::Tag(18, inner)) = cde::decode(bytes) else { return Err("not COSE_Sign1".into()) };
+    let a = inner.as_array().ok_or("not an array")?;
+    let prot = cde::decode(a[0].as_bytes().ok_or("protected")?).map_err(|e| format!("{e:?}"))?;
+    let payload_b = a[2].as_bytes().ok_or("payload")?;
+    let payload = cde::decode(payload_b).map_err(|e| format!("{e:?}"))?;
+    let t = |v: Option<&Value>| v.and_then(Value::as_text).map(str::to_owned).ok_or("header");
+    Ok(ciris_verify_core::edition2::row_id(
+        &t(prot.get_int(-70001))?,
+        &t(prot.get_int(-70002))?,
+        &t(prot.get_int(15).and_then(|c| c.get_int(2)))?,
+        payload.get_text("author").and_then(Value::as_text),
+        payload_b,
+    ))
+}
+
+fn files_with(dir: &Path, prefix: &str) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut v = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let p = e?.path();
+        if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(prefix)) {
+            v.push(p);
+        }
+    }
+    v.sort();
+    Ok(v)
+}
+
+/// Load a package directory (read only).
+///
+/// # Errors
+/// I/O, or a file that is not a row statement.
+pub fn load(dir: &Path) -> Result<Loaded, String> {
+    let io = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let mut rows = BTreeMap::new();
+    for prefix in ["holder-record-", "seat-record-", "seat-binding-"] {
+        for f in files_with(dir, prefix).map_err(io)? {
+            let b = fs::read(&f).map_err(io)?;
+            rows.insert(row_id_of(&b)?, b);
+        }
+    }
+    let voices = files_with(dir, "voice-").map_err(io)?.iter().map(fs::read).collect::<Result<_, _>>().map_err(io)?;
+    let terms = serde_json::from_slice(&fs::read(dir.join("terms.json")).map_err(io)?).map_err(|e| e.to_string())?;
+    Ok(Loaded { voices, rows, terms })
+}

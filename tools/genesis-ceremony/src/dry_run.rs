@@ -38,6 +38,17 @@ pub struct DryRun {
     pub scope: Vec<String>,
     /// Commitments of earlier bundles that must not return.
     pub prior_commitments: BTreeSet<Digest32>,
+    /// Also mint an amend over the genesis (signed by a strict majority of
+    /// its holders only), written to `<out>/amend/`.
+    pub amend: Option<AmendPlan>,
+}
+
+/// The dry run's amend: a charter change signed by the first holders, as
+/// many as the genesis's strict majority (A1 and B1 of three).
+#[derive(Debug, Clone, Default)]
+pub struct AmendPlan {
+    /// Scopes to add (for example `sub_delegation`).
+    pub add_scope: Vec<String>,
 }
 
 impl Default for DryRun {
@@ -63,6 +74,7 @@ impl Default for DryRun {
             .map(|s| (*s).to_owned())
             .collect(),
             prior_commitments: BTreeSet::new(),
+            amend: None,
         }
     }
 }
@@ -75,6 +87,13 @@ pub struct DryRunOutput {
     pub checked: Checked,
     /// The mock attestation root's DER.
     pub mock_root_der: Vec<u8>,
+    /// The amend and Verify's placement of it, where one was asked for.
+    pub amend: Option<(crate::amend::Amend, ciris_verify_core::edition2::genesis::GenesisPlacement)>,
+    /// The holders' software TEST keys, in memory only (never written), so a
+    /// test can drive further amends over this genesis.
+    pub holder_signers: Vec<SoftwareSigner>,
+    /// The mock CA, so a test can attest an added holder under the same root.
+    pub ca: MockYubicoCa,
 }
 
 fn seed() -> Zeroizing<[u8; 32]> {
@@ -201,13 +220,37 @@ pub fn run(p: &DryRun, out: Option<&Path>) -> Result<DryRunOutput, String> {
     let kids = holder_signers.iter().map(CeremonySigner::kid).collect();
     let checked = check::check(&c.voices(), &c.named_rows(), &c.halts(), &kids, &roots)?;
 
+    let amend = match &p.amend {
+        None => None,
+        Some(plan) => {
+            let pred = &checked.placement;
+            let n = crate::amend::count_needed(pred);
+            let signers: Vec<&dyn CeremonySigner> =
+                holder_signers.iter().take(n).map(|s| s as &dyn CeremonySigner).collect();
+            let changes = crate::amend::Changes { add_scope: plan.add_scope.clone(), ..Default::default() };
+            let a = crate::amend::mint(pred, &changes, &signers, t0 + 1000, &[], 31_536_000_000, || {
+                let mut n = [0u8; 32];
+                OsRng.fill_bytes(&mut n);
+                n
+            })?;
+            let placed = crate::amend::check(&a, pred, &c.named_rows(), &roots)?;
+            Some((a, placed))
+        },
+    };
+
     if let Some(out) = out {
         package::write(out, &c, &checked, true).map_err(|e| e.to_string())?;
         std::fs::write(out.join("DRY-RUN-mock-attestation-root.der"), ca.root_der()).map_err(|e| e.to_string())?;
+        if let Some((a, _)) = &amend {
+            crate::amend::write(&out.join("amend"), a, &checked.placement).map_err(|e| e.to_string())?;
+        }
     }
     Ok(DryRunOutput {
         ceremony: c,
         checked,
         mock_root_der: ca.root_der().to_vec(),
+        amend,
+        holder_signers,
+        ca,
     })
 }

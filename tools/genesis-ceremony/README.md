@@ -34,6 +34,37 @@ Output:
 
 No private key or seed is ever written or printed. The dry run's keys exist only in memory for the run.
 
+## The amend (a later bundle over a predecessor)
+
+The tool's first real use is likely an amend of the 21-Nov genesis, not a new genesis: CC 3.2 "A chain from a root
+grant" expects the successor's charter to carry `sub_delegation`. `amend.rs` mints a successor (CC 2.6.1.11; CC 3.2
+"What moves the head") that names the predecessor's object id in `refs.prev`, has `version` = prev + 1 and the same
+`family_key_id`, re-cites the predecessor's records and bindings, and keeps every holder at the key the predecessor
+seats (no rotation in the same step). `mint` enforces, at mint time:
+
+1. the counting signers are holders the predecessor seats, each under the key it seats, at least a strict majority
+   of the PREDECESSOR's holders (read from its Valid placement: 2 of 3 for 21-Nov);
+2. a holder whose recovery commitment changes is among those signers;
+3. an added holder signs as well, under its own new key record (minted and cited by the amend, with its own
+   pre-signed halt), and its voice never counts toward (1);
+4. no second successor of the same predecessor (`known` successors; the CLI's `--known-successor`): two are a fork,
+   and only their shared charter stays in force.
+
+Every new commitment is fresh (never one the lineage named or spent, never shared, never over a seated signing key).
+
+- `dry-run --amend-add-scope sub_delegation` also mints the amend over the dry-run genesis, signed by A1 and B1 only,
+  checks it through Verify, and writes `<out>/amend/` (voices, `terms.json` with `prev` and the count, `SHA256SUMS`).
+- `amend --predecessor PACKAGE_DIR --out DIR --add-scope S [--root DER] [--t1-ms MS] [--known-successor DIR]...`
+  reads a predecessor package read-only through Verify (the production baked roots unless `--root`), refuses one that
+  is not Valid, and writes the successor's UNSIGNED payload (`successor-payload.cbor`, `successor-terms.json`). Signing
+  it needs the hardware signer, which is not built.
+
+**`sub_delegation` is carried as a scope string.** Verify v23.8.0's charter is a closed map (`recovery_commitments`,
+`scope`, `halt_fuse_secs`, `attach_window_secs`, `receipt_cadence_secs`, `receipt_quorum`, `transparency_services`);
+a `sub_delegation` member is `genesis_bundle_schema`. The text says the charter "carries `sub_delegation`" without
+naming a member, so the tool adds `sub_delegation` to `charter.scope`. This is an open question for the text and
+Verify to settle before the real amend is signed.
+
 ## The steps against CEREMONY.md section 3
 
 | # | CEREMONY.md | Here | State |
@@ -77,6 +108,13 @@ All statements of steps 1 to 4 carry the one agreed instant `t0` as `asserted_at
     halt through `verify_invocation_row`; the file layout and `SHA256SUMS`; each statement's protected header and
     payload shape against the 21-Nov `trace.json`; `formal/ceremony/check_trace.py` (with `--plants`) over the
     dry run's trace; and each constraint above refused at mint.
+  - `tests/amend.rs`: the dry-run amend read Valid from disk over its predecessor, Waiting without it, and
+    `genesis_bundle_prev_not_valid` over a broken one (a voice dropped; a signature flipped); rules 1 to 4 each
+    refused at mint, and each shown refused by Verify too (`genesis_bundle_count_unmet`, a fork in `find_forks`)
+    when the same bundle is signed without the tool's checks.
+  - `tests/real_package.rs`: the REAL 21-Nov package, read only, `SHA256SUMS` checked against the timestamped hash,
+    through `read_genesis_bundles` under the baked production roots and the holders' thumbprints (Valid), and the
+    successor payload built over it in memory (never signed).
   - `tests/join_vectors.rs`: Verify v23.8.0's `genesis_join_v1.json` (46 cases) and its four pool files, vendored
     byte for byte from the tag and pinned by the same SHA-256 Verify's own test pins, each giving its declared
     verdict.
