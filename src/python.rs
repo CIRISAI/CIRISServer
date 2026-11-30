@@ -221,6 +221,40 @@ fn public_keys(py: Python<'_>, key_id: &str) -> PyResult<Option<Py<PyDict>>> {
     Ok(Some(d.unbind()))
 }
 
+/// `key_record(key_id) -> {ed25519, ml_dsa_65, identity_type} | None` — the
+/// held key record's raw public keys plus its identity type (the agent's
+/// emergency-shutdown check refuses accord holders by it). 0.6 rev 4a reads
+/// the directory's key table; at the persist-switch re-pin this moves to
+/// `ask::held` (that table is no longer written for new statements).
+#[pyfunction]
+fn key_record(py: Python<'_>, key_id: &str) -> PyResult<Option<Py<PyDict>>> {
+    let engine = engine()?;
+    let key_id = key_id.to_owned();
+    let rec = block(py, async move {
+        engine
+            .federation_directory()
+            .lookup_public_key(&key_id)
+            .await
+            .map_err(|e| fed_err("lookup_public_key", e))
+    })?;
+    let Some(rec) = rec else { return Ok(None) };
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let ed = b64
+        .decode(rec.pubkey_ed25519_base64.as_bytes())
+        .map_err(|e| PyValueError::new_err(format!("key record {}: ed25519 key: {e}", rec.key_id)))?;
+    let pqc = match rec.pubkey_ml_dsa_65_base64.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => Some(b64.decode(s.as_bytes()).map_err(|e| {
+            PyValueError::new_err(format!("key record {}: ml_dsa_65 key: {e}", rec.key_id))
+        })?),
+        None => None,
+    };
+    let d = PyDict::new(py);
+    d.set_item("ed25519", PyBytes::new(py, &ed))?;
+    d.set_item("ml_dsa_65", pqc.map(|p| PyBytes::new(py, &p)))?;
+    d.set_item("identity_type", rec.identity_type)?;
+    Ok(Some(d.unbind()))
+}
+
 /// `node_owner() -> str | None` — the owner's identity-ref from this node's
 /// owner binding (persist's `node_owner_binding`, held with both statements);
 /// `None` on an unclaimed node.
@@ -396,6 +430,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(verify, m)?)?;
     m.add_function(wrap_pyfunction!(verify_hybrid, m)?)?;
     m.add_function(wrap_pyfunction!(public_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(key_record, m)?)?;
     m.add_function(wrap_pyfunction!(node_owner, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_servers, m)?)?;
     m.add_function(wrap_pyfunction!(rows_about, m)?)?;
