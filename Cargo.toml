@@ -42,10 +42,22 @@ path = "src/main.rs"
 [features]
 # pkcs11 (the YubiKey / PKCS#11-PIV custody backend) ships in DEFAULT so the
 # published wheel + the `ciris-server` binary carry the hardware fed-ID + accord
-# custody path out of the box (no special build). 0.6 has no Python surface (the
-# `python` / `extension-module` features and their pyo3 deps are gone). TPM/postgres hardware backends
+# custody path out of the box (no special build). `python` / `extension-module`
+# are NOT default: the binary never links libpython. TPM/postgres hardware backends
 # are auto-on per-target on Linux (see the [target.*] tables below).
 default = ["pkcs11"]
+# 0.6 rev 4a — the THIN `ciris_server` Python module (src/python.rs): persist's
+# own pyo3 surface (its `Engine` class and its free functions, unchanged) plus
+# the server's few functions (sign / verify / node_owner / canonical_servers /
+# rows_about / ...). One wheel, one engine, as in 0.5. `pyo3-sqlite` is
+# persist's portable shape (no postgres → no openssl on phones); on Linux the
+# target table below adds persist's `postgres`, which is then the same surface
+# as persist's `pyo3`.
+python = ["dep:pyo3", "ciris-persist/pyo3-sqlite"]
+# What maturin builds the wheel with (pyproject `[tool.maturin] features`):
+# PyO3 does not link libpython. Propagated to persist, whose pyo3 surface gates
+# it as its own feature.
+extension-module = ["python", "pyo3/extension-module", "ciris-persist/extension-module"]
 # HARNESS-ONLY: forwards to verify-core's test-anchor. Feature unification then
 # applies it to the ONE verify instance persist's root_binding uses, so a SW
 # test root can anchor the local mesh. NEVER in the prod wheel (CIRISServer#258).
@@ -87,6 +99,9 @@ pkcs11 = ["ciris-keyring/pkcs11"]
 # (benches/alm_chain.rs). All additive; no composition-root API change. pyo3 0.29.
 # ----------------------------------------------------------------------------
 [dependencies]
+# The Python module (feature `python`). The SAME pyo3 persist links (0.29,
+# abi3-py310): one PyO3 type registry in one .so.
+pyo3 = { version = "0.29", features = ["abi3-py310"], optional = true }
 # Pinned to the SAME minor persist uses (its Cargo.toml: h3o = "0.7") so the
 # lockfile resolves ONE h3o. Two versions would mean two CellIndex types and a
 # cell this crate mints could fail persist's own parse — the duplicate-dep

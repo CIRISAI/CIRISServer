@@ -1,0 +1,412 @@
+//! 0.6 rev 4a — **the THIN `ciris_server` Python module** (feature `python`).
+//!
+//! CIRISAgent 3.0 reaches persist and the server only through this module,
+//! in-process (a phone has no room for a second listener). It is two things
+//! in one `.so`, as in 0.5 (one wheel, one engine, one PyO3 type registry):
+//!
+//! 1. **persist's own pyo3 surface, unchanged** — `ciris_persist::ffi::pyo3::
+//!    register` re-hosts persist's `Engine` class (the agent's plain-storage
+//!    methods: tasks, thoughts, tickets, correlations, deferrals, graph, tsdb,
+//!    audit, secrets, wa_cert, token revocation, incidents, maintenance, local
+//!    signing), its exception hierarchy and its free functions. Also importable
+//!    as `ciris_server.persist`.
+//! 2. **the server's own functions** — below. Each one reads through the
+//!    persist `Engine` this process opened from Python
+//!    (`ciris_persist::ffi::pyo3::current_rust_engine`), on that engine's
+//!    runtime: no second engine, pool or runtime.
+//!
+//! Errors never panic across the boundary: a read persist does not have yet
+//! raises `NotImplementedError("0.6: <read> not yet in persist")`; the mesh
+//! verbs, which come over edge 47's `MeshHandle` (not in this edge rev), raise
+//! `NotImplementedError("0.6: mesh not started in this build")`.
+
+use std::sync::Arc;
+
+use base64::Engine as _;
+use pyo3::exceptions::{PyLookupError, PyNotImplementedError, PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict};
+
+use ciris_persist::Engine;
+
+const NO_ENGINE: &str = "ciris_server: no persist Engine is open in this process; \
+                         construct ciris_server.Engine(...) first";
+const MESH_NOT_STARTED: &str = "0.6: mesh not started in this build";
+
+// ── plumbing ─────────────────────────────────────────────────────────────────
+
+/// The process's open persist engine (the one `ciris_server.Engine` built).
+fn engine() -> PyResult<Arc<Engine>> {
+    match ciris_persist::ffi::pyo3::current_rust_engine() {
+        Ok(Some(e)) => Ok(e),
+        Ok(None) => Err(PyRuntimeError::new_err(NO_ENGINE)),
+        Err(e) => Err(PyRuntimeError::new_err(format!(
+            "ciris_server: the open Engine could not be shared: {e}"
+        ))),
+    }
+}
+
+/// A persist federation error as a Python exception. A read the backend
+/// does not implement (`Unsupported`) names itself as not yet in persist.
+fn fed_err(read: &str, e: ciris_persist::federation::Error) -> PyErr {
+    if let ciris_persist::federation::Error::Unsupported { method } = &e {
+        return PyNotImplementedError::new_err(format!("0.6: {method} not yet in persist"));
+    }
+    PyRuntimeError::new_err(format!("{read}: {e}"))
+}
+
+/// Drive `fut` on the open engine's long-lived runtime with the GIL released.
+/// A calling thread that already carries a tokio context (an embedding host's
+/// runtime) hops to a scoped OS thread, so `block_on` never nests.
+fn block<T, F>(py: Python<'_>, fut: F) -> PyResult<T>
+where
+    T: Send,
+    F: std::future::Future<Output = PyResult<T>> + Send,
+{
+    let handle =
+        ciris_persist::ffi::pyo3::current_runtime_handle().ok_or_else(|| PyRuntimeError::new_err(NO_ENGINE))?;
+    py.detach(move || {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return handle.block_on(fut);
+        }
+        std::thread::scope(|s| {
+            s.spawn(|| handle.block_on(fut))
+                .join()
+                .unwrap_or_else(|_| Err(PyRuntimeError::new_err("ciris_server: worker thread panicked")))
+        })
+    })
+}
+
+fn bytes(py: Python<'_>, b: &[u8]) -> Py<PyBytes> {
+    PyBytes::new(py, b).unbind()
+}
+
+/// The bound hybrid (CC 5.3.2.4.3.1, the agent's `substrate_signing`):
+/// Ed25519 over `msg`, ML-DSA-65 over `msg || ed25519_sig`. Both must verify;
+/// any malformed key or signature is `false`.
+fn hybrid_ok(msg: &[u8], ed_sig: &[u8], pqc_sig: &[u8], ed_pub: &[u8], pqc_pub: &[u8]) -> bool {
+    use ciris_crypto::{ClassicalVerifier as _, PqcVerifier as _};
+    if ed_sig.is_empty() || pqc_sig.is_empty() || ed_pub.is_empty() || pqc_pub.is_empty() {
+        return false;
+    }
+    let classical = ciris_crypto::Ed25519Verifier::new()
+        .verify(ed_pub, msg, ed_sig)
+        .unwrap_or(false);
+    if !classical {
+        return false;
+    }
+    let mut bound = Vec::with_capacity(msg.len() + ed_sig.len());
+    bound.extend_from_slice(msg);
+    bound.extend_from_slice(ed_sig);
+    ciris_crypto::MlDsa65Verifier::new()
+        .verify(pqc_pub, &bound, pqc_sig)
+        .unwrap_or(false)
+}
+
+/// The two public halves persist holds for `key_id`, decoded. `Ok(None)`: no
+/// record; a record with no ML-DSA-65 half yields `pqc = None`.
+async fn held_keys(engine: &Engine, key_id: &str) -> PyResult<Option<(Vec<u8>, Option<Vec<u8>>)>> {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let Some(rec) = engine
+        .federation_directory()
+        .lookup_public_key(key_id)
+        .await
+        .map_err(|e| fed_err("lookup_public_key", e))?
+    else {
+        return Ok(None);
+    };
+    let ed = b64
+        .decode(rec.pubkey_ed25519_base64.as_bytes())
+        .map_err(|e| PyValueError::new_err(format!("key record {key_id}: ed25519 key: {e}")))?;
+    let pqc = match rec.pubkey_ml_dsa_65_base64.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => Some(
+            b64.decode(s.as_bytes())
+                .map_err(|e| PyValueError::new_err(format!("key record {key_id}: ml_dsa_65 key: {e}")))?,
+        ),
+        None => None,
+    };
+    Ok(Some((ed, pqc)))
+}
+
+// ── the server's functions ───────────────────────────────────────────────────
+
+/// `sign(msg: bytes) -> (classical_sig, pqc_sig)` — the node's composite key
+/// (Ed25519 + ML-DSA-65; the key the open Engine was built with) signs `msg`
+/// as the bound hybrid: `classical = Ed25519(msg)`, `pqc = ML-DSA-65(msg ||
+/// classical)` — what the agent's `substrate_signing.sign_hybrid` returns.
+/// Raises `ValueError` when the engine holds no composite key.
+#[pyfunction]
+fn sign(py: Python<'_>, msg: &[u8]) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
+    let engine = engine()?;
+    let msg = msg.to_vec();
+    let (ed, pqc) = block(py, async move {
+        let local = engine
+            .composite_signer("ciris_server.sign")
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let pqc_signer = local
+            .pqc_signer()
+            .ok_or_else(|| PyValueError::new_err("ciris_server.sign: the node key has no ML-DSA-65 half"))?;
+        // A seed-held classical key signs synchronously; a custodied one only
+        // through the engine's (async) hardware signer, when that signer IS
+        // this key.
+        let classical: Vec<u8> = match local.sign_ed25519(&msg) {
+            Ok(sig) => sig.to_vec(),
+            Err(sync_err) => {
+                let hw = engine.signer();
+                let hw_pub = hw.public_key().await.map_err(|e| {
+                    PyRuntimeError::new_err(format!("ciris_server.sign: classical key: {e}"))
+                })?;
+                if hw_pub.as_slice() != local.ed25519_public_key_bytes().as_slice() {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "ciris_server.sign: classical (Ed25519) sign: {sync_err}"
+                    )));
+                }
+                hw.sign(&msg).await.map_err(|e| {
+                    PyRuntimeError::new_err(format!("ciris_server.sign: classical (Ed25519) sign: {e}"))
+                })?
+            }
+        };
+        let mut bound = Vec::with_capacity(msg.len() + classical.len());
+        bound.extend_from_slice(&msg);
+        bound.extend_from_slice(&classical);
+        let pqc = pqc_signer.sign(&bound).await.map_err(|e| {
+            PyRuntimeError::new_err(format!("ciris_server.sign: ML-DSA-65 sign: {e}"))
+        })?;
+        Ok((classical, pqc))
+    })?;
+    Ok((bytes(py, &ed), bytes(py, &pqc)))
+}
+
+/// `verify(key_id, msg, ed_sig, pqc_sig) -> bool` — the bound hybrid checked
+/// against the key record persist holds for `key_id`. Hybrid required: a
+/// record with no ML-DSA-65 key is `False`. Raises `LookupError` when no key
+/// record is held for `key_id`.
+#[pyfunction]
+fn verify(py: Python<'_>, key_id: &str, msg: &[u8], ed_sig: &[u8], pqc_sig: &[u8]) -> PyResult<bool> {
+    let engine = engine()?;
+    let key_id_owned = key_id.to_owned();
+    let held = block(py, async move { held_keys(&engine, &key_id_owned).await })?;
+    match held {
+        None => Err(PyLookupError::new_err(format!(
+            "ciris_server.verify: no key record held for {key_id}"
+        ))),
+        Some((_, None)) => Ok(false),
+        Some((ed_pub, Some(pqc_pub))) => Ok(hybrid_ok(msg, ed_sig, pqc_sig, &ed_pub, &pqc_pub)),
+    }
+}
+
+/// `verify_hybrid(msg, ed_sig, pqc_sig, ed_pub, pqc_pub) -> bool` — the bound
+/// hybrid against explicit raw keys (32-byte Ed25519, 1952-byte ML-DSA-65).
+/// Hybrid required is the only policy: both halves must verify. Needs no
+/// engine.
+#[pyfunction]
+fn verify_hybrid(msg: &[u8], ed_sig: &[u8], pqc_sig: &[u8], ed_pub: &[u8], pqc_pub: &[u8]) -> bool {
+    hybrid_ok(msg, ed_sig, pqc_sig, ed_pub, pqc_pub)
+}
+
+/// `public_keys(key_id) -> {"ed25519": bytes, "ml_dsa_65": bytes | None} |
+/// None` — the raw public halves of the key record persist holds for
+/// `key_id`; `None` when it holds none.
+#[pyfunction]
+fn public_keys(py: Python<'_>, key_id: &str) -> PyResult<Option<Py<PyDict>>> {
+    let engine = engine()?;
+    let key_id = key_id.to_owned();
+    let held = block(py, async move { held_keys(&engine, &key_id).await })?;
+    let Some((ed, pqc)) = held else {
+        return Ok(None);
+    };
+    let d = PyDict::new(py);
+    d.set_item("ed25519", PyBytes::new(py, &ed))?;
+    d.set_item("ml_dsa_65", pqc.map(|p| PyBytes::new(py, &p)))?;
+    Ok(Some(d.unbind()))
+}
+
+/// `node_owner() -> str | None` — the owner's identity-ref from this node's
+/// owner binding (persist's `node_owner_binding`, held with both statements);
+/// `None` on an unclaimed node.
+#[pyfunction]
+fn node_owner(py: Python<'_>) -> PyResult<Option<String>> {
+    let engine = engine()?;
+    block(py, async move {
+        let node = engine
+            .local_derived_key_id()
+            .await
+            .map_err(|e| PyRuntimeError::new_err(format!("node_owner: this node's key id: {e}")))?;
+        let b = engine
+            .node_owner_binding(&node)
+            .await
+            .map_err(|e| fed_err("node_owner_binding", e))?;
+        Ok(b.map(|b| b.owner))
+    })
+}
+
+/// `canonical_servers() -> [str]` — the identity-refs of the serve seats of
+/// the genesis bundle in force; empty before genesis.
+#[pyfunction]
+fn canonical_servers(py: Python<'_>) -> PyResult<Vec<String>> {
+    let engine = engine()?;
+    block(py, async move {
+        let g = engine
+            .genesis_in_force()
+            .await
+            .map_err(|e| fed_err("genesis_in_force", e))?;
+        Ok(g.seats().iter().map(|s| s.identity_ref.clone()).collect())
+    })
+}
+
+/// `rows_about(subject, family=None) -> [bytes]` — the held edition-2
+/// statements (COSE bytes, as received) whose `sub` is `subject` (persist's
+/// `edition2_statements_about`). With no `family`, every family persist maps.
+#[pyfunction]
+#[pyo3(signature = (subject, family=None))]
+fn rows_about(py: Python<'_>, subject: &str, family: Option<&str>) -> PyResult<Vec<Py<PyBytes>>> {
+    let engine = engine()?;
+    let subject = subject.to_owned();
+    let families: Vec<String> = match family {
+        Some(f) => vec![f.to_owned()],
+        None => {
+            let mut v: Vec<String> = ciris_persist::federation::edition2::payloads::FAMILIES
+                .iter()
+                .map(|f| f.family.to_owned())
+                .collect();
+            v.push(ciris_persist::federation::edition2::emit::KEY_RECORD_FAMILY.to_owned());
+            v.sort();
+            v.dedup();
+            v
+        }
+    };
+    let rows = block(py, async move {
+        let dir = engine.federation_directory();
+        let mut out = Vec::new();
+        for f in &families {
+            out.extend(
+                dir.edition2_statements_about(f, &subject)
+                    .await
+                    .map_err(|e| fed_err("edition2_statements_about", e))?,
+            );
+        }
+        Ok(out)
+    })?;
+    Ok(rows.iter().map(|r| bytes(py, r)).collect())
+}
+
+/// `audit_canonicalize_for_signing(entry) -> bytes` — the exact bytes an
+/// audit entry's signature covers, as persist owns them in v62
+/// (`audit::verify::entry_signing_preimage`: tenant, signer, sequence,
+/// `prev_hash`, `entry_hash`, domain-separated). `entry` is the AuditEntry as
+/// a JSON string or a dict; `entry_hash` must already be filled. Raises
+/// `ValueError` for a malformed entry.
+#[pyfunction]
+fn audit_canonicalize_for_signing(py: Python<'_>, entry: &Bound<'_, PyAny>) -> PyResult<Py<PyBytes>> {
+    let json: String = match entry.extract::<String>() {
+        Ok(s) => s,
+        Err(_) => py.import("json")?.call_method1("dumps", (entry,))?.extract()?,
+    };
+    let entry: ciris_persist::audit::AuditEntry = serde_json::from_str(&json)
+        .map_err(|e| PyValueError::new_err(format!("AuditEntry JSON decode: {e}")))?;
+    let pre = ciris_persist::audit::verify::entry_signing_preimage(&entry)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(bytes(py, &pre))
+}
+
+// ── the mesh verbs (edge 47's MeshHandle; not in this edge rev) ──────────────
+
+/// `signer_key_id() -> str` — this node's identity-ref (the open engine's
+/// composite key).
+#[pyfunction]
+fn signer_key_id(py: Python<'_>) -> PyResult<String> {
+    let engine = engine()?;
+    block(py, async move {
+        engine
+            .local_derived_key_id()
+            .await
+            .map_err(|e| PyRuntimeError::new_err(format!("signer_key_id: {e}")))
+    })
+}
+
+/// `crate_version() -> str` — this server's version.
+#[pyfunction]
+fn crate_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[pyfunction]
+#[pyo3(signature = (*_args, **_kwargs))]
+fn knows_peer(_args: &Bound<'_, pyo3::types::PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
+    Err(PyNotImplementedError::new_err(MESH_NOT_STARTED))
+}
+
+#[pyfunction]
+#[pyo3(signature = (*_args, **_kwargs))]
+fn resolve_peer_kex_pubkeys(
+    _args: &Bound<'_, pyo3::types::PyTuple>,
+    _kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<()> {
+    Err(PyNotImplementedError::new_err(MESH_NOT_STARTED))
+}
+
+#[pyfunction]
+#[pyo3(signature = (*_args, **_kwargs))]
+fn list_peers(_args: &Bound<'_, pyo3::types::PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
+    Err(PyNotImplementedError::new_err(MESH_NOT_STARTED))
+}
+
+#[pyfunction]
+#[pyo3(signature = (*_args, **_kwargs))]
+fn metrics_snapshot(
+    _args: &Bound<'_, pyo3::types::PyTuple>,
+    _kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<()> {
+    Err(PyNotImplementedError::new_err(MESH_NOT_STARTED))
+}
+
+#[pyfunction]
+#[pyo3(signature = (*_args, **_kwargs))]
+fn close(_args: &Bound<'_, pyo3::types::PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
+    Err(PyNotImplementedError::new_err(MESH_NOT_STARTED))
+}
+
+// ── the module ───────────────────────────────────────────────────────────────
+
+/// `ciris_server.persist` — persist's surface as a submodule, registered in
+/// `sys.modules` so `from ciris_server.persist import Engine` resolves.
+fn add_persist_submodule(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let child = PyModule::new(py, "persist")?;
+    ciris_persist::ffi::pyo3::register(py, &child)?;
+    m.add_submodule(&child)?;
+    py.import("sys")?
+        .getattr("modules")?
+        .set_item("ciris_server.persist", &child)?;
+    Ok(())
+}
+
+/// The compiled extension, `ciris_server._native` (pyproject `module-name`);
+/// `python/ciris_server/__init__.py` re-exports it.
+#[pymodule]
+fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // persist's surface, unchanged: `Engine`, its exceptions, its functions.
+    ciris_persist::ffi::pyo3::register(py, m)?;
+    add_persist_submodule(py, m)?;
+    // persist's `register` sets `__version__` to persist's; the module says
+    // the server's, and names persist's separately.
+    m.add("persist_version", m.getattr("__version__")?)?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+
+    m.add_function(wrap_pyfunction!(sign, m)?)?;
+    m.add_function(wrap_pyfunction!(verify, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_hybrid, m)?)?;
+    m.add_function(wrap_pyfunction!(public_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(node_owner, m)?)?;
+    m.add_function(wrap_pyfunction!(canonical_servers, m)?)?;
+    m.add_function(wrap_pyfunction!(rows_about, m)?)?;
+    m.add_function(wrap_pyfunction!(audit_canonicalize_for_signing, m)?)?;
+
+    m.add_function(wrap_pyfunction!(signer_key_id, m)?)?;
+    m.add_function(wrap_pyfunction!(crate_version, m)?)?;
+    m.add_function(wrap_pyfunction!(knows_peer, m)?)?;
+    m.add_function(wrap_pyfunction!(resolve_peer_kex_pubkeys, m)?)?;
+    m.add_function(wrap_pyfunction!(list_peers, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics_snapshot, m)?)?;
+    m.add_function(wrap_pyfunction!(close, m)?)?;
+    Ok(())
+}

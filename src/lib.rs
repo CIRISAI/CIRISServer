@@ -418,6 +418,10 @@ pub mod node_runtime;
 /// byte-identically with the agent so a code shared from one app decodes on the
 /// other. Public so the node-code endpoint + the founder's client can use it.
 pub mod nodecode;
+// 0.6 rev 4a — the THIN `ciris_server` Python module (persist's Engine +
+// the server's few functions). Feature-gated: the binary never links libpython.
+#[cfg(feature = "python")]
+mod python;
 /// The graded-act ladder, enumerated — so adding an operation is adding a row,
 /// not a development cycle across four places.
 pub mod operations_catalogue;
