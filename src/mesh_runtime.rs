@@ -45,11 +45,17 @@ use ciris_edge::store_port::persist::{PersistStore, SealedKv};
 use ciris_edge::store_port::{PeerRef, RouteAnswer, StorePort};
 use ciris_persist::prelude::Engine;
 
-/// The Reticulum app name and aspects the server has announced under since
-/// 0.5.100 (`ciris` / `["edge"]`; Reticulum refuses dots in an app name).
+/// The Reticulum app name and aspects: the full name `ciris.federation.serve`,
+/// which is what the 11-21 genesis pinned for canonical-1 (seat-binding-0's
+/// transport_destination: app "ciris.federation", aspects ["serve"],
+/// destination_hash f57765610245730c77036f1322195343, which this name derives
+/// from the ceremony identity; `ciris.edge` would not, and the seat would
+/// refuse to start with own_route_pinned_mismatch). Reticulum refuses a dot
+/// in the app name, so the same full name is spelled app "ciris" with aspects
+/// ["federation", "serve"].
 pub const APP_NAME: &str = "ciris";
 /// See [`APP_NAME`].
-pub const ASPECTS: &[&str] = &["edge"];
+pub const ASPECTS: &[&str] = &["federation", "serve"];
 /// How long a stop waits for the mesh's tasks before aborting them.
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 /// The transit X-Wing seed file, beside the node's other identity files.
