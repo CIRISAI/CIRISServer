@@ -123,7 +123,8 @@ CIRISVerify v23.8.1 (ciris-kernel follows to kernel-v0.5.1).
   return with the room port.
 - `self_room_drive::drive_once` is a no-op since rev 3 (see Rev 3).
 - Nothing binds `net.listen_addr` itself (no edge runtime in this rev);
-  `/health` is on the read API, `listen_addr` port + 1.
+  `/health` is on the read API, `listen_addr` port + 1. (Rev 5: the mesh's
+  Reticulum TCP server binds it.)
 
 ## Rev 3: CLAIM and OWN (one node, persist v62)
 
@@ -217,16 +218,17 @@ the binary never links libpython). One wheel, one engine, as in 0.5:
 | Function | Source | State |
 |---|---|---|
 | `sign(bytes) -> (ed25519_sig, mldsa65_sig)` | the Engine's composite local key; bound hybrid: `pqc = ML-DSA-65(msg ‖ ed_sig)` (the agent's `sign_hybrid`) | works; a custodied classical key signs through the engine's hardware signer only when that signer is the same key |
-| `verify(key_id, msg, ed_sig, pqc_sig) -> bool` | `lookup_public_key(key_id)` | works; no record → `LookupError`; a record with no ML-DSA-65 key → `False` |
+| `verify(key_id, msg, ed_sig, pqc_sig) -> bool` | rev 5: `crate::held_key::held` (held `key:record` statements) | works; no record → `LookupError`; a record with no ML-DSA-65 key → `False` |
 | `verify_hybrid(msg, ed_sig, pqc_sig, ed_pub, pqc_pub) -> bool` | ciris-crypto Ed25519 (strict) + ML-DSA-65 | works; hybrid required, raw keys; malformed → `False` |
-| `public_keys(key_id) -> {ed25519, ml_dsa_65} \| None` | `lookup_public_key` | works (raw bytes) |
+| `public_keys(key_id) -> {ed25519, ml_dsa_65} \| None` | rev 5: `crate::held_key::held` | works (raw bytes) |
 | `node_owner() -> str \| None` | `Engine::node_owner_binding(local_derived_key_id)` | works |
 | `canonical_servers() -> [str]` | `genesis_in_force().seats()` identity-refs | works; empty before genesis (the smoke home answers the baked bundle's one seat) |
 | `rows_about(subject, family=None) -> [bytes]` | `edition2_statements_about`; no family → every family persist maps + `key:record` | works |
 | `audit_canonicalize_for_signing(entry)` | `audit::verify::entry_signing_preimage` (v62's signed bytes; persist removed the JSON form) | works; `entry` is JSON str or dict |
 | `signer_key_id()` | `local_derived_key_id` (identity-ref) | works |
 | `crate_version()` | `CARGO_PKG_VERSION` | works |
-| `knows_peer`, `resolve_peer_kex_pubkeys`, `list_peers`, `metrics_snapshot`, `close` | edge 47's `MeshHandle` | `NotImplementedError("0.6: mesh not started in this build")` |
+| `knows_peer`, `resolve_peer_kex_pubkeys`, `list_peers`, `metrics_snapshot`, `close` | edge 47's `MeshHandle` (`mesh_runtime::current`) | rev 5: wired; before a mesh starts, `NotImplementedError("0.6: mesh not started")` |
+| `start_mesh(home, listen=None, bootstrap=None, announced=False) -> str` | `mesh_runtime::MeshRuntime::start` on the open Engine | rev 5: new; returns the destination hash (hex) |
 
 A backend read that answers `Unsupported` raises
 `NotImplementedError("0.6: <read> not yet in persist")`; nothing panics across
@@ -242,6 +244,70 @@ Passed 2026-11-30 (dev-profile wheel `ciris_server-0.5.255-cp310-abi3-linux_x86_
 maturin 1.13.3, peak 9.2 GB): Engine on a temp sqlite home, `task_upsert` /
 `task_get`, `sign` 64 + 3309 bytes, `verify_hybrid` True on its own output and
 False on a tampered message, `node_owner()` None, mesh stubs raise.
+
+## Rev 5: edge 47 rev 4, persist's new door, the mesh at boot
+
+Pins: ciris-edge ae8f53ac (edge 47 rev 4), ciris-persist 38155d63 (v62/present,
+the new door: no derived tables), CIRISVerify v23.8.2. One ciris-persist and one
+ciris-crypto in the lock. Failures: `FSD/SERVER_0_6_REV5_FAILURES.md`.
+
+### Ported
+
+- **The mesh starts at boot** (`src/mesh_runtime.rs`, compose phase `mesh_start`,
+  after `register_self_key`). Edge's `Mesh::start` reads and does not publish,
+  so first: the node's route row, the self-pair `identity:occurrence` bind with
+  the Reticulum keys, app `ciris` / aspects `["edge"]`, the transit X-Wing key
+  (edge custody, `identity/transit.xwing.seed`) and a `tcp` dial hint, through
+  persist `occurrence::publish_bind` signed by the engine's composite signer.
+  `refs.head` is the node's own `key:record` on a first bind, else the route row
+  in force; a route in force with the same keys is kept (no re-publish per boot).
+  Then `PersistStore::new(engine)` (no anchor), `SealedKv::open` for room keys
+  (`data/edge-room-state.db`), `RnsLink` (listen = `net.listen_addr`, bootstrap
+  = the dial set), and `MeshConfig` with `own_kid`, `SystemClock::with_wall_base`,
+  `owned` from the owner binding, `announced: true` (the headless server serves
+  its route to any dialler), `mail_opt_out: false`, `shaping: None`,
+  `layer_idle_timeout` = the layer's (15 min). Requests are signed with the
+  composite key; a request's proof is checked against its self-signed
+  `key:record` (Verify `check_key_record` + `verify_row_statement`). A start
+  edge refuses (`OwnRouteMissing`, `OwnRouteWaiting`, `OwnRouteContested`,
+  `OwnHelloSetOverBound`, `IdleTimeoutTooShort`, ...) logs its token and a plain
+  line; the node serves on without a mesh.
+- **Bounded stop**: `MeshHandle::shutdown(5 s)` then the layer, as teardown
+  step `mesh` (3 ms on an idle node).
+- `GET /v1/mesh/node`: own destination, keyed links, and for each attributed
+  peer whether its route reads in force (`PersistStore::node_route`).
+- `--bootstrap <host:port,...|none>` serve flag: the dial set for this process,
+  with no baked canonical hints (a harness never dials a public peer).
+- Python: `key_record` / `public_keys` / `verify` read the held `key:record`
+  statements (`crate::held_key`); the mesh verbs read the running handle;
+  `start_mesh` starts one on the open Engine.
+- `tests/mesh_two_node.rs`: two `ciris-server` processes on fresh homes, A with
+  `--bootstrap none`, B bootstrapping to A over loopback. Each shows a link
+  attributed to the other and the other's route in force: passed in 2.3 s.
+
+### Still stubbed / not ported
+
+- TODO `mesh_pairing_no_listener`: the server takes no `pairing_events()`, so
+  a device-join request (kind 2) is refused by edge instead of held for
+  `confirm_pairing`.
+- No `prefer` destinations, no direct-link wire, no blob / call wire, no mail
+  host, no hidden groups (all `WireConfig` defaults except `room_state`).
+- `announced` is not yet read from the node's own announce state; an embedded
+  (agent) node started through `start_mesh` defaults to unannounced.
+- Day-one `lookup_public_key` sites outside the Python module still read the
+  key table (28 sites, `FSD/SERVER_0_6_DIRECTORY_CALLS.md`); none is reached by
+  a test that compiles. The split-home `node_key::register_node_key_with_record`
+  still offers a v39 bound-hybrid registration, which the door refuses.
+- `degradation::report_edge_metrics*` deleted (edge 47 rev 4 has no round
+  counters).
+- 60 integration-test targets do not compile (gone APIs); 37 were deleted as
+  not day one; 13 unit-test modules were deleted. Lists in the failures file.
+
+### Build note
+
+On the shared box the server's debug build of `--features python` peaks near
+8.9 GB with `CARGO_BUILD_JOBS=2`; the binary alone about 6.5 GB. Build them as
+two jobs, with `CARGO_PROFILE_DEV_DEBUG=0`.
 
 ## todo! stubs
 
