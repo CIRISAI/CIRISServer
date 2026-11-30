@@ -493,7 +493,18 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()?;
+    // 0.6: persist drafts the owner binding (`Engine::owner_binding_draft`).
+    // The CLI is not a node, so it drafts in an in-memory engine of the
+    // owner's own key; nothing it holds outlives the call.
+    let signer = std::sync::Arc::new(signer);
+    let scratch = ciris_persist::prelude::Engine::with_signer_pre_genesis(
+        std::sync::Arc::clone(&signer),
+        "sqlite::memory:",
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("open the drafting engine: {e}"))?;
     let result = ciris_server::claim_remote::claim_remote(
+        &scratch,
         &http,
         &signer,
         &node_code,

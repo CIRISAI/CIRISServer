@@ -220,6 +220,12 @@ pub async fn roster_proof_for(
     engine: &crate::gone::persist::prelude::Engine,
     signer_key_id: &str,
 ) -> Option<RosterProof> {
+    // 0.6: the v39 roster proof (a `SignedKeyRecord` + v39 occurrence rows) is
+    // not day one; a person's roster is persist's `identity:occurrence` rows,
+    // not ported in this rev. No proof is offered.
+    if !signer_key_id.is_empty() {
+        return None;
+    }
     let dir = engine.federation_directory();
     let me = crate::gone::persist::federation::self_roster::self_of_at(
         dir.as_ref(),
@@ -276,6 +282,9 @@ pub fn roster_proof_about<'a>(proof: &'a RosterProof, signer: &str) -> Option<&'
 /// feed the result straight into [`ownership::apply_signed_owner_binding`] on
 /// node T.
 pub async fn build_claim_for_target(
+    // The claiming node's engine: persist drafts the owner binding there
+    // (`Engine::owner_binding_draft`) and holds the person's key record.
+    engine: &Engine,
     user_signer: &LocalSigner,
     target_node_code: &str,
     // The audience the owner is asserting under. SIGNED into the binding since
@@ -292,7 +301,7 @@ pub async fn build_claim_for_target(
         .map(|s| s.to_string())
         .collect();
     let binding =
-        ownership::build_signed_owner_binding(user_signer, &nc.key_id, &infra_scopes, cohort_scope)
+        ownership::build_signed_owner_binding(engine, user_signer, &nc.key_id, &infra_scopes, cohort_scope)
             .await
             .map_err(ClaimRemoteError::Build)?;
     Ok((nc, binding))
@@ -311,6 +320,7 @@ pub async fn build_claim_for_target(
 // independent — bundling them into a struct would obscure, not clarify.
 #[allow(clippy::too_many_arguments)]
 pub async fn claim_remote(
+    engine: &Engine,
     http: &reqwest::Client,
     user_signer: &LocalSigner,
     target_node_code: &str,
@@ -331,7 +341,7 @@ pub async fn claim_remote(
 ) -> Result<serde_json::Value, ClaimRemoteError> {
     let cohort = validate_cohort_scope(cohort_scope)?;
     let (nc, owner_binding) =
-        build_claim_for_target(user_signer, target_node_code, &cohort).await?;
+        build_claim_for_target(engine, user_signer, target_node_code, &cohort).await?;
 
     // The target base URL is the NodeCode's `transport_hint`. A LOOPBACK node (a
     // desktop/local node with no public transport) carries NO hint — for that
@@ -610,6 +620,7 @@ async fn claim_remote_handler(
     }
     let roster_proof = roster_proof_for(&st.engine, user_signer.key_id()).await;
     match claim_remote(
+        &st.engine,
         &st.http,
         &user_signer,
         &req.node_code,
@@ -1000,7 +1011,7 @@ async fn record_claimed_target_locally(
     // Re-derive the decoded NodeCode + a user-signed owner-binding for the target.
     // (A fresh envelope — the LOCAL record need not be byte-identical to the one the
     // target stored; it just has to be a valid user-signed delegates_to(owner→target).)
-    let (nc, owner_binding) = match build_claim_for_target(user_signer, node_code, cohort_scope)
+    let (nc, owner_binding) = match build_claim_for_target(&st.engine, user_signer, node_code, cohort_scope)
         .await
     {
         Ok(v) => v,
@@ -1207,6 +1218,7 @@ async fn upgrade_owner_handler(
         .map(|s| s.to_string())
         .collect();
     let binding = match ownership::build_signed_owner_binding(
+        &st.engine,
         &user_signer,
         &st.node_key_id,
         &infra,
@@ -1374,11 +1386,6 @@ pub async fn apply_staged_owner_binding(
         let _ = engine
             .register_federation_key(p.identity_key_record.clone())
             .await;
-        ownership::register_user_key(engine, binding)
-            .await
-            .map_err(|e| {
-                StagedRefusal::BindingRejected(format!("register the signer's key: {e}"))
-            })?;
         for occ in &p.occurrences {
             dir.put_identity_occurrence(occ.clone())
                 .await
@@ -1422,7 +1429,7 @@ pub async fn stage_owner_binding(
         .map(|s| s.to_string())
         .collect();
     let owner_binding =
-        ownership::build_signed_owner_binding(user_signer, node_key_id, &infra, cohort_scope)
+        ownership::build_signed_owner_binding(engine, user_signer, node_key_id, &infra, cohort_scope)
             .await?;
     Ok(StagedOwnerBinding {
         node_key_id: node_key_id.to_owned(),

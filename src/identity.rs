@@ -1901,7 +1901,7 @@ async fn self_identity_handler(
         // user minted under a name of their choosing and everything downstream
         // must resolve to it rather than to `<node>-user`.
         match mint_user_identity(
-            b,
+            b.clone(),
             &alias,
             req.label.as_deref(),
             st.seed_dir.clone(),
@@ -1909,7 +1909,30 @@ async fn self_identity_handler(
         )
         .await
         {
-            Ok(minted) => {
+            Ok(mut minted) => {
+                // 0.6 (persist v62): the person's identity is their composite
+                // key's identity-ref, and its self-signed `key:record` (the
+                // founding row of the person's self roster) is drafted by
+                // persist and signed here with the person's key.
+                let person = match hardware_user_local_signer(b, &alias, st.seed_dir.clone()).await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return http_err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("re-open the minted identity: {e:#}"),
+                        )
+                    }
+                };
+                match crate::auth::ownership::ensure_person_key_record(&st.engine, &person).await {
+                    Ok((iref, _)) => minted.key_id = iref,
+                    Err(e) => {
+                        return http_err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("the person's key:record: {e}"),
+                        )
+                    }
+                }
                 if rung > 0 {
                     tracing::warn!(
                         actual = backend_label,
@@ -2388,20 +2411,8 @@ mod tests {
             "re-open by alias reproduces the recorded derived key_id"
         );
 
-        // The substrate build/sign path used by POST /v1/setup/claim-remote.
-        let infra_scopes: Vec<String> = ownership::OWNER_BINDING_INFRA_SCOPES
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let binding = ownership::build_signed_owner_binding(
-            &signer,
-            "target-node-key",
-            &infra_scopes,
-            crate::gone::persist::federation::types::cohort_scope::SELF,
-        )
-        .await
-        .expect("build user-signed owner-binding with the minted identity");
-        assert_eq!(binding.attesting_key_id, minted.key_id);
+        // 0.6: the owner binding is drafted by persist against an engine
+        // (tests/claim_v62.rs drives it).
 
         std::env::remove_var("CIRIS_HOME");
         std::env::remove_var("CIRIS_DATA_DIR");

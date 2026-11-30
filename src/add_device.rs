@@ -675,14 +675,8 @@ fn preflight(
     if b.attesting_key_id != fc.key_id {
         return Err("the owner-binding is signed by someone other than the code's identity".into());
     }
-    if b.ed25519_pubkey_b64 != fc.pubkey_ed25519_base64 {
-        return Err("the owner-binding's Ed25519 key is not the code's".into());
-    }
-    let pqc = b64
-        .decode(&b.ml_dsa_65_pubkey_b64)
-        .map_err(|e| format!("the owner-binding's ML-DSA-65 key: {e}"))?;
-    fedcode::AdmittedHybridKey::admit(&fc, &pqc)
-        .map_err(|e| format!("the owner's ML-DSA-65 key vs the code's commitment: {e}"))?;
+    // 0.6: the binding carries the owner's key record (composite key), not
+    // the v39 JSON pubkeys; the door checks its signature at apply.
     crate::auth::ownership::verify_signed_owner_binding(&node_key, st.policy, b)
         .map_err(|e| format!("the owner-binding: {e}"))?;
     let occ = &a.occurrence;
@@ -698,7 +692,9 @@ fn preflight(
     let members = [crate::gone::verify::threshold::ThresholdMember {
         member_id: fc.key_id.clone(),
         ed25519_public_key_base64: fc.pubkey_ed25519_base64.clone(),
-        mldsa65_public_key_base64: Some(b.ml_dsa_65_pubkey_b64.clone()),
+        // 0.6: the v39 JSON pubkeys are gone from the binding (add-device
+        // is not ported; this v39 check refuses until it is).
+        mldsa65_public_key_base64: None,
         role: None,
     }];
     let sigs = [crate::gone::verify::threshold::ThresholdSignature {

@@ -1115,32 +1115,16 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
         );
     };
 
-    // (4a) The fedID behind a roster-key signer (CIRISServer#806): its record goes
-    //      in BEFORE the binding, the occurrence rows after it (they name the
-    //      signer's key, which the binding registers). Only rows about THIS
-    //      binding's signer are taken: setup/root is not a door for other rows.
-    let roster_proof = req
-        .owner_roster_proof
-        .as_ref()
-        .and_then(|p| crate::claim_remote::roster_proof_about(p, &owner_binding.attesting_key_id));
-    if let Some(p) = roster_proof {
-        if let Err(e) = st
-            .engine
-            .register_federation_key(p.identity_key_record.clone())
-            .await
-        {
-            tracing::warn!(
-                identity = %p.identity_key_record.record.key_id,
-                error = %format!("{e:#}"),
-                "setup/root: the claimer's fedID record was not admitted (already held, or refused) \
-                 — the owner may resolve to the roster key until the roster replicates (history: CIRISServer#806)"
-            );
-        }
+    // (4a) 0.6: the v39 roster proof (`owner_roster_proof`) is not day one:
+    //      the binding carries the person's own key record. A proof sent is
+    //      ignored.
+    if req.owner_roster_proof.is_some() {
+        tracing::info!("setup/root: 0.6 ignores owner_roster_proof (not ported)");
     }
 
-    // Validate + verify (Strict hybrid against the user's supplied pubkeys) +
-    // register the user as identity_type "user" + persist the GENUINELY USER-SIGNED
-    // delegates_to(user -> THIS node, infra:*). All crypto in the substrate.
+    // 0.6 (persist v62): admit the person's key record, then the owner's
+    // statement of the binding; persist adds this node's statement
+    // (`Engine::submit_owner_binding`). All crypto in the substrate.
     let applied = match super::ownership::apply_signed_owner_binding(
         &st.engine,
         &st.node_key_id,
@@ -1170,25 +1154,6 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
             );
         }
     };
-
-    if let Some(p) = roster_proof {
-        for occ in &p.occurrences {
-            if let Err(e) = st
-                .engine
-                .federation_directory()
-                .put_identity_occurrence(occ.clone())
-                .await
-            {
-                tracing::warn!(
-                    identity = %p.identity_key_record.record.key_id,
-                    occurrence = %occ.identity_occurrence.occurrence_key_id,
-                    error = %format!("{e:#}"),
-                    "setup/root: the claimer's roster occurrence was refused — the owner \
-                     resolves to the roster key until the roster replicates (history: CIRISServer#806)"
-                );
-            }
-        }
-    }
 
     // (5) Bind this responsible user as ROOT (race-narrowed: re-check + claim).
     if let Ok(v) = store::list_by_role(&st.engine, WaRole::Root, 1).await {

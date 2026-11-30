@@ -480,186 +480,225 @@ pub async fn persist_user_signed_owner_binding(
 // ─── SUBSTRATE-NATIVE 1-phase owner-binding (build on the claiming node, ─────
 //     apply on the node being claimed) ──────────────────────────────────────
 
-/// A COMPLETE, already-user-signed owner-binding — the self-describing wire
-/// object the claiming node hands the node being claimed in the 1-phase
-/// `POST /v1/setup/root` body.
+/// A COMPLETE, already-owner-signed owner binding: the wire object the
+/// claiming node hands the node being claimed in the `POST /v1/setup/root`
+/// body (field `owner_binding`).
 ///
-/// It bundles everything the receiver needs to verify + persist a GENUINELY
-/// USER-SIGNED `delegates_to(user → node, infra:*)` WITHOUT the receiver (or any
-/// app) ever canonicalizing/signing on the user's behalf:
+/// 0.6 (persist v62): the binding is ONE `ceg-row/2` row of the ownership
+/// family (`delegates_to`, dimension `ownership:responsible_party:node:v1`,
+/// `delegation_purpose = owner_binding`), drafted by persist
+/// (`Engine::owner_binding_draft`) and signed with the person's composite key.
+/// The earlier JSON envelope and its JCS hybrid signatures are gone. The
+/// object carries:
 ///
-/// - `envelope` — the `delegates_to` envelope the user signed
-///   ([`build_owner_binding_envelope`]); the receiver re-canonicalizes IT
-///   ([`canonicalize_owner_binding_envelope`]) to re-derive the exact signed
-///   bytes (so nothing in the envelope can be tampered without breaking the sig);
-/// - `attesting_key_id` — the responsible USER's `key_id` (the
-///   `delegates_to` granter; MUST equal `envelope.attesting_key_id`);
-/// - `ed25519_pubkey_b64` / `ml_dsa_65_pubkey_b64` — the user's hybrid PUBLIC
-///   keys (the receiver registers them as the `user`-role identity AND verifies
-///   the signatures against them);
-/// - `ed25519_sig_b64` / `ml_dsa_65_sig_b64` — the user's hybrid SIGNATURES over
-///   the JCS-canonical bytes of `envelope` (produced by the substrate signer on
-///   the claiming node).
-///
-/// Both the build side ([`build_signed_owner_binding`]) and the apply side
-/// ([`apply_signed_owner_binding`]) live in the substrate, so the app needs NO
-/// crypto code.
+/// - `attesting_key_id` — the person's identity-ref (`iss` of both statements);
+/// - `key_record_statement_hex` — the person's self-signed `key:record`
+///   (`COSE_Sign1`, hex), the founding row of the person's self roster. The
+///   node being claimed admits it first, so the owner's key is live there;
+/// - `statement_hex` — the owner's statement of the binding (`COSE_Sign1`,
+///   hex). The node being claimed adds its own statement
+///   (`Engine::submit_owner_binding`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedOwnerBinding {
-    /// The `delegates_to(user → node, infra:*)` envelope the user signed.
-    pub envelope: serde_json::Value,
-    /// The responsible user's `key_id` (the granter). MUST equal
-    /// `envelope.attesting_key_id`.
+    /// The person's identity-ref (`urn:ietf:params:oauth:ckt:sha-256:…`).
     pub attesting_key_id: String,
-    /// The user's raw Ed25519 public key (base64-standard, 32 bytes).
-    pub ed25519_pubkey_b64: String,
-    /// The user's raw ML-DSA-65 public key (base64-standard).
-    pub ml_dsa_65_pubkey_b64: String,
-    /// The user's Ed25519 signature over the JCS-canonical bytes of `envelope`.
-    pub ed25519_sig_b64: String,
-    /// The user's ML-DSA-65 signature over the JCS-canonical bytes of `envelope`.
-    pub ml_dsa_65_sig_b64: String,
-    /// The user's Ed25519 signature over the JCS-canonical bytes of the **key
-    /// registration envelope** (`{ "key_id": <user_key_id> }`) — so the user's
-    /// `federation_keys` row can be admitted through the canonical
-    /// [`Engine::register_federation_key`] gate (which re-verifies the scrub
-    /// signature over the registration envelope), not the bypass `put_public_key`
-    /// (CIRISServer#31). `None` for legacy bindings produced before this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reg_envelope_ed25519_sig_b64: Option<String>,
-    /// The user's ML-DSA-65 signature over the registration-envelope canonical
-    /// bytes (the PQC half of [`Self::reg_envelope_ed25519_sig_b64`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reg_envelope_ml_dsa_65_sig_b64: Option<String>,
+    /// The person's self-signed `key:record` statement, hex.
+    pub key_record_statement_hex: String,
+    /// The owner's statement of the owner binding, hex.
+    pub statement_hex: String,
 }
 
-/// **Claiming side (substrate-native).** Build a COMPLETE, user-signed
-/// owner-binding on the responsible user's LOCAL node: build the
-/// `delegates_to(user → target node, infra:*)` envelope, JCS-canonicalize it,
-/// and HYBRID-SIGN the canonical bytes with the **responsible USER's** signer
-/// (`user_signer` — NOT the node's steward signer). Returns a
-/// [`SignedOwnerBinding`] the app POSTs verbatim to the target's
-/// `POST /v1/setup/root`. All crypto happens in the substrate here; the app
-/// supplies only inputs.
+fn now_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
+}
+
+fn unhex(what: &str, s: &str) -> Result<Vec<u8>, OwnershipError> {
+    hex::decode(s.trim())
+        .map_err(|e| OwnershipError::Validation(format!("{what} is not hex: {e}")))
+}
+
+/// The person's identity-ref and key thumbprint (hex), from their composite
+/// signer.
+pub async fn person_key_of(
+    signer: &LocalSigner,
+) -> Result<(String, String), OwnershipError> {
+    let key = ciris_persist::federation::edition2::produce::composite_public_key(signer)
+        .await
+        .map_err(|e| OwnershipError::Sign(format!("the person's composite key: {e}")))?;
+    let kid = ciris_verify_core::edition2::thumbprint(&key);
+    Ok((ciris_verify_core::edition2::identity_ref(&kid), hex::encode(kid)))
+}
+
+/// **The person's key record, held on this node** (claim: key record + person
+/// roster founding, `FSD/PERSIST_V62_PRODUCERS_AUDIT.md`). A held
+/// self-signed `key:record` of the person's key is returned as it stands;
+/// otherwise persist drafts it (`ceremony::key_record_draft`, identity set
+/// `user`, no end), the person's key signs the draft and the statement goes
+/// through persist's statement door. Returns `(identity_ref, statement)`.
 ///
-/// `user_signer` carries the user's `key_id` + hybrid keypair; its public keys
-/// are read straight off the produced [`HybridSignature`](ciris_crypto::HybridSignature),
-/// so the receiver registers exactly the keys that signed.
+/// # Errors
+/// The draft, the signature, or the door's refusal.
+pub async fn ensure_person_key_record(
+    engine: &Engine,
+    signer: &LocalSigner,
+) -> Result<(String, Vec<u8>), OwnershipError> {
+    let key = ciris_persist::federation::edition2::produce::composite_public_key(signer)
+        .await
+        .map_err(|e| OwnershipError::Sign(format!("the person's composite key: {e}")))?;
+    let kid = ciris_verify_core::edition2::thumbprint(&key);
+    let iref = ciris_verify_core::edition2::identity_ref(&kid);
+    if let Ok(held) = engine
+        .federation_directory()
+        .edition2_statements_about("key:record", &iref)
+        .await
+    {
+        if let Some(st) = held.into_iter().next() {
+            return Ok((iref, st));
+        }
+    }
+    let draft = ciris_persist::ceremony::key_record_draft(&key, &["user"], now_ms(), None, None)
+        .map_err(|e| OwnershipError::Validation(format!("the person's key:record draft: {e}")))?;
+    let sig = signer
+        .sign_composite(&draft.sig_structure)
+        .await
+        .map_err(|e| OwnershipError::Sign(e.to_string()))?;
+    let statement = draft.assemble(sig);
+    engine
+        .put_edition2_statement(&statement, None)
+        .await
+        .map_err(|e| OwnershipError::Persist(format!("the person's key:record: {e}")))?;
+    tracing::info!(person = %iref, "the person's key:record is held (self roster founded)");
+    Ok((iref, statement))
+}
+
+/// **Claiming side.** The person's key record (held on `engine`, made if
+/// absent) and the owner's statement of the binding of `node_key_id`:
+/// persist drafts it (`Engine::owner_binding_draft`), the person's key signs
+/// it. `cohort_scope` is not a choice any more: persist places every owner
+/// binding at `federation` (v62); a caller asking another scope is logged.
 ///
-/// Refuses to build an agency binding ([`build_owner_binding_envelope`] gates
-/// `scopes_are_infra_only` first — CC 1.13.5).
-///
-/// # `cohort_scope` is signed here, not stamped there (CIRISPersist#643)
-///
-/// The audience of the binding used to be chosen by the RECEIVING node and
-/// written onto the row unsigned — so the node being claimed decided how widely
-/// its owner's ownership claim was published, and the owner's signature said
-/// nothing about it. persist v31 binds `cohort_scope` into the signed mirror,
-/// which ends that: the owner states the audience, the receiver checks it against
-/// the cohort the claim was made under, and a mismatch is refused rather than
-/// silently resolved in the receiver's favour. That is the contextual-integrity
-/// reading too — widening who can see a claim is the claimant's call.
+/// # Errors
+/// A non-`infra:*` scope list; the draft or signature.
 pub async fn build_signed_owner_binding(
+    engine: &Engine,
     user_signer: &LocalSigner,
     node_key_id: &str,
     infra_scopes: &[String],
     cohort_scope: &str,
 ) -> Result<SignedOwnerBinding, OwnershipError> {
-    todo!("0.6 rev1: build_signed_owner_binding used a substrate API that is gone ([E0599] no method named sign_hybrid found for reference &ciris_persist::prelude::LocalSigner in the current scope: method not found in &ciri)")
+    if !scopes_are_infra_only(infra_scopes) {
+        return Err(OwnershipError::AgencyScopeRefused);
+    }
+    if cohort_scope != cohort_scope::FEDERATION {
+        tracing::info!(
+            asked = %cohort_scope,
+            "owner binding: persist v62 places every owner binding at cohort_scope federation"
+        );
+    }
+    let (iref, key_record) = ensure_person_key_record(engine, user_signer).await?;
+    let (_, kid_hex) = person_key_of(user_signer).await?;
+    let mut scopes = infra_scopes.to_vec();
+    scopes.sort();
+    scopes.dedup();
+    let draft = engine
+        .owner_binding_draft(node_key_id, &scopes, &iref, &kid_hex, now_ms())
+        .await
+        .map_err(|e| OwnershipError::Validation(format!("owner_binding_draft: {e}")))?;
+    let sig = user_signer
+        .sign_composite(&draft.sig_structure)
+        .await
+        .map_err(|e| OwnershipError::Sign(e.to_string()))?;
+    Ok(SignedOwnerBinding {
+        attesting_key_id: iref,
+        key_record_statement_hex: hex::encode(key_record),
+        statement_hex: hex::encode(draft.assemble(sig)),
+    })
 }
 
 /// The outcome of [`apply_signed_owner_binding`]: the responsible user and the
 /// persisted owner-binding row id, so the caller can bind ROOT to the user.
 #[derive(Debug, Clone)]
 pub struct AppliedOwnerBinding {
-    /// The responsible user's `key_id` ROOT is bound to.
+    /// The responsible user's identity-ref ROOT is bound to.
     pub responsible_user_key_id: String,
-    /// The persisted `delegates_to` owner-binding attestation id.
+    /// The owner binding's row id (64 hex).
     pub attestation_id: String,
 }
 
-/// **Verify an owner-binding without applying it** (CIRISServer#177 deferred
-/// claim): the structural checks and the user's hybrid signature that
-/// [`apply_signed_owner_binding`] runs, with no engine, no registration and no
-/// write. A device joining an existing identity validates the owner's consent
-/// with this as soon as it arrives, then applies the claim at the end of its
-/// first-run wizard, as the new-identity path does.
+/// **Verify an owner binding without applying it**: the statement's shape
+/// against THIS node (persist's pure `check_owner_binding_statement`: a
+/// `delegates_to` of the ownership family about this node, authored by
+/// `attesting_key_id`, at `federation`, `infra:*` scope only). The signature
+/// is checked by the door at apply, against the key record it carries.
 ///
 /// # Errors
-/// The same [`OwnershipError`]s `apply_signed_owner_binding` returns before it
-/// writes anything.
+/// [`OwnershipError::Validation`] naming what is wrong.
 pub fn verify_signed_owner_binding(
     this_node_key_id: &str,
-    policy: HybridPolicy,
+    _policy: HybridPolicy,
     binding: &SignedOwnerBinding,
 ) -> Result<(), OwnershipError> {
-    todo!("0.6 rev1: verify_signed_owner_binding used a substrate API that is gone ([E0423] expected function, found module verify_hybrid: not a function)")
+    let statement = unhex("owner_binding.statement_hex", &binding.statement_hex)?;
+    unhex("owner_binding.key_record_statement_hex", &binding.key_record_statement_hex)?;
+    ciris_persist::federation::self_at_login::check_owner_binding_statement(
+        &statement,
+        &binding.attesting_key_id,
+        this_node_key_id,
+        &[],
+    )
+    .map_err(|e| OwnershipError::Validation(e.to_string()))
 }
 
-/// **Receiving side (the node being claimed).** Validate a complete, user-signed
-/// [`SignedOwnerBinding`] against THIS node, verify the user's hybrid signature
-/// over the JCS-canonical bytes of its envelope (Strict), register the user's
-/// key as `identity_type "user"`, and persist the GENUINELY USER-SIGNED
-/// `delegates_to` via [`persist_user_signed_owner_binding`]. Returns the
-/// responsible user + the persisted attestation id (the caller binds ROOT).
+/// **Receiving side (the node being claimed).** Admit the person's key record
+/// (the door; a held one is not new), then the owner's statement of the
+/// binding through `Engine::submit_owner_binding`, which adds THIS node's own
+/// statement (iss = the row's `sub`). Persist presents the binding only once
+/// it holds both; this reads it back (`Engine::node_owner_binding`) and
+/// refuses unless it names the person.
 ///
-/// Validation (all enforced; any failure → `Err`, nothing persisted):
-/// - `envelope.node_key_id` == `this_node_key_id` (CC: attests THIS node);
-/// - `envelope.delegation_purpose` == [`OWNER_BINDING_PURPOSE`];
-/// - `envelope.scope` is infra-only ([`scopes_are_infra_only`] — REJECT agency,
-///   CC 1.13.5);
-/// - `envelope.attesting_key_id` == `binding.attesting_key_id` (the claiming
-///   user; no third-party / mismatched granter);
-/// - the user's hybrid signature verifies over `canonicalize(envelope)` against
-///   the SUPPLIED user pubkeys ([`verify_hybrid`], Strict — both halves).
-///
-/// The user's key is registered through
-/// [`put_public_key`](ciris_persist::federation::FederationDirectory::put_public_key)
-/// as `identity_type "user"` BEFORE persisting the binding (so
-/// `put_attestation`'s attesting-key-exists FK is satisfied and
-/// [`is_steward_bound`]'s granter-is-user check resolves).
-///
-/// `cohort_scope` is the cohort the node is claimed under (CIRISServer#125 —
-/// `self` by default; the caller threads it from the validated claim). It is NOT
-/// part of the user-signed envelope, so it is stamped only on the persisted row
-/// (see [`persist_user_signed_owner_binding`]); changing it cannot affect the
-/// signature verified above.
+/// # Errors
+/// Shape ([`verify_signed_owner_binding`]); the door's refusals
+/// ([`OwnershipError::Verify`] for a statement persist refuses).
 pub async fn apply_signed_owner_binding(
     engine: &Engine,
     this_node_key_id: &str,
-    cohort_scope: &str,
+    _cohort_scope: &str,
     policy: HybridPolicy,
     binding: &SignedOwnerBinding,
 ) -> Result<AppliedOwnerBinding, OwnershipError> {
     verify_signed_owner_binding(this_node_key_id, policy, binding)?;
-    let envelope = &binding.envelope;
-
-    // ── Register the user's key as identity_type "user" (CC 3.2) ──────────────
-    register_user_key(engine, binding).await?;
-
-    // ── Persist the GENUINELY USER-SIGNED delegates_to ────────────────────────
-    let attestation_id = persist_user_signed_owner_binding(
-        engine,
-        envelope.clone(),
-        &binding.attesting_key_id,
-        this_node_key_id,
-        cohort_scope,
-        &binding.ed25519_sig_b64,
-        &binding.ml_dsa_65_sig_b64,
-    )
-    .await?;
-
-    // CIRISEdge#858 — the claim wrote the owner's Key and the binding locally,
-    // past edge's apply choke. Release what replication parked on either: the
-    // OLD node's rows signed by this owner, and rows waiting on this node's
-    // binding. (Two `release_signer` calls rather than `release_bound_signer`:
-    // this function holds the envelope, not the wire bytes edge parses.)
-    crate::compose::release_parked_on(&binding.attesting_key_id, "owner-binding: owner key");
-    crate::compose::release_parked_on(this_node_key_id, "owner-binding: bound node");
-
+    let key_record = unhex("owner_binding.key_record_statement_hex", &binding.key_record_statement_hex)?;
+    let statement = unhex("owner_binding.statement_hex", &binding.statement_hex)?;
+    engine
+        .put_edition2_statement(&key_record, None)
+        .await
+        .map_err(|e| OwnershipError::Verify(format!("the owner's key:record: {e}")))?;
+    let out = engine
+        .submit_owner_binding(&statement)
+        .await
+        .map_err(|e| OwnershipError::Verify(format!("submit_owner_binding: {e}")))?;
+    if !out.is_seated() {
+        return Err(OwnershipError::Persist(format!(
+            "the owner binding is held, not seated: {out:?}"
+        )));
+    }
+    match engine.node_owner_binding(this_node_key_id).await {
+        Ok(Some(b)) if b.owner == binding.attesting_key_id => {}
+        other => {
+            return Err(OwnershipError::Persist(format!(
+                "the owner binding was seated but persist names another owner: {other:?}"
+            )))
+        }
+    }
+    tracing::info!(
+        owner = %binding.attesting_key_id,
+        node = %this_node_key_id,
+        row_id = %out.row_id(),
+        "owner binding held with both statements (owner's and node's)"
+    );
     Ok(AppliedOwnerBinding {
         responsible_user_key_id: binding.attesting_key_id.clone(),
-        attestation_id,
+        attestation_id: out.row_id().to_owned(),
     })
 }
 
@@ -667,182 +706,47 @@ pub async fn apply_signed_owner_binding(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OwnerKeyRecordState {
-    /// The owner's stored registration envelope already binds its subject.
+    /// The owner's key record is held.
     Bound,
-    /// It did not; this call re-signed it bound through persist's rebind door.
+    /// It was not; this call made it (the owner's pen is on this host).
     Rebound,
-    /// It did not, and the door refused (reason carried); the row is untouched.
+    /// It was not, and making it was refused (reason carried).
     Unbound { refusal: String },
-    /// No registration row for the owner on this node.
+    /// No record for the owner on this node, and the pen is another key.
     Absent,
 }
 
-/// Heal an UNBOUND owner registration record through persist's same-key
-/// rebind door (v44.7.0, CIRISPersist#864; CIRISServer#606).
+/// 0.6: the owner's `key:record` on this node. The v39 "unbound registration"
+/// heal is gone with the v39 record; what is left is the record being held.
+/// Held ⇒ `Bound`; not held and `owner_signer` is `owner_key_id`'s key ⇒ made
+/// ([`ensure_person_key_record`]) ⇒ `Rebound`; another key ⇒ `Absent`.
 ///
-/// A registration record minted before persist #659 (v31.0.0) carries an
-/// envelope of `{key_id}` only. Every verify v15.2.0 peer refuses such a
-/// record at admission ("does not bind identity_type"), so it can never
-/// replicate — and an OWNER's record rides the first identity round to every
-/// node the owner stewards. The production canonical held exactly one such
-/// row, the operator's portable identity, stewarding nine nodes.
-///
-/// The rebind is the holder re-signing the SAME claim with a bound envelope:
-/// same `key_id`, same pubkeys, same `identity_type` / `identity_ref` /
-/// `valid_from` / `valid_until` / roles / evidence as the stored row — persist
-/// refuses anything else (`RebindChangesRecord`). Only the envelope, its hash,
-/// and the self-signature move. So this runs only where the owner's own pen is
-/// in hand, and only after `verify_envelope_binds_subject` fails on the stored
-/// row; a bound row is `Bound` and nothing is written. A hardware-custodied
-/// owner with no software seed never reaches here (the pen resolution refuses
-/// first) — nobody re-signs a key they do not hold.
-///
-/// # The row is named by the CALLER, never derived from the pen
-///
-/// `owner_key_id` is the registered id the caller already resolved — the
-/// steward `owner_of(node)` named (boot, delivery), or the binding's
-/// `responsible_user_key_id` (claim). The pen is checked to be that key
-/// (`key_id()` or `derived_key_id()` equals it, as `peer::signer_holds` reads
-/// it) and then its pubkeys are checked against the stored row before anything
-/// is signed.
-///
-/// It used to be `owner_signer.derived_key_id()`. Production's owner signer is
-/// built by `hardware_user_local_signer`, which hands `from_hardware_parts` the
-/// DERIVED id — so on that signer `key_id()` IS the registered id and
-/// `derived_key_id()` is `<alias>-<fp>-<fp>`, a key that exists nowhere
-/// (`identity.rs`, CIRISServer#597 §4: "every existing caller reads
-/// `key_id()`"). This door was the one caller that did not. Measured on the
-/// production canonical 2026-09-24 with the owner's pen placed on disk for one
-/// boot: the pen resolved (three `responsible-user signer resolved` lines), the
-/// heal looked up the doubly-derived id, found nothing, returned `Absent`, and
-/// every call site's `Ok(_) => {}` arm swallowed it — no log line, row
-/// unchanged. The gate in `tests/owner_key_record_rebind.rs` was green
-/// throughout because its fixture pen is named by ALIAS, the one shape
-/// production never builds. Both are fixed together: the id comes from the
-/// caller, and `Absent` / `Bound` are logged by name.
+/// # Errors
+/// The pen's key cannot be read.
 pub async fn rebind_owner_key_record(
     engine: &Engine,
     owner_signer: &LocalSigner,
     owner_key_id: &str,
 ) -> Result<OwnerKeyRecordState, OwnershipError> {
-    todo!("0.6 rev1: rebind_owner_key_record used a substrate API that is gone ([E0599] no method named sign_hybrid found for reference &ciris_persist::prelude::LocalSigner in the current scope: method not found in &ciri)")
-}
-
-/// Register the claiming user's hybrid key in `federation_keys` as
-/// `identity_type "user"` (CC 3.2: ownership roots in an accountable human) via
-/// [`put_public_key`](ciris_persist::federation::FederationDirectory::put_public_key).
-///
-/// The proof-of-possession is already established by [`apply_signed_owner_binding`]'s
-/// [`verify_hybrid`] over the owner-binding canonical bytes against THESE pubkeys,
-/// so we record the proven identity directly (rather than requiring a SECOND
-/// registration-envelope signature for `register_federation_key`). The `scrub_*`
-/// fields carry a self-attested envelope hash + the binding signatures for
-/// row-shape completeness; they are NOT re-verified by `put_public_key`.
-/// Idempotent for a matching row.
-pub(crate) async fn register_user_key(
-    engine: &Engine,
-    binding: &SignedOwnerBinding,
-) -> Result<(), OwnershipError> {
-    // If the user is already registered as a `user`-role identity, no-op (a
-    // re-applied binding must not fail on the FK gate).
-    if let Ok(Some(existing)) = engine
+    let held = engine
         .federation_directory()
-        .lookup_public_key(&binding.attesting_key_id)
+        .edition2_statements_about("key:record", owner_key_id)
         .await
-    {
-        if identity_type_contains(&existing.identity_type, "user") {
-            return Ok(());
-        }
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    if held {
+        return Ok(OwnerKeyRecordState::Bound);
     }
-
-    let now = now_micros();
-    // Reconstruct the SAME subject-bound envelope the signer produced (#659).
-    // Identical binder, identical inputs — the receiver derives the preimage
-    // rather than trusting one supplied on the wire, which is what makes the
-    // signature mean anything.
-    let mut reg_envelope = serde_json::json!({ "key_id": binding.attesting_key_id });
-    crate::gone::persist::federation::admission::bind_subject_into_envelope(
-        &mut reg_envelope,
-        &binding.attesting_key_id,
-        identity_type::USER,
-        &binding.ed25519_pubkey_b64,
-        Some(&binding.ml_dsa_65_pubkey_b64),
-        None,
-    )
-    .map_err(OwnershipError::Sign)?;
-    let reg_canonical = canonicalize_owner_binding_envelope(&reg_envelope)?;
-
-    // CIRISServer#31: prefer the AUTHORITATIVE admission gate. When the binding
-    // carries a registration-envelope signature (the canonical hybrid PoP over
-    // `{ key_id }` — the SAME shape every other identity registers under), the
-    // scrub signature signs the registration envelope, so the row is admissible
-    // through `Engine::register_federation_key`, which RE-VERIFIES it → a
-    // verifiable row. A legacy binding (no reg sig) falls back to the bypass
-    // `put_public_key` with the owner-binding signatures as scrub material (the
-    // row is PoP-proven by apply_signed_owner_binding's verify_hybrid over the
-    // binding bytes, but is not re-verifiable by the admission gate).
-    let via_gate = match (
-        &binding.reg_envelope_ed25519_sig_b64,
-        &binding.reg_envelope_ml_dsa_65_sig_b64,
-    ) {
-        (Some(ed), Some(pqc)) => Some((ed.clone(), pqc.clone())),
-        _ => None,
-    };
-    let (scrub_ed, scrub_pqc) = via_gate.clone().unwrap_or_else(|| {
-        (
-            binding.ed25519_sig_b64.clone(),
-            binding.ml_dsa_65_sig_b64.clone(),
-        )
-    });
-    let record = KeyRecord {
-        key_id: binding.attesting_key_id.clone(),
-        pubkey_ed25519_base64: binding.ed25519_pubkey_b64.clone(),
-        pubkey_ml_dsa_65_base64: Some(binding.ml_dsa_65_pubkey_b64.clone()),
-        algorithm: algorithm::HYBRID.into(),
-        // CC 3.2 / CC 3.4.7.1: the responsible party is a `user`-role identity.
-        identity_type: identity_type::USER.into(),
-        identity_ref: binding.attesting_key_id.clone(),
-        valid_from: now,
-        valid_until: None,
-        registration_envelope: reg_envelope,
-        original_content_hash: hex::encode(Sha256::digest(&reg_canonical)),
-        scrub_signature_classical: scrub_ed,
-        scrub_signature_pqc: Some(scrub_pqc),
-        scrub_key_id: binding.attesting_key_id.clone(),
-        scrub_timestamp: now,
-        pqc_completed_at: Some(now),
-        persist_row_hash: String::new(),
-        capability_roles: Vec::new(),
-        attestation_evidence: None,
-        // No Counter-RII consent role at registration (persist v13 #365):
-        // None ⇔ the stored `unregistered` default; assigned later via
-        // set_consent_role and excluded from the registration hash.
-        consent_role: None,
-        additional_scrubs: Vec::new(),
-    };
-    let signed = SignedKeyRecord { record };
-    if via_gate.is_some() {
-        // CC 4.2.2.1 (CIRISServer#159) — through the hardware-class chokepoint.
-        crate::hardware_attestation::register_attested_federation_key(engine, signed)
-            .await
-            .map_err(|e| OwnershipError::Persist(e.to_string()))?;
-    } else {
-        // The direct-directory path skips persist's PoP gate, so it MUST NOT skip the
-        // class gate too — that would be the one door left open (CC 4.2.2.1). This
-        // row is server-built from the binding and carries no attestation_evidence,
-        // so today the gate resolves to `SoftwareUnattested`; the call is here so a
-        // future evidence-bearing binding cannot slip a class claim in unchecked.
-        crate::hardware_attestation::admit_hardware_class(&signed.record, chrono::Utc::now())
-            .map_err(|e| OwnershipError::Persist(e.to_string()))?;
-        let key_id = signed.record.key_id.clone();
-        engine
-            .federation_directory()
-            .put_public_key(signed)
-            .await
-            .map_err(|e| OwnershipError::Persist(e.to_string()))?;
-        crate::compose::release_parked_on(&key_id, "legacy owner key registration");
+    let (iref, _) = person_key_of(owner_signer).await?;
+    if iref != owner_key_id {
+        return Ok(OwnerKeyRecordState::Absent);
     }
-    Ok(())
+    match ensure_person_key_record(engine, owner_signer).await {
+        Ok(_) => Ok(OwnerKeyRecordState::Rebound),
+        Err(e) => Ok(OwnerKeyRecordState::Unbound {
+            refusal: e.to_string(),
+        }),
+    }
 }
 
 // ─── Emit the owner-binding (user → node, infra:*) — user-signed ─────────────
@@ -1017,16 +921,17 @@ pub async fn emit_signed_attestation(
 /// The bound is checked HERE, where the node's inbound edges are reachable, by
 /// [`owner_binding_stands`].
 pub async fn is_steward_bound(engine: &Engine, node_key_id: &str) -> Option<String> {
-    use crate::gone::persist::federation::admission;
-    let owner = match admission::owner_of(engine.federation_directory().as_ref(), node_key_id).await
-    {
-        Ok(owner) => owner?, // Some(owner) if owned, None if unowned
+    // 0.6 (persist v62): the counted owner, read by persist
+    // (`Engine::node_owner_binding`: the owner binding held with both
+    // statements).
+    let owner = match engine.node_owner_binding(node_key_id).await {
+        Ok(b) => b?.owner,
         Err(e) => {
             // Ambiguous / unresolvable single owner ⇒ no `self` boundary. Fail closed.
             tracing::warn!(
                 node = %node_key_id,
                 error = %e,
-                "owner_of: unresolvable single owner — treating node as unowned (fail closed)"
+                "node_owner_binding: unresolvable single owner — treating node as unowned (fail closed)"
             );
             return None;
         }
