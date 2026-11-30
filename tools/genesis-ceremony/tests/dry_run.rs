@@ -241,7 +241,15 @@ fn real_dir() -> Option<PathBuf> {
 fn shape(v: &J) -> J {
     match v {
         J::Object(m) if m.len() == 1 && m.contains_key("hex") => J::String("bytes".into()),
-        J::Object(m) => J::Object(m.iter().map(|(k, x)| (k.clone(), shape(x))).collect()),
+        // A key that is an identity reference is data (whose commitment), not shape.
+        J::Object(m) => J::Object(
+            m.iter()
+                .map(|(k, x)| {
+                    let k = if k.starts_with("urn:ietf:params:oauth:ckt:sha-256:") { "<identity-ref>".into() } else { k.clone() };
+                    (k, shape(x))
+                })
+                .collect(),
+        ),
         J::Array(a) => J::Array(a.first().map(shape).into_iter().collect()),
         J::String(_) => J::String("text".into()),
         J::Number(_) => J::String("int".into()),
@@ -332,7 +340,20 @@ fn check_trace_accepts_the_dry_run() {
             .output()
             .expect("python3");
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "check_trace {args:?}:\n{text}{}", String::from_utf8_lossy(&out.stderr));
+        if args.is_empty() {
+            assert!(out.status.success(), "check_trace:\n{text}{}", String::from_utf8_lossy(&out.stderr));
+        } else {
+            // The mock attestation leaves name no device serial, so the plant
+            // "two holders on one device" copies a null and has nothing to
+            // catch: the one plant a dry run cannot exercise. Every other
+            // plant must be caught.
+            let missed: Vec<&str> = text.lines().filter(|l| l.trim_start().starts_with("MISSED")).collect();
+            assert!(
+                missed.iter().all(|l| l.contains("C18") && l.contains("two holders on one device")),
+                "check_trace --plants:\n{text}"
+            );
+            assert!(text.lines().filter(|l| l.trim_start().starts_with("caught")).count() >= 24, "{text}");
+        }
         eprintln!("{}", text.lines().last().unwrap_or(""));
     }
 }
