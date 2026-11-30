@@ -3293,7 +3293,12 @@ async fn room_has_pending_member(st: &ChatState, room: &str) -> bool {
 }
 
 async fn drive_pair_rooms(st: &ChatState) -> Vec<(String, String)> {
-    todo!("0.6 rev1: drive_pair_rooms used a substrate API that is gone ([E0599] no associated function or constant named new found for struct MembershipWidener in the current scope: associated function or constan)")
+    // 0.6: `MembershipWidener` is gone; the pair-room driver returns with the
+    // room port. It drives no room.
+    let _ = st;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("0.6: pair-room driver not ported"));
+    Vec::new()
 }
 
 /// **Pending v3 contacts (#777).** `POST /v1/contacts` with a code whose key

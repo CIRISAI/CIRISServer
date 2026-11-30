@@ -1511,7 +1511,11 @@ pub async fn escape_founder_only_rooms(
     node_key_id: &str,
     seed_dir: std::path::PathBuf,
 ) -> Result<usize, String> {
-    todo!("0.6 rev1: escape_founder_only_rooms used a substrate API that is gone ([E0061] this function takes 0 arguments but 2 arguments were supplied)")
+    // 0.6: the room-membership producers this used are gone; the room port
+    // brings it back. No room moves.
+    let _ = (engine, node_key_id, seed_dir);
+    tracing::info!("0.6: founder-only room escape not ported");
+    Ok(0)
 }
 
 /// `DELETE /v1/communities/{id}` — dissolve: every active member revoked, the

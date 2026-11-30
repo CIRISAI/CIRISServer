@@ -3047,7 +3047,7 @@ async fn arm_backend_node_key(engine: &Arc<Engine>) -> Result<()> {
 /// engine's composite signer and admits it through the statement door. persist
 /// is the only writer of the key-record payload; the server only asks. A restart
 /// re-registers nothing when the held record still stands (CIRISPersist#1146).
-async fn register_self_key(engine: &Arc<Engine>, cfg: &ServerConfig) -> Result<()> {
+pub async fn register_self_key(engine: &Arc<Engine>, cfg: &ServerConfig) -> Result<()> {
     let identity_ref = engine
         .register_self_federation_key(
             configured_key_identity_type(),
@@ -3482,82 +3482,6 @@ mod bootstrap_hint_tests {
     #[test]
     fn empty_without_canonical_hints() {
         assert!(ip_addrs_from_hints(&[]).is_empty());
-    }
-}
-
-#[cfg(test)]
-mod self_key_record_identity_tests {
-    use super::*;
-    use crate::gone::persist::prelude::{Engine, LocalSigner};
-
-    async fn engine_with_alias(alias: &str) -> Arc<Engine> {
-        use ciris_keyring::MlDsa65SoftwareSigner;
-        use ed25519_dalek::SigningKey;
-        let ed = SigningKey::from_bytes(&[0x5A; 32]);
-        let pqc = Arc::new(
-            MlDsa65SoftwareSigner::from_seed_bytes(&[0x5B; 32], format!("{alias}-pqc"))
-                .expect("pqc seed"),
-        );
-        let signer = Arc::new(LocalSigner::from_parts(
-            ed,
-            alias.to_string(),
-            Some(pqc),
-            Some(format!("{alias}-pqc")),
-        ));
-        Arc::new(
-            Engine::with_signer_pre_genesis(signer, "sqlite::memory:")
-                .await
-                .expect("Engine::with_signer_pre_genesis"),
-        )
-    }
-
-    /// 0.6: the node's own `key:record` is persist's statement
-    /// (`register_self_federation_key`), and it reads Valid under Verify's
-    /// family reader (`verify_row_in_family_with`, the `key:record` vendored
-    /// family) with only the node's own composite key known: a self-signed
-    /// record of the engine's ONE identity.
-    #[tokio::test]
-    async fn self_key_record_statement_reads_valid_in_its_family() {
-        use crate::gone::persist::federation::edition2::produce::composite_public_key;
-        use crate::gone::verify::edition2::family::{
-            verify_row_in_family_with, FamilyVerdict, SelectContext, VendoredFamilyModel,
-        };
-        use crate::gone::verify::edition2::{identity_ref, thumbprint};
-
-        let engine = engine_with_alias("qa-node").await;
-        let derived = engine.local_derived_key_id().await.expect("derived id");
-        let mut cfg = crate::config::ServerConfig::defaults().expect("cfg");
-        cfg.key_id = derived.clone();
-        register_self_key(&engine, &cfg).await.expect("register_self_key");
-        // A restart re-registers the same key: Ok, and nothing new is signed.
-        register_self_key(&engine, &cfg).await.expect("re-register");
-
-        let key = composite_public_key(engine.composite_signer("test").expect("signer"))
-            .await
-            .expect("composite key");
-        let kid = thumbprint(&key);
-        assert_eq!(identity_ref(&kid), derived, "the record's identity is the engine's");
-
-        let statements = engine
-            .federation_directory()
-            .edition2_statements_about("key:record", &derived)
-            .await
-            .expect("read the held key:record statements");
-        assert_eq!(statements.len(), 1, "one self-signed record, a restart signs none");
-
-        let mut keys = std::collections::BTreeMap::new();
-        keys.insert(kid, key);
-        match verify_row_in_family_with(
-            &statements[0],
-            &keys,
-            &VendoredFamilyModel,
-            &SelectContext::default(),
-        ) {
-            FamilyVerdict::Valid { row, .. } => {
-                assert_eq!(row.author.as_deref(), Some(derived.as_str()));
-            }
-            other => panic!("the self key:record must read Valid in its family: {other:?}"),
-        }
     }
 }
 

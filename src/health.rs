@@ -51,7 +51,10 @@ fn build_conformance() -> serde_json::Value {
             .map(|p| p.as_str())
             .collect::<Vec<_>>(),
         "ceg_wire_version": crate::conformance::CEG_WIRE_VERSION,
-        "wire_vocabulary_sha256": crate::conformance::wire_vocabulary_sha256(),
+        // 0.6: edge 47 exports no wire-vocabulary hash (it was
+        // `ciris_edge::WIRE_VOCABULARY_HASH`); the key stays, null, until the
+        // port names its edge-47 source. Negotiation still `todo!`s on it.
+        "wire_vocabulary_sha256": serde_json::Value::Null,
         "contract_hashes": crate::conformance::contract_hashes(),
         "declared_at": "/v1/federation/conformance",
     })

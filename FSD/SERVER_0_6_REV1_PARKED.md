@@ -62,10 +62,69 @@ done the file is deleted and the paths are rewritten back.
   moderation hold.
 - `media_gate` reports `renditions: false`; `conformance` declares no call feature.
 - The Python surface (`lib.rs` `mod python`, `py_adapter`, `py_log_sink`) and
-  `operator_surface` were deleted. The `python` cargo feature is still declared
-  but no longer builds. `src/main.rs` still calls the deleted
-  `import_traces` / `scoreboard_json*` / `bench_results_json` (bins are out of
-  scope for rev 1).
+  `operator_surface` were deleted. Rev 2 removed the `python` /
+  `extension-module` features, the `pyo3` and `ciris-verify-ffi` deps and the
+  code they gated (`federation_delivery` held-delivery / embedded consent
+  authoring, `test_bless` delivery-path bless, compose's embedded-engine
+  reuse), and the `import-traces` / `scoreboard` / `bench-results` subcommands.
+
+## Rev 2: boot to /health
+
+Rev 2 builds the `ciris-server` binary and boots it on an empty home to a
+serving `/health`, with the node's own key record written through persist v62.
+Rev 2 re-pinned edge 8c705286 (same code as f75ea1c8), persist 76ec0c57 and
+CIRISVerify v23.8.1 (ciris-kernel follows to kernel-v0.5.1).
+
+### Ported
+
+- `compose::build_engine` opens the engine with the node's composite signer
+  (`LocalSigner::from_hardware_parts` → `Engine::with_signer`), which imports
+  the baked 11-21 genesis at open.
+- `compose::register_self_key` calls `Engine::register_self_federation_key`
+  (persist drafts, signs and admits the `key:record`; the server writes no
+  key-record payload). `tests/self_key_record_v62.rs` reads the held
+  statement Valid under Verify's `verify_row_in_family_with` (`key:record`
+  vendored family).
+  `EngineSelfSigner` and `build_self_key_record` (the v39 `KeyRecord`) are gone.
+- `compose::node_self_code` takes the key id and Ed25519 half from the
+  engine's composite signer.
+- `mesh_genesis::install_baked_trust_root`: persist imports the baked genesis
+  at open; the server installs nothing (logs one line).
+- `node_key::node_engine`: standalone (no split) is the engine itself. The
+  split case is still `todo!` (no `Engine::from_shared_with_local` in v62).
+- `node_key::anchor_agent_to_owner_inner`: the standalone guards are ported;
+  the split-home anchor ceremony is skipped.
+- `--listen <host:port>` serve flag overrides `net.listen_addr` (the read API
+  binds the next port), until `config set` is ported.
+
+### Skipped at boot (one log line each, `0.6: ...`)
+
+- MLS state store (`mls_state::open_for_node` → `Posture::Ephemeral`): rooms
+  have no store until the room port.
+- Accord halt routes (`accord::router_with_halt` → empty router).
+- Owner root acceptance (`node_key::accept_roots_as_owner`): persist's
+  accept-root producer emits rows Verify refuses (v62 producer audit).
+- Split-home agent anchor to owner.
+- `GET /v1/federation/self-key-record` serves `null` (the v39
+  `SignedKeyRecord` JSON is gone; the peering door that read it is not day one).
+- Test bless (`test_bless::maybe_test_bless_self`) bails under a test anchor.
+- Identity gate (already skipped in rev 1).
+- `substrate_persist` key: neither minted nor registered (its one consumer,
+  the content_class flag, was deleted; it registered through the v39
+  KeyRecord admission, `hardware_attestation::admit_hardware_class_against_root`).
+- Allegiance carry from the canonicals (`mesh_genesis::carry_allegiance_from_canonicals`):
+  an outbound HTTP fetch of v39 rows; rev 2 dials no peer.
+- `/health` serves `conformance.wire_vocabulary_sha256: null`: edge 47 exports
+  no `WIRE_VOCABULARY_HASH`. `conformance::wire_vocabulary_sha256` (peer
+  negotiation, `/v1/federation/conformance`) is still `todo!`.
+- Room loops: `communities::escape_founder_only_rooms` moves no room and
+  `contacts_chat::drive_pair_rooms` drives none (`MembershipWidener` and the
+  v39 room-membership producers are gone). Calls/rooms are day one: these
+  return with the room port.
+- `self_room_drive::drive_once` is still `todo!` (`PersistLens` is gone); the
+  self-room loop's `catch_unwind` logs one ERROR per tick and boot carries on.
+- Nothing binds `net.listen_addr` itself (no edge runtime in this rev);
+  `/health` is on the read API, `listen_addr` port + 1.
 
 ## todo! stubs
 

@@ -615,7 +615,7 @@ pub use config_reconcile::ResolvedConfig;
 // The adapter seam's public surface — what a downstream crate (CIRISStatus)
 // imports to be "ciris-server + an adapter".
 pub use adapter::{Adapter, AdapterConfig, AdapterContext, AdapterStatus, NoopAdapter};
-pub use compose::{serve, serve_with_adapter};
+pub use compose::{register_self_key, serve, serve_with_adapter};
 
 /// The console-trusted `config set`/`config get` CLI ops (Server 0.5.73) — open the
 /// node's Engine offline + read/write a signed `config:{key}:v1` CEG object, so a HEADLESS
