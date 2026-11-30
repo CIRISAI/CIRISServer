@@ -56,6 +56,12 @@ use ciris_persist::prelude::Engine;
 pub const APP_NAME: &str = "ciris";
 /// See [`APP_NAME`].
 pub const ASPECTS: &[&str] = &["federation", "serve"];
+/// The SAME name in the spelling every route row writes (CC ruling 11-30:
+/// one name, one spelling, seats and non-seats alike, the ceremony's form so
+/// rows compare field for field with canonical-1's pinned binding).
+pub const ROW_APP_NAME: &str = "ciris.federation";
+/// See [`ROW_APP_NAME`].
+pub const ROW_ASPECTS: &[&str] = &["serve"];
 /// How long a stop waits for the mesh's tasks before aborting them.
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 /// The transit X-Wing seed file, beside the node's other identity files.
@@ -318,8 +324,8 @@ impl MeshRuntime {
             ciris_persist::federation::edition2::occurrence::BindTransport {
                 reticulum_x25519_pubkey: keys.reticulum_x25519.to_vec(),
                 reticulum_ed25519_pubkey: keys.reticulum_ed25519.to_vec(),
-                app_name: APP_NAME.into(),
-                aspects: ASPECTS.iter().map(|a| (*a).to_owned()).collect(),
+                app_name: ROW_APP_NAME.into(),
+                aspects: ROW_ASPECTS.iter().map(|a| (*a).to_owned()).collect(),
                 transit_xwing_pubkey: Some(transit_pub.to_vec()),
                 onion_hop_xwing_pubkey: None,
             },
