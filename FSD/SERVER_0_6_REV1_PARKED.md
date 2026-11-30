@@ -196,6 +196,53 @@ signatures do not exist in v62.
   promote_owner_binding_to_federation, announce_bundle}` are v39 and unused on
   the claim path.
 
+## Python module (rev 4a)
+
+The THIN `ciris_server` module CIRISAgent 3.0 imports in-process (no listener;
+phones). `src/python.rs`, feature `python` (`extension-module` for the wheel;
+the binary never links libpython). One wheel, one engine, as in 0.5:
+
+- `python = ["dep:pyo3", "ciris-persist/pyo3-sqlite"]`. persist at 76ec0c57
+  keeps its pyo3 surface; `pyo3-sqlite` is its portable shape (no postgres, no
+  openssl). On Linux the target table adds persist `postgres`, which makes it
+  the same surface as persist's `pyo3`.
+- `ciris_persist::ffi::pyo3::register` re-hosts persist's surface unchanged:
+  `Engine` (the agent's plain-storage methods), the exception hierarchy and
+  persist's free functions, at top level and as `ciris_server.persist`.
+  `__version__` is the server's; persist's is `persist_version`.
+- The server's functions read through the Engine Python opened
+  (`current_rust_engine`, on its runtime; the GIL is released, and a caller
+  that already has a tokio context hops to a scoped thread):
+
+| Function | Source | State |
+|---|---|---|
+| `sign(bytes) -> (ed25519_sig, mldsa65_sig)` | the Engine's composite local key; bound hybrid: `pqc = ML-DSA-65(msg ‖ ed_sig)` (the agent's `sign_hybrid`) | works; a custodied classical key signs through the engine's hardware signer only when that signer is the same key |
+| `verify(key_id, msg, ed_sig, pqc_sig) -> bool` | `lookup_public_key(key_id)` | works; no record → `LookupError`; a record with no ML-DSA-65 key → `False` |
+| `verify_hybrid(msg, ed_sig, pqc_sig, ed_pub, pqc_pub) -> bool` | ciris-crypto Ed25519 (strict) + ML-DSA-65 | works; hybrid required, raw keys; malformed → `False` |
+| `public_keys(key_id) -> {ed25519, ml_dsa_65} \| None` | `lookup_public_key` | works (raw bytes) |
+| `node_owner() -> str \| None` | `Engine::node_owner_binding(local_derived_key_id)` | works |
+| `canonical_servers() -> [str]` | `genesis_in_force().seats()` identity-refs | works; empty before genesis (the smoke home answers the baked bundle's one seat) |
+| `rows_about(subject, family=None) -> [bytes]` | `edition2_statements_about`; no family → every family persist maps + `key:record` | works |
+| `audit_canonicalize_for_signing(entry)` | `audit::verify::entry_signing_preimage` (v62's signed bytes; persist removed the JSON form) | works; `entry` is JSON str or dict |
+| `signer_key_id()` | `local_derived_key_id` (identity-ref) | works |
+| `crate_version()` | `CARGO_PKG_VERSION` | works |
+| `knows_peer`, `resolve_peer_kex_pubkeys`, `list_peers`, `metrics_snapshot`, `close` | edge 47's `MeshHandle` | `NotImplementedError("0.6: mesh not started in this build")` |
+
+A backend read that answers `Unsupported` raises
+`NotImplementedError("0.6: <read> not yet in persist")`; nothing panics across
+the boundary.
+
+`python/ciris_server/__init__.py` no longer imports `main` / `import_traces`
+(gone with the 0.5 module). `cli.py`'s `ciris-server` console script still
+calls `_native.main` and fails until a 0.6 entry exists.
+
+Smoke test: `tests/python_module_smoke.py` (how to build the wheel and run it
+is in its docstring).
+Passed 2026-11-30 (dev-profile wheel `ciris_server-0.5.255-cp310-abi3-linux_x86_64`,
+maturin 1.13.3, peak 9.2 GB): Engine on a temp sqlite home, `task_upsert` /
+`task_get`, `sign` 64 + 3309 bytes, `verify_hybrid` True on its own output and
+False on a tampered message, `node_owner()` None, mesh stubs raise.
+
 ## todo! stubs
 
 284 stubs in 45 files. Each is `file::fn`, then what broke (the first compiler error, which names the gone API).
