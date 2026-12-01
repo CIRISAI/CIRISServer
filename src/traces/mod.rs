@@ -26,9 +26,12 @@
 //!    3.0.0 / 3.1.x with a bound-hybrid signature on the trace), which persist
 //!    v62's door no longer admits (`earlier_form_object`).
 //!
-//! Everything inside a component's `data` is carried verbatim: the server
-//! adds no member and strips none (the per-level egress rule is the agent's).
-//! What changes a trace on its way to the store is persist's scrubber alone.
+//! A component's `data` is carried as the agent built it, with exactly 0.5's
+//! two substrate touches: `attempt_index` injected, and lens-core's
+//! `strip_empty` (null / "" / [] / {} members dropped). The server adds no
+//! other member and filters none by level (the per-level egress rule is the
+//! agent's). Beyond that, only persist's scrubber changes a trace on its way to
+//! the store.
 
 pub mod capture;
 pub mod legacy;

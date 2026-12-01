@@ -68,8 +68,7 @@ events = [
                            "final_action_sha256": action_sha256("tool", final)}),
     ("ACTION_RESULT", {"execution_success": True, "action_executed": "tool",
                        "executed_action_sha256": action_sha256("tool", executed),
-                       "effect_refs": effects, "parameter_sources": sources,
-                       "derived_fields": [{"field": "metadata.__proposal__.goal_description", "from": "goal_description"}]}),
+                       "effect_refs": effects, "parameter_sources": sources}),
 ]
 comps = []
 for i, (et, ev) in enumerate(events):

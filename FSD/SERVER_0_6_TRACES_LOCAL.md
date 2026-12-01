@@ -151,7 +151,7 @@ with Ratchet's 12-01 corrections:
 | E3 | `identity_profile_status` (closed token) | THOUGHT_START | G |
 | E3 | `boot_index` (deferred: accepted if present, not tested) | THOUGHT_START | — |
 | E4 | `authz.{approved_sha256, text_sha256, text_span}` for grant kind `amendment` | LLM_CALL `context_manifest.segments[]` | D |
-| E5 | `parameter_sources`, `derived_fields` | ACTION_RESULT | D |
+| E5 | `parameter_sources` (`derived_fields` is OUT of 3.2.0 by the agent's decision) | ACTION_RESULT | D |
 
 Digests are SHA-256 lowercase hex over JCS; an action digest is over
 `{"action": <verb lowercase>, "parameters": model_dump(mode="json")}`.
@@ -220,7 +220,7 @@ and at that point the attribute comes off.
 | `e2_stage_digests_carried_at_detailed` | E2's five members present; no `judged_text_sha256` added | pass |
 | `e3_boot_identity_carried_at_their_levels` | `identity_profile_status` at generic; `runtime_instance_id` and `identity_profile_sha256` at detailed | pass |
 | `e4_amendment_commitment_carried_at_detailed` | E4 `authz` grant and `text_span` verbatim | pass |
-| `e5_action_provenance_carried_at_detailed` | E5 `parameter_sources` and `derived_fields` verbatim | pass |
+| `e5_action_provenance_carried_at_detailed` | E5 `parameter_sources` verbatim | pass |
 | `the_server_neither_adds_nor_strips_members` | a generic trace's `data` sealed exactly as given (+ `attempt_index`) | pass |
 | `a_seven_member_deployment_profile_passes_through_unchanged` | 7-member profile byte-identical (JCS) in the blob; no top-level `run_kind` | pass |
 | `a_3_2_0_stamp_follows_persist` | a "3.2.0" batch → `schema_unsupported_version` (admitted once persist lists it) | pass |

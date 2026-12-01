@@ -14,8 +14,10 @@
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
-/// lens-core 0.5's `strip_empty`: drop null, `""`, `[]` and `{}` members
-/// (recursively; nulls out of arrays). `0` and `false` stay.
+/// lens-core 0.5's `strip_empty` (`capture/seal.rs`, ported unchanged): drop
+/// null, `""`, `[]` and `{}` members (recursively; nulls out of arrays). `0`
+/// and `false` stay. The 0.6 capture applies it to every component at seal,
+/// as 0.5's `build_canonical_envelope` did.
 #[must_use]
 pub fn strip_empty(value: Value) -> Value {
     fn empty(v: &Value) -> bool {

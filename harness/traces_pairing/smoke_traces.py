@@ -46,7 +46,7 @@ events = [
     ("THOUGHT_START", {"runtime_instance_id": "rt-1", "identity_profile_status": "verified"}),
     ("ASPDMA_RESULT", {"selected_action": "speak", "selected_action_sha256": sha(action)}),
     ("ACTION_RESULT", {"execution_success": True, "effect_refs": [{"kind": "message", "id": "msg-1"}],
-                       "parameter_sources": {"content": "drafter"}, "derived_fields": []}),
+                       "parameter_sources": {"content": "drafter"}}),
 ]
 assert cs.persist_version.count(".") == 2 and all(x.isdigit() for x in cs.persist_version.split(".")), cs.persist_version
 

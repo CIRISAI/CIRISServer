@@ -470,35 +470,39 @@ async fn e4_amendment_digests_survive_detailed() {
     assert_digests_survive(&sent, &got);
 }
 
-/// E5 action provenance on ACTION_RESULT (D): `parameter_sources` and
-/// `derived_fields` carried verbatim at detailed (no digests: green on 62.0.0).
+/// E5 action provenance on ACTION_RESULT (D): `parameter_sources` carried
+/// verbatim at detailed (no digests: green on 62.0.0). The other E5 member is
+/// out of the 3.2.0 format by the agent's decision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e5_action_provenance_carried_at_detailed() {
     let (engine, agent, home) = agent_engine("e5", 0x49).await;
     let c = capture("detailed");
     let sources = json!({"content": "second_pass", "channel_id": "drafter", "goal_description": "engine"});
-    let derived = json!([{"field": "metadata.__proposal__.goal_description", "from": "goal_description"}]);
     let (_, _, t) = seal_only(&engine, &agent, &c, "th-e5", &[
         ("THOUGHT_START", json!({})),
-        ("ACTION_RESULT", json!({"parameter_sources": sources, "derived_fields": derived})),
+        ("ACTION_RESULT", json!({"parameter_sources": sources})),
     ]).await;
     let a = data_of(&t, "ACTION_RESULT");
     assert_eq!(a["parameter_sources"], sources);
-    assert_eq!(a["derived_fields"], derived);
     let _ = std::fs::remove_dir_all(home);
 }
 
-/// The server neither adds nor strips members: a detailed-level member in a
-/// GENERIC trace is stored as given (generic is persist's pass-through). The
-/// per-level egress rule is the agent's (and, once the 3.2.0 format is
-/// declared and vendored, persist's closed-schema gate).
+/// The server neither adds nor filters members by level: a detailed-level
+/// member in a GENERIC trace is sealed as given (generic is persist's
+/// pass-through). Its only touches are 0.5's: `attempt_index`, and
+/// `strip_empty` (an empty member is dropped). The per-level egress rule is
+/// the agent's (and, once 3.2.0 is declared and vendored, persist's gate).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_server_neither_adds_nor_strips_members() {
     let (engine, agent, home) = agent_engine("verbatim", 0x4a).await;
     let c = capture("generic");
     let data = json!({"execution_success": true, "parameter_sources": {"content": "drafter"},
         "executed_action_sha256": jcs_sha256(&action("speak", 7)), "judged_text_sha256": "kept-as-given"});
-    let (_, _, t) = seal_only(&engine, &agent, &c, "th-verbatim", &[("ACTION_RESULT", data.clone())]).await;
+    let mut with_empties = data.clone();
+    with_empties["empty_text"] = json!("");
+    with_empties["nothing"] = Value::Null;
+    let (_, _, t) = seal_only(&engine, &agent, &c, "th-verbatim", &[("ACTION_RESULT", with_empties)]).await;
+    assert_eq!(t["task_id"], json!("task-th-verbatim"));
     let mut want = data.as_object().unwrap().clone();
     want.insert("attempt_index".into(), json!(0));
     assert_eq!(data_of(&t, "ACTION_RESULT"), &Value::Object(want));
@@ -716,9 +720,91 @@ async fn every_e_member_is_stored_and_read_back_byte_identical() {
     events.extend(e2_events(9).into_iter().filter(|(e, _)| *e != "ACTION_RESULT"));
     events.push(("ACTION_RESULT", json!({"execution_success": true, "executed_action_sha256": jcs_sha256(&action("speak", 1009)),
         "effect_refs": [{"kind": "message", "id": "msg-9", "content_sha256": jcs_sha256(&json!("hi"))}],
-        "parameter_sources": {"content": "second_pass"}, "derived_fields": []})));
+        "parameter_sources": {"content": "second_pass"}})));
     let (sealed, read, t) = seal_store_read(&engine, &agent, &c, "th-eall", &events).await;
     assert_eq!(sealed, read);
     assert_eq!(data_of(&t, "ACTION_RESULT")["parameter_sources"], json!({"content": "second_pass"}));
     let _ = std::fs::remove_dir_all(home);
+}
+
+// ── the assembler (src/traces/capture.rs) ──
+
+fn cfg_c(consent: Option<&str>) -> CaptureConfig {
+    CaptureConfig {
+        consent_timestamp: consent.map(str::to_owned),
+        trace_level: "detailed",
+        trace_schema_version: ciris_server::traces::trace_schema_version().to_owned(),
+        deployment_profile: None,
+    }
+}
+
+fn ev_c(t: &str, data: Value) -> InboundEvent {
+    InboundEvent {
+        event_type: t.into(),
+        thought_id: "th-1".into(),
+        task_id: Some("task-1".into()),
+        agent_id_hash: "agenthash".into(),
+        timestamp: "2026-12-01T00:00:00Z".into(),
+        trace_level: None,
+        data,
+    }
+}
+
+#[test]
+fn capture_assembles_and_seals_on_action_result_with_attempt_indexes() {
+    let c = TraceCapture::new(cfg_c(Some("2026-01-01T00:00:00Z")));
+    assert_eq!(c.prepare(ev_c("THOUGHT_START", json!({"a": 1}))), Prepared::Opened);
+    assert_eq!(c.prepare(ev_c("ReasoningEvent.LLM_CALL", json!({}))), Prepared::Appended);
+    assert_eq!(c.prepare(ev_c("LLM_CALL", Value::Null)), Prepared::Appended);
+    assert_eq!(c.prepare(ev_c("NOT_AN_EVENT", json!({}))), Prepared::Rejected { raw: "NOT_AN_EVENT".into() });
+    let Prepared::Ready { trace, level, .. } = c.prepare(ev_c("ACTION_RESULT", json!({"x": [1]}))) else {
+        panic!("sealed")
+    };
+    assert_eq!(level, "detailed");
+    assert_eq!(c.active_len(), 0);
+    let comps = trace["components"].as_array().unwrap();
+    assert_eq!(comps.len(), 4);
+    assert_eq!(comps[1]["data"]["attempt_index"], 0);
+    assert_eq!(comps[2]["data"]["attempt_index"], 1);
+    assert_eq!(comps[2]["event_type"], "LLM_CALL", "the enum-qualified form is stored bare");
+    assert_eq!(comps[3]["component_type"], "action");
+    assert_eq!(comps[3]["data"], json!({"x": [1], "attempt_index": 0}));
+    assert_eq!(trace["trace_id"], "th-1");
+    assert_eq!(trace["task_id"], "task-1");
+    assert_eq!(trace["trace_schema_version"], ciris_server::traces::trace_schema_version());
+}
+
+#[test]
+fn capture_strips_empty_members_as_0_5_did_and_writes_task_id_null_when_absent() {
+    let c = TraceCapture::new(cfg_c(Some("2026-01-01T00:00:00Z")));
+    let mut e = ev_c("ACTION_RESULT", json!({"a": null, "b": "", "c": [], "d": {}, "e": 0, "f": false,
+        "g": {"h": null, "i": [1, null, ""]}}));
+    e.task_id = None;
+    let Prepared::Ready { trace, .. } = c.prepare(e) else { panic!("sealed") };
+    assert!(trace.as_object().unwrap().contains_key("task_id"));
+    assert_eq!(trace["task_id"], Value::Null);
+    assert_eq!(trace["components"][0]["data"], json!({"e": 0, "f": false, "g": {"i": [1, ""]}, "attempt_index": 0}));
+}
+
+#[test]
+fn capture_without_consent_blocks_the_seal() {
+    let c = TraceCapture::new(cfg_c(None));
+    c.prepare(ev_c("THOUGHT_START", json!({})));
+    assert_eq!(c.prepare(ev_c("ACTION_RESULT", json!({}))), Prepared::ConsentBlocked { reason: "no_consent" });
+}
+
+#[test]
+fn capture_orphan_sweep_drops_stale_in_flight_traces() {
+    let c = TraceCapture::new(cfg_c(Some("2026-01-01T00:00:00Z")));
+    c.prepare(ev_c("THOUGHT_START", json!({})));
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:30:00Z").unwrap().with_timezone(&chrono::Utc);
+    assert_eq!(c.orphan_sweep(now, 3600), 0);
+    assert_eq!(c.orphan_sweep(now, 60), 1);
+    assert_eq!(c.active_len(), 0);
+}
+
+#[test]
+fn capture_the_stamp_follows_persists_supported_versions() {
+    let admits = ciris_persist::schema::SUPPORTED_VERSIONS.contains(&"3.2.0");
+    assert_eq!(ciris_server::traces::trace_schema_version(), if admits { "3.2.0" } else { "3.1.1" });
 }

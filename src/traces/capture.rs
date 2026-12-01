@@ -214,9 +214,9 @@ impl TraceCapture {
         let mut trace = Map::new();
         trace.insert("trace_id".into(), json!(open.trace_id));
         trace.insert("thought_id".into(), json!(open.thought_id));
-        if let Some(task) = open.task_id {
-            trace.insert("task_id".into(), json!(task));
-        }
+        // As 0.5 wrote it (lens-core `build_canonical_envelope`): null when
+        // absent. persist's row checks do not read it; null parses as None.
+        trace.insert("task_id".into(), json!(open.task_id));
         trace.insert("agent_id_hash".into(), json!(open.agent_id_hash));
         trace.insert("started_at".into(), json!(open.started_at));
         trace.insert("completed_at".into(), json!(completed_at));
@@ -225,7 +225,14 @@ impl TraceCapture {
             "trace_schema_version".into(),
             json!(self.config.trace_schema_version),
         );
-        trace.insert("components".into(), Value::Array(open.components));
+        // 0.5's `strip_empty` on every component, exactly as lens-core's
+        // `build_canonical_envelope` signed and shipped it: null, "", [] and {}
+        // members dropped recursively (nulls out of arrays); 0 and false kept.
+        // `data` always survives: it carries `attempt_index`.
+        trace.insert(
+            "components".into(),
+            Value::Array(open.components.into_iter().map(super::legacy::strip_empty).collect()),
+        );
         if let Some(profile) = &self.config.deployment_profile {
             trace.insert("deployment_profile".into(), profile.clone());
         }
@@ -259,73 +266,5 @@ impl TraceCapture {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn cfg(consent: Option<&str>) -> CaptureConfig {
-        CaptureConfig {
-            consent_timestamp: consent.map(str::to_owned),
-            trace_level: "detailed",
-            trace_schema_version: super::super::trace_schema_version().to_owned(),
-            deployment_profile: None,
-        }
-    }
-
-    fn ev(t: &str, data: Value) -> InboundEvent {
-        InboundEvent {
-            event_type: t.into(),
-            thought_id: "th-1".into(),
-            task_id: Some("task-1".into()),
-            agent_id_hash: "agenthash".into(),
-            timestamp: "2026-12-01T00:00:00Z".into(),
-            trace_level: None,
-            data,
-        }
-    }
-
-    #[test]
-    fn assembles_and_seals_on_action_result_with_attempt_indexes() {
-        let c = TraceCapture::new(cfg(Some("2026-01-01T00:00:00Z")));
-        assert_eq!(c.prepare(ev("THOUGHT_START", json!({"a": 1}))), Prepared::Opened);
-        assert_eq!(c.prepare(ev("ReasoningEvent.LLM_CALL", json!({}))), Prepared::Appended);
-        assert_eq!(c.prepare(ev("LLM_CALL", Value::Null)), Prepared::Appended);
-        assert_eq!(
-            c.prepare(ev("NOT_AN_EVENT", json!({}))),
-            Prepared::Rejected { raw: "NOT_AN_EVENT".into() }
-        );
-        let Prepared::Ready { trace, level, .. } = c.prepare(ev("ACTION_RESULT", json!({"x": [1]})))
-        else {
-            panic!("sealed")
-        };
-        assert_eq!(level, "detailed");
-        assert_eq!(c.active_len(), 0);
-        let comps = trace["components"].as_array().unwrap();
-        assert_eq!(comps.len(), 4);
-        assert_eq!(comps[1]["data"]["attempt_index"], 0);
-        assert_eq!(comps[2]["data"]["attempt_index"], 1);
-        assert_eq!(comps[3]["component_type"], "action");
-        assert_eq!(comps[3]["data"], json!({"x": [1], "attempt_index": 0}));
-        assert_eq!(trace["trace_id"], "th-1");
-        assert_eq!(trace["trace_schema_version"], super::super::trace_schema_version());
-    }
-
-    #[test]
-    fn no_consent_blocks_the_seal() {
-        let c = TraceCapture::new(cfg(None));
-        c.prepare(ev("THOUGHT_START", json!({})));
-        assert_eq!(
-            c.prepare(ev("ACTION_RESULT", json!({}))),
-            Prepared::ConsentBlocked { reason: "no_consent" }
-        );
-    }
-
-    #[test]
-    fn the_stamp_follows_persists_supported_versions() {
-        let admits = ciris_persist::schema::SUPPORTED_VERSIONS.contains(&"3.2.0");
-        assert_eq!(
-            super::super::trace_schema_version(),
-            if admits { "3.2.0" } else { "3.1.1" }
-        );
-    }
-}
+// Tests: tests/traces_local.rs (`capture_*`). The lib test target of this
+// branch does not compile (src/vocabulary_surface.rs:144), so they live there.
