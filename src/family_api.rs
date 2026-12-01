@@ -980,7 +980,7 @@ async fn invite(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "persist 62 has no family group scope; a family invitation needs a family membership producer")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "Family invitations and membership changes await persist: persist 62 has no family group scope or membership producer.")
 }
 
 /// `GET /v1/families/{id}/invites` — every invitation into the household and
@@ -1039,7 +1039,7 @@ async fn withdraw_invite(
     headers: HeaderMap,
     Path((id, proposal_id)): Path<(String, String)>,
 ) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "persist 62 has no family group scope; withdrawing a family invitation needs a family membership producer")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "Family invitations and membership changes await persist: persist 62 has no family group scope or membership producer.")
 }
 
 /// A target may join iff it is a registered identity and not already an
@@ -1149,7 +1149,7 @@ async fn leave_inner(
     loaded: Loaded,
     protocol: Protocol,
 ) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "persist 62 has no family group scope; leaving a family needs a family membership producer")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "Family invitations and membership changes await persist: persist 62 has no family group scope or membership producer.")
 }
 
 // ─── POST /v1/families/{id}/members/{key_id}/role ───────────────────────────
@@ -1514,7 +1514,7 @@ async fn cosign(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "persist 62 has no family group scope; a family change cosign needs a family membership producer")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "Family invitations and membership changes await persist: persist 62 has no family group scope or membership producer.")
 }
 
 
@@ -1525,7 +1525,7 @@ async fn assemble(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "persist 62 has no family group scope; assembling a family change needs a family membership producer")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "Family invitations and membership changes await persist: persist 62 has no family group scope or membership producer.")
 }
 
 // ─── Router ─────────────────────────────────────────────────────────────────

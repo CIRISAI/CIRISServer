@@ -7,7 +7,7 @@
 //! | route | the CEG object it moves | the persist primitive |
 //! |---|---|---|
 //! | `GET /v1/contacts` | `consent:replication:v1` grants, revocation-folded | [`crate::peer::live_consent_grants`] → `list_live_consent_grants_by` |
-//! | `POST /v1/contacts` | one `consent:replication:v1` grant | [`crate::peer::ensure_replication_consent_covers`] |
+//! | `POST /v1/contacts` | 0.6 rev 18: the dial hint of each node a CIRIS-V4 node or user code names | persist 62 `FederationDirectory::put_dial_hints` |
 //! | `POST /v1/chat` | a 2-member [`Community`] | `Engine::put_community_self_signed` |
 //! | `POST /v1/chat/{id}/messages` | a `chat:message:v1` `scores` attestation | `attestation_upsert_local` + `attestation_promote(community)` |
 //! | `GET /v1/chat/{id}/messages` | the same rows, read back | `active_community_members` + `list_attestations_by` |
@@ -838,7 +838,174 @@ async fn add_contact(
 /// `POST /v1/contacts`, and what [`pending_contacts`] re-runs when a v3 code's
 /// key body arrives (#777), so the completion is the same code path, not a copy.
 async fn add_contact_for_owner(st: ChatState, owner: Owner, key_id: String) -> Response {
-    crate::auth::refusal::refuse(StatusCode::NOT_IMPLEMENTED, "contacts.add_awaits_persist", "adding a contact by key id wrote a 0.5 consent grant (PersistLens), which persist 62 does not have; a 0.6 contact is a node or user code (edition2::contact)")
+    // 0.6 rev 18: a contact is the dial hint of each node a pasted node or
+    // user code names (persist 62 `edition2::contact`: local, unsigned, never
+    // served). The code is decoded by Verify's edition-2 codec; persist stores
+    // the decoded fields. Dialling a recorded contact (edge `wire::anchor`,
+    // the pre-seal answer, the owner rows) is not wired in edge 47.0.0.
+    let records = match dial_hints_of_code(&key_id, &owner, now_ms()) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let dir = st.engine.federation_directory();
+    for h in &records {
+        if let Err(e) = dir.put_dial_hints(h).await {
+            return crate::auth::refusal::refuse_detail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "contacts.store_unavailable",
+                "The node could not read its contact records. Nothing was changed — try again once the node is healthy.",
+                e,
+            );
+        }
+    }
+    crate::mesh_runtime::wake_store().await;
+    let first = &records[0];
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "key_id": first.identity.clone().unwrap_or_else(|| first.node.clone()),
+            "identity": first.identity,
+            "kind": first.kind,
+            "nodes": records.iter().map(|h| serde_json::json!({
+                "node": h.node,
+                "dial_hints": h.hints.len(),
+            })).collect::<Vec<_>>(),
+            "recorded_at": chrono::DateTime::from_timestamp_millis(first.recorded_at_ms)
+                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+            "contact": true,
+        })),
+    )
+        .into_response()
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// 0.6 rev 18: the dial-hint records a pasted code makes: one per node it
+/// names (a node code: its own endpoint; a user code: each embedded node),
+/// with the code's identity and kind. Every refusal is named and nothing is
+/// written on one.
+#[allow(clippy::result_large_err)]
+pub(crate) fn dial_hints_of_code(
+    input: &str,
+    owner: &Owner,
+    now_ms: i64,
+) -> Result<Vec<ciris_persist::federation::edition2::contact::DialHints>, Response> {
+    use ciris_persist::federation::edition2::contact::{ContactKind, DialHint, DialHints};
+    use ciris_verify_core::edition2::fedcode::{hint_parts, FedCodeE2, FedCodeE2Error, Hint, Kind};
+    use ciris_verify_core::edition2::identity_ref;
+    let input = input.trim();
+    if input.is_empty() {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "contacts.malformed_body",
+            "key_id must be a non-empty federation key id",
+        ));
+    }
+    let code = match FedCodeE2::decode(input) {
+        Ok(c) => c,
+        Err(FedCodeE2Error::EarlierForm) => {
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                "contacts.code_without_pqc_commitment",
+                "This code is too old to add directly. Ask them for a new one, or add them through peering.",
+            ))
+        }
+        // Not a code at all: a bare id. 0.6 has no directory to find a
+        // stranger by id; a contact starts from their code.
+        Err(FedCodeE2Error::Prefix) => {
+            return Err(crate::auth::refusal::refuse_detail(
+                StatusCode::NOT_FOUND,
+                "contacts.unknown_fed_id",
+                "We can't find them yet. Ask them for their contact code and paste that instead: a contact code works even before their details reach this device.",
+                "not a CIRIS-V4 code",
+            ))
+        }
+        Err(e) => {
+            return Err(crate::auth::refusal::refuse_detail(
+                StatusCode::BAD_REQUEST,
+                "contacts.malformed_code",
+                "That code didn't come through whole. Ask the person to share it again and paste the new one.",
+                e.token(),
+            ))
+        }
+    };
+    let me = identity_ref(&code.kid);
+    if me == owner.key_id || me == owner.node_key_id {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "contacts.self_contact",
+            "That's your own ID — you can't add yourself as a contact.",
+        ));
+    }
+    let (kind, nodes) = match code.kind {
+        Kind::Node => {
+            let Some(e) = code.endpoint.clone() else {
+                return Err(code_names_no_node());
+            };
+            (ContactKind::Node, vec![(code.kid, e)])
+        }
+        Kind::User => (
+            ContactKind::User,
+            code.nodes.iter().map(|n| (n.kid, n.endpoint.clone())).collect(),
+        ),
+        Kind::Agent | Kind::Family | Kind::Community => {
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                "contacts.unresolvable",
+                "That isn't a person's code. Ask them for their contact code: People › Share my contact code.",
+            ))
+        }
+    };
+    if nodes.is_empty() {
+        return Err(code_names_no_node());
+    }
+    let mut out = Vec::with_capacity(nodes.len());
+    for (kid, e) in nodes {
+        let node = identity_ref(&kid);
+        if node == owner.node_key_id {
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                "contacts.self_contact",
+                "That's your own ID — you can't add yourself as a contact.",
+            ));
+        }
+        let mut hints = Vec::with_capacity(e.hints.len());
+        for h in &e.hints {
+            // An unknown hint type round-trips as written (CC 2.6.8: a
+            // dialler skips it); Verify's `hint_parts` does not mint one.
+            let (tag, body) = match h {
+                Hint::Unknown { tag, body } => (*tag, body.clone()),
+                known => hint_parts(known).map_err(|e| {
+                    crate::auth::refusal::refuse_detail(
+                        StatusCode::BAD_REQUEST,
+                        "contacts.malformed_code",
+                        "That code didn't come through whole. Ask the person to share it again and paste the new one.",
+                        e.token(),
+                    )
+                })?,
+            };
+            hints.push(DialHint { tag, body });
+        }
+        out.push(DialHints {
+            node,
+            transport_identity: e.transport_identity.to_vec(),
+            hints,
+            identity: Some(me.clone()),
+            kind: Some(kind),
+            recorded_at_ms: now_ms,
+        });
+    }
+    Ok(out)
+}
+
+fn code_names_no_node() -> Response {
+    refuse(
+        StatusCode::BAD_REQUEST,
+        "contacts.code_names_no_node",
+        "That code names no device to reach them on. Ask them to share a contact code that includes one of their devices.",
+    )
 }
 
 // ─── Withdrawing consent (CIRISServer#657) ──────────────────────────────────
@@ -936,7 +1103,9 @@ async fn withdrawal_pen(
     })
 }
 
-/// `DELETE /v1/contacts/{key_id}` — un-contact a person.
+/// `DELETE /v1/contacts/{key_id}` — remove a contact (0.6 rev 18): every
+/// dial-hint record whose node or named identity is `key_id` (a person's
+/// identity removes each of their nodes). A removed contact keeps none.
 async fn remove_contact(
     State(st): State<ChatState>,
     headers: HeaderMap,
@@ -947,7 +1116,7 @@ async fn remove_contact(
         Err(r) => return r,
     };
     // The same verb that ADDS a contact: a gate is only as narrow as its
-    // widest route, and withdrawing is the other half of the same object.
+    // widest route, and removing is the other half of the same record.
     if let Some(resp) = require_verb(
         &owner,
         crate::auth::gate::CapabilityVerb::Peer,
@@ -956,100 +1125,50 @@ async fn remove_contact(
         return resp;
     }
     let key_id = key_id.trim().to_owned();
-    // Every subject a grant FOR this person may name: the person, and the nodes
-    // they are bound to (#472 aims a routable grant at the node).
-    let mut subjects = match crate::peer::bound_nodes_of(&st.engine, &key_id).await {
-        Ok(n) => n,
+    let dir = st.engine.federation_directory();
+    let held = match ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await {
+        Ok(h) => h,
         Err(e) => {
-            return refuse(
+            return crate::auth::refusal::refuse_detail(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "contacts.store_unavailable",
-                format!("resolve {key_id}'s nodes: {e:#}"),
+                "The node could not read its contact records. Nothing was changed — try again once the node is healthy.",
+                e,
             )
         }
     };
-    direct_contact(&st, &key_id, &[], false, "removed").await;
-    subjects.push(key_id.clone());
-    let grants =
-        match crate::peer::live_consent_grants_for_machine(&st.engine, &owner.node_key_id).await {
-            Ok(g) => g,
-            Err(e) => {
-                return refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "contacts.store_unavailable",
-                    format!("consent peer set: {e:#}"),
-                )
-            }
-        };
-    let mut seen = std::collections::HashSet::new();
-    let naming: Vec<_> = grants
-        .into_iter()
-        .filter(|g| g.subject_key_ids.iter().any(|s| subjects.contains(s)))
-        .filter(|g| seen.insert(g.attestation_id.clone()))
+    let nodes: Vec<String> = held
+        .iter()
+        .filter(|h| h.node == key_id || h.identity.as_deref() == Some(key_id.as_str()))
+        .map(|h| h.node.clone())
         .collect();
-    if naming.is_empty() {
+    if nodes.is_empty() {
         return refuse(
             StatusCode::NOT_FOUND,
-            "contacts.not_a_contact",
-            format!("{key_id} is not a contact here — no live consent grant names them"),
+            "contacts.no_contact_record",
+            "They are not a contact here: this node holds no contact record for them.",
         );
     }
-    let (mine, machine): (Vec<_>, Vec<_>) = naming
-        .into_iter()
-        .partition(|g| g.attesting_key_id == owner.key_id);
-    if mine.is_empty() {
-        return machine_authored_refusal(
-            machine.iter().map(|g| g.attestation_id.clone()).collect(),
-        );
-    }
-    let capsule = match withdrawal_pen(&st, &headers, &owner).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let withdrawn = match withdraw_owner_grants(&st, &capsule, &mine).await {
-        Ok(w) => w,
-        Err(e) => {
-            return refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "consent.withdraw_failed",
-                format!("the withdrawal could not be stored: {e}"),
-            )
-        }
-    };
-    // THE WITNESS, read back rather than assumed: persist's own fold.
-    let still: Vec<String> =
-        match crate::peer::live_consent_grants_for_machine(&st.engine, &owner.node_key_id).await {
-            Ok(g) => g
-                .into_iter()
-                .filter(|g| g.subject_key_ids.iter().any(|s| subjects.contains(s)))
-                .map(|g| g.attestation_id)
-                .collect(),
+    let mut removed = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        match ciris_persist::federation::edition2::contact::remove_dial_hints(dir.as_ref(), &n).await {
+            Ok(true) => removed.push(n),
+            Ok(false) => {}
             Err(e) => {
-                return refuse(
+                return crate::auth::refusal::refuse_detail(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "contacts.store_unavailable",
-                    format!("re-read the consent peer set: {e:#}"),
+                    "The node could not read its contact records. Nothing was changed — try again once the node is healthy.",
+                    e,
                 )
             }
-        };
-    tracing::info!(
-        owner = %owner.key_id,
-        contact = %key_id,
-        withdrawn = withdrawn.len(),
-        remaining = still.len(),
-        "contacts: the owner withdrew their consent to a contact (CIRISServer#657)"
-    );
-    let _ = crate::compose::kick_replication("contacts:remove");
-    Json(serde_json::json!({
-        "key_id": key_id,
-        "withdrawn": withdrawn,
-        // Grants still live for this person after the withdrawal: machine-
-        // authored provisional rows the owner cannot withdraw here. Empty means
-        // the person is no longer a contact.
-        "remaining_grants": still,
-        "contact": !still.is_empty(),
-    }))
-    .into_response()
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "key_id": key_id, "removed": removed })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]

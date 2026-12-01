@@ -216,13 +216,13 @@ async fn resolve_owner_primary(
     if signer_ref.as_deref() != Some(identity_key_id.as_str())
         && !crate::auth::verify::signer_acts_for(&st.engine, signer.key_id(), &identity_key_id).await
     {
-        return Err(crate::auth::refusal::refuse(
+        return Err(crate::auth::refusal::refuse_detail(
             StatusCode::FORBIDDEN,
             "self.portable_occurrence.not_the_owner",
+            "This device's signer is not the owner this node is bound to, so it can't bind a portable key.",
             format!(
-                "owner primary mismatch: bound owner is {identity_key_id} and the local signer \
-                 {} is neither that identity nor an active occurrence of it — refusing to bind \
-                 a portable occurrence",
+                "bound owner {identity_key_id}; local signer {} is neither that identity nor an \
+                 active occurrence of it",
                 signer.key_id()
             ),
         ));
@@ -326,12 +326,20 @@ async fn portable_handler(
     {
         // 0.6 rev 17: a persist 62 door that is not there yet is named.
         let msg = format!("bind portable key as an occurrence of the owner's self: {e}");
-        let (code, reason) = if msg.contains("awaits_persist") || msg.contains("Unsupported") {
-            (StatusCode::NOT_IMPLEMENTED, "self.portable_occurrence_awaits_persist")
-        } else {
-            (StatusCode::INTERNAL_SERVER_ERROR, "self.portable_occurrence_failed")
-        };
-        return crate::auth::refusal::refuse(code, reason, msg);
+        if msg.contains("awaits_persist") || msg.contains("Unsupported") {
+            return crate::auth::refusal::refuse_detail(
+                StatusCode::NOT_IMPLEMENTED,
+                "self.portable_occurrence_awaits_persist",
+                "Binding a portable key to your identity awaits persist (hardware-class admission).",
+                msg,
+            );
+        }
+        return crate::auth::refusal::refuse_detail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "self.portable_occurrence_failed",
+            "This node could not bind that portable key to your identity.",
+            msg,
+        );
     }
 
     // (4) Write a human-readable manifest beside the seeds (NO private bytes).

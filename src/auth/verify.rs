@@ -52,9 +52,8 @@ pub const AWAITS_PERSIST_REASON: &str = "auth.signed_request_awaits_persist";
 pub fn awaits_persist() -> axum::response::Response {
     crate::auth::refusal::refuse(
         axum::http::StatusCode::NOT_IMPLEMENTED,
-        AWAITS_PERSIST_REASON,
-        "a signed request is verified against the signer's directory key; persist 62.0.2's \
-         verify_composite_via_directory answers Unsupported",
+        "auth.signed_request_awaits_persist",
+        "This node can't verify a signed request yet: persist 62 does not verify a signature against a directory key.",
     )
 }
 

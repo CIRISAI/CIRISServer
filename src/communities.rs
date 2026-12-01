@@ -931,7 +931,7 @@ async fn download_file(
         Err(r) => return r,
     };
     let Some(m) = fs.iter().find(|m| rooms::hex_of(&m.id) == row || rooms::hex_of(&m.original) == row) else {
-        return refuse(StatusCode::NOT_FOUND, "files.not_found", row);
+        return crate::auth::refusal::refuse_detail(StatusCode::NOT_FOUND, "files.not_found", "That file isn't in any of your rooms.", row);
     };
     // A `file:v1` row carries no bytes (CC): they are one blob on persist's
     // blob plane, addressed by the row's `digest`.
@@ -1003,7 +1003,7 @@ async fn find_row(st: &ChatState, owner: &Owner, id: &str) -> Result<(RoomView, 
             return Ok((room, m));
         }
     }
-    Err(refuse(StatusCode::NOT_FOUND, "files.not_found", format!("no row {id} in your rooms")))
+    Err(crate::auth::refusal::refuse_detail(StatusCode::NOT_FOUND, "files.not_found", "That file isn't in any of your rooms.", id))
 }
 
 async fn find_file(st: &ChatState, owner: &Owner, id: &str) -> Result<(RoomView, Message), Response> {
@@ -1230,13 +1230,14 @@ async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Pa
     let rows = match dir.list_attestations_citing_by_dimension(ca::CUSTODY_ACK_DIMENSION, &sha).await {
         Ok(r) => r,
         Err(e) if e.to_string().contains("Unsupported") || e.to_string().contains("has no DirectoryOp") => {
-            return refuse(
+            return crate::auth::refusal::refuse_detail(
                 StatusCode::NOT_IMPLEMENTED,
                 "files.custody_awaits_persist",
-                format!("persist 62's custody read is not served on this node: {e}"),
+                "This node can't read who keeps copies of a file yet: persist 62 does not serve that read here.",
+                e,
             )
         }
-        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "files.custody_read_failed", e.to_string()),
+        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "files.custody_read_failed", "This node could not read who keeps copies of this file.", e),
     };
     let mut acks: std::collections::BTreeMap<String, Vec<ca::CustodyAck>> = Default::default();
     for row in &rows {

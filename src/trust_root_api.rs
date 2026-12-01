@@ -74,13 +74,9 @@ async fn list_roots(State(st): State<TrustRootState>) -> Response {
             "statements": g.statements.len(),
         }))
         .into_response(),
-        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, "trust_root.store_unavailable", e.to_string()),
+        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This node could not read its genesis rows.", e),
     }
 }
-
-
-
-
 
 /// `POST /v1/trust-root/import` — install and accept a portable trust root.
 ///
@@ -99,17 +95,17 @@ async fn import_root(State(st): State<TrustRootState>, body: axum::body::Bytes) 
     }
     let req: Statements = match serde_json::from_slice(&body) {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, "trust_root.malformed_body", format!("expected {{\"statements_base64\": [...]}}: {e}")),
+        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::BAD_REQUEST, "trust_root.malformed_body", "The body must list the genesis statements, each in base64.", e),
     };
     let mut stmts = Vec::with_capacity(req.statements_base64.len());
     for b in &req.statements_base64 {
         match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b) {
             Ok(v) => stmts.push(v),
-            Err(e) => return err(StatusCode::BAD_REQUEST, "trust_root.malformed_body", format!("a statement is not base64: {e}")),
+            Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::BAD_REQUEST, "trust_root.malformed_body", "The body must list the genesis statements, each in base64.", e),
         }
     }
     if stmts.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "trust_root.malformed_body", "no statements");
+        return err(StatusCode::BAD_REQUEST, "trust_root.malformed_body", "The body must list the genesis statements, each in base64.");
     }
     match st.engine.put_genesis_bundle(&stmts, None).await {
         Ok(a) => {
@@ -121,7 +117,7 @@ async fn import_root(State(st): State<TrustRootState>, body: axum::body::Bytes) 
             }))
             .into_response()
         }
-        Err(e) => err(StatusCode::CONFLICT, "trust_root.import_refused", e.to_string()),
+        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::CONFLICT, "trust_root.import_refused", "This node did not admit those genesis statements.", e),
     }
 }
 
@@ -194,13 +190,13 @@ async fn delete_root(State(st): State<TrustRootState>, Path(root): Path<String>)
 async fn serve_bundle(State(st): State<TrustRootState>) -> Response {
     let dir = st.engine.federation_directory();
     match ciris_persist::federation::edition2::genesis::genesis_statements(dir.as_ref()).await {
-        Ok(v) if v.is_empty() => err(StatusCode::CONFLICT, "trust_root.bundle_not_in_force", "this node holds no genesis"),
+        Ok(v) if v.is_empty() => err(StatusCode::CONFLICT, "trust_root.bundle_not_in_force", "This node isn't running on the bundle it carries yet, so it serves none."),
         Ok(v) => Json(serde_json::json!({
             "statements_base64": v.iter().map(|b| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b)).collect::<Vec<_>>(),
             "served_by": st.node_key_id,
         }))
         .into_response(),
-        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, "trust_root.store_unavailable", e.to_string()),
+        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This node could not read its genesis rows.", e),
     }
 }
 
@@ -226,7 +222,7 @@ async fn serve_transit_row(State(st): State<TrustRootState>) -> Response {
         }))
         .into_response(),
         Ok(None) => err(StatusCode::NOT_FOUND, "trust_root.not_a_seat", "this node holds no counted re-bind as a seat of the bundle in force"),
-        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, "trust_root.store_unavailable", e.to_string()),
+        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This node could not read its genesis rows.", e),
     }
 }
 

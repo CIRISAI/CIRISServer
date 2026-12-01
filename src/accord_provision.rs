@@ -1204,7 +1204,7 @@ async fn admit_node_impl(
     // recipient, the role edge's #379 gate is fail-closed on (CIRISServer#300).
     roles: &[String],
 ) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.coscrub_awaits_persist", "admitting a node by co-scrub upgrades its key record; persist 62 has no adopt_scrub_upgrade (no edition-2 co-scrub producer)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.coscrub_awaits_persist", "A co-scrub upgrades a key record's roles, and persist 62 has no edition-2 co-scrub producer (adopt_scrub_upgrade) yet.")
 }
 
 // ─── POST /v1/accord/canonical/add — the mesh-SEED op (CIRISServer#164) ────────
@@ -1557,7 +1557,7 @@ async fn cosign_canonical_impl(_st: ProvisionState, _req: CosignCanonicalRequest
 
 #[cfg(feature = "pkcs11")]
 async fn cosign_canonical_impl(st: ProvisionState, req: CosignCanonicalRequest) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.coscrub_awaits_persist", "a canonical co-scrub upgrades a key record's roles; persist 62 has no adopt_scrub_upgrade (no edition-2 co-scrub producer)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.coscrub_awaits_persist", "A co-scrub upgrades a key record's roles, and persist 62 has no edition-2 co-scrub producer (adopt_scrub_upgrade) yet.")
 }
 
 // ─── CI-key co-scrub (CIRISServer#290) ────────────────────────────────────────
@@ -1764,7 +1764,7 @@ async fn cosign_ci_key_impl(_st: ProvisionState, _req: CosignCiKeyRequest) -> Re
 
 #[cfg(feature = "pkcs11")]
 async fn cosign_ci_key_impl(st: ProvisionState, req: CosignCiKeyRequest) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.coscrub_awaits_persist", "a CI-key co-scrub upgrades a key record's roles; persist 62 has no adopt_scrub_upgrade (no edition-2 co-scrub producer)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.coscrub_awaits_persist", "A co-scrub upgrades a key record's roles, and persist 62 has no edition-2 co-scrub producer (adopt_scrub_upgrade) yet.")
 }
 
 
@@ -2298,14 +2298,13 @@ pub fn build(
 /// `/v1/accord/final-genesis/*` was retired).
 async fn remint_superseded() -> axum::response::Response {
     use axum::response::IntoResponse as _;
-    (
+    // 0.6 rev 18: its own id. The bundle's `accord.genesis_superseded`
+    // English names the 0.5 `/v1/accord/final-genesis` routes, retired in rev 17.
+    crate::auth::refusal::refuse(
         axum::http::StatusCode::GONE,
-        axum::Json(serde_json::json!({
-            "error": "the 2-of-3 propose/cosign re-mint is retired; the genesis is signed",
-            "reason_id": "accord.genesis_superseded",
-        })),
+        "accord.remint_retired",
+        "The 2-of-3 propose/cosign re-mint is retired; the genesis is signed.",
     )
-        .into_response()
 }
 
 /// Back-compat convenience: just the loopback router with no gossip peers (used by tests

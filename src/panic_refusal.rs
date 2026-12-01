@@ -30,14 +30,14 @@ pub async fn layer(req: Request, next: Next) -> Response {
                 .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
                 .unwrap_or_else(|| "a panic with no message".to_owned());
             tracing::error!(%method, %path, panic = %what, "route panicked; answered {NOT_IN_0_6}");
-            (
+            // 0.6 rev 18: the fixed English beside the id (the localization
+            // guard reads the pair); what panicked goes in `detail`.
+            crate::auth::refusal::refuse_detail(
                 StatusCode::NOT_IMPLEMENTED,
-                axum::Json(serde_json::json!({
-                    "error": format!("{method} {path} is not in 0.6 yet: {what}"),
-                    "reason_id": NOT_IN_0_6,
-                })),
+                "server.not_in_0_6",
+                "This route is not in 0.6 yet.",
+                format!("{method} {path}: {what}"),
             )
-                .into_response()
         }
     }
 }

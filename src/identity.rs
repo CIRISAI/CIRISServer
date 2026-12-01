@@ -1892,14 +1892,12 @@ async fn self_identity_handler(
     if read_user_backend_marker(&st.seed_dir, &alias).is_some()
         || st.seed_dir.join(format!("{alias}.ed25519.seed")).exists()
     {
-        return (
+        return crate::auth::refusal::refuse_detail(
             StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": format!("this home already holds a key under {alias}; choose another label"),
-                "reason_id": "self_identity.alias_held",
-            })),
-        )
-            .into_response();
+            "self_identity.alias_held",
+            "This home already holds a key under that name; choose another label.",
+            alias,
+        );
     }
 
     if let Err(e) = std::fs::create_dir_all(&st.seed_dir) {

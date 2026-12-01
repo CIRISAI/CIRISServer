@@ -127,7 +127,7 @@ struct LoginRequest {
 async fn login(State(st): State<OwnerLoginState>, body: axum::body::Bytes) -> Response {
     let req: LoginRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
-        Err(e) => return refuse(StatusCode::BAD_REQUEST, "auth.owner_login.bad_request", format!("bad request: {e}")),
+        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::BAD_REQUEST, "auth.owner_login.bad_request", "The sign-in request is malformed.", e),
     };
     if !take_challenge(&req.challenge) {
         return refuse(
@@ -142,7 +142,7 @@ async fn login(State(st): State<OwnerLoginState>, body: axum::body::Bytes) -> Re
     let owner = match crate::auth::ownership::node_owner(&st.engine, &node).await {
         Ok(Some(o)) => o,
         Ok(None) => return refuse(StatusCode::FORBIDDEN, "auth.owner_login.unowned", "this node has no owner"),
-        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.owner_unreadable", e),
+        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.owner_unreadable", "This node could not read who owns it.", e),
     };
     if owner != req.key_id {
         tracing::info!(presented = %req.key_id, "owner login refused: not this node's owner");
@@ -150,17 +150,17 @@ async fn login(State(st): State<OwnerLoginState>, body: axum::body::Bytes) -> Re
     }
     let held = match crate::held_key::held(st.engine.federation_directory().as_ref(), &owner).await {
         Ok(Some(h)) => h,
-        Ok(None) => return refuse(StatusCode::CONFLICT, "auth.owner_login.no_key_record", "the owner's key:record is not held"),
-        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.owner_unreadable", e.to_string()),
+        Ok(None) => return refuse(StatusCode::CONFLICT, "auth.owner_login.no_key_record", "this node does not hold a usable key:record for its owner"),
+        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.owner_unreadable", "This node could not read who owns it.", e),
     };
     let Ok(pk) = ciris_crypto::composite::CompositePublicKey::from_halves(&held.ml_dsa_65, &held.ed25519) else {
-        return refuse(StatusCode::CONFLICT, "auth.owner_login.no_key_record", "the owner's held key is malformed");
+        return refuse(StatusCode::CONFLICT, "auth.owner_login.no_key_record", "this node does not hold a usable key:record for its owner");
     };
     let Ok(sig) = base64::engine::general_purpose::STANDARD
         .decode(req.signature_base64.trim())
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(req.signature_base64.trim()))
     else {
-        return refuse(StatusCode::BAD_REQUEST, "auth.owner_login.bad_request", "signature_base64 is not base64");
+        return refuse(StatusCode::BAD_REQUEST, "auth.owner_login.bad_request", "The sign-in request is malformed.");
     };
     if pk.verify(&login_message(&node, &req.challenge), &sig).is_err() {
         return refuse(StatusCode::UNAUTHORIZED, "auth.owner_login.bad_signature", "the signature does not verify under the owner's key");
@@ -175,7 +175,7 @@ async fn login(State(st): State<OwnerLoginState>, body: axum::body::Bytes) -> Re
                 "the owner's root account is absent or inactive",
             )
         }
-        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.store_unavailable", e.to_string()),
+        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.store_unavailable", "This node could not read its owner's account.", e),
     }
     tracing::info!(%wa_id, "owner login ok (key-signed challenge)");
     (

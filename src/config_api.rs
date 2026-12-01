@@ -50,17 +50,19 @@ struct ConfigApiState {
 fn write_failed(what: &str, e: &anyhow::Error) -> Response {
     let msg = format!("{what}: {e}");
     if msg.contains("config.set_awaits_persist") {
-        return (
+        return crate::auth::refusal::refuse_detail(
             StatusCode::NOT_IMPLEMENTED,
-            Json(serde_json::json!({ "error": msg, "reason_id": "config.set_awaits_persist" })),
-        )
-            .into_response();
+            "config.set_awaits_persist",
+            "This node can't change its settings yet: persist 62 has no config-plane producer.",
+            msg,
+        );
     }
-    (
+    crate::auth::refusal::refuse_detail(
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({ "error": msg, "reason_id": "config.write_failed" })),
+        "config.write_failed",
+        "This node could not save that setting.",
+        msg,
     )
-        .into_response()
 }
 
 fn err(code: StatusCode, msg: impl Into<String>) -> Response {

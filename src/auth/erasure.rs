@@ -119,9 +119,10 @@ async fn erasure(State(st): State<ErasureState>, headers: HeaderMap, body: Bytes
     let node_engine = match crate::node_key::node_engine(&st.engine) {
         Ok(e) => e,
         Err(e) => {
-            return crate::auth::refusal::refuse(
+            return crate::auth::refusal::refuse_detail(
                 StatusCode::NOT_IMPLEMENTED,
-                crate::node_key::SPLIT_ENGINE_AWAITS_PERSIST,
+                "node_key.split_engine_awaits_persist",
+                "This node's own signing engine on a split home awaits persist (Engine::from_shared_with_local).",
                 e,
             )
         }
