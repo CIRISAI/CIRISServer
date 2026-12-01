@@ -105,6 +105,12 @@ async fn the_options_are_edges_numbers() {
     assert_eq!(sh["positions"], json!(["off", "offering", "shaped_only"]));
     assert_eq!(sh["default_position"], "offering", "on by default on a server only");
     assert_eq!(sh["link_count"], 8);
+    // 0.6 rev 16: the file limit per position, as data.
+    assert_eq!(
+        sh["files_max_bytes"],
+        json!({"off": null, "offering": null, "shaped_only": 0}),
+        "shaped_only delivers no file bytes in 0.6.0"
+    );
     let table = ShapingPolicy::wizard_class_table(8);
     let classes = sh["classes"].as_array().expect("classes");
     assert_eq!(classes.len(), 4);

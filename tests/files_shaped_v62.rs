@@ -12,19 +12,17 @@
 //!    blob frames have no path on a shaped pair and rows over 64 KiB are
 //!    refused. The panic carries every pull's last refusal and the meshes'
 //!    counters. Edge 47.0.1 makes it pass (the proof edge wants before tagging).
-//! 2. `shaped_only_refuses_a_file_over_64_kib_up_front` — A `offering`, B
-//!    `shaped_only`. An upload over 64 KiB on B, and B's pull of A's 200 KiB
-//!    file, are refused before anything is sent, with edge's own token
-//!    `mesh_shape_file_too_large` (edge `TOKEN_FILE_TOO_LARGE`) passed through
-//!    flat, status 413. Passes now.
-//! 3. `shaped_only_pulls_and_uploads_end_by_name` — both `shaped_only`. The
-//!    shaped tier carries ROWS only: a small file will reach a shaped_only node
-//!    inside a row (the 64 KiB bound), a form not built yet (CC, persist). So
-//!    A's 3,000-byte upload is kept locally and its 100 KiB upload is refused
-//!    (`mesh_shape_file_too_large`); B's pull of the small file ends at once by
-//!    the shaper's blob-frame refusal (`rooms::SHAPED_BLOB_FRAME_REFUSED`, a
-//!    PLACEHOLDER until edge 47.0.1 sends its exact string), delivering no
-//!    bytes. Passes now.
+//! 2. `shaped_only_uploads_and_pulls_end_by_name` — A `offering`, B
+//!    `shaped_only`. The shaped tier carries ROWS only, its whole-file bound is
+//!    16 KiB, and in 0.6.0 a shaped_only node delivers no file bytes (persist has
+//!    no in-row file member yet; `GET /v1/setup/options` `files_max_bytes.
+//!    shaped_only: 0`). Every upload on B and every pull by B of A's files ends
+//!    by name before anything is sent: over 16 KiB edge's
+//!    `mesh_shape_file_too_large` (413), at or under it
+//!    `rooms::SHAPED_BLOB_FRAME_REFUSED` (409, a PLACEHOLDER until edge 47.0.1
+//!    sends the shaper's string). Passes now.
+//! 3. `a_shaped_only_pair_ends_every_file_by_name` — both `shaped_only`: each
+//!    node's 3,000 B and 100 KiB uploads end by name at once. Passes now.
 //!
 //! `cargo test --test files_shaped_v62 -- --nocapture --test-threads=1`
 
@@ -191,63 +189,68 @@ async fn an_offering_pair_carries_files_both_sizes() {
     );
 }
 
-/// Passes on edge v47.0.0: the server refuses up front, by edge's token.
+/// Passes on edge v47.0.0: on a shaped_only node every file upload and pull
+/// (of bytes not held there) ends by name before anything is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shaped_only_refuses_a_file_over_64_kib_up_front() {
+async fn shaped_only_uploads_and_pulls_end_by_name() {
     let (a, b) = pair(["fsra", "fsrb"], [0x63, 0x64], [ShapingPosition::Offering, ShapingPosition::ShapedOnly]).await;
     let room = seat_b(&a, &b, "shaped refuse", false).await;
-    let big = data(200 * 1024, 3);
-    // An upload over 64 KiB on the shaped_only node: refused before anything.
+    let too_large = "mesh_shape_file_too_large";
+    let frames = ciris_server::rooms::SHAPED_BLOB_FRAME_REFUSED;
+    // Uploads on the shaped_only node B: over 16 KiB edge's token, at or under
+    // it the shaper's blob-frame refusal (no file bytes in 0.6.0).
     let b_view = b.rooms.view(&room.group).await.unwrap().unwrap();
-    let up = b.rooms.put_file(&b_view, &b.pen, "big.bin", "application/octet-stream", &big).await;
-    let r = up.expect_err("an upload over 64 KiB on a shaped_only node is refused");
-    println!("B's upload of 200 KiB: {r}");
-    assert_eq!((r.status, r.reason), (413, "mesh_shape_file_too_large"), "{r}");
-    // 64 KiB exactly is allowed (refused only past it).
-    let edge = data(64 * 1024, 5);
-    if let Err(r) = b.rooms.put_file(&b_view, &b.pen, "edge.bin", "application/octet-stream", &edge).await {
-        assert_ne!(r.reason, "mesh_shape_file_too_large", "64 KiB must not be refused as too large: {r}");
+    for (len, want) in [
+        (200 * 1024, (413, too_large)),
+        (16 * 1024 + 1, (413, too_large)),
+        (16 * 1024, (409, frames)),
+        (3000, (409, frames)),
+    ] {
+        let t0 = std::time::Instant::now();
+        let r = b
+            .rooms
+            .put_file(&b_view, &b.pen, "f.bin", "application/octet-stream", &data(len, 3))
+            .await
+            .expect_err("every upload on a shaped_only node ends by name");
+        println!("B's upload of {len} B: {r} ({:?})", t0.elapsed());
+        assert_eq!((r.status, r.reason), want, "{len} B: {r}");
+        assert!(t0.elapsed().as_secs() < 5, "{len} B upload took {:?}", t0.elapsed());
     }
-    // B's pull of A's 200 KiB file: refused before any pull.
-    let row = a.rooms.put_file(&room, &a.pen, "big.bin", "application/octet-stream", &big).await.expect("A (offering) keeps a 200 KiB file");
-    let t0 = std::time::Instant::now();
-    let got = pull(&b, &room, &row, 30).await;
-    println!("B's pull of A's 200 KiB file: {got:?} after {:?}", t0.elapsed());
-    let e = got.expect_err("B (shaped_only) must not receive a 200 KiB file");
-    assert!(e.starts_with("mesh_shape_file_too_large (413)"), "{e}");
+    // Pulls on B of A's files (A offering keeps them).
+    for (len, want) in [(200 * 1024, format!("{too_large} (413)")), (3000, format!("{frames} (409)"))] {
+        let row = a
+            .rooms
+            .put_file(&room, &a.pen, "f.bin", "application/octet-stream", &data(len, 7))
+            .await
+            .expect("A (offering) keeps the file");
+        let got = pull(&b, &room, &row, 30).await;
+        println!("B's pull of A's {len} B file: {got:?}");
+        let e = got.expect_err("a shaped_only node receives no file bytes in 0.6.0");
+        assert!(e.starts_with(&want), "{len} B pull: {e}");
+    }
     println!("B counters {:?}", counters(&b));
 }
 
-/// Passes on edge v47.0.0: on a shaped_only pair every pull and upload ends
-/// by name, quickly, and delivers no bytes it should not (the shaped tier
-/// carries rows only; a small file inside a row is not built yet).
+/// Passes on edge v47.0.0: a shaped_only pair. Both nodes' uploads end by name
+/// at once, small and large; no file row is written, so nothing waits on a pull.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shaped_only_pulls_and_uploads_end_by_name() {
+async fn a_shaped_only_pair_ends_every_file_by_name() {
     let (a, b) = pair(["fssa", "fssb"], [0x65, 0x66], [ShapingPosition::ShapedOnly, ShapingPosition::ShapedOnly]).await;
     let room = seat_b(&a, &b, "shaped small", false).await;
-    // Uploads: a small one is kept locally (the row is written), a large one
-    // is refused by edge's token. Each ends at once.
-    let small = data(3000, 9);
-    let t0 = std::time::Instant::now();
-    let row = a.rooms.put_file(&room, &a.pen, "small.bin", "application/octet-stream", &small).await.expect("a 3000-byte file is kept on its author's node");
-    let big = a.rooms.put_file(&room, &a.pen, "big.bin", "application/octet-stream", &data(100 * 1024, 1)).await;
-    let r = big.expect_err("100 KiB upload on shaped_only");
-    assert_eq!((r.status, r.reason), (413, "mesh_shape_file_too_large"), "{r}");
-    assert!(t0.elapsed().as_secs() < 10, "uploads took {:?}", t0.elapsed());
-    println!("A: 3000 B kept locally; 100 KiB refused: {r}");
-    // The author reads its own small file back (held here: no pull).
-    let mine = a.rooms.file_bytes(&room, &row).await.expect("A reads its own file");
-    assert_eq!(mine, small);
-    // B's pull of the small file ends by name, quickly, with no bytes.
-    let t0 = std::time::Instant::now();
-    let got = pull(&b, &room, &row, 30).await;
-    let took = t0.elapsed();
-    println!("B's pull of a 3000-byte file on a shaped_only pair: {got:?} after {took:?}");
-    let e = got.expect_err("no file bytes cross a shaped link (rows only)");
-    assert!(
-        e.starts_with(&format!("{} (409)", ciris_server::rooms::SHAPED_BLOB_FRAME_REFUSED)),
-        "the pull must end by the shaper's name: {e}"
-    );
+    let b_view = b.rooms.view(&room.group).await.unwrap().unwrap();
+    for (who, n, view) in [("A", &a, &room), ("B", &b, &b_view)] {
+        for (len, status) in [(3000usize, 409u16), (100 * 1024, 413)] {
+            let t0 = std::time::Instant::now();
+            let r = n
+                .rooms
+                .put_file(view, &n.pen, "f.bin", "application/octet-stream", &data(len, 9))
+                .await
+                .expect_err("ends by name");
+            println!("{who}'s upload of {len} B: {r} ({:?})", t0.elapsed());
+            assert_eq!(r.status, status, "{r}");
+            assert!(t0.elapsed().as_secs() < 5);
+        }
+    }
     println!("A counters {:?}", counters(&a));
     println!("B counters {:?}", counters(&b));
 }

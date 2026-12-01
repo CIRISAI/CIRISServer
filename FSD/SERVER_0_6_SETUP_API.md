@@ -24,7 +24,8 @@ the owner session (`Authorization: Bearer <SYSTEM_ADMIN session>`), else
       {"class": "home",           "on_by_default": false, "mean_latency_ms": 500,  "bytes_per_s": 2800, "monthly_cell_bytes_each_way": 58060800000,  "monthly_cover_bytes_each_way": <edge>, "file_1mb_ms": 374492},
       {"class": "phone_wifi",     "on_by_default": false, "mean_latency_ms": 1000, "bytes_per_s": 1400, "monthly_cell_bytes_each_way": 29030400000,  "monthly_cover_bytes_each_way": <edge>, "file_1mb_ms": 748983},
       {"class": "phone_cellular", "on_by_default": false, "mean_latency_ms": 4000, "bytes_per_s": 350,  "monthly_cell_bytes_each_way": 7257600000,   "monthly_cover_bytes_each_way": <edge>, "file_1mb_ms": 2995932}
-    ]
+    ],
+    "files_max_bytes": {"off": null, "offering": null, "shaped_only": 0}
   },
   "relay": {
     "default": {"off": true, "offering": true, "shaped_only": true},
@@ -52,6 +53,7 @@ Field sources:
 | `file_1mb_ms` | the server's only number: `ceil(1_048_576 * 1000 / bytes_per_s)` (integer ceiling) |
 | `mean_latency_ms` | edge; `null` only for an off class (never in this table) |
 | `shaping.default_position` | edge `ShapingPolicy::for_node(class, ..).position()`: `"offering"` on the server class, `"off"` elsewhere. On `phone_wifi` / `phone_cellular` it is an object: `{"wifi": "off", "cellular": "off"}` |
+| `shaping.files_max_bytes` | 0.6 rev 16: the largest file (whole size, bytes) a node at each position delivers, so the wizard never over-promises. `null`: no shaped-link bound (the 1 MiB inline cap applies); `0`: no files. One constant per position (`setup_options::FILES_MAX_BYTES_OFF` / `_OFFERING` / `_SHAPED_ONLY`). `shaped_only` is `0` in 0.6.0: the shaped tier carries rows only and persist has no in-row file member yet; it becomes `16384` (the shaped tier's bound) when that member lands. On a shaped_only node every file upload and pull (of bytes not held) ends by name: over 16 KiB `mesh_shape_file_too_large` (edge's token, 413), otherwise `mesh_shape_blob_frames_not_carried` (409, a placeholder until edge 47.0.1 sends the shaper's string) |
 | `shaping.node_class` | the host: a phone build (android/ios) is `phone_wifi`; a person's desktop or the desktop app's node (`host_kind::is_desktop`) is `home`; anything else `server`. `CIRIS_DEVICE_CLASS` = `phone_wifi`/`phone`/`phone_cellular`/`home`/`laptop`/`desktop`/`server` overrides |
 | `relay.can_opt_out` / `relay.is_fact` | `!seat` / `seat`, where seat = `Engine::is_canonical(this node)` (a serve seat) |
 | `relay.phone_wifi_charging_only` | `true` on the phone classes |

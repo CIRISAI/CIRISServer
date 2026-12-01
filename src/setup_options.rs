@@ -233,6 +233,17 @@ pub struct HostFacts {
 }
 
 /// The `GET /v1/setup/options` body.
+/// 0.6 rev 16: the largest file (whole size, bytes) a node at `off` delivers.
+/// `None`: no shaped-link bound; the 1 MiB inline cap applies.
+pub const FILES_MAX_BYTES_OFF: Option<u64> = None;
+/// The same for `offering` (bulk files ride an unshaped link).
+pub const FILES_MAX_BYTES_OFFERING: Option<u64> = None;
+/// The same for `shaped_only`: 0 in 0.6.0 (the shaped tier carries rows only,
+/// and persist has no in-row file member yet). Becomes `Some(16384)` (the
+/// shaped tier's bound, `rooms::SHAPED_TIER_FILE_BOUND`) in one line when the
+/// in-row member lands; `rooms` enforces whatever this says.
+pub const FILES_MAX_BYTES_SHAPED_ONLY: Option<u64> = Some(0);
+
 #[must_use]
 pub fn options_json(f: &HostFacts) -> Value {
     let default_position = if f.class.is_phone() {
@@ -255,6 +266,14 @@ pub fn options_json(f: &HostFacts) -> Value {
             "default_position": default_position,
             "link_count": LINK_COUNT,
             "classes": classes,
+            // 0.6 rev 16: the largest file a node at each position delivers,
+            // as data, so the wizard never over-promises. `null`: no
+            // shaped-link bound (the 1 MiB inline cap applies); 0: no files.
+            "files_max_bytes": {
+                "off": FILES_MAX_BYTES_OFF,
+                "offering": FILES_MAX_BYTES_OFFERING,
+                "shaped_only": FILES_MAX_BYTES_SHAPED_ONLY,
+            },
         },
         "relay": {
             "default": {"off": true, "offering": true, "shaped_only": true},

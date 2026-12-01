@@ -3767,20 +3767,6 @@ impl RoomsHost {
         };
         if !held_here {
             shaped_link_allows(self.mesh.as_deref(), f.size)?;
-            // The shaped tier carries ROWS only (edge, Eric 2026-12-01): a small
-            // file reaches a shaped_only node inside a row, a form that does not
-            // exist yet, never as blob frames. So a pull here ends by name now,
-            // delivering nothing, instead of waiting on frames that never come.
-            if self.mesh.as_deref().and_then(crate::mesh_runtime::MeshRuntime::shaping).is_some_and(|p| p.shaped_only) {
-                return Err(Refusal::new(
-                    409,
-                    SHAPED_BLOB_FRAME_REFUSED,
-                    format!(
-                        "This node runs shaped only: shaped links carry rows, not file bytes ({} bytes; the row form for small files is not built yet).",
-                        f.size
-                    ),
-                ));
-            }
         }
         let backend = self
             .engine
@@ -4197,23 +4183,48 @@ impl KeysGuard {
 
 /// 0.6 rev 16: PLACEHOLDER for the shaper's blob-frame refusal on a
 /// shaped_only node (edge sends its exact string from 47.0.1; replace this
-/// constant with edge's then). A shaped link carries rows only.
+/// constant with edge's then). The shaped tier carries rows only.
 pub const SHAPED_BLOB_FRAME_REFUSED: &str = "mesh_shape_blob_frames_not_carried";
 
-/// 0.6 rev 16: refuse a file edge's shaping policy refuses on this node
-/// (`MeshRuntime::check_file_size`: shaped_only carries files up to 64 KiB),
-/// before any upload or pull, by edge's own token (`mesh_shape_file_too_large`)
-/// and text, passed through flat.
+/// 0.6 rev 16: the shaped tier's whole-file bound (Eric, 2026-12-01; edge
+/// 47.0.1 uses it; edge 47.0.0's own `MAX_SHAPED_FILE_BYTES` says 64 KiB). A
+/// file over it never travels a shaped link: edge's `mesh_shape_file_too_large`.
+pub const SHAPED_TIER_FILE_BOUND: u64 = 16 * 1024;
+
+/// 0.6 rev 16: a shaped_only node's file upload or pull (of bytes not held
+/// here) ends by name before anything is sent: over
+/// [`SHAPED_TIER_FILE_BOUND`] by edge's token `mesh_shape_file_too_large`
+/// (413, edge's text), otherwise, while
+/// `setup_options::FILES_MAX_BYTES_SHAPED_ONLY` is 0 (no in-row file member in
+/// persist yet), by [`SHAPED_BLOB_FRAME_REFUSED`] (409). Any other position
+/// passes.
 fn shaped_link_allows(mesh: Option<&crate::mesh_runtime::MeshRuntime>, size: u64) -> Result<(), Refusal> {
-    mesh.map_or(Ok(()), |m| m.check_file_size(size)).map_err(|token| {
-        Refusal::new(
+    let shaped_only = mesh
+        .and_then(crate::mesh_runtime::MeshRuntime::shaping)
+        .is_some_and(|p| p.shaped_only);
+    if !shaped_only {
+        return Ok(());
+    }
+    if size > SHAPED_TIER_FILE_BOUND {
+        return Err(Refusal::new(
             413,
-            token,
+            ciris_edge::mesh::shape::book::TOKEN_FILE_TOO_LARGE,
             format!(
-                "{} ({size} bytes; this node runs shaped only, files up to {} bytes travel).",
-                ciris_edge::mesh::shape::book::FILE_TOO_LARGE_TEXT,
-                ciris_edge::mesh::shape::MAX_SHAPED_FILE_BYTES
+                "{} ({size} bytes; shaped links carry files up to {SHAPED_TIER_FILE_BOUND} bytes).",
+                ciris_edge::mesh::shape::book::FILE_TOO_LARGE_TEXT
             ),
-        )
-    })
+        ));
+    }
+    let delivered = crate::setup_options::FILES_MAX_BYTES_SHAPED_ONLY.unwrap_or(u64::MAX);
+    if size > delivered {
+        return Err(Refusal::new(
+            409,
+            SHAPED_BLOB_FRAME_REFUSED,
+            format!(
+                "This node runs shaped only: shaped links carry rows, not file bytes, and a small file \
+                 inside a row is not built yet ({size} bytes)."
+            ),
+        ));
+    }
+    Ok(())
 }
