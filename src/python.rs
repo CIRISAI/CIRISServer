@@ -37,7 +37,7 @@ const MESH_NOT_STARTED: &str = "0.6: mesh not started";
 // ── plumbing ─────────────────────────────────────────────────────────────────
 
 /// The process's open persist engine (the one `ciris_server.Engine` built).
-fn engine() -> PyResult<Arc<Engine>> {
+pub(crate) fn engine() -> PyResult<Arc<Engine>> {
     match ciris_persist::ffi::pyo3::current_rust_engine() {
         Ok(Some(e)) => Ok(e),
         Ok(None) => Err(PyRuntimeError::new_err(NO_ENGINE)),
@@ -59,7 +59,7 @@ fn fed_err(read: &str, e: ciris_persist::federation::Error) -> PyErr {
 /// Drive `fut` on the open engine's long-lived runtime with the GIL released.
 /// A calling thread that already carries a tokio context (an embedding host's
 /// runtime) hops to a scoped OS thread, so `block_on` never nests.
-fn block<T, F>(py: Python<'_>, fut: F) -> PyResult<T>
+pub(crate) fn block<T, F>(py: Python<'_>, fut: F) -> PyResult<T>
 where
     T: Send,
     F: std::future::Future<Output = PyResult<T>> + Send,
@@ -78,7 +78,7 @@ where
     })
 }
 
-fn bytes(py: Python<'_>, b: &[u8]) -> Py<PyBytes> {
+pub(crate) fn bytes(py: Python<'_>, b: &[u8]) -> Py<PyBytes> {
     PyBytes::new(py, b).unbind()
 }
 
@@ -741,6 +741,9 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(list_peers, m)?)?;
     m.add_function(wrap_pyfunction!(metrics_snapshot, m)?)?;
     m.add_function(wrap_pyfunction!(close, m)?)?;
+    // The agent's trace path (FSD/SERVER_0_6_TRACES_LOCAL.md): `LensClient`
+    // and the local reads.
+    crate::traces::py::register(m)?;
     m.add_function(wrap_pyfunction!(emit_deferral_request, m)?)?;
     m.add_function(wrap_pyfunction!(emit_deferral_response, m)?)?;
     m.add_function(wrap_pyfunction!(emit_identity_amendment, m)?)?;

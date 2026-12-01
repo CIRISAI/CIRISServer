@@ -518,6 +518,8 @@ pub mod test_claim;
 /// writes the verdict to the node log — edge-triggered, so it cannot become the
 /// log volume nobody read.
 pub mod trust_root_api;
+/// 0.6: the agent's reasoning traces on the node's own store (FSD/SERVER_0_6_TRACES_LOCAL.md).
+pub mod traces;
 pub mod canonical_reads;
 /// The wire vocabularies, served to the operator UI so no picker ever
 /// hardcodes a member (CIRISPersist#625).
