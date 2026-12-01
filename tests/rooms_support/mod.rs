@@ -253,6 +253,7 @@ pub async fn node_with(
                 owned: true,
                 mail_host: Some(Arc::clone(&inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
                 call_ports: call_ports.clone(),
+                choices: None,
             };
             Some(
                 ciris_server::mesh_runtime::MeshRuntime::start(Arc::clone(&engine), start)
