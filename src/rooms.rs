@@ -1577,6 +1577,8 @@ impl RoomsHost {
         for dim in [CHAT_DIMENSION, FILE_DIMENSION] {
             all.extend(self.held_in(&room.group, dim).await?);
         }
+        // Replication delivers a SET, not a sequence: the order is each row's
+        // own signed instant, then its row id, never arrival (0.6 rev 11).
         all.sort_by_key(|h| (h.row.asserted_at_ms, h.row.row_id));
         // Composers (supersedes / withdraws / recants) by their target, from
         // the target's own author only.
@@ -1606,7 +1608,7 @@ impl RoomsHost {
                 _ => {}
             }
         }
-        let mut out = Vec::new();
+        let mut out: Vec<((u64, RowId), Message)> = Vec::new();
         for h in all.iter().filter(|h| h.row.row_type == "scores") {
             // Walk the author's edit chain to its head.
             let mut cur: &Held = h;
@@ -1624,7 +1626,7 @@ impl RoomsHost {
                 .find_map(|id| retracted.get(&id).copied())
                 .map_or(("live", None), |(s, r)| (s, Some(r)));
             let opened = self.open(room, cur).await?;
-            out.push(Message {
+            out.push(((h.row.asserted_at_ms, h.row.row_id), Message {
                 id: cur.row.row_id,
                 original: h.row.row_id,
                 edits: prev,
@@ -1638,9 +1640,12 @@ impl RoomsHost {
                 inner: opened.0,
                 unopened: opened.1,
                 clear: if room.private { None } else { cur.row.payload.get_text("body").cloned() },
-            });
+            }));
         }
-        Ok(out)
+        // A message sits where its first row's signed instant puts it (an
+        // edit does not move it); the sort is stable on (instant, row id).
+        out.sort_by_key(|(k, _)| *k);
+        Ok(out.into_iter().map(|(_, m)| m).collect())
     }
 
     async fn held_in(&self, group: &str, dimension: &str) -> Result<Vec<Held>, Refusal> {

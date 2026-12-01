@@ -204,6 +204,10 @@ pub struct Joined {
     ended: StdMutex<Option<(&'static str, &'static str)>>,
     waiting: StdMutex<Option<&'static str>>,
     bitrate: StdMutex<Option<u64>>,
+    /// Edge's `mesh_media_refused_not_on_roster` count when this call was
+    /// joined: a rise is a media link refused at open because its peer is not
+    /// on the call's roster (edge reads persist's `room_member`).
+    media_refused_at_join: u64,
 }
 
 impl Joined {
@@ -303,6 +307,14 @@ fn refuse_wire(e: &CallWireError) -> CallRefusal {
             403,
             "call.shaped_only",
             "Calls aren't available while this device is set to \"Always hide when I talk\".",
+            d,
+        ),
+        // Edge 323e7598 refuses a call start with no epoch key held, before
+        // any link: the same flat token as the server's public-room refusal.
+        CallWireError::Refused(t) if *t == ciris_edge::mesh::wire::call::token::ROOM_HAS_NO_KEY => refusal(
+            409,
+            "call_room_has_no_key",
+            "Calls in public rooms wait on moderation.",
             d,
         ),
         CallWireError::Refused(_) => refusal(
@@ -552,11 +564,6 @@ impl Calls {
             .await
             .map_err(|e| refusal(503, "call.no_room_key", "This device can't key the call yet.", e.to_string()))?;
         book.seat(room, &self.node, &me.voice);
-        // EDGE-WORKAROUND(callee-answers-before-join): answering a ring, tell
-        // the caller first, so its roster names this node (through the
-        // binding the caller opened for this voice) before this node's media
-        // link reaches it. Delete when edge names the commit that lets a
-        // late roster entry take a link that arrived first.
         let answering = self.ring.incoming_in(room);
         let mut attendees: BTreeSet<String> = BTreeSet::new();
         attendees.insert(self.node.clone());
@@ -568,8 +575,6 @@ impl Calls {
                     book.seat(room, n, &i.caller.voice);
                     attendees.insert(n.clone());
                 }
-                let out = self.answer_ring(room, &me).await;
-                tracing::info!(room, outcome = ?out, "call: answered the ring");
                 (i.call_id, false)
             }
             None => {
@@ -595,6 +600,14 @@ impl Calls {
             layers: LayerPolicy::UNCAPPED,
         };
         let outcome = wire.join(spec).await.map_err(|e| refuse_wire(&e))?;
+        // Answering a ring: the caller hears the answer after this node
+        // joined (edge's `call_roster_changed` takes in a link already held to
+        // a peer now on the roster, in either order).
+        if answering.is_some() {
+            let out = self.answer_ring(room, &me).await;
+            tracing::info!(room, outcome = ?out, "call: answered the ring");
+        }
+        let media_refused_at_join = self.media_refused_not_on_roster();
         let alert = asked_alert.unwrap_or_else(|| Alert::default_for(view.roster.len()));
         // The call row: the opener's, a sealed `chat:call:v1` content row.
         let call_row = if opened {
@@ -638,6 +651,7 @@ impl Calls {
             ended: StdMutex::new(None),
             waiting: StdMutex::new(None),
             bitrate: StdMutex::new(None),
+            media_refused_at_join,
         });
         if let JoinOutcome::Waiting { cause } = outcome {
             *lock(&j.waiting) = Some(cause);
@@ -867,7 +881,27 @@ impl Calls {
             "relay": { "relaying": serde_json::Value::Null, "relaying_for": 0, "relaying_for_nodes": 0, "serve_seat": false },
             "frames_socket": format!("/v1/chat/{}/call/frames", j.room),
             "frames_ticket": issue_ticket(&j.room),
+            "media_refused": self.media_refused_view(j),
         })
+    }
+
+    /// Edge's count of media links refused at open because the peer is not
+    /// on the running call's roster.
+    fn media_refused_not_on_roster(&self) -> u64 {
+        self.mesh()
+            .and_then(|m| m.metrics_totals().get(MEDIA_REFUSED_NOT_ON_ROSTER).copied())
+            .unwrap_or(0)
+    }
+
+    /// `{reason: "mesh_media_refused_not_on_roster", count}` when a media
+    /// link was refused that way since this call was joined, else null.
+    fn media_refused_view(&self, j: &Joined) -> serde_json::Value {
+        let n = self.media_refused_not_on_roster().saturating_sub(j.media_refused_at_join);
+        if n == 0 {
+            serde_json::Value::Null
+        } else {
+            json!({ "reason": MEDIA_REFUSED_NOT_ON_ROSTER, "count": n })
+        }
     }
 
     fn state_of(&self, j: &Joined) -> serde_json::Value {
@@ -963,16 +997,8 @@ impl Calls {
     pub async fn leave_room(&self, room: &str, why: &str) -> Option<serde_json::Value> {
         let j = self.forget(room)?;
         if let Some(w) = self.wire().await {
-            // EDGE-WORKAROUND(end-call-drops-the-signed-end): the signed end
-            // goes out on `leave_call`; `end_call` alone
-            // clears the control links before its driver sends the word
-            // (edge 47 @ 593cf62b: `CallWire::end_call` queues Leave + End,
-            // then clears `control` synchronously), so the others never hear
-            // it. Leave first, give the driver a moment, then end. Delete
-            // when edge names the commit that flushes Leave + End before
-            // clearing the control links.
-            let _ = w.leave_call(why == "backgrounded");
-            tokio::time::sleep(LEAVE_FLUSH).await;
+            // `end_call` delivers the signed end before the links are
+            // released (edge 323e7598).
             if let Err(e) = w.end_call() {
                 tracing::info!(room, error = %e, "call: end_call");
             }
@@ -1136,9 +1162,9 @@ impl Calls {
     }
 }
 
-/// How long a leave's signed end is given to leave before `end_call`.
-/// EDGE-WORKAROUND(end-call-drops-the-signed-end).
-pub const LEAVE_FLUSH: std::time::Duration = std::time::Duration::from_millis(500);
+/// Edge's token for a media link refused at open: its peer is not on the
+/// call's roster.
+pub const MEDIA_REFUSED_NOT_ON_ROSTER: &str = "mesh_media_refused_not_on_roster";
 
 /// A call row this recent counts as live.
 pub const LIVE_WINDOW_MS: u64 = 60_000;

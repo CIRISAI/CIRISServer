@@ -429,10 +429,8 @@ async fn media_across_two_nodes_on_the_call_wire() {
     while let Some(e) = wb.try_call_event().await {
         println!("step 3: B event {e:?}");
     }
-    // As the server's leave does: the signed end on leave_call, then
-    // end_call (end_call alone drops the word; see Calls::leave_room).
-    wa.leave_call(false).expect("step 4: A leaves");
-    tokio::time::sleep(ciris_server::call_routes::LEAVE_FLUSH).await;
+    // As the server's leave does: end_call alone (edge 323e7598 delivers
+    // the signed end before releasing the links).
     wa.end_call().expect("step 4: A ends");
     let ended = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(e) = wb.next_call_event().await {

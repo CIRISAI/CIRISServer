@@ -73,6 +73,16 @@ fn counters(n: &rooms_support::Node) -> Vec<(String, u64)> {
         .collect()
 }
 
+fn media_counters(n: &rooms_support::Node) -> Vec<(String, u64)> {
+    n.mesh
+        .as_ref()
+        .unwrap()
+        .metrics_totals()
+        .into_iter()
+        .filter(|(k, _)| k.starts_with("mesh_media") || k.starts_with("call_") || k.contains("unsolicited"))
+        .collect()
+}
+
 async fn may_receive(on: &rooms_support::Node, row: &ciris_persist::federation::edition2::names::RowId, peer: &str) -> String {
     let dir = on.engine.federation_directory();
     format!("{:?}", ciris_persist::ask::audience::may_receive(dir.as_ref(), row, &peer.to_owned()).await)
@@ -393,9 +403,11 @@ async fn a_private_room_seats_the_joiners_node_by_the_in_room_owner_binding() {
     pusher.abort();
     let f = frame.unwrap_or_else(|_| {
         panic!(
-            "step 7: B received no frame within 60 s; A's links {:?}, B's links {:?}",
+            "step 7: B received no frame within 60 s; A's links {:?}, B's links {:?}; media/call counters A {:?} B {:?}",
             ja.others_linked(),
-            cb.current(&room.group).map(|j| j.others_linked())
+            cb.current(&room.group).map(|j| j.others_linked()),
+            media_counters(&a),
+            media_counters(&b)
         )
     });
     assert_eq!(f.publisher, a.node_key);
