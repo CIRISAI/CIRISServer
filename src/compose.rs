@@ -197,6 +197,23 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // from a caller's dropped connection (CIRISServer#568). After the first
     // phase has opened, so its compose_status mark has somewhere to land.
     let previous_serve = crate::serve_marker::inspect_at_boot(&cfg.data_dir);
+    // ── PRIOR MESH (0.6 first run, FSD/SERVER_0_6_SETUP_API.md §3) ───────────
+    // BEFORE persist opens the store: a 0.5 home's data/ (an edition-1 store,
+    // which persist v62 would delete at open) is MOVED to
+    // <home>/archive/mesh-v1-<YYYYMMDD>/. Never while an earlier serve of this
+    // home is still running; never a 0.6 store; never identity/.
+    if crate::serve_marker::previous_still_running(&previous_serve) {
+        tracing::warn!("prior mesh: an earlier serve of this home is still running; no archive check");
+    } else {
+        match crate::prior_mesh::archive_earlier_mesh(&cfg.home, &cfg.data_dir, chrono::Utc::now()).await? {
+            crate::prior_mesh::ArchiveOutcome::NotTouched(why) => {
+                tracing::warn!(why = %why, "prior mesh: the store was not archived");
+            }
+            crate::prior_mesh::ArchiveOutcome::Nothing
+            | crate::prior_mesh::ArchiveOutcome::Archived(_) => {}
+        }
+    }
+    crate::prior_mesh::spawn_sweeper(cfg.home.clone());
     // rc7 (CIRISConstitution#146): a halt pauses agents, it does not stop a
     // node. The latch is READ here (and a presented offline release token
     // consumed), never a reason to refuse to start; the agent act gate reads
@@ -950,6 +967,8 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     crate::compose_status::phase("mesh_start");
     let rooms_inbox = crate::rooms::Inbox::new();
     let mesh = {
+        // The first-run choices (GET/POST /v1/setup/options), kept in the home.
+        let setup_choices = crate::setup_options::load(&cfg.home);
         let owned = match engine.node_owner_binding(&cfg.key_id).await {
             Ok(b) => b.is_some(),
             Err(e) => {
@@ -968,10 +987,12 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 .copied()
                 .filter(|a| *a != cfg.listen_addr)
                 .collect(),
-            // The headless server serves its route to any dialler.
-            announced: true,
+            // The headless server serves its route to any dialler, unless
+            // its owner chose an unannounced node at first run.
+            announced: setup_choices.map_or(true, |c| c.announce),
             owned,
             mail_host: Some(Arc::clone(&rooms_inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
+            choices: setup_choices.map(|c| (c, crate::setup_options::NodeClass::of_host())),
         };
         match crate::mesh_runtime::MeshRuntime::start(Arc::clone(&engine), start).await {
             Ok(m) => m,
@@ -1115,6 +1136,18 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // tunnel needed for a remote/delegated claim); the no-PIN setup
                     // reads (status, owned-nodes) keep their own loopback layer
                     // INSIDE the router. So no blanket loopback layer here.
+                    // FIRST-RUN CHOICES (0.6, FSD/SERVER_0_6_SETUP_API.md):
+                    // GET/POST /v1/setup/options. Self-gated: open (GET) or
+                    // loopback (POST) before the claim, owner session after.
+                    .merge(crate::setup_options::router(
+                        crate::setup_options::SetupOptionsState {
+                            engine: Arc::clone(&engine),
+                            node_key_id: node_code.key_id.clone(),
+                            home: cfg.home.clone(),
+                            class: None,
+                            tier: None,
+                        },
+                    ))
                     .merge(crate::auth::bootstrap::router(
                         Arc::clone(&engine),
                         strict,

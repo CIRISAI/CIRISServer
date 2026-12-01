@@ -90,6 +90,13 @@ pub struct MeshStart {
     /// their answers reach [`crate::rooms`] through it). `None`: edge counts
     /// deliveries and nothing more.
     pub mail_host: Option<Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>>,
+    /// The first-run choices kept in the home (`crate::setup_options`), and
+    /// the class they apply to. `None`: no shaping, relay by default, no
+    /// anonymous mode (the rev 5 behaviour).
+    pub choices: Option<(
+        crate::setup_options::SetupChoices,
+        crate::setup_options::NodeClass,
+    )>,
 }
 
 /// A running mesh, its store and its layer.
@@ -397,14 +404,49 @@ impl MeshRuntime {
             announced: s.announced,
             owned: s.owned,
             mail_opt_out: false,
-            shaping: None,
+            // The person's shaping position from first run (edge's policy for
+            // the class, with relay opted out when they turned relay off).
+            // Without a choice: no shaper, as before.
+            shaping: s
+                .choices
+                .map(|(c, class)| crate::setup_options::shaping_policy(&c, class, s.owned)),
             // Every node relays by default (its hop key is on its route row
             // and in `link_keys.onion_hop`); it sends anonymously only in
-            // anonymous mode, which this rev does not turn on.
-            onion: Some(ciris_edge::mesh::wire::onion::OnionConfig::default()),
+            // anonymous mode, which is turned on below when the person chose
+            // it. Relay off is the owner's opt-out (ignored by edge on a seat).
+            onion: Some(ciris_edge::mesh::wire::onion::OnionConfig {
+                relay: match s.choices {
+                    Some((c, _)) if !c.relay => {
+                        ciris_edge::mesh::wire::onion::RelaySetting::OptedOut
+                    }
+                    _ => ciris_edge::mesh::wire::onion::RelaySetting::Default,
+                },
+                device: match s.choices.map(|(_, class)| class) {
+                    Some(class) if class.is_phone() => {
+                        // TODO(0.6 setup): the host does not report Wi-Fi or
+                        // charging yet; edge's phone policy relays only on both.
+                        ciris_edge::mesh::wire::onion::DeviceRelay::Phone {
+                            wifi: class == crate::setup_options::NodeClass::PhoneWifi,
+                            charging: false,
+                        }
+                    }
+                    _ => ciris_edge::mesh::wire::onion::DeviceRelay::Fixed,
+                },
+                ..ciris_edge::mesh::wire::onion::OnionConfig::default()
+            }),
         };
+        let want_anonymous = s.choices.is_some_and(|(c, _)| c.anonymous);
         match Mesh::start(cfg).await {
             Ok(handle) => {
+                if want_anonymous {
+                    match handle.onion_enable_anonymous() {
+                        Ok(t) => tracing::info!(token = t, "mesh: anonymous mode on (first-run choice)"),
+                        Err(r) => tracing::warn!(
+                            token = r.token,
+                            "mesh: anonymous mode was chosen but edge refused it at start"
+                        ),
+                    }
+                }
                 let destination = handle.own_destination();
                 tracing::info!(
                     destination = %hex::encode(destination),
@@ -441,6 +483,14 @@ impl MeshRuntime {
     /// the Files plane). `None` inside once the mesh stopped.
     pub async fn handle(&self) -> tokio::sync::OwnedRwLockReadGuard<Option<MeshHandle>> {
         Arc::clone(&self.handle).read_owned().await
+    }
+
+    /// The anonymous tier on this node's own deal now: per-layer relay
+    /// counts and whether liveness holds. `None` with no mesh or no tier.
+    pub async fn onion_tier(&self) -> Option<([usize; 3], bool)> {
+        let g = self.handle().await;
+        let t = g.as_ref()?.onion_tier()?;
+        Some((t.relays_per_layer, t.liveness_holds))
     }
 
     /// Whether a link is attributed to `peer` now (or a session is kept).

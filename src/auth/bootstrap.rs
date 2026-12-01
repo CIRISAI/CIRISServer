@@ -1375,6 +1375,13 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
                     "first-run claim: the owner's root acceptance FAILED (non-fatal) — retried at boot"
                 ),
             }
+            // SETUP COMPLETE (0.6): a home that held a 0.5 mesh keeps its
+            // archive 30 days from now, then the sweep deletes it.
+            if let Some(home) = st.claim_pin_file.as_ref().and_then(|p| p.parent()) {
+                if let Err(e) = crate::prior_mesh::mark_setup_complete(home, chrono::Utc::now()) {
+                    tracing::warn!(error = %format!("{e:#}"), "prior mesh: could not record setup complete");
+                }
+            }
             let claimed_by_other_device = match req.claimer_key_record.as_ref() {
                 Some(r) => !names_this_node(&st.engine, &st.node_key_id, &r.record.key_id).await,
                 None => false,
@@ -1652,6 +1659,11 @@ struct SetupStatusData {
     /// instead of showing a node that went away.
     #[serde(skip_serializing_if = "Option::is_none")]
     wiped_after_release_at: Option<String>,
+    /// **This home held a 0.5.x mesh** (`crate::prior_mesh`): `{edition,
+    /// reset_at, archive_until}` from the archive move until setup completes,
+    /// then absent. Absent on a fresh install.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prior_mesh: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1808,6 +1820,11 @@ async fn setup_status(State(st): State<SetupState>) -> Response {
                 } else {
                     None
                 },
+                prior_mesh: st
+                    .claim_pin_file
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .and_then(crate::prior_mesh::status_view),
             },
         }),
     )

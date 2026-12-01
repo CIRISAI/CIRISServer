@@ -391,6 +391,8 @@ fn start_mesh(
             announced,
             owned,
             mail_host: None,
+            choices: crate::setup_options::load(&home)
+                .map(|c| (c, crate::setup_options::NodeClass::of_host())),
         };
         match crate::mesh_runtime::MeshRuntime::start(engine, start).await {
             Ok(Some(m)) => Ok(hex::encode(m.destination())),

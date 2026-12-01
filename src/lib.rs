@@ -408,6 +408,8 @@ pub mod node_control;
 pub mod node_identity;
 pub mod node_key;
 pub mod serve_marker;
+pub mod prior_mesh;
+pub mod setup_options;
 
 /// Host pressure, sampled agent-style, for edge's load shedding (steward 2026-11-01).
 /// Foreground / background: the node sleeps with its phone (steward 2026-11-01).
