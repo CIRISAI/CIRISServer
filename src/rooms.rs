@@ -462,7 +462,7 @@ pub struct Inbox {
     outcomes: Mutex<BTreeMap<[u8; 16], String>>,
     parts: Mutex<BTreeMap<Vec<u8>, (u64, BTreeMap<u64, Vec<u8>>)>>,
     /// 0.6 rev 7: every delivered envelope is also offered to the call
-    /// ringer, which opens only a ring (`crate::call_ring::RING_INFO`).
+    /// ringer, which opens only a ring (`CEG-room-wrap/2`, a map with no `dek`).
     ring_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<([u8; 32], Vec<u8>)>>>,
 }
 
@@ -599,6 +599,7 @@ pub struct RoomsHost {
     recipients: Arc<Mutex<BTreeSet<[u8; 32]>>>,
     notes: Arc<Mutex<Vec<String>>>,
     calls: Arc<std::sync::OnceLock<Arc<crate::call_routes::Calls>>>,
+    bindings: Arc<crate::room_binding::OpenedBindings>,
 }
 
 impl RoomsHost {
@@ -609,6 +610,19 @@ impl RoomsHost {
             self.calls
                 .get_or_init(|| crate::call_routes::Calls::new(self.clone())),
         )
+    }
+
+    /// The bindings this node has itself opened (rev 8: the only tie from a
+    /// room key to a node, [`crate::room_binding`]).
+    #[must_use]
+    pub fn bindings(&self) -> &crate::room_binding::OpenedBindings {
+        &self.bindings
+    }
+
+    /// The node `room_key` reaches in `room`, only through a binding this
+    /// node opened ([`crate::room_binding::node_of_room_key`]).
+    pub async fn node_of_room_key(&self, room: &str, room_key: &str) -> Option<String> {
+        crate::room_binding::node_of_room_key(&self.engine, &self.bindings, room, room_key).await
     }
 
     /// The running mesh this host uses.
@@ -759,6 +773,7 @@ impl RoomsHost {
             recipients: Arc::new(Mutex::new(BTreeSet::new())),
             notes: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(std::sync::OnceLock::new()),
+            bindings: Arc::new(crate::room_binding::OpenedBindings::default()),
         }
     }
 

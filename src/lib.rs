@@ -474,6 +474,8 @@ pub mod proxy;
 /// deterministic pass.
 /// Rooms and chat on persist v62 producers and edge 47 room keys (0.6 rev 6).
 pub mod rooms;
+/// 0.6 rev 8: a room key reaches a node only by a binding this node opened (CC 2.6.1.11).
+pub mod room_binding;
 pub mod scrub;
 /// **This node's own signing identity, resolved from the engine rather than
 /// accepted as a parameter** (CIRISServer#372 Level 2). The `--key-id` CLI flag

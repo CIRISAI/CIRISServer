@@ -8,6 +8,8 @@
 //!    opens a call (edge `CallWire::join`, the `chat:call:v1` call row, the
 //!    ring as a sealed RoomBody envelope to B's room key); B hears
 //!    `call_ringing`; B joins; A publishes video and B receives it; A ends.
+//!    Rev 8: step 5 runs only when A holds an opened binding for B's room
+//!    key (the only tie from a room key to a node, CC 2.6.1.11).
 //!    Each step that waits on persist or edge names the read it waits on.
 //! 2. `media_across_two_nodes_on_the_call_wire`: A <-> B media through
 //!    edge's call wire on the real link, with both nodes' membership
@@ -206,7 +208,28 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
     assert_eq!(bj["call_id"], joined["call_id"], "B joined A's call");
     println!("step 4: B joined");
 
-    // 5. A publishes video; B receives a frame of it.
+    // 5. A publishes video; B receives a frame of it. Rev 8 (CC 2.6.1.11):
+    // a media link goes only to a node reached through a binding this node
+    // opened for the member's room key. With none opened for B's room key on
+    // A, there is no direct media link, and the step says so and stops.
+    let b_node_on_a = match &b_voice {
+        Some(v) => a.rooms.node_of_room_key(&room.group, v).await,
+        None => None,
+    };
+    if b_node_on_a.is_none() {
+        let linked_a = ja.others_linked();
+        let _ = ca.leave_room(&room.group, "left").await;
+        let _ = cb.leave_room(&room.group, "left").await;
+        assert!(
+            linked_a.is_empty(),
+            "step 5: A linked media to {linked_a:?} with no binding opened for B's room key"
+        );
+        panic!(
+            "step 5: A holds no opened binding for B's room key {b_voice:?}, so no direct media \
+             link (rev 8 ruling). Waits on the binding flows (claim/challenge/confirmation, \
+             server) and the occurrence's room_binding_xwing_pubkey (persist v62.1)"
+        );
+    }
     let pusher = {
         let ca = Arc::clone(&ca);
         let g = room.group.clone();

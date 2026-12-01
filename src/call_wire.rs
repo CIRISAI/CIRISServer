@@ -10,9 +10,10 @@
 //! - [`CallBook`]: per room, which node speaks for which voice, and which
 //!   nodes are in the call's roster as this node knows it. This node's own
 //!   entry comes from its own seat (its person's voice held here, on the
-//!   room's roster); another node's comes from a ring envelope (or its
-//!   answer) that opened under this node's voice in that room. No row binds a
-//!   node to a seat (FSD/SERVER_0_6_REV7_CALLS.md, gap C1).
+//!   room's roster); another node's ONLY from a binding this node opened for
+//!   that member's room key, through the person's live occurrence and its
+//!   route row ([`crate::room_binding`], rev 8, CC 2.6.1.11). A ring envelope
+//!   is never read for a node. No row binds a node to a seat.
 //! - [`BookMembers`]: edge's `RoomMembers` over the book; a node's key is
 //!   read from its own held `key:record`.
 //! - [`VoiceKeys`]: edge's `CallKeys` over the room-key store, mapping the
@@ -162,8 +163,8 @@ impl RoomMembers for BookMembers {
     async fn room_member(&self, room: &RoomRef, peer: &PeerRef) -> Result<MemberVerdict, PortError> {
         let (nodes, version) = self.book.nodes(room);
         if !nodes.iter().any(|n| n.as_str() == &*peer.0) {
-            // Not known here YET: the ring or the answer naming it may still
-            // be on its way. A wait, never a refusal.
+            // Not known here YET: no binding this node opened reaches it
+            // (yet). A wait, never a refusal; no media link meanwhile.
             return Ok(MemberVerdict::Waiting);
         }
         match node_key(&self.engine, &peer.0).await {

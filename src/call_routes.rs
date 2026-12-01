@@ -182,6 +182,8 @@ pub struct Joined {
     video: bool,
     alert: Alert,
     me: From,
+    /// This node's key id.
+    node: String,
     opened: bool,
     call_row: Option<String>,
     own_stream: StdMutex<Option<StreamId>>,
@@ -210,7 +212,7 @@ impl Joined {
     pub fn others_linked(&self) -> Vec<String> {
         lock(&self.linked)
             .iter()
-            .filter(|n| **n != self.me.node)
+            .filter(|n| **n != self.node)
             .cloned()
             .collect()
     }
@@ -449,9 +451,9 @@ impl Calls {
             return Err(refusal(
                 409,
                 "call_room_has_no_key",
-                "Calls work in private rooms for now.",
-                "a public room has no room key, and edge 47 derives a call's stream keys from the \
-                 publisher's room epoch key",
+                "A public room's live stream is not built.",
+                "a public room's live stream is not built: a public room has no room key, and edge 47 \
+                 derives a call's stream keys from the publisher's room epoch key",
             ));
         }
         let (voice, kem) = self
@@ -479,11 +481,7 @@ impl Calls {
         }
         Ok((
             view,
-            From {
-                node: self.node.clone(),
-                voice,
-                kem,
-            },
+            From { voice, kem },
         ))
     }
 
@@ -510,7 +508,7 @@ impl Calls {
         }
     }
 
-    fn voice_of(&self, room: &str, node: &str) -> Option<String> {
+    pub(crate) fn voice_of(&self, room: &str, node: &str) -> Option<String> {
         self.book().and_then(|b| b.voice_of(room, node))
     }
 
@@ -555,14 +553,22 @@ impl Calls {
             .await
             .map_err(|e| refusal(503, "call.no_room_key", "This device can't key the call yet.", e.to_string()))?;
         book.seat(room, &self.node, &me.voice);
-        // Answering a ring: tell the caller first, so its roster names this
-        // node before this node's media link reaches it.
+        // EDGE-WORKAROUND(callee-answers-before-join): answering a ring, tell
+        // the caller first, so its roster names this node (through the
+        // binding the caller opened for this voice) before this node's media
+        // link reaches it. Delete when edge names the commit that lets a
+        // late roster entry take a link that arrived first.
         let answering = self.ring.incoming_in(room);
         let mut attendees: BTreeSet<String> = BTreeSet::new();
         attendees.insert(self.node.clone());
         let (call_id, opened) = match &answering {
             Some(i) => {
-                attendees.insert(i.caller.node.clone());
+                // The caller's node only through a binding this node opened
+                // for the caller's room key; none, no direct media link.
+                if let Some(n) = &i.node {
+                    book.seat(room, n, &i.caller.voice);
+                    attendees.insert(n.clone());
+                }
                 let out = self.answer_ring(room, &me).await;
                 tracing::info!(room, outcome = ?out, "call: answered the ring");
                 (i.call_id, false)
@@ -615,6 +621,7 @@ impl Calls {
             video: body.video,
             alert,
             me: me.clone(),
+            node: self.node.clone(),
             opened,
             call_row,
             own_stream: StdMutex::new(None),
@@ -957,11 +964,14 @@ impl Calls {
     pub async fn leave_room(&self, room: &str, why: &str) -> Option<serde_json::Value> {
         let j = self.forget(room)?;
         if let Some(w) = self.wire().await {
-            // The signed end goes out on `leave_call`; `end_call` alone
+            // EDGE-WORKAROUND(end-call-drops-the-signed-end): the signed end
+            // goes out on `leave_call`; `end_call` alone
             // clears the control links before its driver sends the word
             // (edge 47 @ 593cf62b: `CallWire::end_call` queues Leave + End,
             // then clears `control` synchronously), so the others never hear
-            // it. Leave first, give the driver a moment, then end.
+            // it. Leave first, give the driver a moment, then end. Delete
+            // when edge names the commit that flushes Leave + End before
+            // clearing the control links.
             let _ = w.leave_call(why == "backgrounded");
             tokio::time::sleep(LEAVE_FLUSH).await;
             if let Err(e) = w.end_call() {
@@ -1056,11 +1066,7 @@ impl Calls {
     pub async fn from_for(&self, room: &str, person: &Writer) -> Option<From> {
         let view = self.rooms.view(room).await.ok()??;
         let (voice, kem) = self.rooms.voice_kem(&view, person.iss()).await?;
-        Some(From {
-            node: self.node.clone(),
-            voice,
-            kem,
-        })
+        Some(From { voice, kem })
     }
 
     /// Decline the ring this device is hearing in `room`.
@@ -1132,6 +1138,7 @@ impl Calls {
 }
 
 /// How long a leave's signed end is given to leave before `end_call`.
+/// EDGE-WORKAROUND(end-call-drops-the-signed-end).
 pub const LEAVE_FLUSH: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A call row this recent counts as live.
@@ -1880,7 +1887,7 @@ mod tests {
 
     #[test]
     fn a_ring_message_round_trips_through_its_seal_plaintext() {
-        let from = From { node: "n".into(), voice: "v".into(), kem: vec![1, 2] };
+        let from = From { voice: "v".into(), kem: vec![1, 2] };
         for w in [
             crate::call_ring::Wire::Ring { room: "r".into(), call_id: [7; 32], video: true, since_ms: 5, alert: "ring".into() },
             crate::call_ring::Wire::End { room: "r".into(), call_id: [7; 32], why: "answered".into(), joined_by: Some("b".into()) },
