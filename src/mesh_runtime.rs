@@ -319,6 +319,19 @@ impl MeshRuntime {
         .map_err(|e| anyhow!("transit key: {e}"))?;
         let transit_pub = transit.public();
 
+        // The onion hop key (CC 3.3.6.2): its own seed in edge custody beside
+        // the transit seed. Every node relays by default, so every node writes
+        // it on its route row; a pinned seat is checked against it.
+        let hop_seed = ciris_edge::onion::hop_key::hop_seed_path(&s.identity_dir.join(TRANSIT_SEED_FILE));
+        let hop = ciris_edge::onion::hop_key::OwnHopKey::resolve(
+            StaticKeySource::EdgeCustody {
+                path: hop_seed.clone(),
+            },
+            &transit_pub,
+        )
+        .map_err(|e| anyhow!("onion hop key: {} ({e})", e.token()))?;
+        let hop_pub = hop.route_row_bytes();
+
         let store = Arc::new(PersistStore::new(Arc::clone(&engine)));
         ensure_own_route(
             &engine,
@@ -331,7 +344,7 @@ impl MeshRuntime {
                 app_name: ROW_APP_NAME.into(),
                 aspects: ROW_ASPECTS.iter().map(|a| (*a).to_owned()).collect(),
                 transit_xwing_pubkey: Some(transit_pub.to_vec()),
-                onion_hop_xwing_pubkey: None,
+                onion_hop_xwing_pubkey: Some(hop_pub.to_vec()),
             },
             s.listen,
         )
@@ -366,7 +379,7 @@ impl MeshRuntime {
             own_kid,
             link_keys: NodeLinkKeys {
                 transit: StaticKeySource::Custody(transit),
-                onion_hop: None,
+                onion_hop: Some(StaticKeySource::EdgeCustody { path: hop_seed }),
                 own_route: OwnRoute::Publish,
             },
             prefer: Vec::new(),
