@@ -539,8 +539,8 @@ fn sign_software(st: FinalGenesisState, req: SignRequest) -> Response {
     let _ = (st, req);
     refuse(
         StatusCode::NOT_IMPLEMENTED,
-        "final_genesis.not_in_06",
-        "the 0.5 final-genesis dry run's substrate is gone in 0.6",
+        "final_genesis.signer_unavailable",
+        "The holder's signer (YubiKey and USB) couldn't be opened.",
     )
 }
 
@@ -711,8 +711,8 @@ async fn sign_amend_bytes(req: &SignRequest, bytes: &[u8]) -> Result<(String, St
         let _ = bytes;
         return Err(refuse(
             StatusCode::NOT_IMPLEMENTED,
-            "final_genesis.not_in_06",
-            "the 0.5 final-genesis dry run's substrate is gone in 0.6",
+            "final_genesis.signer_unavailable",
+            "The holder's signer (YubiKey and USB) couldn't be opened.",
         ));
     }
     sign_amend_hardware(req, bytes).await
