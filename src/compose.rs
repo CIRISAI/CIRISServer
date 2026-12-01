@@ -426,29 +426,8 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // Re-stamp the health `node` block with the NODE now that the split has
     // resolved (it was stamped with the engine's key before the split).
     crate::node_identity::stamp(&this_node, &cfg.home);
-    // THE NODE'S ONE MLS STORE (CIRISServer#630, CIRISEdge#676). Opened HERE,
-    // before any route or loop can touch a room, and registered under the key
-    // id every room reads it by (the chat and self-room drives look it up by
-    // the chat signer's key id). Durable under persist's hardware-rooted key
-    // when the host can seal it; ephemeral, and saying so, when it cannot.
-    //
-    // AFTER the wire identity resolves (Codex, #689): a host that registered
-    // its store under the wire NODE must be found there, not opened over by a
-    // second store. Since 0.5.241 the chat signer IS the wire node on a split
-    // home (rebound above), so the two ids agree.
-    let mls_posture = crate::mls_state::open_for_node(
-        &engine,
-        &node_resolution.node_key_id,
-        &node_resolution.node_key_id,
-        &cfg.data_dir.join("mls-state.kv"),
-    )
-    .await;
-    // Released when this serve returns, cleanly or from a failed boot (Codex,
-    // #689): the embedded restart flow can serve another identity in-process.
-    let _mls_registration = crate::mls_state::Registration::new(&[
-        &node_resolution.node_key_id,
-        &node_resolution.node_key_id,
-    ]);
+    // 0.6 rev 18: no MLS on day one (standing ruling). Room keys are edge's
+    // room-key store (RoomsWire, installed grants); `mls_state` is retired.
     // The serve path performs its OWN split, so it must record the actor too —
     // `set_actor_identity` was only ever called by `provision_node_identity` (the
     // embedded path), leaving a node that split HERE reporting `actor_key_id: null`

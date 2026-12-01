@@ -139,7 +139,6 @@ mod compose;
 /// non-member is refused even when they own the node.
 /// One line per contact transition, owner-binding resolution and chat readiness.
 pub mod contacts_chat;
-pub mod mls_state;
 pub mod owner_requests;
 pub mod owner_signer_capsule;
 mod roster_rows;

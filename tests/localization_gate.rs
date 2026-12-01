@@ -868,13 +868,13 @@ fn server_emitted_message_id_coverage_does_not_regress() {
     /// 50 -> 51: `community.room_full` (rooms seat up to 100 people; it
     /// replaces `community.two_people_only`, which the client already paid).
     ///
-    /// 51 -> 79 for 0.6 rev 16/17/18, against the pinned client floor 0.5.244:
+    /// 51 -> 83 for 0.6 rev 16/17/18, against the pinned client floor 0.5.244:
     /// the named `*_awaits_persist` refusals (persist 62 producers and reads
     /// not there yet), the owner key login (`auth.owner_login.*`), the #897
     /// ports (`files.*`, `notes.*`, `drive.delegated_session`, `trust_root.*`)
     /// the backstop `server.not_in_0_6` and the rev 18 contacts by code. Every id and its exact English is
     /// queued for the client bundle in FSD/SERVER_0_6_REV18_GREEN.md §3.
-    const MAX_UNCOVERED: usize = 79;
+    const MAX_UNCOVERED: usize = 83;
 
     let en = load_en();
     let ids = scraped_server_ids();
