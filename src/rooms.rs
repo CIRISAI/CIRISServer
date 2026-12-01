@@ -3087,11 +3087,14 @@ impl RoomsHost {
         let d = pr::counted_removal(&w.pen, &change, at, &[], None)
             .map_err(|e| write_failed("counted_removal", e))?;
         let (id, _) = self.sign_put(&w, &d, "counted_removal").await?;
-        // Kernel 0.6 counts a removal by the room's rule over every member,
-        // the removed one included: a lone member's removal in a room whose
-        // rule needs more voices is PENDING, and the key stays on the roster.
-        // Nothing is closed then (a fresh epoch would be wrapped to the key
-        // still seated); the caller is told the change waits.
+        // Kernel 0.6 (c252875, seat.rs `policy_in_force`, `removal_floor_met`):
+        // a community's removal is counted over the members LESS the key it
+        // removes, that key is no voice, and it takes at least two voices
+        // besides it (the community floor, CC 4.5.13 / CC 3.1.3.2). A removal
+        // short of that is PENDING and the key stays on the roster (in a
+        // two-member room it can never conclude). Nothing is closed then (a
+        // fresh epoch would be wrapped to the key still seated); the caller
+        // is told the change waits.
         let still = self
             .view(&room.group)
             .await?

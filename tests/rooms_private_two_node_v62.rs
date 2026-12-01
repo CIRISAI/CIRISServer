@@ -154,31 +154,32 @@ async fn a_private_room_across_two_nodes() {
     );
     println!("step 4: B read A's message under epoch {e1}");
 
-    // 5. A removes B; A's next message is under a new epoch B cannot open.
+    // 5. A removes B. Kernel 0.6 counts a community's removal over the
+    // members less the key removed, with at least two voices besides it
+    // (seat.rs `removal_floor_met`, COMMUNITY_FLOOR): in a two-member room A
+    // alone can never remove B. The route says the change waits (409
+    // community.quorum_pending), closes no epoch, and B still reads A.
     let (st, rm) = a.delete(&format!("/v1/communities/{id}/members/{b_voice}")).await;
-    assert_eq!(st.as_u16(), 200, "step 5 remove: {rm}");
-    let (st, s2) = a.post(&format!("/v1/chat/{id}/messages"), json!({"body": "after B"})).await;
+    assert_eq!(st.as_u16(), 409, "step 5 remove: a lone removal in a two-member majority room waits: {rm}");
+    assert!(rm.to_string().contains("community.quorum_pending"), "step 5 remove: {rm}");
+    let pend = pending(&a, &id).await;
+    assert!(
+        pend.contains("leaf: \"removal\"") && pend.contains(&a_voice) && !pend.contains(&b_voice[b_voice.len() - 20..]),
+        "step 5: persist pending_of on A names the removal with A's voice alone: {pend}"
+    );
+    let (_, v) = a.get(&format!("/v1/communities/{id}")).await;
+    assert_eq!(v["member_count"].as_u64(), Some(2), "step 5: B stays on A's roster: {v}");
+    let (st, s2) = a.post(&format!("/v1/chat/{id}/messages"), json!({"body": "still two"})).await;
     assert_eq!(st.as_u16(), 200, "step 5 send: {s2}");
     let (_, t) = a.get(&format!("/v1/chat/{id}/messages")).await;
-    let e2 = t["epoch"].as_u64().expect("A's epoch");
-    assert!(e2 > e1, "a new epoch after the removal: {e1} -> {e2}");
-    let row2 = s2["attestation_id"].as_str().unwrap().to_owned();
-    let arrived = rooms_support::until(120, || async {
-        let (_, t) = b.get(&format!("/v1/chat/{id}/messages")).await;
-        t["messages"]
-            .as_array()
-            .and_then(|l| l.iter().find(|m| m["attestation_id"] == json!(row2)).cloned())
+    assert_eq!(t["epoch"].as_u64(), Some(e1), "step 5: no epoch closed on a pending removal");
+    let read = rooms_support::until(120, || async {
+        let (st, t) = b.get(&format!("/v1/chat/{id}/messages")).await;
+        (st.as_u16() == 200 && body_of(&t, "still two").is_some()).then_some(())
     })
     .await;
-    match arrived {
-        Some(m) => {
-            assert!(m["body"].is_null(), "B must not open the new epoch: {m}");
-            println!("step 5: B holds the row and cannot open it ({})", m["unopened_reason"]);
-        }
-        None => println!(
-            "step 5: B no longer reads the room (its seat ended); A's new epoch {e2} was never granted to B"
-        ),
-    }
+    assert!(read.is_some(), "step 5: B, still seated, reads A's next message");
+    println!("step 5: A's lone removal of B waits ({pend}); B still reads A under epoch {e1}");
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
 }
 
@@ -316,28 +317,28 @@ async fn a_private_room_across_two_nodes_below_the_owner_gate() {
     );
     println!("step 4: B read A's message under epoch {e1}");
 
-    a.rooms.remove(&seated, &a.pen, &b_voice).await.expect("step 5: remove");
+    // 5. A's lone removal of B waits (kernel 0.6: a community's removal is
+    // counted over the members less the key removed, two voices besides it).
+    let rm = a.rooms.remove(&seated, &a.pen, &b_voice).await;
+    let e = rm.expect_err("step 5: a lone removal in a two-member majority room cannot conclude");
+    assert!(e.to_string().contains("community.quorum_pending"), "step 5: {e}");
+    let pend = pending(&a, &room.group).await;
+    assert!(
+        pend.contains("leaf: \"removal\"") && pend.contains(&a_voice),
+        "step 5: persist pending_of on A names the removal with A's voice: {pend}"
+    );
     let after = a.rooms.view(&room.group).await.unwrap().unwrap();
-    let s2 = a.rooms.send(&after, &a.pen, &rooms::text_inner("after B"), None).await.expect("step 5: send");
+    assert!(after.roster.contains(&b_voice), "step 5: B stays on A's roster: {:?}", after.roster);
+    let s2 = a.rooms.send(&after, &a.pen, &rooms::text_inner("still two"), None).await.expect("step 5: send");
     let e2 = a.rooms.current_epoch(&after, a.pen.iss()).await.unwrap().expect("A's epoch");
-    assert!(e2 > e1, "a new epoch after the removal: {e1} -> {e2}");
-    let arrived = rooms_support::until(60, || async {
+    assert_eq!(e2, e1, "step 5: no epoch closed on a pending removal");
+    let read = rooms_support::until(120, || async {
         let v = b.rooms.view(&room.group).await.ok()??;
-        b.rooms.messages(&v, b.pen.iss()).await.ok()?.into_iter().find(|m| m.id == s2.id)
+        b.rooms.messages(&v, b.pen.iss()).await.ok()?.into_iter().find(|m| m.id == s2.id && text(m).as_deref() == Some("still two"))
     })
     .await;
-    if let Some(m) = arrived {
-        assert!(
-            m.inner.is_none(),
-            "B must not open the new epoch: {m:?}; A's roster after the removal {:?}; persist pending_of on A: {}; A's notes {:?}",
-            after.roster,
-            futures_block(pending(&a, &room.group)),
-            a.rooms.notes()
-        );
-        println!("step 5: B holds the row and cannot open it ({:?})", m.unopened);
-    } else {
-        println!("step 5: B does not read the new row; epoch {e2} was not granted to B");
-    }
+    assert!(read.is_some(), "step 5: B, still seated, reads A's next message");
+    println!("step 5: A's lone removal of B waits ({pend}); B still reads A under epoch {e1}");
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
 }
 
@@ -359,4 +360,79 @@ async fn pending(n: &rooms_support::Node, room: &str) -> String {
         return "no group id".into();
     };
     format!("{:?}", ciris_persist::ask::seats::pending_of(dir.as_ref(), &g).await)
+}
+
+/// Rev 13 (F1): can the server seat a THIRD member of a `majority` private
+/// room, so that a removal with a majority besides the removed member could
+/// exist? Kernel 0.6 counts an admission as a strict majority of the members
+/// (the key seated no voice): with {A, B} seated, A's lone widening of C is
+/// 1 of 2 and waits for B's voice. The server writes a widening with the
+/// inviter's voice only and has no verb for a member's further voice on a
+/// pending widening (or removal), so C stays pending. This case asserts
+/// that, verbatim from persist's `pending_of`; it flips when a further-voice
+/// verb lands, and the three-member removal case is written then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_third_member_of_a_majority_room_waits_on_a_second_voice() {
+    let listen: Vec<SocketAddr> = {
+        let mut ports: Vec<u16> = Vec::new();
+        while ports.len() < 3 {
+            let p = free_port();
+            if !ports.contains(&p) {
+                ports.push(p);
+            }
+        }
+        ports.into_iter().map(|p| format!("127.0.0.1:{p}").parse().unwrap()).collect()
+    };
+    let a = rooms_support::node("ta", 0x65, Some((listen[0], Vec::new()))).await;
+    let b = rooms_support::node("tb", 0x66, Some((listen[1], vec![listen[0]]))).await;
+    let c = rooms_support::node("tc", 0x67, Some((listen[2], vec![listen[0]]))).await;
+    for (x, y) in [(&a, &b), (&a, &c)] {
+        let (mx, my) = (x.mesh.clone().unwrap(), y.mesh.clone().unwrap());
+        let ok = rooms_support::until(120, || {
+            let (mx, my) = (mx.clone(), my.clone());
+            let (xk, yk) = (x.node_key.clone(), y.node_key.clone());
+            async move { (mx.knows_peer(&yk) && my.knows_peer(&xk)).then_some(()) }
+        })
+        .await;
+        assert!(ok.is_some(), "step 0: {} and {} never linked", x.name, y.name);
+    }
+    println!("step 0: A-B and A-C linked");
+    let room = a.rooms.found(&a.pen, "three of us", true).await.expect("step 1: found");
+    let a_voice = a.rooms.speaker(&room, a.pen.iss()).await.unwrap().unwrap();
+
+    // Seat `j` by the two-round private admission; `want` is A's roster size.
+    async fn seat(a: &rooms_support::Node, j: &rooms_support::Node, group: &str, want: usize, secs: u64) -> Option<ciris_server::rooms::RoomView> {
+        let view = a.rooms.view(group).await.ok()??;
+        let intro = j.rooms.device_rows(&j.pen).await.ok()?;
+        a.rooms.invite(&view, &a.pen, j.pen.iss(), &intro).await.ok()?;
+        rooms_support::until(90, || async {
+            j.rooms.read_mail(&j.pen).await.ok()?;
+            j.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == group)
+        })
+        .await?;
+        j.rooms.answer(&j.pen, group, true).await.ok()?;
+        rooms_support::until(secs, || async {
+            let _ = j.rooms.read_mail(&j.pen).await;
+            a.rooms.read_mail(&a.pen).await.ok()?;
+            let v = a.rooms.view(group).await.ok()??;
+            (v.roster.len() == want).then_some(v)
+        })
+        .await
+    }
+    let two = seat(&a, &b, &room.group, 2, 90).await;
+    assert!(two.is_some(), "step 2: A never seated B; A's notes {:?}", a.rooms.notes());
+    println!("step 2: A seats B (roster of two)");
+    let three = seat(&a, &c, &room.group, 3, 60).await;
+    let pend = pending(&a, &room.group).await;
+    let now = a.rooms.view(&room.group).await.unwrap().unwrap();
+    println!("WITNESS A's roster after inviting C: {:?}; persist pending_of on A: {pend}", now.roster);
+    println!("WITNESS A's notes {:?}", a.rooms.notes());
+    assert!(three.is_none(), "step 3: A seated a third member alone; the three-member removal case can be written: {:?}", now.roster);
+    assert_eq!(now.roster.len(), 2, "step 3: the roster stays two");
+    assert!(
+        pend.contains("leaf: \"widening\"") && pend.contains(&a_voice),
+        "step 3: persist pending_of names C's widening with A's voice: {pend}"
+    );
+    println!("step 3: C's widening waits on a second voice ({pend})");
+    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
 }
