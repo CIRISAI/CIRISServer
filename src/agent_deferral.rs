@@ -17,14 +17,14 @@
 //!   approving response under `refs.also.cites`, the previous amendment under
 //!   `refs.prev` (absent on the base link).
 //!
-//! # What this module does NOT decide
+//! # What this module does NOT decide (see `crate::amendment_profile`)
 //!
 //! Whether an amendment is authorised (its cited response approved, answering
 //! this agent's request, with the same `amendment_digest`, in an uncontested
 //! and anchored profile chain) is the KERNEL's chain verdict (0.5.7 / 0.6:
 //! `profile_contested`, `profile_unanchored`, `amendment_digest_mismatch`).
 //! "One approval authorises one amendment" is NOT the rule and is not
-//! enforced here. In 62.0 no amendment counts. `amendment_digest` is opaque
+//! enforced here. With persist 62.0.2's producers no amendment counts (the response names no `refs.head`). `amendment_digest` is opaque
 //! bytes, compared byte for byte by whoever compares it; this module only
 //! carries it.
 
@@ -46,11 +46,9 @@ pub const DEFERRAL_REJECTED: &str = "deferral:response:rejected:v1";
 /// `identity_amendment:v1`.
 pub const IDENTITY_AMENDMENT: &str = "identity_amendment:v1";
 
-// KERNEL-PENDING(profile-digest): the identity profile's digest,
-// SHA-256(CDE(["CEG-profile/2", d0, .., dn])) over the crate's ORDERED list
-// of amendment digests, belongs here once the kernel's answer (the order and
-// the chain verdict) is pinned. Until then nothing in the server computes or
-// compares a profile digest.
+// The identity profile (the kernel's chain verdict and the profile digest
+// SHA-256(CDE(["CEG-profile/2", [-16, d0], .., [-16, dn]]))) is
+// `crate::amendment_profile` (0.6 rev 15, kernel 0.6.2 `amendment::profile`).
 
 /// Why a row was not written. [`Self::reason_id`] is the stable code the
 /// agent branches on; it leads every message.
@@ -150,6 +148,14 @@ async fn engine_pen(engine: &Engine) -> Result<Pen, AgentRowError> {
         .map_err(|e| AgentRowError::Store(format!("this engine's composite key: {e}")))?;
     let kid = thumbprint(&key);
     Ok(Pen { kid, iss: identity_ref(&kid) })
+}
+
+/// This engine's own identity reference (the agent's, on an agent install).
+///
+/// # Errors
+/// [`AgentRowError::Store`] when the engine's key cannot be read.
+pub async fn own_identity(engine: &Engine) -> Result<String, AgentRowError> {
+    Ok(engine_pen(engine).await?.iss)
 }
 
 /// A door's answer as the error class the caller sees: the backend, its pool

@@ -476,6 +476,8 @@ pub mod proxy;
 /// deterministic pass.
 /// 0.6 rev 10: the agent's deferral rows on persist 62's drafts.
 pub mod agent_deferral;
+/// 0.6 rev 15: an agent's amendment profile (kernel 0.6.2 `amendment::profile`).
+pub mod amendment_profile;
 /// Rooms and chat on persist v62 producers and edge 47 room keys (0.6 rev 6).
 pub mod rooms;
 /// 0.6 rev 8: a room key reaches a node only by a binding this node opened (CC 2.6.1.11).

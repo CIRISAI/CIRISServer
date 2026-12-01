@@ -47,7 +47,10 @@ OK`` is a pass. What it checks:
 14. (rev 12) the TEST-ONLY probe claim: a release wheel has no ``_test_claim``
     (``_test_anchor`` is False). With ``CIRIS_SMOKE_EXPECT_TEST_ANCHOR=1`` (the
     test-anchor wheel) it must be there, and the probe runs request ->
-    approved response -> amendment -> ``deferrals_of`` end to end.
+    approved response -> amendment -> ``deferrals_of`` -> ``amendment_profile``
+    end to end.
+15. (rev 15) ``amendment_profile()`` answers the kernel's profile shape; a bad
+    agent id raises ``ValueError``.
 """
 
 import inspect
@@ -234,6 +237,18 @@ def main() -> int:
         raise AssertionError("emit_identity_amendment(None, ...) did not raise TypeError")
     print("digests: 'sha256:' prefix and upper case -> ValueError; None -> ValueError / TypeError")
 
+    # 15. (rev 15) amendment_profile: the kernel's profile over held rows. On
+    #     this engine no amendment is held: unanchored, an empty chain, no digest.
+    prof = ciris_server.amendment_profile()
+    print("amendment_profile() ->", prof)
+    assert set(prof) == {"state", "undecided_on", "chain", "digests", "profile_sha256", "rows"}, prof
+    assert prof["state"] == "unanchored" and prof["chain"] == [] and prof["profile_sha256"] is None, prof
+    try:
+        ciris_server.amendment_profile("not-an-identity-ref")
+        raise AssertionError("amendment_profile(bad) did not raise ValueError")
+    except ValueError as e:
+        print("amendment_profile(bad):", e)
+
     # 14. the test-only probe claim.
     expect_anchor = os.environ.get("CIRIS_SMOKE_EXPECT_TEST_ANCHOR") == "1"
     has_claim = hasattr(ciris_server, "_test_claim") or hasattr(ciris_server._native, "_test_claim")
@@ -255,6 +270,12 @@ def main() -> int:
         assert of["requests"] == [req] and of["responses"] == [resp] and of["amendments"] == [am], of
         rows = json.loads(ciris_server.deferral_rows([resp]))
         assert rows[0]["iss"] == c["owner"] and rows[0]["amendment_digest"] == good, rows
+        prof = ciris_server.amendment_profile()
+        print("probe: amendment_profile ->", prof)
+        # persist 62.0.2's response names no refs.head: the kernel reads the
+        # approval as unseated, so the amendment is unauthorized (rev 15 FSD).
+        assert prof["rows"][am]["reason"] == "identity_amendment_unauthorized", prof
+        assert prof["state"] == "unanchored", prof
 
     print("SMOKE OK")
     return 0
