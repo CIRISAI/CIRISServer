@@ -538,7 +538,7 @@ async fn send_message(
         return refuse(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "chat.unsupported_content_type",
-            "a message body is text/plain; a file rides `file`",
+            "Only plain text messages are supported. That content type was refused.",
         );
     }
     let room = match room_as_member(&st, &owner, &id).await {

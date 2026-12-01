@@ -1623,7 +1623,7 @@ async fn share(State(st): State<ChatState>, headers: HeaderMap, Path(room): Path
         return refuse_with(
             StatusCode::CONFLICT,
             "call.video_two_people_only",
-            "Video and screen sharing work in calls between two people for now.",
+            "Video and screen sharing work in calls between two people for now. This call has more, so it's voice only. If your camera is on, it starts sending again when the call is back to two.",
             json!({ "max_people": VIDEO_MAX_PEOPLE }),
         );
     }
