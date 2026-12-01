@@ -9,7 +9,7 @@
 //! | `GET /v1/self/invites` | invitations held (0.5 shape; `proposal_id` is the room id) |
 //! | `POST /v1/self/invites/{room}/accept` | accept: a private room mints the person's room key |
 //! | `POST /v1/self/invites/{room}/decline` | decline |
-//! | `GET /v1/self/room-binding-key` | `{key_hex}`: what an inviter seals to |
+//! | `GET /v1/self/room-binding-key` | TEST-PATH FALLBACK, remove when persist's occurrence producer takes `room_binding_xwing_pubkey` (v62.1): a per-person stand-in for the binding key each device's occurrence row carries |
 #![allow(clippy::result_large_err)]
 
 use axum::extract::{Path, State};
@@ -151,6 +151,9 @@ async fn decline(State(st): State<ChatState>, headers: HeaderMap, Path(room): Pa
     answer(st, headers, room, false).await
 }
 
+/// TEST-PATH FALLBACK (CC: the binding key is a member of each device's
+/// `identity:occurrence` row, never per person). Remove when persist's
+/// occurrence producer takes `room_binding_xwing_pubkey` (v62.1).
 async fn binding_key(State(st): State<ChatState>, headers: HeaderMap) -> Response {
     let (owner, _w) = match pen(&st, &headers).await {
         Ok(x) => x,

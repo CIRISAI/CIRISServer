@@ -3,9 +3,14 @@
 //! Node A and node B each run edge 47's mesh (B bootstraps to A), each is
 //! claimed by its own person. A founds a private room (its founder is a room
 //! key of A's person), invites B's person by a sealed envelope (to B's
-//! identity thumbprint, sealed to B's room-binding key), B accepts (a sealed
-//! answer carrying B's room-key record), A seats B and grants its current
-//! epoch key. A sends a text; B reads it through GET /v1/chat/<room>/messages.
+//! identity thumbprint, sealed to B's room-binding key) that carries A's
+//! `membership:proposal:v1` row; B accepts by signing a
+//! `membership:acceptance:v1` row naming that proposal under the room key B
+//! joins with, and returns it in the sealed answer with that key's record and
+//! B's owner binding at the room's scope ("the envelope is transport; the
+//! acceptance is a row"); A puts the rows through its door, seats B by a
+//! counted widening citing the acceptance, and grants its current epoch key.
+//! A sends a text; B reads it through GET /v1/chat/<room>/messages.
 //! A removes B; A's next message is under a NEW epoch that B cannot open.
 //!
 //! Each step that waits on the other node is bounded; a step that does not
@@ -275,7 +280,19 @@ async fn a_private_room_across_two_nodes_below_the_owner_gate() {
         )
     });
     let b_voice = seated.roster.iter().find(|k| **k != a_voice).unwrap().clone();
-    println!("step 3: A seated B's voice {b_voice}");
+    // The key seated is the room key B accepted with, and the widening that
+    // seated it cites B's acceptance row (nothing stands in for it).
+    let b_view = b.rooms.view(&room.group).await.ok().flatten().expect("B holds the founding");
+    let b_key = b.rooms.speaker(&b_view, b.pen.iss()).await.unwrap().expect("B's room key");
+    assert_eq!(b_voice, b_key, "A's roster seats the room key B signed its acceptance with");
+    let notes = a.rooms.notes();
+    assert!(
+        notes.iter().any(|n| n.contains("cites acceptance") && n.contains(&b_key)),
+        "the widening cites B's acceptance: {notes:?}"
+    );
+    println!("step 3: A seated B's voice {b_voice} through B's acceptance row");
+    println!("step 3 notes, A: {:?}", a.rooms.notes());
+    println!("step 3 notes, B: {:?}", b.rooms.notes());
 
     let sent = a.rooms.send(&seated, &a.pen, &rooms::text_inner("hello B"), None).await.expect("step 4: send");
     assert!(sent.excluded.is_empty(), "B's key is wrapped to: {:?}", sent.excluded);

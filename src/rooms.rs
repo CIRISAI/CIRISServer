@@ -35,11 +35,30 @@
 //!
 //! # Invitations
 //!
-//! A private room's invitation and its answer are SEALED ENVELOPES (edge's
-//! mailbox, `SealedScope::Stranger`), never rows: the invitation to the
-//! invitee's identity thumbprint, sealed (`Rooms::seal_to`, info
-//! `CEG-invitation/2`) to the invitee's room-binding X-Wing key; the answer
-//! to the inviting voice's thumbprint, sealed to its `kem_xwing_pubkey`.
+//! "The envelope is transport; the acceptance is a row" (Constitution, rev
+//! 6b; CC 3.1.3.2, 2.6.1.4, 4.4.3.9, 4.5.13). The invitation and its answer
+//! travel as SEALED ENVELOPES (edge's mailbox, `SealedScope::Stranger`): the
+//! invitation to the invitee's identity thumbprint, sealed (`Rooms::seal_to`,
+//! info `CEG-invitation/2`) to the invitee's room-binding X-Wing key; the
+//! answer to the inviting voice's thumbprint, sealed to its
+//! `kem_xwing_pubkey`. What they carry are ROWS:
+//!
+//! - the invitation carries the inviter's `membership:proposal:v1` row
+//!   (persist's `membership_acceptance::proposal_input`, signed by the
+//!   inviting voice through `attestation_emit::produce_row`), with the
+//!   founding and the inviting voice's key record;
+//! - the answer carries the joiner's `membership:acceptance:v1` row naming
+//!   that proposal (`produce::accept_invitation`; in a private room signed by
+//!   the room key the joiner joins with, whose `key:record` carries `room`),
+//!   that key's record, and the joiner's owner binding at the room's scope
+//!   (`produce::owner_binding` with `BindingScope::Community`, the node's
+//!   voice by `further_voice`).
+//!
+//! The inviter's node puts every carried row through persist's door and seats
+//! the joiner only by a counted widening citing the ACCEPTANCE
+//! (`refs.also.cites`), and only when the acceptance by K answers a proposal
+//! this node made for the same room and was held before the proposal's
+//! `expires_at`. Nothing else is ever cited in its place.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -89,6 +108,13 @@ pub const FOUNDING_DUTY: &str = "moderate";
 pub const CONSENSUS: &str = "majority";
 /// How long an invitation envelope may live, seconds (edge's ceiling).
 pub const INVITE_TTL_S: u32 = 7200;
+/// The largest plaintext sealed into ONE envelope: edge carries a sealed
+/// envelope of at most 16 KiB (`frame::MAX_SEALED_LEN`), and the seal adds
+/// the X-Wing ciphertext and the AEAD tag.
+pub const MAX_PART_PLAIN: usize = 12 * 1024;
+/// How long a `membership:proposal:v1` stays open (`expires_at`; persist
+/// allows at most 30 days).
+pub const PROPOSAL_TTL_MS: u64 = 7 * 24 * 3600 * 1000;
 /// The sealed store this module keeps its voices and binding keys in.
 const VOICES_FILE: &str = "server-room-voices.db";
 
@@ -213,6 +239,12 @@ impl Writer {
                 iss: identity_ref(&kid),
             },
         })
+    }
+
+    /// The signer.
+    #[must_use]
+    pub fn signer(&self) -> &LocalSigner {
+        &self.signer
     }
 
     /// The identity reference.
@@ -391,6 +423,25 @@ impl Voices {
             .collect()
     }
 
+    async fn put_proposal(&self, row: &str, p: &Proposed) -> Result<()> {
+        self.kv
+            .put(format!("proposal/{row}").as_bytes(), &serde_json::to_vec(p)?)
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn proposal(&self, row: &str) -> Result<Option<Proposed>> {
+        let Some(v) = self
+            .kv
+            .get(format!("proposal/{row}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(&v)?))
+    }
+
     async fn drop_invite(&self, room: &str) -> Result<()> {
         self.kv
             .delete(format!("invite/{room}").as_bytes())
@@ -409,6 +460,7 @@ impl Voices {
 pub struct Inbox {
     held: Mutex<Vec<([u8; 32], Vec<u8>)>>,
     outcomes: Mutex<BTreeMap<[u8; 16], String>>,
+    parts: Mutex<BTreeMap<Vec<u8>, (u64, BTreeMap<u64, Vec<u8>>)>>,
 }
 
 impl Inbox {
@@ -420,6 +472,29 @@ impl Inbox {
 
     fn take(&self) -> Vec<([u8; 32], Vec<u8>)> {
         std::mem::take(&mut *self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// Keep one part of a split envelope; the whole plaintext once every
+    /// part is held.
+    fn assemble(&self, part: &Value) -> Option<Vec<u8>> {
+        let bundle = bytes_of(part, "bundle")?;
+        let n = part.get_text("n").and_then(Value::as_u64)?;
+        let of = part.get_text("of").and_then(Value::as_u64)?;
+        let data = bytes_of(part, "data")?;
+        if of == 0 || n >= of || of > 64 {
+            return None;
+        }
+        let mut all = self.parts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let e = all.entry(bundle.clone()).or_insert_with(|| (of, BTreeMap::new()));
+        if e.0 != of {
+            return None;
+        }
+        e.1.insert(n, data);
+        if e.1.len() as u64 != of {
+            return None;
+        }
+        let (_, got) = all.remove(&bundle)?;
+        Some(got.into_values().flatten().collect())
     }
 
     /// What became of an envelope this node sent (`delivered`, `held`,
@@ -483,8 +558,19 @@ pub struct Invitation {
     inviter_kem: String,
     /// The founding statement, hex.
     founding: String,
+    /// The inviter's `membership:proposal:v1` row id, hex: what the
+    /// acceptance answers.
+    pub proposal_row: String,
     /// When it arrived, ms.
     pub received_at_ms: u64,
+}
+
+/// A proposal this node made (kept to check the acceptance that answers it).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct Proposed {
+    room: String,
+    invitee: String,
+    expires_at_ms: u64,
 }
 
 // ─── The host ───────────────────────────────────────────────────────────────
@@ -1366,8 +1452,11 @@ impl RoomsHost {
 
     // ─── Membership ─────────────────────────────────────────────────────────
 
-    /// This node's person's room-binding X-Wing public key (the key an
-    /// invitation to them is sealed to).
+    /// This node's person's room-binding X-Wing public key. TEST-PATH
+    /// FALLBACK: the binding key is a member of each DEVICE's
+    /// `identity:occurrence` row (CC), not per person; this stand-in is
+    /// removed when persist's occurrence producer takes
+    /// `room_binding_xwing_pubkey` (v62.1).
     pub async fn binding_key(&self, person: &str) -> Result<Vec<u8>, Refusal> {
         let sk = self.voices().await?.binding(person).await.map_err(store)?;
         self.answer_for(person).await?;
@@ -1375,10 +1464,15 @@ impl RoomsHost {
     }
 
     /// Invite `invitee` (a person's identity reference) into `room`: a sealed
-    /// envelope to the invitee's identity thumbprint, sealed to their
-    /// room-binding key. `binding_key` is the key when the caller has it (a
-    /// contact code carries it); else persist's `devices_of(invitee)` is
-    /// asked for a device's `room_binding_xwing_pubkey`.
+    /// envelope to the invitee's identity thumbprint, sealed to the
+    /// `room_binding_xwing_pubkey` of EACH live occurrence of the invitee that
+    /// carries one (CC: the member is on each DEVICE's `identity:occurrence`
+    /// row), read from the occurrence rows held (`seats::devices_of`).
+    ///
+    /// TEST-PATH FALLBACK (remove when persist's occurrence producer takes
+    /// `room_binding_xwing_pubkey`, asked for v62.1): when no held occurrence
+    /// carries the member, `binding_key` (the per-person key this node serves
+    /// at `GET /v1/self/room-binding-key`) is sealed to instead.
     pub async fn invite(
         &self,
         room: &RoomView,
@@ -1390,25 +1484,28 @@ impl RoomsHost {
         let rcpt = identity_ref_thumbprint(invitee).ok_or_else(|| {
             Refusal::new(400, "membership.invitee_malformed", "the invitee is not an identity reference")
         })?;
-        let kem = match binding_key {
-            Some(k) => k,
-            None => {
-                let dir = self.engine.federation_directory();
-                let devs = seats::devices_of(dir.as_ref(), &invitee.to_owned(), false)
-                    .await
-                    .map_err(|e| Refusal::new(503, "membership.undecided", format!("persist seats::devices_of: {e}")))?;
-                devs.into_iter()
-                    .find_map(|d| d.room_binding_xwing_pubkey)
-                    .ok_or_else(|| {
-                        Refusal::new(
-                            409,
-                            "membership.invitee_has_no_binding_key",
-                            "no device of the invitee states a room_binding_xwing_pubkey (persist's \
-                             occurrence producer writes none), and the request carried none",
-                        )
-                    })?
+        let dir = self.engine.federation_directory();
+        let mut kems: Vec<Vec<u8>> = match seats::devices_of(dir.as_ref(), &invitee.to_owned(), false).await {
+            Ok(devs) => devs.into_iter().filter_map(|d| d.room_binding_xwing_pubkey).collect(),
+            Err(e) => {
+                tracing::debug!(error = %e, "rooms: devices_of(invitee) undecided");
+                Vec::new()
             }
         };
+        kems.sort();
+        kems.dedup();
+        if kems.is_empty() {
+            // TEST-PATH FALLBACK: the per-person stand-in (see above).
+            kems.extend(binding_key);
+        }
+        if kems.is_empty() {
+            return Err(Refusal::new(
+                409,
+                "membership.invitee_has_no_binding_key",
+                "no held occurrence of the invitee carries a room_binding_xwing_pubkey (persist's \
+                 occurrence producer writes none until v62.1), and the request carried no binding_key",
+            ));
+        }
         let my_kem = match &voice {
             Some(v) => v.kem_pub().map_err(store)?,
             None => self.binding_key(person.iss()).await?,
@@ -1416,7 +1513,8 @@ impl RoomsHost {
         let founding = first_statement(&self.engine, &room.founding)
             .await?
             .unwrap_or_default();
-        let pt = cde::encode(&map(vec![
+        let (proposal, prow) = self.propose(room, &w, invitee).await?;
+        let mut members = vec![
             ("t", t("invite")),
             ("room", t(&room.group)),
             ("name", t(room.name.as_deref().unwrap_or(""))),
@@ -1424,11 +1522,93 @@ impl RoomsHost {
             ("inviter", t(w.iss())),
             ("inviter_kem", Value::Bytes(my_kem)),
             ("founding", Value::Bytes(founding)),
-        ]));
-        self.send_envelope(rcpt, &kem, &pt).await
+            ("proposal", Value::Bytes(proposal)),
+        ];
+        if let Some(v) = &voice {
+            // The inviting voice's key record: the invitee's door verifies
+            // the founding and the proposal against it.
+            members.push((
+                "inviter_record",
+                Value::Bytes(hex::decode(&v.record_statement).map_err(store)?),
+            ));
+        }
+        let pt = cde::encode(&map(members));
+        let mut first = None;
+        for kem in &kems {
+            let id = self.send_envelope(rcpt, kem, &pt).await?;
+            first.get_or_insert(id);
+        }
+        let id = first.unwrap_or_default();
+        self.note(format!(
+            "invitation {id} carries proposal {} (sealed to {} binding key(s))",
+            row_hex(&prow),
+            kems.len()
+        ));
+        Ok(id)
     }
 
+    /// The inviter's `membership:proposal:v1` row (persist's
+    /// `membership_acceptance::proposal_input`, stated by
+    /// `attestation_emit::produce_row` under the inviting voice's own key),
+    /// put through this node's door and remembered so the acceptance that
+    /// answers it can be checked.
+    async fn propose(&self, room: &RoomView, w: &Writer, invitee: &str) -> Result<(Vec<u8>, RowId), Refusal> {
+        use ciris_persist::federation::{attestation_emit, membership_acceptance};
+        let expires_at_ms = now_ms() + PROPOSAL_TTL_MS;
+        let expires = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            i64::try_from(expires_at_ms).unwrap_or(i64::MAX),
+        )
+        .ok_or_else(|| write_failed("membership:proposal", "expires_at out of range"))?;
+        let input = membership_acceptance::proposal_input("community", &room.group, invitee, None, expires);
+        let dir = self.engine.federation_directory();
+        let produced = attestation_emit::produce_row(dir.as_ref(), w.signer(), input, None)
+            .await
+            .map_err(|e| write_failed("membership:proposal (attestation_emit::produce_row)", e))?;
+        let row = self.put(&produced.statement, "membership:proposal").await?;
+        self.voices()
+            .await?
+            .put_proposal(
+                &row_hex(&row),
+                &Proposed {
+                    room: room.group.clone(),
+                    invitee: invitee.to_owned(),
+                    expires_at_ms,
+                },
+            )
+            .await
+            .map_err(store)?;
+        Ok((produced.statement, row))
+    }
+
+    /// Send `pt` sealed to `kem` for `rcpt`. Edge carries a sealed envelope of
+    /// at most `MAX_SEALED_LEN` (16 KiB); a plaintext past [`MAX_PART_PLAIN`]
+    /// (an invitation or an answer carrying composite-signed rows) goes as
+    /// several sealed parts `{t: "part", bundle, n, of, data}`, put back
+    /// together by the receiver. Answers the first envelope's id.
     async fn send_envelope(&self, rcpt: [u8; 32], kem: &[u8], pt: &[u8]) -> Result<String, Refusal> {
+        if pt.len() <= MAX_PART_PLAIN {
+            return self.send_one(rcpt, kem, pt).await;
+        }
+        let mut bundle = [0u8; 16];
+        bundle.copy_from_slice(&rand32().map_err(store)?[..16]);
+        let chunks: Vec<&[u8]> = pt.chunks(MAX_PART_PLAIN).collect();
+        let of = chunks.len() as u64;
+        let mut first = None;
+        for (n, c) in chunks.into_iter().enumerate() {
+            let part = cde::encode(&map(vec![
+                ("t", t("part")),
+                ("bundle", Value::Bytes(bundle.to_vec())),
+                ("n", Value::Uint(n as u64)),
+                ("of", Value::Uint(of)),
+                ("data", Value::Bytes(c.to_vec())),
+            ]));
+            let id = self.send_one(rcpt, kem, &part).await?;
+            first.get_or_insert(id);
+        }
+        Ok(first.unwrap_or_default())
+    }
+
+    async fn send_one(&self, rcpt: [u8; 32], kem: &[u8], pt: &[u8]) -> Result<String, Refusal> {
         let rk = RecipientKey::from_bytes(kem)
             .map_err(|e| Refusal::new(400, "membership.binding_key_malformed", e.to_string()))?;
         let sealed = Rooms::seal_to(&rk, INVITATION_INFO.as_bytes(), pt)
@@ -1479,17 +1659,33 @@ impl RoomsHost {
                 tracing::info!("rooms: an envelope did not open");
                 continue;
             };
-            let Ok(v) = cde::decode(&pt) else { continue };
+            let Ok(mut v) = cde::decode(&pt) else { continue };
+            if text_of(&v, "t").as_deref() == Some("part") {
+                let Some(whole) = self.inbox.assemble(&v) else { continue };
+                let Ok(w) = cde::decode(&whole) else {
+                    self.note("a reassembled envelope did not decode".into());
+                    continue;
+                };
+                v = w;
+            }
             match text_of(&v, "t").as_deref() {
                 Some("invite") => {
                     let founding = bytes_of(&v, "founding").unwrap_or_default();
-                    // The founding is carried so the invitee can read the
-                    // room's name; it is put through the door like any row.
-                    if !founding.is_empty() {
-                        if let Err(e) = self.engine.put_edition2_statement(&founding, None).await {
-                            tracing::info!(error = %e, "rooms: the carried founding was not admitted");
-                        }
+                    let proposal = bytes_of(&v, "proposal").unwrap_or_default();
+                    // The carried rows (the inviting voice's record, the
+                    // founding, the proposal) go through the door like any
+                    // row, in that order.
+                    for (what, st) in [
+                        ("the inviter's key record", bytes_of(&v, "inviter_record").unwrap_or_default()),
+                        ("the founding", founding.clone()),
+                        ("the proposal", proposal.clone()),
+                    ] {
+                        self.admit_carried(&st, what).await;
                     }
+                    let Some(proposal_row) = RowId::of_statement(&proposal) else {
+                        self.note("an invitation without a proposal row, not held".into());
+                        continue;
+                    };
                     let inv = Invitation {
                         room: text_of(&v, "room").unwrap_or_default(),
                         name: text_of(&v, "name"),
@@ -1497,6 +1693,7 @@ impl RoomsHost {
                         inviter: text_of(&v, "inviter").unwrap_or_default(),
                         inviter_kem: hex::encode(bytes_of(&v, "inviter_kem").unwrap_or_default()),
                         founding: hex::encode(founding),
+                        proposal_row: row_hex(&proposal_row),
                         received_at_ms: now_ms(),
                     };
                     tracing::info!(room = %inv.room, "rooms: an invitation arrived");
@@ -1515,48 +1712,46 @@ impl RoomsHost {
         Ok(())
     }
 
-    /// A public room's open door: ask a founder's node to seat `person` (the
-    /// answer envelope an accepted invitation sends), sealed to the founder's
-    /// room-binding key.
+    /// A carried row through the door; an answer that is not a row is noted.
+    async fn admit_carried(&self, st: &[u8], what: &str) -> Option<RowId> {
+        if st.is_empty() {
+            return None;
+        }
+        match self.engine.put_edition2_statement(st, None).await {
+            Ok(out) => {
+                if !matches!(
+                    out,
+                    ciris_persist::federation::edition2::ingest::StatementOutcome::Row { .. }
+                        | ciris_persist::federation::edition2::ingest::StatementOutcome::KeyPlane { .. }
+                ) {
+                    self.note(format!("{what}: the door answered {out:?}"));
+                }
+            }
+            Err(e) => self.note(format!("{what}: the door refused: {e}")),
+        }
+        RowId::of_statement(st)
+    }
+
+    /// A public room's open door. Refused: an open door seats a requester on
+    /// the founder's STANDING proposal (CC 3.2 open admission), which needs a
+    /// founding that declares `admission: open`; persist's `found_room` states
+    /// no `admission` member and `ask::produce` has no standing-proposal
+    /// producer at this pin. Join by invitation instead.
     pub async fn join_public(
         &self,
         room: &RoomView,
-        person: &Writer,
-        binding_key: Option<Vec<u8>>,
+        _person: &Writer,
+        _binding_key: Option<Vec<u8>>,
     ) -> Result<String, Refusal> {
-        let founder = room
-            .founders
-            .first()
-            .ok_or_else(|| store("the founding names no founder"))?
-            .clone();
-        let rcpt = identity_ref_thumbprint(&founder)
-            .ok_or_else(|| store("the founder is not an identity reference"))?;
-        let kem = match binding_key {
-            Some(k) => k,
-            None => {
-                let dir = self.engine.federation_directory();
-                seats::devices_of(dir.as_ref(), &founder, false)
-                    .await
-                    .map_err(|e| Refusal::new(503, "membership.undecided", format!("persist seats::devices_of: {e}")))?
-                    .into_iter()
-                    .find_map(|d| d.room_binding_xwing_pubkey)
-                    .ok_or_else(|| {
-                        Refusal::new(
-                            409,
-                            "membership.invitee_has_no_binding_key",
-                            "no device of the founder states a room_binding_xwing_pubkey, and the request carried none",
-                        )
-                    })?
-            }
-        };
-        let pt = cde::encode(&map(vec![
-            ("t", t("answer")),
-            ("room", t(&room.group)),
-            ("accept", Value::Bool(true)),
-            ("joiner", t(person.iss())),
-        ]));
-        self.answer_for(person.iss()).await?;
-        self.send_envelope(rcpt, &kem, &pt).await
+        Err(Refusal::new(
+            409,
+            "membership.open_door_unavailable",
+            format!(
+                "{} has no standing proposal to accept: persist's found_room states no `admission: open` \
+                 and ask::produce has no standing-proposal producer; ask a member for an invitation",
+                room.group
+            ),
+        ))
     }
 
     /// The invitations held for the person.
@@ -1564,8 +1759,11 @@ impl RoomsHost {
         self.voices().await?.invites().await.map_err(store)
     }
 
-    /// Accept (or decline) an invitation. Accepting a private room mints the
-    /// person's room key there; the answer envelope carries its record.
+    /// Accept (or decline) an invitation. Accepting signs a
+    /// `membership:acceptance:v1` row naming the inviter's proposal (in a
+    /// private room under a fresh room key of the person's), and the answer
+    /// envelope carries it with that key's record and the person's owner
+    /// binding at the room's scope.
     pub async fn answer(&self, person: &Writer, room: &str, accept: bool) -> Result<String, Refusal> {
         let voices = self.voices().await?;
         let inv = voices
@@ -1584,22 +1782,40 @@ impl RoomsHost {
             ("accept", Value::Bool(accept)),
         ];
         if accept {
-            if inv.private {
+            let proposal = h32(&inv.proposal_row).map_err(store)?;
+            let (w, vhead) = if inv.private {
                 let existing = voices.get(room).await.map_err(store)?;
                 let v = match existing {
                     Some(v) => v,
                     None => self.new_voice_for(person.iss(), Some(room), now_ms(), &[0; 32]).await?.0,
                 };
-                let w = v.writer().await.map_err(store)?;
-                members.push(("joiner", t(w.iss())));
-                members.push(("joiner_kem", Value::Bytes(v.kem_pub().map_err(store)?)));
                 members.push((
                     "record",
                     Value::Bytes(hex::decode(&v.record_statement).map_err(store)?),
                 ));
+                (v.writer().await.map_err(store)?, Some(v.head().map_err(store)?))
             } else {
-                members.push(("joiner", t(person.iss())));
+                (person.clone(), None)
+            };
+            let d = pr::accept_invitation(
+                &w.pen,
+                GroupKind::Community,
+                room,
+                &proposal,
+                None,
+                &vhead.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
+                now_ms(),
+            )
+            .map_err(|e| write_failed("accept_invitation", e))?;
+            let (acc_row, acc) = self.sign_put(&w, &d, "membership:acceptance").await?;
+            self.note(format!("acceptance {} of proposal {} signed by {}", row_hex(&acc_row), inv.proposal_row, w.iss()));
+            members.push(("joiner", t(w.iss())));
+            members.push(("acceptance", Value::Bytes(acc)));
+            if let Some(pr_) = self.person_record(person.iss()).await? {
+                members.push(("person_record", Value::Bytes(pr_)));
             }
+            let ob = self.owner_binding_at(person, room).await?;
+            members.push(("owner_binding", Value::Array(ob.into_iter().map(Value::Bytes).collect())));
         }
         let id = self.send_envelope(rcpt, &kem, &cde::encode(&map(members))).await?;
         voices.drop_invite(room).await.map_err(store)?;
@@ -1607,8 +1823,62 @@ impl RoomsHost {
         Ok(id)
     }
 
-    /// The inviter's side of an answer: admit the joiner (a counted widening
-    /// with this voice's statement) and grant the current key.
+    /// The person's own `key:record` statement, when held.
+    async fn person_record(&self, person: &str) -> Result<Option<Vec<u8>>, Refusal> {
+        let dir = self.engine.federation_directory();
+        Ok(dir
+            .edition2_statements_about("key:record", person)
+            .await
+            .map_err(store)?
+            .into_iter()
+            .next())
+    }
+
+    /// The person's owner binding of this node at the room's scope
+    /// (`produce::owner_binding`, `BindingScope::Community(room)`), signed by
+    /// the person, with the node's own voice over it (`further_voice`, the
+    /// bound node's statement). Both statements are put here and carried.
+    async fn owner_binding_at(&self, person: &Writer, room: &str) -> Result<Vec<Vec<u8>>, Refusal> {
+        let node = self
+            .engine
+            .composite_signer("rooms owner binding")
+            .map_err(|e| write_failed("owner_binding (node signer)", e))?;
+        let key = ciris_persist::federation::edition2::produce::composite_public_key(node)
+            .await
+            .map_err(|e| write_failed("owner_binding (node key)", e))?;
+        let kid = thumbprint(&key);
+        let node_pen = Pen {
+            kid,
+            iss: identity_ref(&kid),
+        };
+        let scopes: Vec<String> = crate::auth::ownership::OWNER_BINDING_INFRA_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let d = pr::owner_binding(
+            &person.pen,
+            &node_pen.iss,
+            &scopes,
+            &ciris_persist::ask::produce::BindingScope::Community(room),
+            now_ms(),
+        )
+        .map_err(|e| write_failed("owner_binding (room scope)", e))?;
+        let (_, owner_st) = self.sign_put(person, &d, "owner_binding (room scope)").await?;
+        let nd = pr::further_voice(&owner_st, &node_pen)
+            .map_err(|e| write_failed("owner_binding node voice", e))?;
+        let sig = node
+            .sign_composite(&nd.sig_structure)
+            .await
+            .map_err(|e| write_failed("owner_binding node voice", e))?;
+        let node_st = nd.assemble(sig);
+        self.put(&node_st, "owner_binding node voice (room scope)").await?;
+        Ok(vec![owner_st, node_st])
+    }
+
+    /// The inviter's side of an answer: put the carried rows through the
+    /// door, check the acceptance against the proposal this node made, then
+    /// admit the joiner by a counted widening CITING THE ACCEPTANCE and grant
+    /// the current key.
     async fn on_answer(&self, person: &Writer, v: &Value) -> Result<(), Refusal> {
         if !matches!(v.get_text("accept"), Some(Value::Bool(true))) {
             return Ok(());
@@ -1618,29 +1888,65 @@ impl RoomsHost {
         let Some(room) = self.view(&room_id).await? else {
             return Err(Refusal::new(404, "community.not_found", room_id));
         };
-        // The joiner's room-key record, carried in the answer, goes through
-        // the door like any row.
-        let record = bytes_of(v, "record").unwrap_or_default();
-        let record_row = if record.is_empty() {
-            None
-        } else {
-            self.engine
-                .put_edition2_statement(&record, None)
-                .await
-                .map_err(|e| write_failed("the joiner's room-key record", e))?;
-            RowId::of_statement(&record)
-        };
+        let acceptance = bytes_of(v, "acceptance").unwrap_or_default();
+        if acceptance.is_empty() {
+            return Err(Refusal::new(
+                409,
+                "membership.answer_carries_no_acceptance",
+                format!("an answer for {room_id} carries no membership:acceptance row; nobody is seated without one"),
+            ));
+        }
+        self.admit_carried(&bytes_of(v, "person_record").unwrap_or_default(), "the joiner's person record").await;
+        if let Some(Value::Array(ob)) = v.get_text("owner_binding") {
+            for st in ob.iter().filter_map(Value::as_bytes) {
+                self.admit_carried(st, "the joiner's owner binding (room scope)").await;
+            }
+        }
+        self.admit_carried(&bytes_of(v, "record").unwrap_or_default(), "the joiner's room-key record").await;
+        self.admit_carried(&acceptance, "the joiner's acceptance").await;
+        // The admission conditions (CC): the acceptance by K answers a
+        // proposal for the same room, and is held before its expires_at.
+        let acc = rows::decode_statement(&acceptance)
+            .map_err(|e| Refusal::new(400, "membership.acceptance_malformed", e.to_owned()))?;
+        let signer = acc.author.clone().unwrap_or_else(|| acc.iss.clone());
+        if signer != joiner || acc.iss != joiner {
+            return Err(Refusal::new(
+                409,
+                "membership.acceptance_not_by_joiner",
+                format!("the acceptance is signed by {} for {signer}, the answer names {joiner}", acc.iss),
+            ));
+        }
+        if text_of(&acc.payload, "group").as_deref() != Some(room.group.as_str()) {
+            return Err(Refusal::new(409, "membership.acceptance_other_room", room.group.clone()));
+        }
+        let answered = ref_of(&acc.payload, "answers")
+            .ok_or_else(|| Refusal::new(409, "membership.acceptance_answers_nothing", row_hex(&acc.row_id)))?;
+        let proposed = self
+            .voices()
+            .await?
+            .proposal(&row_hex(&answered))
+            .await
+            .map_err(store)?
+            .filter(|p| p.room == room.group)
+            .ok_or_else(|| {
+                Refusal::new(
+                    409,
+                    "membership.acceptance_answers_no_proposal_of_ours",
+                    format!("{} is no proposal this node made for {}", row_hex(&answered), room.group),
+                )
+            })?;
+        let held_at = now_ms();
+        if held_at > proposed.expires_at_ms {
+            return Err(Refusal::new(
+                409,
+                "membership.proposal_expired",
+                format!("proposal {} expired at {} ms; the acceptance was held at {held_at} ms", row_hex(&answered), proposed.expires_at_ms),
+            ));
+        }
         let (w, voice) = self.writer_in(&room, person).await?;
         let head = self.head(&room.group).await?;
         let at = now_ms();
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
-        // GAP (FSD rev 6, G2): `counted_widening` cites the joiner's
-        // ACCEPTANCE row (`refs.also.cites`), and the seat law pairs the
-        // offer with an acceptance row by the joiner; the ruling makes the
-        // answer an envelope, so there is no acceptance row. The joiner's
-        // own signed row for this room (its room key's record) is cited in
-        // its place until persist/CC name what an envelope answer cites.
-        let cite = record_row.map(|r| r.0).unwrap_or(room.founding.0);
         let change = Change {
             kind: GroupKind::Community,
             group: &room.group,
@@ -1650,14 +1956,15 @@ impl RoomsHost {
             asserted_at_ms: at,
             voice: vhead.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
         };
-        let d = pr::counted_widening(&w.pen, &change, &cite, None, at)
+        let d = pr::counted_widening(&w.pen, &change, &acc.row_id.0, None, at)
             .map_err(|e| write_failed("counted_widening", e))?;
         let (wrow, _) = self.sign_put(&w, &d, "counted_widening").await?;
         self.note(format!(
-            "widening {} of {joiner} in {} put (cites {})",
+            "widening {} of {joiner} in {} put (cites acceptance {} of proposal {})",
             row_hex(&wrow),
             room.group,
-            hex::encode(cite)
+            row_hex(&acc.row_id),
+            row_hex(&answered)
         ));
         if let Some(voice) = voice {
             // Admission: grant the CURRENT key (no new epoch); mint first if
