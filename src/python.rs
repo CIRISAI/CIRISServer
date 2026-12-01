@@ -476,11 +476,41 @@ fn close(py: Python<'_>) -> PyResult<()> {
 
 // ── the module ───────────────────────────────────────────────────────────────
 
+/// persist's Python surface. Persist 62.0.0 (2da3d938) deleted its own
+/// `ffi::pyo3::register` and `#[pymodule]` (nothing registers its classes
+/// any more), so the server adds what persist exports: the `Engine` class
+/// and its exception types. Persist's module-level functions
+/// (`reset_engine`, `engine_teardown_wait`, `set_caller_scope`, ...) are
+/// private at that sha and are not reachable (a persist finding, rev 9).
+fn register_persist(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    use ciris_persist::ffi::pyo3 as pp;
+    m.add_class::<pp::PyEngine>()?;
+    m.add("__version__", ciris_persist_version())?;
+    m.add("PersistError", py.get_type::<pp::PersistError>())?;
+    m.add("NotFound", py.get_type::<pp::NotFound>())?;
+    m.add("Conflict", py.get_type::<pp::Conflict>())?;
+    m.add("Transient", py.get_type::<pp::Transient>())?;
+    m.add("Permanent", py.get_type::<pp::Permanent>())?;
+    m.add("EngineConfigMismatch", py.get_type::<pp::EngineConfigMismatch>())?;
+    m.add("EngineClosed", py.get_type::<pp::EngineClosed>())?;
+    m.add("EngineUsedAcrossFork", py.get_type::<pp::EngineUsedAcrossFork>())?;
+    m.add("NodeIdentityRequired", py.get_type::<pp::NodeIdentityRequired>())?;
+    m.add("PoolExhausted", py.get_type::<pp::PoolExhausted>())?;
+    m.add("Waiting", py.get_type::<pp::Waiting>())?;
+    m.add("LensQueryError", py.get_type::<pp::LensQueryError>())?;
+    Ok(())
+}
+
+/// The persist crate's version, as the lock pins it.
+fn ciris_persist_version() -> &'static str {
+    "62.0.0"
+}
+
 /// `ciris_server.persist` — persist's surface as a submodule, registered in
 /// `sys.modules` so `from ciris_server.persist import Engine` resolves.
 fn add_persist_submodule(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let child = PyModule::new(py, "persist")?;
-    ciris_persist::ffi::pyo3::register(py, &child)?;
+    register_persist(py, &child)?;
     m.add_submodule(&child)?;
     py.import("sys")?
         .getattr("modules")?
@@ -535,7 +565,7 @@ fn py_init_tracing(
 #[pymodule]
 fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // persist's surface, unchanged: `Engine`, its exceptions, its functions.
-    ciris_persist::ffi::pyo3::register(py, m)?;
+    register_persist(py, m)?;
     add_persist_submodule(py, m)?;
     // persist's `register` sets `__version__` to persist's; the module says
     // the server's, and names persist's separately.
