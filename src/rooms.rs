@@ -521,6 +521,10 @@ pub struct Inbox {
     /// 0.6 rev 7: every delivered envelope is also offered to the call
     /// ringer, which opens only a ring (`CEG-room-wrap/2`, a map with no `dek`).
     ring_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<([u8; 32], Vec<u8>)>>>,
+    /// 0.6 rev 11: woken on every delivery, so the mail loop
+    /// ([`crate::room_mail`]) reads an envelope as it arrives. A delivery
+    /// while no pass waits leaves one permit: the next wait returns at once.
+    arrived: tokio::sync::Notify,
 }
 
 impl Inbox {
@@ -528,6 +532,12 @@ impl Inbox {
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Resolves when an envelope was delivered since the last wait
+    /// (edge's `MailHost::deliver`, the arrival event).
+    pub async fn arrived(&self) {
+        self.arrived.notified().await;
     }
 
     fn take(&self) -> Vec<([u8; 32], Vec<u8>)> {
@@ -561,6 +571,7 @@ impl MailHost for Inbox {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((recipient, bytes.to_vec()));
+        self.arrived.notify_one();
     }
 
     fn outcome(&self, id: [u8; 16], outcome: SendOutcome) {
@@ -593,6 +604,15 @@ impl MailHost for Inbox {
     fn is_carrier(&self, _peer: &PeerRef) -> bool {
         false
     }
+}
+
+/// What one mail pass found ([`RoomsHost::mail_pass`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MailPass {
+    /// Envelopes read this pass.
+    pub read: usize,
+    /// Binding claims heard and not yet opened (unchallenged or challenged).
+    pub waiting: usize,
 }
 
 /// An invitation held for the person.
@@ -644,6 +664,10 @@ pub struct RoomsHost {
     /// The last of edge's file waits a pull of each row was parked on (a
     /// repeat pull of a parked row joins it and is told nothing new).
     parked_on: Arc<Mutex<BTreeMap<RowId, Option<&'static str>>>>,
+    /// One mail pass at a time (0.6 rev 11): the background loop and a
+    /// route's read would otherwise both challenge one claim, and the second
+    /// challenge's secret would replace the first's.
+    mail_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RoomsHost {
@@ -789,7 +813,7 @@ impl RoomsHost {
             .clone()
     }
 
-    fn note(&self, s: String) {
+    pub(crate) fn note(&self, s: String) {
         tracing::info!("rooms: {s}");
         let mut n = self.notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         n.push(s);
@@ -819,7 +843,14 @@ impl RoomsHost {
             calls: Arc::new(std::sync::OnceLock::new()),
             bindings: Arc::new(crate::room_binding::OpenedBindings::default()),
             parked_on: Arc::new(Mutex::new(BTreeMap::new())),
+            mail_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// The inbox edge delivers to (its `arrived` wakes the mail loop).
+    #[must_use]
+    pub fn inbox(&self) -> &Arc<Inbox> {
+        &self.inbox
     }
 
     fn mesh(&self) -> Option<Arc<crate::mesh_runtime::MeshRuntime>> {
@@ -839,7 +870,7 @@ impl RoomsHost {
             return Err(Refusal::new(
                 503,
                 "chat.room_keys_unavailable",
-                "no mesh runs on this node, so it holds no room keys",
+                "this node holds no room keys: no mesh runs here, or its sealed room-key store did not open",
             ));
         };
         let g = m.handle().await;
@@ -847,7 +878,7 @@ impl RoomsHost {
             return Err(Refusal::new(
                 503,
                 "chat.room_keys_unavailable",
-                "the mesh has no rooms wire (its sealed room-key store did not open)",
+                "this node holds no room keys: no mesh runs here, or its sealed room-key store did not open",
             ));
         }
         Ok(KeysGuard(g))
@@ -2012,7 +2043,7 @@ impl RoomsHost {
         let g = m.handle().await;
         let h = g
             .as_ref()
-            .ok_or_else(|| Refusal::new(503, "membership.no_mesh", "the mesh stopped"))?;
+            .ok_or_else(|| Refusal::new(503, "membership.no_mesh", "no mesh runs on this node, so no envelope can leave it"))?;
         h.send_sealed(id, rcpt, INVITE_TTL_S, SealedScope::Stranger, Arc::from(sealed))
             .map_err(|e| Refusal::new(503, "membership.mailbox_unavailable", e.to_string()))?;
         Ok(hex::encode(id))
@@ -2022,6 +2053,19 @@ impl RoomsHost {
     /// answers to a room this node invited from are acted on (the joiner is
     /// admitted and granted the current key). `person` is this node's owner.
     pub async fn read_mail(&self, person: &Writer) -> Result<(), Refusal> {
+        self.mail_pass(person).await.map(|_| ())
+    }
+
+    /// [`Self::read_mail`], answering what the pass found: the envelopes
+    /// read and the claims still waiting for a challenge (the mail loop
+    /// polls sooner while either is non-zero).
+    pub async fn mail_pass(&self, person: &Writer) -> Result<MailPass, Refusal> {
+        let _one = self.mail_lock.lock().await;
+        let read = self.read_mail_locked(person).await?;
+        Ok(MailPass { read, waiting: self.bindings.unchallenged().len() + self.bindings.pending_count() })
+    }
+
+    async fn read_mail_locked(&self, person: &Writer) -> Result<usize, Refusal> {
         // The person's device occurrence (its room-binding key) is published
         // once; a failure is logged and the mail is still read.
         if let Err(r) = self.ensure_device_occurrence(person).await {
@@ -2029,9 +2073,10 @@ impl RoomsHost {
         }
         self.answer_for(person.iss()).await?;
         let mail = self.inbox.take();
+        let read = mail.len();
         if mail.is_empty() {
             self.advance_bindings(person).await;
-            return Ok(());
+            return Ok(0);
         }
         let voices = self.voices().await?;
         let mine = identity_ref_thumbprint(person.iss());
@@ -2112,7 +2157,7 @@ impl RoomsHost {
             }
         }
         self.advance_bindings(person).await;
-        Ok(())
+        Ok(read)
     }
 
     /// A carried row through the door; an answer that is not a row is noted.

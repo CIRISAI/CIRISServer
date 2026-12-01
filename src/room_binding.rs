@@ -155,6 +155,13 @@ impl OpenedBindings {
         lock(&self.pending).insert((room.to_owned(), room_key.to_owned()), p);
     }
 
+    /// Challenges out whose binding is not yet opened here.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        let held = lock(&self.held);
+        lock(&self.pending).keys().filter(|k| !held.contains_key(*k)).count()
+    }
+
     /// The challenge out to `room_key`, if any.
     #[must_use]
     pub fn pending(&self, room: &str, room_key: &str) -> Option<Pending> {

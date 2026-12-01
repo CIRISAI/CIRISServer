@@ -1049,16 +1049,31 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     };
     // ROOMS AND CHAT (0.6 rev 6): persist's producers, edge's room keys and
     // mailbox (the inbox was handed to the mesh at its start).
+    let rooms_host = crate::rooms::RoomsHost::new(
+        Arc::clone(&engine),
+        cfg.data_dir.clone(),
+        mesh.clone(),
+        Arc::clone(&rooms_inbox),
+    );
+    // THE ROOM MAIL LOOP (0.6 rev 11): the binding flows, invitation answers
+    // and carried rows advance from the mailbox with no route read. Only with
+    // a mesh (no mesh, no mail); stopped after the read API drains.
+    let (room_mail_sd_tx, room_mail_sd_rx) = watch::channel(false);
+    let room_mail_join = mesh.as_ref().map(|_| {
+        crate::room_mail::spawn(
+            rooms_host.clone(),
+            crate::room_mail::PenSource::OwnedNode {
+                node_key: cfg.key_id.clone(),
+                seed_dir: crate::user_seed_dir(&cfg),
+            },
+            room_mail_sd_rx,
+        )
+    });
     let chat_router = crate::contacts_chat::router(
         Arc::clone(&engine),
         Arc::clone(&chat_node_signer),
         crate::user_seed_dir(&cfg),
-        crate::rooms::RoomsHost::new(
-            Arc::clone(&engine),
-            cfg.data_dir.clone(),
-            mesh.clone(),
-            Arc::clone(&rooms_inbox),
-        ),
+        rooms_host,
     );
     let read = {
         let router: axum::Router = {
@@ -2036,6 +2051,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         // Drains: every request already inside completes and its response is
         // written before the listener closes; the handle logs the count.
         read.shutdown().await;
+    }
+    // The room mail loop sends through the mesh: it stops first.
+    let _ = room_mail_sd_tx.send(true);
+    if let Some(j) = room_mail_join {
+        stop_step("room mail loop", j).await;
     }
     // The mesh: bounded (edge aborts what is left after the deadline).
     if let Some(m) = &mesh {

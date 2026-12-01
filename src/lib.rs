@@ -480,6 +480,8 @@ pub mod agent_deferral;
 pub mod rooms;
 /// 0.6 rev 8: a room key reaches a node only by a binding this node opened (CC 2.6.1.11).
 pub mod room_binding;
+/// 0.6 rev 11: the room mail loop (binding flows and answers with no route read).
+pub mod room_mail;
 pub mod scrub;
 /// **This node's own signing identity, resolved from the engine rather than
 /// accepted as a parameter** (CIRISServer#372 Level 2). The `--key-id` CLI flag
