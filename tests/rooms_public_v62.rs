@@ -1,9 +1,12 @@
 //! 0.6 rev 6: a PUBLIC room on one node, through the 0.5 HTTP routes, on
 //! persist's producers (no mesh: a public room's rows are in clear).
 //!
-//! Found; send a text, a reply, a reaction and a small inline file; write a
-//! room file (`file:v1`) and read it back; a large file is refused by name;
-//! edit, withdraw and recant; the transcript reads each back.
+//! Found; send a text, a reply, a reaction and a small file attached inside
+//! a chat message (`{"t":"file"}`); a room file (`file:v1`) is refused
+//! `files_blob_plane_unavailable` at every size (a `file:v1` row carries no
+//! bytes, CC: it is written only once its blob is on edge's Blobs plane,
+//! which persist builds in v62.1); edit, withdraw and recant; the transcript
+//! reads each back.
 //!
 //! `timeout 1500 cargo test --test rooms_public_v62 -- --nocapture`
 
@@ -55,23 +58,20 @@ async fn a_public_room_on_one_node() {
         .await;
     assert_eq!(st.as_u16(), 200, "inline file: {r}");
 
-    // A room file (`file:v1`), listed and downloaded.
+    // A room file (`file:v1`): refused at every size until the Blobs plane
+    // takes a blob; no row is written, so the list is empty.
     let files = format!("/v1/chat/{id}/files");
-    let (st, f) = a
-        .post(&files, json!({"name": "notes.txt", "format": "text/plain", "data_base64": b64}))
-        .await;
-    assert_eq!(st.as_u16(), 201, "file: {f}");
-    let fid = f["attestation_id"].as_str().unwrap().to_owned();
+    let big = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 200 * 1024]);
+    for (name, data) in [("notes.txt", &b64), ("big.bin", &big)] {
+        let (st, r) = a
+            .post(&files, json!({"name": name, "format": "text/plain", "data_base64": data}))
+            .await;
+        assert_eq!(st.as_u16(), 503, "{name}: {r}");
+        assert_eq!(r["reason_id"], json!("files_blob_plane_unavailable"), "{name}: {r}");
+    }
     let (st, fl) = a.get(&files).await;
     assert_eq!(st.as_u16(), 200, "{fl}");
-    assert_eq!(fl["files"].as_array().unwrap().len(), 1, "{fl}");
-    let (st, bytes) = rooms_support::call_raw(&a.chat, &format!("{files}/{fid}"), &a.token).await;
-    assert_eq!(st.as_u16(), 200);
-    assert_eq!(bytes, small, "the file reads back byte for byte");
-    let big = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 200 * 1024]);
-    let (st, r) = a.post(&files, json!({"name": "big.bin", "data_base64": big})).await;
-    assert_eq!(st.as_u16(), 413, "{r}");
-    assert_eq!(r["reason_id"], json!("files_blob_plane_unavailable"), "{r}");
+    assert_eq!(fl["files"].as_array().unwrap().len(), 0, "no file:v1 row was written: {fl}");
 
     // Revisions.
     let (st, e) = a
@@ -121,12 +121,19 @@ async fn a_public_room_on_one_node_below_the_owner_gate() {
     let m1 = r.send(&room, &a.pen, &rooms::text_inner("hello"), None).await.expect("text").id;
     let reply = r.send(&room, &a.pen, &rooms::text_inner("a reply"), Some(m1)).await.expect("reply").id;
     let reaction = r.send(&room, &a.pen, &rooms::reaction_inner("+1"), Some(m1)).await.expect("reaction").id;
-    r.send(&room, &a.pen, &rooms::file_inner("a.txt", "text/plain", b"tiny"), None).await.expect("inline file");
-    let f = r.put_file(&room, &a.pen, "notes.txt", "text/plain", b"file bytes").await.expect("file:v1");
-    let big = r.put_file(&room, &a.pen, "big.bin", "application/octet-stream", &vec![1u8; 200 * 1024]).await;
-    let refusal = big.expect_err("a large file without the Files plane is refused");
-    assert_eq!(refusal.reason, "files_blob_plane_unavailable", "{refusal}");
-    println!("large file: {refusal}");
+    let att = r
+        .send(&room, &a.pen, &rooms::file_inner("a.txt", "text/plain", b"tiny"), None)
+        .await
+        .expect("a file attached inside a chat message")
+        .id;
+    for data in [b"file bytes".to_vec(), vec![1u8; 200 * 1024]] {
+        let refusal = r
+            .put_file(&room, &a.pen, "f.bin", "application/octet-stream", &data)
+            .await
+            .expect_err("no file:v1 row without the Blobs plane, at any size");
+        assert_eq!(refusal.reason, "files_blob_plane_unavailable", "{refusal}");
+        println!("file:v1 of {} bytes: {refusal}", data.len());
+    }
 
     r.edit(&room, &a.pen, &m1, &rooms::text_inner("hello, edited")).await.expect("edit");
     r.retract(&room, &a.pen, &reply, false).await.expect("withdraw");
@@ -137,7 +144,13 @@ async fn a_public_room_on_one_node_below_the_owner_gate() {
         println!("{} {} {} {:?} {:?}", rooms::hex_of(&m.id), m.dimension, m.status, m.edits.as_ref().map(rooms::hex_of), m.inner);
     }
     let chat: Vec<_> = ms.iter().filter(|m| m.dimension == rooms::CHAT_DIMENSION).collect();
-    assert_eq!(chat.len(), 4, "four chat entries");
+    assert_eq!(chat.len(), 4, "four chat entries (the attachment among them)");
+    assert!(ms.iter().all(|m| m.dimension != rooms::FILE_DIMENSION), "no file:v1 row was written");
+    let attached = chat.iter().find(|m| m.id == att).expect("the attachment message");
+    let inner = attached.inner.as_ref().expect("in clear in a public room");
+    assert_eq!(inner.get_text("t").and_then(|v| v.as_text()), Some("file"));
+    assert_eq!(inner.get_text("name").and_then(|v| v.as_text()), Some("a.txt"));
+    assert_eq!(inner.get_text("data").and_then(|v| v.as_bytes()), Some(&b"tiny"[..]));
     let first = chat.iter().find(|m| m.original == m1).unwrap();
     assert_eq!(first.edits, Some(m1));
     let text = |m: &rooms::Message| m.inner.as_ref().and_then(|v| v.get_text("text")).and_then(|v| v.as_text()).map(str::to_owned);
@@ -145,11 +158,5 @@ async fn a_public_room_on_one_node_below_the_owner_gate() {
     assert_eq!(chat.iter().find(|m| m.id == reply).unwrap().status, "withdrawn");
     assert_eq!(chat.iter().find(|m| m.id == reply).unwrap().answers, Some(m1));
     assert_eq!(chat.iter().find(|m| m.id == reaction).unwrap().status, "recanted");
-    let file = ms.iter().find(|m| m.id == f).expect("the file:v1 row");
-    assert_eq!(file.dimension, rooms::FILE_DIMENSION);
-    assert_eq!(
-        file.inner.as_ref().and_then(|v| v.get_text("data")).and_then(|v| v.as_bytes()),
-        Some(&b"file bytes"[..])
-    );
     let _ = std::fs::remove_dir_all(&a.home);
 }

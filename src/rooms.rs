@@ -75,10 +75,10 @@ pub const FILE_DIMENSION: &str = "file:v1";
 pub const KEY_GRANT_DIMENSION: &str = "key_grant:epoch:v1";
 /// The one wrap the rooms use (`edition2::room::ROOM_WRAP_ALGORITHM`).
 pub const WRAP_ALGORITHM: &str = "xwing_hpke_aes256_gcm_hkdf_sha256";
-/// The largest file carried INLINE (in a chat message's sealed map, or a
-/// `file:v1` row's own body when the Files plane is unavailable). A row is
-/// replicated whole to every member; past this a file goes through edge's
-/// Files plane or is refused by name.
+/// The largest file carried in a CHAT message's inner map (`{"t":"file"}`).
+/// A row is replicated whole to every member. A `file:v1` row never carries
+/// bytes (CC: no `data` member): its bytes are one blob on edge's Blobs plane,
+/// addressed by `digest`.
 pub const MAX_INLINE_FILE_BYTES: usize = 48 * 1024;
 /// The largest text body.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
@@ -1759,9 +1759,14 @@ impl RoomsHost {
 
     // ─── Files ──────────────────────────────────────────────────────────────
 
-    /// Write a `file:v1` row. Inline only at this pin (see the module docs
-    /// and the FSD): the Files plane's `publish` answers `Unavailable` on
-    /// persist, so a file past [`MAX_INLINE_FILE_BYTES`] is refused by name.
+    /// Write a `file:v1` row, ONLY once its bytes are published on edge's
+    /// Blobs plane (CC: a `file:v1` row has no bytes member; the file is one
+    /// unchunked blob addressed by `digest`). The row states `digest` and
+    /// `size`, plus `format` and `name` (in clear in a public room, inside
+    /// `sealed` in a private one, where the published blob is the bytes
+    /// sealed under the writer's current room key). Until the plane takes a
+    /// blob (persist builds the blob verbs in v62.1) every size is refused
+    /// `files_blob_plane_unavailable`, naming the plane's own answer.
     pub async fn put_file(
         &self,
         room: &RoomView,
@@ -1773,32 +1778,35 @@ impl RoomsHost {
         if data.is_empty() {
             return Err(Refusal::new(400, "files.empty", "a file has at least one byte"));
         }
-        if data.len() > MAX_INLINE_FILE_BYTES {
-            let why = self.blob_plane_state().await;
-            return Err(Refusal::new(
-                413,
+        let (w, voice) = self.writer_in(room, person).await?;
+        // The blob: the bytes (public), or the bytes sealed under the
+        // writer's own current key (private).
+        let blob = match &voice {
+            None => data.to_vec(),
+            Some(v) => {
+                let (sb, _, _) = self
+                    .body_for(room, &w, Some(v), FILE_DIMENSION, &Value::Bytes(data.to_vec()))
+                    .await?;
+                bytes_of(&sb, "sealed").ok_or_else(|| write_failed("file:v1 seal", "no sealed bytes"))?
+            }
+        };
+        let published = self.publish_blob(&blob).await.map_err(|why| {
+            Refusal::new(
+                503,
                 "files_blob_plane_unavailable",
                 format!(
-                    "{} bytes is past the inline ceiling of {MAX_INLINE_FILE_BYTES}, and the Files plane \
-                     cannot take it on this node: {why}",
-                    data.len()
+                    "a file:v1 row is written only once its bytes are on the Blobs plane, which cannot take \
+                     them on this node: {why}"
                 ),
-            ));
-        }
-        let (w, voice) = self.writer_in(room, person).await?;
+            )
+        })?;
         let head = self.head(&room.group).await?;
+        let digest = format!("sha256:{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&blob)));
         let size = Value::Uint(data.len() as u64);
-        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data));
+        tracing::info!(room = %room.group, plain_len = published.plain_len, "rooms: a file's blob is published");
         let body = if let Some(voice) = &voice {
-            let inner = map(vec![
-                ("name", t(name)),
-                ("format", t(format)),
-                ("sha256", t(&sha)),
-                ("data", Value::Bytes(data.to_vec())),
-            ]);
+            let inner = map(vec![("name", t(name)), ("format", t(format))]);
             let (sealed_body, _, _) = self.body_for(room, &w, Some(voice), FILE_DIMENSION, &inner).await?;
-            let ct = bytes_of(&sealed_body, "sealed").unwrap_or_default();
-            let digest = format!("sha256:{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&ct)));
             let mut m: Vec<(&str, Value)> = vec![("digest", t(&digest)), ("size", size)];
             for k in ["epoch", "minter", "sealed"] {
                 if let Some(x) = sealed_body.get_text(k) {
@@ -1808,11 +1816,10 @@ impl RoomsHost {
             map(m)
         } else {
             map(vec![
-                ("digest", t(&format!("sha256:{sha}"))),
+                ("digest", t(&digest)),
                 ("size", size),
                 ("format", t(format)),
                 ("name", t(name)),
-                ("data", Value::Bytes(data.to_vec())),
             ])
         };
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
@@ -1831,20 +1838,40 @@ impl RoomsHost {
         Ok(self.sign_put(&w, &d, "content_row (file:v1)").await?.0)
     }
 
-    /// Why the Files plane cannot take a large file here (a word for the
-    /// refusal): no mesh, no plane, or the store's own answer to a probe.
-    async fn blob_plane_state(&self) -> String {
+    /// Publish one blob on edge's Blobs plane, or say why it cannot be.
+    async fn publish_blob(&self, bytes: &[u8]) -> Result<ciris_edge::store_port::Published, String> {
         let Some(m) = self.mesh() else {
-            return "no mesh runs".into();
+            return Err("no mesh runs".into());
         };
         let g = m.handle().await;
         let Some(b) = g.as_ref().and_then(|h| h.blobs()) else {
-            return "the mesh has no Files plane".into();
+            return Err("the mesh has no Files plane".into());
         };
-        match b.publish(Vec::new(), 1, &[0u8][..]).await {
-            Ok(_) => "the plane took a probe; large files are next".into(),
-            Err(e) => format!("Blobs::publish answered {e:?}"),
-        }
+        b.publish(Vec::new(), bytes.len() as u64, bytes)
+            .await
+            .map_err(|e| format!("Blobs::publish answered {e:?}"))
+    }
+
+    /// Why a `file:v1` row's bytes cannot be read here: they are a blob on
+    /// edge's Blobs plane, and this node pulls none until persist's blob
+    /// verbs land (v62.1).
+    pub async fn file_bytes_unavailable(&self) -> Refusal {
+        let why = match self.mesh() {
+            None => "no mesh runs".to_owned(),
+            Some(m) => {
+                let g = m.handle().await;
+                if g.as_ref().and_then(|h| h.blobs()).is_some() {
+                    "the store's blob verbs answer Unavailable until persist v62.1".to_owned()
+                } else {
+                    "the mesh has no Files plane".to_owned()
+                }
+            }
+        };
+        Refusal::new(
+            503,
+            "files_blob_plane_unavailable",
+            format!("a file's bytes are a blob on the Blobs plane, which this node cannot read: {why}"),
+        )
     }
 }
 

@@ -18,7 +18,7 @@
 //! | `POST /v1/chat/{id}/messages/{row}/{supersede,withdraw,recant}` | revise an own message |
 //! | `GET/POST /v1/chat/{id}/files`, `GET …/files/{row}` | room files (`file:v1` rows) |
 //! | `GET /v1/self/invites`, `POST …/{room}/{accept,decline}` | the invitee's inbox |
-//! | `GET /v1/self/room-binding-key` | the key an invitation to this person is sealed to |
+//! | `GET /v1/self/room-binding-key` | TEST-PATH FALLBACK (per-person stand-in for each occurrence's `room_binding_xwing_pubkey`; remove at persist v62.1) |
 #![allow(clippy::result_large_err)]
 
 use axum::extract::{Path, State};
@@ -804,7 +804,7 @@ async fn upload_file(
                 "attestation_id": rooms::hex_of(&row),
                 "community_id": room.group,
                 "size": data.len(),
-                "inline": true,
+                "inline": false,
             })),
         )
             .into_response(),
@@ -867,29 +867,12 @@ async fn download_file(
     let Some(m) = fs.iter().find(|m| rooms::hex_of(&m.id) == row || rooms::hex_of(&m.original) == row) else {
         return refuse(StatusCode::NOT_FOUND, "files.not_found", row);
     };
-    let Some(data) = m
-        .inner
-        .as_ref()
-        .and_then(|v| v.get_text("data"))
-        .and_then(Value::as_bytes)
-    else {
-        return refuse(
-            StatusCode::CONFLICT,
-            "files.bytes_not_held",
-            format!("the file's bytes are not readable here: {}", m.unopened.unwrap_or("not inline")),
-        );
-    };
-    let format = m
-        .inner
-        .as_ref()
-        .and_then(|v| inner_text(v, "format"))
-        .unwrap_or_else(|| "application/octet-stream".into());
-    (
-        StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, format)],
-        data.to_vec(),
-    )
-        .into_response()
+    // A `file:v1` row carries no bytes (CC): they are one blob on edge's
+    // Blobs plane, addressed by the row's `digest`.
+    if let Some(why) = m.unopened {
+        return refuse(StatusCode::CONFLICT, "files.bytes_not_held", format!("the file's row did not open: {why}"));
+    }
+    answer(st.rooms.file_bytes_unavailable().await)
 }
 
 // ─── The router ─────────────────────────────────────────────────────────────
