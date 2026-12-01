@@ -451,9 +451,8 @@ impl Calls {
             return Err(refusal(
                 409,
                 "call_room_has_no_key",
-                "A public room's live stream is not built.",
-                "a public room's live stream is not built: a public room has no room key, and edge 47 \
-                 derives a call's stream keys from the publisher's room epoch key",
+                "Calls in public rooms wait on moderation.",
+                "public-room calls wait on moderation, CIRISConstitution#245",
             ));
         }
         let (voice, kem) = self
