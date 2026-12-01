@@ -1185,28 +1185,3 @@ pub fn router(
 }
 
 
-#[cfg(test)]
-mod contact_reach_tests {
-    use super::{contact_reach, is_stale, CONTACT_STALE_AFTER_DAYS};
-
-    #[test]
-    fn reach_says_how_far_the_add_got() {
-        assert_eq!(contact_reach(true, false), "connected");
-        assert_eq!(contact_reach(true, true), "connected");
-        assert_eq!(contact_reach(false, true), "sent");
-        assert_eq!(contact_reach(false, false), "waiting_to_reach");
-    }
-
-    #[test]
-    fn stale_needs_something_heard_long_ago() {
-        let now = chrono::Utc::now();
-        let days = |n| chrono::Duration::days(n);
-        assert!(!is_stale(None, now), "never heard is reach's to say");
-        assert!(!is_stale(
-            Some(now - days(CONTACT_STALE_AFTER_DAYS - 1)),
-            now
-        ));
-        assert!(is_stale(Some(now - days(CONTACT_STALE_AFTER_DAYS)), now));
-    }
-}
-

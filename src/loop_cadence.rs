@@ -379,14 +379,14 @@ mod tests {
     /// The node's real default cadences. Every one is a multiple of 30 s,
     /// which is the premise the separation argument rests on — if a default
     /// changes to something coprime, this list changing is the reminder.
-    const DEFAULT_PERIODS: [(&str, u64); 7] = [
+    /// 0.6 rev 18: the loops 0.6 runs, at their periods (config_reconcile's
+    /// default, compose.rs's self_room and announce_consent, session_claims'
+    /// SESSION_CLAIM_RENEW_EVERY). The 0.5 loops left with rev 12 / rev 16.
+    const DEFAULT_PERIODS: [(&str, u64); 4] = [
         ("config_reconcile", 30),
-        ("replication_reconcile", 30),
-        ("scorer", 60),
-        ("retention", 3600),
-        ("federation_delivery", 30),
-        ("mesh_config_effect", 60),
+        ("self_room", 30),
         ("session_claims", 30),
+        ("announce_consent", 300),
     ];
 
     /// The test that would have caught the fraction-based allocation: walk a
@@ -468,13 +468,16 @@ mod tests {
     }
 
     #[test]
-    fn the_two_thirty_second_reconcilers_do_not_share_a_slot() {
+    fn the_thirty_second_loops_do_not_share_a_slot() {
+        // #575 was two 30 s reconcilers on one phase; 0.6's 30 s loops are
+        // config_reconcile, self_room and session_claims.
         let p = Duration::from_secs(30);
-        assert_ne!(
-            phase_for("config_reconcile", p),
-            phase_for("replication_reconcile", p),
-            "these two sharing a phase IS #575"
-        );
+        let live = ["config_reconcile", "self_room", "session_claims"];
+        for (i, a) in live.iter().enumerate() {
+            for b in live.iter().skip(i + 1) {
+                assert_ne!(phase_for(a, p), phase_for(b, p), "{a} and {b} share a phase (#575)");
+            }
+        }
     }
 
     #[test]

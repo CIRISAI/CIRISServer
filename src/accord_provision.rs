@@ -2608,14 +2608,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_canonical_servers_returns_the_baked_genesis_on_a_fresh_node() {
-        // persist v13.4.0 (CIRISPersist#390/#391) BAKES the 2-of-3 canonical genesis
-        // server `ciris-canonical-1-d7bdeu223k` — the operator's accord-co-scrubbed
-        // record (A1 + B1), seeded at boot via `seed_canonical_servers`. So a fresh
-        // node now ships trusting exactly that one canonical server, conferred via the
-        // baked 2-of-3 genesis (NOT self-claimed — canonical admission stays m-of-n).
-        // (Was: `..._is_empty_on_a_fresh_node`, the post-#383 gap before the 2-of-3
-        // replacement existed — see #390.)
+    async fn list_canonical_servers_is_empty_on_a_fresh_v62_node() {
+        // 0.6 rev 18: persist 62 (CIRISPersist#1274) holds a server canonical only
+        // by the accord's verified co-scrub conferral, and bakes no 0.5 canonical
+        // server row; the v62 genesis is served at /v1/trust-root. A fresh node
+        // answers 200 with no servers (was: the baked 0.5 ciris-canonical-1 row).
         let app = router_with_engine().await;
         let resp = app
             .oneshot(
@@ -2633,22 +2630,7 @@ mod tests {
             .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let servers = v["servers"].as_array().expect("servers array");
-        assert_eq!(
-            servers.len(),
-            1,
-            "a fresh node ships exactly the baked genesis canonical server: {v}"
-        );
-        assert_eq!(
-            servers[0]["key_id"].as_str(),
-            Some("ciris-canonical-1-d7bdeu223k"),
-            "the baked genesis canonical server is ciris-canonical-1: {v}"
-        );
-        assert!(
-            servers[0]["identity_type"]
-                .as_str()
-                .is_some_and(|t| t.contains("canonical")),
-            "the baked row carries the accord-conferred canonical role: {v}"
-        );
+        assert!(servers.is_empty(), "no conferral held on a fresh node: {v}");
     }
 
     #[tokio::test]

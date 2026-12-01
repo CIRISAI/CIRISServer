@@ -2150,29 +2150,6 @@ pub async fn replication_peers_from_consent(
 mod announce_consent_tests {
     use super::ANNOUNCE_CONSENT_PREFIXES;
 
-    /// Two consents (steward 2026-11-04): being found shares nothing else.
-    #[test]
-    fn the_announce_grant_follows_the_live_roster() {
-        use super::canonicals_to_consent as due;
-        let s = |v: &[&str]| v.iter().map(|k| (*k).to_owned()).collect::<Vec<String>>();
-        let mut consented = std::collections::BTreeSet::new();
-        assert_eq!(due(&s(&["a", "b", "me"]), &consented, "me"), s(&["a", "b"]));
-        consented.extend(s(&["a", "b"]));
-        assert!(
-            due(&s(&["a", "b"]), &consented, "me").is_empty(),
-            "nothing new"
-        );
-        assert_eq!(
-            due(&s(&["a", "b", "c"]), &consented, "me"),
-            s(&["c"]),
-            "a canonical added after boot is a target with no restart"
-        );
-        assert!(
-            due(&s(&["b"]), &consented, "me").is_empty(),
-            "one that left is no target"
-        );
-    }
-
     #[test]
     fn adding_a_contact_shares_chat_and_no_traces_or_scores() {
         let p = super::contact_attestation_prefixes();

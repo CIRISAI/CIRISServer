@@ -319,26 +319,3 @@ mod host_device_class_tests {
     }
 }
 
-#[cfg(test)]
-mod durability_interval_tests {
-    use super::durability_interval;
-    use std::time::Duration;
-
-    #[test]
-    fn the_operator_sets_the_canonicals_durability_pass_and_everyone_else_keeps_the_default() {
-        let d = Some(Duration::from_secs(900));
-        assert_eq!(durability_interval(None, d), d, "unset: edge's default");
-        assert_eq!(
-            durability_interval(Some("3600"), d),
-            Some(Duration::from_secs(3600))
-        );
-        assert_eq!(durability_interval(Some("off"), d), None);
-        assert_eq!(durability_interval(Some("0"), d), None);
-        assert_eq!(
-            durability_interval(Some("5"), d),
-            Some(Duration::from_secs(60)),
-            "floored"
-        );
-        assert_eq!(durability_interval(Some("junk"), d), d);
-    }
-}

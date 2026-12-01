@@ -213,36 +213,13 @@ mod tests {
         assert_eq!(a.piv_slot.as_deref(), Some("9a"));
     }
 
+    /// 0.6 rev 18: the accord holder roster and the bound-hybrid verify are not
+    /// in persist 62; both halves refuse by name (no 0.5 roster is read).
     #[test]
-    fn a_key_that_is_not_a_baked_holder_is_refused() {
-        let e = holder_pubkeys("not-a-holder").unwrap_err().to_string();
-        assert!(e.contains("not a baked accord holder"), "{e}");
-        let (ed, pq) = holder_pubkeys("A1").expect("A1 is baked with both halves");
-        assert_eq!(ed.len(), 32);
-        assert_eq!(pq.len(), 1952);
-    }
-
-    /// The verify half accepts exactly the bound construction over the exact
-    /// bytes, and refuses one changed byte or an unbound ML-DSA half.
-    #[tokio::test]
-    async fn verify_accepts_only_the_bound_signature_over_the_exact_bytes() {
-        use crate::gone::verify::self_at_login::{HybridSigningIdentity, SelfSigner};
-        let id = HybridSigningIdentity::generate("t").expect("software identity");
-        let bytes = b"manifest bytes\n".to_vec();
-        let (ed_b64, pq_b64) = id.sign_bound(&bytes).await.expect("sign");
-        let ed_pub = id.ed25519_public_key().await.unwrap();
-        let pq_pub = id.mldsa65_public_key().await.unwrap();
-        verify(&bytes, &ed_b64, &pq_b64, &ed_pub, &pq_pub).expect("verifies");
-
-        let mut changed = bytes.clone();
-        changed.pop(); // the trailing newline is part of what was signed
-        assert!(verify(&changed, &ed_b64, &pq_b64, &ed_pub, &pq_pub).is_err());
-
-        let (_, other_pq) = id.sign_bound(b"something else").await.unwrap();
-        assert!(verify(&bytes, &ed_b64, &other_pq, &ed_pub, &pq_pub).is_err());
-
-        let out = output("A1", &bytes, &ed_b64, &pq_b64);
-        assert_eq!(out["sha256"], hex::encode(Sha256::digest(&bytes)));
-        assert_eq!(out.as_object().unwrap().len(), 4);
+    fn the_holder_roster_and_bound_verify_refuse_by_name_on_persist_62() {
+        let e = holder_pubkeys("A1").unwrap_err().to_string();
+        assert!(e.starts_with("accord_sign_bytes.awaits_persist"), "{e}");
+        let e = verify(b"m", "", "", &[], &[]).unwrap_err().to_string();
+        assert!(e.starts_with("accord_sign_bytes.awaits_persist"), "{e}");
     }
 }

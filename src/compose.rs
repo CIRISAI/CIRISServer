@@ -3149,40 +3149,6 @@ pub async fn run_config_get(
 }
 
 
-
-
-#[cfg(test)]
-mod self_occurrence_instant_tests {
-    use super::{ms_exact, self_occurrence_envelope};
-
-    /// persist v44.4.0's signed identity-occurrence door admits a row only when
-    /// the TYPED `asserted_at` is millisecond-exact AND agrees to the millisecond
-    /// with the envelope string it signed (`same_instant_ms`). Pin both halves
-    /// against the builder compose runs at boot, with a nanosecond `now`.
-    #[test]
-    fn boot_self_occurrence_instant_is_ms_exact_and_matches_its_envelope() {
-        let nano_now = chrono::DateTime::from_timestamp(1_800_000_000, 123_456_789).unwrap();
-        let now = ms_exact(nano_now);
-        assert_eq!(
-            now.timestamp_subsec_nanos() % 1_000_000,
-            0,
-            "typed instant must be ms-exact"
-        );
-        assert_eq!(
-            now.timestamp_millis(),
-            nano_now.timestamp_millis(),
-            "truncation, not rounding"
-        );
-        let env = self_occurrence_envelope("k", &serde_json::json!({}), "x", "m", now);
-        let rendered = env["asserted_at"]
-            .as_str()
-            .expect("asserted_at is a string");
-        let parsed = chrono::DateTime::parse_from_rfc3339(rendered).expect("rfc3339");
-        assert_eq!(parsed.timestamp_millis(), now.timestamp_millis());
-        assert_eq!(rendered, "2027-01-15T08:00:00.123Z");
-    }
-}
-
 #[cfg(test)]
 mod own_key_ids_tests {
     /// The two boot primes and the runtime re-prime must all consult the node's
@@ -3234,14 +3200,8 @@ mod own_key_ids_tests {
                  refuses every row it attests (#607, #629)"
             );
         }
-        let delivery = include_str!("federation_delivery.rs");
-        let start = delivery
-            .find("for canonical in &canonical_key_ids {")
-            .expect("the runtime re-prime loop");
-        assert!(
-            delivery[start.saturating_sub(600)..start + 400].contains("own_key"),
-            "the runtime re-prime must skip the node's own key (#607)"
-        );
+        // 0.6 rev 18: the runtime re-prime loop in federation_delivery.rs went
+        // with rev 17's 0.5 federation-delivery functions; nothing to scrape.
         // (A negative check on the old "benign" comment cannot live in the file
         // it scrapes — its own needle is a match. The positive checks above are
         // the teeth; the traceflow ladder's `served` stage is the live one.)

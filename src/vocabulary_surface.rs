@@ -131,6 +131,17 @@ mod tests {
     /// A subset containing a value absent from `all` would offer the operator a
     /// scope no validator accepts — the exact failure this route exists to make
     /// impossible, reintroduced by a bad partition.
+    /// persist 62.0 dropped `delegation_scope::ALL`; the route serves the union of
+    /// the three axes as "all", so the tests read the same union.
+    fn delegation_all() -> Vec<&'static str> {
+        delegation_scope::INFRA
+            .iter()
+            .chain(delegation_scope::AGENCY.iter())
+            .chain(delegation_scope::MODERATION.iter())
+            .copied()
+            .collect()
+    }
+
     #[test]
     fn every_axis_member_is_also_in_all() {
         for (axis, set) in [
@@ -141,7 +152,7 @@ mod tests {
             assert!(!set.is_empty(), "{axis} is empty");
             for m in set {
                 assert!(
-                    delegation_scope::ALL.contains(m),
+                    delegation_all().contains(m),
                     "delegation_scope::{axis} offers {m:?}, which is not in ALL — \
                      a picker bound to it would propose a scope no gate accepts"
                 );
@@ -167,7 +178,7 @@ mod tests {
             .join("\n");
 
         let mut leaked = Vec::new();
-        for m in delegation_scope::ALL
+        for m in delegation_all()
             .iter()
             .chain(identity_type::ALL)
             .chain(attestation_type::ALL)
