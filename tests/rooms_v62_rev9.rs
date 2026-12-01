@@ -378,7 +378,7 @@ async fn edge_gap_a_late_joiner_reads_an_earlier_row() {
     .await;
     assert!(
         read.is_some(),
-        "EDGE (late joiner, expected at edge 9f824c48): B, seated after the row was written, \
+        "EDGE (late joiner, expected at edge 054c428d): B, seated after the row was written, \
          never received it; B holds chat {}",
         held_in(&b, &room.group, "chat:message:v1").await
     );
