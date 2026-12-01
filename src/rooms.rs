@@ -3062,6 +3062,29 @@ impl RoomsHost {
         let d = pr::counted_removal(&w.pen, &change, at, &[], None)
             .map_err(|e| write_failed("counted_removal", e))?;
         let (id, _) = self.sign_put(&w, &d, "counted_removal").await?;
+        // Kernel 0.6 counts a removal by the room's rule over every member,
+        // the removed one included: a lone member's removal in a room whose
+        // rule needs more voices is PENDING, and the key stays on the roster.
+        // Nothing is closed then (a fresh epoch would be wrapped to the key
+        // still seated); the caller is told the change waits.
+        let still = self
+            .view(&room.group)
+            .await?
+            .is_some_and(|v| v.roster.iter().any(|k| k == member));
+        if still {
+            let dir = self.engine.federation_directory();
+            let pending = match seats::group_id32(&room.group) {
+                Some(g) => format!("{:?}", seats::pending_of(dir.as_ref(), &g).await),
+                None => "no group id".to_owned(),
+            };
+            self.note(format!("removal {} of {member} in {} is pending: {pending}", row_hex(&id), room.group));
+            return Err(said(
+                409,
+                "community.quorum_pending",
+                "The room's rule needs more signatures before this change takes effect.",
+                format!("removal {} of {member} is not counted yet: {pending}", row_hex(&id)),
+            ));
+        }
         if room.private {
             self.note_removal(&room.group).await?;
         }

@@ -329,8 +329,9 @@ async fn a_private_room_across_two_nodes_below_the_owner_gate() {
     if let Some(m) = arrived {
         assert!(
             m.inner.is_none(),
-            "B must not open the new epoch: {m:?}; A's roster after the removal {:?}; A's notes {:?}",
+            "B must not open the new epoch: {m:?}; A's roster after the removal {:?}; persist pending_of on A: {}; A's notes {:?}",
             after.roster,
+            futures_block(pending(&a, &room.group)),
             a.rooms.notes()
         );
         println!("step 5: B holds the row and cannot open it ({:?})", m.unopened);

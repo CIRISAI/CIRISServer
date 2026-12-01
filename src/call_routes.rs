@@ -420,6 +420,21 @@ impl Calls {
         g.as_ref()?.call().cloned()
     }
 
+    /// Edge's call-wire counters on this node: the wire's own and the running
+    /// call's (driver, core, pipelines; edge 80bab6d9 `call_counters`). Empty
+    /// when no mesh runs. A diagnostic read.
+    pub async fn call_counters(&self) -> std::collections::BTreeMap<String, u64> {
+        let Some(w) = self.wire().await else {
+            return std::collections::BTreeMap::new();
+        };
+        let mut all: std::collections::BTreeMap<String, u64> =
+            w.counts().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        for (k, v) in w.call_counters() {
+            all.insert(format!("call.{k}"), v);
+        }
+        all
+    }
+
     /// This node's call in `room`.
     #[must_use]
     pub fn current(&self, room: &str) -> Option<Arc<Joined>> {

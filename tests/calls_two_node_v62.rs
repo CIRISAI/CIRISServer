@@ -248,10 +248,13 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
     pusher.abort();
     let f = got.unwrap_or_else(|_| {
         panic!(
-            "step 5: B received no frame within 60 s; A's links {:?}, B's links {:?}; A counts {:?}",
+            "step 5: B received no frame within 60 s; A's links {:?}, B's links {:?}; A counts {:?}; B counts {:?}; A call wire {:?}; B call wire {:?}",
             ja.others_linked(),
             cb.current(&room.group).map(|j| j.others_linked()),
-            a.mesh.as_ref().unwrap().metrics_totals().into_iter().filter(|(k, _)| k.starts_with("call") || k.contains("media")).collect::<Vec<_>>()
+            watched(&a),
+            watched(&b),
+            futures_block(ca.call_counters()),
+            futures_block(cb.call_counters()),
         )
     });
     assert_eq!(f.publisher, a.node_key);
@@ -453,4 +456,26 @@ async fn media_across_two_nodes_on_the_call_wire() {
     assert!(ended.is_some(), "step 4: B never saw A's stream end");
     let _ = wb.end_call();
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
+}
+
+/// The edge counters a call failure is read by: media and call counters, the
+/// re-ask, blob candidate and unsolicited-row counters (rev 12).
+fn watched(n: &rooms_support::Node) -> Vec<(String, u64)> {
+    n.mesh
+        .as_ref()
+        .map(|m| m.metrics_totals())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(k, _)| {
+            k.starts_with("call")
+                || k.contains("media")
+                || k.starts_with("mesh_advertise_reask")
+                || k.starts_with("blob_wire_candidate")
+                || k == "mesh_row_unsolicited"
+        })
+        .collect()
+}
+
+fn futures_block<F: std::future::Future>(f: F) -> F::Output {
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
 }
