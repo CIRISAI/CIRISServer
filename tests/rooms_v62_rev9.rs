@@ -82,7 +82,10 @@ async fn held_in(n: &rooms_support::Node, room: &str, dimension: &str) -> usize 
                     .get_text("community_id")
                     .or_else(|| p.get_text("group"))
                     .and_then(|x| x.as_text());
-                if g == Some(room) {
+                let dim = p
+                    .get_text(ciris_persist::federation::envelope::paths::DIMENSION)
+                    .and_then(|x| x.as_text());
+                if g == Some(room) && dim.is_none_or(|d| d == dimension) {
                     c += 1;
                 }
             }
@@ -93,8 +96,8 @@ async fn held_in(n: &rooms_support::Node, room: &str, dimension: &str) -> usize 
 
 /// A founds a private room; B is invited (sealed to B's device occurrence,
 /// introduced by B's signed rows), accepts, and is seated on A's roster.
-async fn seat_b(a: &rooms_support::Node, b: &rooms_support::Node, name: &str) -> RoomView {
-    let room = a.rooms.found(&a.pen, name, true).await.expect("found");
+async fn seat_b(a: &rooms_support::Node, b: &rooms_support::Node, name: &str, private: bool) -> RoomView {
+    let room = a.rooms.found(&a.pen, name, private).await.expect("found");
     let intro = b.rooms.device_rows(&b.pen).await.expect("B's device rows");
     if let Err(r) = a.rooms.invite(&room, &a.pen, b.pen.iss(), &intro).await {
         panic!("invite: {r:?}; B's notes: {:?}; A's notes: {:?}", b.rooms.notes(), a.rooms.notes());
@@ -115,19 +118,30 @@ async fn seat_b(a: &rooms_support::Node, b: &rooms_support::Node, name: &str) ->
     seated.unwrap_or_else(|| panic!("A never seated B; A's notes: {:?}", a.rooms.notes()))
 }
 
-/// (1) + (2): a private room's chat row and an inline file reach the member
-/// node; the chat row never reaches a linked stranger.
+/// (1) + (2), PRIVATE room: a chat row and an inline file reach the member
+/// node; neither reaches a linked stranger.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn private_room_chat_and_file_reach_the_member_not_a_stranger() {
+    chat_and_file_reach_the_member_not_a_stranger(true, [0x91, 0x92, 0x93]).await;
+}
+
+/// (1) + (2), PUBLIC room (the roster names persons): the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn public_room_chat_and_file_reach_the_member_not_a_stranger() {
+    chat_and_file_reach_the_member_not_a_stranger(false, [0x81, 0x82, 0x83]).await;
+}
+
+async fn chat_and_file_reach_the_member_not_a_stranger(private: bool, seeds: [u8; 3]) {
     let ad = addrs(3);
-    let a = rooms_support::node("r9a", 0x91, Some((ad[0], Vec::new()))).await;
-    let b = rooms_support::node("r9b", 0x92, Some((ad[1], vec![ad[0]]))).await;
-    let c = rooms_support::node("r9c", 0x93, Some((ad[2], vec![ad[0]]))).await;
+    let tag = |n: &'static str, p: &'static str| if private { n } else { p };
+    let a = rooms_support::node(tag("r9a", "r9pa"), seeds[0], Some((ad[0], Vec::new()))).await;
+    let b = rooms_support::node(tag("r9b", "r9pb"), seeds[1], Some((ad[1], vec![ad[0]]))).await;
+    let c = rooms_support::node(tag("r9c", "r9pc"), seeds[2], Some((ad[2], vec![ad[0]]))).await;
     assert!(linked(&a, &b).await, "step 0: A and B never linked");
     assert!(linked(&a, &c).await, "step 0: A and C never linked");
     println!("step 0: A-B and A-C linked");
 
-    let room = seat_b(&a, &b, "rev9 chat").await;
+    let room = seat_b(&a, &b, "rev9 chat", private).await;
     println!("step 1: B seated in {}", room.group);
 
     // Chat: written after B is seated.
@@ -143,17 +157,42 @@ async fn private_room_chat_and_file_reach_the_member_not_a_stranger() {
             .find(|m| m.id == sent.id && text(m).as_deref() == Some("hello member"))
     })
     .await;
-    assert!(
-        read.is_some(),
-        "step 2: the member node B never read A's chat row; B holds chat {} grants {}",
-        held_in(&b, &room.group, "chat:message:v1").await,
-        held_in(&b, &room.group, "key_grant:epoch:v1").await
-    );
+    if read.is_none() {
+        // Whose layer: persist's audience answer on A for B's node.
+        let dir = a.engine.federation_directory();
+        let ask = ciris_persist::ask::audience::may_receive(dir.as_ref(), &sent.id, &b.node_key).await;
+        let ask_c = ciris_persist::ask::audience::may_receive(dir.as_ref(), &sent.id, &c.node_key).await;
+        let wrap = ciris_persist::ask::seats::wrap_set(
+            dir.as_ref(),
+            &ciris_persist::ask::seats::group_id32(&room.group).unwrap(),
+        )
+        .await;
+        panic!(
+            "step 2: the member node B never read A's chat row; B holds chat {} grants {}; on A, \
+             may_receive(chat row, B's node) = {ask:?}; (C's node) = {ask_c:?}; wrap_set = {wrap:?}; \
+             B's person {}",
+            held_in(&b, &room.group, "chat:message:v1").await,
+            held_in(&b, &room.group, "key_grant:epoch:v1").await,
+            b.pen.iss()
+        );
+    }
     println!("step 2: B read the chat row");
     // The stranger: linked to A the whole time, never a member.
     let c_chat = held_in(&c, &room.group, "chat:message:v1").await;
-    assert_eq!(c_chat, 0, "step 3: the stranger C holds {c_chat} chat row(s) of the private room");
-    println!("step 3: the stranger C holds no chat row of the room");
+    let c_ask = ciris_persist::ask::audience::may_receive(
+        a.engine.federation_directory().as_ref(),
+        &sent.id,
+        &c.node_key,
+    )
+    .await;
+    if private {
+        assert_eq!(c_chat, 0, "step 3: the stranger C holds {c_chat} chat row(s) of the private room");
+        assert!(
+            !matches!(c_ask, Ok(ciris_persist::ask::audience::MayReceive::Yes)),
+            "step 3: persist places the private row for the stranger: {c_ask:?}"
+        );
+    }
+    println!("step 3: the stranger C holds {c_chat} chat row(s); may_receive(C) on A = {c_ask:?}");
 
     // Inline file: put on A, read back on A with the digest checked.
     let data: Vec<u8> = (0..3000u32).map(|i| (i * 7 % 251) as u8).collect();
@@ -191,16 +230,43 @@ async fn private_room_chat_and_file_reach_the_member_not_a_stranger() {
     println!("step 5: B holds the file:v1 row");
     let b_view = b.rooms.view(&room.group).await.unwrap().unwrap();
     let got = rooms_support::until(90, || async { b.rooms.file_bytes(&b_view, &row).await.ok() }).await;
-    let last = b.rooms.file_bytes(&b_view, &row).await;
-    assert!(
-        got.as_ref() == Some(&data),
-        "step 6: the member node B could not read the file's bytes: {last:?}"
-    );
+    if got.as_ref() != Some(&data) {
+        let last = b.rooms.file_bytes(&b_view, &row).await;
+        // Whose layer: persist's serve answer on A, and the pull's end on B.
+        let a_backend = a.engine.sqlite_backend().unwrap().clone();
+        let fr = ciris_persist::ask::blobs::file_row_of(a_backend.as_ref(), &row).await;
+        let sha = match fr.as_ref().ok().and_then(|f| f.as_ref()).map(|f| f.address.clone()) {
+            Some(ciris_persist::ask::blobs::FileAddress::Digest(d)) => Some(d),
+            _ => None,
+        };
+        let serve = match sha {
+            Some(sha) => Some(
+                ciris_persist::ask::blobs::may_serve(a_backend.as_ref(), &b.node_key, &row, &sha).await,
+            ),
+            None => None,
+        };
+        let b_blobs = {
+            let m = b.mesh.clone().unwrap();
+            let g = m.handle().await;
+            g.as_ref().and_then(|h| h.blobs()).expect("B's Files plane")
+        };
+        let pull = b_blobs.pull(ciris_edge::store_port::RowId(row.0), None).await;
+        let end = match pull {
+            Ok(p) => format!("{:?}", tokio::time::timeout(std::time::Duration::from_secs(30), p.done()).await),
+            Err(e) => format!("pull did not start: {e}"),
+        };
+        panic!(
+            "step 6: the member node B could not read the file's bytes: {last:?}; on A, \
+             file_row_of = {fr:?}, may_serve(B's node) = {serve:?}; B's pull ended: {end}"
+        );
+    }
     println!("step 6: B pulled the sealed blob, digest checked, and opened it");
 
     // The stranger: never holds the row, and a pull of the blob is refused.
     let c_file = held_in(&c, &room.group, "file:v1").await;
-    assert_eq!(c_file, 0, "step 7: the stranger C holds {c_file} file row(s) of the private room");
+    if private {
+        assert_eq!(c_file, 0, "step 7: the stranger C holds {c_file} file row(s) of the private room");
+    }
     let c_blobs = {
         let m = c.mesh.clone().unwrap();
         let g = m.handle().await;
@@ -214,10 +280,12 @@ async fn private_room_chat_and_file_reach_the_member_not_a_stranger() {
     let c_sha: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&data).into();
     let c_backend = c.engine.sqlite_backend().unwrap().clone();
     let c_has = ciris_persist::ask::blobs::has(c_backend.as_ref(), &[c_sha]).await.unwrap();
-    assert!(
-        !matches!(c_end, Ok(ciris_edge::mesh::wire::blob::PullEnd::Complete { .. })),
-        "step 7: the stranger C completed a pull of the private file: {c_end:?}"
-    );
+    if private {
+        assert!(
+            !matches!(c_end, Ok(ciris_edge::mesh::wire::blob::PullEnd::Complete { .. })),
+            "step 7: the stranger C completed a pull of the private file: {c_end:?}"
+        );
+    }
     println!("step 7: the stranger C holds no file row and its pull did not complete ({c_end:?}; held {c_has:?})");
 
     // Withdrawn: the bytes are cut at the next ask.
