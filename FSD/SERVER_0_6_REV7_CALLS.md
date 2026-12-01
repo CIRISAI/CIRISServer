@@ -60,7 +60,8 @@ alert}`. `alert` defaults to `ring` for a room of at most 4 people, else `notify
 unknown alert reads `open`. A withdraw of the row means only "stop ringing". End and leave
 are not rows.
 
-**The ring**: a CDE map `{v: 1, op: ring|end|decline, room, call_id, from_node, from_voice,
+**The ring** (SUPERSEDED at rev 8, FSD/SERVER_0_6_REV8_MERGE.md: no `from_node`, sealed as
+a room wrap under `CEG-room-wrap/2`, nodes only through an opened binding): a CDE map `{v: 1, op: ring|end|decline, room, call_id, from_node, from_voice,
 from_kem, video, since_ms, alert | why, joined_by | reason}` sealed with `Rooms::seal_to`
 (info `CEG-call-ring/1`, a server choice; Verify has no ruled constant) to the voice's
 `kem_xwing_pubkey`, sent as a `RoomBody` to the voice's thumbprint. The receiver opens it
@@ -73,7 +74,7 @@ link into the call only when its peer is already on the roster).
 
 Routes and shapes are 0.5.255's. Changed or added:
 
-- A call in a PUBLIC room is refused, 409 `call_room_has_no_key` (a named limit: "a public room's live stream is not built"; NOT a private-only rule — CC 5.1 allows a public live stream).
+- A call in a PUBLIC room is refused, 409 `call_room_has_no_key`. Rev 8: public-room calls wait on moderation, CIRISConstitution#245 (NOT a private-only rule — CC 5.1 allows a public live stream).
 - Member ids: in a private room `member` / `person` are **voices** (room keys), as in the
   rev 6 room JSON. Events also carry `node` (the device). `by` in `call_ringing` /
   `call_notice` is `{member: voice, node, person: null}`.
@@ -112,10 +113,10 @@ The offering pair (shaping on) was not run.
 | # | owner | call | first error line | stops |
 |---|---|---|---|---|
 | C2 | persist | `ask::seats::group_view` on the invitee | `persist seats::group_view(group-…): waiting on [RowId(5254d566c122)] (not presentable: [])`: B holds the founding statement (carried in the invitation) but not a row it waits on, so B cannot read the room | test 1 step 3: B has no voice it can name in the room, and a ring is opened only for a room B reads from a voice on its roster. Behind it: G2 (B is not seated: A's roster never lists B after the widening) and G3 (`may_receive` is `Undecided` for room rows, so nothing of the room replicates to B, grants included) from rev 6 |
-| C1 | CC / persist | (no call) | no row binds a node to a seat: edge's call roster and `RoomMembers` are by node, the room's roster is by voice, and the person behind a voice is on no row | worked around by the `CallBook` (filled from ring envelopes that opened under the receiver's own voice; weak: the envelope is not signed by the voice) |
+| C1 | CC / persist | (no call) | no row binds a node to a seat: edge's call roster and `RoomMembers` are by node, the room's roster is by voice, and the person behind a voice is on no row | rev 8: RULED (CC 2.6.1.11): the tie is the binding this node opened; the ring-envelope fill is removed (FSD/SERVER_0_6_REV8_MERGE.md) |
 | C3 | persist | `PersistStore::may_show_address` | answers `Unavailable` at this pin; by edge's code (`media_keeper` → `media_standing_wait`) the media dial is not made and the call falls back to the unshaped identity link (`mesh_media_fallback_identity`). Read from the code, not measured: test 2 did not print the counters | test 2 most likely rode the identity link, not the media plane |
 | C4 | CC / edge | (no call) | a public room has no room key; edge derives stream keys only from a room epoch key | calls refused in public rooms (`call_room_has_no_key`) |
 | C5 | edge | `CallWire::end_call` | queues Leave and End to the driver, then clears the control links synchronously, so the signed end never leaves: B saw no event for 30 s | worked around: `leave_call`, 500 ms, `end_call` |
 | C6 | edge | `CallWire::call_roster_changed` | updates the roster but does not bring up a link already attributed whose peer was not on the roster | worked around by answering before joining (the caller seats the callee first) |
 | C7 | edge | `PersistStore::room_member` / the mail task | `room_member` is `Unavailable`, so the mailbox never announces a room id; a `RoomBody` routes only because the rooms code announces each voice as an identity recipient | the ring routes (not proven end to end: C2 stops first) |
-| C8 | Verify / CC | (constant) | no ruled info string for a ring seal; the server uses `CEG-call-ring/1` | none |
+| C8 | Verify / CC | (constant) | rev 8: RULED: the ring is sealed as a room wrap (`CEG-room-wrap/2`, empty aad, no `dek`); `CEG-call-ring/1` is deleted | none |
