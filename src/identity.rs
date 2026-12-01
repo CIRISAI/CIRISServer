@@ -1548,8 +1548,13 @@ pub async fn hardware_user_crossing_signer(
     .map_err(|e| anyhow::anyhow!("compose crossing-keyed user LocalSigner: {e}"))
 }
 
-fn edge_signer_from(parts: UserSignerParts) -> crate::gone::edge::identity::LocalSigner {
-    todo!("0.6 rev1: edge_signer_from used a substrate API that is gone ([E0599] no associated function or constant named new found for struct edge::identity::LocalSigner in the current scope: associated function )")
+/// 0.6: edge 47 has no signer type of its own (`ciris_edge::identity::LocalSigner`
+/// is gone; room rows are signed by persist's signer through `rooms::Writer`).
+/// The capsule's edge half is the rev 1 placeholder, carrying nothing; it was
+/// a `todo!` that panicked every owner-signed HTTP write (found in rev 9, the
+/// first rev whose claim reached those routes).
+fn edge_signer_from(_parts: UserSignerParts) -> crate::gone::edge::identity::LocalSigner {
+    crate::gone::edge::identity::LocalSigner
 }
 
 /// The opened halves of a user identity, before either signer type wraps them.

@@ -957,17 +957,16 @@ pub async fn emit_signed_attestation(
 /// The bound is checked HERE, where the node's inbound edges are reachable, by
 /// [`owner_binding_stands`].
 pub async fn is_steward_bound(engine: &Engine, node_key_id: &str) -> Option<String> {
-    // 0.6 (persist v62): the counted owner, read by persist
-    // (`Engine::node_owner_binding`: the owner binding held with both
-    // statements).
-    let owner = match engine.node_owner_binding(node_key_id).await {
-        Ok(b) => b?.owner,
+    // 0.6 (persist 62.0): the counted owner, the kernel's owner reading
+    // (`node_owner`; persist retired `Engine::node_owner_binding`).
+    let owner = match node_owner(engine, node_key_id).await {
+        Ok(b) => b?,
         Err(e) => {
             // Ambiguous / unresolvable single owner ⇒ no `self` boundary. Fail closed.
             tracing::warn!(
                 node = %node_key_id,
                 error = %e,
-                "node_owner_binding: unresolvable single owner — treating node as unowned (fail closed)"
+                "owner reading: unresolvable single owner — treating node as unowned (fail closed)"
             );
             return None;
         }

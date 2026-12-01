@@ -1682,16 +1682,33 @@ impl RoomsHost {
         let (rec_row, _) = match rec_held {
             Some(st) => (RowId::of_statement(&st).ok_or_else(|| store("device key record"))?, st),
             None => {
-                let d = pr::key_record(&KeyRecord {
-                    key: &dkey,
-                    identity_types: &["user"],
-                    asserted_at_ms: now,
-                    valid_until_ms: None,
-                    evidence: None,
-                    room: None,
-                })
+                // The device key's record names the PERSON as issuer and
+                // author (`iss` = person, `sub` = the device key), signed by
+                // the device key: the shape of the kernel's device-add cases
+                // (persons.* `rec.k2`). `ask::produce::key_record` drafts only
+                // a self-issued record (or a room key's), so this is drafted
+                // with persist's own `emit::key_record_payload` + `draft_row`
+                // (asked of persist for 62.1: a `KeyRecord` naming its person).
+                use ciris_persist::federation::edition2::emit as em;
+                let payload = em::key_record_payload(
+                    &dkey,
+                    &["user"],
+                    person.iss(),
+                    now,
+                    em::key_record_end(&["user"], now, None),
+                    None,
+                )
                 .map_err(|e| write_failed("key_record (device key)", e))?;
-                self.sign_put(&dw, &d, "key_record (device key)").await?
+                let d = em::draft_row(
+                    &dw.pen.kid,
+                    person.iss(),
+                    &dw.pen.iss,
+                    "scores",
+                    em::KEY_RECORD_FAMILY,
+                    &payload,
+                )
+                .map_err(|e| write_failed("key_record (device key)", e))?;
+                self.sign_put(&dw, &d, "key_record (device key, issued by the person)").await?
             }
         };
         // `refs.head`: the person's current self-roster head (persist's
@@ -1711,7 +1728,7 @@ impl RoomsHost {
                 (RowId::of_statement(&st).ok_or_else(|| store("person key record"))?.0, Vec::new())
             }
         };
-        let cites = [rec_row.0];
+        let _ = rec_row;
         let d = pr::occurrence(
             &person.pen,
             &Occurrence {
@@ -1727,7 +1744,9 @@ impl RoomsHost {
                 dial_hints: &[],
                 head: &head,
                 further_heads: &further,
-                cites: &cites,
+                // The kernel's device-add cases cite nothing; the device
+                // key's record is held beside the row.
+                cites: &[],
                 room_binding_xwing_pubkey: Some(&bpub),
             },
         )
@@ -1736,6 +1755,17 @@ impl RoomsHost {
         let dv = pr::further_voice(&pst, &dw.pen).map_err(|e| write_failed("identity:occurrence device voice", e))?;
         self.sign_put(&dw, &dv, "identity:occurrence (device's voice)").await?;
         let live = seats::devices_of(dir.as_ref(), &person.iss().to_owned(), false).await;
+        if !live.as_ref().is_ok_and(|d| d.iter().any(|d| d.key == dw.pen.iss)) {
+            let lacks = ciris_persist::ask::admit::lacks(dir.as_ref(), &row).await;
+            let concluded = seats::row_concluded(dir.as_ref(), &row).await;
+            self.note(format!(
+                "device occurrence {} not live on its own node: devices_of {:?}; row_concluded {:?}; lacks {:?}",
+                row_hex(&row),
+                live.as_ref().map(|d| d.iter().map(|d| d.key.clone()).collect::<Vec<_>>()),
+                concluded,
+                lacks.map(|l| l.iter().map(row_hex).collect::<Vec<_>>())
+            ));
+        }
         tracing::info!(
             person = %person.iss(),
             device = %dw.pen.iss,
@@ -1804,8 +1834,9 @@ impl RoomsHost {
             self.admit_carried(st, "the invitee's introduction row").await;
         }
         let dir = self.engine.federation_directory();
-        let mut kems: Vec<Vec<u8>> = match seats::devices_of(dir.as_ref(), &invitee.to_owned(), false).await {
-            Ok(devs) => devs.into_iter().filter_map(|d| d.room_binding_xwing_pubkey).collect(),
+        let read = seats::devices_of(dir.as_ref(), &invitee.to_owned(), false).await;
+        let mut kems: Vec<Vec<u8>> = match &read {
+            Ok(devs) => devs.iter().filter_map(|d| d.room_binding_xwing_pubkey.clone()).collect(),
             Err(e) => {
                 tracing::debug!(error = %e, "rooms: devices_of(invitee) undecided");
                 Vec::new()
@@ -1814,10 +1845,22 @@ impl RoomsHost {
         kems.sort();
         kems.dedup();
         if kems.is_empty() {
+            let seen = match &read {
+                Ok(devs) => format!(
+                    "devices_of answered {} live device(s): {:?}",
+                    devs.len(),
+                    devs.iter().map(|d| (&d.key, d.occurrence_row.map(|r| row_hex(&r)))).collect::<Vec<_>>()
+                ),
+                Err(e) => format!("devices_of answered: {e}"),
+            };
             return Err(Refusal::new(
                 409,
                 "membership.invitee_has_no_binding_key",
-                "no live device occurrence of the invitee held here carries a room_binding_xwing_pubkey",
+                format!(
+                    "no live device occurrence of the invitee held here carries a \
+                     room_binding_xwing_pubkey ({seen}; {} introduction row(s))",
+                    introduction.len()
+                ),
             ));
         }
         let my_kem = match &voice {

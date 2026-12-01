@@ -640,6 +640,11 @@ async fn erase_agent_traces(
             )
                 .into_response()
         }
+        // persist 62.0.0 answers Unsupported (erasure returns after the tag).
+        Err(e) if crate::auth::erasure::is_unsupported(&e) => crate::auth::erasure::erasure_not_in_62(
+            "delete_traces_for_agent_id_hash",
+            &e,
+        ),
         Err(e) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("erasure failed: {e}"),

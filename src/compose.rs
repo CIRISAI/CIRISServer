@@ -969,7 +969,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     let mesh = {
         // The first-run choices (GET/POST /v1/setup/options), kept in the home.
         let setup_choices = crate::setup_options::load(&cfg.home);
-        let owned = match engine.node_owner_binding(&cfg.key_id).await {
+        let owned = match crate::auth::ownership::node_owner(&engine, &cfg.key_id).await {
             Ok(b) => b.is_some(),
             Err(e) => {
                 tracing::warn!(error = %e, "mesh: owner binding read failed; starting as unowned");

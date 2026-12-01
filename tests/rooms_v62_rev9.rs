@@ -96,7 +96,9 @@ async fn held_in(n: &rooms_support::Node, room: &str, dimension: &str) -> usize 
 async fn seat_b(a: &rooms_support::Node, b: &rooms_support::Node, name: &str) -> RoomView {
     let room = a.rooms.found(&a.pen, name, true).await.expect("found");
     let intro = b.rooms.device_rows(&b.pen).await.expect("B's device rows");
-    a.rooms.invite(&room, &a.pen, b.pen.iss(), &intro).await.expect("invite");
+    if let Err(r) = a.rooms.invite(&room, &a.pen, b.pen.iss(), &intro).await {
+        panic!("invite: {r:?}; B's notes: {:?}; A's notes: {:?}", b.rooms.notes(), a.rooms.notes());
+    }
     let got = rooms_support::until(90, || async {
         b.rooms.read_mail(&b.pen).await.ok()?;
         b.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == room.group)
@@ -313,4 +315,35 @@ async fn edge_gap_a_late_joiner_reads_an_earlier_row() {
         held_in(&b, &room.group, "chat:message:v1").await
     );
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
+}
+
+/// CC 3.3.6.1: the person's device occurrence on this node carries its
+/// room-binding key and reads live (`seats::devices_of`) on its own node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_device_occurrence_is_live_on_its_own_node() {
+    let a = rooms_support::node("r9dev", 0x98, None).await;
+    let rows = a.rooms.device_rows(&a.pen).await.expect("device rows");
+    let dir = a.engine.federation_directory();
+    let devs = ciris_persist::ask::seats::devices_of(dir.as_ref(), &a.pen.iss().to_owned(), false).await;
+    println!("{} device rows; devices_of: {devs:?}", rows.len());
+    let hist = ciris_persist::ask::seats::devices_of(dir.as_ref(), &a.pen.iss().to_owned(), true).await;
+    println!("devices_of(history): {hist:?}");
+    let pk = ciris_persist::ask::seats::person_keys(dir.as_ref(), &a.pen.iss().to_owned()).await;
+    println!("person_keys: {pk:?}");
+    for st in &rows {
+        if let Some(id) = ciris_persist::federation::edition2::names::RowId::of_statement(st) {
+            let fam = ciris_persist::federation::edition2::emit::family_of_statement(st).map(|(f, t)| format!("{f}/{t}"));
+            let oc = ciris_persist::ask::seats::occurrence_concluded(dir.as_ref(), &id).await;
+            let rc = ciris_persist::ask::seats::row_concluded(dir.as_ref(), &id).await;
+            let st_ = ciris_persist::federation::edition2::verdict::row_state(dir.as_ref(), &id).await;
+            println!("row {} {fam:?}: row_concluded {rc:?} occurrence_concluded {oc:?} row_state {st_:?}", hex::encode(id.0));
+        }
+    }
+    let devs = devs.unwrap_or_else(|e| panic!("devices_of: {e}; notes: {:?}", a.rooms.notes()));
+    assert!(
+        devs.iter().any(|d| d.room_binding_xwing_pubkey.as_ref().is_some_and(|k| k.len() == 1216)),
+        "a live device carries a 1216-byte room_binding_xwing_pubkey: {devs:?}; notes: {:?}",
+        a.rooms.notes()
+    );
+    let _ = std::fs::remove_dir_all(&a.home);
 }
