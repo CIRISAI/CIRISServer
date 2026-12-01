@@ -484,6 +484,7 @@ pub async fn apply(
         }
         // Already held on any node the owner reached; a conflict is benign.
         let _ = engine.register_federation_key(rec.clone()).await;
+        crate::mesh_runtime::wake_store().await;
     }
     if let Some(p) = bundle
         .roster_proof

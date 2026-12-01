@@ -567,6 +567,7 @@ pub async fn ensure_person_key_record(
         .put_edition2_statement(&statement, None)
         .await
         .map_err(|e| OwnershipError::Persist(format!("the person's key:record: {e}")))?;
+    crate::mesh_runtime::wake_store().await;
     tracing::info!(person = %iref, "the person's key:record is held (self roster founded)");
     Ok((iref, statement))
 }
@@ -677,6 +678,7 @@ pub async fn apply_signed_owner_binding(
         .submit_owner_binding(&statement)
         .await
         .map_err(|e| OwnershipError::Verify(format!("submit_owner_binding: {e}")))?;
+    crate::mesh_runtime::wake_store().await;
     if let ciris_persist::federation::edition2::second_signer_voice::VoiceOutcome::Waiting {
         row_id,
         reason,

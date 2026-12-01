@@ -872,13 +872,17 @@ impl RoomsHost {
         ) {
             self.note(format!("{what}: the door answered {out:?}"));
         }
-        if let Some(m) = self.mesh() {
-            let g = m.handle().await;
-            if let Some(h) = g.as_ref() {
-                h.store_changed();
-            }
-        }
+        self.wake().await;
         RowId::of_statement(st).ok_or_else(|| write_failed(what, "no row id"))
+    }
+
+    /// Wake this node's edge links: a row was written straight to the store
+    /// (rev 10: every local write is followed by this, so a link re-reads
+    /// the feed now, not at its next repeating pass).
+    pub(crate) async fn wake(&self) {
+        if let Some(m) = self.mesh() {
+            m.store_changed().await;
+        }
     }
 
     async fn sign_put(&self, w: &Writer, d: &Draft, what: &str) -> Result<(RowId, Vec<u8>), Refusal> {
@@ -2086,6 +2090,7 @@ impl RoomsHost {
             }
             Err(e) => self.note(format!("{what}: the door refused: {e}")),
         }
+        self.wake().await;
         RowId::of_statement(st)
     }
 
@@ -2525,7 +2530,9 @@ impl RoomsHost {
         }
         .map_err(|e| write_failed("file_row (file:v1)", e))?;
         let (row, _) = self.sign_put(&w, &d, "file_row (file:v1)").await?;
-        match self.engine.put_file_bytes(&row, &blob).await {
+        let kept = self.engine.put_file_bytes(&row, &blob).await;
+        self.wake().await;
+        match kept {
             Ok(PutOutcome::Stored(_) | PutOutcome::AlreadyHeld(_)) => {
                 tracing::info!(room = %room.group, row = %row_hex(&row), size = blob.len(), "rooms: a file's bytes are kept");
                 Ok(row)

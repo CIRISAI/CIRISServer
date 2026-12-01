@@ -122,6 +122,16 @@ pub fn current() -> Option<Arc<MeshRuntime>> {
     CURRENT.read().ok().and_then(|g| g.clone())
 }
 
+/// 0.6 rev 10: tell this process's running mesh that the local store
+/// changed (edge `MeshHandle::store_changed`), so its links read the feed
+/// again now instead of at the next repeating pass. Every row the server
+/// writes straight to the store is followed by this. A no-op with no mesh.
+pub async fn wake_store() {
+    if let Some(m) = current() {
+        m.store_changed().await;
+    }
+}
+
 fn set_current(rt: Option<Arc<MeshRuntime>>) {
     if let Ok(mut g) = CURRENT.write() {
         *g = rt;
@@ -514,6 +524,14 @@ impl MeshRuntime {
     /// the Files plane). `None` inside once the mesh stopped.
     pub async fn handle(&self) -> tokio::sync::OwnedRwLockReadGuard<Option<MeshHandle>> {
         Arc::clone(&self.handle).read_owned().await
+    }
+
+    /// Wake edge's links: the local store changed (a row this server put).
+    pub async fn store_changed(&self) {
+        let g = self.handle().await;
+        if let Some(h) = g.as_ref() {
+            h.store_changed();
+        }
     }
 
     /// The anonymous tier on this node's own deal now: per-layer relay

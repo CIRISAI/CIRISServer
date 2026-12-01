@@ -349,6 +349,7 @@ pub async fn register_attested_federation_key(
     admit_hardware_class(&signed.record, Utc::now())?;
     let key_id = signed.record.key_id.clone();
     engine.register_federation_key(signed).await?;
+    crate::mesh_runtime::wake_store().await;
     // CIRISEdge#858 — a locally registered key bypasses edge's apply choke;
     // release what replication parked on it.
     crate::compose::release_parked_on(&key_id, "local key registration");
