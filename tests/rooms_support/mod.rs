@@ -242,6 +242,7 @@ pub async fn node(name: &'static str, seed: u8, mesh: Option<(SocketAddr, Vec<So
                 announced: true,
                 owned: true,
                 mail_host: Some(Arc::clone(&inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
+                call_ports: None,
             };
             Some(
                 ciris_server::mesh_runtime::MeshRuntime::start(Arc::clone(&engine), start)

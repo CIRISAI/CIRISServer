@@ -90,6 +90,10 @@ pub struct MeshStart {
     /// their answers reach [`crate::rooms`] through it). `None`: edge counts
     /// deliveries and nothing more.
     pub mail_host: Option<Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>>,
+    /// The call wire's ports (0.6 rev 7). `None`: the production ports over
+    /// [`crate::call_wire::CallBook`] and the room-key store; a test may hand
+    /// its own.
+    pub call_ports: Option<crate::call_wire::CallPorts>,
 }
 
 /// A running mesh, its store and its layer.
@@ -100,6 +104,7 @@ pub struct MeshRuntime {
     layer: Arc<RnsLink>,
     key_id: String,
     destination: [u8; 16],
+    book: Arc<crate::call_wire::CallBook>,
 }
 
 static CURRENT: RwLock<Option<Arc<MeshRuntime>>> = RwLock::new(None);
@@ -358,6 +363,30 @@ impl MeshRuntime {
         // verb answers `Unavailable`; the file routes fall back to inline
         // rows for small files and refuse larger ones by name.
         wire.blob = Some(ciris_edge::mesh::wire::blob::BlobWireConfig::default());
+        // Calls (0.6 rev 7): edge 47's call wire. Calls ride the media plane
+        // (`wire.media_plane`, edge's default ON); a shaped-only node refuses
+        // every call by name (`call_refused_shaped_only`).
+        let book = crate::call_wire::CallBook::new();
+        let handle_cell: crate::call_wire::HandleCell = Arc::new(tokio::sync::RwLock::new(None));
+        let voice_keys = Arc::new(crate::call_wire::VoiceKeys {
+            book: Arc::clone(&book),
+            handle: std::sync::OnceLock::new(),
+        });
+        let _ = voice_keys.handle.set(Arc::clone(&handle_cell));
+        let ports = s.call_ports.clone().unwrap_or_else(|| crate::call_wire::CallPorts {
+            members: Arc::new(crate::call_wire::BookMembers {
+                engine: Arc::clone(&engine),
+                book: Arc::clone(&book),
+            }),
+            keys: Arc::clone(&voice_keys) as Arc<dyn ciris_edge::call::keys::CallKeys>,
+        });
+        wire.call = Some(ciris_edge::mesh::wire::call::CallWireConfig {
+            me: me.clone(),
+            keys: ports.keys,
+            members: ports.members,
+            signer: Arc::new(crate::call_wire::EngineBindingSigner(Arc::clone(&engine))),
+            clock: Arc::new(ciris_edge::call::api::SystemClock),
+        });
         match SealedKv::open(&store, s.data_dir.join(ROOM_STATE_FILE)).await {
             Ok(kv) => wire.room_state = Some(Arc::new(kv)),
             Err(e) => tracing::warn!(error = %e, "mesh: sealed room-key store did not open; no rooms wire"),
@@ -413,13 +442,15 @@ impl MeshRuntime {
                     announced = s.announced,
                     "mesh started (edge 47)"
                 );
+                *handle_cell.write().await = Some(handle);
                 let rt = Arc::new(Self {
-                    handle: Arc::new(tokio::sync::RwLock::new(Some(handle))),
+                    handle: handle_cell,
                     store,
                     clock,
                     layer,
                     key_id: s.key_id,
                     destination,
+                    book,
                 });
                 set_current(Some(Arc::clone(&rt)));
                 Ok(Some(rt))
@@ -506,6 +537,12 @@ impl MeshRuntime {
     #[must_use]
     pub fn destination(&self) -> [u8; 16] {
         self.destination
+    }
+
+    /// Who is who in each room's call, as this node knows it (0.6 rev 7).
+    #[must_use]
+    pub fn call_book(&self) -> Arc<crate::call_wire::CallBook> {
+        Arc::clone(&self.book)
     }
 
     /// The node's key id.
