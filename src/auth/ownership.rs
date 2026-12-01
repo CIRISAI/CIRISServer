@@ -689,11 +689,14 @@ pub async fn apply_signed_owner_binding(
         // separated row ids; `reason` `waits_on_rows`). Surface them.
         let lacks: Vec<&str> = detail.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
         tracing::warn!(row = %row_id, reason = %reason, lacks = ?lacks, "owner binding held, not seated");
-        return Err(OwnershipError::Persist(format!(
-            "the owner binding {row_id} is held, not seated ({reason}); it lacks {} row(s): [{}]",
-            lacks.len(),
-            lacks.join(", ")
-        )));
+        return Err(OwnershipError::Held {
+            token: held_token(reason),
+            detail: format!(
+                "the owner binding {row_id} is held, not seated ({reason}); it lacks {} row(s): [{}]",
+                lacks.len(),
+                lacks.join(", ")
+            ),
+        });
     }
     match node_owner(engine, this_node_key_id).await {
         Ok(Some(o)) if o == binding.attesting_key_id => {}
@@ -1380,11 +1383,34 @@ pub enum OwnershipError {
     /// The user's hybrid signature over the owner-binding canonical bytes did
     /// not verify against the supplied pubkeys.
     Verify(String),
+    /// Persist holds the binding and waits (`VoiceOutcome::Waiting`): a
+    /// wait, not a fault. `token` is the flat reason a client shows
+    /// ([`held_token`]).
+    Held {
+        /// `auth.claim.waits_on_key`, `auth.claim.waits_on_rows` or `auth.claim.held`.
+        token: &'static str,
+        /// Persist's reason, row and what it lacks.
+        detail: String,
+    },
+}
+
+/// The flat token for a persist wait reason: `waits_on_key` (a statement
+/// signed earlier than its signer's key record, or by a key not yet proven
+/// of its issuer), `waits_on_rows` (rows it names are not held), else
+/// `auth.claim.held`.
+#[must_use]
+pub fn held_token(reason: &str) -> &'static str {
+    match reason {
+        "waits_on_key" => "auth.claim.waits_on_key",
+        "waits_on_rows" => "auth.claim.waits_on_rows",
+        _ => "auth.claim.held",
+    }
 }
 
 impl std::fmt::Display for OwnershipError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            OwnershipError::Held { token, detail } => write!(f, "{token}: {detail}"),
             OwnershipError::AgencyScopeRefused => write!(
                 f,
                 "refused to emit owner-binding: a node delegation MUST carry only infra:* scopes \

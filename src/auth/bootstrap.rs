@@ -1139,7 +1139,12 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
         Ok(a) => a,
         Err(e) => {
             // Map the substrate error to the right HTTP status.
+            if let super::ownership::OwnershipError::Held { token, detail } = &e {
+                // A wait (persist holds the binding), by its flat token.
+                return super::refusal::refuse(StatusCode::CONFLICT, *token, detail.clone());
+            }
             let code = match e {
+                super::ownership::OwnershipError::Held { .. } => StatusCode::CONFLICT,
                 super::ownership::OwnershipError::AgencyScopeRefused
                 | super::ownership::OwnershipError::Validation(_)
                 | super::ownership::OwnershipError::Canonicalize(_) => StatusCode::BAD_REQUEST,

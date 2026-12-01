@@ -1275,6 +1275,8 @@ async fn upgrade_owner_handler(
                 | ownership::OwnershipError::Validation(_)
                 | ownership::OwnershipError::Canonicalize(_) => StatusCode::BAD_REQUEST,
                 ownership::OwnershipError::Verify(_) => StatusCode::UNAUTHORIZED,
+                // A wait: the message leads with its flat token.
+                ownership::OwnershipError::Held { .. } => StatusCode::CONFLICT,
                 ownership::OwnershipError::Sign(_) | ownership::OwnershipError::Persist(_) => {
                     StatusCode::INTERNAL_SERVER_ERROR
                 }
