@@ -150,10 +150,6 @@ pub fn edge_reason(token: &str) -> &'static str {
         .unwrap_or("add_device.refused")
 }
 
-fn now_ms() -> u64 {
-    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
-}
-
 fn s(v: &str) -> Value {
     Value::Text(v.to_owned())
 }
@@ -818,7 +814,6 @@ impl AddDevice {
                 return self.fail(state, id, t);
             }
             Ok((Status::Busy, _)) => return self.fail("failed", "add_device.owner_busy", String::from("busy")),
-            Ok((other, _)) => return self.fail("failed", "add_device.refused", format!("{other:?}")),
             Err(e) => return self.fail("failed", "add_device.unreachable", format!("{e:?}")),
         };
         self.update(|p| p.state = "seating".into());
