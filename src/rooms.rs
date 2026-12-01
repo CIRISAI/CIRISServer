@@ -96,6 +96,10 @@ pub const CHAT_DIMENSION: &str = "chat:message:v1";
 pub const FILE_DIMENSION: &str = "file:v1";
 /// The key grant dimension of an epoch key.
 pub const KEY_GRANT_DIMENSION: &str = "key_grant:epoch:v1";
+/// A removal of a member (`membership:.stage`, stage `removal`).
+pub const REMOVAL_DIMENSION: &str = "membership:removal:v1";
+/// A member's own resignation (`membership:.stage`, stage `resignation`).
+pub const RESIGNATION_DIMENSION: &str = "membership:resignation:v1";
 /// The one wrap the rooms use (`edition2::room::ROOM_WRAP_ALGORITHM`).
 pub const WRAP_ALGORITHM: &str = "xwing_hpke_aes256_gcm_hkdf_sha256";
 /// The largest file carried in a CHAT message's inner map (`{"t":"file"}`).
@@ -740,6 +744,9 @@ pub struct RoomsHost {
     mail_lock: Arc<tokio::sync::Mutex<()>>,
     /// Whether the admitted-row hook ran its start-up membership step.
     admitted_primed: Arc<std::sync::atomic::AtomicBool>,
+    /// Rooms a key grant was admitted for whose seat lane could not present
+    /// the room yet: retried on the next pass.
+    grants_waiting: Arc<std::sync::Mutex<BTreeSet<String>>>,
 }
 
 impl RoomsHost {
@@ -917,6 +924,7 @@ impl RoomsHost {
             parked_on: Arc::new(Mutex::new(BTreeMap::new())),
             mail_lock: Arc::new(tokio::sync::Mutex::new(())),
             admitted_primed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            grants_waiting: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
         }
     }
 
@@ -2914,26 +2922,118 @@ impl RoomsHost {
     /// by [`Self::admitted_pass`] (persist's statements-since cursor, read by
     /// the mail pass); an edge admission event can call it directly.
     ///
-    /// Persist ba3b1580's `ask::reads::FeedItem` names the row and its class,
-    /// not its family, so the hook acts on any `Membership`-class item
-    /// (`group:roster`, `membership:.stage`, `key_grant:.axis`, consent):
-    /// for every private room this node holds a voice in it installs the held
-    /// epoch grants and closes the room's keys for each concluded removal not
-    /// yet acted on.
+    /// 0.6 rev 15: it filters on each item's FAMILY (persist 62.0.2
+    /// `FeedItem.family`, the row header's family id) and acts per row:
+    /// - a key grant (`key_grant:epoch:v1`'s family) installs the held epoch
+    ///   grants of the room the grant names;
+    /// - a `membership:.stage` row whose dimension is a removal
+    ///   (`membership:removal:v1`) or a resignation
+    ///   (`membership:resignation:v1`) closes the room's keys once that row
+    ///   has concluded (out of `pending_of`, its member off the roster). A
+    ///   resignation concluded on another node closes keys here too (rev 14
+    ///   S1).
+    ///
+    /// Every other item is ignored. The family alone does not tell a removal
+    /// from another stage (every stage is `membership:.stage`), so the row's
+    /// dimension is read from its held statement.
     pub async fn on_admitted(&self, items: &[ciris_persist::ask::reads::FeedItem]) -> Result<(), Refusal> {
-        use ciris_persist::ask::reads::FeedClass;
-        if !items.iter().any(|i| i.class == FeedClass::Membership) {
+        let grant_family = family_of_dimension(KEY_GRANT_DIMENSION);
+        let stage_family = family_of_dimension(REMOVAL_DIMENSION);
+        let mut grant_rooms: BTreeSet<String> = std::mem::take(
+            &mut *self.grants_waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let mut ends: Vec<(RowId, String, String)> = Vec::new();
+        for it in items {
+            let grant = grant_family.as_deref() == Some(it.family.as_str());
+            let stage = stage_family.as_deref() == Some(it.family.as_str());
+            if !grant && !stage {
+                continue;
+            }
+            let Some(st) = first_statement(&self.engine, &it.row).await? else { continue };
+            let Ok(r) = rows::decode_statement(&st) else { continue };
+            if grant {
+                if let Some(g) = text_of(&r.payload, "community") {
+                    grant_rooms.insert(g);
+                }
+            } else if let Some(end) = membership_end(&r) {
+                if !ends.iter().any(|(row, ..)| *row == it.row) {
+                    ends.push((it.row, end.0, end.1));
+                }
+            }
+        }
+        if grant_rooms.is_empty() && ends.is_empty() {
             return Ok(());
         }
-        self.membership_admitted().await
+        let all = self.voices().await?.all().await.map_err(store)?;
+        for v in all {
+            let grants_here = grant_rooms.contains(&v.group);
+            let ends_here: Vec<_> = ends.iter().filter(|(_, g, _)| *g == v.group).cloned().collect();
+            if !grants_here && ends_here.is_empty() {
+                continue;
+            }
+            let room = match self.view(&v.group).await {
+                Ok(Some(room)) => room,
+                _ => {
+                    // The seat lane cannot present the room yet: a grant waits
+                    // for the next pass; a removal is caught by the start-up sweep
+                    // or the next voice on it.
+                    if grants_here {
+                        self.grants_waiting
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(v.group.clone());
+                    }
+                    continue;
+                }
+            };
+            if !room.private {
+                continue;
+            }
+            if grants_here {
+                if let Err(e) = self.install_grants(&room, &v).await {
+                    tracing::debug!(refusal = %e, room = %room.group, "rooms: grants not installed on admission");
+                }
+            }
+            if !ends_here.is_empty() {
+                self.close_ended(&room, &v, &ends_here).await?;
+            }
+        }
+        Ok(())
     }
 
+    /// Close the room's keys for each concluded removal or resignation in
+    /// `ends` not yet acted on: the row is out of `pending_of` and its member
+    /// off the roster, and this node's voice is still seated.
+    async fn close_ended(&self, room: &RoomView, v: &Voice, ends: &[(RowId, String, String)]) -> Result<(), Refusal> {
+        let me = v.writer().await.map_err(store)?.pen.iss;
+        if !room.roster.contains(&me) {
+            return Ok(());
+        }
+        let pending: BTreeSet<RowId> = self
+            .pending_rows(&room.group)
+            .await
+            .map(|l| l.into_iter().map(|p| p.row).collect())
+            .unwrap_or_default();
+        for (row, group, member) in ends {
+            if *group != room.group || pending.contains(row) || room.roster.contains(member) {
+                continue;
+            }
+            if let Err(e) = self.close_for_removal(&room.group, row).await {
+                self.note(format!("{} concluded in {}, the keys did not close: {e}", row_hex(row), room.group));
+            }
+        }
+        Ok(())
+    }
+
+    /// The start-up sweep (the first pass after a start): for every private
+    /// room this node holds a voice in, install the held grants and close the
+    /// keys for every concluded removal or resignation not yet acted on.
     async fn membership_admitted(&self) -> Result<(), Refusal> {
         let all = self.voices().await?.all().await.map_err(store)?;
         if all.is_empty() {
             return Ok(());
         }
-        let removals = self.held_removals().await?;
+        let ends = self.held_ends().await?;
         for v in all {
             // One room the seat lane cannot decide yet (a row it names not
             // held) never stops the others.
@@ -2944,30 +3044,14 @@ impl RoomsHost {
             if let Err(e) = self.install_grants(&room, &v).await {
                 tracing::debug!(refusal = %e, room = %room.group, "rooms: grants not installed on admission");
             }
-            let me = v.writer().await.map_err(store)?.pen.iss;
-            if !room.roster.contains(&me) {
-                continue;
-            }
-            let pending: BTreeSet<RowId> = self
-                .pending_rows(&room.group)
-                .await
-                .map(|l| l.into_iter().map(|p| p.row).collect())
-                .unwrap_or_default();
-            for (row, group, member) in &removals {
-                if *group != room.group || pending.contains(row) || room.roster.contains(member) {
-                    continue;
-                }
-                if let Err(e) = self.close_for_removal(&room.group, row).await {
-                    self.note(format!("removal {} concluded in {}, the keys did not close: {e}", row_hex(row), room.group));
-                }
-            }
+            self.close_ended(&room, &v, &ends).await?;
         }
         Ok(())
     }
 
-    /// Every held `membership:removal:v1` row: (row, room, removed key).
-    async fn held_removals(&self) -> Result<Vec<(RowId, String, String)>, Refusal> {
-        let Some(fam) = family_of_dimension("membership:removal:v1") else {
+    /// Every held removal and resignation row: (row, room, member).
+    async fn held_ends(&self) -> Result<Vec<(RowId, String, String)>, Refusal> {
+        let Some(fam) = family_of_dimension(REMOVAL_DIMENSION) else {
             return Ok(Vec::new());
         };
         let dir = self.engine.federation_directory();
@@ -2975,12 +3059,7 @@ impl RoomsHost {
         for id in rows::rows_by_family(dir.as_ref(), &fam).await.map_err(store)? {
             let Some(st) = first_statement(&self.engine, &id).await? else { continue };
             let Ok(r) = rows::decode_statement(&st) else { continue };
-            // The family is `membership:.stage` for every stage; the
-            // dimension names the removal.
-            if text_of(&r.payload, "dimension").as_deref() != Some("membership:removal:v1") {
-                continue;
-            }
-            if let (Some(g), Some(m)) = (text_of(&r.payload, "group"), text_of(&r.payload, "member")) {
+            if let Some((g, m)) = membership_end(&r) {
                 out.push((id, g, m));
             }
         }
@@ -3908,6 +3987,16 @@ where
         }
     }
     Ok(false)
+}
+
+/// A removal or a resignation row's (room, member): the family is
+/// `membership:.stage` for every stage, so the dimension names it.
+fn membership_end(r: &ciris_persist::federation::edition2::door::AdmittedRow) -> Option<(String, String)> {
+    let dim = text_of(&r.payload, "dimension")?;
+    if dim != REMOVAL_DIMENSION && dim != RESIGNATION_DIMENSION {
+        return None;
+    }
+    Some((text_of(&r.payload, "group")?, text_of(&r.payload, "member")?))
 }
 
 async fn first_statement(engine: &Engine, id: &RowId) -> Result<Option<Vec<u8>>, Refusal> {
