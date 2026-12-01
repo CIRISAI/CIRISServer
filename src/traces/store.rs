@@ -1,5 +1,14 @@
-//! The node's own trace store: in through persist's batch door, out as the
-//! rows an agent signed and their blobs' exact bytes.
+//! The node's own trace store (0.6 rev 15, persist 62.0.2).
+//!
+//! - **Local** (every captured trace): `Engine::keep_trace_local` keeps the
+//!   trace as the agent emitted it, unscrubbed, with no signed row; it never
+//!   crosses to a peer. Read back from its `trace_events` rows
+//!   ([`list_local`], [`read_local`]).
+//! - **Shared** (only a trace re-stamped for federation sharing): persist's
+//!   `seal_trace_row` (scrub at the level, the agent signs) through the batch
+//!   door ([`persist_batch`]; [`super::share`]), read back as the rows an
+//!   agent signed and their blobs' exact bytes ([`list_shared`],
+//!   [`read_shared`]).
 
 use std::sync::Arc;
 
@@ -75,13 +84,14 @@ pub enum Outcome {
     Appended,
     Rejected { raw: String },
     ConsentBlocked { reason: &'static str },
-    SealedAndPersisted { trace_id: String, stored: Stored },
+    /// The sealed trace was kept on this node (the local path).
+    KeptLocal { trace_id: String, kept: Kept },
 }
 
 /// The local path in one call (the Rust twin of the Python `LensClient`):
-/// assemble; on `ACTION_RESULT` seal under the engine's own composite key
-/// (on an agent install, the agent's key), refuse a mock-LLM trace after the
-/// tee, and store through persist's door.
+/// assemble; on `ACTION_RESULT` tee the trace as emitted (0.5's
+/// `local_copy_dir`), refuse a mock-LLM trace after the tee, and keep it
+/// through persist's local door ([`keep_local`]): no scrub, no signed row.
 ///
 /// # Errors
 /// [`SealError`] with persist's token, or [`seal::REFUSAL_MOCK_LLM`].
@@ -91,34 +101,15 @@ pub async fn capture_and_store(
     tee_dir: Option<&std::path::Path>,
     ev: InboundEvent,
 ) -> Result<Outcome, SealError> {
-    let (trace_id, trace, level, consent) = match capture.prepare(ev) {
+    let (trace_id, trace) = match capture.prepare(ev) {
         Prepared::Opened => return Ok(Outcome::Opened),
         Prepared::Appended => return Ok(Outcome::Appended),
         Prepared::Rejected { raw } => return Ok(Outcome::Rejected { raw }),
         Prepared::ConsentBlocked { reason } => return Ok(Outcome::ConsentBlocked { reason }),
-        Prepared::Ready {
-            trace_id,
-            trace,
-            level,
-            consent_timestamp,
-        } => (trace_id, trace, level, consent_timestamp),
+        Prepared::Ready { trace_id, trace, .. } => (trace_id, trace),
     };
-    let signer = engine
-        .composite_signer("ciris_server.traces")
-        .map_err(|e| SealError {
-            kind: e.kind().to_owned(),
-            detail: e.to_string(),
-        })?;
-    let sealed = seal::seal(signer, &trace, level).await?;
-    let batch = seal::batch_bytes(
-        &sealed,
-        level,
-        &consent,
-        &capture.config.trace_schema_version,
-        &chrono::Utc::now().to_rfc3339(),
-    );
     if let Some(dir) = tee_dir {
-        seal::tee(dir, &capture.next_tee_name(), &batch);
+        seal::tee(dir, &capture.next_tee_name(), &serde_json::to_vec(&trace).unwrap_or_default());
     }
     if seal::has_mock_llm_call(&trace) {
         return Err(SealError {
@@ -126,8 +117,8 @@ pub async fn capture_and_store(
             detail: format!("trace {trace_id} carries a mock-LLM call: not stored (CIRISAgent#1244)"),
         });
     }
-    let stored = persist_batch(engine, &batch).await?;
-    Ok(Outcome::SealedAndPersisted { trace_id, stored })
+    let kept = keep_local(engine, &trace).await?;
+    Ok(Outcome::KeptLocal { trace_id, kept })
 }
 
 /// A store read failure.
@@ -170,7 +161,7 @@ fn row_of(statement: &[u8]) -> Option<TraceRow> {
 ///
 /// # Errors
 /// The directory read.
-pub async fn list_traces(engine: &Engine, agent: &str) -> Result<Vec<TraceRow>, ReadError> {
+pub async fn list_shared(engine: &Engine, agent: &str) -> Result<Vec<TraceRow>, ReadError> {
     let held = engine
         .federation_directory()
         .edition2_statements_about(TRACE_FAMILY_ID, agent)
@@ -207,12 +198,12 @@ pub async fn blob_bytes(engine: &Engine, sha256: &[u8; 32]) -> Result<Option<Vec
 ///
 /// # Errors
 /// The reads.
-pub async fn read_trace(
+pub async fn read_shared(
     engine: &Engine,
     agent: &str,
     trace_id: &str,
 ) -> Result<Option<(TraceRow, Option<Vec<u8>>)>, ReadError> {
-    let Some(row) = list_traces(engine, agent)
+    let Some(row) = list_shared(engine, agent)
         .await?
         .into_iter()
         .find(|r| r.trace_id == trace_id)
@@ -225,4 +216,163 @@ pub async fn read_trace(
         .ok_or_else(|| ReadError(format!("row names a malformed digest {}", row.blob_sha256)))?;
     let bytes = blob_bytes(engine, &digest).await?;
     Ok(Some((row, bytes)))
+}
+
+// ─── the LOCAL path (persist 62.0.2 `keep_trace_local`) ─────────────────────
+
+/// What persist's local door kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kept {
+    /// `trace_events` rows newly stored (a replay stores none).
+    pub events: usize,
+    /// `trace_llm_calls` rows newly stored.
+    pub llm_calls: usize,
+}
+
+/// **Keep this node's own trace, as the agent emitted it**
+/// (`Engine::keep_trace_local`, Eric's ruling: "scrub only should happen for
+/// traces re-stamped to federation level for sharing"): no scrub, no NER, no
+/// signed row, never crosses to a peer. A replay stores nothing. Only a
+/// `federation`-scope trace is kept: any other scope is refused
+/// `trace_local_scope_unsupported` (the flat token is the refusal's kind).
+///
+/// # Errors
+/// persist's refusal by token (`trace_local_scope_unsupported`, a schema
+/// kind for a trace that does not parse or meet its declared format, the
+/// store's).
+pub async fn keep_local(engine: &Engine, trace: &Value) -> Result<Kept, SealError> {
+    let k = engine.keep_trace_local(trace).await?;
+    Ok(Kept {
+        events: k.events,
+        llm_calls: k.llm_calls,
+    })
+}
+
+/// One trace kept on this node, read back from its `trace_events` rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalTrace {
+    pub trace_id: String,
+    pub thought_id: String,
+    pub task_id: Option<String>,
+    pub agent_id_hash: String,
+    pub trace_level: String,
+    pub trace_schema_version: String,
+    /// `{event_type, attempt_index, timestamp, data}` per component, in the
+    /// order the trace carried them; `data` is the component's `data` as
+    /// stored (persist keeps it verbatim on the local path).
+    pub components: Vec<Value>,
+    /// The newest component timestamp (RFC 3339).
+    pub completed_at: String,
+}
+
+impl LocalTrace {
+    #[must_use]
+    pub fn summary_json(&self) -> Value {
+        json!({
+            "trace_id": self.trace_id,
+            "thought_id": self.thought_id,
+            "task_id": self.task_id,
+            "agent_id_hash": self.agent_id_hash,
+            "trace_level": self.trace_level,
+            "trace_schema_version": self.trace_schema_version,
+            "component_count": self.components.len(),
+            "completed_at": self.completed_at,
+        })
+    }
+
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let mut v = self.summary_json();
+        v["components"] = Value::Array(self.components.clone());
+        v
+    }
+}
+
+/// Every `trace_events` row this node keeps (optionally of one
+/// `agent_id_hash`), in store order.
+async fn event_rows(engine: &Engine, agent_id_hash: Option<&str>) -> Result<Vec<Value>, ReadError> {
+    use ciris_persist::engine::BackendDispatch;
+    use ciris_persist::store::Backend as _;
+    const PAGE: i64 = 500;
+    let mut after = 0i64;
+    let mut out = Vec::new();
+    loop {
+        let page = match engine.backend() {
+            #[cfg(target_os = "linux")]
+            BackendDispatch::Postgres(b) => b.fetch_trace_events_page(after, PAGE, agent_id_hash).await,
+            BackendDispatch::Sqlite(b) => b.fetch_trace_events_page(after, PAGE, agent_id_hash).await,
+        }
+        .map_err(|e| ReadError(format!("trace events read: {e}")))?;
+        let n = page.len();
+        for (id, row) in page {
+            after = after.max(id);
+            out.push(serde_json::to_value(&row).map_err(|e| ReadError(format!("trace event row: {e}")))?);
+        }
+        if n < usize::try_from(PAGE).unwrap_or(500) {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn text(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+
+/// The event rows grouped into traces, in first-seen order.
+fn group(rows: Vec<Value>) -> Vec<LocalTrace> {
+    let mut out: Vec<LocalTrace> = Vec::new();
+    for r in rows {
+        let id = text(&r, "trace_id");
+        let ts = text(&r, "ts");
+        let component = json!({
+            "event_type": r.get("event_type").cloned().unwrap_or(Value::Null),
+            "attempt_index": r.get("attempt_index").cloned().unwrap_or(Value::Null),
+            "timestamp": ts,
+            "data": r.get("payload").cloned().unwrap_or(Value::Null),
+        });
+        if let Some(t) = out.iter_mut().find(|t| t.trace_id == id) {
+            if ts > t.completed_at {
+                t.completed_at.clone_from(&ts);
+            }
+            t.components.push(component);
+            continue;
+        }
+        out.push(LocalTrace {
+            trace_id: id,
+            thought_id: text(&r, "thought_id"),
+            task_id: r.get("task_id").and_then(Value::as_str).map(str::to_owned),
+            agent_id_hash: text(&r, "agent_id_hash"),
+            trace_level: r
+                .get("trace_level")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            trace_schema_version: text(&r, "schema_version"),
+            components: vec![component],
+            completed_at: ts,
+        });
+    }
+    out
+}
+
+/// Every trace kept on this node (of one `agent_id_hash`, when given),
+/// newest first.
+///
+/// # Errors
+/// The store read.
+pub async fn list_local(engine: &Engine, agent_id_hash: Option<&str>) -> Result<Vec<LocalTrace>, ReadError> {
+    let mut traces = group(event_rows(engine, agent_id_hash).await?);
+    traces.sort_by(|a, b| b.completed_at.cmp(&a.completed_at).then(a.trace_id.cmp(&b.trace_id)));
+    Ok(traces)
+}
+
+/// One trace kept on this node, by `trace_id`.
+///
+/// # Errors
+/// The store read.
+pub async fn read_local(engine: &Engine, trace_id: &str) -> Result<Option<LocalTrace>, ReadError> {
+    Ok(group(event_rows(engine, None).await?)
+        .into_iter()
+        .find(|t| t.trace_id == trace_id))
 }

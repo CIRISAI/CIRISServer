@@ -3,11 +3,15 @@
 //! `accord_metrics` builds it with `from ciris_server import LensClient` and
 //! calls `capture_event` / `orphan_sweep`), and the owner-side reads.
 //!
-//! Sealing signs with the open Engine's composite key (on an agent install,
-//! the agent's). The STORE step goes through the `engine=` object the caller
-//! passes, when it passes one, by its Python `receive_and_persist` (so the
-//! agent's `MockLocalOnlyEngine` wrapper keeps mock traces out of the store
-//! exactly as in 0.5); with no `engine=`, through the open Engine directly.
+//! 0.6 rev 15 (persist 62.0.2): a captured trace is KEPT LOCALLY
+//! (`keep_trace_local`: unscrubbed, no signed row, never crosses). The store
+//! step is the open Engine's local door, unless the caller passes an
+//! `engine=` object that is not persist's `Engine` (a wrapper such as the
+//! agent's `MockLocalOnlyEngine`): then the wrapper decides, through its own
+//! `keep_trace_local(trace_json)` when it has one; a wrapper without one
+//! stores nothing (as `MockLocalOnlyEngine.receive_and_persist` stored nothing
+//! in 0.5). Sharing (scrub + the agent's signature) is
+//! `seal_trace_for_sharing`, which nothing calls automatically.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -136,9 +140,12 @@ impl PyLensClient {
     /// Feed one component event. Returns `{"outcome": "opened" | "appended"
     /// | "rejected" (+ "raw") | "consent_blocked" (+ "reason") |
     /// "sealed_and_persisted" (+ "trace_id", "trace_events_inserted",
-    /// "signatures_verified")}`. A seal or store refusal raises
-    /// `RuntimeError("capture_event: <token>: <detail>")`; a mock-LLM trace
-    /// raises with `trace_mock_llm_refused` after the tee.
+    /// "trace_llm_calls_inserted", "signatures_verified" (0: the local path
+    /// signs nothing), "path": "local" | "host" | "host_declined")}`. The
+    /// outcome keeps its 0.5 name; the trace was kept locally. A store
+    /// refusal raises `RuntimeError("capture_event: <token>: <detail>")`; a
+    /// mock-LLM trace raises with `trace_mock_llm_refused` after the tee
+    /// (which holds the trace as emitted).
     fn capture_event<'py>(
         &self,
         py: Python<'py>,
@@ -172,23 +179,8 @@ impl PyLensClient {
                 consent_timestamp,
             } => (trace_id, trace, level, consent_timestamp),
         };
-        let eng = engine()?;
-        let to_seal = trace.clone();
-        let sealed = block(py, async move {
-            let signer = eng
-                .composite_signer("ciris_server.LensClient")
-                .map_err(|e| PyRuntimeError::new_err(format!("capture_event: {}: {e}", e.kind())))?;
-            seal::seal(signer, &to_seal, level).await.map_err(|e| seal_err(&e))
-        })?;
-        let batch = seal::batch_bytes(
-            &sealed,
-            level,
-            &consent,
-            &self.capture.config.trace_schema_version,
-            &chrono::Utc::now().to_rfc3339(),
-        );
         if let Some(dir) = &self.tee {
-            seal::tee(dir, &self.capture.next_tee_name(), &batch);
+            seal::tee(dir, &self.capture.next_tee_name(), &serde_json::to_vec(&trace).unwrap_or_default());
         }
         if seal::has_mock_llm_call(&trace) {
             return Err(PyRuntimeError::new_err(format!(
@@ -196,31 +188,42 @@ impl PyLensClient {
                 seal::REFUSAL_MOCK_LLM
             )));
         }
-        let (inserted, verified) = match &self.host_engine {
+        let _ = (level, consent);
+        let wrapper = match &self.host_engine {
             Some(host) => {
-                let summary = host
-                    .bind(py)
-                    .call_method1("receive_and_persist", (PyBytes::new(py, &batch),))
-                    .map_err(|e| PyRuntimeError::new_err(format!("capture_event: engine.receive_and_persist: {e}")))?;
-                let d = summary.cast::<PyDict>()?;
-                let n = |k: &str| -> PyResult<usize> {
-                    d.get_item(k)?
-                        .map_or(Ok(0), |v| v.extract::<usize>())
-                };
-                (n("trace_events_inserted")?, n("signatures_verified")?)
+                let persist_engine = py.import("ciris_server")?.getattr("Engine")?;
+                if host.bind(py).is_instance(&persist_engine)? { None } else { Some(host) }
+            }
+            None => None,
+        };
+        let (inserted, llm_calls, path) = match wrapper {
+            Some(host) => {
+                let h = host.bind(py);
+                if h.hasattr("keep_trace_local")? {
+                    let got = h
+                        .call_method1("keep_trace_local", (trace.to_string(),))
+                        .map_err(|e| PyRuntimeError::new_err(format!("capture_event: engine.keep_trace_local: {e}")))?;
+                    let d = got.cast::<PyDict>()?;
+                    let n = |k: &str| -> PyResult<usize> { d.get_item(k)?.map_or(Ok(0), |v| v.extract::<usize>()) };
+                    (n("events")?, n("llm_calls")?, "host")
+                } else {
+                    (0, 0, "host_declined")
+                }
             }
             None => {
                 let eng = engine()?;
-                let stored = block(py, async move {
-                    super::store::persist_batch(&eng, &batch).await.map_err(|e| seal_err(&e))
+                let kept = block(py, async move {
+                    super::store::keep_local(&eng, &trace).await.map_err(|e| seal_err(&e))
                 })?;
-                (stored.trace_events_inserted, stored.signatures_verified)
+                (kept.events, kept.llm_calls, "local")
             }
         };
         out.set_item("outcome", "sealed_and_persisted")?;
         out.set_item("trace_id", trace_id)?;
         out.set_item("trace_events_inserted", inserted)?;
-        out.set_item("signatures_verified", verified)?;
+        out.set_item("trace_llm_calls_inserted", llm_calls)?;
+        out.set_item("signatures_verified", 0)?;
+        out.set_item("path", path)?;
         Ok(out)
     }
 
@@ -266,59 +269,107 @@ fn inbound(py: Python<'_>, d: &Bound<'_, PyDict>) -> PyResult<InboundEvent> {
     })
 }
 
-async fn agent_or_self(eng: &ciris_persist::Engine, agent: Option<String>) -> PyResult<String> {
-    match agent.filter(|a| !a.trim().is_empty()) {
-        Some(a) => Ok(a),
-        None => eng
-            .local_derived_key_id()
-            .await
-            .map_err(|e| PyRuntimeError::new_err(format!("traces: this engine's identity: {e}"))),
-    }
-}
-
-/// `list_traces(agent=None) -> [dict]` — the trace rows `agent` signed on
-/// this store (default: the open Engine's own identity), newest first:
-/// `trace_id`, `agent`, `asserted_at_ms`, `blob_sha256`, `byte_len`,
-/// `component_count`, `cohort_scope`.
+/// `list_traces(agent_id_hash=None) -> [dict]` — every trace kept on this
+/// node (of one agent, when given), newest first: `trace_id`, `thought_id`,
+/// `task_id`, `agent_id_hash`, `trace_level`, `trace_schema_version`,
+/// `component_count`, `completed_at`.
 #[pyfunction]
-#[pyo3(signature = (agent=None))]
-fn list_traces(py: Python<'_>, agent: Option<String>) -> PyResult<Bound<'_, PyAny>> {
+#[pyo3(signature = (agent_id_hash=None))]
+fn list_traces(py: Python<'_>, agent_id_hash: Option<String>) -> PyResult<Bound<'_, PyAny>> {
     let eng = engine()?;
-    let rows = block(py, async move {
-        let agent = agent_or_self(&eng, agent).await?;
-        super::store::list_traces(&eng, &agent)
+    let traces = block(py, async move {
+        super::store::list_local(&eng, agent_id_hash.as_deref().filter(|a| !a.trim().is_empty()))
             .await
             .map_err(|e| PyRuntimeError::new_err(e.0))
     })?;
-    to_py(py, &Value::Array(rows.iter().map(super::store::TraceRow::to_json).collect()))
+    to_py(py, &Value::Array(traces.iter().map(super::store::LocalTrace::summary_json).collect()))
 }
 
-/// `read_trace(trace_id, agent=None) -> dict | None` — the row plus
-/// `trace_blob` (the blob's bytes exactly as stored, or `None` when the blob
-/// is not held) and `trace` (their parse).
+/// `read_trace(trace_id) -> dict | None` — one trace kept on this node: the
+/// summary plus `components` (`event_type`, `attempt_index`, `timestamp`,
+/// `data` as kept: the agent's own text, unscrubbed).
 #[pyfunction]
-#[pyo3(signature = (trace_id, agent=None))]
-fn read_trace<'py>(py: Python<'py>, trace_id: String, agent: Option<String>) -> PyResult<Option<Bound<'py, PyAny>>> {
+fn read_trace(py: Python<'_>, trace_id: String) -> PyResult<Option<Bound<'_, PyAny>>> {
     let eng = engine()?;
     let got = block(py, async move {
-        let agent = agent_or_self(&eng, agent).await?;
-        super::store::read_trace(&eng, &agent, &trace_id)
+        super::store::read_local(&eng, &trace_id)
             .await
             .map_err(|e| PyRuntimeError::new_err(e.0))
     })?;
-    let Some((row, blob)) = got else {
-        return Ok(None);
-    };
-    let d = to_py(py, &row.to_json())?;
-    let trace = blob
-        .as_deref()
-        .and_then(|b| serde_json::from_slice::<Value>(b).ok());
-    d.set_item("trace_blob", blob.as_deref().map(|b| bytes(py, b)))?;
-    d.set_item("trace", match &trace {
-        Some(t) => Some(to_py(py, t)?),
-        None => None,
+    got.map(|t| to_py(py, &t.to_json())).transpose()
+}
+
+/// `keep_trace_local(trace) -> {"events": int, "llm_calls": int}` — persist's
+/// local door for a whole trace (a `CompleteTrace` dict or JSON string), as
+/// emitted: no scrub, no signed row; a replay keeps 0. A scope other than
+/// `federation` raises `ValueError("trace_local_scope_unsupported: ...")`;
+/// any other refusal `RuntimeError("<token>: ...")`. The mock-LLM guard is
+/// `LensClient`'s capture step, as in 0.5; this door keeps what it is given.
+#[pyfunction]
+fn keep_trace_local<'py>(py: Python<'py>, trace: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let t = to_json(py, trace, "trace")?;
+    let eng = engine()?;
+    let kept = block(py, async move {
+        super::store::keep_local(&eng, &t).await.map_err(|e| {
+            if e.kind == ciris_persist::ingest::TRACE_LOCAL_SCOPE_UNSUPPORTED {
+                PyValueError::new_err(e.to_string())
+            } else {
+                PyRuntimeError::new_err(e.to_string())
+            }
+        })
     })?;
-    Ok(Some(d))
+    to_py(py, &serde_json::json!({"events": kept.events, "llm_calls": kept.llm_calls}))
+}
+
+/// `seal_trace_for_sharing(trace) -> {"statement": bytes, "trace_blob": bytes}`
+/// — the SHARE path's seal, for a trace re-stamped to federation level for
+/// sharing: persist's `seal_trace_row` scrubs it at its `trace_level` and the
+/// open Engine's key (the agent's) signs the `trace:complete:v1` row. Nothing
+/// is stored; no 0.6 code calls it on its own.
+#[pyfunction]
+fn seal_trace_for_sharing<'py>(py: Python<'py>, trace: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let t = to_json(py, trace, "trace")?;
+    let eng = engine()?;
+    let sealed = block(py, async move {
+        let signer = eng
+            .composite_signer("ciris_server.seal_trace_for_sharing")
+            .map_err(|e| PyRuntimeError::new_err(format!("{}: {e}", e.kind())))?;
+        super::share::seal_for_sharing(signer, &t)
+            .await
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    })?;
+    let d = PyDict::new(py);
+    d.set_item("statement", bytes(py, &sealed.statement))?;
+    d.set_item("trace_blob", bytes(py, &sealed.trace_blob))?;
+    Ok(d.into_any())
+}
+
+/// `amendment_profile(agent_key_id=None) -> dict` — the kernel's profile of
+/// an agent's identity amendments (kernel 0.6.2 `amendment::profile`) over
+/// the rows this node holds: `{"state", "undecided_on", "chain", "digests",
+/// "profile_sha256", "rows"}` (`crate::amendment_profile`). `agent_key_id` is
+/// the agent's identity reference; the default is the open Engine's own.
+#[pyfunction]
+#[pyo3(signature = (agent_key_id=None))]
+fn amendment_profile(py: Python<'_>, agent_key_id: Option<String>) -> PyResult<Bound<'_, PyAny>> {
+    let eng = engine()?;
+    let v = block(py, async move {
+        let agent = match agent_key_id.filter(|a| !a.trim().is_empty()) {
+            Some(a) if ciris_verify_core::edition2::identity_ref_thumbprint(&a).is_none() => {
+                return Err(PyValueError::new_err(format!(
+                    "agent_key_id {a:?} is not an identity reference (urn:ietf:params:oauth:ckt:sha-256:...)"
+                )))
+            }
+            Some(a) => a,
+            None => crate::agent_deferral::own_identity(&eng)
+                .await
+                .map_err(|e| PyRuntimeError::new_err(format!("amendment_profile: {e}")))?,
+        };
+        crate::amendment_profile::amendment_profile(&eng, &agent)
+            .await
+            .map_err(|e| PyRuntimeError::new_err(format!("amendment_profile: {e}")))
+    })?;
+    to_py(py, &v)
 }
 
 /// `trace_capabilities() -> dict` — the stamp, the labels and trace formats
@@ -374,6 +425,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLensClient>()?;
     m.add_function(wrap_pyfunction!(list_traces, m)?)?;
     m.add_function(wrap_pyfunction!(read_trace, m)?)?;
+    m.add_function(wrap_pyfunction!(keep_trace_local, m)?)?;
+    m.add_function(wrap_pyfunction!(seal_trace_for_sharing, m)?)?;
+    m.add_function(wrap_pyfunction!(amendment_profile, m)?)?;
     m.add_function(wrap_pyfunction!(trace_capabilities, m)?)?;
     m.add_function(wrap_pyfunction!(verify_trace_v3, m)?)?;
     m.add_function(wrap_pyfunction!(import_traces, m)?)?;

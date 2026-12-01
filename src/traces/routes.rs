@@ -2,11 +2,15 @@
 //! the same gate as the drive: a bearer that resolves, not delegated, the
 //! owner's role, on a node with an owner binding).
 //!
-//! - `GET /v1/traces[?agent=<identity-ref>]` — the trace rows that agent
-//!   signed, newest first. With no `agent`, this engine's own identity (on an
-//!   agent install, the agent).
-//! - `GET /v1/traces/{trace_id}[?agent=...]` — one row, its blob's bytes as
-//!   stored (`trace_blob_base64`) and their parse (`trace`).
+//! 0.6 rev 15: the traces read are the ones KEPT LOCALLY (persist 62.0.2
+//! `keep_trace_local`, unscrubbed, no signed row).
+//!
+//! - `GET /v1/traces[?agent_id_hash=<hash>]` — every trace kept here (of one
+//!   agent, when given), newest first: `trace_id`, `thought_id`, `task_id`,
+//!   `agent_id_hash`, `trace_level`, `trace_schema_version`,
+//!   `component_count`, `completed_at`.
+//! - `GET /v1/traces/{trace_id}` — one trace with its `components`
+//!   (`event_type`, `attempt_index`, `timestamp`, `data` as kept).
 
 use std::sync::Arc;
 
@@ -15,14 +19,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use base64::Engine as _;
 use ciris_persist::Engine;
 use serde::Deserialize;
 use serde_json::json;
 
 #[derive(Debug, Deserialize)]
 pub struct AgentQuery {
-    pub agent: Option<String>,
+    pub agent_id_hash: Option<String>,
 }
 
 fn refuse(status: StatusCode, error: &str, detail: impl Into<String>) -> Response {
@@ -46,15 +49,6 @@ async fn gate(engine: &Engine, headers: &HeaderMap) -> Result<(), Response> {
     }
 }
 
-async fn agent_of(engine: &Engine, q: AgentQuery) -> Result<String, Response> {
-    match q.agent.filter(|a| !a.trim().is_empty()) {
-        Some(a) => Ok(a),
-        None => engine.local_derived_key_id().await.map_err(|e| {
-            refuse(StatusCode::INTERNAL_SERVER_ERROR, "traces.no_identity", e.to_string())
-        }),
-    }
-}
-
 async fn list(
     State(engine): State<Arc<Engine>>,
     headers: HeaderMap,
@@ -63,14 +57,11 @@ async fn list(
     if let Err(r) = gate(&engine, &headers).await {
         return r;
     }
-    let agent = match agent_of(&engine, q).await {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    match super::store::list_traces(&engine, &agent).await {
-        Ok(rows) => Json(json!({
-            "agent": agent,
-            "traces": rows.iter().map(super::store::TraceRow::to_json).collect::<Vec<_>>(),
+    let agent = q.agent_id_hash.filter(|a| !a.trim().is_empty());
+    match super::store::list_local(&engine, agent.as_deref()).await {
+        Ok(traces) => Json(json!({
+            "agent_id_hash": agent,
+            "traces": traces.iter().map(super::store::LocalTrace::summary_json).collect::<Vec<_>>(),
         }))
         .into_response(),
         Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "traces.read_failed", e.0),
@@ -81,29 +72,13 @@ async fn one(
     State(engine): State<Arc<Engine>>,
     headers: HeaderMap,
     Path(trace_id): Path<String>,
-    Query(q): Query<AgentQuery>,
 ) -> Response {
     if let Err(r) = gate(&engine, &headers).await {
         return r;
     }
-    let agent = match agent_of(&engine, q).await {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    match super::store::read_trace(&engine, &agent, &trace_id).await {
+    match super::store::read_local(&engine, &trace_id).await {
         Ok(None) => refuse(StatusCode::NOT_FOUND, "traces.not_held", trace_id),
-        Ok(Some((row, bytes))) => {
-            let trace = bytes
-                .as_deref()
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
-            Json(json!({
-                "row": row.to_json(),
-                "blob_held": bytes.is_some(),
-                "trace_blob_base64": bytes.as_deref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
-                "trace": trace,
-            }))
-            .into_response()
-        }
+        Ok(Some(t)) => Json(json!({"trace": t.to_json()})).into_response(),
         Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "traces.read_failed", e.0),
     }
 }

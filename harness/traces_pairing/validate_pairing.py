@@ -1,4 +1,4 @@
-"""Validate a sealed batch (lens-batch-*.json) against trace_format_v3_2_0.json.
+"""Validate a sealed batch (a share-path lens batch) against trace_format_v3_2_0.json.
 python -I validate_pairing.py <batch.json> <schema.json>"""
 import base64, hashlib, json, sys
 import jsonschema

@@ -1,27 +1,27 @@
 //! 0.6 — **the agent's reasoning traces, on the node's own store**
-//! (FSD/SERVER_0_6_TRACES_LOCAL.md).
+//! (FSD/SERVER_0_6_TRACES_LOCAL.md; rev 15: FSD/SERVER_0_6_REV15_CHECKPOINT_47_0_0.md).
 //!
 //! 0.5 carried this path in the in-tree `ciris-lens-core` crate (capture →
 //! seal → bound-hybrid sign → `receive_and_persist`). 0.6 deleted the crate;
 //! this module restores the part an agent needs on its own node, on persist
-//! v62's trace door:
+//! 62.0.2's two trace doors:
 //!
 //! 1. [`capture`] — the partial-trace assembler (lens-core `capture/partial.rs`
 //!    and `capture/event.rs`, trimmed): component events keyed by
 //!    `thought_id`, a per-`(thought, event)` `attempt_index` carried inside
-//!    `data`, sealed when `ACTION_RESULT` lands. The config-fallback consent
-//!    gate (no consent timestamp → `consent_blocked`).
-//! 2. [`seal`] — the trace JSON stamped with [`trace_schema_version`], then
-//!    persist's own producer, `ciris_persist::ingest::seal_trace_row`: scrub at
-//!    the trace's level with persist's scrubber, JCS of the scrubbed trace (the
-//!    blob), and the `trace:complete:v1` row over that blob, signed once by the
-//!    given composite key. The key must be the AGENT's: persist's door refuses
-//!    any other signer kind (`trace_signer_not_agent`), and the agent never
-//!    signs as the node.
-//! 3. [`store`] — the row and its blob through persist's batch door
-//!    (`Engine::receive_and_persist`, the `statement` + `trace_blob` event),
-//!    and the local reads: the trace rows an agent signed, and a trace's blob
-//!    bytes exactly as stored.
+//!    `data`, sealed when `ACTION_RESULT` lands, stamped with
+//!    [`trace_schema_version`]. The config-fallback consent gate (no consent
+//!    timestamp → `consent_blocked`).
+//! 2. [`store`] — **the local path, every trace**: `Engine::keep_trace_local`
+//!    keeps the trace as the agent emitted it (no scrub, no named-entity
+//!    requirement, no signed row; it never crosses to a peer), and the local
+//!    reads over its `trace_events` rows. Federation scope only; any other is
+//!    refused `trace_local_scope_unsupported`.
+//! 3. [`share`] / [`seal`] — **the share path, only for a trace re-stamped to
+//!    federation level for sharing**: persist's `seal_trace_row` (scrub at the
+//!    level, JCS blob, the `trace:complete:v1` row signed by the AGENT's key;
+//!    persist's door refuses any other signer kind, `trace_signer_not_agent`)
+//!    through the batch door. 0.6 has no share trigger: nothing calls it.
 //! 4. [`legacy`] — a pure verifier for the 0.5 form (`trace_schema_version`
 //!    3.0.0 / 3.1.x with a bound-hybrid signature on the trace), which persist
 //!    v62's door no longer admits (`earlier_form_object`).
@@ -30,13 +30,13 @@
 //! two substrate touches: `attempt_index` injected, and lens-core's
 //! `strip_empty` (null / "" / [] / {} members dropped). The server adds no
 //! other member and filters none by level (the per-level egress rule is the
-//! agent's). Beyond that, only persist's scrubber changes a trace on its way to
-//! the store.
+//! agent's). Only the share path's scrub changes a trace's text.
 
 pub mod capture;
 pub mod legacy;
 pub mod routes;
 pub mod seal;
+pub mod share;
 pub mod store;
 
 #[cfg(feature = "python")]
@@ -81,5 +81,7 @@ pub fn capabilities() -> serde_json::Value {
         "vendored_trace_formats": ciris_persist::schema::trace_format::VENDORED_TRACE_FORMATS,
         "levels": ["generic", "detailed", "full_traces"],
         "carries_data_verbatim": true,
+        "local_path": "keep_trace_local (unscrubbed, no signed row, federation scope only)",
+        "share_path": "seal_trace_row + the batch door (scrubbed at the level; no automatic caller in 0.6)",
     })
 }

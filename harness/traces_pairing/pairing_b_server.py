@@ -1,12 +1,14 @@
-"""Pairing, process B (the server side): the agent-built components (process A) into
-server 0.6's LensClient (feat/0.6-traces), with a no-op store host object (the agent's
-MockLocalOnlyEngine contract: receive_and_persist returns zero counts) and the local tee.
-usage: python -I pairing_b_server.py <components.json> <home> <tee_dir> [stamp]"""
-import json, os, sys
+"""Pairing, process B (the server side, rev 15 / persist 62.0.2): the agent-built components (process A) into
+server 0.6's LensClient with the agent's MockLocalOnlyEngine wrapper and the local tee (the tee holds the trace as
+emitted; the mock trace is refused after it), then:
+  - the SHARE path: seal_trace_for_sharing(trace) at the trace's level (detailed), written as a lens batch for
+    validate_pairing.py;
+  - the LOCAL path: keep_trace_local(trace) on a scratch store and read_trace back, compared with the emitted trace.
+usage: python -I pairing_b_server.py <components.json> <home> <tee_dir> <share_batch_out.json>"""
+import base64, json, os, sys
 import ciris_server as cs
 
-comp_path, home, tee = sys.argv[1:4]
-stamp = sys.argv[4] if len(sys.argv) > 4 else None
+comp_path, home, tee, out_path = sys.argv[1:5]
 d = json.load(open(comp_path))
 print("ciris_server", cs.__version__, "persist", cs.persist_version, "| capabilities", json.dumps(cs.trace_capabilities()))
 identity = os.path.join(home, "identity")
@@ -26,10 +28,8 @@ class MockLocalOnlyEngine:  # the agent's wrapper contract (services.py): store 
     def receive_and_persist(self, batch_bytes, pre_verified=False):
         return {"envelopes_processed": 0, "trace_events_inserted": 0, "signatures_verified": 0}
 
-kw = {"engine": MockLocalOnlyEngine(eng), "deployment_profile": d["deployment_profile"], "local_copy_dir": tee}
-if stamp:
-    kw["trace_schema_version"] = stamp  # the pairing-only override (persist 62.0.0 does not admit 3.2.0)
-lens = cs.LensClient(d["consent_timestamp"], d["trace_level"], **kw)
+lens = cs.LensClient(d["consent_timestamp"], d["trace_level"], engine=MockLocalOnlyEngine(eng),
+                     deployment_profile=d["deployment_profile"], local_copy_dir=tee)
 outs = []
 for c in d["components"]:
     try:
@@ -37,4 +37,26 @@ for c in d["components"]:
     except RuntimeError as e:
         outs.append({"raised": str(e)})
 print("outcomes:", outs)
-print("tee files:", sorted(os.listdir(tee)) if os.path.isdir(tee) else None)
+files = sorted(os.listdir(tee))
+print("tee files:", files)
+emitted = json.load(open(os.path.join(tee, files[-1])))
+print("emitted: trace_id", emitted["trace_id"], "level", emitted["trace_level"], "stamp", emitted["trace_schema_version"],
+      "components", len(emitted["components"]))
+
+# SHARE path at the trace's level.
+sealed = cs.seal_trace_for_sharing(emitted)
+batch = {"events": [{"event_type": "complete_trace", "trace_level": emitted["trace_level"],
+                     "statement": base64.b64encode(sealed["statement"]).decode(),
+                     "trace_blob": base64.b64encode(sealed["trace_blob"]).decode()}],
+         "trace_level": emitted["trace_level"], "trace_schema_version": emitted["trace_schema_version"]}
+json.dump(batch, open(out_path, "w"))
+print("share-path batch written:", out_path)
+
+# LOCAL path: keep the emitted trace, read it back.
+kept = cs.keep_trace_local(emitted)
+back = cs.read_trace(emitted["trace_id"])
+canon = lambda o: json.dumps(o, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+same = [canon(b["data"]) == canon(e["data"]) and b["event_type"] == e["event_type"]
+        for b, e in zip(back["components"], emitted["components"])]
+print("local: kept", kept, "| read back", len(back["components"]), "components | data byte-identical per component:", same)
+print("LOCAL BYTE-IDENTICAL" if all(same) and len(same) == len(emitted["components"]) else "LOCAL DIFFERS")

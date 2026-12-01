@@ -1,21 +1,18 @@
-//! 0.6 — the agent's traces on the node's own store (FSD/SERVER_0_6_TRACES_LOCAL.md).
+//! 0.6 — the agent's traces on the node's own store (FSD/SERVER_0_6_TRACES_LOCAL.md,
+//! FSD/SERVER_0_6_REV15_CHECKPOINT_47_0_0.md).
 //!
-//! One engine whose composite key is registered as an AGENT key; traces are
-//! captured with the restored assembler, sealed by persist's own producer
-//! (`seal_trace_row`: scrub at the level, JCS blob, `trace:complete:v1` row),
-//! stored through persist's batch door and read back from the store.
+//! One engine whose composite key is registered as an AGENT key. Persist 62.0.2
+//! gives a trace two doors:
+//! - the LOCAL path (every captured trace): `keep_trace_local` keeps it as the
+//!   agent emitted it (no scrub, no signed row, never crosses); read back from
+//!   its `trace_events` rows;
+//! - the SHARE path (a trace re-stamped for federation sharing):
+//!   `seal_trace_row` (scrub at the level, the agent signs) and the batch door.
 //!
-//! RATCHET's E1–E5 members ride undeclared (no `trace_format_version`), so
-//! persist keeps `data` open and verbatim. The digest members' survival at
-//! their level (detailed) is EXPECTED TO FAIL on persist 62.0.0: persist's
-//! detailed scrub rewrites a hex digest to `[IDENTIFIER]` whenever a 4-digit
-//! run in 1700–2023 sits beside a letter (`year_identifier`). Those tests are
-//! `should_panic` with that reason and stop panicking when the pin moves.
-//!
-//! Every STORE is expected to fail on persist 62.0.0 too: no backend implements
-//! `Backend::store_trace_blob` at ba3b1580 (`store_not_implemented`). The
-//! store / read-back tests are `should_panic` with "persist 62.0.0 lacks
-//! store_trace_blob impl"; the seal-only tests carry the members now.
+//! The digest-survival tests run the SHARE path's scrub (persist 62.0.2 leaves
+//! every `*_sha256`, `runtime_instance_id`, `effect_refs` and
+//! `parameter_sources` member untouched). The store / read-back tests run the
+//! LOCAL path.
 //!
 //! `cargo test --test traces_local -- --test-threads=1`
 
@@ -30,11 +27,7 @@ use ciris_server::traces::{seal, store};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
-const XFAIL_DIGESTS: &str = "persist scrub rewrites digests (year_identifier)";
-/// Every store through persist v62.0.0's batch door is refused
-/// `store_not_implemented` ("store_trace_blob: this backend has no blob
-/// plane"): no backend implements `Backend::store_trace_blob` at ba3b1580.
-const XFAIL_STORE: &str = "persist 62.0.0 lacks store_trace_blob impl";
+const DIGESTS_REWRITTEN: &str = "persist scrub rewrote digest members";
 
 fn signer(seed: u8, alias: &str) -> Arc<LocalSigner> {
     let ed = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
@@ -121,30 +114,36 @@ async fn seal_only(engine: &Arc<Engine>, agent: &str, c: &TraceCapture, thought:
     (sealed.trace_blob.clone(), sealed.trace_blob, parsed)
 }
 
-/// Seal, store through persist's door, read back from the store. Returns
-/// (sealed blob, the blob bytes read back, their parse). Panics
-/// [`XFAIL_STORE`] on persist 62.0.0.
-async fn seal_store_read(engine: &Arc<Engine>, agent: &str, c: &TraceCapture, thought: &str, events: &[(&str, Value)]) -> (Vec<u8>, Vec<u8>, Value) {
-    let (trace_id, trace, level, consent) = assemble(c, thought, events);
-    let signer = engine.composite_signer("test").expect("composite");
-    let sealed = seal::seal(signer, &trace, level).await.unwrap_or_else(|e| panic!("seal: {e}"));
-    let batch = seal::batch_bytes(&sealed, level, &consent, &c.config.trace_schema_version, &now_iso(0));
-    let stored = match store::persist_batch(engine, &batch).await {
-        Ok(s) => s,
-        Err(e) if e.kind == "store_not_implemented" => panic!("{XFAIL_STORE}: {e}"),
-        Err(e) => panic!("store {trace_id}: {e}"),
-    };
-    assert_eq!(stored.signatures_verified, 1, "the door verified the agent's row");
-    let (row, bytes) = store::read_trace(engine, agent, &trace_id)
+/// Captured, KEPT LOCALLY (persist's local door), read back from the store.
+/// Returns (the trace as emitted, the trace as read back). Every component's
+/// `data` reads back byte-identical (JCS) to what the agent emitted, and a
+/// replay keeps nothing.
+async fn keep_read(engine: &Arc<Engine>, c: &TraceCapture, thought: &str, events: &[(&str, Value)]) -> (Value, store::LocalTrace) {
+    let (trace_id, trace, _, _) = assemble(c, thought, events);
+    let kept = store::keep_local(engine, &trace).await.unwrap_or_else(|e| panic!("keep {trace_id}: {e}"));
+    assert_eq!(kept.events, events.len(), "one trace_events row per component: {kept:?}");
+    let again = store::keep_local(engine, &trace).await.expect("replay");
+    assert_eq!(again.events, 0, "a replay keeps no trace_events row");
+    // `again.llm_calls` is asserted alone in `a_replay_keeps_no_llm_call_rows`:
+    // persist 62.0.2 re-inserts the trace_llm_calls rows on a replay.
+    let back = store::read_local(engine, &trace_id)
         .await
         .expect("read")
-        .unwrap_or_else(|| panic!("the row for {trace_id} is listed"));
-    let bytes = bytes.expect("the blob is held");
-    assert_eq!(row.agent, agent);
-    assert_eq!(row.blob_sha256, hex::encode(Sha256::digest(&bytes)));
-    assert_eq!(bytes, sealed.trace_blob, "read back byte-identical to the sealed blob");
-    let parsed: Value = serde_json::from_slice(&bytes).unwrap();
-    (sealed.trace_blob, bytes, parsed)
+        .unwrap_or_else(|| panic!("{trace_id} is kept"));
+    assert_eq!(back.trace_id, trace_id);
+    assert_eq!(back.trace_schema_version, trace["trace_schema_version"].as_str().unwrap());
+    let sent = trace["components"].as_array().unwrap();
+    assert_eq!(back.components.len(), sent.len());
+    for (b, s) in back.components.iter().zip(sent) {
+        assert_eq!(b["event_type"], s["event_type"]);
+        assert_eq!(jcs(&b["data"]), jcs(&s["data"]), "{}: data byte-identical (JCS) to what the agent emitted", s["event_type"]);
+    }
+    (trace, back)
+}
+
+fn jcs(v: &Value) -> Vec<u8> {
+    use ciris_persist::verify::canonical::{Canonicalizer as _, JcsCanonicalizer};
+    JcsCanonicalizer.canonicalize_value(v).unwrap()
 }
 
 fn data_of<'a>(trace: &'a Value, event: &str) -> &'a Value {
@@ -169,7 +168,7 @@ fn action(verb: &str, i: usize) -> Value {
 }
 
 /// Every `*_sha256` string the input components carried, by (event, path),
-/// compared with the stored trace. Panics with [`XFAIL_DIGESTS`] when persist's
+/// compared with the stored trace. Panics with [`DIGESTS_REWRITTEN`] when persist's
 /// scrub rewrote any.
 fn assert_digests_survive(sent: &[Value], stored: &[Value]) {
     fn walk(v: &Value, path: String, out: &mut Vec<(String, String)>) {
@@ -198,7 +197,7 @@ fn assert_digests_survive(sent: &[Value], stored: &[Value]) {
     for ((p, w), (_, g)) in rewritten.iter().take(3) {
         println!("  {p}: {w} -> {g}");
     }
-    assert!(rewritten.is_empty(), "{XFAIL_DIGESTS}: {} of {} digest members rewritten", rewritten.len(), want.len());
+    assert!(rewritten.is_empty(), "{DIGESTS_REWRITTEN}: {} of {} digest members rewritten", rewritten.len(), want.len());
 }
 
 /// Captured and sealed by persist's producer under the agent key (green on
@@ -218,25 +217,24 @@ async fn a_trace_is_captured_and_sealed_under_the_agent_key() {
     let _ = std::fs::remove_dir_all(home);
 }
 
-/// The basic path stored: through the door, listed and read back
-/// byte-identical. EXPECTED TO FAIL on persist 62.0.0 ([`XFAIL_STORE`]).
+/// The basic path: captured, kept locally (no scrub, no signed row), listed
+/// and read back; a replay keeps nothing; no `trace:complete:v1` row exists;
+/// the one-call Rust path keeps a second trace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[should_panic(expected = "persist 62.0.0 lacks store_trace_blob impl")]
 async fn a_trace_is_captured_signed_stored_and_read_back() {
     let (engine, agent, home) = agent_engine("basic", 0x31).await;
     let c = capture("generic");
-    let (_, _, t) = seal_store_read(&engine, &agent, &c, "th-basic", &[
+    let (t, back) = keep_read(&engine, &c, "th-basic", &[
         ("THOUGHT_START", json!({"round_number": 1, "thought_type": "standard"})),
         ("ACTION_RESULT", json!({"execution_success": true, "action_executed": "speak"})),
     ]).await;
-    assert_eq!(t["trace_schema_version"], ciris_server::traces::trace_schema_version());
-    assert_eq!(t["trace_level"], "generic");
-    assert_eq!(data_of(&t, "ACTION_RESULT")["action_executed"], "speak");
-    let rows = store::list_traces(&engine, &agent).await.unwrap();
+    assert_eq!(t["trace_schema_version"], "3.2.0", "persist 62.0.2 admits 3.2.0: the stamp");
+    assert_eq!(back.trace_level, "generic");
+    let rows = store::list_local(&engine, None).await.unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].trace_id, "th-basic");
-    assert_eq!(rows[0].component_count, 2);
-    assert_eq!(rows[0].cohort_scope, "federation");
+    assert_eq!(rows[0].components.len(), 2);
+    assert!(store::list_shared(&engine, &agent).await.unwrap().is_empty(), "the local path signs no row");
     // The one-call path (the Rust twin of `LensClient.capture_event`).
     let c2 = capture("generic");
     for (t, d) in [("THOUGHT_START", json!({})), ("ACTION_RESULT", json!({}))] {
@@ -246,7 +244,91 @@ async fn a_trace_is_captured_signed_stored_and_read_back() {
         }).await.unwrap_or_else(|e| panic!("capture_and_store: {e}"));
         println!("{t}: {out:?}");
     }
-    assert_eq!(store::list_traces(&engine, &agent).await.unwrap().len(), 2);
+    assert_eq!(store::list_local(&engine, None).await.unwrap().len(), 2);
+    assert_eq!(store::list_local(&engine, Some("a1b2c3d4")).await.unwrap().len(), 2);
+    assert!(store::list_local(&engine, Some("other")).await.unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A replay of a trace carrying an LLM_CALL keeps nothing: persist says
+/// "Idempotent: the rows' dedup key makes a replay store nothing". On persist
+/// 62.0.2 this FAILS: `insert_trace_llm_calls_batch` (sqlite) is a plain
+/// INSERT with no dedup, so each replay adds a second `trace_llm_calls` row
+/// (`KeptLocal.llm_calls` = 1). Owner: persist. Left red on purpose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_keeps_no_llm_call_rows() {
+    let (engine, _agent, home) = agent_engine("replay", 0x37).await;
+    let c = capture("detailed");
+    let (_, trace, _, _) = assemble(&c, "th-replay", &[("LLM_CALL", e4_llm_call(1)), ("ACTION_RESULT", json!({}))]);
+    let first = store::keep_local(&engine, &trace).await.expect("keep");
+    let again = store::keep_local(&engine, &trace).await.expect("replay");
+    println!("first {first:?}; replay {again:?}");
+    assert_eq!(first.llm_calls, 1);
+    assert_eq!((again.events, again.llm_calls), (0, 0), "a replay keeps nothing (persist: trace_llm_calls is re-inserted)");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// The local door keeps the agent's text as emitted at EVERY level: no scrub
+/// (an e-mail address and a person's name survive at detailed), no NER
+/// requirement (full_traces is kept on a build without the NER model).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_local_path_keeps_the_text_unscrubbed_at_every_level() {
+    let (engine, _agent, home) = agent_engine("unscrubbed", 0x34).await;
+    for level in ["generic", "detailed", "full_traces"] {
+        let c = capture(level);
+        let text = "Ask Alice Smith at alice.smith@example.com about the 1999 report";
+        let (_, back) = keep_read(&engine, &c, &format!("th-raw-{level}"), &[
+            ("ACTION_RESULT", json!({"action_executed": "speak", "content": text})),
+        ]).await;
+        assert_eq!(back.trace_level, level);
+        assert_eq!(back.components[0]["data"]["content"], text, "{level}: kept as emitted");
+    }
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A trace at a scope other than `federation` is refused
+/// `trace_local_scope_unsupported` by the local door.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_federation_scope_is_refused_locally() {
+    let (engine, _agent, home) = agent_engine("scope", 0x35).await;
+    let c = capture("generic");
+    let (_, mut trace, _, _) = assemble(&c, "th-scope", &[("ACTION_RESULT", json!({}))]);
+    for scope in ["self", "family", "community"] {
+        trace["cohort_scope"] = json!(scope);
+        let e = store::keep_local(&engine, &trace).await.expect_err("refused");
+        println!("{scope}: {e}");
+        assert_eq!(e.kind, "trace_local_scope_unsupported", "{scope}: {e}");
+    }
+    assert!(store::list_local(&engine, None).await.unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// The SHARE path (no automatic caller in 0.6): the same trace shared is
+/// scrubbed at its level and signed by the agent, stored through the batch
+/// door as a `trace:complete:v1` row; the local copy keeps the text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_trace_is_scrubbed_and_signed_the_local_one_is_not() {
+    let (engine, agent, home) = agent_engine("share", 0x36).await;
+    let c = capture("detailed");
+    let text = "Ask Alice Smith at alice.smith@example.com";
+    let (trace, back) = keep_read(&engine, &c, "th-share", &[
+        ("ACTION_RESULT", json!({"content": text, "executed_action_sha256": jcs_sha256(&action("speak", 3))})),
+    ]).await;
+    assert_eq!(back.components[0]["data"]["content"], text);
+    let stored = ciris_server::traces::share::share(&engine, &trace, "2026-01-01T00:00:00Z")
+        .await
+        .unwrap_or_else(|e| panic!("share: {e}"));
+    assert_eq!(stored.signatures_verified, 1, "the door verified the agent's row");
+    let (row, blob) = store::read_shared(&engine, &agent, "th-share").await.unwrap().expect("the shared row");
+    assert_eq!(row.agent, agent, "signed by the agent");
+    let shared: Value = serde_json::from_slice(&blob.expect("the blob is held")).unwrap();
+    let got = data_of(&shared, "ACTION_RESULT");
+    println!("shared content: {}", got["content"]);
+    assert_ne!(got["content"], text, "the shared copy is scrubbed at detailed");
+    assert!(!got["content"].as_str().unwrap().contains("alice.smith@example.com"));
+    assert_eq!(got["executed_action_sha256"], jcs_sha256(&action("speak", 3)), "the digest survives the scrub");
+    let local = store::read_local(&engine, "th-share").await.unwrap().unwrap();
+    assert_eq!(local.components[0]["data"]["content"], text, "the local copy is unchanged by sharing");
     let _ = std::fs::remove_dir_all(home);
 }
 
@@ -284,7 +366,8 @@ async fn a_mock_llm_trace_is_not_stored() {
     let e = last.unwrap().expect_err("refused");
     assert_eq!(e.kind, seal::REFUSAL_MOCK_LLM);
     assert!(tee.join("lens-batch-00000000.json").exists(), "the tee holds the only copy (0.5 naming)");
-    assert!(store::list_traces(&engine, &agent).await.unwrap().is_empty());
+    assert!(store::list_local(&engine, None).await.unwrap().is_empty());
+    assert!(store::list_shared(&engine, &agent).await.unwrap().is_empty());
     let _ = std::fs::remove_dir_all(home);
 }
 
@@ -318,7 +401,6 @@ async fn e1_effect_refs_carried_at_detailed() {
 
 /// E1's digests at their level, over 32 traces' worth of real digests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[should_panic(expected = "persist scrub rewrites digests (year_identifier)")]
 async fn e1_effect_ref_digests_survive_detailed() {
     let (engine, agent, home) = agent_engine("e1d", 0x42).await;
     let c = capture("detailed");
@@ -367,7 +449,6 @@ async fn e2_stage_digests_carried_at_detailed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[should_panic(expected = "persist scrub rewrites digests (year_identifier)")]
 async fn e2_stage_digests_survive_detailed() {
     let (engine, agent, home) = agent_engine("e2d", 0x44).await;
     let c = capture("detailed");
@@ -407,7 +488,6 @@ async fn e3_boot_identity_carried_at_their_levels() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[should_panic(expected = "persist scrub rewrites digests (year_identifier)")]
 async fn e3_identity_profile_digest_survives_detailed() {
     let (engine, agent, home) = agent_engine("e3x", 0x46).await;
     let c = capture("detailed");
@@ -456,7 +536,6 @@ async fn e4_amendment_commitment_carried_at_detailed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[should_panic(expected = "persist scrub rewrites digests (year_identifier)")]
 async fn e4_amendment_digests_survive_detailed() {
     let (engine, agent, home) = agent_engine("e4d", 0x48).await;
     let c = capture("detailed");
@@ -567,6 +646,7 @@ async fn a_declared_3_2_0_format_follows_persist() {
 
 /// The persist witness for the scrub ask: persist's REAL `scrub_trace` at
 /// detailed over 20,000 sha256 hex digests (sha256 of the integers 0..20000).
+/// 62.0.0 rewrote 25.79%; 62.0.1+ rewrites none.
 #[test]
 fn persist_scrub_rewrites_hex_digests_witness() {
     use ciris_persist::pipeline::scrub::scrub_trace;
@@ -593,7 +673,7 @@ fn persist_scrub_rewrites_hex_digests_witness() {
     for e in &examples {
         println!("  {e}");
     }
-    assert!(rewritten == 0 || (0.22..0.30).contains(&rate), "rate {rate} (documented 25.86%)");
+    assert_eq!(rewritten, 0, "persist 62.0.1+ keeps exact 64-hex digests (62.0.0 rewrote 25.79%): rate {rate}");
 }
 
 /// The 0.5 trace form (3.0.0, the bound hybrid on the trace) still verifies:
@@ -644,38 +724,33 @@ async fn a_0_5_trace_still_verifies() {
 
 /// `GET /v1/traces`: no session → 403; the owner's session reads the traces
 /// an agent engine (same store, its own agent key: the split-home topology)
-/// sealed, and one trace's blob bytes byte-identical.
-/// EXPECTED TO FAIL on persist 62.0.0 at the store ([`XFAIL_STORE`]); the
-/// gate checks run first, so a gate regression fails it with another message.
+/// kept locally, and one trace with its components as kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[should_panic(expected = "persist 62.0.0 lacks store_trace_blob impl")]
 async fn the_owner_reads_the_agents_traces_over_the_route() {
-    use base64::Engine as _;
     let node = rooms_support::node("traces", 0x61, None).await;
     node.claimed.as_ref().expect("claimed");
     let dsn = format!("sqlite:///{}", node.home.join("ciris.db").display());
     let agent_engine = Arc::new(Engine::with_signer(signer(0x62, "trace-route-agent"), &dsn).await.unwrap());
-    let agent = agent_engine.register_self_federation_key("agent", None, None).await.unwrap();
+    agent_engine.register_self_federation_key("agent", None, None).await.unwrap();
     let app = ciris_server::traces::routes::router(Arc::clone(&node.engine));
     let (st, body) = rooms_support::call(&app, "GET", "/v1/traces", None, None).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"], "traces.owner_session_required", "{body}");
     let (st, body) = rooms_support::call(&app, "GET", "/v1/traces", Some("not-a-token"), None).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
-    let (st, body) = rooms_support::call(&app, "GET", &format!("/v1/traces?agent={agent}"), Some(&node.token), None).await;
+    let (st, body) = rooms_support::call(&app, "GET", "/v1/traces", Some(&node.token), None).await;
     assert_eq!(st, StatusCode::OK, "{body}");
-    assert_eq!(body["traces"], json!([]), "nothing stored yet: {body}");
+    assert_eq!(body["traces"], json!([]), "nothing kept yet: {body}");
 
     let c = capture("generic");
-    let (blob, _, _) = seal_store_read(&agent_engine, &agent, &c, "th-route", &[("ACTION_RESULT", json!({"x": 1}))]).await;
-    let (st, body) = rooms_support::call(&app, "GET", &format!("/v1/traces?agent={agent}"), Some(&node.token), None).await;
+    let (trace, _) = keep_read(&agent_engine, &c, "th-route", &[("ACTION_RESULT", json!({"x": 1}))]).await;
+    let (st, body) = rooms_support::call(&app, "GET", "/v1/traces?agent_id_hash=a1b2c3d4", Some(&node.token), None).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["traces"][0]["trace_id"], "th-route", "{body}");
-    let (st, body) = rooms_support::call(&app, "GET", &format!("/v1/traces/th-route?agent={agent}"), Some(&node.token), None).await;
+    let (st, body) = rooms_support::call(&app, "GET", "/v1/traces/th-route", Some(&node.token), None).await;
     assert_eq!(st, StatusCode::OK, "{body}");
-    let got = base64::engine::general_purpose::STANDARD.decode(body["trace_blob_base64"].as_str().unwrap()).unwrap();
-    assert_eq!(got, blob, "byte-identical over the route");
-    let (st, _) = rooms_support::call(&app, "GET", &format!("/v1/traces/nope?agent={agent}"), Some(&node.token), None).await;
+    assert_eq!(jcs(&body["trace"]["components"][0]["data"]), jcs(&trace["components"][0]["data"]), "as emitted over the route");
+    let (st, _) = rooms_support::call(&app, "GET", "/v1/traces/nope", Some(&node.token), None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     let _ = std::fs::remove_dir_all(&node.home);
 }
@@ -708,12 +783,11 @@ async fn a_seven_member_deployment_profile_passes_through_unchanged() {
     let _ = std::fs::remove_dir_all(home);
 }
 
-/// RATCHET E1–E5 in one detailed trace, stored through the door and read back
-/// byte-identical. EXPECTED TO FAIL on persist 62.0.0 ([`XFAIL_STORE`]).
+/// RATCHET E1–E5 in one detailed trace, kept locally and read back
+/// byte-identical (every component's `data`, JCS).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[should_panic(expected = "persist 62.0.0 lacks store_trace_blob impl")]
 async fn every_e_member_is_stored_and_read_back_byte_identical() {
-    let (engine, agent, home) = agent_engine("eall", 0x4e).await;
+    let (engine, _agent, home) = agent_engine("eall", 0x4e).await;
     let c = capture("detailed");
     let mut events = vec![("THOUGHT_START", json!({"runtime_instance_id": "rt-9", "identity_profile_status": "verified",
         "identity_profile_sha256": jcs_sha256(&json!({"profile": 9}))})), ("LLM_CALL", e4_llm_call(9))];
@@ -721,9 +795,9 @@ async fn every_e_member_is_stored_and_read_back_byte_identical() {
     events.push(("ACTION_RESULT", json!({"execution_success": true, "executed_action_sha256": jcs_sha256(&action("speak", 1009)),
         "effect_refs": [{"kind": "message", "id": "msg-9", "content_sha256": jcs_sha256(&json!("hi"))}],
         "parameter_sources": {"content": "second_pass"}})));
-    let (sealed, read, t) = seal_store_read(&engine, &agent, &c, "th-eall", &events).await;
-    assert_eq!(sealed, read);
-    assert_eq!(data_of(&t, "ACTION_RESULT")["parameter_sources"], json!({"content": "second_pass"}));
+    let (_, back) = keep_read(&engine, &c, "th-eall", &events).await;
+    let action_result = back.components.iter().find(|x| x["event_type"] == "ACTION_RESULT").unwrap();
+    assert_eq!(action_result["data"]["parameter_sources"], json!({"content": "second_pass"}));
     let _ = std::fs::remove_dir_all(home);
 }
 
