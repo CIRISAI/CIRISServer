@@ -1,0 +1,808 @@
+//! **Ringing** (0.5.255, restored at 0.6 rev 7 on edge 47): when someone
+//! starts a call in a room with no call live, every other member is told,
+//! and the person's app rings while it is running.
+//!
+//! Ringing is **transient call control, never a row** (the Constitution's
+//! reading, 2026-11-27): nothing folds over a ring, a decline or a timeout.
+//! On edge 47 (the rulings of 2026-11-30):
+//! 1. a ring is a SEALED ENVELOPE (`MeshHandle::send_sealed`, scope
+//!    `RoomBody`: never accepted from a stranger, never held) addressed to
+//!    each other member's ROOM KEY (its voice's thumbprint, never an
+//!    identity), sealed (`Rooms::seal_to`, info [`RING_INFO`]) to that voice's
+//!    `kem_xwing_pubkey`, with a short ttl ([`RING_TTL_S`]). It is never a row;
+//!    a missed ring is a notice on the device;
+//! 2. inside the seal, one CDE map [`Wire`]: `ring`, `end` or `decline`;
+//! 3. a receiver opens it only with a voice it holds in that room, and drops
+//!    a ring whose sender's voice is not on the room's roster as held here
+//!    (a ring never tells a non-member a room or a call exists);
+//! 4. a receiver rate bounds how often one voice can ring this node;
+//! 5. a decline's reason is the closed pair `declined | busy`.
+//!
+//! The call ROW (`chat:call:v1`, see [`crate::call_routes`]) is what makes a
+//! call visible in the room; the ring is only the alert.
+//!
+//! What 0.5 had and 47 has not: edge's opaque request/response is gone, so a
+//! ring is not answered. The caller reads its envelope's outcome
+//! (`delivered` → `ringing`, `no_route` → `unreachable`); `in_call`,
+//! `refused` (403/429) are no longer known to the caller.
+//!
+//! An `end {why: "answered", joined_by}` goes both ways: the callee sends it
+//! to the caller's voice when it answers (naming its own node, so the caller
+//! seats that node on the call's roster before its media link arrives), and
+//! the caller sends it to every voice it rang when the ring is over.
+//!
+//! Locally, `GET /v1/calls/events` (SSE) carries `call_ringing`, `call_notice`
+//! and `call_ring_ended`; `GET /v1/calls/ringing` lists the rings live now;
+//! `POST /v1/chat/{room}/call/decline {reason}` declines. The caller's frames
+//! socket gets `ringing {members}`, `declined`, `no_answer`.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use ciris_edge::mesh::frame::SealedScope;
+use ciris_edge::rooms::keys::{RecipientKey, Rooms};
+use ciris_verify_core::cde::{self, Value};
+use serde_json::json;
+
+use crate::call_routes::Calls;
+
+/// The seal's info string for a ring envelope (server-chosen; not a ruled
+/// constant at Verify v23.8.2).
+pub const RING_INFO: &str = "CEG-call-ring/1";
+/// A ring envelope's ttl, seconds.
+pub const RING_TTL_S: u32 = 45;
+/// How long a join waits for another member's media before deciding the call
+/// was not live and alerting the room.
+pub const ALERT_SETTLE: Duration = Duration::from_millis(2500);
+/// How long a call rings before the caller is told `no_answer` and the call
+/// is left.
+pub const RING_TIMEOUT: Duration = Duration::from_secs(45);
+/// A receiver drops a ring it heard no end for after this long.
+pub const RING_STALE_AFTER: Duration = Duration::from_secs(60);
+/// At most this many rings from one voice per [`RATE_WINDOW`].
+pub const RATE_MAX: usize = 6;
+/// The receiver rate's window.
+pub const RATE_WINDOW: Duration = Duration::from_secs(60);
+
+/// The decline reasons a client may give.
+pub const DECLINE_REASONS: [&str; 2] = ["declined", "busy"];
+/// Why a ring ended, as the callee's events say it.
+pub const END_WHYS: [&str; 5] = [
+    "answered",
+    "answered_elsewhere",
+    "declined",
+    "cancelled",
+    "timeout",
+];
+
+/// How a call's opener alerts the room (Eric 2026-11-27). The opener sets it
+/// on the call row's sealed map (`alert`); an absent or unknown word reads
+/// `open`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alert {
+    /// The call is just there; members learn of it from the call row.
+    Open,
+    /// A notice, with no ring, no decline and no timeout.
+    Notify,
+    /// The full ring: decline (declined|busy), timeout, answered elsewhere.
+    Ring,
+}
+
+impl Alert {
+    /// `open`, `notify` or `ring`.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Notify => "notify",
+            Self::Ring => "ring",
+        }
+    }
+
+    /// From a client's word; `None` for a word that is not one of the three.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "open" => Some(Self::Open),
+            "notify" => Some(Self::Notify),
+            "ring" => Some(Self::Ring),
+            _ => None,
+        }
+    }
+
+    /// The call row's reading: absent or unknown is `open`.
+    #[must_use]
+    pub fn of_row(s: Option<&str>) -> Self {
+        s.and_then(Self::parse).unwrap_or(Self::Open)
+    }
+
+    /// The mode when the client names none: ring a room of at most
+    /// [`crate::call_routes::CALL_MAX_PEOPLE`] people, notify a bigger one.
+    #[must_use]
+    pub const fn default_for(people_in_room: usize) -> Self {
+        if people_in_room <= crate::call_routes::CALL_MAX_PEOPLE {
+            Self::Ring
+        } else {
+            Self::Notify
+        }
+    }
+}
+
+/// One ring message inside the seal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wire {
+    /// Caller → each other member's voice.
+    Ring {
+        room: String,
+        call_id: [u8; 32],
+        video: bool,
+        since_ms: i64,
+        /// `ring` or `notify` (`open` is never sent).
+        alert: String,
+    },
+    /// Caller → each rung voice when the ring is over; callee → caller's
+    /// voice when it answers (`why: answered`, `joined_by` its own node).
+    End {
+        room: String,
+        call_id: [u8; 32],
+        why: String,
+        joined_by: Option<String>,
+    },
+    /// Callee → the caller's voice.
+    Decline {
+        room: String,
+        call_id: [u8; 32],
+        reason: String,
+    },
+}
+
+/// Who sent a ring message: the node, its voice in the room and that
+/// voice's X-Wing key (so the receiver can answer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct From {
+    pub node: String,
+    pub voice: String,
+    pub kem: Vec<u8>,
+}
+
+fn t(s: &str) -> Value {
+    Value::Text(s.to_owned())
+}
+
+fn text_of(v: &Value, k: &str) -> Option<String> {
+    v.get_text(k).and_then(Value::as_text).map(str::to_owned)
+}
+
+fn id_of(v: &Value) -> Option<[u8; 32]> {
+    v.get_text("call_id")?.as_bytes()?.try_into().ok()
+}
+
+impl Wire {
+    /// The room it is about.
+    #[must_use]
+    pub fn room(&self) -> &str {
+        match self {
+            Self::Ring { room, .. } | Self::End { room, .. } | Self::Decline { room, .. } => room,
+        }
+    }
+
+    /// The sealed plaintext: a CDE map.
+    #[must_use]
+    pub fn encode(&self, from: &From) -> Vec<u8> {
+        let mut m: Vec<(&str, Value)> = vec![
+            ("v", Value::Uint(1)),
+            ("from_node", t(&from.node)),
+            ("from_voice", t(&from.voice)),
+            ("from_kem", Value::Bytes(from.kem.clone())),
+        ];
+        match self {
+            Self::Ring {
+                room,
+                call_id,
+                video,
+                since_ms,
+                alert,
+            } => m.extend([
+                ("op", t("ring")),
+                ("room", t(room)),
+                ("call_id", Value::Bytes(call_id.to_vec())),
+                ("video", Value::Bool(*video)),
+                ("since_ms", Value::Uint(u64::try_from(*since_ms).unwrap_or(0))),
+                ("alert", t(alert)),
+            ]),
+            Self::End {
+                room,
+                call_id,
+                why,
+                joined_by,
+            } => {
+                m.extend([
+                    ("op", t("end")),
+                    ("room", t(room)),
+                    ("call_id", Value::Bytes(call_id.to_vec())),
+                    ("why", t(why)),
+                ]);
+                if let Some(j) = joined_by {
+                    m.push(("joined_by", t(j)));
+                }
+            }
+            Self::Decline {
+                room,
+                call_id,
+                reason,
+            } => m.extend([
+                ("op", t("decline")),
+                ("room", t(room)),
+                ("call_id", Value::Bytes(call_id.to_vec())),
+                ("reason", t(reason)),
+            ]),
+        }
+        cde::encode(&crate::rooms::map(m))
+    }
+
+    /// Read a sealed plaintext.
+    #[must_use]
+    pub fn decode(pt: &[u8]) -> Option<(Self, From)> {
+        let v = cde::decode(pt).ok()?;
+        if v.get_text("v").and_then(Value::as_u64) != Some(1) {
+            return None;
+        }
+        let from = From {
+            node: text_of(&v, "from_node")?,
+            voice: text_of(&v, "from_voice")?,
+            kem: v.get_text("from_kem")?.as_bytes()?.to_vec(),
+        };
+        let room = text_of(&v, "room")?;
+        let call_id = id_of(&v)?;
+        let w = match text_of(&v, "op")?.as_str() {
+            "ring" => Self::Ring {
+                room,
+                call_id,
+                video: matches!(v.get_text("video"), Some(Value::Bool(true))),
+                since_ms: v
+                    .get_text("since_ms")
+                    .and_then(Value::as_u64)
+                    .and_then(|x| i64::try_from(x).ok())
+                    .unwrap_or(0),
+                alert: text_of(&v, "alert").unwrap_or_else(|| "ring".into()),
+            },
+            "end" => Self::End {
+                room,
+                call_id,
+                why: text_of(&v, "why").unwrap_or_else(|| "cancelled".into()),
+                joined_by: text_of(&v, "joined_by"),
+            },
+            "decline" => Self::Decline {
+                room,
+                call_id,
+                reason: text_of(&v, "reason").unwrap_or_else(|| "declined".into()),
+            },
+            _ => return None,
+        };
+        Some((w, from))
+    }
+}
+
+/// A ring this node is hearing now.
+#[derive(Debug, Clone)]
+pub(crate) struct Incoming {
+    pub(crate) call_id: [u8; 32],
+    pub(crate) caller: From,
+    video: bool,
+    since_ms: i64,
+    heard: Instant,
+}
+
+/// A ring this node is making: who it rang and how each answered.
+#[derive(Debug, Default)]
+pub(crate) struct Outgoing {
+    call_id: [u8; 32],
+    /// rung voice → `ringing | busy | declined | unreachable`, and the
+    /// envelope id that carried the ring.
+    targets: HashMap<String, (&'static str, [u8; 16])>,
+    over: bool,
+    answered_by: Option<String>,
+}
+
+/// This node's ringing state (one per [`Calls`]).
+pub(crate) struct RingState {
+    incoming: StdMutex<HashMap<String, Incoming>>,
+    outgoing: StdMutex<HashMap<String, Outgoing>>,
+    rate: StdMutex<HashMap<String, VecDeque<Instant>>>,
+    bus: tokio::sync::broadcast::Sender<serde_json::Value>,
+}
+
+impl Default for RingState {
+    fn default() -> Self {
+        Self {
+            incoming: StdMutex::new(HashMap::new()),
+            outgoing: StdMutex::new(HashMap::new()),
+            rate: StdMutex::new(HashMap::new()),
+            bus: tokio::sync::broadcast::channel(64).0,
+        }
+    }
+}
+
+fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn ringing_json(room: &str, i: &Incoming) -> serde_json::Value {
+    json!({
+        "type": "call_ringing",
+        "room": room,
+        "call_id": hex::encode(i.call_id),
+        "by": { "member": i.caller.voice, "node": i.caller.node, "person": serde_json::Value::Null },
+        "video": i.video,
+        "since_ms": i.since_ms,
+    })
+}
+
+fn ended_json(room: &str, call_id: &[u8; 32], why: &str) -> serde_json::Value {
+    json!({ "type": "call_ring_ended", "room": room, "call_id": hex::encode(call_id), "why": why })
+}
+
+impl RingState {
+    /// Subscribe to this node's ring events.
+    pub(crate) fn subscribe(&self) -> tokio::sync::broadcast::Receiver<serde_json::Value> {
+        self.bus.subscribe()
+    }
+
+    fn publish(&self, v: serde_json::Value) {
+        let _ = self.bus.send(v);
+    }
+
+    fn rate_ok(&self, sender: &str, now: Instant) -> bool {
+        let mut r = lock(&self.rate);
+        let q = r.entry(sender.to_owned()).or_default();
+        while q
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= RATE_WINDOW)
+        {
+            q.pop_front();
+        }
+        if q.len() >= RATE_MAX {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+
+    /// End this node's incoming ring in `room` (if it is `call_id`, or any
+    /// when `None`) and say why. Returns the ring it ended.
+    pub(crate) fn end_incoming(&self, room: &str, call_id: Option<&[u8; 32]>, why: &str) -> Option<Incoming> {
+        let mut map = lock(&self.incoming);
+        let hit = map
+            .get(room)
+            .is_some_and(|i| call_id.is_none_or(|c| *c == i.call_id));
+        let gone = if hit { map.remove(room) } else { None };
+        drop(map);
+        if let Some(i) = &gone {
+            self.publish(ended_json(room, &i.call_id, why));
+        }
+        gone
+    }
+
+    /// The rings live on this node now, for a client that (re)connects.
+    pub(crate) fn live(&self) -> serde_json::Value {
+        let now = Instant::now();
+        let mut map = lock(&self.incoming);
+        map.retain(|_, i| now.duration_since(i.heard) < RING_STALE_AFTER);
+        let out: Vec<serde_json::Value> = map.iter().map(|(r, i)| ringing_json(r, i)).collect();
+        json!({ "ringing": out })
+    }
+
+    /// The incoming ring in `room`, if any.
+    pub(crate) fn incoming_in(&self, room: &str) -> Option<Incoming> {
+        lock(&self.incoming).get(room).cloned()
+    }
+
+    fn members_view(&self, room: &str) -> serde_json::Value {
+        let rows: Vec<serde_json::Value> = lock(&self.outgoing)
+            .get(room)
+            .map(|o| {
+                o.targets
+                    .iter()
+                    .map(|(k, (s, _))| json!({ "member": k, "person": serde_json::Value::Null, "state": s }))
+                    .collect()
+            })
+            .unwrap_or_default();
+        serde_json::Value::Array(rows)
+    }
+}
+
+// ─── the wire: send and receive ──────────────────────────────────────────────
+
+impl Calls {
+    /// Seal `msg` to `voice` (its `kem`) and hand it to the mailbox as a
+    /// `RoomBody`. Returns the envelope id.
+    pub(crate) async fn send_ring(&self, voice: &str, kem: &[u8], msg: &Wire, from: &From) -> Result<[u8; 16], String> {
+        let rcpt = ciris_verify_core::edition2::identity_ref_thumbprint(voice)
+            .ok_or_else(|| "the voice is not an identity reference".to_owned())?;
+        let rk = RecipientKey::from_bytes(kem).map_err(|e| format!("voice key: {e}"))?;
+        let sealed = Rooms::seal_to(&rk, RING_INFO.as_bytes(), &msg.encode(from)).map_err(|e| e.to_string())?;
+        let mut id = [0u8; 16];
+        ciris_crypto::random::fill(&mut id).map_err(|e| format!("rng: {e}"))?;
+        let m = self.mesh().ok_or_else(|| "no mesh runs on this node".to_owned())?;
+        let g = m.handle().await;
+        let h = g.as_ref().ok_or_else(|| "the mesh stopped".to_owned())?;
+        h.send_sealed(id, rcpt, RING_TTL_S, SealedScope::RoomBody, Arc::from(sealed))
+            .map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    /// One delivered envelope: open it as a ring under a voice held here, or
+    /// leave it (an invitation is the rooms code's).
+    pub(crate) async fn on_envelope(&self, rcpt: [u8; 32], bytes: &[u8]) {
+        let Some((group, sk, my_voice)) = self.rooms.voice_secret(&rcpt).await else {
+            return;
+        };
+        let Ok(pt) = Rooms::open_sealed(&sk, RING_INFO.as_bytes(), bytes) else {
+            return;
+        };
+        let Some((msg, from)) = Wire::decode(&pt) else {
+            tracing::info!("call: a ring envelope did not decode");
+            return;
+        };
+        if msg.room() != group {
+            tracing::info!("call: a ring for another room than the voice it was sealed to");
+            return;
+        }
+        // The sender's voice must be on the room's roster as held here.
+        let on_roster = match self.rooms.view(&group).await {
+            Ok(Some(v)) => v.roster.contains(&from.voice),
+            _ => false,
+        };
+        if !on_roster {
+            tracing::info!(room = %group, "call: a ring from a voice not on the room's roster; dropped");
+            return;
+        }
+        let _ = my_voice;
+        if let Some(b) = self.book() {
+            b.seat(&group, &from.node, &from.voice);
+        }
+        match msg {
+            Wire::Ring {
+                room,
+                call_id,
+                video,
+                since_ms,
+                alert,
+            } => {
+                if !self.ring.rate_ok(&from.voice, Instant::now()) {
+                    tracing::info!(room = %room, "call: rung too often by one voice; dropped");
+                    return;
+                }
+                if self.current(&room).is_some() {
+                    // Already in this room's call: nothing to ring.
+                    return;
+                }
+                if Alert::parse(&alert) == Some(Alert::Notify) {
+                    self.ring.publish(json!({
+                        "type": "call_notice",
+                        "room": room,
+                        "call_id": hex::encode(call_id),
+                        "by": { "member": from.voice, "node": from.node, "person": serde_json::Value::Null },
+                        "video": video,
+                        "since_ms": since_ms,
+                    }));
+                    return;
+                }
+                let i = Incoming {
+                    call_id,
+                    caller: from,
+                    video,
+                    since_ms,
+                    heard: Instant::now(),
+                };
+                let fresh = {
+                    let mut map = lock(&self.ring.incoming);
+                    let same = map
+                        .get(&room)
+                        .is_some_and(|o| o.call_id == i.call_id && o.caller == i.caller);
+                    map.insert(room.clone(), i.clone());
+                    !same
+                };
+                if fresh {
+                    tracing::info!(room = %room, "call: ringing");
+                    self.ring.publish(ringing_json(&room, &i));
+                    let me = self.self_arc();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(RING_STALE_AFTER).await;
+                        if let Some(c) = me {
+                            let _ = c.ring.end_incoming(&room, Some(&i.call_id), "timeout");
+                        }
+                    });
+                }
+            }
+            Wire::End {
+                room,
+                call_id,
+                why,
+                joined_by,
+            } => {
+                // A callee's answer to this node's ring: seat its node on the
+                // call's roster before its media link arrives.
+                let answered_mine = {
+                    let mut o = lock(&self.ring.outgoing);
+                    match o.get_mut(&room) {
+                        Some(out) if out.call_id == call_id && why == "answered" => {
+                            out.answered_by = joined_by.clone().or_else(|| Some(from.node.clone()));
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if answered_mine || why == "answered" {
+                    self.member_joined(&room, &from.node).await;
+                }
+                let why = match (why.as_str(), joined_by.as_deref()) {
+                    ("answered", Some(j)) if j == self.node => "answered_elsewhere",
+                    (w, _) if END_WHYS.contains(&w) => END_WHYS
+                        .iter()
+                        .find(|x| **x == w)
+                        .copied()
+                        .unwrap_or("cancelled"),
+                    _ => "cancelled",
+                };
+                let _ = self.ring.end_incoming(&room, Some(&call_id), why);
+            }
+            Wire::Decline {
+                room,
+                call_id,
+                reason,
+            } => {
+                let reason = if DECLINE_REASONS.contains(&reason.as_str()) {
+                    reason
+                } else {
+                    "declined".to_owned()
+                };
+                let hit = {
+                    let mut map = lock(&self.ring.outgoing);
+                    match map.get_mut(&room) {
+                        Some(o) if o.call_id == call_id && o.targets.contains_key(&from.voice) => {
+                            let s: &'static str = if reason == "busy" { "busy" } else { "declined" };
+                            if let Some(e) = o.targets.get_mut(&from.voice) {
+                                e.0 = s;
+                            }
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if hit {
+                    self.notify_caller(
+                        &room,
+                        json!({ "type": "declined", "member": from.voice, "node": from.node,
+                                "person": serde_json::Value::Null, "reason": reason }),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Start ringing the room for this node's new call: every other voice on
+    /// the room's roster. `targets` adds voices the caller names (with their
+    /// keys) beyond the roster.
+    pub(crate) fn start_ring(
+        self: &Arc<Self>,
+        room: String,
+        call_id: [u8; 32],
+        video: bool,
+        alert: Alert,
+        from: From,
+        extra: Vec<(String, Vec<u8>)>,
+    ) {
+        if alert == Alert::Open {
+            return;
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            // Was the call live already? Another member linked within
+            // ALERT_SETTLE says so; then this join alerts nobody.
+            let settle = Instant::now();
+            while settle.elapsed() < ALERT_SETTLE {
+                match me.current(&room) {
+                    None => return,
+                    Some(j) if !j.others_linked().is_empty() => {
+                        me.notify_caller(&room, json!({ "type": "not_alerted", "why": "call_live" }));
+                        return;
+                    }
+                    Some(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+                }
+            }
+            let mut to = me.ring_targets(&room, &from.voice).await;
+            for (v, k) in extra {
+                if !to.iter().any(|(x, _)| *x == v) {
+                    to.push((v, k));
+                }
+            }
+            if to.is_empty() {
+                tracing::info!(room = %room, "call: nobody to ring (no other voice on the room's roster with a key held here)");
+                me.notify_caller(&room, json!({ "type": "ringing", "members": [] }));
+                return;
+            }
+            let since_ms = chrono::Utc::now().timestamp_millis();
+            let ring = Wire::Ring {
+                room: room.clone(),
+                call_id,
+                video,
+                since_ms,
+                alert: alert.token().to_owned(),
+            };
+            let mut targets = HashMap::new();
+            for (v, kem) in &to {
+                let state: (&'static str, [u8; 16]) = match me.send_ring(v, kem, &ring, &from).await {
+                    Ok(id) => ("ringing", id),
+                    Err(e) => {
+                        tracing::info!(room = %room, error = %e, "call: a ring could not be sent");
+                        ("unreachable", [0; 16])
+                    }
+                };
+                targets.insert(v.clone(), state);
+            }
+            lock(&me.ring.outgoing).insert(
+                room.clone(),
+                Outgoing {
+                    call_id,
+                    targets,
+                    over: false,
+                    answered_by: None,
+                },
+            );
+            // The envelope outcomes: `no_route` is unreachable.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            me.read_outcomes(&room);
+            let view = me.ring.members_view(&room);
+            if alert == Alert::Notify {
+                lock(&me.ring.outgoing).remove(&room);
+                me.notify_caller(&room, json!({ "type": "notified", "members": view }));
+                return;
+            }
+            me.notify_caller(&room, json!({ "type": "ringing", "members": view }));
+            me.watch_ring(room, call_id, from, to).await;
+        });
+    }
+
+    /// The voices to ring in `room`: every other voice on the room's roster
+    /// as persist seats it, with its `kem_xwing_pubkey` held here.
+    pub(crate) async fn ring_targets(&self, room: &str, mine: &str) -> Vec<(String, Vec<u8>)> {
+        let roster = match self.rooms.view(room).await {
+            Ok(Some(v)) => v.roster,
+            _ => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        for v in roster.into_iter().filter(|v| v != mine) {
+            match self.rooms.voice_kem_of(&v).await {
+                Some(k) => out.push((v, k)),
+                None => tracing::info!(room, voice = %v, "call: no kem_xwing_pubkey held for a voice; not rung"),
+            }
+        }
+        out
+    }
+
+    fn read_outcomes(&self, room: &str) {
+        let mut map = lock(&self.ring.outgoing);
+        if let Some(o) = map.get_mut(room) {
+            for (state, id) in o.targets.values_mut() {
+                if *state == "ringing" {
+                    if let Some(out) = self.rooms.envelope_outcome(id) {
+                        if out == "no_route" || out == "expired" {
+                            *state = "unreachable";
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every second until the ring is over: answered, cancelled, all
+    /// declined, or timed out.
+    async fn watch_ring(self: &Arc<Self>, room: String, call_id: [u8; 32], from: From, to: Vec<(String, Vec<u8>)>) {
+        let started = Instant::now();
+        let (why, joined_by) = loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let (over, answered) = lock(&self.ring.outgoing)
+                .get(&room)
+                .map_or((true, None), |o| (o.call_id != call_id || o.over, o.answered_by.clone()));
+            if over {
+                return;
+            }
+            let Some(j) = self.current(&room) else {
+                break ("cancelled", None);
+            };
+            if let Some(a) = answered {
+                break ("answered", Some(a));
+            }
+            if let Some(n) = j.others_linked().into_iter().next() {
+                break ("answered", Some(n));
+            }
+            self.read_outcomes(&room);
+            let (still, any_declined) = lock(&self.ring.outgoing).get(&room).map_or((false, false), |o| {
+                (
+                    o.targets.values().any(|(s, _)| *s == "ringing"),
+                    o.targets.values().any(|(s, _)| *s == "declined" || *s == "busy"),
+                )
+            });
+            if !still {
+                if any_declined {
+                    self.notify_caller(&room, json!({ "type": "no_answer", "why": "declined" }));
+                }
+                break ("cancelled", None);
+            }
+            if started.elapsed() >= RING_TIMEOUT {
+                self.notify_caller(&room, json!({ "type": "no_answer", "why": "timeout" }));
+                self.notify_caller(&room, crate::call_routes::no_answer_ended_json());
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let _ = self.leave_room(&room, "left").await;
+                break ("timeout", None);
+            }
+        };
+        let rung: Vec<String> = {
+            let mut map = lock(&self.ring.outgoing);
+            let Some(o) = map.get_mut(&room) else {
+                return;
+            };
+            o.over = true;
+            let r = o
+                .targets
+                .iter()
+                .filter(|(_, (s, _))| *s == "ringing")
+                .map(|(k, _)| k.clone())
+                .collect();
+            map.remove(&room);
+            r
+        };
+        let end = Wire::End {
+            room: room.clone(),
+            call_id,
+            why: why.to_owned(),
+            joined_by,
+        };
+        for (v, kem) in to.iter().filter(|(v, _)| rung.contains(v)) {
+            let _ = self.send_ring(v, kem, &end, &from).await;
+        }
+        tracing::info!(room = %room, why, "call: ringing over");
+    }
+
+    /// Decline the ring this node is hearing in `room`: tell the caller, and
+    /// stop ringing here. `None` when nothing is ringing in that room.
+    pub(crate) async fn decline_ring(&self, room: &str, reason: &str, from: Option<From>) -> Option<serde_json::Value> {
+        let i = self.ring.end_incoming(room, None, "declined")?;
+        let told = match from {
+            Some(from) => {
+                let msg = Wire::Decline {
+                    room: room.to_owned(),
+                    call_id: i.call_id,
+                    reason: reason.to_owned(),
+                };
+                self.send_ring(&i.caller.voice, &i.caller.kem, &msg, &from).await.is_ok()
+            }
+            None => false,
+        };
+        Some(json!({ "room": room, "call_id": hex::encode(i.call_id), "reason": reason, "caller_told": told }))
+    }
+
+    /// This node answered the ring in `room`: tell the caller (naming this
+    /// node, so the caller seats it on the call's roster) and stop ringing
+    /// here. Waits briefly for the envelope's outcome, so the caller knows
+    /// this node before its media link opens.
+    pub(crate) async fn answer_ring(&self, room: &str, from: &From) -> Option<String> {
+        let i = self.ring.end_incoming(room, None, "answered")?;
+        let msg = Wire::End {
+            room: room.to_owned(),
+            call_id: i.call_id,
+            why: "answered".into(),
+            joined_by: Some(self.node.clone()),
+        };
+        let id = self.send_ring(&i.caller.voice, &i.caller.kem, &msg, from).await.ok()?;
+        for _ in 0..30 {
+            if let Some(o) = self.rooms.envelope_outcome(&id) {
+                return Some(o);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Some("pending".into())
+    }
+}

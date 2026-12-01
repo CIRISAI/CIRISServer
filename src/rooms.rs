@@ -461,6 +461,9 @@ pub struct Inbox {
     held: Mutex<Vec<([u8; 32], Vec<u8>)>>,
     outcomes: Mutex<BTreeMap<[u8; 16], String>>,
     parts: Mutex<BTreeMap<Vec<u8>, (u64, BTreeMap<u64, Vec<u8>>)>>,
+    /// 0.6 rev 7: every delivered envelope is also offered to the call
+    /// ringer, which opens only a ring (`crate::call_ring::RING_INFO`).
+    ring_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<([u8; 32], Vec<u8>)>>>,
 }
 
 impl Inbox {
@@ -512,6 +515,14 @@ impl Inbox {
 impl MailHost for Inbox {
     fn deliver(&self, _id: [u8; 16], recipient: [u8; 32], bytes: Arc<[u8]>) {
         tracing::info!(recipient = %hex::encode(&recipient[..6]), len = bytes.len(), "rooms: sealed envelope delivered");
+        if let Some(tx) = self
+            .ring_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            let _ = tx.send((recipient, bytes.to_vec()));
+        }
         self.held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -587,9 +598,129 @@ pub struct RoomsHost {
     voices: Arc<tokio::sync::OnceCell<Voices>>,
     recipients: Arc<Mutex<BTreeSet<[u8; 32]>>>,
     notes: Arc<Mutex<Vec<String>>>,
+    calls: Arc<std::sync::OnceLock<Arc<crate::call_routes::Calls>>>,
 }
 
 impl RoomsHost {
+    /// This node's calls (0.6 rev 7), made on first use.
+    #[must_use]
+    pub fn calls(&self) -> Arc<crate::call_routes::Calls> {
+        Arc::clone(
+            self.calls
+                .get_or_init(|| crate::call_routes::Calls::new(self.clone())),
+        )
+    }
+
+    /// The running mesh this host uses.
+    #[must_use]
+    pub fn mesh_runtime(&self) -> Option<Arc<crate::mesh_runtime::MeshRuntime>> {
+        self.mesh()
+    }
+
+    pub(crate) fn set_ring_sink(&self, tx: tokio::sync::mpsc::UnboundedSender<([u8; 32], Vec<u8>)>) {
+        *self
+            .inbox
+            .ring_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+    }
+
+    /// What became of an envelope this node sent.
+    #[must_use]
+    pub fn envelope_outcome(&self, id: &[u8; 16]) -> Option<String> {
+        self.inbox.outcome(id)
+    }
+
+    /// The voice held here whose thumbprint is `rcpt`: its room, its X-Wing
+    /// secret and its identity reference.
+    pub(crate) async fn voice_secret(&self, rcpt: &[u8; 32]) -> Option<(String, XWingSecretKey, String)> {
+        let voices = self.voices().await.ok()?;
+        for v in voices.all().await.ok()? {
+            let w = v.writer().await.ok()?;
+            if w.pen.kid == *rcpt {
+                return Some((v.group.clone(), v.xwing().ok()?, w.pen.iss));
+            }
+        }
+        None
+    }
+
+    /// The person's voice in a private room held here, and its X-Wing
+    /// public key. The voice is announced to the mailbox (so a ring to it
+    /// is delivered here).
+    pub async fn voice_kem(&self, room: &RoomView, person: &str) -> Option<(String, Vec<u8>)> {
+        let v = self
+            .voices()
+            .await
+            .ok()?
+            .get(&room.group)
+            .await
+            .ok()??;
+        if v.person != person {
+            return None;
+        }
+        let _ = self.answer_for(person).await;
+        Some((v.writer().await.ok()?.pen.iss, v.kem_pub().ok()?))
+    }
+
+    /// The person's voice's current epoch in a private room, minting (and
+    /// granting to the wrap set) when it has none.
+    pub async fn ensure_key(&self, room: &RoomView, person: &Writer) -> Result<u64, Refusal> {
+        let (w, voice) = self.writer_in(room, person).await?;
+        let Some(voice) = voice else {
+            return Err(Refusal::new(409, "call_room_has_no_key", "a public room has no room key"));
+        };
+        let _ = self.ensure_mint(room, &w, &voice).await?;
+        let rid = RoomId(room.group.clone());
+        let g = self.keys().await?;
+        g.k().current_key(&rid, w.iss())
+            .map(|(n, _)| n.epoch)
+            .ok_or_else(|| keys_err(RoomsError::KeyNotHeld))
+    }
+
+    /// A room key's `kem_xwing_pubkey`, from its held `key:record`.
+    pub async fn voice_kem_of(&self, voice: &str) -> Option<Vec<u8>> {
+        self.kem_of(voice).await.ok().flatten()
+    }
+
+    /// The room's call rows (`chat:call:v1`) held here, each opened when
+    /// this node holds its key.
+    pub async fn call_rows(&self, room: &RoomView) -> Vec<CallRow> {
+        let Ok(held) = self.held_in(&room.group, crate::call_routes::CALL_DIMENSION).await else {
+            return Vec::new();
+        };
+        let mut withdrawn: BTreeSet<RowId> = BTreeSet::new();
+        for h in &held {
+            if h.row.row_type == "withdraws" {
+                if let Some(t) = ref_of(&h.row.payload, "target") {
+                    withdrawn.insert(t);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for h in held.iter().filter(|h| h.row.row_type == "scores") {
+            let dim = text_of(&h.row.payload, ciris_persist::federation::envelope::paths::DIMENSION);
+            if dim.as_deref() != Some(crate::call_routes::CALL_DIMENSION) {
+                continue;
+            }
+            let inner = self.open(room, h).await.ok().and_then(|o| o.0);
+            let inner = inner.filter(|v| text_of(v, "t").as_deref() == Some("call"));
+            out.push(CallRow {
+                row: row_hex(&h.row.row_id),
+                author: h.row.author.clone().unwrap_or_default(),
+                at_ms: h.row.asserted_at_ms,
+                call_id: inner
+                    .as_ref()
+                    .and_then(|v| bytes_of(v, "call_id"))
+                    .and_then(|b| b.try_into().ok()),
+                video: inner
+                    .as_ref()
+                    .is_some_and(|v| matches!(v.get_text("video"), Some(Value::Bool(true)))),
+                alert: inner.as_ref().and_then(|v| text_of(v, "alert")),
+                withdrawn: withdrawn.contains(&h.row.row_id),
+            });
+        }
+        out
+    }
     /// What the mail reader did with each envelope (acted on, refused and
     /// why), newest last: the diagnostics a caller cannot see in a log.
     #[must_use]
@@ -627,6 +758,7 @@ impl RoomsHost {
             voices: Arc::new(tokio::sync::OnceCell::new()),
             recipients: Arc::new(Mutex::new(BTreeSet::new())),
             notes: Arc::new(Mutex::new(Vec::new())),
+            calls: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -1137,10 +1269,23 @@ impl RoomsHost {
         inner: &Value,
         answers: Option<RowId>,
     ) -> Result<Sent, Refusal> {
+        self.send_dimension(room, person, CHAT_DIMENSION, inner, answers).await
+    }
+
+    /// Send a content row of `dimension` (a `chat:*` row: a message, or a
+    /// call row `chat:call:v1`), its inner map sealed in a private room.
+    pub async fn send_dimension(
+        &self,
+        room: &RoomView,
+        person: &Writer,
+        dimension: &str,
+        inner: &Value,
+        answers: Option<RowId>,
+    ) -> Result<Sent, Refusal> {
         let (w, voice) = self.writer_in(room, person).await?;
         let head = self.head(&room.group).await?;
         let at = now_ms();
-        let (body, vhead, excluded) = self.body_for(room, &w, voice.as_ref(), CHAT_DIMENSION, inner).await?;
+        let (body, vhead, excluded) = self.body_for(room, &w, voice.as_ref(), dimension, inner).await?;
         let facts = ContentFacts {
             kind: GroupKind::Community,
             group: &room.group,
@@ -1151,7 +1296,7 @@ impl RoomsHost {
             voice: vhead.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
             asserted_at_ms: at,
         };
-        let d = pr::content_row(&w.pen, CHAT_DIMENSION, &body, &facts)
+        let d = pr::content_row(&w.pen, dimension, &body, &facts)
             .map_err(|e| write_failed("content_row", e))?;
         let (id, _) = self.sign_put(&w, &d, "content_row").await?;
         Ok(Sent { id, excluded })
@@ -2239,6 +2384,25 @@ pub struct Sent {
 
 struct Held {
     row: ciris_persist::federation::edition2::door::AdmittedRow,
+}
+
+/// One `chat:call:v1` row as this node reads it.
+#[derive(Debug, Clone)]
+pub struct CallRow {
+    /// The row id, hex.
+    pub row: String,
+    /// The opener's key (a voice in a private room).
+    pub author: String,
+    /// When it was asserted, ms.
+    pub at_ms: u64,
+    /// The sealed map's `call_id`, when this node opened it.
+    pub call_id: Option<[u8; 32]>,
+    /// The sealed map's `video`.
+    pub video: bool,
+    /// The sealed map's `alert` (absent or unknown reads `open`).
+    pub alert: Option<String>,
+    /// A `withdraws` by its author: stop ringing (never "the call ended").
+    pub withdrawn: bool,
 }
 
 /// One entry of a room's transcript.

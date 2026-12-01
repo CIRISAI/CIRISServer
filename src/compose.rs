@@ -972,6 +972,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
             announced: true,
             owned,
             mail_host: Some(Arc::clone(&rooms_inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
+            call_ports: None,
         };
         match crate::mesh_runtime::MeshRuntime::start(Arc::clone(&engine), start).await {
             Ok(m) => m,
@@ -1995,6 +1996,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         }
     }
 
+    // Long-lived responses (the ring SSE, call sockets) end on this, so the
+    // drain below has nothing that never finishes (0.5.256).
+    crate::node_control::begin_stopping();
     if let Some(read) = read {
         // Drains: every request already inside completes and its response is
         // written before the listener closes; the handle logs the count.

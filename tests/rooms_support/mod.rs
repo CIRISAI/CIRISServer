@@ -104,6 +104,16 @@ impl Node {
 /// A node on a fresh home, claimed by a person minted on it, with an owner
 /// session. `mesh`: `(listen, bootstrap)` starts edge 47's mesh in process.
 pub async fn node(name: &'static str, seed: u8, mesh: Option<(SocketAddr, Vec<SocketAddr>)>) -> Node {
+    node_with(name, seed, mesh, None).await
+}
+
+/// [`node`], with the call wire's ports handed in (0.6 rev 7 tests).
+pub async fn node_with(
+    name: &'static str,
+    seed: u8,
+    mesh: Option<(SocketAddr, Vec<SocketAddr>)>,
+    call_ports: Option<ciris_server::call_wire::CallPorts>,
+) -> Node {
     let home = temp_home(name);
     std::env::set_var("CIRIS_HOME", &home);
     let seed_dir = home.join("user_seeds");
@@ -242,6 +252,7 @@ pub async fn node(name: &'static str, seed: u8, mesh: Option<(SocketAddr, Vec<So
                 announced: true,
                 owned: true,
                 mail_host: Some(Arc::clone(&inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
+                call_ports: call_ports.clone(),
             };
             Some(
                 ciris_server::mesh_runtime::MeshRuntime::start(Arc::clone(&engine), start)

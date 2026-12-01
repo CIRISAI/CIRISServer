@@ -70,7 +70,7 @@ async fn writer(st: &ChatState, headers: &HeaderMap) -> Result<(Owner, Writer), 
     Ok((owner, pen))
 }
 
-async fn pen_of(st: &ChatState, headers: &HeaderMap, owner: &Owner) -> Result<Writer, Response> {
+pub(crate) async fn pen_of(st: &ChatState, headers: &HeaderMap, owner: &Owner) -> Result<Writer, Response> {
     let capsule = crate::owner_signer_capsule::acquire(
         &st.engine,
         bearer_of(headers),
