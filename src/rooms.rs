@@ -108,13 +108,14 @@ pub const FOUNDING_DUTY: &str = "moderate";
 pub const CONSENSUS: &str = "majority";
 /// How long an invitation envelope may live, seconds (edge's ceiling).
 pub const INVITE_TTL_S: u32 = 7200;
-/// The largest plaintext sealed into ONE envelope: edge carries a sealed
-/// envelope of at most 16 KiB (`frame::MAX_SEALED_LEN`), and the seal adds
-/// the X-Wing ciphertext and the AEAD tag.
-pub const MAX_PART_PLAIN: usize = 12 * 1024;
+/// The flat token of a sealed envelope edge will not carry
+/// (`SendOutcome::Invalid`, or past `frame::MAX_SEALED_LEN`).
+pub const ENVELOPE_INVALID: &str = "mailbox.envelope_invalid";
 /// How long a `membership:proposal:v1` stays open (`expires_at`; persist
 /// allows at most 30 days).
 pub const PROPOSAL_TTL_MS: u64 = 7 * 24 * 3600 * 1000;
+/// The device class this server states on a person's device occurrence.
+pub const DEVICE_CLASS: &str = "server";
 /// The sealed store this module keeps its voices and binding keys in.
 const VOICES_FILE: &str = "server-room-voices.db";
 
@@ -390,6 +391,37 @@ impl Voices {
             .collect()
     }
 
+    /// The person's DEVICE key on this node (a composite key, `identity_type`
+    /// `user`, never the node key): the occurrence key of the person's
+    /// `identity:occurrence` (device under person) that carries this
+    /// device's `room_binding_xwing_pubkey`. Minted here once, sealed at rest.
+    async fn device(&self, person: &str) -> Result<Arc<LocalSigner>> {
+        let k = format!("device/{person}");
+        let seeds = match self.kv.get(k.as_bytes()).await.map_err(|e| anyhow!("{e}"))? {
+            Some(s) => s,
+            None => {
+                let mut s = rand32()?.to_vec();
+                s.extend(rand32()?);
+                self.kv.put(k.as_bytes(), &s).await.map_err(|e| anyhow!("{e}"))?;
+                s
+            }
+        };
+        if seeds.len() != 64 {
+            return Err(anyhow!("device seeds"));
+        }
+        let ed: [u8; 32] = seeds[..32].try_into().map_err(|_| anyhow!("device seed"))?;
+        let pq: [u8; 32] = seeds[32..].try_into().map_err(|_| anyhow!("device seed"))?;
+        let alias = "person-device".to_owned();
+        let pqc = ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&pq, format!("{alias}-pqc"))
+            .map_err(|e| anyhow!("device key pqc: {e}"))?;
+        Ok(Arc::new(LocalSigner::from_parts(
+            ed25519_dalek::SigningKey::from_bytes(&ed),
+            alias.clone(),
+            Some(Arc::new(pqc)),
+            Some(format!("{alias}-pqc")),
+        )))
+    }
+
     /// The person's room-binding X-Wing key: the key an invitation to them
     /// is sealed to. Minted here once, sealed at rest.
     async fn binding(&self, person: &str) -> Result<XWingSecretKey> {
@@ -460,7 +492,6 @@ impl Voices {
 pub struct Inbox {
     held: Mutex<Vec<([u8; 32], Vec<u8>)>>,
     outcomes: Mutex<BTreeMap<[u8; 16], String>>,
-    parts: Mutex<BTreeMap<Vec<u8>, (u64, BTreeMap<u64, Vec<u8>>)>>,
     /// 0.6 rev 7: every delivered envelope is also offered to the call
     /// ringer, which opens only a ring (`CEG-room-wrap/2`, a map with no `dek`).
     ring_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<([u8; 32], Vec<u8>)>>>,
@@ -477,31 +508,8 @@ impl Inbox {
         std::mem::take(&mut *self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
-    /// Keep one part of a split envelope; the whole plaintext once every
-    /// part is held.
-    fn assemble(&self, part: &Value) -> Option<Vec<u8>> {
-        let bundle = bytes_of(part, "bundle")?;
-        let n = part.get_text("n").and_then(Value::as_u64)?;
-        let of = part.get_text("of").and_then(Value::as_u64)?;
-        let data = bytes_of(part, "data")?;
-        if of == 0 || n >= of || of > 64 {
-            return None;
-        }
-        let mut all = self.parts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let e = all.entry(bundle.clone()).or_insert_with(|| (of, BTreeMap::new()));
-        if e.0 != of {
-            return None;
-        }
-        e.1.insert(n, data);
-        if e.1.len() as u64 != of {
-            return None;
-        }
-        let (_, got) = all.remove(&bundle)?;
-        Some(got.into_values().flatten().collect())
-    }
-
     /// What became of an envelope this node sent (`delivered`, `held`,
-    /// `expired`, `no_route`).
+    /// `expired`, `no_route`, `invalid`).
     #[must_use]
     pub fn outcome(&self, id: &[u8; 16]) -> Option<String> {
         self.outcomes
@@ -535,8 +543,15 @@ impl MailHost for Inbox {
             SendOutcome::Held => "held",
             SendOutcome::Expired => "expired",
             SendOutcome::NoRoute => "no_route",
+            // Edge refused the send itself (empty, over `MAX_SEALED_LEN`, or a
+            // lifetime out of range): sending it again unchanged gets the same.
+            SendOutcome::Invalid => ENVELOPE_INVALID,
         };
-        tracing::info!(envelope = %hex::encode(id), outcome = o, "rooms: sealed envelope outcome");
+        if outcome == SendOutcome::Invalid {
+            tracing::warn!(envelope = %hex::encode(id), outcome = o, "rooms: edge refused the sealed envelope as invalid");
+        } else {
+            tracing::info!(envelope = %hex::encode(id), outcome = o, "rooms: sealed envelope outcome");
+        }
         self.outcomes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1404,7 +1419,17 @@ impl RoomsHost {
             pr::content_withdraw(&w.pen, &r)
         }
         .map_err(|e| Refusal::new(403, "chat.not_the_author", e.to_string()))?;
-        Ok(self.sign_put(&w, &d, if recant { "content_recant" } else { "content_withdraw" }).await?.0)
+        let row = self.sign_put(&w, &d, if recant { "content_recant" } else { "content_withdraw" }).await?.0;
+        // A withdrawn or recanted file row's bytes are cut (persist's
+        // `ask::blobs::cut_if_withdrawn`; a non-file row is left alone).
+        if let Some(b) = self.engine.sqlite_backend() {
+            match ciris_persist::ask::blobs::cut_if_withdrawn(b.as_ref(), target).await {
+                Ok(true) => tracing::info!(row = %row_hex(target), "rooms: a retracted file's bytes are cut"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(row = %row_hex(target), error = %e, "rooms: cut_if_withdrawn failed"),
+            }
+        }
+        Ok(row)
     }
 
     /// Install every held grant addressed to `person`'s voice in the room.
@@ -1612,38 +1637,172 @@ impl RoomsHost {
 
     // ─── Membership ─────────────────────────────────────────────────────────
 
-    /// This node's person's room-binding X-Wing public key. TEST-PATH
-    /// FALLBACK: the binding key is a member of each DEVICE's
-    /// `identity:occurrence` row (CC), not per person; this stand-in is
-    /// removed when persist's occurrence producer takes
-    /// `room_binding_xwing_pubkey` (v62.1).
-    pub async fn binding_key(&self, person: &str) -> Result<Vec<u8>, Refusal> {
-        let sk = self.voices().await?.binding(person).await.map_err(store)?;
-        self.answer_for(person).await?;
+    /// The person's device occurrence on this node (CC 3.3.6.1): an
+    /// `identity:occurrence` with `identity_key_id` = the person,
+    /// `occurrence_key_id` = this device's key ([`Voices::device`]),
+    /// [`OccurrenceKind::DeviceUnderPerson`], authored and signed by the
+    /// person, with the device's own voice over it (`further_voice`), and
+    /// carrying the device's `room_binding_xwing_pubkey` (the X-Wing key an
+    /// invitation into a private room is sealed to). The device's own
+    /// `key:record` goes first. NOT the node's `publish_bind` self-route row:
+    /// a node on a person's desktop or phone has both rows. Idempotent: a
+    /// live device of the person already carrying this key is left alone.
+    /// Answers the device's identity reference.
+    pub async fn ensure_device_occurrence(&self, person: &Writer) -> Result<String, Refusal> {
+        use ciris_persist::ask::produce::{Occurrence, OccurrenceKind};
+        let voices = self.voices().await?;
+        let dw = Writer::of(voices.device(person.iss()).await.map_err(store)?)
+            .await
+            .map_err(store)?;
+        let bkey = voices.binding(person.iss()).await.map_err(store)?;
+        let bpub = bkey.public_key().as_bytes().to_vec();
+        let dir = self.engine.federation_directory();
+        let held = seats::devices_of(dir.as_ref(), &person.iss().to_owned(), false)
+            .await
+            .map(|ds| {
+                ds.into_iter().any(|d| {
+                    d.key == dw.pen.iss && d.room_binding_xwing_pubkey.as_deref() == Some(bpub.as_slice())
+                })
+            })
+            .unwrap_or(false);
+        if held {
+            return Ok(dw.pen.iss.clone());
+        }
+        let now = now_ms();
+        // The device key's own record (identity_type user).
+        let dkey = ciris_persist::federation::edition2::produce::composite_public_key(dw.signer())
+            .await
+            .map_err(|e| store(format!("device key: {e}")))?;
+        let rec_held = dir
+            .edition2_statements_about("key:record", &dw.pen.iss)
+            .await
+            .map_err(store)?
+            .into_iter()
+            .next();
+        let (rec_row, _) = match rec_held {
+            Some(st) => (RowId::of_statement(&st).ok_or_else(|| store("device key record"))?, st),
+            None => {
+                let d = pr::key_record(&KeyRecord {
+                    key: &dkey,
+                    identity_types: &["user"],
+                    asserted_at_ms: now,
+                    valid_until_ms: None,
+                    evidence: None,
+                    room: None,
+                })
+                .map_err(|e| write_failed("key_record (device key)", e))?;
+                self.sign_put(&dw, &d, "key_record (device key)").await?
+            }
+        };
+        // `refs.head`: the person's current self-roster head (persist's
+        // `current_roster_heads`); with none read, the person's own
+        // `key:record` row (the first bind of an identity names it).
+        let heads = ciris_persist::federation::edition2::occurrence::current_roster_heads(dir.as_ref(), person.iss())
+            .await
+            .ok()
+            .flatten();
+        let (head, further) = match heads {
+            Some((h, f)) => (h.0, f.into_iter().map(|r| r.0).collect::<Vec<_>>()),
+            None => {
+                let st = self
+                    .person_record(person.iss())
+                    .await?
+                    .ok_or_else(|| Refusal::new(409, "rooms.person_record_not_held", person.iss().to_owned()))?;
+                (RowId::of_statement(&st).ok_or_else(|| store("person key record"))?.0, Vec::new())
+            }
+        };
+        let cites = [rec_row.0];
+        let d = pr::occurrence(
+            &person.pen,
+            &Occurrence {
+                kind: OccurrenceKind::DeviceUnderPerson { bound_key_types: &["user"] },
+                identity_key_id: person.iss(),
+                occurrence_key_id: &dw.pen.iss,
+                device_class: DEVICE_CLASS,
+                asserted_at_ms: now,
+                valid_until_ms: None,
+                hardware_attestation: None,
+                encryption_pubkeys: None,
+                transport: None,
+                dial_hints: &[],
+                head: &head,
+                further_heads: &further,
+                cites: &cites,
+                room_binding_xwing_pubkey: Some(&bpub),
+            },
+        )
+        .map_err(|e| write_failed("identity:occurrence (device under person)", e))?;
+        let (row, pst) = self.sign_put(person, &d, "identity:occurrence (person's voice)").await?;
+        let dv = pr::further_voice(&pst, &dw.pen).map_err(|e| write_failed("identity:occurrence device voice", e))?;
+        self.sign_put(&dw, &dv, "identity:occurrence (device's voice)").await?;
+        let live = seats::devices_of(dir.as_ref(), &person.iss().to_owned(), false).await;
+        tracing::info!(
+            person = %person.iss(),
+            device = %dw.pen.iss,
+            row = %row_hex(&row),
+            live = ?live.as_ref().map(|d| d.iter().any(|d| d.key == dw.pen.iss)),
+            "rooms: the person's device occurrence carries its room_binding_xwing_pubkey"
+        );
+        self.note(format!("device occurrence {} for {} (device {})", row_hex(&row), person.iss(), dw.pen.iss));
+        Ok(dw.pen.iss.clone())
+    }
+
+    /// This node's device binding key of the person (the X-Wing key their
+    /// device occurrence carries): an answer to the person is sealed to it.
+    async fn own_binding_pub(&self, person: &Writer) -> Result<Vec<u8>, Refusal> {
+        self.ensure_device_occurrence(person).await?;
+        let sk = self.voices().await?.binding(person.iss()).await.map_err(store)?;
+        self.answer_for(person.iss()).await?;
         Ok(sk.public_key().as_bytes().to_vec())
+    }
+
+    /// The signed rows that introduce the person's device on this node to
+    /// another node: the person's `key:record`, the device key's
+    /// `key:record`, and every statement of the person's held
+    /// `identity:occurrence` rows. Signed rows only: the receiving door
+    /// verifies each.
+    pub async fn device_rows(&self, person: &Writer) -> Result<Vec<Vec<u8>>, Refusal> {
+        let device = self.ensure_device_occurrence(person).await?;
+        let dir = self.engine.federation_directory();
+        let mut out = Vec::new();
+        if let Some(r) = self.person_record(person.iss()).await? {
+            out.push(r);
+        }
+        out.extend(dir.edition2_statements_about("key:record", &device).await.map_err(store)?);
+        let fam = ciris_verify_core::namespace_match::family_id(
+            ciris_persist::federation::edition2::occurrence::OCCURRENCE_FAMILY,
+        );
+        for id in rows::rows_about_in_family(dir.as_ref(), &fam, &device).await.map_err(store)? {
+            out.extend(dir.edition2_voices(&id).await.map_err(store)?);
+        }
+        Ok(out)
     }
 
     /// Invite `invitee` (a person's identity reference) into `room`: a sealed
     /// envelope to the invitee's identity thumbprint, sealed to the
-    /// `room_binding_xwing_pubkey` of EACH live occurrence of the invitee that
-    /// carries one (CC: the member is on each DEVICE's `identity:occurrence`
-    /// row), read from the occurrence rows held (`seats::devices_of`).
+    /// `room_binding_xwing_pubkey` of EACH live device occurrence of the
+    /// invitee that carries one (CC 3.3.6.1: the member is on each DEVICE's
+    /// `identity:occurrence` row), read from the occurrence rows held
+    /// (`seats::devices_of`).
     ///
-    /// TEST-PATH FALLBACK (remove when persist's occurrence producer takes
-    /// `room_binding_xwing_pubkey`, asked for v62.1): when no held occurrence
-    /// carries the member, `binding_key` (the per-person key this node serves
-    /// at `GET /v1/self/room-binding-key`) is sealed to instead.
+    /// `introduction`: signed rows that introduce the invitee's devices (the
+    /// invitee's [`Self::device_rows`]: key records and occurrence
+    /// statements), put through this node's door before the read. Only
+    /// signed rows; nothing in it is trusted unverified.
     pub async fn invite(
         &self,
         room: &RoomView,
         person: &Writer,
         invitee: &str,
-        binding_key: Option<Vec<u8>>,
+        introduction: &[Vec<u8>],
     ) -> Result<String, Refusal> {
         let (w, voice) = self.writer_in(room, person).await?;
         let rcpt = identity_ref_thumbprint(invitee).ok_or_else(|| {
             Refusal::new(400, "membership.invitee_malformed", "the invitee is not an identity reference")
         })?;
+        for st in introduction {
+            self.admit_carried(st, "the invitee's introduction row").await;
+        }
         let dir = self.engine.federation_directory();
         let mut kems: Vec<Vec<u8>> = match seats::devices_of(dir.as_ref(), &invitee.to_owned(), false).await {
             Ok(devs) => devs.into_iter().filter_map(|d| d.room_binding_xwing_pubkey).collect(),
@@ -1655,25 +1814,20 @@ impl RoomsHost {
         kems.sort();
         kems.dedup();
         if kems.is_empty() {
-            // TEST-PATH FALLBACK: the per-person stand-in (see above).
-            kems.extend(binding_key);
-        }
-        if kems.is_empty() {
             return Err(Refusal::new(
                 409,
                 "membership.invitee_has_no_binding_key",
-                "no held occurrence of the invitee carries a room_binding_xwing_pubkey (persist's \
-                 occurrence producer writes none until v62.1), and the request carried no binding_key",
+                "no live device occurrence of the invitee held here carries a room_binding_xwing_pubkey",
             ));
         }
         let my_kem = match &voice {
             Some(v) => v.kem_pub().map_err(store)?,
-            None => self.binding_key(person.iss()).await?,
+            None => self.own_binding_pub(person).await?,
         };
         let founding = first_statement(&self.engine, &room.founding)
             .await?
             .unwrap_or_default();
-        let (proposal, prow) = self.propose(room, &w, invitee).await?;
+        let (proposal, prow) = self.propose(room, &w, voice.as_ref(), invitee).await?;
         let mut members = vec![
             ("t", t("invite")),
             ("room", t(&room.group)),
@@ -1708,23 +1862,36 @@ impl RoomsHost {
     }
 
     /// The inviter's `membership:proposal:v1` row (persist's
-    /// `membership_acceptance::proposal_input`, stated by
-    /// `attestation_emit::produce_row` under the inviting voice's own key),
-    /// put through this node's door and remembered so the acceptance that
-    /// answers it can be checked.
-    async fn propose(&self, room: &RoomView, w: &Writer, invitee: &str) -> Result<(Vec<u8>, RowId), Refusal> {
-        use ciris_persist::federation::{attestation_emit, membership_acceptance};
-        let expires_at_ms = now_ms() + PROPOSAL_TTL_MS;
-        let expires = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-            i64::try_from(expires_at_ms).unwrap_or(i64::MAX),
+    /// `ask::produce::propose_member`, signed by the inviting voice: the
+    /// person in a public room, the person's room key in a private one, with
+    /// that key's record as the voice head), put through this node's door and
+    /// remembered so the acceptance that answers it can be checked.
+    async fn propose(
+        &self,
+        room: &RoomView,
+        w: &Writer,
+        voice: Option<&Voice>,
+        invitee: &str,
+    ) -> Result<(Vec<u8>, RowId), Refusal> {
+        let now = now_ms();
+        let expires_at_ms = now + PROPOSAL_TTL_MS;
+        let head = self.head(&room.group).await?;
+        let vhead = voice.map(Voice::head).transpose().map_err(store)?;
+        let d = pr::propose_member(
+            &w.pen,
+            invitee,
+            &pr::Proposal {
+                kind: GroupKind::Community,
+                group: &room.group,
+                head: &head,
+                role: None,
+                asserted_at_ms: now,
+                expires_at_ms,
+                voice: vhead.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
+            },
         )
-        .ok_or_else(|| write_failed("membership:proposal", "expires_at out of range"))?;
-        let input = membership_acceptance::proposal_input("community", &room.group, invitee, None, expires);
-        let dir = self.engine.federation_directory();
-        let produced = attestation_emit::produce_row(dir.as_ref(), w.signer(), input, None)
-            .await
-            .map_err(|e| write_failed("membership:proposal (attestation_emit::produce_row)", e))?;
-        let row = self.put(&produced.statement, "membership:proposal").await?;
+        .map_err(|e| write_failed("membership:proposal (propose_member)", e))?;
+        let (row, statement) = self.sign_put(w, &d, "membership:proposal").await?;
         self.voices()
             .await?
             .put_proposal(
@@ -1737,35 +1904,14 @@ impl RoomsHost {
             )
             .await
             .map_err(store)?;
-        Ok((produced.statement, row))
+        Ok((statement, row))
     }
 
-    /// Send `pt` sealed to `kem` for `rcpt`. Edge carries a sealed envelope of
-    /// at most `MAX_SEALED_LEN` (16 KiB); a plaintext past [`MAX_PART_PLAIN`]
-    /// (an invitation or an answer carrying composite-signed rows) goes as
-    /// several sealed parts `{t: "part", bundle, n, of, data}`, put back
-    /// together by the receiver. Answers the first envelope's id.
+    /// Send `pt` sealed to `kem` for `rcpt`: one envelope (edge carries a
+    /// sealed envelope of at most `MAX_SEALED_LEN`, 48 KiB at edge 9f824c48;
+    /// the server no longer splits). Answers the envelope's id.
     async fn send_envelope(&self, rcpt: [u8; 32], kem: &[u8], pt: &[u8]) -> Result<String, Refusal> {
-        if pt.len() <= MAX_PART_PLAIN {
-            return self.send_one(rcpt, kem, pt).await;
-        }
-        let mut bundle = [0u8; 16];
-        bundle.copy_from_slice(&rand32().map_err(store)?[..16]);
-        let chunks: Vec<&[u8]> = pt.chunks(MAX_PART_PLAIN).collect();
-        let of = chunks.len() as u64;
-        let mut first = None;
-        for (n, c) in chunks.into_iter().enumerate() {
-            let part = cde::encode(&map(vec![
-                ("t", t("part")),
-                ("bundle", Value::Bytes(bundle.to_vec())),
-                ("n", Value::Uint(n as u64)),
-                ("of", Value::Uint(of)),
-                ("data", Value::Bytes(c.to_vec())),
-            ]));
-            let id = self.send_one(rcpt, kem, &part).await?;
-            first.get_or_insert(id);
-        }
-        Ok(first.unwrap_or_default())
+        self.send_one(rcpt, kem, pt).await
     }
 
     async fn send_one(&self, rcpt: [u8; 32], kem: &[u8], pt: &[u8]) -> Result<String, Refusal> {
@@ -1773,6 +1919,17 @@ impl RoomsHost {
             .map_err(|e| Refusal::new(400, "membership.binding_key_malformed", e.to_string()))?;
         let sealed = Rooms::seal_to(&rk, INVITATION_INFO.as_bytes(), pt)
             .map_err(|e| write_failed("seal_to", e))?;
+        if sealed.len() > ciris_edge::mesh::frame::MAX_SEALED_LEN {
+            return Err(Refusal::new(
+                413,
+                ENVELOPE_INVALID,
+                format!(
+                    "a sealed envelope of {} bytes is past edge's MAX_SEALED_LEN ({})",
+                    sealed.len(),
+                    ciris_edge::mesh::frame::MAX_SEALED_LEN
+                ),
+            ));
+        }
         let mut id = [0u8; 16];
         id.copy_from_slice(&rand32().map_err(store)?[..16]);
         let m = self.mesh().ok_or_else(|| {
@@ -1791,6 +1948,11 @@ impl RoomsHost {
     /// answers to a room this node invited from are acted on (the joiner is
     /// admitted and granted the current key). `person` is this node's owner.
     pub async fn read_mail(&self, person: &Writer) -> Result<(), Refusal> {
+        // The person's device occurrence (its room-binding key) is published
+        // once; a failure is logged and the mail is still read.
+        if let Err(r) = self.ensure_device_occurrence(person).await {
+            tracing::warn!(refusal = %r, "rooms: the person's device occurrence was not published");
+        }
         self.answer_for(person.iss()).await?;
         let mail = self.inbox.take();
         if mail.is_empty() {
@@ -1819,15 +1981,7 @@ impl RoomsHost {
                 tracing::info!("rooms: an envelope did not open");
                 continue;
             };
-            let Ok(mut v) = cde::decode(&pt) else { continue };
-            if text_of(&v, "t").as_deref() == Some("part") {
-                let Some(whole) = self.inbox.assemble(&v) else { continue };
-                let Ok(w) = cde::decode(&whole) else {
-                    self.note("a reassembled envelope did not decode".into());
-                    continue;
-                };
-                v = w;
-            }
+            let Ok(v) = cde::decode(&pt) else { continue };
             match text_of(&v, "t").as_deref() {
                 Some("invite") => {
                     let founding = bytes_of(&v, "founding").unwrap_or_default();
@@ -1900,7 +2054,6 @@ impl RoomsHost {
         &self,
         _room: &RoomView,
         _person: &Writer,
-        _binding_key: Option<Vec<u8>>,
     ) -> Result<String, Refusal> {
         Err(Refusal::new(
             409,
@@ -1971,6 +2124,24 @@ impl RoomsHost {
             }
             let ob = self.owner_binding_at(person, room).await?;
             members.push(("owner_binding", Value::Array(ob.into_iter().map(Value::Bytes).collect())));
+        } else {
+            // A decline is a row (persist's `ask::produce::decline_invitation`,
+            // `refs.answers` = the proposal), signed by the person the
+            // proposal names, and carried to the inviter.
+            let proposal = h32(&inv.proposal_row).map_err(store)?;
+            let d = pr::decline_invitation(
+                &person.pen,
+                GroupKind::Community,
+                room,
+                &proposal,
+                &RoomVoice::Public,
+                now_ms(),
+            )
+            .map_err(|e| write_failed("decline_invitation", e))?;
+            let (dec_row, dec) = self.sign_put(person, &d, "membership:decline").await?;
+            self.note(format!("decline {} of proposal {} signed by {}", row_hex(&dec_row), inv.proposal_row, person.iss()));
+            members.push(("decliner", t(person.iss())));
+            members.push(("decline", Value::Bytes(dec)));
         }
         let id = self.send_envelope(rcpt, &kem, &cde::encode(&map(members))).await?;
         voices.drop_invite(room).await.map_err(store)?;
@@ -2036,6 +2207,16 @@ impl RoomsHost {
     /// the current key.
     async fn on_answer(&self, person: &Writer, v: &Value) -> Result<(), Refusal> {
         if !matches!(v.get_text("accept"), Some(Value::Bool(true))) {
+            // A decline: keep the carried `membership:decline:v1` row.
+            if let Some(dec) = bytes_of(v, "decline") {
+                let row = self.admit_carried(&dec, "the invitee's membership:decline").await;
+                self.note(format!(
+                    "decline {} by {} held for room {}",
+                    row.as_ref().map(row_hex).unwrap_or_default(),
+                    text_of(v, "decliner").unwrap_or_default(),
+                    text_of(v, "room").unwrap_or_default()
+                ));
+            }
             return Ok(());
         }
         let room_id = text_of(v, "room").unwrap_or_default();
@@ -2221,14 +2402,15 @@ impl RoomsHost {
 
     // ─── Files ──────────────────────────────────────────────────────────────
 
-    /// Write a `file:v1` row, ONLY once its bytes are published on edge's
-    /// Blobs plane (CC: a `file:v1` row has no bytes member; the file is one
-    /// unchunked blob addressed by `digest`). The row states `digest` and
-    /// `size`, plus `format` and `name` (in clear in a public room, inside
-    /// `sealed` in a private one, where the published blob is the bytes
-    /// sealed under the writer's current room key). Until the plane takes a
-    /// blob (persist builds the blob verbs in v62.1) every size is refused
-    /// `files_blob_plane_unavailable`, naming the plane's own answer.
+    /// Write a `file:v1` row (persist's `ask::produce::file_row`: `digest`,
+    /// `size`, and `format`/`name` in clear in a public room or `epoch`,
+    /// `minter`, `sealed` in a private one; no bytes member), then keep its
+    /// bytes on persist's blob plane (`Engine::put_file_bytes`: kept only
+    /// when they hash to the row's `digest`; cut when the row is withdrawn
+    /// or recanted). In a private room the blob is the bytes sealed under the
+    /// writer's current room key. A blob past [`MAX_INLINE_BLOB_BYTES`] would
+    /// be a chunked file (`stream_id`), which persist 62.0 does not serve:
+    /// refused `files_chunked_not_served`.
     pub async fn put_file(
         &self,
         room: &RoomView,
@@ -2237,8 +2419,13 @@ impl RoomsHost {
         format: &str,
         data: &[u8],
     ) -> Result<RowId, Refusal> {
+        use ciris_persist::ask::blobs::PutOutcome;
+        use ciris_persist::ask::produce::{FileAddress, FileBody};
         if data.is_empty() {
             return Err(Refusal::new(400, "files.empty", "a file has at least one byte"));
+        }
+        if data.len() > MAX_INLINE_BLOB_BYTES {
+            return Err(chunked_not_served(data.len()));
         }
         let (w, voice) = self.writer_in(room, person).await?;
         // The blob: the bytes (public), or the bytes sealed under the
@@ -2252,38 +2439,11 @@ impl RoomsHost {
                 bytes_of(&sb, "sealed").ok_or_else(|| write_failed("file:v1 seal", "no sealed bytes"))?
             }
         };
-        let published = self.publish_blob(&blob).await.map_err(|why| {
-            Refusal::new(
-                503,
-                "files_blob_plane_unavailable",
-                format!(
-                    "a file:v1 row is written only once its bytes are on the Blobs plane, which cannot take \
-                     them on this node: {why}"
-                ),
-            )
-        })?;
+        if blob.len() > MAX_INLINE_BLOB_BYTES {
+            return Err(chunked_not_served(blob.len()));
+        }
         let head = self.head(&room.group).await?;
         let digest = format!("sha256:{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&blob)));
-        let size = Value::Uint(data.len() as u64);
-        tracing::info!(room = %room.group, plain_len = published.plain_len, "rooms: a file's blob is published");
-        let body = if let Some(voice) = &voice {
-            let inner = map(vec![("name", t(name)), ("format", t(format))]);
-            let (sealed_body, _, _) = self.body_for(room, &w, Some(voice), FILE_DIMENSION, &inner).await?;
-            let mut m: Vec<(&str, Value)> = vec![("digest", t(&digest)), ("size", size)];
-            for k in ["epoch", "minter", "sealed"] {
-                if let Some(x) = sealed_body.get_text(k) {
-                    m.push((k, x.clone()));
-                }
-            }
-            map(m)
-        } else {
-            map(vec![
-                ("digest", t(&digest)),
-                ("size", size),
-                ("format", t(format)),
-                ("name", t(name)),
-            ])
-        };
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
         let facts = ContentFacts {
             kind: GroupKind::Community,
@@ -2295,46 +2455,163 @@ impl RoomsHost {
             voice: vhead.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
             asserted_at_ms: now_ms(),
         };
-        let d = pr::content_row(&w.pen, FILE_DIMENSION, &body, &facts)
-            .map_err(|e| write_failed("content_row (file:v1)", e))?;
-        Ok(self.sign_put(&w, &d, "content_row (file:v1)").await?.0)
+        let d = if let Some(v) = &voice {
+            let inner = map(vec![("name", t(name)), ("format", t(format))]);
+            let (sealed_body, _, _) = self.body_for(room, &w, Some(v), FILE_DIMENSION, &inner).await?;
+            let epoch = sealed_body
+                .get_text("epoch")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| write_failed("file:v1 seal", "no epoch"))?;
+            let minter = text_of(&sealed_body, "minter").ok_or_else(|| write_failed("file:v1 seal", "no minter"))?;
+            let sealed = bytes_of(&sealed_body, "sealed").ok_or_else(|| write_failed("file:v1 seal", "no sealed"))?;
+            pr::file_row(
+                &w.pen,
+                FileAddress::Digest(&digest),
+                data.len() as u64,
+                &FileBody::Private { epoch, minter: &minter, sealed: &sealed },
+                &facts,
+            )
+        } else {
+            pr::file_row(
+                &w.pen,
+                FileAddress::Digest(&digest),
+                data.len() as u64,
+                &FileBody::Public { format, name, codec: None },
+                &facts,
+            )
+        }
+        .map_err(|e| write_failed("file_row (file:v1)", e))?;
+        let (row, _) = self.sign_put(&w, &d, "file_row (file:v1)").await?;
+        match self.engine.put_file_bytes(&row, &blob).await {
+            Ok(PutOutcome::Stored(_) | PutOutcome::AlreadyHeld(_)) => {
+                tracing::info!(room = %room.group, row = %row_hex(&row), size = blob.len(), "rooms: a file's bytes are kept");
+                Ok(row)
+            }
+            Ok(PutOutcome::ChunkedNotServed) => Err(chunked_not_served(blob.len())),
+            Ok(other) => Err(Refusal::new(
+                500,
+                "files.bytes_not_kept",
+                format!("persist did not keep the bytes of file row {}: {other:?}", row_hex(&row)),
+            )),
+            Err(e) => Err(Refusal::new(503, "files.blob_plane_failed", format!("put_file_bytes: {e}"))),
+        }
     }
 
-    /// Publish one blob on edge's Blobs plane, or say why it cannot be.
-    async fn publish_blob(&self, bytes: &[u8]) -> Result<ciris_edge::store_port::Published, String> {
-        let Some(m) = self.mesh() else {
-            return Err("no mesh runs".into());
-        };
-        let g = m.handle().await;
-        let Some(b) = g.as_ref().and_then(|h| h.blobs()) else {
-            return Err("the mesh has no Files plane".into());
-        };
-        b.publish(Vec::new(), bytes.len() as u64, bytes)
+    /// The bytes of the file row `row` in `room`, read from persist's blob
+    /// plane (`ask::blobs::get` at the row's `digest`), checked against the
+    /// digest here, and opened under the room key in a private room.
+    pub async fn file_bytes(&self, room: &RoomView, row: &RowId) -> Result<Vec<u8>, Refusal> {
+        use ciris_persist::ask::blobs::{self, FileAddress};
+        let dir = self.engine.federation_directory();
+        let f = blobs::file_row_of(dir.as_ref(), row)
             .await
-            .map_err(|e| format!("Blobs::publish answered {e:?}"))
+            .map_err(|e| Refusal::new(503, "files.blob_plane_failed", e.to_string()))?
+            .ok_or_else(|| Refusal::new(404, "files.not_found", row_hex(row)))?;
+        let sha = match f.address {
+            FileAddress::Digest(d) => d,
+            FileAddress::Stream(_) => return Err(chunked_not_served(usize::try_from(f.size).unwrap_or(usize::MAX))),
+        };
+        let backend = self
+            .engine
+            .sqlite_backend()
+            .ok_or_else(|| Refusal::new(503, "files.blob_plane_failed", "the blob plane reads a sqlite store"))?;
+        let mut held = blobs::get(backend.as_ref(), &sha)
+            .await
+            .map_err(|e| Refusal::new(503, "files.blob_plane_failed", e.to_string()))?;
+        if held.is_none() {
+            // Not held here: pull it over edge's Blobs plane (edge serves an
+            // inline file to a peer in the row's audience, persist's
+            // `ask::blobs::may_serve`), then read the store again.
+            if let Some(end) = self.pull_blob(room, row).await {
+                tracing::info!(row = %row_hex(row), end = ?end, "rooms: a file's blob pull ended");
+            }
+            held = blobs::get(backend.as_ref(), &sha)
+                .await
+                .map_err(|e| Refusal::new(503, "files.blob_plane_failed", e.to_string()))?;
+        }
+        let blob = held
+            .ok_or_else(|| {
+                Refusal::new(
+                    404,
+                    "files.bytes_not_held",
+                    format!("this node holds no blob at sha256:{} for file row {}", hex::encode(sha), row_hex(row)),
+                )
+            })?;
+        let got: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&blob).into();
+        if got != sha {
+            return Err(Refusal::new(500, "files.digest_mismatch", row_hex(row)));
+        }
+        if !room.private {
+            return Ok(blob);
+        }
+        let st = first_statement(&self.engine, row)
+            .await?
+            .ok_or_else(|| Refusal::new(404, "files.not_found", row_hex(row)))?;
+        let r = rows::decode_statement(&st).map_err(store)?;
+        let body = r.payload.get_text("body").cloned().ok_or_else(|| store("file row has no body"))?;
+        let (Some(minter), Some(epoch)) = (text_of(&body, "minter"), body.get_text("epoch").and_then(Value::as_u64)) else {
+            return Err(store("a private file row names no minter or epoch"));
+        };
+        let author = r.author.clone().unwrap_or_default();
+        let rid = RoomId(room.group.clone());
+        let aad = chat_aad(&rid, &author, &minter, epoch, &r.family);
+        let opened = {
+            let g = self.keys().await?;
+            g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
+            let name = KeyName { room: rid, minter, epoch };
+            g.k().open_loaded(&name, &author, &r.kid, &blob, &aad).await.map_err(keys_err)?
+        };
+        match opened {
+            OpenOutcome::Plain { bytes, .. } => match cde::decode(&bytes) {
+                Ok(Value::Bytes(b)) => Ok(b),
+                _ => Err(store("a private file's blob did not open to bytes")),
+            },
+            OpenOutcome::Wait => Err(Refusal::new(409, "files.key_not_held", row_hex(row))),
+        }
     }
+}
 
-    /// Why a `file:v1` row's bytes cannot be read here: they are a blob on
-    /// edge's Blobs plane, and this node pulls none until persist's blob
-    /// verbs land (v62.1).
-    pub async fn file_bytes_unavailable(&self) -> Refusal {
-        let why = match self.mesh() {
-            None => "no mesh runs".to_owned(),
-            Some(m) => {
-                let g = m.handle().await;
-                if g.as_ref().and_then(|h| h.blobs()).is_some() {
-                    "the store's blob verbs answer Unavailable until persist v62.1".to_owned()
-                } else {
-                    "the mesh has no Files plane".to_owned()
-                }
+impl RoomsHost {
+    /// Pull a file row's blob over edge's Blobs plane and wait (at most
+    /// [`PULL_WAIT`]) for the pull to end. `None`: no mesh, no Files plane,
+    /// the pull could not start, or it did not end in time (a parked pull
+    /// waits on a holder; it is not an end).
+    async fn pull_blob(&self, room: &RoomView, row: &RowId) -> Option<ciris_edge::mesh::wire::blob::PullEnd> {
+        let m = self.mesh()?;
+        let blobs = {
+            let g = m.handle().await;
+            g.as_ref().and_then(|h| h.blobs())?
+        };
+        let rref = seats::group_id32(&room.group).map(ciris_edge::blob::RoomRef);
+        let pull = match blobs.pull(ciris_edge::store_port::RowId(row.0), rref).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::info!(row = %row_hex(row), error = %e, "rooms: a blob pull did not start");
+                return None;
             }
         };
-        Refusal::new(
-            503,
-            "files_blob_plane_unavailable",
-            format!("a file's bytes are a blob on the Blobs plane, which this node cannot read: {why}"),
-        )
+        tokio::time::timeout(PULL_WAIT, pull.done()).await.ok()
     }
+}
+
+/// How long a file read waits on a blob pull.
+pub const PULL_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The largest blob kept inline (CC 2.6.1.3: an envelope at exactly 1 MiB
+/// is inline). Past it a file is chunked (`stream_id`), which persist 62.0
+/// names but does not serve.
+pub const MAX_INLINE_BLOB_BYTES: usize = 1024 * 1024;
+
+/// A chunked file: not served in persist 62.0.
+fn chunked_not_served(len: usize) -> Refusal {
+    Refusal::new(
+        413,
+        "files_chunked_not_served",
+        format!(
+            "a file of {len} bytes is past the inline ceiling ({MAX_INLINE_BLOB_BYTES} bytes) and would be chunked; \
+             chunked files are not served in persist 62.0"
+        ),
+    )
 }
 
 /// The token edge's room keys refuse with.

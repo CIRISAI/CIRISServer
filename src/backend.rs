@@ -230,24 +230,10 @@ pub async fn content_occurrence_key_id(engine: &Engine) -> Result<String, String
 /// CC 5.2 — no holder claim is ever emitted at those scopes, so "how many of my
 /// devices hold it" is not something the substrate records. Callers report that
 /// rather than a misleading 0.
-pub async fn blob_holder_count(engine: &Engine, sha256: &[u8; 32]) -> Result<usize, String> {
-    use crate::gone::persist::federation::blobs::BlobStorage as _;
-    #[cfg(target_os = "linux")]
-    if let Some(pg) = engine.postgres_backend() {
-        return pg
-            .list_holders(sha256)
-            .await
-            .map(|h| h.len())
-            .map_err(|e| format!("list_holders: {e}"));
-    }
-    if let Some(sq) = engine.sqlite_backend() {
-        return sq
-            .list_holders(sha256)
-            .await
-            .map(|h| h.len())
-            .map_err(|e| format!("list_holders: {e}"));
-    }
-    Err("this Engine has no read-capable backend (expected SQLite or PostgreSQL)".into())
+pub async fn blob_holder_count(_engine: &Engine, _sha256: &[u8; 32]) -> Result<usize, String> {
+    // persist 62.0.0 removed `BlobStorage::list_holders` with no replacement
+    // ("No holder listing", ADOPTION_62 named limits).
+    Err("list_holders: no holder listing in persist 62.0".into())
 }
 
 async fn provision_with<B>(

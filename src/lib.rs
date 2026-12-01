@@ -1876,7 +1876,7 @@ static FILE_RELOAD: std::sync::OnceLock<
 /// re-serve, and process-reuse all end with a LIVE file sink. Only a FOREIGN
 /// subscriber (installed by something other than this fn) is unfixable, and
 /// that is now REPORTED in the returned status instead of swallowed.
-fn install_or_reattach_tracing(
+pub(crate) fn install_or_reattach_tracing(
     log_dir: Option<&std::path::Path>,
     filter: tracing_subscriber::EnvFilter,
     python_logging: bool,

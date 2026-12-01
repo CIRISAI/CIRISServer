@@ -9,7 +9,7 @@
 //! | `GET /v1/self/invites` | invitations held (0.5 shape; `proposal_id` is the room id) |
 //! | `POST /v1/self/invites/{room}/accept` | accept: a private room mints the person's room key |
 //! | `POST /v1/self/invites/{room}/decline` | decline |
-//! | `GET /v1/self/room-binding-key` | TEST-PATH FALLBACK, remove when persist's occurrence producer takes `room_binding_xwing_pubkey` (v62.1): a per-person stand-in for the binding key each device's occurrence row carries |
+//! | `GET /v1/self/device-rows` | the signed rows introducing the person's device here; replaces rev 6/7's per-person stand-in for the binding key each device's occurrence row carries |
 #![allow(clippy::result_large_err)]
 
 use axum::extract::{Path, State};
@@ -151,17 +151,23 @@ async fn decline(State(st): State<ChatState>, headers: HeaderMap, Path(room): Pa
     answer(st, headers, room, false).await
 }
 
-/// TEST-PATH FALLBACK (CC: the binding key is a member of each device's
-/// `identity:occurrence` row, never per person). Remove when persist's
-/// occurrence producer takes `room_binding_xwing_pubkey` (v62.1).
-async fn binding_key(State(st): State<ChatState>, headers: HeaderMap) -> Response {
-    let (owner, _w) = match pen(&st, &headers).await {
+/// `GET /v1/self/device-rows`: the signed rows that introduce the
+/// person's device on this node to another node (the person's `key:record`,
+/// the device key's `key:record`, and the device occurrence carrying its
+/// `room_binding_xwing_pubkey`, both voices). An inviter passes them as
+/// `introduction` when its node does not hold the invitee's device yet.
+async fn device_rows(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    let (owner, w) = match pen(&st, &headers).await {
         Ok(x) => x,
         Err(r) => return r,
     };
-    match st.rooms.binding_key(&owner.key_id).await {
-        Ok(k) => Json(serde_json::json!({ "key_id": owner.key_id, "key_hex": hex::encode(k) })).into_response(),
-        Err(r) => refuse(StatusCode::SERVICE_UNAVAILABLE, r.reason, "No binding key.", r.detail),
+    match st.rooms.device_rows(&w).await {
+        Ok(rows) => Json(serde_json::json!({
+            "key_id": owner.key_id,
+            "rows_hex": rows.iter().map(hex::encode).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(r) => refuse(StatusCode::SERVICE_UNAVAILABLE, r.reason, "No device rows.", r.detail),
     }
 }
 
@@ -172,5 +178,5 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/v1/self/invites", get(inbox))
         .route("/v1/self/invites/{proposal_id}/accept", post(accept))
         .route("/v1/self/invites/{proposal_id}/decline", post(decline))
-        .route("/v1/self/room-binding-key", get(binding_key))
+        .route("/v1/self/device-rows", get(device_rows))
 }

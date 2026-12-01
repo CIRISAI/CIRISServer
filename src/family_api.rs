@@ -1328,7 +1328,7 @@ async fn change_role(
     if let Err(e) = st
         .engine
         .federation_directory()
-        .add_member(Cohort::Family, &id, RosterMember::from(member), &spec)
+        .add_member(Cohort::Family, &id, RosterMember { key_id: member.key_id.clone(), joined_at: member.joined_at, role: member.role.clone() }, &spec)
         .await
     {
         return store_unavailable(format!("add_member(role): {e:#}"));

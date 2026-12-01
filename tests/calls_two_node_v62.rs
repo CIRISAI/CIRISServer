@@ -80,8 +80,8 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
 
     // 1. A founds a private room; B is invited and accepts.
     let room = a.rooms.found(&a.pen, "call room", true).await.expect("step 1: found");
-    let key = b.rooms.binding_key(b.pen.iss()).await.expect("B's binding key");
-    a.rooms.invite(&room, &a.pen, b.pen.iss(), Some(key)).await.expect("step 1: invite");
+    let intro = b.rooms.device_rows(&b.pen).await.expect("B's device rows (its device occurrence carries the room-binding key)");
+    a.rooms.invite(&room, &a.pen, b.pen.iss(), &intro).await.expect("step 1: invite");
     let got = rooms_support::until(90, || async {
         b.rooms.read_mail(&b.pen).await.ok()?;
         b.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == room.group)

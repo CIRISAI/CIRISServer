@@ -231,7 +231,7 @@ fn key_record(py: Python<'_>, key_id: &str) -> PyResult<Option<Py<PyDict>>> {
 }
 
 /// `node_owner() -> str | None` — the owner's identity-ref from this node's
-/// owner binding (persist's `node_owner_binding`, held with both statements);
+/// owner binding (persist's owner reading, `ask::seats::owner_reading`);
 /// `None` on an unclaimed node.
 #[pyfunction]
 fn node_owner(py: Python<'_>) -> PyResult<Option<String>> {
@@ -241,11 +241,9 @@ fn node_owner(py: Python<'_>) -> PyResult<Option<String>> {
             .local_derived_key_id()
             .await
             .map_err(|e| PyRuntimeError::new_err(format!("node_owner: this node's key id: {e}")))?;
-        let b = engine
-            .node_owner_binding(&node)
+        crate::auth::ownership::node_owner(&engine, &node)
             .await
-            .map_err(|e| fed_err("node_owner_binding", e))?;
-        Ok(b.map(|b| b.owner))
+            .map_err(|e| PyRuntimeError::new_err(format!("node_owner: {e}")))
     })
 }
 
@@ -377,10 +375,9 @@ fn start_mesh(
             .register_self_federation_key("node", None, None)
             .await
             .map_err(|e| fed_err("register_self_federation_key", e))?;
-        let owned = engine
-            .node_owner_binding(&key_id)
+        let owned = crate::auth::ownership::node_owner(&engine, &key_id)
             .await
-            .map(|b| b.is_some())
+            .map(|o| o.is_some())
             .unwrap_or(false);
         let start = crate::mesh_runtime::MeshStart {
             identity_dir: home.join("identity"),
@@ -491,6 +488,48 @@ fn add_persist_submodule(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()
     Ok(())
 }
 
+// ── Verify-FFI keep-alive (CIRISServer#232 / CIRISVerify#189) ───────────────
+// `ciris-verify-ffi` (rlib) is folded into `_native.so`; nothing in Rust calls
+// its `extern "C"` fns (the agent reaches them by ctypes), so `--gc-sections`
+// would strip them. The anchor takes the address of every export; a `#[used]`
+// static of it keeps them all. `verify_ffi_path()` (python/ciris_server)
+// names this `.so` for the agent's loader.
+#[used]
+static _KEEP_VERIFY_FFI: extern "C" fn() -> usize = ciris_verify_ffi::ciris_verify_ffi_link_anchor;
+
+/// `init_tracing(log_dir=None, filter=None, python_logging=False) -> dict` —
+/// initialize the Rust tracing subscriber in the embedding process (the same
+/// installer the binary uses; a later call with a `log_dir` attaches the
+/// `<log_dir>/ciris-server.log` file sink to the live subscriber). `filter`
+/// overrides `RUST_LOG`. Answers `{fresh_subscriber, file_layer_attached,
+/// first_write_ok, log_path, sink}`.
+#[pyfunction]
+#[pyo3(name = "init_tracing", signature = (log_dir=None, filter=None, python_logging=false))]
+fn py_init_tracing(
+    py: Python<'_>,
+    log_dir: Option<String>,
+    filter: Option<String>,
+    python_logging: bool,
+) -> PyResult<Py<PyDict>> {
+    use tracing_subscriber::EnvFilter;
+    let filter = filter
+        .map(EnvFilter::new)
+        .or_else(|| EnvFilter::try_from_default_env().ok())
+        .unwrap_or_else(|| EnvFilter::new("info"));
+    let status = crate::install_or_reattach_tracing(
+        log_dir.map(std::path::PathBuf::from).as_deref(),
+        filter,
+        python_logging,
+    );
+    let d = PyDict::new(py);
+    d.set_item("fresh_subscriber", status.fresh_subscriber)?;
+    d.set_item("file_layer_attached", status.file_layer_attached)?;
+    d.set_item("first_write_ok", status.first_write_ok)?;
+    d.set_item("log_path", status.log_path)?;
+    d.set_item("sink", if python_logging { "python_logging" } else { "file" })?;
+    Ok(d.unbind())
+}
+
 /// The compiled extension, `ciris_server._native` (pyproject `module-name`);
 /// `python/ciris_server/__init__.py` re-exports it.
 #[pymodule]
@@ -503,6 +542,10 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("persist_version", m.getattr("__version__")?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
 
+    // A live reference to the verify-FFI anchor at init, alongside the
+    // `#[used]` static (a linker that ignores `#[used]` keeps it too).
+    let _ = std::hint::black_box(ciris_verify_ffi::ciris_verify_ffi_link_anchor());
+    m.add_function(wrap_pyfunction!(py_init_tracing, m)?)?;
     m.add_function(wrap_pyfunction!(sign, m)?)?;
     m.add_function(wrap_pyfunction!(verify, m)?)?;
     m.add_function(wrap_pyfunction!(verify_hybrid, m)?)?;

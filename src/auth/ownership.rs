@@ -677,13 +677,24 @@ pub async fn apply_signed_owner_binding(
         .submit_owner_binding(&statement)
         .await
         .map_err(|e| OwnershipError::Verify(format!("submit_owner_binding: {e}")))?;
-    if !out.is_seated() {
+    if let ciris_persist::federation::edition2::second_signer_voice::VoiceOutcome::Waiting {
+        row_id,
+        reason,
+        detail,
+    } = &out
+    {
+        // v62.0.0: a held row names the rows it lacks (`detail`, comma-
+        // separated row ids; `reason` `waits_on_rows`). Surface them.
+        let lacks: Vec<&str> = detail.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        tracing::warn!(row = %row_id, reason = %reason, lacks = ?lacks, "owner binding held, not seated");
         return Err(OwnershipError::Persist(format!(
-            "the owner binding is held, not seated: {out:?}"
+            "the owner binding {row_id} is held, not seated ({reason}); it lacks {} row(s): [{}]",
+            lacks.len(),
+            lacks.join(", ")
         )));
     }
-    match engine.node_owner_binding(this_node_key_id).await {
-        Ok(Some(b)) if b.owner == binding.attesting_key_id => {}
+    match node_owner(engine, this_node_key_id).await {
+        Ok(Some(o)) if o == binding.attesting_key_id => {}
         other => {
             return Err(OwnershipError::Persist(format!(
                 "the owner binding was seated but persist names another owner: {other:?}"
@@ -701,6 +712,31 @@ pub async fn apply_signed_owner_binding(
         attestation_id: out.row_id().to_owned(),
     })
 }
+
+/// v62.0.0: **who owns `node`**, the kernel's owner reading
+/// (`ask::seats::owner_reading`) over the node's held owner-binding rows
+/// (`rows_about_in_family` over the ownership family). Persist retired
+/// `node_owner_binding` (`Unsupported`) in 62.0. `None`: no live owner.
+///
+/// # Errors
+/// A directory read, or the reading waits on rows not held (named).
+pub async fn node_owner(engine: &Engine, node: &str) -> Result<Option<String>, String> {
+    let dir = engine.federation_directory();
+    let family = ciris_verify_core::namespace_match::family_id(OWNERSHIP_FAMILY);
+    let ids = ciris_persist::ask::rows::rows_about_in_family(dir.as_ref(), &family, node)
+        .await
+        .map_err(|e| format!("rows_about_in_family(ownership): {e}"))?;
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let reading = ciris_persist::ask::seats::owner_reading(dir.as_ref(), &node.to_owned(), &ids)
+        .await
+        .map_err(|e| format!("owner_reading: {e}"))?;
+    Ok(reading.owner)
+}
+
+/// The ownership family's template (persist's `ownership:*` rows).
+pub const OWNERSHIP_FAMILY: &str = "ownership:{relation}:{target_kind}:{version}";
 
 /// What [`rebind_owner_key_record`] found and did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

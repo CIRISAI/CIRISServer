@@ -85,12 +85,12 @@ async fn a_private_room_across_two_nodes() {
     println!("step 1: A founded {id} (A's voice {a_voice})");
 
     // 2. A invites B's person: a sealed envelope.
-    let (st, k) = b.get("/v1/self/room-binding-key").await;
+    let (st, k) = b.get("/v1/self/device-rows").await;
     assert_eq!(st.as_u16(), 200, "{k}");
     let (st, inv) = a
         .post(
             &format!("/v1/communities/{id}/invites"),
-            json!({"key_id": b.person, "binding_key": k["key_hex"]}),
+            json!({"key_id": b.person, "introduction": k["rows_hex"]}),
         )
         .await;
     assert_eq!(st.as_u16(), 202, "step 2 invite: {inv}");
@@ -246,8 +246,8 @@ async fn a_private_room_across_two_nodes_below_the_owner_gate() {
     assert_eq!(room.roster, vec![a_voice.clone()], "the roster seats A's room key");
     println!("step 1: founded {} (voice {a_voice})", room.group);
 
-    let key = b.rooms.binding_key(b.pen.iss()).await.expect("B's binding key");
-    let env = a.rooms.invite(&room, &a.pen, b.pen.iss(), Some(key)).await.expect("step 2: invite");
+    let intro = b.rooms.device_rows(&b.pen).await.expect("B's device rows (its device occurrence carries the room-binding key)");
+    let env = a.rooms.invite(&room, &a.pen, b.pen.iss(), &intro).await.expect("step 2: invite");
     let got = rooms_support::until(90, || async {
         b.rooms.read_mail(&b.pen).await.ok()?;
         b.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == room.group)

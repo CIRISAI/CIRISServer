@@ -62,7 +62,12 @@ async fn get_vocabulary(State(_): State<VocabularyState>) -> impl IntoResponse {
     Json(json!({
         // Sourced, never spelled. Every array below is a persist constant.
         "delegation_scope": {
-            "all": delegation_scope::ALL,
+            // persist 62.0 dropped `delegation_scope::ALL`; the union of its axes.
+            "all": delegation_scope::INFRA
+                .iter()
+                .chain(delegation_scope::AGENCY.iter())
+                .chain(delegation_scope::MODERATION.iter())
+                .collect::<Vec<_>>(),
             // The constitutional axis (CC 4.4.3.4.3). See the module docs: a
             // picker binds ONE of these, chosen by the act it authorises.
             "infra": delegation_scope::INFRA,

@@ -18,7 +18,7 @@
 //! | `POST /v1/chat/{id}/messages/{row}/{supersede,withdraw,recant}` | revise an own message |
 //! | `GET/POST /v1/chat/{id}/files`, `GET …/files/{row}` | room files (`file:v1` rows) |
 //! | `GET /v1/self/invites`, `POST …/{room}/{accept,decline}` | the invitee's inbox |
-//! | `GET /v1/self/room-binding-key` | TEST-PATH FALLBACK (per-person stand-in for each occurrence's `room_binding_xwing_pubkey`; remove at persist v62.1) |
+//! | `GET /v1/self/device-rows` | the signed rows introducing the person's device here (key records, the device occurrence carrying `room_binding_xwing_pubkey`) |
 #![allow(clippy::result_large_err)]
 
 use axum::extract::{Path, State};
@@ -270,15 +270,18 @@ struct InviteRequest {
     key_id: String,
     #[serde(default)]
     role: Option<String>,
-    /// The invitee's room-binding X-Wing key (hex), when the caller has it
-    /// (a contact code carries it). NEW in 0.6.
+    /// Signed rows that introduce the invitee's devices (hex statements:
+    /// the invitee's `GET /v1/self/device-rows`), put through this node's
+    /// door before the invitee's device occurrences are read. NEW in 0.6
+    /// rev 9 (replaces `binding_key`).
     #[serde(default)]
-    binding_key: Option<String>,
+    introduction: Vec<String>,
 }
 
-fn binding_of(h: Option<&str>) -> Result<Option<Vec<u8>>, Response> {
-    h.map(|k| hex::decode(k.trim()).map_err(|e| malformed(format!("binding_key is hex: {e}"))))
-        .transpose()
+fn introduction_of(rows: &[String]) -> Result<Vec<Vec<u8>>, Response> {
+    rows.iter()
+        .map(|k| hex::decode(k.trim()).map_err(|e| malformed(format!("introduction rows are hex: {e}"))))
+        .collect()
 }
 
 async fn invite(
@@ -299,11 +302,11 @@ async fn invite(
         Ok(r) => r,
         Err(r) => return r,
     };
-    let key = match binding_of(req.binding_key.as_deref()) {
+    let intro = match introduction_of(&req.introduction) {
         Ok(k) => k,
         Err(r) => return r,
     };
-    match st.rooms.invite(&room, &pen, req.key_id.trim(), key).await {
+    match st.rooms.invite(&room, &pen, req.key_id.trim(), &intro).await {
         Ok(envelope) => (
             StatusCode::ACCEPTED,
             Json(serde_json::json!({
@@ -389,12 +392,6 @@ async fn leave_community(State(st): State<ChatState>, headers: HeaderMap, Path(i
     }
 }
 
-#[derive(Deserialize, Default)]
-struct JoinRequest {
-    #[serde(default)]
-    binding_key: Option<String>,
-}
-
 /// A public room's open door: the caller asks a founder's node to seat them
 /// (the same answer envelope an accepted invitation sends).
 async fn join_community(
@@ -407,7 +404,7 @@ async fn join_community(
         Ok(x) => x,
         Err(r) => return r,
     };
-    let req: JoinRequest = serde_json::from_slice(&body).unwrap_or_default();
+    let _ = body;
     let room = match st.rooms.view(&id).await {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -426,11 +423,7 @@ async fn join_community(
             "a private room is joined by invitation only",
         );
     }
-    let key = match binding_of(req.binding_key.as_deref()) {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
-    match st.rooms.join_public(&room, &pen, key).await {
+    match st.rooms.join_public(&room, &pen).await {
         Ok(env) => (
             StatusCode::ACCEPTED,
             Json(serde_json::json!({"state": "asked", "community_id": id, "request_id": env})),
@@ -443,8 +436,9 @@ async fn join_community(
 #[derive(Deserialize)]
 struct StartChatRequest {
     key_id: String,
+    /// As [`InviteRequest::introduction`].
     #[serde(default)]
-    binding_key: Option<String>,
+    introduction: Vec<String>,
 }
 
 /// `POST /v1/chat`: a two-person private room, founded here, the other
@@ -458,7 +452,7 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
         Ok(r) => r,
         Err(e) => return malformed(format!("expected {{\"key_id\": \"…\"}}: {e}")),
     };
-    let key = match binding_of(req.binding_key.as_deref()) {
+    let intro = match introduction_of(&req.introduction) {
         Ok(k) => k,
         Err(r) => return r,
     };
@@ -466,7 +460,7 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
         Ok(r) => r,
         Err(r) => return answer(r),
     };
-    let invitation = match st.rooms.invite(&room, &pen, req.key_id.trim(), key).await {
+    let invitation = match st.rooms.invite(&room, &pen, req.key_id.trim(), &intro).await {
         Ok(e) => Some(e),
         Err(r) => {
             tracing::info!(refusal = %r, "chat: the room is founded; the invitation did not leave");
@@ -860,19 +854,37 @@ async fn download_file(
         Ok(o) => o,
         Err(r) => return r,
     };
-    let (_, fs) = match files(&st, &owner, &id).await {
+    let (room, fs) = match files(&st, &owner, &id).await {
         Ok(x) => x,
         Err(r) => return r,
     };
     let Some(m) = fs.iter().find(|m| rooms::hex_of(&m.id) == row || rooms::hex_of(&m.original) == row) else {
         return refuse(StatusCode::NOT_FOUND, "files.not_found", row);
     };
-    // A `file:v1` row carries no bytes (CC): they are one blob on edge's
-    // Blobs plane, addressed by the row's `digest`.
+    // A `file:v1` row carries no bytes (CC): they are one blob on persist's
+    // blob plane, addressed by the row's `digest`.
     if let Some(why) = m.unopened {
         return refuse(StatusCode::CONFLICT, "files.bytes_not_held", format!("the file's row did not open: {why}"));
     }
-    answer(st.rooms.file_bytes_unavailable().await)
+    if m.status != "live" {
+        return refuse(StatusCode::GONE, "files.withdrawn", format!("the file row is {}", m.status));
+    }
+    match st.rooms.file_bytes(&room, &m.id).await {
+        Ok(bytes) => {
+            let get = |k: &str| m.inner.as_ref().and_then(|v| inner_text(v, k));
+            Json(serde_json::json!({
+                "attestation_id": rooms::hex_of(&m.id),
+                "community_id": room.group,
+                "name": get("name"),
+                "format": get("format"),
+                "size": bytes.len(),
+                "sha256": hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)),
+                "data_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),
+            }))
+            .into_response()
+        }
+        Err(r) => answer(r),
+    }
 }
 
 // ─── The router ─────────────────────────────────────────────────────────────

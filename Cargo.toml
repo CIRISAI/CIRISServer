@@ -53,7 +53,13 @@ default = ["pkcs11"]
 # persist's portable shape (no postgres → no openssl on phones); on Linux the
 # target table below adds persist's `postgres`, which is then the same surface
 # as persist's `pyo3`.
-python = ["dep:pyo3", "ciris-persist/pyo3-sqlite"]
+python = [
+    "dep:pyo3",
+    "ciris-persist/pyo3-sqlite",
+    # Fold the verify FFI C surface into `_native.so` (CIRISServer#232): the
+    # agent's ctypes loader reads `verify_ffi_path()`. Only the wheel needs it.
+    "dep:ciris-verify-ffi",
+]
 # What maturin builds the wheel with (pyproject `[tool.maturin] features`):
 # PyO3 does not link libpython. Propagated to persist, whose pyo3 surface gates
 # it as its own feature.
@@ -158,6 +164,11 @@ ciris-edge        = { git = "https://github.com/CIRISAI/CIRISEdge", rev = "054c4
 # What that ceiling costs us is recorded where it bites, not here:
 # src/hardware_attestation.rs (CIRISServer#339 / CIRISVerify#199).
 ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.8.2" }
+# The verify FFI (C ABI), folded into `ciris_server._native.so` (CIRISServer#232)
+# so the agent rides the server's verify (no second verify wheel, no skew).
+# Pinned against `--gc-sections` by the `#[used]` link anchor in src/python.rs.
+# Same tag as the rest of the verify family.
+ciris-verify-ffi = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.8.2", optional = true }
 # The hybrid crypto primitives (Ed25519 + ML-DSA-65 software signers) — used by
 # the portable software identity occurrence to build a `HybridSigningIdentity`
 # over two software seeds. Same tag as the rest of the verify family.

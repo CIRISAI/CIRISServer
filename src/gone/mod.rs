@@ -5,6 +5,7 @@
 //! used one are `todo!` stubs. Each placeholder is a port item; see
 //! FSD/SERVER_0_6_REV1_PARKED.md. `lens` is the deleted in-tree lens-core.
 
+pub mod retired;
 #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
 pub mod edge {
     pub use ciris_edge::*;
@@ -309,6 +310,13 @@ pub mod persist {
     #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
     pub mod federation {
         pub use ciris_persist::federation::*;
+        // 0.6 rev 9: deleted by persist 62.0.0 (2da3d938); see retired.rs.
+        pub use super::super::retired::{precedence, trust_root, KeyStatementFold, KeyStatementStanding};
+        #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
+        pub mod self_roster {
+            pub use ciris_persist::federation::self_roster::*;
+            pub use super::super::super::retired::vote_envelope;
+        }
         #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
         pub mod admission {
             pub use ciris_persist::federation::admission::*;
@@ -350,6 +358,7 @@ pub mod persist {
         #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
         pub mod register {
             pub use ciris_persist::federation::register::*;
+            pub use super::super::super::retired::fold_key_statement_standing;
             #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)] pub struct AdoptScrubOutcome;
         }
         #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]

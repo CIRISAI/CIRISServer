@@ -187,12 +187,11 @@ async fn a_node_is_claimed_and_owned_on_v62() {
     assert_eq!(valid("the person's key:record", &records[0]), person);
 
     // (b) the owner binding, both statements, and persist names the owner.
-    let bound = engine
-        .node_owner_binding(&node)
+    let bound = ciris_server::auth::ownership::node_owner(&engine, &node)
         .await
-        .expect("node_owner_binding")
+        .expect("owner reading")
         .expect("the node is owned");
-    assert_eq!(bound.owner, person);
+    assert_eq!(bound, person);
     let rid = ciris_persist::federation::edition2::names::RowId(
         hex::decode(&row_id).unwrap().try_into().unwrap(),
     );

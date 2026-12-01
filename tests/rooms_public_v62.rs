@@ -2,11 +2,11 @@
 //! persist's producers (no mesh: a public room's rows are in clear).
 //!
 //! Found; send a text, a reply, a reaction and a small file attached inside
-//! a chat message (`{"t":"file"}`); a room file (`file:v1`) is refused
-//! `files_blob_plane_unavailable` at every size (a `file:v1` row carries no
-//! bytes, CC: it is written only once its blob is on edge's Blobs plane,
-//! which persist builds in v62.1); edit, withdraw and recant; the transcript
-//! reads each back.
+//! a chat message (`{"t":"file"}`); a room file (`file:v1`, persist's
+//! `file_row`) whose bytes persist keeps by digest (`put_file_bytes`) and
+//! serves back, refused `files_chunked_not_served` past the inline ceiling;
+//! a withdrawn file's bytes are cut; edit, withdraw and recant; the
+//! transcript reads each back.
 //!
 //! `timeout 1500 cargo test --test rooms_public_v62 -- --nocapture`
 
@@ -58,20 +58,32 @@ async fn a_public_room_on_one_node() {
         .await;
     assert_eq!(st.as_u16(), 200, "inline file: {r}");
 
-    // A room file (`file:v1`): refused at every size until the Blobs plane
-    // takes a blob; no row is written, so the list is empty.
+    // A room file (`file:v1`): kept by digest and read back; past the inline
+    // ceiling (1 MiB) a file would be chunked, refused in persist 62.0.
     let files = format!("/v1/chat/{id}/files");
     let big = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 200 * 1024]);
+    let mut kept = Vec::new();
     for (name, data) in [("notes.txt", &b64), ("big.bin", &big)] {
         let (st, r) = a
             .post(&files, json!({"name": name, "format": "text/plain", "data_base64": data}))
             .await;
-        assert_eq!(st.as_u16(), 503, "{name}: {r}");
-        assert_eq!(r["reason_id"], json!("files_blob_plane_unavailable"), "{name}: {r}");
+        assert_eq!(st.as_u16(), 201, "{name}: {r}");
+        kept.push((r["attestation_id"].as_str().unwrap().to_owned(), data.clone()));
     }
+    for (row, data) in &kept {
+        let (st, f) = a.get(&format!("{files}/{row}")).await;
+        assert_eq!(st.as_u16(), 200, "{f}");
+        assert_eq!(f["data_base64"].as_str(), Some(data.as_str()), "the bytes read back");
+    }
+    let huge = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 1024 * 1024 + 1]);
+    let (st, r) = a
+        .post(&files, json!({"name": "huge.bin", "format": "application/octet-stream", "data_base64": huge}))
+        .await;
+    assert_eq!(st.as_u16(), 413, "{r}");
+    assert_eq!(r["reason_id"], json!("files_chunked_not_served"), "{r}");
     let (st, fl) = a.get(&files).await;
     assert_eq!(st.as_u16(), 200, "{fl}");
-    assert_eq!(fl["files"].as_array().unwrap().len(), 0, "no file:v1 row was written: {fl}");
+    assert_eq!(fl["files"].as_array().unwrap().len(), 2, "two file:v1 rows: {fl}");
 
     // Revisions.
     let (st, e) = a
@@ -126,14 +138,16 @@ async fn a_public_room_on_one_node_below_the_owner_gate() {
         .await
         .expect("a file attached inside a chat message")
         .id;
-    for data in [b"file bytes".to_vec(), vec![1u8; 200 * 1024]] {
-        let refusal = r
-            .put_file(&room, &a.pen, "f.bin", "application/octet-stream", &data)
-            .await
-            .expect_err("no file:v1 row without the Blobs plane, at any size");
-        assert_eq!(refusal.reason, "files_blob_plane_unavailable", "{refusal}");
-        println!("file:v1 of {} bytes: {refusal}", data.len());
-    }
+    let fdata = b"file bytes".to_vec();
+    let frow = r
+        .put_file(&room, &a.pen, "f.bin", "application/octet-stream", &fdata)
+        .await
+        .expect("a file:v1 row with its bytes kept");
+    assert_eq!(r.file_bytes(&room, &frow).await.expect("read back"), fdata);
+    // Withdrawn: persist cuts the bytes.
+    r.retract(&room, &a.pen, &frow, false).await.expect("withdraw the file");
+    let gone = r.file_bytes(&room, &frow).await.expect_err("a withdrawn file's bytes are cut");
+    assert_eq!(gone.reason, "files.bytes_not_held", "{gone}");
 
     r.edit(&room, &a.pen, &m1, &rooms::text_inner("hello, edited")).await.expect("edit");
     r.retract(&room, &a.pen, &reply, false).await.expect("withdraw");
@@ -145,7 +159,11 @@ async fn a_public_room_on_one_node_below_the_owner_gate() {
     }
     let chat: Vec<_> = ms.iter().filter(|m| m.dimension == rooms::CHAT_DIMENSION).collect();
     assert_eq!(chat.len(), 4, "four chat entries (the attachment among them)");
-    assert!(ms.iter().all(|m| m.dimension != rooms::FILE_DIMENSION), "no file:v1 row was written");
+    assert_eq!(
+        ms.iter().filter(|m| m.dimension == rooms::FILE_DIMENSION).count(),
+        1,
+        "one file:v1 row (withdrawn)"
+    );
     let attached = chat.iter().find(|m| m.id == att).expect("the attachment message");
     let inner = attached.inner.as_ref().expect("in clear in a public room");
     assert_eq!(inner.get_text("t").and_then(|v| v.as_text()), Some("file"));
