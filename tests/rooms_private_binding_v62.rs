@@ -118,6 +118,9 @@ async fn a_private_room_seats_the_joiners_node_by_the_in_room_owner_binding() {
     assert!(got.is_some(), "step 2: B never held the invitation");
     b.rooms.answer(&b.pen, &room.group, true).await.expect("step 2: accept");
     let seated: Option<RoomView> = rooms_support::until(90, || async {
+        // Kernel 0.6: a private room seats B's room key through B's
+        // acceptance of A's proposal OF that key, a second mail round.
+        let _ = b.rooms.read_mail(&b.pen).await;
         a.rooms.read_mail(&a.pen).await.ok()?;
         let v = a.rooms.view(&room.group).await.ok()??;
         (v.roster.len() == 2).then_some(v)

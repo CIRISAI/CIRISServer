@@ -690,7 +690,7 @@ pub async fn apply_signed_owner_binding(
         let lacks: Vec<&str> = detail.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
         tracing::warn!(row = %row_id, reason = %reason, lacks = ?lacks, "owner binding held, not seated");
         return Err(OwnershipError::Held {
-            token: held_token(reason),
+            token: held_token_of(reason, detail),
             detail: format!(
                 "the owner binding {row_id} is held, not seated ({reason}); it lacks {} row(s): [{}]",
                 lacks.len(),
@@ -1387,6 +1387,7 @@ pub enum OwnershipError {
     /// wait, not a fault. `token` is the flat reason a client shows
     /// ([`held_token`]).
     Held {
+        /// `auth.claim.waits_on_key_covering_record`, `auth.claim.waits_on_key_proof`,
         /// `auth.claim.waits_on_key`, `auth.claim.waits_on_rows` or `auth.claim.held`.
         token: &'static str,
         /// Persist's reason, row and what it lacks.
@@ -1400,8 +1401,25 @@ pub enum OwnershipError {
 /// `auth.claim.held`.
 #[must_use]
 pub fn held_token(reason: &str) -> &'static str {
+    held_token_of(reason, "")
+}
+
+/// [`held_token`] with persist's detail: a key wait names WHICH key wait
+/// (edge 80bab6d9's `store_port::persist::held_wait`, the same reading edge
+/// gives its own held statements): `auth.claim.waits_on_key_covering_record`
+/// (no record of the signer covers the statement's instant) or
+/// `auth.claim.waits_on_key_proof` (the key is not yet proven of its issuer);
+/// a key wait whose detail names neither stays `auth.claim.waits_on_key`.
+#[must_use]
+pub fn held_token_of(reason: &str, detail: &str) -> &'static str {
+    use ciris_edge::store_port::persist::{held_wait, KEY_WAIT_COVERING_RECORD, KEY_WAIT_PROOF};
+    use ciris_edge::store_port::WaitKind;
     match reason {
-        "waits_on_key" => "auth.claim.waits_on_key",
+        "waits_on_key" => match held_wait(reason, detail) {
+            WaitKind::Other(t) if &*t == KEY_WAIT_COVERING_RECORD => "auth.claim.waits_on_key_covering_record",
+            WaitKind::Other(t) if &*t == KEY_WAIT_PROOF => "auth.claim.waits_on_key_proof",
+            _ => "auth.claim.waits_on_key",
+        },
         "waits_on_rows" => "auth.claim.waits_on_rows",
         _ => "auth.claim.held",
     }

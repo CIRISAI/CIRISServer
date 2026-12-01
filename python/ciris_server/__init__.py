@@ -34,6 +34,16 @@ except ImportError:
     if "ciris_server.upgrade" not in getattr(_sys, "orig_argv", ()):
         raise
 
+# The TEST-ONLY probe claim (0.6 rev 12): compiled only with the
+# `test-anchor` feature, so a release wheel has no ``_test_claim`` and
+# ``_test_anchor`` is False. Underscore names are not star-exported.
+try:
+    from ._native import _test_anchor  # noqa: F401
+except ImportError:  # pragma: no cover - an unloadable native library
+    _test_anchor = False
+if _test_anchor:
+    from ._native import _test_claim  # noqa: F401
+
 # ``ciris_server.persist`` is registered in ``sys.modules`` by the extension at
 # import (src/python.rs::add_persist_submodule); belt-and-suspenders here.
 try:  # pragma: no cover - defensive; submodules are registered by the ext

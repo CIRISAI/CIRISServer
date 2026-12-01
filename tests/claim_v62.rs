@@ -210,3 +210,15 @@ async fn a_node_is_claimed_and_owned_on_v62() {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// 0.6 rev 12 (edge 80bab6d9): a claim held on a key names WHICH key wait, as
+/// a flat token the client shows (`FSD/SERVER_0_6_REV12_KERNEL06.md` §5).
+#[test]
+fn a_held_claim_names_its_key_wait() {
+    use ciris_server::auth::ownership::{held_token, held_token_of};
+    assert_eq!(held_token_of("waits_on_key", "CoveringRecord { .. }"), "auth.claim.waits_on_key_covering_record");
+    assert_eq!(held_token_of("waits_on_key", "Proof { .. }"), "auth.claim.waits_on_key_proof");
+    assert_eq!(held_token_of("waits_on_key", ""), "auth.claim.waits_on_key");
+    assert_eq!(held_token("waits_on_rows"), "auth.claim.waits_on_rows");
+    assert_eq!(held_token("anything else"), "auth.claim.held");
+}

@@ -78,3 +78,39 @@ async fn request_approved_response_amendment_read_back() {
     assert_eq!(rows[4], serde_json::Value::Null);
     let _ = std::fs::remove_dir_all(&a.home);
 }
+
+/// `amendment_digest` takes bare lowercase hex SHA-256, exactly as
+/// `reason_digest` does: a `sha256:` prefix, upper case, a short string and an
+/// empty one are bad input, on the response and on the amendment. (`None` is a
+/// rejection's shape on the response, and a Python `None` for the amendment's
+/// required `amendment_digest` is refused by the binding before Rust; the
+/// smoke checks that.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn amendment_digest_is_bare_lowercase_hex_like_reason_digest() {
+    let a = rooms_support::node("defhex", 0x5e, None).await;
+    a.claimed.as_ref().expect("the node is claimed");
+    let good = "cd".repeat(32);
+    let bads = [
+        format!("sha256:{good}"),
+        format!("SHA256:{good}"),
+        good.to_uppercase(),
+        good[..62].to_owned(),
+        String::new(),
+    ];
+    for bad in &bads {
+        let r = d::emit_deferral_request(&a.engine, "deferral-hex", bad, None).await;
+        assert!(matches!(r, Err(d::AgentRowError::BadInput(_))), "reason_digest {bad:?}: {r:?}");
+    }
+    let req = d::emit_deferral_request(&a.engine, "deferral-hex", &good, None).await.expect("request");
+    for bad in &bads {
+        let r = d::sign_deferral_response(&a.engine, &a.pen, &req, true, Some(bad)).await;
+        assert!(matches!(r, Err(d::AgentRowError::BadInput(_))), "response amendment_digest {bad:?}: {r:?}");
+    }
+    let resp = d::sign_deferral_response(&a.engine, &a.pen, &req, true, Some(&good)).await.expect("response");
+    for bad in &bads {
+        let r = d::emit_identity_amendment(&a.engine, bad, &resp, None).await;
+        assert!(matches!(r, Err(d::AgentRowError::BadInput(_))), "amendment_digest {bad:?}: {r:?}");
+    }
+    d::emit_identity_amendment(&a.engine, &good, &resp, None).await.expect("the bare hex digest is taken");
+    let _ = std::fs::remove_dir_all(&a.home);
+}

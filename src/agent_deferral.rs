@@ -69,6 +69,9 @@ pub enum AgentRowError {
     ResolverHasNoKey,
     /// The owner exists but has not minted a federation ID yet.
     NoIdentity,
+    /// The store's door refused the signed row (a refusal of standing, not an
+    /// outage): the row is not written.
+    Refused(String),
     /// The draft, the signature or the store failed.
     Store(String),
 }
@@ -84,6 +87,7 @@ impl AgentRowError {
             Self::Delegated => "deferral.delegated",
             Self::ResolverHasNoKey => "deferral.resolver_has_no_key",
             Self::NoIdentity => "deferral.no_identity",
+            Self::Refused(_) => "deferral.refused",
             Self::Store(_) => "deferral.store",
         }
     }
@@ -103,6 +107,7 @@ impl std::fmt::Display for AgentRowError {
                  Authority here",
             ),
             Self::NoIdentity => f.write_str("the owner has no federation ID yet"),
+            Self::Refused(m) => write!(f, "the store refused the row: {m}"),
             Self::Store(m) => write!(f, "store: {m}"),
         }
     }
@@ -147,12 +152,29 @@ async fn engine_pen(engine: &Engine) -> Result<Pen, AgentRowError> {
     Ok(Pen { kid, iss: identity_ref(&kid) })
 }
 
+/// A door's answer as the error class the caller sees: the backend, its pool
+/// or a verb the store does not build is an outage ([`AgentRowError::Store`]);
+/// a row the door finds malformed is bad input; any other refusal is a
+/// refusal of standing ([`AgentRowError::Refused`]).
+fn put_error(what: &str, e: &ciris_persist::federation::Error) -> AgentRowError {
+    use ciris_persist::federation::Error as F;
+    let msg = format!("{what}: {} ({e})", e.kind());
+    match e {
+        F::Backend(_) | F::PoolExhausted { .. } | F::Unsupported { .. } => AgentRowError::Store(msg),
+        F::InvalidArgument(_)
+        | F::MalformedRow { .. }
+        | F::EnvelopeSchemaViolation { .. }
+        | F::SetSemanticsUnsorted(_) => AgentRowError::BadInput(msg),
+        _ => AgentRowError::Refused(msg),
+    }
+}
+
 /// Put a signed statement and wake edge.
 async fn put(engine: &Engine, st: &[u8], what: &str) -> Result<RowId, AgentRowError> {
     engine
         .put_edition2_statement(st, None)
         .await
-        .map_err(|e| AgentRowError::Store(format!("{what}: {e}")))?;
+        .map_err(|e| put_error(what, &e))?;
     crate::mesh_runtime::wake_store().await;
     RowId::of_statement(st).ok_or_else(|| AgentRowError::Store(format!("{what}: no row id")))
 }
@@ -338,7 +360,12 @@ pub async fn emit_identity_amendment(
 /// # Errors
 /// [`AgentRowError::Store`].
 pub async fn deferrals_of(engine: &Engine, agent: Option<&str>) -> Result<serde_json::Value, AgentRowError> {
-    let agent = match agent {
+    let agent = match agent.map(str::trim) {
+        Some(a) if ciris_verify_core::edition2::identity_ref_thumbprint(a).is_none() => {
+            return Err(AgentRowError::BadInput(format!(
+                "agent {a:?} is not an identity reference (urn:ietf:params:oauth:ckt:sha-256:...)"
+            )))
+        }
         Some(a) => a.to_owned(),
         None => engine_pen(engine).await?.iss,
     };

@@ -35,7 +35,19 @@ OK`` is a pass. What it checks:
    ``emit_identity_amendment``, ``deferrals_of``, ``deferral_rows``);
 10. (rev 11) persist's module functions ``reset_engine`` and
     ``set_caller_scope`` are exposed (on ``ciris_server`` and on
-    ``ciris_server.persist``).
+    ``ciris_server.persist``);
+11. (rev 12) ``init_tracing()`` with no log_dir writes nothing to stdout (a
+    child process opens an Engine, which logs; its stdout must be empty and
+    its stderr carries the lines);
+12. (rev 12) ``emit_deferral_response`` with no owner pen in the process
+    raises ``PermissionError("deferral.resolver_has_no_key: ...")``;
+13. (rev 12) ``amendment_digest`` and ``reason_digest`` take bare lowercase hex:
+    a ``sha256:`` prefix raises ``ValueError``, ``None`` for the amendment's
+    required digest raises ``TypeError``;
+14. (rev 12) the TEST-ONLY probe claim: a release wheel has no ``_test_claim``
+    (``_test_anchor`` is False). With ``CIRIS_SMOKE_EXPECT_TEST_ANCHOR=1`` (the
+    test-anchor wheel) it must be there, and the probe runs request ->
+    approved response -> amendment -> ``deferrals_of`` end to end.
 """
 
 import inspect
@@ -171,6 +183,78 @@ def main() -> int:
         assert callable(getattr(ciris_server, name, None)), f"ciris_server.{name} is not exposed"
         assert callable(getattr(persist_mod, name, None)), f"ciris_server.persist.{name} is not exposed"
         print(f"{name} exposed:", _sig(getattr(ciris_server, name)))
+
+    # 11. init_tracing() with no log_dir: never stdout.
+    child = (
+        "import os, secrets, ciris_server as c\n"
+        "h = os.environ['SMOKE_HOME']\n"
+        "c.init_tracing()\n"
+        "e = os.path.join(h, 'c.ed'); p = os.path.join(h, 'c.pq')\n"
+        "[open(x, 'wb').write(secrets.token_bytes(32)) for x in (e, p)]\n"
+        "c.Engine('sqlite:///' + os.path.join(h, 'child.db'), 'child', local_key_id='child',"
+        " local_key_path=e, local_pqc_key_id='child-pqc', local_pqc_key_path=p,"
+        " replication_sweeper_enabled=False)\n"
+    )
+    child_home = tempfile.mkdtemp(prefix="ciris06-smoke-child-")
+    env = dict(os.environ, SMOKE_HOME=child_home, RUST_LOG="debug")
+    r = subprocess.run([sys.executable, "-I", "-c", child], capture_output=True, text=True, env=env, timeout=120)
+    assert r.returncode == 0, f"child failed: {r.stderr[-2000:]}"
+    print(f"init_tracing() child: stdout {len(r.stdout)} bytes, stderr {len(r.stderr)} bytes")
+    assert r.stdout == "", f"init_tracing() with no log_dir wrote to stdout: {r.stdout[:500]!r}"
+    assert r.stderr.strip(), "the child logged nothing to stderr (expected the Engine's log lines)"
+
+    # 12. no owner pen in this process -> PermissionError(resolver_has_no_key).
+    try:
+        ciris_server.emit_deferral_response("00" * 32, True)
+    except PermissionError as e:
+        assert str(e).startswith("deferral.resolver_has_no_key"), e
+        print("emit_deferral_response with no owner pen -> PermissionError:", str(e)[:80])
+    else:
+        raise AssertionError("emit_deferral_response with no owner pen did not raise")
+
+    # 13. digests are bare lowercase hex.
+    good = "ab" * 32
+    for fn, args in (
+        (ciris_server.emit_identity_amendment, ("sha256:" + good, "00" * 32)),
+        (ciris_server.emit_identity_amendment, (good.upper(), "00" * 32)),
+        (ciris_server.emit_deferral_request, ("d-1", None, None, "sha256:" + good)),
+        (ciris_server.emit_deferral_request, ("d-1", None, None, None)),
+    ):
+        try:
+            fn(*args)
+        except ValueError as e:
+            assert str(e).startswith("deferral.bad_input"), e
+        else:
+            raise AssertionError(f"{fn.__name__}{args} did not raise ValueError")
+    try:
+        ciris_server.emit_identity_amendment(None, "00" * 32)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("emit_identity_amendment(None, ...) did not raise TypeError")
+    print("digests: 'sha256:' prefix and upper case -> ValueError; None -> ValueError / TypeError")
+
+    # 14. the test-only probe claim.
+    expect_anchor = os.environ.get("CIRIS_SMOKE_EXPECT_TEST_ANCHOR") == "1"
+    has_claim = hasattr(ciris_server, "_test_claim") or hasattr(ciris_server._native, "_test_claim")
+    print("_test_anchor =", ciris_server._test_anchor, "; _test_claim present =", has_claim)
+    if not expect_anchor:
+        assert ciris_server._test_anchor is False, "a release build carries the test-anchor surface"
+        assert not has_claim, "a release build carries _test_claim"
+    else:
+        assert ciris_server._test_anchor is True and has_claim, "the test-anchor wheel lacks _test_claim"
+        probe_home = os.path.join(home, "probe")
+        c = ciris_server._test_claim(probe_home, "42" * 32)
+        print("_test_claim ->", {k: (v if k != "bearer" else "<session>") for k, v in c.items()})
+        assert ciris_server.node_owner() == c["owner"], ciris_server.node_owner()
+        req = ciris_server.emit_deferral_request("probe-1", None, None, "11" * 32)
+        resp = ciris_server.emit_deferral_response(req, True, bearer=c["bearer"], amendment_digest=good)
+        am = ciris_server.emit_identity_amendment(good, resp)
+        of = json.loads(ciris_server.deferrals_of())
+        print("probe: request", req[:12], "response", resp[:12], "amendment", am[:12], "; deferrals_of", of)
+        assert of["requests"] == [req] and of["responses"] == [resp] and of["amendments"] == [am], of
+        rows = json.loads(ciris_server.deferral_rows([resp]))
+        assert rows[0]["iss"] == c["owner"] and rows[0]["amendment_digest"] == good, rows
 
     print("SMOKE OK")
     return 0

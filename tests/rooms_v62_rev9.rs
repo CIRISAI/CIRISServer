@@ -111,6 +111,9 @@ async fn seat_b(a: &rooms_support::Node, b: &rooms_support::Node, name: &str, pr
     assert!(got.is_some(), "B never held the invitation; A's notes: {:?}", a.rooms.notes());
     b.rooms.answer(&b.pen, &room.group, true).await.expect("accept");
     let seated = rooms_support::until(90, || async {
+        // Kernel 0.6: a private room seats B's room key through B's
+        // acceptance of A's proposal OF that key, a second mail round.
+        let _ = b.rooms.read_mail(&b.pen).await;
         a.rooms.read_mail(&a.pen).await.ok()?;
         let v = a.rooms.view(&room.group).await.ok()??;
         (v.roster.len() == 2).then_some(v)
@@ -372,6 +375,9 @@ async fn late_joiner(private: bool, seeds: [u8; 2]) {
     assert!(got.is_some(), "B never held the invitation");
     b.rooms.answer(&b.pen, &room.group, true).await.expect("accept");
     let seated = rooms_support::until(90, || async {
+        // Kernel 0.6: a private room seats B's room key through B's
+        // acceptance of A's proposal OF that key, a second mail round.
+        let _ = b.rooms.read_mail(&b.pen).await;
         a.rooms.read_mail(&a.pen).await.ok()?;
         let v = a.rooms.view(&room.group).await.ok()??;
         (v.roster.len() == 2).then_some(v)

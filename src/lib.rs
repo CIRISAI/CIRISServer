@@ -507,6 +507,10 @@ pub mod system_data;
 pub mod telemetry_logs;
 #[cfg(feature = "test-anchor")]
 mod test_bless;
+/// 0.6 rev 12: the TEST-ONLY in-process claim for an agent probe home
+/// (`ciris_server._test_claim`). Never in a release build.
+#[cfg(feature = "test-anchor")]
+pub mod test_claim;
 /// CIRISServer#369 follow-on — **the periodic reader for the trace-plane band.**
 /// #369 built the signal and `GET /v1/node/state` renders it, but that surface is
 /// PULL: this process runs seven periodic loops and not one of them asks whether
@@ -1937,7 +1941,10 @@ pub(crate) fn install_or_reattach_tracing(
         .with(dedup_layer)
         // The open-span table the memory-burst sampler names (diag.rs).
         .with(crate::diag::LiveSpans)
-        .with(fmt::layer()) // stdout/console
+        // The console sink is STDERR, never stdout: an embedding host (the
+        // agent) may own stdout for its own output, and `init_tracing()` with
+        // no log_dir must not write a byte there (0.6 rev 12).
+        .with(fmt::layer().with_writer(std::io::stderr))
         // CIRISServer#264 — MUST NOT panic when a subscriber is already set:
         // `.init()`'s panic crossed pyo3 as PanicException and killed
         // `serve_with_python_adapter` silently. try_init + explicit handling.

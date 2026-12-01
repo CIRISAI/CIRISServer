@@ -485,7 +485,7 @@ fn agent_row_err(e: crate::agent_deferral::AgentRowError) -> PyErr {
     let msg = e.to_string();
     match e {
         E::BadInput(_) | E::UnknownDeferral(_) => PyValueError::new_err(msg),
-        E::NotSignedIn | E::Delegated | E::ResolverHasNoKey | E::NoIdentity => {
+        E::NotSignedIn | E::Delegated | E::ResolverHasNoKey | E::NoIdentity | E::Refused(_) => {
             pyo3::exceptions::PyPermissionError::new_err(msg)
         }
         E::Store(_) => PyRuntimeError::new_err(msg),
@@ -535,8 +535,13 @@ fn emit_deferral_response(
     amendment_digest: Option<String>,
 ) -> PyResult<String> {
     let engine = engine()?;
+    // No owner seed location in this process: there is no owner pen here, a
+    // refusal of standing (PermissionError), never an outage.
     let (seed_dir, default_alias) = crate::node_key::held_user_seed_dir().ok_or_else(|| {
-        PyRuntimeError::new_err("deferral.store: this process registered no owner seed location")
+        pyo3::exceptions::PyPermissionError::new_err(format!(
+            "{}: this process registered no owner seed location, so it holds no owner pen",
+            crate::agent_deferral::AgentRowError::ResolverHasNoKey.reason_id()
+        ))
     })?;
     let alias = crate::active_user_alias(&seed_dir, &default_alias);
     block(py, async move {
@@ -605,6 +610,36 @@ fn deferral_rows(py: Python<'_>, ids: Vec<String>) -> PyResult<String> {
             .map_err(agent_row_err)?;
         Ok(serde_json::Value::Array(v).to_string())
     })
+}
+
+/// `_test_claim(home, owner_seed_hex) -> dict` — TEST-ONLY (feature
+/// `test-anchor`; absent from the release wheel). Claims the node behind the
+/// open Engine for an owner whose Ed25519 seed is `owner_seed_hex` (64 hex),
+/// in process: the node's key record, the owner's software key in
+/// `<home>/user_seeds`, the owner binding through `POST /v1/setup/root`, a
+/// Root WA session, and the owner seed location registered for this process.
+/// Answers `{node, owner, bearer, seed_dir}`; pass `bearer` to
+/// `emit_deferral_response`.
+#[cfg(feature = "test-anchor")]
+#[pyfunction]
+#[pyo3(name = "_test_claim")]
+fn py_test_claim(py: Python<'_>, home: String, owner_seed_hex: String) -> PyResult<Py<PyDict>> {
+    let seed: [u8; 32] = hex::decode(owner_seed_hex.trim())
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        .ok_or_else(|| PyValueError::new_err("_test_claim: owner_seed_hex must be 64 hex characters (32 bytes)"))?;
+    let engine = engine()?;
+    let c = block(py, async move {
+        crate::test_claim::claim_probe_home(&engine, std::path::Path::new(&home), seed)
+            .await
+            .map_err(|e| PyRuntimeError::new_err(format!("_test_claim: {e:#}")))
+    })?;
+    let d = PyDict::new(py);
+    d.set_item("node", c.node)?;
+    d.set_item("owner", c.owner)?;
+    d.set_item("bearer", c.bearer)?;
+    d.set_item("seed_dir", c.seed_dir.display().to_string())?;
+    Ok(d.unbind())
 }
 
 // ── the module ───────────────────────────────────────────────────────────────
@@ -711,5 +746,9 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(emit_identity_amendment, m)?)?;
     m.add_function(wrap_pyfunction!(deferrals_of, m)?)?;
     m.add_function(wrap_pyfunction!(deferral_rows, m)?)?;
+    #[cfg(feature = "test-anchor")]
+    m.add_function(wrap_pyfunction!(py_test_claim, m)?)?;
+    // Whether this build carries the test-only surface (a release wheel: False).
+    m.add("_test_anchor", cfg!(feature = "test-anchor"))?;
     Ok(())
 }
