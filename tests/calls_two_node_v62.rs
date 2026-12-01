@@ -8,8 +8,9 @@
 //!    opens a call (edge `CallWire::join`, the `chat:call:v1` call row, the
 //!    ring as a sealed RoomBody envelope to B's room key); B hears
 //!    `call_ringing`; B joins; A publishes video and B receives it; A ends.
-//!    Rev 8: step 5 runs only when A holds an opened binding for B's room
-//!    key (the only tie from a room key to a node, CC 2.6.1.11).
+//!    Rev 10: the room-binding flows run both ways first (step 1b); each
+//!    side reaches the other's node only through the binding it opened and
+//!    the room key's in-room owner binding (CC 2.6.1.11); no ring stand-in.
 //!    Each step that waits on persist or edge names the read it waits on.
 //! 2. `media_across_two_nodes_on_the_call_wire`: A <-> B media through
 //!    edge's call wire on the real link, with both nodes' membership
@@ -112,24 +113,35 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
     println!(
         "step 1: room {}; A's roster seats B: {}; B's voice {:?}; B's view of the roster: {:?}",
         room.group,
-        seated.is_some(),
+        seated.as_ref().is_some_and(|v| v.roster.len() == 2),
         b_voice,
         b_view.as_ref().map(|v| v.roster.clone())
     );
 
-    // 2. A opens the call: edge join, the call row, the ring. B's voice is
-    // rung through the roster when seated, else named (with the key A holds
-    // for it from B's answer) so the envelope path is exercised anyway.
+    // 1b. Rev 10: the room-binding flows run both ways (claim, challenge,
+    // confirmation over the mailbox); each node resolves the other's room
+    // key to its node only through the binding it opened and the room key's
+    // in-room owner binding.
+    let seated = seated.unwrap_or_else(|| panic!("step 1: A never seated B; A's notes {:?}", a.rooms.notes()));
+    let a_voice = a.rooms.speaker(&seated, a.pen.iss()).await.unwrap().expect("A's voice");
+    let b_on_roster = seated.roster.iter().find(|k| **k != a_voice).cloned().expect("B's voice on A's roster");
+    let bound = rooms_support::until(120, || async {
+        let _ = a.rooms.read_mail(&a.pen).await;
+        let _ = b.rooms.read_mail(&b.pen).await;
+        let on_a = a.rooms.node_of_room_key(&room.group, &b_on_roster).await?;
+        let on_b = b.rooms.node_of_room_key(&room.group, &a_voice).await?;
+        Some((on_a, on_b))
+    })
+    .await;
+    let (on_a, on_b) = bound.unwrap_or_else(|| {
+        panic!("step 1b: the bindings did not resolve both ways; A's notes {:?}; B's notes {:?}", a.rooms.notes(), b.rooms.notes())
+    });
+    assert_eq!(on_a, b.node_key, "step 1b: B's room key reaches B's node on A");
+    assert_eq!(on_b, a.node_key, "step 1b: A's room key reaches A's node on B");
+    println!("step 1b: bindings opened both ways");
+
+    // 2. A opens the call: edge join, the call row, the ring to the roster.
     let mut b_ring = b.rooms.calls().ring_events();
-    let extra = match (&seated, &b_voice) {
-        (None, Some(v)) => a
-            .rooms
-            .voice_kem_of(v)
-            .await
-            .map(|k| vec![(v.clone(), k)])
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    };
     let ca = a.rooms.calls();
     let joined = ca
         .join(
@@ -140,7 +152,7 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
                 relay: Some(false),
                 alert: Some("ring".into()),
             },
-            extra,
+            Vec::new(),
         )
         .await
         .unwrap_or_else(|e| panic!("step 2: A could not open the call: {e}"));
@@ -199,37 +211,16 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
         Err(e) => {
             let _ = ca.leave_room(&room.group, "left").await;
             panic!(
-                "step 4: B could not join: {e}. B's view of the roster {:?}; A's roster seats B: {}",
+                "step 4: B could not join: {e}. B's view of the roster {:?}",
                 b_view.map(|v| v.roster),
-                seated.is_some()
             );
         }
     };
     assert_eq!(bj["call_id"], joined["call_id"], "B joined A's call");
     println!("step 4: B joined");
 
-    // 5. A publishes video; B receives a frame of it. Rev 8 (CC 2.6.1.11):
-    // a media link goes only to a node reached through a binding this node
-    // opened for the member's room key. With none opened for B's room key on
-    // A, there is no direct media link, and the step says so and stops.
-    let b_node_on_a = match &b_voice {
-        Some(v) => a.rooms.node_of_room_key(&room.group, v).await,
-        None => None,
-    };
-    if b_node_on_a.is_none() {
-        let linked_a = ja.others_linked();
-        let _ = ca.leave_room(&room.group, "left").await;
-        let _ = cb.leave_room(&room.group, "left").await;
-        assert!(
-            linked_a.is_empty(),
-            "step 5: A linked media to {linked_a:?} with no binding opened for B's room key"
-        );
-        panic!(
-            "step 5: A holds no opened binding for B's room key {b_voice:?}, so no direct media \
-             link (rev 8 ruling). Waits on the binding flows (claim/challenge/confirmation, \
-             server) and the occurrence's room_binding_xwing_pubkey (persist v62.1)"
-        );
-    }
+    // 5. A publishes video; B receives a frame of it. The media link goes
+    // only to the node reached through the binding A opened (step 1b).
     let pusher = {
         let ca = Arc::clone(&ca);
         let g = room.group.clone();

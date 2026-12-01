@@ -2953,25 +2953,34 @@ impl RoomsHost {
         let mut held = blobs::get(backend.as_ref(), &sha)
             .await
             .map_err(|e| Refusal::new(503, "files.blob_plane_failed", e.to_string()))?;
+        let mut waits_on: Option<&'static str> = None;
         if held.is_none() {
             // Not held here: pull it over edge's Blobs plane (edge serves an
             // inline file to a peer in the row's audience, persist's
-            // `ask::blobs::may_serve`), then read the store again.
-            if let Some(end) = self.pull_blob(room, row).await {
-                tracing::info!(row = %row_hex(row), end = ?end, "rooms: a file's blob pull ended");
-            }
+            // `ask::blobs::may_serve`; edge pulls nothing on its own on the
+            // real store, so the read pulls), then read the store again.
+            let (end, parked) = self.pull_blob(room, row).await;
+            tracing::info!(row = %row_hex(row), end = ?end, parked = ?parked, "rooms: a file's blob pull");
+            waits_on = parked;
             held = blobs::get(backend.as_ref(), &sha)
                 .await
                 .map_err(|e| Refusal::new(503, "files.blob_plane_failed", e.to_string()))?;
         }
-        let blob = held
-            .ok_or_else(|| {
-                Refusal::new(
-                    404,
-                    "files.bytes_not_held",
-                    format!("this node holds no blob at sha256:{} for file row {}", hex::encode(sha), row_hex(row)),
-                )
-            })?;
+        let blob = held.ok_or_else(|| match waits_on {
+            // Edge's waits, as the read's wait reason: a flat token the
+            // client shows ("no holder can be asked yet" / "the holder does
+            // not have the bytes yet"), never a 500.
+            Some(token) => Refusal::new(
+                409,
+                token,
+                format!("the bytes of file row {} are not here yet: the pull waits ({token})", row_hex(row)),
+            ),
+            None => Refusal::new(
+                404,
+                "files.bytes_not_held",
+                format!("this node holds no blob at sha256:{} for file row {}", hex::encode(sha), row_hex(row)),
+            ),
+        })?;
         let got: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&blob).into();
         if got != sha {
             return Err(Refusal::new(500, "files.digest_mismatch", row_hex(row)));
@@ -3011,21 +3020,69 @@ impl RoomsHost {
     /// [`PULL_WAIT`]) for the pull to end. `None`: no mesh, no Files plane,
     /// the pull could not start, or it did not end in time (a parked pull
     /// waits on a holder; it is not an end).
-    async fn pull_blob(&self, room: &RoomView, row: &RowId) -> Option<ciris_edge::mesh::wire::blob::PullEnd> {
-        let m = self.mesh()?;
+    ///
+    /// The second member is the wait the pull was last parked on, when it
+    /// is one of edge's two file waits ([`file_wait_token`]).
+    async fn pull_blob(
+        &self,
+        room: &RoomView,
+        row: &RowId,
+    ) -> (Option<ciris_edge::mesh::wire::blob::PullEnd>, Option<&'static str>) {
+        use ciris_edge::blob::pull::PullEvent;
+        let Some(m) = self.mesh() else { return (None, None) };
         let blobs = {
             let g = m.handle().await;
-            g.as_ref().and_then(|h| h.blobs())?
+            match g.as_ref().and_then(|h| h.blobs()) {
+                Some(b) => b,
+                None => return (None, None),
+            }
         };
         let rref = seats::group_id32(&room.group).map(ciris_edge::blob::RoomRef);
-        let pull = match blobs.pull(ciris_edge::store_port::RowId(row.0), rref).await {
+        let mut pull = match blobs.pull(ciris_edge::store_port::RowId(row.0), rref).await {
             Ok(p) => p,
             Err(e) => {
                 tracing::info!(row = %row_hex(row), error = %e, "rooms: a blob pull did not start");
-                return None;
+                return (None, None);
             }
         };
-        tokio::time::timeout(PULL_WAIT, pull.done()).await.ok()
+        let parked: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+        let watcher = pull.events().map(|mut ev| {
+            let parked = Arc::clone(&parked);
+            tokio::spawn(async move {
+                while let Some(e) = ev.recv().await {
+                    let mut g = parked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match e {
+                        PullEvent::Parked(c) => *g = file_wait_token(&c),
+                        PullEvent::Resumed => *g = None,
+                        _ => {}
+                    }
+                }
+            })
+        });
+        let end = tokio::time::timeout(PULL_WAIT, pull.done()).await.ok();
+        if let Some(w) = watcher {
+            w.abort();
+        }
+        let wait = *parked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (end, wait)
+    }
+}
+
+/// Edge's two file waits, by their own tokens: no holder can be asked
+/// (`blob_no_candidate_holder`, also a pull parked with no holder), or the
+/// holder in the audience does not hold the bytes (`blob_not_held`).
+fn file_wait_token(c: &ciris_edge::blob::pull::ParkCause) -> Option<&'static str> {
+    use ciris_edge::blob::pull::ParkCause;
+    use ciris_edge::store_port::WaitKind;
+    match c {
+        ParkCause::NoHolder => Some(ciris_edge::mesh::wire::blob::NO_CANDIDATE),
+        ParkCause::Waiting(WaitKind::Other(t)) if &**t == ciris_edge::mesh::wire::blob::NO_CANDIDATE => {
+            Some(ciris_edge::mesh::wire::blob::NO_CANDIDATE)
+        }
+        ParkCause::Waiting(WaitKind::Other(t)) if &**t == ciris_edge::store_port::MAY_SERVE_NOT_HELD => {
+            Some(ciris_edge::store_port::MAY_SERVE_NOT_HELD)
+        }
+        _ => None,
     }
 }
 

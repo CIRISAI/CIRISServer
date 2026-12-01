@@ -3,15 +3,16 @@
 //!
 //! 1. A private room's chat row reaches the member's node and not a
 //!    stranger's (persist `ask::audience::may_receive` over the room's
-//!    concluded wrap set; the joiner is seated BEFORE the row is written).
+//!    concluded wrap set; rev 10: in a private room the joiner's node is
+//!    placed by its room key's in-room owner binding).
 //! 2. An inline file: `file:v1` by persist's `file_row`, its bytes kept by
 //!    `Engine::put_file_bytes`, read back with the digest checked, on the
 //!    author's node and on the member's node.
 //! 3. An invitation declined: persist's `decline_invitation` row, carried to
 //!    the inviter and held there.
-//! 4. EDGE (late joiner): a member seated AFTER a row was written. Expected to
-//!    fail at edge 9f824c48: once edge answered No for a peer it does not ask
-//!    again on that link.
+//! 4. The late joiner: a member seated AFTER a row was written receives it
+//!    (edge c84d8469 asks again when an identity or membership row lands),
+//!    public and private.
 //!
 //! Every invitation is sealed to the invitee's DEVICE occurrence
 //! (`room_binding_xwing_pubkey` on an `identity:occurrence` of the person),
@@ -335,16 +336,27 @@ async fn an_invitation_is_declined_by_a_row() {
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
 }
 
-/// (4) EDGE GAP, expected to FAIL at edge 9f824c48: a member seated after a
-/// row was written does not receive that row (edge does not ask
-/// `may_receive` again on a link once it answered No).
+/// (4) The late joiner, PUBLIC room: a member seated after a row was written
+/// receives it (edge c84d8469 / b438479b asks `may_receive` again when an
+/// identity or membership row lands; the server wakes edge after each write).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn edge_gap_a_late_joiner_reads_an_earlier_row() {
+async fn a_late_joiner_reads_an_earlier_row_public() {
+    late_joiner(false, [0x86, 0x87]).await;
+}
+
+/// (4) The late joiner, PRIVATE room: as above, the joiner's node placed by
+/// its room key's in-room owner binding (persist 1829f8bd).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_joiner_reads_an_earlier_row_private() {
+    late_joiner(true, [0x96, 0x97]).await;
+}
+
+async fn late_joiner(private: bool, seeds: [u8; 2]) {
     let ad = addrs(2);
-    let a = rooms_support::node("r9la", 0x96, Some((ad[0], Vec::new()))).await;
-    let b = rooms_support::node("r9lb", 0x97, Some((ad[1], vec![ad[0]]))).await;
+    let a = rooms_support::node(if private { "r9la" } else { "r9lpa" }, seeds[0], Some((ad[0], Vec::new()))).await;
+    let b = rooms_support::node(if private { "r9lb" } else { "r9lpb" }, seeds[1], Some((ad[1], vec![ad[0]]))).await;
     assert!(linked(&a, &b).await, "step 0: A and B never linked");
-    let room = a.rooms.found(&a.pen, "rev9 late", true).await.expect("found");
+    let room = a.rooms.found(&a.pen, "rev9 late", private).await.expect("found");
     let early = a
         .rooms
         .send(&room, &a.pen, &rooms::text_inner("before you came"), None)
@@ -366,7 +378,9 @@ async fn edge_gap_a_late_joiner_reads_an_earlier_row() {
     })
     .await;
     assert!(seated.is_some(), "A never seated B");
-    let read = rooms_support::until(90, || async {
+    let read = rooms_support::until(120, || async {
+        let _ = a.rooms.read_mail(&a.pen).await;
+        let _ = b.rooms.read_mail(&b.pen).await;
         let v = b.rooms.view(&room.group).await.ok()??;
         b.rooms
             .messages(&v, b.pen.iss())
@@ -376,10 +390,29 @@ async fn edge_gap_a_late_joiner_reads_an_earlier_row() {
             .find(|m| m.id == early.id)
     })
     .await;
+    let ask = ciris_persist::ask::audience::may_receive(
+        a.engine.federation_directory().as_ref(),
+        &early.id,
+        &b.node_key,
+    )
+    .await;
+    let reask: Vec<(String, u64)> = a
+        .mesh
+        .as_ref()
+        .unwrap()
+        .metrics_totals()
+        .into_iter()
+        .filter(|(k, _)| k.starts_with("mesh_advertise_reask"))
+        .collect();
+    println!(
+        "WITNESS late joiner ({}): may_receive on A (early row, B's node) = {ask:?}; A's reask counters {reask:?}",
+        if private { "private" } else { "public" }
+    );
     assert!(
         read.is_some(),
-        "EDGE (late joiner, expected at edge 054c428d): B, seated after the row was written, \
-         never received it; B holds chat {}",
+        "late joiner ({}): B, seated after the row was written, never received it; B holds chat {}; \
+         may_receive on A = {ask:?}; A's reask counters {reask:?}",
+        if private { "private" } else { "public" },
         held_in(&b, &room.group, "chat:message:v1").await
     );
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
