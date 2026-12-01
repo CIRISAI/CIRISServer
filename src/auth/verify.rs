@@ -39,6 +39,23 @@ pub enum VerifyError {
     NoDirectory,
     /// The hybrid signature did not verify under the active policy.
     SignatureInvalid(String),
+    /// 0.6 rev 17: persist 62.0.2 cannot verify a detached signature against
+    /// a directory key (`edition2::composite_verify::verify_composite_via_directory`
+    /// answers `Unsupported`), so no signed request is verified yet.
+    AwaitsPersist,
+}
+
+/// The reason every caller answers [`VerifyError::AwaitsPersist`] with (501).
+pub const AWAITS_PERSIST_REASON: &str = "auth.signed_request_awaits_persist";
+
+/// The 501 for [`VerifyError::AwaitsPersist`].
+pub fn awaits_persist() -> axum::response::Response {
+    crate::auth::refusal::refuse(
+        axum::http::StatusCode::NOT_IMPLEMENTED,
+        AWAITS_PERSIST_REASON,
+        "a signed request is verified against the signer's directory key; persist 62.0.2's \
+         verify_composite_via_directory answers Unsupported",
+    )
 }
 
 /// Verify the `x-ciris-*` hybrid signature over `body` against the federation
@@ -50,7 +67,11 @@ pub async fn verify_request(
     body: &[u8],
     policy: HybridPolicy,
 ) -> Result<VerifiedCaller, VerifyError> {
-    todo!("0.6 rev1: verify_request used a substrate API that is gone ([E0423] expected function, found module verify_hybrid_via_directory: not a function)")
+    // The headers first: a request that carries none is refused as before.
+    let _key_id = header(headers, HEADER_KEY_ID)?;
+    let _ed25519 = header(headers, HEADER_ED25519)?;
+    let _ = (engine, body, policy);
+    Err(VerifyError::AwaitsPersist)
 }
 
 /// True if `signer` may act for `identity_key_id`: it **is** the identity, or an

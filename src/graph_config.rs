@@ -271,51 +271,6 @@ pub struct ConfigEntry {
     pub previous_version: Option<String>,
 }
 
-/// Build the `config:{key}:v1` envelope for an entry — the JSON that is JCS-canonicalized
-/// into the signing basis. Mirrors [`crate::peer::emit_replication_consent`]'s
-/// envelope shape (same envelope fields: `dimension`, `attesting_key_id`,
-/// `score`, `cohort_scope`), plus the entry fields carried inline. The signed
-/// instant is NOT among them — the emit stamp owns it (CIRISPersist#598).
-fn config_envelope(
-    node_key_id: &str,
-    entry: &ConfigEntry,
-    renews: Option<&str>,
-) -> serde_json::Value {
-    let mut env = serde_json::json!({
-        (paths::DIMENSION): config_dimension(&entry.key),
-        "attesting_key_id": node_key_id,
-        "score": 1.0,
-        // Config-class content is normatively self-scoped — see [`CONFIG_COHORT_SCOPE`]
-        // for why (structural invisibility, CC 4.4.3.4.3) and why BOTH this envelope
-        // field and `set_config`'s typed input route through the ONE const rather
-        // than repeating the literal.
-        "cohort_scope": CONFIG_COHORT_SCOPE,
-        "witness_relation": "self",
-        // NO `asserted_at` HERE (CIRISServer#402 / CIRISPersist#598). The stamp
-        // writes it — once, truncated to the substrate's resolution — and
-        // `assemble` reads the row column back out of it. A producer that sets it
-        // is honoured and NOT truncated, so a hand-written `Utc::now()` lands with
-        // nanoseconds postgres cannot store and the put is refused. It made every
-        // write on this path fail on v31.
-        // The config entry, carried inline so a read reconstructs it verbatim.
-        "key": entry.key,
-        "value": entry.value,
-        "version": entry.version,
-        "updated_by": entry.updated_by,
-        "scope": entry.scope,
-    });
-    // Absent when there is none: persist refuses an explicit null (CC 2.6.1.1.1).
-    if let Some(previous) = &entry.previous_version {
-        env["previous_version"] = serde_json::Value::String(previous.clone());
-    }
-    // A renewal is a `supersedes` and MUST name the row it replaces on this
-    // leaf (persist v42, CC 3.4.5.1) — the CEG §3.2 composer pointer, read by
-    // persist's `check_config_renewal_supersedes` and its precedence fold.
-    if let Some(prior) = renews {
-        env[paths::REFERENCES_ATTESTATION_ID] = serde_json::Value::String(prior.to_owned());
-    }
-    env
-}
 
 /// Parse a stored config row's envelope back into a [`ConfigEntry`].
 /// Returns `None` for a row whose envelope is not a well-formed config entry
@@ -908,7 +863,7 @@ pub async fn set_config(
     updated_by: &str,
     scope: ConfigScope,
 ) -> Result<ConfigEntry> {
-    todo!("0.6 rev1: set_config used a substrate API that is gone ([E0277] ciris_persist::federation::edition2::second_signer_voice::VoiceOutcome doesn't implement std::fmt::Display: the trait std::fmt::Disp)")
+    anyhow::bail!("config.set_awaits_persist: the config-plane producer is not in persist 62 (CIRISServer#899)")
 }
 
 /// Delete a config `key` by writing a tombstone — a new version carrying

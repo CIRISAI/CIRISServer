@@ -70,6 +70,7 @@ async fn attestation(State(st): State<AttestState>, headers: HeaderMap, body: By
         Err(VerifyError::MissingHeader(h)) => {
             return err(StatusCode::UNAUTHORIZED, format!("missing {h}"))
         }
+        Err(VerifyError::AwaitsPersist) => return crate::auth::verify::awaits_persist(),
         Err(VerifyError::NoDirectory) => {
             return err(StatusCode::SERVICE_UNAVAILABLE, "no federation directory")
         }
@@ -143,7 +144,9 @@ async fn attestation(State(st): State<AttestState>, headers: HeaderMap, body: By
         // returns `AwaitingActor` and the row waits. That is the correct answer
         // and the old one was not: the node used to re-sign the row with its own
         // key, making the fabric the author of a claim it was only carrying.
-        todo!("0.6: the v39 tier crossing (attestation_crossing::enter_mesh_at) is gone; port promotion to edition2 statements")
+        // 0.6 rev 17: with no signer of the claim in hand the row waits, as
+        // the v39 crossing answered (`AwaitingActor`): not promoted.
+        false
     } else {
         false
     };

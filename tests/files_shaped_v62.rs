@@ -19,8 +19,8 @@
 //!    shaped_only: 0`). Every upload on B and every pull by B of A's files ends
 //!    by name before anything is sent: over 16 KiB edge's
 //!    `mesh_shape_file_too_large` (413), at or under it
-//!    `rooms::SHAPED_BLOB_FRAME_REFUSED` (409, a PLACEHOLDER until edge 47.0.1
-//!    sends the shaper's string). Passes now.
+//!    the shaper's `mesh_wire_shape_never_shaped` (409,
+//!    `rooms::SHAPED_BLOB_FRAME_REFUSED`). Passes now.
 //! 3. `a_shaped_only_pair_ends_every_file_by_name` — both `shaped_only`: each
 //!    node's 3,000 B and 100 KiB uploads end by name at once. Passes now.
 //!
@@ -197,6 +197,7 @@ async fn shaped_only_uploads_and_pulls_end_by_name() {
     let room = seat_b(&a, &b, "shaped refuse", false).await;
     let too_large = "mesh_shape_file_too_large";
     let frames = ciris_server::rooms::SHAPED_BLOB_FRAME_REFUSED;
+    assert_eq!(frames, "mesh_wire_shape_never_shaped", "the shaper's own token");
     // Uploads on the shaped_only node B: over 16 KiB edge's token, at or under
     // it the shaper's blob-frame refusal (no file bytes in 0.6.0).
     let b_view = b.rooms.view(&room.group).await.unwrap().unwrap();
@@ -214,6 +215,11 @@ async fn shaped_only_uploads_and_pulls_end_by_name() {
             .expect_err("every upload on a shaped_only node ends by name");
         println!("B's upload of {len} B: {r} ({:?})", t0.elapsed());
         assert_eq!((r.status, r.reason), want, "{len} B: {r}");
+        if r.status == 413 {
+            assert_eq!(r.detail, format!("Shaped links don't carry files of this size ({len} bytes)."));
+        } else {
+            assert_eq!(r.reason, "mesh_wire_shape_never_shaped", "{len} B: the shaper's own token");
+        }
         assert!(t0.elapsed().as_secs() < 5, "{len} B upload took {:?}", t0.elapsed());
     }
     // Pulls on B of A's files (A offering keeps them).

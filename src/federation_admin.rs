@@ -887,33 +887,7 @@ async fn mesh_status(State(st): State<FederationAdminState>) -> Response {
     (StatusCode::OK, Json(snap)).into_response()
 }
 
-/// The owner-directed federation-operations router — merge onto the control API
-/// listener beside the other auth routers. `self_key_record_json` is THIS node's
-/// own self-signed `SignedKeyRecord` JSON, built once at boot.
-///
-/// `reconcile_notify` is the CEG-driven reconciler's nudge ([`crate::replication_reconcile`]):
-/// after a successful consent write, the peering handler fires it so convergence is
-/// prompt. It is `None` when no replication runtime exists (no transport) — the
-/// consent CEG is still written; there is just no runtime to converge. **The
-/// handler never touches the runtime** — this is the only coupling, and it is a
-/// one-way signal, not a runtime call.
-/// Body for `POST /v1/federation/adopt-scrubbed`: an accord-holder-scrubbed
-/// `SignedKeyRecord` for a key already registered on this node (typically THIS
-/// node's own row). The record is **self-authenticating** — `adopt_scrub_upgrade`
-/// verifies the scrub signature against the seeded accord anchor — so the node
-/// does no signing and need not trust the delivering operator.
-#[derive(Debug, Deserialize)]
-struct AdoptScrubbedRequest {
-    record: SignedKeyRecord,
-}
 
-#[derive(Debug, Serialize)]
-struct AdoptScrubbedResponse {
-    key_id: String,
-    /// `"upgraded"` (the self-signed row was replaced by the anchor-scrubbed
-    /// record) or `"already_adopted"` (idempotent no-op).
-    outcome: String,
-}
 
 /// `POST /v1/federation/adopt-scrubbed` — owner-gated. **The seed PRODUCER's
 /// remote leg** (CIRISServer#150 / CIRISPersist#351): adopt an accord-holder
@@ -933,7 +907,7 @@ async fn adopt_scrubbed(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    todo!("0.6 rev1: adopt_scrubbed used a substrate API that is gone ([E0599] no method named adopt_scrub_upgrade found for struct Arc<ciris_persist::Engine> in the current scope: method not found in Arc<ciris_)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "federation.adopt_scrubbed_awaits_persist", "persist 62 has no adopt_scrub_upgrade (no edition-2 co-scrub producer)")
 }
 
 pub fn router(

@@ -251,7 +251,7 @@ pub async fn bind_occurrence_core(
         None => None,
     };
     let rekeyer = if owner_of_this_node.as_deref() == Some(identity_key_id) {
-        crate::node_key::node_engine(engine)
+        crate::node_key::node_engine(engine)?
     } else {
         engine.clone()
     };
@@ -319,6 +319,7 @@ async fn add_occurrence(
         Err(VerifyError::MissingHeader(h)) => {
             return err(StatusCode::UNAUTHORIZED, format!("missing {h}"))
         }
+        Err(VerifyError::AwaitsPersist) => return crate::auth::verify::awaits_persist(),
         Err(VerifyError::NoDirectory) => {
             return err(StatusCode::SERVICE_UNAVAILABLE, "no federation directory")
         }

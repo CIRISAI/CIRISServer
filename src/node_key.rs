@@ -1170,7 +1170,7 @@ pub async fn move_owner_binding_to_node_key(
     actor_key_id: &str,
     node_key_id: &str,
 ) -> Result<Option<OwnerBindingMove>> {
-    todo!("0.6 rev1: move_owner_binding_to_node_key used a substrate API that is gone ([E0599] no associated function or constant named Strict found for struct persist::prelude::HybridPolicy in the current scope: associated fun)")
+    anyhow::bail!("node_key.split_awaits_persist: moving the owner binding to a split node key needs a v62 producer")
 }
 
 /// Does `key` carry a FEDERATION-scope owner-binding? Strict: a directory read
@@ -1393,7 +1393,7 @@ async fn publish_node_occurrence(
     node: &std::sync::Arc<crate::gone::persist::prelude::LocalSigner>,
     owner: &str,
 ) -> Result<bool> {
-    todo!("0.6 rev1: publish_node_occurrence used a substrate API that is gone ([E0061] this function takes 6 arguments but 5 arguments were supplied)")
+    anyhow::bail!("node_key.occurrence_awaits_persist: the 0.5 occurrence publish takes a v62 producer (edition2::occurrence)")
 }
 
 /// CIRISServer#871 — on a split home, **the agent agrees, in its own hand, to be
@@ -1411,7 +1411,7 @@ pub async fn publish_agent_occurrence(
     agent_key: &str,
     owner: &str,
 ) -> Result<bool> {
-    todo!("0.6 rev1: publish_agent_occurrence used a substrate API that is gone ([E0061] this method takes 4 arguments but 3 arguments were supplied)")
+    anyhow::bail!("node_key.occurrence_awaits_persist: the 0.5 occurrence publish takes a v62 producer (edition2::occurrence)")
 }
 
 /// Publish the agent's agreement, logging rather than failing: the anchor it
@@ -2157,21 +2157,6 @@ pub fn held_node_signer() -> Option<std::sync::Arc<crate::gone::persist::prelude
     NODE_SIGNER.get().cloned()
 }
 
-/// The held node key in EDGE's signer type — what the chat plane's `node`
-/// signer is on a split home. `None` when no split happened (the engine's key
-/// IS the node, and compose's own signer stays).
-///
-/// The agent never signs as the node (Eric, 2026-10-28). On a split home the
-/// engine is the AGENT, and a row a peer must admit as this node's — the
-/// co-scrub on a room row, a room epoch's key-grant set, a holding claim — is
-/// lifted by the peer through the node's OWNER-BINDING, which replicates. An
-/// agent has none: its tie to the person is a `self` row no peer receives, so
-/// every agent-signed room row was refused on the far side
-/// (`signer_not_active_member`, NoHolders).
-#[must_use]
-pub fn held_node_edge_signer() -> Option<std::sync::Arc<crate::gone::edge::identity::LocalSigner>> {
-    todo!("0.6 rev1: held_node_edge_signer used a substrate API that is gone ([E0599] no associated function or constant named new found for struct edge::identity::LocalSigner in the current scope: associated function )")
-}
 
 /// **THIS node's key id** — the NODE row of the table in the module docs. The
 /// held node key on a split home, else the engine's own key (a standalone node
@@ -2197,15 +2182,27 @@ pub async fn this_node_id(engine: &crate::gone::persist::prelude::Engine) -> Res
 /// node's and a peer lifts it through the owner-binding (see
 /// [`held_node_edge_signer`]). On a standalone node, `engine` itself.
 #[must_use]
-pub fn node_engine(engine: &crate::gone::persist::prelude::Engine) -> crate::gone::persist::prelude::Engine {
+///
+/// 0.6 rev 17: a split home's node-signed engine awaits persist
+/// (`Engine::from_shared_with_local` is not in v62): `Err` naming
+/// [`SPLIT_ENGINE_AWAITS_PERSIST`], never a row signed by the wrong key.
+pub fn node_engine(
+    engine: &crate::gone::persist::prelude::Engine,
+) -> Result<crate::gone::persist::prelude::Engine, String> {
     // 0.6: the standalone node (no split) is the engine itself, ported. A
     // split home's node-signed engine used `Engine::from_shared_with_local`,
     // which persist v62 does not have: still a port item.
     match held_node_signer() {
-        None => engine.clone(),
-        Some(_) => todo!("0.6: split-home node engine not ported (persist v62 has no Engine::from_shared_with_local)"),
+        None => Ok(engine.clone()),
+        Some(_) => Err(format!(
+            "{SPLIT_ENGINE_AWAITS_PERSIST}: a split home's node-signed engine needs persist's \
+             Engine::from_shared_with_local, which v62 does not have"
+        )),
     }
 }
+
+/// The reason a split home's node-signed act is refused (0.6 rev 17).
+pub const SPLIT_ENGINE_AWAITS_PERSIST: &str = "node_key.split_engine_awaits_persist";
 
 /// The node key's self-signed `SignedKeyRecord` JSON, if this process split one
 /// off — what `GET /v1/federation/self-key-record` must serve on a split node,

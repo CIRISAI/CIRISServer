@@ -66,6 +66,7 @@ async fn consent(State(st): State<ConsentState>, headers: HeaderMap, body: Bytes
         Err(VerifyError::MissingHeader(h)) => {
             return err(StatusCode::UNAUTHORIZED, format!("missing {h}"))
         }
+        Err(VerifyError::AwaitsPersist) => return crate::auth::verify::awaits_persist(),
         Err(VerifyError::NoDirectory) => {
             return err(StatusCode::SERVICE_UNAVAILABLE, "no federation directory")
         }
@@ -142,7 +143,9 @@ async fn consent(State(st): State<ConsentState>, headers: HeaderMap, body: Bytes
         // v39.0.0 — see `attestation_crossing`. The grant is the CONSENTING
         // key's claim, so that key signs it; this node does not sign it into the
         // mesh on their behalf. Without their signer the grant waits.
-        todo!("0.6: the v39 tier crossing (attestation_crossing::enter_mesh_at) is gone; port promotion to edition2 statements")
+        // 0.6 rev 17: with no signer of the claim in hand the row waits, as
+        // the v39 crossing answered (`AwaitingActor`): not promoted.
+        false
     } else {
         false
     };

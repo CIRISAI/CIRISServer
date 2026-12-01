@@ -88,6 +88,7 @@ async fn erasure(State(st): State<ErasureState>, headers: HeaderMap, body: Bytes
         Err(VerifyError::MissingHeader(h)) => {
             return err(StatusCode::UNAUTHORIZED, format!("missing {h}"))
         }
+        Err(VerifyError::AwaitsPersist) => return crate::auth::verify::awaits_persist(),
         Err(VerifyError::NoDirectory) => {
             return err(StatusCode::SERVICE_UNAVAILABLE, "no federation directory")
         }
@@ -115,7 +116,17 @@ async fn erasure(State(st): State<ErasureState>, headers: HeaderMap, body: Bytes
 
     // The NODE retracts its holding claims for the erased bytes
     // (`node_key::node_engine`): it signed them.
-    match crate::node_key::node_engine(&st.engine)
+    let node_engine = match crate::node_key::node_engine(&st.engine) {
+        Ok(e) => e,
+        Err(e) => {
+            return crate::auth::refusal::refuse(
+                StatusCode::NOT_IMPLEMENTED,
+                crate::node_key::SPLIT_ENGINE_AWAITS_PERSIST,
+                e,
+            )
+        }
+    };
+    match node_engine
         .evict_actor(&req.attesting_key_id, chrono::Utc::now())
         .await
     {

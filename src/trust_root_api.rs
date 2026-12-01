@@ -53,134 +53,76 @@ fn err(code: StatusCode, reason: &str, msg: impl Into<String>) -> Response {
         .into_response()
 }
 
-/// What this node currently trusts, and what state its genesis is in.
-#[derive(Debug, Serialize)]
-struct TrustRootListing {
-    /// `entrenched` / `pre_genesis` / `divergent`, from persist.
-    posture: serde_json::Value,
-    /// The operator-facing sentence. `null` once entrenched.
-    banner: Option<String>,
-    /// True iff every root-requiring gate will pass.
-    entrenched: bool,
-    /// The roots this node has records for and has accepted.
-    roots: Vec<RootEntry>,
-}
 
-#[derive(Debug, Serialize)]
-struct RootEntry {
-    root_key_id: String,
-    /// `family` when the root is a keyless FAMILY (the accord shape — the root is
-    /// the family id, never a seat), `key` for a single-key root.
-    root_kind: String,
-    /// Does this node's OWN `trust:accepts` edge reach it?
-    accepted: bool,
-    /// The full verdict, verbatim — `valid`, the per-leg findings, drill
-    /// freshness. Passed through rather than summarised: a caller deciding
-    /// whether to delete a root should see persist's reasoning, not ours.
-    verdict: serde_json::Value,
-}
 
 /// `GET /v1/trust-root` — what is installed, and what posture the node is in.
+///
+/// 0.6 rev 17 (#897): read over persist 62's genesis plane
+/// (`Engine::genesis_in_force`, `Engine::genesis_posture`): the held and Valid
+/// bundles, the head, any fork, and the first bundles of another root.
 async fn list_roots(State(st): State<TrustRootState>) -> Response {
-    todo!("0.6 rev1: list_roots used a substrate API that is gone ([E0061] this function takes 4 arguments but 3 arguments were supplied)")
-}
-
-/// The roots this node might have: the accord family, any charter-declared root
-/// in the baked bundle, and **every root this node has actually accepted**.
-///
-/// Deliberately not a scan — a trust-root list assembled by pattern-matching the
-/// graph would grow entries nobody chose. But the first two alone were too small
-/// in the direction that matters: `POST /v1/trust-root/import` installs and
-/// ACCEPTS a root whose charter names a custom or solo identity, and such a root
-/// appeared nowhere here. The node could be entrenched under a root this endpoint
-/// did not list — so an operator could not read its id, and could not pass it to
-/// `DELETE /v1/trust-root/{id}` to un-trust it. A root you cannot name is a root
-/// you cannot revoke.
-///
-/// The third source is not a scan either: acceptance is a `delegates_to(node ->
-/// root)` this node AUTHORED (see [`crate::mesh_genesis::accept_trust_root`]), so
-/// listing the roots of this node's own outbound edges lists exactly the roots
-/// someone chose here. Nothing arrives from a peer.
-async fn candidate_roots(st: &TrustRootState) -> Vec<String> {
-    use crate::gone::persist::federation::types::attestation_type;
-
-    let mut out =
-        vec![crate::gone::verify::accord_genesis::HUMANITY_ACCORD_FAMILY_KEY_ID.to_string()];
-    if let Ok(Some(bundle)) = baked_bundle() {
-        if let Some(r) = crate::mesh_genesis::charter_root_key_id(bundle) {
-            if !out.contains(&r) {
-                out.push(r);
-            }
-        }
+    let posture = st.engine.genesis_posture().await;
+    match st.engine.genesis_in_force().await {
+        Ok(g) => Json(serde_json::json!({
+            "entrenched": posture.entrenched(),
+            "banner": posture.banner(),
+            "held": g.held,
+            "valid": g.valid.len(),
+            "has_head": g.head.is_some(),
+            "forks": g.forks.len(),
+            "other_roots": g.other_roots.iter().map(hex::encode).collect::<Vec<_>>(),
+            "statements": g.statements.len(),
+        }))
+        .into_response(),
+        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, "trust_root.store_unavailable", e.to_string()),
     }
-
-    // The accepted set. A read failure is NOT silently an empty set — that would
-    // render as "you accepted nothing", which is a different and false claim than
-    // "we could not look". The named defaults are still returned, and the caller
-    // sees the same `unreadable` treatment the per-root evaluation already uses.
-    match st
-        .engine
-        .federation_directory()
-        .attestations_by_all(&st.node_key_id)
-        .await
-    {
-        Ok(rows) => {
-            for a in rows {
-                if a.attestation_type == attestation_type::DELEGATES_TO
-                    && !a.attested_key_id.is_empty()
-                    && !out.contains(&a.attested_key_id)
-                {
-                    out.push(a.attested_key_id);
-                }
-            }
-        }
-        Err(e) => tracing::warn!(
-            error = %e,
-            "trust-root listing: could not read this node's acceptance edges — an IMPORTED root \
-             may be missing from the list. The named defaults are still shown"
-        ),
-    }
-    out
 }
 
-/// The baked bundle, via the SAME accessor stage 1 uses — not a second path to
-/// the same bytes.
-fn baked_bundle() -> Result<Option<&'static crate::mesh_genesis::GenesisBundle>, ()> {
-    todo!("0.6 rev1: baked_bundle used a substrate API that is gone ([E0308] mismatched types: expected &GenesisBundle, found ())")
-}
 
-#[derive(Debug, Deserialize)]
-struct ImportRequest {
-    /// A portable genesis bundle — the artifact a ceremony produced.
-    bundle: serde_json::Value,
-    /// Optional: the read-API base URL of the node this bundle came from. Its
-    /// allegiance facts (owner-binding, root acceptances) are carried in the
-    /// same act, so the Rooted walk toward it works from first contact
-    /// (history: CIRISServer#632 / history: CIRISEdge#671). Loopback-gated like the import.
-    #[serde(default)]
-    allegiance_from: Option<String>,
-}
 
-#[derive(Debug, Serialize)]
-struct ImportResponse {
-    /// Records installed (the root became KNOWN).
-    installed: bool,
-    /// This node's `trust:accepts` edge written (the root became TRUSTED).
-    accepted: bool,
-    /// Posture AFTER the import — re-derived, so the caller sees the effect
-    /// rather than being told it worked.
-    posture: serde_json::Value,
-    entrenched: bool,
-    banner: Option<String>,
-}
+
 
 /// `POST /v1/trust-root/import` — install and accept a portable trust root.
 ///
 /// Verifies the bundle BEFORE installing anything. A bundle that does not verify
 /// is refused whole: there is no partial-install-then-check path, because a
 /// half-installed root is indistinguishable from a tampered one at the next read.
+///
+/// 0.6 rev 17: the body is the served form of a lineage,
+/// `{"statements_base64": [...]}` (what `GET /v1/trust-root/bundle` serves),
+/// put through persist 62's genesis door (`Engine::put_genesis_bundle`); the
+/// door's refusal is passed through by name.
 async fn import_root(State(st): State<TrustRootState>, body: axum::body::Bytes) -> Response {
-    todo!("0.6 rev1: import_root used a substrate API that is gone ([E0609] no field version on type persist::federation::genesis::GenesisBundle: unknown field)")
+    #[derive(Deserialize)]
+    struct Statements {
+        statements_base64: Vec<String>,
+    }
+    let req: Statements = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return err(StatusCode::BAD_REQUEST, "trust_root.malformed_body", format!("expected {{\"statements_base64\": [...]}}: {e}")),
+    };
+    let mut stmts = Vec::with_capacity(req.statements_base64.len());
+    for b in &req.statements_base64 {
+        match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b) {
+            Ok(v) => stmts.push(v),
+            Err(e) => return err(StatusCode::BAD_REQUEST, "trust_root.malformed_body", format!("a statement is not base64: {e}")),
+        }
+    }
+    if stmts.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "trust_root.malformed_body", "no statements");
+    }
+    match st.engine.put_genesis_bundle(&stmts, None).await {
+        Ok(a) => {
+            let posture = st.engine.genesis_posture().await;
+            Json(serde_json::json!({
+                "placed": a.placed.len(),
+                "entrenched": posture.entrenched(),
+                "banner": posture.banner(),
+            }))
+            .into_response()
+        }
+        Err(e) => err(StatusCode::CONFLICT, "trust_root.import_refused", e.to_string()),
+    }
 }
 
 /// `DELETE /v1/trust-root/{root_key_id}` — UN-TRUST a root.
@@ -243,8 +185,23 @@ async fn delete_root(State(st): State<TrustRootState>, Path(root): Path<String>)
 /// and the bake is importable (labelled). Anything else answers 409
 /// `trust_root.bundle_not_in_force` — an imported root is the importer's to
 /// hand on, not this route's.
+///
+/// 0.6 rev 17 (#897): persist 62's served lineage
+/// (`edition2::genesis::genesis_statements`: the Valid lineage's named rows
+/// and voices, as received), base64 each. The same list at the import door of
+/// a fresh node reproduces the lineage. A node that holds no genesis answers
+/// 409 `trust_root.bundle_not_in_force`.
 async fn serve_bundle(State(st): State<TrustRootState>) -> Response {
-    todo!("0.6 rev1: serve_bundle used a substrate API that is gone ([E0308] mismatched types: expected &GenesisBundle, found ())")
+    let dir = st.engine.federation_directory();
+    match ciris_persist::federation::edition2::genesis::genesis_statements(dir.as_ref()).await {
+        Ok(v) if v.is_empty() => err(StatusCode::CONFLICT, "trust_root.bundle_not_in_force", "this node holds no genesis"),
+        Ok(v) => Json(serde_json::json!({
+            "statements_base64": v.iter().map(|b| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b)).collect::<Vec<_>>(),
+            "served_by": st.node_key_id,
+        }))
+        .into_response(),
+        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, "trust_root.store_unavailable", e.to_string()),
+    }
 }
 
 /// `GET /v1/trust-root/transit-row` — THIS node's signed `transport_destination`
@@ -254,8 +211,23 @@ async fn serve_bundle(State(st): State<TrustRootState>) -> Response {
 /// node the bundle it carries SEATS as a serve node — a canonical's route is
 /// public by construction; any other node's is not this door's to hand out
 /// (an unannounced node's rows stay on its owner's nodes, CIRISEdge#682).
+///
+/// 0.6 rev 17 (#897): persist 62's counted re-bind for this node as a seat of
+/// the bundle in force (`Engine::rebind_held_for`): the row, its transit X-Wing
+/// key and the head it re-binds. A node that is no seat, or holds none,
+/// answers 404 `trust_root.not_a_seat`.
 async fn serve_transit_row(State(st): State<TrustRootState>) -> Response {
-    todo!("0.6 rev1: serve_transit_row used a substrate API that is gone ([E0609] no field serve_nodes on type (): unknown field)")
+    match st.engine.rebind_held_for(&st.node_key_id).await {
+        Ok(Some(r)) => Json(serde_json::json!({
+            "seat": st.node_key_id,
+            "row_id": crate::rooms::hex_of(&r.row_id),
+            "transit_xwing_pubkey_hex": hex::encode(r.transit_xwing_pubkey),
+            "head": crate::rooms::hex_of(&r.head),
+        }))
+        .into_response(),
+        Ok(None) => err(StatusCode::NOT_FOUND, "trust_root.not_a_seat", "this node holds no counted re-bind as a seat of the bundle in force"),
+        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, "trust_root.store_unavailable", e.to_string()),
+    }
 }
 
 /// The PUBLIC trust-root read: the bundle (signed public rows, served to any

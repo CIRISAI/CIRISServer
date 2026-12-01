@@ -179,7 +179,14 @@ pub async fn rewrap_for_new_devices_with(
         }
         // The re-wrap is signed by THIS NODE — the owner's device, which a
         // sibling lifts through the owner-binding (`node_key::node_engine`).
-        match crate::node_key::node_engine(engine)
+        let node_engine = match crate::node_key::node_engine(engine) {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!(error = %e, "self re-wrap: refused by name");
+                return report;
+            }
+        };
+        match node_engine
             .rekey_self_occurrence_add(&owner, std::slice::from_ref(&occurrence))
             .await
         {

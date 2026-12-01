@@ -259,75 +259,10 @@ pub fn admit_hardware_class_against_root(
     now: DateTime<Utc>,
     ese_root_der: &[u8],
 ) -> Result<AdmittedHardwareClass, FederationError> {
-    todo!("0.6 rev1: admit_hardware_class_against_root used a substrate API that is gone ([E0061] this function takes 0 arguments but 3 arguments were supplied)")
+    Err(FederationError::Unsupported { method: "admit_hardware_class_against_root (0.6: hardware_class.awaits_persist, no v62 admission read)" })
 }
 
-/// Layer B — prove the attestation is (a) issued by real hardware (its chain
-/// walks to a root we pin) and (b) about **this** key (the attested public key is
-/// the record's own Ed25519). Returns the proven [`HardwareType`].
-///
-/// Layer A has already guaranteed the variant is in [`server_policy`]'s accepted
-/// set, so any variant reaching the `_` arm is a policy/verifier skew — a class
-/// was added to the accepted set without a verifier. That is a REJECT, never a
-/// pass: an unverifiable claim must fail closed (CC 4.2.2.1).
-#[allow(clippy::result_large_err)] // persist v59 grew its own FederationError (SelfRosterNotLanded); it is passed through, not built here
-fn verify_class_binding(
-    record: &KeyRecord,
-    attestation: &PlatformAttestation,
-    ese_root_der: &[u8],
-) -> Result<HardwareType, FederationError> {
-    match attestation {
-        PlatformAttestation::ExternalSecureElement(ese) => {
-            // The record's OWN Ed25519 pubkey — the thing the YubiKey slot-9c
-            // attestation certificate must attest to. Binding the attestation to
-            // the record's key is what makes a lifted/replayed attestation (a real
-            // YubiKey cert, wrong key) a REJECT rather than a pass.
-            let expected_ed = base64_decode_ed25519(&record.pubkey_ed25519_base64, &record.key_id)?;
-            let chain: Vec<&[u8]> = ese
-                .attestation_chain_der
-                .iter()
-                .map(std::vec::Vec::as_slice)
-                .collect();
-            // Every link is a real signature verification up to the PINNED durable
-            // Yubico Attestation Root 1 (the same anchor the accord custody gate
-            // uses — one trust root for the node, not two).
-            verify_yubikey_piv_attestation(
-                &ese.attestation_cert_der,
-                &chain,
-                ese_root_der,
-                &expected_ed,
-            )
-            .map_err(|e| {
-                FederationError::InvalidArgument(format!(
-                    "hardware_class claim for {} REFUSED (CC 4.2.2.1): its ExternalSecureElement \
-                     attestation does not verify against the pinned Yubico Attestation Root 1, or \
-                     is not bound to this key: {e:?}",
-                    record.key_id
-                ))
-            })?;
-            Ok(HardwareType::ExternalSecureElement)
-        }
-        other => Err(FederationError::InvalidArgument(format!(
-            "hardware_class claim for {} REFUSED (CC 4.2.2.1): this node has no pinned trust root \
-             for {other:?} and therefore cannot verify the claim — an unverifiable hardware class \
-             is never credited. Register with no attestation_evidence to join as software-class.",
-            record.key_id
-        ))),
-    }
-}
 
-/// Decode a record's base64 Ed25519 pubkey to the 32 raw bytes the attestation
-/// certificate's SubjectPublicKeyInfo is compared against.
-#[allow(clippy::result_large_err)] // persist v59 grew its own FederationError (SelfRosterNotLanded); it is passed through, not built here
-fn base64_decode_ed25519(b64: &str, key_id: &str) -> Result<Vec<u8>, FederationError> {
-    use base64::engine::general_purpose::STANDARD as B64;
-    use base64::Engine as _;
-    B64.decode(b64).map_err(|e| {
-        FederationError::InvalidArgument(format!(
-            "key record {key_id} has an undecodable pubkey_ed25519_base64: {e}"
-        ))
-    })
-}
 
 /// The **single admission chokepoint** for a federation key on this server:
 /// [`admit_hardware_class`] (CC 4.2.2.1) and then persist's canonical

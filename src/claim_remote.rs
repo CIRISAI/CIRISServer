@@ -1717,11 +1717,6 @@ async fn apply_owner_requests_handler(
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct SetAgeSelfRequest {
-    /// `"minor"` | `"adult"` — the owner's self-declared age band.
-    band: String,
-}
 
 
 /// `POST /v1/federation/announce` — **announce yourself to the federation**

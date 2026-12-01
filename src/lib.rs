@@ -259,13 +259,6 @@ pub mod federation_nodecode;
 /// `LocalPeerState` wire contract so the desktop/mobile Network card works in
 /// server mode.
 pub mod federation_peers;
-/// **The agent-compat federation edge surface** (CIRISServer#261): `GET
-/// /v1/federation/identity` + `GET /v1/federation/metrics` + `POST
-/// /v1/federation/content/{content_id}` + the `GET
-/// /v1/federation/events/{channel}` SSE bridge over the edge event bus — the
-/// four routes the CIRISAgent wave-2 DRY purge deletes from Python that need
-/// the live `Arc<Edge>`. The deleted agent route files are the wire spec.
-pub mod federation_surface;
 /// **Config-as-CEG** (Server 0.5 Phase 1) — a signed, owner-gated GraphConfig
 /// service over the CEG, mirroring CIRISAgent's `GraphConfigService` but
 /// hybrid-signed + owner-gated. Config entries are self-attested `config:{key}:v1`
@@ -334,11 +327,9 @@ pub mod membership_invites;
 /// Rendering an error with its whole cause chain, for the one line an operator
 /// reads (CIRISServer#586).
 pub mod error_chain;
-pub mod file_custody;
 /// Where each file is — the custody view (`FSD/FILE_CUSTODY.md`): the person's
 /// devices against persist's custody and edge's delivery receipts.
 /// The final genesis ceremony routes (`FSD/FINAL_GENESIS.md`).
-pub mod final_genesis;
 pub mod media_gate;
 /// Image canonicalize / render (0.5.255, restored at 0.6 rev 7; not wired to a route yet).
 pub mod media_render;
@@ -350,8 +341,6 @@ pub mod call_wire;
 pub mod call_ring;
 /// The member call routes (0.5.246-0.5.255, restored at 0.6 rev 7).
 pub mod call_routes;
-#[forbid(unsafe_code)]
-pub mod mls_guard;
 /// The owner's own devices (`FSD/ROSTER_AND_DRIVE_CRUD.md` §2): release a node
 /// from its owner (a signed `withdraws` of the owner-binding) and relabel a
 /// device key.
@@ -496,19 +485,6 @@ pub mod scrub;
 /// acts or signs as this node asks [`self_identity::resolve`] instead of taking
 /// a `node_key_id` argument a caller could disagree with.
 pub mod self_identity;
-/// The substrate **safety foundation** (CIRISServer#20) — moderation +
-/// child-safety as first-class fabric primitives, built AHEAD of content
-/// features: age-assurance + the protective age-gate, moderation as a delegable
-/// DUTY (composing persist v9.0.0's §11.10 admit-iff gate), the CC 4.5.4
-/// named-moderator existence invariant (fail-secure + merit auto-promotion), and
-/// the opt-in per-group watchlist config + duty/authority gate + publish-seam
-/// hook (the matcher defers to the NodeCore content seam). Public so the
-/// integration test (`tests/safety.rs`) can drive the modules + routers directly.
-/// The capacity score→emit pipeline — a periodic task that derives per-agent
-/// N_eff from ingested traces and emits federation-tier `capacity:*` attestations
-/// (CIRISServer federation Round 1, deliverable 2). Public so the integration
-/// test (`tests/capacity_scorer.rs`) can drive a single deterministic pass.
-pub mod sign_object;
 pub mod system_data;
 pub mod telemetry_logs;
 #[cfg(feature = "test-anchor")]

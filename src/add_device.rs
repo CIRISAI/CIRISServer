@@ -54,8 +54,6 @@ pub const WINDOW_DEFAULT: Duration = Duration::from_secs(10 * 60);
 pub const WINDOW_MAX: Duration = Duration::from_secs(30 * 60);
 /// B's poll cadence while waiting for the owner.
 pub const POLL_EVERY: Duration = Duration::from_secs(3);
-/// One opaque round trip.
-const ROUND_TIMEOUT_MS: u64 = 20_000;
 
 // ─── wire ──────────────────────────────────────────────────────────────────
 
@@ -198,9 +196,6 @@ pub fn match_code(sender_key_id: &str, challenge: &str) -> String {
     format!("{n:06}")
 }
 
-fn opaque(status: u16, answer: &JoinAnswer) -> crate::gone::edge::OpaqueResponse {
-    todo!("0.6 rev1: opaque used a substrate API that is gone ([E0560] struct OpaqueResponse has no field named kind: OpaqueResponse does not have this field)")
-}
 
 // ─── A: the host side ──────────────────────────────────────────────────────
 
@@ -276,15 +271,7 @@ impl Host {
     }
 }
 
-/// The synchronous edge answerer for [`DEVICE_JOIN_KIND`].
-fn answer(ctx: crate::gone::edge::OpaqueRequestContext) -> crate::gone::edge::OpaqueAnswer {
-    todo!("0.6 rev1: answer used a substrate API that is gone ([E0609] no field payload on type OpaqueRequestContext: unknown field)")
-}
 
-/// Register the device-join answerer on this node's edge. Called once at compose.
-pub fn register_answerer(edge: &crate::gone::edge::Edge) {
-    todo!("0.6 rev1: register_answerer used a substrate API that is gone ([E0599] no method named register_opaque_answerer found for reference &edge::Edge in the current scope: method not found in &edge::Edge)")
-}
 
 // ─── B: the requester side ─────────────────────────────────────────────────
 
@@ -362,195 +349,34 @@ struct StartRequest {
 
 /// `POST /v1/setup/add-device` — B asks the person's existing device to add it.
 async fn start(State(st): State<AddDeviceState>, Json(req): Json<StartRequest>) -> Response {
-    todo!("0.6 rev1: start used a substrate API that is gone ([E0599] the associated function or constant new exists for struct PersistLens, but its trait bounds were not satisfied: associated function )")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "setup.add_device_awaits_edge", "edge 47 has no opaque request to the owner's node (send_opaque_request_introducing is gone); adding a device by code awaits it")
 }
 
-/// Ask each canonical which nodes `fed_id` announced
-/// (`GET /v1/federation/people/{fed_id}/nodes`). Best effort: an unreachable
-/// canonical, or one too old to serve the read, contributes nothing and the
-/// code's nodes still stand.
-pub(crate) async fn canonical_nodes_of(engine: &Engine, fed_id: &str) -> Vec<String> {
-    todo!("0.6 rev1: canonical_nodes_of used a substrate API that is gone ([E0308] mismatched types: expected Vec<(String, TransportHint)>, found Vec<(String, Hint)>)")
-}
 
-/// The `nodes` array of the canonical's answer.
-fn nodes_from_body(v: &serde_json::Value) -> Vec<String> {
-    v.get("nodes")
-        .and_then(serde_json::Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|n| n.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
-}
 
-/// `a` then whatever `b` adds, without repeats. The order is kept: the code's
-/// nodes, the ones the person handed over, are asked first.
-fn union_nodes(mut a: Vec<String>, b: Vec<String>) -> Vec<String> {
-    for n in b {
-        if !a.contains(&n) {
-            a.push(n);
-        }
-    }
-    a
-}
 
-/// The person's nodes other than this one, in the order given.
-fn other_nodes(nodes: &[String], me: &str) -> Vec<String> {
-    nodes.iter().filter(|n| *n != me).cloned().collect()
-}
 
-/// What asking one node came to, when it did not take the request.
-#[derive(Debug, PartialEq, Eq)]
-enum AskOutcome {
-    NoRoute,
-    Unreachable(String),
-    NotAccepting,
-    Unexpected(String),
-}
 
-/// What to tell the person when no node took the request.
-#[derive(Debug, PartialEq, Eq)]
-enum AskVerdict {
-    NotAccepting,
-    Unreachable(String),
-    Unexpected(String),
-}
 
-/// A node that ANSWERED beats one that did not: "open Add a device on it" is
-/// the actionable reply when one device is up and another is gone.
-fn summarize_asks(outcomes: &[AskOutcome]) -> AskVerdict {
-    if outcomes.contains(&AskOutcome::NotAccepting) {
-        return AskVerdict::NotAccepting;
-    }
-    let detail = |want_unexpected: bool| -> Vec<String> {
-        outcomes
-            .iter()
-            .filter_map(|o| match o {
-                AskOutcome::Unexpected(d) if want_unexpected => Some(d.clone()),
-                AskOutcome::Unreachable(d) if !want_unexpected => Some(d.clone()),
-                _ => None,
-            })
-            .collect()
-    };
-    let unexpected = detail(true);
-    if !unexpected.is_empty() {
-        return AskVerdict::Unexpected(unexpected.join("; "));
-    }
-    let unreachable = detail(false);
-    if unreachable.is_empty() {
-        AskVerdict::Unreachable("no route to any of your devices".into())
-    } else {
-        AskVerdict::Unreachable(unreachable.join("; "))
-    }
-}
 
-/// One outstanding join request on B: where it went and what it expects back.
-struct Asked {
-    target: String,
-    request_id: String,
-    challenge: String,
-    /// The alias B minted its occurrence keys under.
-    alias: String,
-    /// The fedID the person entered; the approval must be for exactly it.
-    expected_owner: String,
-    /// The occurrence key B minted; the owner's occurrence must name it.
-    occurrence_key: String,
-    /// This request's generation; a cancel or a newer request retires the poll.
-    gen: u64,
-}
 
-/// B's poll: ask until the owner answers, then verify and hold (§2.1).
-async fn poll_until_answered(st: AddDeviceState, edge: Arc<crate::gone::edge::Edge>, asked: Asked) {
-    todo!("0.6 rev1: poll_until_answered used a substrate API that is gone ([E0599] no method named send_opaque_request_introducing found for struct Arc<edge::Edge> in the current scope: method not found in Arc<edge:)")
-}
 
 // ─── withdraw / cancel ──────────────────────────────────────────────────────
 
 /// A's state, for undoing an approval its requester withdrew.
 static A_STATE: OnceLock<AddDeviceState> = OnceLock::new();
 
-/// B's request generation: a cancel or a newer request retires the old poll.
-static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// B's outstanding request, for `DELETE /v1/setup/add-device`.
-struct CurrentAsk {
-    target: String,
-    request_id: String,
-    challenge: String,
-    alias: String,
-}
 
-fn current() -> &'static Mutex<Option<CurrentAsk>> {
-    static C: OnceLock<Mutex<Option<CurrentAsk>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(None))
-}
 
-/// On A: the requester withdrew AFTER the owner approved. Undo what the
-/// approval recorded here — revoke B's occurrence and withdraw the
-/// owner-binding — under the owner-binding's loop authority. Safe on the
-/// requester's word: it only removes what that requester asked for.
-fn undo_approval(a: Approval, request_id: String) {
-    let Some(st) = A_STATE.get().cloned() else {
-        tracing::warn!(request_id = %request_id, "device-join: approved request withdrawn, but no state to undo it with — remove the device from your list");
-        return;
-    };
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        tracing::warn!(request_id = %request_id, "device-join: approved request withdrawn off a runtime — remove the device from your list");
-        return;
-    };
-    handle.spawn(async move {
-        let owner = a.owner_binding.attesting_key_id.clone();
-        let occurrence = a.occurrence.identity_occurrence.occurrence_key_id.clone();
-        let node = match crate::nodecode::decode(&a.node_code) {
-            Ok(nc) => nc.key_id,
-            Err(e) => {
-                tracing::warn!(error = %e, "device-join: withdrawn approval names an unreadable node");
-                return;
-            }
-        };
-        let me = crate::node_key::wire_identity()
-            .map(str::to_owned)
-            .unwrap_or_else(|| st.node_key_id.clone());
-        let capsule = match crate::owner_signer_capsule::for_owned_node(&st.engine, &me).await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = ?e, node = %node, "device-join: approved request withdrawn but the owner's pen is not here — remove the device from your list");
-                return;
-            }
-        };
-        let report = crate::self_devices::evict_device(
-            &st.engine,
-            &capsule,
-            &owner,
-            std::slice::from_ref(&node),
-            std::slice::from_ref(&occurrence),
-            Some("the device withdrew its own join request"),
-        )
-        .await;
-        tracing::info!(request_id = %request_id, node = %node, occurrence = %occurrence, report = ?report, "device-join: an APPROVED request was withdrawn by its device — evicted");
-    });
-}
 
-/// Remove `<alias>.*` files in `dir` (B's never-used request keys).
-fn remove_alias_files(dir: &std::path::Path, alias: &str) {
-    let prefix = format!("{alias}.");
-    if let Ok(it) = std::fs::read_dir(dir) {
-        for e in it.flatten() {
-            if e.file_name().to_string_lossy().starts_with(&prefix) {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
-}
 
 /// `DELETE /v1/setup/add-device` — the person changed their mind. Retire the
 /// poll, discard a held approval and this request's never-used keys, and tell
 /// the other device to drop (or undo) it. Answers `idle`. Refused once the
 /// claim has been applied.
 async fn cancel(State(st): State<AddDeviceState>) -> Response {
-    todo!("0.6 rev1: cancel used a substrate API that is gone ([E0599] no method named send_opaque_request_introducing found for struct Arc<edge::Edge> in the current scope: method not found in Arc<edge:)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "setup.add_device_awaits_edge", "edge 47 has no opaque request to the owner's node (send_opaque_request_introducing is gone); adding a device by code awaits it")
 }
 
 // ─── B: validate now, apply at the end of first run ────────────────────────
@@ -582,22 +408,6 @@ fn pending_path(st: &AddDeviceState) -> std::path::PathBuf {
         .join("add_device_pending.json")
 }
 
-/// Keep a verified approval in memory and on disk (0600), so a restart mid-
-/// wizard still completes. It holds only public, signed material.
-fn hold(st: &AddDeviceState, p: Pending) -> Result<(), String> {
-    let path = pending_path(st);
-    let bytes = serde_json::to_vec(&p).map_err(|e| format!("serialize: {e}"))?;
-    if let Ok(mut g) = pending().lock() {
-        *g = Some(p);
-    }
-    std::fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
-}
 
 /// On boot: a verified approval written before a restart is held again.
 fn restore_pending(st: &AddDeviceState) {
@@ -623,93 +433,6 @@ fn restore_pending(st: &AddDeviceState) {
     }
 }
 
-/// **Verify the owner's approval offline, without applying it.** The signer is
-/// remote, so everything is checked against the owner's v3 code carried in the
-/// approval and the fedID the person entered:
-/// 1. the approval pins THIS node's NodeCode;
-/// 2. the v3 code names the identity the person entered;
-/// 3. the code's fedID fingerprint matches its Ed25519 key;
-/// 4. the binding's Ed25519 key is the code's, and its full ML-DSA-65 key
-///    matches the code's commitment;
-/// 5. the owner-binding verifies (structure + hybrid signature, Strict);
-/// 6. the occurrence names this identity and this device's minted key, and its
-///    hybrid signature verifies under the same owner keys;
-/// 7. this device still has its claim PIN (local presence for the apply).
-///
-/// Returns the owner's fedID.
-fn preflight(
-    st: &AddDeviceState,
-    a: &Approval,
-    expected_owner: &str,
-    occurrence_key: &str,
-) -> Result<String, String> {
-    use base64::Engine as _;
-    use crate::gone::verify::fedcode;
-    let b64 = base64::engine::general_purpose::STANDARD;
-    if a.node_code != st.node_code {
-        return Err("the approval pins a different node than this one".into());
-    }
-    let node_key = crate::nodecode::decode(&st.node_code)
-        .map_err(|e| format!("this node's own NodeCode: {e}"))?
-        .key_id;
-    let code = a
-        .owner_code
-        .as_deref()
-        .ok_or("the approval carries no owner code (v3); the approving device must be upgraded")?;
-    let fc = fedcode::decode(code).map_err(|e| format!("the owner's code: {e}"))?;
-    if fc.key_id != expected_owner {
-        return Err(format!(
-            "the approval is for {} but you entered {expected_owner}",
-            fc.key_id
-        ));
-    }
-    let ed = b64
-        .decode(&fc.pubkey_ed25519_base64)
-        .map_err(|e| format!("the code's Ed25519 key: {e}"))?;
-    let derived = fedcode::derive_key_id("x", &ed);
-    let fp = derived.rsplit('-').next().unwrap_or_default();
-    if fp.is_empty() || !fc.key_id.ends_with(fp) {
-        return Err("the code's fedID does not match its own Ed25519 key".into());
-    }
-    let b = &a.owner_binding;
-    if b.attesting_key_id != fc.key_id {
-        return Err("the owner-binding is signed by someone other than the code's identity".into());
-    }
-    // 0.6: the binding carries the owner's key record (composite key), not
-    // the v39 JSON pubkeys; the door checks its signature at apply.
-    crate::auth::ownership::verify_signed_owner_binding(&node_key, st.policy, b)
-        .map_err(|e| format!("the owner-binding: {e}"))?;
-    let occ = &a.occurrence;
-    let row = &occ.identity_occurrence;
-    if occ.attesting_key_id != fc.key_id || row.identity_key_id != fc.key_id {
-        return Err("the occurrence is not the owner's".into());
-    }
-    if row.occurrence_key_id != occurrence_key {
-        return Err("the occurrence names a different key than this device minted".into());
-    }
-    let bytes = crate::gone::persist::verify::canonical::ceg_produce_canonicalize(&occ.signed_envelope)
-        .map_err(|e| format!("the occurrence envelope: {e}"))?;
-    let members = [crate::gone::verify::threshold::ThresholdMember {
-        member_id: fc.key_id.clone(),
-        ed25519_public_key_base64: fc.pubkey_ed25519_base64.clone(),
-        // 0.6: the v39 JSON pubkeys are gone from the binding (add-device
-        // is not ported; this v39 check refuses until it is).
-        mldsa65_public_key_base64: None,
-        role: None,
-    }];
-    let sigs = [crate::gone::verify::threshold::ThresholdSignature {
-        member_id: fc.key_id.clone(),
-        ed25519_signature_base64: occ.signature.ed25519_signature_base64.clone(),
-        mldsa65_signature_base64: occ.signature.mldsa65_signature_base64.clone(),
-    }];
-    crate::gone::verify::threshold::verify_threshold_signatures(&bytes, &members, &sigs, 1)
-        .map_err(|e| format!("the occurrence signature: {e}"))?;
-    let pin = std::fs::read_to_string(&st.claim_pin_file).unwrap_or_default();
-    if pin.trim().is_empty() {
-        return Err("this device has no claim PIN left; it may already be claimed".into());
-    }
-    Ok(fc.key_id)
-}
 
 /// The local account the wizard collected, when it asked for one. Optional: an older
 /// client sends no body, and a node with no agent has no use for it.
@@ -761,44 +484,6 @@ async fn complete(State(st): State<AddDeviceState>, body: axum::body::Bytes) -> 
     }
 }
 
-/// The owner's v3 code, built from the owner's registered key and this
-/// (approving) node's transport key, so B can verify and reach A offline.
-async fn owner_code(st: &AddDeviceState, owner: &str) -> Result<String, String> {
-    use base64::Engine as _;
-    use crate::gone::verify::fedcode;
-    let directory = st.engine.federation_directory();
-    let rec = directory
-        .lookup_public_key(owner)
-        .await
-        .map_err(|e| format!("look up the owner's key: {e}"))?
-        .ok_or("the owner's key is not registered on this device")?;
-    let pqc_b64 = rec
-        .pubkey_ml_dsa_65_base64
-        .as_deref()
-        .ok_or("the owner's key record carries no ML-DSA-65 half")?;
-    let pqc = base64::engine::general_purpose::STANDARD
-        .decode(pqc_b64)
-        .map_err(|e| format!("the owner's ML-DSA-65 key: {e}"))?;
-    let commitment = hex::encode(Sha256::digest(&pqc));
-    let mut fc = fedcode::FedCode::new(
-        fedcode::FedKind::User,
-        owner.to_string(),
-        rec.pubkey_ed25519_base64.clone(),
-    )
-    .with_ml_dsa_65_pubkey_sha256(commitment);
-    let me = crate::node_key::wire_identity()
-        .map(str::to_owned)
-        .unwrap_or_else(|| st.node_key_id.clone());
-    if let Ok(routes) = directory.list_transport_destinations_for(&me).await {
-        if let Some(t) = routes
-            .into_iter()
-            .find_map(|d| d.transport_ed25519_pubkey_base64)
-        {
-            fc = fc.with_owned_nodes(vec![fedcode::OwnedNode::new(me, t)]);
-        }
-    }
-    fedcode::encode(&fc).map_err(|e| format!("encode the owner's code: {e}"))
-}
 
 /// **Is `record` a roster key of `fed_id`, named the way CC 3.3.6.3 names one?**
 /// (`CLM-self-roster-key-id`, history: CIRISServer#793) A roster key other than
@@ -1161,24 +846,7 @@ async fn resume_when_landed(st: AddDeviceState, id: String, owner: String, occ_k
     }
 }
 
-/// How long the join waits for the other device's route before answering
-/// "try again" (the canonical's next bootstrap-plane round carries it). Under the
-/// client's 30 s request timeout, or it never reads the answer: run 41896619027.
-const OWNER_ROUTE_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
 
-/// Wait until this node holds at least one of `targets`' signed routes WITH
-/// its transit pair (`transit_kex_pair_for`, Rooted), kicking a replication
-/// round toward the canonical every few seconds. `Err` is the 503 to answer: retryable, and it
-/// names the case the online path cannot serve — an UNANNOUNCED device's rows
-/// never leave its owner's nodes, so only the pairing QR / LAN reaches it
-/// (CC 3.2 (f)).
-async fn await_owner_route(
-    engine: &crate::gone::persist::prelude::Engine,
-    targets: &[String],
-    fed_id: &str,
-) -> Result<(), Response> {
-    todo!("0.6 rev1: await_owner_route used a substrate API that is gone ([E0308] mismatched types: expected &[(String, TransportHint)], found &Vec<(String, Hint)>)")
-}
 
 /// The marker [`sign_and_record`] puts on an addition the self roster's door
 /// held (CC 3.3.6.3), so the approval answers it by name.
@@ -1191,7 +859,7 @@ async fn sign_and_record(
     node: &str,
     req: &JoinRequest,
 ) -> Result<(Approval, crate::gone::edge::Introductions, usize), String> {
-    todo!("0.6 rev1: sign_and_record used a substrate API that is gone ([E0061] this function takes 0 arguments but 2 arguments were supplied)")
+    Err("setup.add_device_awaits_edge: edge 47 has no opaque introduction".into())
 }
 
 /// The routes. B's are loopback-only (first-run, no session); A's are

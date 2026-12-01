@@ -245,7 +245,7 @@ where
     B: crate::gone::persist::federation::FederationDirectory
         + crate::gone::persist::federation::blobs::BlobStorage,
 {
-    todo!("0.6 rev1: provision_with used a substrate API that is gone ([E0061] this function takes 0 arguments but 5 arguments were supplied)")
+    Err("backend.provision_awaits_persist: the 0.5 provisioning call is not in persist 62".into())
 }
 
 
@@ -253,29 +253,6 @@ where
 
 
 
-/// **The blob durability pass's interval** — `CIRIS_DURABILITY_INTERVAL_SECS`,
-/// for an operator to set on the one node where the pass is expensive.
-///
-/// Edge's pass issues one custody read per blob × device × audience node. On a
-/// node that acks every blob (the canonical) that count grows with the square
-/// of the corpus: at the edge default (15 min) it was the canonical's read
-/// storm, ~30 min after every boot (CIRISPersist#1177; the call count itself is
-/// CIRISEdge#933). The bridge sets this on the canonical; every other node keeps
-/// edge's default. Unset or unparseable → `default`; `0` or `off` → `None` (no
-/// pass); `N` → `N` seconds, floored at one minute. The re-file horizon is 24 h,
-/// so an hour keeps repair well inside it.
-fn durability_interval(
-    env: Option<&str>,
-    default: Option<std::time::Duration>,
-) -> Option<std::time::Duration> {
-    match env.map(str::trim) {
-        Some("0") | Some("off") => None,
-        Some(v) => v
-            .parse::<u64>()
-            .map_or(default, |n| Some(std::time::Duration::from_secs(n.max(60)))),
-        None => default,
-    }
-}
 
 
 /// This engine's content-KEM pubkeys (the identity persist mints and seals

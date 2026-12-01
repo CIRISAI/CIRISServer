@@ -4181,10 +4181,11 @@ impl KeysGuard {
     }
 }
 
-/// 0.6 rev 16: PLACEHOLDER for the shaper's blob-frame refusal on a
-/// shaped_only node (edge sends its exact string from 47.0.1; replace this
-/// constant with edge's then). The shaped tier carries rows only.
-pub const SHAPED_BLOB_FRAME_REFUSED: &str = "mesh_shape_blob_frames_not_carried";
+/// 0.6 rev 17: the shaper's own refusal for a blob frame on a shaped link
+/// (edge `mesh::wire::shaper::TOKEN_NEVER_SHAPED`,
+/// `mesh_wire_shape_never_shaped`), answered 409 on a shaped_only node. The
+/// shaped tier carries rows only.
+pub const SHAPED_BLOB_FRAME_REFUSED: &str = ciris_edge::mesh::wire::shaper::TOKEN_NEVER_SHAPED;
 
 /// 0.6 rev 16: the shaped tier's whole-file bound (Eric, 2026-12-01; edge
 /// 47.0.1 uses it; edge 47.0.0's own `MAX_SHAPED_FILE_BYTES` says 64 KiB). A
@@ -4194,7 +4195,7 @@ pub const SHAPED_TIER_FILE_BOUND: u64 = 16 * 1024;
 /// 0.6 rev 16: a shaped_only node's file upload or pull (of bytes not held
 /// here) ends by name before anything is sent: over
 /// [`SHAPED_TIER_FILE_BOUND`] by edge's token `mesh_shape_file_too_large`
-/// (413, edge's text), otherwise, while
+/// (413), otherwise, while
 /// `setup_options::FILES_MAX_BYTES_SHAPED_ONLY` is 0 (no in-row file member in
 /// persist yet), by [`SHAPED_BLOB_FRAME_REFUSED`] (409). Any other position
 /// passes.
@@ -4209,10 +4210,9 @@ fn shaped_link_allows(mesh: Option<&crate::mesh_runtime::MeshRuntime>, size: u64
         return Err(Refusal::new(
             413,
             ciris_edge::mesh::shape::book::TOKEN_FILE_TOO_LARGE,
-            format!(
-                "{} ({size} bytes; shaped links carry files up to {SHAPED_TIER_FILE_BOUND} bytes).",
-                ciris_edge::mesh::shape::book::FILE_TOO_LARGE_TEXT
-            ),
+            // 0.6 rev 17: true before and after in-row files land (no file
+            // crosses a shaped link in 0.6.0); the client mirrors it into en.json.
+            format!("Shaped links don't carry files of this size ({size} bytes)."),
         ));
     }
     let delivered = crate::setup_options::FILES_MAX_BYTES_SHAPED_ONLY.unwrap_or(u64::MAX);

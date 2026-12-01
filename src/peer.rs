@@ -40,43 +40,6 @@ use crate::config::PeerB;
 /// slot (CIRISConstitution#137, CIRISServer#713). Nothing writes it now.
 pub const LEGACY_CONSENT_ROW_TYPE: &str = "consent";
 
-/// Does `author`'s analyze grant toward `attester` exist ONLY under the legacy
-/// row type? Then the stance resolves Granted here, but a peer whose persist
-/// admits only the closed row-type list refuses the row, and the consent never
-/// reaches the node that scores. Re-authoring it under `scores` is the heal:
-/// the old row stays as history, the new one replicates.
-///
-/// A read failure answers `false` — the caller then keeps today's behaviour
-/// (no second row) rather than writing one per boot against a store it cannot
-/// read.
-async fn only_legacy_typed_grant(engine: &Engine, author: &str, attester: &str) -> bool {
-    use crate::gone::persist::federation::consent::consent_dimension;
-    let granted = format!("{}:v1", consent_dimension::STATE_GRANTED_PREFIX);
-    let Ok(rows) = engine
-        .federation_directory()
-        .attestations_by_all(author)
-        .await
-    else {
-        return false;
-    };
-    let (mut legacy, mut primitive) = (false, false);
-    for a in rows {
-        let is_grant = a.attested_key_id == attester
-            && a.attestation_envelope
-                .get(paths::DIMENSION)
-                .and_then(|v| v.as_str())
-                == Some(granted.as_str());
-        if !is_grant {
-            continue;
-        }
-        if a.attestation_type == LEGACY_CONSENT_ROW_TYPE {
-            legacy = true;
-        } else if a.attestation_type == attestation_type::SCORES {
-            primitive = true;
-        }
-    }
-    legacy && !primitive
-}
 
 /// **CIRISConstitution#46 — the production producer for the `analyze` grant.**
 ///
@@ -111,7 +74,7 @@ pub async fn emit_analyze_consent(
     subject_key_id: &str,
     attester_key_id: &str,
 ) -> Result<Option<String>> {
-    todo!("0.6 rev1: emit_analyze_consent used a substrate API that is gone ([E0308] match arms have incompatible types: expected VoiceOutcome, found String)")
+    anyhow::bail!("peer.consent_awaits_persist: the consent:analyze producer is not in persist 62 (CIRISServer#900)")
 }
 
 /// The directed-consent dimension the A<->B replication grant rides on.
@@ -412,9 +375,6 @@ pub fn consent_disclosure_json() -> String {
     .to_string()
 }
 
-/// `consent:replication` payload `subject_kind` (CEG 1.0-RC29 §4.2.2.3): a
-/// payload member (NOT an envelope field) declaring the grant's subject shape.
-const SUBJECT_KIND_CONSENT_REPLICATION: &str = "consent_replication";
 
 /// The outcome of [`emit_replication_consent`]: which grant row now exists for
 /// the directed (this node → peer) `consent:replication:v1` consent, and whether
@@ -614,21 +574,6 @@ pub async fn drop_unchosen_traces(engine: &Engine, node_key_id: &str, prefixes: 
     }
 }
 
-/// The canonicals on the live roster that are not yet in `consented`, in roster
-/// order. Evaluation is against the active roster, not the baked list (steward
-/// 2026-11-04): one added after boot appears here, and one that left is simply no
-/// longer a target. Its existing grant stands until the person withdraws it.
-fn canonicals_to_consent(
-    roster: &[String],
-    consented: &std::collections::BTreeSet<String>,
-    node_key_id: &str,
-) -> Vec<String> {
-    roster
-        .iter()
-        .filter(|k| !consented.contains(*k) && k.as_str() != node_key_id)
-        .cloned()
-        .collect()
-}
 
 /// Consent the canonicals carry what announcing shares. Announcing alone has to
 /// reach them: a node with no consent peer sends its rows nowhere, so someone who
@@ -662,7 +607,7 @@ async fn consent_for_canonicals(
     consented: &mut std::collections::BTreeSet<String>,
     prefixes: &[&str],
 ) {
-    todo!("0.6 rev1: consent_for_canonicals used a substrate API that is gone ([E0308] mismatched types: expected &[(String, TransportHint)], found &Vec<(String, Hint)>)")
+    tracing::debug!("peer.consent_awaits_persist: no consent is written for the canonicals (CIRISServer#900)");
 }
 
 /// **A room's moderation, carried between its members** (Eric, 2026-11-11,
@@ -1367,7 +1312,7 @@ async fn emit_grant_row<S: AsRef<str>>(
     attestation_prefixes: &[S],
     opts: &ConsentGrantOptions,
 ) -> Result<ConsentGrant> {
-    todo!("0.6 rev1: emit_grant_row used a substrate API that is gone ([E0308] match arms have incompatible types: expected VoiceOutcome, found String)")
+    anyhow::bail!("peer.consent_awaits_persist: the consent grant producer is not in persist 62 (CIRISServer#900)")
 }
 
 /// The prefix set a live grant covers, or `None` when its payload does not parse.
@@ -2067,7 +2012,10 @@ pub async fn drop_traces_from_grants(
 /// canonical roster. A transition, not a state: grants from before this release
 /// stay as they are (steward 2026-11-04: "No one offs, just fix it moving forward").
 pub async fn traces_turned_off(engine: &Engine, node_key_id: &str) {
-    todo!("0.6 rev1: traces_turned_off used a substrate API that is gone ([E0308] mismatched types: expected &[(String, TransportHint)], found &Vec<(String, Hint)>)")
+    // 0.6 rev 17: the trace-consent withdrawal awaits persist's consent producer
+    // (CIRISServer#900); named in the log, nothing written.
+    tracing::warn!(node = %node_key_id, "peer.consent_awaits_persist: traces turned off; the consent withdrawal is not written");
+    let _ = engine;
 }
 
 /// The wire token for one of persist's lowercase-renamed consent enums
@@ -2110,7 +2058,7 @@ async fn emit_grant_supersedes(
     author: &ConsentAuthor,
     superseded_attestation_id: &str,
 ) -> Result<String> {
-    todo!("0.6 rev1: emit_grant_supersedes used a substrate API that is gone ([E0308] mismatched types: expected Result<String, Error>, found Result<VoiceOutcome, Error>)")
+    anyhow::bail!("peer.consent_awaits_persist: the consent supersede producer is not in persist 62 (CIRISServer#900)")
 }
 
 /// Read this node's **desired replication topology back out of the corpus**: the

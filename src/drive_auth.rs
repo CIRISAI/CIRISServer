@@ -32,30 +32,8 @@ pub struct DriveOwner {
     pub key_id: String,
 }
 
-/// The owner of this node **when the caller has proved they are that person**.
-///
-/// `None` when there is no valid owner session. Deliberately not a `Result`:
-/// every caller answers a 403 with its own wording, and threading a Response
-/// through here would make this module decide what a file route says.
-///
-/// # What is checked, and why each one
-///
-/// 1. a bearer is present and `resolve_bearer` accepts it — otherwise this is
-///    an anonymous request;
-/// 2. the session is **not delegated** (`caller.actor.is_none()`). A `dgrant:`
-///    token carries the owner's role AND FullAccess by design, so role alone
-///    cannot tell the owner from someone acting for them. A drive is one
-///    person's view of their own reach; handing a temporary delegate the whole
-///    of it — every private note, every file at every cohort — is not what a
-///    delegation is for. Same discriminator `owner_signer_capsule::acquire`
-///    uses, and refusing here keeps read and write symmetric;
-/// 3. the session is the owner's (`SystemAdmin` + `FullAccess`);
-/// 4. the node HAS an owner binding, and that owner is who the files belong to.
-pub async fn owner(st: &crate::drive::DriveState, headers: &HeaderMap) -> Option<DriveOwner> {
-    owner_checked(st, headers).await.ok()
-}
 
-/// Why [`owner_checked`] refused — kept apart because the two have different
+/// Why [`owner_session`] refused — kept apart because the two have different
 /// remedies and a WRITE route names them differently (FSD
 /// `ROSTER_AND_DRIVE_CRUD.md` §1 rule 1: "Delegates never author roster
 /// changes or files").
@@ -69,15 +47,8 @@ pub enum OwnerRefusal {
     Delegated,
 }
 
-/// [`owner`], saying WHICH refusal. Same checks, same order.
-pub async fn owner_checked(
-    st: &crate::drive::DriveState,
-    headers: &HeaderMap,
-) -> Result<DriveOwner, OwnerRefusal> {
-    owner_session(&st.engine, headers).await
-}
 
-/// [`owner_checked`] over the engine alone: the same checks in the same
+/// The owner-session check over the engine alone: the same checks in the same
 /// order, for an owner-only read that has no drive state (the agent's traces,
 /// `crate::traces::routes`).
 pub async fn owner_session(

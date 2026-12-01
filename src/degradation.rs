@@ -1320,58 +1320,8 @@ pub struct RoundWindow {
     pub total: u64,
 }
 
-/// **Cumulative counters are not a health reading.** This is the bridge.
-///
-/// Every counter on [`EdgeMetricsBundle`] is monotonic for the process
-/// lifetime. Health is a question about NOW. Feeding a lifetime total to
-/// [`report_network_rounds`] would mean a node that timed out badly during a
-/// two-minute network partition on Tuesday still reads `degraded` on Friday —
-/// and, worse, a node that is timing out RIGHT NOW but has a long healthy
-/// history reads fine, because the fresh failures are diluted by a denominator
-/// that only ever grows. Both errors are silent.
-///
-/// So the window lives here, in ONE place, rather than in each caller. The
-/// previous snapshot is process-global for the same reason the registry is:
-/// there is one edge runtime per process, and two callers differencing against
-/// two different baselines would produce two different verdicts about the same
-/// node.
-static LAST_EDGE_COUNTERS: std::sync::Mutex<Option<EdgeCounters>> = std::sync::Mutex::new(None);
 
-#[derive(Clone, Copy, Default)]
-struct EdgeCounters {
-    completed: u64,
-    timed_out: u64,
-    refused: u64,
-    error: u64,
-    rounds_total: u64,
-    backpressure_drops: u64,
-}
 
-/// The window between two reads of one counter.
-///
-/// A counter that went BACKWARDS means the edge runtime restarted and zeroed
-/// its metrics. The honest window is then "everything since the restart" —
-/// i.e. `now` itself, measured from zero.
-///
-/// **The first cut wrote `now.saturating_sub(then)` and a doc claiming exactly
-/// the behaviour above** (codex review, PR #483). Saturating returns 0 for any
-/// counter that moved backwards, so a runtime that restarted and then failed
-/// before the next sample had those failures silently discarded — permanently,
-/// because the post-restart snapshot becomes the new baseline. The comment
-/// described the right rule and the code did the opposite, which is worse than
-/// either alone: it reads as considered.
-///
-/// The saturation still matters for the ordinary case, where it prevents an
-/// underflow panic on a 32-bit debug build.
-const fn window(now: u64, then: u64) -> u64 {
-    if now < then {
-        // Reset detected: everything the counter holds was accumulated after
-        // the restart, so all of it belongs to this window.
-        now
-    } else {
-        now - then
-    }
-}
 
 
 

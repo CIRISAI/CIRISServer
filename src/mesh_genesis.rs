@@ -345,7 +345,7 @@ pub const SERVE_NODE_SCOPES: &[&str] = &[
 
 /// concession). Rendered on the card for exactly that comparison.
 pub fn fingerprint(bundle: &GenesisBundle) -> Result<String, GenesisError> {
-    todo!("0.6 rev1: fingerprint used a substrate API that is gone ([E0423] expected function, found module authorization_digest)")
+    Err(GenesisError::Directory("mesh_genesis.fingerprint_awaits_persist: the 0.5 bundle digest (authorization_digest) is not in persist 62; the v62 lineage is read with edition2::genesis".into()))
 }
 
 /// Build the charter envelope for `root_key_id`, pre-committing to `successors`.
@@ -417,11 +417,6 @@ pub fn lifecycle_envelope() -> serde_json::Value {
     })
 }
 
-/// The heartbeat carried by a bundle, if any: a `scores` row about the trust
-/// root on the accord-heartbeat dimension.
-fn lifecycle_of<'a>(bundle: &'a GenesisBundle, root: &str) -> Option<&'a Attestation> {
-    todo!("0.6 rev1: lifecycle_of used a substrate API that is gone ([E0609] no field attestations on type &'a persist::federation::genesis::GenesisBundle: unknown field)")
-}
 
 /// The bundle's trust root — what a node writes its `trust:accepts` edge to.
 ///
@@ -451,39 +446,14 @@ pub fn bundle_charter_is_labelled(bundle: &GenesisBundle) -> bool {
     })
 }
 
-/// The first trust-job row of `bundle` that does not carry its job label, if
-/// any: the charter must read `trust:charter:v1` and every `genesis-grant:*`
-/// `trust:confers:v1` (CC 3.2 T4a). Outside the one pinned genesis an
-/// unlabelled grant installs as no grant, so a bundle with a labelled charter
-/// and legacy grants would import "successfully" and seat no canonical
-/// (Codex on #725). `None` = every trust row is labelled (and a charter
-/// exists).
-pub fn unlabelled_trust_row(bundle: &GenesisBundle) -> Option<String> {
-    todo!("0.6 rev1: unlabelled_trust_row used a substrate API that is gone ([E0609] no field serve_nodes on type &persist::federation::genesis::GenesisBundle: unknown field)")
-}
 
-/// Parse `quorum:M/N` into M. Returns `None` when absent/unparseable — callers
-/// must treat that as "unknown", never as a default threshold.
-fn policy_m(consensus_protocol: &str) -> Option<usize> {
-    consensus_protocol
-        .strip_prefix("quorum:")
-        .and_then(crate::gone::verify::threshold::QuorumPolicy::parse)
-        .map(|p| p.m)
-}
 
-/// The charter carried by a bundle, if any: the self-loop `delegates_to`.
-/// CC 4.2.1.1 — the fuse a one-holder `constitutional` halt runs on: the
-/// charter member `halt_fuse_secs` of the baked genesis charter, or the
-/// constitutional default (24 h) when the charter names none (the final
-/// genesis charter, minted 2026-10-04 before the ruling, omits it and is
-/// conformant with the 24-hour fuse).
-#[must_use]
-pub fn baked_halt_fuse_secs() -> u64 {
-    todo!("0.6 rev1: baked_halt_fuse_secs used a substrate API that is gone ([E0308] mismatched types: expected &GenesisBundle, found ())")
-}
 
 fn charter_of(bundle: &GenesisBundle) -> Option<&Attestation> {
-    todo!("0.6 rev1: charter_of used a substrate API that is gone ([E0609] no field attestations on type &persist::federation::genesis::GenesisBundle: unknown field)")
+    // 0.6 rev 17: the 0.5 bundle type carries no attestations in persist 62; no
+    // charter is readable from it (the v62 charter is edition2::genesis's).
+    let _ = bundle;
+    None
 }
 
 /// Is this directory error "the row is already there", as opposed to a real
@@ -499,68 +469,11 @@ fn is_already_exists(e: &impl std::fmt::Display) -> bool {
         || m.contains("duplicate key value")
 }
 
-fn scope_has(env: &serde_json::Value, want: &str) -> bool {
-    match env.get("scope") {
-        Some(serde_json::Value::String(s)) => s == want,
-        Some(serde_json::Value::Array(items)) => items.iter().any(|v| v.as_str() == Some(want)),
-        _ => false,
-    }
-}
 
-/// **Verify a bundle against itself, offline** — everything except the quorum
-/// COUNT. Used mid-ceremony, where a partial legitimately carries fewer than M
-/// authorizations but every other property must already hold: the charter is
-/// well-formed, each serve node is blessed, rooted and granted, and every
-/// authorization present is a genuine signature from a seated holder.
-pub fn verify_bundle_structure(bundle: &GenesisBundle) -> Result<(), GenesisError> {
-    todo!("0.6 rev1: verify_bundle_structure used a substrate API that is gone ([E0423] expected function, found module authorization_digest)")
-}
 
-/// How many distinct holder authorizations this bundle still needs: the family's
-/// entrenched M, floored at a strict majority of the holders carried (so a
-/// tampered policy string cannot talk the threshold down).
-pub fn authorizations_needed(bundle: &GenesisBundle) -> Result<usize, GenesisError> {
-    todo!("0.6 rev1: authorizations_needed used a substrate API that is gone ([E0609] no field consensus_protocol on type &persist::federation::genesis::GenesisBundle: unknown field)")
-}
 
-/// **The complete gate.** Structure + the m-of-n quorum: this is what an attach
-/// runs, and what "the seed is ready" means. A bundle that passes here proves —
-/// offline, against itself — that a quorum of seated holders minted a trust root
-/// that can actually serve.
-pub fn verify_bundle(bundle: &GenesisBundle) -> Result<(), GenesisError> {
-    todo!("0.6 rev1: verify_bundle used a substrate API that is gone ([E0609] no field authorizations on type &persist::federation::genesis::GenesisBundle: unknown field)")
-}
 
-/// **Produce** a genesis from caller-supplied serve records.
-///
-/// `serve_candidates` may be the baked genesis records, or the freshly re-blessed
-/// output of the accord co-scrub ceremony — the source does not matter, the
-/// invariant does: records not carrying `infra:serve` are dropped, and if that
-/// leaves none, this REFUSES. A genesis that cannot serve is the persist#480
-/// darkness in portable form, and emitting one would just relocate the outage.
-#[allow(clippy::too_many_arguments)]
-pub fn produce_genesis(
-    family_key_id: &str,
-    consensus_protocol: &str,
-    serve_candidates: Vec<SignedKeyRecord>,
-    attestations: Vec<SignedAttestation>,
-    authorizations: Vec<GenesisAuthorization>,
-    now_rfc3339: &str,
-) -> Result<GenesisBundle, GenesisError> {
-    todo!("0.6 rev1: produce_genesis used a substrate API that is gone ([E0599] no method named into_owned found for unit type () in the current scope)")
-}
 
-/// Convenience: produce from the BAKED canonical genesis records.
-///
-/// Today this REFUSES with [`GenesisError::NoServeNode`] — the baked
-/// `canonical_seed.json` still ships `roles: []` (CIRISPersist#480), so no baked
-/// canonical is blessed to serve. That refusal is the invariant doing its job: it
-/// is exactly the condition that darks the live trace plane, caught before it can
-/// be handed to anyone as an artifact. It starts succeeding the moment the seed
-/// bakes an `infra:serve`-blessed canonical.
-pub fn produce_genesis_from_baked(now_rfc3339: &str) -> Result<GenesisBundle, GenesisError> {
-    todo!("0.6 rev1: produce_genesis_from_baked used a substrate API that is gone ([E0609] no field serve_nodes on type (): unknown field)")
-}
 
 /// What an attach actually did.
 #[derive(Debug, Serialize)]
@@ -822,7 +735,7 @@ pub async fn accept_trust_roots_as_owner(
 pub(crate) async fn roots_this_node_accepts(
     engine: &crate::gone::persist::prelude::Engine,
 ) -> Result<Vec<String>, GenesisError> {
-    todo!("0.6 rev1: roots_this_node_accepts used a substrate API that is gone ([E0308] mismatched types: expected &GenesisBundle, found ())")
+    Err(GenesisError::Directory("mesh_genesis.accepted_roots_awaits_persist: the 0.5 trust:accepts read is not in persist 62".into()))
 }
 
 /// **A node's allegiance facts** — the signed rows a peer's Rooted walk reads
@@ -1114,7 +1027,10 @@ pub async fn withdraw_trust_acceptance(
     let agent_engine = (**engine).clone();
     let mut signers: Vec<crate::gone::persist::prelude::Engine> = vec![agent_engine];
     if crate::node_key::held_node_signer().is_some() {
-        signers.push(crate::node_key::node_engine(engine));
+        match crate::node_key::node_engine(engine) {
+            Ok(e) => signers.push(e),
+            Err(e) => tracing::warn!(error = %e, "trust acceptance: the node-signed half is not withdrawn"),
+        }
     }
     let mut withdrawn: Vec<(String, Vec<String>)> = Vec::new();
     for signer in &signers {
@@ -1341,24 +1257,6 @@ pub async fn install_baked_trust_root(
     Ok(())
 }
 
-/// **Stage 1a** — verify a bundle and install its records into the directory.
-///
-/// Installs holders, serve nodes, and the delegation plane (`trust:charter` +
-/// `trust:confers`). After this the trust root and its serve nodes are KNOWN.
-///
-/// Deliberately does NOT write this node's `trust:accepts` edge — see
-/// [`accept_trust_root`]. A bundle may seed records; it may never assign a
-/// stranger a trust root. Knowing a root and accepting it are separate acts, and
-/// keeping them separate is what leaves the operator a lever to delete.
-pub async fn install_trust_root_records<D>(
-    dir: &D,
-    bundle: &GenesisBundle,
-) -> Result<AttachReport, GenesisError>
-where
-    D: FederationDirectory + ?Sized,
-{
-    todo!("0.6 rev1: install_trust_root_records used a substrate API that is gone ([E0609] no field holders on type &persist::federation::genesis::GenesisBundle: unknown field)")
-}
 
 
 // ── the v2 delegation-plane invariants ───────────────────────────────────────

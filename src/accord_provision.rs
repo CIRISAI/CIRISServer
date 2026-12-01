@@ -509,7 +509,7 @@ async fn provision_holder_impl(req: ProvisionHolderRequest) -> Response {
 
 #[cfg(feature = "pkcs11")]
 async fn cosign_family_impl(req: CosignFamilyRequest) -> Response {
-    todo!("0.6 rev1: cosign_family_impl used a substrate API that is gone ([E0423] expected function, found module co_sign_accord_family: not a function)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.family_cosign_awaits_persist", "persist 62 has no co_sign_accord_family producer")
 }
 
 /// Probe that `dir` is writable by creating + removing a temp file.
@@ -1056,31 +1056,6 @@ fn piv_pin_tries_remaining() -> Option<(u32, u32)> {
     Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
 }
 
-/// The Ed25519 public key sitting in the token's PIV slot, base64 of the raw 32
-/// bytes — the same encoding a `KeyRecord` carries. Readable with NO PIN.
-///
-/// Ed25519 SubjectPublicKeyInfo is a fixed 12-byte header followed by the key,
-/// so the raw key is the trailing 32 bytes of the DER.
-fn piv_slot_pubkey_b64(slot: &str) -> Option<String> {
-    use base64::engine::general_purpose::STANDARD as B64;
-    use base64::Engine as _;
-
-    let out = std::process::Command::new("ykman")
-        .args(["piv", "keys", "export", slot, "-"])
-        .output()
-        .ok()?;
-    let pem = String::from_utf8_lossy(&out.stdout);
-    let body: String = pem
-        .lines()
-        .filter(|l| !l.starts_with("-----"))
-        .collect::<Vec<_>>()
-        .concat();
-    let der = B64.decode(body.trim()).ok()?;
-    if der.len() < 32 {
-        return None;
-    }
-    Some(B64.encode(&der[der.len() - 32..]))
-}
 
 /// **Do not spend a PIN attempt discovering the wrong key is inserted.**
 ///
@@ -1099,7 +1074,8 @@ fn piv_slot_pubkey_b64(slot: &str) -> Option<String> {
 /// open: refusing a legitimate holder because a subprocess printed something
 /// unexpected would be worse than the hazard it prevents.
 fn piv_preflight_matches_holder(expected_key_id: &str, piv_slot: &str) -> Result<(), String> {
-    todo!("0.6 rev1: piv_preflight_matches_holder used a substrate API that is gone ([E0599] no method named iter found for unit type () in the current scope: method not found in ())")
+    let _ = (expected_key_id, piv_slot);
+    Err("accord.piv_preflight_awaits_persist: the holder roster read this compared against is not in persist 62".to_owned())
 }
 
 pub(crate) async fn open_holder_identity(
@@ -1228,7 +1204,7 @@ async fn admit_node_impl(
     // recipient, the role edge's #379 gate is fail-closed on (CIRISServer#300).
     roles: &[String],
 ) -> Response {
-    todo!("0.6 rev1: admit_node_impl used a substrate API that is gone ([E0599] no method named adopt_scrub_upgrade found for struct Arc<ciris_persist::Engine> in the current scope: method not found in Arc<ciris_)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.coscrub_awaits_persist", "admitting a node by co-scrub upgrades its key record; persist 62 has no adopt_scrub_upgrade (no edition-2 co-scrub producer)")
 }
 
 // ─── POST /v1/accord/canonical/add — the mesh-SEED op (CIRISServer#164) ────────
@@ -1581,7 +1557,7 @@ async fn cosign_canonical_impl(_st: ProvisionState, _req: CosignCanonicalRequest
 
 #[cfg(feature = "pkcs11")]
 async fn cosign_canonical_impl(st: ProvisionState, req: CosignCanonicalRequest) -> Response {
-    todo!("0.6 rev1: cosign_canonical_impl used a substrate API that is gone ([E0599] no method named adopt_scrub_upgrade found for struct Arc<ciris_persist::Engine> in the current scope: method not found in Arc<ciris_)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.coscrub_awaits_persist", "a canonical co-scrub upgrades a key record's roles; persist 62 has no adopt_scrub_upgrade (no edition-2 co-scrub producer)")
 }
 
 // ─── CI-key co-scrub (CIRISServer#290) ────────────────────────────────────────
@@ -1788,48 +1764,9 @@ async fn cosign_ci_key_impl(_st: ProvisionState, _req: CosignCiKeyRequest) -> Re
 
 #[cfg(feature = "pkcs11")]
 async fn cosign_ci_key_impl(st: ProvisionState, req: CosignCiKeyRequest) -> Response {
-    todo!("0.6 rev1: cosign_ci_key_impl used a substrate API that is gone ([E0599] no method named adopt_scrub_upgrade found for struct Arc<ciris_persist::Engine> in the current scope: method not found in Arc<ciris_)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.coscrub_awaits_persist", "a CI-key co-scrub upgrades a key record's roles; persist 62 has no adopt_scrub_upgrade (no edition-2 co-scrub producer)")
 }
 
-// ─── Re-mint an existing trust root → a portable genesis (FSD/MESH_GENESIS.md) ──
-//
-// The operator flow this serves:
-//   1. GET  /v1/accord/genesis/remint-source  → pre-fill from the EXISTING accord +
-//      canonical. C1's record comes from here, so **C1 need not be present** — the
-//      family is quorum:2/3, so A1 + B1 alone can sign.
-//   2. POST /v1/accord/genesis/propose        (A1, pre-filled) → bundle, 1 authorization
-//   3. POST /v1/accord/genesis/cosign         (B1)             → quorum met, COMPLETE
-//
-// TWO steps, not four. `propose` mints the whole portable bundle — charter,
-// conferral, heartbeat, and the canonical's `infra:serve` re-bless in flight — so
-// there is no separate "produce" call; an earlier 4-step flow had one and it is
-// gone. On completion the node writes the seed to `<home>/mesh-genesis.json`
-// itself (see `save_seed_to_home`) and returns the path.
-//
-// Re-mint is NOT a second implementation: it supplies A1/B1/C1 + the existing
-// canonical to this same mint.
-
-/// `GET /v1/accord/genesis/remint-source` — everything needed to PRE-FILL a
-/// "re-mint existing trust root" ceremony, so nothing is retyped and no key material
-/// is invented: the full accord holder roster (A1/B1/C1) and the existing canonical
-/// server(s) with their pubkeys + transport hints.
-///
-/// **Why the whole roster when only two sign:** the m-of-n is evaluated OVER the
-/// roster, so a genesis that shipped only the two signers would silently redefine
-/// 2-of-3 as 2-of-2 — narrowing the kill switch and breaking recovery if a signer is
-/// later lost. Two signers, three seats.
-/// Resolve the accord family's **entrenched** m-of-n — never a literal. The
-/// family's `consensus_protocol` (`quorum:M/N`) is the authority; absent a
-/// resolvable family we fall back to a strict majority over the roster we can
-/// actually see. Hard-coding `2/3` anywhere is a bug waiting for the day the
-/// accord's seats or threshold change: it would tell an operator to bring the
-/// wrong number of humans to a ceremony.
-async fn family_quorum(engine: &Engine, roster_n: usize) -> (usize, usize) {
-    (
-        crate::accord::family_quorum_m(engine, roster_n).await,
-        roster_n,
-    )
-}
 
 // ─── the seed ceremony (FSD/MESH_GENESIS.md): propose → cosign → seed ─────────
 //
@@ -1870,9 +1807,6 @@ pub fn save_seed_to_home(
     Ok(path)
 }
 
-async fn genesis_remint_source(State(st): State<ProvisionState>) -> Response {
-    todo!("0.6 rev1: genesis_remint_source used a substrate API that is gone ([E0599] no method named iter found for unit type () in the current scope: method not found in ())")
-}
 
 /// Persist a co-scrub partial/complete record to the predictable outbox (the artifact
 /// that gossips as accord traffic OR transfers device-to-device for the next cosign /
@@ -1991,13 +1925,6 @@ fn upsert_pending(st: &ProvisionState, entry: PendingCoscrub) -> bool {
     true
 }
 
-/// Drop every pending entry for a target (the co-scrub completed / conferred).
-fn clear_pending(st: &ProvisionState, target_key_id: &str) {
-    st.pending
-        .lock()
-        .unwrap()
-        .retain(|p| p.target_key_id != target_key_id);
-}
 
 /// Best-effort fan-out of a co-scrub partial to accord peers. Spawned + per-peer
 /// time-bounded so a stalling peer never blocks the holder's request. Returns the peer
@@ -2190,46 +2117,14 @@ async fn list_canonical_servers(State(st): State<ProvisionState>) -> Response {
 // ceremony itself — build the committing proposal + collect the 2nd/3rd holder
 // participations — is the multi-holder step; a lone holder cannot complete it.)
 
-/// Map a persist `federation::Error` from a destructive canonical op to an HTTP code:
-/// an authority/quorum failure is the caller's problem (403); anything else is 500.
-fn canonical_destructive_status(e: &crate::gone::persist::federation::Error) -> StatusCode {
-    let kind = e.to_string().to_lowercase();
-    if kind.contains("authority") || kind.contains("quorum") || kind.contains("proposal") {
-        StatusCode::FORBIDDEN
-    } else if kind.contains("withdrawn") {
-        StatusCode::CONFLICT
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
-    }
-}
 
-#[derive(Debug, Deserialize)]
-struct CanonicalWithdrawRequest {
-    /// The canonical node whose `canonical` role is being tombstoned.
-    key_id: String,
-    /// The accord proposal digest (V091/#302) whose stored, 2-of-3-verified
-    /// participations authorize this withdrawal. Persist re-tallies it.
-    proposal_digest: String,
-}
 
 /// `POST /v1/accord/canonical/withdraw` — remove a canonical server from the trust
 /// root (2-of-3). Durable tombstone: defeats anti-entropy re-add (revocation-wins).
 async fn withdraw_canonical(State(st): State<ProvisionState>, body: axum::body::Bytes) -> Response {
-    todo!("0.6 rev1: withdraw_canonical used a substrate API that is gone ([E0599] no method named withdraw_canonical_role found for struct Arc<ciris_persist::Engine> in the current scope)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.canonical_withdraw_awaits_persist", "persist 62 has no withdraw_canonical_role producer (a seat leaves by the genesis ceremony's amend)")
 }
 
-#[derive(Debug, Deserialize)]
-struct CanonicalSupersedeRequest {
-    /// The canonical node being retired.
-    old_key_id: String,
-    /// The successor's full A1-scrubbed `SignedKeyRecord` (produced by the same
-    /// add-canonical ceremony — anchor-scrubbed, `canonical` role, carrying the
-    /// updated transport hint). Persist admits it BEFORE tombstoning the old, so
-    /// the canonical set is never momentarily empty.
-    new_record: crate::gone::persist::federation::SignedKeyRecord,
-    /// The authorizing accord proposal digest (2-of-3).
-    proposal_digest: String,
-}
 
 /// `POST /v1/accord/canonical/supersede` — rotate a canonical server: admit the
 /// successor + tombstone the predecessor with `superseded_by` (the old→new link).
@@ -2238,7 +2133,7 @@ async fn supersede_canonical(
     State(st): State<ProvisionState>,
     body: axum::body::Bytes,
 ) -> Response {
-    todo!("0.6 rev1: supersede_canonical used a substrate API that is gone ([E0599] no method named supersede_canonical found for struct Arc<ciris_persist::Engine> in the current scope)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.canonical_supersede_awaits_persist", "persist 62 has no supersede_canonical producer (a seat changes by the genesis ceremony's amend)")
 }
 
 /// `GET /v1/accord/canonical/withdrawals` — the canonical-role withdrawal tombstones
@@ -2348,21 +2243,19 @@ pub fn build(
         // Re-mint an existing trust root into a portable genesis (FSD/MESH_GENESIS.md):
         // pre-fill from the existing accord + canonical, then emit the bundle after
         // the 2-of-3 re-mint. C1 need not be present; its record rides the roster.
-        .route(
-            "/v1/accord/genesis/remint-source",
-            axum::routing::get(genesis_remint_source),
-        )
+        // 0.6 rev 17: `GET /v1/accord/genesis/remint-source` RETIRED (Eric: 0.5
+        // ceremony state; the genesis is signed).
         // The 2-of-3 propose → cosign re-mint is RETIRED (0.5.220): on persist v53
         // its charter lacks the per-holder recovery commitments and the genesis
         // records, so it could only ever be refused. The one genesis is
         // FSD/FINAL_GENESIS.md's, at /v1/accord/final-genesis/*.
         .route(
             "/v1/accord/genesis/propose",
-            axum::routing::post(crate::final_genesis::remint_superseded),
+            axum::routing::post(remint_superseded),
         )
         .route(
             "/v1/accord/genesis/cosign",
-            axum::routing::post(crate::final_genesis::remint_superseded),
+            axum::routing::post(remint_superseded),
         )
         // The "Pending co-signs" list (partials below the family quorum), read by the client.
         .route(
@@ -2386,12 +2279,11 @@ pub fn build(
             "/v1/accord/yubikey-status",
             axum::routing::get(yubikey_status),
         )
-        .with_state(state.clone())
-        // The final genesis (FSD/FINAL_GENESIS.md): persist's assembler, driven here.
-        .merge(crate::final_genesis::router(
-            state.engine.clone(),
-            state.home.clone(),
-        ));
+        .with_state(state.clone());
+        // 0.6 rev 17: `/v1/accord/final-genesis/*` RETIRED (Eric: 0.5 ceremony
+        // state; the genesis is signed). The whole family went with its GETs:
+        // every handler drove the 0.5 `CeremonyState`, which persist 62 does
+        // not have.
     let gossip = Router::new()
         .route(
             "/v1/accord/canonical/gossip-partial",
@@ -2399,6 +2291,21 @@ pub fn build(
         )
         .with_state(state);
     ProvisionRouters { loopback, gossip }
+}
+
+/// `POST /v1/accord/genesis/{propose,cosign}` — the retired 2-of-3 re-mint
+/// answers 410 and says the genesis is signed (0.6 rev 17: moved here when
+/// `/v1/accord/final-genesis/*` was retired).
+async fn remint_superseded() -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    (
+        axum::http::StatusCode::GONE,
+        axum::Json(serde_json::json!({
+            "error": "the 2-of-3 propose/cosign re-mint is retired; the genesis is signed",
+            "reason_id": "accord.genesis_superseded",
+        })),
+    )
+        .into_response()
 }
 
 /// Back-compat convenience: just the loopback router with no gossip peers (used by tests

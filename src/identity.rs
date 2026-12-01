@@ -1884,6 +1884,24 @@ async fn self_identity_handler(
         })
         .unwrap_or_else(|| format!("{}-user", st.keystore_alias));
 
+    // 0.6 rev 17 (found by the claimed-node route sweep): a mint under an alias
+    // this home already holds a key for REPLACED that key, so an owner's
+    // second `POST /v1/self/identity` with no label re-minted the owner's own
+    // key (platform-sealed, a new seed) and the owner could never sign or log
+    // in again. A held alias is refused by name; nothing is written.
+    if read_user_backend_marker(&st.seed_dir, &alias).is_some()
+        || st.seed_dir.join(format!("{alias}.ed25519.seed")).exists()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("this home already holds a key under {alias}; choose another label"),
+                "reason_id": "self_identity.alias_held",
+            })),
+        )
+            .into_response();
+    }
+
     if let Err(e) = std::fs::create_dir_all(&st.seed_dir) {
         return http_err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2424,5 +2442,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&seed);
+    }
+
+    /// 0.6 rev 17: `login` / `claim` with no `--backend` open an owner home made
+    /// by `identity create --backend software` (the client saw "Key not found:
+    /// ed25519.seed" from the platform-sealed default), by the home's marker and,
+    /// with the marker gone, by its software seed; a home that says nothing
+    /// falls back to platform-sealed.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn login_and_claim_open_a_software_owner_home_without_backend() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = tmp("cli-home");
+        let data = tmp("cli-data");
+        let seed = tmp("cli-seed");
+        std::env::set_var("CIRIS_HOME", &home);
+        std::env::set_var("CIRIS_DATA_DIR", &data);
+        let minted = mint_user_identity(UserIdentityBackend::Software, "cli-owner", None, seed.clone(), ActiveAlias::Adopt)
+            .await
+            .expect("mint software owner");
+        assert_eq!(crate::cli_entry::detect_owner_backend(&seed, "cli-owner"), Some("software"));
+        let s = crate::cli_entry::open_owner_signer_for_cli(None, DEFAULT_PIV_SLOT, None, "cli-owner", seed.clone())
+            .await
+            .expect("no --backend opens the software owner key");
+        assert_eq!(s.key_id(), minted.key_id);
+        // The marker lost: the software seed at rest still names the backend.
+        std::fs::remove_file(user_backend_marker_path(&seed, "cli-owner")).unwrap();
+        assert!(seed.join("cli-owner.ed25519.seed").exists(), "the software mint's seed");
+        assert_eq!(crate::cli_entry::detect_owner_backend(&seed, "cli-owner"), Some("software"));
+        let s = crate::cli_entry::open_owner_signer_for_cli(None, DEFAULT_PIV_SLOT, None, "cli-owner", seed.clone())
+            .await
+            .expect("the seed alone names software");
+        assert_eq!(s.key_id(), minted.key_id);
+        // A home that records nothing.
+        let empty = tmp("cli-empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(crate::cli_entry::detect_owner_backend(&empty, "cli-owner"), None);
+        assert!(crate::cli_entry::SOFTWARE_HOME_NEEDS_FLAG.contains("pass --backend software"));
+        for d in [&home, &data, &seed, &empty] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

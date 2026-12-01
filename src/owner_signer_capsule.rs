@@ -195,7 +195,7 @@ impl OwnerSignerCapsule {
     /// Propagates the signer's own failure (sealed seed unavailable, PQC half
     /// missing).
     pub async fn sign_hybrid(&self, canonical: &[u8]) -> Result<HybridSignature, String> {
-    todo!("0.6 rev1: sign_hybrid used a substrate API that is gone ([E0599] no method named sign_hybrid found for struct Arc<ciris_persist::prelude::LocalSigner> in the current scope: method not found in Arc<)")
+    Err("owner_signer_capsule.awaits_persist: LocalSigner::sign_hybrid is not in persist 62".into())
 }
 }
 

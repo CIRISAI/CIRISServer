@@ -116,6 +116,6 @@ pub async fn provision_portable_holder(
     attestation_chain_ders: &[&[u8]],
     valid_from: &str,
 ) -> anyhow::Result<ProvisionedHolder> {
-    todo!("0.6 rev1: provision_portable_holder used a substrate API that is gone ([E0423] expected function, found module produce_accord_holder_record)")
+    anyhow::bail!("accord_custody.awaits_persist: produce_accord_holder_record is not in persist 62")
 }
 

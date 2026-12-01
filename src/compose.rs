@@ -35,28 +35,12 @@ use tokio::sync::watch;
 use crate::adapter::{Adapter, AdapterContext, NoopAdapter};
 use crate::config::{Capabilities, ServerConfig};
 
-/// Re-announce cadence for the local Reticulum destination (Leviculum default).
-const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(300);
 
 
 
 
 
 
-fn announce_interval() -> Duration {
-    #[cfg(feature = "test-anchor")]
-    if let Ok(v) = std::env::var("CIRIS_TEST_ANNOUNCE_SECS") {
-        if let Ok(secs) = v.trim().parse::<u64>() {
-            let secs = secs.max(5);
-            tracing::warn!(
-                secs,
-                "TEST-ANCHOR: announce interval overridden (harness only)"
-            );
-            return Duration::from_secs(secs);
-        }
-    }
-    ANNOUNCE_INTERVAL
-}
 
 /// Boot the node with the default ([`NoopAdapter`]) — the byte-identical
 /// pre-seam composition: build the shared Engine + Reticulum Edge, attach the
@@ -1412,14 +1396,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // a first-class state, and notes — self-chat, which is the
                     // same row in the same room, so note-taking needs no new
                     // object.
-                    .merge(crate::drive::router(
-                        Arc::clone(&engine),
-                        Arc::clone(&chat_node_signer),
-                        crate::user_seed_dir(&cfg),
-                        // The scope-address plane, so a cohort write can report
-                        // whether the room it seals into is addressable at all.
-                        None,
-                    ))
+                    // 0.6 rev 17: the drive, notes and files routes are the
+                    // rooms' (`crate::communities`); this is the render policy.
+                    .merge(crate::drive::router())
                     // THE AGENT'S TRACES (FSD/SERVER_0_6_TRACES_LOCAL.md): the
                     // owner reads the trace rows its agent signed and their
                     // blobs, owner session only.
@@ -2381,12 +2360,6 @@ async fn enrich_read_api_bind_error(err: anyhow::Error, port: u16) -> anyhow::Er
     ))
 }
 
-/// Truncate an instant to whole milliseconds — the precision every signed
-/// `asserted_at` in this file is rendered at, and the precision persist's
-/// signed identity-occurrence door requires of the TYPED value too.
-pub(crate) fn ms_exact(t: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::from_timestamp_millis(t.timestamp_millis()).unwrap_or(t)
-}
 
 /// **Boot self-publish of THIS node's SIGNED identity occurrence** — the sealability
 /// twin of [`publish_self_transport_destination`] (history: CIRISServer#227 S1, occurrence-KEX
@@ -2459,51 +2432,7 @@ pub(crate) fn self_occurrence_envelope(
 }
 
 
-/// **CEG-native trusted-peer boot prime.** Root — via edge's out-of-band
-/// `prime_peer` (edge v43.1.0's production prime) — every peer the persisted CEG
-/// state marks TRUSTED, i.e. every `transport_destinations` row with
-/// [`BindingProvenance::Rooted`](ciris_persist::federation::self_at_login::BindingProvenance::Rooted).
-///
-/// **No hardcoded canonical list** — the trust set is loaded from the directory:
-/// - `Rooted` = authoritative (a federation-key-signed occurrence / `root_binding`
-///   verified it / this node or a peer self-published it) → an outbound trust target.
-/// - `Advisory` (CIRISEdge#301) = a self-consistent announce, a routing hint only,
-///   NOT an outbound authorization → skipped.
-/// - An operator who **untrusts** a canonical/community withdraws it (the row is
-///   removed or downgraded), so it is simply absent from the Rooted set → not primed.
-///
-/// On first boot the Rooted set IS the baked canonicals (which cannot announce, so
-/// prime is their only rooting path); as the mesh grows it is whatever the corpus
-/// trusts. Mirrors `start_federation_delivery`'s prime, but driven by the FULL
-/// directory rather than a delivery-controller target list — so the node-composed
-/// runtime (the agent fold) roots its trusted peers too. Best-effort: a
-/// missing/undecodable binding or a transport-less build warns + skips, never fatal.
-/// Peers primed between scheduler yields.
-///
-/// Small enough that a saturated worker frees up promptly, large enough that the
-/// yields themselves are not the cost. The loop is O(directory), so this is what
-/// keeps a growing directory from turning into a growing starvation window.
-const PRIME_YIELD_EVERY: usize = 16;
 
-/// The key ids that are THIS node, for the boot primes to skip (CIRISServer#607).
-///
-/// A node must never hold itself in its edge peers map. Edge attributes an
-/// inbound link by matching the link's DESTINATION against that map (Branch B
-/// of `resolve_link_attribution`), and every link a peer dials to us carries
-/// our own announced destination — so a self-entry makes every inbound round
-/// resolve to us, fail `Rooted∧owns_key`, and (for bootstrap kinds) build a
-/// responder that sends its reply to our own key: "no route to peer". The
-/// production canonical served ZERO anti-entropy rounds from 0.5.107 to
-/// 0.5.211 because `prime_canonical_bootstrap_peers` primed its own key under
-/// a comment that called the self-entry benign — true for the SEND side it was
-/// written against, false for the attribution side added later.
-///
-/// Both of the node's identities are excluded: the wire identity (the Reticulum
-/// signer — the node key on a three-key install) and the actor identity (the
-/// engine's key, distinct from the node key on such an install).
-pub(crate) fn own_key_ids(edge: &Edge) -> Vec<String> {
-    todo!("0.6 rev1: own_key_ids used a substrate API that is gone ([E0599] no method named signer_key_id found for reference &edge::Edge in the current scope: method not found in &edge::Edge)")
-}
 
 
 
@@ -2755,128 +2684,7 @@ pub(crate) fn federation_signer(cfg: &ServerConfig) -> Result<Box<dyn HardwareSi
     }
 }
 
-/// The node-scoped **`substrate_persist`** signing identity (CIRISServer#181) — a
-/// SEPARATE hybrid keypair from the node's own federation key, minted + sealed at
-/// boot under the `<keystore_alias>-substrate` alias.
-///
-/// ## Why a distinct key
-///
-/// `content_class:*` (the CC 4.5.13 infohazard flag), `system:*`, `audit_chain:*`
-/// are **substrate-reserved** prefixes: persist's `default_reserved_prefix_rules`
-/// admit them ONLY from an emitter whose `federation_keys` row is `identity_type =
-/// substrate_persist`. The node's own key is `identity_type = node`
-/// (infrastructure, CC 1.13.5) — it CANNOT author a reserved flag
-/// (`federation_reserved_prefix_emitter_mismatch`), and a federation_keys row is
-/// keyed by key_id (one identity_type per key). So the node holds this second,
-/// dedicated identity purely to author the reserved rows the fabric attributes to
-/// "the substrate": the duty-holder authorizes at the HTTP layer; THIS key signs.
-///
-/// The Ed25519 half is hardware-sealed (open-or-mint under the keystore — stable
-/// across restarts, so a later CLEAR by the same key resolves); the ML-DSA-65 half
-/// is a software seed at `substrate_ml_dsa_65.seed` (no sealed-ML-DSA backend
-/// exists), mirroring [`federation_pqc_signer`]. `from_hardware_parts` receives the
-/// ALIAS as its key_id (the `derive_key_id` input), so the signer's
-/// `derived_key_id()` — the value [`Engine::emit_attestation`] FKs against — is
-/// `derive_key_id(alias, ed_pub)`, exactly what [`register_substrate_key`] registers.
-pub(crate) async fn substrate_persist_signer(
-    cfg: &ServerConfig,
-) -> Result<(
-    Arc<crate::gone::persist::prelude::LocalSigner>,
-    crate::gone::verify::self_at_login::HardwareRootedIdentity,
-)> {
-    let alias = format!("{}-substrate", cfg.keystore_alias);
-    // Ed25519 half — sealed keystore, open-or-mint (stable seed across restarts).
-    let ed: Arc<dyn HardwareSigner> = Arc::from(
-        crate::key_tier::ed25519_open_or_create(&alias, &cfg.identity_dir)
-            .map_err(|e| anyhow::anyhow!("open-or-mint substrate Ed25519 signer: {e}"))?,
-    );
-    // ML-DSA-65 half — software seed at substrate_ml_dsa_65.seed (mint-if-absent).
-    let pqc_alias = format!("{alias}-pqc");
-    let pqc_path = cfg.identity_dir.join("substrate_ml_dsa_65.seed");
-    let pqc = if pqc_path.exists() {
-        MlDsa65SoftwareSigner::from_seed_file(&pqc_path, pqc_alias.clone())
-            .map_err(|e| anyhow::anyhow!("adopt substrate ML-DSA-65 seed: {e}"))?
-    } else {
-        let mut seed = [0u8; 32];
-        ciris_crypto::random::fill(&mut seed)
-            .map_err(|e| anyhow::anyhow!("mint substrate ML-DSA-65 seed: {e}"))?;
-        std::fs::write(&pqc_path, seed).with_context(|| format!("write {}", pqc_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&pqc_path, std::fs::Permissions::from_mode(0o600));
-        }
-        MlDsa65SoftwareSigner::from_seed_bytes(&seed, pqc_alias.clone())
-            .map_err(|e| anyhow::anyhow!("load minted substrate ML-DSA-65 seed: {e}"))?
-    };
-    let pqc: Arc<dyn PqcSigner> = Arc::new(pqc);
-    // Compose the persist emit-signer AND a verify `HardwareRootedIdentity` (a
-    // `SelfSigner`) from the SAME hybrid halves — the latter feeds
-    // `produce_self_key_record` so the registration envelope is the RICH,
-    // replay-resistant shape (binds pubkeys + identity_type), identical to the node
-    // key's `build_self_key_record` path (DRY audit H1 — no hand-rolled minimal
-    // `{key_id}` envelope on the highest-trust key).
-    let signer = Arc::new(
-        crate::gone::persist::prelude::LocalSigner::from_hardware_parts(
-            ed.clone(),
-            alias.clone(),
-            Some(pqc.clone()),
-            Some(pqc_alias),
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("compose substrate_persist LocalSigner: {e}"))?,
-    );
-    let identity = crate::gone::verify::self_at_login::HardwareRootedIdentity::new(
-        signer.derived_key_id(),
-        ed,
-        pqc,
-    )
-    .map_err(|e| anyhow::anyhow!("build substrate_persist self-signer identity: {e}"))?;
-    Ok((signer, identity))
-}
 
-/// Register the node's `substrate_persist` identity ([`substrate_persist_signer`])
-/// in the federation directory as `identity_type = substrate_persist`, so the
-/// reserved-prefix admission rule admits the `content_class:*` flags it authors.
-///
-/// Self-signed proof-of-possession through the canonical `register_federation_key`
-/// gate (the same fail-secure hybrid-verify path [`register_self_key`] uses — the
-/// signer proves possession of its OWN keys, `scrub_key_id == key_id`). Idempotent:
-/// a matching row → `Ok`; a benign `Conflict` (row already present) → `Ok`.
-/// Returns the registered (derived) key_id.
-async fn register_substrate_key(
-    engine: &Engine,
-    identity: &crate::gone::verify::self_at_login::HardwareRootedIdentity,
-) -> Result<String> {
-    use crate::gone::persist::federation::types::identity_type;
-    use crate::gone::persist::federation::{Error as FederationError, SignedKeyRecord};
-    use crate::gone::verify::federation_self_record::produce_self_key_record;
-
-    // The RICH self-signed record (verify's canonical producer) — the envelope binds
-    // key_id + BOTH pubkeys + identity_type, so a captured record can't be replayed
-    // with those fields flipped (the minimal `{key_id}` envelope did not). Same path
-    // the node key uses (`build_self_key_record`), bridged verify→persist by the
-    // structurally-identical JSON shape.
-    let valid_from = chrono::Utc::now().to_rfc3339();
-    let v_rec = produce_self_key_record(
-        identity,
-        identity_type::SUBSTRATE_PERSIST,
-        &valid_from,
-        crate::identity_ttl::valid_until_str().as_deref(),
-        &[],
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("produce substrate_persist self key record: {e}"))?;
-    let signed: SignedKeyRecord = serde_json::from_value(serde_json::to_value(&v_rec)?)
-        .map_err(|e| anyhow::anyhow!("bridge verify→persist substrate SignedKeyRecord: {e}"))?;
-    let key_id = signed.record.key_id.clone();
-    // CC 4.2.2.1 (CIRISServer#159) — through the hardware-class chokepoint like every
-    // other admission (this self-record claims no class → `SoftwareUnattested`).
-    match crate::hardware_attestation::register_attested_federation_key(engine, signed).await {
-        Ok(()) | Err(FederationError::Conflict(_)) => Ok(key_id),
-        Err(e) => Err(anyhow::anyhow!("register substrate_persist key: {e}")),
-    }
-}
 
 /// TEST-ANCHOR ONLY (`FSD/FINAL_GENESIS.md` §3 "Dry run") — boot on a bundle
 /// the ceremony routes minted, as if it were the baked genesis.
@@ -2958,71 +2766,6 @@ async fn build_engine(
     Ok(Arc::new(engine))
 }
 
-/// Register Node A's own federation signing key in the federation directory as
-/// identity_type **"node"** (a fabric node — infrastructure, NO agency per
-/// CC 1.13.5 / CC 3.4.7.1; corrected from the prior "steward") through the
-/// **single canonical admission gate** — `Engine::register_federation_key`
-/// (persist v8.8.0, CIRISPersist#234, CEG 1.0-RC29 §5.6.8.15).
-///
-/// We no longer hand-roll `put_public_key`: the gate is fail-secure — it
-/// `verify_key_registration`s the row (hybrid Ed25519+ML-DSA-65, Strict,
-/// proof-of-possession over `ceg_produce_canonicalize(registration_envelope)`
-/// against `scrub_key_id`'s pubkeys, cross-checking `original_content_hash`)
-/// BEFORE any store. For self-registration `scrub_key_id == key_id`, so A proves
-/// possession of its OWN private keys and the verifier reads the pubkeys straight
-/// off the submitted record. The hybrid Engine signs both halves, so the row
-/// lands PQC-complete.
-///
-/// **Canonicalization MUST be `ceg_produce_canonicalize` (V2/JCS)** — the exact
-/// form `verify_key_registration` re-canonicalizes and hashes against. (The older
-/// `canonicalize_envelope_for_signing` is the Python-compat/strip-signature
-/// writer; it would fail the gate's `original_content_hash` cross-check.)
-///
-/// Idempotent like the agent's bootstrap (edge_runtime.py:148): a row that
-/// already matches returns `Ok(())`; an `Err(Conflict(..))` (a *differing* row
-/// already holds this key_id) is benign here (logged at debug) — re-registering
-/// our own stable identity should never legitimately conflict, and we must not
-/// fail boot over a directory race.
-///
-/// This MUST happen before the scorer (or any other Node-A-authored attestation)
-/// can be admitted: `put_attestation` requires the attesting key to exist as a
-/// `federation_keys` row.
-///
-/// **Arm the CIRISPersist#543 AV-77 in-band peer de-admission gate (persist
-/// v22.0.0), and PROVE it is armed.**
-///
-/// Before v22 there was nothing between "ignore a hostile peer" and "halt the
-/// node": `moderation:*` records an event not a sanction, `slashing:*` has a
-/// verdict shape with no act, and `consent:*` withdrawal is send-side so it
-/// cannot stop inbound injection (the mesh receive plane is peer-blind by
-/// design — CIRISEdge#426). AV-77 supplies the missing middle: a revocable,
-/// third-party-scoped `scores` row at `revocation:peer_admission:v1` that
-/// persist's put-gates then refuse writes against.
-///
-/// It is inert until the node tells persist which key is "me", because the
-/// refusal predicate compares the writer against `self_key_id()`. persist
-/// shipped this wired on all three backends with a full `{gate} × {backend}`
-/// witness matrix — and **no host could turn it on**, because every witness
-/// configured the backend directly instead of going through the `Engine`. Their
-/// generalizable rule, which this function exists to honour: *a mitigation is
-/// shipped when a host can reach it AND observe that it is on.*
-///
-/// So this does not merely call the setter — it **reads the value back and
-/// fails boot on mismatch**, and logs the armed key id at `info` so a harness
-/// run can prove the gate is live from the log alone rather than by inference.
-/// Called from BOTH composition entry points (`serve_with_adapter` and
-/// `federation_delivery::start_and_hold`), because the embedded agent reaches
-/// delivery WITHOUT `serve_with_adapter` — wiring only the composed path would
-/// reproduce persist's own bug one layer up, leaving every agent node's gate
-/// dormant while the composed node's looked fine.
-/// Is this announce-event message the "not one of ours" case — a neighbour on the
-/// shared Reticulum interface whose app-data is not a CIRIS attestation?
-///
-/// Matched on the message because the event carries no structured outcome. A false
-/// negative just logs at INFO as before, which is the safe direction.
-fn is_ignored_announce(message: &str) -> bool {
-    message.contains("announce ignored") || message.contains("is not a CIRIS attestation")
-}
 
 pub(crate) async fn arm_peer_deadmission_gate(engine: &Arc<Engine>) -> Result<()> {
     // Both boot paths (compose, and the agent-embedded delivery controller)
@@ -3101,6 +2844,7 @@ pub(crate) async fn arm_peer_deadmission_gate(engine: &Arc<Engine>) -> Result<()
 /// not stick is refused at boot rather than shipped silent.
 async fn arm_backend_node_key(engine: &Arc<Engine>) -> Result<()> {
     let key_id = crate::node_key::node_engine(engine)
+        .map_err(anyhow::Error::msg)?
         .local_derived_key_id()
         .await
         .context("resolve the engine's derived key id for the backend's node key")?;
@@ -3229,24 +2973,7 @@ fn configured_key_identity_type() -> &'static str {
     identity_type::NODE
 }
 
-/// Assemble the per-peer [`ReplicationPeer`] coordinator set from a set of
-/// admitted peer `key_id`s: one coordinator per `(peer, kind)` for every kind in
-/// [`REPLICATED_KINDS`], peer-major, in that list's order.
-///
-/// Pure (no I/O) so the compose boot path, the agent-embedded delivery
-/// controller and `replication_reconcile`'s hot-add share ONE assembly, and it
-/// is unit-testable without an engine.
-pub(crate) fn build_replication_peers(
-    desired: &[String],
-) -> Vec<crate::gone::edge::replication::ReplicationPeer> {
-    todo!("0.6 rev1: build_replication_peers used a substrate API that is gone ([E0560] struct ReplicationPeer has no field named peer_key_id: ReplicationPeer does not have this field)")
-}
 
-/// The ONE `ReplicationRuntime` for this process (CIRISServer#312). Hoisted to
-/// module scope so callers outside composition — notably the receive-axis pull
-/// (CIRISEdge#462) — reach the SAME runtime rather than composing a second one.
-static RUNTIME: tokio::sync::OnceCell<Arc<crate::gone::edge::replication::ReplicationRuntime>> =
-    tokio::sync::OnceCell::const_new();
 
 
 /// CIRISEdge#858 (edge v40.0.12) — release every row edge PARKED waiting on
@@ -3268,105 +2995,9 @@ pub(crate) fn release_parked_on(key_id: &str, why: &'static str) {
     let _ = (key_id, why);
 }
 
-/// CIRISEdge#636 (edge v26.1.0) — the publish-side KICK. A caller that just
-/// authored rows the federation should see (the claim/announce bundle, a
-/// consent grant, an owner-binding, a chat KeyPackage / Welcome / message)
-/// calls this so they cross on the next round-trip instead of the next 30 s
-/// cadence tick: the first v26.0.0 ladder measured node-b's rows landing at
-/// +30.8 s / +61 s, and every one of those seconds was a tick, not a byte.
-///
-/// Fire-and-forget by design: the caller is an HTTP handler or a boot step
-/// and must not wait on a round. `round_now_all` is coalesced per coordinator
-/// in edge's scheduler, so a burst of kicks is at most one round per
-/// (peer, kind). No runtime (no Reticulum transport) is not an error — the
-/// row is held locally and there is nothing to kick; a stopped scheduler is
-/// logged at debug because the shutdown path already said so.
-/// The process-wide publish-own set and what it takes to refresh it (see
-/// `start_replication_runtime`). `None` until replication has been composed.
-///
-/// The ENGINE is held beside the set so [`kick_replication`] can admit the
-/// owner ITSELF. Requiring each caller to admit first was correct and
-/// unkeepable: the announce handler did it, the fold's post-claim author door
-/// did not, and there is no way to tell from a call site whether the rows it
-/// just authored are owner-attested. One kick, one ordering, no call site to
-/// forget it.
-struct PublishOwn {
-    keys: Arc<std::sync::RwLock<Vec<String>>>,
-    engine: Arc<Engine>,
-    /// EVERY key that is "us" — `own_key_ids(edge)`: the edge signer, the actor
-    /// identity, and the minted node signer. Not one key.
-    ///
-    /// On the actor/node split (CC 3.4.7.3 Clause A) these are DIFFERENT keys
-    /// and the owner-binding is moved onto the NODE key
-    /// (`move_owner_binding_to_node_key`), so `owner_of(edge_signer)` resolves
-    /// to nothing and the owner never enters the publish-own set at all
-    /// (CIRISServer#629).
-    own_key_ids: Vec<String>,
-    /// Once the owner is in the set, no kick needs to resolve them again — this
-    /// is what keeps "every kick admits the owner" down to one atomic load on
-    /// the hot path (a kick fires for every chat row).
-    owner_admitted: std::sync::atomic::AtomicBool,
-}
 
-static SELF_PUBLISH: std::sync::OnceLock<PublishOwn> = std::sync::OnceLock::new();
 
-/// Resolve this node's owner and add them to the publish-own set.
-///
-/// Returns whether the set actually GAINED the owner, so a caller can kick on a
-/// real transition and stay silent on the no-op — the poll runs every 30s and
-/// the announce path calls it too, so "already there" is the common case.
-///
-/// Why this set matters: edge selects a self-plane row for publication only
-/// when its attester is in this provider's set. The owner-binding
-/// `delegates_to(user → node)` and the owner's occurrence rows are attested by
-/// the OWNER, not by the node — with a node-only set they are held locally and
-/// advertised to nobody, and every person→node resolution walk on every other
-/// node starves (CIRISServer#472 arc).
-async fn refresh_publish_own_set(held: &PublishOwn) -> bool {
-    use std::sync::atomic::Ordering;
-    if held.owner_admitted.load(Ordering::Relaxed) {
-        return false;
-    }
-    // ASK FOR EVERY IDENTITY WE ARE. A split install binds the owner to the
-    // NODE key while the edge signs as the actor, so asking only about the
-    // signer answers None and the owner-attested rows — the binding itself,
-    // the owner's occurrences — are held locally and advertised to nobody.
-    let mut found = None;
-    for k in &held.own_key_ids {
-        if let Ok(Some(owner)) = held.engine.owner_of(k).await {
-            found = Some(owner);
-            break;
-        }
-    }
-    let Some(owner) = found else {
-        return false;
-    };
-    let keys = &held.keys;
-    // Taken after the last await, so this blocking lock never spans one.
-    let mut w = keys.write().expect("self_publish_keys poisoned");
-    if w.contains(&owner) {
-        held.owner_admitted.store(true, Ordering::Relaxed);
-        return false;
-    }
-    tracing::info!(
-        owner = %owner,
-        "publish-own set gains this node's OWNER — their self-plane rows \
-         (owner-binding, occurrences) now advertise to consent peers \
-         (CIRISServer#472 arc)"
-    );
-    w.push(owner);
-    held.owner_admitted.store(true, Ordering::Relaxed);
-    true
-}
 
-/// **A local write changed who this node's audience is** (a room record, a widening,
-/// a binding). Rows parked waiting for that group or owner are re-asked now, rather
-/// than after edge's terminal wait: writes this node makes itself skip the apply
-/// path that would have released them. `group_or_key` is a group id or owner key.
-pub(crate) fn audience_changed(group_or_key: &str) {
-    // 0.6 rev1: no replication runtime to tell.
-    let _ = group_or_key;
-}
 
 /// After a write this node made to persist outside an edge door: tell edge,
 /// so peers are offered the row at once rather than at the next feed probe
@@ -3403,18 +3034,6 @@ pub(crate) fn kick_replication(reason: &'static str) -> bool {
 
 
 
-/// Log EVERY edge event-bus event (`subscribe_all`) at INFO/WARN with its kind,
-/// peer, destination and message — the transport's full observable lifecycle
-/// (AnnounceSent/Received, Link Established/Dropped, Path Discovered/Lost,
-/// SignatureFailure, PolicyBlock, …) in one uniform `edge-event:` stream. The
-/// announce logger above stays: it narrates the announce→ROOTING outcome; this
-/// tap makes every other transition (esp. whether an announce was even SENT,
-/// and link/path churn) impossible to miss. Spawned beside the announce logger
-/// wherever the event bus is subscribed.
-/// The node's edge event bus, set where the transport builds it and read by
-/// the replication runtime (`ReplicationRuntimeConfig::events`).
-static HOST_EVENT_BUS: std::sync::OnceLock<Arc<crate::gone::edge::events::EventBus>> =
-    std::sync::OnceLock::new();
 
 
 

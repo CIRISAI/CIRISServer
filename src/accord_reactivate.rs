@@ -45,6 +45,6 @@ pub struct ReactivationProof {
 /// Verify a 2/3 (M-of-N) `lifecycle:active` proof against the entrenched family and,
 /// on success, clear the halt latch so the node may boot again.
 pub async fn reactivate_accord(cfg: &ServerConfig, proof: ReactivationProof) -> Result<()> {
-    todo!("0.6 rev1: reactivate_accord used a substrate API that is gone ([E0308] mismatched types: expected &str, found ())")
+    anyhow::bail!("accord.reactivate_awaits_persist: persist 62 has no accord reactivation producer")
 }
 

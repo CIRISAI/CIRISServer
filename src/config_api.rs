@@ -45,6 +45,24 @@ struct ConfigApiState {
     reconcile_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
+/// A config write that failed: 501 `config.set_awaits_persist` while persist
+/// 62 has no config-plane producer (CIRISServer#899), else 500 with the cause.
+fn write_failed(what: &str, e: &anyhow::Error) -> Response {
+    let msg = format!("{what}: {e}");
+    if msg.contains("config.set_awaits_persist") {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(serde_json::json!({ "error": msg, "reason_id": "config.set_awaits_persist" })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": msg, "reason_id": "config.write_failed" })),
+    )
+        .into_response()
+}
+
 fn err(code: StatusCode, msg: impl Into<String>) -> Response {
     (code, Json(serde_json::json!({ "error": msg.into() }))).into_response()
 }
@@ -181,10 +199,7 @@ async fn set_config(
             }
             (StatusCode::OK, Json(entry)).into_response()
         }
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("set config: {e}"),
-        ),
+        Err(e) => write_failed("set config", &e),
     }
 }
 
@@ -296,10 +311,7 @@ async fn update_config(
             }
             (StatusCode::OK, Json(entry)).into_response()
         }
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("set config: {e}"),
-        ),
+        Err(e) => write_failed("set config", &e),
     }
 }
 
@@ -337,10 +349,7 @@ async fn delete_config(
             )
                 .into_response()
         }
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("delete config: {e}"),
-        ),
+        Err(e) => write_failed("delete config", &e),
     }
 }
 

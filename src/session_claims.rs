@@ -213,7 +213,8 @@ pub fn rewrap_session(occurrence_key_id: &str) -> String {
 /// room" (`ciris_edge::self_room::room`). Never re-derived here.
 #[must_use]
 pub fn self_community(owner_key_id: &str) -> String {
-    todo!("0.6 rev1: self_community used a substrate API that is gone ([E0061] this function takes 0 arguments but 1 argument was supplied)")
+    // 0.6 rev 17: 0.6 has no self room; the exchange is keyed by the owner.
+    format!("self:{owner_key_id}")
 }
 
 // The three signed members of a claim (CC 2.1 / CC 3.1.3.1). Persist exports

@@ -237,14 +237,6 @@ fn bad_role() -> Response {
     )
 }
 
-fn bad_change(detail: String) -> Response {
-    refuse_with(
-        StatusCode::CONFLICT,
-        "family.bad_change",
-        "The household changed after this was proposed. Propose it again.",
-        detail,
-    )
-}
 
 fn bad_request(detail: String) -> Response {
     refuse_with(
@@ -706,64 +698,7 @@ async fn write_revocation(
     put_revocation_row(engine, capsule, row, Vec::new()).await
 }
 
-/// A row a quorum change writes, before anyone signs it.
-enum FamilyRow {
-    Widening {
-        member: String,
-        role: String,
-    },
-    Revocation {
-        member: String,
-        reason: &'static str,
-    },
-}
 
-/// The rows a quorum change writes, derived from the envelope alone so every
-/// signer derives the same list. A dissolve revokes plain members first and
-/// founders last: persist refuses the last founder's removal while anyone
-/// else remains (`roster_last_founder`).
-fn family_rows(loaded: &Loaded, action: &str, env: &serde_json::Value) -> Vec<FamilyRow> {
-    let target = env.get("target_key_id").and_then(|v| v.as_str());
-    match (action, target) {
-        // persist v52 Q2: an add is a co-signed WIDENING at the offered role.
-        ("add", Some(k)) => {
-            let role = env
-                .get("roles")
-                .and_then(|r| r.get(k))
-                .and_then(|v| v.as_str())
-                .unwrap_or(ROLE_MEMBER)
-                .to_owned();
-            vec![FamilyRow::Widening {
-                member: k.to_owned(),
-                role,
-            }]
-        }
-        ("remove", Some(k)) => vec![FamilyRow::Revocation {
-            member: k.to_owned(),
-            reason: "removed",
-        }],
-        ("role", Some(k)) => {
-            let role = env
-                .get("roles")
-                .and_then(|r| r.get(k))
-                .and_then(|v| v.as_str())
-                .unwrap_or(ROLE_MEMBER)
-                .to_owned();
-            vec![FamilyRow::Widening {
-                member: k.to_owned(),
-                role,
-            }]
-        }
-        // A quorum dissolve writes no rows since persist v52 (#956): the
-        // terminal amendment alone empties the fold. `loaded` stays a
-        // parameter for the shapes that read the roster.
-        ("dissolve", _) => {
-            let _ = loaded;
-            Vec::new()
-        }
-        _ => Vec::new(),
-    }
-}
 
 /// Every active member, plain members first and founders last.
 fn dissolve_order(loaded: &Loaded) -> Vec<String> {
@@ -780,83 +715,8 @@ fn dissolve_order(loaded: &Loaded) -> Vec<String> {
     plain
 }
 
-/// The instant a quorum change's rows carry, pinned in the envelope.
-fn family_row_at(env: &serde_json::Value) -> Option<chrono::DateTime<chrono::Utc>> {
-    env.get("row_at")
-        .and_then(|v| v.as_str())
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&chrono::Utc))
-}
 
-async fn sign_family_rows(
-    capsule: &OwnerSignerCapsule,
-    family_id: &str,
-    rows: &[FamilyRow],
-    at: chrono::DateTime<chrono::Utc>,
-) -> Result<Vec<crate::roster_rows::RowSignature>, String> {
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        match row {
-            FamilyRow::Widening { member, role } => {
-                let spec = sign_family_widening(
-                    capsule,
-                    family_id,
-                    &FamilyMember {
-                        key_id: member.clone(),
-                        joined_at: at,
-                        role: Some(role.clone()),
-                    },
-                )
-                .await?;
-                out.push(crate::roster_rows::RowSignature {
-                    kind: "widening".to_owned(),
-                    member_key_id: member.clone(),
-                    authority_key_id: spec.authority_key_id,
-                    scrub_signature_classical: spec.scrub_signature_classical,
-                    scrub_signature_pqc: spec.scrub_signature_pqc,
-                });
-            }
-            FamilyRow::Revocation { member, reason } => {
-                let r = revocation_row(family_id, member, at, reason, Vec::new());
-                let (authority_key_id, classical, pqc) = sign_revocation_row(capsule, &r).await?;
-                out.push(crate::roster_rows::RowSignature {
-                    kind: "revocation".to_owned(),
-                    member_key_id: member.clone(),
-                    authority_key_id,
-                    scrub_signature_classical: classical,
-                    scrub_signature_pqc: Some(pqc),
-                });
-            }
-        }
-    }
-    Ok(out)
-}
 
-/// Re-wrap the family's existing at-rest DEKs to a newcomer
-/// (`at_rest_cascade::rekey_family_member_add`). The add has already
-/// committed, so a failure here is REPORTED, not raised: the member is in, and
-/// what they cannot yet read is named.
-async fn rewrap(engine: &Engine, family_id: &str, key_id: &str) -> serde_json::Value {
-    // Signed by THIS NODE, a member's device (`node_key::node_engine`).
-    match crate::node_key::node_engine(engine)
-        .rekey_family_member_add(family_id, key_id)
-        .await
-    {
-        Ok(r) => serde_json::json!({
-            "blobs_scanned": r.blobs_scanned,
-            "granted": r.granted.iter().map(|(k, n)| serde_json::json!({"occurrence_key_id": k, "grants": n})).collect::<Vec<_>>(),
-            "excluded": r.excluded,
-        }),
-        Err(e) => {
-            tracing::warn!(
-                family = %family_id, member = %key_id, error = %e,
-                "family: the new member is in, but the DEK re-wrap failed — they cannot read \
-                 content written before they joined until it is re-run"
-            );
-            serde_json::json!({ "error": e.to_string() })
-        }
-    }
-}
 
 fn kick(reason: &'static str) {
     let _ = crate::compose::kick_replication(reason);
@@ -1090,16 +950,6 @@ fn needs_quorum(m: usize, n: usize) -> Response {
 
 // ─── POST /v1/families/{id}/members ─────────────────────────────────────────
 
-#[derive(Debug, Deserialize)]
-struct AddRequest {
-    key_id: String,
-    #[serde(default)]
-    role: Option<String>,
-    /// How long the invitation lives (1..=30 days; default
-    /// [`crate::membership_invites::DEFAULT_INVITE_DAYS`]).
-    #[serde(default)]
-    expires_in_days: Option<i64>,
-}
 
 /// `POST /v1/families/{id}/members` — an ALIAS for `…/invites` since persist
 /// v52 (`FSD/MEMBERSHIP_INVITES.md` §3). A direct add was admission on the
@@ -1130,7 +980,7 @@ async fn invite(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    todo!("0.6 rev1: invite used a substrate API that is gone ([E0061] this function takes 0 arguments but 7 arguments were supplied)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "persist 62 has no family group scope; a family invitation needs a family membership producer")
 }
 
 /// `GET /v1/families/{id}/invites` — every invitation into the household and
@@ -1143,12 +993,43 @@ async fn invite(
 /// `membership_widener` block names the window): a founder's own session, its
 /// own pen, edge's `widen_on_acceptance` — then the household's existing
 /// content is re-wrapped to them, exactly as the pre-v52 direct add did.
+///
+/// 0.6 rev 17 (#897): persist 62 has no family scope; an invitation is a held
+/// `membership:widening` row over the family's group (`ask::seats::pending_of`).
+/// A caller who is not an active member reads 404, as every family read does.
 async fn list_invites(
     State(st): State<FamilyState>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    todo!("0.6 rev1: list_invites used a substrate API that is gone ([E0599] no associated function or constant named Family found for struct GroupScope in the current scope: associated function or constant no)")
+    use ciris_persist::ask::seats;
+    let caller = match gate(owner_caller(&st.engine, &headers, true).await) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if let Err(r) = load(&st.engine, &id, &caller.owner_key_id).await {
+        return r;
+    }
+    let Some(gid) = seats::group_id32(&id) else {
+        return not_found();
+    };
+    let dir = st.engine.federation_directory();
+    match seats::pending_of(dir.as_ref(), &gid).await {
+        Ok(rows) => {
+            let invites: Vec<serde_json::Value> = rows
+                .iter()
+                .filter(|p| p.leaf == "widening")
+                .map(|p| {
+                    serde_json::json!({
+                        "proposal_id": crate::rooms::hex_of(&p.row),
+                        "voices": p.voices,
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({"family_id": id, "invites": invites, "total": invites.len()})).into_response()
+        }
+        Err(e) => store_unavailable(format!("seats::pending_of: {e}")),
+    }
 }
 
 /// `DELETE /v1/families/{id}/invites/{proposal_id}` — the proposer withdraws a
@@ -1158,7 +1039,7 @@ async fn withdraw_invite(
     headers: HeaderMap,
     Path((id, proposal_id)): Path<(String, String)>,
 ) -> Response {
-    todo!("0.6 rev1: withdraw_invite used a substrate API that is gone ([E0599] no associated function or constant named Family found for struct GroupScope in the current scope: associated function or constant no)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "persist 62 has no family group scope; withdrawing a family invitation needs a family membership producer")
 }
 
 /// A target may join iff it is a registered identity and not already an
@@ -1268,7 +1149,7 @@ async fn leave_inner(
     loaded: Loaded,
     protocol: Protocol,
 ) -> Response {
-    todo!("0.6 rev1: leave_inner used a substrate API that is gone ([E0308] mismatched types: expected Vec<RetiredMemberPairSignature>, found Vec<ThresholdSignature>)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "persist 62 has no family group scope; leaving a family needs a family membership producer")
 }
 
 // ─── POST /v1/families/{id}/members/{key_id}/role ───────────────────────────
@@ -1425,29 +1306,6 @@ async fn terminal_dissolve(
     Json(serde_json::json!({ "family_id": id, "dissolved": true })).into_response()
 }
 
-/// **A quorum household's dissolve — the TERMINAL AMENDMENT** (persist v52,
-/// CIRISPersist#956; the shape persist's note gives the server verbatim):
-/// `supersede_family_with_quorum(record with dissolved_at = t, the change
-/// envelope built from the SAME members plus "dissolved_at": t, M-of-N
-/// signatures)`. Nothing else on the record moves — name, founding instant,
-/// protocol, entrenchment and every seat stay byte-identical — and `t` is the
-/// instant the quorum signed inside the envelope (`DISSOLVED_AT`), never a
-/// fresh clock read, or persist refuses the record as one "whose instant the
-/// quorum did not sign".
-///
-/// This is what `a_quorum_dissolve_replicates_as_an_amendment` waited on:
-/// before v52 the terminal record went through the plain supersede, persist
-/// stripped its proof (#910.5), and a peer kept the household live forever.
-async fn quorum_terminal_dissolve(
-    st: &FamilyState,
-    caller: &OwnerCaller,
-    capsule: &OwnerSignerCapsule,
-    loaded: &Loaded,
-    env: &serde_json::Value,
-    thresholds: Vec<ThresholdSignature>,
-) -> Response {
-    todo!("0.6 rev1: quorum_terminal_dissolve used a substrate API that is gone ([E0308] mismatched types: expected Vec<RetiredMemberPairSignature>, found Vec<ThresholdSignature>)")
-}
 
 // ─── The quorum flow: envelope → cosign → assemble ──────────────────────────
 //
@@ -1647,55 +1505,8 @@ async fn change_envelope(
     .into_response()
 }
 
-#[derive(Debug, Deserialize)]
-struct CosignRequest {
-    change_envelope: serde_json::Value,
-    #[serde(default)]
-    signatures: Vec<crate::roster_rows::ChangeSignature>,
-}
 
-/// The envelope must describe THIS family AS IT STANDS: same id, same record
-/// hash, a known action. Anything else is a stale or foreign envelope.
-#[allow(clippy::result_large_err)]
-fn check_envelope(loaded: &Loaded, env: &serde_json::Value) -> Result<String, Response> {
-    let id = env.get("family_key_id").and_then(|v| v.as_str());
-    if id != Some(loaded.family.family_key_id.as_str()) {
-        return Err(bad_change(
-            "the envelope names a different family".to_owned(),
-        ));
-    }
-    let prior = env.get("prior_persist_row_hash").and_then(|v| v.as_str());
-    if prior != Some(loaded.family.persist_row_hash.as_str()) {
-        return Err(bad_change(
-            "the family has changed since this envelope was built (its record hash moved)"
-                .to_owned(),
-        ));
-    }
-    let action = env
-        .get("action")
-        .and_then(|v| v.as_str())
-        .filter(|a| ACTIONS.contains(a))
-        .ok_or_else(|| bad_change("the envelope carries no known action".to_owned()))?;
-    Ok(action.to_owned())
-}
 
-/// The keys a change envelope's proposed roster names that are not ACTIVE
-/// members now — the people it would admit. Read from the envelope itself
-/// rather than its `action` tag, so an envelope built elsewhere (an older
-/// node, a hand-built one) that grows the roster under another action name is
-/// still seen for what it does (CIRISConstitution#133).
-fn envelope_joiners(loaded: &Loaded, env: &serde_json::Value) -> Vec<String> {
-    env.get("members")
-        .and_then(|v| v.as_array())
-        .map(|ms| {
-            ms.iter()
-                .filter_map(|m| m.get("key_id").and_then(|v| v.as_str()))
-                .filter(|k| loaded.member(k).is_none())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
-}
 
 async fn cosign(
     State(st): State<FamilyState>,
@@ -1703,33 +1514,10 @@ async fn cosign(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    todo!("0.6 rev1: cosign used a substrate API that is gone ([E0061] this method takes 3 arguments but 4 arguments were supplied)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "persist 62 has no family group scope; a family change cosign needs a family membership producer")
 }
 
-#[derive(Debug, Deserialize)]
-struct AssembleRequest {
-    change_envelope: serde_json::Value,
-    signatures: Vec<crate::roster_rows::ChangeSignature>,
-}
 
-/// Map persist's quorum refusal onto the two ids: too few signatures is
-/// PENDING (collect more), anything else is NOT AUTHORIZED.
-fn quorum_refusal(e: &crate::gone::persist::federation::Error, protocol: &str) -> Response {
-    let text = format!("{e:#}");
-    // persist refuses in prose (no typed variant): before v49 "quorum not met";
-    // v49.0.0's consensus evaluator says "consensus_protocol not met
-    // (<direction>): quorum: k of m signatures" for too FEW signatures (pending:
-    // more can still be gathered), and "cannot be evaluated" for a change no
-    // number of signatures can pass (refused).
-    if text.contains("quorum not met")
-        || text.contains("QuorumNotMet")
-        || text.contains("consensus_protocol not met")
-    {
-        quorum_pending(text)
-    } else {
-        not_authorized(format!("{protocol}: {text}"))
-    }
-}
 
 async fn assemble(
     State(st): State<FamilyState>,
@@ -1737,7 +1525,7 @@ async fn assemble(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    todo!("0.6 rev1: assemble used a substrate API that is gone ([E0223] ambiguous associated type)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "persist 62 has no family group scope; assembling a family change needs a family membership producer")
 }
 
 // ─── Router ─────────────────────────────────────────────────────────────────

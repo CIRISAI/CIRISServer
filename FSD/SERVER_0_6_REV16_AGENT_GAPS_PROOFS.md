@@ -249,8 +249,8 @@ held here, on a node whose mesh started `shaped_only` (`MeshRuntime::shaping`):
 
 | size | answer |
 |---|---|
-| over 16 KiB (`rooms::SHAPED_TIER_FILE_BOUND`) | **`mesh_shape_file_too_large`**, 413, edge's token (`TOKEN_FILE_TOO_LARGE`) and text (`FILE_TOO_LARGE_TEXT`), passed through flat |
-| at or under 16 KiB, while `setup_options::FILES_MAX_BYTES_SHAPED_ONLY` is 0 | **`mesh_shape_blob_frames_not_carried`**, 409: a PLACEHOLDER (`rooms::SHAPED_BLOB_FRAME_REFUSED`) until edge 47.0.1 sends the shaper's string |
+| over 16 KiB (`rooms::SHAPED_TIER_FILE_BOUND`) | **`mesh_shape_file_too_large`**, 413, edge's token (`TOKEN_FILE_TOO_LARGE`); rev 17 text: "Shaped links don't carry files of this size ({size} bytes)." (true before and after in-row files land) |
+| at or under 16 KiB, while `setup_options::FILES_MAX_BYTES_SHAPED_ONLY` is 0 | **`mesh_wire_shape_never_shaped`**, 409: the shaper's own token (edge `mesh::wire::shaper::TOKEN_NEVER_SHAPED`, via `rooms::SHAPED_BLOB_FRAME_REFUSED`; rev 17 replaced the placeholder) |
 
 Any other position passes (the 1 MiB inline cap still applies). `GET /v1/setup/options`
 carries the limit as data, `shaping.files_max_bytes = {"off": null, "offering": null,
@@ -265,7 +265,7 @@ first-run shaping choice; each test prints the policy edge applied and checks
 | test | pair | result on edge v47.0.0 |
 |---|---|---|
 | `an_offering_pair_carries_files_both_sizes` | offering / offering (both meshes `shaped_only: false, offers_by_default: true`) | **expected fail** (`#[should_panic(expected = "shaped-pair file leg")]`, reason "edge bulk sender lands in 47.0.1"): 4 of 4 transfers fail (public 3,000 B, public 200 KiB, private 3,000 B, private 200 KiB). A's uploads are kept; each B pull ends after 60 s with `blob_no_candidate_holder (409): the bytes of file row … are not here yet: the pull waits (blob_no_candidate_holder)`. Counters: A `blob_wire_store_unavailable 43, mesh_shape_started 2`; B `blob_pull_rewant_silence 21, blob_pull_silent_retired 18, blob_wire_candidate_in_audience 22, blob_wire_candidate_scan 22, blob_wire_store_unavailable 40, mesh_shape_started 2, mesh_wire_shape_never_shaped 61`. 309 s |
-| `shaped_only_uploads_and_pulls_end_by_name` | offering / shaped_only | **pass**: uploads on B end by name in under 3 ms each: 200 KiB and 16,385 B → `mesh_shape_file_too_large` 413; 16,384 B and 3,000 B → `mesh_shape_blob_frames_not_carried` 409. B's pulls of A's files (A, offering, keeps them): 200 KiB → `mesh_shape_file_too_large` 413; 3,000 B → `mesh_shape_blob_frames_not_carried` 409; no bytes. B counters `blob_wire_store_unavailable 10, mesh_shape_started 2`. 52 s |
+| `shaped_only_uploads_and_pulls_end_by_name` | offering / shaped_only | **pass**: uploads on B end by name in under 3 ms each: 200 KiB and 16,385 B → `mesh_shape_file_too_large` 413; 16,384 B and 3,000 B → `mesh_wire_shape_never_shaped` 409. B's pulls of A's files (A, offering, keeps them): 200 KiB → `mesh_shape_file_too_large` 413; 3,000 B → `mesh_wire_shape_never_shaped` 409; no bytes. B counters `blob_wire_store_unavailable 10, mesh_shape_started 2`. 52 s |
 | `a_shaped_only_pair_ends_every_file_by_name` | shaped_only / shaped_only | **pass**: each node's 3,000 B upload → 409 placeholder (≈35 µs), 100 KiB → 413 `mesh_shape_file_too_large` (≈1 ms). 17 s. (After the test returns, persist logs `blocking task cancelled by runtime shutdown` at `host/rt.rs:322` as the test's runtime drops; the test had passed; seen in earlier revs' multi-node tests too) |
 
 Before the 16 KiB / rows-only ruling (commit c27497c9's test run), the same shaped_only
@@ -382,8 +382,8 @@ covered by `owner_login_v62` and `claimed_node_restarts`.
 
 - AGENT: catch `PermissionError` from `resolve_bearer` as a 401 (§3.1).
 - EDGE: 47.0.1's bulk sender (the offering-pair file leg, §4.6) and the shaper's blob-frame
-  refusal string (replaces the placeholder `mesh_shape_blob_frames_not_carried`); a SAS read
-  if `/v1/federation/peers/{id}/sas` stays.
+  refusal string: DONE in rev 17, it already exists as `mesh_wire_shape_never_shaped`
+  (edge src/mesh/wire/shaper.rs:119); `/v1/federation/peers/{id}/sas` is retired (rev 17).
 - CC / PERSIST: the row form that carries a small file to a shaped_only node.
 - SERVER: the 14 routes still answering `server.not_in_0_6` (§4.1); a route sweep of a
   claimed node and of POST routes; the remaining 214 rev1 `todo!`s; consent-grant producers

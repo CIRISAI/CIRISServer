@@ -207,9 +207,18 @@ async fn resolve_owner_primary(
     // key bound as an occurrence, so its `key_id()` is deliberately NOT the
     // identity's; an equality check refuses exactly the devices the umbrella model
     // exists to admit.
-    if !crate::auth::verify::signer_acts_for(&st.engine, signer.key_id(), &identity_key_id).await {
-        return Err(http_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
+    // 0.6 rev 17: the bound owner is an identity-ref (v62); the signer's
+    // identity-ref is derived from its key, never its label.
+    let signer_ref = ciris_persist::federation::edition2::produce::signer_identity(&signer)
+        .await
+        .map(|(_, r)| r)
+        .ok();
+    if signer_ref.as_deref() != Some(identity_key_id.as_str())
+        && !crate::auth::verify::signer_acts_for(&st.engine, signer.key_id(), &identity_key_id).await
+    {
+        return Err(crate::auth::refusal::refuse(
+            StatusCode::FORBIDDEN,
+            "self.portable_occurrence.not_the_owner",
             format!(
                 "owner primary mismatch: bound owner is {identity_key_id} and the local signer \
                  {} is neither that identity nor an active occurrence of it — refusing to bind \
@@ -315,10 +324,14 @@ async fn portable_handler(
     )
     .await
     {
-        return http_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("bind portable key as an occurrence of the owner's self: {e}"),
-        );
+        // 0.6 rev 17: a persist 62 door that is not there yet is named.
+        let msg = format!("bind portable key as an occurrence of the owner's self: {e}");
+        let (code, reason) = if msg.contains("awaits_persist") || msg.contains("Unsupported") {
+            (StatusCode::NOT_IMPLEMENTED, "self.portable_occurrence_awaits_persist")
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, "self.portable_occurrence_failed")
+        };
+        return crate::auth::refusal::refuse(code, reason, msg);
     }
 
     // (4) Write a human-readable manifest beside the seeds (NO private bytes).
@@ -1189,7 +1202,7 @@ pub async fn record_signed_roster_occurrence(
     identity: &str,
     keyset: &crate::identity::PortableSoftwareKeyset,
 ) -> Result<(), RosterRowError> {
-    todo!("0.6 rev1: record_signed_roster_occurrence used a substrate API that is gone ([E0061] this function takes 0 arguments but 2 arguments were supplied)")
+    Err(RosterRowError::Refused("portable_occurrence.awaits_persist: the 0.5 roster occurrence producer is not in persist 62".into()))
 }
 
 fn slug(label: &str) -> String {

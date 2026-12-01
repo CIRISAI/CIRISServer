@@ -444,9 +444,8 @@ async fn run_identity_create(mut args: impl Iterator<Item = String>) -> Result<(
 /// network-reachable since v0.5.37). The "local client that claims a node with just
 /// its NodeCode + PIN."
 async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
-    use crate::identity::{Pkcs11Options, UserIdentityBackend};
-
-    let mut backend_name = "platform-sealed".to_string();
+    // 0.6 rev 17: no `--backend` → the backend the owner home was minted with.
+    let mut backend_name: Option<String> = None;
     let mut home: Option<String> = None;
     let mut key_id: Option<String> = None;
     let mut piv_slot = crate::identity::DEFAULT_PIV_SLOT.to_string();
@@ -465,7 +464,7 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
         match arg.as_str() {
             "--home" => home = Some(need(&mut args, "--home")?),
             "--key-id" => key_id = Some(need(&mut args, "--key-id")?),
-            "--backend" => backend_name = need(&mut args, "--backend")?,
+            "--backend" => backend_name = Some(need(&mut args, "--backend")?),
             "--piv-slot" => piv_slot = need(&mut args, "--piv-slot")?,
             "--pkcs11-module" => pkcs11_module = Some(need(&mut args, "--pkcs11-module")?),
             "--node-code" => node_code = Some(need(&mut args, "--node-code")?),
@@ -495,26 +494,6 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
     }
 
-    let backend = match backend_name.as_str() {
-        "software" => UserIdentityBackend::Software,
-        "platform-sealed" | "platform_sealed" | "tpm" => UserIdentityBackend::PlatformSealed,
-        "pkcs11" | "yubikey" => {
-            let mut opts = Pkcs11Options {
-                piv_slot: piv_slot.clone(),
-                ..Pkcs11Options::default()
-            };
-            if let Some(m) = pkcs11_module {
-                opts.module_path = m.into();
-            }
-            UserIdentityBackend::Pkcs11(opts)
-        }
-        other => {
-            return Err(anyhow::anyhow!(
-                "unknown --backend {other:?} — use tpm | yubikey | software"
-            ))
-        }
-    };
-
     let node_code = node_code
         .ok_or_else(|| anyhow::anyhow!("--node-code required (the target's CIRIS-V1-... code)"))?;
     let claim_pin = claim_pin
@@ -535,9 +514,14 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
     // used before (`active_user_alias` is read-only).
     let user_key_id =
         crate::active_user_alias(&seed_dir, &format!("{}-user", cfg.keystore_alias));
-    eprintln!("opening user fed-ID {user_key_id} ({backend_name}) — touch your token if prompted…");
-    let signer =
-        crate::identity::hardware_user_local_signer(backend, &user_key_id, seed_dir).await?;
+    let signer = open_owner_signer_for_cli(
+        backend_name.as_deref(),
+        &piv_slot,
+        pkcs11_module,
+        &user_key_id,
+        seed_dir,
+    )
+    .await?;
 
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
@@ -581,8 +565,8 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
 
 /// `ciris-server login` (0.6 rev 16): see [`LOGIN_USAGE`].
 async fn run_login(mut args: impl Iterator<Item = String>) -> Result<()> {
-    use crate::identity::{Pkcs11Options, UserIdentityBackend};
-    let mut backend_name = "platform-sealed".to_string();
+    // 0.6 rev 17: no `--backend` → the backend the owner home was minted with.
+    let mut backend_name: Option<String> = None;
     let mut home: Option<String> = None;
     let mut key_id: Option<String> = None;
     let mut piv_slot = crate::identity::DEFAULT_PIV_SLOT.to_string();
@@ -593,7 +577,7 @@ async fn run_login(mut args: impl Iterator<Item = String>) -> Result<()> {
         match arg.as_str() {
             "--home" => home = Some(need("--home")?),
             "--key-id" => key_id = Some(need("--key-id")?),
-            "--backend" => backend_name = need("--backend")?,
+            "--backend" => backend_name = Some(need("--backend")?),
             "--piv-slot" => piv_slot = need("--piv-slot")?,
             "--pkcs11-module" => pkcs11_module = Some(need("--pkcs11-module")?),
             "--target-url" => target_url = Some(need("--target-url")?),
@@ -604,28 +588,14 @@ async fn run_login(mut args: impl Iterator<Item = String>) -> Result<()> {
             other => return Err(anyhow::anyhow!("unknown login arg: {other} (see `ciris-server login --help`)")),
         }
     }
-    let backend = match backend_name.as_str() {
-        "software" => UserIdentityBackend::Software,
-        "platform-sealed" | "platform_sealed" | "tpm" => UserIdentityBackend::PlatformSealed,
-        "pkcs11" | "yubikey" => {
-            let mut opts = Pkcs11Options {
-                piv_slot,
-                ..Pkcs11Options::default()
-            };
-            if let Some(m) = pkcs11_module {
-                opts.module_path = m.into();
-            }
-            UserIdentityBackend::Pkcs11(opts)
-        }
-        other => return Err(anyhow::anyhow!("unknown --backend {other:?} — use tpm | yubikey | software")),
-    };
     let target_url = target_url.ok_or_else(|| anyhow::anyhow!("--target-url required (the node's read-API URL)"))?;
     let home = std::path::PathBuf::from(home.unwrap_or_else(|| crate::config::DEFAULT_CIRIS_HOME.to_string()));
     let key_id = key_id.unwrap_or_else(|| crate::home_key_id(&home));
     let cfg = crate::ServerConfig::from_home(home, key_id)?;
     let seed_dir = crate::user_seed_dir(&cfg);
     let alias = crate::active_user_alias(&seed_dir, &format!("{}-user", cfg.keystore_alias));
-    let signer = crate::identity::hardware_user_local_signer(backend, &alias, seed_dir).await?;
+    let signer =
+        open_owner_signer_for_cli(backend_name.as_deref(), &piv_slot, pkcs11_module, &alias, seed_dir).await?;
     // The owner's identity-ref (RFC 9679 thumbprint of the composite key),
     // derived from the key, never taken from a label.
     let (_, owner) = ciris_persist::federation::edition2::produce::signer_identity(&signer)
@@ -635,4 +605,77 @@ async fn run_login(mut args: impl Iterator<Item = String>) -> Result<()> {
     let body = crate::auth::owner_login::login_remote(&http, &target_url, &signer, &owner).await?;
     println!("{}", serde_json::to_string_pretty(&body)?);
     Ok(())
+}
+
+/// The refusal `login` / `claim` give when no `--backend` was passed, the home
+/// records none, and the default (platform-sealed) open found no key while the
+/// home holds a software key store.
+pub(crate) const SOFTWARE_HOME_NEEDS_FLAG: &str =
+    "this owner home uses the software backend; pass --backend software";
+
+/// 0.6 rev 17: the custody backend an owner home was minted with, read from the
+/// home: the mint's `<alias>.backend` marker, else a software seed
+/// (`<alias>.ed25519.seed`) at rest. `None` when the home says nothing.
+pub(crate) fn detect_owner_backend(seed_dir: &std::path::Path, alias: &str) -> Option<&'static str> {
+    if let Some(label) = crate::identity::read_user_backend_marker(seed_dir, alias) {
+        return Some(match crate::identity::user_backend_from_label(&label) {
+            crate::identity::UserIdentityBackend::Software => "software",
+            crate::identity::UserIdentityBackend::Pkcs11(_) => "pkcs11",
+            crate::identity::UserIdentityBackend::PlatformSealed => "platform-sealed",
+        });
+    }
+    if seed_dir.join(format!("{alias}.ed25519.seed")).exists() {
+        return Some("software");
+    }
+    None
+}
+
+/// Parse a `--backend` name the way `login` and `claim` accept it.
+fn parse_cli_backend(
+    name: &str,
+    piv_slot: &str,
+    pkcs11_module: Option<String>,
+) -> Result<crate::identity::UserIdentityBackend> {
+    use crate::identity::{Pkcs11Options, UserIdentityBackend};
+    Ok(match name {
+        "software" => UserIdentityBackend::Software,
+        "platform-sealed" | "platform_sealed" | "tpm" => UserIdentityBackend::PlatformSealed,
+        "pkcs11" | "yubikey" => {
+            let mut opts = Pkcs11Options { piv_slot: piv_slot.to_owned(), ..Pkcs11Options::default() };
+            if let Some(m) = pkcs11_module {
+                opts.module_path = m.into();
+            }
+            UserIdentityBackend::Pkcs11(opts)
+        }
+        other => return Err(anyhow::anyhow!("unknown --backend {other:?} — use tpm | yubikey | software")),
+    })
+}
+
+/// Open the owner's key for `login` / `claim`: `--backend` when given, else the
+/// backend the home records ([`detect_owner_backend`]), else platform-sealed. A
+/// defaulted open that finds no key while the home holds a software key store
+/// ends with [`SOFTWARE_HOME_NEEDS_FLAG`].
+pub(crate) async fn open_owner_signer_for_cli(
+    explicit: Option<&str>,
+    piv_slot: &str,
+    pkcs11_module: Option<String>,
+    alias: &str,
+    seed_dir: std::path::PathBuf,
+) -> Result<crate::gone::persist::prelude::LocalSigner> {
+    let (name, defaulted) = match explicit {
+        Some(n) => (n.to_owned(), false),
+        None => match detect_owner_backend(&seed_dir, alias) {
+            Some(d) => (d.to_owned(), false),
+            None => ("platform-sealed".to_owned(), true),
+        },
+    };
+    let backend = parse_cli_backend(&name, piv_slot, pkcs11_module)?;
+    eprintln!("opening user fed-ID {alias} ({name}) — touch your token if prompted…");
+    match crate::identity::hardware_user_local_signer(backend, alias, seed_dir).await {
+        Ok(s) => Ok(s),
+        Err(e) if defaulted && format!("{e:#}").contains("ed25519.seed") => {
+            Err(anyhow::anyhow!("{SOFTWARE_HOME_NEEDS_FLAG} ({e:#})"))
+        }
+        Err(e) => Err(e),
+    }
 }

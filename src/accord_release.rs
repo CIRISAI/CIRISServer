@@ -269,7 +269,7 @@ pub const AUTHORITY_SOURCE_BAKED: &str = "baked-humanity-accord-genesis";
 /// not resolve the family's members, or the declared quorum is not a strict
 /// majority. No anchor ⇒ no release, never a partial one.
 pub fn baked_release_authority() -> Result<ReleaseAuthority> {
-    todo!("0.6 rev1: baked_release_authority used a substrate API that is gone ([E0423] expected function, found module accord_holder_genesis_records: not a function)")
+    anyhow::bail!("accord_release.awaits_persist: persist 62 has no accord_holder_genesis_records read")
 }
 
 /// What a verified release proved. Journaled verbatim.
@@ -320,7 +320,7 @@ pub fn verify_release_token(
     authority: &ReleaseAuthority,
     now_rfc3339: &str,
 ) -> Result<ReleaseVerdict> {
-    todo!("0.6 rev1: verify_release_token used a substrate API that is gone ([E0609] no field invocation_kind on type humanity_accord::Invocation: unknown field)")
+    anyhow::bail!("accord_release.awaits_persist: the 0.5 Invocation shape is not in persist 62")
 }
 
 /// The instant expiry is judged against: `max(now, latched_at)` — the wall clock,
@@ -359,25 +359,6 @@ fn parse_rfc3339(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
         .with_timezone(&chrono::Utc))
 }
 
-/// **Producer side** — the unsigned `lifecycle:active` invocation the accord seats
-/// cosign to release a specific latch. Holds no keys: each holder signs
-/// [`Invocation::canonical_bytes`] on their own device, exactly as for a halt.
-///
-/// Producer and verifier live in one module on purpose — the round-trip
-/// ([`tests::round_trip_release_clears_the_latch`]) is the contract.
-///
-/// # Errors
-///
-/// [`anyhow::Error`] if the binding cannot be canonicalized.
-pub fn build_release_invocation(
-    binding: &ReleaseBinding,
-    invocation_id: &str,
-    nonce: &str,
-    asserted_at: &str,
-    valid_until: &str,
-) -> Result<Invocation> {
-    todo!("0.6 rev1: build_release_invocation used a substrate API that is gone ([E0599] no associated function or constant named LifecycleActive found for struct InvocationKind in the current scope: associated function o)")
-}
 
 /// The **release request** a dark node emits for the accord to sign: what the
 /// latch demands, the exact invocation to cosign, and the byte string to sign.
@@ -391,7 +372,7 @@ pub fn build_release_invocation(
 /// [`anyhow::Error`] if the latch carries no binding or the baked authority does
 /// not resolve.
 pub fn build_release_request(record: &HaltRecord, ttl_hours: i64) -> Result<Value> {
-    todo!("0.6 rev1: build_release_request used a substrate API that is gone ([E0599] no method named canonical_bytes found for struct humanity_accord::Invocation in the current scope: method not found in humanity_acco)")
+    anyhow::bail!("accord_release.awaits_persist: the 0.5 Invocation shape is not in persist 62")
 }
 
 /// CEG §0.5 canonical RFC-3339 (`YYYY-MM-DDTHH:MM:SS.sssZ`).
@@ -518,7 +499,7 @@ fn journal_rejection(
     now_rfc3339: &str,
     reason: &str,
 ) {
-    todo!("0.6 rev1: journal_rejection used a substrate API that is gone ([E0609] no field invocation_id on type humanity_accord::Invocation: unknown field)")
+    tracing::warn!("accord_release.awaits_persist: a rejection is not journaled (the 0.5 Invocation shape is not in persist 62)");
 }
 
 /// Read back the release journal (oldest-first, last [`MAX_JOURNAL_LINES_READ`]).

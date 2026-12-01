@@ -112,7 +112,7 @@ impl KeySigner<'_> {
     }
 
     async fn sign_hybrid(&self, bytes: &[u8]) -> Result<ciris_crypto::HybridSignature, Error> {
-    todo!("0.6 rev1: sign_hybrid used a substrate API that is gone ([E0599] no method named sign_hybrid found for reference &&ciris_persist::Engine in the current scope: method not found in &&ciris_persist::E)")
+    Err(Error::Sign("attest.sign_awaits_persist: Engine::sign_hybrid is not in persist 62".into()))
 }
 }
 
@@ -474,7 +474,7 @@ impl Emit {
     /// [`Self::canonical`]. Every mirrored column is read back out of the signed
     /// envelope by the substrate, and the binding is re-checked at the mint.
     pub fn assemble(self, sig: ciris_crypto::HybridSignature) -> Result<Attestation, Error> {
-    todo!("0.6 rev1: assemble used a substrate API that is gone ([E0061] this function takes 3 arguments but 4 arguments were supplied)")
+    Err(Error::Substrate("attest.assemble_awaits_persist: the 0.5 attestation assembly is not in persist 62".into()))
 }
 
     /// **Stage 2′ — assemble** from base64 signature halves produced elsewhere:

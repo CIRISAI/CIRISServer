@@ -68,12 +68,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args> {
 
 /// The baked record's two public keys for `key_id`, or a refusal.
 fn holder_pubkeys(key_id: &str) -> Result<(Vec<u8>, Vec<u8>)> {
-    todo!("0.6 rev1: holder_pubkeys used a substrate API that is gone ([E0599] no method named iter found for unit type () in the current scope: method not found in ())")
+    anyhow::bail!("accord_sign_bytes.awaits_persist: the accord holder roster read is not in persist 62")
 }
 
 /// Verify a bound hybrid signature over `bytes` against the two public keys.
 fn verify(bytes: &[u8], ed_b64: &str, pq_b64: &str, ed_pub: &[u8], pq_pub: &[u8]) -> Result<()> {
-    todo!("0.6 rev1: verify used a substrate API that is gone ([E0423] expected function, found module verify_bound_hybrid: not a function)")
+    anyhow::bail!("accord_sign_bytes.awaits_persist: verify_bound_hybrid is not in persist 62")
 }
 
 /// The output object. `sha256` is over the exact input bytes.

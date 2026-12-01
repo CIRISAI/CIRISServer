@@ -89,12 +89,6 @@ pub async fn open_for_node(
     }
 }
 
-fn explicit_posture(node_key_id: &str) -> Option<Posture> {
-    registry()
-        .lock()
-        .ok()
-        .and_then(|r| r.get(node_key_id).filter(|e| e.2).map(|e| e.1.clone()))
-}
 
 /// Release `node_key_id`'s store: its opened KV and state-access key go with
 /// it. Called at serve teardown and on a failed boot, because the embedded
@@ -141,7 +135,6 @@ impl Drop for Registration {
 // (`CommitClaim` = committer key id + instant) — and it is only read when the
 // group itself reloads, so a stale entry beside an ephemeral store is inert.
 
-const CLAIMS_FILE: &str = "mls-claims.json";
 
 fn claim_paths() -> &'static Mutex<HashMap<String, std::path::PathBuf>> {
     static C: OnceLock<Mutex<HashMap<String, std::path::PathBuf>>> = OnceLock::new();
@@ -222,7 +215,7 @@ pub fn forget_claim(node_key_id: &str, room: &str) {
 /// the room held and retries, rather than dropping it in memory and letting
 /// the next reload restore it.
 pub async fn forget(store: &ScopeStateProvider, room: &str) -> Result<(), String> {
-    todo!("0.6 rev1: forget used a substrate API that is gone ([E0599] no method named forget_room found for reference &ScopeStateProvider in the current scope: method not found in &ScopeStateProvider)")
+    Err("mls_state.awaits_edge: edge 47 has no MLS scope-state provider".into())
 }
 
 /// Register `store` for `node_key_id` directly: an operator-passphrase store
@@ -234,11 +227,6 @@ pub fn register_for_node(node_key_id: &str, store: ScopeStateProvider, posture: 
     }
 }
 
-/// This node's store. A node that registered none gets its own ephemeral one,
-/// created on first use and kept for the process's life.
-pub fn store_for(node_key_id: &str) -> ScopeStateProvider {
-    todo!("0.6 rev1: store_for used a substrate API that is gone ([E0599] no associated function or constant named ephemeral found for struct ScopeStateProvider in the current scope: associated function or )")
-}
 
 /// This node's posture, when a store has been opened or created for it.
 pub fn posture_for(node_key_id: &str) -> Option<Posture> {
@@ -248,26 +236,7 @@ pub fn posture_for(node_key_id: &str) -> Option<Posture> {
         .and_then(|r| r.get(node_key_id).map(|(_, p, _)| p.clone()))
 }
 
-/// **One live handle per room per node** (2026-11-25). A call keys from the
-/// Edge's [`CohortGroups`] (`Edge::join_call` opens the room there and keeps
-/// that handle for the call's life); the chat driver used to hold a second,
-/// independent [`CohortGroup`] over the same store. Each handle keeps its own
-/// in-memory MLS state, so a commit the chat driver applied (a member added or
-/// removed) never reached a call already holding the other handle: a call
-/// joined while that commit was in flight stayed on the old epoch, dialled
-/// addresses nobody registered, and never connected until a restart (edge's
-/// reading of the N=6/250 run that never formed, 0.5.254). Every chat room
-/// group is now taken from, or handed to, this one registry, which the Edge's
-/// calls read too ([`CohortGroup`] clones share one state).
-pub fn groups_for(node_key_id: &str) -> std::sync::Arc<crate::gone::edge::mls::CohortGroups> {
-    todo!("0.6 rev1: groups_for used a substrate API that is gone ([E0599] no associated function or constant named with_retention found for struct CohortGroups in the current scope: associated function or c)")
-}
 
-/// `room`'s live group from the node's registry, reloading it from the store
-/// if no handle is live: [`load`] through [`groups_for`].
-pub async fn load_shared(node_key_id: &str, room: &str) -> Result<Option<CohortGroup>, String> {
-    todo!("0.6 rev1: load_shared used a substrate API that is gone ([E0599] no method named open_existing found for struct Arc<CohortGroups> in the current scope: method not found in Arc<CohortGroups>)")
-}
 
 /// Hand a group the chat driver just created or joined (and so persisted) to
 /// the node's registry, and get back the registry's live handle for it, the one
@@ -278,34 +247,16 @@ pub async fn share(
     room: &str,
     fresh: CohortGroup,
 ) -> Result<CohortGroup, String> {
-    todo!("0.6 rev1: share used a substrate API that is gone ([E0599] no method named evict found for struct Arc<CohortGroups> in the current scope: method not found in Arc<CohortGroups>)")
+    Err("mls_state.awaits_edge: edge 47 has no MLS cohort groups".into())
 }
 
-/// Drop the registry's live handle for `room` (its stored state was forgotten).
-pub async fn evict(node_key_id: &str, room: &str) {
-    todo!("0.6 rev1: evict used a substrate API that is gone ([E0599] no method named evict found for struct Arc<CohortGroups> in the current scope: method not found in Arc<CohortGroups>)")
-}
 
 /// Reload `room`'s group from the store, if this node persisted one — the
 /// restart path. `Ok(None)`: this node never had the room (or runs ephemeral).
 pub async fn load(store: &ScopeStateProvider, room: &str) -> Result<Option<CohortGroup>, String> {
-    todo!("0.6 rev1: load used a substrate API that is gone ([E0599] no associated function or constant named load found for struct mls::CohortGroup in the current scope: associated function or constan)")
+    Err("mls_state.awaits_edge: edge 47 has no MLS cohort groups".into())
 }
 
-/// Keep a published KeyPackage's private material across a restart, so the
-/// Welcome sealed to it can still be consumed (edge FSD §3). One slot per
-/// room; the newest publication wins.
-///
-/// An `Err` means the KeyPackage must NOT be published (Codex, #689): a
-/// creator could add this device to a tree whose Welcome a restarted node can
-/// never open, and a creator does not re-add a member already in its tree.
-pub async fn stash_pending(
-    store: &ScopeStateProvider,
-    room: &str,
-    material: &CohortKeyMaterial,
-) -> Result<(), String> {
-    todo!("0.6 rev1: stash_pending used a substrate API that is gone ([E0061] this function takes 0 arguments but 1 argument was supplied)")
-}
 
 /// The stashed material for `room`, if a KeyPackage was published and no
 /// Welcome consumed it yet.
@@ -313,12 +264,7 @@ pub async fn restore_pending(
     store: &ScopeStateProvider,
     room: &str,
 ) -> Result<Option<CohortKeyMaterial>, String> {
-    todo!("0.6 rev1: restore_pending used a substrate API that is gone ([E0599] no method named pending_join_get found for reference &ScopeStateProvider in the current scope: method not found in &ScopeStateProvid)")
+    Err("mls_state.awaits_edge: edge 47 has no MLS pending-join store".into())
 }
 
-/// The room's state now supersedes the pending material (edge's
-/// `CohortGroups::join` does the same).
-pub async fn clear_pending(store: &ScopeStateProvider, room: &str) {
-    todo!("0.6 rev1: clear_pending used a substrate API that is gone ([E0599] no method named pending_join_delete found for reference &ScopeStateProvider in the current scope: method not found in &ScopeStatePro)")
-}
 

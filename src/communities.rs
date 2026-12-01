@@ -959,6 +959,329 @@ async fn download_file(
     }
 }
 
+
+// ─── The drive, notes and files by row (0.6 rev 17, CIRISServer#897) ─────────
+//
+// A file is a `file:v1` row in one of the person's rooms; its bytes are one
+// blob on persist's blob plane at the row's digest. 0.6 has no separate drive
+// object, so:
+// - a person's SELF ROOMS are the rooms they founded alone whose roster is
+//   only them (a room of one);
+// - `GET /v1/drive` lists the live file rows of the self rooms;
+// - `GET /v1/notes` lists the live text rows of the self rooms (0.5's notes
+//   were self-chat: the same row in the same room); `POST /v1/notes` writes
+//   one into the first self room, `PUT|DELETE /v1/notes/{id}` edit or
+//   withdraw one;
+// - `GET /v1/files/{id}`, `/meta` and `/custody` find the row in ANY room the
+//   person is in; `DELETE /v1/files/{id}` withdraws the person's own file row;
+//   `POST /v1/files` takes the room in the body (`community_id`) and is the
+//   room upload.
+
+/// The person's self rooms: founded by them alone, roster only them.
+async fn self_rooms(st: &ChatState, owner: &Owner) -> Result<Vec<RoomView>, Response> {
+    // A drive is one person's view of their own reach: not a delegate's
+    // (`drive_auth`'s rule 2).
+    if owner.caller.actor.is_some() {
+        return Err(refuse(StatusCode::FORBIDDEN, "drive.delegated_session", "a delegated session does not read the drive or notes"));
+    }
+    let all = st.rooms.rooms_of(&owner.key_id).await.map_err(answer)?;
+    Ok(all
+        .into_iter()
+        .filter(|r| r.founders == [owner.key_id.clone()] && r.roster.len() <= 1)
+        .collect())
+}
+
+/// The row `id` (head or original of its chain) in any room the person is in.
+async fn find_row(st: &ChatState, owner: &Owner, id: &str) -> Result<(RoomView, Message), Response> {
+    let all = st.rooms.rooms_of(&owner.key_id).await.map_err(answer)?;
+    for room in all {
+        let ms = st.rooms.messages(&room, &owner.key_id).await.map_err(answer)?;
+        if let Some(m) = ms.into_iter().find(|m| rooms::hex_of(&m.id) == id || rooms::hex_of(&m.original) == id) {
+            return Ok((room, m));
+        }
+    }
+    Err(refuse(StatusCode::NOT_FOUND, "files.not_found", format!("no row {id} in your rooms")))
+}
+
+async fn find_file(st: &ChatState, owner: &Owner, id: &str) -> Result<(RoomView, Message), Response> {
+    let (room, m) = find_row(st, owner, id).await?;
+    if m.dimension != rooms::FILE_DIMENSION {
+        return Err(refuse(StatusCode::NOT_FOUND, "files.not_found", format!("row {id} is not a file")));
+    }
+    Ok((room, m))
+}
+
+async fn read_drive(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    let owner = match reader(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let rooms_ = match self_rooms(&st, &owner).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let mut files_ = Vec::new();
+    for room in &rooms_ {
+        match st.rooms.messages(room, &owner.key_id).await {
+            Ok(ms) => files_.extend(
+                ms.iter()
+                    .filter(|m| m.dimension == rooms::FILE_DIMENSION && m.status == "live")
+                    .map(|m| file_json(room, m)),
+            ),
+            Err(r) => return answer(r),
+        }
+    }
+    Json(serde_json::json!({
+        "self_rooms": rooms_.iter().map(|r| r.group.clone()).collect::<Vec<_>>(),
+        "files": files_,
+        "total": files_.len(),
+    }))
+    .into_response()
+}
+
+async fn read_notes(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    let owner = match reader(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let rooms_ = match self_rooms(&st, &owner).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let mut notes = Vec::new();
+    for room in &rooms_ {
+        match st.rooms.messages(room, &owner.key_id).await {
+            Ok(ms) => notes.extend(
+                ms.iter()
+                    .filter(|m| m.dimension != rooms::FILE_DIMENSION && m.status == "live")
+                    .filter(|m| m.inner.as_ref().and_then(|v| inner_text(v, "t")).as_deref() == Some("text"))
+                    .map(|m| message_json(room, &owner, m)),
+            ),
+            Err(r) => return answer(r),
+        }
+    }
+    Json(serde_json::json!({
+        "self_rooms": rooms_.iter().map(|r| r.group.clone()).collect::<Vec<_>>(),
+        "notes": notes,
+        "total": notes.len(),
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct NoteRequest {
+    #[serde(alias = "text")]
+    body: String,
+}
+
+async fn write_note(State(st): State<ChatState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let (owner, pen) = match writer(&st, &headers).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let req: NoteRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return malformed(format!("expected {{\"body\"}}: {e}")),
+    };
+    let room = match self_rooms(&st, &owner).await {
+        Ok(r) => match r.into_iter().next() {
+            Some(room) => room,
+            None => {
+                return refuse(
+                    StatusCode::CONFLICT,
+                    "notes.no_self_room",
+                    "notes live in a room of your own; found a private room with no one else in it first",
+                )
+            }
+        },
+        Err(r) => return r,
+    };
+    match st.rooms.send(&room, &pen, &rooms::text_inner(&req.body), None).await {
+        Ok(sent) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({"attestation_id": rooms::hex_of(&sent.id), "community_id": room.group})),
+        )
+            .into_response(),
+        Err(r) => answer(r),
+    }
+}
+
+async fn update_note(
+    State(st): State<ChatState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let (owner, pen) = match writer(&st, &headers).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let req: NoteRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return malformed(format!("expected {{\"body\"}}: {e}")),
+    };
+    let (room, m) = match find_row(&st, &owner, &id).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if !m.mine {
+        return refuse(StatusCode::FORBIDDEN, "notes.not_yours", "only the author edits a note");
+    }
+    match st.rooms.edit(&room, &pen, &m.id, &rooms::text_inner(&req.body)).await {
+        Ok(row) => Json(serde_json::json!({"attestation_id": rooms::hex_of(&row), "community_id": room.group})).into_response(),
+        Err(r) => answer(r),
+    }
+}
+
+/// `DELETE /v1/notes/{id}` and `DELETE /v1/files/{id}`: withdraw the
+/// person's own row.
+async fn withdraw_row(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let (owner, pen) = match writer(&st, &headers).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let (room, m) = match find_row(&st, &owner, &id).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if !m.mine {
+        return refuse(StatusCode::FORBIDDEN, "files.not_yours", "only the author withdraws a row");
+    }
+    match st.rooms.retract(&room, &pen, &m.id, false).await {
+        Ok(row) => Json(serde_json::json!({"withdrawn": rooms::hex_of(&m.id), "status_attestation_id": rooms::hex_of(&row)})).into_response(),
+        Err(r) => answer(r),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RoomOf {
+    community_id: String,
+}
+
+/// `POST /v1/files`: the room upload, the room named in the body.
+async fn write_file(State(st): State<ChatState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let to: RoomOf = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return malformed(format!("expected {{\"community_id\", \"name\", \"format\"?, \"data_base64\"}}: {e}")),
+    };
+    upload_file(State(st), headers, Path(to.community_id), body).await
+}
+
+async fn read_file_by_row(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let owner = match reader(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let (room, _) = match find_file(&st, &owner, &id).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    download_file(State(st), headers, Path((room.group, id))).await
+}
+
+async fn file_meta_by_row(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let owner = match reader(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    match find_file(&st, &owner, &id).await {
+        Ok((room, m)) => Json(file_json(&room, &m)).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// `GET /v1/files/{id}/custody` — who holds the file's bytes: the
+/// `custody:ack:v1` rows (persist `federation::custody_ack`) for the row's
+/// blob digest, folded per device at this node's clock. CIRIS has no blob
+/// without a receipt; a file no device has reported yet answers an empty
+/// `devices` list, never an invented one.
+async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    use ciris_persist::ask::blobs::{self, FileAddress};
+    use ciris_persist::federation::custody_ack::{self as ca, CustodyVerdict};
+    let owner = match reader(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let (_, m) = match find_file(&st, &owner, &id).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let dir = st.engine.federation_directory();
+    let f = match blobs::file_row_of(dir.as_ref(), &m.id).await {
+        Ok(Some(f)) => f,
+        Ok(None) => return refuse(StatusCode::NOT_FOUND, "files.not_found", id),
+        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "files.blob_plane_failed", e.to_string()),
+    };
+    let sha = match f.address {
+        FileAddress::Digest(d) => hex::encode(d),
+        FileAddress::Stream(_) => {
+            return refuse(
+                StatusCode::CONFLICT,
+                "files.custody_of_a_stream",
+                "a chunked file has no single blob digest; its custody is per chunk",
+            )
+        }
+    };
+    let admission = match crate::gone::persist::scope::build_caller_admission(&st.engine, &owner.key_id).await {
+        Ok(a) => a,
+        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "files.custody_read_failed", e.to_string()),
+    };
+    let mut filter = ciris_persist::ceg::AttestationFilter::default();
+    filter.dimension_prefixes = vec![ca::CUSTODY_ACK_DIMENSION.to_owned()];
+    let mut acks: std::collections::BTreeMap<String, Vec<ca::CustodyAck>> = Default::default();
+    let mut cursor = None;
+    loop {
+        let page = match st
+            .engine
+            .list_attestations(
+                filter.clone(),
+                cursor,
+                500,
+                crate::gone::persist::prelude::CallerScope::Authenticated { admission: admission.clone() },
+            )
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "files.custody_read_failed", e.to_string()),
+        };
+        let got = page.items.len();
+        for row in &page.items {
+            if let Ok(Some(a)) = ca::parse_custody_ack(row) {
+                if a.blob_sha256_hex == sha {
+                    acks.entry(a.device_key_id.clone()).or_default().push(a);
+                }
+            }
+        }
+        match page.next_cursor {
+            Some(next) if got > 0 => cursor = Some(next),
+            _ => break,
+        }
+    }
+    let now = chrono::Utc::now();
+    let devices: Vec<_> = acks.iter().map(|(d, a)| ca::fold_device_custody(d, a, None, now)).collect();
+    let here = devices.iter().filter(|d| d.state == CustodyVerdict::Here).count();
+    Json(serde_json::json!({
+        "attestation_id": rooms::hex_of(&m.id),
+        "sha256": sha,
+        "size": f.size,
+        "devices": devices,
+        "copies_here": here,
+        "receipts_consulted": false,
+    }))
+    .into_response()
+}
+
+/// `POST /v1/files/{id}/rename|move` and `PUT /v1/files/{id}`: a `file:v1`
+/// row names its file once; persist 62's room content has no rename or
+/// replace form for a file row (an edit of a file row is not defined).
+async fn file_revision_not_in_62() -> Response {
+    refuse(
+        StatusCode::NOT_IMPLEMENTED,
+        "files.revision_awaits_persist",
+        "renaming, moving or replacing a file row awaits a file-row revision form in persist",
+    )
+}
+
 // ─── The router ─────────────────────────────────────────────────────────────
 
 pub(crate) fn routes() -> Router<ChatState> {
@@ -999,6 +1322,19 @@ pub(crate) fn routes() -> Router<ChatState> {
             "/v1/chat/{community_id}/files/{attestation_id}",
             get(download_file),
         )
+        // 0.6 rev 17 (#897): the drive, notes and files by row.
+        .route("/v1/drive", get(read_drive))
+        .route("/v1/notes", get(read_notes).post(write_note))
+        .route("/v1/notes/{attestation_id}", axum::routing::put(update_note).delete(withdraw_row))
+        .route("/v1/files", post(write_file))
+        .route(
+            "/v1/files/{attestation_id}",
+            get(read_file_by_row).put(file_revision_not_in_62).delete(withdraw_row),
+        )
+        .route("/v1/files/{attestation_id}/meta", get(file_meta_by_row))
+        .route("/v1/files/{attestation_id}/custody", get(file_custody_by_row))
+        .route("/v1/files/{attestation_id}/rename", post(file_revision_not_in_62))
+        .route("/v1/files/{attestation_id}/move", post(file_revision_not_in_62))
         .merge(crate::membership_invites::routes())
 }
 
