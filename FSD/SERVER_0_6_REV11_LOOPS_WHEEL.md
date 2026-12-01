@@ -13,7 +13,8 @@ holds one of each.
 | `1c8ed9bc` | pin edge release/47.0 `323e7598` (only ciris-edge's source rev moves in the lock; cargo's bindgen itertools re-resolution restored by hand, as at `4b65abe9`) |
 | `129bd813` | both call EDGE-WORKAROUNDs removed; edge's call refusals answer flat tokens; chat reads order by signed instant |
 | `5021797e` | `tests/release_gates` compiles and runs |
-| (this commit) | the Python smoke extended; this file |
+| `fa0b6825` | the Python smoke extended; this file (wheel section pending) |
+| (this commit) | the wheel section |
 
 ## 2. What changed in the server
 
@@ -182,7 +183,7 @@ Each through the build scheduler, loopback, homes under /tmp/claude-1000, at edg
 | `rooms_private_binding_v62` run 1 | steps 0-4 PASS (B reads the early and late rows; A reask `yes 3`); step 5 FAIL (`blob_no_candidate_holder`; B `blob_wire_candidate_scan 5`, `blob_wire_store_unavailable 32`; A `blob_wire_store_unavailable 40`); step 6 PASS; step 7 FAIL: B hears the ring, joins, receives no frame in 60 s, no media link either side | step 5 EDGE (E5); step 7 below |
 | `rooms_private_binding_v62` run 2 | steps 0-6 PASS (step 5: B pulled the sealed blob and opened it, 3000 bytes); step 7 FAIL: no frame, no link; counters A `mesh_media_no_standing 120`, B `mesh_media_no_standing 120` | EDGE / PERSIST (media standing, below) |
 | `release_gates` | 32 PASS, 7 FAIL, 4 ignored (red by design). FAIL: `gate0_the_unproven_gaps_are_still_gaps` + `gate_erasure_noise_floor` (tests/noise_floor.rs gone; erasure is 501 `erasure_not_in_62`), `gate_signed_row_integrity`, `gate_kex_hybrid_and_occurrence`, `gate_identity_is_derived_never_claimed` (proof files deleted in rev 5, no replacement), `gate_substrate_pins_at_target`, `gate_no_substrate_rev_pin_at_release` (persist and edge on revs). `every_ffi_symbol_survives_into_the_built_cdylib` reads `target/release/libciris_server.so`, which this tree's target dir does not hold: it skips and reports ok | not release-ready, by these gates |
-| wheel + smoke | see §4 | |
+| wheel + Python smoke | PASS (SMOKE OK, §4) | |
 
 Step 7 of `rooms_private_binding_v62` passed in rev 10 at edge `0eeba224` (a 3000-byte
 frame over A's media link to B). At `323e7598` both nodes count
@@ -195,7 +196,42 @@ it joins) does not touch standing. `mesh_row_unsolicited` was not among B's or A
 
 ## 4. The wheel
 
-WHEEL_SECTION
+Built from `129bd813` (source identical to this commit's for everything the wheel
+carries) with `maturin build --release --strip --offline --auditwheel skip -i python3`
+(the `[tool.maturin]` features, `extension-module`), through the build scheduler
+(987 s, memory peak 7.5 GB).
+
+| | |
+|---|---|
+| path | `/tmp/claude-1000/ciris06-wheel/ciris_server-0.5.255-cp310-abi3-linux_x86_64.whl` (the older wheel of the same name there, sha256 `f2e2ca76…`, 73 MB, was removed) |
+| sha256 | `73376536bd8380797bb6662cfd65f6f15e7248ae73ba5bc2267153816b9a3b85` |
+| size | 26,159,583 bytes |
+| version | `0.5.255` (the crate version in Cargo.toml; not bumped in this rev) |
+| `ciris_verify_*` defined in `_native.abi3.so` (`nm -D --defined-only`) | **89** (`tests/release_gates/ffi_symbols.rs` lists 88 from the 0.5.166 baseline; its built-artifact check reads `target/release/libciris_server.so`, absent here, so it did not compare) |
+| Requires-Dist | `ciris-client>=0.5.244,<0.6` only. It does NOT declare `ciris-verify` (persist's Python floor `ciris-verify>=23.9.0,<24` is not in the wheel's metadata; the Verify FFI is folded into `_native`). ciris-verify was not installed |
+
+Smoke: fresh venv in the scratch dir (`python3 -m venv`, `pip install --no-deps`),
+`python -I tests/python_module_smoke.py`: **SMOKE OK**. Engine open, task round-trip,
+`sign` 64 + 3309 bytes and `verify_hybrid` (own True, tampered False), `node_owner()`
+None, mesh verbs raise before `start_mesh`, `verify_ffi_path()` names the installed
+`_native.abi3.so` (89 `ciris_verify_*`), `init_tracing(log_dir)` answers
+`{fresh_subscriber: True, file_layer_attached: True, first_write_ok: True, sink: file}`,
+the deferral signatures:
+
+```
+emit_deferral_request(deferral_id, task_id=None, thought_id=None, reason_digest=None, domain_hint=None, room_id=None)
+emit_deferral_response(request_id, approved, bearer=None, amendment_digest=None)
+emit_identity_amendment(amendment_digest, authorized_by, request_id=None, prev=None)
+deferrals_of(agent=None)
+deferral_rows(ids)
+reset_engine(timeout_seconds=...)
+set_caller_scope(label=None)
+```
+
+The names and order match the 0.5 pyfunctions the agent calls
+(`main:src/lib.rs`); 0.6 makes `task_id`, `thought_id`, `reason_digest` (request) and
+`request_id` (amendment) optional, and adds `deferrals_of`, which 0.5 did not have.
+The smoke's Engine home is a `tempfile.mkdtemp` under /tmp, as before.
 
 ## 5. What is left
 
