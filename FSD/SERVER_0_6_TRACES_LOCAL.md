@@ -206,7 +206,7 @@ gets 403 `traces.owner_session_required`, and an unknown trace gets 404.
 Pinned substrate: persist v62.0.0 `ba3b1580`, edge `80bab6d9`, verify v23.9.0. The
 commands go through `~/CIRISGrace/bin/cargo_guard.sh` with this branch's own target dir.
 
-`cargo test --test traces_local -- --test-threads=1`: **21 passed, 0 failed.**
+`cargo test --test traces_local -- --test-threads=1`: **26 passed, 0 failed.**
 "xfail" below means `#[should_panic(expected = <reason>)]`: the test passes only by
 panicking for that reason. It starts failing when the pin moves and the reason goes away,
 and at that point the attribute comes off.
@@ -221,7 +221,12 @@ and at that point the attribute comes off.
 | `e3_boot_identity_carried_at_their_levels` | `identity_profile_status` at generic; `runtime_instance_id` and `identity_profile_sha256` at detailed | pass |
 | `e4_amendment_commitment_carried_at_detailed` | E4 `authz` grant and `text_span` verbatim | pass |
 | `e5_action_provenance_carried_at_detailed` | E5 `parameter_sources` verbatim | pass |
-| `the_server_neither_adds_nor_strips_members` | a generic trace's `data` sealed exactly as given (+ `attempt_index`) | pass |
+| `the_server_neither_adds_nor_strips_members` | a generic trace's `data` sealed as given, with only 0.5's touches (+ `attempt_index`, empty members dropped) | pass |
+| `capture_assembles_and_seals_on_action_result_with_attempt_indexes` | the assembler: open / append / reject / seal; per-(thought, event) `attempt_index`; bare event type | pass |
+| `capture_strips_empty_members_as_0_5_did_and_writes_task_id_null_when_absent` | 0.5's `strip_empty` per component; `task_id: null` | pass |
+| `capture_without_consent_blocks_the_seal` | no consent timestamp → `consent_blocked/no_consent` | pass |
+| `capture_orphan_sweep_drops_stale_in_flight_traces` | `orphan_sweep` | pass |
+| `capture_the_stamp_follows_persists_supported_versions` | the stamp rule | pass |
 | `a_seven_member_deployment_profile_passes_through_unchanged` | 7-member profile byte-identical (JCS) in the blob; no top-level `run_kind` | pass |
 | `a_3_2_0_stamp_follows_persist` | a "3.2.0" batch → `schema_unsupported_version` (admitted once persist lists it) | pass |
 | `a_declared_3_2_0_format_follows_persist` | declared format 3.2.0 → `schema_unsupported_trace_format` (vendored = ["2.8.0"]) | pass |
@@ -235,8 +240,9 @@ and at that point the attribute comes off.
 | `every_e_member_is_stored_and_read_back_byte_identical` | E1–E5 in one detailed trace through the door and back | xfail (same) |
 | `the_owner_reads_the_agents_traces_over_the_route` | no bearer → 403 `traces.owner_session_required`; bad bearer → 403; the owner's session → 200 `[]` (all before the store); then the store and the byte-identical read over the route | xfail (same), after the gate checks pass |
 
-Library unit tests (`cargo test --lib traces::`: the assembler, consent gate, stamp rule):
-**not run yet** (queued on the shared box at the time of this commit; see the next commit).
+Library unit tests: **not run**. This branch's lib test target does not compile on the base
+commit (`src/vocabulary_surface.rs:144`: `delegation_scope::ALL` is gone). The assembler's
+unit tests therefore live in `tests/traces_local.rs` (`capture_*`, above).
 
 Python, fresh venv, `python -I` (`harness/traces_pairing/smoke_traces.py`; output in
 `/tmp/claude-1000/ciris06-wheel/traces/smoke_output.txt`): **SMOKE OK**. It checks that all
@@ -273,34 +279,56 @@ discarded. The pairing therefore runs in two processes (`harness/traces_pairing/
   62.0.0 admits no 3.2.0), a no-op store host with the agent's `MockLocalOnlyEngine`
   contract, and the tee.
 
-Result: `/tmp/claude-1000/trace-format-320/sealed_trace_feat06traces.json` (sha256
-`879e8c748c3fb77d8ce72008e40b0a494b521bae3c469ea4c0ebec2e454d74a2`, trace_id
-`th_pairing_320`, detailed, 6 components, stamp 3.2.0, blob sha256 `cc47be6c…`). The
-profile has seven members (`trace_format_version` "3.2.0"), and `run_kind` is "mock" in
-every component's data only. E members present: `effect_refs`, `selected_` /
-`final_` / `judged_` / `executed_action_sha256`, `runtime_instance_id`,
-`identity_profile_sha256` / `_status`, `parameter_sources`, and `authz.approved_sha256` /
-`text_sha256` / `text_span`. The 0.6 client then refused the trace
-`trace_mock_llm_refused` after the tee, as 0.5 did.
+Result (wheel `ed08ce62…`, commit `5f1af365`, with 0.5's `strip_empty` and `task_id`
+null restored): `/tmp/claude-1000/trace-format-320/sealed_trace_feat06traces.json` (sha256
+`6795e9ceb655a7105dccb1016ebca385b9b8cf78c23c4942013fb20c3c738132`; trace_id
+`th_pairing_320`, detailed, 6 components, stamp 3.2.0, blob sha256 `da968ae8…`). The
+profile has seven members (`trace_format_version` "3.2.0"), and `run_kind` "mock" is in
+every component's data only. The blob carries none of the five signature members. E
+members present: `effect_refs`, `selected_` / `final_` / `judged_` /
+`executed_action_sha256`, `runtime_instance_id`, `identity_profile_sha256` / `_status`,
+`parameter_sources`, and `authz.approved_sha256` / `text_sha256` / `text_span`. The 0.6
+client then refused the trace `trace_mock_llm_refused` after the tee, as 0.5 did.
 
-jsonschema (Draft 7) against `trace_format_v3_2_0.json` (sha256 `18fcbfa2…`): **not
-valid, 7 violations**:
-- 6 × `/components/N/data`: "Additional properties are not allowed ('attempt_index' was
-  unexpected)". The substrate puts `attempt_index` inside `data` (lens-core since 2.7.9,
-  persist's decompose reads it there), and the schema's closed `data` omits it. This is
-  an agent schema gap, sent to the agent.
-- 1 × `/components/0/data/identity_profile_sha256`: `'[IDENTIFIER]'`. This is persist
-  62.0.0's scrub (P3).
+jsonschema (Draft 7) against the FINAL `trace_format_v3_2_0.json` (sha256
+`e8fd5e95bc804e7502559fd027767da235c430b4ff0c3995a5d7e6c962d89f30`,
+CIRISAgent@9628e806): **exactly 1 violation**,
+`/components/0/data/identity_profile_sha256: '[IDENTIFIER]'`. That is persist 62.0.0's
+scrub (P3), and 0 is expected on 62.0.1+. Earlier drafts: 18fcbfa2 gave 7 (6 × `data`
+closed without `attempt_index`, an agent schema gap the agent fixed) and 6da746d3 gave 1.
 
-Also seen: the agent's own egress filter dropped E5 `derived_fields` from ACTION_RESULT
-(sent to the agent). The batch will be re-validated against the regenerated schema.
+### What the 0.6 substrate puts in a trace (every path)
+
+There is one seal path. There are no retries, no orphan flush (`orphan_sweep` only
+drops), no batch splitting (one trace per batch), no partial-trace emission and no level
+filtering. LLM_CALL repeats differ only by `attempt_index`.
+
+- **Into `data`**: only `attempt_index` (int ≥ 0, a per-(thought_id, event_type) counter),
+  on every component, as 0.5 did. The other substrate touch is 0.5's `strip_empty`
+  (null / "" / [] / {} members removed, recursively).
+- **Component members**: `component_type` (from the closed event table), `event_type`
+  (bare), `timestamp`, `agent_id_hash` (as sent). The agent's per-component `task_id`,
+  `trace_level` and `conscience_guidance_mode` are not carried, as in 0.5.
+- **Trace envelope (the blob)**: `trace_id` (= thought_id), `thought_id`, `task_id`
+  (null when absent, as 0.5), `agent_id_hash`, `started_at`, `completed_at`,
+  `trace_level`, `trace_schema_version`, `components`, `deployment_profile` (passed
+  through; omitted when none). No signature member: persist strips them, refuses a blob
+  carrying one, and the row statement is the only signature. 0.5's wire trace carried
+  `signature`, `signature_key_id`, `signature_ml_dsa_65`, `pubkey_ml_dsa_65` and
+  `pqc_key_id`.
+- **Transforms**: persist's scrub rewrites string values at detailed / full_traces (P3),
+  then JCS. No member is added.
+- **Batch (not the trace)**: `{events: [{event_type, trace_level, statement, trace_blob}],
+  batch_timestamp, consent_timestamp, trace_level, trace_schema_version}`. 0.5 also put
+  `correlation_metadata` on the batch; 0.6 does not.
 
 ## 9. Wheel
 
 `/tmp/claude-1000/ciris06-wheel/traces/ciris_server-0.5.255-cp310-abi3-linux_x86_64.whl`
-(debug profile, `maturin build --compatibility linux`, 63,810,808 bytes), sha256
-`b1bd1ffc7d5de334cbbe53fed5561c1e3055760a35c1c2de5b66b4a4c996a26d`. The crate version
-string is still the branch's 0.5.255. The smoke script and its output sit beside it.
+(debug profile, `maturin build --compatibility linux`, built from `5f1af365`), sha256
+`ed08ce6262ceece672cc161110a53804441358aa02dfce6d4d33faf7ca4785f8`. The crate version
+string is still the branch's 0.5.255. The smoke script and its output
+(`smoke_output.txt`: SMOKE OK) sit beside it.
 
 ## 10. What is left for federated upload
 
