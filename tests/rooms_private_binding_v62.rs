@@ -187,7 +187,33 @@ async fn a_private_room_seats_the_joiners_node_by_the_in_room_owner_binding() {
             Some(v) => b.rooms.messages(v, b.pen.iss()).await.map(|ms| ms.iter().map(|m| (rooms::hex_of(&m.id), text(m))).collect::<Vec<_>>()),
             None => Ok(Vec::new()),
         };
-        panic!("step 4: B did not read both chat rows; B's view {v:?}; B's messages {ms:?}; B's notes {:?}", b.rooms.notes());
+        // Whose layer: what B holds, what B's store waits on, what A answers.
+        let widening = a
+            .rooms
+            .notes()
+            .into_iter()
+            .find_map(|n| n.strip_prefix("widening ").and_then(|r| r.split_whitespace().next()).map(str::to_owned));
+        let mut layer = Vec::new();
+        for (what, id) in [("early", Some(early.id)), ("late", Some(late.id)), ("widening", widening.as_deref().and_then(rooms::row_of_hex))] {
+            let Some(id) = id else { continue };
+            let held = b.engine.federation_directory().edition2_voices(&id).await.map(|v| v.len());
+            let lacks = ciris_persist::ask::admit::lacks(b.engine.federation_directory().as_ref(), &id).await;
+            let concluded = ciris_persist::ask::seats::row_concluded(b.engine.federation_directory().as_ref(), &id).await;
+            layer.push(format!(
+                "{what} {}: B holds {held:?} statement(s), B row_concluded {concluded:?}, B lacks {lacks:?}; A may_receive(B) {}",
+                rooms::hex_of(&id),
+                may_receive(&a, &id, &b.node_key).await
+            ));
+        }
+        let gv = ciris_persist::ask::seats::group_view(
+            b.engine.federation_directory().as_ref(),
+            &ciris_persist::ask::seats::group_id32(&room.group).unwrap(),
+        )
+        .await;
+        panic!(
+            "step 4: B did not read both chat rows; B's view {v:?}; B's messages {ms:?}; layers {layer:#?}; B's group_view {gv:?}; B's notes {:?}",
+            b.rooms.notes()
+        );
     }
     println!("step 4: B read the row written before it was seated and the one after");
 
@@ -235,9 +261,46 @@ async fn a_private_room_seats_the_joiners_node_by_the_in_room_owner_binding() {
     .await;
     if got.as_ref() != Some(&data) {
         last = Some(b.rooms.file_bytes(&b_view, &frow).await);
+        println!("WITNESS may_receive on B (file row, A's node): {}", may_receive(&b, &frow, &a.node_key).await);
+        let b_backend = b.engine.sqlite_backend().unwrap().clone();
+        println!(
+            "WITNESS on B: file_row_of {:?}; blob held {:?}",
+            ciris_persist::ask::blobs::file_row_of(b_backend.as_ref(), &frow).await,
+            ciris_persist::ask::blobs::has(b_backend.as_ref(), &[sha]).await
+        );
+        println!(
+            "WITNESS may_serve on B (file row, A's node): {:?}",
+            ciris_persist::ask::blobs::may_serve(b_backend.as_ref(), &a.node_key, &frow, &sha).await
+        );
+        {
+            use ciris_edge::store_port::StorePort as _;
+            let port = ciris_edge::store_port::persist::PersistStore::new(std::sync::Arc::clone(&b.engine));
+            println!(
+                "WITNESS edge port on B may_serve_blob(A's node): {:?}; blob_plan {:?}",
+                port.may_serve_blob(
+                    &ciris_edge::store_port::PeerRef::new(&a.node_key),
+                    &ciris_edge::store_port::RowId(frow.0),
+                    &ciris_edge::store_port::BlobId(sha)
+                )
+                .await,
+                port.blob_plan(&ciris_edge::store_port::RowId(frow.0)).await
+            );
+        }
+        let blobc = |n: &rooms_support::Node| -> Vec<(String, u64)> {
+            n.mesh.as_ref().unwrap().metrics_totals().into_iter().filter(|(k, _)| k.contains("blob")).collect()
+        };
+        println!("WITNESS blob counters A {:?}", blobc(&a));
+        println!("WITNESS blob counters B {:?}", blobc(&b));
+        println!("step 5: B's notes {:?}", b.rooms.notes().into_iter().filter(|n| n.starts_with("file ")).collect::<Vec<_>>());
     }
-    assert_eq!(got.as_ref(), Some(&data), "step 5: B could not pull and open the private file: {last:?}");
-    println!("step 5: B pulled the sealed blob and opened it under the room key ({} bytes)", data.len());
+    // Recorded, not fatal here: steps 6 and 7 still run; the test fails at the end.
+    let step5 = if got.as_ref() == Some(&data) {
+        println!("step 5: B pulled the sealed blob and opened it under the room key ({} bytes)", data.len());
+        None
+    } else {
+        println!("step 5: FAIL: B could not pull and open the private file: {last:?}");
+        Some(format!("step 5: B could not pull and open the private file: {last:?}"))
+    };
 
     // 6. The stranger: nothing.
     let c_held = {
@@ -333,4 +396,7 @@ async fn a_private_room_seats_the_joiners_node_by_the_in_room_owner_binding() {
         std::fs::remove_dir_all(&b.home),
         std::fs::remove_dir_all(&c.home),
     );
+    if let Some(f) = step5 {
+        panic!("{f}");
+    }
 }

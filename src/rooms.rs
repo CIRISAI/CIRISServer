@@ -2611,11 +2611,15 @@ impl RoomsHost {
             let Some(bk) = devices
                 .as_ref()
                 .ok()
-                .and_then(|ds| ds.iter().find(|d| d.live).and_then(|d| d.room_binding_xwing_pubkey.clone()))
+                .and_then(|ds| ds.iter().find(|d| d.live && d.room_binding_xwing_pubkey.is_some()))
+                .and_then(|d| d.room_binding_xwing_pubkey.clone())
             else {
                 self.note(format!(
                     "binding: no live device of {claimed} carries a binding key here yet ({:?}); challenge to {key} waits",
-                    devices.map(|d| d.len())
+                    devices.map(|ds| ds
+                        .iter()
+                        .map(|d| (d.key.clone(), d.live, d.occurrence_row.map(|r| row_hex(&r)), d.room_binding_xwing_pubkey.as_ref().map(Vec::len)))
+                        .collect::<Vec<_>>())
                 ));
                 continue;
             };
@@ -2961,7 +2965,15 @@ impl RoomsHost {
             // real store, so the read pulls), then read the store again.
             let (end, parked) = self.pull_blob(room, row).await;
             tracing::info!(row = %row_hex(row), end = ?end, parked = ?parked, "rooms: a file's blob pull");
-            waits_on = parked;
+            // A pull still parked when the read stops waiting is a wait: its
+            // cause when edge named one, else edge's no-holder wait (a repeat
+            // pull of a parked row joins it and is told nothing new).
+            waits_on = parked.or(end.is_none().then_some(ciris_edge::mesh::wire::blob::NO_CANDIDATE));
+            if end.is_none() {
+                self.note(format!("file {}: the pull did not end in {PULL_WAIT:?} (parked: {parked:?})", row_hex(row)));
+            } else {
+                self.note(format!("file {}: the pull ended {end:?}", row_hex(row)));
+            }
             held = blobs::get(backend.as_ref(), &sha)
                 .await
                 .map_err(|e| Refusal::new(503, "files.blob_plane_failed", e.to_string()))?;
