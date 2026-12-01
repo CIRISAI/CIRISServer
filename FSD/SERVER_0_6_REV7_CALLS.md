@@ -73,7 +73,7 @@ link into the call only when its peer is already on the roster).
 
 Routes and shapes are 0.5.255's. Changed or added:
 
-- Calls work in **private rooms only**: a public room answers 409 `call_room_has_no_key`.
+- A call in a PUBLIC room is refused, 409 `call_room_has_no_key` (a named limit: "a public room's live stream is not built"; NOT a private-only rule — CC 5.1 allows a public live stream).
 - Member ids: in a private room `member` / `person` are **voices** (room keys), as in the
   rev 6 room JSON. Events also carry `node` (the device). `by` in `call_ringing` /
   `call_notice` is `{member: voice, node, person: null}`.
