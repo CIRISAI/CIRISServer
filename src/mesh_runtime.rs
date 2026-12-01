@@ -112,6 +112,9 @@ pub struct MeshRuntime {
     key_id: String,
     destination: [u8; 16],
     book: Arc<crate::call_wire::CallBook>,
+    /// 0.6 rev 16: the shaping policy this mesh started under (`None`: no
+    /// first-run choice, no shaper).
+    shaping: Option<ciris_edge::mesh::shape::book::ShapingPolicy>,
 }
 
 static CURRENT: RwLock<Option<Arc<MeshRuntime>>> = RwLock::new(None);
@@ -475,6 +478,19 @@ impl MeshRuntime {
             }),
         };
         let want_anonymous = s.choices.is_some_and(|(c, _)| c.anonymous);
+        let applied_shaping = s
+            .choices
+            .map(|(c, class)| crate::setup_options::shaping_policy(&c, class, s.owned));
+        // 0.6 rev 16: the applied first-run choices, logged beside `announced`,
+        // so the next start's choices can be checked from the log.
+        let shaping_applied = match s.choices {
+            Some((c, class)) => format!("{:?} (class {class:?})", c.shaping),
+            None => "none (no first-run choice; no shaper)".to_owned(),
+        };
+        let relay_applied = match s.choices {
+            Some((c, _)) if !c.relay => "opted_out",
+            _ => "default",
+        };
         match Mesh::start(cfg).await {
             Ok(handle) => {
                 if want_anonymous {
@@ -492,6 +508,9 @@ impl MeshRuntime {
                     listen = ?s.listen,
                     bootstrap = s.bootstrap.len(),
                     announced = s.announced,
+                    shaping = %shaping_applied,
+                    relay = relay_applied,
+                    anonymous = want_anonymous,
                     "mesh started (edge 47)"
                 );
                 *handle_cell.write().await = Some(handle);
@@ -503,6 +522,7 @@ impl MeshRuntime {
                     key_id: s.key_id,
                     destination,
                     book,
+                    shaping: applied_shaping,
                 });
                 set_current(Some(Arc::clone(&rt)));
                 Ok(Some(rt))
@@ -513,6 +533,23 @@ impl MeshRuntime {
                 Ok(None)
             }
         }
+    }
+
+    /// The shaping policy this mesh started under (0.6 rev 16); `None`: no
+    /// first-run choice, no shaper.
+    pub fn shaping(&self) -> Option<&ciris_edge::mesh::shape::book::ShapingPolicy> {
+        self.shaping.as_ref()
+    }
+
+    /// Edge's file-size check under this mesh's shaping policy
+    /// (`ShapingPolicy::check_file_size`): a shaped_only node refuses a file
+    /// over 64 KiB with edge's `mesh_shape_file_too_large`; any other
+    /// position, or no policy, allows any size.
+    ///
+    /// # Errors
+    /// Edge's token.
+    pub fn check_file_size(&self, size_bytes: u64) -> Result<(), &'static str> {
+        self.shaping.as_ref().map_or(Ok(()), |p| p.check_file_size(size_bytes))
     }
 
     fn with_handle<T>(&self, f: impl FnOnce(&MeshHandle) -> T) -> Option<T> {

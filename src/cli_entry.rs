@@ -24,7 +24,8 @@ key label (default: the key the home already holds).";
 
 /// What `ciris-server claim --help` prints.
 pub const CLAIM_USAGE: &str = "\
-usage: ciris-server claim --node-code <CIRIS-V1-...> --claim-pin <pin> --target-url <http://host:port>
+usage: ciris-server claim --node-code <CIRIS-V1-...> (--claim-pin-file <path>|- | --claim-pin <pin>)
+                          --target-url <http://host:port>
                           [--home <owner home>] [--key-id <name>]
                           [--backend software|platform-sealed|pkcs11] [--piv-slot 9c] [--pkcs11-module <path>]
                           [--cohort-scope self] [--owner-username <name>] [--owner-password <password>]
@@ -35,6 +36,15 @@ on a command line). --node-code and the target's read-API URL come from the
 node's GET /v1/setup/status; the PIN is in the file it names (claim_pin_file,
 0600 in the node's home). The owner binding is drafted and signed here and
 posted to the target's POST /v1/setup/root.";
+
+/// What `ciris-server login --help` prints.
+pub const LOGIN_USAGE: &str = "\
+usage: ciris-server login --target-url <http://host:port> [--home <owner home>] [--key-id <name>]
+                          [--backend software|platform-sealed|pkcs11] [--piv-slot 9c] [--pkcs11-module <path>]
+
+The owner's key (the identity this home holds) signs the node's challenge
+(POST /v1/auth/owner/challenge, then POST /v1/auth/owner/login). Prints the
+session JSON (access_token, expires_in, role). Only the node's owner is let in.";
 
 /// `--help` / `-h` as the only argument.
 #[must_use]
@@ -129,6 +139,9 @@ pub async fn run_cli(argv: Vec<String>, worker_threads: usize) -> Result<()> {
         // works against a remote node's public read-API). The "local client" that
         // claims a node with just its NodeCode + PIN.
         Some("claim") => run_claim(args).await,
+        // 0.6 rev 16: `ciris-server login --home <owner home> --target-url <url>`
+        // — the owner's key signs the node's challenge; prints the session.
+        Some("login") => run_login(args).await,
         // `ciris-server config set <key> <json-value> [--home <path>] [--key-id <alias>]
         //  [--reason <text>]` / `ciris-server config get <key> [--home <path>]
         //  [--key-id <alias>]` — read/write the node's signed `config:*` CEG objects
@@ -457,6 +470,19 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--pkcs11-module" => pkcs11_module = Some(need(&mut args, "--pkcs11-module")?),
             "--node-code" => node_code = Some(need(&mut args, "--node-code")?),
             "--claim-pin" => claim_pin = Some(need(&mut args, "--claim-pin")?),
+            // 0.6 rev 16: the PIN from a file, or `-` for stdin, so it stays
+            // out of argv.
+            "--claim-pin-file" => {
+                let f = need(&mut args, "--claim-pin-file")?;
+                let raw = if f == "-" {
+                    let mut s = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+                    s
+                } else {
+                    std::fs::read_to_string(&f).map_err(|e| anyhow::anyhow!("--claim-pin-file {f}: {e}"))?
+                };
+                claim_pin = Some(raw.trim().to_owned());
+            }
             "--cohort-scope" => cohort_scope = need(&mut args, "--cohort-scope")?,
             "--target-url" => target_url = Some(need(&mut args, "--target-url")?),
             "--owner-password" => owner_password = Some(need(&mut args, "--owner-password")?),
@@ -550,5 +576,63 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
     .await?;
     println!("✅ claim accepted by {target_url}");
     println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
+/// `ciris-server login` (0.6 rev 16): see [`LOGIN_USAGE`].
+async fn run_login(mut args: impl Iterator<Item = String>) -> Result<()> {
+    use crate::identity::{Pkcs11Options, UserIdentityBackend};
+    let mut backend_name = "platform-sealed".to_string();
+    let mut home: Option<String> = None;
+    let mut key_id: Option<String> = None;
+    let mut piv_slot = crate::identity::DEFAULT_PIV_SLOT.to_string();
+    let mut pkcs11_module: Option<String> = None;
+    let mut target_url: Option<String> = None;
+    while let Some(arg) = args.next() {
+        let mut need = |f: &str| args.next().ok_or_else(|| anyhow::anyhow!("{f} needs a value"));
+        match arg.as_str() {
+            "--home" => home = Some(need("--home")?),
+            "--key-id" => key_id = Some(need("--key-id")?),
+            "--backend" => backend_name = need("--backend")?,
+            "--piv-slot" => piv_slot = need("--piv-slot")?,
+            "--pkcs11-module" => pkcs11_module = Some(need("--pkcs11-module")?),
+            "--target-url" => target_url = Some(need("--target-url")?),
+            "--help" | "-h" => {
+                println!("{LOGIN_USAGE}");
+                return Ok(());
+            }
+            other => return Err(anyhow::anyhow!("unknown login arg: {other} (see `ciris-server login --help`)")),
+        }
+    }
+    let backend = match backend_name.as_str() {
+        "software" => UserIdentityBackend::Software,
+        "platform-sealed" | "platform_sealed" | "tpm" => UserIdentityBackend::PlatformSealed,
+        "pkcs11" | "yubikey" => {
+            let mut opts = Pkcs11Options {
+                piv_slot,
+                ..Pkcs11Options::default()
+            };
+            if let Some(m) = pkcs11_module {
+                opts.module_path = m.into();
+            }
+            UserIdentityBackend::Pkcs11(opts)
+        }
+        other => return Err(anyhow::anyhow!("unknown --backend {other:?} — use tpm | yubikey | software")),
+    };
+    let target_url = target_url.ok_or_else(|| anyhow::anyhow!("--target-url required (the node's read-API URL)"))?;
+    let home = std::path::PathBuf::from(home.unwrap_or_else(|| crate::config::DEFAULT_CIRIS_HOME.to_string()));
+    let key_id = key_id.unwrap_or_else(|| crate::home_key_id(&home));
+    let cfg = crate::ServerConfig::from_home(home, key_id)?;
+    let seed_dir = crate::user_seed_dir(&cfg);
+    let alias = crate::active_user_alias(&seed_dir, &format!("{}-user", cfg.keystore_alias));
+    let signer = crate::identity::hardware_user_local_signer(backend, &alias, seed_dir).await?;
+    // The owner's identity-ref (RFC 9679 thumbprint of the composite key),
+    // derived from the key, never taken from a label.
+    let (_, owner) = ciris_persist::federation::edition2::produce::signer_identity(&signer)
+        .await
+        .map_err(|e| anyhow::anyhow!("the owner key's identity: {e}"))?;
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build()?;
+    let body = crate::auth::owner_login::login_remote(&http, &target_url, &signer, &owner).await?;
+    println!("{}", serde_json::to_string_pretty(&body)?);
     Ok(())
 }

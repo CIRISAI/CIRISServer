@@ -560,55 +560,16 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     )
     .await;
 
-    // Consent is by humans: any live grant a machine key authored (the engine key
-    // before 0.5.203, the node key 0.5.203–0.5.209, or a provisional pre-claim
-    // grant) is re-signed by the owner when the owner's pen is on disk. Unowned
-    // nodes and bare harnesses are a no-op here (history: CIRISServer#599).
-    match if crate::peer::owner_authored_consent_enabled() {
-        crate::node_key::migrate_consent_to_owner(&engine).await
-    } else {
-        Ok(Vec::new())
-    } {
-        Ok(moved) if !moved.is_empty() => {
-            tracing::info!(peers = ?moved, "boot: machine-authored consent re-signed by the owner")
-        }
-        Ok(_) => {}
-        Err(e) => tracing::warn!(
-            error = %e,
-            "boot: consent re-sign as owner failed — machine-authored grants stay as \
-             legacy grantors until the owner's pen is reachable"
-        ),
-    }
-    // Split home: anchor the agent to its human before consent is re-signed —
-    // the human's grant names the agent, and the fold finds it only through
-    // this anchor (tracked: CIRISServer#601 items 7–8). No-op elsewhere.
-    // The owner's registration record must bind its subject or no verify
-    // v15.2.0 peer admits it — and it rides the first identity round to every
-    // node this owner stewards (history: CIRISServer#606). Healed here, from the
-    // owner's own pen, before anything below replicates it.
-    // Every outcome is named. The `Ok(_) => {}` arm this replaces swallowed an
-    // `Absent` on the production canonical for a whole boot with the owner's pen
-    // on disk (history: CIRISServer#606, 2026-09-24): no line, row unchanged.
-    match crate::node_key::heal_owner_key_record(&engine).await {
-        Ok(Some(crate::auth::ownership::OwnerKeyRecordState::Rebound)) => {
-            tracing::info!("boot: the owner's registration record was rebound (history: #606)")
-        }
-        Ok(Some(crate::auth::ownership::OwnerKeyRecordState::Unbound { refusal })) => {
-            tracing::warn!(%refusal, "boot: the owner's registration record is UNBOUND and could not be rebound (history: #606)")
-        }
-        Ok(Some(crate::auth::ownership::OwnerKeyRecordState::Bound)) => {
-            tracing::info!(
-                "boot: the owner's registration record already binds its subject (history: #606)"
-            )
-        }
-        Ok(Some(crate::auth::ownership::OwnerKeyRecordState::Absent)) => {
-            tracing::warn!("boot: the owner resolved but this node holds no registration record for them — nothing to heal (history: #606)")
-        }
-        Ok(None) => {
-            tracing::info!("boot: no owner pen on this node (unowned, or no user seed registered) — owner record heal skipped (history: #606)")
-        }
-        Err(e) => tracing::warn!(error = %e, "boot: owner key record heal failed (non-fatal)"),
-    }
+    // 0.6 rev 16: the 0.5 owner one-shots are not run at boot. Each began with
+    // `admission::owner_of` (Unsupported on persist 62) and, past it, reached a
+    // rev1 `todo!` inside this serve: `migrate_consent_to_owner` (0.5 consent
+    // grants; `peer::emit_grant_row`/`emit_grant_supersedes` are stubs),
+    // `heal_owner_key_record` (the 0.5 registration-record rebind of #606; a
+    // persist 62 `key:record` is self-signed and binds its subject by
+    // construction), `anchor_agent_to_owner` (the split home, not ported) and
+    // `accept_roots_as_owner` (the 0.5 `delegates_to(owner → root)`; persist 62
+    // roots through the genesis bundle). Obsolete on 62; a claimed node's
+    // restart reaches none of them (`tests/claimed_node_restarts.rs`).
     // CIRISServer#788 — a seated canonical must be announced by its owner, or no
     // fresh node can reach its KEX keys and signed route (CIRISEdge#682).
     match crate::node_key::ensure_seated_canonical_announced(&engine).await {
@@ -632,32 +593,6 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
             "boot: seated canonical announce check could not complete (tracked: CIRISServer#788)"
         ),
     }
-    match crate::node_key::anchor_agent_to_owner(&engine).await {
-        Ok(Some(pair)) => {
-            tracing::info!(bilateral_pair_id = %pair, "boot: agent anchored to owner")
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!(error = %e, "boot: agent login ceremony failed (non-fatal)"),
-    }
-    // Consent is by humans: any live grant a machine key authored (the engine key
-    // before 0.5.203, the node key 0.5.203–0.5.209, or a provisional pre-claim
-    // grant) is re-signed by the owner when the owner's pen is on disk. Unowned
-    // nodes and bare harnesses are a no-op here (history: CIRISServer#599).
-    match if crate::peer::owner_authored_consent_enabled() {
-        crate::node_key::migrate_consent_to_owner(&engine).await
-    } else {
-        Ok(Vec::new())
-    } {
-        Ok(moved) if !moved.is_empty() => {
-            tracing::info!(peers = ?moved, "boot: machine-authored consent re-signed by the owner")
-        }
-        Ok(_) => {}
-        Err(e) => tracing::warn!(
-            error = %e,
-            "boot: consent re-sign as owner failed — machine-authored grants stay as \
-             legacy grantors until the owner's pen is reachable"
-        ),
-    }
     // STAGE 1 (FSD/GENESIS_TO_SCORE.md) — install the baked trust root and accept
     // it. Two acts on purpose: installing records makes the root KNOWN; accepting
     // it is this node's own signed `trust:accepts` edge, and the one row an
@@ -671,37 +606,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     if let Err(e) = crate::mesh_genesis::install_baked_trust_root(&engine).await {
         tracing::debug!(error = %e, "baked trust root did not install");
     }
-    // THE OWNER ACCEPTS THE ROOT (CIRISServer#632 step 2; CIRISEdge#659 walk).
-    // Trust lives on the owner: edge's `Rooted(P)` at node N is
-    // `∃R ∈ roots_of(owner_of(N)) ∩ roots_of(owner_of(P))`, and `roots_of(k)`
-    // is the live `delegates_to(k → R, infra:*)` at federation — keyed on the
-    // OWNER. The node→R edge above is bootstrap default trust; the owner's own
-    // signed acceptance is what makes this node placeable in the mesh. Written
-    // wherever the owner's pen exists: here at boot (the already-claimed
-    // fleet, and the production canonical on its one boot with the pen), at
-    // claim, and at import. Idempotent; every outcome named.
-    match crate::node_key::accept_roots_as_owner(&engine).await {
-        Ok(Some(newly)) if !newly.is_empty() => tracing::info!(
-            roots = ?newly,
-            "boot: the OWNER accepted this node's trust root(s) — delegates_to(owner → root, \
-             infra:*) at federation; peers sharing a valid root now read this node Rooted"
-        ),
-        Ok(Some(_)) => tracing::info!(
-            "boot: the owner's acceptance of every trust root this node accepted is already on \
-             record (nothing written)"
-        ),
-        Ok(None) => tracing::info!(
-            "boot: no owner pen on this node (unowned, or claimed remotely) — the owner's root \
-             acceptance is FILED AS AN OWNER REQUEST on an owned node (GET \
-             /v1/self/owner-requests, signed on the owner's own device); until it is applied \
-             this node is not Rooted by any peer (CIRISEdge#659)"
-        ),
-        Err(e) => tracing::warn!(
-            error = %e,
-            "boot: the owner's root acceptance FAILED (non-fatal) — this node stays un-Rooted \
-             by every peer until it is written"
-        ),
-    }
+    // 0.6 rev 16: the owner's root acceptance is not written here (see above).
     // WHAT STATE IS THIS NODE ACTUALLY IN? Ask persist, do not infer it from
     // whether the install returned Err (history: CIRISServer#400, persist v31.0.0).
     //
@@ -1076,6 +981,8 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         rooms_host,
     );
     let read = {
+        // 0.6 rev 16: sessions survive a restart (sealed session store).
+        crate::auth::session::load_persistent_sessions(&engine, &cfg.data_dir).await;
         let router: axum::Router = {
                 // 0.6 rev1: persist v62 has no `HybridPolicy`; the routers keep the
                 // placeholder until their auth is ported.
@@ -1291,6 +1198,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     )
                     // sessions/tokens: login / logout / me / refresh / owner-hint
                     .merge(crate::auth::session::router(Arc::clone(&engine)))
+                    .merge(crate::auth::owner_login::router(Arc::clone(&engine)))
                     // OAuth front-door + native google/apple. The callback base
                     // is the boot-resolved config:* auth.oauth_callback_base_url
                     // (Server 0.5). Its default is EMPTY, and the router treats

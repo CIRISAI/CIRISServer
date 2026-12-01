@@ -1336,50 +1336,11 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
             //
             // Spawned and never awaited: fire-and-forget per edge's contract, and
             // the claim response must not wait on a peer being reachable.
-            // THE ACTOR BECOMES ITS HUMAN'S OCCURRENCE AT CLAIM (CIRISServer#632).
-            // The claim-remote arms anchor the agent; this 1-phase first-run claim
-            // did not, and it is the path a fresh install takes. Without the anchor
-            // `steward_bindings_of(actor)` is empty, the human's covering consent
-            // skips the actor, and persist's promotion sweep (which reads the
-            // ENGINE key) finds no grant — measured on the production-shaped
-            // ladder as `offerable=0` on persist v48.0.0. Idempotent; `Ok(None)`
-            // on an unsplit home or when the owner's pen is not on this host.
-            match crate::node_key::anchor_agent_to_owner(&st.engine).await {
-                Ok(Some(pair)) => tracing::info!(
-                    pair_id = %pair,
-                    "first-run claim: agent anchored to owner (the actor is an occurrence of its human)"
-                ),
-                Ok(None) => tracing::info!(
-                    "first-run claim: no agent to anchor (not a split home, already anchored, or no owner pen on this host)"
-                ),
-                Err(e) => tracing::warn!(
-                    error = %format!("{e:#}"),
-                    "first-run claim: anchoring the agent to its owner FAILED (non-fatal) — the covering consent door retries"
-                ),
-            }
-            // THE OWNER ACCEPTS THE ROOT AT CLAIM (CIRISServer#632 step 2). A
-            // peer's Rooted walk reads the OWNER's trust:accepts edge
-            // (CIRISEdge#659), which this path left to the next boot — so a
-            // freshly claimed node was Rooted by nobody until it restarted
-            // (measured on the final-genesis dry run, native harness). The
-            // claim-remote arms already accept here; same call as boot.
-            match crate::node_key::accept_roots_as_owner(&st.engine).await {
-                Ok(Some(newly)) if !newly.is_empty() => {
-                    tracing::info!(roots = ?newly, "first-run claim: the OWNER accepted the root(s)");
-                    crate::compose::kick_replication("owner accepted the root at claim");
-                }
-                Ok(Some(_)) => {
-                    tracing::info!("first-run claim: the owner's root acceptance already on record")
-                }
-                Ok(None) => tracing::info!(
-                    "first-run claim: no owner pen on this host — the owner's root acceptance is \
-                     written where the pen is"
-                ),
-                Err(e) => tracing::warn!(
-                    error = %format!("{e:#}"),
-                    "first-run claim: the owner's root acceptance FAILED (non-fatal) — retried at boot"
-                ),
-            }
+            // 0.6 rev 16: the 0.5 claim-time one-shots (`anchor_agent_to_owner`,
+            // `accept_roots_as_owner`) are not run: both start at
+            // `admission::owner_of` (Unsupported on persist 62) and are 0.5
+            // planes (the split home; `delegates_to(owner → root)`). See
+            // compose.rs.
             // SETUP COMPLETE (0.6): a home that held a 0.5 mesh keeps its
             // archive 30 days from now, then the sweep deletes it.
             if let Some(home) = st.claim_pin_file.as_ref().and_then(|p| p.parent()) {

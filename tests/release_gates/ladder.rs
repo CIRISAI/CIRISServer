@@ -296,16 +296,10 @@ pub const IDENTITY_DERIVED: Invariant = Invariant {
                      carried identities minted by two different derivations and nothing in either \
                      type system said which namespace a value belonged to.",
     proofs: &[
-        Proof {
-            file: "tests/self_identity_fold.rs",
-            tests: &[
-                "the_label_and_the_engine_signer_are_different_facts",
-                "resolve_is_the_engine_and_only_the_engine",
-                "admin_ops_refuses_when_only_the_label_is_owner_bound",
-                "admin_ops_refuses_loudly_when_it_cannot_resolve_itself",
-                "federation_peers_does_not_render_an_unresolvable_self_as_zero_peers",
-            ],
-        },
+        // 0.6 rev 16: `tests/self_identity_fold.rs` was this rung's other proof;
+        // it does not build on 0.6 (it imports `admin_ops`, `memory_api` and
+        // `mesh_config_surface`, deleted in rev1), so it proves nothing and is
+        // not named here.
         // 0.6 rev 16: `tests/federation_key_id.rs` was deleted with the 0.5
         // key plane; on persist 62 a key id is the RFC 9679 thumbprint.
         Proof {

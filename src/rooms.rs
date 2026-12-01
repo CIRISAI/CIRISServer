@@ -3665,6 +3665,7 @@ impl RoomsHost {
         if data.len() > MAX_INLINE_BLOB_BYTES {
             return Err(chunked_not_served(data.len()));
         }
+        shaped_link_allows(self.mesh.as_deref(), data.len() as u64)?;
         let (w, voice) = self.writer_in(room, person).await?;
         // The blob: the bytes (public), or the bytes sealed under the
         // writer's own current key (private).
@@ -3754,6 +3755,19 @@ impl RoomsHost {
             FileAddress::Digest(d) => d,
             FileAddress::Stream(_) => return Err(chunked_not_served(usize::try_from(f.size).unwrap_or(usize::MAX))),
         };
+        // 0.6 rev 16: a shaped_only node carries no file over the shaped-link
+        // ceiling; refused before any pull (a held copy is still read: the
+        // check is on the link, so it applies to what would be pulled).
+        let held_here = {
+            let backend = self.engine.sqlite_backend();
+            match backend {
+                Some(b) => blobs::get(b.as_ref(), &sha).await.ok().flatten().is_some(),
+                None => false,
+            }
+        };
+        if !held_here {
+            shaped_link_allows(self.mesh.as_deref(), f.size)?;
+        }
         let backend = self
             .engine
             .sqlite_backend()
@@ -4165,4 +4179,22 @@ impl KeysGuard {
             .map(|r| r.store())
             .expect("checked at KeysGuard construction")
     }
+}
+
+/// 0.6 rev 16: refuse a file edge's shaping policy refuses on this node
+/// (`MeshRuntime::check_file_size`: shaped_only carries files up to 64 KiB),
+/// before any upload or pull, by edge's own token (`mesh_shape_file_too_large`)
+/// and text, passed through flat.
+fn shaped_link_allows(mesh: Option<&crate::mesh_runtime::MeshRuntime>, size: u64) -> Result<(), Refusal> {
+    mesh.map_or(Ok(()), |m| m.check_file_size(size)).map_err(|token| {
+        Refusal::new(
+            413,
+            token,
+            format!(
+                "{} ({size} bytes; this node runs shaped only, files up to {} bytes travel).",
+                ciris_edge::mesh::shape::book::FILE_TOO_LARGE_TEXT,
+                ciris_edge::mesh::shape::MAX_SHAPED_FILE_BYTES
+            ),
+        )
+    })
 }

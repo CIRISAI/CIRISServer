@@ -114,6 +114,19 @@ pub async fn node_with(
     mesh: Option<(SocketAddr, Vec<SocketAddr>)>,
     call_ports: Option<ciris_server::call_wire::CallPorts>,
 ) -> Node {
+    node_full(name, seed, mesh, call_ports, None).await
+}
+
+/// [`node_with`], with the first-run choices the mesh starts under (0.6 rev 16:
+/// the shaped file leg).
+#[allow(dead_code)]
+pub async fn node_full(
+    name: &'static str,
+    seed: u8,
+    mesh: Option<(SocketAddr, Vec<SocketAddr>)>,
+    call_ports: Option<ciris_server::call_wire::CallPorts>,
+    choices: Option<(ciris_server::setup_options::SetupChoices, ciris_server::setup_options::NodeClass)>,
+) -> Node {
     let home = temp_home(name);
     std::env::set_var("CIRIS_HOME", &home);
     let seed_dir = home.join("user_seeds");
@@ -253,7 +266,7 @@ pub async fn node_with(
                 owned: true,
                 mail_host: Some(Arc::clone(&inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
                 call_ports: call_ports.clone(),
-                choices: None,
+                choices,
             };
             Some(
                 ciris_server::mesh_runtime::MeshRuntime::start(Arc::clone(&engine), start)

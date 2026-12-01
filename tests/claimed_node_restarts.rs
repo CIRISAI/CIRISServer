@@ -1,0 +1,218 @@
+//! 0.6 rev 16 — **a claimed node restarts without reaching a stub.**
+//!
+//! The `ciris-server` binary boots a fresh home; the owner key is minted in
+//! the node's home (`identity create --backend software`) and the node is claimed the way a
+//! script claims it (`claim --node-code --claim-pin-file --target-url`); the
+//! node is stopped with SIGTERM and started again on the same home. Then:
+//! - the restarted node serves `/health`;
+//! - the claim's session still answers `GET /v1/auth/me` (sessions are kept in
+//!   the node's sealed store, with their expiry);
+//! - `ciris-server login` (the owner's key signs the node's challenge) gives a
+//!   fresh session, and the rooms routes answer with it: list communities,
+//!   found a public room, post and list a message;
+//! - another person's key is refused (`auth.owner_login.not_the_owner`);
+//! - after `POST /v1/auth/logout` and a third start, the logged-out session is
+//!   still refused (the logout is kept too).
+//! No boot may log a panic.
+//!
+//! `cargo test --test claimed_node_restarts -- --nocapture`
+
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_ciris-server");
+
+fn free_port_pair() -> u16 {
+    for _ in 0..200 {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let p = l.local_addr().unwrap().port();
+        drop(l);
+        if (20000..60000).contains(&p)
+            && TcpListener::bind(("127.0.0.1", p)).is_ok()
+            && TcpListener::bind(("127.0.0.1", p + 1)).is_ok()
+        {
+            return p;
+        }
+    }
+    panic!("no free port pair");
+}
+
+fn start(home: &Path, port: u16, log: &str) -> Child {
+    let f = std::fs::File::create(home.parent().unwrap().join(log)).unwrap();
+    Command::new(BIN)
+        .arg("--home")
+        .arg(home)
+        .arg("--listen")
+        .arg(format!("127.0.0.1:{port}"))
+        .arg("--bootstrap")
+        .arg("none")
+        .stdout(f.try_clone().unwrap())
+        .stderr(f)
+        .spawn()
+        .expect("spawn the node")
+}
+
+async fn wait_health(http: &reqwest::Client, base: &str, node: &mut Child) {
+    let t0 = Instant::now();
+    loop {
+        if let Some(st) = node.try_wait().unwrap() {
+            panic!("the node exited before serving: {st}");
+        }
+        if let Ok(r) = http.get(format!("{base}/health")).send().await {
+            if r.status().is_success() {
+                return;
+            }
+        }
+        assert!(t0.elapsed() < Duration::from_secs(180), "the node never answered /health");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+fn stop(node: &mut Child) {
+    let _ = Command::new("kill").arg("-TERM").arg(node.id().to_string()).status();
+    let t0 = Instant::now();
+    while node.try_wait().unwrap().is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(60), "the node did not stop on SIGTERM");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn panics_in(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("panicked") || l.contains("PANIC"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claimed_node_restarts_and_serves_health_and_rooms() {
+    let root = std::env::temp_dir().join(format!("ciris-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    // The owner's key is minted in the NODE's home, so the node holds the
+    // owner's pen (a desktop or home node); a room row is signed by the person,
+    // so a node without the pen refuses to found one
+    // (`community.author_signer_unavailable`). The non-owner key is elsewhere.
+    let node_home = root.join("node");
+    let owner_home = node_home.clone();
+    std::fs::create_dir_all(&node_home).unwrap();
+    std::fs::create_dir_all(&owner_home).unwrap();
+    let port = free_port_pair();
+    let base = format!("http://127.0.0.1:{}", port + 1);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+
+    // 1. Boot and claim.
+    let mut node = start(&node_home, port, "boot1.log");
+    wait_health(&http, &base, &mut node).await;
+    let code = http.get(format!("{base}/v1/federation/node-code")).send().await.unwrap();
+    let code: serde_json::Value = code.json().await.unwrap();
+    let code = code["code"].as_str().expect("node code").to_owned();
+    let status: serde_json::Value = http.get(format!("{base}/v1/setup/status")).send().await.unwrap().json().await.unwrap();
+    let pin_file = status["data"]["claim_pin_file"].as_str().expect("claim_pin_file").to_owned();
+    let out = Command::new(BIN)
+        .args(["identity", "create", "--backend", "software", "--home"])
+        .arg(&owner_home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "identity create: {}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(BIN)
+        .args(["claim", "--backend", "software", "--home"])
+        .arg(&owner_home)
+        .args(["--node-code", &code, "--claim-pin-file", &pin_file, "--target-url", &base])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success() && stdout.contains("claim accepted"), "claim: {stdout} {}", String::from_utf8_lossy(&out.stderr));
+    let claimed: serde_json::Value = serde_json::from_str(&stdout[stdout.find('{').expect("claim JSON")..]).expect("claim JSON");
+    let claim_token = claimed["access_token"].as_str().expect("the claim's session").to_owned();
+    let st: serde_json::Value = http.get(format!("{base}/v1/setup/status")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(st["data"]["setup_required"], serde_json::json!(false), "{st}");
+
+    // 2. Stop, and start again on the same home.
+    stop(&mut node);
+    let mut node = start(&node_home, port, "boot2.log");
+    wait_health(&http, &base, &mut node).await;
+    println!("restarted claimed node serves /health");
+
+    // 3. The claim's session survived; the owner logs in with their key.
+    let me = http.get(format!("{base}/v1/auth/me")).bearer_auth(&claim_token).send().await.unwrap();
+    println!("claim session after restart: GET /v1/auth/me -> {}", me.status());
+    assert_eq!(me.status().as_u16(), 200, "the claim's session survives a restart");
+    let out = Command::new(BIN)
+        .args(["login", "--backend", "software", "--home"])
+        .arg(&owner_home)
+        .args(["--target-url", &base])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "login: {stdout} {}", String::from_utf8_lossy(&out.stderr));
+    let login: serde_json::Value = serde_json::from_str(&stdout[stdout.find('{').expect("login JSON")..]).expect("login JSON");
+    println!("ciris-server login -> role {}", login["role"]);
+    let token = login["access_token"].as_str().expect("access_token").to_owned();
+    // Another person's key is refused.
+    let other = root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let out = Command::new(BIN).args(["identity", "create", "--backend", "software", "--home"]).arg(&other).output().unwrap();
+    assert!(out.status.success());
+    let out = Command::new(BIN)
+        .args(["login", "--backend", "software", "--home"])
+        .arg(&other)
+        .args(["--target-url", &base])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(!out.status.success() && err.contains("auth.owner_login.not_the_owner"), "a non-owner key: {err}");
+    println!("a non-owner key: refused (auth.owner_login.not_the_owner)");
+    let get = |p: &str| http.get(format!("{base}{p}")).bearer_auth(&token).send();
+    let r = get("/v1/communities").await.unwrap();
+    println!("GET /v1/communities -> {}", r.status());
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap_or_default());
+    let r = http
+        .post(format!("{base}/v1/communities"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({"name": "after restart", "private": false}))
+        .send()
+        .await
+        .unwrap();
+    let rs = r.status().as_u16();
+    let room: serde_json::Value = r.json().await.unwrap_or_default();
+    println!("POST /v1/communities -> {rs}");
+    assert_eq!(rs, 201, "found a room: {room}");
+    let id = room["community_id"].as_str().expect("community_id").to_owned();
+    let r = http
+        .post(format!("{base}/v1/chat/{id}/messages"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({"body": "hello after a restart"}))
+        .send()
+        .await
+        .unwrap();
+    println!("POST messages -> {}", r.status());
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap_or_default());
+    let r = get(&format!("/v1/chat/{id}/messages")).await.unwrap();
+    println!("GET messages -> {}", r.status());
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap_or_default());
+
+    let alive = node.try_wait().unwrap().is_none();
+    assert!(alive, "the restarted node died");
+
+    // 4. A logout is kept across a restart too.
+    let r = http.post(format!("{base}/v1/auth/logout")).bearer_auth(&claim_token).send().await.unwrap();
+    println!("logout -> {}", r.status());
+    assert!(r.status().is_success(), "logout: {}", r.status());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop(&mut node);
+    let mut node = start(&node_home, port, "boot3.log");
+    wait_health(&http, &base, &mut node).await;
+    let me = http.get(format!("{base}/v1/auth/me")).bearer_auth(&claim_token).send().await.unwrap();
+    println!("logged-out session after a restart -> {}", me.status());
+    assert_eq!(me.status().as_u16(), 401, "a logged-out session stays ended across a restart");
+    let me = http.get(format!("{base}/v1/auth/me")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(me.status().as_u16(), 200, "the login's session survives the third start");
+    stop(&mut node);
+    let p: Vec<String> = ["boot1.log", "boot2.log", "boot3.log"].iter().flat_map(|l| panics_in(&root.join(l))).collect();
+    assert!(p.is_empty(), "panics logged: {p:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}

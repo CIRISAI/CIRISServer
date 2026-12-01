@@ -171,7 +171,7 @@ impl SessionGrant {
     /// keeps them explicit instead of picking a winner here.
     pub(crate) fn issue_with_ttl(wa_id: &str, role: &UserRole, expires_in: u64) -> Self {
         Self {
-            access_token: issue_session_token(wa_id),
+            access_token: issue_session_token_ttl(wa_id, expires_in),
             token_type: "Bearer",
             expires_in,
             role: role.as_str().to_string(),
@@ -243,10 +243,22 @@ fn session_mac(wa_id: &str, nonce: &str) -> String {
 /// constant time — self-verifying, so it needs no store and cannot be replayed
 /// against a different `wa_id`.
 pub(crate) fn issue_session_token(wa_id: &str) -> String {
+    issue_session_token_ttl(wa_id, SESSION_TTL_SECS)
+}
+
+/// [`issue_session_token`] with an explicit lifetime. 0.6 rev 16: the nonce
+/// carries its expiry, `<unix_secs>~<rand>`, under the MAC, so a token's
+/// lifetime survives a restart (the secret is kept in the node's sealed
+/// store, [`load_persistent_sessions`]) and is enforced, not advisory.
+pub(crate) fn issue_session_token_ttl(wa_id: &str, ttl_secs: u64) -> String {
     use base64::Engine as _;
     let mut raw = [0u8; 24];
     ciris_crypto::random::fill(&mut raw).expect("CSPRNG for session token");
-    let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+    let exp = now_unix().saturating_add(ttl_secs);
+    let nonce = format!(
+        "{exp}~{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    );
     let mac = session_mac(wa_id, &nonce);
     format!("sess:{wa_id}:{nonce}.{mac}")
 }
@@ -255,6 +267,13 @@ pub(crate) fn issue_session_token(wa_id: &str) -> String {
 #[doc(hidden)]
 pub fn test_support_issue_session_token(wa_id: &str) -> String {
     issue_session_token(wa_id)
+}
+
+/// Test seam (0.6 rev 16): a token with an explicit lifetime, for the expiry
+/// test (`tests/owner_login_v62.rs`).
+#[doc(hidden)]
+pub fn test_support_issue_session_token_ttl(wa_id: &str, ttl_secs: u64) -> String {
+    issue_session_token_ttl(wa_id, ttl_secs)
 }
 
 /// Verify a session token's MAC. `false` for anything not minted by this process
@@ -333,7 +352,121 @@ fn session_is_revoked(token: &str) -> bool {
 /// process AND not ended by logout. This is the ONE choke point — `wa_id_from_
 /// token` sits behind it, so no handler can act on a revoked session's identity.
 fn session_token_is_authentic(token: &str) -> bool {
-    session_mac_verifies(token) && !session_is_revoked(token)
+    session_mac_verifies(token) && !session_expired(token) && !session_is_revoked(token)
+}
+
+/// The expiry a token's nonce carries (`<unix_secs>~<rand>`), or `None` for a
+/// nonce with none (minted before 0.6 rev 16: refused).
+fn session_expiry(token: &str) -> Option<u64> {
+    session_nonce(token)?.split_once('~')?.0.parse().ok()
+}
+
+/// Has this token's lifetime passed (or does it carry none)?
+fn session_expired(token: &str) -> bool {
+    session_expiry(token).is_none_or(|exp| exp <= now_unix())
+}
+
+// ─── 0.6 rev 16: sessions survive a restart ─────────────────────────────────
+//
+// The HMAC secret and the logout set were process memory, so every session
+// died with the process and a claimed owner had no way back in without a
+// password. Both are now kept in a sealed store the engine opens under its one
+// key root (`Engine::open_mls_state`, the same sealing the rooms' state uses),
+// at `<data_dir>/session_state.kv`. Tokens carry their expiry (see
+// `issue_session_token_ttl`), so a kept token lives exactly as long as it was
+// issued for, across restarts, and no longer.
+
+const SESSION_KV_NS: &str = "server_sessions";
+const SESSION_KV_SECRET: &[u8] = b"secret";
+const SESSION_KV_REVOKED: &[u8] = b"revoked:";
+
+static SESSION_KV: std::sync::OnceLock<Arc<ciris_persist::encrypted_kv::XChaChaKvStore>> =
+    std::sync::OnceLock::new();
+
+/// Open the sealed session store, adopt its secret (or keep this process's
+/// fresh one there), and reload the live logout set. Called once at boot
+/// before any route is served; a failure leaves sessions process-local, as
+/// before, and says so.
+pub async fn load_persistent_sessions(engine: &Engine, data_dir: &std::path::Path) {
+    use ciris_persist::encrypted_kv::EncryptedKVStore as _;
+    if SESSION_KV.get().is_some() {
+        return;
+    }
+    let kv = match engine.open_mls_state(data_dir.join("session_state.kv")).await {
+        Ok((kv, _custody)) => Arc::new(kv),
+        Err(e) => {
+            tracing::warn!(error = %e, "sessions: the sealed session store did not open — sessions end with this process");
+            return;
+        }
+    };
+    match kv.get(SESSION_KV_NS, SESSION_KV_SECRET).await {
+        Ok(Some(v)) if v.len() == 32 => {
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&v);
+            *SESSION_SECRET.write().expect("session secret lock") = k;
+        }
+        Ok(_) => {
+            let k = *SESSION_SECRET.read().expect("session secret lock");
+            if let Err(e) = kv.put(SESSION_KV_NS, SESSION_KV_SECRET, &k).await {
+                tracing::warn!(error = %e, "sessions: could not keep the session secret — sessions end with this process");
+                return;
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "sessions: the session secret could not be read — sessions end with this process");
+            return;
+        }
+    }
+    let now = now_unix();
+    let mut live = 0usize;
+    if let Ok(rows) = kv.scan(SESSION_KV_NS, SESSION_KV_REVOKED).await {
+        let mut set = REVOKED_SESSION_NONCES.lock().expect("session revocation lock");
+        for (key, _) in rows {
+            let Some(nonce) = key.strip_prefix(SESSION_KV_REVOKED).and_then(|n| std::str::from_utf8(n).ok()) else {
+                continue;
+            };
+            let exp = nonce.split_once('~').and_then(|(e, _)| e.parse::<u64>().ok()).unwrap_or(0);
+            if exp > now {
+                set.insert(nonce.to_owned());
+                live += 1;
+            } else {
+                let kv = Arc::clone(&kv);
+                let key = key.clone();
+                tokio::spawn(async move {
+                    let _ = kv.delete(SESSION_KV_NS, &key).await;
+                });
+            }
+        }
+    }
+    let _ = SESSION_KV.set(kv);
+    tracing::info!(revoked_live = live, "sessions: kept across restarts (sealed session store)");
+}
+
+/// Write-through of the logout set / a rotated secret to the sealed store.
+fn persist_session_change(revoked_nonce: Option<String>, rotated_secret: Option<[u8; 32]>) {
+    use ciris_persist::encrypted_kv::EncryptedKVStore as _;
+    let (Some(kv), Ok(h)) = (SESSION_KV.get().cloned(), tokio::runtime::Handle::try_current()) else {
+        return;
+    };
+    h.spawn(async move {
+        if let Some(k) = rotated_secret {
+            if let Err(e) = kv.put(SESSION_KV_NS, SESSION_KV_SECRET, &k).await {
+                tracing::warn!(error = %e, "sessions: the rotated secret was not kept");
+            }
+            if let Ok(rows) = kv.scan(SESSION_KV_NS, SESSION_KV_REVOKED).await {
+                for (key, _) in rows {
+                    let _ = kv.delete(SESSION_KV_NS, &key).await;
+                }
+            }
+        }
+        if let Some(n) = revoked_nonce {
+            let mut key = SESSION_KV_REVOKED.to_vec();
+            key.extend_from_slice(n.as_bytes());
+            if let Err(e) = kv.put(SESSION_KV_NS, &key, b"").await {
+                tracing::warn!(error = %e, "sessions: a logout was not kept; the token stays ended until a restart only");
+            }
+        }
+    });
 }
 
 /// End the session `token` names (CIRISServer#403). Returns `true` iff the
@@ -358,6 +491,7 @@ pub(crate) fn revoke_session_token(token: &str) -> bool {
         ciris_crypto::random::fill(&mut k).expect("CSPRNG for the rotated session secret");
         *SESSION_SECRET.write().expect("session secret lock") = k;
         revoked.clear();
+        persist_session_change(None, Some(k));
         tracing::warn!(
             cap = REVOKED_SESSION_CAP,
             "session revocation set reached its cap — ROTATED the session secret and cleared \
@@ -368,6 +502,7 @@ pub(crate) fn revoke_session_token(token: &str) -> bool {
         return true; // the rotation revoked this token along with everything else
     }
     revoked.insert(nonce.to_string());
+    persist_session_change(Some(nonce.to_string()), None);
     true
 }
 
