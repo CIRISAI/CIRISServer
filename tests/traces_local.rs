@@ -365,7 +365,7 @@ async fn a_mock_llm_trace_is_not_stored() {
     }
     let e = last.unwrap().expect_err("refused");
     assert_eq!(e.kind, seal::REFUSAL_MOCK_LLM);
-    assert!(tee.join("lens-batch-00000000.json").exists(), "the tee holds the only copy (0.5 naming)");
+    assert!(tee.join("trace-00000000.json").exists(), "the tee holds the only copy (trace-*.json)");
     assert!(store::list_local(&engine, None).await.unwrap().is_empty());
     assert!(store::list_shared(&engine, &agent).await.unwrap().is_empty());
     let _ = std::fs::remove_dir_all(home);

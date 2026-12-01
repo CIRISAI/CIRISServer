@@ -116,9 +116,9 @@ pub fn batch_bytes(
     serde_json::to_vec(&batch).expect("a JSON value serializes")
 }
 
-/// Best-effort copy of a sealed batch into `dir/<file_name>` (the 0.5
+/// Best-effort copy of one emitted trace into `dir/<file_name>` (the
 /// `local_copy_dir` tee; [`super::capture::TraceCapture::next_tee_name`] names
-/// it `lens-batch-<seq:08>.json`, as lens-core did). Never fails the capture.
+/// it `trace-<seq:08>.json`). Never fails the capture.
 pub fn tee(dir: &std::path::Path, file_name: &str, bytes: &[u8]) {
     if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(file_name), bytes)) {
         tracing::warn!(error = %e, dir = %dir.display(), "trace tee write failed (best effort)");

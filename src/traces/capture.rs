@@ -135,11 +135,13 @@ impl TraceCapture {
         }
     }
 
-    /// The next local-copy file name for this client: `lens-batch-<seq:08>.json`
-    /// (lens-core 0.5's tee naming; each client numbers its batches from 0).
+    /// The next local-copy file name for this client: `trace-<seq:08>.json`.
+    /// One thought's trace per file, exactly as the agent emitted it (0.6 keeps
+    /// local traces unsealed; RATCHET reads `trace-*.json`). Each client numbers
+    /// its files from 0. 0.5's sealed `lens-batch-*.json` no longer exists.
     pub fn next_tee_name(&self) -> String {
         let seq = self.tee_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        format!("lens-batch-{seq:08}.json")
+        format!("trace-{seq:08}.json")
     }
 
     /// In-flight (unsealed) traces.

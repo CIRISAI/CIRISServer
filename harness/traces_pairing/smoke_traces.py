@@ -62,7 +62,7 @@ outs = [lc.capture_event({"event_type": t, "thought_id": "th-py", "timestamp": n
 print("outcomes:", outs)
 assert outs[-1]["outcome"] == "sealed_and_persisted" and outs[-1]["path"] == "local", outs[-1]
 assert outs[-1]["trace_events_inserted"] == 3 and outs[-1]["signatures_verified"] == 0, outs[-1]
-emitted = json.load(open(os.path.join(tee, "lens-batch-00000000.json")))  # the tee: the trace as emitted
+emitted = json.load(open(os.path.join(tee, "trace-00000000.json")))  # the tee: the trace as emitted
 listed = cs.list_traces()
 print("list_traces:", listed)
 assert [t["trace_id"] for t in listed] == ["th-py"], listed
