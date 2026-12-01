@@ -278,3 +278,34 @@ and the source gate `tests/one_mls_store_per_node.rs`. No HTTP route answered
 drop and still covers 187 routes. Room keys are edge's room-key store (`RoomsWire`, installed
 grants). Add-device is untouched (next rev).
 
+## 7. Wheel and binary
+
+Built from `da4fc297` (the code of this rev; the commit after it adds only this section) through
+the build scheduler: the binary `cargo build --release --offline --bin ciris-server` (267 s,
+memory peak 5.89 GB), the wheel `maturin build --release --strip --offline --auditwheel skip -i
+python3` (267 s, peak 6.58 GB). Each replaced rev 16's copy at the same path. Checksums are also
+in `/tmp/claude-1000/ciris06-wheel/SHA256SUMS.rev18`.
+
+| | path | sha256 | size |
+|---|---|---|---|
+| release wheel | `/tmp/claude-1000/ciris06-wheel/ciris_server-0.5.255-cp310-abi3-linux_x86_64.whl` | `c52ecc131c2f8f9def909ac956c42de79781ec19e585295f276eef3c9b633263` | 33,226,115 |
+| release binary | `/tmp/claude-1000/ciris06-wheel/bin/ciris-server` | `e438968cc27675642527702856fcbc4c65e069f9a60199ba8f7bcc803ef4773f` | 73,965,864 |
+
+Smoke, fresh venv, `pip install --no-deps`, `python -I`: `tests/python_module_smoke.py`
+**SMOKE OK** (`smoke_rel_module.txt` beside the wheel: a fresh `--home` answers `/health` in
+1.0 s, SIGTERM exits -15 with every teardown step logged) and
+`harness/traces_pairing/smoke_traces.py <home>` **SMOKE OK** (`smoke_rel_traces.txt`). The
+binary by hand on a fresh home: `--version` names persist 62.0.2 (54d0c9ab), edge 47.0.0
+(ad0b2103), verify 23.9.0 (5deb3b44); `/health` in 2 s; `GET /v1/contacts` without a session
+401; the start log reads `mesh started (edge 47)`; SIGTERM stops it. The version string is
+still 0.5.255 (no bump; Cargo.toml unchanged).
+
+## 8. Left
+
+- Client: the en.json entries of §3.2 (and §3.3), in the client release after 0.5.244.
+- Persist: `trace_llm_calls` replay dedup (traces_local P1); the contact pre-seal / owner-row
+  doors its contact module documents; the rev 17 asks stand.
+- Edge: wire the code dial (`wire::anchor`) into `MeshHandle` so a recorded contact is dialled;
+  tag 47.0.1 (bulk sender) to exercise offering-pair files on the signer/verifier of §5.
+- Server, next rev: add-device (coordinator: wireable on 47.0.0); the 14 older ids of §3.3 that
+  still pass computed text.
