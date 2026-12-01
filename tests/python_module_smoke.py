@@ -101,14 +101,22 @@ def main() -> int:
     # 6. mesh verbs.
     print("crate_version() =", ciris_server.crate_version())
     print("signer_key_id() =", ciris_server.signer_key_id())
-    for name in ("knows_peer", "resolve_peer_kex_pubkeys", "list_peers", "metrics_snapshot", "close"):
+    unknown = "urn:ietf:params:oauth:ckt:sha-256:" + "A" * 43
+    calls = {
+        "knows_peer": (unknown,),
+        "resolve_peer_kex_pubkeys": (unknown,),
+        "list_peers": (),
+        "metrics_snapshot": (),
+    }
+    for name, args in calls.items():
         try:
-            getattr(ciris_server, name)()
+            getattr(ciris_server, name)(*args)
         except NotImplementedError as e:
             assert "mesh not started" in str(e), e
         else:
             raise AssertionError(f"{name} did not raise")
-    print("mesh stubs raise NotImplementedError")
+    assert ciris_server.close() is None  # a no-op when no mesh runs
+    print("mesh verbs raise NotImplementedError before start_mesh; close() is a no-op")
 
     print("canonical_servers() =", _try(ciris_server.canonical_servers))
     print("SMOKE OK")
