@@ -1512,6 +1512,10 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                         // whether the room it seals into is addressable at all.
                         None,
                     ))
+                    // THE AGENT'S TRACES (FSD/SERVER_0_6_TRACES_LOCAL.md): the
+                    // owner reads the trace rows its agent signed and their
+                    // blobs, owner session only.
+                    .merge(crate::traces::routes::router(Arc::clone(&engine)))
                     // HOUSEHOLDS (CIRISServer#627, FSD/ROSTER_AND_DRIVE_CRUD.md §3):
                     // create / list / read / add / remove / leave / role /
                     // dissolve, and envelope → cosign → assemble for a quorum

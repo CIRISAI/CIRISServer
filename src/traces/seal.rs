@@ -1,0 +1,126 @@
+//! Seal a captured trace on persist's own producer, and wrap it for
+//! persist's batch door.
+//!
+//! `ciris_persist::ingest::seal_trace_row` is the whole seal: persist's
+//! scrubber at the trace's level (generic: pass-through; detailed: the regex
+//! sweep over every string; full_traces: refused without a NER model,
+//! `scrub_ner_not_configured`), the JCS of the scrubbed trace with no signature
+//! member (the blob), and the `trace:complete:v1` row over that blob signed
+//! once by the composite key given. The server adds nothing of its own to the
+//! bytes.
+//!
+//! A trace with a `self` / `family` cohort is sealed at rest through
+//! `Engine::seal_trace_as`, which persist v62.0 refuses
+//! (`trace_sealing_unsupported`). The local path therefore stores at the
+//! default (`federation`) cohort, as 0.5 did.
+
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+pub use ciris_persist::ingest::SealedTrace;
+
+/// The model name the agent's mock LLM reports (0.5 `ingest_guard`).
+pub const MOCK_LLM_MODEL: &str = "mock-model";
+
+/// The refusal a mock-LLM trace gets at capture: never stored, scored or
+/// replicated (CIRISAgent#1244, CIRISServer#766). The local tee, if any, holds
+/// the only copy.
+pub const REFUSAL_MOCK_LLM: &str = "trace_mock_llm_refused";
+
+/// Does this trace carry an LLM call made by the mock LLM? Only an `LLM_CALL`
+/// component whose `data.model` is exactly [`MOCK_LLM_MODEL`] counts.
+#[must_use]
+pub fn has_mock_llm_call(trace: &Value) -> bool {
+    trace
+        .get("components")
+        .and_then(Value::as_array)
+        .is_some_and(|cs| {
+            cs.iter().any(|c| {
+                c.get("event_type").and_then(Value::as_str) == Some("LLM_CALL")
+                    && c.get("data")
+                        .and_then(|d| d.get("model"))
+                        .and_then(Value::as_str)
+                        == Some(MOCK_LLM_MODEL)
+            })
+        })
+}
+
+/// Why a seal failed: persist's refusal token and its detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealError {
+    pub kind: String,
+    pub detail: String,
+}
+
+impl std::fmt::Display for SealError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.kind, self.detail)
+    }
+}
+
+impl std::error::Error for SealError {}
+
+impl From<ciris_persist::ingest::IngestError> for SealError {
+    fn from(e: ciris_persist::ingest::IngestError) -> Self {
+        Self {
+            kind: e.kind().to_owned(),
+            detail: e.to_string(),
+        }
+    }
+}
+
+/// Seal `trace` (persist `CompleteTrace` JSON) at `level` under `signer`,
+/// with persist's producer.
+///
+/// # Errors
+/// persist's refusals by token: `trace_statement_invalid` (a level the trace
+/// does not state), the scrubber's (`scrub_ner_not_configured`,
+/// `scrub_year_residue`, ...), `trace_blob_seal_mismatch` (a self / family
+/// cohort), a schema error for JSON that is no `CompleteTrace`, a sign error.
+pub async fn seal(
+    signer: &ciris_persist::signing::LocalSigner,
+    trace: &Value,
+    level: &str,
+) -> Result<SealedTrace, SealError> {
+    let lvl = ciris_persist::schema::TraceLevel::from_wire_str(level).ok_or_else(|| SealError {
+        kind: "schema_unknown_trace_level".into(),
+        detail: format!("trace_level {level:?} is not generic | detailed | full_traces"),
+    })?;
+    Ok(ciris_persist::ingest::seal_trace_row(signer, trace, lvl).await?)
+}
+
+/// The batch persist's door reads: one `complete_trace` event carrying the
+/// row's `statement` and the blob's exact bytes (`trace_blob`), both standard
+/// base64, no inline trace.
+#[must_use]
+pub fn batch_bytes(
+    sealed: &SealedTrace,
+    level: &str,
+    consent_timestamp: &str,
+    trace_schema_version: &str,
+    batch_timestamp: &str,
+) -> Vec<u8> {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let batch = json!({
+        "events": [{
+            "event_type": "complete_trace",
+            "trace_level": level,
+            "statement": b64.encode(&sealed.statement),
+            "trace_blob": b64.encode(&sealed.trace_blob),
+        }],
+        "batch_timestamp": batch_timestamp,
+        "consent_timestamp": consent_timestamp,
+        "trace_level": level,
+        "trace_schema_version": trace_schema_version,
+    });
+    serde_json::to_vec(&batch).expect("a JSON value serializes")
+}
+
+/// Best-effort copy of a sealed batch into `dir/<file_name>` (the 0.5
+/// `local_copy_dir` tee; [`super::capture::TraceCapture::next_tee_name`] names
+/// it `lens-batch-<seq:08>.json`, as lens-core did). Never fails the capture.
+pub fn tee(dir: &std::path::Path, file_name: &str, bytes: &[u8]) {
+    if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(file_name), bytes)) {
+        tracing::warn!(error = %e, dir = %dir.display(), "trace tee write failed (best effort)");
+    }
+}

@@ -74,6 +74,16 @@ pub async fn owner_checked(
     st: &crate::drive::DriveState,
     headers: &HeaderMap,
 ) -> Result<DriveOwner, OwnerRefusal> {
+    owner_session(&st.engine, headers).await
+}
+
+/// [`owner_checked`] over the engine alone: the same checks in the same
+/// order, for an owner-only read that has no drive state (the agent's traces,
+/// `crate::traces::routes`).
+pub async fn owner_session(
+    engine: &ciris_persist::Engine,
+    headers: &HeaderMap,
+) -> Result<DriveOwner, OwnerRefusal> {
     use OwnerRefusal::NoOwnerSession as No;
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -82,7 +92,7 @@ pub async fn owner_checked(
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .ok_or(No)?;
-    let caller = resolve_bearer(&st.engine, token)
+    let caller = resolve_bearer(engine, token)
         .await
         .ok()
         .flatten()
@@ -105,9 +115,9 @@ pub async fn owner_checked(
     // runs, and one no single-identity test can see.
     let node = match crate::node_key::wire_identity() {
         Some(w) => w.to_owned(),
-        None => st.engine.local_derived_key_id().await.map_err(|_| No)?,
+        None => engine.local_derived_key_id().await.map_err(|_| No)?,
     };
-    let bound = crate::auth::gate::require_owner_bound(&st.engine, &node)
+    let bound = crate::auth::gate::require_owner_bound(engine, &node)
         .await
         .map_err(|()| No)?;
     Ok(DriveOwner { key_id: bound })
