@@ -173,7 +173,7 @@ guard scans dotted ids only and does not read them). `{size}` is the byte count:
 
 ### 3.3 Older uncovered ids (before rev 16), for completeness
 
-Also missing from en.json 0.5.244; not added by rev 16/17 and not changed here. Fourteen of them
+Also missing from en.json 0.5.244; not added by rev 16/17 and not changed here. Sixteen of them
 pass a computed text (the guard reads no English for them); they need the same treatment as §3.1
 before the client can carry them.
 
@@ -307,5 +307,5 @@ still 0.5.255 (no bump; Cargo.toml unchanged).
   doors its contact module documents; the rev 17 asks stand.
 - Edge: wire the code dial (`wire::anchor`) into `MeshHandle` so a recorded contact is dialled;
   tag 47.0.1 (bulk sender) to exercise offering-pair files on the signer/verifier of §5.
-- Server, next rev: add-device (coordinator: wireable on 47.0.0); the 14 older ids of §3.3 that
+- Server, next rev: add-device (coordinator: wireable on 47.0.0); the 16 older ids of §3.3 that
   still pass computed text.
