@@ -20,10 +20,12 @@
 //! (`GET /v1/mesh/node`) and the Python module's mesh verbs read the same
 //! one. [`MeshRuntime::shutdown`] is bounded ([`SHUTDOWN_DEADLINE`]).
 //!
-//! TODO(rev 6, `mesh_pairing_no_listener`): the server takes no
-//! `MeshHandle::pairing_events()` yet, so a device-join request (kind 2) is
-//! refused by edge with `mesh_pairing_no_listener` instead of being held for
-//! `confirm_pairing`.
+//! 0.6 rev 19: the pairing events (`MeshHandle::pairing_events()`) are taken
+//! at start and kept for [`crate::add_device`] ([`MeshRuntime::take_pairing_events`]).
+//! Taking them tells edge a host listens, so a join is held for the owner;
+//! one nobody decides is refused by name when its code expires
+//! (`mesh_pairing_expired`). The add-device host denies at once any code shown
+//! while its owner has not opened "add a device".
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -115,6 +117,13 @@ pub struct MeshRuntime {
     /// 0.6 rev 16: the shaping policy this mesh started under (`None`: no
     /// first-run choice, no shaper).
     shaping: Option<ciris_edge::mesh::shape::book::ShapingPolicy>,
+    /// 0.6 rev 19: edge's pairing events, taken at start, handed once to the
+    /// add-device host ([`Self::take_pairing_events`]).
+    pairing: std::sync::Mutex<
+        Option<tokio::sync::mpsc::Receiver<ciris_edge::mesh::wire::pairing::PairingEvent>>,
+    >,
+    /// 0.6 rev 19: the TCP listen address (a contact code's dial hint).
+    listen: Option<SocketAddr>,
 }
 
 static CURRENT: RwLock<Option<Arc<MeshRuntime>>> = RwLock::new(None);
@@ -435,7 +444,14 @@ impl MeshRuntime {
             dialer: DialerConfig::default(),
             driver: DriverConfig::default(),
             session: SessionConfig::default(),
-            request_door: RequestDoorConfig::default(),
+            // 0.6 rev 19: a device join is HELD by edge until the owner matches
+            // the two screens (up to the pairing code's ttl); the door must
+            // keep the request pending that long, or a confirmed join's answer
+            // finds no pending request and is never sent.
+            request_door: RequestDoorConfig {
+                pending_ttl_ms: ciris_edge::mesh::wire::pairing::PAIRING_TTL_MS + 30_000,
+                ..RequestDoorConfig::default()
+            },
             admit: AdmitConfig::default(),
             wire,
             signer: Arc::new(EngineSigner(Arc::clone(&engine))),
@@ -513,6 +529,7 @@ impl MeshRuntime {
                     anonymous = want_anonymous,
                     "mesh started (edge 47)"
                 );
+                let pairing = handle.pairing_events();
                 *handle_cell.write().await = Some(handle);
                 let rt = Arc::new(Self {
                     handle: handle_cell,
@@ -523,6 +540,8 @@ impl MeshRuntime {
                     destination,
                     book,
                     shaping: applied_shaping,
+                    pairing: std::sync::Mutex::new(pairing),
+                    listen: s.listen,
                 });
                 set_current(Some(Arc::clone(&rt)));
                 Ok(Some(rt))
@@ -555,6 +574,34 @@ impl MeshRuntime {
     fn with_handle<T>(&self, f: impl FnOnce(&MeshHandle) -> T) -> Option<T> {
         let g = self.handle.try_read().ok()?;
         g.as_ref().map(f)
+    }
+
+    /// 0.6 rev 19: edge's pairing events, once (the add-device host takes
+    /// them; a second call answers `None`).
+    pub fn take_pairing_events(
+        &self,
+    ) -> Option<tokio::sync::mpsc::Receiver<ciris_edge::mesh::wire::pairing::PairingEvent>> {
+        self.pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// 0.6 rev 19: this node's Reticulum transport identity, X25519 (32) then
+    /// Ed25519 (32): what a contact code's endpoint carries.
+    #[must_use]
+    pub fn transport_identity(&self) -> [u8; 64] {
+        let k = self.layer.own_keys();
+        let mut out = [0u8; 64];
+        out[..32].copy_from_slice(&k.reticulum_x25519);
+        out[32..].copy_from_slice(&k.reticulum_ed25519);
+        out
+    }
+
+    /// 0.6 rev 19: the TCP listen address this mesh started with.
+    #[must_use]
+    pub fn listen(&self) -> Option<SocketAddr> {
+        self.listen
     }
 
     /// The running handle, held for reading (the rooms wire, the mailbox,

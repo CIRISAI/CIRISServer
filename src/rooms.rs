@@ -127,6 +127,10 @@ pub const DEVICE_CLASS: &str = "server";
 /// The sealed store this module keeps its voices and binding keys in.
 const VOICES_FILE: &str = "server-room-voices.db";
 
+// 0.6 rev 19: add a device (the persist half; `crate::add_device` drives it).
+mod device_add;
+pub use device_add::{JoinOffer, Seated};
+
 // ─── Refusals ───────────────────────────────────────────────────────────────
 
 /// A refusal of a room verb, by stable token.

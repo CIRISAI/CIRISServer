@@ -937,6 +937,13 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
             room_mail_sd_rx,
         )
     });
+    // ADD A DEVICE (0.6 rev 19): the join and seat handlers and the pairing
+    // events, on the running mesh (none without one).
+    let add_device_rooms = rooms_host.clone();
+    let add_device_host = match mesh.as_ref() {
+        Some(m) => crate::add_device::AddDevice::install(rooms_host.clone(), Arc::clone(m)).await,
+        None => None,
+    };
     let chat_router = crate::contacts_chat::router(
         Arc::clone(&engine),
         Arc::clone(&chat_node_signer),
@@ -1092,29 +1099,14 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                             crate::auth::loopback::require_loopback,
                         )),
                     )
-                    // ADD A DEVICE (CIRISServer#177, FSD/ADD_DEVICE.md): B's
-                    // loopback first-run routes + A's owner-session routes. The
-                    // device-join answerer and the send handle are wired on the
-                    // edge below.
+                    // ADD A DEVICE (0.6 rev 19, FSD/SERVER_0_6_REV19_ADD_DEVICE.md):
+                    // the new device's loopback first-run routes and the owner's
+                    // session routes, over edge 47's held join request.
                     .merge(crate::add_device::router(
-                        crate::add_device::AddDeviceState {
-                            engine: Arc::clone(&engine),
-                            node_key_id: node_code.key_id.clone(),
-                            node_code: crate::nodecode::encode(&node_code).unwrap_or_default(),
-                            self_key_record: serde_json::from_str::<
-                                crate::gone::persist::federation::types::SignedKeyRecord,
-                            >(&self_key_record_json)
-                            .ok(),
-                            user_key_id: format!("{}-user", cfg.keystore_alias),
-                            user_seed_dir: crate::user_seed_dir(&cfg),
-                            identity_dir: cfg.identity_dir.clone(),
-                            local_self_url: format!(
-                                "http://127.0.0.1:{}",
-                                cfg.read_api_addr().port()
-                            ),
-                            claim_pin_file: cfg.claim_pin_file(),
-                            policy: strict,
-                        },
+                        Arc::clone(&engine),
+                        crate::user_seed_dir(&cfg),
+                        add_device_rooms.clone(),
+                        add_device_host.clone(),
                     ))
                     // MESH CONTROL RELAY (#128 Phase D — C1): POST /v1/mesh/relay.
                     // The owner (or an `owner:act-on-behalf` dgrant whose
@@ -1907,6 +1899,10 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     let _ = room_mail_sd_tx.send(true);
     if let Some(j) = room_mail_join {
         stop_step("room mail loop", j).await;
+    }
+    // A device join in flight holds the mesh handle: it stops first.
+    if let Some(a) = &add_device_host {
+        a.stop();
     }
     // The mesh: bounded (edge aborts what is left after the deadline).
     if let Some(m) = &mesh {

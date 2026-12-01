@@ -1,0 +1,328 @@
+//! 0.6 rev 19: the persist half of ADD A DEVICE ([`crate::add_device`]).
+//!
+//! Every row is persist 62's producer's, signed by the key that owns it; no
+//! row shape is made here.
+//!
+//! * The new device (B) drafts its device key's `key:record` issued by the
+//!   person (`produce::key_record` with `issuer: Some(person)`), signed by the
+//!   device key ([`RoomsHost::device_join_offer`]). It is carried in the join.
+//! * The owner's node (A), after the owner matched the two screens and
+//!   confirmed, puts that record and writes the person's voice of the
+//!   `identity:occurrence` row `DeviceUnderPerson` (`produce::occurrence`,
+//!   signed by the person's pen), carrying the device's
+//!   `room_binding_xwing_pubkey` ([`RoomsHost::seat_device`]).
+//! * B signs the device key's own voice over that statement
+//!   (`produce::further_voice`, [`RoomsHost::device_voice`]) and puts the
+//!   person's rows, its record, the person's statement and its voice
+//!   ([`RoomsHost::accept_seat`]); A puts the same voice
+//!   ([`RoomsHost::put_device_voice`]). The row is then concluded on both,
+//!   and persist's `seats::devices_of(person)` lists the device as live
+//!   ([`RoomsHost::device_seated`]).
+//!
+//! This is `ensure_device_occurrence` split across two nodes: the same
+//! producers, the same order, the person's pen on A and the device's on B.
+
+use super::{identity_ref, pr, rows, seats, store, write_failed, Digest32, KeyRecord, Refusal, RoomsHost, RowId, Writer};
+use ciris_persist::federation::edition2::ingest::StatementOutcome;
+
+/// What B sends in its join: the device key's record and binding key.
+#[derive(Clone)]
+pub struct JoinOffer {
+    /// The device key's identity reference (the occurrence key).
+    pub device: String,
+    /// The device key's `key:record` statement, issued by the person and
+    /// signed by the device key.
+    pub record: Vec<u8>,
+    /// The device's room-binding X-Wing public key (1216 bytes).
+    pub binding: Vec<u8>,
+}
+
+/// What A wrote for a confirmed join.
+#[derive(Clone)]
+pub struct Seated {
+    /// The device key.
+    pub device: String,
+    /// The `identity:occurrence` row.
+    pub row: RowId,
+    /// The person's statement of that row.
+    pub statement: Vec<u8>,
+    /// The signed rows B needs before it can admit the person's statement:
+    /// the person's `key:record` and the voices of the roster head it cites.
+    pub carry: Vec<Vec<u8>>,
+}
+
+fn refuse(reason: &'static str, detail: impl Into<String>) -> Refusal {
+    Refusal::new(409, reason, detail)
+}
+
+/// The identity types a `key:record`'s payload states (`identity_type`: one
+/// text, or an array of texts).
+fn identity_types(payload: &ciris_verify_core::cde::Value) -> Vec<String> {
+    use ciris_verify_core::cde::Value;
+    match payload.get_text("identity_type") {
+        Some(Value::Text(s)) => vec![s.clone()],
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_text).map(str::to_owned).collect(),
+        _ => Vec::new(),
+    }
+}
+
+impl RoomsHost {
+    /// Put one statement and require the door kept it. A refusal is the
+    /// door's, by its words.
+    async fn put_kept(&self, st: &[u8], what: &str) -> Result<StatementOutcome, Refusal> {
+        let out = self
+            .engine
+            .put_edition2_statement(st, None)
+            .await
+            .map_err(|e| write_failed(what, e))?;
+        tracing::debug!(what, outcome = ?out, "add-device: statement put");
+        self.wake().await;
+        Ok(out)
+    }
+
+    /// **B**: the device key of `person` on this node (minted once, sealed at
+    /// rest, the same key the rooms use), its `key:record` issued by the
+    /// person, and its room-binding key. Nothing is put: B does not hold the
+    /// person's own record yet.
+    ///
+    /// # Errors
+    /// The sealed store, or persist's producer.
+    pub async fn device_join_offer(&self, person: &str) -> Result<JoinOffer, Refusal> {
+        let voices = self.voices().await?;
+        let dw = Writer::of(voices.device(person).await.map_err(store)?)
+            .await
+            .map_err(store)?;
+        let binding = voices
+            .binding(person)
+            .await
+            .map_err(store)?
+            .public_key()
+            .as_bytes()
+            .to_vec();
+        let dkey = ciris_persist::federation::edition2::produce::composite_public_key(dw.signer())
+            .await
+            .map_err(|e| store(format!("device key: {e}")))?;
+        let d = pr::key_record(&KeyRecord {
+            key: &dkey,
+            identity_types: &["user"],
+            asserted_at_ms: super::now_ms(),
+            valid_until_ms: None,
+            evidence: None,
+            room: None,
+            issuer: Some(person),
+        })
+        .map_err(|e| write_failed("key_record (device key, issued by the person)", e))?;
+        let record = dw
+            .sign(&d)
+            .await
+            .map_err(|e| write_failed("key_record (device key)", e))?;
+        Ok(JoinOffer {
+            device: dw.pen.iss.clone(),
+            record,
+            binding,
+        })
+    }
+
+    /// **A**: seat the device of a confirmed join under `person` (whose pen
+    /// this is): put the device key's record (issued by the person), then the
+    /// person's voice of the `DeviceUnderPerson` occurrence. Refused, with
+    /// nothing written, when the record is not a device key's record issued
+    /// by this person.
+    ///
+    /// # Errors
+    /// `add_device.record_*` refusals by name, or the store's.
+    pub async fn seat_device(
+        &self,
+        person: &Writer,
+        record: &[u8],
+        binding: &[u8],
+        device_class: &str,
+    ) -> Result<Seated, Refusal> {
+        use ciris_persist::ask::produce::{Occurrence, OccurrenceKind};
+        let r = rows::decode_statement(record)
+            .map_err(|why| refuse("add_device.record_malformed", format!("the device key record does not decode: {why}")))?;
+        if r.family != ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY {
+            return Err(refuse("add_device.record_malformed", format!("a {} row, not a key:record", r.family)));
+        }
+        let device = identity_ref(&r.kid);
+        if r.sub != device || r.iss != person.iss() || device == person.iss() {
+            return Err(refuse(
+                "add_device.record_not_issued_by_the_person",
+                format!(
+                    "the record names key {} issued by {}; a device key's record issued by {} is needed",
+                    r.sub,
+                    r.iss,
+                    person.iss()
+                ),
+            ));
+        }
+        let types = identity_types(&r.payload);
+        let bound: Vec<&str> = types.iter().map(String::as_str).collect();
+        if bound.is_empty() || bound.iter().any(|t| matches!(*t, "node" | "agent")) {
+            return Err(refuse(
+                "add_device.record_not_a_device_key",
+                format!("the record's identity types are {types:?}; a person's device key is a user key"),
+            ));
+        }
+        // Draft the occurrence first: a refusal by the producer writes nothing.
+        let dir = self.engine.federation_directory();
+        let heads = ciris_persist::federation::edition2::occurrence::current_roster_heads(dir.as_ref(), person.iss())
+            .await
+            .ok()
+            .flatten();
+        let (head, further): (Digest32, Vec<Digest32>) = match heads {
+            Some((h, f)) => (h.0, f.into_iter().map(|r| r.0).collect()),
+            None => {
+                let st = self
+                    .person_record(person.iss())
+                    .await?
+                    .ok_or_else(|| Refusal::new(409, "rooms.person_record_not_held", person.iss().to_owned()))?;
+                (RowId::of_statement(&st).ok_or_else(|| store("person key record"))?.0, Vec::new())
+            }
+        };
+        let d = pr::occurrence(
+            &person.pen,
+            &Occurrence {
+                kind: OccurrenceKind::DeviceUnderPerson { bound_key_types: &bound },
+                identity_key_id: person.iss(),
+                occurrence_key_id: &device,
+                device_class,
+                asserted_at_ms: super::now_ms(),
+                valid_until_ms: None,
+                hardware_attestation: None,
+                encryption_pubkeys: None,
+                transport: None,
+                dial_hints: &[],
+                head: &head,
+                further_heads: &further,
+                cites: &[],
+                room_binding_xwing_pubkey: Some(binding),
+            },
+        )
+        .map_err(|e| refuse("add_device.occurrence_refused", e.to_string()))?;
+        self.put_kept(record, "key:record (device key, issued by the person)").await?;
+        let statement = person
+            .sign(&d)
+            .await
+            .map_err(|e| write_failed("identity:occurrence (person's voice)", e))?;
+        self.put_kept(&statement, "identity:occurrence (person's voice)").await?;
+        let row = RowId::of_statement(&statement).ok_or_else(|| write_failed("identity:occurrence", "no row id"))?;
+        // What B needs to admit the person's statement: the person's record
+        // and every voice of the heads the row cites.
+        let mut carry: Vec<Vec<u8>> = dir
+            .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, person.iss())
+            .await
+            .map_err(store)?;
+        for h in std::iter::once(&head).chain(further.iter()) {
+            for v in dir.edition2_voices(&RowId(*h)).await.map_err(store)? {
+                if !carry.contains(&v) {
+                    carry.push(v);
+                }
+            }
+        }
+        tracing::info!(person = %person.iss(), device = %device, row = %super::row_hex(&row), carry = carry.len(),
+            "add-device: the person's voice of the device occurrence is written; the device's voice is awaited");
+        Ok(Seated {
+            device,
+            row,
+            statement,
+            carry,
+        })
+    }
+
+    /// **B**: the device key's own voice over the person's statement
+    /// (`produce::further_voice`), signed, not put.
+    ///
+    /// # Errors
+    /// The sealed store, or persist's producer.
+    pub async fn device_voice(&self, person: &str, statement: &[u8]) -> Result<Vec<u8>, Refusal> {
+        let dw = Writer::of(self.voices().await?.device(person).await.map_err(store)?)
+            .await
+            .map_err(store)?;
+        let d = pr::further_voice(statement, &dw.pen).map_err(|e| write_failed("further_voice (device)", e))?;
+        dw.sign(&d).await.map_err(|e| write_failed("further_voice (device)", e))
+    }
+
+    /// **B**: put what the owner's node carried, this device's record, the
+    /// person's statement and the device's voice, in that order.
+    ///
+    /// # Errors
+    /// The door's refusal of any of them, by its words.
+    pub async fn accept_seat(
+        &self,
+        carry: &[Vec<u8>],
+        record: &[u8],
+        statement: &[u8],
+        voice: &[u8],
+    ) -> Result<RowId, Refusal> {
+        for st in carry {
+            self.put_kept(st, "the person's rows (carried)").await?;
+        }
+        self.put_kept(record, "key:record (device key, issued by the person)").await?;
+        self.put_kept(statement, "identity:occurrence (person's voice)").await?;
+        self.put_kept(voice, "identity:occurrence (device's voice)").await?;
+        RowId::of_statement(statement).ok_or_else(|| write_failed("identity:occurrence", "no row id"))
+    }
+
+    /// **A**: put the device's voice of the occurrence row it was seated by.
+    /// Refused unless it is a voice of `row` signed by `device`.
+    ///
+    /// # Errors
+    /// `add_device.voice_*` refusals, or the door's.
+    pub async fn put_device_voice(&self, row: &RowId, device: &str, voice: &[u8]) -> Result<(), Refusal> {
+        let r = rows::decode_statement(voice)
+            .map_err(|why| refuse("add_device.voice_malformed", format!("the device's voice does not decode: {why}")))?;
+        if r.row_id != *row || identity_ref(&r.kid) != device {
+            return Err(refuse(
+                "add_device.voice_not_the_devices",
+                format!("a voice of row {} by {}, not of {} by {device}", super::row_hex(&r.row_id), identity_ref(&r.kid), super::row_hex(row)),
+            ));
+        }
+        self.put_kept(voice, "identity:occurrence (device's voice)").await?;
+        Ok(())
+    }
+
+    /// Is `device` a live device of `person`, as persist's seat lane reads it
+    /// (`seats::devices_of`)?
+    ///
+    /// # Errors
+    /// The seat lane's.
+    pub async fn device_seated(&self, person: &str, device: &str) -> Result<bool, Refusal> {
+        let dir = self.engine.federation_directory();
+        let ds = seats::devices_of(dir.as_ref(), &person.to_owned(), false)
+            .await
+            .map_err(store)?;
+        Ok(ds.iter().any(|d| d.key == device && d.live))
+    }
+
+    /// How many `key:record` and `identity:occurrence` rows this node holds
+    /// about `key` (a deny writes none).
+    ///
+    /// # Errors
+    /// The store's.
+    pub async fn rows_about_key(&self, key: &str) -> Result<usize, Refusal> {
+        let dir = self.engine.federation_directory();
+        let recs = dir
+            .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, key)
+            .await
+            .map_err(store)?
+            .len();
+        let fam = ciris_verify_core::namespace_match::family_id(
+            ciris_persist::federation::edition2::occurrence::OCCURRENCE_FAMILY,
+        );
+        let occ = rows::rows_about_in_family(dir.as_ref(), &fam, &key.to_owned()).await.map_err(store)?.len();
+        Ok(recs + occ)
+    }
+
+    /// The device key `person` has on this node, as an identity reference
+    /// (minted once).
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn device_key_of(&self, person: &str) -> Result<String, Refusal> {
+        let dw = Writer::of(self.voices().await?.device(person).await.map_err(store)?)
+            .await
+            .map_err(store)?;
+        Ok(dw.pen.iss.clone())
+    }
+}
