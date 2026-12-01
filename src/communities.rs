@@ -965,8 +965,8 @@ async fn download_file(
 // A file is a `file:v1` row in one of the person's rooms; its bytes are one
 // blob on persist's blob plane at the row's digest. 0.6 has no separate drive
 // object, so:
-// - a person's SELF ROOMS are the rooms they founded alone whose roster is
-//   only them (a room of one);
+// - a person's SELF ROOMS are the rooms they hold a seat in whose roster is
+//   one seat (a room of one);
 // - `GET /v1/drive` lists the live file rows of the self rooms;
 // - `GET /v1/notes` lists the live text rows of the self rooms (0.5's notes
 //   were self-chat: the same row in the same room); `POST /v1/notes` writes
@@ -977,7 +977,7 @@ async fn download_file(
 //   `POST /v1/files` takes the room in the body (`community_id`) and is the
 //   room upload.
 
-/// The person's self rooms: founded by them alone, roster only them.
+/// The person's self rooms: rooms they are in whose roster is one seat.
 async fn self_rooms(st: &ChatState, owner: &Owner) -> Result<Vec<RoomView>, Response> {
     // A drive is one person's view of their own reach: not a delegate's
     // (`drive_auth`'s rule 2).
@@ -987,7 +987,10 @@ async fn self_rooms(st: &ChatState, owner: &Owner) -> Result<Vec<RoomView>, Resp
     let all = st.rooms.rooms_of(&owner.key_id).await.map_err(answer)?;
     Ok(all
         .into_iter()
-        .filter(|r| r.founders == [owner.key_id.clone()] && r.roster.len() <= 1)
+        // `rooms_of` returns the rooms the person holds a seat in, so a roster
+        // of one is theirs alone (a private room's roster names room keys,
+        // not persons, so the count is the test, not a name).
+        .filter(|r| r.roster.len() == 1)
         .collect())
 }
 
@@ -1222,39 +1225,25 @@ async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Pa
             )
         }
     };
-    let admission = match crate::gone::persist::scope::build_caller_admission(&st.engine, &owner.key_id).await {
-        Ok(a) => a,
+    // persist 62: every device's `custody:ack:v1` claims about one blob, keyed
+    // by the blob's digest (`evidence_refs[0]`, V190).
+    let rows = match dir.list_attestations_citing_by_dimension(ca::CUSTODY_ACK_DIMENSION, &sha).await {
+        Ok(r) => r,
+        Err(e) if e.to_string().contains("Unsupported") || e.to_string().contains("has no DirectoryOp") => {
+            return refuse(
+                StatusCode::NOT_IMPLEMENTED,
+                "files.custody_awaits_persist",
+                format!("persist 62's custody read is not served on this node: {e}"),
+            )
+        }
         Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "files.custody_read_failed", e.to_string()),
     };
-    let mut filter = ciris_persist::ceg::AttestationFilter::default();
-    filter.dimension_prefixes = vec![ca::CUSTODY_ACK_DIMENSION.to_owned()];
     let mut acks: std::collections::BTreeMap<String, Vec<ca::CustodyAck>> = Default::default();
-    let mut cursor = None;
-    loop {
-        let page = match st
-            .engine
-            .list_attestations(
-                filter.clone(),
-                cursor,
-                500,
-                crate::gone::persist::prelude::CallerScope::Authenticated { admission: admission.clone() },
-            )
-            .await
-        {
-            Ok(p) => p,
-            Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "files.custody_read_failed", e.to_string()),
-        };
-        let got = page.items.len();
-        for row in &page.items {
-            if let Ok(Some(a)) = ca::parse_custody_ack(row) {
-                if a.blob_sha256_hex == sha {
-                    acks.entry(a.device_key_id.clone()).or_default().push(a);
-                }
+    for row in &rows {
+        if let Ok(Some(a)) = ca::parse_custody_ack(row) {
+            if a.blob_sha256_hex == sha {
+                acks.entry(a.device_key_id.clone()).or_default().push(a);
             }
-        }
-        match page.next_cursor {
-            Some(next) if got > 0 => cursor = Some(next),
-            _ => break,
         }
     }
     let now = chrono::Utc::now();

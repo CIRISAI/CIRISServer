@@ -1,0 +1,215 @@
+//! 0.6 rev 17 (CIRISServer#897) — **the read routes that answered
+//! `server.not_in_0_6`, retired or ported.**
+//!
+//! The `ciris-server` binary boots a fresh home and is claimed the way a script
+//! claims it; then, with the owner's session, without a session, and for a row
+//! or family the caller is not in:
+//! - RETIRED (Eric): `GET /v1/accord/final-genesis`, `/recovery-keys`,
+//!   `/v1/accord/genesis/remint-source`, `/v1/federation/peers/{id}/sas` answer
+//!   404 (no route);
+//! - `GET /v1/contacts`: 200 with the owner's session, 401 without;
+//! - notes, the drive and files by row: the owner founds a room of their own,
+//!   writes a note and a file into it, and reads them back by `GET /v1/notes`,
+//!   `GET /v1/drive`, `GET /v1/files/{id}`, `/meta` and `/custody` (the
+//!   `custody:ack:v1` fold; no device has reported, so `devices` is empty);
+//!   `DELETE /v1/files/{id}` withdraws it; each answers 401 without a session
+//!   and 404 `files.not_found` for a row in no room of the caller's;
+//! - `GET /v1/families/{id}/invites`: 401 without a session, 404 for a family
+//!   the caller is not in;
+//! - `GET /v1/trust-root` (loopback), `/bundle`, `/transit-row` (public): a real
+//!   answer over persist 62's genesis plane (a node with no genesis: 409
+//!   `trust_root.bundle_not_in_force`, 404 `trust_root.not_a_seat`).
+//!
+//! `cargo test --test routes_897_v62 -- --nocapture`
+
+use std::net::TcpListener;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_ciris-server");
+
+fn free_port_pair() -> u16 {
+    for _ in 0..200 {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let p = l.local_addr().unwrap().port();
+        drop(l);
+        if (20000..60000).contains(&p)
+            && TcpListener::bind(("127.0.0.1", p)).is_ok()
+            && TcpListener::bind(("127.0.0.1", p + 1)).is_ok()
+        {
+            return p;
+        }
+    }
+    panic!("no free port pair");
+}
+
+struct Stop(Child);
+impl Drop for Stop {
+    fn drop(&mut self) {
+        let _ = Command::new("kill").arg("-TERM").arg(self.0.id().to_string()).status();
+        let _ = self.0.wait();
+    }
+}
+
+async fn reason(r: reqwest::Response) -> (u16, String, serde_json::Value) {
+    let st = r.status().as_u16();
+    let v: serde_json::Value = r.json().await.unwrap_or_default();
+    (st, v["reason_id"].as_str().unwrap_or_default().to_owned(), v)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_897_routes_are_retired_or_answer() {
+    let root = std::env::temp_dir().join(format!("ciris-897-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let home = root.join("node");
+    std::fs::create_dir_all(&home).unwrap();
+    let port = free_port_pair();
+    let base = format!("http://127.0.0.1:{}", port + 1);
+    let log = std::fs::File::create(root.join("node.log")).unwrap();
+    let node = Command::new(BIN)
+        .arg("--home")
+        .arg(&home)
+        .args(["--listen", &format!("127.0.0.1:{port}"), "--bootstrap", "none"])
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .expect("spawn");
+    let _stop = Stop(node);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let t0 = Instant::now();
+    while http.get(format!("{base}/health")).send().await.map(|r| r.status().is_success()).ok() != Some(true) {
+        assert!(t0.elapsed() < Duration::from_secs(180), "no /health");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Claim.
+    let code: serde_json::Value = http.get(format!("{base}/v1/federation/node-code")).send().await.unwrap().json().await.unwrap();
+    let code = code["code"].as_str().unwrap().to_owned();
+    let st: serde_json::Value = http.get(format!("{base}/v1/setup/status")).send().await.unwrap().json().await.unwrap();
+    let pin_file = st["data"]["claim_pin_file"].as_str().unwrap().to_owned();
+    let out = Command::new(BIN).args(["identity", "create", "--backend", "software", "--home"]).arg(&home).output().unwrap();
+    assert!(out.status.success());
+    let out = Command::new(BIN)
+        .args(["claim", "--home"])
+        .arg(&home)
+        .args(["--node-code", &code, "--claim-pin-file", &pin_file, "--target-url", &base])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "claim with no --backend: {stdout} {}", String::from_utf8_lossy(&out.stderr));
+    let claimed: serde_json::Value = serde_json::from_str(&stdout[stdout.find('{').unwrap()..]).unwrap();
+    let token = claimed["access_token"].as_str().unwrap().to_owned();
+    let get = |p: &str, auth: bool| {
+        let r = http.get(format!("{base}{p}"));
+        if auth { r.bearer_auth(&token) } else { r }
+    };
+
+    // RETIRED.
+    for p in [
+        "/v1/accord/final-genesis",
+        "/v1/accord/final-genesis/recovery-keys",
+        "/v1/accord/genesis/remint-source",
+        "/v1/federation/peers/x/sas",
+    ] {
+        let st = get(p, true).send().await.unwrap().status().as_u16();
+        println!("retired GET {p} -> {st}");
+        assert_eq!(st, 404, "{p} is retired");
+    }
+
+    // CONTACTS.
+    let (st, _, v) = reason(get("/v1/contacts", true).send().await.unwrap()).await;
+    println!("GET /v1/contacts (owner) -> {st} {v}");
+    assert_eq!(st, 200);
+    assert!(v["contacts"].is_array());
+    assert_eq!(get("/v1/contacts", false).send().await.unwrap().status().as_u16(), 401);
+
+    // NOTES, DRIVE, FILES: a room of the owner's own first.
+    let (st, why, _) = reason(http.post(format!("{base}/v1/notes")).bearer_auth(&token).json(&serde_json::json!({"body": "x"})).send().await.unwrap()).await;
+    println!("POST /v1/notes before a room of one's own -> {st} {why}");
+    assert_eq!((st, why.as_str()), (409, "notes.no_self_room"));
+    let r = http
+        .post(format!("{base}/v1/communities"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({"name": "mine", "private": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+    let room: serde_json::Value = r.json().await.unwrap();
+    let room_id = room["community_id"].as_str().unwrap().to_owned();
+    let (st, why, v) = reason(http.post(format!("{base}/v1/notes")).bearer_auth(&token).json(&serde_json::json!({"body": "a note"})).send().await.unwrap()).await;
+    println!("POST /v1/notes -> {st} {why} {v}");
+    assert_eq!(st, 201, "{v}");
+    let (st, _, v) = reason(get("/v1/notes", true).send().await.unwrap()).await;
+    println!("GET /v1/notes -> {st} total {}", v["total"]);
+    assert_eq!(st, 200);
+    assert_eq!(v["total"], serde_json::json!(1), "{v}");
+    let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"hello drive");
+    let (st, why, v) = reason(
+        http.post(format!("{base}/v1/files"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({"community_id": room_id, "name": "a.txt", "format": "text/plain", "data_base64": data}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    println!("POST /v1/files -> {st} {why}");
+    assert_eq!(st, 201, "{v}");
+    let file = v["attestation_id"].as_str().unwrap().to_owned();
+    let (st, _, v) = reason(get("/v1/drive", true).send().await.unwrap()).await;
+    println!("GET /v1/drive -> {st} total {}", v["total"]);
+    assert_eq!(st, 200);
+    assert_eq!(v["total"], serde_json::json!(1), "{v}");
+    let (st, _, v) = reason(get(&format!("/v1/files/{file}"), true).send().await.unwrap()).await;
+    println!("GET /v1/files/{{id}} -> {st} size {}", v["size"]);
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["data_base64"].as_str(), Some(data.as_str()));
+    let (st, _, v) = reason(get(&format!("/v1/files/{file}/meta"), true).send().await.unwrap()).await;
+    println!("GET /meta -> {st} {}", v["name"]);
+    assert_eq!((st, v["name"].as_str()), (200, Some("a.txt")));
+    let (st, why, v) = reason(get(&format!("/v1/files/{file}/custody"), true).send().await.unwrap()).await;
+    println!("GET /custody -> {st} {why} {v}");
+    assert_eq!(st, 200, "{v}");
+    assert!(v["devices"].is_array() && v["sha256"].is_string(), "{v}");
+    for p in ["/v1/notes", "/v1/drive", &format!("/v1/files/{file}"), &format!("/v1/files/{file}/meta"), &format!("/v1/files/{file}/custody")] {
+        assert_eq!(get(p, false).send().await.unwrap().status().as_u16(), 401, "{p} without a session");
+    }
+    let unknown = "00".repeat(32);
+    for p in [format!("/v1/files/{unknown}"), format!("/v1/files/{unknown}/meta"), format!("/v1/files/{unknown}/custody")] {
+        let (st, why, _) = reason(get(&p, true).send().await.unwrap()).await;
+        assert_eq!((st, why.as_str()), (404, "files.not_found"), "{p}");
+    }
+    let (st, why, v) = reason(http.delete(format!("{base}/v1/files/{file}")).bearer_auth(&token).send().await.unwrap()).await;
+    println!("DELETE /v1/files/{{id}} -> {st} {why}");
+    assert_eq!(st, 200, "{v}");
+    let (_, _, v) = reason(get("/v1/drive", true).send().await.unwrap()).await;
+    assert_eq!(v["total"], serde_json::json!(0), "a withdrawn file leaves the drive: {v}");
+
+    // FAMILIES.
+    assert_eq!(get("/v1/families/x/invites", false).send().await.unwrap().status().as_u16(), 401);
+    let (st, why, _) = reason(get("/v1/families/x/invites", true).send().await.unwrap()).await;
+    println!("GET /v1/families/x/invites (not a member) -> {st} {why}");
+    assert!(st == 404 || st == 503, "a family the caller is not in: {st} {why}");
+
+    // TRUST ROOT.
+    let (st, _, v) = reason(get("/v1/trust-root", false).send().await.unwrap()).await;
+    println!("GET /v1/trust-root -> {st} {v}");
+    assert_eq!(st, 200, "{v}");
+    assert!(v["held"].is_number());
+    let (st, why, _) = reason(get("/v1/trust-root/bundle", false).send().await.unwrap()).await;
+    println!("GET /v1/trust-root/bundle -> {st} {why}");
+    assert!(st == 200 || (st, why.as_str()) == (409, "trust_root.bundle_not_in_force"), "{st} {why}");
+    let (st, why, _) = reason(get("/v1/trust-root/transit-row", false).send().await.unwrap()).await;
+    println!("GET /v1/trust-root/transit-row -> {st} {why}");
+    assert!(st == 200 || (st, why.as_str()) == (404, "trust_root.not_a_seat"), "{st} {why}");
+
+    drop(_stop);
+    let panics: Vec<String> = std::fs::read_to_string(root.join("node.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("panicked"))
+        .map(str::to_owned)
+        .collect();
+    assert!(panics.is_empty(), "panics: {panics:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
