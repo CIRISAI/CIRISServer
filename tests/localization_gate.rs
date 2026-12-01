@@ -874,7 +874,13 @@ fn server_emitted_message_id_coverage_does_not_regress() {
     /// ports (`files.*`, `notes.*`, `drive.delegated_session`, `trust_root.*`)
     /// the backstop `server.not_in_0_6` and the rev 18 contacts by code. Every id and its exact English is
     /// queued for the client bundle in FSD/SERVER_0_6_REV18_GREEN.md §3.
-    const MAX_UNCOVERED: usize = 83;
+    ///
+    /// 83 -> 111 for 0.6 rev 19: add-device on edge 47 adds 29 `add_device.*`
+    /// ids (the four it shares with the client bundle, `no_transport`,
+    /// `request_unknown`, `unreachable` and `unexpected`, emit the bundle's
+    /// English exactly) and drops `setup.add_device_awaits_edge`. Every new id
+    /// and its English: FSD/SERVER_0_6_REV19_ADD_DEVICE.md §4.
+    const MAX_UNCOVERED: usize = 111;
 
     let en = load_en();
     let ids = scraped_server_ids();
