@@ -581,7 +581,7 @@ impl RoomsHost {
     pub async fn ensure_key(&self, room: &RoomView, person: &Writer) -> Result<u64, Refusal> {
         let (w, voice) = self.writer_in(room, person).await?;
         let Some(voice) = voice else {
-            return Err(Refusal::new(409, "call.room_has_no_key", "a public room has no room key"));
+            return Err(Refusal::new(409, "call_room_has_no_key", "a public room has no room key"));
         };
         let _ = self.ensure_mint(room, &w, &voice).await?;
         let rid = RoomId(room.group.clone());

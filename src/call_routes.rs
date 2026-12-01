@@ -448,7 +448,7 @@ impl Calls {
         if !view.private {
             return Err(refusal(
                 409,
-                "call.room_has_no_key",
+                "call_room_has_no_key",
                 "Calls work in private rooms for now.",
                 "a public room has no room key, and edge 47 derives a call's stream keys from the \
                  publisher's room epoch key",
