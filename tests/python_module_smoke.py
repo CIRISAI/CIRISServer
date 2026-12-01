@@ -26,12 +26,24 @@ OK`` is a pass. What it checks:
    its own output (and refuses a tampered message);
 5. ``node_owner()`` is ``None`` on an unclaimed home;
 6. the mesh stubs raise ``NotImplementedError`` (``crate_version`` and
-   ``signer_key_id`` answer).
+   ``signer_key_id`` answer);
+7. (rev 11) ``verify_ffi_path()`` names a file that exists and
+   ``nm -D --defined-only`` on it lists ``ciris_verify_*`` symbols (counted);
+8. (rev 11) ``init_tracing`` is callable (called with a temp log dir);
+9. (rev 11) the deferral functions the agent imports exist with the agent's
+   parameter names (``emit_deferral_request``, ``emit_deferral_response``,
+   ``emit_identity_amendment``, ``deferrals_of``, ``deferral_rows``);
+10. (rev 11) persist's module functions ``reset_engine`` and
+    ``set_caller_scope`` are exposed (on ``ciris_server`` and on
+    ``ciris_server.persist``).
 """
 
+import inspect
 import json
 import os
 import secrets
+import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -119,6 +131,47 @@ def main() -> int:
     print("mesh verbs raise NotImplementedError before start_mesh; close() is a no-op")
 
     print("canonical_servers() =", _try(ciris_server.canonical_servers))
+
+    # 7. the folded Verify FFI.
+    ffi = ciris_server.verify_ffi_path()
+    assert os.path.isfile(ffi), f"verify_ffi_path() = {ffi!r} is not a file"
+    nm = shutil.which("nm")
+    assert nm, "nm is not on PATH"
+    out = subprocess.run([nm, "-D", "--defined-only", ffi], capture_output=True, text=True, check=True).stdout
+    verify_syms = sorted({ln.split()[-1] for ln in out.splitlines() if ln.split() and ln.split()[-1].startswith("ciris_verify_")})
+    print("verify_ffi_path() =", ffi, "; defined ciris_verify_* symbols:", len(verify_syms))
+    assert verify_syms, "no ciris_verify_* symbol is defined in the native library"
+
+    # 8. init_tracing.
+    assert callable(ciris_server.init_tracing)
+    log_dir = os.path.join(home, "logs")
+    tr = ciris_server.init_tracing(log_dir=log_dir)
+    print("init_tracing(log_dir) ->", tr)
+
+    # 9. the deferral functions, with the parameter names the agent passes.
+    want = {
+        "emit_deferral_request": ["deferral_id", "task_id", "thought_id", "reason_digest", "domain_hint", "room_id"],
+        "emit_deferral_response": ["request_id", "approved", "bearer", "amendment_digest"],
+        "emit_identity_amendment": ["amendment_digest", "authorized_by", "request_id", "prev"],
+        "deferrals_of": ["agent"],
+        "deferral_rows": ["ids"],
+    }
+    for name, params in want.items():
+        fn = getattr(ciris_server, name, None)
+        assert callable(fn), f"{name} is not exposed"
+        assert name in ciris_server.__all__, f"{name} is not in __all__"
+        got = list(inspect.signature(fn).parameters)
+        assert got == params, f"{name}{tuple(got)} != the agent's {tuple(params)}"
+        print(f"{name}{inspect.signature(fn)}")
+
+    # 10. persist's module functions.
+    import ciris_server.persist as persist_mod
+
+    for name in ("reset_engine", "set_caller_scope"):
+        assert callable(getattr(ciris_server, name, None)), f"ciris_server.{name} is not exposed"
+        assert callable(getattr(persist_mod, name, None)), f"ciris_server.persist.{name} is not exposed"
+        print(f"{name} exposed:", _sig(getattr(ciris_server, name)))
+
     print("SMOKE OK")
     return 0
 
@@ -133,6 +186,13 @@ def _pqc_pub(engine) -> bytes:
     import base64
 
     return base64.b64decode(engine.local_pqc_public_key_b64())
+
+
+def _sig(fn):
+    try:
+        return str(inspect.signature(fn))
+    except (TypeError, ValueError):
+        return "(no text signature)"
 
 
 def _try(fn):
