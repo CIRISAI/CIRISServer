@@ -99,9 +99,10 @@ Refusals and limits found on v62.0.0 (`ba3b1580`), each with the smallest ask:
 
 | # | what | exact refusal / behaviour | ask (persist 62.0.1, as coordinated) |
 |---|---|---|---|
-| P1 | a batch stamped `trace_schema_version` "3.2.0" | `schema_unsupported_version` (got "3.2.0") at `BatchEnvelope::from_json` | add "3.2.0" to `SUPPORTED_VERSIONS` as a JCS-epoch label on 3.0.0's path |
-| P2 | a trace declaring `trace_format_version` "3.2.0" | `schema_unsupported_trace_format` | vendor the agent's `trace_format_v3_2_0.json` (the agent generates it and sends its sha256), plus the run_kind arm |
-| P3 | detailed / full_traces scrub rewrites hex digests | not a refusal: the regex pass runs on every string and `year_identifier` replaces a whole 64-hex digest with `[IDENTIFIER]` when a 4-digit run in 1700–2023 sits beside a hex letter. Measured on persist's real `scrub_trace`: see the test table (`persist_scrub_rewrites_hex_digests_witness`). Python mirror: 25.86% of sha256 hex, 6.65% of uuid4 | exempt values that are exactly 64 lowercase hex (or sit under a `*_sha256` key) from the regex sweep. Until then every digest member (E1–E4, and the shipping `policy_sha256` / draft digests) is broken by construction at detailed |
+| P0 | **every** row-form trace store | `store_not_implemented`: "store: not implemented: store_trace_blob: this backend has no blob plane". No backend overrides `Backend::store_trace_blob` at ba3b1580 (v61.4.2 had sqlite/postgres impls, persist `release/v62` HEAD d11ada06 has them again, tag v62.0.1 does not) | the sqlite + postgres `store_trace_blob` impls in the release server 0.6 ships on (asked for 62.0.2). Nothing on the node can be stored or read back until then; the server does not stub the blob plane |
+| P1 | a batch stamped `trace_schema_version` "3.2.0" | `schema_unsupported_version` (`unsupported trace_schema_version: "3.2.0"; supported = ["2.7.0", "2.7.9", "2.7.legacy", "3.0.0", "3.1.0", "3.1.1"]`) at `BatchEnvelope::from_json` | add "3.2.0" to `SUPPORTED_VERSIONS` as a JCS-epoch label on 3.0.0's path (in persist v62.0.1's gate) |
+| P2 | a trace declaring `trace_format_version` "3.2.0" | `schema_unsupported_trace_format` (`unsupported trace_format_version: "3.2.0"; vendored = ["2.8.0"]`) | vendor the agent's `trace_format_v3_2_0.json` (sha256 `18fcbfa246754220bcb5c436ca39421822402c1f1683551deb41e6fdba93d2ca`, CIRISAgent@2f218576) plus the run_kind arm (persist v62.0.2) |
+| P3 | detailed / full_traces scrub rewrites hex digests | not a refusal: the regex pass runs on every string and `year_identifier` replaces a whole 64-hex digest with `[IDENTIFIER]` when a 4-digit run in 1700–2023 sits beside a hex letter. Measured on persist's real `scrub_trace` (`persist_scrub_rewrites_hex_digests_witness`): 5,158 / 20,000 = 25.79% of sha256 hex digests. A Python mirror of the regex over 200,000 samples gives 25.86% of sha256 hex and 6.65% of uuid4 | exempt exact 64-hex digests (and canonical UUIDs) from the regex sweep: in persist v62.0.1's gate (persist witness `tests/scrub_digests.rs`). Until the pin moves, every digest member (E1–E4, and the shipping `policy_sha256` / draft digests) is broken by construction at detailed |
 | P4 | a `self` / `family` cohort trace | `Engine::seal_trace_as` → `trace_sealing_unsupported` ("not supported in v62.0") | (known limit) traces store at the default `federation` cohort, as in 0.5 |
 | P5 | `full_traces` | `seal_trace_row` → `scrub_ner_not_configured` (this build has no `scrub-ner`) | (known limit) full_traces sealing needs persist's NER feature in the wheel |
 
@@ -160,8 +161,17 @@ Stripping below a member's level is the agent's filter, and once 3.2.0 is declar
 vendored, persist's closed schema refuses an out-of-level member. The server carries
 `data` verbatim. It neither adds nor strips a member (tested: a detailed member in a
 generic trace is stored as given). Building a second copy of the egress rule in the
-server was rejected as a drift risk. Locally the members ride with **no declared format**
-(open data) until P1 and P2 land. The 3.1.1 agent file stays the fixture until then.
+server was rejected as a drift risk.
+
+**The format declaration.** `deployment_profile` is passed through unchanged and is
+closed at seven members in the 3.2.0 format: the six FSD §3.2 members plus
+`trace_format_version`. The server adds nothing to it (tested byte-identical in the
+sealed blob), and `run_kind` stays in each component's `data` only. The agent declares
+`trace_format_version` "3.2.0" when `ciris_server.persist_version` (a plain "62.0.0"-style
+string, checked) is >= 62.0.2. Until then the members ride undeclared (open data), which
+persist 62.0.0 admits. The agent's generated `trace_format_v3_2_0.json` (sha256
+`18fcbfa2…`) is the schema fixture (§8). The server keeps no copy of it: the agent owns the
+format and persist vendors it.
 
 ## 6. The Python surface (`ciris_server`)
 
@@ -193,15 +203,115 @@ gets 403 `traces.owner_session_required`, and an unknown trace gets 404.
 
 ## 7. Tests
 
-See the table in the branch's final report (pass / fail / not run, with the commands).
+Pinned substrate: persist v62.0.0 `ba3b1580`, edge `80bab6d9`, verify v23.9.0. The
+commands go through `~/CIRISGrace/bin/cargo_guard.sh` with this branch's own target dir.
 
-## 8. What is left for federated upload
+`cargo test --test traces_local -- --test-threads=1`: **21 passed, 0 failed.**
+"xfail" below means `#[should_panic(expected = <reason>)]`: the test passes only by
+panicking for that reason. It starts failing when the pin moves and the reason goes away,
+and at that point the attribute comes off.
 
-- persist 62.0.1 (P1–P3). Then stamp 3.2.0, declare the format, and flip the
-  `should_panic` digest tests to plain asserts.
+| test | what it shows | result on 62.0.0 |
+|---|---|---|
+| `a_trace_is_captured_and_sealed_under_the_agent_key` | capture → persist `seal_trace_row`; the row binds the blob (`check_trace_row_shape`), `iss` = the agent; stamp 3.1.1; no signature member in the blob | pass |
+| `a_node_key_cannot_sign_a_trace` | a `node` key's row → `trace_signer_not_agent` | pass |
+| `a_mock_llm_trace_is_not_stored` | `trace_mock_llm_refused` after the tee (`lens-batch-00000000.json`); nothing listed | pass |
+| `e1_effect_refs_carried_at_detailed` | E1 kinds and ids in the sealed blob at detailed | pass |
+| `e2_stage_digests_carried_at_detailed` | E2's five members present; no `judged_text_sha256` added | pass |
+| `e3_boot_identity_carried_at_their_levels` | `identity_profile_status` at generic; `runtime_instance_id` and `identity_profile_sha256` at detailed | pass |
+| `e4_amendment_commitment_carried_at_detailed` | E4 `authz` grant and `text_span` verbatim | pass |
+| `e5_action_provenance_carried_at_detailed` | E5 `parameter_sources` and `derived_fields` verbatim | pass |
+| `the_server_neither_adds_nor_strips_members` | a generic trace's `data` sealed exactly as given (+ `attempt_index`) | pass |
+| `a_seven_member_deployment_profile_passes_through_unchanged` | 7-member profile byte-identical (JCS) in the blob; no top-level `run_kind` | pass |
+| `a_3_2_0_stamp_follows_persist` | a "3.2.0" batch → `schema_unsupported_version` (admitted once persist lists it) | pass |
+| `a_declared_3_2_0_format_follows_persist` | declared format 3.2.0 → `schema_unsupported_trace_format` (vendored = ["2.8.0"]) | pass |
+| `a_0_5_trace_still_verifies` | 3.0.0 and 3.1.1 0.5-form traces: canonical bytes equal a hand-written JCS of lens-core 0.5's envelope; the bound hybrid verifies; a changed byte fails | pass |
+| `persist_scrub_rewrites_hex_digests_witness` | persist's real `scrub_trace` (detailed) over 20,000 sha256 hex: **5,158 rewritten (25.79%)**; generic is a pass-through | pass (witness) |
+| `e1_effect_ref_digests_survive_detailed` | E1 digests at detailed over 32 traces | xfail "persist scrub rewrites digests (year_identifier)" |
+| `e2_stage_digests_survive_detailed` | E2 digests, 32 traces | xfail (same) |
+| `e3_identity_profile_digest_survives_detailed` | E3 digest, 32 traces | xfail (same) |
+| `e4_amendment_digests_survive_detailed` | E4 digests, 32 traces | xfail (same) |
+| `a_trace_is_captured_signed_stored_and_read_back` | stored, listed, read back byte-identical; the one-call Rust path | xfail "persist 62.0.0 lacks store_trace_blob impl" |
+| `every_e_member_is_stored_and_read_back_byte_identical` | E1–E5 in one detailed trace through the door and back | xfail (same) |
+| `the_owner_reads_the_agents_traces_over_the_route` | no bearer → 403 `traces.owner_session_required`; bad bearer → 403; the owner's session → 200 `[]` (all before the store); then the store and the byte-identical read over the route | xfail (same), after the gate checks pass |
+
+Library unit tests (`cargo test --lib traces::`: the assembler, consent gate, stamp rule):
+**not run yet** (queued on the shared box at the time of this commit; see the next commit).
+
+Python, fresh venv, `python -I` (`harness/traces_pairing/smoke_traces.py`; output in
+`/tmp/claude-1000/ciris06-wheel/traces/smoke_output.txt`): **SMOKE OK**. It checks that all
+six names are on `ciris_server`, `persist_version` is "62.0.0", and `trace_capabilities()`
+reports stamp 3.1.1 with vendored formats ["2.8.0"]. It opens an Engine the way the agent
+does and registers its key as `agent`. The store refuses `store_not_implemented` (P0).
+With `engine=` a no-op host, the client returns `sealed_and_persisted` and its tee file
+equals what the host received, with E members in the blob. A rejected event and the
+no-consent `consent_blocked` behave as in 0.5. `list_traces()` is `[]` and `read_trace()`
+is `None`. `verify_trace_v3` accepts a 3.0.0 trace signed with `ciris_server.sign`, both
+with an explicit key and with the held key record, and rejects a changed one.
+`import_traces` raises `NotImplementedError`, and an unsupported stamp raises `ValueError`.
+
+Not run: a `SPLIT_HOME=fold` run, a full agent run (§8), and anything that needs the
+store on 62.0.0.
+
+## 8. The pairing with CIRISAgent `trace/action-chain-320`
+
+**It used the agent's own builders and fixtures in process, not a full agent run.** The
+agent at `1fe3d2ef` cannot boot on the 0.6 module. `persistence/_substrate.py:27` imports
+`ciris_server.edge`, which 0.6's thin module does not have (by agreement, and not
+shimmed), and `ciris_engine/__init__` reaches that import. A first full QA-runner attempt
+silently loaded the installed 0.5.254 wheel and wrote 0.5-form batches. Those were
+discarded. The pairing therefore runs in two processes (`harness/traces_pairing/`):
+
+- A (agent side): `AccordMetricsService._build_component` (the agent's extraction,
+  egress filter and `run_kind`) and `_build_deployment_profile` (with
+  `CIRIS_ACCORD_METRICS_DECLARE_TRACE_FORMAT=1` under the mock-LLM latch), plus
+  `action_chain`, `action_sha256` and `_amendment_authz` for the E members. These run
+  under an interpreter whose `ciris_server` is 0.5.254, only so `ciris_engine` imports.
+  The builders never call the server.
+- B (server side): those exact component dicts go into the 0.6 `LensClient` (fresh venv,
+  this branch's wheel) with `trace_schema_version="3.2.0"` (the pairing-only override;
+  62.0.0 admits no 3.2.0), a no-op store host with the agent's `MockLocalOnlyEngine`
+  contract, and the tee.
+
+Result: `/tmp/claude-1000/trace-format-320/sealed_trace_feat06traces.json` (sha256
+`879e8c748c3fb77d8ce72008e40b0a494b521bae3c469ea4c0ebec2e454d74a2`, trace_id
+`th_pairing_320`, detailed, 6 components, stamp 3.2.0, blob sha256 `cc47be6c…`). The
+profile has seven members (`trace_format_version` "3.2.0"), and `run_kind` is "mock" in
+every component's data only. E members present: `effect_refs`, `selected_` /
+`final_` / `judged_` / `executed_action_sha256`, `runtime_instance_id`,
+`identity_profile_sha256` / `_status`, `parameter_sources`, and `authz.approved_sha256` /
+`text_sha256` / `text_span`. The 0.6 client then refused the trace
+`trace_mock_llm_refused` after the tee, as 0.5 did.
+
+jsonschema (Draft 7) against `trace_format_v3_2_0.json` (sha256 `18fcbfa2…`): **not
+valid, 7 violations**:
+- 6 × `/components/N/data`: "Additional properties are not allowed ('attempt_index' was
+  unexpected)". The substrate puts `attempt_index` inside `data` (lens-core since 2.7.9,
+  persist's decompose reads it there), and the schema's closed `data` omits it. This is
+  an agent schema gap, sent to the agent.
+- 1 × `/components/0/data/identity_profile_sha256`: `'[IDENTIFIER]'`. This is persist
+  62.0.0's scrub (P3).
+
+Also seen: the agent's own egress filter dropped E5 `derived_fields` from ACTION_RESULT
+(sent to the agent). The batch will be re-validated against the regenerated schema.
+
+## 9. Wheel
+
+`/tmp/claude-1000/ciris06-wheel/traces/ciris_server-0.5.255-cp310-abi3-linux_x86_64.whl`
+(debug profile, `maturin build --compatibility linux`, 63,810,808 bytes), sha256
+`b1bd1ffc7d5de334cbbe53fed5561c1e3055760a35c1c2de5b66b4a4c996a26d`. The crate version
+string is still the branch's 0.5.255. The smoke script and its output sit beside it.
+
+## 10. What is left for federated upload
+
+- The re-pin to persist 62.0.1 / 62.0.2 (P0–P3; the re-pin happens on
+  `feat/0.6-v62-47`). After that, the `trace_schema_version()` rule stamps 3.2.0 by
+  itself, the agent declares the format, and the `should_panic` tests flip to plain
+  asserts (store/read-back and digest survival).
 - Replication: the row is a federation-tier statement, so edge's replication of
   `trace:complete:v1` rows plus their blobs to a lens or canonical is the upload path.
-  This is not wired or tested here. The 0.5 consent gate on the CEG grant
-  (`consent:community_trust`) was the config fallback only, in both 0.5 and here.
+  This is not wired or tested here. Consent is the config fallback only (no consent
+  timestamp → `consent_blocked`), as in 0.5's cohabitation path.
 - `self` / `family` sealed traces (P4), and full_traces with NER (P5).
-- A `SPLIT_HOME=fold` witness with the real agent, and a golden 0.5 trace fixture.
+- A full agent run once the agent runs on the 0.6 module, a `SPLIT_HOME=fold` witness,
+  and a golden signed 0.5 trace fixture.
