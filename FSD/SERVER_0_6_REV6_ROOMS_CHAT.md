@@ -23,19 +23,19 @@ Room crypto is edge's (`rooms::keys::Rooms` through `MeshHandle::rooms()`, `chat
 |---|---|
 | found (public) | `produce::found_room`, founder = the person, `membership: public`, duty `moderate` held by the founder |
 | found (private) | a room key is minted for (person, room) (composite signer + X-Wing seed, sealed at rest in `data/server-room-voices.db`); its `key:record` (`produce::key_record` with `RoomKeyFacts`: room, `kem_xwing_pubkey`, seat commitment = Verify `room::seat_commitment`); `found_room` with that key as founder, `membership: private`, `cites` + `voice` = the key's record row (a voice of one key); duty `moderate` held by the founder key |
-| invite | a sealed envelope (`SealedScope::Stranger`) to the invitee's identity thumbprint, sealed (`CEG-invitation/2`) to the invitee's room-binding X-Wing key; carries the founding statement so the invitee can read the room; no row |
-| accept / decline | a sealed answer to the inviting voice's thumbprint, sealed to its `kem_xwing_pubkey`; accepting a private room mints the person's room key there and carries its `key:record` statement |
-| admit | on the answer, the inviter's voice signs `produce::counted_widening` and grants its CURRENT key to the joiner (`grant_to_room_key`, one `key_grant:epoch:v1` per recipient, `GrantAt::PrivateRoom` with the roster head) |
+| invite | (rev 6b) the inviting voice signs a `membership:proposal:v1` ROW (persist's `membership_acceptance::proposal_input` stated by `attestation_emit::produce_row` under the voice's own key; `expires_at` 7 days) and puts it; a sealed envelope (`SealedScope::Stranger`) to the invitee's identity thumbprint carries it, with the founding and the voice's `key:record`; sealed (`CEG-invitation/2`) to the `room_binding_xwing_pubkey` of EACH held occurrence of the invitee that carries one (`seats::devices_of`); when none does, the request's `binding_key` (test-path fallback, see G1) |
+| accept / decline | B puts the carried rows through its door, then signs a `membership:acceptance:v1` ROW naming the proposal (`produce::accept_invitation`, `refs.answers`); in a private room under a fresh room key of the person's (its `key:record` carries `room`), `RoomVoice::Private` with that key's record as the voice head. The sealed answer (to the inviting voice's thumbprint, sealed to its `kem_xwing_pubkey`) carries the acceptance, the room key's record, the person's `key:record`, and the person's owner binding of this node at the room's scope (`produce::owner_binding` with `BindingScope::Community(room)`, the node's voice by `further_voice`). A decline is an envelope only (no decline producer in `ask::produce`) |
+| admit | A puts every carried row through its door, then checks the admission conditions (CC): the acceptance is signed by the joiner K, names the room, answers (`refs.answers`) a proposal THIS node made for that room, and is held before the proposal's `expires_at`. Then the inviter's voice signs `produce::counted_widening` CITING THE ACCEPTANCE (`refs.also.cites`); the kernel seats K (a standing acceptance by K of scope `member` over the room, named by the offer), and A grants its CURRENT key to K (`grant_to_room_key`, one `key_grant:epoch:v1`, `GrantAt::PrivateRoom` with the roster head). An answer without an acceptance is refused `membership.answer_carries_no_acceptance`; nothing else is ever cited in its place (the rev 6 stand-in that cited the joiner's key record is removed) |
 | remove | `produce::counted_removal`; every key held for the room is closed for sealing (`Rooms::require_fresh_epoch`), so the writer's next sealed write mints a new epoch that the removed key is not granted |
 | leave | `produce::resign` (`ResignRefs::PrivateRoom` / `PublicRoom`) |
-| public open door | `POST /v1/communities/{id}/join`: the answer envelope to the founder's node, which admits as on an accepted invitation |
+| public open door | `POST /v1/communities/{id}/join`: refused 409 `membership.open_door_unavailable` (G5): an open door seats on the founder's STANDING proposal, which needs a founding declaring `admission: open`; `found_room` states no `admission` and `ask::produce` has no standing-proposal producer |
 | send | `produce::content_row` (`chat:message:v1`); public: the inner map in clear as `body`; private: `body = {epoch, minter, sealed}`, sealed by edge under the writer's own current mint, AAD = `chat_aad(room, author, minter, epoch, family)`; the minter is the writing voice with its own epoch count; mint + grant to the wrap set before the first sealed write |
-| inner map | `{"t":"text","text"}`, `{"t":"reaction","emoji"}` (reply_to names the target), `{"t":"file","name","mime","size","sha256","data"}` up to 48 KiB, refused above as `chat.file_too_large_inline` |
+| inner map | `{"t":"text","text"}`, `{"t":"reaction","emoji"}` (reply_to names the target), `{"t":"file","name","mime","size","sha256","data"}` up to 48 KiB, refused above as `chat.file_too_large_inline` (a small attachment INSIDE a chat message: an accepted feature, kept; in a public room the inner members are in clear by the earlier ruling) |
 | reply | `refs.answers` |
 | edit / withdraw / recant | `produce::content_edit` / `content_withdraw` / `content_recant` |
 | list | held rows of the chat and file families placed in the room; edit chains folded to their head, a retraction by the target's own author sets `withdrawn` / `recanted`; private bodies opened by `(minter, epoch)` after installing every held grant addressed to the reader's room key |
-| files | `file:v1` rows (`produce::content_row`): private `{epoch, minter, sealed, digest, size}` (`digest = "sha256:<hex>"` over the ciphertext, name/format/sha256/data inside `sealed`); public `{digest, size, format, name, data}` |
-| large files | refused as `files_blob_plane_unavailable` (413) naming why: no mesh, no Files plane, or `Blobs::publish`'s own answer. The mesh now starts with `WireConfig::blob = Some(BlobWireConfig::default())` |
+| files | (rev 6b, CC) a `file:v1` row has NO bytes member: the file is one unchunked blob on edge's Blobs plane addressed by `digest`. A `file:v1` row (`produce::content_row`) is written ONLY after `Blobs::publish` took the bytes: public `{digest, size, format, name}`; private `{digest, size, epoch, minter, sealed}` (`format`, `name` inside `sealed`; the published blob is the bytes sealed under the writer's current key, `digest = "sha256:<hex>"` over it). No `data` is written in any room |
+| the limit | on the real store `Blobs::publish` answers `Unavailable` (persist builds the blob verbs in v62.1), so every `file:v1` write is refused 503 `files_blob_plane_unavailable` at EVERY size, naming why (no mesh, no Files plane, or `Blobs::publish`'s own answer). Reading a file's bytes is refused the same way. The mesh starts with `WireConfig::blob = Some(BlobWireConfig::default())` |
 
 Also in this rev: the mesh takes a `MailHost` (`rooms::Inbox`) and announces the identity
 recipients this node answers for (the person and every room key it holds); `MeshRuntime`'s
@@ -56,9 +56,9 @@ history (`…/{row}/history`); the room limit; moderation; family rooms.
 
 | test | result | stops at |
 |---|---|---|
-| `rooms_public_v62::a_public_room_on_one_node_below_the_owner_gate` | **PASS** | found, list, text, reply, reaction, inline file, `file:v1` write + read back, large file refused `files_blob_plane_unavailable`, edit, withdraw, recant, transcript |
+| `rooms_public_v62::a_public_room_on_one_node_below_the_owner_gate` | **PASS** (rev 6b) | found, list, text, reply, reaction, a `t:file` attachment inside a chat message (read back with its bytes), `file:v1` refused `files_blob_plane_unavailable` at 10 B and 200 KiB with no row written, edit, withdraw, recant, transcript |
 | `rooms_public_v62::a_public_room_on_one_node` (HTTP) | FAIL | claim: G0 |
-| `rooms_private_two_node_v62::a_private_room_across_two_nodes_below_the_owner_gate` | FAIL at step 3 | steps 0-2 pass: link, private founding with a room key, the invitation envelope crosses and is opened in B's inbox, B's answer is `delivered` and A signs and puts the widening (door: `Row`); B is not seated: G2 |
+| `rooms_private_two_node_v62::a_private_room_across_two_nodes_below_the_owner_gate` | FAIL at step 4 (rev 6b) | steps 0-3 pass: link; private founding; the invitation (proposal row + founding + voice record, split into sealed parts) crosses and every carried row is admitted on B; B signs `membership:acceptance:v1` under its room key; the answer crosses, A admits the acceptance, room-key record, person record and both owner-binding voices with no refusal, and the widening citing the acceptance seats B's room key (asserted: the seated key IS B's acceptance key, the widening note names the acceptance). Step 4: B holds none of A's chat or key-grant rows: G3 |
 | `rooms_private_two_node_v62::a_private_room_across_two_nodes` (HTTP) | FAIL | claim: G0 |
 | `mesh_two_node::two_nodes_key_a_link_and_read_each_others_route` | PASS (2.3 s on 7f1090d9 with the onion hop key; PASS in the suite run on 000e2739) | |
 
@@ -79,12 +79,16 @@ Shapes are 0.5's. Added or changed:
   `founded_at` is the founding's; `joined_at` is null; `max_people` is null; no `moderators`,
   `widenings`, `revocations`.
 - `POST /v1/communities/{id}/invites` (and `…/members`): new optional `binding_key` (hex X-Wing
-  key of the invitee); `proposal_id` is the envelope id (hex, 16 bytes), not a row id. 409
-  `membership.invitee_has_no_binding_key` when neither the request nor persist has one.
-- `GET /v1/communities/{id}/invites`: always `[]` (an invitation is not a row).
+  key of the invitee; TEST-PATH FALLBACK, used only when no held occurrence of the invitee carries
+  `room_binding_xwing_pubkey`; removed with G1); `proposal_id` is the envelope id (hex, 16 bytes),
+  not a row id (the proposal ROW rides inside the envelope). 409
+  `membership.invitee_has_no_binding_key` when neither an occurrence nor the request has one.
+- `GET /v1/communities/{id}/invites`: always `[]` (rev 6b: the proposal row exists, but this list is
+  not yet read from it).
 - `DELETE /v1/communities/{id}/invites/{id}`, role change, `changes/{envelope,cosign,assemble}`,
   `DELETE /v1/communities/{id}`, `/v1/self/decisions*`: removed.
-- New `POST /v1/communities/{id}/join` (`{binding_key?}`): a public room's open door.
+- New `POST /v1/communities/{id}/join` (`{binding_key?}`): a public room's open door; rev 6b
+  answers 409 `membership.open_door_unavailable` (G5) until a standing proposal can be written.
 - `POST /v1/chat`: founds a private room and invites `key_id` (optional `binding_key`); answers
   `invitation_id` (new); `member_key_ids` is the caller's room key.
 - `POST /v1/chat/{id}/messages`: new `reply_to` (row id), `reaction` (emoji, with `reply_to`),
@@ -95,30 +99,38 @@ Shapes are 0.5's. Added or changed:
   `message_id`.
 - `GET /v1/chat/{id}/messages`: new `epoch` (the caller's current epoch in a private room).
 - `GET …/messages/{row}/history`: removed (not ported).
-- New room files: `POST /v1/chat/{id}/files` (`{name, format?, data_base64}` → 201
-  `{attestation_id, size, inline}`), `GET /v1/chat/{id}/files`, `GET /v1/chat/{id}/files/{row}`
-  (the bytes). Larger than 48 KiB: 413 `files_blob_plane_unavailable`. When the Files plane
-  serves, the same routes switch to `Blobs::publish` / `pull` with a `stream_id` row; the API
-  does not change.
+- Room files (**rev 6b, client-facing change: the file routes refuse until persist v62.1**):
+  `POST /v1/chat/{id}/files` (`{name, format?, data_base64}`) answers **503
+  `files_blob_plane_unavailable` at every size** (rev 6 wrote small files inline with 201; a
+  `file:v1` row carries no bytes, so nothing is written until the Blobs plane takes the blob; then
+  201 `{attestation_id, size, inline: false}`). `GET /v1/chat/{id}/files` lists the `file:v1` rows
+  held (`name`, `format`, `size`, `digest`; no `sha256` of plaintext on a new row).
+  `GET /v1/chat/{id}/files/{row}` answers 503 `files_blob_plane_unavailable` (the bytes are a
+  blob). A small attachment inside a chat message (`POST …/messages` with `file`, ≤ 48 KiB) is
+  unchanged and is the way to share a small file in this rev.
 - `GET /v1/self/invites`: `proposal_id` and `group_id` are the room id; new `private`;
   `contact_requests` is `[]`. `POST /v1/self/invites/{room}/accept|decline`: `reply_id` is the
   envelope id.
-- New `GET /v1/self/room-binding-key` → `{key_id, key_hex}`: the key an invitation to this
-  person is sealed to (until a contact code or a row carries it, the client passes it to the
-  inviter as `binding_key`).
+- New `GET /v1/self/room-binding-key` → `{key_id, key_hex}`: TEST-PATH FALLBACK, **remove when
+  persist's occurrence producer takes `room_binding_xwing_pubkey`** (CC: the binding key is a
+  member of each DEVICE's `identity:occurrence` row, never per person; an inviter seals to the
+  key of each live occurrence it holds; an announced person's federation occurrence is readable
+  before contact, an unannounced person is invited only after a contact exchange).
 
 ## 4. Gaps, ordered by what they block
 
 | # | owner | call | first error line | test |
 |---|---|---|---|---|
 | G0 | persist | `Engine::submit_owner_binding` (claim, `POST /v1/setup/root`) | `owner-binding rejected: persist owner-binding: the owner binding is held, not seated: Waiting { row_id: "…", reason: "", detail: "" }` (also at rev 5; still on d5c98b11) | both HTTP tests; `claim_v62` |
-| G2 | persist / CC | `produce::counted_widening` + `ask::seats::group_view` / `wrap_set` | the widening is admitted (`StatementOutcome::Row`) and concludes (`seats::pending_of` = `[]`) but `Seats::roster` does not list the joiner: the seat law seats a key only when a concluded acceptance BY THAT KEY is paired with the offer (kernel `seat.rs`), and `produce::accept_invitation` must answer a PROPOSAL row (`refs.answers`). The ruling makes the invitation and its answer envelopes, so neither row exists. The server cites the joiner's room-key `key:record` in `refs.also.cites` as a stand-in. Needed: a producer (and seat rule) for admission from an envelope answer, or a ruling that the answer also writes an acceptance row (and what it answers) | `rooms_private_two_node_v62::…below_the_owner_gate` step 3 |
-| G3 | persist | `ask::audience::may_receive` (edge `PersistStore::may_receive`) | answers `Undecided` for every row that is not placed at the commons, so edge never advertises a room row (founding, widening, key grant, content) to a member's node: `MayReceive::Waiting(audience_undecided)`. Not reached by the test (G2 stops it first); read from persist's docs at d5c98b11 ("every other answer of the crate is `Undecided` here") | next after G2: step 4 |
-| G1 | persist | `produce::occurrence` | writes no `room_binding_xwing_pubkey`, and a person's `key:record` carries no KEM key, so `seats::devices_of(person)` never yields a key to seal an invitation to. The server holds a binding key per person and serves it at `GET /v1/self/room-binding-key`; the inviter must be handed it (`binding_key`) | worked around by the request field; `invite` answers 409 `membership.invitee_has_no_binding_key` without it |
-| G4 | edge / persist | `Blobs::publish` → `PersistStore::begin_blob` | every blob verb of edge's persist adapter answers `Unavailable` at this pin (persist builds them in v62.1); files over 48 KiB are refused `files_blob_plane_unavailable`. The Blobs path was not tested on edge's MemStore (`mesh-harness`) in this rev | `rooms_public_v62::…below_the_owner_gate` (the refusal) |
+| G3 | persist | `ask::audience::may_receive` (edge `PersistStore::may_receive`) | answers `Undecided` for every row that is not placed at the commons, so edge never advertises a room row (founding, widening, key grant, content) to a member's node: `MayReceive::Waiting(audience_undecided)`. Reached in rev 6b: after the widening seats B, B holds none of A's chat or key-grant rows (`chat:message:v1: 0, key_grant:epoch:v1: 0`); read from persist's docs at d5c98b11 ("every other answer of the crate is `Undecided` here") | `rooms_private_two_node_v62::…below_the_owner_gate` step 4 |
+| G1 | persist | `produce::occurrence` | takes no `room_binding_xwing_pubkey` (CC: the binding key is a member of each DEVICE's `identity:occurrence` row; asked for v62.1), so `seats::devices_of(invitee)` yields none. `invite` already seals to every held occurrence's key when present; until then the per-person `GET /v1/self/room-binding-key` + request `binding_key` is a TEST-PATH FALLBACK: **remove when persist's occurrence producer takes `room_binding_xwing_pubkey`** | `invite` answers 409 `membership.invitee_has_no_binding_key` with neither |
+| G4 | edge / persist | `Blobs::publish` → `PersistStore::begin_blob` | every blob verb of edge's persist adapter answers `Unavailable` at this pin (persist builds them in v62.1). Rev 6b: a `file:v1` row is written only after `publish` takes the blob, so EVERY file write is refused `files_blob_plane_unavailable` (503) and file bytes are unreadable | `rooms_public_v62` (the refusal at 10 B and 200 KiB) |
+| G5 | persist | `produce::found_room` / no standing-proposal producer | an open public room seats on the founder's standing proposal (CC 3.2), which needs a founding declaring `admission: open`; `Founding` has no `admission`, and `ask::produce` has no producer for a standing `membership:proposal:v1`. `POST /v1/communities/{id}/join` refuses 409 `membership.open_door_unavailable` | none (join by invitation) |
+| G6 | persist | `ask::produce` has no `membership:proposal:v1` draft | the proposal is stated through `attestation_emit::produce_row(proposal_input(..))` under the voice's key (persist's producer, the emit-input path) rather than an `ask::produce` draft with `refs.also.voice`; it is admitted on both nodes as is. A decline has no producer at all, so a decline stays envelope-only | none blocking |
 
-Open for CC: a public-room inline `file:v1` row carries its bytes in clear as `data` (the ruled
-members list no member for inline bytes); the private form keeps them inside `sealed`.
+Closed in rev 6b: **G2** (seating). The rev 6 stand-in that cited the joiner's room-key `key:record` (or the founding) in `refs.also.cites` is removed; the widening cites only the joiner's acceptance row, and an answer without one is refused. Transport note: edge carries a sealed envelope of at most 16 KiB (`frame::MAX_SEALED_LEN`, larger answers `NoRoute` at send); an invitation or answer carrying composite-signed rows is larger, so the server splits a plaintext past 12 KiB into sealed parts (`{t: "part", bundle, n, of, data}`) and the receiver reassembles them.
+
+Ruled (rev 6b): a `file:v1` row has no bytes member (`data` is not in the text); an inline file is one unchunked blob addressed by `digest`.
 
 ## 5. The whole suite on this pin
 
