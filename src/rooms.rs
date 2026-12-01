@@ -151,6 +151,14 @@ impl std::fmt::Display for Refusal {
     }
 }
 
+/// A refusal whose words are the client's English for `reason` (`text`, the
+/// literal the localization guard compares with en.json), with the
+/// diagnostic logged here instead of shown.
+fn said(status: u16, reason: &'static str, text: &'static str, diag: impl std::fmt::Display) -> Refusal {
+    tracing::info!(reason, status, detail = %diag, "rooms: refused");
+    Refusal::new(status, reason, text)
+}
+
 fn store(e: impl std::fmt::Display) -> Refusal {
     Refusal::new(503, "chat.store_unavailable", e.to_string())
 }
@@ -892,18 +900,18 @@ impl RoomsHost {
     /// The mesh's handle, held for reading while the room-key store is used.
     async fn keys(&self) -> Result<KeysGuard, Refusal> {
         let Some(m) = self.mesh() else {
-            return Err(Refusal::new(
+            return Err(said(
                 503,
-                "chat.room_keys_unavailable",
-                "this node holds no room keys: no mesh runs here, or its sealed room-key store did not open",
+                "chat.room_keys_unavailable", "This node has no room keys right now.",
+                "no mesh runs here, or its sealed room-key store did not open",
             ));
         };
         let g = m.handle().await;
         if g.as_ref().and_then(|h| h.rooms()).is_none() {
-            return Err(Refusal::new(
+            return Err(said(
                 503,
-                "chat.room_keys_unavailable",
-                "this node holds no room keys: no mesh runs here, or its sealed room-key store did not open",
+                "chat.room_keys_unavailable", "This node has no room keys right now.",
+                "no mesh runs here, or its sealed room-key store did not open",
             ));
         }
         Ok(KeysGuard(g))
@@ -990,9 +998,9 @@ impl RoomsHost {
             Ok(v) => v,
             Err(seats::AskError::NoRoom) => return Ok(None),
             Err(e) => {
-                return Err(Refusal::new(
+                return Err(said(
                     503,
-                    "community.undecided",
+                    "community.undecided", "The room has no member list yet.",
                     format!("persist seats::group_view({group}): {e}"),
                 ))
             }
@@ -1047,16 +1055,16 @@ impl RoomsHost {
             .ok_or_else(|| Refusal::new(404, "community.not_found", group.to_owned()))?;
         let dir = self.engine.federation_directory();
         let h = seats::roster_heads(dir.as_ref(), &gid).await.map_err(|e| {
-            Refusal::new(
+            said(
                 503,
-                "community.undecided",
+                "community.undecided", "The room has no member list yet.",
                 format!("persist seats::roster_heads({group}): {e}"),
             )
         })?;
         h.heads
             .first()
             .map(|r| r.0)
-            .ok_or_else(|| Refusal::new(503, "community.undecided", "the room has no roster head"))
+            .ok_or_else(|| said(503, "community.undecided", "The room has no member list yet.", "the room has no roster head"))
     }
 
     /// The key that speaks for `person` in `room`: the person in a public
@@ -1373,7 +1381,7 @@ impl RoomsHost {
             .ok_or_else(|| Refusal::new(404, "community.not_found", group.to_owned()))?;
         let dir = self.engine.federation_directory();
         seats::wrap_set(dir.as_ref(), &gid).await.map_err(|e| {
-            Refusal::new(503, "community.undecided", format!("persist seats::wrap_set({group}): {e}"))
+            said(503, "community.undecided", "The room has no member list yet.", format!("persist seats::wrap_set({group}): {e}"))
         })
     }
 
@@ -1920,7 +1928,7 @@ impl RoomsHost {
     ) -> Result<String, Refusal> {
         let (w, voice) = self.writer_in(room, person).await?;
         let rcpt = identity_ref_thumbprint(invitee).ok_or_else(|| {
-            Refusal::new(400, "membership.invitee_malformed", "the invitee is not an identity reference")
+            said(400, "membership.invitee_malformed", "That person's identity couldn't be read.", "the invitee is not an identity reference")
         })?;
         for st in introduction {
             self.admit_carried(st, "the invitee's introduction row").await;
@@ -1980,6 +1988,12 @@ impl RoomsHost {
                 "inviter_record",
                 Value::Bytes(hex::decode(&v.record_statement).map_err(store)?),
             ));
+        } else if let Some(rec) = self.person_record(w.iss()).await? {
+            // A public room's inviter is the person: their own `user` key
+            // record goes with the invitation, so the invitee's node holds it
+            // wherever it reads that person as an owner (kernel 0.6: an owner
+            // reading qualifies the owner by their user registration).
+            members.push(("inviter_record", Value::Bytes(rec)));
         }
         let pt = cde::encode(&map(members));
         let mut first = None;
@@ -2068,12 +2082,12 @@ impl RoomsHost {
         let mut id = [0u8; 16];
         id.copy_from_slice(&rand32().map_err(store)?[..16]);
         let m = self.mesh().ok_or_else(|| {
-            Refusal::new(503, "membership.no_mesh", "no mesh runs on this node, so no envelope can leave it")
+            Refusal::new(503, "membership.no_mesh", "The mesh isn't running on this node, so nothing can be sent.")
         })?;
         let g = m.handle().await;
         let h = g
             .as_ref()
-            .ok_or_else(|| Refusal::new(503, "membership.no_mesh", "no mesh runs on this node, so no envelope can leave it"))?;
+            .ok_or_else(|| Refusal::new(503, "membership.no_mesh", "The mesh isn't running on this node, so nothing can be sent."))?;
         h.send_sealed(id, rcpt, INVITE_TTL_S, SealedScope::Stranger, Arc::from(sealed))
             .map_err(|e| Refusal::new(503, "membership.mailbox_unavailable", e.to_string()))?;
         Ok(hex::encode(id))
@@ -2230,7 +2244,7 @@ impl RoomsHost {
         Err(Refusal::new(
             409,
             "membership.join_by_vouch_only",
-            "a member must vouch for you (invite) to join this room",
+            "A member has to vouch for you before you can join this room.",
         ))
     }
 
@@ -2608,11 +2622,11 @@ impl RoomsHost {
         let record = bytes_of(v, "record").unwrap_or_default();
         self.admit_carried(&record, "the joiner's room-key record").await;
         let rec = rows::decode_statement(&record)
-            .map_err(|e| Refusal::new(400, "membership.answer_malformed", format!("the offered room key's record: {e}")))?;
+            .map_err(|e| said(400, "membership.acceptance_mismatch", "That answer doesn't match the invitation it names.", format!("the offered room key's record: {e}")))?;
         if rec.iss != joiner || text_of(&rec.payload, "room").as_deref() != Some(room_id.as_str()) {
-            return Err(Refusal::new(
+            return Err(said(
                 409,
-                "membership.acceptance_other_room",
+                "membership.acceptance_mismatch", "That answer doesn't match the invitation it names.",
                 format!("the offered key {joiner} has a record by {} naming room {:?}", rec.iss, text_of(&rec.payload, "room")),
             ));
         }
@@ -2638,14 +2652,14 @@ impl RoomsHost {
         }
         let (w, voice) = self.writer_in(room, person).await?;
         let Some(voice) = voice else {
-            return Err(Refusal::new(409, "community.private_room", "a private room's proposal is made by a room key"));
+            return Err(said(409, "community.private_room", "A private room is joined by invitation only.", "a private room's proposal is made by a room key"));
         };
         let kem = self
             .kem_of(joiner)
             .await?
             .ok_or_else(|| Refusal::new(409, "membership.invitee_has_no_binding_key", format!("no kem_xwing_pubkey held for {joiner}")))?;
         let rcpt = identity_ref_thumbprint(joiner)
-            .ok_or_else(|| Refusal::new(400, "membership.invitee_malformed", joiner.to_owned()))?;
+            .ok_or_else(|| said(400, "membership.invitee_malformed", "That person's identity couldn't be read.", joiner))?;
         let (proposal, prow) = self.propose(room, &w, Some(&voice), joiner).await?;
         let pt = cde::encode(&map(vec![
             ("t", t("propose")),
@@ -2680,17 +2694,17 @@ impl RoomsHost {
         self.admit_carried(&bytes_of(v, "inviter_record").unwrap_or_default(), "the inviter's key record").await;
         let proposal = bytes_of(v, "proposal").unwrap_or_default();
         let p = rows::decode_statement(&proposal)
-            .map_err(|e| Refusal::new(400, "membership.proposal_malformed", e.to_owned()))?;
+            .map_err(|e| said(400, "membership.acceptance_mismatch", "That answer doesn't match the invitation it names.", format!("the proposal: {e}")))?;
         if p.sub != w.iss() || text_of(&p.payload, "group").as_deref() != Some(room.as_str()) {
-            return Err(Refusal::new(
+            return Err(said(
                 409,
-                "membership.proposal_other_key",
+                "membership.acceptance_mismatch", "That answer doesn't match the invitation it names.",
                 format!("the proposal names {} in {:?}; this node's room key there is {}", p.sub, text_of(&p.payload, "group"), w.iss()),
             ));
         }
         let signer = p.author.clone().unwrap_or_else(|| p.iss.clone());
         if signer != inviter || p.iss != inviter {
-            return Err(Refusal::new(409, "membership.proposal_other_key", format!("the proposal is signed by {}, the invitation by {inviter}", p.iss)));
+            return Err(said(409, "membership.acceptance_mismatch", "That answer doesn't match the invitation it names.", format!("the proposal is signed by {}, the invitation by {inviter}", p.iss)));
         }
         self.admit_carried(&proposal, "the inviter's proposal of this room key").await;
         let d = pr::accept_invitation(
@@ -3122,7 +3136,7 @@ impl RoomsHost {
         use ciris_persist::ask::blobs::PutOutcome;
         use ciris_persist::ask::produce::{FileAddress, FileBody};
         if data.is_empty() {
-            return Err(Refusal::new(400, "files.empty", "a file has at least one byte"));
+            return Err(Refusal::new(400, "files.empty", "A file can't be empty."));
         }
         if data.len() > MAX_INLINE_BLOB_BYTES {
             return Err(chunked_not_served(data.len()));
@@ -3198,7 +3212,7 @@ impl RoomsHost {
                 "files.bytes_not_kept",
                 format!("persist did not keep the bytes of file row {}: {other:?}", row_hex(&row)),
             )),
-            Err(e) => Err(Refusal::new(503, "files.blob_plane_failed", format!("put_file_bytes: {e}"))),
+            Err(e) => Err(said(503, "files.blob_plane_failed", "File storage isn't available on this node.", format!("put_file_bytes: {e}"))),
         }
     }
 
@@ -3210,7 +3224,7 @@ impl RoomsHost {
         let dir = self.engine.federation_directory();
         let f = blobs::file_row_of(dir.as_ref(), row)
             .await
-            .map_err(|e| Refusal::new(503, "files.blob_plane_failed", e.to_string()))?
+            .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?
             .ok_or_else(|| Refusal::new(404, "files.not_found", row_hex(row)))?;
         let sha = match f.address {
             FileAddress::Digest(d) => d,
@@ -3219,15 +3233,15 @@ impl RoomsHost {
         let backend = self
             .engine
             .sqlite_backend()
-            .ok_or_else(|| Refusal::new(503, "files.blob_plane_failed", "the blob plane reads a sqlite store"))?;
+            .ok_or_else(|| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", "the blob plane reads a sqlite store"))?;
         let mut held = blobs::get(backend.as_ref(), &sha)
             .await
-            .map_err(|e| Refusal::new(503, "files.blob_plane_failed", e.to_string()))?;
+            .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?;
         let mut waits_on: Option<&'static str> = None;
         if held.is_none()
             && (blobs::cut_if_withdrawn(backend.as_ref(), row)
                 .await
-                .map_err(|e| Refusal::new(503, "files.blob_plane_failed", e.to_string()))?
+                .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?
                 || author_withdrew(dir.as_ref(), row).await?)
         {
             // Withdrawn or recanted by its author: no pull, the bytes are cut
@@ -3262,7 +3276,7 @@ impl RoomsHost {
             }
             held = blobs::get(backend.as_ref(), &sha)
                 .await
-                .map_err(|e| Refusal::new(503, "files.blob_plane_failed", e.to_string()))?;
+                .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?;
         }
         let blob = held.ok_or_else(|| match waits_on {
             // Edge's waits, as the read's wait reason: a flat token the
@@ -3418,7 +3432,7 @@ fn keys_err(e: RoomsError) -> Refusal {
     match e {
         RoomsError::EpochClosed => Refusal::new(409, "chat.epoch_closed", e.to_string()),
         RoomsError::NoWrapTarget => Refusal::new(409, "write_author_has_no_wrap_target", e.to_string()),
-        other => Refusal::new(503, "chat.room_keys_unavailable", other.to_string()),
+        other => said(503, "chat.room_keys_unavailable", "This node has no room keys right now.", other),
     }
 }
 

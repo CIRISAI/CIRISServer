@@ -760,57 +760,14 @@ async fn test_holder_sign_invocation(
     seed_b64: &str,
     invocation: &Invocation,
 ) -> Result<ThresholdSignature, Response> {
-    use base64::Engine as _;
-    use ciris_keyring::PqcSigner as _;
-    use ed25519_dalek::Signer as _;
-    if std::env::var("CIRIS_TESTING_MODE").ok().as_deref() != Some("true") {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            "a software holder seed is accepted only with CIRIS_TESTING_MODE=true",
-        ));
-    }
-    let Some(holder) = holder_key_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err(err(
-            StatusCode::BAD_REQUEST,
-            "test_holder_seed_b64 needs the holder's key_id",
-        ));
-    };
-    let seed: [u8; 32] = base64::engine::general_purpose::STANDARD
-        .decode(seed_b64.trim())
-        .ok()
-        .and_then(|v| <[u8; 32]>::try_from(v).ok())
-        .ok_or_else(|| {
-            err(
-                StatusCode::BAD_REQUEST,
-                "test_holder_seed_b64 must be base64 of exactly 32 bytes",
-            )
-        })?;
-    let ed = ed25519_dalek::SigningKey::from_bytes(&seed);
-    let mldsa = ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(
-        &crate::gone::persist::federation::genesis::test_anchor_mldsa_seed(&seed),
-        format!("{holder}-pqc"),
-    )
-    .map_err(|e| {
-        err(
-            StatusCode::BAD_REQUEST,
-            &format!("software holder ml-dsa: {e}"),
-        )
-    })?;
-    let canonical = invocation.canonical_bytes();
-    let ed_sig = ed.sign(&canonical).to_bytes();
-    let mut bound = canonical.clone();
-    bound.extend_from_slice(&ed_sig);
-    let pqc_sig = mldsa.sign(&bound).await.map_err(|e| {
-        err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("software holder sign: {e}"),
-        )
-    })?;
-    Ok(ThresholdSignature {
-        member_id: holder.to_string(),
-        ed25519_signature_base64: base64::engine::general_purpose::STANDARD.encode(ed_sig),
-        mldsa65_signature_base64: Some(base64::engine::general_purpose::STANDARD.encode(&pqc_sig)),
-    })
+    // 0.6 rev 12: the software test-anchor holder derived its ML-DSA-65 seed
+    // with persist's `genesis::test_anchor_mldsa_seed`, and signed
+    // `Invocation::canonical_bytes`; persist 62 deleted both. Refused by name.
+    let _ = (holder_key_id, seed_b64, invocation);
+    Err(err(
+        StatusCode::NOT_IMPLEMENTED,
+        "accord.test_holder_not_in_06: the software test-anchor holder's substrate (test_anchor_mldsa_seed) is gone in 0.6",
+    ))
 }
 
 #[cfg(feature = "pkcs11")]

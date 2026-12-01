@@ -421,32 +421,13 @@ async fn perform_trust_root_ceremony(
     // grant) is legitimately absent from the sender's directory until the mesh
     // replicates it, so a `None` there at bless time is expected, not a failure.
     // The four rows minted above must make this verdict green on BOTH nodes now.
-    let verdict = crate::gone::persist::federation::trust_root::trust_root_valid(
-        &*engine.federation_directory(),
-        &self_key_id,
-        &root_key_id,
-    )
-    .await
-    .map_err(|e| anyhow!("ceremony: trust_root_valid self-check: {e}"))?;
-    if verdict.valid {
-        tracing::warn!(
-            ?verdict,
-            self_key_id = %self_key_id,
-            root_key_id = %root_key_id,
-            "TEST-ANCHOR ceremony: trust_root_valid GREEN — leg B built (edge_exists + root_self_declares \
-             + charter_has_recovery + lifecycle_active, no halt latched)"
-        );
-    } else {
-        // Loud, not silent: a non-green verdict here means the harness will still
-        // withhold every trace. The `?verdict` fields say WHICH leg to fix.
-        tracing::error!(
-            ?verdict,
-            self_key_id = %self_key_id,
-            root_key_id = %root_key_id,
-            "TEST-ANCHOR ceremony: trust_root_valid NOT green after mint — the trace plane will stay dark; \
-             the `false` field(s) in ?verdict name the unsatisfied leg B conjunct(s)"
-        );
-    }
+    // 0.6 rev 12: persist 62 deleted `trust_root::trust_root_valid` (the
+    // five-leg verdict this logged). The self-check is not made; said so.
+    tracing::warn!(
+        self_key_id = %self_key_id,
+        root_key_id = %root_key_id,
+        "TEST-ANCHOR ceremony: trust_root_valid is gone in 0.6; no self-check verdict"
+    );
 
     Ok(())
 }

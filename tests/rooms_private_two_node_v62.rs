@@ -112,6 +112,9 @@ async fn a_private_room_across_two_nodes() {
     let (st, acc) = b.post(&format!("/v1/self/invites/{id}/accept"), json!({})).await;
     assert_eq!(st.as_u16(), 200, "step 3 accept: {acc}");
     let seated = rooms_support::until(90, || async {
+        // Kernel 0.6: B's room key accepts A's proposal of it, a second mail
+        // round B's inbox route reads.
+        let _ = b.get("/v1/self/invites").await;
         let (_, v) = a.get(&format!("/v1/communities/{id}")).await;
         (v["member_count"].as_u64() == Some(2)).then_some(v)
     })
@@ -324,7 +327,12 @@ async fn a_private_room_across_two_nodes_below_the_owner_gate() {
     })
     .await;
     if let Some(m) = arrived {
-        assert!(m.inner.is_none(), "B must not open the new epoch: {m:?}");
+        assert!(
+            m.inner.is_none(),
+            "B must not open the new epoch: {m:?}; A's roster after the removal {:?}; A's notes {:?}",
+            after.roster,
+            a.rooms.notes()
+        );
         println!("step 5: B holds the row and cannot open it ({:?})", m.unopened);
     } else {
         println!("step 5: B does not read the new row; epoch {e2} was not granted to B");

@@ -222,7 +222,7 @@ async fn create_community(State(st): State<ChatState>, headers: HeaderMap, body:
         return refuse(
             StatusCode::BAD_REQUEST,
             "community.tier_unknown",
-            "0.6 founds community rooms only",
+            "Only community rooms can be created.",
         );
     }
     if req.members.iter().any(|m| *m != owner.key_id) {
@@ -420,7 +420,7 @@ async fn join_community(
         return refuse(
             StatusCode::FORBIDDEN,
             "community.private_room",
-            "a private room is joined by invitation only",
+            "A private room is joined by invitation only.",
         );
     }
     match st.rooms.join_public(&room, &pen).await {

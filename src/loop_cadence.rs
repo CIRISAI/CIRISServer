@@ -78,27 +78,15 @@ use tokio::time::{sleep_until, Instant};
 ///
 /// Adding a loop here moves the others' slots. That is intended: the invariant
 /// is even spread, not a fixed offset for any one loop.
-pub const LOOPS: [&str; 13] = [
+pub const LOOPS: [&str; 5] = [
     "config_reconcile",
-    "replication_reconcile",
-    "scorer",
-    "retention",
-    "federation_delivery",
-    "mesh_config_effect",
-    // The two 15-minute readers. They de-phased themselves by hand against
-    // each other and edge's 300 s announce grid (CIRISServer#553) before this
-    // registry existed, on `interval_at` — which the gate's bare-`interval(`
-    // scrape could not see, so the allocation claimed to be complete and was
-    // short by two.
-    "trace_plane_watch",
-    "equivocation",
-    // CIRISEdge#499 — the scope-address seal pass (60 s): retires a rotated
-    // group epoch once its convergence window has passed. The third verb of
-    // the plane compose arms; install/advance ride the chat handshake.
-    "scope_seal",
+    // 0.6 rev 12: `replication_reconcile`, `scorer`, `retention`,
+    // `federation_delivery`, `mesh_config_effect`, `trace_plane_watch`,
+    // `equivocation` and `scope_seal` are gone: 0.6 deleted their loops
+    // (FSD/SERVER_0_6_REV1_PARKED.md), and a name with no loop holds a slot.
+    //
     // The self room's driver — edge decides, this host does the IO
-    // (CIRISEdge#646). Its own phase so it does not tick with scope_seal,
-    // which it calls into.
+    // (CIRISEdge#646).
     "self_room",
     // CC 3.1.3.1 / CIRISPersist#782 — renews the session claims this device
     // holds while its person is on it, and lets them lapse when they leave

@@ -562,7 +562,7 @@ impl Calls {
             .rooms
             .ensure_key(&view, person)
             .await
-            .map_err(|e| refusal(503, "call.no_room_key", "This device can't key the call yet.", e.to_string()))?;
+            .map_err(|e| refusal(503, "call.no_room_key", "This device doesn't have the room's key yet, so it can't start the call.", e.to_string()))?;
         book.seat(room, &self.node, &me.voice);
         let answering = self.ring.incoming_in(room);
         let mut attendees: BTreeSet<String> = BTreeSet::new();

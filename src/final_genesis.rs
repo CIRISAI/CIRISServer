@@ -532,87 +532,16 @@ async fn sign(State(st): State<FinalGenesisState>, body: axum::body::Bytes) -> R
 /// seed and its derived ML-DSA-65 seed).
 #[cfg(feature = "test-anchor")]
 fn sign_software(st: FinalGenesisState, req: SignRequest) -> Response {
-    use base64::Engine as _;
-    use crate::gone::persist::federation::accord_test_support::Identity;
-    use crate::gone::persist::federation::genesis::ceremony::Partial;
-    use crate::gone::persist::federation::genesis::test_anchor_mldsa_seed;
-
-    if std::env::var("CIRIS_TESTING_MODE").ok().as_deref() != Some("true") {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            "final_genesis.not_testing_mode",
-            "a software holder seed is accepted only with CIRIS_TESTING_MODE=true (the dry run)",
-        );
-    }
-    let seed: [u8; 32] = match req
-        .test_holder_seed_b64
-        .as_deref()
-        .and_then(|s| {
-            base64::engine::general_purpose::STANDARD
-                .decode(s.trim())
-                .ok()
-        })
-        .and_then(|v| <[u8; 32]>::try_from(v).ok())
-    {
-        Some(s) => s,
-        None => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "final_genesis.bad_request",
-                "test_holder_seed_b64 must be base64 of exactly 32 bytes",
-            )
-        }
-    };
-    let holder = req.key_id.trim().to_string();
-    let identity = match Identity::from_seeds(&holder, &seed, &test_anchor_mldsa_seed(&seed)) {
-        Ok(i) => i,
-        Err(e) => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                "final_genesis.signer_unavailable",
-                format!("{e}"),
-            )
-        }
-    };
-    let mut state = match load(&st.home) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let items = match state.next_items() {
-        Ok(items) => items,
-        Err(e) => return ceremony_refusal(&e),
-    };
-    let mut signed = Vec::new();
-    for item in items
-        .into_iter()
-        .filter(|i| i.waits_on.is_empty() && i.owed.iter().any(|h| h == &holder))
-    {
-        let (classical, pqc) = identity.sign_bytes(&item.bytes);
-        if let Err(e) = state.add_partial(Partial {
-            item: item.id.clone(),
-            holder_key_id: holder.clone(),
-            signature_classical: classical,
-            signature_pqc: pqc,
-        }) {
-            let _ = store(&st.home, &state);
-            return ceremony_refusal(&e);
-        }
-        signed.push(item.id);
-    }
-    if signed.is_empty() {
-        return refuse(
-            StatusCode::CONFLICT,
-            "final_genesis.nothing_to_sign",
-            format!("{holder} owes nothing signable right now"),
-        );
-    }
-    if let Err(r) = store(&st.home, &state) {
-        return r;
-    }
-    match state.status() {
-        Ok(owed) => Json(serde_json::json!({ "signed": signed, "owed": owed })).into_response(),
-        Err(e) => ceremony_refusal(&e),
-    }
+    // 0.6 rev 12: the dry run signed the 0.5 ceremony's items
+    // (`CeremonyState::next_items` / `add_partial`) with a holder from
+    // persist's `genesis::test_anchor_mldsa_seed`; persist 62 deleted the
+    // ceremony state and the seed derivation. Refused by name.
+    let _ = (st, req);
+    refuse(
+        StatusCode::NOT_IMPLEMENTED,
+        "final_genesis.not_in_06",
+        "the 0.5 final-genesis dry run's substrate is gone in 0.6",
+    )
 }
 
 #[cfg(not(feature = "pkcs11"))]
@@ -777,38 +706,14 @@ async fn amend_sign(State(st): State<FinalGenesisState>, body: axum::body::Bytes
 /// pair, or (test anchor, `CIRIS_TESTING_MODE`) a software holder seed.
 async fn sign_amend_bytes(req: &SignRequest, bytes: &[u8]) -> Result<(String, String), Response> {
     #[cfg(feature = "test-anchor")]
-    if let Some(seed_b64) = req.test_holder_seed_b64.as_deref() {
-        use base64::Engine as _;
-        use crate::gone::persist::federation::accord_test_support::Identity;
-        use crate::gone::persist::federation::genesis::test_anchor_mldsa_seed;
-        if std::env::var("CIRIS_TESTING_MODE").ok().as_deref() != Some("true") {
-            return Err(refuse(
-                StatusCode::FORBIDDEN,
-                "final_genesis.not_testing_mode",
-                "a software holder seed is accepted only with CIRIS_TESTING_MODE=true (the dry run)",
-            ));
-        }
-        let seed: [u8; 32] = base64::engine::general_purpose::STANDARD
-            .decode(seed_b64.trim())
-            .ok()
-            .and_then(|v| <[u8; 32]>::try_from(v).ok())
-            .ok_or_else(|| {
-                refuse(
-                    StatusCode::BAD_REQUEST,
-                    "final_genesis.bad_request",
-                    "test_holder_seed_b64 must be base64 of exactly 32 bytes",
-                )
-            })?;
-        let identity =
-            Identity::from_seeds(req.key_id.trim(), &seed, &test_anchor_mldsa_seed(&seed))
-                .map_err(|e| {
-                    refuse(
-                        StatusCode::BAD_REQUEST,
-                        "final_genesis.signer_unavailable",
-                        format!("{e}"),
-                    )
-                })?;
-        return Ok(identity.sign_bytes(bytes));
+    if req.test_holder_seed_b64.is_some() {
+        // 0.6 rev 12: persist 62 deleted `genesis::test_anchor_mldsa_seed`.
+        let _ = bytes;
+        return Err(refuse(
+            StatusCode::NOT_IMPLEMENTED,
+            "final_genesis.not_in_06",
+            "the 0.5 final-genesis dry run's substrate is gone in 0.6",
+        ));
     }
     sign_amend_hardware(req, bytes).await
 }

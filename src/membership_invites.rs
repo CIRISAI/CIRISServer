@@ -58,7 +58,7 @@ async fn pen(st: &ChatState, headers: &HeaderMap) -> Result<(crate::contacts_cha
         refuse(
             StatusCode::FORBIDDEN,
             "membership.author_signer_unavailable",
-            "This node cannot sign for you right now.",
+            "This node can't sign for you right now.",
             e.to_string(),
         )
     })?;
@@ -66,7 +66,7 @@ async fn pen(st: &ChatState, headers: &HeaderMap) -> Result<(crate::contacts_cha
         refuse(
             StatusCode::FORBIDDEN,
             "membership.author_signer_unavailable",
-            "This node cannot sign for you right now.",
+            "This node can't sign for you right now.",
             e.to_string(),
         )
     })?;

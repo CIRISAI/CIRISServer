@@ -3016,8 +3016,10 @@ pub(crate) fn install_test_genesis_bundle() -> Result<()> {
     }
     let json = std::fs::read_to_string(&path)
         .with_context(|| format!("read CIRIS_TEST_GENESIS_BUNDLE {path}"))?;
-    crate::gone::persist::federation::genesis::install_test_ceremony_outputs_json(&json)
-        .map_err(|e| anyhow::anyhow!("install the test genesis bundle {path}: {e}"))?;
+    // 0.6 rev 12: persist 62 deleted `genesis::install_test_ceremony_outputs_json`.
+    let _ = json;
+    anyhow::bail!("install the test genesis bundle {path}: the 0.5 ceremony-outputs installer is gone in 0.6");
+    #[allow(unreachable_code)]
     tracing::warn!(
         path,
         "TEST-ANCHOR: booting on a ceremony-minted genesis bundle in place of the baked one"
