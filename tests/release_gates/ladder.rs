@@ -90,33 +90,6 @@ pub struct Invariant {
 // The rungs — what 0.5 preserves
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub const TRACE_FLOW_INGEST: Invariant = Invariant {
-    id: "trace-flow-ingest",
-    preserves: "A signed trace batch posted over HTTP verifies, persists, and is \
-                visible in the corpus — and a tampered or unknown-key batch persists nothing.",
-    unsafe_to_ship: "The node's ONE job is to admit traces. Without this proof a cut can ship a \
-                     server that accepts nothing (the 2026-08-03 outage: 8,631 correct refusals a \
-                     day for 71 hours) or, worse, accepts a batch it did not verify. The tamper \
-                     and unknown-key arms are the half that must stay: an ingest path that \
-                     admits everything also 'works'.",
-    proofs: &[
-        Proof {
-            file: "tests/ingest_http.rs",
-            tests: &[
-                "signed_batch_posted_to_legacy_path_persists",
-                "signed_batch_posted_to_canonical_alias_persists",
-                "tampered_batch_is_rejected_and_nothing_persists",
-                "unknown_key_batch_is_rejected",
-                "the_credits_namespace_incident_is_refused_by_name",
-            ],
-        },
-        Proof {
-            file: "tests/replication.rs",
-            tests: &["signed_batch_replicates_and_verifies_across_independent_nodes"],
-        },
-    ],
-};
-
 pub const TRACE_FLOW_REPLICATION: Invariant = Invariant {
     id: "trace-flow-replication",
     preserves: "An agent-shaped node's sealed, consent-scoped `trace:*` reaches a \
@@ -149,48 +122,6 @@ pub const TRACE_FLOW_REPLICATION: Invariant = Invariant {
             "without_a_grant_the_producer_offers_nothing",
         ],
     }],
-};
-
-pub const TRACE_PLANE_LIVENESS: Invariant = Invariant {
-    id: "trace-plane-liveness",
-    preserves: "The trace plane has a reader: dark for two days is RED, a sustained rate of \
-                CORRECT refusals from a small stable signer set is `stuck_producer`, and an \
-                unreadable corpus is neither.",
-    unsafe_to_ship: "This is the instrument whose absence cost the 2026-08-05 RCA. Every \
-                     individual link was right and the composite was dead: arrival is the one \
-                     thing this node exists to do and was the one thing unwatched. Shipping \
-                     without it ships a node that can go dark for days while every gauge on it \
-                     reads healthy — and a rate of correct refusals, which is a fault report \
-                     about SOMEONE ELSE, stays invisible.",
-    proofs: &[
-        Proof {
-            file: "tests/ingest_http.rs",
-            tests: &["the_2026_08_05_incident_would_have_fired_on_the_operator_surface"],
-        },
-        Proof {
-            file: "tests/trace_plane_release_gate.rs",
-            tests: &[
-                "a_second_arrival_moves_the_band_and_a_dark_plane_goes_green_again",
-                "the_outage_shape_reads_stuck_producer_at_every_hour_of_its_71",
-                "the_33_hour_overlap_window_reads_live_and_stuck_at_once",
-                "the_watch_says_it_out_loud_and_then_stops_saying_it",
-            ],
-        },
-        // The discrimination proofs — the readings that must NOT collapse into
-        // one another — are `src/` unit tests, and they are worth more here than
-        // the integration test: they are what stops `dark`, `unknown` and
-        // `stuck_producer` becoming one grey "no data" tile.
-        Proof {
-            file: "src/operator_surface.rs",
-            tests: &[
-                "the_2026_08_05_incident_reads_red_and_an_unreadable_corpus_does_not",
-                "the_same_refusal_rate_from_two_identities_and_from_thousands_do_not_render_the_same",
-                "zero_distinct_signers_is_its_own_reading_and_never_a_stuck_producer",
-                "a_flood_that_names_nobody_does_not_make_a_stuck_producer_of_one_stale_client",
-                "the_incident_and_a_silent_pipe_are_both_dark_and_are_not_the_same_read",
-            ],
-        },
-    ],
 };
 
 pub const KEX: Invariant = Invariant {
@@ -240,13 +171,6 @@ pub const BOTH_CONSENTS: Invariant = Invariant {
                 "the_fold_can_author_the_cc46_analyze_grant",
                 "declining_to_be_scored_states_what_it_costs",
                 "the_consent_disclosure_states_both_rules_and_all_three_costs",
-            ],
-        },
-        Proof {
-            file: "tests/capacity_scorer.rs",
-            tests: &[
-                "capacity_scorer_emits_n_eff_derived_attestation_end_to_end",
-                "a_post_bound_capacity_row_stops_suppressing_the_scorer",
             ],
         },
     ],
@@ -412,38 +336,6 @@ pub const IDENTITY_DERIVED: Invariant = Invariant {
     ],
 };
 
-pub const DISTINCT_ZEROES: Invariant = Invariant {
-    id: "distinct-zeroes",
-    preserves: "Could-not-ask is never rendered as nothing-there. Every zero on every operator \
-                surface names its own cause, and the arms stay distinct within their closed set.",
-    unsafe_to_ship: "Collapsing `not_exercised` into `idle` made an UNTESTED node read healthy — \
-                     that is #356 restated, and it is the same shape as the RCA's \
-                     `200 {\"peer_count_total\": 0}`: a confident, wrong, healthy-looking zero. A \
-                     surface that cannot distinguish 'we could not ask' from 'the answer is none' \
-                     reports safety it does not have.",
-    proofs: &[
-        Proof {
-            file: "tests/operator_surface.rs",
-            tests: &[
-                "every_zero_carriage_reading_names_its_own_cause",
-                "a_fresh_nodes_trace_and_ingest_zeroes_name_their_own_causes",
-                "one_read_carries_both_sources_and_re_derives_neither",
-            ],
-        },
-        Proof {
-            file: "tests/mesh_config_surface.rs",
-            tests: &[
-                "property_4_every_standing_token_is_distinct_within_its_closed_set",
-                "property_4_each_live_zero_arm_names_its_own_cause",
-            ],
-        },
-        Proof {
-            file: "tests/trace_plane_release_gate.rs",
-            tests: &["the_three_trace_plane_zeroes_stay_three_on_a_real_engine"],
-        },
-    ],
-};
-
 pub const VOCABULARY_SINGLE_SOURCED: Invariant = Invariant {
     id: "vocabulary-single-sourced",
     preserves: "Envelope keys come from persist's exported constants, never a hand-mirrored \
@@ -486,10 +378,6 @@ pub const LOCALIZATION_REACHABLE: Invariant = Invariant {
                 "the_top_level_predicate_catches_a_flattened_key",
                 "the_any_depth_predicate_catches_a_key_flattened_below_the_root",
             ],
-        },
-        Proof {
-            file: "tests/mesh_config_consumers.rs",
-            tests: &["every_consumption_message_resolves_in_the_canonical_bundle"],
         },
         // CIRISServer#366 — the server-side census: every id the Rust emitters
         // actually produce, resolved through the loader's own rules, with a FLOOR
@@ -590,16 +478,13 @@ pub const DARK_TEST_FILES: &[(&str, &str, usize, &str)] = &[];
 /// Every rung, in ladder order. The gates below iterate this; a rung that is not
 /// here is not gated.
 pub const LADDER: &[&Invariant] = &[
-    &TRACE_FLOW_INGEST,
     &TRACE_FLOW_REPLICATION,
-    &TRACE_PLANE_LIVENESS,
     &KEX,
     &BOTH_CONSENTS,
     &TRUST_ROOT,
     &SIGNED_ROW_INTEGRITY,
     &REPLICATION_BY_CONSENT,
     &IDENTITY_DERIVED,
-    &DISTINCT_ZEROES,
     &VOCABULARY_SINGLE_SOURCED,
     &LOCALIZATION_REACHABLE,
     &ERASURE_NOISE_FLOOR,

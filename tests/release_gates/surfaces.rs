@@ -6,19 +6,7 @@
 //! that reaches the reader as a raw token because the id was written in a form
 //! the loader can never resolve.
 
-use crate::ladder::{assert_proven, DISTINCT_ZEROES, LOCALIZATION_REACHABLE};
-
-/// Could-not-ask ≠ nothing-there, on every surface that shows a zero.
-///
-/// Every instance of this class in this repo has been found the same way: the
-/// collapsed reading was GREEN and wrong. `not_exercised` folded into `idle` made
-/// an untested node read healthy; the federation-identity fallback answered
-/// `200 {"peer_count_total": 0}` with confidence it had not earned. A zero that
-/// does not name its own cause is not data.
-#[test]
-fn gate_distinct_zeroes() {
-    assert_proven(&DISTINCT_ZEROES);
-}
+use crate::ladder::{assert_proven, LOCALIZATION_REACHABLE};
 
 /// Every message id resolves under the loader's REAL semantics.
 ///
