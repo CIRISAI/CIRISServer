@@ -2079,10 +2079,79 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
 /// The read-API listener (0.6 rev1). lens-core bound and served it before; it
 /// is axum directly now. Shutdown is bounded: a connection that never ends
 /// cannot hold the stop past [`STOP_STEP_BUDGET`].
+/// How long [`ReadApi::shutdown`] lets the requests already inside finish
+/// before it cuts them and closes the listener (0.5.256, restored at 0.6 rev
+/// 8 from the deleted lens-core `ReadApiHandle::shutdown`): a response that
+/// never ends on its own (an SSE stream) must never hold the port and the
+/// process until SIGKILL.
+pub const DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The requests inside the read API now, by name (`METHOD /path`), and the
+/// switch that cuts their response bodies.
+struct InFlight {
+    next: std::sync::atomic::AtomicU64,
+    held: std::sync::Mutex<std::collections::BTreeMap<u64, String>>,
+    cut: tokio::sync::watch::Sender<bool>,
+}
+
+impl InFlight {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            next: std::sync::atomic::AtomicU64::new(0),
+            held: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            cut: tokio::sync::watch::channel(false).0,
+        })
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<u64, String>> {
+        self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.held().values().cloned().collect()
+    }
+}
+
+/// Leaves [`InFlight`] when the response body has ended (or was cut).
+struct InFlightGuard(std::sync::Arc<InFlight>, u64);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.held().remove(&self.1);
+    }
+}
+
+/// Counts each request by name until its response body ends, and ends the
+/// body when the drain budget is spent.
+async fn track_in_flight(
+    axum::extract::State(t): axum::extract::State<std::sync::Arc<InFlight>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use futures_util::StreamExt as _;
+    let id = t.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    t.held().insert(id, format!("{} {}", req.method(), req.uri().path()));
+    let guard = InFlightGuard(std::sync::Arc::clone(&t), id);
+    let resp = next.run(req).await;
+    let mut cut = t.cut.subscribe();
+    let (parts, body) = resp.into_parts();
+    let body = body
+        .into_data_stream()
+        .take_until(async move {
+            let _ = cut.wait_for(|c| *c).await;
+        })
+        .map(move |frame| {
+            let _ = &guard;
+            frame
+        });
+    axum::response::Response::from_parts(parts, axum::body::Body::from_stream(body))
+}
+
 struct ReadApi {
     addr: std::net::SocketAddr,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     join: tokio::task::JoinHandle<()>,
+    in_flight: std::sync::Arc<InFlight>,
 }
 
 impl ReadApi {
@@ -2091,6 +2160,11 @@ impl ReadApi {
             .await
             .with_context(|| format!("bind the read API on {addr}"))?;
         let addr = listener.local_addr().context("read the read API's bound address")?;
+        let in_flight = InFlight::new();
+        let router = router.layer(axum::middleware::from_fn_with_state(
+            std::sync::Arc::clone(&in_flight),
+            track_in_flight,
+        ));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let join = tokio::spawn(async move {
             let served = axum::serve(
@@ -2105,22 +2179,52 @@ impl ReadApi {
                 tracing::error!(error = %e, "read API: the listener ended with an error");
             }
         });
-        Ok(Self { addr, stop: Some(stop), join })
+        Ok(Self { addr, stop: Some(stop), join, in_flight })
     }
 
     fn listen_addr(&self) -> std::net::SocketAddr {
         self.addr
     }
 
+    /// Drain, BOUNDED by [`DRAIN_BUDGET`]: the requests already inside finish
+    /// and their responses are written; past the budget, what is still
+    /// inside is cut (named at ERROR), the listener's tasks are aborted and
+    /// the port is free.
     async fn shutdown(mut self) {
+        let t0 = std::time::Instant::now();
+        let inside = self.in_flight.names();
+        tracing::info!(listen_addr = %self.addr, in_flight = inside.len(), "read API draining");
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        let abort = self.join.abort_handle();
-        if tokio::time::timeout(STOP_STEP_BUDGET, &mut self.join).await.is_err() {
-            tracing::warn!("read API: drain exceeded its budget; the listener was aborted");
-            abort.abort();
+        let cut = tokio::time::timeout(DRAIN_BUDGET, &mut self.join).await.is_err();
+        if cut {
+            let still = self.in_flight.names();
+            tracing::error!(
+                listen_addr = %self.addr,
+                still_in_flight = still.len(),
+                cut = ?still,
+                budget_ms = DRAIN_BUDGET.as_millis() as u64,
+                "read API drain over its budget: cutting the requests still inside and aborting \
+                 the listener's tasks"
+            );
+            let _ = self.in_flight.cut.send_replace(true);
+            if tokio::time::timeout(std::time::Duration::from_millis(500), &mut self.join)
+                .await
+                .is_err()
+            {
+                self.join.abort();
+                let _ = (&mut self.join).await;
+            }
         }
+        tracing::info!(
+            listen_addr = %self.addr,
+            drained = inside.len(),
+            took_ms = t0.elapsed().as_millis() as u64,
+            cut,
+            "read API stopped: listener closed (cut = requests still inside at the drain budget \
+             were ended; false = every response was written)"
+        );
     }
 }
 
