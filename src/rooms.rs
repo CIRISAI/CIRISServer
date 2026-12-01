@@ -3767,6 +3767,20 @@ impl RoomsHost {
         };
         if !held_here {
             shaped_link_allows(self.mesh.as_deref(), f.size)?;
+            // The shaped tier carries ROWS only (edge, Eric 2026-12-01): a small
+            // file reaches a shaped_only node inside a row, a form that does not
+            // exist yet, never as blob frames. So a pull here ends by name now,
+            // delivering nothing, instead of waiting on frames that never come.
+            if self.mesh.as_deref().and_then(crate::mesh_runtime::MeshRuntime::shaping).is_some_and(|p| p.shaped_only) {
+                return Err(Refusal::new(
+                    409,
+                    SHAPED_BLOB_FRAME_REFUSED,
+                    format!(
+                        "This node runs shaped only: shaped links carry rows, not file bytes ({} bytes; the row form for small files is not built yet).",
+                        f.size
+                    ),
+                ));
+            }
         }
         let backend = self
             .engine
@@ -4180,6 +4194,11 @@ impl KeysGuard {
             .expect("checked at KeysGuard construction")
     }
 }
+
+/// 0.6 rev 16: PLACEHOLDER for the shaper's blob-frame refusal on a
+/// shaped_only node (edge sends its exact string from 47.0.1; replace this
+/// constant with edge's then). A shaped link carries rows only.
+pub const SHAPED_BLOB_FRAME_REFUSED: &str = "mesh_shape_blob_frames_not_carried";
 
 /// 0.6 rev 16: refuse a file edge's shaping policy refuses on this node
 /// (`MeshRuntime::check_file_size`: shaped_only carries files up to 64 KiB),
