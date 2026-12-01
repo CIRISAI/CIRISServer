@@ -398,6 +398,10 @@ impl MeshRuntime {
             owned: s.owned,
             mail_opt_out: false,
             shaping: None,
+            // Every node relays by default (its hop key is on its route row
+            // and in `link_keys.onion_hop`); it sends anonymously only in
+            // anonymous mode, which this rev does not turn on.
+            onion: Some(ciris_edge::mesh::wire::onion::OnionConfig::default()),
         };
         match Mesh::start(cfg).await {
             Ok(handle) => {
