@@ -27,7 +27,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -70,7 +70,7 @@ const TRANSIT_SEED_FILE: &str = "transit.xwing.seed";
 const ROOM_STATE_FILE: &str = "edge-room-state.db";
 
 /// What the mesh is started with.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MeshStart {
     /// The node's identity directory (Reticulum identity, transit seed).
     pub identity_dir: PathBuf,
@@ -86,11 +86,15 @@ pub struct MeshStart {
     pub announced: bool,
     /// The host holds an owner binding for this node.
     pub owned: bool,
+    /// The host's side of the mailbox (0.6 rev 6: sealed invitations and
+    /// their answers reach [`crate::rooms`] through it). `None`: edge counts
+    /// deliveries and nothing more.
+    pub mail_host: Option<Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>>,
 }
 
 /// A running mesh, its store and its layer.
 pub struct MeshRuntime {
-    handle: Mutex<Option<MeshHandle>>,
+    handle: Arc<tokio::sync::RwLock<Option<MeshHandle>>>,
     store: Arc<PersistStore>,
     clock: Arc<SystemClock>,
     layer: Arc<RnsLink>,
@@ -336,6 +340,11 @@ impl MeshRuntime {
 
         // Room keys: the engine's sealed key-value store.
         let mut wire = WireConfig::default();
+        wire.mail_host = s.mail_host.clone();
+        // The Files plane (0.6 rev 6). On persist at this pin every blob
+        // verb answers `Unavailable`; the file routes fall back to inline
+        // rows for small files and refuse larger ones by name.
+        wire.blob = Some(ciris_edge::mesh::wire::blob::BlobWireConfig::default());
         match SealedKv::open(&store, s.data_dir.join(ROOM_STATE_FILE)).await {
             Ok(kv) => wire.room_state = Some(Arc::new(kv)),
             Err(e) => tracing::warn!(error = %e, "mesh: sealed room-key store did not open; no rooms wire"),
@@ -388,7 +397,7 @@ impl MeshRuntime {
                     "mesh started (edge 47)"
                 );
                 let rt = Arc::new(Self {
-                    handle: Mutex::new(Some(handle)),
+                    handle: Arc::new(tokio::sync::RwLock::new(Some(handle))),
                     store,
                     clock,
                     layer,
@@ -407,8 +416,14 @@ impl MeshRuntime {
     }
 
     fn with_handle<T>(&self, f: impl FnOnce(&MeshHandle) -> T) -> Option<T> {
-        let g = self.handle.lock().ok()?;
+        let g = self.handle.try_read().ok()?;
         g.as_ref().map(f)
+    }
+
+    /// The running handle, held for reading (the rooms wire, the mailbox,
+    /// the Files plane). `None` inside once the mesh stopped.
+    pub async fn handle(&self) -> tokio::sync::OwnedRwLockReadGuard<Option<MeshHandle>> {
+        Arc::clone(&self.handle).read_owned().await
     }
 
     /// Whether a link is attributed to `peer` now (or a session is kept).
@@ -485,7 +500,7 @@ impl MeshRuntime {
     /// Whether the handle is still running.
     #[must_use]
     pub fn running(&self) -> bool {
-        self.handle.lock().map(|g| g.is_some()).unwrap_or(false)
+        self.handle.try_read().map(|g| g.is_some()).unwrap_or(false)
     }
 
     /// The status the read API serves: own destination, links, and whether
@@ -517,7 +532,7 @@ impl MeshRuntime {
 
     /// Stop the mesh (bounded by `deadline`), then the Reticulum layer.
     pub async fn shutdown(&self, deadline: Duration) {
-        let handle = self.handle.lock().ok().and_then(|mut g| g.take());
+        let handle = self.handle.write().await.take();
         if let Some(h) = handle {
             h.shutdown(deadline).await;
             let _ = tokio::time::timeout(deadline, self.layer.shutdown()).await;

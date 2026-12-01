@@ -178,6 +178,12 @@ impl OwnerSignerCapsule {
         &self.signer
     }
 
+    /// [`Self::local_signer`] as a shared handle (0.6: persist's drafts are
+    /// signed through `crate::rooms::Writer`, which keeps one).
+    pub(crate) fn local_signer_arc(&self) -> Arc<LocalSigner> {
+        Arc::clone(&self.signer)
+    }
+
     /// Sign caller-supplied bytes with the owner's hybrid identity.
     ///
     /// The caller canonicalizes. This deliberately does not canonicalize for

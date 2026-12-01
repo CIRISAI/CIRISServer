@@ -390,6 +390,7 @@ fn start_mesh(
             bootstrap,
             announced,
             owned,
+            mail_host: None,
         };
         match crate::mesh_runtime::MeshRuntime::start(engine, start).await {
             Ok(Some(m)) => Ok(hex::encode(m.destination())),

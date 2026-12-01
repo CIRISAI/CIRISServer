@@ -322,7 +322,6 @@ pub mod local_shutdown;
 /// Public so the integration test (`tests/peer_replication.rs`) can drive the
 /// admission + consent-emit logic directly.
 pub mod membership_invites;
-pub mod pair_intents;
 
 /// **The capacity READ surface** — `GET /v1/my-data/capacity`. The scorer
 /// emitted `capacity:*` attestations that nothing served back (CIRISServer#580);
@@ -463,8 +462,8 @@ pub mod proxy;
 /// only bound was the disk. Bounds + cadence are HOT from `config:* retention.*`.
 /// Public so the integration test (`tests/retention_loop.rs`) can drive a single
 /// deterministic pass.
-/// A room's moderation decisions applied where its content is read (CC 4.5.5).
-pub mod room_seat;
+/// Rooms and chat on persist v62 producers and edge 47 room keys (0.6 rev 6).
+pub mod rooms;
 pub mod scrub;
 /// **This node's own signing identity, resolved from the engine rather than
 /// accepted as a parameter** (CIRISServer#372 Level 2). The `--key-id` CLI flag
