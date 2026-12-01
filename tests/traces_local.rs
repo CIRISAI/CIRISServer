@@ -12,6 +12,11 @@
 //! run in 1700–2023 sits beside a letter (`year_identifier`). Those tests are
 //! `should_panic` with that reason and stop panicking when the pin moves.
 //!
+//! Every STORE is expected to fail on persist 62.0.0 too: no backend implements
+//! `Backend::store_trace_blob` at ba3b1580 (`store_not_implemented`). The
+//! store / read-back tests are `should_panic` with "persist 62.0.0 lacks
+//! store_trace_blob impl"; the seal-only tests carry the members now.
+//!
 //! `cargo test --test traces_local -- --test-threads=1`
 
 mod rooms_support;
@@ -26,6 +31,10 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
 const XFAIL_DIGESTS: &str = "persist scrub rewrites digests (year_identifier)";
+/// Every store through persist v62.0.0's batch door is refused
+/// `store_not_implemented` ("store_trace_blob: this backend has no blob
+/// plane"): no backend implements `Backend::store_trace_blob` at ba3b1580.
+const XFAIL_STORE: &str = "persist 62.0.0 lacks store_trace_blob impl";
 
 fn signer(seed: u8, alias: &str) -> Arc<LocalSigner> {
     let ed = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
@@ -98,14 +107,33 @@ fn assemble(c: &TraceCapture, thought: &str, events: &[(&str, Value)]) -> (Strin
     }
 }
 
+/// Captured, sealed by persist's producer under the agent's key: the row's
+/// binding to the blob checks (persist's pure half of the door) and its
+/// signer is the agent. Returns (blob, blob, its parse) — no store.
+async fn seal_only(engine: &Arc<Engine>, agent: &str, c: &TraceCapture, thought: &str, events: &[(&str, Value)]) -> (Vec<u8>, Vec<u8>, Value) {
+    let (_, trace, level, _) = assemble(c, thought, events);
+    let signer = engine.composite_signer("test").expect("composite");
+    let sealed = seal::seal(signer, &trace, level).await.unwrap_or_else(|e| panic!("seal: {e}"));
+    let (iss, _) = ciris_persist::ingest::check_trace_row_shape(&sealed.statement, &sealed.trace_blob)
+        .unwrap_or_else(|e| panic!("the row binds the blob: {e}"));
+    assert_eq!(iss, agent, "the row is signed by the agent's key");
+    let parsed: Value = serde_json::from_slice(&sealed.trace_blob).unwrap();
+    (sealed.trace_blob.clone(), sealed.trace_blob, parsed)
+}
+
 /// Seal, store through persist's door, read back from the store. Returns
-/// (sealed blob, the blob bytes read back, their parse).
+/// (sealed blob, the blob bytes read back, their parse). Panics
+/// [`XFAIL_STORE`] on persist 62.0.0.
 async fn seal_store_read(engine: &Arc<Engine>, agent: &str, c: &TraceCapture, thought: &str, events: &[(&str, Value)]) -> (Vec<u8>, Vec<u8>, Value) {
     let (trace_id, trace, level, consent) = assemble(c, thought, events);
     let signer = engine.composite_signer("test").expect("composite");
     let sealed = seal::seal(signer, &trace, level).await.unwrap_or_else(|e| panic!("seal: {e}"));
     let batch = seal::batch_bytes(&sealed, level, &consent, &c.config.trace_schema_version, &now_iso(0));
-    let stored = store::persist_batch(engine, &batch).await.unwrap_or_else(|e| panic!("store {trace_id}: {e}"));
+    let stored = match store::persist_batch(engine, &batch).await {
+        Ok(s) => s,
+        Err(e) if e.kind == "store_not_implemented" => panic!("{XFAIL_STORE}: {e}"),
+        Err(e) => panic!("store {trace_id}: {e}"),
+    };
     assert_eq!(stored.signatures_verified, 1, "the door verified the agent's row");
     let (row, bytes) = store::read_trace(engine, agent, &trace_id)
         .await
@@ -173,9 +201,27 @@ fn assert_digests_survive(sent: &[Value], stored: &[Value]) {
     assert!(rewritten.is_empty(), "{XFAIL_DIGESTS}: {} of {} digest members rewritten", rewritten.len(), want.len());
 }
 
-/// The basic path: captured, sealed by persist's producer under the agent key,
-/// stored through the door, listed and read back byte-identical.
+/// Captured and sealed by persist's producer under the agent key (green on
+/// 62.0.0): the stamp, the level, the data, the row's binding and signer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trace_is_captured_and_sealed_under_the_agent_key() {
+    let (engine, agent, home) = agent_engine("sealed", 0x30).await;
+    let c = capture("generic");
+    let (_, _, t) = seal_only(&engine, &agent, &c, "th-sealed", &[
+        ("THOUGHT_START", json!({"round_number": 1, "thought_type": "standard"})),
+        ("ACTION_RESULT", json!({"execution_success": true, "action_executed": "speak"})),
+    ]).await;
+    assert_eq!(t["trace_schema_version"], ciris_server::traces::trace_schema_version());
+    assert_eq!(t["trace_level"], "generic");
+    assert_eq!(data_of(&t, "ACTION_RESULT")["action_executed"], "speak");
+    assert!(t.get("signature").is_none(), "the row is the only signature");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// The basic path stored: through the door, listed and read back
+/// byte-identical. EXPECTED TO FAIL on persist 62.0.0 ([`XFAIL_STORE`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[should_panic(expected = "persist 62.0.0 lacks store_trace_blob impl")]
 async fn a_trace_is_captured_signed_stored_and_read_back() {
     let (engine, agent, home) = agent_engine("basic", 0x31).await;
     let c = capture("generic");
@@ -197,7 +243,7 @@ async fn a_trace_is_captured_signed_stored_and_read_back() {
         let out = store::capture_and_store(&engine, &c2, None, InboundEvent {
             event_type: t.into(), thought_id: "th-oneshot".into(), task_id: None,
             agent_id_hash: "a1b2c3d4".into(), timestamp: now_iso(0), trace_level: None, data: d,
-        }).await.expect("capture_and_store");
+        }).await.unwrap_or_else(|e| panic!("capture_and_store: {e}"));
         println!("{t}: {out:?}");
     }
     assert_eq!(store::list_traces(&engine, &agent).await.unwrap().len(), 2);
@@ -237,7 +283,7 @@ async fn a_mock_llm_trace_is_not_stored() {
     }
     let e = last.unwrap().expect_err("refused");
     assert_eq!(e.kind, seal::REFUSAL_MOCK_LLM);
-    assert!(tee.join("th-mock.json").exists(), "the tee holds the only copy");
+    assert!(tee.join("lens-batch-00000000.json").exists(), "the tee holds the only copy (0.5 naming)");
     assert!(store::list_traces(&engine, &agent).await.unwrap().is_empty());
     let _ = std::fs::remove_dir_all(home);
 }
@@ -257,7 +303,7 @@ async fn e1_effect_refs_carried_at_detailed() {
         {"kind": "tool_call", "id": "call-9a"},
         {"kind": "deferral", "id": "def-3b"},
     ]);
-    let (_, _, t) = seal_store_read(&engine, &agent, &c, "th-e1", &[
+    let (_, _, t) = seal_only(&engine, &agent, &c, "th-e1", &[
         ("THOUGHT_START", json!({})),
         ("ACTION_RESULT", json!({"execution_success": true, "effect_refs": refs})),
     ]).await;
@@ -283,7 +329,7 @@ async fn e1_effect_ref_digests_survive_detailed() {
             "delivered_suffix_sha256": jcs_sha256(&json!(format!("suffix {i}")))}]}))];
         let (_, trace, _, _) = assemble(&capture("detailed"), &format!("th-e1d-{i}"), &ev);
         sent.push(trace);
-        got.push(seal_store_read(&engine, &agent, &c, &format!("th-e1d-{i}"), &ev).await.2);
+        got.push(seal_only(&engine, &agent, &c, &format!("th-e1d-{i}"), &ev).await.2);
     }
     let _ = std::fs::remove_dir_all(home);
     assert_digests_survive(&sent, &got);
@@ -306,7 +352,7 @@ fn e2_events(i: usize) -> Vec<(&'static str, Value)> {
 async fn e2_stage_digests_carried_at_detailed() {
     let (engine, agent, home) = agent_engine("e2", 0x43).await;
     let c = capture("detailed");
-    let (_, _, t) = seal_store_read(&engine, &agent, &c, "th-e2", &e2_events(0)).await;
+    let (_, _, t) = seal_only(&engine, &agent, &c, "th-e2", &e2_events(0)).await;
     for (ev, m) in [
         ("ASPDMA_RESULT", "selected_action_sha256"),
         ("VERB_SECOND_PASS_RESULT", "final_action_sha256"),
@@ -329,7 +375,7 @@ async fn e2_stage_digests_survive_detailed() {
     for i in 0..32 {
         let ev = e2_events(i);
         sent.push(assemble(&capture("detailed"), &format!("th-e2d-{i}"), &ev).1);
-        got.push(seal_store_read(&engine, &agent, &c, &format!("th-e2d-{i}"), &ev).await.2);
+        got.push(seal_only(&engine, &agent, &c, &format!("th-e2d-{i}"), &ev).await.2);
     }
     let _ = std::fs::remove_dir_all(home);
     assert_digests_survive(&sent, &got);
@@ -342,13 +388,13 @@ async fn e2_stage_digests_survive_detailed() {
 async fn e3_boot_identity_carried_at_their_levels() {
     let (engine, agent, home) = agent_engine("e3", 0x45).await;
     let g = capture("generic");
-    let (_, _, t) = seal_store_read(&engine, &agent, &g, "th-e3g", &[
+    let (_, _, t) = seal_only(&engine, &agent, &g, "th-e3g", &[
         ("THOUGHT_START", json!({"identity_profile_status": "verified"})),
         ("ACTION_RESULT", json!({})),
     ]).await;
     assert_eq!(data_of(&t, "THOUGHT_START")["identity_profile_status"], "verified");
     let d = capture("detailed");
-    let (_, _, t) = seal_store_read(&engine, &agent, &d, "th-e3d", &[
+    let (_, _, t) = seal_only(&engine, &agent, &d, "th-e3d", &[
         ("THOUGHT_START", json!({"runtime_instance_id": "rt-5e6f", "identity_profile_status": "mismatch",
             "identity_profile_sha256": jcs_sha256(&json!({"profile": 1}))})),
         ("ACTION_RESULT", json!({})),
@@ -370,7 +416,7 @@ async fn e3_identity_profile_digest_survives_detailed() {
         let ev = [("THOUGHT_START", json!({"identity_profile_sha256": jcs_sha256(&json!({"profile_text": format!("profile {i}")}))})),
                   ("ACTION_RESULT", json!({}))];
         sent.push(assemble(&capture("detailed"), &format!("th-e3x-{i}"), &ev).1);
-        got.push(seal_store_read(&engine, &agent, &c, &format!("th-e3x-{i}"), &ev).await.2);
+        got.push(seal_only(&engine, &agent, &c, &format!("th-e3x-{i}"), &ev).await.2);
     }
     let _ = std::fs::remove_dir_all(home);
     assert_digests_survive(&sent, &got);
@@ -380,7 +426,8 @@ fn e4_llm_call(i: usize) -> Value {
     let text = format!("Always name the source of a claim ({i}).");
     let segment = format!("Identity: ... {text} ...");
     let start = segment.find(&text).unwrap();
-    json!({"model": "gpt-test", "parent_event_type": "ASPDMA_RESULT", "parent_attempt_index": 0,
+    json!({"handler_name": "ASPDMA", "service_name": "llm", "duration_ms": 12.5, "status": "ok",
+        "model": "gpt-test", "parent_event_type": "ASPDMA_RESULT", "parent_attempt_index": 0,
         "context_manifest": {"stage": "aspdma", "segments": [{
             "segment_id": format!("seg-{i}"), "kind": "amendment", "provenance": "amendment",
             "authz": {"grant_id": format!("grant-{i}"), "grant_kind": "amendment",
@@ -396,7 +443,7 @@ async fn e4_amendment_commitment_carried_at_detailed() {
     let (engine, agent, home) = agent_engine("e4", 0x47).await;
     let c = capture("detailed");
     let call = e4_llm_call(0);
-    let (_, _, t) = seal_store_read(&engine, &agent, &c, "th-e4", &[
+    let (_, _, t) = seal_only(&engine, &agent, &c, "th-e4", &[
         ("LLM_CALL", call.clone()),
         ("ACTION_RESULT", json!({})),
     ]).await;
@@ -417,7 +464,7 @@ async fn e4_amendment_digests_survive_detailed() {
     for i in 0..32 {
         let ev = [("LLM_CALL", e4_llm_call(i)), ("ACTION_RESULT", json!({}))];
         sent.push(assemble(&capture("detailed"), &format!("th-e4d-{i}"), &ev).1);
-        got.push(seal_store_read(&engine, &agent, &c, &format!("th-e4d-{i}"), &ev).await.2);
+        got.push(seal_only(&engine, &agent, &c, &format!("th-e4d-{i}"), &ev).await.2);
     }
     let _ = std::fs::remove_dir_all(home);
     assert_digests_survive(&sent, &got);
@@ -431,7 +478,7 @@ async fn e5_action_provenance_carried_at_detailed() {
     let c = capture("detailed");
     let sources = json!({"content": "second_pass", "channel_id": "drafter", "goal_description": "engine"});
     let derived = json!([{"field": "metadata.__proposal__.goal_description", "from": "goal_description"}]);
-    let (_, _, t) = seal_store_read(&engine, &agent, &c, "th-e5", &[
+    let (_, _, t) = seal_only(&engine, &agent, &c, "th-e5", &[
         ("THOUGHT_START", json!({})),
         ("ACTION_RESULT", json!({"parameter_sources": sources, "derived_fields": derived})),
     ]).await;
@@ -451,7 +498,7 @@ async fn the_server_neither_adds_nor_strips_members() {
     let c = capture("generic");
     let data = json!({"execution_success": true, "parameter_sources": {"content": "drafter"},
         "executed_action_sha256": jcs_sha256(&action("speak", 7)), "judged_text_sha256": "kept-as-given"});
-    let (_, _, t) = seal_store_read(&engine, &agent, &c, "th-verbatim", &[("ACTION_RESULT", data.clone())]).await;
+    let (_, _, t) = seal_only(&engine, &agent, &c, "th-verbatim", &[("ACTION_RESULT", data.clone())]).await;
     let mut want = data.as_object().unwrap().clone();
     want.insert("attempt_index".into(), json!(0));
     assert_eq!(data_of(&t, "ACTION_RESULT"), &Value::Object(want));
@@ -555,7 +602,7 @@ async fn a_0_5_trace_still_verifies() {
     use ed25519_dalek::Signer as _;
     let b64 = base64::engine::general_purpose::STANDARD;
     let ed = ed25519_dalek::SigningKey::from_bytes(&[0x51; 32]);
-    let pqc = ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&[0x52; 32], "legacy-pqc".into()).unwrap();
+    let pqc = ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&[0x52; 32], "legacy-pqc").unwrap();
     for version in ["3.0.0", "3.1.1"] {
         let mut trace = json!({
             "trace_id": "th-legacy", "thought_id": "th-legacy", "task_id": null, "agent_id_hash": "ah",
@@ -594,7 +641,10 @@ async fn a_0_5_trace_still_verifies() {
 /// `GET /v1/traces`: no session → 403; the owner's session reads the traces
 /// an agent engine (same store, its own agent key: the split-home topology)
 /// sealed, and one trace's blob bytes byte-identical.
+/// EXPECTED TO FAIL on persist 62.0.0 at the store ([`XFAIL_STORE`]); the
+/// gate checks run first, so a gate regression fails it with another message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[should_panic(expected = "persist 62.0.0 lacks store_trace_blob impl")]
 async fn the_owner_reads_the_agents_traces_over_the_route() {
     use base64::Engine as _;
     let node = rooms_support::node("traces", 0x61, None).await;
@@ -602,12 +652,18 @@ async fn the_owner_reads_the_agents_traces_over_the_route() {
     let dsn = format!("sqlite:///{}", node.home.join("ciris.db").display());
     let agent_engine = Arc::new(Engine::with_signer(signer(0x62, "trace-route-agent"), &dsn).await.unwrap());
     let agent = agent_engine.register_self_federation_key("agent", None, None).await.unwrap();
-    let c = capture("generic");
-    let (blob, _, _) = seal_store_read(&agent_engine, &agent, &c, "th-route", &[("ACTION_RESULT", json!({"x": 1}))]).await;
-
     let app = ciris_server::traces::routes::router(Arc::clone(&node.engine));
     let (st, body) = rooms_support::call(&app, "GET", "/v1/traces", None, None).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "traces.owner_session_required", "{body}");
+    let (st, body) = rooms_support::call(&app, "GET", "/v1/traces", Some("not-a-token"), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    let (st, body) = rooms_support::call(&app, "GET", &format!("/v1/traces?agent={agent}"), Some(&node.token), None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["traces"], json!([]), "nothing stored yet: {body}");
+
+    let c = capture("generic");
+    let (blob, _, _) = seal_store_read(&agent_engine, &agent, &c, "th-route", &[("ACTION_RESULT", json!({"x": 1}))]).await;
     let (st, body) = rooms_support::call(&app, "GET", &format!("/v1/traces?agent={agent}"), Some(&node.token), None).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["traces"][0]["trace_id"], "th-route", "{body}");
@@ -618,4 +674,51 @@ async fn the_owner_reads_the_agents_traces_over_the_route() {
     let (st, _) = rooms_support::call(&app, "GET", &format!("/v1/traces/nope?agent={agent}"), Some(&node.token), None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     let _ = std::fs::remove_dir_all(&node.home);
+}
+
+/// `deployment_profile` is CLOSED at seven members in the 3.2.0 format: the
+/// server adds nothing to it. A 7-member profile reaches the sealed blob
+/// unchanged, its JCS bytes inside the blob byte-identical to the JCS of what
+/// the agent passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seven_member_deployment_profile_passes_through_unchanged() {
+    use ciris_persist::verify::canonical::{Canonicalizer as _, JcsCanonicalizer};
+    let (engine, _agent, home) = agent_engine("dp7", 0x4d).await;
+    let profile = json!({"agent_role": "ally", "agent_template": "ally-default", "deployment_domain": "general",
+        "deployment_type": "personal", "deployment_region": null, "deployment_trust_mode": "sovereign",
+        "trace_format_version": "3.2.0"});
+    assert_eq!(profile.as_object().unwrap().len(), 7);
+    let c = TraceCapture::new(CaptureConfig {
+        consent_timestamp: Some("2026-01-01T00:00:00Z".into()),
+        trace_level: "detailed",
+        trace_schema_version: "3.2.0".into(),
+        deployment_profile: Some(profile.clone()),
+    });
+    let (_, trace, level, _) = assemble(&c, "th-dp7", &[("ACTION_RESULT", json!({"run_kind": "qa"}))]);
+    let sealed = seal::seal(engine.composite_signer("t").unwrap(), &trace, level).await.expect("seal");
+    let blob: Value = serde_json::from_slice(&sealed.trace_blob).unwrap();
+    assert_eq!(blob["deployment_profile"], profile, "seven members, unchanged");
+    assert!(blob.get("run_kind").is_none(), "run_kind stays in component data only");
+    let dp_jcs = JcsCanonicalizer.canonicalize_value(&profile).unwrap();
+    assert!(sealed.trace_blob.windows(dp_jcs.len()).any(|w| w == dp_jcs.as_slice()), "byte-identical in the blob");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// RATCHET E1–E5 in one detailed trace, stored through the door and read back
+/// byte-identical. EXPECTED TO FAIL on persist 62.0.0 ([`XFAIL_STORE`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[should_panic(expected = "persist 62.0.0 lacks store_trace_blob impl")]
+async fn every_e_member_is_stored_and_read_back_byte_identical() {
+    let (engine, agent, home) = agent_engine("eall", 0x4e).await;
+    let c = capture("detailed");
+    let mut events = vec![("THOUGHT_START", json!({"runtime_instance_id": "rt-9", "identity_profile_status": "verified",
+        "identity_profile_sha256": jcs_sha256(&json!({"profile": 9}))})), ("LLM_CALL", e4_llm_call(9))];
+    events.extend(e2_events(9).into_iter().filter(|(e, _)| *e != "ACTION_RESULT"));
+    events.push(("ACTION_RESULT", json!({"execution_success": true, "executed_action_sha256": jcs_sha256(&action("speak", 1009)),
+        "effect_refs": [{"kind": "message", "id": "msg-9", "content_sha256": jcs_sha256(&json!("hi"))}],
+        "parameter_sources": {"content": "second_pass"}, "derived_fields": []})));
+    let (sealed, read, t) = seal_store_read(&engine, &agent, &c, "th-eall", &events).await;
+    assert_eq!(sealed, read);
+    assert_eq!(data_of(&t, "ACTION_RESULT")["parameter_sources"], json!({"content": "second_pass"}));
+    let _ = std::fs::remove_dir_all(home);
 }

@@ -106,7 +106,7 @@ pub fn canonical_envelope(trace: &Value) -> Result<Value, String> {
 /// # Errors
 /// [`canonical_envelope`]'s; the canonicalizer's.
 pub fn canonical_bytes(trace: &Value) -> Result<Vec<u8>, String> {
-    use ciris_persist::verify::canonical::{canonicalizer_for, Canonicalizer as _};
+    use ciris_persist::verify::canonical::canonicalizer_for;
     use ciris_persist::verify::ed25519::canon_version_for_trace_schema;
     let env = canonical_envelope(trace)?;
     let version = trace

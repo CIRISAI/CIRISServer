@@ -50,8 +50,10 @@ pub(crate) struct PyLensClient {
 impl PyLensClient {
     /// The 0.5 constructor. `trace_level` is generic | detailed | full_traces.
     /// `trace_schema_version` defaults to the server's stamp
-    /// (`trace_capabilities()["trace_schema_version"]`); a label persist does
-    /// not admit is a `ValueError` here, not at the first seal.
+    /// (`trace_capabilities()["trace_schema_version"]`). An override must be a
+    /// label persist admits or the next one ("3.2.0", which persist refuses at
+    /// the store until it admits it: `schema_unsupported_version`); any other
+    /// is a `ValueError` here, not at the first seal.
     /// `consent_attesting_key_id` and the correlation fields
     /// (`deployment_region` ... `user_longitude`) are accepted and not used by
     /// the local path (see FSD/SERVER_0_6_TRACES_LOCAL.md).
@@ -100,10 +102,13 @@ impl PyLensClient {
             ))
         })?;
         let stamp = trace_schema_version.unwrap_or_else(|| super::trace_schema_version().to_owned());
-        if !ciris_persist::schema::SUPPORTED_VERSIONS.contains(&stamp.as_str()) {
+        if !ciris_persist::schema::SUPPORTED_VERSIONS.contains(&stamp.as_str())
+            && stamp != super::NEXT_TRACE_SCHEMA_VERSION
+        {
             return Err(PyValueError::new_err(format!(
-                "trace_schema_version {stamp:?} is not one persist admits ({:?})",
-                ciris_persist::schema::SUPPORTED_VERSIONS
+                "trace_schema_version {stamp:?} is neither one persist admits ({:?}) nor {}",
+                ciris_persist::schema::SUPPORTED_VERSIONS,
+                super::NEXT_TRACE_SCHEMA_VERSION
             )));
         }
         let deployment_profile = match deployment_profile {
@@ -183,7 +188,7 @@ impl PyLensClient {
             &chrono::Utc::now().to_rfc3339(),
         );
         if let Some(dir) = &self.tee {
-            seal::tee(dir, &trace_id, &batch);
+            seal::tee(dir, &self.capture.next_tee_name(), &batch);
         }
         if seal::has_mock_llm_call(&trace) {
             return Err(PyRuntimeError::new_err(format!(

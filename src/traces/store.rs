@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use ciris_persist::federation::{BlobBody, BlobStorage as _, FederationDirectory as _};
+use ciris_persist::federation::{BlobBody, BlobStorage as _};
 use ciris_persist::Engine;
 use serde_json::{json, Value};
 
@@ -118,7 +118,7 @@ pub async fn capture_and_store(
         &chrono::Utc::now().to_rfc3339(),
     );
     if let Some(dir) = tee_dir {
-        seal::tee(dir, &trace_id, &batch);
+        seal::tee(dir, &capture.next_tee_name(), &batch);
     }
     if seal::has_mock_llm_call(&trace) {
         return Err(SealError {

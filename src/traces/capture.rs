@@ -122,6 +122,7 @@ pub enum Prepared {
 pub struct TraceCapture {
     pub config: CaptureConfig,
     active: Mutex<(HashMap<String, Open>, HashMap<(String, String), u32>)>,
+    tee_seq: std::sync::atomic::AtomicU64,
 }
 
 impl TraceCapture {
@@ -130,7 +131,15 @@ impl TraceCapture {
         Self {
             config,
             active: Mutex::new((HashMap::new(), HashMap::new())),
+            tee_seq: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The next local-copy file name for this client: `lens-batch-<seq:08>.json`
+    /// (lens-core 0.5's tee naming; each client numbers its batches from 0).
+    pub fn next_tee_name(&self) -> String {
+        let seq = self.tee_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("lens-batch-{seq:08}.json")
     }
 
     /// In-flight (unsealed) traces.
