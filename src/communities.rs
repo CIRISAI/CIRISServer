@@ -669,7 +669,7 @@ fn message_json(room: &RoomView, owner: &Owner, m: &Message) -> serde_json::Valu
         "reply_to": m.answers.as_ref().map(rooms::hex_of),
         "reaction": reaction,
         "file": file,
-        "dimension": m.dimension,
+        (ciris_persist::federation::envelope::paths::DIMENSION): m.dimension,
     })
 }
 

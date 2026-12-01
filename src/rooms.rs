@@ -1120,7 +1120,7 @@ impl RoomsHost {
             .await?
             .ok_or_else(|| Refusal::new(404, "chat.message_not_found", row_hex(target)))?;
         let tr = rows::decode_statement(&tst).map_err(|e| store(e))?;
-        let dimension = text_of(&tr.payload, "dimension").unwrap_or_else(|| CHAT_DIMENSION.into());
+        let dimension = text_of(&tr.payload, ciris_persist::federation::envelope::paths::DIMENSION).unwrap_or_else(|| CHAT_DIMENSION.into());
         let head = self.head(&room.group).await?;
         let (body, vhead, _) = self.body_for(room, &w, voice.as_ref(), &dimension, inner).await?;
         let facts = ContentFacts {
@@ -1287,7 +1287,7 @@ impl RoomsHost {
                 mine: cur.row.author.as_deref() == Some(me.as_str()),
                 asserted_at_ms: cur.row.asserted_at_ms,
                 answers: ref_of(&h.row.payload, "answers"),
-                dimension: text_of(&cur.row.payload, "dimension").unwrap_or_default(),
+                dimension: text_of(&cur.row.payload, ciris_persist::federation::envelope::paths::DIMENSION).unwrap_or_default(),
                 status,
                 status_row,
                 inner: opened.0,
