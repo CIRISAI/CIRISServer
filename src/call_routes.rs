@@ -957,9 +957,13 @@ impl Calls {
     pub async fn leave_room(&self, room: &str, why: &str) -> Option<serde_json::Value> {
         let j = self.forget(room)?;
         if let Some(w) = self.wire().await {
-            if why == "backgrounded" {
-                let _ = w.leave_call(true);
-            }
+            // The signed end goes out on `leave_call`; `end_call` alone
+            // clears the control links before its driver sends the word
+            // (edge 47 @ 593cf62b: `CallWire::end_call` queues Leave + End,
+            // then clears `control` synchronously), so the others never hear
+            // it. Leave first, give the driver a moment, then end.
+            let _ = w.leave_call(why == "backgrounded");
+            tokio::time::sleep(LEAVE_FLUSH).await;
             if let Err(e) = w.end_call() {
                 tracing::info!(room, error = %e, "call: end_call");
             }
@@ -1126,6 +1130,9 @@ impl Calls {
             .collect()
     }
 }
+
+/// How long a leave's signed end is given to leave before `end_call`.
+pub const LEAVE_FLUSH: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A call row this recent counts as live.
 pub const LIVE_WINDOW_MS: u64 = 60_000;
