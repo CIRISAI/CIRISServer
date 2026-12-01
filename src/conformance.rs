@@ -640,8 +640,11 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
         wire_vocabulary_sha256: wire_vocabulary_sha256(),
         declared_by_config,
         capabilities: capabilities.clone(),
-        // 0.6 rev1: calls are deleted, so no call feature is declared.
-        features: vec![],
+        // 0.6 rev 7: the member call routes and ringing are served again.
+        features: vec![
+            crate::call_routes::FEATURE.to_owned(),
+            crate::call_routes::FEATURE_RING.to_owned(),
+        ],
     };
     match crate::graph_config::get_config(engine, KEY_CONFORMANCE_PROFILES).await {
         Ok(None) => base(build.clone(), false),

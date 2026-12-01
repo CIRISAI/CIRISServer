@@ -342,6 +342,10 @@ pub mod media_render;
 pub mod call_frames;
 /// The server's side of edge 47's call wire (0.6 rev 7).
 pub mod call_wire;
+/// Ringing (0.5.255, restored at 0.6 rev 7): sealed RoomBody envelopes.
+pub mod call_ring;
+/// The member call routes (0.5.246-0.5.255, restored at 0.6 rev 7).
+pub mod call_routes;
 #[forbid(unsafe_code)]
 pub mod mls_guard;
 /// The owner's own devices (`FSD/ROSTER_AND_DRIVE_CRUD.md` §2): release a node

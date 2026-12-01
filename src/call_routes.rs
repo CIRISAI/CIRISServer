@@ -1,0 +1,1887 @@
+//! **Calls in a room, as the member** (CIRISServer#859, 0.5.246; restored at
+//! 0.6 rev 7 on edge 47's call wire).
+//!
+//! The production call surface the client builds against (CIRISClient
+//! `FSD/CSD/CSD-134-calls.md`). The routes and their JSON are 0.5.255's; what
+//! changed underneath is listed in `FSD/SERVER_0_6_REV7_CALLS.md`.
+//!
+//! - `POST /v1/chat/{room}/call` `{video?, relay?, alert?}`: join (or open)
+//!   the room's call. The opener writes the CALL ROW (`chat:call:v1`, a sealed
+//!   content row with `{t: "call", call_id, video, alert}`) and rings the room
+//!   ([`crate::call_ring`]). Edge: `CallWire::join` + `publish_track`.
+//! - `POST /v1/chat/{room}/call/relay` `{relay}`: `CallWire::set_call_relay`.
+//! - `DELETE /v1/chat/{room}/call`: leave (`CallWire::end_call`; a
+//!   backgrounded leave is `leave_call(true)` first). Leaving is not a row:
+//!   presence is read from the stream bindings (their signed end).
+//! - `GET /v1/chat/{room}/call`: is there a call, who is in it.
+//! - `WS /v1/chat/{room}/call/frames`: frames both ways in the v1 layout
+//!   ([`crate::call_frames`]) as binary messages, and call events as JSON
+//!   text. Closing the socket leaves the call.
+//! - `POST /v1/chat/{room}/call/layers` `{member, policy}`: what THIS device
+//!   receives from `member` (`CallWire::subscribe_track` with a cap: edge 47
+//!   asks the publisher's side, not only a filter on arrival).
+//! - `POST|DELETE /v1/chat/{room}/call/share`, `WS …/call/share/frames`: a
+//!   second own stream of kind `share`.
+//! - `POST /v1/chat/{room}/call/decline`, `GET /v1/calls/ringing`,
+//!   `GET /v1/calls/events` (SSE): ringing.
+//!
+//! Every route is the owner's session, like chat.
+//!
+//! Edge's call is one per node and is node-addressed; the room's members
+//! are voices. [`crate::call_wire::CallBook`] maps one to the other.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+
+use ciris_edge::call::auth::{CodecMap, CodecToken, Framing, StreamKind};
+use ciris_edge::call::core::CallEvent;
+use ciris_edge::call::send::MediaFrame;
+use ciris_edge::call::types::{CallId, CodecClass, KeyName, Layer, LayerPolicy, StreamId};
+use ciris_edge::mesh::wire::call::{CallWire, CallWireError, JoinOutcome, JoinSpec, WireEvent};
+use ciris_edge::store_port::PeerRef;
+use ciris_persist::prelude::Engine;
+use ciris_verify_core::cde::Value;
+
+use crate::auth::refusal::refuse_with;
+use crate::call_frames::{self, Incoming};
+use crate::call_ring::{Alert, From, RingState};
+use crate::contacts_chat::ChatState;
+use crate::rooms::{RoomsHost, Writer};
+
+/// The capability word the client's Call action waits for (`chat:call`).
+pub const FEATURE: &str = "chat:call";
+/// The capability word for ringing and the opener's alert choice.
+pub const FEATURE_RING: &str = "chat:call:ring";
+/// The call row's dimension (persist: a call row is a plain `chat:*`
+/// content row).
+pub const CALL_DIMENSION: &str = "chat:call:v1";
+
+/// **A call holds at most four people** (Eric 2026-11-25; edge 45.2.0's
+/// av_mesh matrix; edge 47 states no other size). Counted in people: in a
+/// private room, voices.
+pub const CALL_MAX_PEOPLE: usize = 4;
+/// Video is allowed in a call of at most this many people (0.5.246: video
+/// only between two; the release that raises it is the edge matrix's).
+pub const VIDEO_MAX_PEOPLE: usize = 2;
+/// How long after its own join a node checks that it did not make the call
+/// too big.
+pub const CALL_FULL_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long after the socket opens, with no `ready`, `connecting` is sent again.
+pub const CONNECTING_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+/// The most one-off notices kept for a client that is not reading.
+const MAX_WAITING: usize = 256;
+/// Whether a member node relays others' call streams when its client did not say.
+pub const RELAY_DEFAULT_MEMBER: bool = true;
+/// A phone build: no relay unless the client says so.
+pub const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
+/// The relay choice for a join with no `relay`.
+#[must_use]
+pub const fn relay_default(phone: bool) -> bool {
+    !phone && RELAY_DEFAULT_MEMBER
+}
+
+/// Whether video may be published in a call of `people` people.
+#[must_use]
+pub const fn video_allowed(people: usize) -> bool {
+    people <= VIDEO_MAX_PEOPLE
+}
+
+/// Whether a call of `people` (this device's person included) is within
+/// [`CALL_MAX_PEOPLE`].
+#[must_use]
+pub const fn call_has_room(people: usize) -> bool {
+    people <= CALL_MAX_PEOPLE
+}
+
+/// The `call_ended` a node sends before it leaves a call it made too big.
+#[must_use]
+pub fn call_full_json(people: usize) -> serde_json::Value {
+    json!({ "type": "call_ended", "ended": "call_full", "reason_id": "call.full",
+            "max_people": CALL_MAX_PEOPLE, "people": people })
+}
+
+/// The server's own end for a call that rang with nobody joining.
+#[must_use]
+pub fn no_answer_ended_json() -> serde_json::Value {
+    json!({ "type": "call_ended", "ended": "no_answer", "reason_id": "call.no_answer" })
+}
+
+fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// ─── The call's events, buffered so none is lost to a slow client ────────────
+
+/// A JSON event for the socket; `key` names what it is a state OF (a later
+/// event of the same key replaces an unread earlier one).
+struct Ev {
+    key: Option<String>,
+    v: serde_json::Value,
+}
+
+#[derive(Default)]
+struct EventBox {
+    waiting: StdMutex<std::collections::VecDeque<Ev>>,
+    arrived: tokio::sync::Notify,
+    closed: AtomicBool,
+}
+
+impl EventBox {
+    fn put(&self, key: Option<String>, v: serde_json::Value) {
+        let mut q = lock(&self.waiting);
+        match &key {
+            Some(_) => q.retain(|w| w.key != key),
+            None => {
+                if q.iter().filter(|w| w.key.is_none()).count() >= MAX_WAITING {
+                    if let Some(i) = q.iter().position(|w| w.key.is_none()) {
+                        q.remove(i);
+                    }
+                }
+            }
+        }
+        q.push_back(Ev { key, v });
+        drop(q);
+        self.arrived.notify_one();
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.arrived.notify_one();
+    }
+
+    async fn next(&self) -> Option<serde_json::Value> {
+        loop {
+            let closed = self.closed.load(Ordering::Acquire);
+            if let Some(e) = lock(&self.waiting).pop_front() {
+                return Some(e.v);
+            }
+            if closed {
+                return None;
+            }
+            self.arrived.notified().await;
+        }
+    }
+}
+
+// ─── One joined call ─────────────────────────────────────────────────────────
+
+/// This node's call in one room.
+pub struct Joined {
+    room: String,
+    call_id: [u8; 32],
+    video: bool,
+    alert: Alert,
+    me: From,
+    opened: bool,
+    call_row: Option<String>,
+    own_stream: StdMutex<Option<StreamId>>,
+    publish_pending: AtomicBool,
+    share: StdMutex<Option<StreamId>>,
+    events: EventBox,
+    socket_open: AtomicBool,
+    caps: StdMutex<HashMap<String, LayerPolicy>>,
+    /// stream → (publisher node, kind).
+    streams: StdMutex<HashMap<[u8; 32], (String, StreamKind)>>,
+    /// The members this node has a link to now (edge `Reach`).
+    linked: StdMutex<Vec<String>>,
+    /// Who has joined, as this node knows it (nodes).
+    attendees: StdMutex<BTreeSet<String>>,
+    video_ok: AtomicBool,
+    full: AtomicUsize,
+    ring_notices: StdMutex<Vec<serde_json::Value>>,
+    ended: StdMutex<Option<(&'static str, &'static str)>>,
+    waiting: StdMutex<Option<&'static str>>,
+    bitrate: StdMutex<Option<u64>>,
+}
+
+impl Joined {
+    /// The other members this node has a link to now.
+    #[must_use]
+    pub fn others_linked(&self) -> Vec<String> {
+        lock(&self.linked)
+            .iter()
+            .filter(|n| **n != self.me.node)
+            .cloned()
+            .collect()
+    }
+
+    /// The call's id.
+    #[must_use]
+    pub fn call_id(&self) -> [u8; 32] {
+        self.call_id
+    }
+
+    /// This node's own media stream, once published.
+    #[must_use]
+    pub fn own_stream(&self) -> Option<StreamId> {
+        *lock(&self.own_stream)
+    }
+
+    /// How the opener alerted the room.
+    #[must_use]
+    pub fn alert(&self) -> Alert {
+        self.alert
+    }
+
+    /// Whether this node opened the call (else it joined a live one).
+    #[must_use]
+    pub fn opened(&self) -> bool {
+        self.opened
+    }
+
+    /// The call row this node wrote when it opened the call.
+    #[must_use]
+    pub fn call_row(&self) -> Option<String> {
+        self.call_row.clone()
+    }
+
+    /// Who has joined, as this node knows it (nodes).
+    #[must_use]
+    pub fn attendees(&self) -> Vec<String> {
+        lock(&self.attendees).iter().cloned().collect()
+    }
+}
+
+/// A call refusal: status, stable id, words, detail.
+#[derive(Debug, Clone)]
+pub struct CallRefusal {
+    pub status: u16,
+    pub reason: &'static str,
+    pub says: &'static str,
+    pub detail: String,
+}
+
+impl std::fmt::Display for CallRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({}): {}", self.reason, self.status, self.detail)
+    }
+}
+
+fn refusal(status: u16, reason: &'static str, says: &'static str, detail: impl Into<String>) -> CallRefusal {
+    CallRefusal {
+        status,
+        reason,
+        says,
+        detail: detail.into(),
+    }
+}
+
+impl CallRefusal {
+    fn response(&self) -> Response {
+        refuse_with(
+            StatusCode::from_u16(self.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+            self.reason,
+            self.says,
+            json!({ "detail": self.detail }),
+        )
+    }
+}
+
+/// A call refusal from edge's call wire, in words.
+fn refuse_wire(e: &CallWireError) -> CallRefusal {
+    let d = format!("{e} ({})", e.token());
+    match e {
+        CallWireError::NotAMember => refusal(
+            403,
+            "call.not_a_member",
+            "You're not a member of this room yet, so you can't join its call.",
+            d,
+        ),
+        CallWireError::Refused(t) if *t == "call_refused_shaped_only" => refusal(
+            403,
+            "call.shaped_only",
+            "Calls aren't available while this device is set to \"Always hide when I talk\".",
+            d,
+        ),
+        CallWireError::Refused(_) => refusal(
+            403,
+            "call.anonymous_mode",
+            "Calls aren't available while this device is anonymous.",
+            d,
+        ),
+        CallWireError::AlreadyInACall => refusal(
+            409,
+            "call.already_in_a_call",
+            "This device is already in a call in another room.",
+            d,
+        ),
+        CallWireError::NoCall => refusal(409, "call.ended", "That call has already ended.", d),
+        _ => refusal(
+            503,
+            "call.plumbing",
+            "Calls aren't available on this device right now.",
+            d,
+        ),
+    }
+}
+
+/// What a join asks for.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct JoinBody {
+    #[serde(default)]
+    pub video: bool,
+    #[serde(default)]
+    pub relay: Option<bool>,
+    #[serde(default)]
+    pub alert: Option<String>,
+}
+
+// ─── The node's calls ────────────────────────────────────────────────────────
+
+/// This node's calls: the joined call (edge holds one per node), ringing,
+/// and the book of who is who.
+pub struct Calls {
+    me_weak: Weak<Calls>,
+    pub(crate) engine: Arc<Engine>,
+    pub(crate) rooms: RoomsHost,
+    pub(crate) node: String,
+    joined: StdMutex<HashMap<String, Arc<Joined>>>,
+    pub(crate) ring: RingState,
+    pump: AtomicBool,
+}
+
+impl Calls {
+    /// The calls of the node `rooms` serves. Starts the ring receiver.
+    #[must_use]
+    pub fn new(rooms: RoomsHost) -> Arc<Self> {
+        let node = rooms
+            .mesh_runtime()
+            .map(|m| m.key_id().to_owned())
+            .or_else(|| crate::node_key::wire_identity().map(str::to_owned))
+            .unwrap_or_default();
+        let c = Arc::new_cyclic(|w| Self {
+            me_weak: w.clone(),
+            engine: Arc::clone(&rooms.engine),
+            rooms,
+            node,
+            joined: StdMutex::new(HashMap::new()),
+            ring: RingState::default(),
+            pump: AtomicBool::new(false),
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<([u8; 32], Vec<u8>)>();
+        c.rooms.set_ring_sink(tx);
+        let weak = Arc::downgrade(&c);
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move {
+                while let Some((rcpt, bytes)) = rx.recv().await {
+                    let Some(c) = weak.upgrade() else { return };
+                    c.on_envelope(rcpt, &bytes).await;
+                }
+            });
+        }
+        c
+    }
+
+    pub(crate) fn self_arc(&self) -> Option<Arc<Self>> {
+        self.me_weak.upgrade()
+    }
+
+    /// This node's key id.
+    #[must_use]
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    pub(crate) fn mesh(&self) -> Option<Arc<crate::mesh_runtime::MeshRuntime>> {
+        self.rooms.mesh_runtime()
+    }
+
+    pub(crate) fn book(&self) -> Option<Arc<crate::call_wire::CallBook>> {
+        self.mesh().map(|m| m.call_book())
+    }
+
+    async fn wire(&self) -> Option<CallWire> {
+        let m = self.mesh()?;
+        let g = m.handle().await;
+        g.as_ref()?.call().cloned()
+    }
+
+    /// This node's call in `room`.
+    #[must_use]
+    pub fn current(&self, room: &str) -> Option<Arc<Joined>> {
+        lock(&self.joined).get(room).cloned()
+    }
+
+    fn forget(&self, room: &str) -> Option<Arc<Joined>> {
+        lock(&self.joined).remove(room)
+    }
+
+    /// The ring events of this node (`call_ringing`, `call_ring_ended`, …).
+    #[must_use]
+    pub fn ring_events(&self) -> tokio::sync::broadcast::Receiver<serde_json::Value> {
+        self.ring.subscribe()
+    }
+
+    /// The rings live on this node now.
+    #[must_use]
+    pub fn ringing_now(&self) -> serde_json::Value {
+        self.ring.live()
+    }
+
+    /// Queue a ringing notice for this node's call socket in `room`.
+    pub fn notify_caller(&self, room: &str, v: serde_json::Value) {
+        if let Some(j) = self.current(room) {
+            j.events.put(None, v.clone());
+            lock(&j.ring_notices).push(v);
+        }
+    }
+
+    /// The person's voice in `room`, with its key: who this node is in the
+    /// room's call.
+    async fn me_in(&self, room: &str, person: &Writer) -> Result<(crate::rooms::RoomView, From), CallRefusal> {
+        let view = self
+            .rooms
+            .view(room)
+            .await
+            .map_err(|e| refusal(503, "call.plumbing", "Calls aren't available on this device right now.", e.to_string()))?
+            .ok_or_else(|| refusal(404, "call.room_not_found", "That room isn't on this device.", room.to_owned()))?;
+        if !view.private {
+            return Err(refusal(
+                409,
+                "call.room_has_no_key",
+                "Calls work in private rooms for now.",
+                "a public room has no room key, and edge 47 derives a call's stream keys from the \
+                 publisher's room epoch key",
+            ));
+        }
+        let (voice, kem) = self
+            .rooms
+            .voice_kem(&view, person.iss())
+            .await
+            .ok_or_else(|| {
+                refusal(
+                    403,
+                    "call.not_a_member",
+                    "You're not a member of this room yet, so you can't join its call.",
+                    "no room key of this person is held here for the room",
+                )
+            })?;
+        if !view.roster.contains(&voice) {
+            return Err(refusal(
+                403,
+                "call.not_a_member",
+                "You're not a member of this room yet, so you can't join its call.",
+                format!(
+                    "this person's room key {voice} is not on the room's roster as persist seats it \
+                     (seats::group_view)"
+                ),
+            ));
+        }
+        Ok((
+            view,
+            From {
+                node: self.node.clone(),
+                voice,
+                kem,
+            },
+        ))
+    }
+
+    /// A node joined this node's call in `room` (an answer to its ring, or
+    /// the call's own reach): put it on the roster and the attendees.
+    pub(crate) async fn member_joined(&self, room: &str, node: &str) {
+        let Some(j) = self.current(room) else { return };
+        let fresh = lock(&j.attendees).insert(node.to_owned());
+        let Some(book) = self.book() else { return };
+        let Some(wire) = self.wire().await else { return };
+        let roster = crate::call_wire::roster(&self.engine, &book, room).await;
+        if let Err(e) = wire.call_roster_changed(roster) {
+            tracing::info!(room, error = %e, "call: roster change not taken");
+        }
+        if fresh {
+            let att: Vec<PeerRef> = j.attendees().iter().map(|n| PeerRef::new(n)).collect();
+            if let Err(e) = wire.set_call_attendees(att) {
+                tracing::info!(room, error = %e, "call: attendees not taken");
+            }
+            j.events.put(
+                Some(format!("att:{node}")),
+                json!({ "type": "attendee_joined", "member": self.voice_of(room, node), "node": node }),
+            );
+        }
+    }
+
+    fn voice_of(&self, room: &str, node: &str) -> Option<String> {
+        self.book().and_then(|b| b.voice_of(room, node))
+    }
+
+    /// Join (or open) `room`'s call as `person` (below the HTTP owner gate:
+    /// the routes call this with the owner's pen). `extra_ring` names voices
+    /// to ring beyond the room's roster (with their keys).
+    ///
+    /// # Errors
+    /// [`CallRefusal`].
+    pub async fn join(
+        &self,
+        room: &str,
+        person: &Writer,
+        body: &JoinBody,
+        extra_ring: Vec<(String, Vec<u8>)>,
+    ) -> Result<serde_json::Value, CallRefusal> {
+        if let Some(j) = self.current(room) {
+            return Ok(self.join_view(&j, true).await);
+        }
+        let asked_alert = match body.alert.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(w) => Some(Alert::parse(w).ok_or_else(|| {
+                refusal(
+                    400,
+                    "call.alert_unknown",
+                    "That isn't a way of letting the room know about a call.",
+                    "accepted: open, notify, ring",
+                )
+            })?),
+        };
+        let (view, me) = self.me_in(room, person).await?;
+        let book = self
+            .book()
+            .ok_or_else(|| refusal(503, "call.plumbing", "Calls aren't available on this device right now.", "no mesh"))?;
+        let wire = self.wire().await.ok_or_else(|| {
+            refusal(503, "call.plumbing", "Calls aren't available on this device right now.", "the mesh has no call wire")
+        })?;
+        // This voice's own epoch key: a stream key derives from it.
+        let epoch = self
+            .rooms
+            .ensure_key(&view, person)
+            .await
+            .map_err(|e| refusal(503, "call.no_room_key", "This device can't key the call yet.", e.to_string()))?;
+        book.seat(room, &self.node, &me.voice);
+        // Answering a ring: tell the caller first, so its roster names this
+        // node before this node's media link reaches it.
+        let answering = self.ring.incoming_in(room);
+        let mut attendees: BTreeSet<String> = BTreeSet::new();
+        attendees.insert(self.node.clone());
+        let (call_id, opened) = match &answering {
+            Some(i) => {
+                attendees.insert(i.caller.node.clone());
+                let out = self.answer_ring(room, &me).await;
+                tracing::info!(room, outcome = ?out, "call: answered the ring");
+                (i.call_id, false)
+            }
+            None => {
+                let mut id = [0u8; 32];
+                ciris_crypto::random::fill(&mut id)
+                    .map_err(|e| refusal(503, "call.plumbing", "Calls aren't available on this device right now.", e.to_string()))?;
+                (id, true)
+            }
+        };
+        let roster = crate::call_wire::roster(&self.engine, &book, room).await;
+        let relay = body.relay.unwrap_or_else(|| relay_default(PHONE));
+        let spec = JoinSpec {
+            room: Arc::from(room),
+            call_id: CallId(call_id),
+            key: KeyName {
+                room: Arc::from(room),
+                minter: PeerRef::new(&self.node),
+                epoch,
+            },
+            roster,
+            attendees: attendees.iter().map(|n| PeerRef::new(n)).collect(),
+            relay,
+            layers: LayerPolicy::UNCAPPED,
+        };
+        let outcome = wire.join(spec).await.map_err(|e| refuse_wire(&e))?;
+        let alert = asked_alert.unwrap_or_else(|| Alert::default_for(view.roster.len()));
+        // The call row: the opener's, a sealed `chat:call:v1` content row.
+        let call_row = if opened {
+            let inner = crate::rooms::map(vec![
+                ("t", Value::Text("call".into())),
+                ("call_id", Value::Bytes(call_id.to_vec())),
+                ("video", Value::Bool(body.video)),
+                ("alert", Value::Text(alert.token().into())),
+            ]);
+            match self.rooms.send_dimension(&view, person, CALL_DIMENSION, &inner, None).await {
+                Ok(s) => Some(crate::rooms::hex_of(&s.id)),
+                Err(e) => {
+                    tracing::warn!(room, error = %e, "call: the call row was not written");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let j = Arc::new(Joined {
+            room: room.to_owned(),
+            call_id,
+            video: body.video,
+            alert,
+            me: me.clone(),
+            opened,
+            call_row,
+            own_stream: StdMutex::new(None),
+            publish_pending: AtomicBool::new(false),
+            share: StdMutex::new(None),
+            events: EventBox::default(),
+            socket_open: AtomicBool::new(false),
+            caps: StdMutex::new(HashMap::new()),
+            streams: StdMutex::new(HashMap::new()),
+            linked: StdMutex::new(Vec::new()),
+            attendees: StdMutex::new(attendees),
+            video_ok: AtomicBool::new(true),
+            full: AtomicUsize::new(0),
+            ring_notices: StdMutex::new(Vec::new()),
+            ended: StdMutex::new(None),
+            waiting: StdMutex::new(None),
+            bitrate: StdMutex::new(None),
+        });
+        if let JoinOutcome::Waiting { cause } = outcome {
+            *lock(&j.waiting) = Some(cause);
+            j.events.put(Some("waiting".into()), json!({ "type": "call_waiting", "cause": cause }));
+        }
+        lock(&self.joined).insert(room.to_owned(), Arc::clone(&j));
+        self.ensure_pump(wire.clone());
+        self.publish_own(&wire, &j).await;
+        if opened {
+            if let Some(me_arc) = self.self_arc() {
+                me_arc.start_ring(room.to_owned(), call_id, body.video, alert, me, extra_ring);
+            }
+        }
+        if let Some(me_arc) = self.self_arc() {
+            tokio::spawn(hold_to_call_size(me_arc, room.to_owned(), Arc::clone(&j)));
+        }
+        tracing::info!(room, relay, video = body.video, opened, "call: joined as the member");
+        let mut v = self.join_view(&j, false).await;
+        v["alert"] = json!(alert.token());
+        Ok(v)
+    }
+
+    /// Publish this device's camera/microphone stream (or mark it pending
+    /// until the start that waited goes through).
+    async fn publish_own(&self, wire: &CallWire, j: &Joined) {
+        if lock(&j.own_stream).is_some() {
+            return;
+        }
+        let (codecs, framing) = if j.video {
+            (CodecMap::new([CodecToken::Av1, CodecToken::H264, CodecToken::Opus]), Framing::Fragments)
+        } else {
+            (CodecMap::new([CodecToken::Opus]), Framing::None)
+        };
+        let Ok(codecs) = codecs else { return };
+        match wire.publish_track(codecs, framing, StreamKind::Media).await {
+            Ok(s) => {
+                *lock(&j.own_stream) = Some(s);
+                j.publish_pending.store(false, Ordering::Release);
+            }
+            Err(CallWireError::NoCall) => j.publish_pending.store(true, Ordering::Release),
+            Err(e) => {
+                tracing::info!(room = %j.room, error = %e, "call: own track not published");
+                j.events.put(None, json!({ "type": "publish_refused", "reason": e.token() }));
+            }
+        }
+    }
+
+    /// One reader of the node's call events (edge holds one queue per node).
+    fn ensure_pump(&self, wire: CallWire) {
+        if self.pump.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = self.me_weak.clone();
+        tokio::spawn(async move {
+            loop {
+                let ev = tokio::select! {
+                    e = wire.next_call_event() => e,
+                    () = crate::node_control::stopping() => None,
+                };
+                let Some(ev) = ev else { break };
+                let Some(c) = weak.upgrade() else { break };
+                c.on_wire_event(&wire, ev).await;
+            }
+            if let Some(c) = weak.upgrade() {
+                c.pump.store(false, Ordering::Release);
+            }
+        });
+    }
+
+    async fn on_wire_event(&self, wire: &CallWire, ev: WireEvent) {
+        let Some(j) = lock(&self.joined).values().next().cloned() else {
+            return;
+        };
+        let room = j.room.clone();
+        match ev {
+            WireEvent::Waiting { cause } => {
+                *lock(&j.waiting) = Some(cause);
+                j.events.put(Some("waiting".into()), json!({ "type": "call_waiting", "cause": cause }));
+            }
+            WireEvent::Started => {
+                *lock(&j.waiting) = None;
+                j.events.put(Some("waiting".into()), json!({ "type": "call_started" }));
+                if j.publish_pending.load(Ordering::Acquire) {
+                    self.publish_own(wire, &j).await;
+                }
+            }
+            WireEvent::Ended => {
+                let mut e = lock(&j.ended);
+                if e.is_none() {
+                    *e = Some(("hung_up", "call.end.hung_up"));
+                }
+            }
+            WireEvent::Call(e) => self.on_call_event(&room, &j, e).await,
+        }
+    }
+
+    async fn on_call_event(&self, room: &str, j: &Arc<Joined>, e: CallEvent) {
+        match e {
+            CallEvent::TrackPublished { stream } => {
+                let mine = lock(&j.own_stream).is_some_and(|s| s == stream);
+                if !mine && lock(&j.share).is_none_or(|s| s != stream) {
+                    tracing::debug!("call: a track published that is neither own stream");
+                }
+            }
+            CallEvent::PublishRefused { reason } => {
+                j.events.put(None, json!({ "type": "publish_refused", "reason": reason }));
+            }
+            CallEvent::TrackBound {
+                stream,
+                publisher,
+                kind,
+            } => {
+                let p = publisher.0.to_string();
+                lock(&j.streams).insert(stream.0, (p.clone(), kind));
+                let cap = lock(&j.caps).get(&p).copied();
+                if let Some(cap) = cap {
+                    if let Some(w) = self.wire().await {
+                        let _ = w.subscribe_track(stream, Some(cap));
+                    }
+                }
+                if lock(&j.attendees).insert(p.clone()) {
+                    self.member_joined(room, &p).await;
+                }
+                let voice = self.voice_of(room, &p);
+                let share = kind == StreamKind::Share;
+                j.events.put(
+                    Some(format!("s:{}", hex::encode(stream.0))),
+                    json!({ "type": "stream_added", "member": voice, "node": p,
+                            "stream_id": hex::encode(stream.0), "kind": if share { "share" } else { "media" } }),
+                );
+                if share {
+                    j.events.put(None, json!({ "type": "share_started", "member": voice, "node": p,
+                                               "stream_id": hex::encode(stream.0) }));
+                }
+            }
+            CallEvent::TrackEnded {
+                stream,
+                leave,
+                truncated,
+            } => {
+                let (p, kind) = lock(&j.streams)
+                    .remove(&stream.0)
+                    .unwrap_or_else(|| (String::new(), StreamKind::Media));
+                let voice = self.voice_of(room, &p);
+                j.events.put(
+                    Some(format!("s:{}", hex::encode(stream.0))),
+                    json!({ "type": "stream_ended", "member": voice, "node": p,
+                            "stream_id": hex::encode(stream.0),
+                            "ended": if leave { "left" } else { "ended" }, "truncated": truncated }),
+                );
+                if kind == StreamKind::Share {
+                    j.events.put(None, json!({ "type": "share_stopped", "member": voice, "node": p,
+                                               "stream_id": hex::encode(stream.0) }));
+                }
+                if leave && !p.is_empty() {
+                    lock(&j.attendees).remove(&p);
+                    j.events.put(
+                        Some(format!("att:{p}")),
+                        json!({ "type": "attendee_left", "member": voice, "node": p,
+                                "stream_id": hex::encode(stream.0), "left": "left", "truncated": truncated }),
+                    );
+                }
+            }
+            CallEvent::KeyframeWanted { stream } => {
+                j.events.put(
+                    Some(format!("kf:{}", hex::encode(stream.0))),
+                    json!({ "type": "keyframe_wanted", "stream_id": hex::encode(stream.0) }),
+                );
+            }
+            CallEvent::TargetBitrate { bps } => {
+                *lock(&j.bitrate) = Some(bps);
+                j.events.put(Some("bitrate".into()), json!({ "type": "target_bitrate", "bps": bps }));
+            }
+            CallEvent::Reach { linked } => {
+                let now: Vec<String> = linked.iter().map(|p| p.0.to_string()).collect();
+                let new: Vec<String> = {
+                    let mut l = lock(&j.linked);
+                    let new = now.iter().filter(|n| !l.contains(n)).cloned().collect();
+                    l.clone_from(&now);
+                    new
+                };
+                for n in new {
+                    if n != self.node {
+                        self.member_joined(room, &n).await;
+                    }
+                }
+            }
+            CallEvent::AttendeeLost { peer } => {
+                let p = peer.0.to_string();
+                let voice = self.voice_of(room, &p);
+                j.events.put(
+                    Some(format!("att:{p}")),
+                    json!({ "type": "attendee_left", "member": voice, "node": p, "left": "lost" }),
+                );
+            }
+            CallEvent::KeyRolled { epoch } => {
+                j.events.put(Some("epoch".into()), json!({ "type": "epoch_rolled", "epoch": epoch }));
+            }
+            CallEvent::Stranded => {
+                j.events.put(Some("stranded".into()), json!({ "type": "stranded" }));
+            }
+        }
+    }
+
+    /// The join's answer (0.5.255's shape; fields edge 47 has no reading for
+    /// are null, see the FSD).
+    async fn join_view(&self, j: &Joined, already: bool) -> serde_json::Value {
+        let people = self.people_in_call(j);
+        json!({
+            "video_allowed": video_allowed(people),
+            "video_max_people": VIDEO_MAX_PEOPLE,
+            "room": j.room,
+            "already_joined": already,
+            "call_id": hex::encode(j.call_id),
+            "call_row": j.call_row,
+            "stream_id": j.own_stream().map(|s| hex::encode(s.0)),
+            "epoch": serde_json::Value::Null,
+            "video": j.video,
+            "frame_budget_bytes": frame_budget(j.video),
+            "service_tier": serde_json::Value::Null,
+            "state": self.state_of(j),
+            "attendees": j.attendees().iter().map(|n| self.voice_of(&j.room, n).unwrap_or_else(|| n.clone())).collect::<Vec<_>>(),
+            "attendee_people": self.people_of(&j.room, &j.attendees()),
+            "in_call": self.in_call_view(j),
+            "reach": self.reach_view(&j.room, &j.attendees()).await,
+            "legs": j.others_linked(),
+            "relay": { "relaying": serde_json::Value::Null, "relaying_for": 0, "relaying_for_nodes": 0, "serve_seat": false },
+            "frames_socket": format!("/v1/chat/{}/call/frames", j.room),
+            "frames_ticket": issue_ticket(&j.room),
+        })
+    }
+
+    fn state_of(&self, j: &Joined) -> serde_json::Value {
+        if let Some((token, id)) = *lock(&j.ended) {
+            return json!({ "state": "ended", "ended": token, "reason_id": id });
+        }
+        match *lock(&j.waiting) {
+            Some(cause) => json!({ "state": "degraded", "epoch": serde_json::Value::Null, "reason": cause }),
+            None => json!({ "state": "live" }),
+        }
+    }
+
+    fn people_in_call(&self, j: &Joined) -> usize {
+        let mut people: BTreeSet<String> = BTreeSet::new();
+        people.insert(j.me.voice.clone());
+        for n in j.attendees() {
+            people.insert(self.voice_of(&j.room, &n).unwrap_or(n));
+        }
+        people.len()
+    }
+
+    fn people_of(&self, room: &str, nodes: &[String]) -> serde_json::Value {
+        serde_json::Value::Array(
+            nodes
+                .iter()
+                .map(|n| {
+                    let v = self.voice_of(room, n).unwrap_or_else(|| n.clone());
+                    json!({ "member": v, "person": v, "node": n })
+                })
+                .collect(),
+        )
+    }
+
+    /// Who is in the call, ONE ENTRY PER PERSON (in a private room the
+    /// person is the voice; the person behind it is on no row).
+    fn in_call_view(&self, j: &Joined) -> serde_json::Value {
+        let linked = j.others_linked();
+        let mut people: Vec<(String, Vec<String>, bool)> = Vec::new();
+        for n in j.attendees().into_iter().chain(linked.iter().cloned()) {
+            if n == self.node {
+                continue;
+            }
+            let person = self.voice_of(&j.room, &n).unwrap_or_else(|| n.clone());
+            if person == j.me.voice {
+                continue;
+            }
+            let up = linked.contains(&n);
+            match people.iter_mut().find(|(p, _, _)| *p == person) {
+                Some((_, nodes, c)) => {
+                    if !nodes.contains(&n) {
+                        nodes.push(n);
+                    }
+                    *c |= up;
+                }
+                None => people.push((person, vec![n], up)),
+            }
+        }
+        json!({
+            "me": { "node": self.node, "person": j.me.voice },
+            "people": people.into_iter().map(|(p, n, c)| json!({ "person": p, "nodes": n, "connected": c })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Whether each other member of `room` can be heard from, as THIS node
+    /// sees it (a warning, never a refusal).
+    async fn reach_view(&self, room: &str, attendees: &[String]) -> serde_json::Value {
+        let me_voice = self.current(room).map(|j| j.me.voice.clone());
+        let roster = match self.rooms.view(room).await {
+            Ok(Some(v)) => v.roster,
+            _ => Vec::new(),
+        };
+        let mesh = self.mesh();
+        let mut out = Vec::new();
+        for v in roster {
+            if Some(&v) == me_voice.as_ref() {
+                continue;
+            }
+            let node = self.book().and_then(|b| b.node_of(room, &v));
+            let nodes: Vec<String> = node.into_iter().collect();
+            let live = nodes.iter().any(|n| mesh.as_ref().is_some_and(|m| m.knows_peer(n)));
+            let in_call = nodes.iter().any(|n| attendees.contains(n));
+            out.push(json!({
+                "member": v, "person": v, "nodes": nodes, "in_call": in_call,
+                "last_heard_ms_ago": serde_json::Value::Null,
+                "reachable_now": if live { json!(true) } else { serde_json::Value::Null },
+                "reach_state": if live { "live" } else { "unknown" },
+            }));
+        }
+        json!({ "view": "this_node", "members": out })
+    }
+
+    /// Leave this node's call in `room`, if any.
+    pub async fn leave_room(&self, room: &str, why: &str) -> Option<serde_json::Value> {
+        let j = self.forget(room)?;
+        if let Some(w) = self.wire().await {
+            if why == "backgrounded" {
+                let _ = w.leave_call(true);
+            }
+            if let Err(e) = w.end_call() {
+                tracing::info!(room, error = %e, "call: end_call");
+            }
+        }
+        {
+            let mut e = lock(&j.ended);
+            if e.is_none() {
+                *e = Some(("hung_up", "call.end.hung_up"));
+            }
+        }
+        j.events.close();
+        tracing::info!(room, why, "call: left");
+        Some(json!({
+            "room": room,
+            "left": why,
+            "stream_id": j.own_stream().map(|s| hex::encode(s.0)),
+            "summary": serde_json::Value::Null,
+        }))
+    }
+
+    /// Leave every call this node is in.
+    pub async fn leave_all(&self, why: &str) -> usize {
+        let rooms: Vec<String> = lock(&self.joined).keys().cloned().collect();
+        let mut n = 0;
+        for room in rooms {
+            if self.leave_room(&room, why).await.is_some() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Push one encoded frame on this device's own stream (the frames
+    /// socket's reader; tests below the gate).
+    ///
+    /// # Errors
+    /// A token naming why the frame was refused.
+    pub async fn push_frame(&self, room: &str, codec_id: u8, layer: (u8, u8, u8), payload: Vec<u8>) -> Result<(), String> {
+        let j = self.current(room).ok_or("call.not_joined")?;
+        let stream = j.own_stream().ok_or("not_published")?;
+        self.push_on(&j, stream, codec_id, layer, payload).await
+    }
+
+    async fn push_on(&self, j: &Joined, stream: StreamId, codec_id: u8, layer: (u8, u8, u8), payload: Vec<u8>) -> Result<(), String> {
+        let codec = CodecClass::from_byte(codec_id).ok_or("codec_unknown")?;
+        if codec != CodecClass::Opaque && !j.video_ok.load(Ordering::Relaxed) {
+            return Err("video_two_people_only".into());
+        }
+        let wire = self.wire().await.ok_or("call.plumbing")?;
+        let frame = MediaFrame {
+            codec,
+            layer: Layer {
+                spatial: layer.0,
+                temporal: layer.1,
+                quality: layer.2,
+            },
+            bytes: payload,
+            capture_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+        };
+        wire.push_media(stream, frame).map_err(|e| e.token().to_owned())
+    }
+
+    /// The next received frame of this node's call, in the socket's v1
+    /// layout's fields. `None` when no call runs.
+    pub async fn next_frame(&self) -> Option<Incoming> {
+        let wire = self.wire().await?;
+        let f = wire.next_call_frame().await?;
+        Some(Incoming {
+            codec_id: f.codec.byte(),
+            layer: (f.layer.spatial, f.layer.temporal, f.layer.quality),
+            publisher: f.publisher.0.to_string(),
+            stream_id: f.stream.0,
+            epoch: f.epoch,
+            chunk_seq: f.chunk_seq,
+            source_ts_ms: f.source_ms,
+            frame_seq: f.frame_seq,
+            payload: f.bytes,
+        })
+    }
+
+    /// The next JSON event of this node's call in `room` (the socket's
+    /// event writer; tests). `None` once the call is left.
+    pub async fn next_event(&self, room: &str) -> Option<serde_json::Value> {
+        let j = self.current(room)?;
+        j.events.next().await
+    }
+
+    /// The person's voice, its key, and this node: what a ring or a decline
+    /// is signed off as.
+    pub async fn from_for(&self, room: &str, person: &Writer) -> Option<From> {
+        let view = self.rooms.view(room).await.ok()??;
+        let (voice, kem) = self.rooms.voice_kem(&view, person.iss()).await?;
+        Some(From {
+            node: self.node.clone(),
+            voice,
+            kem,
+        })
+    }
+
+    /// Decline the ring this device is hearing in `room`.
+    pub async fn decline(&self, room: &str, person: &Writer, reason: &str) -> Option<serde_json::Value> {
+        let from = self.from_for(room, person).await;
+        self.decline_ring(room, reason, from).await
+    }
+
+    async fn state_json(&self, room: &str) -> serde_json::Value {
+        let mine = match self.current(room) {
+            Some(j) => Some(json!({
+                "attendee_people": self.people_of(room, &j.attendees()),
+                "reach": self.reach_view(room, &j.attendees()).await,
+                "in_call": self.in_call_view(&j),
+                "stream_id": j.own_stream().map(|s| hex::encode(s.0)),
+                "state": self.state_of(&j),
+                "frame_budget_bytes": frame_budget(j.video),
+                "service_tier": serde_json::Value::Null,
+                "attendees": j.attendees(),
+                "legs": j.others_linked(),
+                "relay": { "relaying": serde_json::Value::Null, "relaying_for": 0, "relaying_for_nodes": 0, "serve_seat": false },
+                "video": j.video,
+                "call_id": hex::encode(j.call_id),
+            })),
+            None => None,
+        };
+        let recent = self.recent_calls(room).await;
+        json!({
+            "room": room,
+            "live": mine.is_some() || !recent.is_empty(),
+            "joined": mine,
+            "recent_attendees": recent.iter().map(|c| c["opened_by"].clone()).collect::<Vec<_>>(),
+            "calls": recent,
+            "room_may_keep": {
+                "allowed": false,
+                "reason_id": "call.room_may_keep.not_yet",
+                "says": "Calls aren't saved. Nobody in this room can keep a recording yet.",
+            },
+            "visible_to_watcher": {
+                "visible": true,
+                "reason_id": "call.visible_to_watcher.visible",
+                "says": "Someone watching your network can see that you're on a call, not what's said.",
+            },
+            "save_state": "not_saved",
+        })
+    }
+
+    /// The room's call rows from the last [`LIVE_WINDOW_MS`] that this node
+    /// can open: `{call_id, video, alert, opened_by, row}`.
+    pub async fn recent_calls(&self, room: &str) -> Vec<serde_json::Value> {
+        let Ok(Some(view)) = self.rooms.view(room).await else {
+            return Vec::new();
+        };
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        self.rooms
+            .call_rows(&view)
+            .await
+            .into_iter()
+            .filter(|r| now.saturating_sub(r.at_ms) <= LIVE_WINDOW_MS)
+            .map(|r| {
+                json!({
+                    "row": r.row, "call_id": r.call_id.map(hex::encode), "video": r.video,
+                    "alert": Alert::of_row(r.alert.as_deref()).token(), "opened_by": r.author,
+                    "at_ms": r.at_ms, "withdrawn": r.withdrawn,
+                })
+            })
+            .collect()
+    }
+}
+
+/// A call row this recent counts as live.
+pub const LIVE_WINDOW_MS: u64 = 60_000;
+
+fn frame_budget(video: bool) -> serde_json::Value {
+    if video {
+        json!(ciris_edge::call::fragment::MAX_FRAME_BYTES)
+    } else {
+        serde_json::Value::Null
+    }
+}
+
+/// Watch a call this node just joined for [`CALL_FULL_WINDOW`]: if it holds
+/// more than [`CALL_MAX_PEOPLE`] people, say so and leave.
+async fn hold_to_call_size(calls: Arc<Calls>, room: String, mine: Arc<Joined>) {
+    let until = tokio::time::Instant::now() + CALL_FULL_WINDOW;
+    while tokio::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        match calls.current(&room) {
+            Some(j) if Arc::ptr_eq(&j, &mine) => {}
+            _ => return,
+        }
+        let people = calls.people_in_call(&mine);
+        mine.video_ok.store(video_allowed(people), Ordering::Relaxed);
+        if !call_has_room(people) {
+            mine.full.store(people, Ordering::Release);
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            if matches!(calls.current(&room), Some(j) if Arc::ptr_eq(&j, &mine)) {
+                let _ = calls.leave_room(&room, "left").await;
+            }
+            return;
+        }
+    }
+}
+
+// ─── Socket tickets ──────────────────────────────────────────────────────────
+
+const TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn tickets() -> &'static StdMutex<HashMap<String, (String, std::time::Instant)>> {
+    static T: std::sync::OnceLock<StdMutex<HashMap<String, (String, std::time::Instant)>>> = std::sync::OnceLock::new();
+    T.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn issue_ticket(room: &str) -> String {
+    let mut b = [0u8; 32];
+    if ciris_crypto::random::fill(&mut b).is_err() {
+        return String::new();
+    }
+    let t = hex::encode(b);
+    let mut m = lock(tickets());
+    m.retain(|_, (_, at)| at.elapsed() < TICKET_TTL);
+    m.insert(t.clone(), (room.to_owned(), std::time::Instant::now()));
+    t
+}
+
+fn spend_ticket(ticket: &str, room: &str) -> bool {
+    match lock(tickets()).remove(ticket) {
+        Some((r, at)) => r == room && at.elapsed() < TICKET_TTL,
+        None => false,
+    }
+}
+
+fn origin_ok(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return true;
+    };
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let origin_host = origin.split("://").nth(1).unwrap_or(origin);
+    !host.is_empty() && origin_host.eq_ignore_ascii_case(host)
+}
+
+// ─── Routes ──────────────────────────────────────────────────────────────────
+
+async fn owner_pen(st: &ChatState, headers: &HeaderMap) -> Result<Writer, Response> {
+    let owner = crate::contacts_chat::require_owner(st, headers).await?;
+    crate::communities::pen_of(st, headers, &owner).await
+}
+
+async fn join(
+    State(st): State<ChatState>,
+    headers: HeaderMap,
+    Path(room): Path<String>,
+    body: Option<Json<JoinBody>>,
+) -> Response {
+    let pen = match owner_pen(&st, &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    match st.rooms.calls().join(&room, &pen, &body, Vec::new()).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(r) => r.response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct LeaveQuery {
+    #[serde(default)]
+    left: Option<String>,
+}
+
+fn leave_reason(q: Option<&str>) -> Option<&'static str> {
+    match q.map(str::trim) {
+        None | Some("" | "left") => Some("left"),
+        Some("backgrounded") => Some("backgrounded"),
+        Some(_) => None,
+    }
+}
+
+async fn leave(
+    State(st): State<ChatState>,
+    headers: HeaderMap,
+    Path(room): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<LeaveQuery>,
+) -> Response {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
+        return r;
+    }
+    let Some(why) = leave_reason(q.left.as_deref()) else {
+        return refuse_with(
+            StatusCode::BAD_REQUEST,
+            "call.leave_reason_unknown",
+            "That isn't a reason for leaving a call.",
+            json!({ "accepted": ["left", "backgrounded"] }),
+        );
+    };
+    match st.rooms.calls().leave_room(&room, why).await {
+        Some(s) => (StatusCode::OK, Json(s)).into_response(),
+        None => (StatusCode::OK, Json(json!({ "room": room, "left": "not_in_call" }))).into_response(),
+    }
+}
+
+async fn state(State(st): State<ChatState>, headers: HeaderMap, Path(room): Path<String>) -> Response {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
+        return r;
+    }
+    (StatusCode::OK, Json(st.rooms.calls().state_json(&room).await)).into_response()
+}
+
+#[derive(Deserialize)]
+struct RelayBody {
+    relay: bool,
+}
+
+async fn set_relay(
+    State(st): State<ChatState>,
+    headers: HeaderMap,
+    Path(room): Path<String>,
+    Json(body): Json<RelayBody>,
+) -> Response {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
+        return r;
+    }
+    let calls = st.rooms.calls();
+    if calls.current(&room).is_none() {
+        return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
+    }
+    let r = match calls.wire().await {
+        Some(w) => w.set_call_relay(body.relay).map_err(|e| refuse_wire(&e)),
+        None => Err(refusal(503, "call.plumbing", "Calls aren't available on this device right now.", "no call wire")),
+    };
+    match r {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "room": room, "relaying": body.relay, "relaying_for": 0,
+                         "relaying_for_nodes": 0, "serve_seat": false })),
+        )
+            .into_response(),
+        Err(e) => e.response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LayersBody {
+    member: String,
+    policy: serde_json::Value,
+}
+
+fn policy_of(v: &serde_json::Value) -> Option<LayerPolicy> {
+    if v.as_str() == Some("audio_only") {
+        return Some(LayerPolicy::BLINKING_DOT);
+    }
+    let n = |k: &str| v.get(k).and_then(serde_json::Value::as_u64).and_then(|x| u8::try_from(x).ok());
+    Some(LayerPolicy {
+        max_spatial: n("max_spatial")?,
+        max_temporal: n("max_temporal")?,
+        max_quality: n("max_quality")?,
+    })
+}
+
+async fn layers(
+    State(st): State<ChatState>,
+    headers: HeaderMap,
+    Path(room): Path<String>,
+    Json(b): Json<LayersBody>,
+) -> Response {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
+        return r;
+    }
+    let calls = st.rooms.calls();
+    let Some(j) = calls.current(&room) else {
+        return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
+    };
+    let Some(policy) = policy_of(&b.policy) else {
+        return refuse_with(
+            StatusCode::BAD_REQUEST,
+            "call.bad_layer_policy",
+            "That quality setting isn't one this device understands.",
+            json!({ "expected": "{max_spatial,max_temporal,max_quality} or \"audio_only\"" }),
+        );
+    };
+    // `member` is a voice (or a node): every stream of that member's node.
+    let node = calls
+        .book()
+        .and_then(|bk| bk.node_of(&room, &b.member))
+        .unwrap_or_else(|| b.member.clone());
+    lock(&j.caps).insert(node.clone(), policy);
+    let streams: Vec<StreamId> = lock(&j.streams)
+        .iter()
+        .filter(|(_, (p, _))| *p == node)
+        .map(|(s, _)| StreamId(*s))
+        .collect();
+    if let Some(w) = calls.wire().await {
+        for s in streams {
+            let _ = w.subscribe_track(s, Some(policy));
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "member": b.member,
+            "policy": {"max_spatial": policy.max_spatial, "max_temporal": policy.max_temporal,
+                       "max_quality": policy.max_quality},
+            "applied": "subscribe_cap",
+            "saves": "network, decode and render on this device",
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct SocketQuery {
+    #[serde(default)]
+    ticket: Option<String>,
+}
+
+async fn frames_socket(
+    State(st): State<ChatState>,
+    headers: HeaderMap,
+    Path(room): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<SocketQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !origin_ok(&headers) {
+        return refuse_with(
+            StatusCode::FORBIDDEN,
+            "call.cross_origin",
+            "This call can only be opened from this device's own page.",
+            json!({}),
+        );
+    }
+    let ticketed = q.ticket.as_deref().is_some_and(|t| spend_ticket(t, &room));
+    if !ticketed {
+        if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
+            return r;
+        }
+    }
+    let calls = st.rooms.calls();
+    let Some(j) = calls.current(&room) else {
+        return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
+    };
+    if j.socket_open.swap(true, Ordering::AcqRel) {
+        return refuse_with(
+            StatusCode::CONFLICT,
+            "call.socket_already_open",
+            "This call already has a frames connection open.",
+            json!({}),
+        );
+    }
+    ws.on_upgrade(move |socket| pump(socket, calls, room, j))
+}
+
+async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>) {
+    use futures_util::{SinkExt, StreamExt};
+    let (mut tx, mut rx) = socket.split();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Message>(256);
+    let writer = tokio::spawn(async move {
+        while let Some(m) = out_rx.recv().await {
+            if tx.send(m).await.is_err() {
+                break;
+            }
+        }
+    });
+    // Node → client: frames (binary).
+    let (cf, jf, out_f) = (Arc::clone(&calls), Arc::clone(&j), out_tx.clone());
+    let frame_task = tokio::spawn(async move {
+        loop {
+            if cf.current(&jf.room).is_none() {
+                break;
+            }
+            let Some(f) = cf.next_frame().await else {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            };
+            let cap = lock(&jf.caps).get(&f.publisher).copied();
+            let layer = Layer {
+                spatial: f.layer.0,
+                temporal: f.layer.1,
+                quality: f.layer.2,
+            };
+            if cap.is_some_and(|c| f.codec_id != call_frames::CODEC_OPAQUE && !c.admits(layer)) {
+                continue;
+            }
+            if let Ok(bytes) = call_frames::encode_incoming(&f) {
+                if out_f.send(Message::Binary(bytes.into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    // Node → client: events (text).
+    let (je, out_e) = (Arc::clone(&j), out_tx.clone());
+    let event_task = tokio::spawn(async move {
+        while let Some(v) = je.events.next().await {
+            if out_e.send(Message::Text(v.to_string().into())).await.is_err() {
+                return;
+            }
+        }
+    });
+    // Connecting, ready, in_call, video_allowed, full and ended, from the
+    // call's own state.
+    let (cw, jw, out_w, room_w) = (Arc::clone(&calls), Arc::clone(&j), out_tx.clone(), room.clone());
+    let watch_task = tokio::spawn(async move {
+        let since_ms = chrono::Utc::now().timestamp_millis();
+        let opened = std::time::Instant::now();
+        let mut connecting_sent: u8 = 0;
+        let mut ready_sent = false;
+        let mut last_video: Option<bool> = None;
+        let mut last_in_call: Option<serde_json::Value> = None;
+        let mut tick: u32 = 0;
+        loop {
+            let due = match connecting_sent {
+                0 => true,
+                1 => !ready_sent && opened.elapsed() >= CONNECTING_AGAIN_AFTER,
+                _ => false,
+            };
+            if due {
+                connecting_sent += 1;
+                let reach = cw.reach_view(&room_w, &jw.attendees()).await;
+                let members: Vec<serde_json::Value> = reach["members"]
+                    .as_array()
+                    .map(|a| a.iter().map(|m| m["member"].clone()).collect())
+                    .unwrap_or_default();
+                let m = json!({ "type": "connecting", "members": members, "since_ms": since_ms, "reach": reach });
+                if out_w.send(Message::Text(m.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if tick % 4 == 0 {
+                let people = cw.people_in_call(&jw);
+                let ok = video_allowed(people);
+                jw.video_ok.store(ok, Ordering::Relaxed);
+                if last_video != Some(ok) {
+                    last_video = Some(ok);
+                    let m = json!({ "type": "video_allowed", "allowed": ok, "people": people,
+                                    "max_people": VIDEO_MAX_PEOPLE, "reason_id": "call.video_two_people_only" });
+                    if out_w.send(Message::Text(m.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            if tick % 4 == 2 {
+                let v = cw.in_call_view(&jw);
+                if last_in_call.as_ref() != Some(&v) {
+                    let mut m = v.clone();
+                    m["type"] = json!("in_call");
+                    last_in_call = Some(v);
+                    if out_w.send(Message::Text(m.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            tick = tick.wrapping_add(1);
+            let full = jw.full.load(Ordering::Acquire);
+            if full > 0 {
+                let _ = out_w.send(Message::Text(call_full_json(full).to_string().into())).await;
+                let _ = out_w
+                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: axum::extract::ws::close_code::NORMAL,
+                        reason: "call_full".into(),
+                    })))
+                    .await;
+                break;
+            }
+            let ended = *lock(&jw.ended);
+            if let Some((token, id)) = ended {
+                let m = json!({ "type": "call_ended", "ended": token, "reason_id": id });
+                let _ = out_w.send(Message::Text(m.to_string().into())).await;
+                let _ = out_w
+                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: axum::extract::ws::close_code::NORMAL,
+                        reason: token.into(),
+                    })))
+                    .await;
+                break;
+            }
+            // `ready`: a member is linked and this device's stream is bound.
+            if !ready_sent && jw.own_stream().is_some() && !jw.others_linked().is_empty() {
+                ready_sent = true;
+                let m = json!({ "type": "ready", "frame_budget_bytes": frame_budget(jw.video),
+                                "fragmenting": jw.video });
+                if out_w.send(Message::Text(m.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    // Client → node: publish each frame, refusing in a text event.
+    let mut why = "lost";
+    loop {
+        let msg = tokio::select! {
+            m = rx.next() => m,
+            () = crate::node_control::stopping() => { why = "left"; break; }
+        };
+        let Some(msg) = msg else { break };
+        let bytes = match msg {
+            Ok(Message::Binary(b)) => b,
+            Ok(Message::Close(_)) => {
+                why = "left";
+                break;
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        };
+        let refusal = match call_frames::decode_outgoing(&bytes) {
+            Err(e) => Some(json!({ "type": "publish_refused", "reason": e.token() })),
+            Ok(f) => match calls.push_frame(&room, f.codec_id, f.layer, f.payload).await {
+                Ok(()) => None,
+                Err(r) if r == "video_two_people_only" => Some(json!({
+                    "type": "publish_refused", "reason": "video_two_people_only",
+                    "reason_id": "call.video_two_people_only", "max_people": VIDEO_MAX_PEOPLE })),
+                Err(r) if r == "call_frame_too_large" || r.contains("too_large") => Some(json!({
+                    "type": "publish_refused", "reason": "over_budget",
+                    "budget": frame_budget(j.video) })),
+                Err(r) => Some(json!({ "type": "publish_refused", "reason": "call_error", "detail": r })),
+            },
+        };
+        if let Some(r) = refusal {
+            let _ = out_tx.send(Message::Text(r.to_string().into())).await;
+        }
+    }
+    frame_task.abort();
+    event_task.abort();
+    watch_task.abort();
+    drop(out_tx);
+    let _ = writer.await;
+    let _ = calls.leave_room(&room, why).await;
+}
+
+fn share_ticket_room(room: &str) -> String {
+    format!("{room}#share")
+}
+
+async fn share(State(st): State<ChatState>, headers: HeaderMap, Path(room): Path<String>) -> Response {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
+        return r;
+    }
+    let calls = st.rooms.calls();
+    let Some(j) = calls.current(&room) else {
+        return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
+    };
+    if !j.video_ok.load(Ordering::Relaxed) {
+        return refuse_with(
+            StatusCode::CONFLICT,
+            "call.video_two_people_only",
+            "Video and screen sharing work in calls between two people for now.",
+            json!({ "max_people": VIDEO_MAX_PEOPLE }),
+        );
+    }
+    if let Some(live) = *lock(&j.share) {
+        return refuse_with(
+            StatusCode::CONFLICT,
+            "call.share_already_live",
+            "You're already sharing your screen.",
+            json!({ "stream_id": hex::encode(live.0) }),
+        );
+    }
+    let Some(w) = calls.wire().await else {
+        return refusal(503, "call.plumbing", "Calls aren't available on this device right now.", "no call wire").response();
+    };
+    let Ok(codecs) = CodecMap::new([CodecToken::Av1, CodecToken::H264]) else {
+        return refusal(503, "call.share_unavailable", "Sharing your screen isn't available on this node yet.", "codec map").response();
+    };
+    let stream = match w.publish_track(codecs, Framing::Fragments, StreamKind::Share).await {
+        Ok(s) => s,
+        Err(e) => {
+            return refuse_with(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "call.share_unavailable",
+                "Sharing your screen isn't available on this node yet.",
+                json!({ "detail": e.to_string() }),
+            )
+        }
+    };
+    *lock(&j.share) = Some(stream);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "room": room,
+            "kind": "share",
+            "stream_id": hex::encode(stream.0),
+            "frames_ticket": issue_ticket(&share_ticket_room(&room)),
+            "frame_budget_bytes": frame_budget(true),
+        })),
+    )
+        .into_response()
+}
+
+async fn stop_share(calls: &Calls, j: &Joined) -> Option<StreamId> {
+    let live = lock(&j.share).take()?;
+    if let Some(w) = calls.wire().await {
+        if let Err(e) = w.unpublish_track(live) {
+            tracing::warn!(error = %e, "call: ending the share stream failed");
+        }
+    }
+    Some(live)
+}
+
+async fn unshare(State(st): State<ChatState>, headers: HeaderMap, Path(room): Path<String>) -> Response {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
+        return r;
+    }
+    let calls = st.rooms.calls();
+    let Some(j) = calls.current(&room) else {
+        return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
+    };
+    match stop_share(&calls, &j).await {
+        Some(s) => (StatusCode::OK, Json(json!({ "room": room, "stopped": hex::encode(s.0) }))).into_response(),
+        None => refuse_with(StatusCode::CONFLICT, "call.no_share", "You aren't sharing your screen.", json!({})),
+    }
+}
+
+async fn share_socket(
+    State(st): State<ChatState>,
+    headers: HeaderMap,
+    Path(room): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<SocketQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !origin_ok(&headers) {
+        return refuse_with(
+            StatusCode::FORBIDDEN,
+            "call.cross_origin",
+            "This call can only be opened from this device's own page.",
+            json!({}),
+        );
+    }
+    let ticketed = q
+        .ticket
+        .as_deref()
+        .is_some_and(|t| spend_ticket(t, &share_ticket_room(&room)));
+    if !ticketed {
+        if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
+            return r;
+        }
+    }
+    let calls = st.rooms.calls();
+    let Some(j) = calls.current(&room) else {
+        return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
+    };
+    let Some(stream) = *lock(&j.share) else {
+        return refuse_with(StatusCode::CONFLICT, "call.no_share", "You aren't sharing your screen.", json!({}));
+    };
+    ws.on_upgrade(move |socket| share_pump(socket, calls, j, stream))
+}
+
+async fn share_pump(socket: WebSocket, calls: Arc<Calls>, j: Arc<Joined>, stream: StreamId) {
+    use futures_util::{SinkExt, StreamExt};
+    let (mut tx, mut rx) = socket.split();
+    let ready = json!({ "type": "ready", "kind": "share", "stream_id": hex::encode(stream.0),
+                        "frame_budget_bytes": frame_budget(true), "fragmenting": true });
+    if tx.send(Message::Text(ready.to_string().into())).await.is_err() {
+        let _ = stop_share(&calls, &j).await;
+        return;
+    }
+    loop {
+        let msg = tokio::select! {
+            m = rx.next() => m,
+            () = crate::node_control::stopping() => break,
+        };
+        let bytes = match msg {
+            Some(Ok(Message::Binary(b))) => b,
+            Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+            Some(Ok(_)) => continue,
+        };
+        if *lock(&j.share) != Some(stream) {
+            break;
+        }
+        let refusal = match call_frames::decode_outgoing(&bytes) {
+            Err(e) => Some(json!({ "type": "publish_refused", "reason": e.token() })),
+            Ok(f) => calls
+                .push_on(&j, stream, f.codec_id, f.layer, f.payload)
+                .await
+                .err()
+                .map(|r| json!({ "type": "publish_refused", "reason": r })),
+        };
+        if let Some(r) = refusal {
+            if tx.send(Message::Text(r.to_string().into())).await.is_err() {
+                break;
+            }
+        }
+    }
+    if *lock(&j.share) == Some(stream) {
+        let _ = stop_share(&calls, &j).await;
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct DeclineBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn decline(
+    State(st): State<ChatState>,
+    headers: HeaderMap,
+    Path(room): Path<String>,
+    body: Option<Json<DeclineBody>>,
+) -> Response {
+    let pen = match owner_pen(&st, &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let reason = body.and_then(|Json(b)| b.reason).unwrap_or_else(|| "declined".to_owned());
+    if !crate::call_ring::DECLINE_REASONS.contains(&reason.as_str()) {
+        return refuse_with(
+            StatusCode::BAD_REQUEST,
+            "call.decline_reason_unknown",
+            "That isn't a reason for declining a call.",
+            json!({ "accepted": crate::call_ring::DECLINE_REASONS }),
+        );
+    }
+    match st.rooms.calls().decline(&room, &pen, &reason).await {
+        Some(v) => (StatusCode::OK, Json(v)).into_response(),
+        None => (StatusCode::OK, Json(json!({ "room": room, "declined": "not_ringing" }))).into_response(),
+    }
+}
+
+async fn ringing_now(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
+        return r;
+    }
+    (StatusCode::OK, Json(st.rooms.calls().ringing_now())).into_response()
+}
+
+/// `GET /v1/calls/events`: SSE of `call_ringing`, `call_notice` and
+/// `call_ring_ended`. Opens with the rings live now (`event: ringing_now`);
+/// a lagged reader is told to fetch `GET /v1/calls/ringing`. Ends when the
+/// node begins to stop (0.5.256), so the read API's drain is not held.
+async fn ring_events(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use futures_util::StreamExt;
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
+        return r;
+    }
+    let calls = st.rooms.calls();
+    let now = calls.ringing_now();
+    let first = futures_util::stream::once(async move { Event::default().event("ringing_now").data(now.to_string()) });
+    let rx = calls.ring_events();
+    let live = futures_util::stream::unfold(rx, |mut rx| async move {
+        let e = match rx.recv().await {
+            Ok(v) => {
+                let ty = v["type"].as_str().unwrap_or("call").to_owned();
+                Event::default().event(ty).data(v.to_string())
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Event::default()
+                .event("resync")
+                .data(json!({ "fetch": "/v1/calls/ringing" }).to_string()),
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+        };
+        Some((e, rx))
+    });
+    let live = live.take_until(Box::pin(crate::node_control::stopping()));
+    Sse::new(first.chain(live).map(Ok::<Event, std::convert::Infallible>))
+        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
+        .into_response()
+}
+
+/// The member call routes, on the chat router's state.
+pub(crate) fn routes() -> Router<ChatState> {
+    Router::new()
+        .route("/v1/chat/{room}/call", axum::routing::post(join).delete(leave).get(state))
+        .route("/v1/chat/{room}/call/frames", axum::routing::get(frames_socket))
+        .route("/v1/chat/{room}/call/layers", axum::routing::post(layers))
+        .route("/v1/chat/{room}/call/relay", axum::routing::post(set_relay))
+        .route("/v1/chat/{room}/call/share", axum::routing::post(share).delete(unshare))
+        .route("/v1/chat/{room}/call/share/frames", axum::routing::get(share_socket))
+        .route("/v1/chat/{room}/call/decline", axum::routing::post(decline))
+        .route("/v1/calls/ringing", axum::routing::get(ringing_now))
+        .route("/v1/calls/events", axum::routing::get(ring_events))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_is_two_people_and_audio_any() {
+        assert!(video_allowed(1));
+        assert!(video_allowed(2));
+        assert!(!video_allowed(3));
+    }
+
+    #[test]
+    fn a_client_names_left_or_backgrounded_and_never_lost() {
+        assert_eq!(leave_reason(None), Some("left"));
+        assert_eq!(leave_reason(Some("backgrounded")), Some("backgrounded"));
+        assert_eq!(leave_reason(Some("lost")), None);
+    }
+
+    #[test]
+    fn audio_only_is_the_base_cell() {
+        let p = policy_of(&json!("audio_only")).unwrap();
+        assert!(p.admits(Layer::BASE));
+        assert!(!p.admits(Layer { spatial: 1, temporal: 0, quality: 0 }));
+    }
+
+    #[test]
+    fn the_call_row_alert_reads_open_when_absent_or_unknown() {
+        assert_eq!(Alert::of_row(None), Alert::Open);
+        assert_eq!(Alert::of_row(Some("klaxon")), Alert::Open);
+        assert_eq!(Alert::of_row(Some("ring")), Alert::Ring);
+        assert_eq!(Alert::default_for(4), Alert::Ring);
+        assert_eq!(Alert::default_for(5), Alert::Notify);
+    }
+
+    #[test]
+    fn a_ring_message_round_trips_through_its_seal_plaintext() {
+        let from = From { node: "n".into(), voice: "v".into(), kem: vec![1, 2] };
+        for w in [
+            crate::call_ring::Wire::Ring { room: "r".into(), call_id: [7; 32], video: true, since_ms: 5, alert: "ring".into() },
+            crate::call_ring::Wire::End { room: "r".into(), call_id: [7; 32], why: "answered".into(), joined_by: Some("b".into()) },
+            crate::call_ring::Wire::Decline { room: "r".into(), call_id: [7; 32], reason: "busy".into() },
+        ] {
+            let (back, f) = crate::call_ring::Wire::decode(&w.encode(&from)).unwrap();
+            assert_eq!(back, w);
+            assert_eq!(f, from);
+        }
+    }
+}
