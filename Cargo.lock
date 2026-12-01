@@ -844,7 +844,7 @@ dependencies = [
 [[package]]
 name = "ciris-edge"
 version = "47.0.0"
-source = "git+https://github.com/CIRISAI/CIRISEdge?rev=9f824c4848e8ad6e4d5cb7476570bc6755f2b94d#9f824c4848e8ad6e4d5cb7476570bc6755f2b94d"
+source = "git+https://github.com/CIRISAI/CIRISEdge?rev=054c428dca3b25400b21126856ebf4cfc35a22c6#054c428dca3b25400b21126856ebf4cfc35a22c6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
