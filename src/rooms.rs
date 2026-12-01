@@ -2870,6 +2870,13 @@ impl RoomsHost {
         if rows_.is_empty() {
             return;
         }
+        // Diagnostic switch (rev 14, E1/E2): `CIRIS_TEST_NO_CARRY=1` turns the
+        // carry off, so a test sees what replication alone moves. The carry
+        // is ON by default.
+        if std::env::var("CIRIS_TEST_NO_CARRY").is_ok_and(|v| v == "1") {
+            self.note(format!("carry: off (CIRIS_TEST_NO_CARRY=1); {} rows not carried to {} keys in {room}", rows_.len(), keys.len()));
+            return;
+        }
         for k in keys {
             let rcpt = identity_ref_thumbprint(k);
             let kem = self.kem_of(k).await.ok().flatten();

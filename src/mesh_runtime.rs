@@ -593,6 +593,43 @@ impl MeshRuntime {
         .unwrap_or_default()
     }
 
+    /// Every counter by token and scope, for diagnostics: `(token, scope,
+    /// count)`. A link scope names its attributed peer when one is known.
+    #[must_use]
+    pub fn metrics_by_scope(&self) -> Vec<(String, String, u64)> {
+        use ciris_edge::mesh::Scope;
+        self.with_handle(|h| {
+            let peers: std::collections::HashMap<u64, String> = h
+                .peers()
+                .into_iter()
+                .filter_map(|p| p.peer.map(|r| (p.link.0, r.to_string())))
+                .collect();
+            h.metrics_snapshot()
+                .into_iter()
+                .map(|((k, s), v)| {
+                    let scope = match &s {
+                        Scope::Node => "node".to_owned(),
+                        Scope::Link(l) => match peers.get(&l.0) {
+                            Some(p) => format!("link {} peer {p}", l.0),
+                            None => format!("link {}", l.0),
+                        },
+                        Scope::Peer(p) => format!("peer {p}"),
+                        Scope::UnknownLink => "unknown_link".to_owned(),
+                    };
+                    (k.to_owned(), scope, v)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The store adapter's own counters (`store_port_*`: audience waits and
+    /// lacks, route reads), node-wide.
+    #[must_use]
+    pub fn store_counters(&self) -> ciris_edge::store_port::persist::PersistCounters {
+        self.store.counters()
+    }
+
     /// The route in force for `peer`, read from the store now.
     pub async fn route_of(&self, peer: &str) -> Result<RouteAnswer> {
         self.store

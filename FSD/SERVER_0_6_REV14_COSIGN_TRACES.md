@@ -225,3 +225,139 @@ three-node cases (each passed once in the final suite and once alone).
   `community.already_voiced`, `community.subject_may_not_voice` and
   `community.not_a_member` on the pending routes), the four proof-less rungs, and
   `KERNEL-PENDING(profile-digest)`.
+
+## 7. E1/E2 evidence (carry off)
+
+Edge's position: each row moves only by its own audience, which the sender's store
+answers through `may_receive`. So this section records what A's store answers for the
+rows B lacks, with the carry turned off.
+
+**Switch.** `CIRIS_TEST_NO_CARRY=1` makes `RoomsHost::carry_to` note
+`carry: off (CIRIS_TEST_NO_CARRY=1); …` and send nothing. The carry is ON by default.
+
+**Instrumentation.** In `tests/rooms_private_two_node_v62.rs`, `witness_e1e2` prints
+`WITNESS[...]` lines at three points:
+
+- the first moment B's `pending_of` reports lacks (step 4);
+- after the 120 s wait for B to list the widening;
+- with the carry off, at step 6 too (not reached, see below).
+
+The test reads persist's `ask::audience::may_receive` directly. Edge's adapter
+(`PersistStore::may_receive`, edge `80bab6d` `src/store_port/persist.rs:1145`) calls the
+same function and maps its answers as follows:
+
+- `Undecided` → `MayReceive::Waiting(Other("undecided"))`, which counts
+  `store_port_audience_waits` and puts the item in the retry set (`mesh_advertise_waiting`);
+- `No` → `mesh_advertise_withheld`.
+
+New `MeshRuntime` diagnostics: `metrics_by_scope()` (edge's `metrics_snapshot`, with each
+link named by its peer) and `store_counters()` (the adapter's `store_port_*`).
+
+**Runs.** All three ran `a_third_member_is_seated_on_a_second_voice` through the build
+scheduler (critical, `--test-threads=1`).
+
+| run | carry | result |
+|---|---|---|
+| off-1 | OFF | FAIL at step 4 (178 s): B never listed C's widening; `community.undecided` |
+| off-2 | OFF | FAIL at step 4 (177 s): same |
+| on-1 | ON | PASS (67 s): steps 0–7 |
+
+### (a) On A: the rows B lacks, to B's node
+
+Run off-1, at the moment B reports its lacks (+0 s), verbatim. Both answers were
+unchanged at +121 s.
+
+```
+B's pending_of: Err(Waiting { lacks: [RowId(7fe56faca0bc), RowId(cc1fc815e339)], not_presentable: [] })
+(a) row 7fe56faca0bc… (scores membership:.stage dim=Some("membership:proposal:v1") iss=<A's room key> sub=<C's room key>):
+    on A may_receive(row, B's node) = Ok(Undecided { why: "only commons-placed rows are answered by this read" }); B holds: not held on wb
+(a) row cc1fc815e339… (scores key:record dim=None iss=sub=<C's room key>):
+    on A may_receive(row, B's node) = Ok(Undecided { why: "the row names a room this read does not resolve" }); B holds: not held on wb
+```
+
+Run off-2 gave the same answers for its rows: `9363bc772c61` (C's key:record) answered
+`Undecided { why: "the row names a room this read does not resolve" }`, and
+`da23d52a43ff` (A's proposal of C) answered
+`Undecided { why: "only commons-placed rows are answered by this read" }`. In run on-1
+(carry on), A gave the same two `Undecided` answers. There the carry moved the rows.
+
+### (b) B's room-key `key:record`, to C's node
+
+Run off-1, at +0 s and again at +121 s:
+
+```
+(b) B's key:record e2fa0ca0ee85…: on B may_receive(row, C's node) = Ok(Undecided { why: "the row names a room this read does not resolve" });
+    A holds it: scores key:record iss=sub=<B's room key>; on A may_receive(row, C's node) = Ok(Undecided { why: "the row names a room this read does not resolve" });
+    C holds: not held on wc
+```
+
+Run off-2 gave the same answers for `b5e297754a3b…`.
+
+With the carry off, the test never reaches step 6, so the step-6 lack (E2 as first
+seen) is not observed. At step 4, C's own seat lane waits on A's widening of B:
+
+```
+C's pending_of: Err(Waiting { lacks: [RowId(4c7697f36d69)], not_presentable: [] })
+(b) C lacks 4c7697f36d69… (membership:widening:v1 iss=<A's room key> sub=<B's room key>):
+    on A may_receive(row, C's node) = Ok(No); on B may_receive(row, C's node) = Ok(Waiting { lacks: [RowId(7fe56faca0bc), RowId(cc1fc815e339)] })
+```
+
+### (c) Edge counters, by scope
+
+Links: A–B and A–C; there is no B–C link. Edge `80bab6d` has no counter named
+`mesh_repl_withheld*`, `mesh_repl_reask*` or `mesh_repl_rows_sent*` (none is in its
+source, and none appears in the snapshot). The table lists every non-zero counter with
+the prefixes `mesh_advertise_` and `store_port_audience_`, from run off-1 at +121 s.
+Run off-2 matches to within a few counts.
+
+| node | counter [scope] | value |
+|---|---|---|
+| A | mesh_advertise_ids_class0 [peer B] / [peer C] | 87 / 75 |
+| A | mesh_advertise_ids_first_sync [peer B] / [peer C] | 35 / 27 |
+| A | mesh_advertise_reask_asked [peer B] / [peer C] | 8 / 47 |
+| A | mesh_advertise_reask_pass [peer B] / [peer C] | 4 / 8 |
+| A | mesh_advertise_reask_trigger [peer B] / [peer C] | 4 / 8 |
+| A | mesh_advertise_reask_yes [peer B] | 2 |
+| A | mesh_advertise_rewind [peer B] / [peer C] | 3 / 3 |
+| A | mesh_advertise_waiting [peer B] / [peer C] | 44 / 44 |
+| A | mesh_advertise_withheld [peer B] / [peer C] | 2 / 23 |
+| A | store_port_audience_waits / _lacks [node] | 705 / 2 |
+| B | mesh_advertise_ids_class0 [peer A] | 75 |
+| B | mesh_advertise_ids_first_sync [peer A] | 33 |
+| B | mesh_advertise_reask_asked / _pass / _trigger / _yes [peer A] | 4 / 2 / 2 / 2 |
+| B | mesh_advertise_rewind [peer A] | 3 |
+| B | mesh_advertise_waiting [peer A] | 53 |
+| B | mesh_advertise_withheld [peer A] | 2 |
+| B | store_port_audience_waits / _lacks [node] | 528 / 539 |
+| C | mesh_advertise_ids_class0 / _first_sync / _live [peer A] | 92 / 23 / 23 |
+| C | mesh_advertise_rewind [peer A] | 4 |
+| C | mesh_advertise_waiting [peer A] | 61 |
+| C | store_port_audience_waits / _lacks [node] | 381 / 201 |
+
+Between +0 s and +121 s, A's `mesh_advertise_waiting` to B rose from 30 to 44, and A's
+`store_port_audience_waits` rose from 342 to 705. A's `mesh_advertise_withheld` to B
+stayed at 2.
+
+### (d) Did the rows arrive within 120 s?
+
+No, in either carry-off run. At +120/121 s, B still lacked both rows (`not held on wb`)
+and its room read was still 503 `community.undecided`. With the carry on, B listed the
+widening and the test passed.
+
+### Verdict: persist's audience rule
+
+A's store does not answer `Yes` for the rows B lacks. For C's room-key `key:record`, it
+answers `Undecided` ("the row names a room this read does not resolve"). For A's
+proposal of C, it answers `Undecided` ("only commons-placed rows are answered by this
+read"). B's room-key record, asked to C's node, gets the same `Undecided` on B and on A.
+
+Edge does what the store says: it maps `Undecided` to `Waiting`, and the items stay in
+its retry set (`mesh_advertise_waiting` climbs and nothing is sent). E1 and E2 are
+therefore not edge defects. They belong to persist (`ask::audience::may_receive`):
+
+- persist does not resolve the room that a room key's `key:record` belongs to;
+- persist answers only commons-placed rows, and a `membership:proposal:v1` is not one.
+
+A persist answer of `Yes` (to the seated members' nodes, and to the joiner's node for the
+seated members' key records) would let the carry come out. Until then the carry stays
+ON, as edge asked.

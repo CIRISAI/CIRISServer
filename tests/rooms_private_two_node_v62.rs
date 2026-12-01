@@ -478,6 +478,141 @@ async fn roster_on(n: &rooms_support::Node, room: &str) -> Vec<String> {
     n.rooms.view(room).await.ok().flatten().map(|v| v.roster).unwrap_or_default()
 }
 
+// ─── E1/E2 evidence (carry off: CIRIS_TEST_NO_CARRY=1) ──────────────────────
+
+fn no_carry() -> bool {
+    std::env::var("CIRIS_TEST_NO_CARRY").is_ok_and(|v| v == "1")
+}
+
+/// The row ids of every `key:record` statement about `key` held on `n`.
+async fn record_rows(n: &rooms_support::Node, key: &str) -> Vec<ciris_persist::federation::edition2::names::RowId> {
+    let dir = n.engine.federation_directory();
+    dir.edition2_statements_about("key:record", key)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|st| ciris_persist::federation::edition2::names::RowId::of_statement(st))
+        .collect()
+}
+
+/// What `holder` holds of `id`: "type family dim iss sub", or "not held".
+async fn what_row(holder: &rooms_support::Node, id: &ciris_persist::federation::edition2::names::RowId) -> String {
+    let hd = holder.engine.federation_directory();
+    let st = hd.edition2_voices(id).await.ok().and_then(|v| v.into_iter().next());
+    st.as_deref()
+        .and_then(|st| ciris_persist::ask::rows::decode_statement(st).ok())
+        .map(|r| {
+            format!(
+                "{} {} dim={:?} iss={} sub={}",
+                r.row_type,
+                r.family,
+                r.payload.get_text("dimension").and_then(|v| v.as_text()).map(str::to_owned),
+                r.iss,
+                r.sub
+            )
+        })
+        .unwrap_or_else(|| format!("not held on {}", holder.name))
+}
+
+async fn may_receive_on(on: &rooms_support::Node, id: &ciris_persist::federation::edition2::names::RowId, peer: &str) -> String {
+    format!(
+        "{:?}",
+        ciris_persist::ask::audience::may_receive(on.engine.federation_directory().as_ref(), id, &peer.to_owned()).await
+    )
+}
+
+async fn lacks_of(n: &rooms_support::Node, room: &str) -> Vec<ciris_persist::federation::edition2::names::RowId> {
+    let dir = n.engine.federation_directory();
+    let Some(g) = ciris_persist::ask::seats::group_id32(room) else {
+        return Vec::new();
+    };
+    match ciris_persist::ask::seats::pending_of(dir.as_ref(), &g).await {
+        Err(ciris_persist::ask::seats::AskError::Waiting { lacks, .. }) => lacks,
+        _ => Vec::new(),
+    }
+}
+
+/// Edge's counters on `n` with the E1/E2 prefixes, by scope (a peer's node
+/// key named A/B/C), non-zero only, and the store adapter's counters.
+fn counters_by_scope(n: &rooms_support::Node, names: &[(&str, &str)]) -> Vec<String> {
+    const PREFIXES: [&str; 5] = ["mesh_repl_withheld", "mesh_repl_reask", "mesh_repl_rows_sent", "store_port_audience_", "mesh_advertise_"];
+    let m = n.mesh.as_ref().unwrap();
+    let name = |s: &str| {
+        let mut s = s.to_owned();
+        for (k, who) in names {
+            s = s.replace(k, who);
+        }
+        s
+    };
+    let mut out: Vec<String> = m
+        .metrics_by_scope()
+        .into_iter()
+        .filter(|(k, _, v)| *v > 0 && PREFIXES.iter().any(|p| k.starts_with(p)))
+        .map(|(k, s, v)| format!("{k} [{}] = {v}", name(&s)))
+        .collect();
+    let sc = m.store_counters();
+    out.push(format!(
+        "store_port_audience_waits [node] = {}, store_port_audience_lacks [node] = {}",
+        sc.store_port_audience_waits, sc.store_port_audience_lacks
+    ));
+    out
+}
+
+/// Print the E1/E2 witnesses at `when`: (a) A's audience answers for the
+/// rows B lacks, to B's node; (b) B's (and A's) answer for B's room-key
+/// record, to C's node; (c) edge's counters by link; and what each node
+/// holds of those rows.
+async fn witness_e1e2(when: &str, a: &rooms_support::Node, b: &rooms_support::Node, c: &rooms_support::Node, room: &str, b_voice: &str, c_voice: &str) {
+    let names = [(a.node_key.as_str(), "A"), (b.node_key.as_str(), "B"), (c.node_key.as_str(), "C")];
+    println!("WITNESS[{when}] carry {}", if no_carry() { "OFF" } else { "ON" });
+    println!("WITNESS[{when}] B's pending_of: {}", pending(b, room).await);
+    println!("WITNESS[{when}] C's pending_of: {}", pending(c, room).await);
+    // (a) the rows B lacks, and C's key:record as A holds it.
+    let mut rows = lacks_of(b, room).await;
+    for r in record_rows(a, c_voice).await {
+        if !rows.contains(&r) {
+            rows.push(r);
+        }
+    }
+    for id in &rows {
+        println!(
+            "WITNESS[{when}] (a) row {} ({}): on A may_receive(row, B's node) = {}; B holds: {}",
+            hex::encode(id.0),
+            what_row(a, id).await,
+            may_receive_on(a, id, &b.node_key).await,
+            what_row(b, id).await
+        );
+    }
+    // (b) B's room-key record, to C's node; and C's lacks.
+    for id in record_rows(b, b_voice).await {
+        println!(
+            "WITNESS[{when}] (b) B's key:record {}: on B may_receive(row, C's node) = {}; A holds it: {}; on A may_receive(row, C's node) = {}; C holds: {}",
+            hex::encode(id.0),
+            may_receive_on(b, &id, &c.node_key).await,
+            what_row(a, &id).await,
+            may_receive_on(a, &id, &c.node_key).await,
+            what_row(c, &id).await
+        );
+    }
+    for id in lacks_of(c, room).await {
+        println!(
+            "WITNESS[{when}] (b) C lacks {} (as A holds it: {}; as B holds it: {}); on A may_receive(row, C's node) = {}; on B may_receive(row, C's node) = {}",
+            hex::encode(id.0),
+            what_row(a, &id).await,
+            what_row(b, &id).await,
+            may_receive_on(a, &id, &c.node_key).await,
+            may_receive_on(b, &id, &c.node_key).await
+        );
+    }
+    // (c) edge's counters, by scope.
+    for (n, who) in [(a, "A"), (b, "B"), (c, "C")] {
+        println!("WITNESS[{when}] (c) {who} links {:?}", n.mesh.as_ref().unwrap().attributed_peers().iter().map(|p| names.iter().find(|(k, _)| k == p).map_or(p.as_str(), |(_, w)| w)).collect::<Vec<_>>());
+        for line in counters_by_scope(n, &names) {
+            println!("WITNESS[{when}] (c) {who} {line}");
+        }
+    }
+}
+
 /// A founds, seats B, proposes C; B voices C's widening through
 /// POST /v1/chat/<room>/pending/<row>/voice; C is seated on all three nodes.
 /// Returns the nodes, the room and the three room keys.
@@ -510,7 +645,21 @@ async fn three_seated(tag: [&'static str; 3], seed: u8) -> ([rooms_support::Node
     println!("step 3: C's widening waits on a second voice ({pend})");
 
     // B's node holds the pending widening and says it waits on B.
+    // E1/E2 evidence: the first moment B's seat lane reports its lacks, then
+    // at the end of the wait (or on arrival).
+    let t0 = std::time::Instant::now();
+    let lacked = rooms_support::until(30, || async { (!lacks_of(&b, &id).await.is_empty()).then_some(()) }).await;
+    if lacked.is_some() {
+        witness_e1e2(&format!("step 4 lacks reported +{} s", t0.elapsed().as_secs()), &a, &b, &c, &id, &b_voice, &c_voice).await;
+    }
     let p = pending_on(&b, &id, "widening", &c_voice, 120).await;
+    if no_carry() || p.is_none() {
+        witness_e1e2(
+            &format!("step 4 after the wait +{} s, B listed the widening: {}", t0.elapsed().as_secs(), p.is_some()),
+            &a, &b, &c, &id, &b_voice, &c_voice,
+        )
+        .await;
+    }
     let (_, bl) = b.get(&format!("/v1/chat/{id}/pending")).await;
     let p = p.unwrap_or_else(|| {
         panic!(
@@ -537,6 +686,12 @@ async fn three_seated(tag: [&'static str; 3], seed: u8) -> ([rooms_support::Node
     assert_eq!(st.as_u16(), 409, "step 5: a concluded change is no longer pending: {again}");
     assert!(again.to_string().contains("community.not_pending"), "step 5: {again}");
     println!("step 5: B voiced {row}; it concluded");
+    if no_carry() {
+        let t5 = std::time::Instant::now();
+        if rooms_support::until(30, || async { (!lacks_of(&c, &id).await.is_empty()).then_some(()) }).await.is_some() {
+            witness_e1e2(&format!("step 6 C reports lacks +{} s", t5.elapsed().as_secs()), &a, &b, &c, &id, &b_voice, &c_voice).await;
+        }
+    }
 
     for n in [&a, &b, &c] {
         let ok = rooms_support::until(120, || async {
@@ -544,6 +699,9 @@ async fn three_seated(tag: [&'static str; 3], seed: u8) -> ([rooms_support::Node
             (r.len() == 3 && r.contains(&c_voice)).then_some(())
         })
         .await;
+        if ok.is_none() || no_carry() {
+            witness_e1e2(&format!("step 6 after the wait on {}, seated: {}", n.name, ok.is_some()), &a, &b, &c, &id, &b_voice, &c_voice).await;
+        }
         assert!(
             ok.is_some(),
             "step 6: {}'s roster never seated C: {:?}; its pending_of: {}; it lacks (as A holds them): {}; (as B holds them): {}; notes {:?}; B's carry notes {:?}",
