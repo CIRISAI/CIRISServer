@@ -948,6 +948,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // puts its route row (persist publish_bind) and starts edge's Mesh. A start
     // edge refuses is logged by token and the node serves on without a mesh.
     crate::compose_status::phase("mesh_start");
+    let rooms_inbox = crate::rooms::Inbox::new();
     let mesh = {
         let owned = match engine.node_owner_binding(&cfg.key_id).await {
             Ok(b) => b.is_some(),
@@ -970,6 +971,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
             // The headless server serves its route to any dialler.
             announced: true,
             owned,
+            mail_host: Some(Arc::clone(&rooms_inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
         };
         match crate::mesh_runtime::MeshRuntime::start(Arc::clone(&engine), start).await {
             Ok(m) => m,
@@ -1023,26 +1025,19 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
             }
         }
     };
-    // THE PAIR-ROOM DRIVER (edge v38 / persist v52, CIRISPersist#955): the chat
-    // router and its driver share ONE room state, so a read and a tick never
-    // key a room twice. A person asks for a chat once and waits — the driver
-    // completes the two-step join and the MLS handshake with nobody reading
-    // (`contacts_chat::PairRoomDriver`). Supervised like the session claims.
-    let (pair_rooms_sd_tx, pair_rooms_sd_rx) = watch::channel(false);
-    let (chat_router, pair_room_driver) = crate::contacts_chat::router_with_driver(
+    // ROOMS AND CHAT (0.6 rev 6): persist's producers, edge's room keys and
+    // mailbox (the inbox was handed to the mesh at its start).
+    let chat_router = crate::contacts_chat::router(
         Arc::clone(&engine),
         Arc::clone(&chat_node_signer),
         crate::user_seed_dir(&cfg),
-        // The live transport, so the contact ladder can run its `discover`
-        // rung — "is there somewhere to send" — through edge's own `RouteLens`
-        // instead of this module deciding what reachable means.
-        None,
-        // CIRISEdge#499 — the host drives the scope-address plane it armed: a
-        // keyed room is installed, advanced on every epoch, sealed on the
-        // cadence loop below.
-        None,
+        crate::rooms::RoomsHost::new(
+            Arc::clone(&engine),
+            cfg.data_dir.clone(),
+            mesh.clone(),
+            Arc::clone(&rooms_inbox),
+        ),
     );
-    let pair_rooms_join = pair_room_driver.spawn(pair_rooms_sd_rx);
     let read = {
         let router: axum::Router = {
                 // 0.6 rev1: persist v62 has no `HybridPolicy`; the routers keep the
@@ -1481,10 +1476,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // consent-to-join — `GET /v1/self/invites`, and accept /
                     // decline signed with the owner's own pen. The group's
                     // half lives on the family and community routes.
-                    .merge(crate::membership_invites::router(
-                        Arc::clone(&engine),
-                        crate::user_seed_dir(&cfg),
-                    ))
+
                     // THE OWNER'S DEVICES (FSD §2): release a node, relabel a key.
                     .merge(crate::self_devices::router(
                         Arc::clone(&engine),
@@ -1819,7 +1811,6 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
             let period = std::time::Duration::from_secs(30);
             let mut schedule = crate::loop_cadence::Cadence::new("self_room", period);
             let mut last = None;
-            let mut rooms_escaped = false;
             let mut contacts_widened = false;
             loop {
                 if *self_room_sd_rx.borrow() {
@@ -1884,27 +1875,6 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                             }
                         }
                         Err(e) => tracing::debug!(error = %e, "contacts: grants not widened yet"),
-                    }
-                }
-                // Rooms stored under founder_only (CC 4.5.13). Once clean, one
-                // process never needs to look again: nothing can create another.
-                if !rooms_escaped {
-                    let node = crate::node_key::wire_identity()
-                        .map_or_else(|| room_escape_node.clone(), str::to_owned);
-                    match crate::communities::escape_founder_only_rooms(
-                        &engine_for_roster,
-                        &node,
-                        room_escape_seeds.clone(),
-                    )
-                    .await
-                    {
-                        Ok(moved) => {
-                            rooms_escaped = true;
-                            if moved > 0 {
-                                crate::compose::kick_replication("rooms left founder_only");
-                            }
-                        }
-                        Err(e) => tracing::debug!(error = %e, "founder_only rooms: not yet"),
                     }
                 }
                 // THE ROOMS' TAKEDOWNS (CC 4.5.3): a moderator's notice
@@ -2061,8 +2031,6 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     stop_step("self room drive", self_room_join).await;
     let _ = session_claims_sd_tx.send(true);
     stop_step("session claims", session_claims_join).await;
-    let _ = pair_rooms_sd_tx.send(true);
-    stop_step("pair-room driver", pair_rooms_join).await;
     // Tear down the retention loop (CIRISServer#348). Before the config
     // reconciler: the loop selects on the config watch, and dropping the sender
     // first would race its shutdown branch against a `changed()` error break.
