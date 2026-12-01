@@ -936,6 +936,11 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # drive.{flagged,withheld}_by_moderation, moderation.{item_not_in_room,
     # not_flagged,reveal_failed,unknown_action}; the floor in pyproject.toml is
     # 0.5.238.
+    # 0.6 REV 8: a public room admits only by invitation (open self-join cut
+    # for 1.0). `POST /v1/communities/{id}/join` refuses with this id and the
+    # English "a member must vouch for you (invite) to join this room". Queued
+    # for the client bundle with its English.
+    "membership.join_by_vouch_only",
     # OWNER REQUESTS: what a remotely claimed node needs its owner to sign, the
     # owner's device signing it, and the node applying it
     # (src/owner_requests.rs). Queued for the client bundle with their English.

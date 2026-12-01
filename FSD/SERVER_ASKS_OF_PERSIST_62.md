@@ -9,7 +9,7 @@ Target: chat, files and video calls between real nodes (Eric). Each item names w
 | 3 | Blob plane for files: edge's 14 store-port blob verbs (`blob_plan`, `plan_chunks`, `holders_of`, `has_blobs`, `may_serve_blob`, `get_blob`, `adopt_blobs`, `owed_blobs`, `read_plain`, `begin_blob`, `write_part`, `finish_blob`, `abort_blob`, `received_by`; signatures in edge `src/store_port.rs`). Bytes placed by the `file:v1` row's audience. A withdrawal cuts the bytes. | Every blob verb `Unavailable` | files of any size |
 | 4 | `file:v1` producer (draft to sign). Body per CC: private `{epoch, minter, sealed, digest\|stream_id, size}`, public `{digest\|stream_id, size, format, name, codec}`. Exactly one of `digest` (`sha256:<hex>` over stored bytes) or `stream_id`. No bytes member. | no producer | file rows |
 | 5 | `room_binding_xwing_pubkey` (1216 B) input on the occurrence producers (`publish_bind`, `ask::produce::occurrence`), with the two reuse refusals | no input | invitations sealed to the invitee's device, and calls (node ↔ room key goes through the binding) |
-| 6 | `found_room` can declare `admission: open`, plus a standing-proposal producer | not possible | a public room's open door |
+| 6 | ~~`found_room` `admission: open` + standing-proposal producer~~ **WITHDRAWN**: Eric cut open:self_admit for 1.0 (CC 3.2 / 3.1.3.2 / 4.5.13). A public room admits by invitation: a member vouches. | - | - |
 | 7 | `ask::produce` drafts for the membership **proposal** and a **decline** | the proposal goes through `proposal_input` + `produce_row`; a decline is an envelope only | clean invite and decline |
 | 8 | Each feed item's class, for edge (shaped vs bulk) | not given | chat and files between shaping nodes on the right link |
 

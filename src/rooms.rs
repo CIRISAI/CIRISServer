@@ -1892,25 +1892,20 @@ impl RoomsHost {
         RowId::of_statement(st)
     }
 
-    /// A public room's open door. Refused: an open door seats a requester on
-    /// the founder's STANDING proposal (CC 3.2 open admission), which needs a
-    /// founding that declares `admission: open`; persist's `found_room` states
-    /// no `admission` member and `ask::produce` has no standing-proposal
-    /// producer at this pin. Join by invitation instead.
+    /// A public room's self-join. Refused, and no self-admit path is built:
+    /// for 1.0 a public room admits only by INVITATION (a member vouches: the
+    /// member's proposal plus the person's acceptance, counted). Open
+    /// self-join was cut (the project lead's ruling, rev 8).
     pub async fn join_public(
         &self,
-        room: &RoomView,
+        _room: &RoomView,
         _person: &Writer,
         _binding_key: Option<Vec<u8>>,
     ) -> Result<String, Refusal> {
         Err(Refusal::new(
             409,
-            "membership.open_door_unavailable",
-            format!(
-                "{} has no standing proposal to accept: persist's found_room states no `admission: open` \
-                 and ask::produce has no standing-proposal producer; ask a member for an invitation",
-                room.group
-            ),
+            "membership.join_by_vouch_only",
+            "a member must vouch for you (invite) to join this room",
         ))
     }
 
