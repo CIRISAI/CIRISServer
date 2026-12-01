@@ -210,6 +210,17 @@ async fn a_private_room_seats_the_joiners_node_by_the_in_room_owner_binding() {
             &ciris_persist::ask::seats::group_id32(&room.group).unwrap(),
         )
         .await;
+        let repl = |n: &rooms_support::Node| -> Vec<(String, u64)> {
+            n.mesh
+                .as_ref()
+                .unwrap()
+                .metrics_totals()
+                .into_iter()
+                .filter(|(k, v)| *v > 0 && ["advert", "apply", "replic", "feed", "want", "offer", "refus", "held", "pending", "may_receive"].iter().any(|w| k.contains(w)))
+                .collect()
+        };
+        println!("WITNESS step 4 counters A {:?}", repl(&a));
+        println!("WITNESS step 4 counters B {:?}", repl(&b));
         panic!(
             "step 4: B did not read both chat rows; B's view {v:?}; B's messages {ms:?}; layers {layer:#?}; B's group_view {gv:?}; B's notes {:?}",
             b.rooms.notes()

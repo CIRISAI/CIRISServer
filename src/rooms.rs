@@ -641,6 +641,9 @@ pub struct RoomsHost {
     notes: Arc<Mutex<Vec<String>>>,
     calls: Arc<std::sync::OnceLock<Arc<crate::call_routes::Calls>>>,
     bindings: Arc<crate::room_binding::OpenedBindings>,
+    /// The last of edge's file waits a pull of each row was parked on (a
+    /// repeat pull of a parked row joins it and is told nothing new).
+    parked_on: Arc<Mutex<BTreeMap<RowId, Option<&'static str>>>>,
 }
 
 impl RoomsHost {
@@ -815,6 +818,7 @@ impl RoomsHost {
             notes: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(std::sync::OnceLock::new()),
             bindings: Arc::new(crate::room_binding::OpenedBindings::default()),
+            parked_on: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -2475,10 +2479,10 @@ impl RoomsHost {
     /// The IN-ROOM OWNER BINDING of this node by `voice` (CC 3.1.3.2 via the
     /// kernel): `produce::owner_binding` drafted by the room key (author =
     /// the room key, `sub` = this node, `BindingScope::Community(room)`),
-    /// concluded by this node's own voice. Persist's `submit_owner_binding`
-    /// is asked first; it takes only a `federation`-scoped binding at this
-    /// pin, so on its refusal the node's voice is `further_voice` over the
-    /// room key's statement, signed by the node. Written once per voice; the
+    /// concluded by this node's own voice: `further_voice` over the room
+    /// key's statement, signed by the node (persist: the way an in-room
+    /// binding concludes; `submit_owner_binding` is the federation binding's
+    /// door and takes no other scope). Written once per voice; the
     /// statements are kept sealed beside the voice and returned to be
     /// carried. The room key's `key:record` (its voice-roster seat row, a
     /// voice of one key) is already held: [`Self::new_voice_for`] put it.
@@ -2503,22 +2507,13 @@ impl RoomsHost {
         .map_err(|e| write_failed("owner_binding (in-room, by the room key)", e))?;
         let (row, st) = self.sign_put(&w, &d, "owner_binding (in-room, by the room key)").await?;
         let dir = self.engine.federation_directory();
-        match self.engine.submit_owner_binding(&st).await {
-            Ok(out) => self.note(format!("in-room owner binding {}: submit_owner_binding answered {out:?}", row_hex(&row))),
-            Err(e) => self.note(format!(
-                "in-room owner binding {}: submit_owner_binding refused ({e}); concluded by further_voice",
-                row_hex(&row)
-            )),
-        }
-        if !seats::row_concluded(dir.as_ref(), &row).await.unwrap_or(false) {
-            let nd = pr::further_voice(&st, &node_pen)
-                .map_err(|e| write_failed("owner_binding node voice (in-room)", e))?;
-            let sig = node
-                .sign_composite(&nd.sig_structure)
-                .await
-                .map_err(|e| write_failed("owner_binding node voice (in-room)", e))?;
-            self.put(&nd.assemble(sig), "owner_binding node voice (in-room)").await?;
-        }
+        let nd = pr::further_voice(&st, &node_pen)
+            .map_err(|e| write_failed("owner_binding node voice (in-room)", e))?;
+        let sig = node
+            .sign_composite(&nd.sig_structure)
+            .await
+            .map_err(|e| write_failed("owner_binding node voice (in-room)", e))?;
+        self.put(&nd.assemble(sig), "owner_binding node voice (in-room)").await?;
         let concluded = seats::row_concluded(dir.as_ref(), &row).await;
         let sts = dir.edition2_voices(&row).await.map_err(store)?;
         self.note(format!(
@@ -2904,7 +2899,10 @@ impl RoomsHost {
             pr::file_row(
                 &w.pen,
                 FileAddress::Digest(&digest),
-                data.len() as u64,
+                // The size of the bytes at the address: the SEALED blob (edge
+                // plans the pull's stored length from it; the plaintext
+                // length would make every pulled blob read as bad).
+                blob.len() as u64,
                 &FileBody::Private { epoch, minter: &minter, sealed: &sealed },
                 &facts,
             )
@@ -2958,6 +2956,14 @@ impl RoomsHost {
             .await
             .map_err(|e| Refusal::new(503, "files.blob_plane_failed", e.to_string()))?;
         let mut waits_on: Option<&'static str> = None;
+        if held.is_none()
+            && blobs::cut_if_withdrawn(backend.as_ref(), row)
+                .await
+                .map_err(|e| Refusal::new(503, "files.blob_plane_failed", e.to_string()))?
+        {
+            // Withdrawn or recanted by its author: no pull, the bytes are cut.
+            return Err(Refusal::new(404, "files.bytes_not_held", format!("file row {} is withdrawn; its bytes are cut", row_hex(row))));
+        }
         if held.is_none() {
             // Not held here: pull it over edge's Blobs plane (edge serves an
             // inline file to a peer in the row's audience, persist's
@@ -2968,7 +2974,16 @@ impl RoomsHost {
             // A pull still parked when the read stops waiting is a wait: its
             // cause when edge named one, else edge's no-holder wait (a repeat
             // pull of a parked row joins it and is told nothing new).
-            waits_on = parked.or(end.is_none().then_some(ciris_edge::mesh::wire::blob::NO_CANDIDATE));
+            if parked.is_some() {
+                self.parked_on.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(*row, parked);
+            }
+            let remembered = *self
+                .parked_on
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(row)
+                .unwrap_or(&None);
+            waits_on = parked.or(if end.is_none() { remembered.or(Some(ciris_edge::mesh::wire::blob::NO_CANDIDATE)) } else { None });
             if end.is_none() {
                 self.note(format!("file {}: the pull did not end in {PULL_WAIT:?} (parked: {parked:?})", row_hex(row)));
             } else {

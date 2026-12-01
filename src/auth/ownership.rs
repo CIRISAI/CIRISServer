@@ -728,6 +728,22 @@ pub async fn node_owner(engine: &Engine, node: &str) -> Result<Option<String>, S
     let ids = ciris_persist::ask::rows::rows_about_in_family(dir.as_ref(), &family, node)
         .await
         .map_err(|e| format!("rows_about_in_family(ownership): {e}"))?;
+    // 0.6 rev 10: a room key's IN-ROOM owner binding of this node (placed in
+    // a community) is the room's delivery row, not the node's owner: it is
+    // left out of the owner reading, which would otherwise see two owners.
+    let mut owned = Vec::with_capacity(ids.len());
+    for id in ids {
+        let in_room = dir
+            .edition2_voices(&id)
+            .await
+            .ok()
+            .and_then(|v| v.first().map(|st| crate::room_binding::in_room_binding_of(st).is_some()))
+            .unwrap_or(false);
+        if !in_room {
+            owned.push(id);
+        }
+    }
+    let ids = owned;
     if ids.is_empty() {
         return Ok(None);
     }
