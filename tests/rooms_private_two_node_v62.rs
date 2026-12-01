@@ -266,8 +266,12 @@ async fn a_private_room_across_two_nodes_below_the_owner_gate() {
     let seated = seated.unwrap_or_else(|| {
         panic!(
             "step 3: A's roster never seated B's room key (persist seats::group_view after the \
-             counted widening); A's view now: {now:?}; B's answer outcome on B: {:?}",
-            b.inbox.outcome(&hex_id(&ans))
+             counted widening); A's view now: {now:?}; B's answer outcome on B: {:?}; A's notes: {:?}; \
+             A holds {}; persist pending_of: {:?}",
+            b.inbox.outcome(&hex_id(&ans)),
+            a.rooms.notes(),
+            futures_block(held_room_rows(&a, &room.group)),
+            futures_block(pending(&a, &room.group))
         )
     });
     let b_voice = seated.roster.iter().find(|k| **k != a_voice).unwrap().clone();
@@ -314,4 +318,16 @@ fn text(m: &ciris_server::rooms::Message) -> Option<String> {
         .and_then(|v| v.get_text("text"))
         .and_then(|v| v.as_text())
         .map(str::to_owned)
+}
+
+fn futures_block<F: std::future::Future>(f: F) -> F::Output {
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
+}
+
+async fn pending(n: &rooms_support::Node, room: &str) -> String {
+    let dir = n.engine.federation_directory();
+    let Some(g) = ciris_persist::ask::seats::group_id32(room) else {
+        return "no group id".into();
+    };
+    format!("{:?}", ciris_persist::ask::seats::pending_of(dir.as_ref(), &g).await)
 }

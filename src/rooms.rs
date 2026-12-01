@@ -500,9 +500,30 @@ pub struct RoomsHost {
     data_dir: std::path::PathBuf,
     voices: Arc<tokio::sync::OnceCell<Voices>>,
     recipients: Arc<Mutex<BTreeSet<[u8; 32]>>>,
+    notes: Arc<Mutex<Vec<String>>>,
 }
 
 impl RoomsHost {
+    /// What the mail reader did with each envelope (acted on, refused and
+    /// why), newest last: the diagnostics a caller cannot see in a log.
+    #[must_use]
+    pub fn notes(&self) -> Vec<String> {
+        self.notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn note(&self, s: String) {
+        tracing::info!("rooms: {s}");
+        let mut n = self.notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        n.push(s);
+        let len = n.len();
+        if len > 64 {
+            n.drain(..len - 64);
+        }
+    }
+
     /// A host over `engine`, with this process's mesh (if one runs) and its
     /// inbox. `data_dir` holds the sealed voices file.
     #[must_use]
@@ -519,6 +540,7 @@ impl RoomsHost {
             data_dir,
             voices: Arc::new(tokio::sync::OnceCell::new()),
             recipients: Arc::new(Mutex::new(BTreeSet::new())),
+            notes: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -595,6 +617,13 @@ impl RoomsHost {
             .await
             .map_err(|e| write_failed(what, e))?;
         tracing::debug!(what, outcome = ?out, "rooms: statement put");
+        if !matches!(
+            out,
+            ciris_persist::federation::edition2::ingest::StatementOutcome::Row { .. }
+                | ciris_persist::federation::edition2::ingest::StatementOutcome::KeyPlane { .. }
+        ) {
+            self.note(format!("{what}: the door answered {out:?}"));
+        }
         if let Some(m) = self.mesh() {
             let g = m.handle().await;
             if let Some(h) = g.as_ref() {
@@ -1473,11 +1502,13 @@ impl RoomsHost {
                     tracing::info!(room = %inv.room, "rooms: an invitation arrived");
                     voices.put_invite(&inv).await.map_err(store)?;
                 }
-                Some("answer") => {
-                    if let Err(e) = self.on_answer(person, &v).await {
-                        tracing::warn!(error = %e, "rooms: an answer was not acted on");
-                    }
-                }
+                Some("answer") => match self.on_answer(person, &v).await {
+                    Ok(()) => self.note(format!(
+                        "answer for {} acted on",
+                        text_of(&v, "room").unwrap_or_default()
+                    )),
+                    Err(e) => self.note(format!("answer not acted on: {e}")),
+                },
                 _ => {}
             }
         }
@@ -1621,8 +1652,13 @@ impl RoomsHost {
         };
         let d = pr::counted_widening(&w.pen, &change, &cite, None, at)
             .map_err(|e| write_failed("counted_widening", e))?;
-        self.sign_put(&w, &d, "counted_widening").await?;
-        tracing::info!(room = %room.group, joiner = %joiner, "rooms: the joiner's widening is signed");
+        let (wrow, _) = self.sign_put(&w, &d, "counted_widening").await?;
+        self.note(format!(
+            "widening {} of {joiner} in {} put (cites {})",
+            row_hex(&wrow),
+            room.group,
+            hex::encode(cite)
+        ));
         if let Some(voice) = voice {
             // Admission: grant the CURRENT key (no new epoch); mint first if
             // this voice has none.
