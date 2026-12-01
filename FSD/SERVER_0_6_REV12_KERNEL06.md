@@ -186,7 +186,7 @@ Each named target through the build scheduler (`GRACE_SCHED_OWNER=cirisserver`, 
 | `loop_cadence_gate` (4) | PASS 4/4 |
 | `release_gates` | 32 PASS, 7 FAIL, 4 ignored: the same 7 as rev 11 (§6) |
 | Python smoke, release wheel | PASS (SMOKE OK, §7): 89 `ciris_verify_*`; `init_tracing()` child stdout 0 bytes, stderr 5201; no-pen `PermissionError(deferral.resolver_has_no_key)`; digests; `_test_anchor = False`, no `_test_claim` |
-| Python smoke, test-anchor wheel (probe end to end) | RESULT_SMOKE_TA |
+| Python smoke, test-anchor wheel (probe end to end) | PASS (SMOKE OK): `_test_claim` claims the open Engine's node for the probe owner; request -> approved response (the owner's session) -> amendment; `deferrals_of` lists one of each; the response's `iss` is the owner |
 
 `rooms_private_binding_v62`, 10 runs, per step (pass/10):
 
@@ -263,7 +263,22 @@ reads `target/release/libciris_server.so`, absent in this target dir: it reports
 
 ## 7. Wheels
 
-RESULT_WHEELS
+Both built with maturin through the build scheduler (`--release --strip --offline
+--auditwheel skip -i python3`), from `f8d948d1` + the `final_genesis` id change of
+`3ee3a5c8` (test-anchor code only; the release wheel's source is the same).
+
+| | release | test-anchor |
+|---|---|---|
+| features | `[tool.maturin]`: `extension-module` | `-F extension-module,test-anchor` (`-F test-anchor` alone replaces maturin's feature list, builds no pyo3 module and fails in cffi) |
+| path | `/tmp/claude-1000/ciris06-wheel/ciris_server-0.5.255-cp310-abi3-linux_x86_64.whl` (replaced rev 11's `73376536...`) | `/tmp/claude-1000/ciris06-wheel/test-anchor/ciris_server-0.5.255-1testanchor-cp310-abi3-linux_x86_64.whl` (build tag `1testanchor`; contents identical to maturin's output) |
+| sha256 | `49033e77b892ae9acf9da6a1be70ea73f2288fe2c87ffb5d1b7215118da07a0b` | `053cfcabab124a1ed78030c9c4ab88797e108b2ebe6cd0c2c051a7aef09db146` |
+| size | 26,416,875 bytes | 26,978,770 bytes |
+| build | 1006 s, memory peak 7.13 GB | 930 s, memory peak 7.38 GB (separate target dir) |
+| `ciris_verify_*` defined | 89 | (not counted separately) |
+| Requires-Dist | `ciris-client>=0.5.244,<0.6` | same |
+| smoke (fresh venv, `pip install --no-deps`, `python -I tests/python_module_smoke.py`) | SMOKE OK, checks 1-14; `_test_anchor` False, no `_test_claim` | SMOKE OK with `CIRIS_SMOKE_EXPECT_TEST_ANCHOR=1`: the probe end to end |
+
+Version stays `0.5.255` (the crate version, not bumped in 0.6 revs).
 
 ## 8. Flat tokens the client shows: plain-English fallback
 
