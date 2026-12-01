@@ -80,6 +80,7 @@ use ciris_persist::ask::rows;
 use ciris_persist::ask::seats;
 use ciris_persist::federation::edition2::emit::{family_of_dimension, Draft};
 use ciris_persist::federation::edition2::names::RowId;
+use ciris_persist::federation::edition2::store::StatementCursor;
 use ciris_persist::prelude::{Engine, LocalSigner};
 use ciris_verify_core::cde::{self, Value};
 use ciris_verify_core::edition2::room::{
@@ -533,6 +534,42 @@ impl Voices {
         Ok(Some(serde_json::from_slice(&v)?))
     }
 
+    /// The admitted-row cursor (rev 14): the position in persist's
+    /// `edition2_statements_since` this node's admitted-row hook has acted
+    /// through. Saved after the hook ran, so no item is dropped by a restart.
+    async fn admitted_cursor(&self) -> Result<Option<StatementCursor>> {
+        let Some(v) = self.kv.get(b"admitted/cursor").await.map_err(|e| anyhow!("{e}"))? else {
+            return Ok(None);
+        };
+        let (admitted_us, id): (i64, String) = serde_json::from_slice(&v)?;
+        Ok(Some(StatementCursor { admitted_us, statement_id: h32(&id)? }))
+    }
+
+    async fn put_admitted_cursor(&self, c: &StatementCursor) -> Result<()> {
+        self.kv
+            .put(b"admitted/cursor", &serde_json::to_vec(&(c.admitted_us, hex::encode(c.statement_id)))?)
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Whether this node already closed the room's keys for the concluded
+    /// removal `row` (rev 14: once per removal, whichever path saw it).
+    async fn removal_closed(&self, row: &str) -> Result<bool> {
+        Ok(self
+            .kv
+            .get(format!("removal_closed/{row}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .is_some())
+    }
+
+    async fn mark_removal_closed(&self, row: &str) -> Result<()> {
+        self.kv
+            .put(format!("removal_closed/{row}").as_bytes(), b"1")
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
     async fn drop_invite(&self, room: &str) -> Result<()> {
         self.kv
             .delete(format!("invite/{room}").as_bytes())
@@ -701,6 +738,8 @@ pub struct RoomsHost {
     /// route's read would otherwise both challenge one claim, and the second
     /// challenge's secret would replace the first's.
     mail_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Whether the admitted-row hook ran its start-up membership step.
+    admitted_primed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RoomsHost {
@@ -877,6 +916,7 @@ impl RoomsHost {
             bindings: Arc::new(crate::room_binding::OpenedBindings::default()),
             parked_on: Arc::new(Mutex::new(BTreeMap::new())),
             mail_lock: Arc::new(tokio::sync::Mutex::new(())),
+            admitted_primed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -2131,6 +2171,11 @@ impl RoomsHost {
     pub async fn mail_pass(&self, person: &Writer) -> Result<MailPass, Refusal> {
         let _one = self.mail_lock.lock().await;
         let read = self.read_mail_locked(person).await?;
+        // Rev 14: the admitted-row hook rides the mail pass (persist's
+        // statements-since cursor) until edge names an admission event.
+        if let Err(r) = self.admitted_pass().await {
+            self.note(format!("admitted-row pass refused: {r}"));
+        }
         Ok(MailPass { read, waiting: self.bindings.unchallenged().len() + self.bindings.pending_count() })
     }
 
@@ -2603,7 +2648,33 @@ impl RoomsHost {
         };
         let d = pr::counted_widening(&w.pen, &change, &acc.row_id.0, None, at)
             .map_err(|e| write_failed("counted_widening", e))?;
-        let (wrow, _) = self.sign_put(&w, &d, "counted_widening").await?;
+        let (wrow, wst) = self.sign_put(&w, &d, "counted_widening").await?;
+        // Rev 14: the other members' nodes present the room only once they
+        // hold every row the widening names, and the joiner's room-key
+        // record and the proposal of it (both with the joiner as `sub`) are
+        // not replicated to them while the joiner is unseated. Carry them,
+        // with the acceptance and the widening, to every other seated key.
+        if room.private {
+            let mut carried = vec![bytes_of(v, "record").unwrap_or_default()];
+            if let Some(p) = first_statement(&self.engine, &answered).await? {
+                carried.push(p);
+            }
+            carried.push(acceptance.clone());
+            carried.push(wst);
+            let others: Vec<String> = room.roster.iter().filter(|k| **k != w.iss() && **k != joiner).cloned().collect();
+            self.carry_to(&room.group, &others, &carried).await;
+            // And the joiner: the key records of the seated members other
+            // than this voice (the invitation carried this voice's), so the
+            // joiner's node can verify a further voice that seats it.
+            let dir = self.engine.federation_directory();
+            let mut records = Vec::new();
+            for k in &others {
+                if let Ok(held) = dir.edition2_statements_about("key:record", k).await {
+                    records.extend(held);
+                }
+            }
+            self.carry_to(&room.group, std::slice::from_ref(&joiner), &records).await;
+        }
         self.note(format!(
             "widening {} of {joiner} in {} put (cites acceptance {} of proposal {})",
             row_hex(&wrow),
@@ -2612,27 +2683,338 @@ impl RoomsHost {
             row_hex(&answered)
         ));
         if let Some(voice) = voice {
-            // Admission: grant the CURRENT key (no new epoch); mint first if
-            // this voice has none.
-            let rid = RoomId(room.group.clone());
-            let minter = w.iss().to_owned();
-            let cur = {
-                let g = self.keys().await?;
-                g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
-                g.k().current_key(&rid, &minter)
-            };
-            match cur {
-                Some((name, handle)) => {
-                    let room = self.view(&room.group).await?.unwrap_or(room);
-                    self.grant(&room, &w, &voice, &name, handle, &[joiner.clone()]).await?;
-                }
-                None => {
-                    self.ensure_mint(&room, &w, &voice).await?;
-                }
-            }
+            self.grant_current_to(&room, &w, &voice, &joiner).await?;
             self.advance_bindings(person).await;
         }
         Ok(())
+    }
+
+    /// Admission: grant this voice's CURRENT key to `joiner` (no new epoch);
+    /// mint first if this voice has none.
+    async fn grant_current_to(&self, room: &RoomView, w: &Writer, voice: &Voice, joiner: &str) -> Result<(), Refusal> {
+        let rid = RoomId(room.group.clone());
+        let minter = w.iss().to_owned();
+        let cur = {
+            let g = self.keys().await?;
+            g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
+            g.k().current_key(&rid, &minter)
+        };
+        match cur {
+            Some((name, handle)) => {
+                let room = self.view(&room.group).await?.unwrap_or_else(|| room.clone());
+                self.grant(&room, w, voice, &name, handle, &[joiner.to_owned()]).await?;
+            }
+            None => {
+                self.ensure_mint(room, w, voice).await?;
+            }
+        }
+        Ok(())
+    }
+
+    // ─── A further voice on a pending roster change (rev 14) ────────────────
+
+    /// The room's pending widenings and removals (persist `seats::pending_of`)
+    /// as `person` sees them: who they seat or remove, the voices held, and
+    /// whether this person's key in the room may still add its voice.
+    ///
+    /// # Errors
+    /// `community.not_found` when `person` holds no seated key in the room;
+    /// the seat lane's refusal.
+    pub async fn pending(&self, room: &RoomView, person: &Writer) -> Result<Vec<PendingChange>, Refusal> {
+        let (w, _) = self.writer_in(room, person).await?;
+        let me = w.iss().to_owned();
+        let mut out = Vec::new();
+        for p in self.pending_rows(&room.group).await? {
+            let member = self.change_member(&p.row).await?;
+            let voiced = p.voices.iter().any(|k| *k == me);
+            out.push(PendingChange {
+                row: row_hex(&p.row),
+                may_voice: !voiced && member.as_deref() != Some(me.as_str()),
+                leaf: p.leaf,
+                member,
+                voices: p.voices,
+                voiced,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn pending_rows(&self, group: &str) -> Result<Vec<seats::Pending>, Refusal> {
+        let gid = seats::group_id32(group).ok_or_else(|| not_a_member(group))?;
+        let dir = self.engine.federation_directory();
+        seats::pending_of(dir.as_ref(), &gid).await.map_err(|e| {
+            said(503, "community.undecided", "The room has no member list yet.", format!("persist seats::pending_of({group}): {e}"))
+        })
+    }
+
+    /// The `member` a widening or removal names (from its held statement).
+    async fn change_member(&self, row: &RowId) -> Result<Option<String>, Refusal> {
+        let Some(st) = first_statement(&self.engine, row).await? else {
+            return Ok(None);
+        };
+        Ok(rows::decode_statement(&st).ok().and_then(|r| text_of(&r.payload, "member")))
+    }
+
+    /// Add this person's voice (their room key in a private room, their own
+    /// key in a public one) to the pending widening or removal `row`:
+    /// persist's `ask::produce::further_voice` over a held statement of the
+    /// row (same payload, so the same row id), signed and put through the
+    /// door. When the change concludes on this voice: a widening grants this
+    /// voice's current key to the joiner (the seat follows as on the
+    /// inviter's node); a removal closes every key held for the room
+    /// ([`Self::close_for_removal`]) so the next write mints an epoch the
+    /// removed key is not granted.
+    ///
+    /// # Errors
+    /// 404 `community.not_found` (no seated key here), 409
+    /// `community.not_pending` (no such pending change in this room), 409
+    /// `community.already_voiced`, 409 `community.subject_may_not_voice` (the
+    /// key a removal removes is no voice on it).
+    pub async fn voice_pending(&self, room: &RoomView, person: &Writer, row: &RowId) -> Result<Voiced, Refusal> {
+        let (w, voice) = self.writer_in(room, person).await?;
+        let Some(p) = self.pending_rows(&room.group).await?.into_iter().find(|p| p.row == *row) else {
+            return Err(said(
+                409,
+                "community.not_pending",
+                "That change is not waiting on anyone.",
+                format!("{} is no pending widening or removal of {}", row_hex(row), room.group),
+            ));
+        };
+        if p.voices.iter().any(|k| k == w.iss()) {
+            return Err(said(
+                409,
+                "community.already_voiced",
+                "You have already signed this change.",
+                format!("{} already holds the voice of {}", row_hex(row), w.iss()),
+            ));
+        }
+        let member = self.change_member(row).await?;
+        if member.as_deref() == Some(w.iss()) {
+            return Err(said(
+                409,
+                "community.subject_may_not_voice",
+                "You can't sign a change about yourself.",
+                format!("{} names {} as its member", row_hex(row), w.iss()),
+            ));
+        }
+        let st = first_statement(&self.engine, row)
+            .await?
+            .ok_or_else(|| write_failed("further_voice", "no statement of the row is held"))?;
+        let d = pr::further_voice(&st, &w.pen).map_err(|e| write_failed("further_voice", e))?;
+        let (id, _) = self.sign_put(&w, &d, "further_voice").await?;
+        if id != *row {
+            return Err(write_failed("further_voice", format!("the voice names {}, not {}", row_hex(&id), row_hex(row))));
+        }
+        // Carry every held voice of the row to the other seated keys and to
+        // the key it names (replication does not carry a row whose `sub` is
+        // an unseated key; rev 14).
+        if room.private {
+            let mut to: Vec<String> = room.roster.iter().filter(|k| **k != w.iss()).cloned().collect();
+            if let Some(m) = &member {
+                if !to.contains(m) && m != w.iss() {
+                    to.push(m.clone());
+                }
+            }
+            let mut sts = self.voices_of_row(row).await?;
+            // This voice's own key record first: a node that never held it
+            // (the joiner's) cannot verify the voice without it.
+            if let Some(v) = &voice {
+                if let Ok(rec) = hex::decode(&v.record_statement) {
+                    sts.insert(0, rec);
+                }
+            }
+            self.carry_to(&room.group, &to, &sts).await;
+        }
+        let still = self.pending_rows(&room.group).await?.into_iter().find(|q| q.row == *row);
+        let concluded = still.is_none();
+        self.note(format!(
+            "further voice of {} on {} {} in {} put; {}",
+            w.iss(),
+            p.leaf,
+            row_hex(row),
+            room.group,
+            if concluded { "concluded".to_owned() } else { format!("still pending: {still:?}") }
+        ));
+        if concluded {
+            let now = self.view(&room.group).await?.unwrap_or_else(|| room.clone());
+            match (p.leaf.as_str(), &voice, &member) {
+                ("widening", Some(v), Some(joiner)) if now.roster.contains(joiner) => {
+                    self.grant_current_to(&now, &w, v, joiner).await?;
+                }
+                ("removal", Some(_), Some(gone)) if !now.roster.contains(gone) => {
+                    self.close_for_removal(&room.group, row).await?;
+                }
+                _ => {}
+            }
+        }
+        Ok(Voiced {
+            row: row_hex(row),
+            leaf: p.leaf,
+            concluded,
+            voices: still.map_or_else(Vec::new, |q| q.voices),
+        })
+    }
+
+    /// Every held statement (voice) of `row`.
+    async fn voices_of_row(&self, row: &RowId) -> Result<Vec<Vec<u8>>, Refusal> {
+        let dir = self.engine.federation_directory();
+        dir.edition2_voices(row).await.map_err(store)
+    }
+
+    /// Send `rows` to each room key in `keys` as a sealed `rows` envelope
+    /// (the receiver puts each through its door, [`Self::admit_carried`]).
+    /// Best effort: a key with no held record, or a send edge refuses, is
+    /// noted and skipped.
+    async fn carry_to(&self, room: &str, keys: &[String], rows_: &[Vec<u8>]) {
+        let rows_: Vec<Vec<u8>> = rows_.iter().filter(|r| !r.is_empty()).cloned().collect();
+        if rows_.is_empty() {
+            return;
+        }
+        for k in keys {
+            let rcpt = identity_ref_thumbprint(k);
+            let kem = self.kem_of(k).await.ok().flatten();
+            let (Some(rcpt), Some(kem)) = (rcpt, kem) else {
+                self.note(format!("carry: no record held for {k}; {} rows not carried", rows_.len()));
+                continue;
+            };
+            match self.send_rows(room, rcpt, &kem, &rows_).await {
+                Ok(()) => self.note(format!("carry: {} rows to {k} in {room}", rows_.len())),
+                Err(e) => self.note(format!("carry: rows to {k} in {room} not sent: {e}")),
+            }
+        }
+    }
+
+    /// Close every key held for a private room after the concluded removal
+    /// `row`, once per removal (a marker in the sealed store, so the hook and
+    /// the verb that concluded it never close twice, and a restart re-reads
+    /// nothing as new).
+    async fn close_for_removal(&self, group: &str, row: &RowId) -> Result<bool, Refusal> {
+        let voices = self.voices().await?;
+        let key = row_hex(row);
+        if voices.removal_closed(&key).await.map_err(store)? {
+            return Ok(false);
+        }
+        self.note_removal(group).await?;
+        voices.mark_removal_closed(&key).await.map_err(store)?;
+        self.note(format!("removal {key} concluded in {group}: every key held for the room is closed; the next write mints"));
+        Ok(true)
+    }
+
+    // ─── The admitted-row hook (rev 14) ─────────────────────────────────────
+
+    /// THE hook for "rows were admitted to this node's store", whatever path
+    /// they came by (replication, an own put, a carried row). Today it is fed
+    /// by [`Self::admitted_pass`] (persist's statements-since cursor, read by
+    /// the mail pass); an edge admission event can call it directly.
+    ///
+    /// Persist ba3b1580's `ask::reads::FeedItem` names the row and its class,
+    /// not its family, so the hook acts on any `Membership`-class item
+    /// (`group:roster`, `membership:.stage`, `key_grant:.axis`, consent):
+    /// for every private room this node holds a voice in it installs the held
+    /// epoch grants and closes the room's keys for each concluded removal not
+    /// yet acted on.
+    pub async fn on_admitted(&self, items: &[ciris_persist::ask::reads::FeedItem]) -> Result<(), Refusal> {
+        use ciris_persist::ask::reads::FeedClass;
+        if !items.iter().any(|i| i.class == FeedClass::Membership) {
+            return Ok(());
+        }
+        self.membership_admitted().await
+    }
+
+    async fn membership_admitted(&self) -> Result<(), Refusal> {
+        let all = self.voices().await?.all().await.map_err(store)?;
+        if all.is_empty() {
+            return Ok(());
+        }
+        let removals = self.held_removals().await?;
+        for v in all {
+            // One room the seat lane cannot decide yet (a row it names not
+            // held) never stops the others.
+            let Ok(Some(room)) = self.view(&v.group).await else { continue };
+            if !room.private {
+                continue;
+            }
+            if let Err(e) = self.install_grants(&room, &v).await {
+                tracing::debug!(refusal = %e, room = %room.group, "rooms: grants not installed on admission");
+            }
+            let me = v.writer().await.map_err(store)?.pen.iss;
+            if !room.roster.contains(&me) {
+                continue;
+            }
+            let pending: BTreeSet<RowId> = self
+                .pending_rows(&room.group)
+                .await
+                .map(|l| l.into_iter().map(|p| p.row).collect())
+                .unwrap_or_default();
+            for (row, group, member) in &removals {
+                if *group != room.group || pending.contains(row) || room.roster.contains(member) {
+                    continue;
+                }
+                if let Err(e) = self.close_for_removal(&room.group, row).await {
+                    self.note(format!("removal {} concluded in {}, the keys did not close: {e}", row_hex(row), room.group));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every held `membership:removal:v1` row: (row, room, removed key).
+    async fn held_removals(&self) -> Result<Vec<(RowId, String, String)>, Refusal> {
+        let Some(fam) = family_of_dimension("membership:removal:v1") else {
+            return Ok(Vec::new());
+        };
+        let dir = self.engine.federation_directory();
+        let mut out = Vec::new();
+        for id in rows::rows_by_family(dir.as_ref(), &fam).await.map_err(store)? {
+            let Some(st) = first_statement(&self.engine, &id).await? else { continue };
+            let Ok(r) = rows::decode_statement(&st) else { continue };
+            // The family is `membership:.stage` for every stage; the
+            // dimension names the removal.
+            if text_of(&r.payload, "dimension").as_deref() != Some("membership:removal:v1") {
+                continue;
+            }
+            if let (Some(g), Some(m)) = (text_of(&r.payload, "group"), text_of(&r.payload, "member")) {
+                out.push((id, g, m));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read persist's admitted statements after this node's saved cursor
+    /// (`FederationDirectory::edition2_statements_since`, this node's
+    /// admission order), name each (`ask::reads::feed_item`), feed them to
+    /// [`Self::on_admitted`], then save the cursor. The first pass after a
+    /// start also runs the membership step once, whatever it read.
+    ///
+    /// # Errors
+    /// The store's refusal.
+    pub async fn admitted_pass(&self) -> Result<usize, Refusal> {
+        const PAGE: u32 = 500;
+        const MAX_PAGES: usize = 20;
+        let voices = self.voices().await?;
+        let mut cursor = voices.admitted_cursor().await.map_err(store)?;
+        let dir = self.engine.federation_directory();
+        let mut items = Vec::new();
+        for _ in 0..MAX_PAGES {
+            let page = dir.edition2_statements_since(cursor.as_ref(), PAGE).await.map_err(store)?;
+            let Some(last) = page.last() else { break };
+            cursor = Some(last.cursor);
+            let full = page.len() >= PAGE as usize;
+            items.extend(page.iter().filter_map(|s| ciris_persist::ask::reads::feed_item(&s.bytes).ok()));
+            if !full {
+                break;
+            }
+        }
+        let first = !self.admitted_primed.swap(true, std::sync::atomic::Ordering::SeqCst);
+        if first {
+            self.membership_admitted().await?;
+        } else {
+            self.on_admitted(&items).await?;
+        }
+        if let Some(c) = cursor {
+            voices.put_admitted_cursor(&c).await.map_err(store)?;
+        }
+        Ok(items.len())
     }
 
     /// The inviter's side of a private room's key offer: the joiner's room
@@ -3106,6 +3488,11 @@ impl RoomsHost {
                 None => "no group id".to_owned(),
             };
             self.note(format!("removal {} of {member} in {} is pending: {pending}", row_hex(&id), room.group));
+            if room.private {
+                let others: Vec<String> = room.roster.iter().filter(|k| **k != w.iss()).cloned().collect();
+                let sts = self.voices_of_row(&id).await?;
+                self.carry_to(&room.group, &others, &sts).await;
+            }
             return Err(said(
                 409,
                 "community.quorum_pending",
@@ -3114,7 +3501,7 @@ impl RoomsHost {
             ));
         }
         if room.private {
-            self.note_removal(&room.group).await?;
+            self.close_for_removal(&room.group, &id).await?;
         }
         Ok(id)
     }
@@ -3574,6 +3961,36 @@ pub struct CallRow {
     pub alert: Option<String>,
     /// A `withdraws` by its author: stop ringing (never "the call ended").
     pub withdrawn: bool,
+}
+
+/// A pending widening or removal as a member sees it (rev 14).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PendingChange {
+    /// The row id, hex.
+    pub row: String,
+    /// `widening` or `removal`.
+    pub leaf: String,
+    /// The key it seats or removes.
+    pub member: Option<String>,
+    /// The keys whose statements are held on it.
+    pub voices: Vec<String>,
+    /// This person's key in the room is among them.
+    pub voiced: bool,
+    /// This person's key may add its voice (not yet voiced, not the subject).
+    pub may_voice: bool,
+}
+
+/// What a further voice did (rev 14).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Voiced {
+    /// The row id, hex.
+    pub row: String,
+    /// `widening` or `removal`.
+    pub leaf: String,
+    /// The change concluded on this voice.
+    pub concluded: bool,
+    /// The voices held while it is still pending (empty once concluded).
+    pub voices: Vec<String>,
 }
 
 /// One entry of a room's transcript.

@@ -17,6 +17,8 @@
 //! | `GET/POST /v1/chat/{id}/messages` | read / send (text, reply, reaction, small file) |
 //! | `POST /v1/chat/{id}/messages/{row}/{supersede,withdraw,recant}` | revise an own message |
 //! | `GET/POST /v1/chat/{id}/files`, `GET …/files/{row}` | room files (`file:v1` rows) |
+//! | `GET /v1/chat/{id}/pending` | pending widenings / removals this person may voice (rev 14) |
+//! | `POST /v1/chat/{id}/pending/{row}/voice` | add this person's voice (`further_voice`) (rev 14) |
 //! | `GET /v1/self/invites`, `POST …/{room}/{accept,decline}` | the invitee's inbox |
 //! | `GET /v1/self/device-rows` | the signed rows introducing the person's device here (key records, the device occurrence carrying `room_binding_xwing_pubkey`) |
 #![allow(clippy::result_large_err)]
@@ -698,6 +700,76 @@ async fn list_messages(State(st): State<ChatState>, headers: HeaderMap, Path(id)
     .into_response()
 }
 
+// ─── A further voice on a pending roster change (rev 14) ─────────────────────
+
+/// The pending routes' gate: an owner session with the person's pen, and a
+/// room this node holds in which the person has a seated key. A room not held
+/// is 404 `community.not_found`; a room held where the person is not seated
+/// is 404 `community.not_a_member`.
+async fn pending_gate(st: &ChatState, headers: &HeaderMap, id: &str) -> Result<(Owner, Writer, RoomView), Response> {
+    let (owner, pen) = writer(st, headers).await?;
+    read_mail(st, headers, &owner).await;
+    let Some(room) = st.rooms.view(id).await.map_err(answer)? else {
+        return Err(refuse(StatusCode::NOT_FOUND, "community.not_found", format!("no room {id:?} on this node")));
+    };
+    let me = st.rooms.speaker(&room, &owner.key_id).await.map_err(answer)?;
+    if !me.is_some_and(|k| room.roster.contains(&k)) {
+        return Err(refuse(
+            StatusCode::NOT_FOUND,
+            "community.not_a_member",
+            format!("you hold no seated key in room {id:?} on this node"),
+        ));
+    }
+    Ok((owner, pen, room))
+}
+
+/// `GET /v1/chat/{room}/pending`: the room's pending widenings and removals
+/// (persist `seats::pending_of`), each with whether the caller may voice it.
+async fn list_pending(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let (_, pen, room) = match pending_gate(&st, &headers, &id).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    match st.rooms.pending(&room, &pen).await {
+        Ok(p) => Json(serde_json::json!({
+            "community_id": room.group,
+            "pending": p,
+            "waiting_on_you": p.iter().filter(|c| c.may_voice).count(),
+        }))
+        .into_response(),
+        Err(r) => answer(r),
+    }
+}
+
+/// `POST /v1/chat/{room}/pending/{row}/voice`: sign the pending change with
+/// the caller's key for the room (persist `ask::produce::further_voice`) and
+/// put it. Refusals: 409 `community.not_pending`, 409
+/// `community.already_voiced`, 409 `community.subject_may_not_voice`.
+async fn voice_pending(
+    State(st): State<ChatState>,
+    headers: HeaderMap,
+    Path((id, row)): Path<(String, String)>,
+) -> Response {
+    let (_, pen, room) = match pending_gate(&st, &headers, &id).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let Some(rid) = rooms::row_of_hex(&row) else {
+        return refuse(StatusCode::CONFLICT, "community.not_pending", format!("{row:?} is no row id"));
+    };
+    match st.rooms.voice_pending(&room, &pen, &rid).await {
+        Ok(v) => Json(serde_json::json!({
+            "community_id": room.group,
+            "attestation_id": v.row,
+            "leaf": v.leaf,
+            "concluded": v.concluded,
+            "voices": v.voices,
+        }))
+        .into_response(),
+        Err(r) => answer(r),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct ReviseRequest {
     #[serde(default)]
@@ -913,6 +985,11 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route(
             "/v1/chat/{community_id}/messages/{attestation_id}/{action}",
             post(revise_message),
+        )
+        .route("/v1/chat/{community_id}/pending", get(list_pending))
+        .route(
+            "/v1/chat/{community_id}/pending/{attestation_id}/voice",
+            post(voice_pending),
         )
         .route(
             "/v1/chat/{community_id}/files",
