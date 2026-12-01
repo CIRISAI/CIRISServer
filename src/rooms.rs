@@ -1539,6 +1539,31 @@ impl RoomsHost {
         Ok(row)
     }
 
+    /// Install into the room-key store every `key_grant:epoch:v1` this
+    /// node's store holds for `person`'s voice in `room` (the grants are rows
+    /// in persist; edge's call wire reads only the room-key store, so a held
+    /// grant opens nothing until it is installed). A call installs at join
+    /// and again while a publisher's key is not held (rev 13, F2).
+    ///
+    /// # Errors
+    /// The store's refusal.
+    pub async fn install_held_grants(&self, room: &RoomView, person: &str) -> Result<(), Refusal> {
+        if !room.private {
+            return Ok(());
+        }
+        let Some(v) = self
+            .voices()
+            .await?
+            .get(&room.group)
+            .await
+            .map_err(store)?
+            .filter(|v| v.person == person)
+        else {
+            return Ok(());
+        };
+        self.install_grants(room, &v).await
+    }
+
     /// Install every held grant addressed to `person`'s voice in the room.
     async fn install_grants(&self, room: &RoomView, voice: &Voice) -> Result<(), Refusal> {
         let w = voice.writer().await.map_err(store)?;

@@ -246,6 +246,9 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
     })
     .await;
     pusher.abort();
+    if got.is_err() || std::env::var_os("CALLS_WITNESS").is_some() {
+        witness_f2(&a, &b, &room.group, &a_voice, &b_on_roster, &seated).await;
+    }
     let f = got.unwrap_or_else(|_| {
         panic!(
             "step 5: B received no frame within 60 s; A's links {:?}, B's links {:?}; A counts {:?}; B counts {:?}; A call wire {:?}; B call wire {:?}",
@@ -478,4 +481,125 @@ fn watched(n: &rooms_support::Node) -> Vec<(String, u64)> {
 
 fn futures_block<F: std::future::Future>(f: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
+}
+
+/// Rev 13 (F2): what each layer holds when B decodes no frame of A's (on
+/// failure, or with `CALLS_WITNESS` set). Store reads, not edge's answers.
+async fn witness_f2(
+    a: &rooms_support::Node,
+    b: &rooms_support::Node,
+    group: &str,
+    a_voice: &str,
+    b_voice: &str,
+    seated: &ciris_server::rooms::RoomView,
+) {
+    use ciris_persist::ask::{audience, rows, seats};
+    use ciris_persist::federation::edition2::emit::family_of_dimension;
+    let fam = family_of_dimension("key_grant:epoch:v1").expect("the key_grant family");
+    let a_epoch = a.rooms.ensure_key(seated, &a.pen).await;
+    println!("WITNESS A's current epoch (A's voice {a_voice}): {a_epoch:?}");
+    // The grants about B's voice, on each store.
+    let grants = |n: &rooms_support::Node| {
+        let fam = fam.clone();
+        let dir = n.engine.federation_directory();
+        let b_voice = b_voice.to_owned();
+        async move {
+            let ids = rows::rows_about_in_family(dir.as_ref(), &fam, &b_voice).await;
+            let mut out = Vec::new();
+            for id in ids.as_deref().unwrap_or(&[]) {
+                let st = dir.edition2_voices(id).await.ok().and_then(|v| v.into_iter().next());
+                let said = st.as_deref().and_then(|s| rows::decode_statement(s).ok()).map(|r| {
+                    let p = &r.payload;
+                    (
+                        r.iss.clone(),
+                        p.get_text("community").and_then(|v| v.as_text()).map(str::to_owned),
+                        p.get_text("minter").and_then(|v| v.as_text()).map(str::to_owned),
+                        p.get_text("epoch").and_then(|v| v.as_u64()),
+                    )
+                });
+                out.push((*id, said));
+            }
+            (ids.map(|v| v.len()), out)
+        }
+    };
+    let (na, on_a) = grants(a).await;
+    let (nb, on_b) = grants(b).await;
+    println!("WITNESS (a) grants about B's voice held on A: {na:?}");
+    for (id, said) in &on_a {
+        println!("WITNESS (a)   on A {} (iss, community, minter, epoch) {said:?}", ciris_server::rooms::hex_of(id));
+    }
+    println!("WITNESS (a) grants about B's voice held on B: {nb:?}");
+    for (id, said) in &on_b {
+        println!("WITNESS (a)   on B {} (iss, community, minter, epoch) {said:?}", ciris_server::rooms::hex_of(id));
+    }
+    // Edge's room-key store on B (what `VoiceKeys::holds` reads).
+    if let Ok(e) = &a_epoch {
+        let name = ciris_edge::rooms::keys::KeyName {
+            room: ciris_edge::rooms::keys::RoomId(group.to_owned()),
+            minter: a_voice.to_owned(),
+            epoch: *e,
+        };
+        let held = {
+            let g = b.mesh.as_ref().unwrap().handle().await;
+            g.as_ref().and_then(|h| h.rooms()).map(|r| r.store().holds(&name))
+        };
+        println!("WITNESS (a) B's edge room-key store holds A's epoch {e} key: {held:?}");
+    }
+    // (b) A's audience answer for each grant row, to B's node.
+    for (id, _) in &on_a {
+        println!(
+            "WITNESS (b) may_receive on A ({}, B's node {}): {:?}",
+            ciris_server::rooms::hex_of(id),
+            b.node_key,
+            audience::may_receive(a.engine.federation_directory().as_ref(), id, &b.node_key.clone()).await
+        );
+    }
+    // (c) edge's replication counters.
+    let repl = |n: &rooms_support::Node| -> Vec<(String, u64)> {
+        n.mesh
+            .as_ref()
+            .unwrap()
+            .metrics_totals()
+            .into_iter()
+            .filter(|(k, _)| k.starts_with("mesh_repl_withheld") || k.starts_with("mesh_repl_reask") || k.starts_with("mesh_advertise_reask_"))
+            .collect()
+    };
+    println!("WITNESS (c) A {:?}", repl(a));
+    println!("WITNESS (c) B {:?}", repl(b));
+    // (d) each node's roster view.
+    let gid = seats::group_id32(group).unwrap();
+    for (n, who) in [(a, "A"), (b, "B")] {
+        let dir = n.engine.federation_directory();
+        println!("WITNESS (d) group_view on {who}: {:?}", seats::group_view(dir.as_ref(), &gid).await);
+        println!("WITNESS (d) wrap_set on {who}: {:?}", seats::wrap_set(dir.as_ref(), &gid).await);
+    }
+    // (e) on B: the widening that seated B and the acceptance it cites.
+    let notes = a.rooms.notes();
+    for n in notes.iter().filter(|n| n.starts_with("widening ")) {
+        let mut w = n.split_whitespace();
+        let wid = w.nth(1).and_then(ciris_server::rooms::row_of_hex);
+        let acc = n
+            .split("cites acceptance ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(ciris_server::rooms::row_of_hex);
+        for (what, id) in [("widening", wid), ("acceptance", acc)] {
+            let Some(id) = id else { continue };
+            for (node, who) in [(a, "A"), (b, "B")] {
+                let dir = node.engine.federation_directory();
+                println!(
+                    "WITNESS (e) {what} {} on {who}: held {:?} statement(s), row_concluded {:?}, lacks {:?}",
+                    ciris_server::rooms::hex_of(&id),
+                    dir.edition2_voices(&id).await.map(|v| v.len()),
+                    seats::row_concluded(dir.as_ref(), &id).await,
+                    ciris_persist::ask::admit::lacks(dir.as_ref(), &id).await
+                );
+            }
+            println!(
+                "WITNESS (e) may_receive on A ({what}, B's node): {:?}",
+                audience::may_receive(a.engine.federation_directory().as_ref(), &id, &b.node_key.clone()).await
+            );
+        }
+    }
+    println!("WITNESS A's notes {:?}", a.rooms.notes());
 }

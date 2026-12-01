@@ -578,6 +578,12 @@ impl Calls {
             .ensure_key(&view, person)
             .await
             .map_err(|e| refusal(503, "call.no_room_key", "This device doesn't have the room's key yet, so it can't start the call.", e.to_string()))?;
+        // The other voices' epoch keys: grants held in the store are
+        // installed into the room-key store edge's call wire reads (a grant
+        // only held in the store opens no chunk: rev 13, F2).
+        if let Err(e) = self.rooms.install_held_grants(&view, person.iss()).await {
+            tracing::info!(room, error = %e, "call: held grants not installed at join");
+        }
         book.seat(room, &self.node, &me.voice);
         let answering = self.ring.incoming_in(room);
         let mut attendees: BTreeSet<String> = BTreeSet::new();
@@ -682,6 +688,9 @@ impl Calls {
         }
         if let Some(me_arc) = self.self_arc() {
             tokio::spawn(hold_to_call_size(me_arc, room.to_owned(), Arc::clone(&j)));
+        }
+        if let Some(me_arc) = self.self_arc() {
+            tokio::spawn(install_keys_while_live(me_arc, room.to_owned(), person.iss().to_owned(), Arc::clone(&j)));
         }
         tracing::info!(room, relay, video = body.video, opened, "call: joined as the member");
         let mut v = self.join_view(&j, false).await;
@@ -1194,6 +1203,35 @@ fn frame_budget(video: bool) -> serde_json::Value {
 
 /// Watch a call this node just joined for [`CALL_FULL_WINDOW`]: if it holds
 /// more than [`CALL_MAX_PEOPLE`] people, say so and leave.
+/// While this call is live: when edge's call wire dropped a chunk for a key
+/// it does not hold (`call_key_not_held` grew), install the grants the store
+/// holds now (a publisher's grant can land after the join, or a publisher can
+/// roll its epoch). Rev 13, F2.
+async fn install_keys_while_live(calls: Arc<Calls>, room: String, person: String, mine: Arc<Joined>) {
+    let mut seen = 0u64;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        match calls.current(&room) {
+            Some(j) if Arc::ptr_eq(&j, &mine) => {}
+            _ => return,
+        }
+        let Some(w) = calls.wire().await else { continue };
+        let now = w
+            .call_counters()
+            .into_iter()
+            .find(|(k, _)| *k == "call_key_not_held")
+            .map_or(0, |(_, v)| v);
+        if now <= seen {
+            continue;
+        }
+        seen = now;
+        let Ok(Some(view)) = calls.rooms.view(&room).await else { continue };
+        if let Err(e) = calls.rooms.install_held_grants(&view, &person).await {
+            tracing::info!(room, error = %e, "call: held grants not installed while live");
+        }
+    }
+}
+
 async fn hold_to_call_size(calls: Arc<Calls>, room: String, mine: Arc<Joined>) {
     let until = tokio::time::Instant::now() + CALL_FULL_WINDOW;
     while tokio::time::Instant::now() < until {
