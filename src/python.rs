@@ -474,6 +474,139 @@ fn close(py: Python<'_>) -> PyResult<()> {
     })
 }
 
+// ── the agent's deferral rows (rev 10) ─────────────────────────────────────
+
+/// An [`crate::agent_deferral::AgentRowError`] as a Python exception whose
+/// message starts with its stable `reason_id`: `ValueError` for bad input,
+/// `PermissionError` for a refusal of authority, `RuntimeError` for a store
+/// failure.
+fn agent_row_err(e: crate::agent_deferral::AgentRowError) -> PyErr {
+    use crate::agent_deferral::AgentRowError as E;
+    let msg = e.to_string();
+    match e {
+        E::BadInput(_) | E::UnknownDeferral(_) => PyValueError::new_err(msg),
+        E::NotSignedIn | E::Delegated | E::ResolverHasNoKey | E::NoIdentity => {
+            pyo3::exceptions::PyPermissionError::new_err(msg)
+        }
+        E::Store(_) => PyRuntimeError::new_err(msg),
+    }
+}
+
+/// `emit_deferral_request(deferral_id, task_id, thought_id, reason_digest,
+/// domain_hint=None, room_id=None) -> str` — the request's row id (hex).
+/// Signs `deferral:request:v1` with this engine's (the agent's) key, about
+/// itself. Persist 62's row carries only `deferral_id` and `reason_digest`:
+/// `task_id`, `thought_id` and `domain_hint` are accepted for the 0.5 call
+/// shape and stay with the agent (not written). `room_id` places the row in
+/// that room (`community_id`).
+#[pyfunction]
+#[pyo3(signature = (deferral_id, task_id=None, thought_id=None, reason_digest=None, domain_hint=None, room_id=None))]
+fn emit_deferral_request(
+    py: Python<'_>,
+    deferral_id: String,
+    task_id: Option<String>,
+    thought_id: Option<String>,
+    reason_digest: Option<String>,
+    domain_hint: Option<String>,
+    room_id: Option<String>,
+) -> PyResult<String> {
+    let _ = (task_id, thought_id, domain_hint);
+    let engine = engine()?;
+    let reason = reason_digest.ok_or_else(|| PyValueError::new_err("deferral.bad_input: reason_digest is required"))?;
+    block(py, async move {
+        crate::agent_deferral::emit_deferral_request(&engine, &deferral_id, &reason, room_id.as_deref())
+            .await
+            .map_err(agent_row_err)
+    })
+}
+
+/// `emit_deferral_response(request_id, approved, bearer=None,
+/// amendment_digest=None) -> str` — the answer's row id (hex). Signed with
+/// the Wise Authority's OWN key: `bearer` is the resolver's session, and
+/// only this node's owner (not delegated) has a pen here; anyone else raises
+/// `PermissionError("deferral.resolver_has_no_key: ...")`.
+#[pyfunction]
+#[pyo3(signature = (request_id, approved, bearer=None, amendment_digest=None))]
+fn emit_deferral_response(
+    py: Python<'_>,
+    request_id: String,
+    approved: bool,
+    bearer: Option<String>,
+    amendment_digest: Option<String>,
+) -> PyResult<String> {
+    let engine = engine()?;
+    let (seed_dir, default_alias) = crate::node_key::held_user_seed_dir().ok_or_else(|| {
+        PyRuntimeError::new_err("deferral.store: this process registered no owner seed location")
+    })?;
+    let alias = crate::active_user_alias(&seed_dir, &default_alias);
+    block(py, async move {
+        crate::agent_deferral::emit_deferral_response(
+            &engine,
+            bearer.as_deref(),
+            &alias,
+            seed_dir,
+            &request_id,
+            approved,
+            amendment_digest.as_deref(),
+        )
+        .await
+        .map_err(agent_row_err)
+    })
+}
+
+/// `emit_identity_amendment(amendment_digest, authorized_by,
+/// request_id=None, prev=None) -> str` — the amendment's row id (hex).
+/// Signed with this engine's (the agent's) key; `authorized_by` is the
+/// approving response, `prev` the amendment it follows (`None`: the base
+/// link). No authorisation verdict is made here: that is the kernel's chain
+/// verdict (0.5.7 / 0.6), and in 62.0 no amendment counts. `request_id` is
+/// accepted for the 0.5 call shape and not read.
+#[pyfunction]
+#[pyo3(signature = (amendment_digest, authorized_by, request_id=None, prev=None))]
+fn emit_identity_amendment(
+    py: Python<'_>,
+    amendment_digest: String,
+    authorized_by: String,
+    request_id: Option<String>,
+    prev: Option<String>,
+) -> PyResult<String> {
+    let _ = request_id;
+    let engine = engine()?;
+    block(py, async move {
+        crate::agent_deferral::emit_identity_amendment(&engine, &amendment_digest, &authorized_by, prev.as_deref())
+            .await
+            .map_err(agent_row_err)
+    })
+}
+
+/// `deferrals_of(agent=None) -> str` — JSON `{agent, requests, responses,
+/// amendments}` (row ids, hex) held about `agent` (this engine's agent by
+/// default): persist's `ask::reads::deferrals_of`.
+#[pyfunction]
+#[pyo3(signature = (agent=None))]
+fn deferrals_of(py: Python<'_>, agent: Option<String>) -> PyResult<String> {
+    let engine = engine()?;
+    block(py, async move {
+        let v = crate::agent_deferral::deferrals_of(&engine, agent.as_deref())
+            .await
+            .map_err(agent_row_err)?;
+        Ok(v.to_string())
+    })
+}
+
+/// `deferral_rows(ids) -> str` — JSON list, one entry per row id: the held
+/// row's members, or `null`.
+#[pyfunction]
+fn deferral_rows(py: Python<'_>, ids: Vec<String>) -> PyResult<String> {
+    let engine = engine()?;
+    block(py, async move {
+        let v = crate::agent_deferral::deferral_rows(&engine, &ids)
+            .await
+            .map_err(agent_row_err)?;
+        Ok(serde_json::Value::Array(v).to_string())
+    })
+}
+
 // ── the module ───────────────────────────────────────────────────────────────
 
 /// persist's Python surface, registered by persist itself
@@ -573,5 +706,10 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(list_peers, m)?)?;
     m.add_function(wrap_pyfunction!(metrics_snapshot, m)?)?;
     m.add_function(wrap_pyfunction!(close, m)?)?;
+    m.add_function(wrap_pyfunction!(emit_deferral_request, m)?)?;
+    m.add_function(wrap_pyfunction!(emit_deferral_response, m)?)?;
+    m.add_function(wrap_pyfunction!(emit_identity_amendment, m)?)?;
+    m.add_function(wrap_pyfunction!(deferrals_of, m)?)?;
+    m.add_function(wrap_pyfunction!(deferral_rows, m)?)?;
     Ok(())
 }

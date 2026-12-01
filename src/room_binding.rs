@@ -1,31 +1,41 @@
-//! 0.6 rev 8: which node a member's ROOM KEY reaches, and only by the binding
-//! (the Constitution's ruling of 2026-11-30, CC 2.6.1.11).
+//! 0.6 rev 8 / rev 10: which node a member's ROOM KEY reaches, and only by
+//! the binding (the Constitution's ruling of 2026-11-30, CC 2.6.1.11), and
+//! the in-room owner binding that carries a private room's rows to a node
+//! (CC 3.1.3.2 via the kernel; persist 1829f8bd's `may_receive`).
 //!
 //! The one tie between a room key and a node:
 //!
-//! 1. a member's room key →
-//! 2. the binding THIS node has itself opened for that room key (the
-//!    confirmation, sealed to this node's own room key in the room, names the
-//!    person, and the seat commitment on the room key's record opens to it:
-//!    [`ciris_verify_core::edition2::room::binding_open`]) →
+//! 1. a member's room key R →
+//! 2. the binding THIS node has itself opened for R (claim → challenge →
+//!    confirmation; the confirmation, sealed to this node's own room key in
+//!    the room, names the person, and the seat commitment on R's record opens
+//!    to it: [`ciris_verify_core::edition2::room::binding_open`]) →
 //! 3. the person's binding key stands on a LIVE occurrence of that person
 //!    (`seats::devices_of`, the device's `room_binding_xwing_pubkey`, named
 //!    by `binding_key_name`) →
-//! 4. that occurrence's route row (`identity:occurrence` with
-//!    `transport_destination`, not retired) →
-//! 5. its node (the route row's `occurrence_key_id`).
+//! 4. (rev 10) R's IN-ROOM OWNER BINDING of a node: an
+//!    `ownership:*` `delegates_to` row authored by R, `sub` the node,
+//!    `cohort_scope` community with `community_id` the room, concluded by the
+//!    node's own voice. That row is also what places the room's rows on the
+//!    node (persist `ask::audience`: a node receives a private room's rows
+//!    when a room key in the wrap set owns it in-room) →
+//! 5. its node (the row's `sub`).
+//!
+//! Rev 8's step 4 (the device occurrence's route row) is gone: the device
+//! occurrence this server writes carries no transport, so the route row
+//! never resolved; the in-room owner binding names the node directly and is
+//! signed by both R and the node.
 //!
 //! Nothing else ties them. A ring envelope authenticates nothing and is never
-//! read for a node; no device or node is written into any signed row or any
-//! room-key record. A room key with no opened binding gets a ring through
-//! ordinary room delivery (the sealed mailbox to its thumbprint) and NO direct
-//! media link.
+//! read for a node; no device or node is written into any room-key record.
+//! Nodes never hold room keys in the wrap set: the room key is the member's
+//! (its device's), kept sealed at rest on the member's own machine.
 //!
-//! What is open (FSD/SERVER_0_6_REV8_MERGE.md): the binding's three flows
-//! (claim, challenge, confirmation; `RoomSealed`) are not yet run by this
-//! server, so [`OpenedBindings`] stays empty in production until they are,
-//! and the occurrence producer writes no `room_binding_xwing_pubkey` before
-//! persist v62.1.
+//! The flows ride the sealed mailbox ([`crate::rooms`] `t: "binding"`): the
+//! map carries `room`, `from` (the sender's room key) and `sealed`, Verify's
+//! `RoomSealed` (`claim`, `challenge`, `confirmation`). The rows the reader
+//! needs (the sender's in-room owner binding, room-key record, person record
+//! and device rows) ride `t: "rows"` envelopes sent first.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -47,10 +57,32 @@ pub struct OpenedBinding {
     pub binding_key: Digest32,
 }
 
-/// The bindings this node has itself opened, per (room, room key).
+/// A challenge this node made to a room key's person, kept to open the
+/// confirmation that answers it.
+#[derive(Clone)]
+pub struct Pending {
+    /// `ct_c`, the challenge as sent (1120 bytes).
+    pub challenge: Vec<u8>,
+    /// The challenge's shared secret.
+    pub secret: zeroize::Zeroizing<[u8; 32]>,
+    /// The person challenged (the claim's).
+    pub person: String,
+    /// The person's binding key challenged (1216 bytes).
+    pub binding_key: Vec<u8>,
+}
+
+/// The bindings this node has itself opened, per (room, room key), and the
+/// flows in progress.
 #[derive(Default)]
 pub struct OpenedBindings {
     held: Mutex<BTreeMap<(String, String), OpenedBinding>>,
+    /// Claims heard: (room, room key) → the person claimed.
+    claims: Mutex<BTreeMap<(String, String), String>>,
+    /// Challenges sent and not yet answered.
+    pending: Mutex<BTreeMap<(String, String), Pending>>,
+    /// The node an in-room owner binding authored by the room key names,
+    /// from a carried row (checked against the store when read).
+    nodes: Mutex<BTreeMap<(String, String), String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -100,6 +132,58 @@ impl OpenedBindings {
         Ok(b)
     }
 
+    /// A claim heard for `room_key` in `room`: the person it names.
+    pub fn claim(&self, room: &str, room_key: &str, person: &str) {
+        lock(&self.claims).insert((room.to_owned(), room_key.to_owned()), person.to_owned());
+    }
+
+    /// The claims not yet opened here and with no challenge out:
+    /// `(room, room key, person)`.
+    #[must_use]
+    pub fn unchallenged(&self) -> Vec<(String, String, String)> {
+        let held = lock(&self.held);
+        let pending = lock(&self.pending);
+        lock(&self.claims)
+            .iter()
+            .filter(|(k, _)| !held.contains_key(*k) && !pending.contains_key(*k))
+            .map(|((r, k), p)| (r.clone(), k.clone(), p.clone()))
+            .collect()
+    }
+
+    /// Keep a challenge sent to `room_key`'s person.
+    pub fn set_pending(&self, room: &str, room_key: &str, p: Pending) {
+        lock(&self.pending).insert((room.to_owned(), room_key.to_owned()), p);
+    }
+
+    /// The challenge out to `room_key`, if any.
+    #[must_use]
+    pub fn pending(&self, room: &str, room_key: &str) -> Option<Pending> {
+        lock(&self.pending).get(&(room.to_owned(), room_key.to_owned())).cloned()
+    }
+
+    /// Drop the challenge out to `room_key` (answered, or refused).
+    pub fn drop_pending(&self, room: &str, room_key: &str) {
+        lock(&self.pending).remove(&(room.to_owned(), room_key.to_owned()));
+    }
+
+    /// A carried in-room owner binding: `room_key` names `node` in `room`.
+    pub fn note_node(&self, room: &str, room_key: &str, node: &str) {
+        lock(&self.nodes).insert((room.to_owned(), room_key.to_owned()), node.to_owned());
+    }
+
+    fn noted_node(&self, room: &str, room_key: &str) -> Option<String> {
+        lock(&self.nodes).get(&(room.to_owned(), room_key.to_owned())).cloned()
+    }
+
+    /// Every binding opened here: `(room, room key, binding)`.
+    #[must_use]
+    pub fn all(&self) -> Vec<(String, String, OpenedBinding)> {
+        lock(&self.held)
+            .iter()
+            .map(|((r, k), b)| (r.clone(), k.clone(), b.clone()))
+            .collect()
+    }
+
     /// TEST ONLY: hold a binding as if its confirmation had opened here.
     #[doc(hidden)]
     pub fn hold_for_test(&self, room: &str, room_key: &str, b: OpenedBinding) {
@@ -107,9 +191,52 @@ impl OpenedBindings {
     }
 }
 
+/// What an in-room owner binding statement says: `(author, node, room)`,
+/// when `st` is an owner binding (`delegates_to`, `delegation_purpose`
+/// `owner_binding`) placed in a community.
+#[must_use]
+pub fn in_room_binding_of(st: &[u8]) -> Option<(String, String, String)> {
+    let r = ciris_persist::ask::rows::decode_statement(st).ok()?;
+    if r.row_type != "delegates_to" {
+        return None;
+    }
+    let p = &r.payload;
+    let purpose = p.get_text("delegation_purpose").and_then(|v| v.as_text());
+    if purpose != Some("owner_binding") {
+        return None;
+    }
+    if p.get_text("cohort_scope").and_then(|v| v.as_text()) != Some("community") {
+        return None;
+    }
+    let room = p.get_text("community_id").and_then(|v| v.as_text())?.to_owned();
+    let author = r.author.clone().unwrap_or_else(|| r.iss.clone());
+    Some((author, r.sub, room))
+}
+
+/// Whether the store holds a CONCLUDED in-room owner binding of `node` in
+/// `room`, authored by `room_key`.
+pub async fn owned_in_room(engine: &Engine, room: &str, room_key: &str, node: &str) -> bool {
+    let dir = engine.federation_directory();
+    let fam = ciris_verify_core::namespace_match::family_id("ownership:{relation}:{target_kind}:{version}");
+    let Ok(ids) = ciris_persist::ask::rows::rows_about_in_family(dir.as_ref(), &fam, &node.to_owned()).await else {
+        return false;
+    };
+    for id in ids {
+        let Ok(voices) = dir.edition2_voices(&id).await else { continue };
+        let hit = voices.iter().any(|st| {
+            in_room_binding_of(st).is_some_and(|(a, n, r)| a == room_key && n == node && r == room)
+        });
+        if hit && seats::row_concluded(dir.as_ref(), &id).await.unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The node `room_key` reaches in `room`, by the chain above; `None` when any
 /// link is missing (no binding opened here, no live occurrence of the person
-/// carrying the binding key, or no live route row for it).
+/// carrying the binding key, or no concluded in-room owner binding by the
+/// room key).
 pub async fn node_of_room_key(engine: &Engine, bindings: &OpenedBindings, room: &str, room_key: &str) -> Option<String> {
     let b = bindings.get(room, room_key)?;
     let dir = engine.federation_directory();
@@ -120,17 +247,17 @@ pub async fn node_of_room_key(engine: &Engine, bindings: &OpenedBindings, room: 
             return None;
         }
     };
-    let device = devices.into_iter().find(|d| {
+    let live = devices.into_iter().any(|d| {
         d.live
             && d.room_binding_xwing_pubkey
                 .as_deref()
                 .and_then(|k| binding_key_name(k).ok())
                 .is_some_and(|n| n == b.binding_key)
-    })?;
-    let routes = dir.list_signed_transport_destinations_for(&device.key).await.ok()?;
-    routes
-        .into_iter()
-        .filter(|r| r.transport_destination.retired_at.is_none())
-        .max_by_key(|r| (r.transport_destination.epoch, r.transport_destination.asserted_at))
-        .map(|r| r.transport_destination.occurrence_key_id)
+    });
+    if !live {
+        tracing::debug!(room, "binding: no live occurrence of the person carries the binding key");
+        return None;
+    }
+    let node = bindings.noted_node(room, room_key)?;
+    owned_in_room(engine, room, room_key, &node).await.then_some(node)
 }

@@ -474,6 +474,8 @@ pub mod proxy;
 /// only bound was the disk. Bounds + cadence are HOT from `config:* retention.*`.
 /// Public so the integration test (`tests/retention_loop.rs`) can drive a single
 /// deterministic pass.
+/// 0.6 rev 10: the agent's deferral rows on persist 62's drafts.
+pub mod agent_deferral;
 /// Rooms and chat on persist v62 producers and edge 47 room keys (0.6 rev 6).
 pub mod rooms;
 /// 0.6 rev 8: a room key reaches a node only by a binding this node opened (CC 2.6.1.11).

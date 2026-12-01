@@ -82,7 +82,10 @@ use ciris_persist::federation::edition2::emit::{family_of_dimension, Draft};
 use ciris_persist::federation::edition2::names::RowId;
 use ciris_persist::prelude::{Engine, LocalSigner};
 use ciris_verify_core::cde::{self, Value};
-use ciris_verify_core::edition2::room::INVITATION_INFO;
+use ciris_verify_core::edition2::room::{
+    binding_challenge, binding_challenge_secret, binding_confirm, BindingClaim, BindingContext,
+    BindingOpening, ConfirmInput, RoomSealed, INVITATION_INFO,
+};
 use ciris_verify_core::edition2::{identity_ref, identity_ref_thumbprint, thumbprint, Digest32};
 
 /// The chat content dimension: text, reaction and small inline files ride
@@ -472,6 +475,29 @@ impl Voices {
             return Ok(None);
         };
         Ok(Some(serde_json::from_slice(&v)?))
+    }
+
+    /// The in-room owner binding statements this node's voice in `group`
+    /// wrote (the room key's statement and the node's voice), when written.
+    async fn in_room(&self, group: &str) -> Result<Option<Vec<Vec<u8>>>> {
+        let Some(v) = self
+            .kv
+            .get(format!("inroom/{group}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+        else {
+            return Ok(None);
+        };
+        let hexes: Vec<String> = serde_json::from_slice(&v)?;
+        Ok(Some(hexes.iter().map(hex::decode).collect::<Result<_, _>>()?))
+    }
+
+    async fn put_in_room(&self, group: &str, sts: &[Vec<u8>]) -> Result<()> {
+        let hexes: Vec<String> = sts.iter().map(hex::encode).collect();
+        self.kv
+            .put(format!("inroom/{group}").as_bytes(), &serde_json::to_vec(&hexes)?)
+            .await
+            .map_err(|e| anyhow!("{e}"))
     }
 
     async fn drop_invite(&self, room: &str) -> Result<()> {
@@ -1057,6 +1083,11 @@ impl RoomsHost {
                 ));
             }
             self.sign_put(&w, &f.draft, "found_room (private)").await?;
+            // The founder's room key owns this node in-room (rev 10): the
+            // row that places the room's rows on this node for the others.
+            if let Err(r) = self.ensure_in_room_binding(&voice).await {
+                self.note(format!("in-room owner binding of the founder's node not written: {r}"));
+            }
             f.group
         } else {
             let founders = [Founder {
@@ -1152,6 +1183,10 @@ impl RoomsHost {
                 seat_commitment: &commitment,
                 voice: None,
             }),
+            // A voice's FIRST room key is its own voice: `iss` is the key's
+            // own identity reference (a further key of the voice would name
+            // the voice in `RoomKeyFacts.voice`, which takes precedence).
+            issuer: None,
         })
         .map_err(|e| write_failed("key_record (room key)", e))?;
         let (row, st) = self.sign_put(&w, &d, "key_record (room key)").await?;
@@ -1686,31 +1721,19 @@ impl RoomsHost {
         let (rec_row, _) = match rec_held {
             Some(st) => (RowId::of_statement(&st).ok_or_else(|| store("device key record"))?, st),
             None => {
-                // The device key's record names the PERSON as issuer and
-                // author (`iss` = person, `sub` = the device key), signed by
-                // the device key: the shape of the kernel's device-add cases
-                // (persons.* `rec.k2`). `ask::produce::key_record` drafts only
-                // a self-issued record (or a room key's), so this is drafted
-                // with persist's own `emit::key_record_payload` + `draft_row`
-                // (asked of persist for 62.1: a `KeyRecord` naming its person).
-                use ciris_persist::federation::edition2::emit as em;
-                let payload = em::key_record_payload(
-                    &dkey,
-                    &["user"],
-                    person.iss(),
-                    now,
-                    em::key_record_end(&["user"], now, None),
-                    None,
-                )
-                .map_err(|e| write_failed("key_record (device key)", e))?;
-                let d = em::draft_row(
-                    &dw.pen.kid,
-                    person.iss(),
-                    &dw.pen.iss,
-                    "scores",
-                    em::KEY_RECORD_FAMILY,
-                    &payload,
-                )
+                // The device key's record is issued by the PERSON (`iss` =
+                // the person, `sub` = the device key), signed by the device
+                // key: the kernel's device-add cases (persons.* `rec.k2`),
+                // drafted by persist's `KeyRecord { issuer: Some(person) }`.
+                let d = pr::key_record(&KeyRecord {
+                    key: &dkey,
+                    identity_types: &["user"],
+                    asserted_at_ms: now,
+                    valid_until_ms: None,
+                    evidence: None,
+                    room: None,
+                    issuer: Some(person.iss()),
+                })
                 .map_err(|e| write_failed("key_record (device key)", e))?;
                 self.sign_put(&dw, &d, "key_record (device key, issued by the person)").await?
             }
@@ -2003,6 +2026,7 @@ impl RoomsHost {
         self.answer_for(person.iss()).await?;
         let mail = self.inbox.take();
         if mail.is_empty() {
+            self.advance_bindings(person).await;
             return Ok(());
         }
         let voices = self.voices().await?;
@@ -2060,6 +2084,19 @@ impl RoomsHost {
                     tracing::info!(room = %inv.room, "rooms: an invitation arrived");
                     voices.put_invite(&inv).await.map_err(store)?;
                 }
+                Some("rows") => {
+                    if let Some(Value::Array(sts)) = v.get_text("rows") {
+                        for st in sts.iter().filter_map(Value::as_bytes) {
+                            self.admit_carried(st, "a carried row (binding)").await;
+                            self.note_in_room_binding(st);
+                        }
+                    }
+                }
+                Some("binding") => {
+                    if let Err(e) = self.on_binding(person, &v).await {
+                        self.note(format!("binding flow not acted on: {e}"));
+                    }
+                }
                 Some("answer") => match self.on_answer(person, &v).await {
                     Ok(()) => self.note(format!(
                         "answer for {} acted on",
@@ -2070,6 +2107,7 @@ impl RoomsHost {
                 _ => {}
             }
         }
+        self.advance_bindings(person).await;
         Ok(())
     }
 
@@ -2170,8 +2208,28 @@ impl RoomsHost {
             if let Some(pr_) = self.person_record(person.iss()).await? {
                 members.push(("person_record", Value::Bytes(pr_)));
             }
-            let ob = self.owner_binding_at(person, room).await?;
-            members.push(("owner_binding", Value::Array(ob.into_iter().map(Value::Bytes).collect())));
+            if inv.private {
+                // Rev 10: the joiner's ROOM KEY owns this node in-room (the
+                // row persist places the room's rows on this node by), and
+                // the binding's first flow: the claim of the person behind it.
+                let v = voices
+                    .get(room)
+                    .await
+                    .map_err(store)?
+                    .ok_or_else(|| store("the voice just minted is not held"))?;
+                let ob = self.ensure_in_room_binding(&v).await?;
+                members.push(("owner_binding", Value::Array(ob.into_iter().map(Value::Bytes).collect())));
+                let claim = RoomSealed {
+                    claim: Some(BindingClaim { person: person.iss().to_owned(), occurrence: Vec::new() }),
+                    ..RoomSealed::default()
+                }
+                .encode()
+                .map_err(|e| write_failed("binding claim", format!("{e:?}")))?;
+                members.push(("sealed", Value::Bytes(claim)));
+            } else {
+                let ob = self.owner_binding_at(person, room).await?;
+                members.push(("owner_binding", Value::Array(ob.into_iter().map(Value::Bytes).collect())));
+            }
         } else {
             // A decline is a row (persist's `ask::produce::decline_invitation`,
             // `refs.answers` = the proposal), signed by the person the
@@ -2284,6 +2342,21 @@ impl RoomsHost {
         if let Some(Value::Array(ob)) = v.get_text("owner_binding") {
             for st in ob.iter().filter_map(Value::as_bytes) {
                 self.admit_carried(st, "the joiner's owner binding (room scope)").await;
+                self.note_in_room_binding(st);
+            }
+        }
+        if let Some(sealed) = bytes_of(v, "sealed") {
+            match RoomSealed::decode(&sealed) {
+                Ok(rs) => {
+                    if let Some(c) = rs.claim {
+                        self.bindings.claim(&room_id, &joiner, &c.person);
+                        for st in &c.occurrence {
+                            self.admit_carried(st, "the joiner's claimed occurrence").await;
+                        }
+                        self.note(format!("binding claim heard: {joiner} in {room_id} claims {}", c.person));
+                    }
+                }
+                Err(e) => self.note(format!("an answer's binding flows did not decode: {e:?}")),
             }
         }
         self.admit_carried(&bytes_of(v, "record").unwrap_or_default(), "the joiner's room-key record").await;
@@ -2369,6 +2442,318 @@ impl RoomsHost {
                     self.ensure_mint(&room, &w, &voice).await?;
                 }
             }
+            self.advance_bindings(person).await;
+        }
+        Ok(())
+    }
+
+    // ─── The room-binding handshake and the in-room owner binding (rev 10) ──
+
+    /// This node's key: its signer, its pen, and its key id (the id the
+    /// claim's owner binding names, `Engine::local_derived_key_id`).
+    async fn node_identity(&self) -> Result<(&LocalSigner, Pen, String), Refusal> {
+        let node = self
+            .engine
+            .composite_signer("rooms in-room owner binding")
+            .map_err(|e| write_failed("node signer", e))?;
+        let key = ciris_persist::federation::edition2::produce::composite_public_key(node)
+            .await
+            .map_err(|e| write_failed("node key", e))?;
+        let kid = thumbprint(&key);
+        let pen = Pen { kid, iss: identity_ref(&kid) };
+        let id = self
+            .engine
+            .local_derived_key_id()
+            .await
+            .map_err(|e| write_failed("node key id", e))?;
+        if id != pen.iss {
+            tracing::warn!(derived = %id, iss = %pen.iss, "rooms: the node's derived key id is not its identity reference");
+        }
+        Ok((node, pen, id))
+    }
+
+    /// The IN-ROOM OWNER BINDING of this node by `voice` (CC 3.1.3.2 via the
+    /// kernel): `produce::owner_binding` drafted by the room key (author =
+    /// the room key, `sub` = this node, `BindingScope::Community(room)`),
+    /// concluded by this node's own voice. Persist's `submit_owner_binding`
+    /// is asked first; it takes only a `federation`-scoped binding at this
+    /// pin, so on its refusal the node's voice is `further_voice` over the
+    /// room key's statement, signed by the node. Written once per voice; the
+    /// statements are kept sealed beside the voice and returned to be
+    /// carried. The room key's `key:record` (its voice-roster seat row, a
+    /// voice of one key) is already held: [`Self::new_voice_for`] put it.
+    async fn ensure_in_room_binding(&self, voice: &Voice) -> Result<Vec<Vec<u8>>, Refusal> {
+        let voices = self.voices().await?;
+        if let Some(sts) = voices.in_room(&voice.group).await.map_err(store)? {
+            return Ok(sts);
+        }
+        let w = voice.writer().await.map_err(store)?;
+        let (node, node_pen, node_id) = self.node_identity().await?;
+        let scopes: Vec<String> = crate::auth::ownership::OWNER_BINDING_INFRA_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let d = pr::owner_binding(
+            &w.pen,
+            &node_id,
+            &scopes,
+            &ciris_persist::ask::produce::BindingScope::Community(&voice.group),
+            now_ms(),
+        )
+        .map_err(|e| write_failed("owner_binding (in-room, by the room key)", e))?;
+        let (row, st) = self.sign_put(&w, &d, "owner_binding (in-room, by the room key)").await?;
+        let dir = self.engine.federation_directory();
+        match self.engine.submit_owner_binding(&st).await {
+            Ok(out) => self.note(format!("in-room owner binding {}: submit_owner_binding answered {out:?}", row_hex(&row))),
+            Err(e) => self.note(format!(
+                "in-room owner binding {}: submit_owner_binding refused ({e}); concluded by further_voice",
+                row_hex(&row)
+            )),
+        }
+        if !seats::row_concluded(dir.as_ref(), &row).await.unwrap_or(false) {
+            let nd = pr::further_voice(&st, &node_pen)
+                .map_err(|e| write_failed("owner_binding node voice (in-room)", e))?;
+            let sig = node
+                .sign_composite(&nd.sig_structure)
+                .await
+                .map_err(|e| write_failed("owner_binding node voice (in-room)", e))?;
+            self.put(&nd.assemble(sig), "owner_binding node voice (in-room)").await?;
+        }
+        let concluded = seats::row_concluded(dir.as_ref(), &row).await;
+        let sts = dir.edition2_voices(&row).await.map_err(store)?;
+        self.note(format!(
+            "in-room owner binding {} of node {node_id} by room key {} in {}: {} statement(s), row_concluded {concluded:?}",
+            row_hex(&row),
+            w.iss(),
+            voice.group,
+            sts.len()
+        ));
+        voices.put_in_room(&voice.group, &sts).await.map_err(store)?;
+        self.bindings.note_node(&voice.group, w.iss(), &node_id);
+        Ok(sts)
+    }
+
+    /// Note a carried in-room owner binding: its room key names its node.
+    fn note_in_room_binding(&self, st: &[u8]) {
+        if let Some((author, node, room)) = crate::room_binding::in_room_binding_of(st) {
+            self.bindings.note_node(&room, &author, &node);
+        }
+    }
+
+    /// The rows the other side needs to read this voice's bindings: the
+    /// in-room owner binding, the room key's record, the person's record and
+    /// the person's device rows on this node.
+    async fn binding_rows(&self, person: &Writer, voice: &Voice) -> Result<Vec<Vec<u8>>, Refusal> {
+        let mut out = self.ensure_in_room_binding(voice).await?;
+        out.push(hex::decode(&voice.record_statement).map_err(store)?);
+        out.extend(self.device_rows(person).await?);
+        Ok(out)
+    }
+
+    /// Send `rows` to a room key, as few `t: "rows"` envelopes as fit.
+    async fn send_rows(&self, room: &str, rcpt: [u8; 32], kem: &[u8], rows: &[Vec<u8>]) -> Result<(), Refusal> {
+        const BUDGET: usize = 40 * 1024;
+        let mut batch: Vec<Value> = Vec::new();
+        let mut size = 0;
+        let flush = |batch: Vec<Value>| map(vec![("t", t("rows")), ("room", t(room)), ("rows", Value::Array(batch))]);
+        for st in rows {
+            if size + st.len() > BUDGET && !batch.is_empty() {
+                self.send_envelope(rcpt, kem, &cde::encode(&flush(std::mem::take(&mut batch)))).await?;
+                size = 0;
+            }
+            size += st.len();
+            batch.push(Value::Bytes(st.clone()));
+        }
+        if !batch.is_empty() {
+            self.send_envelope(rcpt, kem, &cde::encode(&flush(batch))).await?;
+        }
+        Ok(())
+    }
+
+    /// Send binding flows (`RoomSealed`) from this node's voice to a room key.
+    async fn send_flows(&self, room: &str, from: &str, to: &str, sealed: &RoomSealed) -> Result<String, Refusal> {
+        let rcpt = identity_ref_thumbprint(to).ok_or_else(|| store("a room key that is no identity reference"))?;
+        let kem = self
+            .kem_of(to)
+            .await?
+            .ok_or_else(|| Refusal::new(409, "binding.room_key_record_not_held", to.to_owned()))?;
+        let enc = sealed.encode().map_err(|e| write_failed("binding flows", format!("{e:?}")))?;
+        let m = map(vec![("t", t("binding")), ("room", t(room)), ("from", t(from)), ("sealed", Value::Bytes(enc))]);
+        self.send_envelope(rcpt, &kem, &cde::encode(&m)).await
+    }
+
+    /// The seat commitment on a room key's held record.
+    async fn seat_commitment_of(&self, key: &str) -> Result<Option<Digest32>, Refusal> {
+        let dir = self.engine.federation_directory();
+        let held = dir.edition2_statements_about("key:record", key).await.map_err(store)?;
+        Ok(held.iter().find_map(|st| {
+            let r = rows::decode_statement(st).ok()?;
+            digest_of_ref(r.payload.get_text("seat_commitment")?)
+        }))
+    }
+
+    /// The second flow for every claim heard and not yet challenged: the
+    /// challenge to the claimed person's binding key (the
+    /// `room_binding_xwing_pubkey` of a live device occurrence of theirs),
+    /// with this voice's own claim, after this voice's rows. A claim whose
+    /// person has no live device held here waits for the next pass.
+    async fn advance_bindings(&self, person: &Writer) {
+        for (room, key, claimed) in self.bindings.unchallenged() {
+            let voice = match self.voices().await {
+                Ok(vs) => match vs.get(&room).await {
+                    Ok(Some(v)) if v.person == person.iss() => v,
+                    _ => continue,
+                },
+                Err(_) => continue,
+            };
+            let dir = self.engine.federation_directory();
+            let devices = seats::devices_of(dir.as_ref(), &claimed, false).await;
+            let Some(bk) = devices
+                .as_ref()
+                .ok()
+                .and_then(|ds| ds.iter().find(|d| d.live).and_then(|d| d.room_binding_xwing_pubkey.clone()))
+            else {
+                self.note(format!(
+                    "binding: no live device of {claimed} carries a binding key here yet ({:?}); challenge to {key} waits",
+                    devices.map(|d| d.len())
+                ));
+                continue;
+            };
+            let (ct, ss) = match binding_challenge(&bk) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.note(format!("binding: challenge to {key} not made: {e:?}"));
+                    continue;
+                }
+            };
+            let Ok(w) = voice.writer().await else { continue };
+            self.bindings.set_pending(
+                &room,
+                &key,
+                crate::room_binding::Pending { challenge: ct.clone(), secret: ss, person: claimed.clone(), binding_key: bk },
+            );
+            let rcpt = identity_ref_thumbprint(&key);
+            let kem = self.kem_of(&key).await.ok().flatten();
+            let (Some(rcpt), Some(kem)) = (rcpt, kem) else {
+                self.note(format!("binding: no record held for {key}; challenge waits"));
+                self.bindings.drop_pending(&room, &key);
+                continue;
+            };
+            match self.binding_rows(person, &voice).await {
+                Ok(rows_) => {
+                    if let Err(e) = self.send_rows(&room, rcpt, &kem, &rows_).await {
+                        self.note(format!("binding: rows to {key} not sent: {e}"));
+                    }
+                }
+                Err(e) => self.note(format!("binding: rows for {key} not read: {e}")),
+            }
+            let flows = RoomSealed {
+                claim: Some(BindingClaim { person: person.iss().to_owned(), occurrence: Vec::new() }),
+                challenge: Some(ct),
+                ..RoomSealed::default()
+            };
+            match self.send_flows(&room, w.iss(), &key, &flows).await {
+                Ok(id) => self.note(format!("binding: claim + challenge sent to {key} in {room} (envelope {id})")),
+                Err(e) => {
+                    self.note(format!("binding: challenge to {key} not sent: {e}"));
+                    self.bindings.drop_pending(&room, &key);
+                }
+            }
+        }
+    }
+
+    /// A `t: "binding"` envelope to one of this node's voices: a claim is
+    /// noted (answered by [`Self::advance_bindings`]), a challenge is
+    /// answered with a confirmation, a confirmation is opened against the
+    /// challenge this node made ([`crate::room_binding::OpenedBindings::open_confirmation`]).
+    async fn on_binding(&self, person: &Writer, v: &Value) -> Result<(), Refusal> {
+        let room = text_of(v, "room").unwrap_or_default();
+        let from = text_of(v, "from").unwrap_or_default();
+        let sealed = bytes_of(v, "sealed").unwrap_or_default();
+        let flows = RoomSealed::decode(&sealed)
+            .map_err(|e| Refusal::new(400, "binding.flows_malformed", format!("{e:?}")))?;
+        let voices = self.voices().await?;
+        let voice = voices
+            .get(&room)
+            .await
+            .map_err(store)?
+            .filter(|x| x.person == person.iss())
+            .ok_or_else(|| not_a_member(&room))?;
+        let w = voice.writer().await.map_err(store)?;
+        let from_kid = identity_ref_thumbprint(&from).ok_or_else(|| store("from is no identity reference"))?;
+        if let Some(c) = &flows.claim {
+            for st in &c.occurrence {
+                self.admit_carried(st, "a claimed occurrence").await;
+            }
+            self.bindings.claim(&room, &from, &c.person);
+            self.note(format!("binding claim heard: {from} in {room} claims {}", c.person));
+        }
+        let mut reply = RoomSealed::default();
+        if let Some(ct) = &flows.challenge {
+            let bsk = voices.binding(person.iss()).await.map_err(store)?;
+            let bpub = bsk.public_key().as_bytes().to_vec();
+            let ss = binding_challenge_secret(&bsk, ct)
+                .map_err(|e| Refusal::new(400, "binding.challenge_malformed", format!("{e:?}")))?;
+            let mine = self
+                .seat_commitment_of(w.iss())
+                .await?
+                .ok_or_else(|| store("this voice's record carries no seat commitment"))?;
+            let kem = self
+                .kem_of(&from)
+                .await?
+                .ok_or_else(|| Refusal::new(409, "binding.room_key_record_not_held", from.clone()))?;
+            let ctx = BindingContext {
+                room: &room,
+                room_key: w.pen.kid,
+                addressee_key: from_kid,
+                seat_commitment: mine,
+                binding_key: &bpub,
+            };
+            let nonce = h32(&voice.nonce).map_err(store)?;
+            let conf = binding_confirm(&ConfirmInput {
+                context: &ctx,
+                challenge: ct,
+                challenge_secret: &ss,
+                addressee_kem_key: &kem,
+                opening: &BindingOpening { person: person.iss().to_owned(), nonce },
+            })
+            .map_err(|e| write_failed("binding confirmation", format!("{e:?}")))?;
+            reply.confirmation = Some(conf);
+        }
+        if let Some(conf) = &flows.confirmation {
+            let p = self
+                .bindings
+                .pending(&room, &from)
+                .ok_or_else(|| Refusal::new(409, "binding.no_challenge_out", from.clone()))?;
+            let theirs = self
+                .seat_commitment_of(&from)
+                .await?
+                .ok_or_else(|| Refusal::new(409, "binding.room_key_record_not_held", from.clone()))?;
+            let ctx = BindingContext {
+                room: &room,
+                room_key: from_kid,
+                addressee_key: w.pen.kid,
+                seat_commitment: theirs,
+                binding_key: &p.binding_key,
+            };
+            let xw = voice.xwing().map_err(store)?;
+            let opened = self.bindings.open_confirmation(&from, &ctx, conf, &p.challenge, &p.secret, &xw, &p.person);
+            self.bindings.drop_pending(&room, &from);
+            match opened {
+                Ok(b) => self.note(format!("binding opened: {from} in {room} is {}", b.person)),
+                Err(e) => self.note(format!("binding: the confirmation from {from} did not open: {e:?}")),
+            }
+        }
+        if reply.confirmation.is_some() {
+            // The rows the challenger needs to read this voice: sent before
+            // the confirmation (the in-room owner binding, the record, the
+            // person's device rows).
+            if let (Some(rcpt), Some(kem)) = (identity_ref_thumbprint(&from), self.kem_of(&from).await?) {
+                let rows_ = self.binding_rows(person, &voice).await?;
+                self.send_rows(&room, rcpt, &kem, &rows_).await?;
+            }
+            let id = self.send_flows(&room, w.iss(), &from, &reply).await?;
+            self.note(format!("binding: confirmation sent to {from} in {room} (envelope {id})"));
         }
         Ok(())
     }
