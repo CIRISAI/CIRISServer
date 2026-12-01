@@ -1677,6 +1677,8 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 // The desktop app stops the node before it wipes the home
                 // (loopback, direct, never on a server; `local_shutdown`).
                 let r = r.merge(crate::local_shutdown::router());
+                // 0.6 rev 16: no route panics (`crate::panic_refusal`).
+                let r = r.layer(axum::middleware::from_fn(crate::panic_refusal::layer));
                 crate::compose_status::mark("router_built");
                 r
             };
@@ -1731,20 +1733,13 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     //    #548) no longer waits behind work that was never on its path. The edge
     //    runtime itself, its slices, the transport binding and peer priming are
     //    unchanged and still precede the bind; only the run loops move.
-    {
-        let seed_dir = crate::user_seed_dir(&cfg);
-        let alias = crate::active_user_alias(&seed_dir, &format!("{}-user", cfg.keystore_alias));
-        let roster_key = resolve_user_signer(&engine, FedIdUse::OwnerSession, &alias, seed_dir)
-            .await
-            .ok()
-            .flatten()
-            .map(|s| s.key_id().to_owned());
-        crate::device_release::spawn_release_watch(
-            Arc::clone(&engine),
-            cfg.home.clone(),
-            roster_key,
-        );
-    }
+    // 0.6 rev 16: the released-device watch (`device_release`) is not started.
+    // It read the 0.5 owner binding (`admission::owner_of`, Unsupported in
+    // persist 62, CIRISPersist#329 every minute) and 0.5 `delegates_to`
+    // attestations (`attestations_to_all`); on persist 62 no release it could
+    // see is ever written. A 62 release watch (over `ask::seats`) is not built:
+    // a released 0.6 device does not wipe itself yet. `wipe_if_released` at
+    // boot stays (it reads a marker file, no substrate).
     {
         let engine = Arc::clone(&engine);
         let node = this_node.clone();
@@ -1891,24 +1886,10 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 // guarded per member (`mls_guard`: the package is poisoned and
                 // skipped, so it can't panic every tick); this outer catch is
                 // the backstop for anything else in the tick.
-                // THE SELF-ROSTER SWEEP (CIRISServer#794, CC 3.3.6.3): a held
-                // roster change lands by the lone path only when SOMETHING asks
-                // after its window closes — persist executes on an answer's
-                // arrival, never on the clock. Every node holding a self decides
-                // it, so every node sweeps; one indexed read when nothing is open.
-                // Here rather than a loop of its own: the self plane's tick, and
-                // `loop_cadence::LOOPS` is full at the shortest cadence.
-                match engine_for_roster.execute_self_roster_due().await {
-                    Ok(0) => {}
-                    Ok(n) => tracing::info!(
-                        landed = n,
-                        "self roster: held change(s) LANDED (CC 3.3.6.3 two-path)"
-                    ),
-                    Err(e) => tracing::warn!(
-                        error = %format!("{e:#}"),
-                        "self roster: the sweep could not run — held changes wait for the next tick"
-                    ),
-                }
+                // 0.6 rev 16: the self-roster sweep (`execute_self_roster_due`) is
+                // gone: persist 62 retired it (Unsupported, CIRISPersist#329 every
+                // tick); a held roster change concludes on its answers
+                // (`ask::seats::pending_of` reads them).
                 // Contacts' grants widened to the current families (0.5.246:
                 // room moderation). Once per process, after the owner exists.
                 if !contacts_widened {

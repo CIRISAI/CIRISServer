@@ -22,6 +22,20 @@ usage: ciris-server [--home <path>] [--key-id <name>] [--listen <host:port>]
 With no verb the node serves: --home is the data root, --key-id the federation
 key label (default: the key the home already holds).";
 
+/// What `ciris-server claim --help` prints.
+pub const CLAIM_USAGE: &str = "\
+usage: ciris-server claim --node-code <CIRIS-V1-...> --claim-pin <pin> --target-url <http://host:port>
+                          [--home <owner home>] [--key-id <name>]
+                          [--backend software|platform-sealed|pkcs11] [--piv-slot 9c] [--pkcs11-module <path>]
+                          [--cohort-scope self] [--owner-username <name>] [--owner-password <password>]
+
+Claims a node for the owner identity this home holds (`ciris-server identity
+create --home <owner home> --backend software` mints one; its seed never goes
+on a command line). --node-code and the target's read-API URL come from the
+node's GET /v1/setup/status; the PIN is in the file it names (claim_pin_file,
+0600 in the node's home). The owner binding is drafted and signed here and
+posted to the target's POST /v1/setup/root.";
+
 /// `--help` / `-h` as the only argument.
 #[must_use]
 pub fn is_help_request(args: &[String]) -> bool {
@@ -447,7 +461,11 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--target-url" => target_url = Some(need(&mut args, "--target-url")?),
             "--owner-password" => owner_password = Some(need(&mut args, "--owner-password")?),
             "--owner-username" => owner_username = Some(need(&mut args, "--owner-username")?),
-            other => return Err(anyhow::anyhow!("unknown claim arg: {other}")),
+            "--help" | "-h" => {
+                println!("{CLAIM_USAGE}");
+                return Ok(());
+            }
+            other => return Err(anyhow::anyhow!("unknown claim arg: {other} (see `ciris-server claim --help`)")),
         }
     }
 

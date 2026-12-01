@@ -324,8 +324,15 @@ impl fmt::Display for WireVersion {
 /// build-time half of that gate is `tests/wire_vocabulary_gate.rs` (edge's exported
 /// hash vs the ratified constant); this is the RUNTIME half — the value we publish
 /// to peers and compare a peer's announcement against in [`negotiate`].
+///
+/// 0.6 rev 16: edge 47 exports no `WIRE_VOCABULARY_HASH` (its Tier-1 message
+/// set is gone with the 0.5 wire), so this is persist 62's pinned constant,
+/// `ciris_persist::wire_vocabulary::WIRE_VOCABULARY_HASH` (persist's doc: the
+/// SHA-256 of `WIRE_VOCABULARY.md` v1.0.1, `c6bd6aa4…`). It is NOT the v1.0.3
+/// value `tests/wire_vocabulary_gate.rs` pins for edge 45; no 0.6 substrate
+/// exports a v1.0.3 hash.
 pub fn wire_vocabulary_sha256() -> String {
-    todo!("0.6 rev1: wire_vocabulary_sha256 used a substrate API that is gone ([E0277] the trait bound (): AsRef<[u8]> is not satisfied: the trait AsRef<[u8]> is not implemented for ())")
+    hex::encode(ciris_persist::wire_vocabulary::WIRE_VOCABULARY_HASH)
 }
 
 // ─── CC 2.6.4 — the persist-owned CEG contract-hash fingerprint (SRV-2) ──────
@@ -490,6 +497,10 @@ pub struct DeclaredConformance {
     /// apart from `capabilities` (authority conferred by a root). The client's
     /// Call action waits for `chat:call` here (CSD-134, CIRISServer#859).
     pub features: Vec<String>,
+    /// 0.6 rev 16: the row edition this node reads and writes — 2 (CC 2.6.1,
+    /// `ciris_verify_core::edition2::EDITION`). A client tells a persist 62
+    /// node from a 0.5 one by this member (0.5 served none).
+    pub edition: u64,
 }
 
 /// The conferred capability set, computed ONCE at boot.
@@ -645,6 +656,7 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
             crate::call_routes::FEATURE.to_owned(),
             crate::call_routes::FEATURE_RING.to_owned(),
         ],
+        edition: ciris_verify_core::edition2::EDITION,
     };
     match crate::graph_config::get_config(engine, KEY_CONFORMANCE_PROFILES).await {
         Ok(None) => base(build.clone(), false),
@@ -1009,6 +1021,7 @@ mod tests {
             declared_by_config: true,
             capabilities: None,
             features: Vec::new(),
+            edition: ciris_verify_core::edition2::EDITION,
         }
     }
 

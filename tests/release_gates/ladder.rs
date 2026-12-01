@@ -126,30 +126,25 @@ pub const TRACE_FLOW_REPLICATION: Invariant = Invariant {
 
 pub const KEX: Invariant = Invariant {
     id: "kex",
-    preserves: "Federation session key exchange is hybrid and fails CLOSED — a tampered or \
-                dropped ML-KEM ciphertext yields no session, and hybrid-required refuses a \
-                classical-only peer. Occurrence KEX seals the same way.",
+    // 0.6 rev 16: `tests/federation_session_kex.rs` was deleted with edge's
+    // federation_session; `tests/occurrence_kex_e2e.rs` is a 0.5 test over the
+    // same deleted plane (`ciris_edge::transport::federation_session`,
+    // `ciris_edge::replication`) and does not build on edge 47, so it is no
+    // longer a proof. Edge 47's link key is X-Wing.
+    preserves: "The node's key exchange is hybrid (X-Wing: ML-KEM-768 + X25519) and fails \
+                CLOSED — the transit key its route row publishes is the 1216-byte X-Wing key \
+                it holds, an encapsulation to it agrees, and a change to either half of the \
+                ciphertext or of the key reaches no shared secret. The person's device \
+                occurrence carries its 1216-byte room_binding_xwing_pubkey.",
     unsafe_to_ship: "A KEX that fails OPEN downgrades every federation session to classical \
                      silently, and the failure is invisible from both ends because the session \
                      still establishes. Post-quantum custody is one of the two reasons the \
                      substrate is pinned as hard as it is; a cut that loses the fail-closed arms \
                      keeps the ceremony and loses the property.",
-    proofs: &[
-        Proof {
-            file: "tests/federation_session_kex.rs",
-            tests: &[
-                "hybrid_handshake_derives_identical_session_key",
-                "tampered_mlkem_ciphertext_fails_closed",
-                "dropped_mlkem_ciphertext_fails_closed",
-                "hybrid_required_rejects_classical_only_peer",
-                "hybrid_path_always_carries_mlkem_ciphertext",
-            ],
-        },
-        Proof {
-            file: "tests/occurrence_kex_e2e.rs",
-            tests: &["signed_occurrence_custody_replication_and_seal"],
-        },
-    ],
+    proofs: &[Proof {
+        file: "tests/kex_hybrid_v62.rs",
+        tests: &["the_nodes_kex_is_hybrid_and_fails_closed_and_the_device_carries_its_binding_key"],
+    }],
 };
 
 pub const BOTH_CONSENTS: Invariant = Invariant {
@@ -226,37 +221,24 @@ pub const TRUST_ROOT: Invariant = Invariant {
 
 pub const SIGNED_ROW_INTEGRITY: Invariant = Invariant {
     id: "signed-row-integrity",
-    preserves: "A signed row's envelope-covered columns are never rewritten unsigned, a \
-                revocation bound is enforced at every read that resolves whether a key's word \
-                stands, and two claims at one instant from one key are recorded as equivocation \
-                — including the node's own key.",
+    // 0.6 rev 16: the 0.5 proofs (`tests/revoked_after_enforcement.rs`,
+    // `tests/equivocation.rs`) were deleted with the 0.5 key and attestation
+    // planes; persist 62 owns revocation bounds and equivocation now. What this
+    // rung proves on 62 is what the server itself signs.
+    preserves: "Every row the server signs and puts (the claim's key records and owner \
+                binding, room rows, file rows, the agent's deferral rows) reads Valid under \
+                the edition-2 reader persist's statement door runs, under the key the held \
+                key:record of its signer carries; a copy with its payload or its signature \
+                changed reads Invalid and persist's door refuses it.",
     unsafe_to_ship: "#541 is the carrier defect this class produced: an unsigned liveness refresh \
                      rewrote four envelope-covered columns while preserving the signature, so \
                      every peer refused the row and the whole trace plane went dark. Corrupt BY \
-                     CONSTRUCTION, and green on the producer. Losing the revocation-bound or \
-                     equivocation arms means a withdrawn key's statements keep standing and a \
-                     peer can say two contradictory things without either being recorded.",
-    proofs: &[
-        Proof {
-            file: "tests/revoked_after_enforcement.rs",
-            tests: &[
-                "compose_refuses_a_post_bound_score_and_keeps_the_pre_bound_one",
-                "an_unbounded_revocation_refuses_every_score_including_the_oldest",
-                "the_detector_drops_post_bound_rows_and_keeps_pre_bound_evidence",
-                "ownership_survives_a_pre_bound_binding_and_fails_closed_on_a_post_bound_one",
-                "config_reads_absent_after_the_bound_and_resolves_before_it",
-            ],
-        },
-        Proof {
-            file: "tests/equivocation.rs",
-            tests: &[
-                "a_peers_two_claims_at_one_instant_are_detected_and_recorded",
-                "the_nodes_own_key_is_not_exempt",
-                "an_unpublished_local_draft_is_not_evidence",
-                "a_duplicated_statement_records_nothing",
-            ],
-        },
-    ],
+                     CONSTRUCTION, and green on the producer. A server path that signs a row the \
+                     reader refuses, or a door that admits a tampered one, is that defect again.",
+    proofs: &[Proof {
+        file: "tests/signed_row_integrity_v62.rs",
+        tests: &["every_row_the_server_signs_verifies_and_a_tampered_copy_is_refused"],
+    }],
 };
 
 pub const REPLICATION_BY_CONSENT: Invariant = Invariant {
@@ -324,14 +306,11 @@ pub const IDENTITY_DERIVED: Invariant = Invariant {
                 "federation_peers_does_not_render_an_unresolvable_self_as_zero_peers",
             ],
         },
+        // 0.6 rev 16: `tests/federation_key_id.rs` was deleted with the 0.5
+        // key plane; on persist 62 a key id is the RFC 9679 thumbprint.
         Proof {
-            file: "tests/federation_key_id.rs",
-            tests: &[
-                "the_incident_id_cannot_become_a_federation_key_id",
-                "every_derive_key_id_output_parses",
-                "a_non_ed25519_key_cannot_mint_a_federation_id",
-                "the_seal_stamps_the_derived_id_and_not_the_keystore_alias",
-            ],
+            file: "tests/identity_is_derived_v62.rs",
+            tests: &["a_key_id_is_derived_from_its_key_and_a_claimed_one_is_refused"],
         },
     ],
 };
@@ -431,6 +410,12 @@ pub const ERASURE_NOISE_FLOOR: Invariant = Invariant {
 /// closed without someone noticing that the declaration is now false.
 ///
 /// `(rung id, file::test, why it does not run)`
+/// 0.6 rev 16: why the erasure rung and its declared gap stay red. persist 62
+/// answers erasure `Unsupported` (the server's `erasure_not_in_62`), so there is
+/// nothing to measure; the rung is not faked or ignored.
+pub const ERASURE_PENDING: &str = " — erasure returns in persist 62.x; proof follows \
+     (persist 62 answers erasure Unsupported: the server's `erasure_not_in_62`)";
+
 pub const UNPROVEN: &[(&str, &str, &str, &str)] = &[(
     ERASURE_NOISE_FLOOR.id,
     "tests/noise_floor.rs",
@@ -933,7 +918,8 @@ fn gate0_the_unproven_gaps_are_still_gaps() {
         let Ok(src) = std::fs::read_to_string(repo().join(file)) else {
             stale.push(format!(
                 "  [{rung}] {file} is GONE — the declared gap describes a file that no longer \
-                 exists, so nobody can tell whether the gap closed or the coverage was deleted"
+                 exists, so nobody can tell whether the gap closed or the coverage was deleted{}",
+                if *rung == ERASURE_NOISE_FLOOR.id { ERASURE_PENDING } else { "" }
             ));
             continue;
         };

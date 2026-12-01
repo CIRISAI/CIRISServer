@@ -109,6 +109,8 @@ pub mod backoff;
 pub mod claim_remote;
 /// The command line the binary and the wheel's `main` share.
 pub mod cli_entry;
+/// The read API's backstop: a panicking route answers a flat refusal.
+pub mod panic_refusal;
 /// **The commons surface** (CIRISServer#367) — the owner-gated read and the
 /// three write doors onto persist's
 /// [`reverse_quorum`](ciris_persist::federation::reverse_quorum) plane:

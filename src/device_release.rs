@@ -273,45 +273,10 @@ pub fn wipe_if_released(cfg: &ServerConfig) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// How often a running node asks whether it has been released.
-const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// **Watch for this node's release** for the life of the process: on the
-/// first tick that finds it released, mark the home and stop the node.
-pub fn spawn_release_watch(
-    engine: Arc<Engine>,
-    home: std::path::PathBuf,
-    roster_key: Option<String>,
-) {
-    crate::workload::spawn_loop("device_release", async move {
-        let mut cadence = crate::loop_cadence::Cadence::new("device_release", WATCH_EVERY);
-        loop {
-            cadence.tick().await;
-            match released_by(&engine, roster_key.as_deref()).await {
-                Ok(Some(released)) => {
-                    match mark_released(&home, &released) {
-                        Ok(()) => tracing::warn!(
-                            owner = %released.owner_key_id,
-                            occurrences = ?released.occurrences,
-                            "this node was RELEASED by its owner's roster (the eviction \
-                             landed) — stopping; it wipes itself and starts over unclaimed at \
-                             the next boot"
-                        ),
-                        Err(e) => {
-                            tracing::error!(error = %format!("{e:#}"), "release marker not written; \
-                                will retry");
-                            continue;
-                        }
-                    }
-                    crate::node_control::request_shutdown_from("released by its owner's roster");
-                    return;
-                }
-                Ok(None) => {}
-                Err(e) => tracing::debug!(error = %format!("{e:#}"), "release watch: read failed"),
-            }
-        }
-    });
-}
+// 0.6 rev 16: `spawn_release_watch` (the "device_release" loop) is removed:
+// on persist 62 `owner_of` is Unsupported and no 0.5 release row is written,
+// so the watch could never fire (see compose.rs). `released_by_keys` stays for
+// its tests; `wipe_if_released` / `mark_released` stay for the marker file.
 
 #[cfg(test)]
 mod tests {

@@ -109,7 +109,9 @@ fn no_two_loops_share_a_cadence_name() {
     assert!(
         // 0.6 rev 6 deleted the pair-room driver (a private room's join is
         // an envelope answered in the request path), leaving five loops.
-        seen.len() >= 5,
+        // 0.6 rev 16 removed `device_release` (no 0.5 release row on persist
+        // 62), leaving four.
+        seen.len() >= 4,
         "expected the node's periodic loops to declare cadence names; found {:?}",
         seen.keys().collect::<Vec<_>>()
     );

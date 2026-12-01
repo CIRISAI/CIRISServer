@@ -603,6 +603,9 @@ const CONFIG_READ_LIMIT: i64 = 512;
 /// to stop doing the substrate's job in application code.
 /// ONE scan of the config plane into a [`ConfigSnapshot`]. Callers go through
 /// [`snapshot`], which caches the result; this is the cost the cache amortises.
+/// 0.6 rev 16: see [`live_config_rows`].
+const CONFIG_PLANE_ON_62_IS_EMPTY: bool = true;
+
 async fn live_config_rows(engine: &Arc<Engine>) -> Result<ConfigSnapshot> {
     use crate::gone::persist::ceg::list::federation::AttestationFilter;
 
@@ -611,6 +614,23 @@ async fn live_config_rows(engine: &Arc<Engine>) -> Result<ConfigSnapshot> {
 
     let node_key_id = self_key_id(engine).await?;
     let node_key_id = node_key_id.as_str();
+
+    // 0.6 rev 16: the config plane is empty on persist 62. Its rows were 0.5
+    // `scores`/`supersedes` attestations read through `build_caller_admission`
+    // + `list_attestations`; persist 62 answers that admission Unsupported
+    // (CIRISPersist#329, logged every tick by the reconcile loop and the
+    // conformance declaration), and 0.6 has no `config:*` writer (`config set`
+    // is not ported). So the snapshot is empty and every knob resolves to its
+    // baked default, without the warning. The code below stays for the port.
+    if CONFIG_PLANE_ON_62_IS_EMPTY {
+        return Ok(ConfigSnapshot {
+            node_key_id: node_key_id.to_owned(),
+            rows: Vec::new(),
+            heads: std::collections::HashMap::new(),
+            loaded_at: std::time::Instant::now(),
+            scan,
+        });
+    }
 
     // `AttestationFilter` is #[non_exhaustive] — persist owns its shape and may
     // add predicates. Build-then-set so a new field arrives as a default we did

@@ -639,9 +639,17 @@ async fn person_nodes(State(st): State<PeersState>, Path(fed_id): Path<String>) 
         Ok(nodes) => {
             (StatusCode::OK, Json(serde_json::json!({ "nodes": nodes }))).into_response()
         }
-        Err(e) => err(
+        // 0.6 rev 16: persist 62 has no `nodes_owned_by` (Unsupported,
+        // CIRISPersist#329); answered by a flat token, never a bare 503.
+        Err(e) if format!("{e}").contains("has no DirectoryOp") => crate::auth::refusal::refuse(
+            StatusCode::NOT_IMPLEMENTED,
+            "federation.people_nodes_not_in_62",
+            format!("announced nodes: persist 62 has no owner-to-nodes read yet: {e}"),
+        ),
+        Err(e) => crate::auth::refusal::refuse(
             StatusCode::SERVICE_UNAVAILABLE,
-            &format!("announced nodes: {e}"),
+            "federation.people_nodes_unavailable",
+            format!("announced nodes: {e}"),
         ),
     }
 }

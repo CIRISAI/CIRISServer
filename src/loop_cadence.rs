@@ -78,7 +78,7 @@ use tokio::time::{sleep_until, Instant};
 ///
 /// Adding a loop here moves the others' slots. That is intended: the invariant
 /// is even spread, not a fixed offset for any one loop.
-pub const LOOPS: [&str; 5] = [
+pub const LOOPS: [&str; 4] = [
     "config_reconcile",
     // 0.6 rev 12: `replication_reconcile`, `scorer`, `retention`,
     // `federation_delivery`, `mesh_config_effect`, `trace_plane_watch`,
@@ -93,9 +93,8 @@ pub const LOOPS: [&str; 5] = [
     // (`crate::session_claims`). Its own slot so the renewal's handler reads
     // never land on the self room's tick, whose Add/Remove it gates.
     "session_claims",
-    // The released-device watch (`crate::device_release`, steward 2026-10-29):
-    // a minute's read of the node's own occurrences, on its own slot.
-    "device_release",
+    // 0.6 rev 16: `device_release` is gone (persist 62 has no 0.5 release row
+    // to watch; compose.rs).
     // Being found follows the live canonical roster (`peer::consent_to_be_found`).
     "announce_consent",
 ];

@@ -2009,6 +2009,29 @@ struct CallbackQuery {
     state: String,
 }
 
+/// 0.6 rev 16: the three-segment shape (`/{agent_id}/{provider}/…`) routed to
+/// handlers that extract ONE path segment, so every request on it answered
+/// axum's 500 "Wrong number of path arguments" (found by
+/// `tests/every_route_answers.rs`). The agent id is dropped, as nginx drops it.
+async fn oauth_login_with_agent(
+    st: State<OAuthState>,
+    Path((_agent_id, provider)): Path<(String, String)>,
+    headers: HeaderMap,
+    q: Query<LoginQuery>,
+) -> Response {
+    oauth_login(st, Path(provider), headers, q).await
+}
+
+/// See [`oauth_login_with_agent`].
+async fn oauth_callback_with_agent(
+    st: State<OAuthState>,
+    Path((_agent_id, provider)): Path<(String, String)>,
+    headers: HeaderMap,
+    q: Query<CallbackQuery>,
+) -> Response {
+    oauth_callback(st, Path(provider), headers, q).await
+}
+
 async fn oauth_callback(
     State(st): State<OAuthState>,
     Path(provider): Path<String>,
@@ -3138,11 +3161,11 @@ pub fn router_with_client(
         // URI should be made to match them would re-break every hosted login.
         .route(
             "/v1/auth/oauth/{agent_id}/{provider}/login",
-            axum::routing::get(oauth_login),
+            axum::routing::get(oauth_login_with_agent),
         )
         .route(
             "/v1/auth/oauth/{agent_id}/{provider}/callback",
-            axum::routing::get(oauth_callback),
+            axum::routing::get(oauth_callback_with_agent),
         )
         .route("/v1/auth/native/google", axum::routing::post(native_google))
         .route("/v1/auth/native/apple", axum::routing::post(native_apple))
