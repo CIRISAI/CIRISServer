@@ -13,6 +13,9 @@ submodule ``ciris_server._native`` (``[tool.maturin] module-name``). This
 * the server's functions: ``init_tracing``, ``verify_ffi_path``, ``sign``, ``verify``, ``verify_hybrid``,
   ``public_keys``, ``node_owner``, ``canonical_servers``, ``rows_about``,
   ``audit_canonicalize_for_signing``;
+* (rev 16) the agent's remaining day-one names: ``resolve_bearer``,
+  ``egress_scrub``, ``consent_disclosure``; and ``main`` (the node's command
+  line, what the ``ciris-server`` scripts and ``python -m ciris_server`` run);
 * the mesh verbs (``signer_key_id``, ``crate_version`` work;
   ``knows_peer``, ``resolve_peer_kex_pubkeys``, ``list_peers``,
   ``metrics_snapshot``, ``close`` raise ``NotImplementedError`` until edge 47's
@@ -107,5 +110,9 @@ __all__ = [
     "engine_teardown_wait",
     "engine_teardowns_in_flight",
     "set_caller_scope",
+    "resolve_bearer",
+    "egress_scrub",
+    "consent_disclosure",
+    "main",
     "__version__",
 ]

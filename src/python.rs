@@ -707,6 +707,179 @@ fn py_init_tracing(
     Ok(d.unbind())
 }
 
+// ── rev 16: the agent's remaining day-one names ─────────────────────────────
+
+/// The flat refusal tokens `resolve_bearer` raises as `PermissionError("<token>: ...")`.
+pub const BEARER_NOT_A_SESSION: &str = "bearer_not_a_session";
+/// A `sess:` / `dgrant:` bearer this process does not hold live.
+pub const BEARER_UNKNOWN_OR_EXPIRED: &str = "bearer_unknown_or_expired";
+
+/// `resolve_bearer(token) -> dict` — who a node-issued bearer on the agent's
+/// API is (the agent's `dependencies/auth.py`, `resolve_substrate_session`).
+///
+/// The verification is the node's own (`auth::session::resolve_bearer`: the
+/// session MAC under this process's secret, not ended by logout, its WA row
+/// live; a `dgrant:` delegated grant re-checked on the graph). The owner
+/// reading is 0.6's: `drive_auth::owner_session` (not delegated, the owner's
+/// role, and the node's owner binding, `auth::gate::require_owner_bound`).
+///
+/// Answers `{wa_id, name, role, scopes, actor, is_owner, owner_key_id,
+/// node_owner}`: the 0.5 five plus `is_owner` (this session is the person who
+/// owns this node), `owner_key_id` (that owner's key when `is_owner`, else
+/// `None`) and `node_owner` (`auth::ownership::node_owner` of this node,
+/// whoever the caller is).
+///
+/// Refusals are `PermissionError` with a flat token:
+/// `bearer_not_a_session` (neither `sess:` nor `dgrant:` shaped) and
+/// `bearer_unknown_or_expired` (not minted by this process, ended by logout,
+/// minted before a restart, its WA row gone or inactive, or a delegated grant
+/// expired or withdrawn). An identity store that cannot be read is a
+/// `RuntimeError` (an outage, not a verdict), as in 0.5.
+#[pyfunction]
+#[pyo3(signature = (token))]
+fn resolve_bearer(py: Python<'_>, token: String) -> PyResult<Py<PyDict>> {
+    use pyo3::exceptions::PyPermissionError;
+    let token = token.trim().to_owned();
+    let shaped = token.starts_with("sess:") || token.starts_with(crate::auth::session::DELEGATED_TOKEN_PREFIX);
+    if !shaped {
+        return Err(PyPermissionError::new_err(format!(
+            "{BEARER_NOT_A_SESSION}: the bearer is not a node-issued session (sess:) or delegated grant (dgrant:)"
+        )));
+    }
+    let engine = engine()?;
+    let (caller, owner, node_owner) = block(py, async move {
+        let caller = crate::auth::session::resolve_bearer(&engine, &token)
+            .await
+            .map_err(|e| {
+                PyRuntimeError::new_err(format!(
+                    "resolve_bearer: identity store unavailable ({e}); the token was NOT judged, \
+                     do not treat this as a rejection"
+                ))
+            })?;
+        let Some(caller) = caller else {
+            return Ok((None, None, None));
+        };
+        let mut headers = axum::http::HeaderMap::new();
+        if let Ok(v) = axum::http::HeaderValue::from_str(&format!("Bearer {token}")) {
+            headers.insert(axum::http::header::AUTHORIZATION, v);
+        }
+        let owner = crate::drive_auth::owner_session(&engine, &headers).await.ok().map(|o| o.key_id);
+        let node = match crate::node_key::wire_identity() {
+            Some(w) => Some(w.to_owned()),
+            None => engine.local_derived_key_id().await.ok(),
+        };
+        let node_owner = match node {
+            Some(n) => crate::auth::ownership::node_owner(&engine, &n)
+                .await
+                .map_err(|e| PyRuntimeError::new_err(format!("resolve_bearer: node_owner: {e}")))?,
+            None => None,
+        };
+        Ok((Some(caller), owner, node_owner))
+    })?;
+    let Some(caller) = caller else {
+        return Err(PyPermissionError::new_err(format!(
+            "{BEARER_UNKNOWN_OR_EXPIRED}: no live session or delegated grant matches this bearer \
+             (forged, ended by logout, minted before this process started, or its grant expired)"
+        )));
+    };
+    let d = PyDict::new(py);
+    d.set_item("wa_id", caller.wa_id)?;
+    d.set_item("name", caller.name)?;
+    d.set_item("role", caller.role.as_str())?;
+    // The wire spelling of each permission (serde), as 0.5 answered it.
+    let scopes: Vec<String> = caller
+        .permissions
+        .iter()
+        .filter_map(|p| serde_json::to_value(p).ok().and_then(|v| v.as_str().map(str::to_string)))
+        .collect();
+    d.set_item("scopes", scopes)?;
+    d.set_item("actor", caller.actor)?;
+    d.set_item("is_owner", owner.is_some())?;
+    d.set_item("owner_key_id", owner)?;
+    d.set_item("node_owner", node_owner)?;
+    Ok(d.unbind())
+}
+
+/// `egress_scrub(envelope: dict) -> (envelope, fields_modified, ner_ran,
+/// model_digest, applied_trace_level)` — the scrubber the agent hands persist's
+/// `Engine(dsn, key, scrubber=egress_scrub, ...)`. The 0.5 function, ported:
+/// the rules are persist's own (`ciris_persist::pipeline::scrub::scrub_trace`
+/// per trace, through `crate::scrub::EgressScrubber`); the server copies none.
+/// `full_traces` with no NER model is treated at `detailed` and says so in the
+/// fifth element; the returned envelope keeps its incoming `trace_level`
+/// (persist's preservation gate). A malformed envelope or a scrub error is
+/// `ValueError("egress_scrub: ...")`.
+#[pyfunction]
+#[pyo3(signature = (envelope))]
+fn egress_scrub(py: Python<'_>, envelope: &Bound<'_, PyAny>) -> PyResult<(Py<PyAny>, usize, bool, Option<String>, String)> {
+    let json_mod = py.import("json")?;
+    let as_str: String = json_mod
+        .call_method1("dumps", (envelope,))
+        .and_then(|v| v.extract())
+        .map_err(|e| PyValueError::new_err(format!("egress_scrub: envelope is not JSON: {e}")))?;
+    let (out, modified, ner_ran, digest, applied) = py
+        .detach(|| crate::scrub::scrub_envelope_json(&as_str))
+        .map_err(|e| PyValueError::new_err(format!("egress_scrub: {}: {e}", e.kind())))?;
+    let obj = json_mod.call_method1("loads", (out,))?;
+    Ok((obj.unbind(), modified, ner_ran, digest, applied))
+}
+
+/// `consent_disclosure() -> str` — the copy the setup wizard SHOWS, as JSON
+/// (`crate::peer::consent_disclosure_json`, the same text
+/// `GET /v1/setup/consent-disclosure` serves). The agent's setup route parses
+/// it into `ConsentDisclosure`.
+#[pyfunction]
+fn consent_disclosure() -> String {
+    crate::peer::consent_disclosure_json()
+}
+
+/// `ciris_server._native.main()` — the console entry point (`ciris-server`,
+/// `ciris-server-headless`, `python -m ciris_server ...`, via
+/// `python/ciris_server/cli.py`). Runs the node exactly as the `ciris-server`
+/// binary's `main` does: the same dispatch (`crate::cli_entry::run_cli`), the
+/// same runtime (`node_runtime::build`, worker floor, bounded shutdown).
+///
+/// Reads PYTHON's `sys.argv[1:]`, not `std::env::args()`: under a console
+/// script the OS argv is `python <script> <args>`, and the script path would
+/// land as an unknown serve argument (CIRISServer#32). `import-traces` is not
+/// a 0.6 verb (the legacy import is gone); it falls to the serve parser and is
+/// refused as an unknown argument.
+#[pyfunction]
+#[pyo3(name = "main")]
+fn py_main(py: Python<'_>) -> PyResult<()> {
+    let argv: Vec<String> = py.import("sys")?.getattr("argv")?.extract()?;
+    let args: Vec<String> = argv.into_iter().skip(1).collect();
+    if args.first().map(String::as_str) == Some("import-traces") {
+        return Err(PyNotImplementedError::new_err(
+            "0.6: import-traces is not in 0.6 (the legacy trace import was removed)",
+        ));
+    }
+    crate::key_tier::apply_apple_store_defaults();
+    let run = move || -> PyResult<()> {
+        let workers = crate::node_runtime::worker_threads();
+        let label = crate::node_runtime::label();
+        crate::node_runtime::set_process_name(&label);
+        let runtime = crate::node_runtime::build(&label)
+            .map_err(|e| PyRuntimeError::new_err(format!("ciris-server: runtime: {e}")))?;
+        let result = runtime.block_on(crate::cli_entry::run_cli(args, workers));
+        runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+        result.map_err(|e| PyRuntimeError::new_err(format!("ciris-server: {}", crate::error_chain::render(&e))))
+    };
+    py.detach(move || {
+        // A thread that already carries a tokio context cannot build and
+        // block on a second runtime: serve from a dedicated OS thread.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return run();
+        }
+        std::thread::Builder::new()
+            .name("ciris-serve-rt".into())
+            .spawn(run)
+            .map_err(|e| PyRuntimeError::new_err(format!("spawn serve thread: {e}")))?
+            .join()
+            .unwrap_or_else(|_| Err(PyRuntimeError::new_err("ciris-server: serve thread panicked")))
+    })
+}
+
 /// The compiled extension, `ciris_server._native` (pyproject `module-name`);
 /// `python/ciris_server/__init__.py` re-exports it.
 #[pymodule]
@@ -723,6 +896,10 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // `#[used]` static (a linker that ignores `#[used]` keeps it too).
     let _ = std::hint::black_box(ciris_verify_ffi::ciris_verify_ffi_link_anchor());
     m.add_function(wrap_pyfunction!(py_init_tracing, m)?)?;
+    m.add_function(wrap_pyfunction!(py_main, m)?)?;
+    m.add_function(wrap_pyfunction!(resolve_bearer, m)?)?;
+    m.add_function(wrap_pyfunction!(egress_scrub, m)?)?;
+    m.add_function(wrap_pyfunction!(consent_disclosure, m)?)?;
     m.add_function(wrap_pyfunction!(sign, m)?)?;
     m.add_function(wrap_pyfunction!(verify, m)?)?;
     m.add_function(wrap_pyfunction!(verify_hybrid, m)?)?;

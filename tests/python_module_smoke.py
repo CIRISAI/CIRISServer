@@ -51,6 +51,16 @@ OK`` is a pass. What it checks:
     end to end.
 15. (rev 15) ``amendment_profile()`` answers the kernel's profile shape; a bad
     agent id raises ``ValueError``.
+17. (rev 16) ``resolve_bearer`` refuses a non-session and an unknown bearer
+    with ``PermissionError`` and a flat token (the owner's session resolves
+    to ``is_owner`` in the test-anchor block); ``egress_scrub`` runs persist's
+    scrub (detailed redacts an e-mail, keeps a digest; full_traces without
+    NER declares detailed); ``consent_disclosure`` carries the setup shape.
+16. (rev 16) the node's command line through the wheel: ``python -m
+    ciris_server --help`` and ``--version`` exit 0; ``python -m ciris_server
+    --home <fresh>`` answers ``GET /health`` and on SIGTERM stops cleanly (the
+    log's ``node stopped``; the process then re-raises SIGTERM, exit -15, as
+    the binary does).
 """
 
 import inspect
@@ -262,6 +272,11 @@ def main() -> int:
         c = ciris_server._test_claim(probe_home, "42" * 32)
         print("_test_claim ->", {k: (v if k != "bearer" else "<session>") for k, v in c.items()})
         assert ciris_server.node_owner() == c["owner"], ciris_server.node_owner()
+        who = ciris_server.resolve_bearer(c["bearer"])
+        print("probe: resolve_bearer(owner session) ->", {k: who[k] for k in ("role", "is_owner", "actor")})
+        assert who["is_owner"] is True and who["owner_key_id"] == c["owner"], who
+        assert who["node_owner"] == c["owner"] and who["actor"] is None, who
+        assert who["role"] == "SYSTEM_ADMIN" and "full_access" in who["scopes"], who
         req = ciris_server.emit_deferral_request("probe-1", None, None, "11" * 32)
         resp = ciris_server.emit_deferral_response(req, True, bearer=c["bearer"], amendment_digest=good)
         am = ciris_server.emit_identity_amendment(good, resp)
@@ -277,8 +292,187 @@ def main() -> int:
         assert prof["rows"][am]["reason"] == "identity_amendment_unauthorized", prof
         assert prof["state"] == "unanchored", prof
 
+    # 17. (rev 16) the agent's remaining day-one names.
+    _resolve_bearer_smoke()
+    _egress_scrub_smoke()
+    _consent_disclosure_smoke()
+    for name in ("resolve_bearer", "egress_scrub", "consent_disclosure", "main"):
+        assert name in ciris_server.__all__ and hasattr(ciris_server, name), name
+
+    # 16. (rev 16) the node's command line through the wheel (cli.py ->
+    #     ``_native.main``): ``--help`` exits 0, and a fresh home boots, answers
+    #     GET /health and stops cleanly on SIGTERM.
+    _node_cli_smoke()
+
     print("SMOKE OK")
     return 0
+
+
+def _expect_permission_error(fn, token_prefix: str) -> str:
+    try:
+        fn()
+    except PermissionError as e:
+        assert str(e).startswith(token_prefix + ":"), e
+        return str(e)
+    raise AssertionError(f"expected PermissionError({token_prefix}: ...)")
+
+
+def _resolve_bearer_smoke() -> None:
+    """resolve_bearer: a non-session bearer and an unknown/forged session are
+    refused with PermissionError and a flat token (the positive path, an owner
+    session, runs in the test-anchor block)."""
+    params = list(inspect.signature(ciris_server.resolve_bearer).parameters)
+    assert params == ["token"], params
+    e1 = _expect_permission_error(lambda: ciris_server.resolve_bearer("ciris_system_admin_abc"), "bearer_not_a_session")
+    e2 = _expect_permission_error(
+        lambda: ciris_server.resolve_bearer("sess:wa-root-owner:FORGEDXXXXXX.bm90YW1hYw"), "bearer_unknown_or_expired"
+    )
+    e3 = _expect_permission_error(lambda: ciris_server.resolve_bearer("dgrant:nosuchgrant"), "bearer_unknown_or_expired")
+    print("resolve_bearer refusals:", e1.split(":")[0], e2.split(":")[0], e3.split(":")[0])
+
+
+def _scrub_envelope(level: str) -> dict:
+    return {
+        "events": [{
+            "event_type": "complete_trace",
+            "trace_level": level,
+            "trace": {
+                "trace_id": "t-rev16-egress", "thought_id": "th-1", "agent_id_hash": "agent-abc",
+                "started_at": "2026-08-14T12:00:00Z", "completed_at": "2026-08-14T12:00:01Z",
+                "trace_level": level, "trace_schema_version": "1.0.0", "cohort_scope": "federation",
+                "signature": "", "signature_key_id": "test",
+                "components": [{
+                    "component_type": "observation", "event_type": "thought_start",
+                    "timestamp": "2026-08-14T12:00:00Z",
+                    "data": {"thought_content": "reach me at alice@example.com please",
+                             "identity_profile_sha256": "ab" * 32},
+                }],
+            },
+        }],
+        "batch_timestamp": "2026-08-14T12:00:00Z", "consent_timestamp": "2026-08-14T12:00:00Z",
+        "trace_level": level, "trace_schema_version": "1.0.0",
+    }
+
+
+def _egress_scrub_smoke() -> None:
+    """egress_scrub: persist's scrub at detailed redacts the e-mail, keeps the
+    digest and the level; full_traces without NER declares detailed; generic is
+    untouched; a malformed envelope is ValueError."""
+    out, modified, ner_ran, digest, applied = ciris_server.egress_scrub(_scrub_envelope("detailed"))
+    data = out["events"][0]["trace"]["components"][0]["data"]
+    print("egress_scrub(detailed) ->", modified, ner_ran, digest, applied, "|", data["thought_content"])
+    assert "alice@example.com" not in data["thought_content"], data
+    assert data["identity_profile_sha256"] == "ab" * 32, data
+    assert out["trace_level"] == "detailed" and applied == "detailed" and modified >= 1, (out["trace_level"], applied)
+    out, _m, ner_ran, _d, applied = ciris_server.egress_scrub(_scrub_envelope("full_traces"))
+    assert out["trace_level"] == "full_traces", out["trace_level"]
+    assert ner_ran or applied == "detailed", (ner_ran, applied)
+    print("egress_scrub(full_traces) -> ner_ran", ner_ran, "applied", applied)
+    out, m, _n, _d, applied = ciris_server.egress_scrub(_scrub_envelope("generic"))
+    assert applied == "generic" and m == 0, (applied, m)
+    assert "alice@example.com" in out["events"][0]["trace"]["components"][0]["data"]["thought_content"]
+    try:
+        ciris_server.egress_scrub({"events": "not-a-list"})
+        raise AssertionError("a malformed envelope did not raise ValueError")
+    except ValueError as e:
+        print("egress_scrub(malformed):", str(e)[:80])
+
+
+def _consent_disclosure_smoke() -> None:
+    """consent_disclosure: the JSON the agent's ConsentDisclosure model reads."""
+    raw = ciris_server.consent_disclosure()
+    assert isinstance(raw, str), type(raw)
+    d = json.loads(raw)
+    want = {"primary_action", "announce_requirement", "independent", "details_expandable", "grants",
+            "declining_analyze", "location", "source_locale"}
+    assert want <= set(d), sorted(want - set(d))
+    ids = [g["id"] for g in d["grants"]]
+    assert ids == ["replication", "analyze"], ids
+    for g in d["grants"]:
+        assert {"id", "title", "permits", "dimension", "required"} <= set(g), g
+        assert set(g["title"]) == {"id", "text"}, g
+    assert d["grants"][0]["dimension"] == "consent:replication:v1" and d["grants"][0]["required"] is True
+    assert d["location"]["max_resolution"] == 7 and d["location"]["cell_format"] == "h3", d["location"]
+    print("consent_disclosure() -> grants", ids, "; location max_resolution", d["location"]["max_resolution"])
+
+
+def _free_port_pair() -> int:
+    """A port P with P and P+1 both free (``--listen P``; the read API is P+1)."""
+    import socket
+
+    for _ in range(50):
+        with socket.socket() as a:
+            a.bind(("127.0.0.1", 0))
+            p = a.getsockname()[1]
+        if p >= 65535:
+            continue
+        try:
+            with socket.socket() as b, socket.socket() as c:
+                b.bind(("127.0.0.1", p))
+                c.bind(("127.0.0.1", p + 1))
+            return p
+        except OSError:
+            continue
+    raise AssertionError("no free port pair")
+
+
+def _node_cli_smoke() -> None:
+    import signal
+    import time
+    import urllib.request
+
+    r = subprocess.run([sys.executable, "-m", "ciris_server", "--help"], capture_output=True, text=True, timeout=60)
+    print("python -m ciris_server --help -> exit", r.returncode, "; first line:", r.stdout.splitlines()[:1])
+    assert r.returncode == 0, (r.returncode, r.stdout[-2000:], r.stderr[-2000:])
+    assert "usage: ciris-server" in r.stdout, r.stdout
+    r = subprocess.run([sys.executable, "-m", "ciris_server", "--version"], capture_output=True, text=True, timeout=60)
+    print("python -m ciris_server --version ->", r.stdout.strip().splitlines()[:1])
+    assert r.returncode == 0 and r.stdout.startswith("ciris-server "), (r.returncode, r.stdout, r.stderr[-2000:])
+
+    node_home = tempfile.mkdtemp(prefix="ciris06-cli-")
+    port = _free_port_pair()
+    log_path = os.path.join(node_home, "node-stdout.log")
+    with open(log_path, "wb") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "ciris_server", "--home", node_home,
+             "--listen", f"127.0.0.1:{port}", "--bootstrap", "none"],
+            stdout=log, stderr=subprocess.STDOUT,
+        )
+    url = f"http://127.0.0.1:{port + 1}/health"
+    body = None
+    t0 = time.time()
+    try:
+        while time.time() - t0 < 180:
+            if proc.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(url, timeout=2) as resp:
+                    if resp.status == 200:
+                        body = resp.read().decode("utf-8", "replace")
+                        break
+            except Exception:
+                time.sleep(1)
+        up_s = time.time() - t0
+        if body is None:
+            with open(log_path, "rb") as f:
+                tail = f.read()[-4000:].decode("utf-8", "replace")
+            raise AssertionError(f"the node never answered {url} (exit={proc.poll()}):\n{tail}")
+        print(f"node --home <fresh> answered GET /health in {up_s:.1f} s: {body[:120]}")
+        proc.send_signal(signal.SIGTERM)
+        t1 = time.time()
+        code = proc.wait(timeout=90)
+        print(f"SIGTERM -> exit {code} in {time.time() - t1:.1f} s")
+        with open(log_path, "rb") as f:
+            out = f.read().decode("utf-8", "replace")
+        # A clean stop on SIGTERM re-raises SIGTERM with the default action
+        # (node_control::propagate_terminate), as the binary does: -15.
+        assert code in (0, -signal.SIGTERM), code
+        assert "node stopped" in out and "SIGTERM honoured" in out, out[-3000:]
+        print("node log: 'node stopped' (every teardown step ran) and 'SIGTERM honoured'")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 def _ed_pub_hex(engine) -> str:
