@@ -208,6 +208,7 @@ pub mod federation_admin;
 /// drives the compose delivery machinery (ReplicationRuntime + consent:replication
 /// reconcile + announce logger) against the baked canonical peer — in-process, via
 /// `current_rust_engine()` + `current_edge()`.
+pub mod field_log;
 pub mod federation_delivery;
 /// THIS node's own NodeCode (the QR-able federation-key bootstrap handle, CEG
 /// §0.10): `GET /v1/federation/node-code` — the PUBLIC bootstrap code an operator
@@ -1741,6 +1742,11 @@ pub struct TracingInitStatus {
 /// import (`py_log_sink`). Empty in the standalone binary.
 static PYTHON_SINK: std::sync::OnceLock<fn() -> ErasedFileLayer> = std::sync::OnceLock::new();
 
+/// The host's Python `logging` holds the sink slot (set when
+/// `init_tracing(python_logging=True)` installed it). Later file-sink requests
+/// leave it there.
+static PY_SINK_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The file sink slot, kept hot-swappable behind a `reload` handle so LATER
 /// init calls can retrofit/replace the file layer on the live subscriber.
 type ErasedFileLayer =
@@ -1792,17 +1798,30 @@ pub(crate) fn install_or_reattach_tracing(
         })
     };
     // The python sink has no file of its own to probe.
-    let log_dir = if python_logging && PYTHON_SINK.get().is_some() {
-        None
-    } else {
-        log_dir
-    };
+    let to_python = python_logging && PYTHON_SINK.get().is_some();
+    let log_dir = if to_python { None } else { log_dir };
 
     // Our subscriber already live → hot-swap the file slot (the reattach path).
     if let Some(handle) = FILE_RELOAD.get() {
+        // The host chose ONE log file (python_logging): a later call that asks
+        // for the node's own dated file (serve_with_python_adapter's
+        // `init_tracing_with(home/logs)`) must not take the slot back. It did,
+        // and every node line after the first seconds of boot left latest.log
+        // for ciris-server.log.<date> (two installs, 2026-12-02).
+        if !to_python && PY_SINK_ON.load(std::sync::atomic::Ordering::Relaxed) {
+            return TracingInitStatus {
+                fresh_subscriber: false,
+                file_layer_attached: true,
+                first_write_ok: None,
+                log_path: None,
+            };
+        }
         let layer = build_file_layer(log_dir);
         let built = layer.is_some();
         let attached = built && handle.modify(|slot| *slot = layer).is_ok();
+        if to_python && attached {
+            PY_SINK_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         return probe_first_write(false, attached, log_dir);
     }
 
@@ -1833,6 +1852,9 @@ pub(crate) fn install_or_reattach_tracing(
         // `serve_with_python_adapter` silently. try_init + explicit handling.
         .try_init()
         .is_ok();
+    if fresh && to_python && built {
+        PY_SINK_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if fresh {
         // Only when this call actually installed the subscriber — a foreign owner
         // means our layer never ran, and a flusher for an empty map would print
@@ -1849,6 +1871,9 @@ pub(crate) fn install_or_reattach_tracing(
         let layer = build_file_layer(log_dir);
         let built = layer.is_some();
         let attached = built && handle.modify(|slot| *slot = layer).is_ok();
+        if to_python && attached {
+            PY_SINK_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         return probe_first_write(false, attached, log_dir);
     }
     eprintln!(
@@ -1902,6 +1927,31 @@ fn probe_first_write(
         );
     }
     status
+}
+
+#[cfg(test)]
+mod one_log_file_tests {
+    /// Once the host chose its Python `logging` (one log file), a later
+    /// request for the node's own dated file (what `serve_with_python_adapter`
+    /// asks for) must leave the sink where it is: no dated file appears.
+    #[test]
+    fn a_later_file_sink_request_keeps_the_hosts_python_sink() {
+        fn stub() -> super::ErasedFileLayer {
+            Box::new(tracing_subscriber::layer::Identity::new())
+        }
+        let _ = super::PYTHON_SINK.set(stub);
+        let filter = || tracing_subscriber::EnvFilter::new("info");
+        let first = super::install_or_reattach_tracing(None, filter(), true);
+        assert!(first.file_layer_attached, "the python sink must install: {first:?}");
+        let dir = std::env::temp_dir().join(format!("one-log-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let later = super::install_or_reattach_tracing(Some(&dir), filter(), false);
+        assert!(later.log_path.is_none(), "the file sink took the slot back: {later:?}");
+        tracing::info!("one log file");
+        let made = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(made, 0, "a dated node log was created beside the host's");
+    }
 }
 
 pub fn init_tracing_with(log_dir: Option<&std::path::Path>) {
