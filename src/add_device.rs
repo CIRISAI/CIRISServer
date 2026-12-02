@@ -953,10 +953,10 @@ impl AddDevice {
                     drop(g);
                     self.bind_node(&target.person, a).await
                 }
-                None => NodeOwner::refused("add_device.no_transport", "the mesh stopped"),
+                None => NodeOwner::refused("add_device.no_transport", String::from("the mesh stopped")),
             }
         } else {
-            NodeOwner::refused("add_device.seat_failed", "the device is not seated here")
+            NodeOwner::refused("add_device.seat_failed", String::from("the device is not seated here"))
         };
         tracing::info!(person = %target.person, device = %device, seated_here = here, seated_at_owner,
             node_owner = %node_owner.state, "add-device: this device's join finished");
@@ -1006,7 +1006,7 @@ impl AddDevice {
         let statement = match answer {
             Ok((Status::Ok, body)) => match cde::decode(&body).ok().and_then(|v| bytes_of(&v, "statement")) {
                 Some(st) => st,
-                None => return NodeOwner::refused("add_device.node_owner_refused", "the owner binding answer does not decode"),
+                None => return NodeOwner::refused("add_device.node_owner_refused", String::from("the owner binding answer does not decode")),
             },
             Ok((Status::Refused(t), _)) => return NodeOwner::refused("add_device.owner_binding_unavailable", t),
             other => return NodeOwner::refused("add_device.node_owner_refused", format!("{other:?}")),
@@ -1019,7 +1019,7 @@ impl AddDevice {
         {
             Ok(v) => match v.into_iter().next() {
                 Some(r) => r,
-                None => return NodeOwner::refused("add_device.node_owner_refused", "the person's key:record is not held here"),
+                None => return NodeOwner::refused("add_device.node_owner_refused", String::from("the person's key:record is not held here")),
             },
             Err(e) => return NodeOwner::refused("add_device.node_owner_refused", e),
         };

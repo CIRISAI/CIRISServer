@@ -880,7 +880,16 @@ fn server_emitted_message_id_coverage_does_not_regress() {
     /// `request_unknown`, `unreachable` and `unexpected`, emit the bundle's
     /// English exactly) and drops `setup.add_device_awaits_edge`. Every new id
     /// and its English: FSD/SERVER_0_6_REV19_ADD_DEVICE.md §4.
-    const MAX_UNCOVERED: usize = 111;
+    ///
+    /// 111 -> 123 for 0.6 rev 20/21, measured against the installed client
+    /// bundle ciris-client-locale 0.5.243: the rev 19 tree itself measures 113
+    /// there (two above the ratchet it shipped with), rev 20 adds
+    /// `add_device.{node_owned_by_another,node_owner_refused,
+    /// owner_binding_unavailable}` and rev 21 the memory reads'
+    /// `memory.{graph_unreadable,no_graph_backend,node_not_found,query_malformed,
+    /// unknown_scope,visualize_not_on_node,write_not_on_node}`. Every new id and
+    /// its English: FSD/SERVER_0_6_REV21_ADAPTER_MEMORY.md §5.
+    const MAX_UNCOVERED: usize = 123;
 
     let en = load_en();
     let ids = scraped_server_ids();

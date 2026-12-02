@@ -512,16 +512,32 @@ async fn query_memory(st: &MemState, body: QueryBody) -> Response {
         let f = NodeFilter {
             scope: Some(scope),
             node_type: body.node_type.clone(),
-            attributes_contains: body.query.as_ref().map(|q| serde_json::json!({ "content": q })),
             updated_after: body.since,
             updated_before: body.until,
             ..Default::default()
         };
-        let page = match g.query_nodes(f, limit).await {
+        // The text match is done here, not by persist's `attributes_contains`:
+        // on SQLite that compiles to `json_extract(attributes, '$.content') =
+        // json(?)`, which never equals a JSON string (persist 62.0.2; FSD rev 21
+        // §2). A case-insensitive substring of `attributes.content`, over the
+        // newest 500 per scope.
+        let needle = body.query.as_deref().map(str::to_lowercase);
+        let fetch = if needle.is_some() { 500 } else { limit };
+        let page = match g.query_nodes(f, fetch).await {
             Ok(p) => p,
             Err(e) => return unreadable(e),
         };
         for n in page.items {
+            if let Some(q) = needle.as_deref() {
+                let hit = n
+                    .attributes
+                    .get("content")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|c| c.to_lowercase().contains(q));
+                if !hit {
+                    continue;
+                }
+            }
             if seen.insert(n.node_id.clone()) {
                 out.push(wire_node(n));
                 if out.len() >= limit as usize {

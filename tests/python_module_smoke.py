@@ -313,6 +313,14 @@ def main() -> int:
     #     GET /health and stops cleanly on SIGTERM.
     _node_cli_smoke()
 
+    # 19. (rev 21) agent 3.0's fold: serve_with_python_adapter with a stub
+    #     brain, proxied GET/POST, the node's own routes, memory split by
+    #     method, shutdown_node. In a child: this process has an Engine open
+    #     on another home, and the fold serves on the open Engine.
+    _fold_smoke()
+    for name in ("serve_with_python_adapter", "shutdown_node"):
+        assert name in ciris_server.__all__ and hasattr(ciris_server, name), name
+
     print("SMOKE OK")
     return 0
 
@@ -552,6 +560,131 @@ def _node_cli_smoke() -> None:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+_FOLD_CHILD = r"""
+import json, sys, threading, time, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ciris_server
+
+home, port = sys.argv[1], int(sys.argv[2])
+seen = []
+
+class Brain(BaseHTTPRequestHandler):
+    def _echo(self):
+        n = int(self.headers.get("content-length") or 0)
+        body = self.rfile.read(n).decode() if n else ""
+        seen.append((self.command, self.path))
+        out = json.dumps({"brain": True, "method": self.command, "path": self.path,
+                          "x_test": self.headers.get("x-test"), "body": body}).encode()
+        self.send_response(201)
+        self.send_header("content-type", "application/json")
+        self.send_header("x-brain", "stub")
+        self.send_header("content-length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+    do_GET = do_POST = do_DELETE = do_PUT = do_PATCH = _echo
+    def log_message(self, *a):
+        pass
+
+stub = ThreadingHTTPServer(("127.0.0.1", 0), Brain)
+threading.Thread(target=stub.serve_forever, daemon=True).start()
+upstream = f"http://127.0.0.1:{stub.server_address[1]}"
+
+PREFIXES = ["/v1/agent", "/v1/interact", "/v1/audit", "/v1/telemetry", "/v1/tools", "/v1/wa",
+            "/v1/tickets", "/v1/transparency", "/v1/scheduler", "/v1/emergency", "/v1/dsar",
+            "/v1/partnership", "/v1/billing", "/v1/connectors"]
+
+class BrainAdapter:
+    adapter_type = "brain"
+    enabled = True
+    def __init__(self):
+        self.started = 0
+        self.stopped = 0
+    def proxy_routes(self):
+        return [{"prefix": p, "upstream": upstream} for p in PREFIXES]
+    def start(self):
+        self.started += 1
+    def stop(self):
+        self.stopped += 1
+
+adapter = BrainAdapter()
+err = []
+def run():
+    try:
+        ciris_server.serve_with_python_adapter(adapter, home, None, listen=f"127.0.0.1:{port}", bootstrap=[])
+    except Exception as e:
+        err.append(repr(e))
+t = threading.Thread(target=run, daemon=True)
+t.start()
+api = f"http://127.0.0.1:{port + 1}"
+
+def call(method, path, body=None, headers=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(api + path, data=data, method=method, headers=headers or {})
+    if data is not None:
+        req.add_header("content-type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, dict(r.headers), json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), json.loads(e.read() or b"null")
+
+t0 = time.time()
+health = None
+while time.time() - t0 < 180:
+    assert t.is_alive(), err
+    try:
+        st, _, health = call("GET", "/v1/health")
+        if st == 200:
+            break
+    except Exception:
+        pass
+    time.sleep(0.5)
+assert health is not None, ("never answered", err)
+print(f"fold: node up in {time.time() - t0:.1f} s; start() x{adapter.started}")
+assert adapter.started == 1
+key = health["data"]["node"]["key_id"]
+
+st, h, v = call("GET", "/v1/agent/status?x=1", headers={"x-test": "get-through"})
+assert st == 201 and v["path"] == "/v1/agent/status?x=1" and v["x_test"] == "get-through", (st, v)
+assert h.get("x-brain") == "stub", h
+st, h, v = call("POST", "/v1/interact", {"message": "hello"}, headers={"x-test": "post-through"})
+assert st == 201 and v["method"] == "POST" and json.loads(v["body"]) == {"message": "hello"}, (st, v)
+print("fold: proxied GET and POST round-trip (status 201, x-brain header, query, x-test, body)")
+
+st, _, v = call("GET", "/v1/self/identity")
+assert st == 200 and v["key_id"] == key, (st, v)
+n = len(seen)
+st, _, v = call("GET", "/v1/memory/stats")
+assert st == 200 and "total_nodes" in v["data"], (st, v)
+assert len(seen) == n, "memory GET stayed on the node"
+st, _, v = call("POST", "/v1/memory/store", {"node": {"id": "m1"}})
+assert st == 201 and v["path"] == "/v1/memory/store", (st, v)
+st, _, v = call("DELETE", "/v1/memory/m1")
+assert st == 201 and v["method"] == "DELETE", (st, v)
+print("fold: /v1/self/identity and GET /v1/memory/stats from the node; POST/DELETE /v1/memory -> brain")
+
+t1 = time.time()
+freed = ciris_server.shutdown_node(30)
+t.join(60)
+print(f"fold: shutdown_node -> {freed} in {time.time() - t1:.1f} s; serve thread alive={t.is_alive()}; "
+      f"stop() x{adapter.stopped}; errors={err}")
+assert freed is True and not t.is_alive() and adapter.stopped == 1 and not err
+print("FOLD OK")
+"""
+
+
+def _fold_smoke() -> None:
+    node_home = tempfile.mkdtemp(prefix="ciris06-fold-")
+    port = _free_port_pair()
+    env = dict(os.environ)
+    env.setdefault("CIRIS_CAPACITY_MONITOR", "1")
+    r = subprocess.run([sys.executable, "-I", "-c", _FOLD_CHILD, node_home, str(port)],
+                       capture_output=True, text=True, env=env, timeout=400)
+    for line in r.stdout.splitlines():
+        print("  " + line)
+    assert r.returncode == 0 and "FOLD OK" in r.stdout, (r.returncode, r.stdout[-3000:], r.stderr[-4000:])
 
 
 def _ed_pub_hex(engine) -> str:
