@@ -102,6 +102,15 @@ pub trait Adapter: Send + Sync {
         None
     }
 
+    /// **The path prefixes this adapter reverse-proxies** (0.6 rev 21,
+    /// CIRISServer#917). Checked at boot, before anything is opened, against
+    /// every route the node mounts itself ([`crate::brain_fold::check_prefixes`]):
+    /// a node route under a proxied prefix would answer instead of the brain.
+    /// Defaults to none.
+    fn proxy_prefixes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Mirror of the agent adapter's **`start()`** — one-shot setup run once
     /// before the lifecycle task is spawned. Defaults to a no-op.
     async fn start(&self, ctx: &AdapterContext) -> anyhow::Result<()> {

@@ -25,7 +25,7 @@
 //! mesh; the FSD names it.
 //!
 //! **Who may read it.** The node's operator (`auth::operator_gate`), like
-//! `/v1/telemetry/logs`. **Filtering.** `?attr=<key>:<value>`, repeatable, keeps
+//! `/v1/node/telemetry/logs`. **Filtering.** `?attr=<key>:<value>`, repeatable, keeps
 //! only points carrying every named attribute; a metric left with no point is
 //! dropped.
 

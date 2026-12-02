@@ -1,4 +1,4 @@
-//! `GET /v1/telemetry/logs` — the node's own logs, for the client Logs screen.
+//! `GET /v1/node/telemetry/logs` — the node's own logs, for the client Logs screen.
 //!
 //! The node logs reliably to `<home>/logs/ciris-server.log` (daily-rolling, so the
 //! real files carry a `.YYYY-MM-DD` suffix — see [`crate::init_tracing_with`]). This
@@ -173,13 +173,13 @@ async fn get_logs(State(st): State<LogsState>, Query(p): Query<LogsParams>) -> R
     .into_response()
 }
 
-/// The `/v1/telemetry/logs` router. `log_dir` is `<home>/logs`.
+/// The `/v1/node/telemetry/logs` router (0.6 rev 21: moved from `/v1/telemetry/logs`, which the agent fold proxies to its brain). `log_dir` is `<home>/logs`.
 pub fn router(
     engine: std::sync::Arc<crate::gone::persist::prelude::Engine>,
     log_dir: PathBuf,
 ) -> axum::Router {
     axum::Router::new()
-        .route("/v1/telemetry/logs", axum::routing::get(get_logs))
+        .route("/v1/node/telemetry/logs", axum::routing::get(get_logs))
         .route_layer(axum::middleware::from_fn_with_state(
             engine,
             crate::auth::operator_gate::require_operator,

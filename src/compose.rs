@@ -124,6 +124,11 @@ pub fn set_bootstrap_override(peers: Vec<std::net::SocketAddr>) {
 }
 
 pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) -> Result<()> {
+    // A folded brain's proxy prefixes must sit under no route the node serves
+    // itself (CIRISServer#917): checked before anything is opened, so a
+    // collision is a named boot error, never a route that silently answers
+    // instead of the brain.
+    crate::brain_fold::check_prefixes(&adapter.proxy_prefixes()).map_err(|e| anyhow::anyhow!(e))?;
     // A node its owner's roster released wipes itself here, before any key is
     // opened, and boots as a new node (crate::device_release).
     crate::device_release::wipe_if_released(&cfg)?;
@@ -270,6 +275,14 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // `start_federation_delivery`'s reuse. `embedded` then also drives the edge reuse
     // + skip-run below. The standalone binary (no embedded engine → `None`) builds
     // fresh, byte-for-byte unchanged.
+    // 0.6 rev 21 (CIRISServer#917): restored for the fold. The agent opens
+    // `ciris_server.Engine(...)` before `serve_with_python_adapter`; the node
+    // serves on that same process singleton (one pool, one sweeper). With no
+    // engine open the node builds its own, as the binary does.
+    #[cfg(feature = "python")]
+    let embedded_engine: Option<Arc<Engine>> = ciris_persist::ffi::pyo3::current_rust_engine()
+        .context("share the in-process persist Engine (ciris_server.Engine) with the node")?;
+    #[cfg(not(feature = "python"))]
     let embedded_engine: Option<Arc<Engine>> = None;
     let embedded = embedded_engine.is_some();
     let engine = match embedded_engine {
@@ -871,6 +884,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 if let Some(rt) = &m {
                     crate::edge_hooks::register_mesh(rt);
                 }
+                // 0.6 rev 21: the host's load, sampled once a second on its own
+                // OS thread into `edge_hooks::report_pressure` (0.5's
+                // capacity_monitor). Once per process; CIRIS_CAPACITY_MONITOR=0
+                // turns it off.
+                crate::capacity_monitor::start();
                 m
             }
             Err(e) => {
@@ -1396,9 +1414,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // agent reads `GET /v1/self/identity` and `/v1/health` instead;
                     // pending the client's answer, FSD/SERVER_0_6_REV20_SERVER_ONLY.md),
                     // the QA call routes, the trace receipt door, the HTTP trace
-                    // ingest and the memory read surface. `GET /v1/node/state` is
-                    // `operator_surface`, mounted below.
-                    // GET /v1/telemetry/logs — the node's own logs for the client
+                    // ingest. (The memory read surface is back in rev 21, below.)
+                    // `GET /v1/node/state` is `operator_surface`, mounted below.
+                    // GET /v1/node/telemetry/logs (rev 21; was /v1/telemetry/logs, a brain prefix) — the node's own logs for the client
                     // Logs screen (tails <home>/logs/ciris-server.log*). Read-only.
                     .merge(crate::telemetry_logs::router(
                         Arc::clone(&engine),
@@ -1417,7 +1435,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     ))
                     // Data page: owner-gated data wipe (reset-account = data-only;
                     // wipe-signing-key = data+keys) + GET /v1/my-data/lens-identifier.
-                    .merge(crate::system_data::router(Arc::clone(&engine), cfg.clone()));
+                    .merge(crate::system_data::router(Arc::clone(&engine), cfg.clone()))
+                    // Memory READS (0.6 rev 21, CIRISServer#916): GET on the node
+                    // over persist 62's graph reads; writes go to the folded
+                    // brain's upstream (CIRISServer#917), or are refused.
+                    .merge(crate::memory_api::router(Arc::clone(&engine), adapter.brain_upstream()));
                 // ── ADAPTER SEAM (get_services_to_register) ──────────────────
                 // Fold the downstream adapter's HTTP surface onto the SAME
                 // read-API listener, AFTER all built-in routers. NoopAdapter

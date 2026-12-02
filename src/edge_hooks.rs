@@ -61,6 +61,11 @@ pub trait PressureSink: Send + Sync {
 }
 
 static SINK: RwLock<Option<Arc<dyn PressureSink>>> = RwLock::new(None);
+
+/// The sink and the held verdict are process-global: unit tests that touch
+/// them take this lock (`capacity_monitor`'s tests too).
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 
 /// Register the sink the pressure is fed to. A later call replaces it; the
@@ -209,6 +214,7 @@ mod tests {
 
     #[test]
     fn the_verdict_reaches_the_registered_sink_and_is_held_without_one() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         clear_sink();
         assert!(!report_pressure(LoadPressure::Warning), "no sink: held only");
         assert_eq!(current(), LoadPressure::Warning);

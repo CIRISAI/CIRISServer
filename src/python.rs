@@ -974,6 +974,117 @@ fn py_main(py: Python<'_>) -> PyResult<()> {
     })
 }
 
+/// `serve_with_python_adapter(adapter, home=None, key_id=None, worker_threads=None,
+/// *, listen=None, bootstrap=None)` — boot the node with agent 3.0's brain
+/// folded in (CIRISServer#917; 0.5's entry, restored). Blocks until the node
+/// stops (`shutdown_node()`, SIGTERM, SIGINT); the agent calls it on a daemon
+/// thread.
+///
+/// `adapter` is duck-typed (`crate::py_adapter`): `adapter_type`, `enabled`,
+/// `proxy_routes() -> [{prefix, upstream}]` (a catch-all reverse proxy per
+/// prefix, all methods, headers and body passed through), `start()` (sync, run
+/// once the node has composed its persist Engine: the process's open
+/// `ciris_server.Engine` when there is one, so the brain and the node share it)
+/// and `stop()`. A proxied prefix under any route the node serves itself is a
+/// boot error naming both (`crate::brain_fold`). `home` defaults to
+/// `/var/lib/ciris`, `key_id` to the key the home holds.
+///
+/// `listen` (`"host:port"`, the mesh port; the read API binds the next one)
+/// and `bootstrap` (a list of `"host:port"`; `[]` dials no one) are the serve
+/// flags `--listen` / `--bootstrap`, first call in a process wins; the agent
+/// passes neither.
+#[pyfunction]
+#[pyo3(
+    name = "serve_with_python_adapter",
+    signature = (adapter, home=None, key_id=None, worker_threads=None, *, listen=None, bootstrap=None)
+)]
+fn py_serve_with_python_adapter(
+    py: Python<'_>,
+    adapter: Py<PyAny>,
+    home: Option<String>,
+    key_id: Option<String>,
+    worker_threads: Option<usize>,
+    listen: Option<String>,
+    bootstrap: Option<Vec<String>>,
+) -> PyResult<()> {
+    if worker_threads.is_some() {
+        crate::node_runtime::set_worker_override(worker_threads);
+    }
+    if let Some(l) = listen {
+        let addr: std::net::SocketAddr =
+            l.parse().map_err(|e| PyValueError::new_err(format!("listen {l}: not a host:port ({e})")))?;
+        crate::compose::set_listen_override(addr);
+    }
+    if let Some(peers) = bootstrap {
+        let mut out = Vec::new();
+        for p in peers {
+            out.push(
+                p.parse::<std::net::SocketAddr>()
+                    .map_err(|e| PyValueError::new_err(format!("bootstrap {p}: not a host:port ({e})")))?,
+            );
+        }
+        crate::compose::set_bootstrap_override(out);
+    }
+    let home = std::path::PathBuf::from(home.unwrap_or_else(|| crate::config::DEFAULT_CIRIS_HOME.to_string()));
+    // Before anything can block: a field hang is then attributable to a phase.
+    eprintln!(
+        "ciris-server: serve_with_python_adapter entered (home={}): tracing, adapter config, \
+         ServerConfig::from_home, compose",
+        home.display()
+    );
+    crate::init_tracing_with(Some(&home.join("logs")));
+    let adapter = crate::py_adapter::build(py, adapter)?;
+    let key_id = key_id.unwrap_or_else(|| crate::home_key_id(&home));
+    let mut cfg = crate::config::ServerConfig::from_home(home, key_id)
+        .map_err(|e| PyRuntimeError::new_err(format!("serve_with_python_adapter: {}", crate::error_chain::render(&e))))?;
+    cfg.diagnostics = crate::diag::arm(false);
+    let run = move || -> PyResult<()> {
+        let label = crate::node_runtime::label();
+        let runtime = crate::node_runtime::build(&label)
+            .map_err(|e| PyRuntimeError::new_err(format!("ciris-server: runtime: {e}")))?;
+        let result = runtime.block_on(crate::serve_with_adapter(cfg, adapter));
+        runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+        result.map_err(|e| PyRuntimeError::new_err(format!("serve_with_python_adapter: {}", crate::error_chain::render(&e))))
+    };
+    // The GIL is released while the node runs (the adapter's start/stop take it
+    // on their own threads). A thread that already carries a tokio context
+    // cannot block on a second runtime, so the node then runs on its own OS
+    // thread. A panic is a RuntimeError, never a PanicException the fold's
+    // `except Exception` would miss.
+    py.detach(move || {
+        let guarded = move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|p| {
+                let msg = p
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "non-string panic".to_owned());
+                Err(PyRuntimeError::new_err(format!("serve_with_python_adapter panicked: {msg}")))
+            })
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return guarded();
+        }
+        std::thread::Builder::new()
+            .name("ciris-serve-rt".into())
+            .spawn(guarded)
+            .map_err(|e| PyRuntimeError::new_err(format!("spawn serve thread: {e}")))?
+            .join()
+            .unwrap_or_else(|_| Err(PyRuntimeError::new_err("ciris-server: serve thread panicked")))
+    })
+}
+
+/// `shutdown_node(timeout_secs=30.0) -> bool` — stop the node
+/// `serve_with_python_adapter` started and wait until its read-API port is
+/// bindable again. `True` once free (or when nothing was serving), `False` on
+/// timeout. Never raises.
+#[pyfunction]
+#[pyo3(name = "shutdown_node", signature = (timeout_secs=30.0))]
+fn py_shutdown_node(py: Python<'_>, timeout_secs: f64) -> bool {
+    let timeout = std::time::Duration::from_secs_f64(timeout_secs.max(0.0));
+    py.detach(|| crate::node_control::shutdown_node_blocking(timeout))
+}
+
 /// The compiled extension, `ciris_server._native` (pyproject `module-name`);
 /// `python/ciris_server/__init__.py` re-exports it.
 #[pymodule]
@@ -998,6 +1109,8 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     });
     m.add_function(wrap_pyfunction!(py_init_tracing, m)?)?;
     m.add_function(wrap_pyfunction!(py_main, m)?)?;
+    m.add_function(wrap_pyfunction!(py_serve_with_python_adapter, m)?)?;
+    m.add_function(wrap_pyfunction!(py_shutdown_node, m)?)?;
     m.add_function(wrap_pyfunction!(sign_object, m)?)?;
     m.add_function(wrap_pyfunction!(verify_object, m)?)?;
     m.add_function(wrap_pyfunction!(enter_background, m)?)?;

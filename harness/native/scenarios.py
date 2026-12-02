@@ -584,7 +584,7 @@ REMOTE ADMIN — a roster device reads and acts on a node its person owns, over 
                   r"mesh control|relay|signer does not", status=code, body=str(metrics)[:300])
     step("metrics_over_the_relay", status=code)
 
-    code, logs = relay(b, "GET", "/v1/telemetry/logs?limit=5")
+    code, logs = relay(b, "GET", "/v1/node/telemetry/logs?limit=5")
     if code != 200:
         ok = False
         step.fail("relay_logs", "logs must cross the relay for a roster device", [a, b],

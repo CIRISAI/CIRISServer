@@ -358,8 +358,17 @@ pub mod operator_surface;
 pub mod peer;
 /// Mount-by-proxy router (CIRISServer#80) — reverse-proxy a path prefix to a
 /// sibling service's upstream base URL, so an out-of-process brain folds onto the
-/// node's one read-API. Used by the Python adapter bridge ([`py_adapter`]).
+/// node's one read-API. Used by the Python adapter bridge (`py_adapter`).
 pub mod proxy;
+/// 0.6 rev 21: a folded brain's proxy prefixes against the node's own routes (CIRISServer#917).
+pub mod brain_fold;
+/// 0.6 rev 21: memory READS on the node over persist 62's graph reads (CIRISServer#916).
+pub mod memory_api;
+/// 0.6 rev 21: the host's load, sampled into `edge_hooks::report_pressure`.
+pub mod capacity_monitor;
+/// 0.6 rev 21: the Python adapter bridge for agent 3.0's fold (CIRISServer#917).
+#[cfg(feature = "python")]
+mod py_adapter;
 /// 0.6 rev 20: an RNode LoRa radio joins the mesh when `net.radio.*` asks
 /// (leviculum's RNode interface through edge 47's Reticulum layer).
 pub mod radio;
@@ -512,7 +521,7 @@ pub use config_reconcile::ResolvedConfig;
 // The adapter seam's public surface — what a downstream crate (CIRISStatus)
 // imports to be "ciris-server + an adapter".
 pub use adapter::{Adapter, AdapterConfig, AdapterContext, AdapterStatus, NoopAdapter};
-pub use compose::{register_self_key, serve, serve_with_adapter};
+pub use compose::{register_self_key, serve, serve_with_adapter, set_bootstrap_override, set_listen_override};
 
 /// The console-trusted `config set`/`config get` CLI ops (Server 0.5.73) — open the
 /// node's Engine offline + read/write a signed `config:{key}:v1` CEG object, so a HEADLESS

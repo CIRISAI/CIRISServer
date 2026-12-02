@@ -119,5 +119,7 @@ __all__ = [
     "enter_background",
     "enter_foreground",
     "lifecycle_phase",
+    "serve_with_python_adapter",
+    "shutdown_node",
     "__version__",
 ]
