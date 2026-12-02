@@ -208,6 +208,8 @@ pub struct Joined {
     /// joined: a rise is a media link refused at open because its peer is not
     /// on the call's roster (edge reads persist's `room_member`).
     media_refused_at_join: u64,
+    /// This call's field log (`ciris_field` lines, src/field_log.rs).
+    field: StdMutex<crate::field_log::CallLog>,
 }
 
 impl Joined {
@@ -704,6 +706,7 @@ impl Calls {
             waiting: StdMutex::new(None),
             bitrate: StdMutex::new(None),
             media_refused_at_join,
+            field: StdMutex::new(crate::field_log::CallLog::joined(room, &call_id, body.video, opened)),
         });
         if let JoinOutcome::Waiting { cause } = outcome {
             *lock(&j.waiting) = Some(cause);
@@ -719,6 +722,9 @@ impl Calls {
         }
         if let Some(me_arc) = self.self_arc() {
             tokio::spawn(hold_to_call_size(me_arc, room.to_owned(), Arc::clone(&j)));
+        }
+        if let Some(me_arc) = self.self_arc() {
+            tokio::spawn(sample_field(me_arc, room.to_owned(), Arc::clone(&j)));
         }
         if let Some(me_arc) = self.self_arc() {
             tokio::spawn(install_keys_while_live(me_arc, room.to_owned(), person.iss().to_owned(), Arc::clone(&j)));
@@ -781,6 +787,7 @@ impl Calls {
             return;
         };
         let room = j.room.clone();
+        lock(&j.field).wire(&ev);
         match ev {
             WireEvent::Waiting { cause } => {
                 *lock(&j.waiting) = Some(cause);
@@ -1065,6 +1072,7 @@ impl Calls {
             }
         }
         j.events.close();
+        lock(&j.field).summary(why);
         tracing::info!(room, why, "call: left");
         Some(json!({
             "room": room,
@@ -1381,6 +1389,46 @@ async fn join(
 struct LeaveQuery {
     #[serde(default)]
     left: Option<String>,
+}
+
+/// Every 5 s while `j` is this node's call in `room`: one field sample
+/// (src/field_log.rs). Ends when the call is left.
+async fn sample_field(calls: Arc<Calls>, room: String, j: Arc<Joined>) {
+    let mut tick = tokio::time::interval(crate::field_log::WINDOW);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = crate::node_control::stopping() => return,
+        }
+        if !calls.current(&room).is_some_and(|c| Arc::ptr_eq(&c, &j)) {
+            return;
+        }
+        let call = calls.call_counters().await;
+        let (mesh, gauges) = calls
+            .mesh()
+            .map(|m| (m.metrics_totals(), m.link_gauges()))
+            .unwrap_or_default();
+        lock(&j.field).sample(call, mesh, gauges.0, gauges.1);
+    }
+}
+
+/// `POST /v1/chat/{room}/call/stats`: the client's own facts for the field
+/// log (resolution, decoded fps, encoder bitrate, codec, camera). Logged only.
+async fn client_stats(
+    State(st): State<ChatState>,
+    headers: HeaderMap,
+    Path(room): Path<String>,
+    Json(b): Json<crate::field_log::ClientFacts>,
+) -> Response {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
+        return r;
+    }
+    if st.rooms.calls().current(&room).is_none() {
+        return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
+    }
+    crate::field_log::client_facts(&room, &b);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn leave_reason(q: Option<&str>) -> Option<&'static str> {
@@ -1978,6 +2026,7 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/v1/chat/{room}/call", axum::routing::post(join).delete(leave).get(state))
         .route("/v1/chat/{room}/call/frames", axum::routing::get(frames_socket))
         .route("/v1/chat/{room}/call/layers", axum::routing::post(layers))
+        .route("/v1/chat/{room}/call/stats", axum::routing::post(client_stats))
         .route("/v1/chat/{room}/call/relay", axum::routing::post(set_relay))
         .route("/v1/chat/{room}/call/share", axum::routing::post(share).delete(unshare))
         .route("/v1/chat/{room}/call/share/frames", axum::routing::get(share_socket))

@@ -559,6 +559,10 @@ impl MeshRuntime {
                     anonymous = want_anonymous,
                     "mesh started (edge 47)"
                 );
+                crate::field_log::build_line();
+                if let Some(rx) = handle.events() {
+                    crate::field_log::spawn_refusals(rx);
+                }
                 let pairing = handle.pairing_events();
                 *handle_cell.write().await = Some(handle);
                 let rt = Arc::new(Self {
@@ -744,6 +748,11 @@ impl MeshRuntime {
 
     /// Every counter summed over its scopes.
     #[must_use]
+    /// (direct links, media links) now: edge's point gauges, (0, 0) with no mesh.
+    pub fn link_gauges(&self) -> (usize, usize) {
+        self.with_handle(|h| (h.direct_links(), h.media_links())).unwrap_or((0, 0))
+    }
+
     pub fn metrics_totals(&self) -> std::collections::BTreeMap<String, u64> {
         self.with_handle(|h| {
             h.metrics_totals()
