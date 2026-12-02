@@ -458,15 +458,35 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
         Ok(k) => k,
         Err(r) => return r,
     };
-    let room = match st.rooms.found(&pen, "chat", true).await {
-        Ok(r) => r,
-        Err(r) => return answer(r),
+    let other = req.key_id.trim();
+    // One room per pair: a second open (a retry, or one with the
+    // introduction) re-invites into the room already opened.
+    let held = st.rooms.pair_room(&owner.key_id, other).await.ok().flatten();
+    let fresh = held.is_none();
+    let room = match held {
+        Some(r) => r,
+        None => match st.rooms.found(&pen, "chat", true).await {
+            Ok(r) => {
+                if let Err(e) = st.rooms.remember_pair(&owner.key_id, other, &r.group).await {
+                    tracing::warn!(refusal = %e, "chat: the pair room is not remembered; a second open founds another");
+                }
+                r
+            }
+            Err(r) => return answer(r),
+        },
     };
-    let invitation = match st.rooms.invite(&room, &pen, req.key_id.trim(), &intro).await {
-        Ok(e) => Some(e),
-        Err(r) => {
-            tracing::info!(refusal = %r, "chat: the room is founded; the invitation did not leave");
-            None
+    // Already seated: nothing to send. A pair room seats two, so a second
+    // member is the other person.
+    let seated = !fresh && room.roster.len() >= 2;
+    let (invitation, refused) = if seated {
+        (None, None)
+    } else {
+        match st.rooms.invite_with(&room, &pen, other, &intro, true).await {
+            Ok(e) => (Some(e), None),
+            Err(r) => {
+                tracing::info!(refusal = %r, "chat: the room is held; the invitation did not leave");
+                (None, Some(serde_json::json!({"reason_id": r.reason, "error": r.detail})))
+            }
         }
     };
     let me = st.rooms.speaker(&room, &owner.key_id).await.ok().flatten();
@@ -475,7 +495,9 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
         "community_name": room.name,
         "member_key_ids": me.into_iter().collect::<Vec<_>>(),
         "cohort_scope": "community",
-        "freshly_created": true,
+        "freshly_created": fresh,
+        "already_member": seated,
+        "invitation_refused": refused,
         "invitation_id": invitation,
     }))
     .into_response()

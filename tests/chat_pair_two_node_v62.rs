@@ -1,0 +1,111 @@
+//! 0.6: POST /v1/chat opens ONE two-person room per pair across two nodes.
+//!
+//! A opens a chat with B without B's introduction: the room is held and the
+//! answer names why the invitation did not leave (or it left). A opens again
+//! with the introduction: the SAME room, re-invited. B's inbox shows a pair
+//! room naming A. B accepts; a third open answers already_member, no send.
+//!
+//! `timeout 1500 cargo test --test chat_pair_two_node_v62 -- --nocapture`
+
+mod rooms_support;
+
+use std::net::{SocketAddr, TcpListener};
+
+#[allow(unused_imports)]
+use ciris_persist::federation::FederationDirectory as _;
+use serde_json::json;
+
+fn free_port() -> u16 {
+    for _ in 0..200 {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let p = l.local_addr().unwrap().port();
+        if (20000..60000).contains(&p) {
+            return p;
+        }
+    }
+    panic!("no free port");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_pair_room_per_person() {
+    let a_listen: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut pb = free_port();
+    while pb == a_listen.port() {
+        pb = free_port();
+    }
+    let b_listen: SocketAddr = format!("127.0.0.1:{pb}").parse().unwrap();
+    let a = rooms_support::node("a", 0x61, Some((a_listen, Vec::new()))).await;
+    let b = rooms_support::node("b", 0x62, Some((b_listen, vec![a_listen]))).await;
+    for n in [&a, &b] {
+        if let Err(e) = &n.claimed {
+            panic!("claim of node {}: {e}", n.name);
+        }
+    }
+    let (ma, mb) = (a.mesh.clone().unwrap(), b.mesh.clone().unwrap());
+    let linked = rooms_support::until(120, || {
+        let (ma, mb) = (ma.clone(), mb.clone());
+        let (ak, bk) = (a.node_key.clone(), b.node_key.clone());
+        async move { (ma.knows_peer(&bk) && mb.knows_peer(&ak)).then_some(()) }
+    })
+    .await;
+    assert!(linked.is_some(), "step 0: no attributed link between A and B within 120 s");
+
+    // 1. A opens a chat with B, no introduction.
+    let (st, first) = a.post("/v1/chat", json!({"key_id": b.person})).await;
+    assert_eq!(st.as_u16(), 200, "step 1: {first}");
+    assert_eq!(first["freshly_created"], json!(true), "step 1: {first}");
+    let room = first["community_id"].as_str().unwrap().to_owned();
+    // Exactly one of: the invitation left, or the answer says why it didn't.
+    let left = !first["invitation_id"].is_null();
+    let refused = &first["invitation_refused"];
+    assert!(
+        left != !refused.is_null(),
+        "step 1: invitation_id and invitation_refused must be exactly one: {first}"
+    );
+    if !left {
+        assert!(refused["reason_id"].as_str().is_some_and(|r| !r.is_empty()), "step 1: {first}");
+    }
+    println!("step 1: room {room}; invitation left={left} refused={refused}");
+
+    // 2. A opens again, with B's introduction: the SAME room, re-invited.
+    let (st, k) = b.get("/v1/self/device-rows").await;
+    assert_eq!(st.as_u16(), 200, "{k}");
+    let (st, second) = a
+        .post("/v1/chat", json!({"key_id": b.person, "introduction": k["rows_hex"]}))
+        .await;
+    assert_eq!(st.as_u16(), 200, "step 2: {second}");
+    assert_eq!(second["community_id"], json!(room), "step 2: a second open founded another room: {second}");
+    assert_eq!(second["freshly_created"], json!(false), "step 2: {second}");
+    assert!(!second["invitation_id"].is_null(), "step 2: the re-invitation did not leave: {second}");
+    println!("step 2: same room, re-invited");
+
+    // 3. B's inbox: a pair room naming A.
+    let got = rooms_support::until(90, || async {
+        let (_, v) = b.get("/v1/self/invites").await;
+        v["invites"]
+            .as_array()
+            .and_then(|l| l.iter().find(|i| i["group_id"] == json!(room)).cloned())
+    })
+    .await
+    .expect("step 3: B's inbox never held the invitation");
+    assert_eq!(got["is_pair_room"], json!(true), "step 3: {got}");
+    assert_eq!(got["chat_with"], json!(a.person), "step 3: {got}");
+    println!("step 3: B holds a pair invitation from A");
+
+    // 4. B accepts; once seated, a third open sends nothing.
+    let (st, acc) = b.post(&format!("/v1/self/invites/{room}/accept"), json!({})).await;
+    assert_eq!(st.as_u16(), 200, "step 4 accept: {acc}");
+    let seated = rooms_support::until(90, || async {
+        let _ = b.get("/v1/self/invites").await;
+        let (_, v) = a.get(&format!("/v1/communities/{room}")).await;
+        (v["member_count"].as_u64() == Some(2)).then_some(())
+    })
+    .await;
+    assert!(seated.is_some(), "step 4: A never seated B");
+    let (st, third) = a.post("/v1/chat", json!({"key_id": b.person})).await;
+    assert_eq!(st.as_u16(), 200, "step 4: {third}");
+    assert_eq!(third["community_id"], json!(room), "step 4: {third}");
+    assert_eq!(third["already_member"], json!(true), "step 4: {third}");
+    assert!(third["invitation_id"].is_null() && third["invitation_refused"].is_null(), "step 4: {third}");
+    println!("step 4: a third open answers already_member");
+}

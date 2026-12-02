@@ -475,6 +475,23 @@ impl Voices {
             .collect()
     }
 
+    /// The two-person room `owner` opened with `other` (POST /v1/chat).
+    async fn put_pair(&self, owner: &str, other: &str, group: &str) -> Result<()> {
+        self.kv
+            .put(format!("pair/{owner}/{other}").as_bytes(), group.as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn pair(&self, owner: &str, other: &str) -> Result<Option<String>> {
+        Ok(self
+            .kv
+            .get(format!("pair/{owner}/{other}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .map(|v| String::from_utf8_lossy(&v).into_owned()))
+    }
+
     async fn put_proposal(&self, row: &str, p: &Proposed) -> Result<()> {
         self.kv
             .put(format!("proposal/{row}").as_bytes(), &serde_json::to_vec(p)?)
@@ -713,6 +730,9 @@ pub struct Invitation {
     pub proposal_row: String,
     /// When it arrived, ms.
     pub received_at_ms: u64,
+    /// A two-person chat (POST /v1/chat): the person who opened it.
+    #[serde(default)]
+    pub pair_with: Option<String>,
 }
 
 /// A proposal this node made (kept to check the acceptance that answers it).
@@ -2003,6 +2023,33 @@ impl RoomsHost {
         invitee: &str,
         introduction: &[Vec<u8>],
     ) -> Result<String, Refusal> {
+        self.invite_with(room, person, invitee, introduction, false).await
+    }
+
+    /// The two-person room `owner` opened with `other`, when one is held
+    /// here and still readable.
+    pub async fn pair_room(&self, owner: &str, other: &str) -> Result<Option<RoomView>, Refusal> {
+        let Some(group) = self.voices().await?.pair(owner, other).await.map_err(store)? else {
+            return Ok(None);
+        };
+        self.view(&group).await
+    }
+
+    /// Remember the two-person room `owner` opened with `other`.
+    pub async fn remember_pair(&self, owner: &str, other: &str, group: &str) -> Result<(), Refusal> {
+        self.voices().await?.put_pair(owner, other, group).await.map_err(store)
+    }
+
+    /// [`Self::invite`]; `pair` marks the invitation as a two-person chat
+    /// (the invitee's inbox shows it on the inviter's contact row).
+    pub async fn invite_with(
+        &self,
+        room: &RoomView,
+        person: &Writer,
+        invitee: &str,
+        introduction: &[Vec<u8>],
+        pair: bool,
+    ) -> Result<String, Refusal> {
         let (w, voice) = self.writer_in(room, person).await?;
         let rcpt = identity_ref_thumbprint(invitee).ok_or_else(|| {
             said(400, "membership.invitee_malformed", "That person's identity couldn't be read.", "the invitee is not an identity reference")
@@ -2058,6 +2105,10 @@ impl RoomsHost {
             ("founding", Value::Bytes(founding)),
             ("proposal", Value::Bytes(proposal)),
         ];
+        if pair {
+            // The person, never the room key the invitation is signed by.
+            members.push(("pair_with", t(person.iss())));
+        }
         if let Some(v) = &voice {
             // The inviting voice's key record: the invitee's door verifies
             // the founding and the proposal against it.
@@ -2255,6 +2306,7 @@ impl RoomsHost {
                         founding: hex::encode(founding),
                         proposal_row: row_hex(&proposal_row),
                         received_at_ms: now_ms(),
+                        pair_with: text_of(&v, "pair_with"),
                     };
                     tracing::info!(room = %inv.room, "rooms: an invitation arrived");
                     voices.put_invite(&inv).await.map_err(store)?;
