@@ -217,3 +217,110 @@ async fn contacts_are_added_and_removed_by_code() {
     assert!(list().await.is_empty(), "no refusal wrote a record");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A booted, claimed `ciris-server` binary: its read API, owner session and
+/// node key id.
+struct Claimed {
+    _stop: Stop,
+    base: String,
+    token: String,
+    node: String,
+    owner: String,
+}
+
+async fn boot_and_claim(root: &std::path::Path, name: &str, http: &reqwest::Client) -> Claimed {
+    let home = root.join(name);
+    std::fs::create_dir_all(&home).unwrap();
+    let port = free_port_pair();
+    let base = format!("http://127.0.0.1:{}", port + 1);
+    let log = std::fs::File::create(root.join(format!("{name}.log"))).unwrap();
+    let node = Command::new(BIN)
+        .arg("--home")
+        .arg(&home)
+        .args(["--listen", &format!("127.0.0.1:{port}"), "--bootstrap", "none"])
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .expect("spawn");
+    let stop = Stop(node);
+    let t0 = Instant::now();
+    while http.get(format!("{base}/health")).send().await.map(|r| r.status().is_success()).ok() != Some(true) {
+        assert!(t0.elapsed() < Duration::from_secs(180), "{name}: no /health");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let nc: serde_json::Value = http.get(format!("{base}/v1/federation/node-code")).send().await.unwrap().json().await.unwrap();
+    let st: serde_json::Value = http.get(format!("{base}/v1/setup/status")).send().await.unwrap().json().await.unwrap();
+    let pin_file = st["data"]["claim_pin_file"].as_str().unwrap().to_owned();
+    let out = Command::new(BIN).args(["identity", "create", "--backend", "software", "--home"]).arg(&home).output().unwrap();
+    assert!(out.status.success());
+    let out = Command::new(BIN)
+        .args(["claim", "--home"])
+        .arg(&home)
+        .args(["--node-code", nc["code"].as_str().unwrap(), "--claim-pin-file", &pin_file, "--target-url", &base])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{name} claim: {stdout} {}", String::from_utf8_lossy(&out.stderr));
+    let claimed: serde_json::Value = serde_json::from_str(&stdout[stdout.find('{').unwrap()..]).unwrap();
+    let token = claimed["access_token"].as_str().unwrap().to_owned();
+    let me: serde_json::Value = http.get(format!("{base}/v1/auth/me")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    let owner = me["username"].as_str().unwrap().split_once(':').unwrap().1.to_owned();
+    Claimed { _stop: stop, base, token, node: nc["key_id"].as_str().unwrap().to_owned(), owner }
+}
+
+/// CIRISServer#920: two claimed binaries. A's node serves a CIRIS-V4 node
+/// code (`contact_code`, beside the V1 claim handle `code`) and, after a
+/// scripted claim, a CIRIS-V4 user code (`GET /v1/self/contact-code`, 200);
+/// B adds A by each with `POST /v1/contacts`. The V1 `code` is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_and_a_person_are_added_by_the_codes_their_nodes_serve() {
+    use ciris_verify_core::edition2::identity_ref_thumbprint;
+    let root = std::env::temp_dir().join(format!("ciris-contacts-920-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let a = boot_and_claim(&root, "a", &http).await;
+    let b = boot_and_claim(&root, "b", &http).await;
+
+    // A's node code: V1 `code` (the claim pin) and V4 `contact_code`.
+    let nc: serde_json::Value = http.get(format!("{}/v1/federation/node-code", a.base)).send().await.unwrap().json().await.unwrap();
+    println!("A node-code: code {}…, contact_code {:?}", &nc["code"].as_str().unwrap()[..12], nc["contact_code"].as_str().map(|c| &c[..12]));
+    assert!(nc["code"].as_str().unwrap().starts_with("CIRIS-V1-"), "the claim handle stays V1: {nc}");
+    let node_v4 = nc["contact_code"].as_str().unwrap_or_else(|| panic!("no contact_code: {nc}")).to_owned();
+    let decoded = FedCodeE2::decode(&node_v4).expect("the contact_code decodes as CIRIS-V4");
+    assert_eq!(decoded.kind, Kind::Node);
+    assert_eq!(Some(decoded.kid), identity_ref_thumbprint(&a.node), "the node code names A's node");
+    assert!(!decoded.endpoint.as_ref().unwrap().hints.is_empty(), "a specific listen rides as a dial hint");
+    assert_eq!(FedCodeE2::decode(nc["contact_qr_payload"].as_str().unwrap()).unwrap(), decoded);
+
+    // A's person code after a scripted claim: 200, CIRIS-V4, naming A's node.
+    let r = http.get(format!("{}/v1/self/contact-code", a.base)).bearer_auth(&a.token).send().await.unwrap();
+    let (st, why, cc) = reason(r).await;
+    println!("A GET /v1/self/contact-code -> {st} {why} included {}", cc["included_nodes"]);
+    assert_eq!(st, 200, "{cc}");
+    let user_v4 = cc["code"].as_str().unwrap().to_owned();
+    let du = FedCodeE2::decode(&user_v4).expect("the contact code decodes as CIRIS-V4");
+    assert_eq!(du.kind, Kind::User);
+    assert_eq!(Some(du.kid), identity_ref_thumbprint(&a.owner), "the user code names A's person");
+    assert_eq!(du.nodes.len(), 1, "it embeds A's node");
+    assert_eq!(Some(du.nodes[0].kid), identity_ref_thumbprint(&a.node));
+    assert_eq!(cc["format"], "fedcode-e2");
+
+    // B adds A by each code.
+    let add = |body: serde_json::Value| http.post(format!("{}/v1/contacts", b.base)).bearer_auth(&b.token).json(&body);
+    let (st, why, v) = reason(add(serde_json::json!({ "code": node_v4 })).send().await.unwrap()).await;
+    println!("B POST /v1/contacts {{A's node code}} -> {st} {why} {v}");
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["kind"], "node");
+    let (st, why, v) = reason(add(serde_json::json!({ "code": user_v4 })).send().await.unwrap()).await;
+    println!("B POST /v1/contacts {{A's user code}} -> {st} {why} {v}");
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["identity"], a.owner.as_str());
+    // The V1 claim handle is still not a contact code.
+    let (st, why, _) = reason(add(serde_json::json!({ "code": nc["code"] })).send().await.unwrap()).await;
+    assert_eq!((st, why.as_str()), (400, "contacts.code_without_pqc_commitment"));
+    let listed: serde_json::Value = http.get(format!("{}/v1/contacts", b.base)).bearer_auth(&b.token).send().await.unwrap().json().await.unwrap();
+    println!("B GET /v1/contacts -> {listed}");
+    assert!(listed.to_string().contains(&a.node), "B lists A's node: {listed}");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -1221,7 +1221,11 @@ async fn label_occurrence(
 #[derive(Debug, serde::Serialize)]
 struct CodeNode {
     key_id: String,
-    transport_pubkey_ed25519_base64: String,
+    /// The node's Reticulum transport identity the code embeds, hex
+    /// (X25519 then Ed25519, 64 bytes).
+    transport_identity_hex: String,
+    /// How many dial hints ride with it.
+    dial_hints: usize,
 }
 
 /// `?nodes=` on `GET /v1/self/contact-code`.
@@ -1234,118 +1238,55 @@ struct ContactCodeQuery {
     nodes: Option<String>,
 }
 
-/// **The owner's CURRENT contact code** (CIRISServer#673): a v3 fedcode naming
-/// the person (their fed-ID key and the commitment to its ML-DSA-65 half) and,
-/// by the person's CHOICE, some of their announced nodes, each with the
-/// TRANSPORT key a destination derives from.
-///
-/// With nodes, this is the input `POST /v1/contacts` resolves with no
-/// directory (edge's `ReadyFromCode`): the code carries what a stranger's
-/// directory cannot. With none (`?nodes=none`, or no node announced) it is
-/// still a valid code — the person's key and PQC commitment — and the adder
-/// resolves the person through the public directory, the lightnet path an
-/// announce makes possible. A node code is the wrong thing to share — a node
-/// cannot consent, and its owner is unknown to the adder — and the one place a
-/// person's code was served before was `POST /v1/self/identity`, at MINT,
-/// before any node was claimed.
+/// **The owner's CURRENT contact code** (CIRISServer#673, edition 2 since
+/// #920): a CIRIS-V4 USER code (Verify's `FedCodeE2`, CC 2.6.8) naming the
+/// person by their composite key's thumbprint (which commits to both halves,
+/// so no separate ML-DSA-65 commitment rides it) and, by the person's CHOICE,
+/// some of their announced nodes, each with its full Reticulum transport
+/// identity and its dial hints. This is the code `POST /v1/contacts` takes.
 ///
 /// **Only ANNOUNCED nodes may be named** (the maintainer's rulings on #655 /
-/// #673, 2026-09-25): announce is per node, each node's wizard asks, and the
-/// devices a person announced are the ones people contact them through. The
-/// choice is the person's — `available_nodes` lists what they may include,
-/// `included_nodes` what this code carries — and naming an unannounced or
-/// foreign node refuses `self.node_not_announced`. An announced node with no
-/// live reticulum transport binding here is reported under
-/// `nodes_without_transport` rather than guessed at, because the transport key
-/// is NOT derivable from the node's federation key (CIRISServer#335).
+/// #673): on 0.6 a node is announced by its first-run choice (`announce`,
+/// default yes). `available_nodes` lists what the person may include,
+/// `included_nodes` what this code carries; naming any other node refuses
+/// `self.node_not_announced`. On 0.6 a node can embed only ITSELF: another of
+/// the person's nodes' 64-byte transport identities are not held here (the
+/// route row carries only the Ed25519 half), so a code made here names this
+/// node, and a code naming the person's other devices is made on each.
 ///
-/// Built with verify's own encoder (`fedcode::FedCode` + `encode` /
-/// `encode_qr`), never by hand. Lightnet facts only (CC 5.4.6): a fed-ID key,
-/// announced node ids and their transport keys. Nothing group-scoped rides a
-/// code.
+/// 0.6 (#920): the 0.5 v3 code was built from the owner's key record read
+/// through the legacy directory, which a 0.6 claim never writes (the claim
+/// puts an edition-2 `key:record` statement), so every freshly claimed node
+/// refused `self.contact_code_owner_key_absent`; and `POST /v1/contacts`
+/// refuses every pre-V4 code anyway.
 async fn contact_code(
     State(st): State<SelfState>,
     headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<ContactCodeQuery>,
 ) -> Response {
-    use crate::gone::verify::fedcode;
+    use ciris_verify_core::edition2::fedcode::{EmbeddedNode, FedCodeE2};
     // A read of public material: a delegated session may read it too.
     let caller = match gate(owner_caller(&st.engine, &headers, true).await) {
         Ok(c) => c,
         Err(r) => return r,
     };
     let owner = caller.owner_key_id;
-    let dir = st.engine.federation_directory();
-    let record = match dir.lookup_public_key(&owner).await {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return refuse_with(
-                StatusCode::CONFLICT,
-                "self.contact_code_owner_key_absent",
-                "This node does not hold your identity's key record, so it can't make your contact code.",
-                owner,
-            )
-        }
-        Err(e) => return store_unavailable(format!("lookup_public_key({owner}): {e:#}")),
-    };
-    // A person's code, and only a person's: a code of any other kind resolves
-    // to `NotContactable` at the adder (edge `resolve_contact`).
-    let types = crate::gone::persist::federation::types::identity_type::parse_set(&record.identity_type);
-    if !types.contains(&crate::gone::persist::federation::types::identity_type::USER) {
+    let Some(owner_kid) = ciris_verify_core::edition2::identity_ref_thumbprint(&owner) else {
         return refuse_with(
             StatusCode::CONFLICT,
-            "self.contact_code_not_a_person",
-            "Your identity is not registered as a person, and only a person can be added as a contact.",
-            record.identity_type,
-        );
-    }
-    let Ok(ed_pub) = B64.decode(record.pubkey_ed25519_base64.as_bytes()) else {
-        return store_unavailable(format!(
-            "the Ed25519 half registered for {owner} is not base64"
-        ));
-    };
-    // THE CODE MUST DERIVE ITS OWN ID. The adder re-derives `key_id` from the
-    // pubkey the code carries and refuses a mismatch as impersonation (edge
-    // `verify_code_binds_its_key`); an identity registered under a non-derived
-    // id (the pre-#247 `{key_id}`-only envelope) would hand out a code every
-    // adder refuses. Said here, by name, instead of there.
-    let label = owner.rsplit_once('-').map_or("", |(label, _fp)| label);
-    if fedcode::derive_key_id(label, &ed_pub) != owner {
-        return refuse_with(
-            StatusCode::CONFLICT,
-            "self.contact_code_key_not_derived",
-            "Your identity's key id does not match its key, so everyone you shared a code with would refuse it.",
-            owner,
-        );
-    }
-    // The PQC commitment (CIRISVerify#272): without it the adder cannot bind the
-    // ML-DSA-65 half it pulls to this code, and admission fails closed.
-    let Some(pqc) = record
-        .pubkey_ml_dsa_65_base64
-        .as_deref()
-        .and_then(|b| B64.decode(b.as_bytes()).ok())
-    else {
-        return refuse_with(
-            StatusCode::CONFLICT,
-            "self.contact_code_no_pqc_half",
-            "Your identity has no post-quantum key half, so no one could add you from a code.",
-            owner,
+            "self.contact_code_unencodable",
+            "Your contact code could not be made from the keys this node holds.",
+            format!("the owner {owner} is not an edition-2 identity ref"),
         );
     };
-    let commitment = {
-        use sha2::Digest as _;
-        hex::encode(sha2::Sha256::digest(&pqc))
-    };
-    // THE ANNOUNCED NODES are what the person may choose from. Announce is per
-    // node — each node's wizard asks — and a node they did not announce never
-    // rides a code, whatever their other nodes chose.
-    let announced = match crate::auth::ownership::announced_nodes_of(&st.engine, &owner).await {
-        Ok(v) => v,
-        Err(e) => return store_unavailable(e),
-    };
-    // WHICH of them this code carries — the person's choice.
+    // The announced nodes this node can embed: itself, when its mesh runs and
+    // it started announced.
+    let mesh = crate::mesh_runtime::current();
+    let announced: Vec<std::sync::Arc<crate::mesh_runtime::MeshRuntime>> =
+        mesh.into_iter().filter(|m| m.announced()).collect();
+    let announced_ids: Vec<String> = announced.iter().map(|m| m.key_id().to_owned()).collect();
     let selected: Vec<String> = match q.nodes.as_deref().map(str::trim) {
-        None => announced.clone(),
+        None => announced_ids.clone(),
         Some(none) if none.eq_ignore_ascii_case("none") => Vec::new(),
         Some(list) => {
             let mut chosen: Vec<String> = list
@@ -1362,7 +1303,7 @@ async fn contact_code(
                         .to_owned(),
                 );
             }
-            let refused: Vec<&String> = chosen.iter().filter(|k| !announced.contains(k)).collect();
+            let refused: Vec<&String> = chosen.iter().filter(|k| !announced_ids.contains(k)).collect();
             if !refused.is_empty() {
                 return refuse_with(
                     StatusCode::BAD_REQUEST,
@@ -1378,98 +1319,45 @@ async fn contact_code(
             chosen
         }
     };
-    // This node's own keys: a split install binds the NODE key but may hold its
-    // transport route under another of its keys, so a route for this node is
-    // looked up under all of them.
-    let engine_key = st.engine.local_derived_key_id().await.ok();
-    let own: Vec<String> = engine_key
-        .as_deref()
-        .map(crate::peer::own_keys_of_this_node)
-        .unwrap_or_default();
     let labels = labels_for(&st.engine, &owner).await;
     let mut available: Vec<serde_json::Value> = Vec::with_capacity(announced.len());
+    let mut embedded: Vec<EmbeddedNode> = Vec::new();
     let mut named: Vec<CodeNode> = Vec::new();
-    let mut without_transport: Vec<String> = Vec::new();
-    for node in &announced {
-        let lookup: Vec<String> = if own.contains(node) {
-            let mut keys = vec![node.clone()];
-            keys.extend(own.iter().filter(|k| *k != node).cloned());
-            keys
-        } else {
-            vec![node.clone()]
-        };
-        let mut transport = None;
-        for key in &lookup {
-            match dir.list_transport_destinations_for(key).await {
-                Ok(routes) => {
-                    transport = routes
-                        .into_iter()
-                        .find(|d| {
-                            d.transport_kind == "reticulum"
-                                && d.retired_at.is_none()
-                                && d.transport_ed25519_pubkey_base64.is_some()
-                        })
-                        .and_then(|d| d.transport_ed25519_pubkey_base64);
-                }
-                Err(e) => {
-                    return store_unavailable(format!(
-                        "list_transport_destinations_for({key}): {e:#}"
-                    ))
-                }
-            }
-            if transport.is_some() {
-                break;
-            }
-        }
-        // The owner's own name for the device, when they gave it one — under
-        // any of this node's keys when this is the node.
-        let label = lookup.iter().find_map(|k| labels.get(k).cloned());
+    for m in &announced {
+        let node = m.key_id();
         let mut entry = serde_json::json!({
             "node_key_id": node,
             "announced": true,
-            "has_transport": transport.is_some(),
-            "this_node": own.contains(node),
+            "has_transport": true,
+            "this_node": true,
         });
-        if let Some(label) = label {
-            entry["label"] = serde_json::Value::String(label);
+        if let Some(label) = labels.get(node) {
+            entry["label"] = serde_json::Value::String(label.clone());
         }
         available.push(entry);
-        if !selected.contains(node) {
+        if !selected.iter().any(|k| k == node) {
             continue;
         }
-        match transport {
-            Some(transport) => named.push(CodeNode {
-                key_id: node.clone(),
-                transport_pubkey_ed25519_base64: transport,
-            }),
-            None => without_transport.push(node.clone()),
-        }
+        let Some(kid) = ciris_verify_core::edition2::identity_ref_thumbprint(node) else {
+            continue;
+        };
+        let endpoint = m.endpoint();
+        named.push(CodeNode {
+            key_id: node.to_owned(),
+            transport_identity_hex: hex::encode(endpoint.transport_identity),
+            dial_hints: endpoint.hints.len(),
+        });
+        embedded.push(EmbeddedNode { kid, endpoint });
     }
-    let mut fc = fedcode::FedCode::new(
-        fedcode::FedKind::User,
-        owner.clone(),
-        record.pubkey_ed25519_base64.clone(),
-    )
-    .with_ml_dsa_65_pubkey_sha256(commitment.clone())
-    .with_owned_nodes(
-        named
-            .iter()
-            .map(|n| {
-                fedcode::OwnedNode::new(n.key_id.clone(), n.transport_pubkey_ed25519_base64.clone())
-            })
-            .collect(),
-    );
-    if !label.is_empty() {
-        fc = fc.with_alias_hint(label.to_owned());
-    }
-    let (code, qr_payload) = match (fedcode::encode(&fc), fedcode::encode_qr(&fc)) {
+    let fc = FedCodeE2::user(owner_kid, embedded);
+    let (code, qr_payload) = match (fc.encode(), fc.encode_qr()) {
         (Ok(c), Ok(q)) => (c, q),
         (Err(e), _) | (_, Err(e)) => {
             return refuse_with(
                 StatusCode::CONFLICT,
                 "self.contact_code_unencodable",
                 "Your contact code could not be made from the keys this node holds.",
-                format!("{e}"),
+                e.token().to_owned(),
             )
         }
     };
@@ -1480,17 +1368,15 @@ async fn contact_code(
         // identity, one content — only the dashes differ, and `decode` reads
         // either. Render this into the QR symbol; show `code` as text.
         "qr_payload": qr_payload,
-        "format": "fedcode-v3",
-        "ml_dsa_65_pubkey_sha256": commitment,
-        // What the person may choose from: their ANNOUNCED nodes.
+        "format": "fedcode-e2",
+        // What the person may choose from: their ANNOUNCED nodes held here.
         "available_nodes": available,
-        // What THIS code carries (each with the transport key it embeds).
+        // What THIS code carries (each with the transport identity it embeds).
         "included_nodes": named,
-        // Chosen, announced, but with no transport binding here to embed.
-        "nodes_without_transport": without_transport,
-        // Whether a stranger can reach you from this code alone. `false` means
-        // it still identifies you and resolves through the public directory,
-        // where your announced nodes are known.
+        // Kept for the 0.5 shape: always empty on 0.6 (a node embeds only
+        // itself, with its own transport identity).
+        "nodes_without_transport": Vec::<String>::new(),
+        // Whether a stranger can reach you from this code alone.
         "reachable_without_directory": !named.is_empty(),
     }))
     .into_response()

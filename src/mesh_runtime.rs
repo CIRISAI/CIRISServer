@@ -127,6 +127,9 @@ pub struct MeshRuntime {
     >,
     /// 0.6 rev 19: the TCP listen address (a contact code's dial hint).
     listen: Option<SocketAddr>,
+    /// Whether this node started announced (its first-run choice; default
+    /// yes). Only an announced node rides a contact code (#655 / #673).
+    announced: bool,
 }
 
 static CURRENT: RwLock<Option<Arc<MeshRuntime>>> = RwLock::new(None);
@@ -546,6 +549,7 @@ impl MeshRuntime {
                     shaping: applied_shaping,
                     pairing: std::sync::Mutex::new(pairing),
                     listen: s.listen,
+                    announced: s.announced,
                 });
                 set_current(Some(Arc::clone(&rt)));
                 Ok(Some(rt))
@@ -609,6 +613,49 @@ impl MeshRuntime {
     #[must_use]
     pub fn listen(&self) -> Option<SocketAddr> {
         self.listen
+    }
+
+    /// Whether this node started announced (CIRISServer#920).
+    #[must_use]
+    pub fn announced(&self) -> bool {
+        self.announced
+    }
+
+    /// This node's edition-2 endpoint: its Reticulum transport identity and,
+    /// when it listens on a specific address, that TCP listener as the one
+    /// dial hint. A wildcard listen (`0.0.0.0`) names no address a stranger
+    /// could dial, so it rides no hint; the node's signed route row is what
+    /// authenticates either way (CC 2.6.8).
+    #[must_use]
+    pub fn endpoint(&self) -> ciris_verify_core::edition2::fedcode::Endpoint {
+        use ciris_verify_core::edition2::fedcode::{Endpoint, Hint};
+        let hints = match self.listen {
+            Some(a) if !a.ip().is_unspecified() => vec![Hint::Tcp {
+                host: a.ip().to_string(),
+                port: a.port(),
+            }],
+            _ => Vec::new(),
+        };
+        Endpoint {
+            transport_identity: self.transport_identity(),
+            hints,
+        }
+    }
+
+    /// This node's CIRIS-V4 NODE code (CIRISServer#920): the code
+    /// `POST /v1/contacts` takes. `(code, qr_payload)`.
+    ///
+    /// # Errors
+    /// Verify's encoder's token, or `node_not_an_identity_ref`.
+    pub fn node_code_v4(&self) -> Result<(String, String), &'static str> {
+        use ciris_verify_core::edition2::fedcode::FedCodeE2;
+        let kid = ciris_verify_core::edition2::identity_ref_thumbprint(&self.key_id)
+            .ok_or("node_not_an_identity_ref")?;
+        let code = FedCodeE2::node(kid, self.endpoint());
+        match (code.encode(), code.encode_qr()) {
+            (Ok(c), Ok(q)) => Ok((c, q)),
+            (Err(e), _) | (_, Err(e)) => Err(e.token()),
+        }
     }
 
     /// The running handle, held for reading (the rooms wire, the mailbox,
