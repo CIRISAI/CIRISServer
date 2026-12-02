@@ -134,6 +134,7 @@ async fn contacts_are_added_and_removed_by_code() {
     assert_eq!(v["key_id"], serde_json::json!(peer));
     assert_eq!(v["kind"], "node");
     assert_eq!(v["nodes"][0]["dial_hints"], 2);
+    assert_eq!(v["freshly_added"], true, "a first add is fresh: {v}");
     let held = list().await;
     println!("GET /v1/contacts -> {held:?}");
     assert_eq!(held.len(), 1);
@@ -143,6 +144,7 @@ async fn contacts_are_added_and_removed_by_code() {
     // Pasting the same code again replaces the one record.
     let (st, _, v) = reason(post(serde_json::json!({ "key_id": node_code }), true).send().await.unwrap()).await;
     assert_eq!(st, 200, "{v}");
+    assert_eq!(v["freshly_added"], false, "a repeat add is not fresh: {v}");
     assert_eq!(list().await.len(), 1, "one record per node");
 
     // A user code naming two nodes: both recorded under the person.

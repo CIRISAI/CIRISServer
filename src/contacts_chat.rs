@@ -854,6 +854,17 @@ async fn add_contact_for_owner(st: ChatState, owner: Owner, key_id: String) -> R
         Err(r) => return r,
     };
     let dir = st.engine.federation_directory();
+    // New vs already held: any node this code names that wasn't recorded
+    // makes it a fresh add (0.5's freshly_emitted).
+    let held: std::collections::BTreeSet<String> =
+        match ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await {
+            Ok(l) => l.into_iter().map(|h| h.node).collect(),
+            Err(e) => {
+                tracing::debug!(error = %e, "contacts: held dial hints unreadable; the add reads as fresh");
+                Default::default()
+            }
+        };
+    let freshly_added = records.iter().any(|h| !held.contains(&h.node));
     for h in &records {
         if let Err(e) = dir.put_dial_hints(h).await {
             return crate::auth::refusal::refuse_detail(
@@ -889,6 +900,7 @@ async fn add_contact_for_owner(st: ChatState, owner: Owner, key_id: String) -> R
             "recorded_at": chrono::DateTime::from_timestamp_millis(first.recorded_at_ms)
                 .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
             "contact": true,
+            "freshly_added": freshly_added,
         })),
     )
         .into_response()
