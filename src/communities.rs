@@ -994,6 +994,26 @@ async fn self_rooms(st: &ChatState, owner: &Owner) -> Result<Vec<RoomView>, Resp
         .collect())
 }
 
+/// The name a self room is founded under when the node founds it.
+pub const SELF_ROOM_NAME: &str = "self";
+
+/// The person's first self room, founded here when they have none (day 1:
+/// a fresh install's first note or drive upload). Founding is serialized
+/// per process, so two first writes at once found one room, not two.
+async fn self_room_or_found(st: &ChatState, owner: &Owner, pen: &Writer) -> Result<RoomView, Response> {
+    static FOUNDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    if let Some(room) = self_rooms(st, owner).await?.into_iter().next() {
+        return Ok(room);
+    }
+    let _one = FOUNDING.lock().await;
+    if let Some(room) = self_rooms(st, owner).await?.into_iter().next() {
+        return Ok(room);
+    }
+    let room = st.rooms.found(pen, SELF_ROOM_NAME, true).await.map_err(answer)?;
+    tracing::info!(room = %room.group, "drive: founded the person's self room on their first write");
+    Ok(room)
+}
+
 /// The row `id` (head or original of its chain) in any room the person is in.
 async fn find_row(st: &ChatState, owner: &Owner, id: &str) -> Result<(RoomView, Message), Response> {
     let all = st.rooms.rooms_of(&owner.key_id).await.map_err(answer)?;
@@ -1086,17 +1106,8 @@ async fn write_note(State(st): State<ChatState>, headers: HeaderMap, body: axum:
         Ok(r) => r,
         Err(e) => return malformed(format!("expected {{\"body\"}}: {e}")),
     };
-    let room = match self_rooms(&st, &owner).await {
-        Ok(r) => match r.into_iter().next() {
-            Some(room) => room,
-            None => {
-                return refuse(
-                    StatusCode::CONFLICT,
-                    "notes.no_self_room",
-                    "Notes live in a room of your own. Create a private room with no one else in it first.",
-                )
-            }
-        },
+    let room = match self_room_or_found(&st, &owner, &pen).await {
+        Ok(r) => r,
         Err(r) => return r,
     };
     match st.rooms.send(&room, &pen, &rooms::text_inner(&req.body), None).await {
@@ -1158,7 +1169,9 @@ async fn withdraw_row(State(st): State<ChatState>, headers: HeaderMap, Path(id):
 
 #[derive(Debug, Deserialize)]
 struct RoomOf {
-    community_id: String,
+    /// Absent: the person's self room (founded on this first write if none).
+    #[serde(default)]
+    community_id: Option<String>,
 }
 
 /// `POST /v1/files`: the room upload, the room named in the body.
@@ -1167,7 +1180,20 @@ async fn write_file(State(st): State<ChatState>, headers: HeaderMap, body: axum:
         Ok(r) => r,
         Err(e) => return malformed(format!("expected {{\"community_id\", \"name\", \"format\"?, \"data_base64\"}}: {e}")),
     };
-    upload_file(State(st), headers, Path(to.community_id), body).await
+    let id = match to.community_id {
+        Some(id) => id,
+        None => {
+            let (owner, pen) = match writer(&st, &headers).await {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            match self_room_or_found(&st, &owner, &pen).await {
+                Ok(room) => room.group,
+                Err(r) => return r,
+            }
+        }
+    };
+    upload_file(State(st), headers, Path(id), body).await
 }
 
 async fn read_file_by_row(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {

@@ -122,20 +122,11 @@ async fn the_897_routes_are_retired_or_answer() {
     assert!(v["contacts"].is_array());
     assert_eq!(get("/v1/contacts", false).send().await.unwrap().status().as_u16(), 401);
 
-    // NOTES, DRIVE, FILES: a room of the owner's own first.
-    let (st, why, _) = reason(http.post(format!("{base}/v1/notes")).bearer_auth(&token).json(&serde_json::json!({"body": "x"})).send().await.unwrap()).await;
-    println!("POST /v1/notes before a room of one's own -> {st} {why}");
-    assert_eq!((st, why.as_str()), (409, "notes.no_self_room"));
-    let r = http
-        .post(format!("{base}/v1/communities"))
-        .bearer_auth(&token)
-        .json(&serde_json::json!({"name": "mine", "private": true}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 201);
-    let room: serde_json::Value = r.json().await.unwrap();
-    let room_id = room["community_id"].as_str().unwrap().to_owned();
+    // NOTES, DRIVE, FILES: day 1 — a fresh person has no self room; their
+    // first note founds it, and a drive upload with no room lands in it.
+    let (st, _, v) = reason(get("/v1/drive", true).send().await.unwrap()).await;
+    println!("GET /v1/drive on a fresh install -> {st} {v}");
+    assert_eq!((st, v["self_rooms"].as_array().map(Vec::len)), (200, Some(0)), "{v}");
     let (st, why, v) = reason(http.post(format!("{base}/v1/notes")).bearer_auth(&token).json(&serde_json::json!({"body": "a note"})).send().await.unwrap()).await;
     println!("POST /v1/notes -> {st} {why} {v}");
     assert_eq!(st, 201, "{v}");
@@ -143,11 +134,15 @@ async fn the_897_routes_are_retired_or_answer() {
     println!("GET /v1/notes -> {st} total {}", v["total"]);
     assert_eq!(st, 200);
     assert_eq!(v["total"], serde_json::json!(1), "{v}");
+    let (_, _, v) = reason(get("/v1/drive", true).send().await.unwrap()).await;
+    let founded = v["self_rooms"].as_array().cloned().unwrap_or_default();
+    assert_eq!(founded.len(), 1, "the first note founded one self room: {v}");
+    let room_id = founded[0].as_str().unwrap().to_owned();
     let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"hello drive");
     let (st, why, v) = reason(
         http.post(format!("{base}/v1/files"))
             .bearer_auth(&token)
-            .json(&serde_json::json!({"community_id": room_id, "name": "a.txt", "format": "text/plain", "data_base64": data}))
+            .json(&serde_json::json!({"name": "a.txt", "format": "text/plain", "data_base64": data}))
             .send()
             .await
             .unwrap(),
@@ -160,6 +155,8 @@ async fn the_897_routes_are_retired_or_answer() {
     println!("GET /v1/drive -> {st} total {}", v["total"]);
     assert_eq!(st, 200);
     assert_eq!(v["total"], serde_json::json!(1), "{v}");
+    assert_eq!(v["files"][0]["community_id"].as_str(), Some(room_id.as_str()), "the upload with no room landed in the self room: {v}");
+    assert_eq!(v["self_rooms"].as_array().map(Vec::len), Some(1), "still one self room: {v}");
     let (st, _, v) = reason(get(&format!("/v1/files/{file}"), true).send().await.unwrap()).await;
     println!("GET /v1/files/{{id}} -> {st} size {}", v["size"]);
     assert_eq!(st, 200, "{v}");
