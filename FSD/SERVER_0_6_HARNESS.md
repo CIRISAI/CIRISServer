@@ -90,7 +90,7 @@ stage a later stage needed did not stand).
 | scenario | stages | proves |
 |---|---|---|
 | `claim` | boot, claim | each node boots canonical-first with its mesh up; the console claim (`identity create` + `claim --claim-pin-file`) ends first run and `GET /v1/auth/me` names the owner (`root:<key>`) |
-| `contact` | + contact | own contact code; add by the other's node code; add by fed ID (all known red, #920) |
+| `contact` | + contact | own contact code (200); add by the other's node `contact_code` (lists the node); add by fed ID (known red #920) |
 | `chat` | + chat | `POST /v1/chat {key_id, introduction: <B's /v1/self/device-rows rows_hex>}` → room + invitation; B lists it on `/v1/self/invites` and accepts; a message A→B and B→A opens on the other node. The no-introduction path is known red (#921) |
 | `room_file` | + chat, room_file | a 20 KB `POST /v1/chat/{room}/files` → 201; A reads the same bytes back (`sha256`, `data_base64`); listed. B pulling it is known red (edge 47.0.1); body+file in one message is known red (#922) |
 | `call` | + chat, call | A rings (`POST /v1/chat/{room}/call {alert: ring, video: true}`); B lists it on `/v1/calls/ringing` naming A's person; B answers (joins the same `call_id`); A's state lists two attendees; a 3000-byte video frame A writes on its frames socket opens on B's; A rings again with its socket open; B declines busy → `{declined: true, caller_told: true}`; A's socket carries `{type: declined, person}` |
@@ -126,7 +126,9 @@ mark comes off.
 
 | issue | steps | the defect |
 |---|---|---|
-| CIRISServer#920 | `contact:own_code`, `contact:by_code`, `contact:by_fed_id` | the node code is a V1 code `POST /v1/contacts` refuses (`contacts.code_without_pqc_commitment`); `GET /v1/self/contact-code` 409 `self.contact_code_owner_key_absent` after a claim; a bare fed ID is refused `contacts.unknown_fed_id` |
+| CIRISServer#920 | `contact:by_fed_id` | a bare fed ID is refused `contacts.unknown_fed_id` until persist 62.0.3's `person_directory` and edge's fetch of the person's rows. The code paths are fixed (844c0a74): `contact:own_code` and `contact:by_code` (the node's `contact_code`) are ordinary steps |
+| CIRISServer#925 | `roll:call@after-<person>` | a call never connects after a person's node restarts (ring, answer and decline arrive; no attendee, no frame) |
+| CIRISServer#926 | `chat:invited_via_canonical` (topologies where the people don't dial each other) | relay-only pair chat: the invitation never crosses through the canonical |
 | CIRISServer#921 | `chat:open_without_introduction` | `POST /v1/chat` without an introduction answers `invitation_id: null` |
 | CIRISServer#922 | `file:body_and_file` | a message with a body AND a file drops the body |
 | edge 47.0.1 | `file:pulled_across` | a room file pulled across nodes: edge's bulk sender lands in 47.0.1 |

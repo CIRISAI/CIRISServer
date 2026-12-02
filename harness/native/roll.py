@@ -25,7 +25,7 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Tuple, Any, Dict
 
 from . import scenarios as sc
 from . import topology as topo
@@ -98,7 +98,19 @@ def roll(mesh: Mesh, args: Any, t: Dict[str, Any]) -> Dict[str, Any]:
             label = f"after-{name}"
             _chat_both_ways(ctx, label)
             if not args.no_call:
-                sc.stage_call(ctx, label=f"@{label}")
+                persons_rolled = [x for x in rolled if not mesh.nodes[x].canonical]
+                if persons_rolled:
+                    # #925: after a person's node restarts, a new call never connects.
+                    def call_probe(label: str = label) -> Tuple[bool, Any]:
+                        sub = sc.Steps(f"call probe {label}")
+                        sub_ctx = sc.Ctx(mesh, args, sub)
+                        sub_ctx.values = ctx.values
+                        sc.stage_call(sub_ctx, label=f"@{label}")
+                        return not sub.failures, [f["step"] for f in sub.failures]
+                    steps.known_red(f"roll:call@{label}", "CIRISServer#925", call_probe,
+                                    [mesh.nodes[x] for x in persons_rolled])
+                else:
+                    sc.stage_call(ctx, label=f"@{label}")
     except MeshError as e:
         broken = {"error": str(e)[:1500]}
         steps("roll:BROKEN", verdict="BROKEN", error=str(e)[:600])

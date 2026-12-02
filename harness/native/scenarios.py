@@ -36,10 +36,12 @@ INCLUDE_KNOWN_RED = False
 # The known reds, by issue. A step names its issue from here, so the write-up,
 # the run and the code agree on one list.
 KNOWN_RED: Dict[str, str] = {
-    "CIRISServer#920": "contacts: the node code is a V1 code POST /v1/contacts refuses "
-                       "(contacts.code_without_pqc_commitment); GET /v1/self/contact-code answers 409 "
-                       "self.contact_code_owner_key_absent after a claim; a bare fed ID is refused "
-                       "contacts.unknown_fed_id",
+    "CIRISServer#920": "contacts by a bare fed ID: refused contacts.unknown_fed_id until persist 62.0.3's "
+                       "person_directory and edge's person_rows fetch (the code paths are fixed, 844c0a74)",
+    "CIRISServer#925": "a call never connects after a person's node restarts (the ring, answer and decline "
+                       "arrive; the caller never lists the other attendee and no frame crosses)",
+    "CIRISServer#926": "relay-only pair chat: with no direct link between the people, the invitation never "
+                       "reaches the invitee through the canonical",
     "CIRISServer#921": "POST /v1/chat without an introduction answers invitation_id null: the invitee "
                        "is never invited",
     "CIRISServer#922": "a message with a body AND a file drops the body",
@@ -130,6 +132,12 @@ class Ctx:
 # ── stages ──────────────────────────────────────────────────────────────────
 
 
+def _directly_linked(ctx: Ctx, a: Node, b: Node) -> bool:
+    """Does either person's node dial the other directly in this topology?"""
+    specs = {n["id"]: n for n in ctx.values.get("topology", {}).get("nodes", [])}
+    return b.name in (specs.get(a.name, {}).get("dial") or []) or a.name in (specs.get(b.name, {}).get("dial") or [])
+
+
 def stage_boot(ctx: Ctx) -> None:
     """The topology, canonical(s) first; every other node bootstraps to them."""
     t = ctx.values["topology"]
@@ -176,7 +184,8 @@ def stage_claim(ctx: Ctx) -> None:
 
 
 def stage_contact(ctx: Ctx) -> None:
-    """Contacts by code and by fed ID (all known red on #920)."""
+    """Contacts by code (the node's V4 contact_code and the person's code) and
+    by fed ID (known red on #920 until persist 62.0.3)."""
     a, b = ctx.pair()
 
     def own_code() -> Tuple[bool, Any]:
@@ -184,18 +193,32 @@ def stage_contact(ctx: Ctx) -> None:
         return st == 200 and bool((body or {}).get("code") or (body or {}).get("contact_code")), {"status": st, "body": body}
 
     def by_code() -> Tuple[bool, Any]:
-        code = b.node_code()["code"]
+        # `code` is the V1 claim handle; contacts take the V4 `contact_code` (#920).
+        nc = b.node_code()
+        code = nc.get("contact_code")
         st, body = a.api("POST", "/v1/contacts", {"code": code})
         listed = a.api("GET", "/v1/contacts")[1]
-        return st in (200, 201) and b.person in json.dumps(listed), {"status": st, "body": body}
+        # A node code names B's NODE (kind node), not B's person.
+        node = nc.get("key_id") or b.node_key_id
+        return st in (200, 201) and bool(node) and node in json.dumps(listed), {"status": st, "body": body}
 
     def by_fed_id() -> Tuple[bool, Any]:
         st, body = b.api("POST", "/v1/contacts", {"key_id": a.person})
         listed = b.api("GET", "/v1/contacts")[1]
         return st in (200, 201) and a.person in json.dumps(listed), {"status": st, "body": body}
 
-    ctx.step.known_red("contact:own_code", "CIRISServer#920", own_code, [a])
-    ctx.step.known_red("contact:by_code", "CIRISServer#920", by_code, [a, b])
+    for name, proves, probe, nodes in (
+        ("contact:own_code", "the person's V4 contact code is served after a claim", own_code, [a]),
+        ("contact:by_code", "A adds B by B's node contact_code and lists B", by_code, [a, b]),
+    ):
+        try:
+            ok, seen = probe()
+        except MeshError as e:
+            ok, seen = False, str(e)[:400]
+        if ok:
+            ctx.step(name, proves=proves, seen=seen)
+        else:
+            ctx.step.fail(name + "_NOT", f"{proves}: did not happen", nodes, r"contact|code|ERROR|WARN", seen=seen)
     ctx.step.known_red("contact:by_fed_id", "CIRISServer#920", by_fed_id, [a, b])
 
 
@@ -233,6 +256,10 @@ def stage_chat(ctx: Ctx) -> None:
     try:
         wait_for(f"{b.name} to hold the invitation", lambda: _invited(b, room), wait)
     except MeshError:
+        if not _directly_linked(ctx, a, b):
+            # #926: relay-only, the invitation never crosses through the canonical.
+            ctx.step.known_red("chat:invited_via_canonical", "CIRISServer#926", lambda: (_invited(b, room), {}), [a, b])
+            raise MeshError("relay-only pair: the invitation did not cross (known red CIRISServer#926)")
         ctx.step.fail("chat:invite_NOT", "B's node never listed the invitation: the invitation did not "
                       "cross the mesh", [a, b], r"invit|welcome|room|mls|deliver")
         raise
@@ -508,7 +535,7 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
 PLANS: Dict[str, str] = {
     "boot": "boot the topology, canonical(s) first, every other node bootstrapping to them",
     "claim": "claim each person's node over the console claim; first run ends, /v1/auth/me names the owner",
-    "contact": "contacts by own code, by the other's node code, by fed ID (known red #920)",
+    "contact": "contacts by own code, by the other's node code, by fed ID (fed ID known red #920)",
     "chat": "A opens a pair room with B (introduced by B's device rows); B accepts; a message each way",
     "room_file": "a 20 KB room file: written and read back on A; pulled by B (known red, edge 47.0.1); "
                  "body+file (known red #922)",
