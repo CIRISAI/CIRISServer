@@ -193,6 +193,7 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
         )
     });
     assert_eq!(heard["call_id"], joined["call_id"]);
+    assert_eq!(heard["by"]["person"], heard["by"]["member"], "step 3: a ring names its person (the member key, as 0.5's call_frames_v1)");
     println!("step 3: B hears call_ringing {heard}");
 
     // 4. B joins.
@@ -305,6 +306,47 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
     println!("step 6: A ended; B saw {ended:?}");
     assert!(ended.is_some(), "step 6: B never saw A's stream end");
     let _ = cb.leave_room(&room.group, "left").await;
+
+    // 7. A rings again; B declines busy. B's answer says `declined: true`
+    // (0.5's shape), and A's call events carry a `declined` naming B's person.
+    let mut b_ring = cb.ring_events();
+    let again = ca
+        .join(&room.group, &a.pen, &JoinBody { video: false, relay: Some(false), alert: Some("ring".into()) }, Vec::new())
+        .await
+        .unwrap_or_else(|e| panic!("step 7: A could not open the second call: {e}"));
+    let rang = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match b_ring.recv().await {
+                Ok(v) if v["type"] == "call_ringing" && v["call_id"] == again["call_id"] => return true,
+                Ok(_) => continue,
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(rang, "step 7: B never heard the second ring");
+    let said = cb.decline(&room.group, &b.pen, "busy").await.expect("step 7: B had a ring to decline");
+    assert_eq!(said["declined"], true, "step 7: the decline answer: {said}");
+    assert_eq!(said["reason"], "busy");
+    assert_eq!(said["caller_told"], true, "step 7: the caller was not told: {said}");
+    let told = tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(v) = ca.next_event(&room.group).await {
+            if v["type"] == "declined" {
+                return Some(v);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+    .expect("step 7: A never heard B's decline");
+    assert_eq!(told["reason"], "busy");
+    assert_eq!(told["person"], told["member"], "step 7: the declined event names B's person: {told}");
+    assert!(told["person"].is_string(), "step 7: person is null: {told}");
+    println!("step 7: B declined busy; A heard {told}");
+    let _ = ca.leave_room(&room.group, "left").await;
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
 }
 

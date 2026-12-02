@@ -346,7 +346,7 @@ fn ringing_json(room: &str, i: &Incoming) -> serde_json::Value {
         "type": "call_ringing",
         "room": room,
         "call_id": hex::encode(i.call_id),
-        "by": { "member": i.caller.voice, "node": i.node, "person": serde_json::Value::Null },
+        "by": { "member": i.caller.voice, "node": i.node, "person": i.caller.voice },
         "video": i.video,
         "since_ms": i.since_ms,
     })
@@ -417,7 +417,7 @@ impl RingState {
             .map(|o| {
                 o.targets
                     .iter()
-                    .map(|(k, (s, _))| json!({ "member": k, "person": serde_json::Value::Null, "state": s }))
+                    .map(|(k, (s, _))| json!({ "member": k, "person": k, "state": s }))
                     .collect()
             })
             .unwrap_or_default();
@@ -498,7 +498,7 @@ impl Calls {
                         "type": "call_notice",
                         "room": room,
                         "call_id": hex::encode(call_id),
-                        "by": { "member": from.voice, "node": node, "person": serde_json::Value::Null },
+                        "by": { "member": from.voice, "node": node, "person": from.voice },
                         "video": video,
                         "since_ms": since_ms,
                     }));
@@ -592,7 +592,7 @@ impl Calls {
                     self.notify_caller(
                         &room,
                         json!({ "type": "declined", "member": from.voice, "node": node,
-                                "person": serde_json::Value::Null, "reason": reason }),
+                                "person": from.voice, "reason": reason }),
                     );
                 }
             }
@@ -800,7 +800,7 @@ impl Calls {
             }
             None => false,
         };
-        Some(json!({ "room": room, "call_id": hex::encode(i.call_id), "reason": reason, "caller_told": told }))
+        Some(json!({ "room": room, "declined": true, "call_id": hex::encode(i.call_id), "reason": reason, "caller_told": told }))
     }
 
     /// This node answered the ring in `room`: tell the caller (naming this
