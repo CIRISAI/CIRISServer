@@ -322,10 +322,10 @@ pub fn router(engine: Arc<Engine>) -> Router {
 /// under `home`, replication to `peers`, process-exit on a verified halt).
 pub fn router_with_halt(engine: Arc<Engine>, halt: AccordHalt) -> Router {
     // 0.6: the accord invocation surface (`InvocationDedup`, the v39
-    // invocation shape) is gone; the halt routes are not mounted until the
-    // accord port.
-    let _ = (engine, halt);
-    tracing::info!("0.6: accord halt routes not ported (not mounted)");
-    Router::new()
+    // invocation shape) is gone; the invocation, message and release routes
+    // are not mounted until the accord port. The halt READ is (#924): the
+    // held edition-2 halt row and the disk latch, in 0.5's shape.
+    tracing::info!("0.6: accord halt-status mounted; the halt receive routes are not ported");
+    crate::accord_halt_status::router(engine, halt.home)
 }
 
