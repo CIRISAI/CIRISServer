@@ -746,7 +746,9 @@ impl DelegatedGrant {
 
 /// Resolve a `dgrant:` bearer token to its live grant's [`GrantCharacteristics`]
 /// (or `None` for a non-delegated / unknown / expired token). Backs the
-/// `X-CIRIS-Delegation` transparency header (see `crate::delegation_transparency`).
+/// `X-CIRIS-Delegation` transparency header that
+/// [`crate::delegation_transparency::attach_delegation_header`] stamps on every
+/// response served under a `dgrant:` bearer (compose layers it on the read API).
 pub fn characteristics_for_token(token: &str) -> Option<GrantCharacteristics> {
     if !token.starts_with(DELEGATED_TOKEN_PREFIX) {
         return None;
