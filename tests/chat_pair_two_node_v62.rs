@@ -55,6 +55,8 @@ async fn one_pair_room_per_person() {
     for dry in [true, false] {
         let (st, me) = a.post("/v1/chat", json!({"key_id": a.person, "dry_run": dry})).await;
         assert_eq!(st.as_u16(), 400, "step 0 self: {me}");
+        let (st, me) = a.post("/v1/chat", json!({"key_id": a.node_key, "dry_run": dry})).await;
+        assert_eq!(st.as_u16(), 400, "step 0 own node: {me}");
     }
     // 0. A dry run writes nothing and says it would found.
     let (st, dry) = a.post("/v1/chat", json!({"key_id": b.person, "dry_run": true})).await;

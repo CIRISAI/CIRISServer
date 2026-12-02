@@ -498,7 +498,9 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
         Err(r) => return r,
     };
     let other = req.key_id.trim();
-    if other == owner.key_id {
+    // Oneself, or this machine's own node key (a node is not a person to
+    // chat with; the person's agent has its own key).
+    if other == owner.key_id || crate::node_key::wire_identity() == Some(other) || st.rooms.mesh_runtime().is_some_and(|m| m.key_id() == other) {
         return refuse(StatusCode::BAD_REQUEST, "chat.with_self", "a chat needs another person's key".to_owned());
     }
     // The other person already asked: opening the chat accepts their
