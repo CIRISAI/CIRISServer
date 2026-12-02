@@ -66,6 +66,18 @@ pub const ROW_APP_NAME: &str = "ciris.federation";
 pub const ROW_ASPECTS: &[&str] = &["serve"];
 /// How long a stop waits for the mesh's tasks before aborting them.
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+
+/// One step of [`MeshRuntime::start`] took this long: logged at INFO, and
+/// at WARN past 2 s, so a slow mesh start names its step (an agent boot after
+/// a killed serve once spent 24.8 s in `mesh_start` with nothing logged).
+fn mesh_start_step(step: &'static str, t0: std::time::Instant) {
+    let ms = t0.elapsed().as_millis() as u64;
+    if ms > 2_000 {
+        tracing::warn!(step, ms, "mesh start: a slow step");
+    } else {
+        tracing::info!(step, ms, "mesh start: step done");
+    }
+}
 /// The transit X-Wing seed file, beside the node's other identity files.
 const TRANSIT_SEED_FILE: &str = "transit.xwing.seed";
 /// The sealed store edge keeps room keys in.
@@ -345,11 +357,13 @@ impl MeshRuntime {
         rns.bootstrap = s.bootstrap.clone();
         rns.interfaces.extend(s.interfaces.iter().cloned());
         let idle = rns.idle_timeout;
+        let step_t0 = std::time::Instant::now();
         let layer = Arc::new(
             RnsLink::new(rns)
                 .await
                 .map_err(|e| anyhow!("reticulum layer: {e}"))?,
         );
+        mesh_start_step("reticulum_layer", step_t0);
         let keys = layer.own_keys();
 
         // The transit key (edge custody, a seed file beside the identity).
@@ -374,6 +388,7 @@ impl MeshRuntime {
         let hop_pub = hop.route_row_bytes();
 
         let store = Arc::new(PersistStore::new(Arc::clone(&engine)));
+        let step_t0 = std::time::Instant::now();
         ensure_own_route(
             &engine,
             &store,
@@ -391,6 +406,7 @@ impl MeshRuntime {
         )
         .await
         .context("mesh: the node's own route")?;
+        mesh_start_step("own_route", step_t0);
 
         // Room keys: the engine's sealed key-value store.
         let mut wire = WireConfig::default();
@@ -423,11 +439,14 @@ impl MeshRuntime {
             signer: Arc::new(crate::call_wire::EngineBindingSigner(Arc::clone(&engine))),
             clock: Arc::new(ciris_edge::call::api::SystemClock),
         });
+        let step_t0 = std::time::Instant::now();
         match SealedKv::open(&store, s.data_dir.join(ROOM_STATE_FILE)).await {
             Ok(kv) => wire.room_state = Some(Arc::new(kv)),
             Err(e) => tracing::warn!(error = %e, "mesh: sealed room-key store did not open; no rooms wire"),
         }
+        mesh_start_step("sealed_room_state", step_t0);
 
+        let step_t0 = std::time::Instant::now();
         let record = engine
             .federation_directory()
             .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, &s.key_id)
@@ -436,6 +455,7 @@ impl MeshRuntime {
             .into_iter()
             .next()
             .ok_or_else(|| anyhow!("own key:record is not held"))?;
+        mesh_start_step("own_key_record", step_t0);
         let clock = Arc::new(SystemClock::with_wall_base(wall_now_ms()));
         let cfg = MeshConfig {
             store: Arc::clone(&store) as Arc<dyn StorePort>,
@@ -514,7 +534,10 @@ impl MeshRuntime {
             Some((c, _)) if !c.relay => "opted_out",
             _ => "default",
         };
-        match Mesh::start(cfg).await {
+        let step_t0 = std::time::Instant::now();
+        let started = Mesh::start(cfg).await;
+        mesh_start_step("edge_mesh_start", step_t0);
+        match started {
             Ok(handle) => {
                 if want_anonymous {
                     match handle.onion_enable_anonymous() {
