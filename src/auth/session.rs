@@ -487,6 +487,14 @@ pub(crate) fn revoke_session_token(token: &str) -> bool {
         .lock()
         .expect("session revocation lock");
     if revoked.len() >= REVOKED_SESSION_CAP {
+        // An expired token is refused on its own expiry, so its revocation
+        // entry protects nothing: drop those before falling back to a rotate.
+        // (Refresh revokes the token it replaces, #431, so the set grows with
+        // ordinary use.)
+        let now = now_unix();
+        revoked.retain(|n| n.split_once('~').and_then(|(e, _)| e.parse::<u64>().ok()).is_some_and(|e| e > now));
+    }
+    if revoked.len() >= REVOKED_SESSION_CAP {
         let mut k = [0u8; 32];
         ciris_crypto::random::fill(&mut k).expect("CSPRNG for the rotated session secret");
         *SESSION_SECRET.write().expect("session secret lock") = k;
@@ -1189,7 +1197,8 @@ async fn me(State(st): State<SessionState>, headers: HeaderMap) -> Response {
 // ─── POST /v1/auth/refresh ──────────────────────────────────────────────────
 
 async fn refresh(State(st): State<SessionState>, headers: HeaderMap) -> Response {
-    let Some(wa_id) = bearer(&headers).and_then(|t| wa_id_from_token(t).map(str::to_owned)) else {
+    let presented = bearer(&headers).map(str::to_owned);
+    let Some(wa_id) = presented.as_deref().and_then(|t| wa_id_from_token(t).map(str::to_owned)) else {
         return err(
             StatusCode::UNAUTHORIZED,
             "missing or malformed bearer token",
@@ -1197,6 +1206,11 @@ async fn refresh(State(st): State<SessionState>, headers: HeaderMap) -> Response
     };
     match store::get(&st.engine, &wa_id).await {
         Ok(Some(c)) if c.active => {
+            // A refresh REPLACES the token (#431): the presented one is
+            // revoked, so a stolen token can't keep minting live siblings.
+            if let Some(old) = presented.as_deref() {
+                revoke_session_token(old);
+            }
             let role = UserRole::from_wa_role(c.role);
             // SYSTEM_ADMIN gets the short (24h) window; others 30d — mirrors the
             // agent's refresh policy.
