@@ -624,7 +624,9 @@ async fn ignore_contact_request(
     )
     .await
     {
-        Ok(ignore_id) => (
+        Ok(ignore_id) => {
+            crate::contact_trace::contact(crate::contact_trace::REQUEST_IGNORED, &owner.key_id, &grant_id, &format!("ignore={ignore_id}"));
+            (
             StatusCode::OK,
             Json(serde_json::json!({
                 "state": "ignored",
@@ -632,7 +634,8 @@ async fn ignore_contact_request(
                 "ignore_id": ignore_id,
             })),
         )
-            .into_response(),
+            .into_response()
+        }
         Err(e) => refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "contacts.store_unavailable",
@@ -686,7 +689,9 @@ async fn unignore_contact_request(
     )
     .await
     {
-        Ok(withdrawal_id) => (
+        Ok(withdrawal_id) => {
+            crate::contact_trace::contact(crate::contact_trace::REQUEST_UNIGNORED, &owner.key_id, &grant_id, &format!("withdrawal={withdrawal_id}"));
+            (
             StatusCode::OK,
             Json(serde_json::json!({
                 "state": "pending",
@@ -694,7 +699,8 @@ async fn unignore_contact_request(
                 "withdrawal_id": withdrawal_id,
             })),
         )
-            .into_response(),
+            .into_response()
+        }
         Err(e) => refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "contacts.store_unavailable",
@@ -860,6 +866,16 @@ async fn add_contact_for_owner(st: ChatState, owner: Owner, key_id: String) -> R
     }
     crate::mesh_runtime::wake_store().await;
     let first = &records[0];
+    crate::contact_trace::contact(
+        crate::contact_trace::ADDED,
+        &owner.key_id,
+        first.identity.as_deref().unwrap_or(&first.node),
+        &format!(
+            "kind={:?} nodes=[{}]",
+            first.kind,
+            records.iter().map(|h| format!("{}:{}", h.node, h.hints.len())).collect::<Vec<_>>().join(", ")
+        ),
+    );
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -1164,6 +1180,7 @@ async fn remove_contact(
             }
         }
     }
+    crate::contact_trace::contact(crate::contact_trace::REMOVED, &owner.key_id, &key_id, &format!("nodes={removed:?}"));
     (
         StatusCode::OK,
         Json(serde_json::json!({ "key_id": key_id, "removed": removed })),
