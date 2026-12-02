@@ -103,6 +103,9 @@ pub struct MeshStart {
         crate::setup_options::SetupChoices,
         crate::setup_options::NodeClass,
     )>,
+    /// 0.6 rev 20: Reticulum interfaces beyond the TCP listen and bootstrap
+    /// ones (an RNode LoRa radio when `net.radio.*` asks, `crate::radio`).
+    pub interfaces: Vec<ciris_edge::mesh::rns::InterfaceConfig>,
 }
 
 /// A running mesh, its store and its layer.
@@ -337,6 +340,7 @@ impl MeshRuntime {
         );
         rns.listen = s.listen.into_iter().collect();
         rns.bootstrap = s.bootstrap.clone();
+        rns.interfaces.extend(s.interfaces.iter().cloned());
         let idle = rns.idle_timeout;
         let layer = Arc::new(
             RnsLink::new(rns)
@@ -571,7 +575,10 @@ impl MeshRuntime {
         self.shaping.as_ref().map_or(Ok(()), |p| p.check_file_size(size_bytes))
     }
 
-    fn with_handle<T>(&self, f: impl FnOnce(&MeshHandle) -> T) -> Option<T> {
+    /// The running handle, without waiting (a `try_read`): `None` while the
+    /// handle is being written or the mesh stopped. Sync callers (the
+    /// EDGE-47.0.1 load-pressure binding) use it.
+    pub fn with_handle<T>(&self, f: impl FnOnce(&MeshHandle) -> T) -> Option<T> {
         let g = self.handle.try_read().ok()?;
         g.as_ref().map(f)
     }
@@ -675,6 +682,60 @@ impl MeshRuntime {
                 .collect()
         })
         .unwrap_or_default()
+    }
+
+    /// 0.6 rev 20 (`crate::telemetry_otlp`): every counter by token and the
+    /// KIND of its scope (`node`, `link`, `peer`, `unknown_link`), summed over
+    /// the links and peers of that kind: bounded labels, no peer named.
+    #[must_use]
+    pub fn metrics_by_scope_kind(&self) -> std::collections::BTreeMap<(String, &'static str), u64> {
+        use ciris_edge::mesh::Scope;
+        self.with_handle(|h| {
+            let mut out = std::collections::BTreeMap::new();
+            for ((k, s), v) in h.metrics_snapshot() {
+                let kind = match s {
+                    Scope::Node => "node",
+                    Scope::Link(_) => "link",
+                    Scope::Peer(_) => "peer",
+                    _ => "unknown_link",
+                };
+                *out.entry((k.to_owned(), kind)).or_insert(0) += v;
+            }
+            out
+        })
+        .unwrap_or_default()
+    }
+
+    /// 0.6 rev 20: edge's call-wire counters (`counts`) and the running
+    /// call's (`call_counters`); both empty when no mesh or no call wire.
+    #[must_use]
+    pub fn call_counts(
+        &self,
+    ) -> (std::collections::BTreeMap<String, u64>, std::collections::BTreeMap<String, u64>) {
+        self.with_handle(|h| match h.call() {
+            Some(w) => (
+                w.counts().into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+                w.call_counters().into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+            ),
+            None => Default::default(),
+        })
+        .unwrap_or_default()
+    }
+
+    /// 0.6 rev 20: the Reticulum layer's own counters, by name.
+    #[must_use]
+    pub fn layer_counts(&self) -> Vec<(&'static str, u64)> {
+        let c = self.layer.counters();
+        vec![
+            ("vanished", c.vanished),
+            ("control_overflow", c.control_overflow),
+            ("idle_reaped", c.idle_reaped),
+            ("stalled", c.stalled),
+            ("stall_held", c.stall_held),
+            ("stall_retired_direct", c.stall_retired_direct),
+            ("direct_unknown_link", c.direct_unknown_link),
+            ("direct_probed", c.direct_probed),
+        ]
     }
 
     /// Every counter by token and scope, for diagnostics: `(token, scope,

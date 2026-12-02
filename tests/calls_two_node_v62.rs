@@ -264,6 +264,31 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
     assert_eq!(f.payload.len(), 3000);
     println!("step 5: B received a {}-byte video frame from A", f.payload.len());
 
+    // 5b (0.6 rev 20). The call's counters reach the OTLP export the client's
+    // call "?" panel reads (`GET /v1/node/telemetry/otlp/metrics`).
+    let otlp = ciris_server::telemetry_otlp::export(a.mesh.as_deref(), &a.node_key, &[]);
+    let edge = &otlp["resourceMetrics"][0]["scopeMetrics"][0];
+    assert_eq!(edge["scope"]["name"], "ciris-edge");
+    let named = |n: &str| {
+        edge["metrics"]
+            .as_array()
+            .and_then(|m| m.iter().find(|x| x["name"] == n).cloned())
+    };
+    let live = named("ciris.edge.call.live").unwrap_or_else(|| panic!("step 5b: no live-call counters in {otlp}"));
+    let points = live["sum"]["dataPoints"].as_array().cloned().unwrap_or_default();
+    assert!(
+        points.iter().any(|p| p["asInt"].as_str().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) > 0),
+        "step 5b: the live call's counters are all zero: {live}"
+    );
+    // The call wire's own counters (`CallWire::counts`) may be empty on a
+    // clean call; an empty family is absent, never a zero.
+    println!("step 5b: call-wire counters present: {}", named("ciris.edge.call.wire").is_some());
+    println!(
+        "step 5b: OTLP carries {} live-call counters, e.g. {}",
+        points.len(),
+        points.first().map(|p| p["attributes"][0]["value"]["stringValue"].to_string()).unwrap_or_default()
+    );
+
     // 6. A ends; B hears the stream end.
     ca.leave_room(&room.group, "left").await.expect("A was in the call");
     let ended = tokio::time::timeout(Duration::from_secs(30), async {
