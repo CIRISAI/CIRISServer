@@ -6,19 +6,25 @@
 //! plan, a canonical add). This one signs whatever bytes it is given, so its guards
 //! carry the weight:
 //!
-//! 1. **Only a baked accord holder.** The key id must name a record in persist's
-//!    effective accord-holder roster; anything else is refused before the token is
-//!    touched. The signatures are checked against THAT record, not against keys the
-//!    token reports about itself.
-//! 2. **The right token before the PIN.** The existing PIV preflight refuses a
+//! 1. **The right token before the PIN.** The existing PIV preflight refuses a
 //!    YubiKey it can positively identify as another holder, so no PIN attempt is
-//!    spent on the wrong one.
-//! 3. **Bound hybrid, CC 5.3.2.4.3.1.** Ed25519 over the bytes, then ML-DSA-65 over
-//!    the bytes ‖ the Ed25519 signature — `HardwareRootedIdentity::sign_bound`, the
-//!    same call the invocation and family-cosign paths use.
-//! 4. **Self-verify before output.** Both halves are verified with
-//!    `substrate::verify_bound_hybrid` against the baked record. A failure prints
-//!    nothing on stdout and exits non-zero.
+//!    spent on the wrong one. `--key-id` is the holder's label (`A1`), which
+//!    names its YubiKey slot and its USB-wrapped ML-DSA-65 seed.
+//! 2. **One composite signature, CC 2.6.1.7 (0.6).** ML-DSA-65-Ed25519: both
+//!    halves sign `M' = message_representative(bytes)` (the YubiKey the Ed25519
+//!    half, the USB seed the ML-DSA-65 half with the composite label as its
+//!    context), assembled to 3373 bytes by `ciris_keyring::composite::composite_sign`,
+//!    which checks both halves under the composite key before returning. The
+//!    bound two-field hybrid of 0.5 is retired: persist 62.0.3 refuses it.
+//! 3. **Self-verify before output**, under the composite public key of the two
+//!    signers, and the holder's identity reference is derived from that key and
+//!    printed. With `--identity-ref`, a key whose reference differs is refused
+//!    and nothing is printed.
+//! 4. **The roster is the receiver's.** Whether that identity is an accord holder
+//!    in force is decided where the signature is used: a 0.6 node's
+//!    `verify_accord_holder_signature` (persist 62.0.3, the Kernel's root lane
+//!    over the genesis bundle), the agent's A1 gate. A CLI with no node has no
+//!    bundle to read.
 //!
 //! The bytes are signed exactly as read: no canonicalisation, no newline handling.
 //! stdout carries the one JSON object and nothing else (`main` skips tracing setup
@@ -33,7 +39,7 @@ use zeroize::Zeroize;
 
 const USAGE: &str =
     "usage: ciris-server accord sign-bytes --key-id <holder> --usb <dir> --in <file> \
-     [--pin-stdin] [--piv-slot 9c] [--module <libykcs11>]";
+     [--identity-ref <ref>] [--pin-stdin] [--piv-slot 9c] [--module <libykcs11>]";
 
 /// Parsed flags.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -41,6 +47,7 @@ struct Args {
     key_id: String,
     usb: String,
     input: String,
+    identity_ref: Option<String>,
     pin_stdin: bool,
     piv_slot: Option<String>,
     module: Option<String>,
@@ -54,6 +61,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args> {
             "--key-id" => a.key_id = val("--key-id")?,
             "--usb" => a.usb = val("--usb")?,
             "--in" => a.input = val("--in")?,
+            "--identity-ref" => a.identity_ref = Some(val("--identity-ref")?),
             "--pin-stdin" => a.pin_stdin = true,
             "--piv-slot" => a.piv_slot = Some(val("--piv-slot")?),
             "--module" => a.module = Some(val("--module")?),
@@ -66,22 +74,33 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args> {
     Ok(a)
 }
 
-/// The baked record's two public keys for `key_id`, or a refusal.
-fn holder_pubkeys(key_id: &str) -> Result<(Vec<u8>, Vec<u8>)> {
-    anyhow::bail!("accord_sign_bytes.awaits_persist: the accord holder roster read is not in persist 62")
+/// What a composite signature over `bytes` came out as: the signer's
+/// identity reference (from the composite public key) and the 3373 bytes.
+struct Signed {
+    identity_ref: String,
+    public_key: Vec<u8>,
+    signature: Vec<u8>,
 }
 
-/// Verify a bound hybrid signature over `bytes` against the two public keys.
-fn verify(bytes: &[u8], ed_b64: &str, pq_b64: &str, ed_pub: &[u8], pq_pub: &[u8]) -> Result<()> {
-    anyhow::bail!("accord_sign_bytes.awaits_persist: verify_bound_hybrid is not in persist 62")
+/// Verify the composite `sig` over `bytes` under `public_key` (1984 bytes) and
+/// return the identity reference the key is.
+fn verify(bytes: &[u8], public_key: &[u8], sig: &[u8]) -> Result<String> {
+    let pk = ciris_crypto::composite::CompositePublicKey::from_bytes(public_key)
+        .map_err(|e| anyhow!("the composite public key does not decode: {e}"))?;
+    pk.verify(bytes, sig)
+        .map_err(|e| anyhow!("the composite signature does not verify under the signer's own key: {e}"))?;
+    Ok(ciris_verify_core::edition2::identity_ref(&ciris_verify_core::edition2::thumbprint(&pk)))
 }
 
 /// The output object. `sha256` is over the exact input bytes.
-fn output(key_id: &str, bytes: &[u8], ed_b64: &str, pq_b64: &str) -> serde_json::Value {
+fn output(key_id: &str, bytes: &[u8], s: &Signed) -> serde_json::Value {
+    let b64 = base64::engine::general_purpose::STANDARD;
     serde_json::json!({
         "key_id": key_id,
-        "ed25519_signature_base64": ed_b64,
-        "mldsa65_signature_base64": pq_b64,
+        "identity_ref": s.identity_ref,
+        "alg": "ML-DSA-65-Ed25519",
+        "composite_signature_base64": b64.encode(&s.signature),
+        "composite_public_key_base64": b64.encode(&s.public_key),
         "sha256": hex::encode(Sha256::digest(bytes)),
     })
 }
@@ -128,26 +147,35 @@ fn read_pin(from_stdin: bool) -> Result<String> {
 /// any failure, which `main` turns into a non-zero exit.
 pub async fn run_cli(args: impl Iterator<Item = String>) -> Result<()> {
     let a = parse(args)?;
-    let (ed_pub, pq_pub) = holder_pubkeys(&a.key_id)?;
     let bytes = std::fs::read(&a.input).with_context(|| format!("read {}", a.input))?;
     let mut pin = read_pin(a.pin_stdin)?;
     let signed = sign(&a, &bytes, Some(pin.clone())).await;
     pin.zeroize();
-    let (ed_b64, pq_b64) = signed?;
-    verify(&bytes, &ed_b64, &pq_b64, &ed_pub, &pq_pub)?;
-    println!("{}", output(&a.key_id, &bytes, &ed_b64, &pq_b64));
+    let mut signed = signed?;
+    signed.identity_ref = verify(&bytes, &signed.public_key, &signed.signature)?;
+    if let Some(want) = &a.identity_ref {
+        if want != &signed.identity_ref {
+            bail!(
+                "the token's composite key is {}, not {want}: refusing to print a signature by another key",
+                signed.identity_ref
+            );
+        }
+    }
+    println!("{}", output(&a.key_id, &bytes, &signed));
     eprintln!(
-        "signed {} bytes as {} (sha256 {}); both halves verified against the baked record",
+        "signed {} bytes as {} ({}; sha256 {}); the composite verified under the token's own key. \
+         Whether {} is an accord holder in force is the receiving node's check.",
         bytes.len(),
         a.key_id,
-        hex::encode(Sha256::digest(&bytes))
+        signed.identity_ref,
+        hex::encode(Sha256::digest(&bytes)),
+        signed.identity_ref,
     );
     Ok(())
 }
 
 #[cfg(feature = "pkcs11")]
-async fn sign(a: &Args, bytes: &[u8], user_pin: Option<String>) -> Result<(String, String)> {
-    use crate::gone::verify::self_at_login::SelfSigner;
+async fn sign(a: &Args, bytes: &[u8], user_pin: Option<String>) -> Result<Signed> {
     let pkcs11 = crate::accord_provision::ProvisionPkcs11 {
         user_pin,
         piv_slot: a.piv_slot.clone(),
@@ -157,24 +185,20 @@ async fn sign(a: &Args, bytes: &[u8], user_pin: Option<String>) -> Result<(Strin
         "opening {}'s YubiKey and USB key; touch the YubiKey when it blinks",
         a.key_id
     );
-    let identity = crate::accord_provision::open_holder_identity(&a.key_id, &a.usb, &pkcs11)
+    let (ed, ml) = crate::accord_provision::open_holder_signers(&a.key_id, &a.usb, &pkcs11)
         .await
         .map_err(|(_, msg)| anyhow!(msg))?;
-    if identity.key_id() != a.key_id {
-        bail!(
-            "opened identity '{}' is not '{}'",
-            identity.key_id(),
-            a.key_id
-        );
-    }
-    identity
-        .sign_bound(bytes)
+    let public = ciris_keyring::composite::composite_public_key(ed.as_ref(), ml.as_ref())
         .await
-        .map_err(|e| anyhow!("hardware sign failed (touch timed out?): {e}"))
+        .map_err(|e| anyhow!("read the token's composite public key: {e}"))?;
+    let signature = ciris_keyring::composite::composite_sign(ed.as_ref(), ml.as_ref(), &public, bytes)
+        .await
+        .map_err(|e| anyhow!("hardware sign failed (touch timed out?): {e}"))?;
+    Ok(Signed { identity_ref: String::new(), public_key: public.as_bytes().to_vec(), signature })
 }
 
 #[cfg(not(feature = "pkcs11"))]
-async fn sign(_a: &Args, _bytes: &[u8], _pin: Option<String>) -> Result<(String, String)> {
+async fn sign(_a: &Args, _bytes: &[u8], _pin: Option<String>) -> Result<Signed> {
     bail!("accord sign-bytes needs the `pkcs11` feature (on by default); rebuild with it")
 }
 
@@ -213,13 +237,23 @@ mod tests {
         assert_eq!(a.piv_slot.as_deref(), Some("9a"));
     }
 
-    /// 0.6 rev 18: the accord holder roster and the bound-hybrid verify are not
-    /// in persist 62; both halves refuse by name (no 0.5 roster is read).
+    /// 0.6 (persist 62.0.3): the output is ONE composite signature; it
+    /// verifies under the signer's composite key and names the identity
+    /// reference that key is. A flipped byte does not verify.
     #[test]
-    fn the_holder_roster_and_bound_verify_refuse_by_name_on_persist_62() {
-        let e = holder_pubkeys("A1").unwrap_err().to_string();
-        assert!(e.starts_with("accord_sign_bytes.awaits_persist"), "{e}");
-        let e = verify(b"m", "", "", &[], &[]).unwrap_err().to_string();
-        assert!(e.starts_with("accord_sign_bytes.awaits_persist"), "{e}");
+    fn a_composite_verifies_and_names_its_identity_ref() {
+        let sk = ciris_crypto::composite::CompositeSigningKey::from_seeds(&[7u8; 32], &[9u8; 32]);
+        let pk = sk.public_key().as_bytes().to_vec();
+        let sig = sk.sign(b"manifest bytes").unwrap();
+        assert_eq!(sig.len(), 3373);
+        let r = verify(b"manifest bytes", &pk, &sig).unwrap();
+        assert_eq!(
+            r,
+            ciris_verify_core::edition2::identity_ref(&ciris_verify_core::edition2::thumbprint(sk.public_key()))
+        );
+        let mut bad = sig.clone();
+        bad[100] ^= 1;
+        assert!(verify(b"manifest bytes", &pk, &bad).is_err());
+        assert!(verify(b"other bytes", &pk, &sig).is_err());
     }
 }
