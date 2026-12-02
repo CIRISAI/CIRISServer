@@ -189,4 +189,24 @@ New ids for the client's en.json, with the server's exact English:
 
 ## 7. Wheel and binary
 
-(filled after the build)
+Built from `748b8e4e` (the code of this rev; the commit after it adds only this section) through
+the build scheduler: the binary `cargo build --release --offline --bin ciris-server` (607 s,
+memory peak 5.74 GB), then the wheel `maturin build --release --strip --offline --auditwheel skip
+-i python3` (866 s, peak 7.05 GB). Each replaced rev 18's copy at the same path. Checksums are also
+in `/tmp/claude-1000/ciris06-wheel/SHA256SUMS.rev19`.
+
+| | path | sha256 | size |
+|---|---|---|---|
+| release wheel | `/tmp/claude-1000/ciris06-wheel/ciris_server-0.5.255-cp310-abi3-linux_x86_64.whl` | `1583cda17de822d3145e1a0cc0d7e914e3f93dad598eca3f904cb49ea6c75a2f` | 33,312,076 |
+| release binary | `/tmp/claude-1000/ciris06-wheel/bin/ciris-server` | `263a2d5ed31d51b4dc051cc14bdfa0f39247f5a100245c9e49f6229c9cde50e2` | 74,191,496 |
+
+Smoke, fresh venv, `pip install --no-deps`, `python -I`: `tests/python_module_smoke.py`
+**SMOKE OK** (`smoke_rel_module.txt` beside the wheel: a fresh `--home` answers `/health` in
+1.0 s, SIGTERM stops it with every teardown step logged) and
+`harness/traces_pairing/smoke_traces.py <home>` **SMOKE OK** (`smoke_rel_traces.txt`). The binary
+by hand on a fresh home (`smoke_rel_binary_rev19.txt`): `--version` names persist 62.0.2
+(54d0c9ab), edge 47.0.0 (ad0b2103), verify 23.9.0 (5deb3b44); `/health` answers; the log reads
+`mesh started (edge 47)`; `GET /v1/setup/add-device` → `{"state":"idle"}`; `GET
+/v1/self/add-device` without a session → 401 `auth.owner_gate.missing_bearer`; `POST
+/v1/setup/add-device {"code":"CIRIS-V4-AAAA"}` → 400 `add_device.malformed_code` (detail
+`fedcode_crc`) with its English; SIGTERM stops it. The version string is still 0.5.255 (no bump).
