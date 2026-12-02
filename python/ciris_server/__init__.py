@@ -114,5 +114,10 @@ __all__ = [
     "egress_scrub",
     "consent_disclosure",
     "main",
+    "sign_object",
+    "verify_object",
+    "enter_background",
+    "enter_foreground",
+    "lifecycle_phase",
     "__version__",
 ]

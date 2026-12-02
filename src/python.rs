@@ -126,7 +126,15 @@ async fn held_keys(engine: &Engine, key_id: &str) -> PyResult<Option<(Vec<u8>, O
 fn sign(py: Python<'_>, msg: &[u8]) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
     let engine = engine()?;
     let msg = msg.to_vec();
-    let (ed, pqc) = block(py, async move {
+    let (ed, pqc) = block(py, async move { sign_bound(&engine, &msg).await })?;
+    Ok((bytes(py, &ed), bytes(py, &pqc)))
+}
+
+/// The bound hybrid over `msg` with the open engine's composite key (what
+/// [`sign`] returns).
+async fn sign_bound(engine: &Engine, msg: &[u8]) -> PyResult<(Vec<u8>, Vec<u8>)> {
+    {
+        let msg = msg.to_vec();
         let local = engine
             .composite_signer("ciris_server.sign")
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -160,8 +168,93 @@ fn sign(py: Python<'_>, msg: &[u8]) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
             PyRuntimeError::new_err(format!("ciris_server.sign: ML-DSA-65 sign: {e}"))
         })?;
         Ok((classical, pqc))
-    })?;
-    Ok((bytes(py, &ed), bytes(py, &pqc)))
+    }
+}
+
+/// `sign_object(path, label="") -> str` — sign a file's bytes with this
+/// node's key (0.6 rev 20, `crate::sign_object`): the signature covers a
+/// manifest (the file's SHA-256 and length, `label`, the signer, the instant),
+/// never the file itself. Returns the signature document as JSON. Writes
+/// nothing to the graph.
+#[pyfunction]
+#[pyo3(signature = (path, label = ""))]
+fn sign_object(py: Python<'_>, path: String, label: &str) -> PyResult<String> {
+    let engine = engine()?;
+    let data = std::fs::read(&path).map_err(|e| PyRuntimeError::new_err(format!("sign_object: read {path}: {e}")))?;
+    let label = label.to_owned();
+    block(py, async move {
+        let signer = engine
+            .local_derived_key_id()
+            .await
+            .map_err(|e| PyRuntimeError::new_err(format!("sign_object: this node's key id: {e}")))?;
+        let m = crate::sign_object::manifest(&data, &label, &signer, &chrono::Utc::now().to_rfc3339());
+        let canon = crate::sign_object::canonical(&m)
+            .ok_or_else(|| PyRuntimeError::new_err("sign_object: the manifest is not an object"))?;
+        let (ed, pqc) = sign_bound(&engine, &canon).await?;
+        Ok(crate::sign_object::document(m, &ed, &pqc).to_string())
+    })
+}
+
+/// `verify_object(path, signature_json) -> bool` — does the document cover
+/// exactly these bytes, and do both signatures verify against the signer's
+/// held `key:record`? `False` is an honest mismatch. A malformed document
+/// raises `ValueError`, a signer with no held record `LookupError`: a check
+/// that could not be performed is never `False`.
+#[pyfunction]
+fn verify_object(py: Python<'_>, path: String, signature_json: String) -> PyResult<bool> {
+    let engine = engine()?;
+    let data = std::fs::read(&path).map_err(|e| PyRuntimeError::new_err(format!("verify_object: read {path}: {e}")))?;
+    let doc: serde_json::Value = serde_json::from_str(&signature_json)
+        .map_err(|e| PyValueError::new_err(format!("sign_object.bad_json: {e}")))?;
+    let Some(claim) = crate::sign_object::claim_over(&data, &doc).map_err(PyValueError::new_err)? else {
+        return Ok(false);
+    };
+    let signer = claim.signer_key_id.clone();
+    let held = block(py, async move { held_keys(&engine, &signer).await })?;
+    match held {
+        None => Err(PyLookupError::new_err(format!(
+            "sign_object.signer_not_held: no key record held for {}",
+            claim.signer_key_id
+        ))),
+        Some((_, None)) => Ok(false),
+        Some((ed_pub, Some(pqc_pub))) => Ok(hybrid_ok(&claim.canonical, &claim.classical, &claim.pqc, &ed_pub, &pqc_pub)),
+    }
+}
+
+/// `enter_background(deadline_secs=5.0) -> dict` — the app is going to the
+/// background (Android `onStop`, iOS `sceneDidEnterBackground`;
+/// `crate::node_lifecycle`). Live calls are left as `backgrounded`, no
+/// periodic loop starts a new pass, and the call waits up to `deadline_secs`
+/// for the passes already running. Returns `{"drained", "still_in_pass",
+/// "waited_ms", "transport_suspended", "transport", "calls_left"}`;
+/// `transport` is `none_registered` on edge 47 (no transport sleep verb).
+/// Idempotent.
+#[pyfunction]
+#[pyo3(signature = (deadline_secs = 5.0))]
+fn enter_background(py: Python<'_>, deadline_secs: f64) -> PyResult<Py<PyDict>> {
+    let deadline = std::time::Duration::from_secs_f64(deadline_secs.max(0.0));
+    let r = py.detach(|| crate::node_lifecycle::enter_background(deadline));
+    let d = PyDict::new(py);
+    d.set_item("drained", r.drained)?;
+    d.set_item("still_in_pass", r.still_in_pass)?;
+    d.set_item("waited_ms", u64::try_from(r.waited.as_millis()).unwrap_or(u64::MAX))?;
+    d.set_item("transport_suspended", r.transport_suspended)?;
+    d.set_item("transport", r.transport)?;
+    d.set_item("calls_left", r.calls_left)?;
+    Ok(d.unbind())
+}
+
+/// `enter_foreground()` — the app is in use again: every paused loop runs its
+/// overdue pass at once. Idempotent.
+#[pyfunction]
+fn enter_foreground(py: Python<'_>) {
+    py.detach(crate::node_lifecycle::enter_foreground);
+}
+
+/// `lifecycle_phase() -> str` — `foreground` or `background`.
+#[pyfunction]
+fn lifecycle_phase() -> &'static str {
+    crate::node_lifecycle::phase().as_str()
 }
 
 /// `verify(key_id, msg, ed_sig, pqc_sig) -> bool` — the bound hybrid checked
@@ -391,6 +484,7 @@ fn start_mesh(
             call_ports: None,
             choices: crate::setup_options::load(&home)
                 .map(|c| (c, crate::setup_options::NodeClass::of_host())),
+            interfaces: Vec::new(),
         };
         match crate::mesh_runtime::MeshRuntime::start(engine, start).await {
             Ok(Some(m)) => Ok(hex::encode(m.destination())),
@@ -895,8 +989,20 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // A live reference to the verify-FFI anchor at init, alongside the
     // `#[used]` static (a linker that ignores `#[used]` keeps it too).
     let _ = std::hint::black_box(ciris_verify_ffi::ciris_verify_ffi_link_anchor());
+    // ONE LOG FILE (0.6 rev 20, CIRISServer#912): `init_tracing(
+    // python_logging=True)` hands the node's lines to the host's Python
+    // `logging` (`crate::py_log_sink`) instead of a file of its own. Registered
+    // here, never referenced from the binary (it has no libpython).
+    let _ = crate::PYTHON_SINK.set(|| {
+        Box::new(crate::py_log_sink::layer::<tracing_subscriber::Registry>()) as crate::ErasedFileLayer
+    });
     m.add_function(wrap_pyfunction!(py_init_tracing, m)?)?;
     m.add_function(wrap_pyfunction!(py_main, m)?)?;
+    m.add_function(wrap_pyfunction!(sign_object, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_object, m)?)?;
+    m.add_function(wrap_pyfunction!(enter_background, m)?)?;
+    m.add_function(wrap_pyfunction!(enter_foreground, m)?)?;
+    m.add_function(wrap_pyfunction!(lifecycle_phase, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_bearer, m)?)?;
     m.add_function(wrap_pyfunction!(egress_scrub, m)?)?;
     m.add_function(wrap_pyfunction!(consent_disclosure, m)?)?;

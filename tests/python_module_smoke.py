@@ -299,6 +299,15 @@ def main() -> int:
     for name in ("resolve_bearer", "egress_scrub", "consent_disclosure", "main"):
         assert name in ciris_server.__all__ and hasattr(ciris_server, name), name
 
+    # 18. (rev 20) python_logging=True: the node's lines become records on the
+    #     host's own `logging` (one file); sign_object / verify_object; the
+    #     lifecycle verbs.
+    _python_logging_smoke()
+    _sign_object_smoke(home)
+    _lifecycle_smoke()
+    for name in ("sign_object", "verify_object", "enter_background", "enter_foreground", "lifecycle_phase"):
+        assert name in ciris_server.__all__ and hasattr(ciris_server, name), name
+
     # 16. (rev 16) the node's command line through the wheel (cli.py ->
     #     ``_native.main``): ``--help`` exits 0, and a fresh home boots, answers
     #     GET /health and stops cleanly on SIGTERM.
@@ -306,6 +315,76 @@ def main() -> int:
 
     print("SMOKE OK")
     return 0
+
+
+def _python_logging_smoke() -> None:
+    """A child: Python logging to one file, init_tracing(python_logging=True),
+    an Engine that logs. Its records land in that file under ciris_node.*."""
+    child = (
+        "import logging, os, secrets, time, ciris_server as c\n"
+        "h = os.environ['SMOKE_HOME']\n"
+        "logging.basicConfig(filename=os.path.join(h, 'host.log'), level=logging.DEBUG,"
+        " format='%(name)s %(levelname)s %(message)s')\n"
+        "r = c.init_tracing(log_dir=os.path.join(h, 'logs'), python_logging=True)\n"
+        "assert r['sink'] == 'python_logging', r\n"
+        "e = os.path.join(h, 'c.ed'); p = os.path.join(h, 'c.pq')\n"
+        "[open(x, 'wb').write(secrets.token_bytes(32)) for x in (e, p)]\n"
+        "c.Engine('sqlite:///' + os.path.join(h, 'child.db'), 'child', local_key_id='child',"
+        " local_key_path=e, local_pqc_key_id='child-pqc', local_pqc_key_path=p,"
+        " replication_sweeper_enabled=False)\n"
+        "time.sleep(1.5)\n"
+        "logging.shutdown()\n"
+    )
+    child_home = tempfile.mkdtemp(prefix="ciris06-smoke-pylog-")
+    env = dict(os.environ, SMOKE_HOME=child_home, RUST_LOG="info")
+    r = subprocess.run([sys.executable, "-I", "-c", child], capture_output=True, text=True, env=env, timeout=120)
+    assert r.returncode == 0, f"python_logging child failed: {r.stderr[-2000:]}"
+    with open(os.path.join(child_home, "host.log")) as f:
+        lines = f.read().splitlines()
+    node = [l for l in lines if l.startswith("ciris_node.")]
+    print(f"python_logging: {len(node)} node records in the host's one log file, e.g. {node[:1]}")
+    assert node, f"no ciris_node.* record reached Python logging: {lines[:20]}"
+    logs = os.path.join(child_home, "logs")
+    own = [x for x in os.listdir(logs)] if os.path.isdir(logs) else []
+    assert not any(x.startswith("ciris-server.log") for x in own), f"the node wrote its own file too: {own}"
+
+
+def _sign_object_smoke(home: str) -> None:
+    path = os.path.join(home, "dump.json")
+    with open(path, "wb") as f:
+        f.write(b'{"trace": "not a CEG row"}')
+    doc = ciris_server.sign_object(path, label="arm-d/run-7")
+    d = json.loads(doc)
+    print("sign_object ->", d["manifest"]["sha256"][:16], d["manifest"]["label"], d["manifest"]["signer_key_id"][:24])
+    assert d["manifest"]["label"] == "arm-d/run-7" and d["manifest"]["byte_len"] == 26, d
+    try:
+        ok = ciris_server.verify_object(path, doc)
+    except LookupError as e:
+        # The smoke's Engine holds no key:record of its own key (nothing booted
+        # the node): the check cannot be performed, and says so.
+        print("verify_object: signer's record not held here ->", str(e)[:80])
+        ok = None
+    if ok is not None:
+        assert ok is True, ok
+    with open(path, "ab") as f:
+        f.write(b" ")
+    assert ciris_server.verify_object(path, doc) is False, "changed bytes verify False"
+    try:
+        ciris_server.verify_object(path, "{}")
+        raise AssertionError("a malformed document did not raise")
+    except ValueError as e:
+        print("verify_object(malformed) ->", str(e)[:60])
+
+
+def _lifecycle_smoke() -> None:
+    assert ciris_server.lifecycle_phase() == "foreground"
+    r = ciris_server.enter_background(1.0)
+    print("enter_background ->", r)
+    assert r["drained"] is True and r["calls_left"] == 0, r
+    assert r["transport"] == "none_registered" and r["transport_suspended"] is False, r
+    assert ciris_server.lifecycle_phase() == "background"
+    ciris_server.enter_foreground()
+    assert ciris_server.lifecycle_phase() == "foreground"
 
 
 def _expect_permission_error(fn, token_prefix: str) -> str:
