@@ -140,6 +140,20 @@ def stage_boot(ctx: Ctx) -> None:
         ctx.step(f"boot:{n.name}", proves="the node serves /health and its mesh started (no port collision)",
                  canonical=n.canonical, bootstrap=n.dial or "none", secs=secs, fold=n.fold,
                  identity=n.identity())
+        if n.fold:
+            said = (n.grep(r"\[fold\] adapter=") or ["[fold] adapter=? (not logged)"])[-1]
+            said = said[said.index("adapter="):]
+            st, body = n.api("GET", "/v1/agent/status", token=None)
+            ctx.step(f"fold:brain_proxy:{n.name}", proves="a brain prefix on the node's read API reaches the "
+                     "adapter's upstream", status=st, body=str(body)[:160])
+            if st != 200 or "harness-stub" not in json.dumps(body):
+                ctx.step.fail(f"fold:brain_proxy_NOT:{n.name}", "the node did not proxy /v1/agent to the brain",
+                              [n], r"proxy|adapter|brain")
+            if said.startswith("adapter=agent"):
+                ctx.step(f"fold:adapter:{n.name}", proves="the fold proxies the agent's own BrainAdapter",
+                         adapter=said)
+            else:
+                ctx.step.skip(f"fold:agent_adapter:{n.name}", f"the node folds on a stub brain, not the agent's: {said}")
 
 
 def stage_claim(ctx: Ctx) -> None:
@@ -332,7 +346,7 @@ def stage_call(ctx: Ctx, label: str = "") -> None:
     a, b = ctx.pair()
     room = ctx.values["room"]
     wait = ctx.args.arrive_wait
-    st, joined = a.api("POST", f"/v1/chat/{room}/call", {"alert": "ring"})
+    st, joined = a.api("POST", f"/v1/chat/{room}/call", {"alert": "ring", "video": True})
     ctx.step(f"call:open{label}", proves="A opens a call that rings the room", status=st,
              call_id=(joined or {}).get("call_id"), state=(joined or {}).get("state"))
     if st != 200:
@@ -352,7 +366,7 @@ def stage_call(ctx: Ctx, label: str = "") -> None:
                           "(by.person, as calls_two_node_v62 step 3)", [a, b], r"ring|call", by=by)
     except MeshError:
         ctx.step.fail(f"call:ringing_NOT{label}", "B never heard A's ring", [a, b], r"ring|call")
-    st, bj = b.api("POST", f"/v1/chat/{room}/call", {})
+    st, bj = b.api("POST", f"/v1/chat/{room}/call", {"video": True})
     ctx.step(f"call:answer{label}", proves="B answers by joining the same call", status=st,
              same_call=(bj or {}).get("call_id") == call_id)
     if st != 200 or (bj or {}).get("call_id") != call_id:
@@ -408,7 +422,7 @@ def stage_call(ctx: Ctx, label: str = "") -> None:
 
 
 def media(ctx: Ctx, a: Node, b: Node, room: str, label: str) -> None:
-    """One opaque frame A → B over the call sockets."""
+    """One video frame A → B over the call sockets."""
     try:
         wa = WebSocket(a.url, f"/v1/chat/{room}/call/frames", a.token)
         wb = WebSocket(b.url, f"/v1/chat/{room}/call/frames", b.token)
@@ -416,7 +430,7 @@ def media(ctx: Ctx, a: Node, b: Node, room: str, label: str) -> None:
         ctx.step.fail(f"call:media_socket_NOT{label}", "a call frames socket did not open", [a, b], r"call|socket",
                       error=str(e)[:300])
         return
-    payload = b"harness-" + os.urandom(1000)
+    payload = b"harness-" + os.urandom(2992)  # 3000 bytes, as calls_two_node_v62 step 5
     got: List[bytes] = []
     stop = threading.Event()
 
@@ -432,7 +446,7 @@ def media(ctx: Ctx, a: Node, b: Node, room: str, label: str) -> None:
     sent = 0
     a_events: Dict[str, int] = {}
     while time.monotonic() < deadline and not got:
-        wa.send(0x2, bytes([1, 0xFF, 0, 0, 0]) + payload)  # call_frames VERSION 1, CODEC_OPAQUE
+        wa.send(0x2, bytes([1, 0x01, 0, 0, 0]) + payload)  # call_frames VERSION 1, codec 0x01 (video), base layer
         sent += 1
         r = wa.recv(timeout=0.5)
         if r and r[0] == 0x1:
@@ -445,7 +459,7 @@ def media(ctx: Ctx, a: Node, b: Node, room: str, label: str) -> None:
     stop.set()
     th.join(timeout=3)
     st = a.api("GET", f"/v1/chat/{room}/call")[1]
-    ctx.step(f"call:media{label}", proves="an opaque frame A published opens on B's call socket",
+    ctx.step(f"call:media{label}", proves="a video frame A published opens on B's call socket",
              frames_sent=sent, received=bool(got), a_socket_events=a_events,
              a_legs=((st or {}).get("joined") or {}).get("legs"),
              a_reach=((st or {}).get("joined") or {}).get("reach"))
@@ -498,7 +512,7 @@ PLANS: Dict[str, str] = {
     "chat": "A opens a pair room with B (introduced by B's device rows); B accepts; a message each way",
     "room_file": "a 20 KB room file: written and read back on A; pulled by B (known red, edge 47.0.1); "
                  "body+file (known red #922)",
-    "call": "A rings, B hears it and answers, a frame crosses; A rings again, B declines busy, A hears it",
+    "call": "A rings (video), B hears it and answers, a video frame crosses; A rings again, B declines busy, A hears it",
     "traces": "the owner-only trace routes on each claimed node",
 }
 
