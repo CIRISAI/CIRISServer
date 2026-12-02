@@ -130,3 +130,64 @@ async fn one_pair_room_per_person() {
     assert!(third["invitation_id"].is_null() && third["invitation_refused"].is_null(), "step 4: {third}");
     println!("step 4: a third open answers already_member");
 }
+
+/// Both people open the chat at once (each with the other's introduction),
+/// so each node founds its own room before the other's invitation lands.
+/// The lower room id wins on both sides (`settle_pair_races`): both end
+/// `already_member` of ONE room, and the losing invitation shows
+/// `superseded`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_open_at_once_settle_on_one_room() {
+    let a_listen: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut pb = free_port();
+    while pb == a_listen.port() {
+        pb = free_port();
+    }
+    let b_listen: SocketAddr = format!("127.0.0.1:{pb}").parse().unwrap();
+    let a = rooms_support::node("a", 0x71, Some((a_listen, Vec::new()))).await;
+    let b = rooms_support::node("b", 0x72, Some((b_listen, vec![a_listen]))).await;
+    for n in [&a, &b] {
+        if let Err(e) = &n.claimed {
+            panic!("claim of node {}: {e}", n.name);
+        }
+    }
+    let (ma, mb) = (a.mesh.clone().unwrap(), b.mesh.clone().unwrap());
+    let linked = rooms_support::until(120, || {
+        let (ma, mb) = (ma.clone(), mb.clone());
+        let (ak, bk) = (a.node_key.clone(), b.node_key.clone());
+        async move { (ma.knows_peer(&bk) && mb.knows_peer(&ak)).then_some(()) }
+    })
+    .await;
+    assert!(linked.is_some(), "no attributed link between A and B within 120 s");
+    let (_, ka) = a.get("/v1/self/device-rows").await;
+    let (_, kb) = b.get("/v1/self/device-rows").await;
+
+    let (ra, rb) = tokio::join!(
+        a.post("/v1/chat", json!({"key_id": b.person, "introduction": kb["rows_hex"]})),
+        b.post("/v1/chat", json!({"key_id": a.person, "introduction": ka["rows_hex"]})),
+    );
+    assert_eq!(ra.0.as_u16(), 200, "A opens: {}", ra.1);
+    assert_eq!(rb.0.as_u16(), 200, "B opens: {}", rb.1);
+    println!("A: {} ({:?})  B: {} ({:?})", ra.1["community_id"], ra.1.get("state"), rb.1["community_id"], rb.1.get("state"));
+
+    let one = rooms_support::until(120, || async {
+        let _ = a.get("/v1/self/invites").await;
+        let _ = b.get("/v1/self/invites").await;
+        let (_, da) = a.post("/v1/chat", json!({"key_id": b.person, "dry_run": true})).await;
+        let (_, db) = b.post("/v1/chat", json!({"key_id": a.person, "dry_run": true})).await;
+        (da["state"] == json!("already_member")
+            && db["state"] == json!("already_member")
+            && da["community_id"] == db["community_id"])
+            .then(|| da["community_id"].clone())
+    })
+    .await;
+    assert!(one.is_some(), "the two opens never settled on one seated room");
+    let room = one.unwrap();
+    if ra.1["community_id"] != rb.1["community_id"] {
+        let lower = std::cmp::min(ra.1["community_id"].as_str().unwrap(), rb.1["community_id"].as_str().unwrap());
+        assert_eq!(room, json!(lower), "the kept room must be the lower id");
+        println!("raced: two rooms founded, settled on the lower {lower}");
+    } else {
+        println!("no race this run: one open accepted the other's invitation");
+    }
+}

@@ -87,6 +87,15 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
     if let Err(e) = st.rooms.read_mail(&w).await {
         tracing::info!(error = %e, "rooms: mail not read");
     }
+    crate::communities::settle_pair_races(&st, &owner.key_id, &w).await;
+    let mut pairs = std::collections::HashMap::new();
+    for i in st.rooms.invitations().await.unwrap_or_default() {
+        if let Some(o) = i.pair_with.as_deref() {
+            if let Ok(Some(r)) = st.rooms.pair_room(&owner.key_id, o).await {
+                pairs.insert(o.to_owned(), r.group);
+            }
+        }
+    }
     let held = match st.rooms.invitations().await {
         Ok(h) => h,
         Err(r) => return refuse(StatusCode::SERVICE_UNAVAILABLE, r.reason, "The inbox is not readable.", r.detail),
@@ -101,6 +110,9 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
                 "group_name": i.name,
                 "is_pair_room": i.pair_with.is_some(),
                 "chat_with": i.pair_with,
+                // A pair invitation for a room other than the one this person
+                // keeps with them (the lower id won a both-opened race).
+                "superseded": i.pair_with.as_ref().and_then(|o| pairs.get(o)).is_some_and(|g| *g != i.room),
                 "private": i.private,
                 "role": serde_json::Value::Null,
                 "proposer_key_id": i.inviter,

@@ -121,6 +121,41 @@ async fn read_mail(st: &ChatState, headers: &HeaderMap, owner: &Owner) {
         if let Err(e) = st.rooms.read_mail(&w).await {
             tracing::info!(error = %e, "rooms: mail not read");
         }
+        settle_pair_races(st, &owner.key_id, &w).await;
+    }
+}
+
+/// Two people who both open the chat before either's invitation arrives
+/// found two rooms. Each side then holds the other's invitation beside its
+/// own unseated room. The LOWER room id wins on both sides: the side whose
+/// own room is the higher accepts the held invitation and remembers that
+/// room as the pair; the other side keeps its own and waits for the
+/// acceptance. Nothing is declined (an invitation that never arrived would
+/// otherwise leave the pair with no room); the losing invitation is shown
+/// `superseded` in the inbox.
+pub(crate) async fn settle_pair_races(st: &ChatState, owner: &str, w: &Writer) {
+    let Ok(held) = st.rooms.invitations().await else {
+        return;
+    };
+    for inv in held {
+        let Some(other) = inv.pair_with.as_deref() else {
+            continue;
+        };
+        let Ok(Some(mine)) = st.rooms.pair_room(owner, other).await else {
+            continue;
+        };
+        if mine.group == inv.room || mine.roster.len() >= 2 || inv.room.as_str() >= mine.group.as_str() {
+            continue;
+        }
+        match st.rooms.answer(w, &inv.room, true).await {
+            Ok(_) => {
+                if let Err(e) = st.rooms.remember_pair(owner, other, &inv.room).await {
+                    tracing::warn!(refusal = %e, "chat: the settled pair room is not remembered");
+                }
+                tracing::info!(kept = %inv.room, left = %mine.group, "chat: two rooms for one pair; the lower id is kept");
+            }
+            Err(r) => tracing::info!(refusal = %r, "chat: the pair race is not settled yet"),
+        }
     }
 }
 
@@ -479,6 +514,11 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
         .unwrap_or_default()
         .into_iter()
         .find(|i| i.pair_with.as_deref() == Some(other));
+    // A room of our own with them that is the lower id keeps; their
+    // invitation is then the loser of a both-opened race (see
+    // [`settle_pair_races`]), not one to accept.
+    let own = st.rooms.pair_room(&owner.key_id, other).await.ok().flatten();
+    let asked = asked.filter(|i| own.as_ref().is_none_or(|r| r.group != i.room && i.room.as_str() < r.group.as_str() && r.roster.len() < 2));
     if req.dry_run {
         let held = st.rooms.pair_room(&owner.key_id, other).await.ok().flatten();
         let seated = held.as_ref().is_some_and(|r| r.roster.len() >= 2);
