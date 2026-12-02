@@ -58,14 +58,6 @@ pub mod accord_sign_bytes;
 /// lifecycle to the SAME shared core, instead of re-composing the substrate.
 pub mod adapter;
 pub mod add_device;
-/// The **graded admin-op ladder, tiers 0–4** (CIRISServer#346) — owner-gated
-/// `POST /v1/admin/{preview,annotate,throttle,quarantine,descend,deadmit,refuse-writes}`
-/// (+ the four reversals) over persist's removal primitives, every mutating call
-/// committing the hash its preview returned. `refuse-writes` is tier 4's write
-/// door (CIRISServer#375): it emits persist's AV-77 row, which is the one
-/// primitive that stops a hostile admitted peer's NEXT write — `deadmit`'s
-/// revocation is evidence a reader folds. Public so the integration test
-/// (`tests/admin_ops.rs`) can drive the router directly.
 /// **One author per row** — the single door every attestation this server
 /// produces goes through (CIRISServer#402). Stamp → sign → assemble, with every
 /// column that must agree with the signed envelope derived FROM it by persist's
@@ -74,20 +66,6 @@ pub mod add_device;
 /// it.
 pub mod attest;
 pub mod attestation_reads;
-/// HUMANITY_ACCORD server surface (CIRISServer#41, CC 4.2 / §9.2) — the
-/// accord-holder registry + the 2-of-3 invocation kill-switch (the safe-mesh
-/// floor that gates cutting 0.6 / bootstrapping the canonical mesh).
-
-/// CC 5.4.6 (CIRISServer#655) — a node that serves infrastructure relays the
-/// Key and IdentityOccurrence rows of every announced device and its owner,
-/// through edge's per-kind `SelfOwn` publish selector (CIRISEdge#678).
-
-/// **An agent's deferral and the identity amendment it authorises, as signed
-/// rows** (CIRISAgent#1316): `deferral:request:v1` and `identity_amendment:v1`
-/// with CC 3.1.5's admission rule at the authoring door. Public so the
-/// integration test (`tests/agent_deferral.rs`) drives it directly.
-/// The v39 tier crossing (`enter_mesh` + `widen_audience`) composed in one
-/// place, replacing `attestation_promote`.
 /// The fabric auth subsystem — CIRISServer as the single auth authority
 /// (CIRISServer#9): one hybrid request contract, the CEG role-set, self-at-login
 /// (so consent/erasure are user-signed in 3.x, not agent-signed in 2.x), the
@@ -99,7 +77,6 @@ pub mod auth;
 pub mod backend;
 /// Retry backoff — decay a failing operation instead of running it flat out.
 pub mod backoff;
-/// Operator-facing holonomic federation scoreboard (CIRISServer#12/#13).
 /// Claim remote ownership — the SUBSTRATE-NATIVE, node-to-node claiming side of
 /// the 1-phase owner-binding (`POST /v1/setup/claim-remote`). The local node
 /// decodes the target NodeCode, builds + hybrid-signs the `delegates_to(user →
@@ -111,25 +88,11 @@ pub mod claim_remote;
 pub mod cli_entry;
 /// The read API's backstop: a panicking route answers a flat refusal.
 pub mod panic_refusal;
-/// **The commons surface** (CIRISServer#367) — the owner-gated read and the
-/// three write doors onto persist's
-/// [`reverse_quorum`](ciris_persist::federation::reverse_quorum) plane:
-/// `GET /v1/commons/standing` plus `POST /v1/commons/{objections,ballots,dismissals}`.
-/// One member raises the brake, the cohort's m-of-n lifts it, and silence
-/// escalates to a quorum of respondents rather than of the roster. Every
-/// threshold is persist's, folded at read time; this module encodes none.
-/// Public so the integration test (`tests/commons_surface.rs`) can drive the
-/// router directly.
 /// **Communities and affiliations** — N-member rooms (CIRISServer#594): found,
 /// list, read, widen, remove, leave, re-role, dissolve, and the two-phase
 /// quorum flow, all owner-signed and all read through persist v48's roster
 /// fold. Routes merge into [`contacts_chat::router`].
 pub mod communities;
-/// **CC 4.5.2.2 `compliance-vertical`** — the machine-readable vertical/statutory
-/// compliance map (CIRISServer#159). Bakes `evidence/cc_compliance_map.tsv` (a faithful
-/// transcription of CC 4.5.2.2 + CC 8.8.5 Annex C) into the binary and parses it into
-/// typed rows. Mappings the Constitution does not state are `unmapped`, never invented.
-/// Gated by `tests/compliance_map.rs`.
 mod compose;
 /// **Contacts + user chat** — the owner-facing surface over CEG objects that
 /// already existed: a contact is a `consent:replication:v1` grant, a chat is a
@@ -139,6 +102,8 @@ mod compose;
 /// non-member is refused even when they own the node.
 /// One line per contact transition, owner-binding resolution and chat readiness.
 pub mod contacts_chat;
+/// 0.6 rev 20: one log line per contact transition.
+pub mod contact_trace;
 pub mod owner_requests;
 pub mod owner_signer_capsule;
 mod roster_rows;
@@ -204,12 +169,13 @@ pub mod config_reconcile;
 /// Both fail closed. Public so the integration test (`tests/conformance_gate.rs`)
 /// can drive the gate + the negotiation directly.
 pub mod conformance;
-/// Server health — the fabric node's own liveness endpoint (`/health`,
-/// `/v1/health`, `/v1/system/health`). Mandatory base health; the agent enriches
-/// `/v1/system/health` with optional cognitive health.
 pub mod degradation;
-/// Delegation-transparency middleware — stamps a `dgrant:` caller's full grant
-/// characteristics onto every response (the "no silent authority" layer).
+/// 0.6 rev 20: the `X-CIRIS-Delegation` header on every response served under a
+/// `dgrant:` bearer (CIRISServer#912).
+pub mod delegation_transparency;
+/// 0.6 rev 20: the transport sleep and load-pressure seams to edge (binding
+/// point EDGE-47.0.1).
+pub mod edge_hooks;
 pub mod deployment;
 pub mod device_release;
 /// Operator diagnostics — runtime-gated (`--diagnostics` / `CIRIS_DIAGNOSTICS`),
@@ -220,11 +186,6 @@ pub mod device_release;
 pub mod diag;
 pub mod drive;
 pub mod drive_auth;
-/// **Same-key equivocation detection** (CIRISServer#350, CC 6.1.1 N4) — the
-/// periodic pass that compares the rows this node holds and emits a
-/// `hard_case:attestation_equivocation` when ONE key has signed two different
-/// claims about one subject at one signed instant. Local detection only: no
-/// consensus, and no automatic penalty on a signal that can be manufactured.
 /// Generic CEWP **family operations** over persist's family CEG DX
 /// (`federation_families` + membership revocations) — create / add / live-roster /
 /// swap, NOT accord-aware. The HUMANITY_ACCORD kill-switch is one specialization.
@@ -264,13 +225,6 @@ pub mod federation_peers;
 /// `scores` rows (latest-wins by version). Public so the integration test
 /// (`tests/graph_config.rs`) can drive the store directly.
 pub mod graph_config;
-/// HTTP trace-ingest endpoint (the `listen+1` relay runbook §3.4 promised) — the
-/// legacy lens-python path `POST /lens-api/api/v1/accord/events` (+ a canonical
-/// alias) re-opened on the read-API listener. Deserializes the agent emitter's
-/// signed `AccordEventsBatch` JSON and feeds it to the SAME verify-before-persist
-/// path the Reticulum relay uses (`Engine::receive_and_persist`); the CEG
-/// signature is the auth, so it is unauthenticated like the relay. Public so the
-/// integration test (`tests/ingest_http.rs`) can drive the router directly.
 pub mod halt_gate;
 /// **CC 4.2.2.1** (CIRISServer#159, closes CC 8.3.1 R5) — the hardware-class
 /// admission gate. `federation_keys.hardware_class` (which rides inside
@@ -312,23 +266,11 @@ pub mod ids;
 pub mod key_standing;
 pub mod key_tier;
 pub mod local_shutdown;
-/// Directed-consent federation peering (CIRISServer federation Round 2): mutual
-/// key registration + the `consent:replication:v1` grant that authorizes
-/// bidirectional replication with an out-of-group peer (Node B / `ciris-status`).
-/// Public so the integration test (`tests/peer_replication.rs`) can drive the
-/// admission + consent-emit logic directly.
 pub mod membership_invites;
 
-/// **The capacity READ surface** — `GET /v1/my-data/capacity`. The scorer
-/// emitted `capacity:*` attestations that nothing served back (CIRISServer#580);
-/// this serves them by SUBJECT, for every key this operator is responsible for,
-/// with the attester of each row visible (CC 3.4.5 no-self-emit).
 /// Rendering an error with its whole cause chain, for the one line an operator
 /// reads (CIRISServer#586).
 pub mod error_chain;
-/// Where each file is — the custody view (`FSD/FILE_CUSTODY.md`): the person's
-/// devices against persist's custody and edge's delivery receipts.
-/// The final genesis ceremony routes (`FSD/FINAL_GENESIS.md`).
 pub mod media_gate;
 /// Image canonicalize / render (0.5.255, restored at 0.6 rev 7; not wired to a route yet).
 pub mod media_render;
@@ -362,22 +304,6 @@ pub mod loop_cadence;
 
 /// Repetition-collapsing log layer — "event X occurred Y times in past Z".
 pub mod log_dedup;
-/// **Memory READ surface** — agent-compat Memory + GraphMemory card endpoints
-/// (`GET /v1/memory/stats`, `GET /v1/memory/timeline`, `POST /v1/memory/query`,
-/// `GET /v1/memory/{node_id}`, `GET /v1/memory/{node_id}/edges`). Projects the
-/// `cirisgraph_nodes` / `cirisgraph_edges` SQLite tables onto the client's
-/// wire contract so both cards work in server mode.
-/// CIRISServer#365 — **the mesh-config CONSUMERS**: the loops in this build
-/// that read persist's `mesh_config` plane and change what they do, plus the
-/// registry the read surface's `consumed` flag is DERIVED from. A plane with no
-/// consumer confirms; this is the module that stops it lying and the module
-/// that stops it being empty.
-/// CIRISServer#346 — **the Mesh Configuration surface** (the fourth tab): the
-/// owner-gated read of persist's `mesh_config:{key}` plane (effective values,
-/// provenance, counting-down TTLs, full signed history) plus the two write
-/// paths, durable and emergency relief. The key registry, the emergency TTL
-/// bound and the durability ruling are all READ from the substrate — none is
-/// restated here.
 pub mod mesh_genesis;
 
 /// **The two-or-three keys a node holds** — the single source of truth for the
@@ -386,16 +312,9 @@ pub mod mesh_genesis;
 /// **The background-work bound** — `load.ceiling`'s consumer, the graded
 /// "do less work" tier a trust root drives under CC 4.2.1.
 pub mod key_convention;
-/// **Mesh control-plane relay** (CIRISServer#128 Phase D): `POST /v1/mesh/relay`
-/// (the local RNS-gateway endpoint) + the remote `MeshControlResponder` riding
-/// edge v8.0.0's generic opaque RPC on CIRISServer's CC 0.7 Tier-2 kind
-/// `0x0000_0001` (`WIRE_VOCABULARY_KINDS.md`). An owner administers an IP-less
-/// owned node by federation `key_id`, authorized by the owner fed-ID signature
-/// (`FSD/RNS_CONTROL_RELAY.md` + `FSD/EDGE_8_0_OPAQUE_MIGRATION.md` §6). Public
-/// so the mesh-seed TDD gate (`tests/mesh_seed_e2e.rs`) can drive both halves.
-/// Public mesh status — counts, cached, with an `as_of`.
 pub mod held_key;
 pub mod mesh_runtime;
+/// Public mesh status — counts, cached, with an `as_of`.
 pub mod mesh_status;
 /// In-process node lifecycle control — the `shutdown_node()` stop handle that
 /// frees `:4243` deterministically on an embedded-fold restart (CIRISServer#276).
@@ -413,7 +332,6 @@ pub mod serve_marker;
 pub mod prior_mesh;
 pub mod setup_options;
 
-/// Host pressure, sampled agent-style, for edge's load shedding (steward 2026-11-01).
 /// Foreground / background: the node sleeps with its phone (steward 2026-11-01).
 pub mod node_lifecycle;
 /// The node's tokio runtime, with a worker floor (CIRISServer#446 / #501).
@@ -427,45 +345,24 @@ pub mod nodecode;
 // the server's few functions). Feature-gated: the binary never links libpython.
 #[cfg(feature = "python")]
 mod python;
+// 0.6 rev 20: the node's log lines into the host's Python `logging`.
+#[cfg(feature = "python")]
+mod py_log_sink;
+/// 0.6 rev 20: sign any bytes with the node's key (a manifest, never the bytes).
+pub mod sign_object;
 /// The graded-act ladder, enumerated — so adding an operation is adding a row,
 /// not a development cycle across four places.
 pub mod operations_catalogue;
-/// CIRISServer#356 — **the operator surface**: one owner-gated read composing
-/// persist's node-state signals with edge's carriage counters, where every zero
-/// names its own cause. `GET /v1/node/state` + `ciris_server.node_state()`.
+/// 0.6 rev 20: `GET /v1/node/state`, the operator's read over 0.6's planes.
+pub mod operator_surface;
 pub mod peer;
 /// Mount-by-proxy router (CIRISServer#80) — reverse-proxy a path prefix to a
 /// sibling service's upstream base URL, so an out-of-process brain folds onto the
 /// node's one read-API. Used by the Python adapter bridge ([`py_adapter`]).
 pub mod proxy;
-/// Serial-attached RNode LoRa radio driver for the edge packet-radio transport
-/// (CIRISServer LoRa medium). Desktop-only (the `serialport` crate is not
-/// available on the android/ios wheels), so the whole module is gated off the
-/// mobile targets.
-// Serial-capable targets only (matches the `serialport` dep gate in Cargo.toml):
-// macOS, Windows, linux-gnu x86_64/aarch64. Excludes armv7/musl (no cross libudev)
-// + android/ios (sandboxed).
-#[cfg(any(
-    target_os = "macos",
-    target_os = "windows",
-    all(
-        target_os = "linux",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
-/// The **CEG-driven replication reconciler** (the controller loop): the corpus's
-/// `consent:replication` objects ARE the desired replication topology, and this
-/// loop converges the live `ReplicationRuntime` to them. The API never touches
-/// the runtime — it writes CEG and nudges this loop. Public so the integration
-/// test (`tests/replication_reconcile.rs`) can drive `reconcile_once` directly.
-/// The **retention / eviction control loop** (CIRISServer#348) — the periodic
-/// pass that enforces the node's `RetentionPolicy` against the local store.
-/// lens-core has shipped the eviction stack (`plan_eviction` / `execute_plan` /
-/// `evict_per_retention_policy`) since v0.4 with nothing calling it, so the store's
-/// only bound was the disk. Bounds + cadence are HOT from `config:* retention.*`.
-/// Public so the integration test (`tests/retention_loop.rs`) can drive a single
-/// deterministic pass.
+/// 0.6 rev 20: an RNode LoRa radio joins the mesh when `net.radio.*` asks
+/// (leviculum's RNode interface through edge 47's Reticulum layer).
+pub mod radio;
 /// 0.6 rev 10: the agent's deferral rows on persist 62's drafts.
 pub mod agent_deferral;
 /// 0.6 rev 15: an agent's amendment profile (kernel 0.6.2 `amendment::profile`).
@@ -486,18 +383,14 @@ pub mod scrub;
 pub mod self_identity;
 pub mod system_data;
 pub mod telemetry_logs;
+/// 0.6 rev 20: `GET /v1/node/telemetry/otlp/metrics` over edge 47's mesh and call counters.
+pub mod telemetry_otlp;
 #[cfg(feature = "test-anchor")]
 mod test_bless;
 /// 0.6 rev 12: the TEST-ONLY in-process claim for an agent probe home
 /// (`ciris_server._test_claim`). Never in a release build.
 #[cfg(feature = "test-anchor")]
 pub mod test_claim;
-/// CIRISServer#369 follow-on — **the periodic reader for the trace-plane band.**
-/// #369 built the signal and `GET /v1/node/state` renders it, but that surface is
-/// PULL: this process runs seven periodic loops and not one of them asks whether
-/// the plane this node exists to receive on is alive. This is the eighth, and it
-/// writes the verdict to the node log — edge-triggered, so it cannot become the
-/// log volume nobody read.
 pub mod trust_root_api;
 /// 0.6: the agent's reasoning traces on the node's own store (FSD/SERVER_0_6_TRACES_LOCAL.md).
 pub mod traces;
@@ -564,12 +457,6 @@ pub(crate) fn assert_test_anchor_disarmed(context: &str) {
          tests/trust_root_qa.rs). CIRISServer#362."
     );
 }
-/// **CC 4.1.4** — the `withdraws`:`recants` arbitrage countermeasure
-/// (CIRISServer#159). Consumer-policy behavioral analysis: per-attester
-/// precedence-collapsed `withdraws:recants` ratio over a rolling window, with a
-/// fail-closed refusal to consume from an over-threshold (default 5:1) attester.
-/// Gates federation peering + the replication reconciler; it does NOT touch
-/// substrate admission (CC 2.4.1.1 MUST-admit stays intact).
 /// Workload attribution (`FSD/WORKLOAD_ATTRIBUTION.md`): the persist caller scope for every
 /// request and loop, the route and loop series, and quiet repeats.
 pub mod workload;

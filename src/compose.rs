@@ -862,9 +862,17 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
             mail_host: Some(Arc::clone(&rooms_inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
             call_ports: None,
             choices: setup_choices.map(|c| (c, crate::setup_options::NodeClass::of_host())),
+            // 0.6 rev 20: an RNode LoRa radio when `net.radio.*` asks for one.
+            interfaces: crate::radio::interface(&initial_config).into_iter().collect(),
         };
         match crate::mesh_runtime::MeshRuntime::start(Arc::clone(&engine), start).await {
-            Ok(m) => m,
+            Ok(m) => {
+                // 0.6 rev 20: the lifecycle and load seams (EDGE-47.0.1).
+                if let Some(rt) = &m {
+                    crate::edge_hooks::register_mesh(rt);
+                }
+                m
+            }
             Err(e) => {
                 tracing::error!(error = format!("{e:#}"), "mesh: host-side start step failed; the node runs without a mesh");
                 None
@@ -1108,14 +1116,6 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                         add_device_rooms.clone(),
                         add_device_host.clone(),
                     ))
-                    // MESH CONTROL RELAY (#128 Phase D — C1): POST /v1/mesh/relay.
-                    // The owner (or an `owner:act-on-behalf` dgrant whose
-                    // constraints permit `mesh_relay`) drives an allow-listed
-                    // owner-op on an owned REMOTE node addressed purely by
-                    // key_id: the endpoint hybrid-signs the control envelope
-                    // with the owner fed-ID (same request-time signer inputs as
-                    // claim-remote above) and ships it over the mesh seam as
-                    // opaque kind 0x0000_0001 (FSD/RNS_CONTROL_RELAY.md §6).
                     // provision/ensure the local node's USER federation identity
                     // (CIRISServer#21): POST /v1/self/identity — mints a hardware-
                     // rooted (YubiKey / TPM-SE / software) user identity + returns
@@ -1382,12 +1382,6 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                         Arc::clone(&engine),
                         crate::user_seed_dir(&cfg),
                     ))
-                    // THE INVITE INBOX (0.5.218, CIRISPersist#955,
-                    // FSD/MEMBERSHIP_INVITES.md): the invitee's half of
-                    // consent-to-join — `GET /v1/self/invites`, and accept /
-                    // decline signed with the owner's own pen. The group's
-                    // half lives on the family and community routes.
-
                     // THE OWNER'S DEVICES (FSD §2): release a node, relabel a key.
                     .merge(crate::self_devices::router(
                         Arc::clone(&engine),
@@ -1397,82 +1391,30 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // `GET /v1/self/sessions` — every exchange of the person's a
                     // device holds, and which one, for "answering on <device>".
                     .merge(crate::session_claims::router(Arc::clone(&engine)))
-                    // THE AGENT-COMPAT FEDERATION EDGE SURFACE (CIRISServer#261):
-                    // GET /v1/federation/identity + /metrics, POST
-                    // /v1/federation/content/{content_id}, and the SSE bridge
-                    // GET /v1/federation/events/{channel} over the shared edge
-                    // event bus — the four routes the CIRISAgent wave-2 DRY
-                    // purge deletes from Python that need the live Arc<Edge>
-                    // (the peers sideband rides federation_peers above). The
-                    // deleted agent route files are the wire spec; the vendored
-                    // KMP client consumes these shapes. identity/metrics/events
-                    // are unauthenticated reads (agent OBSERVER+ ≈ the node's
-                    // open read posture); content POST is owner-gated like the
-                    // agent's SYSTEM_ADMIN gate.
-                    // QA call routes (0.5.245): mounted only under
-                    // CIRIS_QA_CALLS=1, owner-gated — the cross-NAT A/V step's
-                    // HTTP door onto edge's call API.
-                    // MEMBER CALLS (CIRISServer#859, 0.5.246): join as the
-                    // person, the frames socket, call state, receive caps.
-                    // The receipt's canonical door (CIRISServer#369's other half):
-                    // a producer asks what this node holds for one agent hash.
-                    // THE OPERATOR SURFACE (CIRISServer#356): GET /v1/node/state
-                    // — one owner-gated read composing persist's node-state
-                    // signals (trust root + drill freshness, key standing,
-                    // quarantine, consent SLA, peer quota) with edge's carriage
-                    // counters (the withhold ledger, apply refusals). Both
-                    // sources already existed and nothing called them. Every
-                    // zero on it names its own cause: an idle node and a
-                    // withholding one do not render alike, and "could not read"
-                    // is never "nothing to report". Read-only on every arm —
-                    // persist's fold uses the read-only overdue query, so a
-                    // dashboard may poll it at any rate without writing a row.
-                    // CIRISServer#369/#370 — the two 2026-08-05 detection gaps
-                    // ride the same read: `trace_plane` bands when a trace was
-                    // last ADMITTED (the one thing this node exists to do, and
-                    // the one thing that was unwatched when the plane died for
-                    // two days), and `ingest` reads the refusal rate + the
-                    // DISTINCT refused signers off the very ledger the ingest
-                    // route below counts into. Same handle both sides — a
-                    // second ledger would be a second answer to one question,
-                    // which is why the two are no longer mounted separately:
-                    // `trace_plane_router` MINTS the ledger and hands it to
-                    // both halves, so a composition cannot give them different
-                    // ones. It also mounts the HTTP TRACE INGEST routes:
-                    // POST /lens-api/api/v1/accord/events (legacy path,
-                    // forwarded verbatim by the Caddy bridge) + POST
-                    // /v1/ingest/accord-events (canonical alias). The agent's
-                    // CIRIS-AccordMetrics/1.0 emitter ships a signed
-                    // AccordEventsBatch JSON; this feeds it to the SAME
-                    // Engine::receive_and_persist verify-before-persist path
-                    // the Reticulum relay uses (LensCoreHandler).
-                    // Unauthenticated like the relay — the per-trace CEG
-                    // signature IS the auth.
-                    //
-                    // CIRISServer#365: the ingest half carries the live
-                    // mesh-config reading, so a trust root that sets
-                    // `feature.trace_replication = 0` pauses this node's
-                    // heaviest inbound plane — refused before verification,
-                    // nothing persisted, lifting itself when the relief's TTL
-                    // closes.
-                    // MEMORY READ SURFACE (agent-compat Memory + GraphMemory cards):
-                    // GET /v1/memory/stats, GET /v1/memory/timeline, POST /v1/memory/query,
-                    // GET /v1/memory/{node_id}, GET /v1/memory/{node_id}/edges. Projects
-                    // the cirisgraph_nodes / cirisgraph_edges SQLite tables onto the
-                    // client's wire contract so both cards work in server mode.
-                    // For the node's host or its owner (`auth::operator_gate`), not
-                    // the network: on a node with an agent this is private. Was public,
-                    // same posture as
-                    // federation_peers and the health endpoint).
+                    // 0.6 rev 20: not mounted in 0.6 (0.5 modules deleted): the agent-compat
+                    // `/v1/federation/{identity,metrics,content,events}` surface (the
+                    // agent reads `GET /v1/self/identity` and `/v1/health` instead;
+                    // pending the client's answer, FSD/SERVER_0_6_REV20_SERVER_ONLY.md),
+                    // the QA call routes, the trace receipt door, the HTTP trace
+                    // ingest and the memory read surface. `GET /v1/node/state` is
+                    // `operator_surface`, mounted below.
                     // GET /v1/telemetry/logs — the node's own logs for the client
                     // Logs screen (tails <home>/logs/ciris-server.log*). Read-only.
                     .merge(crate::telemetry_logs::router(
                         Arc::clone(&engine),
                         cfg.home.join("logs"),
                     ))
-                    // GET /v1/telemetry/otlp/metrics — edge's telemetry as OTLP
-                    // JSON, operator-gated like the logs (the client's call "?"
-                    // panel reads the per-leg series from here).
+                    // GET /v1/node/telemetry/otlp/metrics — edge 47's mesh and call
+                    // counters as OTLP JSON, operator-gated like the logs (the
+                    // client's call "?" panel reads them here; 0.6 rev 20).
+                    .merge(crate::telemetry_otlp::router(Arc::clone(&engine)))
+                    // GET /v1/node/state — the operator's "how is this node"
+                    // read over 0.6's planes (0.6 rev 20, `operator_surface`).
+                    .merge(crate::operator_surface::router(
+                        Arc::clone(&engine),
+                        cfg.home.clone(),
+                        Some(add_device_rooms.clone()),
+                    ))
                     // Data page: owner-gated data wipe (reset-account = data-only;
                     // wipe-signing-key = data+keys) + GET /v1/my-data/lens-identifier.
                     .merge(crate::system_data::router(Arc::clone(&engine), cfg.clone()));
@@ -1497,30 +1439,13 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     ))
                     .layer(axum::middleware::from_fn(
                         crate::http_log::log_error_responses,
+                    ))
+                    // NO SILENT AUTHORITY (0.6 rev 20, CIRISServer#912): every
+                    // response served under a `dgrant:` bearer carries the
+                    // grant's characteristics in `X-CIRIS-Delegation`.
+                    .layer(axum::middleware::from_fn(
+                        crate::delegation_transparency::attach_delegation_header,
                     ));
-                // #128 Phase D (C3 dispatch): hand the mesh control responder the
-                // SAME merged v1 router HTTP serves — the RNS path and the HTTP
-                // path execute identical handler code (RNS_CONTROL_RELAY.md §5.4
-                // "reuse, do not fork"). The responder's closed allow-list is
-                // enforced BEFORE any dispatch, so mounting the full surface here
-                // widens nothing.
-                // CIRISServer#369 follow-on — THE PERIODIC READER.
-                //
-                // #369 built the trace-plane liveness band and #370 the refusal
-                // reading, and `GET /v1/node/state` renders both. But that
-                // surface is PULL. This process runs seven periodic loops —
-                // retention, scorer, config reconcile, replication reconcile,
-                // federation delivery, equivocation, mesh-config refresh — and
-                // not one of them asks whether the plane this node exists to
-                // receive on is alive. A node running only those would hold a
-                // correct red band that nobody requested, which is the
-                // 2026-08-05 outage moved up one level: the signal exists and
-                // has no reader.
-                //
-                // Spawned HERE, after the router chain, because
-                // `ingest_http::router` publishes the ledger to `held()` at
-                // construction — asking earlier would hand the watch `None` and
-                // degrade an honest reading into `unreadable`.
                 // Operator diagnostics (CIRISServer#549/#550), behind the setup
                 // routes' loopback guard. The memory READ is always mounted
                 // (FSD/UNIFIED_TELEMETRY.md: reading a node's heap must not need

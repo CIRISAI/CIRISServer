@@ -167,8 +167,8 @@ fn peer_not_found(key_id: &str) -> Response {
 
 /// Owner-authority session gate — requires the `SYSTEM_ADMIN` (owner) role AND
 /// [`Permission::FullAccess`]. Returns the verified caller, or a `401`/`403`/
-/// `503` response to short-circuit. `pub(crate)` so the sibling agent-compat
-/// surface ([`crate::federation_surface`]) shares ONE gate implementation.
+/// `503` response to short-circuit. `pub(crate)` so the operator gate
+/// ([`crate::auth::operator_gate`]) shares ONE gate implementation.
 pub(crate) async fn require_owner_session(
     engine: &Arc<Engine>,
     headers: &HeaderMap,

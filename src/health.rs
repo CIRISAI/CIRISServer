@@ -149,11 +149,12 @@ fn node_health() -> serde_json::Value {
             // Deliberately the CHEAP readings only: three small file reads that
             // cost the same on a Raspberry Pi as on the canonical. The store
             // footprint (bytes, rows, per-plane counts) is NOT here and must
-            // not be added — it is six `count(*)`s plus two PRAGMAs, `count(*)`
-            // is a full scan on Postgres, and this route is polled by every
-            // watcher in the mesh on a timer. It lives on `GET /v1/node/state`,
-            // which is documented as not-for-seconds-cadence polling, and
-            // `operator_surface::corpus_and_store` says so at the reader.
+            // not be added — `count(*)` is a full scan on Postgres, and this
+            // route is polled by every watcher in the mesh on a timer. The
+            // operator's heavier read is `GET /v1/node/state`
+            // (`operator_surface`, 0.6 rev 20: owner, mesh, rooms, disk,
+            // lifecycle; no store row counts yet), not for seconds-cadence
+            // polling.
             "resources": { "memory": memory, "cpu": cpu, "io": io },
             "role": "fabric-node",
             "version": env!("CARGO_PKG_VERSION"),
