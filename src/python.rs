@@ -323,6 +323,79 @@ fn key_record(py: Python<'_>, key_id: &str) -> PyResult<Option<Py<PyDict>>> {
     Ok(Some(d.unbind()))
 }
 
+/// `accord_holders() -> list[dict]` — the accord holders in force for this
+/// node, as the Kernel's root lane reads them from the genesis bundle
+/// (persist 62.0.3 `Engine::accord_holders`). A legacy holder id ("A1") names
+/// no key on 0.6: a holder IS the key record the bundle places. Each dict:
+/// `identity_ref`, `kid` (hex thumbprint), `key` (the 1984-byte composite
+/// public key: ML-DSA-65 1952 || Ed25519 32), `ml_dsa_65`, `ed25519`,
+/// `hardware_class`, `pq_custody`, `record` (hex row id). A root lane that
+/// cannot be read raises `RuntimeError` ("not judged"), never an empty list.
+#[pyfunction]
+fn accord_holders(py: Python<'_>) -> PyResult<Vec<Py<PyDict>>> {
+    let engine = engine()?;
+    let holders = block(py, async move {
+        engine
+            .accord_holders()
+            .await
+            .map_err(|e| PyRuntimeError::new_err(format!("accord_holders: not judged: {e}")))
+    })?;
+    holders
+        .into_iter()
+        .map(|h| {
+            let d = PyDict::new(py);
+            d.set_item("identity_ref", &h.identity_ref)?;
+            d.set_item("kid", hex::encode(h.kid))?;
+            d.set_item("key", PyBytes::new(py, h.key.as_bytes()))?;
+            d.set_item("ml_dsa_65", PyBytes::new(py, h.key.mldsa65_half()))?;
+            d.set_item("ed25519", PyBytes::new(py, h.key.ed25519_half()))?;
+            d.set_item("hardware_class", &h.hardware_class)?;
+            d.set_item("pq_custody", h.pq_custody.as_str())?;
+            d.set_item("record", hex::encode(h.record))?;
+            Ok(d.unbind())
+        })
+        .collect()
+}
+
+/// `verify_accord_holder_signature(message, identity_ref, composite_sig) -> bool`
+/// — is `identity_ref` an accord holder in force here, and does ONE
+/// composite signature (ML-DSA-65-Ed25519, 3373 bytes) over the raw
+/// `message` verify under its live key (persist 62.0.3)? `True` verifies;
+/// `False` is an honest mismatch (`verify_composite_invalid`). A signer that
+/// is not a holder in force, is revoked, or has no record covering now
+/// raises `PermissionError` (token `accord_signer_not_holder` /
+/// `verify_signer_revoked` / `verify_signer_not_covered` leads the
+/// message); a malformed call (not an identity reference, a lone component
+/// signature) `ValueError`; a check that could not be made (root lane or
+/// directory unread, the record waiting on keys not held) `RuntimeError`
+/// ("not judged"). A check not performed is never `False`.
+#[pyfunction]
+fn verify_accord_holder_signature(
+    py: Python<'_>,
+    message: Vec<u8>,
+    identity_ref: String,
+    composite_sig: Vec<u8>,
+) -> PyResult<bool> {
+    use ciris_persist::ask::accord_root::HolderSignatureError as H;
+    use ciris_persist::federation::edition2::composite_verify::CompositeVerifyError as C;
+    use pyo3::exceptions::PyPermissionError;
+    let engine = engine()?;
+    let r = block(py, async move {
+        Ok(engine.verify_accord_holder_signature(&message, &identity_ref, &composite_sig).await)
+    })?;
+    match r {
+        Ok(_) => Ok(true),
+        Err(H::Composite(C::Invalid(_))) => Ok(false),
+        Err(e @ (H::NotHolder(_) | H::Composite(C::Revoked(_) | C::NotCovered { .. }))) => {
+            Err(PyPermissionError::new_err(e.to_string()))
+        }
+        Err(e @ H::Composite(C::NotIdentityRef(_) | C::ComponentSignature { .. })) => {
+            Err(PyValueError::new_err(e.to_string()))
+        }
+        Err(e) => Err(PyRuntimeError::new_err(format!("verify_accord_holder_signature: not judged: {e}"))),
+    }
+}
+
 /// `node_owner() -> str | None` — the owner's identity-ref from this node's
 /// owner binding (persist's owner reading, `ask::seats::owner_reading`);
 /// `None` on an unclaimed node.
@@ -1126,6 +1199,8 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(verify_hybrid, m)?)?;
     m.add_function(wrap_pyfunction!(public_keys, m)?)?;
     m.add_function(wrap_pyfunction!(key_record, m)?)?;
+    m.add_function(wrap_pyfunction!(accord_holders, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_accord_holder_signature, m)?)?;
     m.add_function(wrap_pyfunction!(node_owner, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_servers, m)?)?;
     m.add_function(wrap_pyfunction!(rows_about, m)?)?;

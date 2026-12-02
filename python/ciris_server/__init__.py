@@ -11,7 +11,7 @@ submodule ``ciris_server._native`` (``[tool.maturin] module-name``). This
   exception hierarchy, persist's free functions), also as
   ``ciris_server.persist``;
 * the server's functions: ``init_tracing``, ``verify_ffi_path``, ``sign``, ``verify``, ``verify_hybrid``,
-  ``public_keys``, ``node_owner``, ``canonical_servers``, ``rows_about``,
+  ``public_keys``, ``accord_holders``, ``verify_accord_holder_signature``, ``node_owner``, ``canonical_servers``, ``rows_about``,
   ``audit_canonicalize_for_signing``;
 * (rev 16) the agent's remaining day-one names: ``resolve_bearer``,
   ``egress_scrub``, ``consent_disclosure``; and ``main`` (the node's command
@@ -90,6 +90,8 @@ __all__ = [
     "verify",
     "verify_hybrid",
     "public_keys",
+    "accord_holders",
+    "verify_accord_holder_signature",
     "node_owner",
     "canonical_servers",
     "rows_about",

@@ -572,11 +572,33 @@ pub async fn ensure_person_key_record(
     Ok((iref, statement))
 }
 
+/// The `cohort_scope` word a caller states → persist's [`BindingScope`]
+/// (62.0.3). The id-bearing scopes have no owner-binding caller.
+fn binding_scope_of(
+    cohort_scope: &str,
+) -> Result<ciris_persist::ask::produce::BindingScope<'static>, OwnershipError> {
+    use ciris_persist::ask::produce::BindingScope as B;
+    Ok(match cohort_scope {
+        "self" => B::SelfScope,
+        "federation" => B::Federation,
+        "species" => B::Species,
+        "biosphere" => B::Biosphere,
+        other => {
+            return Err(OwnershipError::Validation(format!(
+                "owner binding: cohort_scope {other:?} is not one an owner binding is placed at here \
+                 (self, federation, species, biosphere)"
+            )))
+        }
+    })
+}
+
 /// **Claiming side.** The person's key record (held on `engine`, made if
 /// absent) and the owner's statement of the binding of `node_key_id`:
 /// persist drafts it (`Engine::owner_binding_draft`), the person's key signs
-/// it. `cohort_scope` is not a choice any more: persist places every owner
-/// binding at `federation` (v62); a caller asking another scope is logged.
+/// it. persist 62.0.3 places the binding where the caller says
+/// (`cohort_scope`, REQUIRED: Verify refuses a binding that states none).
+/// A scope that needs an id (`community`, `affiliations`, `family`) is
+/// refused here: no caller binds a node to one.
 ///
 /// # Errors
 /// A non-`infra:*` scope list; the draft or signature.
@@ -590,19 +612,14 @@ pub async fn build_signed_owner_binding(
     if !scopes_are_infra_only(infra_scopes) {
         return Err(OwnershipError::AgencyScopeRefused);
     }
-    if cohort_scope != cohort_scope::FEDERATION {
-        tracing::info!(
-            asked = %cohort_scope,
-            "owner binding: persist v62 places every owner binding at cohort_scope federation"
-        );
-    }
+    let at = binding_scope_of(cohort_scope)?;
     let (iref, key_record) = ensure_person_key_record(engine, user_signer).await?;
     let (_, kid_hex) = person_key_of(user_signer).await?;
     let mut scopes = infra_scopes.to_vec();
     scopes.sort();
     scopes.dedup();
     let draft = engine
-        .owner_binding_draft(node_key_id, &scopes, &iref, &kid_hex, now_ms())
+        .owner_binding_draft(node_key_id, &scopes, &iref, &kid_hex, &at, None, now_ms())
         .await
         .map_err(|e| OwnershipError::Validation(format!("owner_binding_draft: {e}")))?;
     let sig = user_signer

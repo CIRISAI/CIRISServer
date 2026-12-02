@@ -14,11 +14,11 @@
 //! error named, never `false`: the agent's gate must not mistake "cannot read"
 //! for "not halted".
 //!
-//! **The fuse.** A held halt row reads `halted: true` while the row is held.
-//! Persist removes a lone halt whose fuse has run out when a door next judges
-//! an accord row (its latch counts monotonic time, so it runs long, never
-//! short); this read does not lapse a halt on its own clock. `halt.latch`
-//! carries persist's stored latch (counted `elapsed_ms`, checkpoint) as is.
+//! **The fuse.** The held halt is read through persist 62.0.3's
+//! `halt::halt_in_force`: a lone halt whose fuse has run (its counted,
+//! monotonic elapsed time; it runs long, never short) or one a counted
+//! `active` row ended reads not halted, even before a door clears the table.
+//! `halt.fuse_remaining_ms` and `halt.latch` carry persist's reading as is.
 //! A disk latch lapses by its own record (`HaltRecord::standing_at`), as in 0.5.
 //!
 //! Public, as in 0.5: the halt state is what every party needs to know, and
@@ -33,7 +33,6 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use ciris_persist::federation::FederationDirectory as _;
 use ciris_persist::Engine;
 
 use crate::accord_halt::{halt_latch_path, read_halt_latch, HaltStanding};
@@ -57,23 +56,28 @@ pub fn router(engine: Arc<Engine>, home: Option<PathBuf>) -> Router {
 
 /// The held halt row's reading: `Ok(Some(json))` when one is held.
 async fn held_halt(engine: &Engine) -> Result<Option<Value>, String> {
+    // persist 62.0.3 restored `halt_in_force`: the latched halt unless a
+    // lone halt's fuse has run (counted on this node's monotonic fuse
+    // clock) or a counted `active` row ended it. A read; it changes nothing.
     let dir = engine.federation_directory();
-    match dir.get_active_halt(ACCORD_FAMILY_KEY_ID).await {
+    match ciris_persist::federation::edition2::halt::halt_in_force(
+        dir.as_ref(),
+        ACCORD_FAMILY_KEY_ID,
+        chrono::Utc::now(),
+    )
+    .await
+    {
         Ok(None) => Ok(None),
-        Ok(Some(h)) => {
-            let latch = h
-                .latch_json
-                .as_deref()
-                .map(|j| serde_json::from_str::<Value>(j).unwrap_or_else(|_| Value::String(j.to_owned())));
-            Ok(Some(json!({
-                "source": "held_row",
-                "family_key_id": h.family_key_id,
-                "invocation_id": h.active_halt_id,
-                "received_at": h.set_at.to_rfc3339(),
-                "latch": latch,
-            })))
-        }
-        Err(e) => Err(format!("get_active_halt({ACCORD_FAMILY_KEY_ID}): {e}")),
+        Ok(Some(h)) => Ok(Some(json!({
+            "source": "held_row",
+            "family_key_id": ACCORD_FAMILY_KEY_ID,
+            "invocation_id": h.halt_id,
+            "received_at": h.received_at.to_rfc3339(),
+            "confirmed": h.confirmed,
+            "fuse_remaining_ms": h.remaining_ms,
+            "latch": h.latch.as_ref().and_then(|l| serde_json::to_value(l).ok()),
+        }))),
+        Err(e) => Err(format!("halt_in_force({ACCORD_FAMILY_KEY_ID}): {e}")),
     }
 }
 

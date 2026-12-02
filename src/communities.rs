@@ -838,15 +838,14 @@ async fn list_messages(State(st): State<ChatState>, headers: HeaderMap, Path(id)
 }
 
 /// What a withdraw (or recant) does on THIS node's persist, for the
-/// client's confirm sheet (CC's confirm rule turns on it). Persist 62.0.2:
-/// a message keeps its body everywhere; a file's bytes are cut on the
-/// author's node. Persist 62.0.3 (the re-pin): a message's words and a
-/// file's bytes are removed at every holder but the signer, whose own copy
-/// is kept and served to nobody. Change both values at that adopt.
+/// client's confirm sheet (CC's confirm rule turns on it). Persist 62.0.3:
+/// a message's words and a file's bytes are removed at every holder but the
+/// signer, whose own copy is kept and served to nobody (62.0.2 kept a
+/// message's body everywhere: `body_kept` / `bytes_cut_at_author`).
 fn withdraw_effect() -> serde_json::Value {
     serde_json::json!({
-        "message": "body_kept",
-        "file": "bytes_cut_at_author",
+        "message": "words_removed_except_signer",
+        "file": "bytes_removed_except_signer",
     })
 }
 

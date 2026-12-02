@@ -1617,15 +1617,30 @@ impl RoomsHost {
         .map_err(|e| Refusal::new(403, "chat.not_the_author", e.to_string()))?;
         let row = self.sign_put(&w, &d, if recant { "content_recant" } else { "content_withdraw" }).await?.0;
         // A withdrawn or recanted file row's bytes are cut (persist's
-        // `ask::blobs::cut_if_withdrawn`; a non-file row is left alone).
-        if let Some(b) = self.engine.sqlite_backend() {
-            match ciris_persist::ask::blobs::cut_if_withdrawn(b.as_ref(), target).await {
+        // `ask::blobs::cut_if_withdrawn`; a non-file row is left alone). 62.0.3:
+        // the cut is read at THIS holder's copy (`node`), and the signer's own
+        // copy is kept (CC 2.4.1.1).
+        if let (Some(b), Some(node)) = (self.engine.sqlite_backend(), self.holder_key().await) {
+            match ciris_persist::ask::blobs::cut_if_withdrawn(b.as_ref(), target, &node).await {
                 Ok(true) => tracing::info!(row = %row_hex(target), "rooms: a retracted file's bytes are cut"),
                 Ok(false) => {}
                 Err(e) => tracing::warn!(row = %row_hex(target), error = %e, "rooms: cut_if_withdrawn failed"),
             }
         }
         Ok(row)
+    }
+
+    /// This holder's key, as persist reads a copy's holder (62.0.3
+    /// `cut_if_withdrawn`): the store's own derived key id. `None` when the
+    /// store has no signer (nothing is cut then).
+    async fn holder_key(&self) -> Option<String> {
+        match self.engine.local_derived_key_id().await {
+            Ok(k) => Some(k),
+            Err(e) => {
+                tracing::warn!(error = %e, "rooms: this holder's key id is unread; no withdrawn bytes are cut");
+                None
+            }
+        }
     }
 
     /// Install into the room-key store every `key_grant:epoch:v1` this
@@ -3861,7 +3876,7 @@ impl RoomsHost {
             .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?;
         let mut waits_on: Option<&'static str> = None;
         if held.is_none()
-            && (blobs::cut_if_withdrawn(backend.as_ref(), row)
+            && (blobs::cut_if_withdrawn(backend.as_ref(), row, &self.holder_key().await.unwrap_or_default())
                 .await
                 .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?
                 || author_withdrew(dir.as_ref(), row).await?)
