@@ -3005,7 +3005,30 @@ async fn open_engine_for_cli(cfg: &ServerConfig) -> Result<(Arc<Engine>, ServerC
 /// yet (forward-compatible: a pre-#381 record simply has no such envelope key).
 pub(crate) async fn canonical_bootstrap_addrs(engine: &Engine) -> Vec<std::net::SocketAddr> {
     match engine.canonical_bootstrap_hints().await {
-        Ok(hints) => ip_addrs_from_hints(&hints),
+        Ok(hints) => {
+            let (mut out, names) = split_hints(&hints);
+            // A hostname hint is looked up, bounded so a dead resolver never
+            // holds the boot.
+            for (key_id, host, port) in names {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    tokio::net::lookup_host((host.as_str(), port)),
+                )
+                .await
+                {
+                    Ok(Ok(addrs)) => {
+                        for a in addrs {
+                            if !out.contains(&a) {
+                                out.push(a);
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => tracing::warn!(canonical = %key_id, dest = %host, error = %e, "canonical tcp hint: hostname did not resolve — skipping"),
+                    Err(_) => tracing::warn!(canonical = %key_id, dest = %host, "canonical tcp hint: hostname lookup passed 3 s — skipping"),
+                }
+            }
+            out
+        }
         Err(e) => {
             tracing::warn!(error = %e, "canonical_bootstrap_hints failed — using config override only");
             Vec::new()
@@ -3021,25 +3044,58 @@ pub(crate) async fn canonical_bootstrap_addrs(engine: &Engine) -> Vec<std::net::
 pub(crate) fn ip_addrs_from_hints(
     hints: &[(String, crate::gone::verify::edition2::fedcode::Hint)],
 ) -> Vec<std::net::SocketAddr> {
+    split_hints(hints).0
+}
+
+/// The TCP hints split into IP literals (v4, or v6 with or without brackets)
+/// and hostnames `(key_id, host, port)` to look up.
+pub(crate) fn split_hints(
+    hints: &[(String, crate::gone::verify::edition2::fedcode::Hint)],
+) -> (Vec<std::net::SocketAddr>, Vec<(String, String, u16)>) {
     use crate::gone::verify::edition2::fedcode::Hint;
-    let mut out = Vec::new();
+    let mut ips = Vec::new();
+    let mut names = Vec::new();
     for (key_id, h) in hints {
         // 0.6: the bundle's hints are edition-2 `Hint`s; a TCP listener is the
         // v61 `ip` hint.
         let Hint::Tcp { host, port } = h else {
             continue;
         };
-        match format!("{host}:{port}").parse::<std::net::SocketAddr>() {
-            Ok(addr) => out.push(addr),
-            Err(e) => tracing::warn!(
-                canonical = %key_id,
-                dest = %host,
-                error = %e,
-                "canonical tcp hint is not an IP literal — skipping"
-            ),
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        match bare.parse::<std::net::IpAddr>() {
+            Ok(ip) => {
+                let a = std::net::SocketAddr::new(ip, *port);
+                if !ips.contains(&a) {
+                    ips.push(a);
+                }
+            }
+            Err(_) => names.push((key_id.clone(), host.clone(), *port)),
         }
     }
-    out
+    (ips, names)
+}
+
+#[cfg(test)]
+mod canonical_hint_tests {
+    use super::split_hints;
+    use crate::gone::verify::edition2::fedcode::Hint;
+
+    #[test]
+    fn v4_v6_and_hostname_hints() {
+        let k = "urn:canon".to_owned();
+        let hints = vec![
+            (k.clone(), Hint::Tcp { host: "203.0.113.7".into(), port: 4242 }),
+            (k.clone(), Hint::Tcp { host: "2001:db8::1".into(), port: 4242 }),
+            (k.clone(), Hint::Tcp { host: "[2001:db8::2]".into(), port: 4242 }),
+            (k.clone(), Hint::Tcp { host: "canonical-1.example".into(), port: 4242 }),
+        ];
+        let (ips, names) = split_hints(&hints);
+        assert_eq!(
+            ips.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            ["203.0.113.7:4242", "[2001:db8::1]:4242", "[2001:db8::2]:4242"]
+        );
+        assert_eq!(names, vec![(k, "canonical-1.example".to_owned(), 4242)]);
+    }
 }
 
 /// `ciris-server config set <key> <value>` (console-trusted, node-signed). Writes a
