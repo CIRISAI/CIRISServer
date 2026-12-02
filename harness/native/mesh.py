@@ -57,6 +57,10 @@ def port_pair_free(p: int) -> bool:
     for q in (p, p + 1):
         for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
             with socket.socket(socket.AF_INET, kind) as s:
+                # As a server binds: a port whose old connections sit in
+                # TIME_WAIT (a node just stopped) is free to listen on again.
+                if kind == socket.SOCK_STREAM:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:
                     s.bind(("127.0.0.1", q))
                 except OSError:

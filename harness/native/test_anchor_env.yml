@@ -5,7 +5,7 @@
 # `cargo run --example mint_test_anchor --features test-anchor` at the pinned persist; paste
 # all seven values. On 0.6 a test-anchor node armed with this env refuses to boot
 # (src/test_bless.rs: "0.6: test bless not ported"), so the 0.6 harness runs production
-# binaries (`--test-anchor` reports that refusal by name). Kept for the day the bless is ported.
+# binaries and nothing in it sets this env. Kept for the day the bless is ported.
 x-test-anchor-env:
   CIRIS_TESTING_MODE: "true"
   # Harness-only announce cadence (test-anchor-fenced in compose.rs): rooting

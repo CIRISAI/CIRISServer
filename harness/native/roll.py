@@ -90,7 +90,7 @@ def roll(mesh: Mesh, args: Any, t: Dict[str, Any]) -> Dict[str, Any]:
             steps(f"roll:{name}", proves="the node restarts on NEW on the same home, the same identity",
                   canonical=n.canonical, exit_code=code, down_and_up_secs=round(time.monotonic() - t0, 1),
                   health_secs=secs, same_identity=same, before=before, after=after,
-                  mesh=[f"{x.name}:{'NEW' if x.binary == new else 'OLD'}" for x in mesh.nodes.values()])
+                  mesh=[f"{x.name}:{'NEW' if x.name in rolled else 'OLD'}" for x in mesh.nodes.values()])
             if not same:
                 steps.fail(f"roll:identity_NOT:{name}", "the node came back on a different identity", [n],
                            r"identity|key|seed|keyring")
