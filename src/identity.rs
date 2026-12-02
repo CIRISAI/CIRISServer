@@ -2073,7 +2073,7 @@ pub fn router(engine: Arc<Engine>, keystore_alias: String, seed_dir: PathBuf) ->
     Router::new()
         .route(
             "/v1/self/identity",
-            axum::routing::post(self_identity_handler),
+            axum::routing::post(self_identity_handler).get(self_identity_probe),
         )
         // Read-only probe; no state needed (it answers about a path, not about
         // this node's identity).
@@ -2082,6 +2082,18 @@ pub fn router(engine: Arc<Engine>, keystore_alias: String, seed_dir: PathBuf) ->
             axum::routing::post(inspect_handler),
         )
         .with_state(state)
+}
+
+/// `GET /v1/self/identity` — which node answers here: the public `node` block
+/// every health route serves (`node_identity::wire_json`) and its `key_id` at
+/// the top. 0.6 rev 20: the agent's fold probes `GET /v1/self/identity` and
+/// `GET /v1/health` and requires its node's key id in the answer before it
+/// reuses a node already listening (CIRISAgent `node_fold.py`); this answered
+/// 405 before. Unauthenticated, like `/v1/health`: it says no more than that.
+async fn self_identity_probe() -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let node = crate::node_identity::wire_json();
+    axum::Json(serde_json::json!({ "key_id": node["key_id"].clone(), "node": node })).into_response()
 }
 
 // ─── Inspect a folder BEFORE importing from it (CIRISServer#404) ────────────
