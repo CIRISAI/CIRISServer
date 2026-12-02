@@ -463,6 +463,9 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
         Err(r) => return r,
     };
     let other = req.key_id.trim();
+    if other == owner.key_id {
+        return refuse(StatusCode::BAD_REQUEST, "chat.with_self", "a chat needs another person's key".to_owned());
+    }
     // The other person already asked: opening the chat accepts their
     // invitation (0.5's joiner side), so two people who both press "open
     // chat" share one room, whoever pressed first.

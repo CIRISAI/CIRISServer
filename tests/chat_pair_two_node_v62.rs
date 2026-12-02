@@ -51,6 +51,11 @@ async fn one_pair_room_per_person() {
     .await;
     assert!(linked.is_some(), "step 0: no attributed link between A and B within 120 s");
 
+    // 0. A chat with oneself is refused, dry or not.
+    for dry in [true, false] {
+        let (st, me) = a.post("/v1/chat", json!({"key_id": a.person, "dry_run": dry})).await;
+        assert_eq!(st.as_u16(), 400, "step 0 self: {me}");
+    }
     // 0. A dry run writes nothing and says it would found.
     let (st, dry) = a.post("/v1/chat", json!({"key_id": b.person, "dry_run": true})).await;
     assert_eq!(st.as_u16(), 200, "step 0: {dry}");

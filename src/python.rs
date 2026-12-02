@@ -840,7 +840,9 @@ fn resolve_bearer(py: Python<'_>, token: String) -> PyResult<Py<PyDict>> {
             "{BEARER_NOT_A_SESSION}: the bearer is not a node-issued session (sess:) or delegated grant (dgrant:)"
         )));
     }
-    let engine = engine()?;
+    let engine = engine().map_err(|e| {
+        PyRuntimeError::new_err(format!("resolve_bearer: {e}; the token was NOT judged, do not treat this as a rejection"))
+    })?;
     let (caller, owner, node_owner) = block(py, async move {
         let caller = crate::auth::session::resolve_bearer(&engine, &token)
             .await
