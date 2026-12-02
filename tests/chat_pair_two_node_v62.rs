@@ -51,6 +51,12 @@ async fn one_pair_room_per_person() {
     .await;
     assert!(linked.is_some(), "step 0: no attributed link between A and B within 120 s");
 
+    // 0. A dry run writes nothing and says it would found.
+    let (st, dry) = a.post("/v1/chat", json!({"key_id": b.person, "dry_run": true})).await;
+    assert_eq!(st.as_u16(), 200, "step 0: {dry}");
+    assert_eq!(dry["state"], json!("would_found"), "step 0: {dry}");
+    assert!(dry["community_id"].is_null(), "step 0: {dry}");
+
     // 1. A opens a chat with B, no introduction.
     let (st, first) = a.post("/v1/chat", json!({"key_id": b.person})).await;
     assert_eq!(st.as_u16(), 200, "step 1: {first}");
@@ -95,6 +101,10 @@ async fn one_pair_room_per_person() {
 
     // 4. B presses "open chat" on A: that accepts A's invitation (no second
     // room); once seated, a third open by A sends nothing.
+    let (st, dry) = b.post("/v1/chat", json!({"key_id": a.person, "dry_run": true})).await;
+    assert_eq!(st.as_u16(), 200, "step 4 dry: {dry}");
+    assert_eq!(dry["state"], json!("would_accept"), "step 4 dry: {dry}");
+    assert_eq!(dry["community_id"], json!(room), "step 4 dry: {dry}");
     let (st, acc) = b.post("/v1/chat", json!({"key_id": a.person})).await;
     assert_eq!(st.as_u16(), 200, "step 4 B opens: {acc}");
     assert_eq!(acc["state"], json!("accepted"), "step 4: B's open must accept A's invitation: {acc}");
@@ -106,6 +116,8 @@ async fn one_pair_room_per_person() {
     })
     .await;
     assert!(seated.is_some(), "step 4: A never seated B");
+    let (_, dry) = a.post("/v1/chat", json!({"key_id": b.person, "dry_run": true})).await;
+    assert_eq!(dry["state"], json!("already_member"), "step 4 dry: {dry}");
     let (st, third) = a.post("/v1/chat", json!({"key_id": b.person})).await;
     assert_eq!(st.as_u16(), 200, "step 4: {third}");
     assert_eq!(third["community_id"], json!(room), "step 4: {third}");

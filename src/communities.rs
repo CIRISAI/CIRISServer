@@ -441,6 +441,10 @@ struct StartChatRequest {
     /// As [`InviteRequest::introduction`].
     #[serde(default)]
     introduction: Vec<String>,
+    /// Answer what this open WOULD do, writing nothing (the client's
+    /// confirm sheet: the preview is the execution's own decision).
+    #[serde(default)]
+    dry_run: bool,
 }
 
 /// `POST /v1/chat`: a two-person private room, founded here, the other
@@ -472,6 +476,26 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
         .unwrap_or_default()
         .into_iter()
         .find(|i| i.pair_with.as_deref() == Some(other));
+    if req.dry_run {
+        let held = st.rooms.pair_room(&owner.key_id, other).await.ok().flatten();
+        let seated = held.as_ref().is_some_and(|r| r.roster.len() >= 2);
+        let (state, community) = match (&asked, &held) {
+            (Some(inv), _) => ("would_accept", Some(inv.room.clone())),
+            (None, Some(r)) if seated => ("already_member", Some(r.group.clone())),
+            (None, Some(r)) => ("would_invite", Some(r.group.clone())),
+            (None, None) => ("would_found", None),
+        };
+        return Json(serde_json::json!({
+            "dry_run": true,
+            "state": state,
+            "would_found": held.is_none() && asked.is_none(),
+            "would_invite": asked.is_none() && !seated,
+            "would_accept": asked.is_some(),
+            "already_member": asked.is_none() && seated,
+            "community_id": community,
+        }))
+        .into_response();
+    }
     if let Some(inv) = asked {
         return match st.rooms.answer(&pen, &inv.room, true).await {
             Ok(reply) => {
