@@ -284,3 +284,12 @@ Every node came back on the same identity with its session kept.
 `fixture_actor` or `revocation`, and no file under `tests/` refers to them. The 56 targets that
 do not compile were already broken on the base branch (§7.6). Every remaining support helper has
 at least one includer.
+
+## 9. The field baseline the harness can't reach yet
+
+On 2026-12-02 two real installs on 0.5.255 (edge 45.3.1), each behind its own home NAT, held a
+13.5-minute video call over a punched direct link. The call survived the link dropping back to
+relay. FSD/FIELD_BASELINE_2026_12_02_NAT_VIDEO_CALL.md has the timeline. The `call` scenario
+proves the call wire on loopback only; no topology here has a NAT between the people. Until one
+does, the roll must re-prove that call in the field: a punched direct link, and fallback to relay
+mid-call.
