@@ -350,6 +350,33 @@ pub struct JoinBody {
     pub alert: Option<String>,
 }
 
+/// The calls of the node this process serves, and the runtime they run on
+/// (0.6 rev 20: `node_lifecycle::enter_background` leaves them).
+type LiveCalls = Option<(Weak<Calls>, Option<tokio::runtime::Handle>)>;
+static LIVE_CALLS: std::sync::RwLock<LiveCalls> = std::sync::RwLock::new(None);
+
+/// Leave this node's live calls as `backgrounded`, waiting at most `deadline`.
+/// Blocking: the host's lifecycle callback is not async. The work runs on the
+/// calls' own runtime; the caller waits on a channel, never with `block_on`.
+/// `0` when no call is live, no runtime is known, or the deadline passed.
+#[must_use]
+pub fn leave_all_backgrounded_blocking(deadline: std::time::Duration) -> usize {
+    let live = LIVE_CALLS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let Some((weak, Some(rt))) = live else { return 0 };
+    let Some(calls) = weak.upgrade() else { return 0 };
+    if lock(&calls.joined).is_empty() {
+        return 0;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    rt.spawn(async move {
+        let _ = tx.send(calls.leave_all_backgrounded().await);
+    });
+    rx.recv_timeout(deadline).unwrap_or(0)
+}
+
 // ─── The node's calls ────────────────────────────────────────────────────────
 
 /// This node's calls: the joined call (edge holds one per node), ringing,
@@ -382,6 +409,10 @@ impl Calls {
             ring: RingState::default(),
             pump: AtomicBool::new(false),
         });
+        // 0.6 rev 20: the host's `enter_background` leaves these calls
+        // (`leave_all_backgrounded_blocking`). The latest node's calls win.
+        *LIVE_CALLS.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((Arc::downgrade(&c), tokio::runtime::Handle::try_current().ok()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<([u8; 32], Vec<u8>)>();
         c.rooms.set_ring_sink(tx);
         let weak = Arc::downgrade(&c);
@@ -1041,6 +1072,32 @@ impl Calls {
             "stream_id": j.own_stream().map(|s| hex::encode(s.0)),
             "summary": serde_json::Value::Null,
         }))
+    }
+
+    /// Leave every call this node is in as `backgrounded` (edge 47's
+    /// `CallWire::leave_call(true)`: the others read `left: backgrounded`,
+    /// not a stall; CSD-134). The host's `enter_background` calls it.
+    pub async fn leave_all_backgrounded(&self) -> usize {
+        let rooms: Vec<String> = lock(&self.joined).keys().cloned().collect();
+        let mut n = 0;
+        for room in rooms {
+            let Some(j) = self.forget(&room) else { continue };
+            if let Some(w) = self.wire().await {
+                if let Err(e) = w.leave_call(true) {
+                    tracing::info!(room, error = %e, "call: leave_call(backgrounded)");
+                }
+            }
+            {
+                let mut e = lock(&j.ended);
+                if e.is_none() {
+                    *e = Some(("backgrounded", "call.end.backgrounded"));
+                }
+            }
+            j.events.close();
+            tracing::info!(room, "call: left (backgrounded)");
+            n += 1;
+        }
+        n
     }
 
     /// Leave every call this node is in.
