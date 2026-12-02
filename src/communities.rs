@@ -459,6 +459,42 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
         Err(r) => return r,
     };
     let other = req.key_id.trim();
+    // The other person already asked: opening the chat accepts their
+    // invitation (0.5's joiner side), so two people who both press "open
+    // chat" share one room, whoever pressed first.
+    if let Err(e) = st.rooms.read_mail(&pen).await {
+        tracing::info!(error = %e, "chat: mail not read");
+    }
+    let asked = st
+        .rooms
+        .invitations()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .find(|i| i.pair_with.as_deref() == Some(other));
+    if let Some(inv) = asked {
+        return match st.rooms.answer(&pen, &inv.room, true).await {
+            Ok(reply) => {
+                if let Err(e) = st.rooms.remember_pair(&owner.key_id, other, &inv.room).await {
+                    tracing::warn!(refusal = %e, "chat: the accepted pair room is not remembered");
+                }
+                Json(serde_json::json!({
+                    "state": "accepted",
+                    "community_id": inv.room,
+                    "community_name": inv.name,
+                    "cohort_scope": "community",
+                    "freshly_created": false,
+                    "already_member": false,
+                    "reply_id": reply,
+                    "invitation_id": serde_json::Value::Null,
+                    "invitation_refused": serde_json::Value::Null,
+                    "awaiting": "the group's widening",
+                }))
+                .into_response()
+            }
+            Err(r) => answer(r),
+        };
+    }
     // One room per pair: a second open (a retry, or one with the
     // introduction) re-invites into the room already opened.
     let held = st.rooms.pair_room(&owner.key_id, other).await.ok().flatten();

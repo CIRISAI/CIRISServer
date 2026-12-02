@@ -3,7 +3,8 @@
 //! A opens a chat with B without B's introduction: the room is held and the
 //! answer names why the invitation did not leave (or it left). A opens again
 //! with the introduction: the SAME room, re-invited. B's inbox shows a pair
-//! room naming A. B accepts; a third open answers already_member, no send.
+//! room naming A. B opens a chat with A: that accepts A's invitation (the
+//! same room); a third open by A answers already_member, no send.
 //!
 //! `timeout 1500 cargo test --test chat_pair_two_node_v62 -- --nocapture`
 
@@ -92,9 +93,12 @@ async fn one_pair_room_per_person() {
     assert_eq!(got["chat_with"], json!(a.person), "step 3: {got}");
     println!("step 3: B holds a pair invitation from A");
 
-    // 4. B accepts; once seated, a third open sends nothing.
-    let (st, acc) = b.post(&format!("/v1/self/invites/{room}/accept"), json!({})).await;
-    assert_eq!(st.as_u16(), 200, "step 4 accept: {acc}");
+    // 4. B presses "open chat" on A: that accepts A's invitation (no second
+    // room); once seated, a third open by A sends nothing.
+    let (st, acc) = b.post("/v1/chat", json!({"key_id": a.person})).await;
+    assert_eq!(st.as_u16(), 200, "step 4 B opens: {acc}");
+    assert_eq!(acc["state"], json!("accepted"), "step 4: B's open must accept A's invitation: {acc}");
+    assert_eq!(acc["community_id"], json!(room), "step 4: {acc}");
     let seated = rooms_support::until(90, || async {
         let _ = b.get("/v1/self/invites").await;
         let (_, v) = a.get(&format!("/v1/communities/{room}")).await;
