@@ -321,11 +321,16 @@ pub fn router(engine: Arc<Engine>) -> Router {
 /// The accord router with an explicit [`AccordHalt`] (the prod entry — disk latch
 /// under `home`, replication to `peers`, process-exit on a verified halt).
 pub fn router_with_halt(engine: Arc<Engine>, halt: AccordHalt) -> Router {
-    // 0.6: the accord invocation surface (`InvocationDedup`, the v39
-    // invocation shape) is gone; the invocation, message and release routes
-    // are not mounted until the accord port. The halt READ is (#924): the
-    // held edition-2 halt row and the disk latch, in 0.5's shape.
-    tracing::info!("0.6: accord halt-status mounted; the halt receive routes are not ported");
+    // 0.6 (persist 62.0.3): the halt READ (#924: the halt in force and the
+    // disk latch, in 0.5's shape) and the accord row door (POST
+    // /v1/accord/rows: invocations and lifecycle rows, routed by persist's
+    // `halt::put_accord_row`). Rows from peers reach the same doors through
+    // persist's replicated door. The live node (a home) also checkpoints the
+    // fuse. 0.5's message and release routes stay unported.
+    if halt.home.is_some() {
+        crate::accord_halt_status::spawn_fuse_checkpoint(Arc::clone(&engine), std::time::Duration::from_secs(60));
+    }
+    tracing::info!("0.6: accord halt-status and the accord row door mounted");
     crate::accord_halt_status::router(engine, halt.home)
 }
 

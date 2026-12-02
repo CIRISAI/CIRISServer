@@ -51,7 +51,95 @@ struct HaltStatusState {
 pub fn router(engine: Arc<Engine>, home: Option<PathBuf>) -> Router {
     Router::new()
         .route("/v1/accord/halt-status", axum::routing::get(halt_status))
+        .route("/v1/accord/rows", axum::routing::post(put_accord_row))
         .with_state(HaltStatusState { engine, home })
+}
+
+/// **`POST /v1/accord/rows {statement_hex}`** (persist 62.0.3): a holder's
+/// app hands this node one signed accord row: a halt invocation
+/// (`accord:invoke:*`) or a lifecycle row (`accord:lifecycle:*`, confirm or
+/// resume). Persist's `halt::put_accord_row` routes it by family and Verify's
+/// reader judges it inside the door; a constitutional halt latches on ONE
+/// holder's statement. The row is then held like any other, so the mesh
+/// carries it on (peers' replicated doors route it the same way). Open, as
+/// 0.5's invocation door was: the authority is the holder's signature, never
+/// the caller.
+///
+/// 200 `{family, new, latched, held}` (invocation) or `{family, outcome,
+/// row_id, new}` (lifecycle); 409 `accord.waiting` while the bundle or a key
+/// it needs is not held (retry); 422 `accord.row_refused` with persist's
+/// token otherwise.
+async fn put_accord_row(State(st): State<HaltStatusState>, Json(body): Json<Value>) -> Response {
+    use ciris_persist::federation::edition2::halt::{self as h, AccordRowOutcome, LifecycleOutcome};
+    let Some(bytes) = body
+        .get("statement_hex")
+        .and_then(Value::as_str)
+        .and_then(|x| hex::decode(x.trim()).ok())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "accord.bad_request", "detail": "statement_hex: the signed accord row, hex"})),
+        )
+            .into_response();
+    };
+    let dir = st.engine.federation_directory();
+    match h::put_accord_row(dir.as_ref(), &bytes).await {
+        Ok(AccordRowOutcome::Invocation(o)) => {
+            if o.latched {
+                tracing::warn!(target: "ciris_field", "accord: a constitutional halt latched here (POST /v1/accord/rows)");
+            }
+            Json(json!({"family": "invocation", "new": o.new, "latched": o.latched, "held": o.held})).into_response()
+        }
+        Ok(AccordRowOutcome::Lifecycle(o)) => {
+            let (outcome, new) = match &o {
+                LifecycleOutcome::Pending { new, .. } => ("pending", *new),
+                LifecycleOutcome::Applied { new, .. } => ("applied", *new),
+                LifecycleOutcome::Unchanged { new, .. } => ("unchanged", *new),
+            };
+            Json(json!({
+                "family": "lifecycle",
+                "outcome": outcome,
+                "kind": match &o { LifecycleOutcome::Applied { kind, .. } => json!(format!("{kind:?}")), _ => Value::Null },
+                "row_id": hex::encode(o.row_id()),
+                "new": new,
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            let detail = e.to_string();
+            let waiting = detail.contains("federation_attester_key_unknown");
+            (
+                if waiting { StatusCode::CONFLICT } else { StatusCode::UNPROCESSABLE_ENTITY },
+                Json(json!({
+                    "error": if waiting { "accord.waiting" } else { "accord.row_refused" },
+                    "detail": detail,
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The accord fuse's periodic checkpoint (persist 62.0.3
+/// `halt::checkpoint_fuse`): every `every`, advance a halt in force's latch to
+/// this node's fuse reading and store it, and clear one whose fuse has run.
+/// Without it the fuse is still counted at every door within one process;
+/// the tick makes the stored latch, and so a restart, run long by at most one
+/// period.
+pub fn spawn_fuse_checkpoint(engine: Arc<Engine>, every: std::time::Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(every);
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            t.tick().await;
+            let dir = engine.federation_directory();
+            match ciris_persist::federation::edition2::halt::checkpoint_fuse(dir.as_ref(), ACCORD_FAMILY_KEY_ID).await {
+                Ok(Some(h)) => tracing::info!(halt = %h.halt_id, confirmed = h.confirmed, remaining_ms = ?h.remaining_ms, "accord: fuse checkpointed"),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(error = %e, "accord: fuse checkpoint failed"),
+            }
+        }
+    })
 }
 
 /// The held halt row's reading: `Ok(Some(json))` when one is held.
