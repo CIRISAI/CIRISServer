@@ -219,7 +219,7 @@ async fn resolve_owner_primary(
         return Err(crate::auth::refusal::refuse_detail(
             StatusCode::FORBIDDEN,
             "self.portable_occurrence.not_the_owner",
-            "This device's signer is not the owner this node is bound to, so it can't bind a portable key.",
+            "This device's key isn't the owner this node belongs to, so it can't add a portable key.",
             format!(
                 "bound owner {identity_key_id}; local signer {} is neither that identity nor an \
                  active occurrence of it",
@@ -330,14 +330,14 @@ async fn portable_handler(
             return crate::auth::refusal::refuse_detail(
                 StatusCode::NOT_IMPLEMENTED,
                 "self.portable_occurrence_awaits_persist",
-                "Binding a portable key to your identity awaits persist (hardware-class admission).",
+                "Adding a portable key to your identity isn't available yet.",
                 msg,
             );
         }
         return crate::auth::refusal::refuse_detail(
             StatusCode::INTERNAL_SERVER_ERROR,
             "self.portable_occurrence_failed",
-            "This node could not bind that portable key to your identity.",
+            "This node couldn't add that portable key to your identity.",
             msg,
         );
     }

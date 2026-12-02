@@ -4224,10 +4224,7 @@ fn shaped_link_allows(mesh: Option<&crate::mesh_runtime::MeshRuntime>, size: u64
         return Err(Refusal::new(
             409,
             SHAPED_BLOB_FRAME_REFUSED,
-            format!(
-                "This node runs shaped only: shaped links carry rows, not file bytes, and a small file \
-                 inside a row is not built yet ({size} bytes)."
-            ),
+            format!("At this node's privacy level, files aren't carried yet ({size} bytes)."),
         ));
     }
     Ok(())

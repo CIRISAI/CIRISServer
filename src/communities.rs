@@ -982,7 +982,7 @@ async fn self_rooms(st: &ChatState, owner: &Owner) -> Result<Vec<RoomView>, Resp
     // A drive is one person's view of their own reach: not a delegate's
     // (`drive_auth`'s rule 2).
     if owner.caller.actor.is_some() {
-        return Err(refuse(StatusCode::FORBIDDEN, "drive.delegated_session", "a delegated session does not read the drive or notes"));
+        return Err(refuse(StatusCode::FORBIDDEN, "drive.delegated_session", "A delegated sign-in can't open the drive or notes."));
     }
     let all = st.rooms.rooms_of(&owner.key_id).await.map_err(answer)?;
     Ok(all
@@ -1093,7 +1093,7 @@ async fn write_note(State(st): State<ChatState>, headers: HeaderMap, body: axum:
                 return refuse(
                     StatusCode::CONFLICT,
                     "notes.no_self_room",
-                    "notes live in a room of your own; found a private room with no one else in it first",
+                    "Notes live in a room of your own. Create a private room with no one else in it first.",
                 )
             }
         },
@@ -1128,7 +1128,7 @@ async fn update_note(
         Err(r) => return r,
     };
     if !m.mine {
-        return refuse(StatusCode::FORBIDDEN, "notes.not_yours", "only the author edits a note");
+        return refuse(StatusCode::FORBIDDEN, "notes.not_yours", "Only the person who wrote a note can edit it.");
     }
     match st.rooms.edit(&room, &pen, &m.id, &rooms::text_inner(&req.body)).await {
         Ok(row) => Json(serde_json::json!({"attestation_id": rooms::hex_of(&row), "community_id": room.group})).into_response(),
@@ -1148,7 +1148,7 @@ async fn withdraw_row(State(st): State<ChatState>, headers: HeaderMap, Path(id):
         Err(r) => return r,
     };
     if !m.mine {
-        return refuse(StatusCode::FORBIDDEN, "files.not_yours", "only the author withdraws a row");
+        return refuse(StatusCode::FORBIDDEN, "files.not_yours", "Only the person who shared a file can withdraw it.");
     }
     match st.rooms.retract(&room, &pen, &m.id, false).await {
         Ok(row) => Json(serde_json::json!({"withdrawn": rooms::hex_of(&m.id), "status_attestation_id": rooms::hex_of(&row)})).into_response(),
@@ -1221,7 +1221,7 @@ async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Pa
             return refuse(
                 StatusCode::CONFLICT,
                 "files.custody_of_a_stream",
-                "a chunked file has no single blob digest; its custody is per chunk",
+                "A large file is kept in parts, so there's no single list of who keeps it.",
             )
         }
     };
@@ -1233,11 +1233,11 @@ async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Pa
             return crate::auth::refusal::refuse_detail(
                 StatusCode::NOT_IMPLEMENTED,
                 "files.custody_awaits_persist",
-                "This node can't read who keeps copies of a file yet: persist 62 does not serve that read here.",
+                "This node can't show who keeps copies of a file yet.",
                 e,
             )
         }
-        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "files.custody_read_failed", "This node could not read who keeps copies of this file.", e),
+        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "files.custody_read_failed", "This node couldn't read who keeps copies of this file.", e),
     };
     let mut acks: std::collections::BTreeMap<String, Vec<ca::CustodyAck>> = Default::default();
     for row in &rows {
@@ -1268,7 +1268,7 @@ async fn file_revision_not_in_62() -> Response {
     refuse(
         StatusCode::NOT_IMPLEMENTED,
         "files.revision_awaits_persist",
-        "renaming, moving or replacing a file row awaits a file-row revision form in persist",
+        "Renaming, moving or replacing a file isn't available yet.",
     )
 }
 

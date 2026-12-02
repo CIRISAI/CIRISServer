@@ -290,12 +290,11 @@ async fn propose(State(st): State<DutyState>, body: axum::body::Bytes) -> Respon
     duties.sort();
     duties.dedup();
     if duties.is_empty() {
-        return err(
+        return crate::auth::refusal::refuse_detail(
             StatusCode::BAD_REQUEST,
             "accord.duty.no_duty",
-            format!(
-                "a conferral needs at least one duty. The §11.10 walk recognizes {CONFERRABLE_DUTIES:?}."
-            ),
+            "A conferral needs at least one duty.",
+            format!("the §11.10 walk recognizes {CONFERRABLE_DUTIES:?}"),
         );
     }
     if let Some(bad) = duties
@@ -385,9 +384,10 @@ async fn propose(State(st): State<DutyState>, body: axum::body::Bytes) -> Respon
     // hardware answers as a different identity, the row's `attesting_key_id` and
     // its scrub would name two different holders — refuse rather than mint it.
     if scrub_key_id != req.holder.key_id.trim() {
-        return err(
+        return crate::auth::refusal::refuse_detail(
             StatusCode::CONFLICT,
             "accord.duty.holder_identity_mismatch",
+            "The key that opened the custody isn't the holder this conferral names.",
             format!(
                 "the conferral was stamped for holder {} but the custody opened as \
                  {scrub_key_id}. The attester is inside the signed bytes (CIRISPersist#643), so \
@@ -399,9 +399,10 @@ async fn propose(State(st): State<DutyState>, body: axum::body::Bytes) -> Respon
     let partial = match stamped.assemble_from_b64(&ed, &pqc) {
         Ok(v) => v,
         Err(e) => {
-            return err(
+            return crate::auth::refusal::refuse_detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "accord.duty.assemble",
+                "This node couldn't assemble the conferral.",
                 format!("assemble conferral: {e}"),
             )
         }

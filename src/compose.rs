@@ -1369,6 +1369,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // unauthenticated like the other directory read surfaces;
                     // excludes the node's own self key.
                     .merge(crate::federation_peers::router(Arc::clone(&engine)))
+                    // GET /v1/federation/identity + /v1/federation/metrics (0.6 rev 22):
+                    // the client's identity card and network panels, 0.5's shape.
+                    .merge(crate::federation_surface::router(Arc::clone(&engine)))
                     // CONTACTS + USER CHAT: GET/POST /v1/contacts, POST /v1/chat,
                     // GET/POST /v1/chat/{community_id}/messages. Owner-gated on
                     // every arm. It shares the peers projection above (a contact

@@ -1895,7 +1895,7 @@ async fn self_identity_handler(
         return crate::auth::refusal::refuse_detail(
             StatusCode::CONFLICT,
             "self_identity.alias_held",
-            "This home already holds a key under that name; choose another label.",
+            "This home already has a key with that name. Choose another label.",
             alias,
         );
     }

@@ -555,13 +555,13 @@ async fn person_nodes(State(st): State<PeersState>, Path(fed_id): Path<String>) 
         Err(e) if format!("{e}").contains("has no DirectoryOp") => crate::auth::refusal::refuse_detail(
             StatusCode::NOT_IMPLEMENTED,
             "federation.people_nodes_not_in_62",
-            "This node can't list a person's announced nodes yet: persist 62 has no owner-to-nodes read.",
+            "This node can't list a person's devices yet.",
             e,
         ),
         Err(e) => crate::auth::refusal::refuse_detail(
             StatusCode::SERVICE_UNAVAILABLE,
             "federation.people_nodes_unavailable",
-            "This node could not read that person's announced nodes.",
+            "This node couldn't read that person's devices.",
             e,
         ),
     }

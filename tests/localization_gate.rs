@@ -889,6 +889,14 @@ fn server_emitted_message_id_coverage_does_not_regress() {
     /// `memory.{graph_unreadable,no_graph_backend,node_not_found,query_malformed,
     /// unknown_scope,visualize_not_on_node,write_not_on_node}`. Every new id and
     /// its English: FSD/SERVER_0_6_REV21_ADAPTER_MEMORY.md §5.
+    ///
+    /// 0.6 rev 22 holds at 123, measured by this scraper (the Python guard's
+    /// coverage line reads 119 of 317; it does not count the computed-text
+    /// ids this one does). Rev 22 adds no id: it adopts the client's 45
+    /// rewordings as the English beside their ids and gives
+    /// `accord.duty.{assemble,holder_identity_mismatch,no_duty}` and
+    /// `trust_root.withdraw_failed` fixed English
+    /// (FSD/SERVER_0_6_REV22_FEDERATION_SURFACE.md §4).
     const MAX_UNCOVERED: usize = 123;
 
     let en = load_en();

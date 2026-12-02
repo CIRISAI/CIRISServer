@@ -143,7 +143,7 @@ async fn self_login(State(st): State<SelfLoginState>, headers: HeaderMap, body: 
     refuse(
         StatusCode::NOT_IMPLEMENTED,
         "auth.self_login_awaits_persist",
-        "persist 62 has no self_at_login ceremony",
+        "Signing in this way isn't available on this node yet.",
     )
 }
 

@@ -219,6 +219,9 @@ pub mod federation_nodecode;
 /// `LocalPeerState` wire contract so the desktop/mobile Network card works in
 /// server mode.
 pub mod federation_peers;
+/// 0.6 rev 22: `GET /v1/federation/identity` + `GET /v1/federation/metrics`,
+/// 0.5's shape over 0.6's node key and edge 47's counters.
+pub mod federation_surface;
 /// **Config-as-CEG** (Server 0.5 Phase 1) — a signed, owner-gated GraphConfig
 /// service over the CEG, mirroring CIRISAgent's `GraphConfigService` but
 /// hybrid-signed + owner-gated. Config entries are self-attested `config:{key}:v1`

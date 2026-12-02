@@ -53,7 +53,7 @@ pub fn awaits_persist() -> axum::response::Response {
     crate::auth::refusal::refuse(
         axum::http::StatusCode::NOT_IMPLEMENTED,
         "auth.signed_request_awaits_persist",
-        "This node can't verify a signed request yet: persist 62 does not verify a signature against a directory key.",
+        "This node can't check signed requests yet.",
     )
 }
 

@@ -1162,7 +1162,7 @@ async fn remove_contact(
         return refuse(
             StatusCode::NOT_FOUND,
             "contacts.no_contact_record",
-            "They are not a contact here: this node holds no contact record for them.",
+            "They aren't one of your contacts on this node.",
         );
     }
     let mut removed = Vec::with_capacity(nodes.len());

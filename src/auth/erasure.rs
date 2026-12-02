@@ -122,7 +122,7 @@ async fn erasure(State(st): State<ErasureState>, headers: HeaderMap, body: Bytes
             return crate::auth::refusal::refuse_detail(
                 StatusCode::NOT_IMPLEMENTED,
                 "node_key.split_engine_awaits_persist",
-                "This node's own signing engine on a split home awaits persist (Engine::from_shared_with_local).",
+                "This node can't sign for itself on a split home yet.",
                 e,
             )
         }

@@ -35,7 +35,7 @@ pub async fn layer(req: Request, next: Next) -> Response {
             crate::auth::refusal::refuse_detail(
                 StatusCode::NOT_IMPLEMENTED,
                 "server.not_in_0_6",
-                "This route is not in 0.6 yet.",
+                "This isn't available in this version yet.",
                 format!("{method} {path}: {what}"),
             )
         }

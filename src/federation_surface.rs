@@ -1,0 +1,211 @@
+//! `GET /v1/federation/identity` and `GET /v1/federation/metrics` on 0.6
+//! (rev 22). The KMP client reads both from the LOCAL node (:4243); 0.5 served
+//! them from its `federation_surface` module over the legacy `Edge`, and 0.6
+//! deleted that module with the legacy edge. They come back here with 0.5's
+//! response shape (the `{data: …}` envelope and the same field names) over
+//! 0.6's state: the node key, the edge 47 mesh and its counters.
+//!
+//! Every 0.5 field is kept. A field 0.6 has no source for is served as its
+//! empty value and named in `unsourced` (and in
+//! FSD/SERVER_0_6_REV22_FEDERATION_SURFACE.md), so a reader can tell "not
+//! measured on 0.6" from a measured zero.
+//!
+//! The client decodes with `ignoreUnknownKeys` and without
+//! `coerceInputValues`: a `null` in a non-nullable field fails the whole read.
+//! So the families stay JSON objects and `inline_text_subscriber_count` stays
+//! a number; only `durable_queue_depth`, which the client reads as nullable,
+//! is `null`.
+//!
+//! `/v1/federation` is a node prefix: no brain proxies it
+//! (`crate::brain_fold::BRAIN_PREFIXES`).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use ciris_persist::prelude::Engine;
+use serde_json::{json, Map, Value};
+
+use crate::mesh_runtime::MeshRuntime;
+
+/// 0.5's capability literals, each with the route that serves it. A
+/// capability is advertised only when this build mounts its route
+/// ([`crate::brain_fold::NODE_ROUTES`], generated from `src/`). `inline_text`
+/// was the legacy edge's InlineText message type and has no route on 0.6.
+const CAPABILITY_ROUTES: &[(&str, Option<&str>)] = &[
+    ("sas", Some("/v1/federation/peers/{key_id}/sas")),
+    ("fetch_content", Some("/v1/federation/content/{content_id}")),
+    ("metrics", Some("/v1/federation/metrics")),
+    ("subscribe_events", Some("/v1/federation/events/{channel}")),
+    ("inline_text", None),
+];
+
+/// The capabilities this node serves, in 0.5's order.
+#[must_use]
+pub fn capabilities() -> Vec<&'static str> {
+    CAPABILITY_ROUTES
+        .iter()
+        .filter(|(_, r)| r.is_some_and(|r| crate::brain_fold::NODE_ROUTES.contains(&r)))
+        .map(|(c, _)| *c)
+        .collect()
+}
+
+/// The peer counts were read from the running mesh and the baked canonical records.
+pub const COUNTS_MEASURED: &str = "measured";
+/// No mesh runs on this node: no peer is attributed, and that zero is not a reading.
+pub const COUNTS_MESH_NOT_RUNNING: &str = "mesh_not_running";
+/// The canonical records could not be read: `peer_count_canonical` is not a reading.
+pub const COUNTS_STORE_UNAVAILABLE: &str = "store_unavailable";
+
+/// 0.5 metric families, each with the edge 47 tokens folded into it (keyed by
+/// token, summed over scopes by `metrics_totals`). Families with no token have
+/// no edge 47 equivalent. The FSD table is this list.
+pub const FAMILY_TOKENS: &[(&str, &[&str])] = &[
+    ("envelopes_sent_total", &["mesh_row_served", "mesh_accord_row_sent", "mesh_accord_object_sent"]),
+    (
+        "envelopes_received_total",
+        &["mesh_row_received", "mesh_accord_row_received", "mesh_accord_object_received"],
+    ),
+    (
+        "send_failures_total",
+        &["mesh_node_send_failed", "mesh_peer_send_seal_failed", "blob_wire_send_failed"],
+    ),
+    (
+        "verify_failures_total",
+        &["seal_open_failed", "seal_replayed", "seal_truncated", "mesh_request_bad_proof"],
+    ),
+    ("durable_enqueued_total", &[]),
+    ("transport_bytes_in_total", &["mesh_row_received_bytes"]),
+    ("transport_bytes_out_total", &["mesh_row_served_bytes"]),
+    ("peer_reachability_ratio", &[]),
+    ("replication_envelopes_served_total", &["mesh_row_served"]),
+    ("replication_applied_total", &["mesh_row_admitted", "mesh_accord_row_applied", "mesh_accord_object_applied"]),
+];
+
+/// 0.5 fields with no edge 47 source, served empty (`durable_queue_depth`
+/// null, `inline_text_subscriber_count` 0, the families `{}`).
+pub const UNSOURCED_METRICS: &[&str] = &[
+    "durable_queue_depth",
+    "durable_enqueued_total",
+    "peer_reachability_ratio",
+    "inline_text_subscriber_count",
+];
+
+#[derive(Clone)]
+struct St {
+    engine: Arc<Engine>,
+}
+
+/// The router: identity public (counts for the operator only, as on 0.5),
+/// metrics for the operator (the node's host or its owner).
+pub fn router(engine: Arc<Engine>) -> Router {
+    let operator = Router::new()
+        .route("/v1/federation/metrics", axum::routing::get(get_metrics))
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&engine),
+            crate::auth::operator_gate::require_operator,
+        ));
+    Router::new()
+        .route("/v1/federation/identity", axum::routing::get(get_identity))
+        .with_state(St { engine })
+        .merge(operator)
+}
+
+async fn get_identity(
+    State(st): State<St>,
+    extensions: axum::http::Extensions,
+    headers: HeaderMap,
+) -> Response {
+    let operator = crate::auth::operator_gate::is_operator(&st.engine, &extensions, &headers).await;
+    Json(identity(&st.engine, crate::mesh_runtime::current().as_deref(), operator).await).into_response()
+}
+
+/// The identity body. A stranger gets the key, the version and the
+/// capabilities; the operator also gets the peer counts and their standing.
+pub async fn identity(engine: &Engine, mesh: Option<&MeshRuntime>, operator: bool) -> Value {
+    let signer = match engine.local_derived_key_id().await {
+        Ok(k) => json!(k),
+        Err(e) => match mesh {
+            Some(m) => json!(m.key_id()),
+            None => {
+                tracing::debug!(error = %e, "federation identity: this node's key id is unreadable");
+                Value::Null
+            }
+        },
+    };
+    let mut data = json!({
+        "signer_key_id": signer,
+        "crate_version": ciris_edge::version::VERSION,
+        "server_version": env!("CARGO_PKG_VERSION"),
+        "capabilities": capabilities(),
+    });
+    if operator {
+        let (total, canonical, standing) = peer_counts(engine, mesh).await;
+        if let Some(d) = data.as_object_mut() {
+            d.insert("peer_count_total".into(), json!(total));
+            d.insert("peer_count_canonical".into(), json!(canonical));
+            d.insert("peer_counts_standing".into(), json!(standing));
+        }
+    }
+    json!({ "data": data })
+}
+
+/// `(total, canonical, standing)`: the peers attributed on the running mesh,
+/// and those of them whose key is a baked canonical record.
+async fn peer_counts(engine: &Engine, mesh: Option<&MeshRuntime>) -> (usize, usize, &'static str) {
+    let Some(m) = mesh.filter(|m| m.running()) else {
+        return (0, 0, COUNTS_MESH_NOT_RUNNING);
+    };
+    let mut peers = m.attributed_peers();
+    peers.sort();
+    peers.dedup();
+    match engine.canonical_bootstrap_hints().await {
+        Ok(hints) => {
+            let canon: std::collections::BTreeSet<String> = hints.into_iter().map(|(k, _)| k).collect();
+            let c = peers.iter().filter(|p| canon.contains(*p)).count();
+            (peers.len(), c, COUNTS_MEASURED)
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "federation identity: canonical records unreadable");
+            (peers.len(), 0, COUNTS_STORE_UNAVAILABLE)
+        }
+    }
+}
+
+async fn get_metrics() -> Response {
+    Json(metrics(crate::mesh_runtime::current().as_deref())).into_response()
+}
+
+/// The metrics body over `mesh`'s counters (none: every family empty and
+/// `mesh_started` false).
+#[must_use]
+pub fn metrics(mesh: Option<&MeshRuntime>) -> Value {
+    let totals: BTreeMap<String, u64> = mesh.map(MeshRuntime::metrics_totals).unwrap_or_default();
+    let mut data = Map::new();
+    for (family, tokens) in FAMILY_TOKENS {
+        let fam: Map<String, Value> = tokens
+            .iter()
+            .filter_map(|t| totals.get(*t).map(|v| ((*t).to_owned(), json!(v))))
+            .collect();
+        data.insert((*family).to_owned(), Value::Object(fam));
+    }
+    data.insert("durable_queue_depth".into(), Value::Null);
+    data.insert("inline_text_subscriber_count".into(), json!(0));
+    data.insert("mesh_started".into(), json!(mesh.is_some_and(MeshRuntime::running)));
+    data.insert("edge_version".into(), json!(ciris_edge::version::VERSION));
+    data.insert("unsourced".into(), json!(UNSOURCED_METRICS));
+    data.insert(
+        "plane_note".into(),
+        json!(
+            "0.6 runs edge 47's mesh, not the legacy edge: each 0.5 family holds the edge 47 \
+             tokens folded into it, keyed by token (FSD/SERVER_0_6_REV22_FEDERATION_SURFACE.md). \
+             The fields in `unsourced` have no edge 47 source and are served empty, which is not \
+             a measured zero. `metrics_totals` is every edge 47 counter, summed over its scopes."
+        ),
+    );
+    data.insert("metrics_totals".into(), json!(totals));
+    json!({ "data": Value::Object(data) })
+}

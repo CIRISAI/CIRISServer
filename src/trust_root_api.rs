@@ -74,7 +74,7 @@ async fn list_roots(State(st): State<TrustRootState>) -> Response {
             "statements": g.statements.len(),
         }))
         .into_response(),
-        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This node could not read its genesis rows.", e),
+        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This node couldn't read its genesis records.", e),
     }
 }
 
@@ -95,17 +95,17 @@ async fn import_root(State(st): State<TrustRootState>, body: axum::body::Bytes) 
     }
     let req: Statements = match serde_json::from_slice(&body) {
         Ok(r) => r,
-        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::BAD_REQUEST, "trust_root.malformed_body", "The body must list the genesis statements, each in base64.", e),
+        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::BAD_REQUEST, "trust_root.malformed_body", "The request must list the genesis statements, each in base64.", e),
     };
     let mut stmts = Vec::with_capacity(req.statements_base64.len());
     for b in &req.statements_base64 {
         match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b) {
             Ok(v) => stmts.push(v),
-            Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::BAD_REQUEST, "trust_root.malformed_body", "The body must list the genesis statements, each in base64.", e),
+            Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::BAD_REQUEST, "trust_root.malformed_body", "The request must list the genesis statements, each in base64.", e),
         }
     }
     if stmts.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "trust_root.malformed_body", "The body must list the genesis statements, each in base64.");
+        return err(StatusCode::BAD_REQUEST, "trust_root.malformed_body", "The request must list the genesis statements, each in base64.");
     }
     match st.engine.put_genesis_bundle(&stmts, None).await {
         Ok(a) => {
@@ -117,7 +117,7 @@ async fn import_root(State(st): State<TrustRootState>, body: axum::body::Bytes) 
             }))
             .into_response()
         }
-        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::CONFLICT, "trust_root.import_refused", "This node did not admit those genesis statements.", e),
+        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::CONFLICT, "trust_root.import_refused", "This node didn't accept those genesis statements.", e),
     }
 }
 
@@ -159,9 +159,10 @@ async fn delete_root(State(st): State<TrustRootState>, Path(root): Path<String>)
             )
                 .into_response()
         }
-        Err(e) => err(
+        Err(e) => crate::auth::refusal::refuse_detail(
             StatusCode::UNPROCESSABLE_ENTITY,
             "trust_root.withdraw_failed",
+            "This node couldn't withdraw its acceptance of that trust root.",
             format!("could not withdraw acceptance of {root}: {e}"),
         ),
     }
@@ -196,7 +197,7 @@ async fn serve_bundle(State(st): State<TrustRootState>) -> Response {
             "served_by": st.node_key_id,
         }))
         .into_response(),
-        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This node could not read its genesis rows.", e),
+        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This node couldn't read its genesis records.", e),
     }
 }
 
@@ -221,8 +222,8 @@ async fn serve_transit_row(State(st): State<TrustRootState>) -> Response {
             "head": crate::rooms::hex_of(&r.head),
         }))
         .into_response(),
-        Ok(None) => err(StatusCode::NOT_FOUND, "trust_root.not_a_seat", "this node holds no counted re-bind as a seat of the bundle in force"),
-        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This node could not read its genesis rows.", e),
+        Ok(None) => err(StatusCode::NOT_FOUND, "trust_root.not_a_seat", "This node isn't a counted seat in the current genesis."),
+        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This node couldn't read its genesis records.", e),
     }
 }
 

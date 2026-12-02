@@ -907,7 +907,7 @@ async fn adopt_scrubbed(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "federation.adopt_scrubbed_awaits_persist", "persist 62 has no adopt_scrub_upgrade (no edition-2 co-scrub producer)")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "federation.adopt_scrubbed_awaits_persist", "Adopting a co-signed key upgrade isn't available on this node yet.")
 }
 
 pub fn router(
