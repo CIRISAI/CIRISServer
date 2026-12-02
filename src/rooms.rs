@@ -3962,10 +3962,11 @@ fn chunked_not_served(len: usize) -> Refusal {
     Refusal::new(
         413,
         "files_chunked_not_served",
-        format!(
-            "a file of {len} bytes is past the inline ceiling ({MAX_INLINE_BLOB_BYTES} bytes) and would be chunked; \
-             chunked files are not served in persist 62.0"
-        ),
+        // The person-facing sentence; the size and the reason go to the log.
+        {
+            tracing::info!(len, ceiling = MAX_INLINE_BLOB_BYTES, "files: a chunked file is not served until persist 62.0.3 (#896)");
+            "Files larger than 1 MB can't be sent yet.".to_owned()
+        },
     )
 }
 
