@@ -152,6 +152,9 @@ pub(crate) async fn settle_pair_races(st: &ChatState, owner: &str, w: &Writer) {
                 if let Err(e) = st.rooms.remember_pair(owner, other, &inv.room).await {
                     tracing::warn!(refusal = %e, "chat: the settled pair room is not remembered");
                 }
+                if let Err(e) = st.rooms.mark_superseded(&mine.group, &inv.room).await {
+                    tracing::warn!(refusal = %e, "chat: the losing pair room is not marked");
+                }
                 tracing::info!(kept = %inv.room, left = %mine.group, "chat: two rooms for one pair; the lower id is kept");
             }
             Err(r) => tracing::info!(refusal = %r, "chat: the pair race is not settled yet"),
@@ -285,9 +288,15 @@ async fn list_communities(State(st): State<ChatState>, headers: HeaderMap) -> Re
     };
     let mut out = Vec::new();
     for r in &rooms {
+        // A pair room of ours that lost a both-opened race is left out: the
+        // pair lives in the room that won (`settle_pair_races`).
+        if st.rooms.superseded_by(&r.group).await.is_some() {
+            continue;
+        }
         out.push(room_json(&st, r, &owner).await);
     }
-    Json(serde_json::json!({ "communities": out, "total": rooms.len(), "resume": null })).into_response()
+    let total = out.len();
+    Json(serde_json::json!({ "communities": out, "total": total, "resume": null })).into_response()
 }
 
 async fn read_community(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {

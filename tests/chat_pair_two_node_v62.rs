@@ -189,6 +189,13 @@ async fn both_open_at_once_settle_on_one_room() {
         let lower = std::cmp::min(ra.1["community_id"].as_str().unwrap(), rb.1["community_id"].as_str().unwrap());
         assert_eq!(room, json!(lower), "the kept room must be the lower id");
         println!("raced: two rooms founded, settled on the lower {lower}");
+        // Neither room list shows the losing room.
+        let higher = std::cmp::max(ra.1["community_id"].as_str().unwrap(), rb.1["community_id"].as_str().unwrap()).to_owned();
+        for n in [&a, &b] {
+            let (_, l) = n.get("/v1/communities").await;
+            let ids: Vec<&str> = l["communities"].as_array().unwrap().iter().filter_map(|c| c["community_id"].as_str().or_else(|| c["id"].as_str())).collect();
+            assert!(!ids.contains(&higher.as_str()), "{}: the losing room is still listed: {l}", n.name);
+        }
     } else {
         println!("no race this run: one open accepted the other's invitation");
     }

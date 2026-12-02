@@ -492,6 +492,23 @@ impl Voices {
             .map(|v| String::from_utf8_lossy(&v).into_owned()))
     }
 
+    /// A pair room this owner founded that lost a both-opened race.
+    async fn put_superseded(&self, group: &str, kept: &str) -> Result<()> {
+        self.kv
+            .put(format!("superseded/{group}").as_bytes(), kept.as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn superseded(&self, group: &str) -> Result<Option<String>> {
+        Ok(self
+            .kv
+            .get(format!("superseded/{group}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .map(|v| String::from_utf8_lossy(&v).into_owned()))
+    }
+
     async fn put_proposal(&self, row: &str, p: &Proposed) -> Result<()> {
         self.kv
             .put(format!("proposal/{row}").as_bytes(), &serde_json::to_vec(p)?)
@@ -2038,6 +2055,17 @@ impl RoomsHost {
     /// Remember the two-person room `owner` opened with `other`.
     pub async fn remember_pair(&self, owner: &str, other: &str, group: &str) -> Result<(), Refusal> {
         self.voices().await?.put_pair(owner, other, group).await.map_err(store)
+    }
+
+    /// Mark `group` (this owner's own pair room) as having lost a
+    /// both-opened race to `kept`: the room list leaves it out.
+    pub async fn mark_superseded(&self, group: &str, kept: &str) -> Result<(), Refusal> {
+        self.voices().await?.put_superseded(group, kept).await.map_err(store)
+    }
+
+    /// The room that replaced `group`, when it lost a both-opened race.
+    pub async fn superseded_by(&self, group: &str) -> Option<String> {
+        self.voices().await.ok()?.superseded(group).await.ok().flatten()
     }
 
     /// [`Self::invite`]; `pair` marks the invitation as a two-person chat
