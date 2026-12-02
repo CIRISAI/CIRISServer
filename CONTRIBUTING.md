@@ -352,11 +352,13 @@ behind the feature gate was invisible to CI.
    --nocapture`** — validates a real ceremony bundle: every scope on both planes,
    `root_kind` and conferral plane per scope, the 2-of-3 co-scrubs, and the drill
    target. Skips loudly without the environment variable.
-5. **`harness/mesh-repro/`** — two nodes on an isolated Docker bridge, running a
-   test-anchor wheel packed from the **current working tree**, so a tree-local
-   fix is verdict-testable before any cut. `./run_traceflow.sh` gives a graded
-   exit code (0 success / 2 no-carrier / 3 seal-failed / 4 inconclusive);
-   `KEEP=1` leaves the stack up for inspection.
+5. **`python3 -m harness.native all --binary target/debug/ciris-server`** — a
+   canonical and two people's nodes on loopback, running the binary built from
+   the **current working tree**, so a tree-local fix is verdict-testable before
+   any cut: claim, contacts, a pair room both ways, a room file, a call, the
+   trace routes. `roll --binary OLD --roll-to NEW` rehearses a roll, the
+   canonical first. `--keep` leaves the nodes up for inspection
+   (`FSD/SERVER_0_6_HARNESS.md`; 0.5's Docker `harness/mesh-repro/` is retired).
 
 **On red-by-design gates.** `tests/genesis_bundle_validate.rs` stayed red through
 three cuts. Keeping it red rather than weakening it to match the stale artefact is

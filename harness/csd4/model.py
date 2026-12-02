@@ -2,7 +2,10 @@
 state by state, as it is built — computed from the declaration, with no node
 running.
 
-Three questions it answers, each one a verb on `python -m harness.native`:
+Verbs on `python -m harness.csd4`: `evaluate`, `plan` and `trace`. The
+`run` verb below executed the plan on the 0.5 builder, which is not on the
+0.6 line (FSD/SERVER_0_6_HARNESS.md §6); its description stays as the
+contract the model was written for.
 
     evaluate   is the catalogue sound? every entry realizable (TOPOLOGY.md §3),
                every state it promises reached, every vocabulary state reached
@@ -37,7 +40,7 @@ import yaml
 CATALOGUE_VERSION = 5
 CATALOG_IDS = [f"T{i}" for i in range(20)]
 HERE = Path(__file__).parent
-CATALOG_DIR = HERE / "topologies" / "catalog"
+CATALOG_DIR = HERE / "catalog"
 REQUIREMENTS = CATALOG_DIR / "requirements.yaml"
 
 Decl = Dict[str, Any]
@@ -428,19 +431,17 @@ def first_index(t: Decl, need: Iterable[str], limit: Optional[int] = None) -> Op
 
 
 def built_relations() -> Set[str]:
-    """The relation kinds topology.build has a branch for — READ from its
-    source, not mirrored here (a mirrored list drifts; memory: mirrored-rule
-    class)."""
-    src = (HERE / "topology.py").read_text(encoding="utf-8")
-    return set(re.findall(r'k == "([a-z_]+)"', src)) | set(
-        x for grp in re.findall(r"k in \(([^)]*)\)", src) for x in re.findall(r'"([a-z_]+)"', grp))
+    """The relation kinds the 0.5 builder had a branch for. The builder is
+    not on the 0.6 line, so this is its frozen statement (rules.py)."""
+    from . import rules
+    return set(rules.BUILT_RELATIONS)
 
 
 def refused_steps(t: Decl) -> Dict[str, str]:
     """Step id → why the builder refuses it. The builder's own statements
     (topology.REFUSED_RELATIONS, MAX_CANONICALS, the roots it can mint) are
     read, not copied."""
-    from . import topology as topo
+    from . import rules as topo
     out: Dict[str, str] = {}
     roots = _ids(t, "roots")
     for i, c in enumerate(t.get("canonicals", [])):
@@ -486,7 +487,7 @@ def buildable_prefix(t: Decl) -> int:
 
 def not_buildable(t: Decl) -> List[str]:
     """Why `run` would stop short on this entry, by name (empty = buildable)."""
-    from . import topology as topo
+    from . import rules as topo
     try:
         topo.check(dict(t))
     except topo.Unrealizable as e:
@@ -681,7 +682,7 @@ def evaluate(cat: Optional[Dict[str, Entry]] = None, reqs: Optional[List[Require
     (a broken promise, an unknown atom, a missing entry, an unrealizable
     declaration, a requirement nobody reaches); what the builder cannot build
     yet is reported, not failed — that is the honest state of the harness."""
-    from . import topology as topo
+    from . import rules as topo
     cat = catalogue() if cat is None else cat
     reqs = load_requirements() if reqs is None else reqs
     problems: List[str] = []
