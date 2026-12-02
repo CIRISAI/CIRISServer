@@ -1,6 +1,6 @@
 """The CSD/4 catalogue model, checked without a node (FSD/CSD4.md §7).
 
-    python3 -m pytest -q harness/native/test_model.py
+    python3 -m pytest -q harness/csd4/test_model.py
 """
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import copy
 
 import pytest
 
-from . import model, topology
+from . import model, rules as topology
 
 
 @pytest.fixture(scope="module")
