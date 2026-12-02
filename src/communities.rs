@@ -225,6 +225,7 @@ async fn room_json(st: &ChatState, room: &RoomView, owner: &Owner) -> serde_json
         })).collect::<Vec<_>>(),
         "roles": roles,
         "duty_holders": room.duty_holders,
+        "call": st.rooms.calls().call_summary(room).await,
     })
 }
 

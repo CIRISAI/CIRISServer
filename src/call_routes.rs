@@ -1251,6 +1251,43 @@ impl Calls {
     }
 }
 
+impl Calls {
+    /// The room's call as a list entry shows it (`GET /v1/communities`
+    /// `call`, CSD-134 §2.3): `null`, or `{live, video, opened_by, since_ms,
+    /// people, joined_here}`. Live = this node is in the room's call, or a
+    /// call row under [`LIVE_WINDOW_MS`] old and not withdrawn is held.
+    /// `people` is `null` until presence rows exist (a node outside a call
+    /// cannot count it); the client shows "Call live" without a number.
+    pub async fn call_summary(&self, view: &crate::rooms::RoomView) -> serde_json::Value {
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let rows = self.rooms.call_rows(view).await;
+        let here = self.current(&view.group);
+        // The row of the call this node is in, else the newest live row.
+        let row = match &here {
+            Some(j) => rows
+                .iter()
+                .filter(|r| r.call_id == Some(j.call_id()) || j.call_row().as_deref() == Some(r.row.as_str()))
+                .max_by_key(|r| r.at_ms)
+                .or_else(|| rows.iter().filter(|r| !r.withdrawn).max_by_key(|r| r.at_ms)),
+            None => rows
+                .iter()
+                .filter(|r| !r.withdrawn && now.saturating_sub(r.at_ms) <= LIVE_WINDOW_MS)
+                .max_by_key(|r| r.at_ms),
+        };
+        if here.is_none() && row.is_none() {
+            return serde_json::Value::Null;
+        }
+        json!({
+            "live": true,
+            "video": here.as_ref().map_or_else(|| row.is_some_and(|r| r.video), |j| j.video),
+            "opened_by": row.map(|r| r.author.clone()),
+            "since_ms": row.map(|r| r.at_ms),
+            "people": serde_json::Value::Null,
+            "joined_here": here.is_some(),
+        })
+    }
+}
+
 /// Edge's token for a media link refused at open: its peer is not on the
 /// call's roster.
 pub const MEDIA_REFUSED_NOT_ON_ROSTER: &str = "mesh_media_refused_not_on_roster";
@@ -1987,16 +2024,17 @@ async fn ringing_now(State(st): State<ChatState>, headers: HeaderMap) -> Respons
     (StatusCode::OK, Json(st.rooms.calls().ringing_now())).into_response()
 }
 
-/// `GET /v1/calls/events`: SSE of `call_ringing`, `call_notice` and
-/// `call_ring_ended`. Opens with the rings live now (`event: ringing_now`);
+/// `GET /v1/calls/events`: SSE of `call_ringing`, `call_notice`,
+/// `call_ring_ended`, and `call_live` / `call_over` for the owner's rooms. Opens with the rings live now (`event: ringing_now`);
 /// a lagged reader is told to fetch `GET /v1/calls/ringing`. Ends when the
 /// node begins to stop (0.5.256), so the read API's drain is not held.
 async fn ring_events(State(st): State<ChatState>, headers: HeaderMap) -> Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use futures_util::StreamExt;
-    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
-        return r;
-    }
+    let owner = match crate::contacts_chat::require_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
     let calls = st.rooms.calls();
     let now = calls.ringing_now();
     let first = futures_util::stream::once(async move { Event::default().event("ringing_now").data(now.to_string()) });
@@ -2014,10 +2052,73 @@ async fn ring_events(State(st): State<ChatState>, headers: HeaderMap) -> Respons
         };
         Some((e, rx))
     });
-    let live = live.take_until(Box::pin(crate::node_control::stopping()));
+    // CSD-134 §2.3: `call_live {room, video, people}` / `call_over {room}`
+    // for every room the owner is in, whether or not this device is in the
+    // call, read every few seconds on this connection.
+    let watch = call_room_watch(st.clone(), owner.key_id.clone());
+    let live = futures_util::stream::select(Box::pin(live), Box::pin(watch)).take_until(Box::pin(crate::node_control::stopping()));
     Sse::new(first.chain(live).map(Ok::<Event, std::convert::Infallible>))
         .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
         .into_response()
+}
+
+/// How often an events connection re-reads its rooms' calls.
+const CALL_WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The `call_live` / `call_over` events of one events connection: every
+/// [`CALL_WATCH_EVERY`], each room `person` is in is read
+/// ([`Calls::call_summary`]); a room whose call went live (or changed video)
+/// yields `call_live {room, video, people}`, one whose call ended
+/// `call_over {room}`. The first read only seeds (the list already carries
+/// the state).
+fn call_room_watch(
+    st: ChatState,
+    person: String,
+) -> impl futures_util::Stream<Item = axum::response::sse::Event> + Send {
+    use axum::response::sse::Event;
+    let state: (ChatState, String, HashMap<String, serde_json::Value>, bool, std::collections::VecDeque<Event>) =
+        (st, person, HashMap::new(), false, std::collections::VecDeque::new());
+    futures_util::stream::unfold(state, |(st, person, mut seen, mut seeded, mut queue)| async move {
+        loop {
+            if let Some(e) = queue.pop_front() {
+                return Some((e, (st, person, seen, seeded, queue)));
+            }
+            if seeded {
+                tokio::time::sleep(CALL_WATCH_EVERY).await;
+            }
+            let Ok(rooms) = st.rooms.rooms_of(&person).await else {
+                seeded = true;
+                continue;
+            };
+            let calls = st.rooms.calls();
+            let mut now: HashMap<String, serde_json::Value> = HashMap::new();
+            for r in &rooms {
+                let c = calls.call_summary(r).await;
+                if !c.is_null() {
+                    now.insert(r.group.clone(), c);
+                }
+            }
+            if seeded {
+                for (room, c) in &now {
+                    let changed = seen.get(room).is_none_or(|was| was["video"] != c["video"]);
+                    if changed {
+                        queue.push_back(Event::default().event("call_live").data(
+                            json!({"type": "call_live", "room": room, "video": c["video"], "people": c["people"]}).to_string(),
+                        ));
+                    }
+                }
+                for room in seen.keys() {
+                    if !now.contains_key(room) {
+                        queue.push_back(
+                            Event::default().event("call_over").data(json!({"type": "call_over", "room": room}).to_string()),
+                        );
+                    }
+                }
+            }
+            seen = now;
+            seeded = true;
+        }
+    })
 }
 
 /// The member call routes, on the chat router's state.
