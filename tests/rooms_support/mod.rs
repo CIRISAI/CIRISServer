@@ -127,6 +127,24 @@ pub async fn node_full(
     call_ports: Option<ciris_server::call_wire::CallPorts>,
     choices: Option<(ciris_server::setup_options::SetupChoices, ciris_server::setup_options::NodeClass)>,
 ) -> Node {
+    node_inner(name, seed, mesh, call_ports, choices, true).await
+}
+
+/// 0.6 rev 20: a node whose person is minted but which nobody claimed (a new
+/// device at first run): no owner binding, `claimed` is `Err`.
+#[allow(dead_code)]
+pub async fn node_unclaimed(name: &'static str, seed: u8, mesh: Option<(SocketAddr, Vec<SocketAddr>)>) -> Node {
+    node_inner(name, seed, mesh, None, None, false).await
+}
+
+async fn node_inner(
+    name: &'static str,
+    seed: u8,
+    mesh: Option<(SocketAddr, Vec<SocketAddr>)>,
+    call_ports: Option<ciris_server::call_wire::CallPorts>,
+    choices: Option<(ciris_server::setup_options::SetupChoices, ciris_server::setup_options::NodeClass)>,
+    claim: bool,
+) -> Node {
     let home = temp_home(name);
     std::env::set_var("CIRIS_HOME", &home);
     let seed_dir = home.join("user_seeds");
@@ -196,7 +214,10 @@ pub async fn node_full(
     )
     .await
     .expect("owner binding");
-    let (st, claimed) = call(
+    let (st, claimed) = if !claim {
+        (StatusCode::NOT_FOUND, json!("not claimed (node_unclaimed)"))
+    } else {
+        call(
         &setup,
         "POST",
         "/v1/setup/root",
@@ -209,7 +230,8 @@ pub async fn node_full(
             "owner_binding": binding,
         })),
     )
-    .await;
+    .await
+    };
     let claimed = if st == StatusCode::CREATED {
         Ok(())
     } else {
@@ -263,10 +285,11 @@ pub async fn node_full(
                 listen: Some(listen),
                 bootstrap,
                 announced: true,
-                owned: true,
+                owned: claim,
                 mail_host: Some(Arc::clone(&inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
                 call_ports: call_ports.clone(),
                 choices,
+                interfaces: Vec::new(),
             };
             Some(
                 ciris_server::mesh_runtime::MeshRuntime::start(Arc::clone(&engine), start)

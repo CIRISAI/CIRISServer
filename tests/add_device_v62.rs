@@ -44,6 +44,11 @@ struct Pair {
 }
 
 async fn pair(seed: u8) -> Pair {
+    pair_with(seed, true).await
+}
+
+/// [`pair`]; `b_claimed: false` gives a new device nobody claimed yet (0.6 rev 20).
+async fn pair_with(seed: u8, b_claimed: bool) -> Pair {
     let al: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let mut pb = free_port();
     while pb == al.port() {
@@ -51,7 +56,11 @@ async fn pair(seed: u8) -> Pair {
     }
     let bl: SocketAddr = format!("127.0.0.1:{pb}").parse().unwrap();
     let a = rooms_support::node("ada", seed, Some((al, Vec::new()))).await;
-    let b = rooms_support::node("adb", seed + 1, Some((bl, vec![al]))).await;
+    let b = if b_claimed {
+        rooms_support::node("adb", seed + 1, Some((bl, vec![al]))).await
+    } else {
+        rooms_support::node_unclaimed("adb", seed + 1, Some((bl, vec![al]))).await
+    };
     let host = |n: &Node| {
         let rooms = n.rooms.clone();
         let mesh = n.mesh.clone().expect("mesh");
@@ -159,6 +168,101 @@ async fn online_join_shows_one_code_and_a_confirm_seats_the_device() {
     let row = l["requests"].as_array().unwrap().iter().find(|r| r["link"] == link).cloned().unwrap();
     assert_eq!(row["state"], "seated", "{row}");
     assert_eq!(row["device_key_id"], device.as_str());
+    // 0.6 rev 20: B's node already has its own owner here; it is left alone.
+    assert_eq!(end["node_owner"], "owned_by_another", "{end}");
+    assert_eq!(end["node_owner_reason_id"], "add_device.node_owned_by_another", "{end}");
+    assert_eq!(
+        ciris_server::auth::ownership::node_owner(&p.b.engine, &p.b.node_key).await.unwrap().as_deref(),
+        Some(p.b.person.as_str()),
+        "B's owner is unchanged"
+    );
+    stop(p).await;
+}
+
+/// 0.6 rev 20 (gap a): a new device nobody claimed becomes the person's NODE
+/// too: on confirm A signs the owner binding of B's node with the person's pen,
+/// B holds it with its own statement, and B's owner reading names the person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirm_also_makes_the_new_devices_node_the_persons() {
+    let p = pair_with(0x95, false).await;
+    assert!(p.b.claimed.is_err(), "B starts unclaimed");
+    assert_eq!(ciris_server::auth::ownership::node_owner(&p.b.engine, &p.b.node_key).await.unwrap(), None);
+    let (st, started) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code, "device_class": "phone" }))).await;
+    assert_eq!(st, 202, "join: {started}");
+    let (held, at_b) = both_codes(&p).await;
+    assert_eq!(held["digits"], at_b["digits"]);
+    let link = held["link"].as_u64().unwrap();
+    let (st, c) = call(&p.ra, "POST", &format!("/v1/self/add-device/{link}/confirm"), Some(&p.a.token), Some(json!({}))).await;
+    assert_eq!(st, 200, "confirm: {c}");
+    let end = b_ends(&p, 150).await;
+    println!("B ends {end}");
+    assert_eq!(end["state"], "seated", "{end}");
+    assert_eq!(end["node_owner"], "bound", "{end}");
+    let owner = ciris_server::auth::ownership::node_owner(&p.b.engine, &p.b.node_key).await.unwrap();
+    assert_eq!(owner.as_deref(), Some(p.a.person.as_str()), "B's node is the person's");
+    stop(p).await;
+}
+
+/// 0.6 rev 20 (gap b): a node that joins and hosts at once shows ITS join's
+/// code, not the first code its node shows. B hosts C's join (held on B) and
+/// joins A in the same window; B's progress carries A's code, B's host list
+/// carries C's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_joining_and_hosting_shows_its_own_joins_code() {
+    let p = pair(0x99).await;
+    let cl: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let bl = p.b.mesh.as_ref().unwrap().listen().expect("B listens");
+    let c = rooms_support::node("adc", 0x9b, Some((cl, vec![bl]))).await;
+    let hc = ciris_server::add_device::AddDevice::install(c.rooms.clone(), c.mesh.clone().unwrap()).await.expect("install");
+    let rc = ciris_server::add_device::router(Arc::clone(&c.engine), c.home.join("user_seeds"), c.rooms.clone(), Some(hc));
+    let (mb, mc) = (p.b.mesh.clone().unwrap(), c.mesh.clone().unwrap());
+    let settled = until(90, || async { (mb.knows_peer(&c.node_key) && mc.knows_peer(&p.b.node_key)).then_some(()) }).await;
+    println!("B-C links settled: {}", settled.is_some());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    // B opens "add a device", then B starts its own join to A and, at once,
+    // C asks to join B's person: B shows two codes in the same seconds, one
+    // for the join it makes and one for the join it hosts.
+    let (st, opened) = call(&p.rb, "POST", "/v1/self/add-device", Some(&p.b.token), Some(json!({}))).await;
+    assert_eq!(st, 200, "B opens: {opened}");
+    let b_code = opened["code"].as_str().unwrap().to_owned();
+    let (st, _) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code }))).await;
+    assert_eq!(st, 202);
+    let (st, _) = call(&rc, "POST", "/v1/setup/add-device", None, Some(json!({ "code": b_code }))).await;
+    assert_eq!(st, 202);
+    let c_held_on_b = until(90, || async {
+        let (_, l) = call(&p.rb, "GET", "/v1/self/add-device", Some(&p.b.token), None).await;
+        l["requests"].as_array().and_then(|r| r.iter().find(|x| x["state"] == "held").cloned())
+    })
+    .await
+    .expect("C's join is held on B");
+    let c_shows = until(30, || async {
+        let s = call(&rc, "GET", "/v1/setup/add-device", None, None).await.1;
+        s.get("digits").is_some().then_some(s)
+    })
+    .await
+    .expect("C shows a code");
+    assert_eq!(c_held_on_b["digits"], c_shows["digits"], "C's code on B and on C");
+    let (held_on_a, b_shows) = both_codes(&p).await;
+    println!("A holds {held_on_a}
+B shows {b_shows}
+B holds C's {c_held_on_b}");
+    assert_eq!(held_on_a["digits"], b_shows["digits"], "B shows ITS join's code (A's)");
+    assert_eq!(held_on_a["words"], b_shows["words"]);
+    assert_ne!(b_shows["link"], c_held_on_b["link"], "not the link C's join came in on");
+    let (_, l) = call(&p.rb, "GET", "/v1/self/add-device", Some(&p.b.token), None).await;
+    let held_on_b: Vec<Value> = l["requests"].as_array().unwrap().iter().filter(|x| x["state"] == "held").cloned().collect();
+    assert_eq!(held_on_b.len(), 1, "B's owner sees C's join only: {l}");
+    assert_eq!(held_on_b[0]["digits"], c_shows["digits"]);
+
+    // Deny both.
+    let la = held_on_a["link"].as_u64().unwrap();
+    let lb = c_held_on_b["link"].as_u64().unwrap();
+    call(&p.ra, "POST", &format!("/v1/self/add-device/{la}/deny"), Some(&p.a.token), Some(json!({}))).await;
+    call(&p.rb, "POST", &format!("/v1/self/add-device/{lb}/deny"), Some(&p.b.token), Some(json!({}))).await;
+    let end = b_ends(&p, 60).await;
+    assert_eq!(end["state"], "denied", "{end}");
+    c.mesh.as_ref().unwrap().shutdown(Duration::from_secs(5)).await;
     stop(p).await;
 }
 

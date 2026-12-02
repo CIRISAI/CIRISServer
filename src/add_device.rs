@@ -93,6 +93,9 @@ pub const DEVICE_CLASSES: &[&str] = &["phone", "laptop", "server", "embedded", "
 /// join with is mapped to one of these ([`edge_reason`]).
 pub const TEXTS: &[(&str, &str)] = &[
     ("add_device.no_transport", "this device has no mesh transport running, so it cannot reach your other device"),
+    ("add_device.owner_binding_unavailable", "Your other device couldn't sign this device's ownership. The device is added; open its settings to claim it."),
+    ("add_device.node_owned_by_another", "This device already belongs to someone else, so it was added to you without changing who owns it."),
+    ("add_device.node_owner_refused", "This device was added, but it couldn't record you as its owner."),
     ("add_device.join_in_flight", "This device is already asking to join. Wait for that request to finish, or cancel it."),
     ("add_device.malformed_code", "That code didn't come through whole. Show the code on your other device again and use the new one."),
     ("add_device.code_too_old", "That code is too old for adding a device. Open Add a device on your other device to get a new code."),
@@ -209,6 +212,10 @@ struct Awaiting {
     person: String,
     link: u64,
     carry: Vec<Vec<u8>>,
+    /// 0.6 rev 20: the person's statement of the owner binding of the new
+    /// device's node (signed with the pen the owner confirmed with), or why
+    /// there is none.
+    owner_binding: Result<Vec<u8>, String>,
     at: Instant,
 }
 
@@ -238,6 +245,17 @@ pub struct Progress {
     /// Whether the owner's node read the device as seated after its voice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seated_at_owner: Option<bool>,
+    /// 0.6 rev 20: whether this device's NODE is now the person's:
+    /// `bound` (its owner reading names the person), `already_owned` (it was
+    /// already theirs), `owned_by_another` (left alone) or `refused`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_owner: Option<String>,
+    /// The id of a `refused` or `owned_by_another` node owner, with its English
+    /// in [`TEXTS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_owner_reason_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_owner_detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -256,6 +274,10 @@ struct Outgoing {
     progress: Progress,
     /// The link the join goes on, when the contact-code dial named it.
     expect_link: Option<u64>,
+    /// 0.6 rev 20: the owner's node this join dials (its destination and key):
+    /// a code is this join's only when its link goes to that node.
+    target_destination: [u8; 16],
+    target_node: String,
     task: Option<tokio::task::AbortHandle>,
 }
 
@@ -334,13 +356,33 @@ impl AddDevice {
             match ev {
                 PairingEvent::Show(c) => {
                     let link = c.link.0;
+                    // 0.6 rev 20: where this link goes, so a code shown for a
+                    // join this node HOSTS is never taken for its own join.
+                    let to = {
+                        let g = self.mesh.handle().await;
+                        g.as_ref().and_then(|h| {
+                            h.peers()
+                                .into_iter()
+                                .find(|p| p.link.0 == link)
+                                .map(|p| (p.destination, p.peer.map(|r| r.to_string())))
+                        })
+                    };
                     let deny = {
                         let mut g = self.lock();
                         g.sweep();
+                        let hosting = g.open();
                         let claimed = g.outgoing.as_mut().filter(|o| !o.progress.terminal()).and_then(|o| {
                             let ours = match o.expect_link {
                                 Some(l) => l == link,
-                                None => o.progress.link.is_none() || o.progress.link == Some(link),
+                                None => {
+                                    (o.progress.link.is_none() || o.progress.link == Some(link))
+                                        && match &to {
+                                            // A link edge does not list yet: ours
+                                            // only while this node hosts no join.
+                                            None => !hosting,
+                                            Some(_) => code_is_this_joins(&to, o.target_destination, &o.target_node),
+                                        }
+                                }
                             };
                             ours.then(|| {
                                 o.progress.link = Some(link);
@@ -575,6 +617,27 @@ impl AddDevice {
         }
         match self.rooms.seat_device(&pen, &record, &binding, &class).await {
             Ok(seat) => {
+                // 0.6 rev 20: the new device's NODE is the person's too (0.5
+                // claimed it through `setup/root` during add-device): the
+                // person's statement of the owner binding of the sending node,
+                // signed with the pen the owner confirmed with. The new device
+                // asks for it once it holds the person's rows.
+                let owner_binding = crate::auth::ownership::build_signed_owner_binding(
+                    &self.rooms.engine,
+                    pen.signer(),
+                    &req.sender_key_id,
+                    &crate::auth::ownership::OWNER_BINDING_INFRA_SCOPES
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect::<Vec<_>>(),
+                    "federation",
+                )
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|b| hex::decode(&b.statement_hex).map_err(|e| e.to_string()));
+                if let Err(e) = &owner_binding {
+                    tracing::warn!(node = %req.sender_key_id, error = %e, "add-device: the owner binding of the new node was not made");
+                }
                 let answer = cde::encode(&crate::rooms::map(vec![
                     ("v", Value::Uint(PAYLOAD_V)),
                     ("device", s(&seat.device)),
@@ -592,6 +655,7 @@ impl AddDevice {
                             person,
                             link,
                             carry: seat.carry,
+                            owner_binding,
                             at: Instant::now(),
                         },
                     );
@@ -615,11 +679,13 @@ impl AddDevice {
         let (Some(op), Some(device)) = (text_of(&p, "op"), text_of(&p, "device")) else {
             return said("add_device.malformed_body", String::from("the seat payload lacks op or device"));
         };
-        let (row, person, link, carry) = {
+        let (row, person, link, carry, owner_binding) = {
             let mut g = self.lock();
             g.sweep();
             match g.awaiting.get(&device) {
-                Some(a) if a.sender == req.sender_key_id => (a.row.clone(), a.person.clone(), a.link, a.carry.clone()),
+                Some(a) if a.sender == req.sender_key_id => {
+                    (a.row.clone(), a.person.clone(), a.link, a.carry.clone(), a.owner_binding.clone())
+                }
                 _ => return said("add_device.not_awaiting", device),
             }
         };
@@ -663,6 +729,14 @@ impl AddDevice {
                     None => said("add_device.malformed_body", format!("no carried row {i}")),
                 }
             }
+            // 0.6 rev 20: the owner binding of the new device's node.
+            "owner_binding" => match owner_binding {
+                Ok(st) => (
+                    Status::Ok,
+                    cde::encode(&crate::rooms::map(vec![("statement", b(&st)), ("person", s(&person))])),
+                ),
+                Err(e) => said("add_device.owner_binding_unavailable", e),
+            },
             other => said("add_device.malformed_body", format!("unknown op {other}")),
         }
     }
@@ -714,6 +788,8 @@ impl AddDevice {
             g.outgoing = Some(Outgoing {
                 progress: progress.clone(),
                 expect_link: None,
+                target_destination: target.destination,
+                target_node: target.node.clone(),
                 task: None,
             });
         }
@@ -860,11 +936,36 @@ impl AddDevice {
             return self.fail("failed", "add_device.seat_failed", format!("{}: {}", r.reason, r.detail));
         }
         let here = self.rooms.device_seated(&target.person, &device).await.unwrap_or(false);
+        // 0.6 rev 20: this node becomes the person's node too.
+        let node_owner = if here {
+            let g = self.mesh.handle().await;
+            match g.as_ref() {
+                Some(h) => {
+                    let a = h
+                        .request(
+                            target.destination,
+                            &target.node_kid,
+                            SEAT_KIND,
+                            cde::encode(&crate::rooms::map(vec![("op", s("owner_binding")), ("device", s(&device))])),
+                            SEAT_TIMEOUT,
+                        )
+                        .await;
+                    drop(g);
+                    self.bind_node(&target.person, a).await
+                }
+                None => NodeOwner::refused("add_device.no_transport", "the mesh stopped"),
+            }
+        } else {
+            NodeOwner::refused("add_device.seat_failed", "the device is not seated here")
+        };
         tracing::info!(person = %target.person, device = %device, seated_here = here, seated_at_owner,
-            "add-device: this device's join finished");
+            node_owner = %node_owner.state, "add-device: this device's join finished");
         self.update(|p| {
             p.state = if here { "seated" } else { "failed" }.into();
             p.seated_at_owner = Some(seated_at_owner);
+            p.node_owner = Some(node_owner.state.clone());
+            p.node_owner_reason_id = node_owner.reason_id.map(str::to_owned);
+            p.node_owner_detail = node_owner.detail.clone();
             if !here {
                 p.reason_id = Some("add_device.seat_failed".into());
                 p.error = Some(text("add_device.seat_failed").into());
@@ -874,11 +975,109 @@ impl AddDevice {
     }
 }
 
+impl AddDevice {
+    /// B: apply the person's owner binding of this node (the owner's answer
+    /// to `owner_binding`). A node already the person's is left as it is; a
+    /// node someone else owns is left alone.
+    async fn bind_node(
+        &self,
+        person: &str,
+        answer: Result<(Status, Vec<u8>), ciris_edge::mesh::node::MeshError>,
+    ) -> NodeOwner {
+        let engine = &self.rooms.engine;
+        let node = match engine.local_derived_key_id().await {
+            Ok(n) => n,
+            Err(e) => return NodeOwner::refused("add_device.node_owner_refused", format!("this node's key id: {e}")),
+        };
+        match crate::auth::ownership::node_owner(engine, &node).await {
+            Ok(Some(o)) if o == person => {
+                return NodeOwner { state: "already_owned".into(), reason_id: None, detail: None }
+            }
+            Ok(Some(o)) => {
+                return NodeOwner {
+                    state: "owned_by_another".into(),
+                    reason_id: Some("add_device.node_owned_by_another"),
+                    detail: Some(o),
+                }
+            }
+            Ok(None) => {}
+            Err(e) => return NodeOwner::refused("add_device.node_owner_refused", e),
+        }
+        let statement = match answer {
+            Ok((Status::Ok, body)) => match cde::decode(&body).ok().and_then(|v| bytes_of(&v, "statement")) {
+                Some(st) => st,
+                None => return NodeOwner::refused("add_device.node_owner_refused", "the owner binding answer does not decode"),
+            },
+            Ok((Status::Refused(t), _)) => return NodeOwner::refused("add_device.owner_binding_unavailable", t),
+            other => return NodeOwner::refused("add_device.node_owner_refused", format!("{other:?}")),
+        };
+        // The person's key:record: held here since the seat carried it.
+        let record = match engine
+            .federation_directory()
+            .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, person)
+            .await
+        {
+            Ok(v) => match v.into_iter().next() {
+                Some(r) => r,
+                None => return NodeOwner::refused("add_device.node_owner_refused", "the person's key:record is not held here"),
+            },
+            Err(e) => return NodeOwner::refused("add_device.node_owner_refused", e),
+        };
+        let binding = crate::auth::ownership::SignedOwnerBinding {
+            attesting_key_id: person.to_owned(),
+            key_record_statement_hex: hex::encode(record),
+            statement_hex: hex::encode(statement),
+        };
+        match crate::auth::ownership::apply_signed_owner_binding(
+            engine,
+            &node,
+            "federation",
+            crate::gone::persist::prelude::HybridPolicy,
+            &binding,
+        )
+        .await
+        {
+            Ok(a) => {
+                tracing::info!(node = %node, owner = %a.responsible_user_key_id, row = %a.attestation_id,
+                    "add-device: this node is now the person's (owner binding held with both statements)");
+                NodeOwner { state: "bound".into(), reason_id: None, detail: Some(a.attestation_id) }
+            }
+            Err(e) => NodeOwner::refused("add_device.node_owner_refused", e),
+        }
+    }
+}
+
 /// The device a `key:record` statement is about, if it decodes.
 fn rows_device(record: &[u8]) -> Option<String> {
     ciris_persist::ask::rows::decode_statement(record)
         .ok()
         .map(|r| ciris_verify_core::edition2::identity_ref(&r.kid))
+}
+
+/// 0.6 rev 20: whether a code shown on `link` (whose peer is `to`: its
+/// destination and attributed key, as edge lists the link) belongs to this
+/// node's join to `dest` / `node`. A link to anywhere else is a join this node
+/// hosts; a link edge does not list (yet) is not claimed.
+#[must_use]
+pub fn code_is_this_joins(to: &Option<(Option<[u8; 16]>, Option<String>)>, dest: [u8; 16], node: &str) -> bool {
+    match to {
+        Some((Some(d), _)) => *d == dest,
+        Some((None, Some(p))) => p == node,
+        _ => false,
+    }
+}
+
+/// Where this device's node ownership ended (B's side).
+struct NodeOwner {
+    state: String,
+    reason_id: Option<&'static str>,
+    detail: Option<String>,
+}
+
+impl NodeOwner {
+    fn refused(id: &'static str, detail: impl std::fmt::Display) -> Self {
+        Self { state: "refused".into(), reason_id: Some(id), detail: Some(detail.to_string()) }
+    }
 }
 
 /// The id a seat refusal travels as (its own, when it is one of ours).
@@ -1267,6 +1466,17 @@ mod tests {
         assert_eq!(edge_reason("mesh_pairing_expired"), "add_device.expired");
         assert_eq!(edge_reason("add_device.join_pending"), "add_device.join_pending");
         assert_eq!(edge_reason("mesh_request_rate_key"), "add_device.refused");
+    }
+
+    #[test]
+    fn a_code_is_this_joins_only_on_the_link_to_the_owners_node() {
+        let a = [7u8; 16];
+        let node = "urn:a";
+        assert!(code_is_this_joins(&Some((Some(a), None)), a, node));
+        assert!(!code_is_this_joins(&Some((Some([8; 16]), Some("urn:c".into()))), a, node), "a hosted join");
+        assert!(code_is_this_joins(&Some((None, Some(node.into()))), a, node));
+        assert!(!code_is_this_joins(&Some((None, Some("urn:c".into()))), a, node));
+        assert!(!code_is_this_joins(&Some((None, None)), a, node), "a link nobody names is not claimed");
     }
 
     #[test]
