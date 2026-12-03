@@ -1376,7 +1376,7 @@ async fn file_meta_by_row(State(st): State<ChatState>, headers: HeaderMap, Path(
 /// `devices` list, never an invented one.
 async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
     use ciris_persist::ask::blobs::{self, FileAddress};
-    use ciris_persist::federation::custody_ack::{self as ca, CustodyVerdict};
+    use ciris_persist::federation::custody_ack::{self as ca, CustodyState};
     let owner = match reader(&st, &headers).await {
         Ok(o) => o,
         Err(r) => return r,
@@ -1424,8 +1424,30 @@ async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Pa
         }
     }
     let now = chrono::Utc::now();
-    let devices: Vec<_> = acks.iter().map(|(d, a)| ca::fold_device_custody(d, a, None, now)).collect();
-    let here = devices.iter().filter(|d| d.state == CustodyVerdict::Here).count();
+    // persist 62.0.3 dropped its custody fold (the Kernel's blob gates read the
+    // receipts now). Per device: its newest report (row hash breaks a tie),
+    // live within CUSTODY_LIVE_SECS of now.
+    let devices: Vec<serde_json::Value> = acks
+        .iter()
+        .filter_map(|(d, a)| {
+            let newest = a.iter().max_by(|x, y| x.instant.cmp(&y.instant).then_with(|| x.row_hash.cmp(&y.row_hash)))?;
+            let live = (now - newest.instant).num_seconds() <= ca::CUSTODY_LIVE_SECS;
+            Some(serde_json::json!({
+                "device_key_id": d,
+                "state": if !live { "stale" } else { newest.state.as_str() },
+                "reported": newest.state.as_str(),
+                "size": newest.size,
+                "at": newest.instant.to_rfc3339(),
+                "live": live,
+                "attestation_id": newest.attestation_id,
+            }))
+        })
+        .collect();
+    let here = acks
+        .values()
+        .filter_map(|a| a.iter().max_by(|x, y| x.instant.cmp(&y.instant).then_with(|| x.row_hash.cmp(&y.row_hash))))
+        .filter(|n| n.state == CustodyState::Here && (now - n.instant).num_seconds() <= ca::CUSTODY_LIVE_SECS)
+        .count();
     Json(serde_json::json!({
         "attestation_id": rooms::hex_of(&m.id),
         "sha256": sha,

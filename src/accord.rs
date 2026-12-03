@@ -235,9 +235,10 @@ async fn test_holder_sign_invocation(
     // with persist's `genesis::test_anchor_mldsa_seed`, and signed
     // `Invocation::canonical_bytes`; persist 62 deleted both. Refused by name.
     let _ = (holder_key_id, seed_b64, invocation);
-    Err(err(
+    Err(crate::auth::refusal::refuse(
         StatusCode::NOT_IMPLEMENTED,
-        "accord.test_holder_not_in_06: the software test-anchor holder's substrate (test_anchor_mldsa_seed) is gone in 0.6",
+        "accord.test_holder_not_in_06",
+        "The software test-anchor holder's substrate (test_anchor_mldsa_seed) is gone in 0.6.",
     ))
 }
 

@@ -1336,6 +1336,9 @@ impl RoomsHost {
             evidence: None,
             room: Some(RoomKeyFacts {
                 room: &group,
+                // Every room this node makes is a community (its id is derived
+                // with the "community" kind above).
+                kind: GroupKind::Community,
                 kem_xwing_pubkey: &kem,
                 seat_commitment: &commitment,
                 voice: None,
@@ -1977,6 +1980,9 @@ impl RoomsHost {
                 // key's record is held beside the row.
                 cites: &[],
                 room_binding_xwing_pubkey: Some(&bpub),
+                // The person's own device: its occurrence reaches their self.
+                at: ciris_persist::ask::produce::BindingScope::SelfScope,
+                for_key_id: None,
             },
         )
         .map_err(|e| write_failed("identity:occurrence (device under person)", e))?;
@@ -3809,6 +3815,9 @@ impl RoomsHost {
                 // plans the pull's stored length from it; the plaintext
                 // length would make every pulled blob read as bad).
                 blob.len() as u64,
+                // 62.0.3: a file of at most FILE_BYTES_IN_ROW_MAX carries its
+                // bytes in the row (and only such a file does).
+                (blob.len() as u64 <= ciris_persist::ask::produce::FILE_BYTES_IN_ROW_MAX).then_some(&blob[..]),
                 &FileBody::Private { epoch, minter: &minter, sealed: &sealed },
                 &facts,
             )
@@ -3817,6 +3826,7 @@ impl RoomsHost {
                 &w.pen,
                 FileAddress::Digest(&digest),
                 data.len() as u64,
+                (data.len() as u64 <= ciris_persist::ask::produce::FILE_BYTES_IN_ROW_MAX).then_some(data),
                 &FileBody::Public { format, name, codec: None },
                 &facts,
             )

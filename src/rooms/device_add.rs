@@ -197,6 +197,8 @@ impl RoomsHost {
                 further_heads: &further,
                 cites: &[],
                 room_binding_xwing_pubkey: Some(binding),
+                at: ciris_persist::ask::produce::BindingScope::SelfScope,
+                for_key_id: None,
             },
         )
         .map_err(|e| refuse("add_device.occurrence_refused", e.to_string()))?;

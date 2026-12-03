@@ -100,7 +100,7 @@ async fn put_accord_row(State(st): State<HaltStatusState>, Json(body): Json<Valu
                 "family": "lifecycle",
                 "outcome": outcome,
                 "kind": match &o { LifecycleOutcome::Applied { kind, .. } => json!(format!("{kind:?}")), _ => Value::Null },
-                "row_id": hex::encode(o.row_id()),
+                "row_id": hex::encode(o.row_id().0),
                 "new": new,
             }))
             .into_response()

@@ -280,7 +280,11 @@ pub async fn sign_deferral_response(
     } else {
         DeferralAnswer::Rejected
     };
-    let d = pr::deferral_response(&wa.pen, &req.sub, &req_id.0, &deferral_id, answer, room.as_deref(), now_ms())
+    // 62.0.3 `refs.head`: the row the WA's seat is read at. The request is
+    // held and concludes after whatever seats the WA for this agent, so the
+    // seat reading (kernel `amendment::profile`) sees it; with no head the
+    // answer reads unseated and an amendment it approves is refused.
+    let d = pr::deferral_response(&wa.pen, &req.sub, &req_id.0, Some(&req_id.0), &deferral_id, answer, room.as_deref(), now_ms())
         .map_err(|e| AgentRowError::BadInput(format!("deferral_response: {e}")))?;
     let st = wa.sign(&d).await.map_err(|e| AgentRowError::Store(format!("sign the response: {e}")))?;
     let dimension = if approved { DEFERRAL_APPROVED } else { DEFERRAL_REJECTED };

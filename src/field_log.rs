@@ -157,17 +157,16 @@ impl CallLog {
     pub fn wire(&mut self, ev: &WireEvent) {
         let (room, call, t_ms) = (self.room.clone(), self.call.clone(), self.t_ms());
         match ev {
-            WireEvent::Waiting { cause } => {
+            WireEvent::Waiting { cause, .. } => {
                 tracing::info!(target: "ciris_field", room = %room, call = %call, t_ms, cause, "call waiting");
             }
-            WireEvent::Started => {
+            WireEvent::Started { .. } => {
                 tracing::info!(target: "ciris_field", room = %room, call = %call, t_ms, "call started");
             }
-            // TODO(edge roll): `Ended` carries the CallSummary; log it whole.
-            WireEvent::Ended => {
-                tracing::info!(target: "ciris_field", room = %room, call = %call, t_ms, "call ended by the wire");
+            WireEvent::Ended(summary) => {
+                tracing::info!(target: "ciris_field", room = %room, call = %call, t_ms, summary = ?summary, "call ended by the wire");
             }
-            WireEvent::Call(e) => self.event(e),
+            WireEvent::Call { event, .. } => self.event(event),
         }
     }
 

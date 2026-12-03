@@ -789,24 +789,24 @@ impl Calls {
         let room = j.room.clone();
         lock(&j.field).wire(&ev);
         match ev {
-            WireEvent::Waiting { cause } => {
+            WireEvent::Waiting { cause, .. } => {
                 *lock(&j.waiting) = Some(cause);
                 j.events.put(Some("waiting".into()), json!({ "type": "call_waiting", "cause": cause }));
             }
-            WireEvent::Started => {
+            WireEvent::Started { .. } => {
                 *lock(&j.waiting) = None;
                 j.events.put(Some("waiting".into()), json!({ "type": "call_started" }));
                 if j.publish_pending.load(Ordering::Acquire) {
                     self.publish_own(wire, &j).await;
                 }
             }
-            WireEvent::Ended => {
+            WireEvent::Ended(_) => {
                 let mut e = lock(&j.ended);
                 if e.is_none() {
                     *e = Some(("hung_up", "call.end.hung_up"));
                 }
             }
-            WireEvent::Call(e) => self.on_call_event(&room, &j, e).await,
+            WireEvent::Call { event, .. } => self.on_call_event(&room, &j, event).await,
         }
     }
 
@@ -914,6 +914,36 @@ impl Calls {
             }
             CallEvent::Stranded => {
                 j.events.put(Some("stranded".into()), json!({ "type": "stranded" }));
+            }
+            // Edge 47: the uplink is shedding this node's own media (load
+            // ladder), and when it clears.
+            CallEvent::MediaWithheld { stream } => {
+                j.events.put(Some("own_media".into()), json!({ "type": "own_media_withheld", "stream": hex::encode(stream.0) }));
+            }
+            CallEvent::MediaResumed { withheld_ms } => {
+                j.events.put(Some("own_media".into()), json!({ "type": "own_media_resumed", "withheld_ms": withheld_ms }));
+            }
+            // Per-member legs: the path each one travels (direct / forwarded).
+            CallEvent::LegUp { peer, path, opened_ms, .. } => {
+                let p = peer.0.to_string();
+                j.events.put(
+                    Some(format!("leg:{p}")),
+                    json!({ "type": "leg_up", "node": p, "path": path.as_str(), "opened_ms": opened_ms }),
+                );
+            }
+            CallEvent::LegDown { peer, cause, up_for_ms, .. } => {
+                let p = peer.0.to_string();
+                j.events.put(
+                    Some(format!("leg:{p}")),
+                    json!({ "type": "leg_down", "node": p, "cause": cause, "up_for_ms": up_for_ms }),
+                );
+            }
+            CallEvent::LegPathChanged { peer, from, to, .. } => {
+                let p = peer.0.to_string();
+                j.events.put(
+                    Some(format!("leg:{p}")),
+                    json!({ "type": "leg_path_changed", "node": p, "from": from.as_str(), "to": to.as_str() }),
+                );
             }
         }
     }
