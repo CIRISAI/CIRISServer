@@ -231,6 +231,50 @@ impl ProofVerifier for RecordVerifier {
     }
 }
 
+/// The terms the running mesh published its own route with, kept so an
+/// announce can republish it at the wider scope.
+struct OwnRouteTerms {
+    engine: Arc<Engine>,
+    store: Arc<PersistStore>,
+    key_id: String,
+    transport: ciris_persist::federation::edition2::occurrence::BindTransport,
+    listen: Option<SocketAddr>,
+}
+
+static OWN_ROUTE: RwLock<Option<OwnRouteTerms>> = RwLock::new(None);
+
+/// Republish this node's own route after an announce (persist 62.0.3).
+///
+/// A route published before the announce states `self` and does not
+/// replicate to another person's node; `NodeRoute` does not say its scope
+/// (next persist cut), so an announce republishes unconditionally. The newer
+/// row is the one in force. Call AFTER the federation owner binding is held:
+/// a binding whose reading waits counts as none and `own_route_scope`
+/// answers `self`. No mesh running (or another node's key): nothing to do,
+/// the next mesh start reads the scope itself.
+pub async fn republish_own_route_after_announce(node_key_id: &str) {
+    let terms = match OWN_ROUTE.read() {
+        Ok(g) => g.as_ref().filter(|t| t.key_id == node_key_id).map(|t| {
+            (
+                Arc::clone(&t.engine),
+                Arc::clone(&t.store),
+                t.key_id.clone(),
+                t.transport.clone(),
+                t.listen,
+            )
+        }),
+        Err(_) => None,
+    };
+    let Some((engine, store, key_id, transport, listen)) = terms else {
+        tracing::info!(node_key_id, "announce: no running mesh for this node; its next start states the route's scope");
+        return;
+    };
+    let me = PeerRef::new(&key_id);
+    if let Err(e) = ensure_own_route(&engine, &store, &me, &key_id, transport, listen, true).await {
+        tracing::warn!(node_key_id, error = %format!("{e:#}"), "announce: own route republish failed; the next mesh start retries");
+    }
+}
+
 /// Put the node's route row in the store when the one in force is not ours
 /// (first boot, or new transport / transit keys). Persist produces and
 /// admits it; the server only supplies the terms.
@@ -241,6 +285,7 @@ async fn ensure_own_route(
     key_id: &str,
     transport: ciris_persist::federation::edition2::occurrence::BindTransport,
     listen: Option<SocketAddr>,
+    force: bool,
 ) -> Result<()> {
     use ciris_persist::federation::edition2::names::RowId as EngineRow;
     use ciris_persist::federation::edition2::occurrence::{publish_bind, BindTerms};
@@ -255,7 +300,7 @@ async fn ensure_own_route(
                     .transit_xwing_pubkey
                     .as_deref()
                     .is_some_and(|t| t == &route.transit_xwing_pubkey[..]);
-            if same {
+            if same && !force {
                 tracing::info!(row = %hex::encode(route.row_id.0), "mesh: own route in force, kept");
                 return Ok(());
             }
@@ -400,23 +445,26 @@ impl MeshRuntime {
 
         let store = Arc::new(PersistStore::new(Arc::clone(&engine)));
         let step_t0 = std::time::Instant::now();
-        ensure_own_route(
-            &engine,
-            &store,
-            &me,
-            &s.key_id,
-            ciris_persist::federation::edition2::occurrence::BindTransport {
-                reticulum_x25519_pubkey: keys.reticulum_x25519.to_vec(),
-                reticulum_ed25519_pubkey: keys.reticulum_ed25519.to_vec(),
-                app_name: ROW_APP_NAME.into(),
-                aspects: ROW_ASPECTS.iter().map(|a| (*a).to_owned()).collect(),
-                transit_xwing_pubkey: Some(transit_pub.to_vec()),
-                onion_hop_xwing_pubkey: Some(hop_pub.to_vec()),
-            },
-            s.listen,
-        )
-        .await
-        .context("mesh: the node's own route")?;
+        let route_transport = ciris_persist::federation::edition2::occurrence::BindTransport {
+            reticulum_x25519_pubkey: keys.reticulum_x25519.to_vec(),
+            reticulum_ed25519_pubkey: keys.reticulum_ed25519.to_vec(),
+            app_name: ROW_APP_NAME.into(),
+            aspects: ROW_ASPECTS.iter().map(|a| (*a).to_owned()).collect(),
+            transit_xwing_pubkey: Some(transit_pub.to_vec()),
+            onion_hop_xwing_pubkey: Some(hop_pub.to_vec()),
+        };
+        ensure_own_route(&engine, &store, &me, &s.key_id, route_transport.clone(), s.listen, false)
+            .await
+            .context("mesh: the node's own route")?;
+        if let Ok(mut g) = OWN_ROUTE.write() {
+            *g = Some(OwnRouteTerms {
+                engine: Arc::clone(&engine),
+                store: Arc::clone(&store),
+                key_id: s.key_id.clone(),
+                transport: route_transport,
+                listen: s.listen,
+            });
+        }
         mesh_start_step("own_route", step_t0);
 
         // Room keys: the engine's sealed key-value store.

@@ -1329,6 +1329,9 @@ pub async fn promote_owner_binding_to_federation(
         attestation_id = %attestation_id,
         "promoted owner-binding to cohort_scope=federation (owner re-signed at the wider audience)"
     );
+    // The route published before this announce states `self`; republish it
+    // now that the federation binding is held (persist 62.0.3).
+    crate::mesh_runtime::republish_own_route_after_announce(node_key_id).await;
     Ok(PromotedOwnerBinding {
         responsible_user_key_id: owner,
         attestation_id: Some(attestation_id),
