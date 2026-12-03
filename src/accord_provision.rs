@@ -1073,9 +1073,49 @@ fn piv_pin_tries_remaining() -> Option<(u32, u32)> {
 /// lets the normal path run. A guard on the ceremony's critical path must fail
 /// open: refusing a legitimate holder because a subprocess printed something
 /// unexpected would be worse than the hazard it prevents.
+///
+/// 0.6: the roster compared against is the 11-21 genesis holders' Ed25519
+/// halves ([`GENESIS_HOLDER_ED25519`]), public, from the bundle's holder
+/// records. A label not in the table (a test holder) is never refused.
 fn piv_preflight_matches_holder(expected_key_id: &str, piv_slot: &str) -> Result<(), String> {
-    let _ = (expected_key_id, piv_slot);
-    Err("accord.piv_preflight_awaits_persist: the holder roster read this compared against is not in persist 62".to_owned())
+    let Some(inserted) = piv_slot_pubkey_b64(piv_slot) else {
+        return Ok(());
+    };
+    match GENESIS_HOLDER_ED25519.iter().find(|(_, k)| *k == inserted) {
+        Some((label, _)) if *label != expected_key_id => Err(format!(
+            "the YubiKey inserted holds {label}'s key, not {expected_key_id}'s: swap tokens before \
+             entering a PIN (no PIN attempt was spent)"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The 11-21 genesis accord holders' Ed25519 halves (base64), by label, read
+/// from CIRISConstitution `genesis/humanity-accord-v1/package/holder-record-{0,1,2}.cose`
+/// (the last 32 bytes of each 1984-byte composite key). Public keys only.
+pub const GENESIS_HOLDER_ED25519: [(&str, &str); 3] = [
+    ("A1", "HMxA7KlgwUn5oWQlufB4aeFouTmFGsTILNphe0E3KlM="),
+    ("B1", "PyQ8he9WTXrhRTjPzP7kpRBKr+hBK3Pe0+qvaSkfPg4="),
+    ("C1", "Lj9+kYThGYBTj/iJ6CKE1mweMIDuoeW3VrrpmRQ1kfQ="),
+];
+
+/// The slot's Ed25519 public key (base64), read with no PIN through `ykman`;
+/// `None` on any failure (the preflight fails open).
+fn piv_slot_pubkey_b64(slot: &str) -> Option<String> {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+
+    let out = std::process::Command::new("ykman")
+        .args(["piv", "keys", "export", slot, "-"])
+        .output()
+        .ok()?;
+    let pem = String::from_utf8_lossy(&out.stdout);
+    let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect::<Vec<_>>().concat();
+    let der = B64.decode(body.trim()).ok()?;
+    if der.len() < 32 {
+        return None;
+    }
+    Some(B64.encode(&der[der.len() - 32..]))
 }
 
 pub(crate) async fn open_holder_identity(
