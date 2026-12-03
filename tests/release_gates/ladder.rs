@@ -374,23 +374,19 @@ pub const LOCALIZATION_REACHABLE: Invariant = Invariant {
 
 pub const ERASURE_NOISE_FLOOR: Invariant = Invariant {
     id: "erasure-noise-floor",
-    preserves: "Provable individual-unrecoverability: revocation hard-deletes with no retained \
-                tier reconstructing, the measured noise floor sits below the information floor, \
-                and N→1 aggregation erases the individual below the 1/N gist bound.",
+    preserves: "Provable individual-unrecoverability: an author's withdrawal leaves nothing of \
+                the withdrawn on any read or on disk (0.6: a chat row's disclosures erased, a \
+                small file's row dropped, a large file's blob cut), measured by scanning every \
+                file the node wrote. The 0.5 fountain sub-claims (noise floor below the \
+                information floor, N→1 aggregation) are declared gaps: 0.6 writes no fountain tier.",
     unsafe_to_ship: "This is the erasure-compliance claim the project makes in public. It is a \
                      MEASURED property, not a design intent — losing the measurement means the \
                      claim is an assertion about code nobody re-measured.",
-    // NB: the N→1 aggregation sub-claim is NOT in this list. It is declared in
-    // [`UNPROVEN`] instead, because its test has never run — see the comment there.
+    // NB: the fountain sub-claims are NOT in this list. They are declared in
+    // [`UNPROVEN`]: 0.6 writes no fountain content, so there is nothing to measure.
     proofs: &[Proof {
-        file: "tests/noise_floor.rs",
-        tests: &[
-            "revocation_hard_deletes_and_no_retained_tier_reconstructs",
-            "revocation_purges_member_tiers_but_not_the_composite",
-            "measured_noise_floor_below_information_floor",
-            "structured_and_known_plaintext_stay_below_floor",
-            "dominance_and_multiplicity_are_rejected_on_v3",
-        ],
+        file: "tests/erasure_floor_v62.rs",
+        tests: &["a_withdrawal_leaves_nothing_of_the_withdrawn_on_any_read_or_on_disk"],
     }],
 };
 
@@ -404,22 +400,29 @@ pub const ERASURE_NOISE_FLOOR: Invariant = Invariant {
 /// closed without someone noticing that the declaration is now false.
 ///
 /// `(rung id, file::test, why it does not run)`
-/// 0.6 rev 16: why the erasure rung and its declared gap stay red. persist 62
-/// answers erasure `Unsupported` (the server's `erasure_not_in_62`), so there is
-/// nothing to measure; the rung is not faked or ignored.
-pub const ERASURE_PENDING: &str = " — erasure returns in persist 62.x; proof follows \
-     (persist 62 answers erasure Unsupported: the server's `erasure_not_in_62`)";
+/// 0.6: why a declared erasure gap's file is missing (kept for the message).
+pub const ERASURE_PENDING: &str = " — the 0.5 fountain proof (tests/noise_floor.rs) was \
+     retired in 0.6; its sub-claims are declared in tests/erasure_floor_v62.rs";
 
-pub const UNPROVEN: &[(&str, &str, &str, &str)] = &[(
-    ERASURE_NOISE_FLOOR.id,
-    "tests/noise_floor.rs",
-    "aggregation_collapse_erases_the_individual_pending_ciris_edge_266",
-    "#[ignore]d as a WAITING ACCEPTANCE TEST (CIRISServer#239). Edge's N→1 operator has \
-     shipped since v9.0.0; what is missing is this test CALLING it. As written it builds a \
-     fabricated independent composite, which makes residual_fidelity < 1/N true by \
-     construction — a number, not a proof. So the '1/N gist bound' half of the erasure claim \
-     is currently DESIGN INTENT, not a measurement, and 0.5.156 must not say otherwise.",
-)];
+pub const UNPROVEN: &[(&str, &str, &str, &str)] = &[
+    (
+        ERASURE_NOISE_FLOOR.id,
+        "tests/erasure_floor_v62.rs",
+        "fountain_noise_floor_below_the_information_floor",
+        "#[ignore]d: 0.6 writes no fountain tier and edge 47 ships no fountain codec, so the \
+         measured noise floor (a revoked item's retained symbols below n_source reconstruct \
+         nothing above chance) has nothing to measure. The 0.5 proof lived in \
+         tests/noise_floor.rs. Restore it the day fountain storage is written again.",
+    ),
+    (
+        ERASURE_NOISE_FLOOR.id,
+        "tests/erasure_floor_v62.rs",
+        "aggregation_collapse_erases_the_individual",
+        "#[ignore]d: N→1 aggregation (the 1/N gist bound) was never measured (CIRISServer#239: \
+         the 0.5 test built a fabricated composite), and 0.6 writes no aggregated tier. Design \
+         intent, not a measurement.",
+    ),
+];
 
 /// **The dark test files** — compiled by CI, never executed by it.
 ///

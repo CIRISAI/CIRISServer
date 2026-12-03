@@ -228,17 +228,5 @@ fn gate_identity_is_derived_never_claimed() {
 /// Provable individual-unrecoverability — the erasure claim, measured.
 #[test]
 fn gate_erasure_noise_floor() {
-    // 0.6 rev 16: red until persist 62.x brings erasure back. The reason leads
-    // the failure; assert_proven's own message (what is missing) follows.
-    if let Err(e) = std::panic::catch_unwind(|| assert_proven(&ERASURE_NOISE_FLOOR)) {
-        let detail = e
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-            .unwrap_or_default();
-        panic!(
-            "erasure returns in persist 62.x; proof follows (persist 62 answers erasure \
-             Unsupported: the server's `erasure_not_in_62`)\n{detail}"
-        );
-    }
+    assert_proven(&ERASURE_NOISE_FLOOR);
 }
