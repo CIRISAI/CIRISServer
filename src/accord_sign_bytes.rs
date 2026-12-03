@@ -31,6 +31,14 @@
 //! for this verb, because the tracing sink writes to stdout); prompts and errors go
 //! to stderr. Nothing is written to disk. The ML-DSA seed is unwrapped in memory by
 //! `UsbWrappedMlDsa65Signer` and never leaves the process.
+//!
+//! **The 11-21 genesis layout.** The real genesis holders' ML-DSA-65 half is a
+//! plain 32-byte hex seed on the holder's stick (`GENESIS-2026-11-21/A1-mldsa65.seed`),
+//! not a YubiKey-wrapped file; the Ed25519 half is still the YubiKey's PIV key
+//! (A1's matches the key its June USB file names). `--mldsa-seed <file>` takes
+//! that path in place of `--usb`, and requires `--identity-ref`, because a bare
+//! seed names no holder: the composite of the two halves must derive the
+//! published reference or nothing is printed.
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
@@ -39,13 +47,17 @@ use zeroize::Zeroize;
 
 const USAGE: &str =
     "usage: ciris-server accord sign-bytes --key-id <holder> --usb <dir> --in <file> \
-     [--identity-ref <ref>] [--pin-stdin] [--piv-slot 9c] [--module <libykcs11>]";
+     [--identity-ref <ref>] [--pin-stdin] [--piv-slot 9c] [--module <libykcs11>]\n\
+     11-21 genesis holders: --key-id <holder> --mldsa-seed <USB>/GENESIS-2026-11-21/<holder>-mldsa65.seed \
+     --in <file> --identity-ref <ref> (the ML-DSA-65 half is a plain 32-byte hex seed, the Ed25519 half the YubiKey)";
 
 /// Parsed flags.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Args {
     key_id: String,
     usb: String,
+    /// The 11-21 genesis layout: a plain hex ML-DSA-65 seed file (no USB wrap).
+    mldsa_seed: Option<String>,
     input: String,
     identity_ref: Option<String>,
     pin_stdin: bool,
@@ -60,6 +72,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args> {
         match arg.as_str() {
             "--key-id" => a.key_id = val("--key-id")?,
             "--usb" => a.usb = val("--usb")?,
+            "--mldsa-seed" => a.mldsa_seed = Some(val("--mldsa-seed")?),
             "--in" => a.input = val("--in")?,
             "--identity-ref" => a.identity_ref = Some(val("--identity-ref")?),
             "--pin-stdin" => a.pin_stdin = true,
@@ -68,8 +81,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args> {
             other => bail!("unknown accord-sign-bytes arg: {other}\n{USAGE}"),
         }
     }
-    if a.key_id.is_empty() || a.usb.is_empty() || a.input.is_empty() {
-        bail!("--key-id, --usb and --in are all required\n{USAGE}");
+    if a.key_id.is_empty() || a.input.is_empty() || (a.usb.is_empty() == a.mldsa_seed.is_none()) {
+        bail!("--key-id, --in and exactly one of --usb / --mldsa-seed are required\n{USAGE}");
+    }
+    if a.mldsa_seed.is_some() && a.identity_ref.is_none() {
+        // A bare seed file names no holder; the reference is what ties it to one.
+        bail!("--mldsa-seed needs --identity-ref (the holder's published reference)\n{USAGE}");
     }
     Ok(a)
 }
@@ -182,12 +199,20 @@ async fn sign(a: &Args, bytes: &[u8], user_pin: Option<String>) -> Result<Signed
         module_path: a.module.clone(),
     };
     eprintln!(
-        "opening {}'s YubiKey and USB key; touch the YubiKey when it blinks",
+        "opening {}'s YubiKey and ML-DSA key; touch the YubiKey when it blinks",
         a.key_id
     );
-    let (ed, ml) = crate::accord_provision::open_holder_signers(&a.key_id, &a.usb, &pkcs11)
-        .await
-        .map_err(|(_, msg)| anyhow!(msg))?;
+    let (ed, ml) = match &a.mldsa_seed {
+        None => crate::accord_provision::open_holder_signers(&a.key_id, &a.usb, &pkcs11)
+            .await
+            .map_err(|(_, msg)| anyhow!(msg))?,
+        Some(path) => {
+            let ml = open_seed_file(path, &a.key_id)?;
+            let ed = crate::accord_provision::open_holder_ed25519(&a.key_id, &pkcs11)
+                .map_err(|(_, msg)| anyhow!(msg))?;
+            (ed, ml)
+        }
+    };
     let public = ciris_keyring::composite::composite_public_key(ed.as_ref(), ml.as_ref())
         .await
         .map_err(|e| anyhow!("read the token's composite public key: {e}"))?;
@@ -195,6 +220,19 @@ async fn sign(a: &Args, bytes: &[u8], user_pin: Option<String>) -> Result<Signed
         .await
         .map_err(|e| anyhow!("hardware sign failed (touch timed out?): {e}"))?;
     Ok(Signed { identity_ref: String::new(), public_key: public.as_bytes().to_vec(), signature })
+}
+
+/// The 11-21 genesis ML-DSA-65 half: a file holding the 32-byte seed as 64
+/// hex characters. Read, decoded and scrubbed here; never printed.
+fn open_seed_file(path: &str, key_id: &str) -> Result<std::sync::Arc<dyn ciris_keyring::PqcSigner>> {
+    let mut text = std::fs::read_to_string(path).with_context(|| format!("read the ML-DSA seed file {path}"))?;
+    let decoded = hex::decode(text.trim());
+    text.zeroize();
+    let mut seed = decoded.map_err(|_| anyhow!("{path} is not a hex ML-DSA-65 seed"))?;
+    let signer = ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&seed, format!("{key_id}-mldsa65"));
+    seed.zeroize();
+    let signer = signer.map_err(|e| anyhow!("{path}: {e}"))?;
+    Ok(std::sync::Arc::new(signer))
 }
 
 #[cfg(not(feature = "pkcs11"))]
@@ -235,6 +273,22 @@ mod tests {
         assert_eq!(a.key_id, "A1");
         assert!(a.pin_stdin);
         assert_eq!(a.piv_slot.as_deref(), Some("9a"));
+    }
+
+    #[test]
+    fn a_genesis_seed_file_takes_the_place_of_the_usb_and_needs_the_reference() {
+        let seed = ["--key-id", "A1", "--mldsa-seed", "/u/GENESIS-2026-11-21/A1-mldsa65.seed", "--in", "m"];
+        // No reference: a bare seed file names no holder.
+        assert!(parse(argv(&seed)).is_err());
+        let mut with_ref = seed.to_vec();
+        with_ref.extend(["--identity-ref", "urn:x"]);
+        let a = parse(argv(&with_ref)).unwrap();
+        assert_eq!(a.mldsa_seed.as_deref(), Some("/u/GENESIS-2026-11-21/A1-mldsa65.seed"));
+        assert!(a.usb.is_empty());
+        // Both custody shapes at once: refused.
+        let mut both = with_ref.clone();
+        both.extend(["--usb", "/u"]);
+        assert!(parse(argv(&both)).is_err());
     }
 
     /// 0.6 (persist 62.0.3): the output is ONE composite signature; it

@@ -1127,6 +1127,38 @@ pub(crate) async fn open_holder_signers(
             ),
         ));
     }
+    let yubikey_ed = open_holder_ed25519(key_id, pkcs11)?;
+    let mldsa =
+        match UsbWrappedMlDsa65Signer::open(yubikey_ed.as_ref(), key_id, usb_dir.clone()).await {
+            Ok(m) => m,
+            Err(e) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                    "couldn't re-open the USB-wrapped ML-DSA key for '{key_id}' at {}: {e} — is \
+                     this the SAME USB + YubiKey pair you provisioned this holder with?",
+                    usb_dir.display()
+                ),
+                ))
+            }
+        };
+    Ok((yubikey_ed, Arc::new(mldsa) as Arc<dyn PqcSigner>))
+}
+
+/// The holder's Ed25519 half: its YubiKey's PIV key, after the preflight that
+/// refuses a token positively identified as another holder (no PIN spent).
+/// The 11-21 genesis holders pair this half with a plain ML-DSA-65 seed file
+/// (`GENESIS-2026-11-21/{label}-mldsa65.seed`), not a USB-wrapped one.
+#[cfg(feature = "pkcs11")]
+pub(crate) fn open_holder_ed25519(
+    key_id: &str,
+    pkcs11: &ProvisionPkcs11,
+) -> Result<std::sync::Arc<dyn ciris_keyring::HardwareSigner>, (StatusCode, String)> {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use crate::identity::{default_ykcs11_module, Pkcs11Options, DEFAULT_PIV_SLOT};
+
     let piv_slot = pkcs11
         .piv_slot
         .clone()
@@ -1175,21 +1207,7 @@ pub(crate) async fn open_holder_signers(
             ));
         }
     };
-    let mldsa =
-        match UsbWrappedMlDsa65Signer::open(yubikey_ed.as_ref(), key_id, usb_dir.clone()).await {
-            Ok(m) => m,
-            Err(e) => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                    "couldn't re-open the USB-wrapped ML-DSA key for '{key_id}' at {}: {e} — is \
-                     this the SAME USB + YubiKey pair you provisioned this holder with?",
-                    usb_dir.display()
-                ),
-                ))
-            }
-        };
-    Ok((yubikey_ed, Arc::new(mldsa) as Arc<dyn PqcSigner>))
+    Ok(yubikey_ed)
 }
 
 #[cfg(feature = "pkcs11")]
