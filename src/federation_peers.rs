@@ -780,9 +780,10 @@ async fn test_genesis_bundle(State(st): State<PeersState>) -> Response {
     // 0.6 rev 12: this minted a 0.5 `GenesisBundle` (authorizations, holder
     // partials) through persist's genesis module, which persist 62 deleted.
     let _ = st;
-    err(
+    crate::auth::refusal::refuse(
         StatusCode::NOT_IMPLEMENTED,
-        "test_genesis_bundle: the 0.5 genesis bundle substrate is gone in 0.6",
+        "federation.test_genesis_bundle_not_in_06",
+        "The 0.5 genesis bundle substrate the test-anchor door minted with is gone in 0.6.",
     )
 }
 

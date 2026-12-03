@@ -159,15 +159,12 @@ async fn a_public_room_on_one_node_below_the_owner_gate() {
     }
     let chat: Vec<_> = ms.iter().filter(|m| m.dimension == rooms::CHAT_DIMENSION).collect();
     assert_eq!(chat.len(), 4, "four chat entries (the attachment among them)");
-    // persist 62: file:v1's family cell `descends_on_withdrawal = row` takes
-    // the whole row on its author's withdrawal (chat keeps the statement and
-    // loses only its disclosures), so the withdrawn file is no longer listed.
-    // TODO(persist 62.0.4): list it as a tombstone from the cut record's family.
-    assert_eq!(
-        ms.iter().filter(|m| m.dimension == rooms::FILE_DIMENSION).count(),
-        0,
-        "the withdrawn file:v1 row is erased"
-    );
+    // persist 62.0.3: a small file (its bytes in the row) is dropped whole on
+    // its author's withdrawal; its `withdraws` row (under file:v1) stands in.
+    let files: Vec<_> = ms.iter().filter(|m| m.dimension == rooms::FILE_DIMENSION).collect();
+    assert_eq!(files.len(), 1, "one file:v1 entry (withdrawn)");
+    assert_eq!((files[0].id, files[0].status), (frow, "withdrawn"));
+    assert!(files[0].inner.is_none(), "nothing of the erased row is shown");
     let attached = chat.iter().find(|m| m.id == att).expect("the attachment message");
     let inner = attached.inner.as_ref().expect("in clear in a public room");
     assert_eq!(inner.get_text("t").and_then(|v| v.as_text()), Some("file"));

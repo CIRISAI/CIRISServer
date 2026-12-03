@@ -55,7 +55,7 @@ async fn remote(router: &axum::Router, path: &str) -> (StatusCode, Value) {
 fn assert_identity_card(v: &Value, node_key: &str, with_counts: bool) {
     let d = &v["data"];
     assert_eq!(d["signer_key_id"], node_key, "signer_key_id is the node key: {v}");
-    assert_eq!(d["crate_version"], "47.0.0", "crate_version is edge's: {v}");
+    assert_eq!(d["crate_version"], ciris_edge::version::VERSION, "crate_version is edge's: {v}");
     let caps: Vec<&str> = d["capabilities"].as_array().expect("capabilities").iter().filter_map(Value::as_str).collect();
     assert!(caps.contains(&"metrics"), "metrics is served: {caps:?}");
     for c in &caps {
@@ -82,7 +82,7 @@ fn assert_metrics_shape(v: &Value) {
     assert!(d["durable_queue_depth"].is_null(), "no 47 source: null, never a 0 that reads as drained");
     assert_eq!(d["inline_text_subscriber_count"], 0, "a number, so the client decodes");
     assert!(d["metrics_totals"].is_object());
-    assert_eq!(d["edge_version"], "47.0.0");
+    assert_eq!(d["edge_version"], ciris_edge::version::VERSION);
     let unsourced: Vec<&str> = d["unsourced"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert_eq!(unsourced, ciris_server::federation_surface::UNSOURCED_METRICS);
 }

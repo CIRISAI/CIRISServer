@@ -1847,6 +1847,42 @@ impl RoomsHost {
                 clear: if room.private { None } else { cur.row.payload.get_text("body").cloned() },
             }));
         }
+        // A withdrawn small file is dropped whole (persist 62.0.3: its bytes
+        // ride in the row), so its `withdraws` row is all that remains. That
+        // row is written under the target's own family, and it stands in the
+        // timeline as the withdrawn entry, at the withdrawal's instant.
+        let fam_dim: BTreeMap<String, &'static str> = [CHAT_DIMENSION, FILE_DIMENSION]
+            .into_iter()
+            .filter_map(|d| family_of_dimension(d).map(|f| (f.to_string(), d)))
+            .collect();
+        let dir = self.engine.federation_directory();
+        for h in all.iter().filter(|h| h.row.row_type == "withdraws") {
+            let Some(target) = ref_of(&h.row.payload, "target") else {
+                continue;
+            };
+            if by_id.contains_key(&target) || out.iter().any(|(_, m)| m.original == target) {
+                continue;
+            }
+            if !erased_by_withdrawal(dir.as_ref(), &target).await? {
+                continue;
+            }
+            let author = h.row.author.clone().unwrap_or_default();
+            out.push(((h.row.asserted_at_ms, target), Message {
+                id: target,
+                original: target,
+                edits: None,
+                mine: author == me,
+                author,
+                asserted_at_ms: h.row.asserted_at_ms,
+                answers: None,
+                dimension: fam_dim.get(&h.row.family).copied().unwrap_or_default().to_owned(),
+                status: "withdrawn",
+                status_row: Some(h.row.row_id),
+                inner: None,
+                unopened: None,
+                clear: None,
+            }));
+        }
         // A message sits where its first row's signed instant puts it (an
         // edit does not move it); the sort is stable on (instant, row id).
         out.sort_by_key(|(k, _)| *k);
@@ -3901,10 +3937,11 @@ impl RoomsHost {
             .await
             .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?;
         let Some(f) = found else {
-            // persist 62: an author's withdrawal erases the withdrawn row
-            // itself (it loads Absent), so the row's signer can no longer be
-            // read; the withdrawal row naming it is what remains, and persist
-            // erases only on its author's word. Its bytes are cut, not missing.
+            // persist 62.0.3: a withdrawn small file (bytes in the row) is
+            // dropped whole (it loads Absent), so the row's signer can no
+            // longer be read; the withdrawal naming it is what remains, and
+            // persist drops only under an admitted withdrawal. Its bytes are
+            // cut, not missing.
             if author_withdrew(dir.as_ref(), row).await? || erased_by_withdrawal(dir.as_ref(), row).await? {
                 return Err(Refusal::new(404, "files.bytes_not_held", format!("file row {} is withdrawn; its bytes are cut", row_hex(row))));
             }
@@ -4164,10 +4201,11 @@ where
 }
 
 /// A row persist no longer holds that a held `withdraws` row still names as
-/// its target. persist 62 drops a row only under a `withdraws` the kernel
-/// admits (the target's own person, or a subject the target names), and the
-/// family model's `descends_on_withdrawal = row` cell (file:v1) takes the
-/// whole row; a `recants` drops nothing.
+/// its target. persist 62.0.3 drops a small file's row whole (its bytes ride
+/// in the row, `ask::blobs::cut_if_withdrawn`) only under a `withdraws` the
+/// kernel admits (the target's own person, or a subject the target names);
+/// a `recants` drops nothing. No tombstone is written for it yet (62.0.4
+/// adds one, read by `Engine::erased_row`).
 async fn erased_by_withdrawal<D>(dir: &D, row: &RowId) -> Result<bool, Refusal>
 where
     D: ciris_persist::federation::FederationDirectory + ?Sized,

@@ -193,10 +193,9 @@ fn a_head_not_read_leaves_the_profile_undecided() {
 
 /// Real rows on a node (persist 62.0.2's producers, through the server's
 /// deferral door): the request, the owner's approval and the agent's base
-/// amendment are read back, mapped, and handed to the kernel. Persist's
-/// `deferral_response` names no `refs.head`, so the kernel reads the
-/// approval as unseated: the amendment is `identity_amendment_unauthorized`
-/// (the gap this rev reports).
+/// amendment are read back, mapped, and handed to the kernel. Persist
+/// 62.0.3's `deferral_response` names the request as its `refs.head`, so the
+/// approval is seated and the amendment counts (the gap 62.0.2 left is closed).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_rows_on_a_node() {
     use ciris_server::agent_deferral as d;
@@ -212,9 +211,9 @@ async fn real_rows_on_a_node() {
     let p = ciris_server::amendment_profile::amendment_profile(&a.engine, &agent).await.expect("profile");
     println!("{}", serde_json::to_string_pretty(&p).unwrap());
     assert_eq!(p["rows"].as_object().unwrap().len(), 1, "{p}");
-    assert_eq!(p["rows"][&am1]["answer"], "refused", "{p}");
-    assert_eq!(p["rows"][&am1]["reason"], "identity_amendment_unauthorized", "{p}");
-    assert_eq!(p["state"], "unanchored", "{p}");
+    assert_eq!(p["rows"][&am1]["answer"], "counted", "{p}");
+    assert!(p["rows"][&am1]["reason"].is_null(), "{p}");
+    assert_eq!(p["state"], "anchored", "{p}");
     let got = d::deferral_rows(&a.engine, &[resp]).await.unwrap();
     println!("the approval as held: {}", got[0]);
     let _ = std::fs::remove_dir_all(&a.home);
