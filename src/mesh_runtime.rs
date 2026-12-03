@@ -294,8 +294,19 @@ async fn ensure_own_route(
         }],
         _ => Vec::new(),
     };
+    // v62.0.3: a route row STATES its cohort_scope (None is refused for
+    // every bind but a first-bundle seat). Federation where a live owner
+    // binding of this node sits at federation (announced), else self.
+    let cohort_scope = match ciris_persist::ask::occurrence_plan::own_route_scope(dir.as_ref(), &key_id.to_owned())
+        .await
+        .map_err(|e| anyhow!("own route scope: {e}"))?
+    {
+        ciris_persist::ask::produce::BindingScope::Federation => "federation",
+        _ => "self",
+    };
     let terms = BindTerms {
         author: key_id.to_owned(),
+        cohort_scope: Some(cohort_scope.into()),
         identity_key_id: key_id.to_owned(),
         occurrence_key_id: key_id.to_owned(),
         device_class: "server".into(),
@@ -311,7 +322,7 @@ async fn ensure_own_route(
     let out = publish_bind(dir.as_ref(), Some(signer), Some(signer), &terms)
         .await
         .map_err(|e| anyhow!("publish_bind (own route): {} / {e}", e.kind()))?;
-    tracing::info!(row = %out.row_id, landed = out.landed, "mesh: own route published (publish_bind)");
+    tracing::info!(row = %out.row_id, landed = out.landed, cohort_scope, "mesh: own route published (publish_bind)");
     Ok(())
 }
 
