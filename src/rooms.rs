@@ -286,6 +286,18 @@ impl Writer {
             .map_err(|e| anyhow!("sign: {e}"))?;
         Ok(d.assemble(sig))
     }
+
+    /// Sign a blind draft (persist 62.0.4 `BlindDraft::assemble`): the
+    /// statement to put, its disclosures presented in `sd_claims`, so the
+    /// door keeps the set and stores the statement bare.
+    pub async fn sign_blind(&self, d: &ciris_persist::federation::erasable::BlindDraft) -> Result<Vec<u8>> {
+        let sig = self
+            .signer
+            .sign_composite(d.sig_structure())
+            .await
+            .map_err(|e| anyhow!("sign: {e}"))?;
+        Ok(d.assemble(sig))
+    }
 }
 
 // ─── Voices: this node's room keys, sealed at rest ──────────────────────────
@@ -1079,12 +1091,9 @@ impl RoomsHost {
         w: &Writer,
         d: &ciris_persist::federation::erasable::BlindDraft,
         what: &str,
-    ) -> Result<(RowId, Vec<u8>), Refusal> {
-        let bare = w.sign(&d.draft).await.map_err(|e| write_failed(what, e))?;
-        let st = ciris_persist::federation::erasable::with_disclosures(&bare, &d.disclosures.disclosures)
-            .ok_or_else(|| write_failed(what, "the signed statement does not decode to present its disclosures"))?;
-        let id = self.put(&st, what).await?;
-        Ok((id, bare))
+    ) -> Result<RowId, Refusal> {
+        let st = w.sign_blind(d).await.map_err(|e| write_failed(what, e))?;
+        self.put(&st, what).await
     }
 
     async fn sign_put(&self, w: &Writer, d: &Draft, what: &str) -> Result<(RowId, Vec<u8>), Refusal> {
@@ -1546,7 +1555,7 @@ impl RoomsHost {
         };
         let d = pr::content_row(&w.pen, dimension, &body, &facts)
             .map_err(|e| write_failed("content_row", e))?;
-        let (id, _) = self.sign_put_blind(&w, &d, "content_row").await?;
+        let id = self.sign_put_blind(&w, &d, "content_row").await?;
         Ok(Sent { id, excluded })
     }
 
@@ -1614,7 +1623,7 @@ impl RoomsHost {
         };
         let d = pr::content_edit(&w.pen, &dimension, &tst, &body, &facts)
             .map_err(|e| Refusal::new(403, "chat.not_the_author", e.to_string()))?;
-        Ok(self.sign_put_blind(&w, &d, "content_edit").await?.0)
+        self.sign_put_blind(&w, &d, "content_edit").await
     }
 
     /// Withdraw (`recant` false) or recant an own content row.
@@ -1652,24 +1661,20 @@ impl RoomsHost {
         Ok(row)
     }
 
-    /// **A row's payload as this node may read it** (62.0.3, CC 2.6.1.10).
-    /// The store holds a statement bare: its blind members (a private body's
-    /// `sealed`, a public body's text, a file's name) are disclosures on the
-    /// bytes plane. This re-attaches the ones this node holds for `id`
-    /// (persist `disclosures::fetch` asked as this node; the Kernel places a
-    /// room row for its own holder) into `payload`. Nothing held, or a row the
-    /// read does not place here: `payload` is left as stored.
+    /// **A row's payload as this node may read it** (CC 2.6.1.10). The
+    /// store holds a statement bare: its blind members (a private body's
+    /// `sealed`, a public body's text, a file's name) are disclosures. persist
+    /// 62.0.4 `Engine::row_payload_opened` gives the payload with every
+    /// disclosure this node holds put back, at every scope. Nothing held:
+    /// `payload` is left as stored.
     async fn disclosed(&self, id: &RowId, payload: &mut Value) {
         if !ciris_persist::federation::erasable::is_erasable(payload) {
             return;
         }
-        let (Some(b), Some(me)) = (self.engine.sqlite_backend(), self.holder_key().await) else {
-            return;
-        };
-        match ciris_persist::ask::disclosures::fetch(b.as_ref(), &me, id).await {
-            Ok(ciris_persist::ask::disclosures::Fetched::Disclosed(set)) => reattach(payload, &set.disclosures),
-            Ok(other) => tracing::debug!(row = %row_hex(id), answer = ?other, "rooms: no disclosures to read here"),
-            Err(e) => tracing::warn!(row = %row_hex(id), error = %e, "rooms: disclosures fetch failed"),
+        match self.engine.row_payload_opened(id).await {
+            Ok(Some(opened)) => *payload = opened,
+            Ok(None) => tracing::debug!(row = %row_hex(id), "rooms: no opened payload here"),
+            Err(e) => tracing::warn!(row = %row_hex(id), error = %e, "rooms: opening a row's disclosures failed"),
         }
     }
 
@@ -3909,7 +3914,7 @@ impl RoomsHost {
             )
         }
         .map_err(|e| write_failed("file_row (file:v1)", e))?;
-        let (row, _) = self.sign_put_blind(&w, &d, "file_row (file:v1)").await?;
+        let row = self.sign_put_blind(&w, &d, "file_row (file:v1)").await?;
         let kept = self.engine.put_file_bytes(&row, &blob).await;
         self.wake().await;
         match kept {
@@ -4446,98 +4451,4 @@ fn shaped_link_allows(mesh: Option<&crate::mesh_runtime::MeshRuntime>, size: u64
     Ok(())
 }
 
-/// Put each held disclosure back where its digest stands (SD-CWT, CC 2.6.1:
-/// a map member's digest in that map's `simple(59)` list, an array element as
-/// tag 60 over its digest). A disclosed value may itself carry blinded
-/// members; they are opened in turn. Digests with no disclosure here stay.
-fn reattach(v: &mut Value, disclosures: &[Vec<u8>]) {
-    use sha2::{Digest as _, Sha256};
-    const REDACTED_KEYS: u8 = 59;
-    const REDACTED_ELEMENT: u64 = 60;
-    let held: Vec<([u8; 32], Option<String>, Value)> = disclosures
-        .iter()
-        .filter_map(|d| {
-            let digest: [u8; 32] = Sha256::digest(d).into();
-            match cde::decode(d).ok()? {
-                Value::Array(mut a) if a.len() == 3 => {
-                    let key = a.pop()?.as_text()?.to_owned();
-                    Some((digest, Some(key), a.pop()?))
-                }
-                Value::Array(mut a) if a.len() == 2 => Some((digest, None, a.pop()?)),
-                _ => None,
-            }
-        })
-        .collect();
-    fn walk(v: &mut Value, held: &[([u8; 32], Option<String>, Value)]) {
-        match v {
-            Value::Map(m) => {
-                if let Some(i) = m.iter().position(|(k, _)| *k == Value::Simple(REDACTED_KEYS)) {
-                    let mut opened = Vec::new();
-                    if let Value::Array(ds) = &mut m[i].1 {
-                        ds.retain(|d| {
-                            let hit = d.as_bytes().and_then(|b| {
-                                held.iter().find(|(h, k, _)| h[..] == b[..] && k.is_some())
-                            });
-                            match hit {
-                                Some((_, Some(k), val)) => {
-                                    opened.push((Value::Text(k.clone()), val.clone()));
-                                    false
-                                }
-                                _ => true,
-                            }
-                        });
-                        if ds.is_empty() {
-                            m.remove(i);
-                        }
-                    }
-                    m.extend(opened);
-                }
-                for (_, x) in m.iter_mut() {
-                    walk(x, held);
-                }
-            }
-            Value::Array(a) => {
-                for x in a.iter_mut() {
-                    if let Value::Tag(REDACTED_ELEMENT, inner) = x {
-                        if let Some(b) = inner.as_bytes() {
-                            if let Some((_, None, val)) = held.iter().find(|(h, k, _)| h[..] == b[..] && k.is_none()) {
-                                *x = val.clone();
-                            }
-                        }
-                    }
-                    walk(x, held);
-                }
-            }
-            Value::Tag(_, inner) => walk(inner, held),
-            _ => {}
-        }
-    }
-    walk(v, &held);
-}
 
-#[cfg(test)]
-mod reattach_tests {
-    use super::*;
-
-    #[test]
-    fn a_sealed_member_reads_back_once_its_disclosure_is_held() {
-        let body = Value::Map(vec![
-            (Value::Text("minter".into()), Value::Text("m".into())),
-            (Value::Text("epoch".into()), Value::Uint(3)),
-            (Value::Text("sealed".into()), Value::Bytes(vec![1, 2, 3])),
-        ]);
-        let payload = Value::Map(vec![(Value::Text("body".into()), body)]);
-        let (sealed, set) = ciris_persist::federation::erasable::seal(&payload, &["body.sealed"]).expect("seal");
-        let mut bare = sealed.clone();
-        assert!(bare.get_text("body").and_then(|b| b.get_text("sealed")).is_none(), "blinded in the stored row");
-        reattach(&mut bare, &set.disclosures);
-        assert_eq!(
-            bare.get_text("body").and_then(|b| b.get_text("sealed")),
-            Some(&Value::Bytes(vec![1, 2, 3]))
-        );
-        // Nothing held: the row reads as stored.
-        let mut none = sealed;
-        reattach(&mut none, &[]);
-        assert!(none.get_text("body").and_then(|b| b.get_text("sealed")).is_none());
-    }
-}
