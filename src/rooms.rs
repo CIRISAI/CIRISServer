@@ -1068,6 +1068,25 @@ impl RoomsHost {
         }
     }
 
+    /// [`Self::sign_put`] for a draft whose blind members persist minted as
+    /// disclosures (62.0.3, CC 2.6.1.10: `content_row`, `content_edit`,
+    /// `file_row`). The statement is put PRESENTING its set in `sd_claims`, so
+    /// the statement door keeps the set on the bytes plane
+    /// (`Presenter::Local`). Putting the bare draft (it derefs to `Draft`)
+    /// would drop the blinded words for good.
+    async fn sign_put_blind(
+        &self,
+        w: &Writer,
+        d: &ciris_persist::federation::erasable::BlindDraft,
+        what: &str,
+    ) -> Result<(RowId, Vec<u8>), Refusal> {
+        let bare = w.sign(&d.draft).await.map_err(|e| write_failed(what, e))?;
+        let st = ciris_persist::federation::erasable::with_disclosures(&bare, &d.disclosures.disclosures)
+            .ok_or_else(|| write_failed(what, "the signed statement does not decode to present its disclosures"))?;
+        let id = self.put(&st, what).await?;
+        Ok((id, bare))
+    }
+
     async fn sign_put(&self, w: &Writer, d: &Draft, what: &str) -> Result<(RowId, Vec<u8>), Refusal> {
         let st = w.sign(d).await.map_err(|e| write_failed(what, e))?;
         let id = self.put(&st, what).await?;
@@ -1527,7 +1546,7 @@ impl RoomsHost {
         };
         let d = pr::content_row(&w.pen, dimension, &body, &facts)
             .map_err(|e| write_failed("content_row", e))?;
-        let (id, _) = self.sign_put(&w, &d, "content_row").await?;
+        let (id, _) = self.sign_put_blind(&w, &d, "content_row").await?;
         Ok(Sent { id, excluded })
     }
 
@@ -1595,7 +1614,7 @@ impl RoomsHost {
         };
         let d = pr::content_edit(&w.pen, &dimension, &tst, &body, &facts)
             .map_err(|e| Refusal::new(403, "chat.not_the_author", e.to_string()))?;
-        Ok(self.sign_put(&w, &d, "content_edit").await?.0)
+        Ok(self.sign_put_blind(&w, &d, "content_edit").await?.0)
     }
 
     /// Withdraw (`recant` false) or recant an own content row.
@@ -1631,6 +1650,27 @@ impl RoomsHost {
             }
         }
         Ok(row)
+    }
+
+    /// **A row's payload as this node may read it** (62.0.3, CC 2.6.1.10).
+    /// The store holds a statement bare: its blind members (a private body's
+    /// `sealed`, a public body's text, a file's name) are disclosures on the
+    /// bytes plane. This re-attaches the ones this node holds for `id`
+    /// (persist `disclosures::fetch` asked as this node; the Kernel places a
+    /// room row for its own holder) into `payload`. Nothing held, or a row the
+    /// read does not place here: `payload` is left as stored.
+    async fn disclosed(&self, id: &RowId, payload: &mut Value) {
+        if !ciris_persist::federation::erasable::is_erasable(payload) {
+            return;
+        }
+        let (Some(b), Some(me)) = (self.engine.sqlite_backend(), self.holder_key().await) else {
+            return;
+        };
+        match ciris_persist::ask::disclosures::fetch(b.as_ref(), &me, id).await {
+            Ok(ciris_persist::ask::disclosures::Fetched::Disclosed(set)) => reattach(payload, &set.disclosures),
+            Ok(other) => tracing::debug!(row = %row_hex(id), answer = ?other, "rooms: no disclosures to read here"),
+            Err(e) => tracing::warn!(row = %row_hex(id), error = %e, "rooms: disclosures fetch failed"),
+        }
     }
 
     /// This holder's key, as persist reads a copy's holder (62.0.3
@@ -1824,10 +1864,11 @@ impl RoomsHost {
             let Some(st) = first_statement(&self.engine, &id).await? else {
                 continue;
             };
-            let Ok(row) = rows::decode_statement(&st) else {
+            let Ok(mut row) = rows::decode_statement(&st) else {
                 continue;
             };
             if text_of(&row.payload, "community_id").as_deref() == Some(group) {
+                self.disclosed(&id, &mut row.payload).await;
                 out.push(Held { row });
             }
         }
@@ -3832,7 +3873,7 @@ impl RoomsHost {
             )
         }
         .map_err(|e| write_failed("file_row (file:v1)", e))?;
-        let (row, _) = self.sign_put(&w, &d, "file_row (file:v1)").await?;
+        let (row, _) = self.sign_put_blind(&w, &d, "file_row (file:v1)").await?;
         let kept = self.engine.put_file_bytes(&row, &blob).await;
         self.wake().await;
         match kept {
@@ -3856,10 +3897,19 @@ impl RoomsHost {
     pub async fn file_bytes(&self, room: &RoomView, row: &RowId) -> Result<Vec<u8>, Refusal> {
         use ciris_persist::ask::blobs::{self, FileAddress};
         let dir = self.engine.federation_directory();
-        let f = blobs::file_row_of(dir.as_ref(), row)
+        let found = blobs::file_row_of(dir.as_ref(), row)
             .await
-            .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?
-            .ok_or_else(|| Refusal::new(404, "files.not_found", row_hex(row)))?;
+            .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?;
+        let Some(f) = found else {
+            // persist 62: an author's withdrawal erases the withdrawn row
+            // itself (it loads Absent), so the row's signer can no longer be
+            // read; the withdrawal row naming it is what remains, and persist
+            // erases only on its author's word. Its bytes are cut, not missing.
+            if author_withdrew(dir.as_ref(), row).await? || erased_by_withdrawal(dir.as_ref(), row).await? {
+                return Err(Refusal::new(404, "files.bytes_not_held", format!("file row {} is withdrawn; its bytes are cut", row_hex(row))));
+            }
+            return Err(Refusal::new(404, "files.not_found", row_hex(row)));
+        };
         let sha = match f.address {
             FileAddress::Digest(d) => d,
             FileAddress::Stream(_) => return Err(chunked_not_served(usize::try_from(f.size).unwrap_or(usize::MAX))),
@@ -4113,6 +4163,28 @@ where
     Ok(false)
 }
 
+/// A row persist no longer holds that a held `withdraws` row still names as
+/// its target. persist 62 drops a row only under a `withdraws` the kernel
+/// admits (the target's own person, or a subject the target names), and the
+/// family model's `descends_on_withdrawal = row` cell (file:v1) takes the
+/// whole row; a `recants` drops nothing.
+async fn erased_by_withdrawal<D>(dir: &D, row: &RowId) -> Result<bool, Refusal>
+where
+    D: ciris_persist::federation::FederationDirectory + ?Sized,
+{
+    if !matches!(rows::load_row(dir, row).await.map_err(store)?, rows::Loaded::Absent) {
+        return Ok(false);
+    }
+    for id in dir.edition2_rows_naming(row, "target").await.map_err(store)? {
+        if let rows::Loaded::Row(r) = rows::load_row(dir, &id).await.map_err(store)? {
+            if r.row_type == "withdraws" {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// A removal or a resignation row's (room, member): the family is
 /// `membership:.stage` for every stage, so the dimension names it.
 fn membership_end(r: &ciris_persist::federation::edition2::door::AdmittedRow) -> Option<(String, String)> {
@@ -4334,4 +4406,100 @@ fn shaped_link_allows(mesh: Option<&crate::mesh_runtime::MeshRuntime>, size: u64
         ));
     }
     Ok(())
+}
+
+/// Put each held disclosure back where its digest stands (SD-CWT, CC 2.6.1:
+/// a map member's digest in that map's `simple(59)` list, an array element as
+/// tag 60 over its digest). A disclosed value may itself carry blinded
+/// members; they are opened in turn. Digests with no disclosure here stay.
+fn reattach(v: &mut Value, disclosures: &[Vec<u8>]) {
+    use sha2::{Digest as _, Sha256};
+    const REDACTED_KEYS: u8 = 59;
+    const REDACTED_ELEMENT: u64 = 60;
+    let held: Vec<([u8; 32], Option<String>, Value)> = disclosures
+        .iter()
+        .filter_map(|d| {
+            let digest: [u8; 32] = Sha256::digest(d).into();
+            match cde::decode(d).ok()? {
+                Value::Array(mut a) if a.len() == 3 => {
+                    let key = a.pop()?.as_text()?.to_owned();
+                    Some((digest, Some(key), a.pop()?))
+                }
+                Value::Array(mut a) if a.len() == 2 => Some((digest, None, a.pop()?)),
+                _ => None,
+            }
+        })
+        .collect();
+    fn walk(v: &mut Value, held: &[([u8; 32], Option<String>, Value)]) {
+        match v {
+            Value::Map(m) => {
+                if let Some(i) = m.iter().position(|(k, _)| *k == Value::Simple(REDACTED_KEYS)) {
+                    let mut opened = Vec::new();
+                    if let Value::Array(ds) = &mut m[i].1 {
+                        ds.retain(|d| {
+                            let hit = d.as_bytes().and_then(|b| {
+                                held.iter().find(|(h, k, _)| h[..] == b[..] && k.is_some())
+                            });
+                            match hit {
+                                Some((_, Some(k), val)) => {
+                                    opened.push((Value::Text(k.clone()), val.clone()));
+                                    false
+                                }
+                                _ => true,
+                            }
+                        });
+                        if ds.is_empty() {
+                            m.remove(i);
+                        }
+                    }
+                    m.extend(opened);
+                }
+                for (_, x) in m.iter_mut() {
+                    walk(x, held);
+                }
+            }
+            Value::Array(a) => {
+                for x in a.iter_mut() {
+                    if let Value::Tag(REDACTED_ELEMENT, inner) = x {
+                        if let Some(b) = inner.as_bytes() {
+                            if let Some((_, None, val)) = held.iter().find(|(h, k, _)| h[..] == b[..] && k.is_none()) {
+                                *x = val.clone();
+                            }
+                        }
+                    }
+                    walk(x, held);
+                }
+            }
+            Value::Tag(_, inner) => walk(inner, held),
+            _ => {}
+        }
+    }
+    walk(v, &held);
+}
+
+#[cfg(test)]
+mod reattach_tests {
+    use super::*;
+
+    #[test]
+    fn a_sealed_member_reads_back_once_its_disclosure_is_held() {
+        let body = Value::Map(vec![
+            (Value::Text("minter".into()), Value::Text("m".into())),
+            (Value::Text("epoch".into()), Value::Uint(3)),
+            (Value::Text("sealed".into()), Value::Bytes(vec![1, 2, 3])),
+        ]);
+        let payload = Value::Map(vec![(Value::Text("body".into()), body)]);
+        let (sealed, set) = ciris_persist::federation::erasable::seal(&payload, &["body.sealed"]).expect("seal");
+        let mut bare = sealed.clone();
+        assert!(bare.get_text("body").and_then(|b| b.get_text("sealed")).is_none(), "blinded in the stored row");
+        reattach(&mut bare, &set.disclosures);
+        assert_eq!(
+            bare.get_text("body").and_then(|b| b.get_text("sealed")),
+            Some(&Value::Bytes(vec![1, 2, 3]))
+        );
+        // Nothing held: the row reads as stored.
+        let mut none = sealed;
+        reattach(&mut none, &[]);
+        assert!(none.get_text("body").and_then(|b| b.get_text("sealed")).is_none());
+    }
 }

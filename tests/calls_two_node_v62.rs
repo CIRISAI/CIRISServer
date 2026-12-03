@@ -512,8 +512,8 @@ async fn media_across_two_nodes_on_the_call_wire() {
         while let Some(e) = wb.next_call_event().await {
             println!("step 4: B event {e:?}");
             match e {
-                WireEvent::Call(CallEvent::TrackEnded { stream: s, leave, .. }) if s == stream => return Some(leave),
-                WireEvent::Call(CallEvent::AttendeeLost { .. }) => return Some(false),
+                WireEvent::Call { event: CallEvent::TrackEnded { stream: s, leave, .. }, .. } if s == stream => return Some(leave),
+                WireEvent::Call { event: CallEvent::AttendeeLost { .. }, .. } => return Some(false),
                 _ => {}
             }
         }

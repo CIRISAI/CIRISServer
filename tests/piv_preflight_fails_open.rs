@@ -49,3 +49,4 @@ fn no_token_present_does_not_refuse() {
         let raw = base64::engine::general_purpose::STANDARD.decode(key).expect("base64");
         assert_eq!(raw.len(), 32, "holder {label}'s Ed25519 half is not 32 bytes, so a match could never be positively identified");
     }
+}
