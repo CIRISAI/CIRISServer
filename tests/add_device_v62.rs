@@ -313,8 +313,8 @@ async fn the_contact_code_path() {
         let (held, at_b) = both_codes(&p).await;
         assert_eq!(held["digits"], at_b["digits"]);
         let link = held["link"].as_u64().unwrap();
-        let (st, _) = call(&p.ra, "POST", &format!("/v1/self/add-device/{link}/confirm"), Some(&p.a.token), Some(json!({}))).await;
-        assert_eq!(st, 200);
+        let (st, c) = call(&p.ra, "POST", &format!("/v1/self/add-device/{link}/confirm"), Some(&p.a.token), Some(json!({}))).await;
+        assert_eq!(st, 200, "confirm on A: {c}; held {held}");
         let end = b_ends(&p, 120).await;
         assert_eq!(end["state"], "seated", "{end}");
     } else {

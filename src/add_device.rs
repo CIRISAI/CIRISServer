@@ -373,7 +373,11 @@ impl AddDevice {
                         let hosting = g.open();
                         let claimed = g.outgoing.as_mut().filter(|o| !o.progress.terminal()).and_then(|o| {
                             let ours = match o.expect_link {
-                                Some(l) => l == link,
+                                // edge 47: the dialled link can be folded into
+                                // a link already up to the same node, so the
+                                // code shows on that one; a link that goes to
+                                // this join's target node is ours too.
+                                Some(l) => l == link || (to.is_some() && code_is_this_joins(&to, o.target_destination, &o.target_node)),
                                 None => {
                                     (o.progress.link.is_none() || o.progress.link == Some(link))
                                         && match &to {
