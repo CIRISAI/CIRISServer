@@ -23,7 +23,6 @@
 
 use std::sync::Arc;
 
-use base64::Engine as _;
 use pyo3::exceptions::{PyLookupError, PyNotImplementedError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
@@ -82,28 +81,6 @@ pub(crate) fn bytes(py: Python<'_>, b: &[u8]) -> Py<PyBytes> {
     PyBytes::new(py, b).unbind()
 }
 
-/// The bound hybrid (CC 5.3.2.4.3.1, the agent's `substrate_signing`):
-/// Ed25519 over `msg`, ML-DSA-65 over `msg || ed25519_sig`. Both must verify;
-/// any malformed key or signature is `false`.
-fn hybrid_ok(msg: &[u8], ed_sig: &[u8], pqc_sig: &[u8], ed_pub: &[u8], pqc_pub: &[u8]) -> bool {
-    use ciris_crypto::{ClassicalVerifier as _, PqcVerifier as _};
-    if ed_sig.is_empty() || pqc_sig.is_empty() || ed_pub.is_empty() || pqc_pub.is_empty() {
-        return false;
-    }
-    let classical = ciris_crypto::Ed25519Verifier::new()
-        .verify(ed_pub, msg, ed_sig)
-        .unwrap_or(false);
-    if !classical {
-        return false;
-    }
-    let mut bound = Vec::with_capacity(msg.len() + ed_sig.len());
-    bound.extend_from_slice(msg);
-    bound.extend_from_slice(ed_sig);
-    ciris_crypto::MlDsa65Verifier::new()
-        .verify(pqc_pub, &bound, pqc_sig)
-        .unwrap_or(false)
-}
-
 /// The two public halves of the newest `key:record` statement held about
 /// `key_id` (`crate::held_key::held`: persist's new door writes no key table,
 /// so the record is read from the held statements). `Ok(None)`: no record.
@@ -117,58 +94,15 @@ async fn held_keys(engine: &Engine, key_id: &str) -> PyResult<Option<(Vec<u8>, O
 
 // ── the server's functions ───────────────────────────────────────────────────
 
-/// `sign(msg: bytes) -> (classical_sig, pqc_sig)` — the node's composite key
-/// (Ed25519 + ML-DSA-65; the key the open Engine was built with) signs `msg`
-/// as the bound hybrid: `classical = Ed25519(msg)`, `pqc = ML-DSA-65(msg ||
-/// classical)` — what the agent's `substrate_signing.sign_hybrid` returns.
-/// Raises `ValueError` when the engine holds no composite key.
-#[pyfunction]
-fn sign(py: Python<'_>, msg: &[u8]) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-    let engine = engine()?;
-    let msg = msg.to_vec();
-    let (ed, pqc) = block(py, async move { sign_bound(&engine, &msg).await })?;
-    Ok((bytes(py, &ed), bytes(py, &pqc)))
-}
-
-/// The bound hybrid over `msg` with the open engine's composite key (what
-/// [`sign`] returns).
-async fn sign_bound(engine: &Engine, msg: &[u8]) -> PyResult<(Vec<u8>, Vec<u8>)> {
-    {
-        let msg = msg.to_vec();
-        let local = engine
-            .composite_signer("ciris_server.sign")
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let pqc_signer = local
-            .pqc_signer()
-            .ok_or_else(|| PyValueError::new_err("ciris_server.sign: the node key has no ML-DSA-65 half"))?;
-        // A seed-held classical key signs synchronously; a custodied one only
-        // through the engine's (async) hardware signer, when that signer IS
-        // this key.
-        let classical: Vec<u8> = match local.sign_ed25519(&msg) {
-            Ok(sig) => sig.to_vec(),
-            Err(sync_err) => {
-                let hw = engine.signer();
-                let hw_pub = hw.public_key().await.map_err(|e| {
-                    PyRuntimeError::new_err(format!("ciris_server.sign: classical key: {e}"))
-                })?;
-                if hw_pub.as_slice() != local.ed25519_public_key_bytes().as_slice() {
-                    return Err(PyRuntimeError::new_err(format!(
-                        "ciris_server.sign: classical (Ed25519) sign: {sync_err}"
-                    )));
-                }
-                hw.sign(&msg).await.map_err(|e| {
-                    PyRuntimeError::new_err(format!("ciris_server.sign: classical (Ed25519) sign: {e}"))
-                })?
-            }
-        };
-        let mut bound = Vec::with_capacity(msg.len() + classical.len());
-        bound.extend_from_slice(&msg);
-        bound.extend_from_slice(&classical);
-        let pqc = pqc_signer.sign(&bound).await.map_err(|e| {
-            PyRuntimeError::new_err(format!("ciris_server.sign: ML-DSA-65 sign: {e}"))
-        })?;
-        Ok((classical, pqc))
-    }
+/// The bytes a signed-object signature covers: the document kind, a zero
+/// byte, the canonical manifest. One composite signature (ML-DSA-65 with
+/// Ed25519) over them; the node makes no other kind of signature (CC P1).
+fn object_preimage(canonical: &[u8]) -> Vec<u8> {
+    let mut pre = Vec::with_capacity(crate::sign_object::KIND.len() + 1 + canonical.len());
+    pre.extend_from_slice(crate::sign_object::KIND.as_bytes());
+    pre.push(0);
+    pre.extend_from_slice(canonical);
+    pre
 }
 
 /// `sign_object(path, label="") -> str` — sign a file's bytes with this
@@ -190,14 +124,19 @@ fn sign_object(py: Python<'_>, path: String, label: &str) -> PyResult<String> {
         let m = crate::sign_object::manifest(&data, &label, &signer, &chrono::Utc::now().to_rfc3339());
         let canon = crate::sign_object::canonical(&m)
             .ok_or_else(|| PyRuntimeError::new_err("sign_object: the manifest is not an object"))?;
-        let (ed, pqc) = sign_bound(&engine, &canon).await?;
-        Ok(crate::sign_object::document(m, &ed, &pqc).to_string())
+        let sig = engine
+            .composite_signer("ciris_server.sign_object")
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .sign_composite(&object_preimage(&canon))
+            .await
+            .map_err(|e| PyRuntimeError::new_err(format!("sign_object: sign: {e}")))?;
+        Ok(crate::sign_object::document(m, &sig).to_string())
     })
 }
 
 /// `verify_object(path, signature_json) -> bool` — does the document cover
-/// exactly these bytes, and do both signatures verify against the signer's
-/// held `key:record`? `False` is an honest mismatch. A malformed document
+/// exactly these bytes, and does its composite signature verify against the
+/// signer's held `key:record`? `False` is an honest mismatch. A malformed document
 /// raises `ValueError`, a signer with no held record `LookupError`: a check
 /// that could not be performed is never `False`.
 #[pyfunction]
@@ -210,15 +149,23 @@ fn verify_object(py: Python<'_>, path: String, signature_json: String) -> PyResu
         return Ok(false);
     };
     let signer = claim.signer_key_id.clone();
-    let held = block(py, async move { held_keys(&engine, &signer).await })?;
-    match held {
-        None => Err(PyLookupError::new_err(format!(
+    let held = block(py, async move {
+        crate::held_key::held(engine.federation_directory().as_ref(), &signer)
+            .await
+            .map_err(|e| fed_err("edition2_statements_about(key:record)", e))
+    })?;
+    let Some(held) = held else {
+        return Err(PyLookupError::new_err(format!(
             "sign_object.signer_not_held: no key record held for {}",
             claim.signer_key_id
-        ))),
-        Some((_, None)) => Ok(false),
-        Some((ed_pub, Some(pqc_pub))) => Ok(hybrid_ok(&claim.canonical, &claim.classical, &claim.pqc, &ed_pub, &pqc_pub)),
-    }
+        )));
+    };
+    let key = ciris_persist::ask::rows::decode_statement(&held.statement)
+        .ok()
+        .and_then(|row| ciris_verify_core::edition2::keys::check_key_record(&row.payload).ok())
+        .ok_or_else(|| PyRuntimeError::new_err("sign_object: the held key record does not read"))?
+        .key;
+    Ok(key.verify(&object_preimage(&claim.canonical), &claim.signature).is_ok())
 }
 
 /// `enter_background(deadline_secs=5.0) -> dict` — the app is going to the
@@ -255,33 +202,6 @@ fn enter_foreground(py: Python<'_>) {
 #[pyfunction]
 fn lifecycle_phase() -> &'static str {
     crate::node_lifecycle::phase().as_str()
-}
-
-/// `verify(key_id, msg, ed_sig, pqc_sig) -> bool` — the bound hybrid checked
-/// against the key record persist holds for `key_id`. Hybrid required: a
-/// record with no ML-DSA-65 key is `False`. Raises `LookupError` when no key
-/// record is held for `key_id`.
-#[pyfunction]
-fn verify(py: Python<'_>, key_id: &str, msg: &[u8], ed_sig: &[u8], pqc_sig: &[u8]) -> PyResult<bool> {
-    let engine = engine()?;
-    let key_id_owned = key_id.to_owned();
-    let held = block(py, async move { held_keys(&engine, &key_id_owned).await })?;
-    match held {
-        None => Err(PyLookupError::new_err(format!(
-            "ciris_server.verify: no key record held for {key_id}"
-        ))),
-        Some((_, None)) => Ok(false),
-        Some((ed_pub, Some(pqc_pub))) => Ok(hybrid_ok(msg, ed_sig, pqc_sig, &ed_pub, &pqc_pub)),
-    }
-}
-
-/// `verify_hybrid(msg, ed_sig, pqc_sig, ed_pub, pqc_pub) -> bool` — the bound
-/// hybrid against explicit raw keys (32-byte Ed25519, 1952-byte ML-DSA-65).
-/// Hybrid required is the only policy: both halves must verify. Needs no
-/// engine.
-#[pyfunction]
-fn verify_hybrid(msg: &[u8], ed_sig: &[u8], pqc_sig: &[u8], ed_pub: &[u8], pqc_pub: &[u8]) -> bool {
-    hybrid_ok(msg, ed_sig, pqc_sig, ed_pub, pqc_pub)
 }
 
 /// `public_keys(key_id) -> {"ed25519": bytes, "ml_dsa_65": bytes | None} |
@@ -1194,9 +1114,6 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(resolve_bearer, m)?)?;
     m.add_function(wrap_pyfunction!(egress_scrub, m)?)?;
     m.add_function(wrap_pyfunction!(consent_disclosure, m)?)?;
-    m.add_function(wrap_pyfunction!(sign, m)?)?;
-    m.add_function(wrap_pyfunction!(verify, m)?)?;
-    m.add_function(wrap_pyfunction!(verify_hybrid, m)?)?;
     m.add_function(wrap_pyfunction!(public_keys, m)?)?;
     m.add_function(wrap_pyfunction!(key_record, m)?)?;
     m.add_function(wrap_pyfunction!(accord_holders, m)?)?;

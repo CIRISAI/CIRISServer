@@ -5,12 +5,12 @@ submodule ``ciris_server._native`` (``[tool.maturin] module-name``). This
 ``__init__`` re-exports its whole surface:
 
     from ciris_server import Engine, NotFound      # persist's Engine, unchanged
-    import ciris_server; ciris_server.sign(b"...")  # the server's functions
+    import ciris_server; ciris_server.signer_key_id()  # the server's functions
 
 * persist's own pyo3 surface (``Engine`` and its storage methods, the
   exception hierarchy, persist's free functions), also as
   ``ciris_server.persist``;
-* the server's functions: ``init_tracing``, ``verify_ffi_path``, ``sign``, ``verify``, ``verify_hybrid``,
+* the server's functions: ``init_tracing``, ``verify_ffi_path``, 
   ``public_keys``, ``accord_holders``, ``verify_accord_holder_signature``, ``node_owner``, ``canonical_servers``, ``rows_about``,
   ``audit_canonicalize_for_signing``;
 * (rev 16) the agent's remaining day-one names: ``resolve_bearer``,
@@ -86,9 +86,6 @@ __all__ = [
     "init_tracing",
     "verify_ffi_path",
     "Engine",
-    "sign",
-    "verify",
-    "verify_hybrid",
     "public_keys",
     "accord_holders",
     "verify_accord_holder_signature",

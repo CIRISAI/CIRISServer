@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 /// The manifest's `kind`.
-pub const KIND: &str = "ciris:signed-object:v1";
+pub const KIND: &str = "ciris:signed-object:v2";
 
 /// The manifest over `bytes`.
 #[must_use]
@@ -49,15 +49,14 @@ pub fn canonical(manifest: &Value) -> Option<Vec<u8>> {
     serde_json::to_vec(&sorted).ok()
 }
 
-/// The signature document: the manifest and the two signatures, base64.
+/// The signature document: the manifest and its one composite signature, base64.
 #[must_use]
-pub fn document(manifest: Value, classical: &[u8], pqc: &[u8]) -> Value {
+pub fn document(manifest: Value, signature: &[u8]) -> Value {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD;
     json!({
         "manifest": manifest,
-        "scrub_signature_classical": b64.encode(classical),
-        "scrub_signature_pqc": b64.encode(pqc),
+        "signature": b64.encode(signature),
     })
 }
 
@@ -68,10 +67,8 @@ pub struct Claim {
     pub signer_key_id: String,
     /// The manifest's canonical bytes (what the signatures cover).
     pub canonical: Vec<u8>,
-    /// Ed25519 signature.
-    pub classical: Vec<u8>,
-    /// ML-DSA-65 signature over `canonical || classical`.
-    pub pqc: Vec<u8>,
+    /// The composite signature over the kind, a zero byte and `canonical`.
+    pub signature: Vec<u8>,
 }
 
 /// Read a signature document against `bytes`. `Ok(None)`: the manifest does
@@ -103,8 +100,7 @@ pub fn claim_over(bytes: &[u8], doc: &Value) -> Result<Option<Claim>, String> {
     Ok(Some(Claim {
         signer_key_id: signer,
         canonical: canonical(m).ok_or("sign_object.manifest_not_an_object")?,
-        classical: sig("scrub_signature_classical")?,
-        pqc: sig("scrub_signature_pqc")?,
+        signature: sig("signature")?,
     }))
 }
 
@@ -118,7 +114,7 @@ mod tests {
         for f in ["kind", "sha256", "byte_len", "label", "signer_key_id", "signed_at"] {
             assert!(m.get(f).is_some(), "the manifest carries {f}");
         }
-        let doc = document(m.clone(), &[1; 64], &[2; 10]);
+        let doc = document(m.clone(), &[1; 64]);
         let c = claim_over(b"dump", &doc).unwrap().expect("covers its own bytes");
         assert_eq!(c.signer_key_id, "urn:x");
         assert_eq!(c.canonical, canonical(&m).unwrap());

@@ -118,17 +118,13 @@ def main() -> int:
     assert got is not None and json.loads(got)["description"] == task["description"], got
     print("task_upsert ->", outcome["outcome"], "; task_get round-trips")
 
-    # 4. sign + verify_hybrid on its own output.
+    # 4. one composite signature (CC P1): the node makes no other kind.
     msg = b"ciris_server 0.6 smoke"
-    classical, pqc = ciris_server.sign(msg)
-    assert len(classical) == 64, len(classical)
-    assert len(pqc) == 3309, len(pqc)
-    ed_pub = bytes.fromhex(_ed_pub_hex(engine))
-    pqc_pub = _pqc_pub(engine)
-    ok = ciris_server.verify_hybrid(msg, classical, pqc, ed_pub, pqc_pub)
-    bad = ciris_server.verify_hybrid(msg + b"!", classical, pqc, ed_pub, pqc_pub)
-    print("sign ->", len(classical), "+", len(pqc), "bytes; verify_hybrid(own) =", ok, "; tampered =", bad)
-    assert ok is True and bad is False
+    sig = engine.sign_composite("ciris.agent.system_task.v1", msg)
+    print("sign_composite ->", len(sig), "bytes")
+    assert len(sig) == 3373, len(sig)
+    for gone in ("sign", "verify", "verify_hybrid"):
+        assert not hasattr(ciris_server, gone), f"ciris_server.{gone} is the two-signature form"
 
     # 5. unclaimed home: no owner.
     owner = ciris_server.node_owner()
