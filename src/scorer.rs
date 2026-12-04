@@ -1694,7 +1694,7 @@ async fn score_and_emit(
     // then such an agent scores only on a legacy machine-authored grant.
     let stance =
         resolve_analyze_stance_via_steward(engine, node_key_id, attested_key_id, now).await;
-    match stance {
+    match stance.map(|c| c.stance) {
         Ok(ConsentState::Granted) => {}
         Ok(declined) => return Ok(ScoreOutcome::NotConsented { stance: declined }),
         Err(e) => {
@@ -2240,23 +2240,30 @@ async fn resolve_analyze_stance_via_steward(
     attester_key_id: &str,
     subject_key_id: &str,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<
-    ciris_persist::federation::hard_case::ConsentState,
-    ciris_persist::federation::Error,
-> {
-    // 0.6: persist 62 retired `capacity_consent_stance_with_basis`; the
-    // by-principals fold is the door that stays. At 62.0.4 it answers
-    // `Unsupported` (not yet re-sourced on rows), which this scorer counts as
-    // an UNREADABLE stance and emits nothing on: no consent read, no score.
-    engine
-        .resolve_scoped_consent_by_principals(
-            attester_key_id,
-            subject_key_id,
-            ciris_persist::federation::admission::ANALYZE_CONSENT_SCOPE,
-            Some("capacity"),
-            now,
-        )
+) -> Result<ciris_persist::ask::consent::CapacityConsent, String> {
+    // 0.6 (persist 62.0.5): `Engine::capacity_consent`, the fold the store's
+    // own door decides on. It answers whether the subject's consent covers
+    // `analyze:capacity` (the agent and its owner's identity, per party; any
+    // standing revoke wins; a bare `analyze` covers it), as of `now`, and on
+    // Granted the grants the capacity row names. The scorer is named only so
+    // the read can refuse a self-score: it is this node's `iss`, the form a
+    // subject is named in.
+    let _ = attester_key_id;
+    let scorer = node_pen(engine).await.map_err(|e| e.to_string())?.iss;
+    let consent = engine
+        .capacity_consent(&scorer, subject_key_id, None, Some(now.timestamp_millis()))
         .await
+        .map_err(|e| e.to_string())?;
+    // A consent row whose past is not all held concludes nothing and was not
+    // counted: said, so a grant that is on its way is not read as a decline.
+    if !consent.waiting.is_empty() {
+        tracing::debug!(
+            subject = %subject_key_id,
+            waiting = consent.waiting.len(),
+            "capacity scorer: consent rows held whose past is not all held — not counted"
+        );
+    }
+    Ok(consent)
 }
 
 /// This node's pen: the key the engine signs with (the scorer's `iss`).
