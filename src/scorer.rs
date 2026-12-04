@@ -571,9 +571,9 @@ pub async fn run_pass(engine: &Engine, node_key_id: &str, cfg: &ScorerConfig) ->
     let mut indeterminate_agents = 0usize;
     let mut below_sample_gate_agents = 0usize;
     let mut below_coverage_agents = 0usize;
-    // Nothing writes a scored row (CC ruling S5), so this stays zero until the
-    // evidence-row producer is wired.
-    let emitted = 0usize;
+    // Rows authored this pass: crc-v1e evidence rows only. Nothing writes a
+    // scored row (CC ruling S5).
+    let mut emitted = 0usize;
     let mut not_stated_agents = 0usize;
     // #781 — the agent hosted IN this process. On an agent-hosted node the
     // engine signs as the actor, so the node's own agent's traces carry a key
@@ -653,7 +653,7 @@ pub async fn run_pass(engine: &Engine, node_key_id: &str, cfg: &ScorerConfig) ->
         // is read by TIME, with the twelve columns, and states evidence and
         // no score. crc-v1's row count, gates and band are never applied.
         if traces.iter().any(|t| n_eff::V4Summary::of(t).is_some()) {
-            match evidence_window(engine, &agent_id_hash, now, cfg).await {
+            match evidence_window(engine, &agent_id_hash, now, cfg, None).await {
                 Ok(EvidenceWindow::NoLength) => {
                     tracing::warn!(
                         agent = %attested_key_id,
@@ -672,19 +672,29 @@ pub async fn run_pass(engine: &Engine, node_key_id: &str, cfg: &ScorerConfig) ->
                     );
                 }
                 Ok(EvidenceWindow::Computed { evidence, window_from }) => {
-                    tracing::warn!(
-                        agent = %attested_key_id,
-                        projection = n_eff::Projection::CrcV1e.as_str(),
-                        sample_size = evidence.sample_size,
-                        rows_excluded = evidence.rows_excluded,
-                        feature_dim = evidence.n_eff.feature_dim,
-                        n_eff_pr = evidence.n_eff.n_eff_pr,
-                        n_eff_h = evidence.n_eff.n_eff_h,
-                        %window_from,
-                        window_to = %now,
-                        "capacity scorer: schema-4 evidence computed and not authored — the \
-                         store's capacity row cannot state a scoreless crc-v1e row yet"
-                    );
+                    match emit_evidence_row(
+                        engine, node_key_id, &attested_key_id, &agent_id_hash, evidence,
+                        window_from, now, cfg,
+                    )
+                    .await
+                    {
+                        Ok(EvidenceOutcome::Authored) => emitted += 1,
+                        Ok(EvidenceOutcome::Standing) => unchanged_agents += 1,
+                        Ok(EvidenceOutcome::NotConsented) => not_consented_agents += 1,
+                        Ok(EvidenceOutcome::NotStated { why }) => {
+                            not_stated_agents += 1;
+                            tracing::warn!(
+                                agent = %attested_key_id,
+                                projection = n_eff::Projection::CrcV1e.as_str(),
+                                why,
+                                "capacity scorer: schema-4 evidence computed and not stated"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(agent = %attested_key_id, error = %format!("{e:#}"),
+                                "capacity scorer: the crc-v1e evidence row was not authored");
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(agent = %attested_key_id, error = %e,
@@ -1166,6 +1176,8 @@ fn coalesce_bucket(unchanged_for: chrono::Duration) -> chrono::Duration {
 
 /// Page size for the capacity-plane read. Bounds the scan; the working set for
 /// one subject's capacity history is far smaller.
+// Read only by the scored-row write, which CC ruling S5 removed.
+#[allow(dead_code)]
 const CAPACITY_READ_LIMIT: i64 = 512;
 
 /// This subject's live `capacity:*` rows, filtered IN THE QUERY.
@@ -1362,7 +1374,10 @@ enum StandingRows {
     Standing(Vec<StandingRow>),
     /// Rows exist about this subject; none are live. `read` is how many were
     /// seen before the liveness filters, so the log can say how many stopped.
-    NoneStanding { read: usize },
+    NoneStanding {
+        #[allow(dead_code)]
+        read: usize,
+    },
     /// No `capacity:*` row about this subject exists at all.
     NeverScored,
 }
@@ -1381,6 +1396,7 @@ impl StandingRows {
         }
     }
 
+    #[allow(dead_code)]
     /// For [`NoneStanding`](StandingRows::NoneStanding) only: how many rows
     /// existed about this subject and STOPPED counting (expired, or their
     /// attester's statements revoked over them).
@@ -2268,12 +2284,16 @@ async fn evidence_window(
     agent_id_hash: &str,
     as_of: chrono::DateTime<chrono::Utc>,
     cfg: &ScorerConfig,
+    from: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<EvidenceWindow> {
     let Some(length) = cfg.crc_v1e_window else {
         return Ok(EvidenceWindow::NoLength);
     };
-    let window_from = as_of
+    let by_length = as_of
         - chrono::Duration::from_std(length).context("the crc-v1e window length")?;
+    // A window never spans an owner change (CC 3.1.8.1): `from` is the change,
+    // and only ever shortens the window.
+    let window_from = from.map_or(by_length, |f| f.max(by_length));
     let window = ciris_persist::ceg::CompletedWindow::new(window_from, as_of)
         .map_err(|e| anyhow::anyhow!("the crc-v1e window: {e}"))?;
     let mut rows: Vec<TraceSummary> = Vec::new();
@@ -2309,4 +2329,179 @@ async fn evidence_window(
         Some(evidence) => EvidenceWindow::Computed { evidence, window_from },
         None => EvidenceWindow::Nothing { in_window: rows.len(), window_from },
     })
+}
+
+
+/// What became of one agent's crc-v1e evidence.
+enum EvidenceOutcome {
+    /// An evidence row was signed and stored.
+    Authored,
+    /// This node's own row for the window still stands: the next is due one
+    /// window length after its `window_to`.
+    Standing,
+    /// The subject's consent does not cover `analyze:capacity`.
+    NotConsented,
+    /// Computed and not stated, for a reason this node cannot fix.
+    NotStated { why: String },
+}
+
+/// **Author one crc-v1e evidence row** (spec rule 12; CC 3.1.8.1 "the
+/// evidence row"): the indeterminate result, with the window's evidence, the
+/// people count and the grants it rests on, and no score, confidence, band or
+/// composite. A window that would span an owner change starts at the change.
+#[allow(clippy::too_many_arguments)]
+async fn emit_evidence_row(
+    engine: &Engine,
+    node_key_id: &str,
+    subject: &str,
+    agent_id_hash: &str,
+    mut evidence: n_eff::EvidenceV4,
+    mut window_from: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+    cfg: &ScorerConfig,
+) -> Result<EvidenceOutcome> {
+    use ciris_persist::ask::scoring::{
+        capacity_score, CapacityMeasure, CapacityScore, ConsentBasisEntry, PeopleCountError,
+    };
+    let ms = |t: chrono::DateTime<chrono::Utc>| u64::try_from(t.timestamp_millis()).unwrap_or(0);
+    let Some(length) = cfg.crc_v1e_window else {
+        return Ok(EvidenceOutcome::NotStated { why: "no window length is set".into() });
+    };
+    let pen = node_pen(engine).await?;
+    let projection = n_eff::Projection::CrcV1e.as_str();
+
+    // Already stated for this window? A row says nothing after its
+    // `window_to`, and the next pass is due one window length after it.
+    let length_ms = u64::try_from(length.as_millis()).unwrap_or(u64::MAX);
+    let dir = engine.federation_directory();
+    let held = ciris_persist::ask::scoring::capacity_rows_about(dir.as_ref(), subject)
+        .await
+        .map_err(|e| anyhow::anyhow!("capacity_rows_about: {e}"))?;
+    let standing = held.iter().any(|r| {
+        r.attester_iss == pen.iss
+            && r.dimension == CAPACITY_DIMENSION
+            && r.measure.projection.as_deref() == Some(projection)
+            && !r.named_by.iter().any(|n| {
+                n.signer == r.attester && (n.row_type == "withdraws" || n.row_type == "recants")
+            })
+            && r.measure.window_to.is_some_and(|to| to.saturating_add(length_ms) > ms(now))
+    });
+    if standing {
+        return Ok(EvidenceOutcome::Standing);
+    }
+
+    // The subject's consent, and the grants the row names.
+    let consent = resolve_analyze_stance_via_steward(engine, node_key_id, subject, now)
+        .await
+        .map_err(|e| anyhow::anyhow!("the consent read: {e}"))?;
+    if consent.stance != ConsentState::Granted {
+        return Ok(EvidenceOutcome::NotConsented);
+    }
+    let mut by_grant: std::collections::BTreeMap<(String, ciris_persist::federation::edition2::names::RowId), std::collections::BTreeSet<_>> =
+        std::collections::BTreeMap::new();
+    for b in &consent.basis {
+        by_grant.entry((b.principal.clone(), b.row_id)).or_default().insert(b.path);
+    }
+    let consent_basis: Vec<ConsentBasisEntry> = by_grant
+        .into_iter()
+        .map(|((principal, grant), paths)| ConsentBasisEntry {
+            principal,
+            paths: paths.into_iter().collect(),
+            grant,
+        })
+        .collect();
+    let cites: Vec<_> = consent_basis
+        .iter()
+        .map(|e| e.grant)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if cites.is_empty() {
+        return Ok(EvidenceOutcome::NotStated { why: "consent stands and names no grant".into() });
+    }
+
+    // The people count. A window never spans an owner change: where it would,
+    // it starts at the change and the evidence is read again over it.
+    let window = |from| {
+        ciris_persist::ceg::CompletedWindow::new(from, now)
+            .map_err(|e| anyhow::anyhow!("the crc-v1e window: {e}"))
+    };
+    let mut people = engine.distinct_requesters(subject, window(window_from)?).await;
+    if let Err(PeopleCountError::OwnerChangedInWindow { at_ms }) = people {
+        let Some(at) = i64::try_from(at_ms).ok().and_then(chrono::DateTime::from_timestamp_millis) else {
+            anyhow::bail!("the owner change instant {at_ms} is no time");
+        };
+        match evidence_window(engine, agent_id_hash, now, cfg, Some(at)).await? {
+            EvidenceWindow::Computed { evidence: e, window_from: f } => {
+                evidence = e;
+                window_from = f;
+            }
+            _ => {
+                return Ok(EvidenceOutcome::NotStated {
+                    why: format!("the owner changed at {at_ms} ms and no selected row follows it"),
+                })
+            }
+        }
+        people = engine.distinct_requesters(subject, window(window_from)?).await;
+    }
+    let people = match people {
+        Ok(n) => n,
+        Err(e) => return Ok(EvidenceOutcome::NotStated { why: format!("the people count: {e}") }),
+    };
+
+    let in_window = evidence.sample_size + evidence.rows_excluded;
+    let draft = capacity_score(
+        &pen,
+        &CapacityScore {
+            subject,
+            dimension: CAPACITY_DIMENSION,
+            score: None,
+            confidence: None,
+            consent_basis,
+            cites,
+            asserted_at_ms: ms(now),
+            expires_at_ms: None,
+            measure: CapacityMeasure {
+                sample_size: Some(evidence.sample_size as u64),
+                feature_dim: Some(evidence.n_eff.feature_dim as u64),
+                // The window's width in rows: every summary the window held.
+                window: Some(in_window as u64),
+                n_eff_pr: Some(evidence.n_eff.n_eff_pr),
+                n_eff_h: Some(evidence.n_eff.n_eff_h),
+                projection: Some(projection.to_owned()),
+                window_from: Some(ms(window_from)),
+                window_to: Some(ms(now)),
+                rows_excluded: Some(evidence.rows_excluded as u64),
+                distinct_requesters: Some(people),
+                // No gate and no people floor is set under crc-v1e yet (spec
+                // rule 14), so none is stated.
+                ..CapacityMeasure::default()
+            },
+            relay: None,
+            at: ciris_persist::ask::produce::BindingScope::Federation,
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("the evidence row draft: {e}"))?;
+    let statement = engine
+        .sign_draft(&draft)
+        .await
+        .map_err(|e| anyhow::anyhow!("sign the evidence row: {e}"))?;
+    engine
+        .put_edition2_statement(&statement, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("put the evidence row: {e}"))?;
+    crate::mesh_runtime::wake_store().await;
+    tracing::info!(
+        attested = %subject,
+        projection,
+        sample_size = evidence.sample_size,
+        rows_excluded = evidence.rows_excluded,
+        feature_dim = evidence.n_eff.feature_dim,
+        n_eff_pr = evidence.n_eff.n_eff_pr,
+        distinct_requesters = people,
+        %window_from,
+        window_to = %now,
+        "authored a crc-v1e evidence row (no score)"
+    );
+    Ok(EvidenceOutcome::Authored)
 }

@@ -82,11 +82,28 @@ pub async fn seal(
     trace: &Value,
     level: &str,
 ) -> Result<SealedTrace, SealError> {
+    seal_naming_owner(signer, trace, level, &ciris_persist::ask::seats::OwnerHeads::default()).await
+}
+
+/// [`seal`], with the trace row naming the agent's live owner bindings
+/// (persist 62.0.5, CC ruling T1): the newest in `refs.head`, the rest in
+/// `refs.further_heads`. A row sealed with no heads names no owner, and the
+/// people count reads it for no one. The heads come from
+/// `Engine::trace_owner_heads(agent)`.
+///
+/// # Errors
+/// As [`seal`].
+pub async fn seal_naming_owner(
+    signer: &ciris_persist::signing::LocalSigner,
+    trace: &Value,
+    level: &str,
+    heads: &ciris_persist::ask::seats::OwnerHeads,
+) -> Result<SealedTrace, SealError> {
     let lvl = ciris_persist::schema::TraceLevel::from_wire_str(level).ok_or_else(|| SealError {
         kind: "schema_unknown_trace_level".into(),
         detail: format!("trace_level {level:?} is not generic | detailed | full_traces"),
     })?;
-    Ok(ciris_persist::ingest::seal_trace_row(signer, trace, lvl).await?)
+    Ok(ciris_persist::ingest::seal_trace_row(signer, trace, lvl, heads).await?)
 }
 
 /// The batch persist's door reads: one `complete_trace` event carrying the

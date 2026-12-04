@@ -32,10 +32,33 @@ fn level_of(trace: &Value) -> Result<&str, SealError> {
 /// # Errors
 /// persist's refusals by token ([`seal::seal`]).
 pub async fn seal_for_sharing(
-    signer: &ciris_persist::signing::LocalSigner,
+    engine: &ciris_persist::Engine,
     trace: &Value,
 ) -> Result<SealedTrace, SealError> {
-    seal::seal(signer, trace, level_of(trace)?).await
+    let (signer, heads) = signer_and_owner(engine, "ciris_server.seal_trace_for_sharing").await?;
+    seal::seal_naming_owner(signer, trace, level_of(trace)?, &heads).await
+}
+
+/// The open engine's signer and the live owner bindings of the key it signs
+/// as (the agent, on an agent install): what a shared trace row names in
+/// `refs.head` / `refs.further_heads` (persist 62.0.5, CC ruling T1).
+async fn signer_and_owner<'e>(
+    engine: &'e ciris_persist::Engine,
+    purpose: &'static str,
+) -> Result<(&'e ciris_persist::signing::LocalSigner, ciris_persist::ask::seats::OwnerHeads), SealError> {
+    let refuse = |kind: &str, detail: String| SealError { kind: kind.to_owned(), detail };
+    let signer = engine
+        .composite_signer(purpose)
+        .map_err(|e| refuse(e.kind(), e.to_string()))?;
+    let key = ciris_persist::federation::edition2::produce::composite_public_key(signer)
+        .await
+        .map_err(|e| refuse("trace_signer_unreadable", e.to_string()))?;
+    let agent = ciris_verify_core::edition2::identity_ref(&ciris_verify_core::edition2::thumbprint(&key));
+    let heads = engine
+        .trace_owner_heads(&agent)
+        .await
+        .map_err(|e| refuse("trace_owner_unreadable", e.to_string()))?;
+    Ok((signer, heads))
 }
 
 /// **Share `trace`**: seal it for sharing under the open engine's key (on an
@@ -51,13 +74,8 @@ pub async fn share(
     consent_timestamp: &str,
 ) -> Result<Stored, SealError> {
     let level = level_of(trace)?;
-    let signer = engine
-        .composite_signer("ciris_server.traces.share")
-        .map_err(|e| SealError {
-            kind: e.kind().to_owned(),
-            detail: e.to_string(),
-        })?;
-    let sealed = seal::seal(signer, trace, level).await?;
+    let (signer, heads) = signer_and_owner(engine, "ciris_server.traces.share").await?;
+    let sealed = seal::seal_naming_owner(signer, trace, level, &heads).await?;
     let stamp = trace
         .get("trace_schema_version")
         .and_then(Value::as_str)

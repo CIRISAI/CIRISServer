@@ -331,10 +331,7 @@ fn seal_trace_for_sharing<'py>(py: Python<'py>, trace: &Bound<'py, PyAny>) -> Py
     let t = to_json(py, trace, "trace")?;
     let eng = engine()?;
     let sealed = block(py, async move {
-        let signer = eng
-            .composite_signer("ciris_server.seal_trace_for_sharing")
-            .map_err(|e| PyRuntimeError::new_err(format!("{}: {e}", e.kind())))?;
-        super::share::seal_for_sharing(signer, &t)
+        super::share::seal_for_sharing(&eng, &t)
             .await
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     })?;
