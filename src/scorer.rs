@@ -571,7 +571,10 @@ pub async fn run_pass(engine: &Engine, node_key_id: &str, cfg: &ScorerConfig) ->
     let mut indeterminate_agents = 0usize;
     let mut below_sample_gate_agents = 0usize;
     let mut below_coverage_agents = 0usize;
-    let mut emitted = 0usize;
+    // Nothing writes a scored row (CC ruling S5), so this stays zero until the
+    // evidence-row producer is wired.
+    let emitted = 0usize;
+    let mut not_stated_agents = 0usize;
     // #781 — the agent hosted IN this process. On an agent-hosted node the
     // engine signs as the actor, so the node's own agent's traces carry a key
     // this process wields; scoring it is self-attestation, which
@@ -691,7 +694,7 @@ pub async fn run_pass(engine: &Engine, node_key_id: &str, cfg: &ScorerConfig) ->
             continue;
         }
         match score_and_emit(engine, node_key_id, &attested_key_id, &traces, cfg).await {
-            Ok(ScoreOutcome::Emitted) => emitted += 1,
+            Ok(ScoreOutcome::NotStated) => not_stated_agents += 1,
             Ok(ScoreOutcome::Indeterminate { why }) => {
                 indeterminate_agents += 1;
                 match why {
@@ -891,7 +894,8 @@ pub async fn run_pass(engine: &Engine, node_key_id: &str, cfg: &ScorerConfig) ->
         // landed, the next pass counted it as `unchanged_agents`, which is the
         // first of the two `|| ` triggers here. A blind coalescer therefore
         // wrote a row a minute AND reported itself as the steady state.
-        let accounted = unchanged_agents
+        let accounted = not_stated_agents
+            + unchanged_agents
             + self_agents
             + not_consented_agents
             + empty_matrix_agents
@@ -1504,8 +1508,9 @@ fn coalesced_assertion(
 /// costs one enum.
 #[derive(Debug)]
 enum ScoreOutcome {
-    /// A new capacity row was authored.
-    Emitted,
+    /// The window was computed and nothing was authored: crc-v1 states no
+    /// score (CC ruling S5; CC 2.1 requires a confidence no source defines).
+    NotStated,
     /// The window carries no number (too few rows, too few features, or no
     /// band), so NOTHING was authored (CIRISServer#757, LC-AV-18). A legitimate
     /// steady state for a thin corpus, never an error.
@@ -1763,65 +1768,22 @@ async fn score_and_emit(
         });
     }
 
-    // The CEG `scores` envelope — the JCS canonical-signing payload (the same
-    // shape ciris-status / lens-core emit; dimension is the versioned leaf).
-    // 0.6: the row is persist 62's `capacity_score` draft (row type `scores`,
-    // `sub` = the subject), signed by this node and put through the statement
-    // door. The registry's body for the family carries the measurement members;
-    // 0.5's `consent_basis` is not a member of it.
-    let ms = |t: chrono::DateTime<chrono::Utc>| u64::try_from(t.timestamp_millis()).unwrap_or(0);
-    let pen = node_pen(engine).await?;
-    let draft = ciris_persist::ask::scoring::capacity_score(
-        &pen,
-        &ciris_persist::ask::scoring::CapacityScore {
-            subject: anti_goodhart.attested(),
-            dimension: CAPACITY_DIMENSION,
-            score,
-            asserted_at_ms: ms(asserted_at),
-            expires_at_ms: Some(ms(valid_until)),
-            measure: ciris_persist::ask::scoring::CapacityMeasure {
-                sample_size: Some(matrix.len() as u64),
-                feature_dim: Some(derivation.feature_dim as u64),
-                window: u64::try_from(cfg.window).ok(),
-                sample_size_gate: Some(u64::from(cfg.sample_size_gate)),
-                min_feature_dim: Some(u64::from(cfg.min_feature_dim)),
-                n_eff_pr: Some(n_eff_pr),
-                n_eff_h: Some(derivation.n_eff_h),
-                target_n_eff: Some(cfg.target_n_eff),
-                n_eff_floor: Some(cfg.n_eff_floor),
-            },
-            relay: None,
-            at: ciris_persist::ask::produce::BindingScope::Federation,
-        },
-    )
-    .map_err(|e| anyhow::anyhow!("capacity_score draft: {e}"))?;
-    let statement = engine
-        .sign_draft(&draft)
-        .await
-        .map_err(|e| anyhow::anyhow!("sign the capacity row: {e}"))?;
-    engine
-        .put_edition2_statement(&statement, None)
-        .await
-        .map_err(|e| anyhow::anyhow!("put the capacity row: {e}"))?;
-    crate::mesh_runtime::wake_store().await;
-
-    tracing::info!(
+    // CC ruling S5 (rc23, CC 2.1 and 3.1.8.1): the eleven-column method
+    // states NO score. `score` and `confidence` are both required on a scored
+    // row and no source defines a confidence for crc-v1, so no scored row is
+    // written under it. A trace that carries no `requester_kind` is not a
+    // scoring row under either projection, so nothing is stated here at all.
+    let _ = (valid_until, &anti_goodhart);
+    tracing::debug!(
         attested = %attested_key_id,
+        projection = n_eff::Projection::CrcV1.as_str(),
         n_eff_pr,
-        score,
         samples = matrix.len(),
         dim = derivation.feature_dim,
-        // WHICH zero preceded this write. `never_scored` is a cold subject's
-        // first row; `none_standing` means rows exist and stopped counting
-        // (expired, or CIRISServer#355 revoked-over); `standing` means live rows
-        // exist but none carries this score in this bucket — the score MOVED.
-        // Three different reasons to author, and the swallowed read used to make
-        // all three look like the first.
         standing = standing.kind(),
-        standing_stopped = ?standing.stopped(),
-        "emitted capacity:sustained_coherence:v1 attestation",
+        "capacity scorer: crc-v1 window computed and not stated (CC S5: crc-v1 states no score)"
     );
-    Ok(ScoreOutcome::Emitted)
+    Ok(ScoreOutcome::NotStated)
 }
 
 #[cfg(test)]
