@@ -407,6 +407,7 @@ mod test_bless;
 pub mod test_claim;
 pub mod trust_root_api;
 /// 0.6: the agent's reasoning traces on the node's own store (FSD/SERVER_0_6_TRACES_LOCAL.md).
+pub mod scorer;
 pub mod traces;
 pub mod canonical_reads;
 /// The wire vocabularies, served to the operator UI so no picker ever

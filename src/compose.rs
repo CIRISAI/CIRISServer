@@ -1612,6 +1612,22 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     //    Cadence + window + gates are config-driven (config:* scorer.*) and HOT:
     //    the scorer reads the LIVE ResolvedConfig snapshot (config_rx) each cycle,
     //    so a POST /v1/config retunes the next pass with no restart (Phase 2). ──
+    //    0.6 (CIRISServer#931): restored. The composer is whoever holds the
+    //    traces and the subject's analyze grant; there is no canonical scorer.
+    let _scorer = if caps.lens_store {
+        let scorer_cfg = crate::scorer::ScorerConfig::from_resolved(&initial_config);
+        tracing::info!(
+            cadence_secs = scorer_cfg.cadence.as_secs(),
+            window = scorer_cfg.window,
+            sample_gate = scorer_cfg.sample_size_gate,
+            target_n_eff = scorer_cfg.target_n_eff,
+            "capacity scorer spawned (score→emit; capacity:sustained_coherence:v1; \
+             knobs HOT from config:* scorer.*)"
+        );
+        Some(crate::scorer::spawn(Arc::clone(&engine), config_rx.clone()))
+    } else {
+        None
+    };
 
     // ── Retention / eviction loop (CIRISServer#348) — the periodic pass that
     //    enforces `config:* retention.*` against the local store. lens-core has

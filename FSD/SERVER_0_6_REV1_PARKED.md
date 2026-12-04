@@ -14,7 +14,7 @@ stub list below.
 | `call_frames`, `call_ring`, `call_routes`, `qa_call` | calls / A-V, not day one |
 | `media_render` | image renditions, not day one (`/v1/files/{id}/rendition` route removed) |
 | `contact_trace`, `trace_plane_watch`, `trace_receipt`, `ingest_http`, `retention_loop`, `import`, `capacity_monitor`, `capacity_read`, `attestation_crossing`, `field_conformance` | trace plane / lens, not day one. The canonical-read roster moved to `canonical_reads.rs`; `is_placement_widening*` moved to `attest.rs` |
-| `scorer`, `withdraws_arbitrage`, `equivocation` | scoring, not day one |
+| `withdraws_arbitrage`, `equivocation` | scoring, not day one. `scorer` was RESTORED on persist 62 for CIRISServer#931 (`src/scorer.rs`, `src/scorer/`); the 0.5 capacity read stays parked until the evidence read replaces it |
 | `room_moderation`, `room_takedown`, `safety`, `commons_surface` | moderation / objections / age assurance (`POST /v1/self/age` removed), not day one |
 | `mesh_relay`, `announced_relay`, `mesh_config_effect`, `mesh_config_surface`, `replication_reconcile`, `radio`, `receive_axis` | mesh control relay, store-and-forward, replication controller, packet radio, not day one |
 | `background_scheduler`, `edge_hooks` | load shedding and edge host hooks; no edge runtime in rev 1 |
