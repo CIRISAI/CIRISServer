@@ -180,7 +180,7 @@ impl ScorerConfig {
             min_feature_dim: r.scorer_min_feature_dim,
             n_eff_floor: r.scorer_n_eff_floor,
             active_lookback_days: r.scorer_active_lookback_days,
-            crc_v1e_window: None,
+            crc_v1e_window: r.scorer_crc_v1e_window_secs.map(Duration::from_secs),
         };
         // TEST-ANCHOR-FENCED knob overrides (mesh-repro traceflow E2E,
         // CIRISServer#315 / CIRISAgent#924): a harness canonical has no owner
