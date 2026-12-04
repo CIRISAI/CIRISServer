@@ -16,6 +16,12 @@
 
 mod rooms_support;
 
+/// One test at a time. `rooms_support::node` sets the process-wide
+/// `CIRIS_HOME`, and the owner's sealed key is re-opened under it later; two
+/// tests in one process moved it under each other ("Key not found:
+/// mldsa65.seed" on the open, about one run in two).
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::time::Duration;
@@ -145,6 +151,7 @@ async fn stop(p: Pair) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn online_join_shows_one_code_and_a_confirm_seats_the_device() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let p = pair(0x91).await;
     let (st, started) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code, "label": "test laptop", "device_class": "laptop" }))).await;
     assert_eq!(st, 202, "join: {started}");
@@ -184,6 +191,7 @@ async fn online_join_shows_one_code_and_a_confirm_seats_the_device() {
 /// B holds it with its own statement, and B's owner reading names the person.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_confirm_also_makes_the_new_devices_node_the_persons() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let p = pair_with(0x95, false).await;
     assert!(p.b.claimed.is_err(), "B starts unclaimed");
     assert_eq!(ciris_server::auth::ownership::node_owner(&p.b.engine, &p.b.node_key).await.unwrap(), None);
@@ -209,6 +217,7 @@ async fn a_confirm_also_makes_the_new_devices_node_the_persons() {
 /// carries C's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_joining_and_hosting_shows_its_own_joins_code() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let p = pair(0x99).await;
     let cl: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let bl = p.b.mesh.as_ref().unwrap().listen().expect("B listens");
@@ -268,6 +277,7 @@ B holds C's {c_held_on_b}");
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deny_writes_nothing() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let p = pair(0xa1).await;
     let (st, _) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code }))).await;
     assert_eq!(st, 202);
@@ -294,6 +304,7 @@ async fn a_deny_writes_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_contact_code_path() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let p = pair(0xb1).await;
     let (st, s) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code, "via": "contact_code" }))).await;
     assert_eq!(st, 202, "{s}");
@@ -330,6 +341,7 @@ async fn the_contact_code_path() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_pending_join_is_refused_by_name() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let p = pair(0xc1).await;
     let (st, _) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code }))).await;
     assert_eq!(st, 202);

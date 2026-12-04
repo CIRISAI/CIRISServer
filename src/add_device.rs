@@ -437,6 +437,26 @@ impl AddDevice {
                         g.pens.remove(&link.0);
                     }
                 }
+                // edge 47.0.1: two links to one peer fold into one, and the
+                // code, its held request and any decision move with it. The
+                // code is the same; `to` names it from now on.
+                PairingEvent::Moved { from, to, .. } => {
+                    let mut g = self.lock();
+                    if let Some(code) = g.codes.remove(&from.0) {
+                        g.codes.entry(to.0).or_insert(code);
+                    }
+                    if let Some(pen) = g.pens.remove(&from.0) {
+                        g.pens.entry(to.0).or_insert(pen);
+                    }
+                    if let Some(o) = g.outgoing.as_mut() {
+                        if o.expect_link == Some(from.0) {
+                            o.expect_link = Some(to.0);
+                        }
+                        if o.progress.link == Some(from.0) {
+                            o.progress.link = Some(to.0);
+                        }
+                    }
+                }
                 PairingEvent::Gone { link } => {
                     let mut g = self.lock();
                     if let Some(code) = g.codes.get_mut(&link.0) {
@@ -837,6 +857,9 @@ impl AddDevice {
             loop {
                 match h.dial_contact_code(&code).await {
                     Ok(link) => {
+                        // The dialled link may already be folded into another
+                        // to the same node; the survivor is the one to watch.
+                        let link = h.current_link(link).unwrap_or(link);
                         if let Some(o) = self.lock().outgoing.as_mut() {
                             o.expect_link = Some(link.0);
                             o.progress.link = Some(link.0);

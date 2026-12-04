@@ -346,9 +346,8 @@ impl Projection {
 pub const FEATURE_DIM_V4: usize = 12;
 
 /// The members of a schema-4 trace summary the scorer reads. Persist's
-/// `TraceSummary` gains these (62.0.5); until the pin carries them this is the
-/// scorer's own input type and [`V4Summary::of`] answers `None` for every
-/// summary. It holds no identity member: `requester_id` stays in persist.
+/// `TraceSummary` carries these from 62.0.5 ([`V4Summary::of`]). It holds no
+/// identity member: `requester_id` stays in persist.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct V4Summary {
     pub pdma_plausibility_score: Option<f64>,
@@ -374,12 +373,26 @@ impl V4Summary {
     /// `idma_rule_decline` (the format is told by that member, not by the
     /// `trace_schema_version` stamp).
     ///
-    /// Persist 62.0.4's `TraceSummary` has none of these members, so this
-    /// answers `None` and every window is read with the eleven columns. The
-    /// mapping is this one function: it moves when the pin does.
+    /// The members are persist 62.0.5's (`TraceSummary`, absent = `None`).
     #[must_use]
-    pub fn of(_t: &TraceSummary) -> Option<Self> {
-        None
+    pub fn of(t: &TraceSummary) -> Option<Self> {
+        t.idma_rule_decline?;
+        Some(Self {
+            pdma_plausibility_score: t.pdma_plausibility_score,
+            pdma_domain_alignment: t.pdma_domain_alignment,
+            pdma_ethical_alignment_score: t.pdma_ethical_alignment_score,
+            pdma_weight_alignment_score: t.pdma_weight_alignment_score,
+            idma_rule_decline: t.idma_rule_decline,
+            idma_rule_none: t.idma_rule_none,
+            idma_change_stated: t.idma_change_stated,
+            conscience_passed: t.conscience_passed,
+            action_was_overridden: t.action_was_overridden,
+            iris_v_failed: t.iris_v_failed,
+            iris_g_failed: t.iris_g_failed,
+            iris_f_failed: t.iris_f_failed,
+            run_kind: t.run_kind.clone(),
+            requester_kind: t.requester_kind.clone(),
+        })
     }
 
     /// Rule 6: a row enters the matrix only on a production `run_kind` and a
@@ -409,6 +422,37 @@ impl V4Summary {
             b(self.iris_f_failed),
         ]
     }
+}
+
+/// What one crc-v1e window states (section 5, rules 9, 10 and 12): evidence,
+/// no score.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EvidenceV4 {
+    /// Rows in the matrix.
+    pub sample_size: usize,
+    /// The agent's summaries in the window, minus `sample_size`: every reason
+    /// a trace in the window is not in the matrix.
+    pub rows_excluded: usize,
+    /// The rank over the matrix.
+    pub n_eff: NEff,
+}
+
+/// The evidence of one window. `in_window` is every summary of the agent whose
+/// completion time is in the window, of either format; only the schema-4 ones
+/// that select and are kept enter the matrix. `None` when no row is selected:
+/// such a window states nothing (rule 12).
+#[must_use]
+pub fn evidence_v4(in_window: &[&TraceSummary]) -> Option<EvidenceV4> {
+    let v4: Vec<V4Summary> = in_window.iter().filter_map(|t| V4Summary::of(t)).collect();
+    let matrix = feature_matrix_v4(&v4);
+    if matrix.is_empty() {
+        return None;
+    }
+    Some(EvidenceV4 {
+        sample_size: matrix.len(),
+        rows_excluded: in_window.len() - matrix.len(),
+        n_eff: n_eff(&matrix),
+    })
 }
 
 /// The twelve-column matrix over the SELECTED schema-4 summaries. Keep rule: a

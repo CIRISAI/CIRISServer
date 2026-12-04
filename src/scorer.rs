@@ -109,6 +109,10 @@ pub struct ScorerConfig {
     /// An agent with a trace admitted within this many days is ACTIVE and is
     /// scored this pass, on its own window (CIRISServer#758).
     pub active_lookback_days: i64,
+    /// The crc-v1e window's length (CIRISServer#931, spec rules 7 and 14).
+    /// `None` until RATCHET pre-registers one: no number is fixed, and without
+    /// one a schema-4 window is not computed.
+    pub crc_v1e_window: Option<Duration>,
 }
 
 /// The scoring knobs as one comparable value: when it changes, the next tick
@@ -157,6 +161,7 @@ impl Default for ScorerConfig {
             min_feature_dim: crate::config_reconcile::DEFAULT_SCORER_MIN_FEATURE_DIM,
             n_eff_floor: crate::config_reconcile::DEFAULT_SCORER_N_EFF_FLOOR,
             active_lookback_days: crate::config_reconcile::DEFAULT_SCORER_ACTIVE_LOOKBACK_DAYS,
+            crc_v1e_window: None,
         }
     }
 }
@@ -175,6 +180,7 @@ impl ScorerConfig {
             min_feature_dim: r.scorer_min_feature_dim,
             n_eff_floor: r.scorer_n_eff_floor,
             active_lookback_days: r.scorer_active_lookback_days,
+            crc_v1e_window: None,
         };
         // TEST-ANCHOR-FENCED knob overrides (mesh-repro traceflow E2E,
         // CIRISServer#315 / CIRISAgent#924): a harness canonical has no owner
@@ -596,7 +602,11 @@ pub async fn run_pass(engine: &Engine, node_key_id: &str, cfg: &ScorerConfig) ->
         // with no resolvable emitter identity) we CANNOT attest — skip LOUDLY
         // rather than silently (no-silent-caps): a swallowed skip is exactly how
         // the whole plane read as green while emitting nothing.
-        let Some(attested_key_id) = traces.iter().find_map(|t| t.agent_key_id.clone()) else {
+        // 0.6 (persist 62.0.5): the subject is `agent_identity_ref`, the
+        // verified `iss` of the statement the trace was admitted under. It
+        // stays across a rotation. A locally kept trace (this node's own
+        // agent) has none.
+        let Some(attested_key_id) = traces.iter().find_map(|t| t.agent_identity_ref.clone()) else {
             unregistered_agents += 1;
             tracing::warn!(
                 agent_id_hash = %agent_id_hash,
@@ -636,27 +646,52 @@ pub async fn run_pass(engine: &Engine, node_key_id: &str, cfg: &ScorerConfig) ->
             );
             continue;
         }
+        // crc-v1e (CIRISServer#931): an agent whose latest rows are schema 4
+        // is read by TIME, with the twelve columns, and states evidence and
+        // no score. crc-v1's row count, gates and band are never applied.
+        if traces.iter().any(|t| n_eff::V4Summary::of(t).is_some()) {
+            match evidence_window(engine, &agent_id_hash, now, cfg).await {
+                Ok(EvidenceWindow::NoLength) => {
+                    tracing::warn!(
+                        agent = %attested_key_id,
+                        projection = n_eff::Projection::CrcV1e.as_str(),
+                        "capacity scorer: schema-4 traces and no crc-v1e window length set — \
+                         the window is not computed"
+                    );
+                }
+                Ok(EvidenceWindow::Nothing { in_window, window_from }) => {
+                    tracing::debug!(
+                        agent = %attested_key_id,
+                        in_window,
+                        %window_from,
+                        window_to = %now,
+                        "capacity scorer: no selected schema-4 row in the window — nothing stated"
+                    );
+                }
+                Ok(EvidenceWindow::Computed { evidence, window_from }) => {
+                    tracing::warn!(
+                        agent = %attested_key_id,
+                        projection = n_eff::Projection::CrcV1e.as_str(),
+                        sample_size = evidence.sample_size,
+                        rows_excluded = evidence.rows_excluded,
+                        feature_dim = evidence.n_eff.feature_dim,
+                        n_eff_pr = evidence.n_eff.n_eff_pr,
+                        n_eff_h = evidence.n_eff.n_eff_h,
+                        %window_from,
+                        window_to = %now,
+                        "capacity scorer: schema-4 evidence computed and not authored — the \
+                         store's capacity row cannot state a scoreless crc-v1e row yet"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(agent = %attested_key_id, error = %e,
+                        "capacity scorer: the crc-v1e window read failed");
+                }
+            }
+            continue;
+        }
         match score_and_emit(engine, node_key_id, &attested_key_id, &traces, cfg).await {
             Ok(ScoreOutcome::Emitted) => emitted += 1,
-            Ok(ScoreOutcome::EvidenceNotEmittable {
-                sample_size,
-                rows_excluded,
-                feature_dim,
-                n_eff_pr,
-                n_eff_h,
-            }) => {
-                tracing::warn!(
-                    agent = %attested_key_id,
-                    projection = n_eff::Projection::CrcV1e.as_str(),
-                    sample_size,
-                    rows_excluded,
-                    feature_dim,
-                    n_eff_pr,
-                    n_eff_h,
-                    "capacity scorer: schema-4 evidence computed and not authored — the store's \
-                     capacity row cannot state a scoreless crc-v1e row yet"
-                );
-            }
             Ok(ScoreOutcome::Indeterminate { why }) => {
                 indeterminate_agents += 1;
                 match why {
@@ -1471,17 +1506,6 @@ fn coalesced_assertion(
 enum ScoreOutcome {
     /// A new capacity row was authored.
     Emitted,
-    /// A schema-4 (crc-v1e) window: its evidence was computed and NOT authored,
-    /// because persist's capacity row cannot yet state a row with no score or
-    /// carry `projection` and the window's two instants. A gap, not a steady
-    /// state: it is not in the zero-path accounting.
-    EvidenceNotEmittable {
-        sample_size: usize,
-        rows_excluded: usize,
-        feature_dim: usize,
-        n_eff_pr: f64,
-        n_eff_h: f64,
-    },
     /// The window carries no number (too few rows, too few features, or no
     /// band), so NOTHING was authored (CIRISServer#757, LC-AV-18). A legitimate
     /// steady state for a thin corpus, never an error.
@@ -1600,26 +1624,6 @@ async fn score_and_emit(
     traces: &[&TraceSummary],
     cfg: &ScorerConfig,
 ) -> Result<ScoreOutcome> {
-    // crc-v1e (CIRISServer#931): a window holding schema-4 summaries is
-    // computed over those rows only, with the twelve columns, and states
-    // evidence and no score. The eleven-column gates and band below are
-    // crc-v1's and are never applied to it.
-    let v4: Vec<n_eff::V4Summary> = traces
-        .iter()
-        .filter_map(|t| n_eff::V4Summary::of(t))
-        .collect();
-    if !v4.is_empty() {
-        let matrix = n_eff::feature_matrix_v4(&v4);
-        let derivation = n_eff::n_eff(&matrix);
-        return Ok(ScoreOutcome::EvidenceNotEmittable {
-            sample_size: matrix.len(),
-            rows_excluded: traces.len() - matrix.len(),
-            feature_dim: derivation.feature_dim,
-            n_eff_pr: derivation.n_eff_pr,
-            n_eff_h: derivation.n_eff_h,
-        });
-    }
-
     // Build the feature matrix (rows = traces, cols = lens constraint dims).
     let matrix = n_eff::feature_matrix(traces);
     if matrix.is_empty() {
@@ -2267,5 +2271,73 @@ async fn node_pen(engine: &Engine) -> Result<ciris_persist::ask::produce::Pen> {
     Ok(ciris_persist::ask::produce::Pen {
         kid,
         iss: ciris_verify_core::edition2::identity_ref(&kid),
+    })
+}
+
+/// What one agent's crc-v1e window came to.
+enum EvidenceWindow {
+    /// No window length is set: nothing is computed.
+    NoLength,
+    /// The window holds no selected schema-4 row.
+    Nothing {
+        in_window: usize,
+        window_from: chrono::DateTime<chrono::Utc>,
+    },
+    /// The evidence of the window `(window_from, as_of]`.
+    Computed {
+        evidence: n_eff::EvidenceV4,
+        window_from: chrono::DateTime<chrono::Utc>,
+    },
+}
+
+/// One agent's crc-v1e window as of `as_of` (spec rule 7): every summary whose
+/// completion time is after `as_of - length` and not after `as_of`, by the
+/// trace's own signed instant (`completed_window`); no node clock decides
+/// membership. Paged to the end, so `rows_excluded` counts the whole window.
+async fn evidence_window(
+    engine: &Engine,
+    agent_id_hash: &str,
+    as_of: chrono::DateTime<chrono::Utc>,
+    cfg: &ScorerConfig,
+) -> Result<EvidenceWindow> {
+    let Some(length) = cfg.crc_v1e_window else {
+        return Ok(EvidenceWindow::NoLength);
+    };
+    let window_from = as_of
+        - chrono::Duration::from_std(length).context("the crc-v1e window length")?;
+    let window = ciris_persist::ceg::CompletedWindow::new(window_from, as_of)
+        .map_err(|e| anyhow::anyhow!("the crc-v1e window: {e}"))?;
+    let mut rows: Vec<TraceSummary> = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0usize;
+    loop {
+        let page = crate::backend::list_trace_summaries(
+            engine,
+            TraceFilter {
+                agent_id_hash: Some(agent_id_hash.to_owned()),
+                completed_window: Some(window),
+                ..TraceFilter::default()
+            },
+            cursor.take(),
+            cfg.window,
+            CallerScope::Unauthenticated,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("list the window's summaries for {agent_id_hash}: {e}"))?;
+        pages += 1;
+        rows.extend(page.items);
+        match page.next_cursor {
+            Some(c) if pages < MAX_ENUMERATION_PAGES => cursor = Some(c),
+            Some(_) => anyhow::bail!(
+                "the window holds more than {MAX_ENUMERATION_PAGES} pages; a partial window \
+                 would misstate rows_excluded"
+            ),
+            None => break,
+        }
+    }
+    let refs: Vec<&TraceSummary> = rows.iter().collect();
+    Ok(match n_eff::evidence_v4(&refs) {
+        Some(evidence) => EvidenceWindow::Computed { evidence, window_from },
+        None => EvidenceWindow::Nothing { in_window: rows.len(), window_from },
     })
 }
