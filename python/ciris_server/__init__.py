@@ -90,6 +90,8 @@ __all__ = [
     "accord_holders",
     "verify_accord_holder_signature",
     "node_owner",
+    "owner_standing",
+    "signer_standing",
     "canonical_servers",
     "rows_about",
     "audit_canonicalize_for_signing",

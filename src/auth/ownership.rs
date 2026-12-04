@@ -1878,3 +1878,25 @@ mod tests {
         assert!(!identity_type_contains("steward", "user"));
     }
 }
+
+/// **How `identity_ref` stands as a signer on this node now**: `None` when a
+/// composite signature by it would be JUDGED here (its key record is held,
+/// live and covers now), otherwise persist's refusal token
+/// (`verify_unknown_key`, `verify_signer_revoked`, `verify_signer_not_covered`,
+/// `verify_signer_waiting`, `verify_not_identity_ref`). Persist's own verify
+/// is asked with a signature that cannot verify, so the answer is about the
+/// key alone and is the same read an emergency command meets.
+///
+/// # Errors
+/// The directory could not be read: not judged, never "unverifiable".
+pub async fn signer_refusal(engine: &Engine, identity_ref: &str) -> Result<Option<&'static str>, String> {
+    use ciris_persist::federation::edition2::composite_verify::{
+        now_ms, verify_composite_via_directory, CompositeVerifyError,
+    };
+    let dir = engine.federation_directory();
+    match verify_composite_via_directory(dir.as_ref(), b"", identity_ref, &[0u8; 3373], now_ms()).await {
+        Ok(_) | Err(CompositeVerifyError::Invalid(_)) => Ok(None),
+        Err(CompositeVerifyError::Directory(e)) => Err(format!("signer_refusal: {e}")),
+        Err(e) => Ok(Some(e.token())),
+    }
+}

@@ -333,6 +333,62 @@ fn node_owner(py: Python<'_>) -> PyResult<Option<String>> {
     })
 }
 
+async fn signer_standing_of(engine: &Engine, identity_ref: &str) -> PyResult<Option<&'static str>> {
+    crate::auth::ownership::signer_refusal(engine, identity_ref)
+        .await
+        .map_err(PyRuntimeError::new_err)
+}
+
+fn standing_dict(py: Python<'_>, identity_ref: Option<&str>, reason: Option<&str>) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("identity_ref", identity_ref)?;
+    d.set_item("verifiable", identity_ref.is_some() && reason.is_none())?;
+    d.set_item("reason", reason)?;
+    Ok(d.unbind())
+}
+
+/// `signer_standing(identity_ref) -> {"identity_ref", "verifiable", "reason"}`
+/// — can this node verify a composite signature by `identity_ref` right now?
+/// `verifiable` is true only when its key record is held here, live and
+/// covers now. Otherwise `reason` is persist's token: `verify_unknown_key`
+/// (no record held), `verify_signer_revoked`, `verify_signer_not_covered`,
+/// `verify_signer_waiting`, `verify_not_identity_ref`. A directory that could
+/// not be read raises: a check not made is never `verifiable: False`.
+#[pyfunction]
+fn signer_standing(py: Python<'_>, identity_ref: &str) -> PyResult<Py<PyDict>> {
+    let engine = engine()?;
+    let id = identity_ref.to_owned();
+    let reason = block(py, async move { signer_standing_of(&engine, &id).await })?;
+    standing_dict(py, Some(identity_ref), reason)
+}
+
+/// `owner_standing() -> {"identity_ref", "verifiable", "reason"}` — the
+/// positive observation a first run waits for: this node has an owner
+/// (`identity_ref`, from its live owner binding) AND a command the owner
+/// signs verifies here now (`verifiable`). On an unclaimed node
+/// `identity_ref` is `None`, `verifiable` false, `reason` `node_unclaimed`.
+/// A claim admits the owner's key record before the binding, so a claimed
+/// node reads `verifiable: True` from the moment `node_owner()` names one.
+#[pyfunction]
+fn owner_standing(py: Python<'_>) -> PyResult<Py<PyDict>> {
+    let engine = engine()?;
+    let (owner, reason) = block(py, async move {
+        let node = engine
+            .local_derived_key_id()
+            .await
+            .map_err(|e| PyRuntimeError::new_err(format!("owner_standing: this node's key id: {e}")))?;
+        let owner = crate::auth::ownership::node_owner(&engine, &node)
+            .await
+            .map_err(|e| PyRuntimeError::new_err(format!("owner_standing: {e}")))?;
+        let reason = match &owner {
+            None => Some("node_unclaimed"),
+            Some(o) => signer_standing_of(&engine, o).await?,
+        };
+        Ok::<_, PyErr>((owner, reason))
+    })?;
+    standing_dict(py, owner.as_deref(), reason)
+}
+
 /// `canonical_servers() -> [str]` — the identity-refs of the serve seats of
 /// the genesis bundle in force; empty before genesis.
 #[pyfunction]
@@ -1119,6 +1175,8 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(accord_holders, m)?)?;
     m.add_function(wrap_pyfunction!(verify_accord_holder_signature, m)?)?;
     m.add_function(wrap_pyfunction!(node_owner, m)?)?;
+    m.add_function(wrap_pyfunction!(owner_standing, m)?)?;
+    m.add_function(wrap_pyfunction!(signer_standing, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_servers, m)?)?;
     m.add_function(wrap_pyfunction!(rows_about, m)?)?;
     m.add_function(wrap_pyfunction!(audit_canonicalize_for_signing, m)?)?;
