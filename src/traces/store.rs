@@ -85,7 +85,7 @@ pub enum Outcome {
     Rejected { raw: String },
     ConsentBlocked { reason: &'static str },
     /// The sealed trace was kept on this node (the local path).
-    KeptLocal { trace_id: String, kept: Kept },
+    KeptLocal { trace_id: String, kept: Kept, shared: super::share::Shared },
 }
 
 /// The local path in one call (the Rust twin of the Python `LensClient`):
@@ -118,7 +118,9 @@ pub async fn capture_and_store(
         });
     }
     let kept = keep_local(engine, &trace).await?;
-    Ok(Outcome::KeptLocal { trace_id, kept })
+    let consent_ts = capture.config.consent_timestamp.clone().unwrap_or_default();
+    let shared = super::share::share_if_consented(engine, &trace, &consent_ts).await;
+    Ok(Outcome::KeptLocal { trace_id, kept, shared })
 }
 
 /// A store read failure.

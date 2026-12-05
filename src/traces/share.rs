@@ -6,10 +6,14 @@
 //! sharing"). The row and blob then go through persist's batch door, where
 //! the row is a federation-tier statement edge may replicate.
 //!
-//! 0.6 has no share trigger: nothing in the server calls [`share`]. The
-//! local path ([`super::store::keep_local`]) is what every captured trace
-//! takes. When a share trigger lands (an owner's or agent's act naming the
-//! trace), it calls [`share`] with the kept trace.
+//! **The trigger is the agent's own consent** (CIRISServer#931, #900): every
+//! captured trace is kept locally ([`super::store::keep_local`]); it is ALSO
+//! shared ([`share_if_consented`]) while the key that signs traces (the
+//! agent) holds a standing grant of `analyze:capacity`, as persist reads it
+//! ([`consent_to_analysis`]). The agent states and withdraws that consent
+//! with [`grant_analysis`] / [`revoke_analysis`]: its own
+//! `consent:state:granted:v1` / `consent:state:revoked:v1` rows, signed by
+//! its own key. No grant, no shared row.
 
 use serde_json::Value;
 
@@ -82,4 +86,159 @@ pub async fn share(
         .unwrap_or_else(|| super::trace_schema_version());
     let batch = seal::batch_bytes(&sealed, level, consent_timestamp, stamp, &chrono::Utc::now().to_rfc3339());
     store::persist_batch(engine, &batch).await
+}
+
+
+/// The consent scope a shared trace is for: its rows feed the capacity
+/// evidence (crc-v1e).
+pub const ANALYZE_SCOPE: &str = "analyze:capacity";
+
+fn refuse(kind: &str, detail: impl std::fmt::Display) -> SealError {
+    SealError { kind: kind.to_owned(), detail: detail.to_string() }
+}
+
+/// The pen of the open engine's key (the agent's, on an agent install).
+async fn self_pen(engine: &ciris_persist::Engine, purpose: &'static str) -> Result<ciris_persist::ask::produce::Pen, SealError> {
+    let signer = engine.composite_signer(purpose).map_err(|e| refuse(e.kind(), &e))?;
+    let key = ciris_persist::federation::edition2::produce::composite_public_key(signer)
+        .await
+        .map_err(|e| refuse("trace_signer_unreadable", e))?;
+    let kid = ciris_verify_core::edition2::thumbprint(&key);
+    Ok(ciris_persist::ask::produce::Pen { kid, iss: ciris_verify_core::edition2::identity_ref(&kid) })
+}
+
+/// Does the trace signer's consent cover `analyze:capacity` now, as persist
+/// reads it for `scorer` (the node that would score; a key never scores
+/// itself, so on an install whose engine key IS the node this is never
+/// `Granted`).
+///
+/// # Errors
+/// The signer's or the consent read's refusal.
+pub async fn consent_to_analysis(
+    engine: &ciris_persist::Engine,
+    scorer: &str,
+) -> Result<ciris_persist::federation::hard_case::ConsentState, SealError> {
+    let pen = self_pen(engine, "ciris_server.traces.consent").await?;
+    engine
+        .capacity_consent(scorer, &pen.iss, None, Some(chrono::Utc::now().timestamp_millis()))
+        .await
+        .map(|c| c.stance)
+        .map_err(|e| refuse("consent_unreadable", e))
+}
+
+async fn consent_statement(engine: &ciris_persist::Engine, dimension: &str, scope: Option<&str>) -> Result<String, SealError> {
+    use ciris_persist::ask::produce::{consent_row, ClaimScope, ConsentStatement};
+    let pen = self_pen(engine, "ciris_server.traces.consent").await?;
+    let refs = engine
+        .consent_refs(&pen.iss, &pen.iss)
+        .await
+        .map_err(|e| refuse("consent_unreadable", e))?;
+    let (head, voice, prev) = (refs.head.map(|h| h.0), refs.voice.map(|h| h.0), refs.prev.map(|h| h.0));
+    let cites: Vec<[u8; 32]> = refs.cites.iter().map(|c| c.0).collect();
+    let draft = consent_row(
+        &pen,
+        &ConsentStatement {
+            dimension,
+            subject: &pen.iss,
+            consent_scope: scope,
+            for_key: None,
+            body: None,
+            scope: ClaimScope::SelfCollective,
+            valid_until_ms: None,
+            replaces: None,
+            head: head.as_ref(),
+            voice: voice.as_ref(),
+            prev: prev.as_ref(),
+            cites: &cites,
+            asserted_at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+        },
+    )
+    .map_err(|e| refuse("consent_row_invalid", e))?;
+    let statement = engine.sign_draft(&draft).await.map_err(|e| refuse("consent_sign_failed", e))?;
+    let row = engine
+        .put_edition2_statement(&statement, None)
+        .await
+        .map_err(|e| refuse("consent_put_refused", e))?;
+    crate::mesh_runtime::wake_store().await;
+    Ok(format!("{row:?}"))
+}
+
+/// **The agent grants `analyze:capacity`**: its own
+/// `consent:state:granted:v1` row. `Ok(None)` when the grant already stands
+/// for `scorer` (nothing written).
+///
+/// # Errors
+/// The read's, the producer's, the signer's or the door's refusal.
+pub async fn grant_analysis(engine: &ciris_persist::Engine, scorer: &str) -> Result<Option<String>, SealError> {
+    use ciris_persist::federation::hard_case::ConsentState;
+    if consent_to_analysis(engine, scorer).await? == ConsentState::Granted {
+        return Ok(None);
+    }
+    consent_statement(engine, "consent:state:granted:v1", Some(ANALYZE_SCOPE)).await.map(Some)
+}
+
+/// **The agent withdraws its consent**: its own `consent:state:revoked:v1`
+/// row. `Ok(None)` when no grant stands (nothing written).
+///
+/// # Errors
+/// As [`grant_analysis`].
+pub async fn revoke_analysis(engine: &ciris_persist::Engine, scorer: &str) -> Result<Option<String>, SealError> {
+    use ciris_persist::federation::hard_case::ConsentState;
+    if consent_to_analysis(engine, scorer).await? != ConsentState::Granted {
+        return Ok(None);
+    }
+    consent_statement(engine, "consent:state:revoked:v1", None).await.map(Some)
+}
+
+/// What the trigger did with one kept trace.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shared {
+    /// The signed row and blob went through the batch door.
+    Shared(Stored),
+    /// No standing grant: nothing left the local store. The stance, as read.
+    NotConsented(&'static str),
+    /// Consent stands and the share was refused (the seal's or the door's
+    /// token, for example a trace blob over the store's cap).
+    Refused(SealError),
+}
+
+impl Shared {
+    /// One word for a log line or the Python answer.
+    #[must_use]
+    pub fn word(&self) -> String {
+        match self {
+            Self::Shared(_) => "shared".into(),
+            Self::NotConsented(s) => format!("not_consented:{s}"),
+            Self::Refused(e) => format!("refused:{}", e.kind),
+        }
+    }
+}
+
+/// **The share trigger**: share `trace` iff the trace signer's consent to
+/// `analyze:capacity` stands for this node. Never fails the capture: a
+/// refusal is an answer.
+pub async fn share_if_consented(engine: &ciris_persist::Engine, trace: &Value, consent_timestamp: &str) -> Shared {
+    match crate::node_key::this_node_id(engine).await {
+        Ok(scorer) => share_if_consented_for(engine, &scorer, trace, consent_timestamp).await,
+        Err(e) => Shared::Refused(refuse("node_unreadable", e)),
+    }
+}
+
+/// [`share_if_consented`] with the scoring node named.
+pub async fn share_if_consented_for(engine: &ciris_persist::Engine, scorer: &str, trace: &Value, consent_timestamp: &str) -> Shared {
+    use ciris_persist::federation::hard_case::ConsentState;
+    match consent_to_analysis(engine, &scorer).await {
+        Ok(ConsentState::Granted) => {}
+        Ok(ConsentState::Revoked) => return Shared::NotConsented("revoked"),
+        Ok(ConsentState::Expired) => return Shared::NotConsented("expired"),
+        Ok(_) => return Shared::NotConsented("unspecified"),
+        Err(e) => return Shared::Refused(e),
+    }
+    match share(engine, trace, consent_timestamp).await {
+        Ok(s) => Shared::Shared(s),
+        Err(e) => {
+            tracing::warn!(kind = %e.kind, detail = %e.detail, "trace share refused; the trace is kept locally only");
+            Shared::Refused(e)
+        }
+    }
 }

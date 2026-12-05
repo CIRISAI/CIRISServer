@@ -8,12 +8,13 @@ mod rooms_support;
 use base64::Engine as _;
 use ciris_persist::federation::edition2::composite_verify::now_ms;
 use ciris_persist::federation::edition2::signing_domain::{verify_domain_composite_via_directory, SigningDomain};
-use ciris_server::emergency_compose::{compose, Command};
+use ciris_server::emergency_compose::{compose, Command, RESUME, SHUTDOWN_NOW};
 
 fn rebuilt(v: &serde_json::Value) -> Command {
     let s = |k: &str| v[k].as_str().map(str::to_owned);
     Command {
         command_id: s("command_id").unwrap(),
+        command_type: s("command_type").unwrap(),
         expires_at: s("expires_at"),
         issued_at: s("issued_at").unwrap(),
         reason: s("reason").unwrap(),
@@ -29,9 +30,9 @@ async fn a_composed_command_verifies_by_directory_and_a_changed_one_does_not() {
     let now = chrono::Utc::now();
     let later = (now + chrono::Duration::minutes(10)).to_rfc3339();
 
-    for (target, expires) in [(None, None), (Some("agent-1"), Some(later.as_str()))] {
-        let v = compose(&a.pen, "a test stop", target, expires, now).await.expect("compose");
-        assert_eq!(v["command_type"], "SHUTDOWN_NOW");
+    for (kind, target, expires) in [(SHUTDOWN_NOW, None, None), (RESUME, Some("agent-1"), Some(later.as_str()))] {
+        let v = compose(&a.pen, kind, "a test command", target, expires, now).await.expect("compose");
+        assert_eq!(v["command_type"], kind);
         assert_eq!(v["signer_key_id"], a.pen.iss());
         assert_eq!(v["expires_at"].is_null(), expires.is_none());
         if let Some(e) = v["expires_at"].as_str() {
@@ -43,6 +44,15 @@ async fn a_composed_command_verifies_by_directory_and_a_changed_one_does_not() {
         verify_domain_composite_via_directory(dir.as_ref(), SigningDomain::EmergencyShutdown, &cmd.signed_bytes(), a.pen.iss(), &sig, now_ms())
             .await
             .expect("the command verifies under the owner's live key");
+        // A stop's signature is not a resume's, and the reverse.
+        let mut flipped = cmd.clone();
+        flipped.command_type = if kind == RESUME { SHUTDOWN_NOW } else { RESUME }.into();
+        assert!(
+            verify_domain_composite_via_directory(dir.as_ref(), SigningDomain::EmergencyShutdown, &flipped.signed_bytes(), a.pen.iss(), &sig, now_ms())
+                .await
+                .is_err(),
+            "the other command type does not verify under this signature"
+        );
         let mut other = cmd.clone();
         other.reason = "another reason".into();
         assert!(
@@ -53,9 +63,9 @@ async fn a_composed_command_verifies_by_directory_and_a_changed_one_does_not() {
         );
     }
 
-    let e = compose(&a.pen, "  ", None, None, now).await.expect_err("no reason");
+    let e = compose(&a.pen, SHUTDOWN_NOW, "  ", None, None, now).await.expect_err("no reason");
     assert_eq!(e.0, "emergency.compose.reason_required");
-    let e = compose(&a.pen, "r", None, Some("2020-01-01T00:00:00Z"), now).await.expect_err("past");
+    let e = compose(&a.pen, RESUME, "r", None, Some("2020-01-01T00:00:00Z"), now).await.expect_err("past");
     assert_eq!(e.0, "emergency.compose.bad_expires_at");
     let _ = std::fs::remove_dir_all(&a.home);
 }

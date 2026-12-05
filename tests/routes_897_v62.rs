@@ -211,6 +211,11 @@ async fn the_897_routes_are_retired_or_answer() {
     assert!(v["signer_key_id"].as_str().unwrap().starts_with("urn:ietf:params:oauth:ckt:sha-256:"), "{v}");
     assert!(v["expires_at"].is_null() && v["target_agent_id"].is_null(), "{v}");
     assert_eq!(v["signature"].as_str().map(str::len), Some(4500), "3373 bytes as padded base64: {v}");
+    let resume = format!("{base}/v1/self/emergency-shutdown/resume/compose");
+    assert_eq!(http.post(&resume).json(&serde_json::json!({"reason": "x"})).send().await.unwrap().status().as_u16(), 401);
+    // A resume needs no body: one step, no field.
+    let (st, _, v) = reason(http.post(&resume).bearer_auth(&token).send().await.unwrap()).await;
+    assert_eq!((st, v["command_type"].as_str(), v["reason"].as_str()), (200, Some("RESUME"), Some("owner resumes the agent")), "{v}");
     let (st, why, _) = reason(http.post(&compose).bearer_auth(&token).json(&serde_json::json!({"reason": " "})).send().await.unwrap()).await;
     assert_eq!((st, why.as_str()), (400, "emergency.compose.reason_required"));
 

@@ -920,3 +920,46 @@ async fn a_trace_over_one_mib_on_each_path() {
     }
     let _ = std::fs::remove_dir_all(home);
 }
+
+/// **The share trigger follows the agent's own consent** (#931, #900): no
+/// grant, the trace stays local; the agent grants `analyze:capacity`, the
+/// next trace is also a signed shared row; it revokes, the next stays local.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trace_is_shared_only_while_the_agent_consents() {
+    use ciris_persist::federation::hard_case::ConsentState;
+    use ciris_server::traces::share::{self, Shared};
+    let (engine, agent, home) = agent_engine("trigger", 0x3c).await;
+    // The node that would score: another key (a key never scores itself).
+    let scorer = "urn:ietf:params:oauth:ckt:sha-256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let c = capture("generic");
+    let one = |n: usize| {
+        let (_, trace, _, consent) = assemble(&c, &format!("th-trig-{n}"), &[
+            ("THOUGHT_START", json!({"round_number": 1})),
+            ("ACTION_RESULT", json!({"execution_success": true})),
+        ]);
+        (trace, consent)
+    };
+
+    assert_eq!(share::consent_to_analysis(&engine, scorer).await.expect("read"), ConsentState::Unspecified);
+    let (t, ts) = one(1);
+    let r = share::share_if_consented_for(&engine, scorer, &t, &ts).await;
+    assert_eq!(r, Shared::NotConsented("unspecified"));
+    assert!(store::list_shared(&engine, &agent).await.unwrap().is_empty(), "nothing shared without a grant");
+
+    let row = share::grant_analysis(&engine, scorer).await.expect("grant");
+    assert!(row.is_some(), "the grant is written");
+    assert_eq!(share::grant_analysis(&engine, scorer).await.expect("again"), None, "a standing grant is not rewritten");
+    assert_eq!(share::consent_to_analysis(&engine, scorer).await.expect("read"), ConsentState::Granted);
+    let (t, ts) = one(2);
+    let r = share::share_if_consented_for(&engine, scorer, &t, &ts).await;
+    assert!(matches!(r, Shared::Shared(ref s) if s.trace_events_inserted == 2), "{r:?}");
+    assert_eq!(store::list_shared(&engine, &agent).await.unwrap().len(), 1, "one shared row");
+
+    assert!(share::revoke_analysis(&engine, scorer).await.expect("revoke").is_some());
+    assert_eq!(share::revoke_analysis(&engine, scorer).await.expect("again"), None);
+    let (t, ts) = one(3);
+    let r = share::share_if_consented_for(&engine, scorer, &t, &ts).await;
+    assert_eq!(r, Shared::NotConsented("revoked"));
+    assert_eq!(store::list_shared(&engine, &agent).await.unwrap().len(), 1, "nothing more is shared after the revocation");
+    let _ = std::fs::remove_dir_all(home);
+}

@@ -1,5 +1,5 @@
-//! `POST /v1/self/emergency-shutdown/compose` — **the owner signs an emergency
-//! shutdown command** for an agent on this node.
+//! `POST /v1/self/emergency-shutdown/compose` and `.../resume/compose` — **the
+//! owner signs an emergency shutdown command, or the RESUME that clears it** for an agent on this node.
 //!
 //! The agent verifies a shutdown command (`POST /v1/emergency/shutdown` on the
 //! agent) but holds no person's key, and no client holds one either: the
@@ -13,7 +13,7 @@
 //! seven members in key order, no whitespace, an absent `expires_at` or
 //! `target_agent_id` as `null`:
 //! `command_id, command_type, expires_at, issued_at, reason, signer_key_id,
-//! target_agent_id`. `command_type` is `SHUTDOWN_NOW`; instants are RFC 3339
+//! target_agent_id`. `command_type` is `SHUTDOWN_NOW` or `RESUME`; instants are RFC 3339
 //! UTC in whole seconds with `Z`. The one composite (ML-DSA-65-Ed25519, 3373
 //! bytes) is over persist's `domain_preimage(EmergencyShutdown, bytes)` and
 //! travels as padded standard base64 under `signature`.
@@ -36,14 +36,19 @@ use serde_json::{json, Value};
 use crate::contacts_chat::ChatState;
 use crate::rooms::Writer;
 
-/// The one command this route composes.
-pub const COMMAND_TYPE: &str = "SHUTDOWN_NOW";
+/// The owner's stop.
+pub const SHUTDOWN_NOW: &str = "SHUTDOWN_NOW";
+/// The owner clears their stop (same family, same domain: `command_type` is
+/// inside the signed bytes, so a stop is never replayed as a resume).
+pub const RESUME: &str = "RESUME";
 
 /// A shutdown command before its signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Command {
     /// Unique per command (minted here).
     pub command_id: String,
+    /// [`SHUTDOWN_NOW`] or [`RESUME`].
+    pub command_type: String,
     /// When it stops being valid, if it does.
     pub expires_at: Option<String>,
     /// When it was signed.
@@ -71,7 +76,7 @@ impl Command {
         format!(
             "{{\"command_id\":{},\"command_type\":{},\"expires_at\":{},\"issued_at\":{},\"reason\":{},\"signer_key_id\":{},\"target_agent_id\":{}}}",
             js(&self.command_id),
-            js(COMMAND_TYPE),
+            js(&self.command_type),
             js_opt(self.expires_at.as_deref()),
             js(&self.issued_at),
             js(&self.reason),
@@ -86,7 +91,7 @@ impl Command {
     pub fn document(&self, signature: &[u8]) -> Value {
         json!({
             "command_id": self.command_id,
-            "command_type": COMMAND_TYPE,
+            "command_type": self.command_type,
             "expires_at": self.expires_at,
             "issued_at": self.issued_at,
             "reason": self.reason,
@@ -108,12 +113,17 @@ fn whole_seconds(t: chrono::DateTime<chrono::Utc>) -> String {
 /// RFC 3339 instant after `now`, or the signer's refusal.
 pub async fn compose(
     pen: &Writer,
+    command_type: &str,
     reason: &str,
     target_agent_id: Option<&str>,
     expires_at: Option<&str>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Value, (&'static str, String)> {
-    let reason = reason.trim();
+    // A resume is one step with no field in the app: its reason defaults.
+    let reason = match (reason.trim(), command_type) {
+        ("", RESUME) => "owner resumes the agent",
+        (r, _) => r,
+    };
     if reason.is_empty() {
         return Err(("emergency.compose.reason_required", "a shutdown command states its reason".into()));
     }
@@ -131,6 +141,7 @@ pub async fn compose(
     };
     let cmd = Command {
         command_id: format!("cmd-{}", uuid::Uuid::new_v4().simple()),
+        command_type: command_type.to_owned(),
         expires_at,
         issued_at: whole_seconds(now),
         reason: reason.to_owned(),
@@ -148,6 +159,7 @@ pub async fn compose(
 
 #[derive(Deserialize)]
 struct Body {
+    #[serde(default)]
     reason: String,
     #[serde(default)]
     target_agent_id: Option<String>,
@@ -155,7 +167,16 @@ struct Body {
     expires_at: Option<String>,
 }
 
-async fn route(State(st): State<ChatState>, headers: HeaderMap, Json(body): Json<Body>) -> Response {
+async fn stop(st: State<ChatState>, headers: HeaderMap, body: Json<Body>) -> Response {
+    route(SHUTDOWN_NOW, st, headers, body).await
+}
+
+async fn resume(st: State<ChatState>, headers: HeaderMap, body: Option<Json<Body>>) -> Response {
+    let body = body.unwrap_or_else(|| Json(Body { reason: String::new(), target_agent_id: None, expires_at: None }));
+    route(RESUME, st, headers, body).await
+}
+
+async fn route(command_type: &'static str, State(st): State<ChatState>, headers: HeaderMap, Json(body): Json<Body>) -> Response {
     let owner = match crate::contacts_chat::require_owner(&st, &headers).await {
         Ok(o) => o,
         Err(r) => return r,
@@ -164,9 +185,9 @@ async fn route(State(st): State<ChatState>, headers: HeaderMap, Json(body): Json
         Ok(p) => p,
         Err(r) => return r,
     };
-    match compose(&pen, &body.reason, body.target_agent_id.as_deref(), body.expires_at.as_deref(), chrono::Utc::now()).await {
+    match compose(&pen, command_type, &body.reason, body.target_agent_id.as_deref(), body.expires_at.as_deref(), chrono::Utc::now()).await {
         Ok(v) => {
-            tracing::warn!(signer = %pen.iss(), command_id = %v["command_id"], "an emergency shutdown command was composed and signed by the owner");
+            tracing::warn!(signer = %pen.iss(), command_id = %v["command_id"], command_type, "an emergency command was composed and signed by the owner");
             (StatusCode::OK, Json(v)).into_response()
         }
         Err((reason_id, msg)) => {
@@ -179,7 +200,8 @@ async fn route(State(st): State<ChatState>, headers: HeaderMap, Json(body): Json
 /// The route, loopback callers only.
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
-        .route("/v1/self/emergency-shutdown/compose", axum::routing::post(route))
+        .route("/v1/self/emergency-shutdown/compose", axum::routing::post(stop))
+        .route("/v1/self/emergency-shutdown/resume/compose", axum::routing::post(resume))
         .layer(axum::middleware::from_fn(crate::auth::loopback::require_loopback))
 }
 
@@ -193,6 +215,7 @@ mod tests {
     fn the_signed_bytes_are_the_agents() {
         let c = Command {
             command_id: "cmd-0001".into(),
+            command_type: SHUTDOWN_NOW.into(),
             expires_at: None,
             issued_at: "2026-12-04T12:00:00Z".into(),
             reason: "test".into(),
@@ -202,6 +225,32 @@ mod tests {
         assert_eq!(
             hex::encode(Sha256::digest(c.signed_bytes())),
             "7cf307a688ef3f1233ba0ced3065342d02e3c77f9432b557f5020946a03daaa5"
+        );
+    }
+
+    /// The agent's RESUME vectors (cirisagent, 2026-12-04): bare and full.
+    #[test]
+    fn the_resume_bytes_are_the_agents() {
+        let mut c = Command {
+            command_id: "resume-vector-0001".into(),
+            command_type: RESUME.into(),
+            expires_at: None,
+            issued_at: "2026-12-05T00:00:00Z".into(),
+            reason: "owner resumes the agent".into(),
+            signer_key_id: "urn:ietf:params:oauth:ckt:sha-256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            target_agent_id: None,
+        };
+        assert_eq!(c.signed_bytes().len(), 266);
+        assert_eq!(
+            hex::encode(Sha256::digest(c.signed_bytes())),
+            "3a0692f183913d1859a57d0038e4b8b533fed4251e0b808ec11a2ceb83cc7d83"
+        );
+        c.expires_at = Some("2026-12-05T00:05:00Z".into());
+        c.target_agent_id = Some("datum".into());
+        assert_eq!(c.signed_bytes().len(), 287);
+        assert_eq!(
+            hex::encode(Sha256::digest(c.signed_bytes())),
+            "ec9cd43948b2999a7f9bd16847e58e481e9d16df389047ca6d1f7dad92fe4199"
         );
     }
 }
