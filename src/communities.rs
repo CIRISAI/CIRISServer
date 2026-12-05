@@ -1488,6 +1488,21 @@ async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Pa
             }
         }
     }
+    // Only the asker's own devices: a report is found by the blob's digest,
+    // and the same bytes can stand in other people's rooms.
+    let mine: std::collections::BTreeSet<String> =
+        match ciris_persist::ask::seats::devices_of(dir.as_ref(), &owner.key_id, false).await {
+            Ok(d) => d.into_iter().map(|d| d.key).collect(),
+            Err(e) => {
+                return crate::auth::refusal::refuse_detail(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "files.custody_read_failed",
+                    "This node couldn't read who keeps copies of this file. Try again.",
+                    e,
+                )
+            }
+        };
+    acks.retain(|device, _| mine.contains(device) || *device == owner.node_key_id);
     let now = chrono::Utc::now();
     // persist 62.0.3 dropped its custody fold (the Kernel's blob gates read the
     // receipts now). Per device: its newest report (row hash breaks a tie),

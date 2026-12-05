@@ -837,13 +837,21 @@ async fn add_contact(
             )
         }
     };
-    add_contact_for_owner(st, owner, req.key_id.trim().to_owned()).await
+    // #921: the person's pen, so their device rows can be addressed to the
+    // contact (best effort: the contact is recorded either way).
+    let pen = crate::communities::pen_of(&st, &headers, &owner).await.ok();
+    add_contact_for_owner(st, owner, req.key_id.trim().to_owned(), pen).await
 }
 
 /// The add-contact ladder for an ALREADY-AUTHORIZED owner — the body of
 /// `POST /v1/contacts`, and what [`pending_contacts`] re-runs when a v3 code's
 /// key body arrives (#777), so the completion is the same code path, not a copy.
-async fn add_contact_for_owner(st: ChatState, owner: Owner, key_id: String) -> Response {
+async fn add_contact_for_owner(
+    st: ChatState,
+    owner: Owner,
+    key_id: String,
+    pen: Option<crate::rooms::Writer>,
+) -> Response {
     // 0.6 rev 18: a contact is the dial hint of each node a pasted node or
     // user code names (persist 62 `edition2::contact`: local, unsigned, never
     // served). The code is decoded by Verify's edition-2 codec; persist stores
@@ -875,8 +883,19 @@ async fn add_contact_for_owner(st: ChatState, owner: Owner, key_id: String) -> R
             );
         }
     }
-    crate::mesh_runtime::wake_store().await;
     let first = &records[0];
+    // #921: address this person's owner binding and device occurrence to the
+    // contact (a person, never a bare node), so the contact's node can fetch
+    // them and invite with no by-hand introduction.
+    let addressed: Result<bool, String> = match (&pen, first.identity.as_deref()) {
+        (Some(pen), Some(contact)) => st.rooms.address_to_contact(pen, contact).await.map_err(|e| e.to_string()),
+        (None, Some(_)) => Err("the owner's signing key is not open on this node".to_owned()),
+        (_, None) => Ok(false),
+    };
+    if let Err(e) = &addressed {
+        tracing::warn!(owner = %owner.key_id, error = %e, "contacts: device rows not addressed to the contact");
+    }
+    crate::mesh_runtime::wake_store().await;
     crate::contact_trace::contact(
         crate::contact_trace::ADDED,
         &owner.key_id,
@@ -892,6 +911,8 @@ async fn add_contact_for_owner(st: ChatState, owner: Owner, key_id: String) -> R
         Json(serde_json::json!({
             "key_id": first.identity.clone().unwrap_or_else(|| first.node.clone()),
             "identity": first.identity,
+            "device_rows_addressed": addressed.is_ok(),
+            "device_rows_not_addressed_reason": addressed.as_ref().err(),
             "kind": first.kind,
             "nodes": records.iter().map(|h| serde_json::json!({
                 "node": h.node,

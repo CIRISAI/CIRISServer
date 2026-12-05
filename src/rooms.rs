@@ -642,6 +642,23 @@ impl Voices {
             .map_err(|e| anyhow!("{e}"))
     }
 
+    /// Whether this person's device rows were already addressed to `contact`.
+    async fn addressed_to(&self, person: &str, contact: &str) -> Result<bool> {
+        Ok(self
+            .kv
+            .get(format!("addressed/{person}/{contact}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .is_some())
+    }
+
+    async fn mark_addressed_to(&self, person: &str, contact: &str) -> Result<()> {
+        self.kv
+            .put(format!("addressed/{person}/{contact}").as_bytes(), b"1")
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
     async fn drop_invite(&self, room: &str) -> Result<()> {
         self.kv
             .delete(format!("invite/{room}").as_bytes())
@@ -2012,6 +2029,115 @@ impl RoomsHost {
         if held {
             return Ok(dw.pen.iss.clone());
         }
+        let row = self.put_device_occurrence(person, &dw, &bpub, None).await?;
+        let live = seats::devices_of(dir.as_ref(), &person.iss().to_owned(), false).await;
+        if !live.as_ref().is_ok_and(|d| d.iter().any(|d| d.key == dw.pen.iss)) {
+            let lacks = ciris_persist::ask::admit::lacks(dir.as_ref(), &row).await;
+            let concluded = seats::row_concluded(dir.as_ref(), &row).await;
+            self.note(format!(
+                "device occurrence {} not live on its own node: devices_of {:?}; row_concluded {:?}; lacks {:?}",
+                row_hex(&row),
+                live.as_ref().map(|d| d.iter().map(|d| d.key.clone()).collect::<Vec<_>>()),
+                concluded,
+                lacks.map(|l| l.iter().map(row_hex).collect::<Vec<_>>())
+            ));
+        }
+        tracing::info!(
+            person = %person.iss(),
+            device = %dw.pen.iss,
+            row = %row_hex(&row),
+            live = ?live.as_ref().map(|d| d.iter().any(|d| d.key == dw.pen.iss)),
+            "rooms: the person's device occurrence carries its room_binding_xwing_pubkey"
+        );
+        self.note(format!("device occurrence {} for {} (device {})", row_hex(&row), person.iss(), dw.pen.iss));
+        Ok(dw.pen.iss.clone())
+    }
+
+    /// **A contact is added: this person's device rows are addressed to them**
+    /// (CIRISServer#921; CC part 5 "an occurrence follows its bindings"). The
+    /// person's owner binding of this node and their device occurrence, each
+    /// at `self` with `for_key_id` = the contact, so the contact's node can
+    /// fetch them (edge `fetch_person`) and seal an invitation to the binding
+    /// key with no by-hand introduction. Once per (person, contact).
+    ///
+    /// # Errors
+    /// A producer's or the door's refusal.
+    pub async fn address_to_contact(&self, person: &Writer, contact: &str) -> Result<bool, Refusal> {
+        if contact == person.iss() {
+            return Ok(false);
+        }
+        let voices = self.voices().await?;
+        if voices.addressed_to(person.iss(), contact).await.map_err(store)? {
+            return Ok(false);
+        }
+        self.ensure_device_occurrence(person).await?;
+        // The addressed owner binding of this node, with the node's voice.
+        let node_engine = crate::node_key::node_engine(&self.engine)
+            .map_err(|e| write_failed("addressed owner_binding (node engine)", e))?;
+        let node = node_engine
+            .composite_signer("addressed owner binding")
+            .map_err(|e| write_failed("addressed owner_binding (node signer)", e))?;
+        let nkey = ciris_persist::federation::edition2::produce::composite_public_key(node)
+            .await
+            .map_err(|e| write_failed("addressed owner_binding (node key)", e))?;
+        let nkid = thumbprint(&nkey);
+        let node_pen = Pen {
+            kid: nkid,
+            iss: identity_ref(&nkid),
+        };
+        let scopes: Vec<String> = crate::auth::ownership::OWNER_BINDING_INFRA_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let d = pr::owner_binding_for(
+            &person.pen,
+            &node_pen.iss,
+            &scopes,
+            &ciris_persist::ask::produce::BindingScope::SelfScope,
+            Some(contact),
+            now_ms(),
+        )
+        .map_err(|e| write_failed("addressed owner_binding", e))?;
+        let (_, owner_st) = self.sign_put(person, &d, "owner_binding (addressed to a contact)").await?;
+        let nd = pr::further_voice(&owner_st, &node_pen)
+            .map_err(|e| write_failed("addressed owner_binding node voice", e))?;
+        let sig = node
+            .sign_composite(&nd.sig_structure)
+            .await
+            .map_err(|e| write_failed("addressed owner_binding node voice", e))?;
+        // The node's voice over the addressed binding. persist 5fb7c40d's door
+        // refuses it (an addressed row is its signer's and its addressee's,
+        // CC 6.1.9), so the binding stands on the owner's statement; the
+        // occurrence below does not cite it. Noted, never fatal.
+        if let Err(e) = self.put(&nd.assemble(sig), "owner_binding node voice (addressed)").await {
+            self.note(format!("addressed owner binding: the node's voice was not taken: {e}"));
+        }
+        // The addressed device occurrence.
+        let dw = Writer::of(voices.device(person.iss()).await.map_err(store)?)
+            .await
+            .map_err(store)?;
+        let bpub = voices.binding(person.iss()).await.map_err(store)?.public_key().as_bytes().to_vec();
+        let row = self.put_device_occurrence(person, &dw, &bpub, Some(contact)).await?;
+        voices.mark_addressed_to(person.iss(), contact).await.map_err(store)?;
+        self.note(format!("device occurrence {} of {} addressed to contact {contact}", row_hex(&row), person.iss()));
+        self.wake().await;
+        Ok(true)
+    }
+
+    /// Sign and put the person's device occurrence (the device key's record
+    /// first, when not held): at the person's `self`, and when `for_key_id`
+    /// names a contact, addressed to that contact too (CC 6.1.9; persist's
+    /// `may_receive` then serves it to that person's nodes). `refs.head` is
+    /// the person's current roster head, a held row.
+    async fn put_device_occurrence(
+        &self,
+        person: &Writer,
+        dw: &Writer,
+        bpub: &[u8],
+        for_key_id: Option<&str>,
+    ) -> Result<RowId, Refusal> {
+        use ciris_persist::ask::produce::{Occurrence, OccurrenceKind};
+        let dir = self.engine.federation_directory();
         let now = now_ms();
         // The device key's own record (identity_type user).
         let dkey = ciris_persist::federation::edition2::produce::composite_public_key(dw.signer())
@@ -2079,37 +2205,18 @@ impl RoomsHost {
                 // The kernel's device-add cases cite nothing; the device
                 // key's record is held beside the row.
                 cites: &[],
-                room_binding_xwing_pubkey: Some(&bpub),
-                // The person's own device: its occurrence reaches their self.
+                room_binding_xwing_pubkey: Some(bpub),
+                // At the person's self; addressed, it also reaches the one
+                // contact it names (CC 6.1.9).
                 at: ciris_persist::ask::produce::BindingScope::SelfScope,
-                for_key_id: None,
+                for_key_id,
             },
         )
         .map_err(|e| write_failed("identity:occurrence (device under person)", e))?;
         let (row, pst) = self.sign_put(person, &d, "identity:occurrence (person's voice)").await?;
         let dv = pr::further_voice(&pst, &dw.pen).map_err(|e| write_failed("identity:occurrence device voice", e))?;
         self.sign_put(&dw, &dv, "identity:occurrence (device's voice)").await?;
-        let live = seats::devices_of(dir.as_ref(), &person.iss().to_owned(), false).await;
-        if !live.as_ref().is_ok_and(|d| d.iter().any(|d| d.key == dw.pen.iss)) {
-            let lacks = ciris_persist::ask::admit::lacks(dir.as_ref(), &row).await;
-            let concluded = seats::row_concluded(dir.as_ref(), &row).await;
-            self.note(format!(
-                "device occurrence {} not live on its own node: devices_of {:?}; row_concluded {:?}; lacks {:?}",
-                row_hex(&row),
-                live.as_ref().map(|d| d.iter().map(|d| d.key.clone()).collect::<Vec<_>>()),
-                concluded,
-                lacks.map(|l| l.iter().map(row_hex).collect::<Vec<_>>())
-            ));
-        }
-        tracing::info!(
-            person = %person.iss(),
-            device = %dw.pen.iss,
-            row = %row_hex(&row),
-            live = ?live.as_ref().map(|d| d.iter().any(|d| d.key == dw.pen.iss)),
-            "rooms: the person's device occurrence carries its room_binding_xwing_pubkey"
-        );
-        self.note(format!("device occurrence {} for {} (device {})", row_hex(&row), person.iss(), dw.pen.iss));
-        Ok(dw.pen.iss.clone())
+        Ok(row)
     }
 
     /// This node's device binding key of the person (the X-Wing key their

@@ -126,7 +126,8 @@ async fn get_identity(
 /// The identity body. A stranger gets the key, the version and the
 /// capabilities; the operator also gets the peer counts and their standing.
 pub async fn identity(engine: &Engine, mesh: Option<&MeshRuntime>, operator: bool) -> Value {
-    let signer = match engine.local_derived_key_id().await {
+    // The NODE's key: on a split home the engine's own key is the agent's.
+    let signer = match crate::node_key::this_node_id(engine).await {
         Ok(k) => json!(k),
         Err(e) => match mesh {
             Some(m) => json!(m.key_id()),

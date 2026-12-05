@@ -740,6 +740,71 @@ pub async fn apply_signed_owner_binding(
     })
 }
 
+/// **The owner of this node also owns the agent that runs on it** (split
+/// home). Persist 62.0.5 reads an agent's owner from the ownership rows about
+/// the AGENT key itself (`ask::consent`), and a claim binds only the node
+/// key. So with the owner's pen open, the owner states the binding of the
+/// agent key (same producer and scopes as the node's, at `self`), and the
+/// AGENT's engine adds its voice (`submit_owner_binding` voices exactly when
+/// the engine's key is the statement's `sub`).
+///
+/// Refused unless `owner_signer` is a key of the person who owns this node.
+/// `Ok(false)`: nothing owed (no split, or the agent is already owned).
+///
+/// # Errors
+/// Not the node's owner; the draft, the signature, or the door.
+pub async fn ensure_agent_owned(
+    agent_engine: &Engine,
+    owner_signer: &LocalSigner,
+) -> Result<bool, OwnershipError> {
+    let agent = agent_engine
+        .local_derived_key_id()
+        .await
+        .map_err(|e| OwnershipError::Persist(format!("the agent's key id: {e}")))?;
+    let node = crate::node_key::this_node_id(agent_engine)
+        .await
+        .map_err(|e| OwnershipError::Persist(e.to_string()))?;
+    if agent == node {
+        return Ok(false);
+    }
+    if node_owner(agent_engine, &agent).await.map_err(OwnershipError::Persist)?.is_some() {
+        return Ok(false);
+    }
+    let owner = node_owner(agent_engine, &node)
+        .await
+        .map_err(OwnershipError::Persist)?
+        .ok_or_else(|| OwnershipError::Validation("this node has no owner: claim it first".into()))?;
+    let (signer_ref, _) = person_key_of(owner_signer).await?;
+    if !crate::auth::verify::signer_is_owner(agent_engine, &signer_ref, &owner).await {
+        return Err(OwnershipError::Validation(format!(
+            "{signer_ref} is not a key of {owner}, the owner of this node: only the node's owner \
+             states the ownership of its agent"
+        )));
+    }
+    let scopes: Vec<String> = OWNER_BINDING_INFRA_SCOPES.iter().map(|s| (*s).to_owned()).collect();
+    let binding =
+        build_signed_owner_binding(agent_engine, owner_signer, &agent, &scopes, cohort_scope::SELF).await?;
+    let statement = unhex("owner_binding.statement_hex", &binding.statement_hex)?;
+    let out = agent_engine
+        .submit_owner_binding(&statement)
+        .await
+        .map_err(|e| OwnershipError::Verify(format!("submit_owner_binding (agent key): {e}")))?;
+    crate::mesh_runtime::wake_store().await;
+    if let ciris_persist::federation::edition2::second_signer_voice::VoiceOutcome::Waiting {
+        row_id,
+        reason,
+        detail,
+    } = &out
+    {
+        return Err(OwnershipError::Held {
+            token: held_token_of(reason, detail),
+            detail: format!("the owner binding {row_id} of the agent key is held, not seated ({reason}): {detail}"),
+        });
+    }
+    tracing::info!(owner = %owner, agent = %agent, row_id = %out.row_id(), "the node's owner owns its agent (owner binding of the agent key, voiced by the agent)");
+    Ok(true)
+}
+
 /// v62.0.0: **who owns `node`**, the kernel's owner reading
 /// (`ask::seats::owner_reading`) over the node's held owner-binding rows
 /// (`rows_about_in_family` over the ownership family). Persist retired

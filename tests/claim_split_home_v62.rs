@@ -283,5 +283,34 @@ async fn a_split_home_is_claimed_and_owned_on_v62() {
     let refused = own::promote_owner_binding_to_federation(&engine, &node_signer, &node).await;
     assert!(matches!(refused, Err(own::OwnershipError::Validation(_))), "a key that is not the owner's is refused");
 
+    // A restart of the claimed split home (agent 12-05: the second boot
+    // raised node_key.split_awaits_persist): the binding is on the node key,
+    // so nothing is moved and nothing more is announced.
+    let again = ciris_server::node_key::follow_owner_across_split(&engine, &person_signer, &agent, &node)
+        .await
+        .expect("a restart finds the split done");
+    assert!(again.0.is_none() && again.1.is_none(), "{:?}", again.1);
+
+    // The node's owner owns its agent (persist reads an agent's owner from
+    // rows about the agent key): refused for a key that is not the owner's,
+    // stated once by the owner, voiced by the agent's engine.
+    let not_owner = own::ensure_agent_owned(&engine, &node_signer).await;
+    assert!(matches!(not_owner, Err(own::OwnershipError::Validation(_))), "only the node's owner");
+    assert_eq!(own::node_owner(&engine, &agent).await.expect("read"), None);
+    assert!(own::ensure_agent_owned(&engine, &person_signer).await.expect("the owner owns the agent"));
+    assert_eq!(own::node_owner(&engine, &agent).await.expect("read"), Some(person.clone()));
+    assert!(!own::ensure_agent_owned(&engine, &person_signer).await.expect("again"), "stated once");
+    assert_eq!(own::owner_of(dir_.as_ref(), &node).await.expect("owner_of"), Some(person.clone()));
+    // …so the owner can grant analyze:capacity for the agent to this node.
+    let pen = ciris_server::rooms::Writer::of(Arc::new(person_signer)).await.expect("the owner's pen");
+    let row = ciris_server::traces::share::grant_analysis(&engine, &pen, &agent, &node)
+        .await
+        .unwrap_or_else(|e| panic!("the owner grants: {e}"));
+    assert!(row.is_some(), "the grant is written");
+    assert_eq!(
+        ciris_server::traces::share::consent_to_analysis_of(&engine, &node, &agent).await.expect("read"),
+        ciris_persist::federation::hard_case::ConsentState::Granted
+    );
+
     let _ = std::fs::remove_dir_all(&home);
 }

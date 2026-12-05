@@ -262,17 +262,13 @@ async fn both_open_at_once_settle_on_one_room() {
     }
 }
 
-/// CIRISServer#921: an invite needs no by-hand introduction. A asks B's node
-/// for B's rows (edge `fetch_person`) and the invitation leaves.
-///
-/// Ignored until persist 62.0.5: B's node serves A only an occurrence ADDRESSED
-/// to A (`for_key_id` = A's person, CC 6.1.9 / part_5 "an occurrence follows its
-/// bindings"); at the pinned persist `may_receive` serves commons rows only, so
-/// the fetch answers `NotReachableWithoutCode`. At the re-pin this test gains
-/// B's contact add of A (the addressed owner-binding and occurrence) before A
-/// opens.
+/// CIRISServer#921: an invite needs no by-hand introduction. B added A as a
+/// contact (A's code), which addresses B's owner binding and device
+/// occurrence to A's person (CC 6.1.9; persist's `may_receive` serves an
+/// addressed row to that person's nodes). A's invite then asks B's node for
+/// B's rows (edge `fetch_person`) and the invitation leaves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "#921: needs persist 62.0.5 addressed occurrences (may_receive) and the contact add that places them"]
+#[ignore = "#921: persist b2917703's door refuses the addressed occurrence on the signer's own node (asked persist 12-05)"]
 async fn an_invite_finds_the_invitees_rows_without_an_introduction() {
     let a_listen: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let mut pb = free_port();
@@ -295,6 +291,14 @@ async fn an_invite_finds_the_invitees_rows_without_an_introduction() {
     })
     .await;
     assert!(linked.is_some(), "no attributed link between A and B within 120 s");
+
+    // B takes A as a contact: what `POST /v1/contacts` does with B's pen
+    // after recording the code (`RoomsHost::address_to_contact`). The route
+    // itself is not driven here: two nodes in one test process share the
+    // process's current mesh, so A's `GET /v1/self/contact-code` would name
+    // B's node. The route is covered by the two-app run.
+    assert!(b.rooms.address_to_contact(&b.pen, &a.person).await.expect("B addresses its device rows to A"));
+    assert!(!b.rooms.address_to_contact(&b.pen, &a.person).await.expect("again"), "once per contact");
 
     let (st, first) = a.post("/v1/chat", json!({"key_id": b.person})).await;
     assert_eq!(st.as_u16(), 200, "{first}");

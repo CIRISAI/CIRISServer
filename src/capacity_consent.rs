@@ -92,6 +92,16 @@ async fn write(st: &ChatState, headers: &HeaderMap, grant: bool) -> Response {
         Ok(p) => p,
         Err(r) => return r,
     };
+    // Split home: the owner of this node states their ownership of its agent
+    // first (persist reads an agent's owner from rows about the agent key).
+    if let Err(e) = crate::auth::ownership::ensure_agent_owned(&st.engine, pen.signer()).await {
+        let (code, kind) = match &e {
+            crate::auth::ownership::OwnershipError::Validation(_) => (StatusCode::FORBIDDEN, "consent_signer_not_owner"),
+            crate::auth::ownership::OwnershipError::Held { .. } => (StatusCode::CONFLICT, "agent_binding_held"),
+            _ => (StatusCode::SERVICE_UNAVAILABLE, "agent_binding_failed"),
+        };
+        return (code, Json(json!({ "error": e.to_string(), "reason_id": format!("consent.{kind}") }))).into_response();
+    }
     let done = if grant {
         share::grant_analysis(&st.engine, &pen, &agent, &scorer).await
     } else {

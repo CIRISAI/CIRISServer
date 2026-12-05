@@ -1143,6 +1143,22 @@ pub async fn move_owner_binding_to_node_key(
     actor_key_id: &str,
     node_key_id: &str,
 ) -> Result<Option<OwnerBindingMove>> {
+    // 0.6: a claim binds the NODE key from the start (the split happens
+    // before any claim, and 0.6 carries no 0.5 rows), so on every boot after
+    // the first there is nothing to move. Only an owner binding that names
+    // the ACTOR key while the node key has none would need a move.
+    let _ = owner_signer;
+    let owned = |k: &str| {
+        let k = k.to_owned();
+        async move {
+            crate::auth::ownership::node_owner(engine, &k)
+                .await
+                .map_err(|e| anyhow::anyhow!("owner reading of {k}: {e}"))
+        }
+    };
+    if owned(node_key_id).await?.is_some() || owned(actor_key_id).await?.is_none() {
+        return Ok(None);
+    }
     anyhow::bail!("node_key.split_awaits_persist: moving the owner binding to a split node key needs a v62 producer")
 }
 
@@ -1152,21 +1168,17 @@ async fn federation_scoped_owner_binding(
     engine: &crate::gone::persist::prelude::Engine,
     key: &str,
 ) -> Result<bool> {
-    use crate::attestation_reads::AllAttestations as _;
-    use crate::gone::persist::federation::types::{attestation_type, cohort_scope};
-    let rows = engine
-        .federation_directory()
-        .attestations_to_all(key)
+    // 0.6: the owner reading names the owner; the ownership family's rows
+    // say where each binding is placed.
+    let Some(owner) = crate::auth::ownership::node_owner(engine, key)
         .await
-        .map_err(|e| anyhow::anyhow!("attestations_to_all({key}): {e:#}"))?;
-    Ok(rows.iter().any(|a| {
-        a.attestation_type == attestation_type::DELEGATES_TO
-            && a.cohort_scope == cohort_scope::FEDERATION
-            && a.attestation_envelope
-                .get("delegation_purpose")
-                .and_then(|v| v.as_str())
-                == Some(crate::auth::ownership::OWNER_BINDING_PURPOSE)
-    }))
+        .map_err(|e| anyhow::anyhow!("owner reading of {key}: {e}"))?
+    else {
+        return Ok(false);
+    };
+    crate::auth::ownership::owner_binding_is_announced(engine, key, &owner)
+        .await
+        .map_err(|e| anyhow::anyhow!("owner binding scopes of {key}: {e}"))
 }
 
 /// **The announce follows the owner across the split.** When the ACTOR key's

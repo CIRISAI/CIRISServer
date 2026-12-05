@@ -122,11 +122,44 @@ async fn require_owner(
 // ─── GET /v1/federation/self-key-record (unauthenticated; see module docs) ───
 
 async fn self_key_record(State(st): State<FederationAdminState>) -> Response {
-    (
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        (*st.self_key_record_json).clone(),
-    )
-        .into_response()
+    // 0.6: the node's own key record is a `key:record` statement (edition 2),
+    // read from the store at each ask: on a split home it is the NODE key's
+    // (CIRISServer#678), never the agent's.
+    let node = match crate::node_key::this_node_id(&st.engine).await {
+        Ok(k) => k,
+        Err(_) => st.node_key_id.clone(),
+    };
+    let held = st
+        .engine
+        .federation_directory()
+        .edition2_statements_about("key:record", &node)
+        .await;
+    match held {
+        Ok(v) => match v.into_iter().next() {
+            Some(statement) => Json(serde_json::json!({
+                "key_id": node,
+                "format": "edition2:key:record",
+                "statement_hex": hex::encode(statement),
+            }))
+            .into_response(),
+            None => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "error": format!("no key:record of {node} is held on this node"),
+                    "reason_id": "federation.self_key_record_not_held",
+                })),
+            )
+                .into_response(),
+        },
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": format!("the node's key record could not be read: {e}"),
+                "reason_id": "federation.self_key_record_unreadable",
+            })),
+        )
+            .into_response(),
+    }
 }
 
 // ─── POST /v1/federation/peering (owner-gated) ───────────────────────────────

@@ -309,9 +309,11 @@ async fn node_inner(
     let chat = ciris_server::contacts_chat::router(
         Arc::clone(&engine),
         Arc::new(ciris_server::gone::edge::identity::LocalSigner),
-        seed_dir,
+        seed_dir.clone(),
         chat_rooms,
-    );
+    )
+    // The person's contact code (#921: a contact is added by code).
+    .merge(ciris_server::self_devices::router(Arc::clone(&engine), seed_dir));
     Node {
         name,
         home,
