@@ -342,9 +342,17 @@ pub async fn emit_identity_amendment(
     let by = row_id_hex("authorized_by", authorized_by)?;
     let prev = match prev.map(str::trim).filter(|p| !p.is_empty()) {
         None => None,
+        // A template is not a row. On 62 the base link is itself a row
+        // (CC 2.7.11): an identity_amendment with no prev whose
+        // amendment_digest is the template manifest's digest, citing the
+        // owner's approval of it. The first amendment names THAT row as prev.
+        // Writing this one with no prev would make an amendment read as a
+        // base link, so it is refused.
         Some(p) if p.starts_with("template:") => {
             return Err(AgentRowError::BadInput(format!(
-                "prev {p:?}: a template base is not a row; persist 62's refs.prev names an amendment row"
+                "prev {p:?}: a template base is not a row; write the base link first (an \
+                 identity_amendment with no prev, amendment_digest = the template manifest's \
+                 digest, authorized by the owner's approval) and name that row as prev"
             )))
         }
         Some(p) => Some(row_id_hex("prev", p)?),

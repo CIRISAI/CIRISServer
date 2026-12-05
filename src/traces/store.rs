@@ -334,6 +334,18 @@ fn group(rows: Vec<Value>) -> Vec<LocalTrace> {
             "data": r.get("payload").cloned().unwrap_or(Value::Null),
         });
         if let Some(t) = out.iter_mut().find(|t| t.trace_id == id) {
+            // A trace both kept and shared is written to the event rows by
+            // each write (agent 12-05: 24 components for 12 sealed). One
+            // component per (event type, attempt, instant): the first row
+            // read, which is the kept copy.
+            let same = |c: &Value| {
+                c.get("event_type") == component.get("event_type")
+                    && c.get("attempt_index") == component.get("attempt_index")
+                    && c.get("timestamp") == component.get("timestamp")
+            };
+            if t.components.iter().any(same) {
+                continue;
+            }
             if ts > t.completed_at {
                 t.completed_at.clone_from(&ts);
             }
@@ -377,4 +389,26 @@ pub async fn read_local(engine: &Engine, trace_id: &str) -> Result<Option<LocalT
     Ok(group(event_rows(engine, None).await?)
         .into_iter()
         .find(|t| t.trace_id == trace_id))
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    #[test]
+    fn a_trace_kept_and_shared_reads_once() {
+        let row = |ty: &str, attempt: u64, ts: &str| {
+            json!({ "trace_id": "t1", "thought_id": "th", "agent_id_hash": "a", "trace_level": "generic",
+                    "schema_version": "4.0.0", "event_type": ty, "attempt_index": attempt, "ts": ts, "payload": {} })
+        };
+        let kept = vec![row("THOUGHT_START", 0, "1"), row("LLM_CALL", 0, "2"), row("LLM_CALL", 1, "3"), row("ACTION_RESULT", 0, "4")];
+        let mut both = kept.clone();
+        both.extend(kept.clone());
+        let once = group(kept);
+        let twice = group(both);
+        assert_eq!(once.len(), 1);
+        assert_eq!(twice.len(), 1);
+        assert_eq!(once[0].components.len(), 4);
+        assert_eq!(twice[0].components, once[0].components, "the second write adds no component");
+    }
 }

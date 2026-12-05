@@ -111,6 +111,17 @@ async fn amendment_digest_is_bare_lowercase_hex_like_reason_digest() {
         let r = d::emit_identity_amendment(&a.engine, bad, &resp, None).await;
         assert!(matches!(r, Err(d::AgentRowError::BadInput(_))), "amendment_digest {bad:?}: {r:?}");
     }
-    d::emit_identity_amendment(&a.engine, &good, &resp, None).await.expect("the bare hex digest is taken");
+    // A template base is not a row (RATCHET 12-05, run 47555131980): the
+    // first amendment over a template names the base LINK row as prev (CC
+    // 2.7.11); `template:<sha>` is refused, well formed or not, because a
+    // prev-less row would read as a base link.
+    let whole = format!("template:{}", "2f94475dc68346a74b5619dd6b6aef2209dc53c66f4861f2d4e426646a47e0fc");
+    for bad in ["template:", "template:xyz", whole.as_str()] {
+        let r = d::emit_identity_amendment(&a.engine, &good, &resp, Some(bad)).await;
+        assert!(matches!(r, Err(d::AgentRowError::BadInput(_))), "prev {bad:?}: {r:?}");
+    }
+    // The base link, then an amendment that follows it.
+    let base = d::emit_identity_amendment(&a.engine, &good, &resp, None).await.expect("the base link");
+    d::emit_identity_amendment(&a.engine, &good, &resp, Some(&base)).await.expect("an amendment follows the base link");
     let _ = std::fs::remove_dir_all(&a.home);
 }

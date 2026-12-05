@@ -846,6 +846,10 @@ async fn add_contact(
 /// The add-contact ladder for an ALREADY-AUTHORIZED owner — the body of
 /// `POST /v1/contacts`, and what [`pending_contacts`] re-runs when a v3 code's
 /// key body arrives (#777), so the completion is the same code path, not a copy.
+/// `true` while the pinned persist cannot hold an addressed owner binding
+/// safely (see [`add_contact_for_owner`]). Flip at the 62.0.5 re-pin.
+const ADDRESSED_ROWS_AWAIT_PERSIST: bool = true;
+
 async fn add_contact_for_owner(
     st: ChatState,
     owner: Owner,
@@ -887,7 +891,13 @@ async fn add_contact_for_owner(
     // #921: address this person's owner binding and device occurrence to the
     // contact (a person, never a bare node), so the contact's node can fetch
     // them and invite with no by-hand introduction.
+    // HELD OFF until persist 62.0.5: on b2917703 an addressed owner binding
+    // held in one voice makes persist's `live_owner_of(this node)` answer no
+    // owner (persist 12-05), which would break the node's own rooms. The
+    // verb stays (`RoomsHost::address_to_contact`); the route does not call
+    // it until the re-pin.
     let addressed: Result<bool, String> = match (&pen, first.identity.as_deref()) {
+        _ if ADDRESSED_ROWS_AWAIT_PERSIST => Err("contacts.addressed_rows_await_persist".to_owned()),
         (Some(pen), Some(contact)) => st.rooms.address_to_contact(pen, contact).await.map_err(|e| e.to_string()),
         (None, Some(_)) => Err("the owner's signing key is not open on this node".to_owned()),
         (_, None) => Ok(false),
