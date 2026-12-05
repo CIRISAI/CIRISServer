@@ -323,10 +323,10 @@ fn verify_accord_holder_signature(
 fn node_owner(py: Python<'_>) -> PyResult<Option<String>> {
     let engine = engine()?;
     block(py, async move {
-        let node = engine
-            .local_derived_key_id()
+        // THIS NODE: on a split home the engine's own key is the agent's.
+        let node = crate::node_key::this_node_id(&engine)
             .await
-            .map_err(|e| PyRuntimeError::new_err(format!("node_owner: this node's key id: {e}")))?;
+            .map_err(|e| PyRuntimeError::new_err(format!("node_owner: this node's key id: {e:#}")))?;
         crate::auth::ownership::node_owner(&engine, &node)
             .await
             .map_err(|e| PyRuntimeError::new_err(format!("node_owner: {e}")))
@@ -373,10 +373,10 @@ fn signer_standing(py: Python<'_>, identity_ref: &str) -> PyResult<Py<PyDict>> {
 fn owner_standing(py: Python<'_>) -> PyResult<Py<PyDict>> {
     let engine = engine()?;
     let (owner, reason) = block(py, async move {
-        let node = engine
-            .local_derived_key_id()
+        // THIS NODE: on a split home the engine's own key is the agent's.
+        let node = crate::node_key::this_node_id(&engine)
             .await
-            .map_err(|e| PyRuntimeError::new_err(format!("owner_standing: this node's key id: {e}")))?;
+            .map_err(|e| PyRuntimeError::new_err(format!("owner_standing: this node's key id: {e:#}")))?;
         let owner = crate::auth::ownership::node_owner(&engine, &node)
             .await
             .map_err(|e| PyRuntimeError::new_err(format!("owner_standing: {e}")))?;

@@ -229,8 +229,44 @@ async fn room_json(st: &ChatState, room: &RoomView, owner: &Owner) -> serde_json
         })).collect::<Vec<_>>(),
         "roles": roles,
         "duty_holders": room.duty_holders,
+        // How many members must sign to remove one member, asked of the
+        // kernel's own count (never re-derived here); null when no removal
+        // can conclude (fewer than two other members).
+        "removal": serde_json::json!({
+            "voices_needed": removal_voices_needed(room.roster.len()),
+            "floor": ciris_persist::present::k5::seat::COMMUNITY_FLOOR,
+            "counted_over": room.roster.len().saturating_sub(1),
+        }),
         "call": st.rooms.calls().call_summary(room).await,
     })
+}
+
+/// The fewest voices (members other than the one removed) that conclude a
+/// removal from a majority room of `n` members, by the kernel's community
+/// floor and group count; `None` when none can.
+#[must_use]
+pub fn removal_voices_needed(n: usize) -> Option<usize> {
+    use ciris_persist::present::k5::seat::{group_count, removal_floor_met, GroupCount, Policy, COMMUNITY_FLOOR};
+    if n < 2 {
+        return None;
+    }
+    let removed = [0usize];
+    let members: std::collections::BTreeSet<usize> = (1..n).collect();
+    for v in 1..n {
+        let voices: std::collections::BTreeSet<usize> = (1..=v).collect();
+        let c = GroupCount {
+            policy: Some(Policy::Strict(1, 2)),
+            offer: false,
+            to: &removed,
+            members: &members,
+            voices: &voices,
+            need: None,
+        };
+        if removal_floor_met(&c, COMMUNITY_FLOOR) && group_count(&c, |_| 1) == Some(true) {
+            return Some(v);
+        }
+    }
+    None
 }
 
 // ─── Rooms ──────────────────────────────────────────────────────────────────
@@ -244,6 +280,10 @@ struct CreateRequest {
     tier: Option<String>,
     #[serde(default)]
     private: Option<bool>,
+    /// 0.6 founds every room under majority; any other word is refused, not
+    /// silently replaced.
+    #[serde(default)]
+    consensus_protocol: Option<String>,
 }
 
 async fn create_community(State(st): State<ChatState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -262,6 +302,15 @@ async fn create_community(State(st): State<ChatState>, headers: HeaderMap, body:
             "community.name_empty",
             format!("a room needs a name of 1 to {MAX_NAME_CHARS} characters"),
         );
+    }
+    if let Some(p) = req.consensus_protocol.as_deref().map(str::trim) {
+        if p != crate::rooms::CONSENSUS {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                "community.consensus_protocol_unsupported",
+                format!("0.6 founds rooms under \"{}\" only; {p:?} is not offered", crate::rooms::CONSENSUS),
+            );
+        }
     }
     if req.tier.as_deref().is_some_and(|t| t != "community") {
         return refuse(
@@ -1542,3 +1591,18 @@ pub(crate) fn routes() -> Router<ChatState> {
         .merge(crate::membership_invites::routes())
 }
 
+
+#[cfg(test)]
+mod removal_threshold_tests {
+    use super::removal_voices_needed;
+
+    #[test]
+    fn a_removal_needs_a_majority_of_the_others_and_never_fewer_than_two() {
+        assert_eq!(removal_voices_needed(1), None);
+        assert_eq!(removal_voices_needed(2), None, "one other member can never remove");
+        assert_eq!(removal_voices_needed(3), Some(2));
+        assert_eq!(removal_voices_needed(4), Some(2));
+        assert_eq!(removal_voices_needed(5), Some(3));
+        assert_eq!(removal_voices_needed(6), Some(3));
+    }
+}

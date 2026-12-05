@@ -218,6 +218,23 @@ async fn a_split_home_is_claimed_and_owned_on_v62() {
         .expect("owner reading")
         .expect("the node is owned");
     assert_eq!(bound, person);
+    // What the agent waits on after the claim (ciris_server.node_owner() and
+    // owner_standing()): this node, read as the NODE (compose records the
+    // wire identity), is owned by the person, and the owner's signature is
+    // verifiable here. Read through the engine the server was handed: the
+    // agent's.
+    ciris_server::node_key::set_wire_identity(&node);
+    let this = ciris_server::node_key::this_node_id(&engine).await.expect("this node");
+    assert_eq!(this, node, "this node is the node key, not the agent's");
+    assert_eq!(
+        ciris_server::auth::ownership::node_owner(&engine, &this).await.expect("node_owner"),
+        Some(person.clone())
+    );
+    assert_eq!(
+        ciris_server::auth::ownership::signer_refusal(&engine, &person).await.expect("standing"),
+        None,
+        "owner_standing: the owner is verifiable"
+    );
     // The 0.6 answers to persist's retired admission reads.
     let dir_ = engine.federation_directory();
     assert_eq!(
