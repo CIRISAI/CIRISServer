@@ -205,10 +205,14 @@ async fn room_json(st: &ChatState, room: &RoomView, owner: &Owner) -> serde_json
     for k in &room.roster {
         roles.entry(role_of(k)).or_default().push(k);
     }
+    let pair_with = st.rooms.pair_with(&room.group).await;
     serde_json::json!({
         "community_id": room.group,
         "name": room.name,
         "kind": "room",
+        // A two-person chat: the contact it is with (its roster is fixed).
+        "is_pair_room": pair_with.is_some(),
+        "chat_with": pair_with,
         "tier": "community",
         "cohort_scope": "community",
         "private": room.private,
@@ -349,6 +353,18 @@ async fn invite(
         Ok(r) => r,
         Err(r) => return r,
     };
+    // A two-person chat's roster is the pair: it is never widened (a third
+    // person would read the chat). Talk with more people in a new room.
+    if st.rooms.pair_with(&room.group).await.is_some() {
+        return refuse(
+            StatusCode::CONFLICT,
+            "community.pair_room_fixed",
+            format!(
+                "{:?} is a two-person chat; its roster is the pair and cannot change. Open a room (POST /v1/communities) to talk with more people",
+                room.group
+            ),
+        );
+    }
     let intro = match introduction_of(&req.introduction) {
         Ok(k) => k,
         Err(r) => return r,

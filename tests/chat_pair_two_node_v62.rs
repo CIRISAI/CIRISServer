@@ -131,6 +131,25 @@ async fn one_pair_room_per_person() {
     assert_eq!(third["already_member"], json!(true), "step 4: {third}");
     assert!(third["invitation_id"].is_null() && third["invitation_refused"].is_null(), "step 4: {third}");
     println!("step 4: a third open answers already_member");
+
+    // 5. The room row names the pair on both sides, and the pair is never
+    // widened: a third person would read the chat.
+    for (who, n, other) in [("A", &a, &b.person), ("B", &b, &a.person)] {
+        let (st, row) = n.get(&format!("/v1/communities/{}", room)).await;
+        assert_eq!(st.as_u16(), 200, "step 5 {who}: {row}");
+        let row = if row.get("community_id").is_some() { row } else { row["data"].clone() };
+        assert_eq!(row["is_pair_room"], json!(true), "step 5 {who}: {row}");
+        assert_eq!(row["chat_with"], json!(other), "step 5 {who}: {row}");
+    }
+    let (st, wide) = a
+        .post(
+            &format!("/v1/communities/{}/members", room),
+            json!({"key_id": "urn:ietf:params:oauth:ckt:sha-256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}),
+        )
+        .await;
+    assert_eq!(st.as_u16(), 409, "step 5: {wide}");
+    assert_eq!(wide["reason_id"], json!("community.pair_room_fixed"), "step 5: {wide}");
+    println!("step 5: the pair room names its contact and refuses a third member");
 }
 
 /// Both people open the chat at once (each with the other's introduction),

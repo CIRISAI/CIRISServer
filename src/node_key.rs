@@ -443,7 +443,7 @@ pub async fn plan_owner_binding_move(
     fused_key_id: &str,
     node_key_id: &str,
 ) -> Result<Option<OwnerBindingMove>> {
-    let owner = crate::gone::persist::federation::admission::owner_of(dir, fused_key_id).await?;
+    let owner = crate::auth::ownership::owner_of(dir, fused_key_id).await?;
     Ok(owner.map(|owner_key_id| OwnerBindingMove {
         owner_key_id,
         from_key_id: fused_key_id.to_owned(),
@@ -1447,7 +1447,7 @@ pub async fn anchor_agent_to_owner(
 pub async fn reaffirm_node_occurrence(engine: &crate::gone::persist::prelude::Engine) {
     if let Some(node) = held_node_signer() {
         let node_key = node.derived_key_id();
-        let owner = crate::gone::persist::federation::admission::owner_of(
+        let owner = crate::auth::ownership::owner_of(
             engine.federation_directory().as_ref(),
             &node_key,
         )

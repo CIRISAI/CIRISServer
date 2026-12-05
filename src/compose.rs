@@ -1353,9 +1353,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // (canonical / infra:serve), while the moderation gate reads the
                     // DELEGATION plane (`trust:confers:v1`). Loopback-only, like every
                     // other holder-custody act — the holder's YubiKey is on this host.
-                    .merge(crate::accord_duty::router(Arc::clone(&engine)).layer(
-                        axum::middleware::from_fn(crate::auth::loopback::require_loopback),
-                    ))
+                    // 0.6: the 0.5 duty routes (propose/cosign) write rows persist 62
+                    // has no form for (put_attestation_authored); not mounted. The
+                    // halt and drill are POST /v1/accord/halt, /drill (accord_invoke).
                     // Co-scrub gossip receive — the OPEN counterpart. A remote accord
                     // peer POSTs a gossiped co-scrub partial here (A1's box → B1's box),
                     // so this ONE endpoint must NOT be loopback-gated. Shares the pending
@@ -1408,10 +1408,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // create / list / read / add / remove / leave / role /
                     // dissolve, and envelope → cosign → assemble for a quorum
                     // family. Owner-gated; every row signed by the owner's fed-ID.
-                    .merge(crate::family_api::router(
-                        Arc::clone(&engine),
-                        crate::user_seed_dir(&cfg),
-                    ))
+                    // 0.6: households (/v1/families) are the 0.5 family shape persist
+                    // 62 retired (put_family, add_member, ...); not mounted. Rooms are
+                    // the 0.6 group (/v1/communities, /v1/chat).
                     // THE OWNER'S DEVICES (FSD §2): release a node, relabel a key.
                     .merge(crate::self_devices::router(
                         Arc::clone(&engine),

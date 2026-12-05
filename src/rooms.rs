@@ -492,7 +492,22 @@ impl Voices {
         self.kv
             .put(format!("pair/{owner}/{other}").as_bytes(), group.as_bytes())
             .await
+            .map_err(|e| anyhow!("{e}"))?;
+        // The reverse: which person a pair room is with (room list, and the
+        // refusal to widen it).
+        self.kv
+            .put(format!("pairgroup/{group}").as_bytes(), other.as_bytes())
+            .await
             .map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn pair_with(&self, group: &str) -> Result<Option<String>> {
+        Ok(self
+            .kv
+            .get(format!("pairgroup/{group}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .map(|v| String::from_utf8_lossy(&v).into_owned()))
     }
 
     async fn pair(&self, owner: &str, other: &str) -> Result<Option<String>> {
@@ -2153,6 +2168,12 @@ impl RoomsHost {
             return Ok(None);
         };
         self.view(&group).await
+    }
+
+    /// The other person of a two-person room this node holds, when `group`
+    /// is one.
+    pub async fn pair_with(&self, group: &str) -> Option<String> {
+        self.voices().await.ok()?.pair_with(group).await.ok().flatten()
     }
 
     /// Remember the two-person room `owner` opened with `other`.

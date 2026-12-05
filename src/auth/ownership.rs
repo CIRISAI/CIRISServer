@@ -748,9 +748,59 @@ pub async fn apply_signed_owner_binding(
 /// # Errors
 /// A directory read, or the reading waits on rows not held (named).
 pub async fn node_owner(engine: &Engine, node: &str) -> Result<Option<String>, String> {
-    let dir = engine.federation_directory();
+    node_owner_in(engine.federation_directory().as_ref(), node).await
+}
+
+/// [`node_owner`] over a directory. The 0.6 answer to persist's retired
+/// `admission::owner_of` (Unsupported on 62): same arguments and error type,
+/// so every 0.5 caller moves without changing shape.
+///
+/// # Errors
+/// As [`node_owner`], as `federation::Error::Backend`.
+pub async fn owner_of<D>(dir: &D, node: &str) -> Result<Option<String>, crate::gone::persist::federation::Error>
+where
+    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
+{
+    node_owner_in(dir, node).await.map_err(crate::gone::persist::federation::Error::Backend)
+}
+
+/// Every node `person` owns, by the 0.6 owner reading: the ownership rows
+/// `person` signed, each node they are about, kept when that node's owner
+/// reading names `person`. Replaces persist's retired
+/// `admission::nodes_owned_by` (Unsupported on 62).
+///
+/// # Errors
+/// A directory read, as `federation::Error::Backend`.
+pub async fn nodes_owned_by<D>(dir: &D, person: &str) -> Result<Vec<String>, crate::gone::persist::federation::Error>
+where
+    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
+{
+    use crate::gone::persist::federation::Error as FedError;
     let family = ciris_verify_core::namespace_match::family_id(OWNERSHIP_FAMILY);
-    let ids = ciris_persist::ask::rows::rows_about_in_family(dir.as_ref(), &family, node)
+    let scan = ciris_persist::ask::rows::Scan::of(dir)
+        .await
+        .map_err(|e| FedError::Backend(format!("scan: {e}")))?;
+    let subs: std::collections::BTreeSet<String> = scan
+        .rows
+        .values()
+        .filter(|r| r.family == family && r.keys.iter().any(|k| k.as_str() == person))
+        .map(|r| r.sub.clone())
+        .collect();
+    let mut out = Vec::new();
+    for node in subs {
+        if node_owner_in(dir, &node).await.map_err(FedError::Backend)?.as_deref() == Some(person) {
+            out.push(node);
+        }
+    }
+    Ok(out)
+}
+
+async fn node_owner_in<D>(dir: &D, node: &str) -> Result<Option<String>, String>
+where
+    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
+{
+    let family = ciris_verify_core::namespace_match::family_id(OWNERSHIP_FAMILY);
+    let ids = ciris_persist::ask::rows::rows_about_in_family(dir, &family, node)
         .await
         .map_err(|e| format!("rows_about_in_family(ownership): {e}"))?;
     // 0.6 rev 10: a room key's IN-ROOM owner binding of this node (placed in
@@ -772,7 +822,7 @@ pub async fn node_owner(engine: &Engine, node: &str) -> Result<Option<String>, S
     if ids.is_empty() {
         return Ok(None);
     }
-    let reading = ciris_persist::ask::seats::owner_reading(dir.as_ref(), &node.to_owned(), &ids)
+    let reading = ciris_persist::ask::seats::owner_reading(dir, &node.to_owned(), &ids)
         .await
         .map_err(|e| format!("owner_reading: {e}"))?;
     Ok(reading.owner)
@@ -1153,10 +1203,14 @@ pub async fn nodes_stewarded_by(engine: &Engine, steward_user_key_id: &str) -> V
     // CIRISPersist#299: persist 11 exposes the outbound steward-binding reader as a
     // first-class substrate call — "list the nodes I steward" is now ONE read with
     // read-after-write correctness owned by persist, not a hand-rolled edge scan.
-    engine
-        .nodes_stewarded_by(steward_user_key_id)
+    // 0.6: persist 62's `nodes_stewarded_by` is Unsupported; a person's
+    // nodes are the nodes whose owner reading names them.
+    nodes_owned_by(engine.federation_directory().as_ref(), steward_user_key_id)
         .await
-        .unwrap_or_default()
+        .unwrap_or_else(|e| {
+            tracing::warn!(person = %steward_user_key_id, error = %e, "the nodes this person owns could not be read");
+            Vec::new()
+        })
         .into_iter()
         // persist 11's reader includes the steward's own identity (a user is
         // is_steward_bound — self-sovereign); a steward does not *steward
@@ -1757,7 +1811,7 @@ fn is_federation_placed(row: &Attestation) -> bool {
 /// The directory could not be read.
 pub async fn announced_nodes_of(engine: &Engine, owner: &str) -> Result<Vec<String>, String> {
     let dir = engine.federation_directory();
-    let mut nodes = crate::gone::persist::federation::admission::nodes_owned_by(dir.as_ref(), owner)
+    let mut nodes = crate::auth::ownership::nodes_owned_by(dir.as_ref(), owner)
         .await
         .map_err(|e| format!("nodes_owned_by({owner}): {e:#}"))?;
     let owner_keys = owner_signing_keys(engine, owner).await;
@@ -1789,7 +1843,7 @@ pub async fn announced_nodes_of(engine: &Engine, owner: &str) -> Result<Vec<Stri
                 continue;
             }
             if let Ok(Some(o)) =
-                crate::gone::persist::federation::admission::owner_of(dir.as_ref(), &row.attested_key_id)
+                crate::auth::ownership::owner_of(dir.as_ref(), &row.attested_key_id)
                     .await
             {
                 if o == owner {

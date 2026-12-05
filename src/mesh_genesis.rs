@@ -784,7 +784,7 @@ pub async fn allegiance_facts(
     let mut identities: Vec<String> = crate::peer::own_keys_of_this_node(&engine_key);
     for k in identities.clone() {
         if let Ok(Some(owner)) =
-            crate::gone::persist::federation::admission::owner_of(dir.as_ref(), &k).await
+            crate::auth::ownership::owner_of(dir.as_ref(), &k).await
         {
             if !identities.contains(&owner) {
                 identities.push(owner);

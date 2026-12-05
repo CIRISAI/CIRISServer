@@ -145,7 +145,8 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use crate::gone::persist::federation::admission::{envelope_dimension, nodes_stewarded_by, owner_of};
+use crate::gone::persist::federation::admission::envelope_dimension;
+use crate::auth::ownership::owner_of;
 use crate::gone::persist::federation::envelope::paths;
 use crate::gone::persist::federation::session_claim::{
     claim_from_envelope, handler_for, SessionClaim, SESSION_CLAIM_DIMENSION,
@@ -922,9 +923,9 @@ fn state(here: bool) -> (&'static str, &'static str) {
 /// each is asked of [`handler_for`], never decided here.
 async fn claimed_exchanges(engine: &Engine, owner: &str) -> Result<Vec<(String, String)>, String> {
     let dir = engine.federation_directory();
-    let occurrences = nodes_stewarded_by(dir.as_ref(), owner)
+    let occurrences = crate::auth::ownership::nodes_owned_by(dir.as_ref(), owner)
         .await
-        .map_err(|e| format!("nodes_stewarded_by({owner}): {e}"))?;
+        .map_err(|e| format!("nodes_owned_by({owner}): {e}"))?;
     let mut seen = std::collections::BTreeSet::new();
     for occ in occurrences {
         let rows = dir

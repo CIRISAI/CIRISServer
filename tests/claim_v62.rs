@@ -192,6 +192,17 @@ async fn a_node_is_claimed_and_owned_on_v62() {
         .expect("owner reading")
         .expect("the node is owned");
     assert_eq!(bound, person);
+    // The 0.6 answers to persist's retired admission reads.
+    let dir_ = engine.federation_directory();
+    assert_eq!(
+        ciris_server::auth::ownership::owner_of(dir_.as_ref(), &node).await.expect("owner_of"),
+        Some(person.clone())
+    );
+    assert_eq!(
+        ciris_server::auth::ownership::nodes_owned_by(dir_.as_ref(), &person).await.expect("nodes_owned_by"),
+        vec![node.clone()],
+        "the person owns exactly this node"
+    );
     let rid = ciris_persist::federation::edition2::names::RowId(
         hex::decode(&row_id).unwrap().try_into().unwrap(),
     );

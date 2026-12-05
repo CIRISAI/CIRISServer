@@ -241,7 +241,7 @@ pub async fn bind_occurrence_core(
     // agent's own self (`register_actor_occurrence`) only by the agent — the
     // node does not speak for it (`node_key`'s "which key signs what").
     let owner_of_this_node = match crate::node_key::wire_identity() {
-        Some(node) => crate::gone::persist::federation::admission::owner_of(
+        Some(node) => crate::auth::ownership::owner_of(
             engine.federation_directory().as_ref(),
             node,
         )

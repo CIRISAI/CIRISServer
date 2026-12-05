@@ -57,7 +57,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde::Deserialize;
 
-use crate::gone::persist::federation::admission::{is_owner_binding_envelope, nodes_owned_by, owner_of};
+use crate::gone::persist::federation::admission::is_owner_binding_envelope;
+use crate::auth::ownership::{nodes_owned_by, owner_of};
 use crate::gone::persist::federation::envelope::paths;
 use crate::gone::persist::federation::types::{attestation_type, cohort_scope, Attestation};
 use crate::gone::persist::prelude::Engine;

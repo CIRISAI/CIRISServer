@@ -101,13 +101,16 @@ pub async fn signer_is_owner(engine: &Engine, signer: &str, owner: &str) -> bool
     if signer == owner {
         return true;
     }
+    // 0.6 (persist 62): each key's person, read now (`seats::person_of_key`;
+    // `self_of_at` is retired). A key that is not exactly one person's is
+    // "not one person", never itself: no match.
     let directory = engine.federation_directory();
-    let now = chrono::Utc::now();
-    let selves = tokio::join!(
-        crate::gone::persist::federation::self_roster::self_of_at(directory.as_ref(), signer, now),
-        crate::gone::persist::federation::self_roster::self_of_at(directory.as_ref(), owner, now),
+    let (sk, ok) = (signer.to_owned(), owner.to_owned());
+    let (a, b) = tokio::join!(
+        ciris_persist::ask::seats::person_of_key(directory.as_ref(), &sk),
+        ciris_persist::ask::seats::person_of_key(directory.as_ref(), &ok),
     );
-    matches!(selves, (Ok(a), Ok(b)) if a == b)
+    matches!((a, b), (Ok(Some(a)), Ok(Some(b))) if a == b)
 }
 
 fn header(headers: &HeaderMap, name: &'static str) -> Result<String, VerifyError> {

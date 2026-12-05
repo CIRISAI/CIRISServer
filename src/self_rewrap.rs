@@ -47,7 +47,7 @@
 
 use std::sync::Arc;
 
-use crate::gone::persist::federation::admission::nodes_owned_by;
+use crate::auth::ownership::nodes_owned_by;
 use crate::gone::persist::prelude::Engine;
 
 use crate::session_claims::{self, Attendance, Occupant, Verdict};

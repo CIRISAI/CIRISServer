@@ -433,7 +433,7 @@ pub(crate) fn bearer_of(headers: &HeaderMap) -> Option<&str> {
 /// The node has no owner yet, or the contact set could not be read.
 pub async fn widen_contact_grants(engine: &Engine, node_key_id: &str) -> Result<usize, String> {
     let dir = engine.federation_directory();
-    let Some(owner) = crate::gone::persist::federation::admission::owner_of(dir.as_ref(), node_key_id)
+    let Some(owner) = crate::auth::ownership::owner_of(dir.as_ref(), node_key_id)
         .await
         .map_err(|e| format!("owner_of: {e:#}"))?
     else {

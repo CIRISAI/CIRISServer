@@ -1279,7 +1279,7 @@ pub async fn owner_record(
     else {
         return Ok(None);
     };
-    let owner_key_id = crate::gone::persist::federation::admission::owner_of(
+    let owner_key_id = crate::auth::ownership::owner_of(
         engine.federation_directory().as_ref(),
         node_key_id,
     )

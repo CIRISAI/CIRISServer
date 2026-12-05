@@ -14,8 +14,8 @@
 //!   `custody:ack:v1` fold; no device has reported, so `devices` is empty);
 //!   `DELETE /v1/files/{id}` withdraws it; each answers 401 without a session
 //!   and 404 `files.not_found` for a row in no room of the caller's;
-//! - `GET /v1/families/{id}/invites`: 401 without a session, 404 for a family
-//!   the caller is not in;
+//! - households (`/v1/families/*`) and the 0.5 accord duty routes are not
+//!   mounted on 0.6 (persist 62 retired their rows): 404;
 //! - `GET /v1/trust-root` (loopback), `/bundle`, `/transit-row` (public): a real
 //!   answer over persist 62's genesis plane (a node with no genesis: 409
 //!   `trust_root.bundle_not_in_force`, 404 `trust_root.not_a_seat`).
@@ -182,11 +182,10 @@ async fn the_897_routes_are_retired_or_answer() {
     let (_, _, v) = reason(get("/v1/drive", true).send().await.unwrap()).await;
     assert_eq!(v["total"], serde_json::json!(0), "a withdrawn file leaves the drive: {v}");
 
-    // FAMILIES.
-    assert_eq!(get("/v1/families/x/invites", false).send().await.unwrap().status().as_u16(), 401);
-    let (st, why, _) = reason(get("/v1/families/x/invites", true).send().await.unwrap()).await;
-    println!("GET /v1/families/x/invites (not a member) -> {st} {why}");
-    assert!(st == 404 || st == 503, "a family the caller is not in: {st} {why}");
+    // HOUSEHOLDS and the 0.5 ACCORD DUTY: not mounted on 0.6.
+    for path in ["/v1/families/x/invites", "/v1/families"] {
+        assert_eq!(get(path, true).send().await.unwrap().status().as_u16(), 404, "{path} is not a 0.6 route");
+    }
 
     // TRUST ROOT.
     let (st, _, v) = reason(get("/v1/trust-root", false).send().await.unwrap()).await;

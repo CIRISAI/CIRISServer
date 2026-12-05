@@ -1358,7 +1358,7 @@ pub async fn apply_staged_owner_binding(
     staged: &StagedOwnerBinding,
 ) -> Result<ownership::AppliedOwnerBinding, StagedRefusal> {
     let dir = engine.federation_directory();
-    match crate::gone::persist::federation::admission::owner_of(dir.as_ref(), node_key_id).await {
+    match crate::auth::ownership::owner_of(dir.as_ref(), node_key_id).await {
         Ok(None) => {}
         Ok(Some(owner)) => {
             return Err(StagedRefusal::AlreadyOwned(format!(
@@ -1550,7 +1550,7 @@ pub async fn warn_if_owned_but_unbound(
     node_key_id: &str,
     actor_key_id: Option<&str>,
 ) {
-    use crate::gone::persist::federation::admission::owner_of;
+    use crate::auth::ownership::owner_of;
     if crate::auth::bootstrap::is_first_run(engine).await {
         return; // unclaimed: the claim PIN banner already says what to do
     }

@@ -32,7 +32,7 @@
 
 use std::sync::Arc;
 
-use crate::gone::persist::federation::admission::owner_of;
+use crate::auth::ownership::owner_of;
 use crate::gone::persist::federation::types::{attestation_type, cohort_scope, Attestation};
 use crate::gone::persist::prelude::{Engine, HybridPolicy, LocalSigner};
 use serde::{Deserialize, Serialize};

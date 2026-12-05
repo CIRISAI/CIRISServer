@@ -128,7 +128,7 @@ pub async fn released_by_keys(
     // was asked, so a node now owned by B was wiped by A's old revocations.
     let mut live: Vec<String> = Vec::new();
     for key in mine {
-        match crate::gone::persist::federation::admission::owner_of(dir, key).await {
+        match crate::auth::ownership::owner_of(dir, key).await {
             Ok(Some(o)) => {
                 if !live.contains(&o) {
                     live.push(o);
