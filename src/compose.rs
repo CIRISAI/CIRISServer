@@ -1226,6 +1226,14 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                         "auth.attestation_unavailable",
                         "This kind of statement can't be recorded on this node yet.",
                     ))
+                    // 0.6: the person's stated age band waits on persist 62.0.5's
+                    // producer (the row is placed at `self`, read only by the
+                    // person's own session). Named, never a bare 404.
+                    .merge(crate::not_in_0_6::router(
+                        &[("/v1/self/age", "post"), ("/v1/self/age", "get")],
+                        "self.age_awaits_persist",
+                        "Your age can't be recorded on this node yet.",
+                    ))
                     .merge(crate::auth::erasure::router(Arc::clone(&engine), strict))
                     // device-auth setup (scaffold). The session file lives under
                     // the node home (Server 0.5 — no CIRIS_HOME/$HOME env).

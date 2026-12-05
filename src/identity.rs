@@ -1892,12 +1892,37 @@ async fn self_identity_handler(
     if read_user_backend_marker(&st.seed_dir, &alias).is_some()
         || st.seed_dir.join(format!("{alias}.ed25519.seed")).exists()
     {
-        return crate::auth::refusal::refuse_detail(
+        // What is held, so a wizard rerun can say which key would sign
+        // (Client 12-05): the label, its custody, its key id when it can be
+        // read without touching a hardware token, and whether it is the
+        // alias a claim signs with (`active_user_alias`).
+        let marker = read_user_backend_marker(&st.seed_dir, &alias);
+        let backend = marker.clone().unwrap_or_else(|| "software".to_owned());
+        let active = crate::active_user_alias(&st.seed_dir, &format!("{}-user", st.keystore_alias)) == alias;
+        let opened = match backend.as_str() {
+            "software" => Some(UserIdentityBackend::Software),
+            "platform-sealed" | "platform_sealed" => Some(UserIdentityBackend::PlatformSealed),
+            _ => None,
+        };
+        let key_id = match opened {
+            Some(b) => match hardware_user_local_signer(b, &alias, st.seed_dir.clone()).await {
+                Ok(sg) => crate::auth::ownership::person_key_of(&sg).await.ok().map(|(k, _)| k),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        let text = "This home already has a key with that name. Choose another label.";
+        tracing::info!(alias = %alias, backend = %backend, active, "self identity: the alias is held (nothing written)");
+        return (
             StatusCode::CONFLICT,
-            "self_identity.alias_held",
-            "This home already has a key with that name. Choose another label.",
-            alias,
-        );
+            Json(serde_json::json!({
+                "error": text,
+                "reason_id": "self_identity.alias_held",
+                "detail": alias,
+                "held": { "alias": alias, "backend": backend, "key_id": key_id, "active": active },
+            })),
+        )
+            .into_response();
     }
 
     if let Err(e) = std::fs::create_dir_all(&st.seed_dir) {

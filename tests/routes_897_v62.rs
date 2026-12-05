@@ -201,6 +201,12 @@ async fn the_897_routes_are_retired_or_answer() {
     }
     let (st, got, _) = reason(get("/v1/auth/device/grants", true).send().await.unwrap()).await;
     assert_eq!((st, got.as_str()), (501, "auth.delegation_unavailable"));
+    // The stated age band waits on persist's producer: named, not a bare 404.
+    let r = http.post(format!("{base}/v1/self/age")).bearer_auth(&token).json(&serde_json::json!({"band": "adult"})).send().await.unwrap();
+    let (st, got, _) = reason(r).await;
+    assert_eq!((st, got.as_str()), (501, "self.age_awaits_persist"));
+    let (st, got, _) = reason(get("/v1/self/age", true).send().await.unwrap()).await;
+    assert_eq!((st, got.as_str()), (501, "self.age_awaits_persist"));
 
     // TRUST ROOT.
     let (st, _, v) = reason(get("/v1/trust-root", false).send().await.unwrap()).await;
