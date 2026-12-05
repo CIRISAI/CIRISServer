@@ -882,3 +882,41 @@ fn capture_the_stamp_follows_persists_supported_versions() {
     let admits = ciris_persist::schema::SUPPORTED_VERSIONS.contains(&"3.2.0");
     assert_eq!(ciris_server::traces::trace_schema_version(), if admits { "3.2.0" } else { "3.1.1" });
 }
+
+/// **A trace over 1 MiB** (RATCHET measured 7 of 133 full_traces traces
+/// over it, the largest 1,160,813 bytes): what each path does with it
+/// today. A MEASUREMENT: it prints the outcome and asserts only what must
+/// hold whatever persist decides (a refusal is by a token, and the local
+/// keep and the share door are told apart).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trace_over_one_mib_on_each_path() {
+    let (engine, _agent, home) = agent_engine("big", 0x3b).await;
+    for (tag, bytes) in [("900k", 900_000usize), ("1200k", 1_200_000), ("3m", 3_000_000)] {
+        let c = capture("full_traces");
+        let thought = format!("th-big-{tag}");
+        let (trace_id, trace, level, consent) = assemble(&c, &thought, &[
+            ("THOUGHT_START", json!({"round_number": 1})),
+            ("ACTION_RESULT", json!({"execution_success": true, "content": "x".repeat(bytes)})),
+        ]);
+        let size = serde_json::to_vec(&trace).unwrap().len();
+        let local = store::keep_local(&engine, &trace).await;
+        println!("BIG {tag} ({size} bytes) local keep: {:?}", local.as_ref().map(|k| k.events).map_err(|e| format!("{}: {}", e.kind, e.detail.chars().take(160).collect::<String>())));
+        if local.is_ok() {
+            let back = store::read_local(&engine, &trace_id).await.expect("read").expect("kept");
+            assert_eq!(back.components[1]["data"]["content"].as_str().map(str::len), Some(bytes), "read back whole");
+        }
+        let sealed = seal::seal(engine.composite_signer("t").unwrap(), &trace, level).await;
+        match sealed {
+            Err(e) => println!("BIG {tag} seal: refused {}: {}", e.kind, e.detail.chars().take(160).collect::<String>()),
+            Ok(s) => {
+                let batch = seal::batch_bytes(&s, level, &consent, &c.config.trace_schema_version, &now_iso(0));
+                let r = store::persist_batch(&engine, &batch).await;
+                println!("BIG {tag} share door (batch {} bytes, blob {}): {:?}", batch.len(), s.trace_blob.len(), r.as_ref().map(|s| s.trace_events_inserted).map_err(|e| format!("{}: {}", e.kind, e.detail.chars().take(200).collect::<String>())));
+                if let Err(e) = r {
+                    assert!(!e.kind.is_empty(), "a refusal names a token");
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(home);
+}
