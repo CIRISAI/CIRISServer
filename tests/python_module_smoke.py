@@ -673,15 +673,23 @@ if mode == "agent":
     print("fold(agent): the node's key:", key)
     assert key != agent_key, ("the node ran on the agent's key", key)
     assert ciris_server.signer_key_id() == agent_key, "the engine's key is still the agent's"
-    # The agent registering its key again while the node runs stands, and
-    # leaves the store's node seat on the node key (persist 5fb7c40d).
-    assert agent_engine.register_self_federation_key("agent") == agent_key
-    # A second type on the agent's key is refused before anything is written.
+    # The agent registering its key again while the node runs: it stands
+    # (persist 5fb7c40d, Rust), or persist's Python binding refuses it
+    # node_key_conflict (its per-call shared view meets the node's seat; sent
+    # to persist 12-05). Never a second type on the agent's key either way.
+    try:
+        assert agent_engine.register_self_federation_key("agent") == agent_key
+    except RuntimeError as e:
+        assert "node_key_conflict" in str(e), e
     try:
         agent_engine.register_self_federation_key("node")
         raise AssertionError("the agent's key took a second type")
-    except ValueError as e:
-        assert "key_record_identity_type_change" in str(e), e
+    except (ValueError, RuntimeError) as e:
+        assert "key_record_identity_type_change" in str(e) or "node_key_conflict" in str(e), e
+    import sqlite3
+    rows = sorted(sqlite3.connect(os.path.join(home, "persist.db")).execute(
+        "select identity_type, key_id from federation_keys").fetchall())
+    assert rows == [("agent", agent_key), ("node", key)], rows
     stance = ciris_server.capacity_analysis_consent()
     print("fold(agent): capacity_analysis_consent ->", stance)
     assert stance != "single_key", stance
