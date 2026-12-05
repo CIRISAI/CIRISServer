@@ -222,11 +222,30 @@ async fn room_json(st: &ChatState, room: &RoomView, owner: &Owner) -> serde_json
         "max_people": serde_json::Value::Null,
         "my_key_id": me,
         "my_role": me.as_deref().map(role_of),
-        "members": room.roster.iter().map(|k| serde_json::json!({
-            "key_id": k,
-            "role": role_of(k),
-            "joined_at": serde_json::Value::Null,
-        })).collect::<Vec<_>>(),
+        // `key_id` is the member's key in this room (a room key in a private
+        // room). `person` is the person behind it, present only when known
+        // on this node (a public room's key is the person; the reader's own;
+        // a room key whose binding this node opened). `is_me`: the reader.
+        "members": room.roster.iter().map(|k| {
+            let is_me = me.as_deref() == Some(k.as_str());
+            let person = if !room.private {
+                Some(k.clone())
+            } else if is_me {
+                Some(owner.key_id.clone())
+            } else {
+                st.rooms.person_behind(&room.group, k)
+            };
+            let mut m = serde_json::json!({
+                "key_id": k,
+                "role": role_of(k),
+                "joined_at": serde_json::Value::Null,
+                "is_me": is_me,
+            });
+            if let (Some(p), Some(o)) = (person, m.as_object_mut()) {
+                o.insert("person".into(), serde_json::json!(p));
+            }
+            m
+        }).collect::<Vec<_>>(),
         "roles": roles,
         "duty_holders": room.duty_holders,
         // How many members must sign to remove one member, asked of the

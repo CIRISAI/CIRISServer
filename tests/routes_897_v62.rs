@@ -182,10 +182,28 @@ async fn the_897_routes_are_retired_or_answer() {
     let (_, _, v) = reason(get("/v1/drive", true).send().await.unwrap()).await;
     assert_eq!(v["total"], serde_json::json!(0), "a withdrawn file leaves the drive: {v}");
 
-    // HOUSEHOLDS and the 0.5 ACCORD DUTY: not mounted on 0.6.
-    for path in ["/v1/families/x/invites", "/v1/families"] {
-        assert_eq!(get(path, true).send().await.unwrap().status().as_u16(), 404, "{path} is not a 0.6 route");
+    // HOUSEHOLDS, the decision inbox, invitation withdrawal and room
+    // changes: not in the 0.6.0 cut, each answered by name.
+    for (path, why) in [
+        ("/v1/families/x/invites", "families.not_in_0_6"),
+        ("/v1/families", "families.not_in_0_6"),
+        ("/v1/self/decisions", "self.decisions_not_in_0_6"),
+    ] {
+        let (st, got, _) = reason(get(path, true).send().await.unwrap()).await;
+        assert_eq!((st, got.as_str()), (501, why), "{path}");
     }
+    for (path, why) in [
+        ("/v1/communities/x/changes/assemble", "community.changes_not_in_0_6"),
+        ("/v1/communities/x/changes/cosign", "community.changes_not_in_0_6"),
+        ("/v1/self/decisions/x/answer", "self.decisions_not_in_0_6"),
+    ] {
+        let r = http.post(format!("{base}{path}")).bearer_auth(&token).json(&serde_json::json!({})).send().await.unwrap();
+        let (st, got, _) = reason(r).await;
+        assert_eq!((st, got.as_str()), (501, why), "{path}");
+    }
+    let r = http.delete(format!("{base}/v1/communities/x/invites/y")).bearer_auth(&token).send().await.unwrap();
+    let (st, got, _) = reason(r).await;
+    assert_eq!((st, got.as_str()), (501, "community.invite_withdraw_not_in_0_6"));
 
     // NOT IN 0.6: delegation (CIRISPersist#1296) and the 0.5 local
     // attestation/consent writes answer one named refusal.

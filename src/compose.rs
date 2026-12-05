@@ -1226,6 +1226,37 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                         "auth.attestation_unavailable",
                         "This kind of statement can't be recorded on this node yet.",
                     ))
+                    // 0.6: doors a 0.5 client still knows that are not in the 0.6.0
+                    // cut. Each answers by name so the app hides the door.
+                    .merge(crate::not_in_0_6::router(
+                        &[
+                            ("/v1/families", "get"),
+                            ("/v1/families", "post"),
+                            ("/v1/families/{id}", "get"),
+                            ("/v1/families/{id}/invites", "get"),
+                            ("/v1/families/{id}/invites", "post"),
+                        ],
+                        "families.not_in_0_6",
+                        "Households aren't available on this node yet.",
+                    ))
+                    .merge(crate::not_in_0_6::router(
+                        &[("/v1/self/decisions", "get"), ("/v1/self/decisions/{id}/answer", "post")],
+                        "self.decisions_not_in_0_6",
+                        "There is no single list of decisions on this node. Each room lists what waits on you.",
+                    ))
+                    .merge(crate::not_in_0_6::router(
+                        &[("/v1/communities/{id}/invites/{proposal_id}", "delete")],
+                        "community.invite_withdraw_not_in_0_6",
+                        "A sent invitation can't be withdrawn on this node yet. It lapses on its own.",
+                    ))
+                    .merge(crate::not_in_0_6::router(
+                        &[
+                            ("/v1/communities/{id}/changes/assemble", "post"),
+                            ("/v1/communities/{id}/changes/cosign", "post"),
+                        ],
+                        "community.changes_not_in_0_6",
+                        "Room changes of this kind aren't available on this node yet.",
+                    ))
                     // 0.6: the person's stated age band waits on persist 62.0.5's
                     // producer (the row is placed at `self`, read only by the
                     // person's own session). Named, never a bare 404.

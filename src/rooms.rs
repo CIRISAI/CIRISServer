@@ -840,6 +840,15 @@ pub struct RoomsHost {
 impl RoomsHost {
     /// This node's calls (0.6 rev 7), made on first use.
     #[must_use]
+    /// When the membership proposal `proposal_row` (hex) closes, read from
+    /// the held row's own `expires_at`. `None`: the row is not held here.
+    pub async fn proposal_expiry_ms(&self, proposal_row: &str) -> Option<u64> {
+        let id = hex::decode(proposal_row).ok().and_then(|v| <[u8; 32]>::try_from(v).ok()).map(RowId)?;
+        let st = first_statement(&self.engine, &id).await.ok().flatten()?;
+        let row = rows::decode_statement(&st).ok()?;
+        row.payload.get_text("expires_at").and_then(Value::as_u64)
+    }
+
     /// The person behind `room_key` in `room`, when this node has opened
     /// that room key's binding. `None`: not known here (never a guess).
     #[must_use]

@@ -100,6 +100,17 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
         Ok(h) => h,
         Err(r) => return refuse(StatusCode::SERVICE_UNAVAILABLE, r.reason, "The inbox is not readable.", r.detail),
     };
+    // When each invitation's proposal closes: the held proposal row's own
+    // `expires_at`; when the row is not held, the latest it can be (the
+    // proposal lifetime from arrival).
+    let mut closes = std::collections::HashMap::new();
+    for i in &held {
+        let at = match st.rooms.proposal_expiry_ms(&i.proposal_row).await {
+            Some(ms) => ms,
+            None => i.received_at_ms + crate::rooms::PROPOSAL_TTL_MS,
+        };
+        closes.insert(i.room.clone(), at);
+    }
     let invites: Vec<serde_json::Value> = held
         .iter()
         .map(|i| {
@@ -117,7 +128,7 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
                 "role": serde_json::Value::Null,
                 "proposer_key_id": i.inviter,
                 "proposed_at": rfc3339(i.received_at_ms),
-                "expires_at": rfc3339(i.received_at_ms + u64::try_from(DEFAULT_INVITE_DAYS).unwrap_or(14) * 86_400_000),
+                "expires_at": closes.get(&i.room).copied().map(rfc3339),
             })
         })
         .collect();

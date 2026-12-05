@@ -15,6 +15,7 @@ pub fn router(routes: &[(&'static str, &'static str)], reason_id: &'static str, 
     for (path, method) in routes {
         r = match *method {
             "get" => r.route(path, axum::routing::get(answer)),
+            "delete" => r.route(path, axum::routing::delete(answer)),
             _ => r.route(path, axum::routing::post(answer)),
         };
     }
