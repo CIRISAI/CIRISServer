@@ -156,6 +156,13 @@ async fn one_pair_room_per_person() {
     for (who, from, to, text) in [("A→B", &a, &b, "hello pair B"), ("B→A", &b, &a, "hello pair A")] {
         let (st, s) = from.post(&format!("/v1/chat/{room}/messages"), json!({"body": text})).await;
         assert_eq!(st.as_u16(), 200, "step 6 {who} send: {s}");
+        // The sender's own words name the sender (author_person), beside
+        // the room key (author).
+        let (_, mine) = from.get(&format!("/v1/chat/{room}/messages")).await;
+        let own = mine["messages"].as_array().and_then(|l| l.iter().find(|m| m["body"].as_str() == Some(text)).cloned());
+        let own = own.unwrap_or_else(|| panic!("step 6 {who}: the sender does not read its own words: {mine}"));
+        assert_eq!(own["author_person"], json!(from.person), "step 6 {who}: {own}");
+        assert_ne!(own["author"], own["author_person"], "step 6 {who}: the room key is not the person: {own}");
         let read = rooms_support::until(90, || async {
             let (st, t) = to.get(&format!("/v1/chat/{room}/messages")).await;
             (st.as_u16() == 200

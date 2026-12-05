@@ -840,6 +840,13 @@ pub struct RoomsHost {
 impl RoomsHost {
     /// This node's calls (0.6 rev 7), made on first use.
     #[must_use]
+    /// The person behind `room_key` in `room`, when this node has opened
+    /// that room key's binding. `None`: not known here (never a guess).
+    #[must_use]
+    pub fn person_behind(&self, room: &str, room_key: &str) -> Option<String> {
+        self.bindings.get(room, room_key).map(|b| b.person)
+    }
+
     pub fn calls(&self) -> Arc<crate::call_routes::Calls> {
         Arc::clone(
             self.calls

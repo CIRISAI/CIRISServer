@@ -792,7 +792,7 @@ async fn send_message(
                 Ok(ms) => ms
                     .iter()
                     .find(|m| m.id == sent.id)
-                    .map(|m| message_json(&room, &owner, m)),
+                    .map(|m| message_json(&st.rooms, &room, &owner, m)),
                 Err(_) => None,
             };
             Json(serde_json::json!({
@@ -813,7 +813,18 @@ fn inner_text(v: &Value, k: &str) -> Option<String> {
     v.get_text(k).and_then(Value::as_text).map(str::to_owned)
 }
 
-fn message_json(room: &RoomView, owner: &Owner, m: &Message) -> serde_json::Value {
+fn message_json(rooms: &rooms::RoomsHost, room: &RoomView, owner: &Owner, m: &Message) -> serde_json::Value {
+    // The person behind the author key, when known on this node: in a public
+    // room the author key is the person; in a private room it is a room key,
+    // named only once its binding is opened here (the reader's own words are
+    // the reader's). Absent otherwise.
+    let author_person: Option<String> = if !room.private {
+        Some(m.author.clone())
+    } else if m.mine {
+        Some(owner.key_id.clone())
+    } else {
+        rooms.person_behind(&room.group, &m.author)
+    };
     let inner = m.inner.as_ref();
     let kind = inner.and_then(|v| inner_text(v, "t"));
     let body = match kind.as_deref() {
@@ -842,7 +853,7 @@ fn message_json(room: &RoomView, owner: &Owner, m: &Message) -> serde_json::Valu
         Vec::new()
     };
     let unopened = if m.status == "live" { m.unopened } else { None };
-    serde_json::json!({
+    let mut out = serde_json::json!({
         "attestation_id": rooms::hex_of(&m.id),
         "attesting_key_id": m.author,
         "attested_key_id": m.author,
@@ -868,7 +879,11 @@ fn message_json(room: &RoomView, owner: &Owner, m: &Message) -> serde_json::Valu
         "reaction": reaction,
         "file": file,
         (ciris_persist::federation::envelope::paths::DIMENSION): m.dimension,
-    })
+    });
+    if let (Some(p), Some(o)) = (author_person, out.as_object_mut()) {
+        o.insert("author_person".into(), serde_json::json!(p));
+    }
+    out
 }
 
 async fn list_messages(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
@@ -888,7 +903,7 @@ async fn list_messages(State(st): State<ChatState>, headers: HeaderMap, Path(id)
     let messages: Vec<serde_json::Value> = ms
         .iter()
         .filter(|m| m.dimension != rooms::FILE_DIMENSION)
-        .map(|m| message_json(&room, &owner, m))
+        .map(|m| message_json(&st.rooms, &room, &owner, m))
         .collect();
     Json(serde_json::json!({
         "community_id": room.group,
@@ -1293,7 +1308,7 @@ async fn read_notes(State(st): State<ChatState>, headers: HeaderMap) -> Response
                 ms.iter()
                     .filter(|m| m.dimension != rooms::FILE_DIMENSION && m.status == "live")
                     .filter(|m| m.inner.as_ref().and_then(|v| inner_text(v, "t")).as_deref() == Some("text"))
-                    .map(|m| message_json(room, &owner, m)),
+                    .map(|m| message_json(&st.rooms, room, &owner, m)),
             ),
             Err(r) => return answer(r),
         }

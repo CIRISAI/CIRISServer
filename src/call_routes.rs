@@ -487,7 +487,20 @@ impl Calls {
     /// The rings live on this node now.
     #[must_use]
     pub fn ringing_now(&self) -> serde_json::Value {
-        self.ring.live()
+        let mut v = self.ring.live();
+        if let Some(list) = v.get_mut("ringing").and_then(|l| l.as_array_mut()) {
+            for e in list {
+                self.name_ring(e);
+            }
+        }
+        v
+    }
+
+    /// [`Self::name_people`] for a ring event or entry, by the room it names.
+    pub(crate) fn name_ring(&self, v: &mut serde_json::Value) {
+        if let Some(room) = v.get("room").and_then(|r| r.as_str()).map(str::to_owned) {
+            self.name_people(&room, v);
+        }
     }
 
     /// Queue a ringing notice for this node's call socket in `room`.
@@ -950,7 +963,28 @@ impl Calls {
 
     /// The join's answer (0.5.255's shape; fields edge 47 has no reading for
     /// are null, see the FSD).
+    /// **Name the people in an answer or event** (Client 12-05 F7). Every
+    /// `member` is a room key. Beside it `person` is the person's own
+    /// identity, present only when this node has opened that room key's
+    /// binding, and absent otherwise (never the room key repeated). An entry
+    /// keyed by `person` with no `member` (`in_call.people`, `in_call.me`)
+    /// gains `room_key` (the value it carried) under the same rule.
+    pub(crate) fn name_people(&self, room: &str, v: &mut serde_json::Value) {
+        name_people_with(v, &|k| self.rooms.person_behind(room, k));
+    }
+
+    /// [`Self::name_people`] over an owned value.
+    pub(crate) fn named(&self, room: &str, mut v: serde_json::Value) -> serde_json::Value {
+        self.name_people(room, &mut v);
+        v
+    }
+
     async fn join_view(&self, j: &Joined, already: bool) -> serde_json::Value {
+        let v = self.join_view_raw(j, already).await;
+        self.named(&j.room, v)
+    }
+
+    async fn join_view_raw(&self, j: &Joined, already: bool) -> serde_json::Value {
         let people = self.people_in_call(j);
         json!({
             "video_allowed": video_allowed(people),
@@ -1718,9 +1752,10 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
         }
     });
     // Node → client: events (text).
-    let (je, out_e) = (Arc::clone(&j), out_tx.clone());
+    let (je, out_e, ce) = (Arc::clone(&j), out_tx.clone(), Arc::clone(&calls));
     let event_task = tokio::spawn(async move {
         while let Some(v) = je.events.next().await {
+            let v = ce.named(&je.room, v);
             if out_e.send(Message::Text(v.to_string().into())).await.is_err() {
                 return;
             }
@@ -1750,7 +1785,7 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
                     .as_array()
                     .map(|a| a.iter().map(|m| m["member"].clone()).collect())
                     .unwrap_or_default();
-                let m = json!({ "type": "connecting", "members": members, "since_ms": since_ms, "reach": reach });
+                let m = cw.named(&room_w, json!({ "type": "connecting", "members": members, "since_ms": since_ms, "reach": reach }));
                 if out_w.send(Message::Text(m.to_string().into())).await.is_err() {
                     break;
                 }
@@ -1770,7 +1805,7 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
                 }
             }
             if tick % 4 == 2 {
-                let v = cw.in_call_view(&jw);
+                let v = cw.named(&room_w, cw.in_call_view(&jw));
                 if last_in_call.as_ref() != Some(&v) {
                     let mut m = v.clone();
                     m["type"] = json!("in_call");
@@ -2069,9 +2104,11 @@ async fn ring_events(State(st): State<ChatState>, headers: HeaderMap) -> Respons
     let now = calls.ringing_now();
     let first = futures_util::stream::once(async move { Event::default().event("ringing_now").data(now.to_string()) });
     let rx = calls.ring_events();
-    let live = futures_util::stream::unfold(rx, |mut rx| async move {
+    let namer = Arc::clone(&calls);
+    let live = futures_util::stream::unfold((rx, namer), |(mut rx, namer)| async move {
         let e = match rx.recv().await {
-            Ok(v) => {
+            Ok(mut v) => {
+                namer.name_ring(&mut v);
                 let ty = v["type"].as_str().unwrap_or("call").to_owned();
                 Event::default().event(ty).data(v.to_string())
             }
@@ -2080,7 +2117,7 @@ async fn ring_events(State(st): State<ChatState>, headers: HeaderMap) -> Respons
                 .data(json!({ "fetch": "/v1/calls/ringing" }).to_string()),
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
         };
-        Some((e, rx))
+        Some((e, (rx, namer)))
     });
     // CSD-134 §2.3: `call_live {room, video, people}` / `call_over {room}`
     // for every room the owner is in, whether or not this device is in the
@@ -2166,8 +2203,69 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/v1/calls/events", axum::routing::get(ring_events))
 }
 
+/// [`Calls::name_people`] over a lookup (room key → the person, when known).
+fn name_people_with(v: &mut serde_json::Value, person_of: &dyn Fn(&str) -> Option<String>) {
+    match v {
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| name_people_with(x, person_of)),
+        serde_json::Value::Object(o) => {
+            let member = o.get("member").and_then(|m| m.as_str()).map(str::to_owned);
+            let keyed_by_person = member.is_none()
+                && (o.contains_key("nodes") || o.contains_key("node"))
+                && o.get("person").is_some_and(serde_json::Value::is_string);
+            let room_key = match member {
+                Some(m) => Some(m),
+                None if keyed_by_person => {
+                    let k = o.get("person").and_then(|p| p.as_str()).map(str::to_owned);
+                    if let Some(k) = &k {
+                        o.insert("room_key".into(), json!(k));
+                    }
+                    k
+                }
+                None => None,
+            };
+            if let Some(k) = room_key {
+                match person_of(&k) {
+                    Some(p) => {
+                        o.insert("person".into(), json!(p));
+                    }
+                    None => {
+                        o.remove("person");
+                    }
+                }
+            }
+            o.values_mut().for_each(|x| name_people_with(x, person_of));
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn people_are_named_only_when_known() {
+        let who = |k: &str| (k == "rk-alice").then(|| "alice".to_owned());
+        let mut v = json!({
+            "type": "in_call",
+            "me": { "node": "n0", "person": "rk-me" },
+            "people": [
+                { "person": "rk-alice", "nodes": ["n1"], "connected": true },
+                { "person": "rk-bob", "nodes": ["n2"], "connected": false },
+            ],
+            "members": [{ "member": "rk-alice", "person": "rk-alice", "state": "ringing" },
+                        { "member": "rk-bob", "person": "rk-bob", "state": "ringing" }],
+            "by": { "member": "rk-bob", "node": "n2", "person": "rk-bob" },
+            "attendees": ["rk-alice"],
+        });
+        super::name_people_with(&mut v, &who);
+        assert_eq!(v["people"][0], json!({ "room_key": "rk-alice", "person": "alice", "nodes": ["n1"], "connected": true }));
+        assert_eq!(v["people"][1], json!({ "room_key": "rk-bob", "nodes": ["n2"], "connected": false }));
+        assert_eq!(v["me"], json!({ "node": "n0", "room_key": "rk-me" }));
+        assert_eq!(v["members"][0], json!({ "member": "rk-alice", "person": "alice", "state": "ringing" }));
+        assert_eq!(v["members"][1], json!({ "member": "rk-bob", "state": "ringing" }));
+        assert_eq!(v["by"], json!({ "member": "rk-bob", "node": "n2" }));
+        assert_eq!(v["attendees"], json!(["rk-alice"]));
+    }
+
     use super::*;
 
     #[test]
