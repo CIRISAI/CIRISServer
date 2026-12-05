@@ -2121,13 +2121,9 @@ impl RoomsHost {
             .sign_composite(&nd.sig_structure)
             .await
             .map_err(|e| write_failed("addressed owner_binding node voice", e))?;
-        // The node's voice over the addressed binding. persist 5fb7c40d's door
-        // refuses it (an addressed row is its signer's and its addressee's,
-        // CC 6.1.9), so the binding stands on the owner's statement; the
-        // occurrence below does not cite it. Noted, never fatal.
-        if let Err(e) = self.put(&nd.assemble(sig), "owner_binding node voice (addressed)").await {
-            self.note(format!("addressed owner binding: the node's voice was not taken: {e}"));
-        }
+        // The node's voice right after the owner's (persist 62.0.5: between
+        // the two, the owner's other addressed rows are refused here).
+        self.put(&nd.assemble(sig), "owner_binding node voice (addressed)").await?;
         // The addressed device occurrence.
         let dw = Writer::of(voices.device(person.iss()).await.map_err(store)?)
             .await
@@ -2188,10 +2184,20 @@ impl RoomsHost {
         // `refs.head`: the person's current self-roster head (persist's
         // `current_roster_heads`); with none read, the person's own
         // `key:record` row (the first bind of an identity names it).
-        let heads = ciris_persist::federation::edition2::occurrence::current_roster_heads(dir.as_ref(), person.iss())
-            .await
-            .ok()
-            .flatten();
+        //
+        // An ADDRESSED occurrence names the person's `key:record` instead:
+        // the contact's node must HOLD the head or the row waits there, and
+        // the person's newest occurrence row is placed at `self` (never
+        // served to the contact), while the key record travels with the
+        // person's rows (persist 62.0.5, #921).
+        let heads = if for_key_id.is_some() {
+            None
+        } else {
+            ciris_persist::federation::edition2::occurrence::current_roster_heads(dir.as_ref(), person.iss())
+                .await
+                .ok()
+                .flatten()
+        };
         let (head, further) = match heads {
             Some((h, f)) => (h.0, f.into_iter().map(|r| r.0).collect::<Vec<_>>()),
             None => {
@@ -2853,6 +2859,18 @@ impl RoomsHost {
             members.push(("decline", Value::Bytes(dec)));
         }
         let id = self.send_envelope(rcpt, &kem, &cde::encode(&map(members))).await?;
+        // Accepting a two-person chat's invitation: this person's pair room
+        // with the inviter IS this room (Client 12-05: the invitee read
+        // is_pair_room false, and their own "open chat" founded a second
+        // room). A pair room this person already keeps with them is left to
+        // `settle_pair_races` (the lower room id wins on both sides).
+        if accept {
+            if let Some(other) = inv.pair_with.as_deref() {
+                if voices.pair(person.iss(), other).await.map_err(store)?.is_none() {
+                    voices.put_pair(person.iss(), other, room).await.map_err(store)?;
+                }
+            }
+        }
         voices.drop_invite(room).await.map_err(store)?;
         self.answer_for(person.iss()).await?;
         Ok(id)
@@ -3986,22 +4004,24 @@ impl RoomsHost {
     pub async fn leave(&self, room: &RoomView, person: &Writer) -> Result<RowId, Refusal> {
         let (w, voice) = self.writer_in(room, person).await?;
         let head = self.head(&room.group).await?;
-        let refs = match &voice {
-            Some(v) => {
-                let vh = v.head().map_err(store)?;
-                let d = pr::resign(
-                    &w.pen,
-                    GroupKind::Community,
-                    &room.group,
-                    &ResignRefs::PrivateRoom { head: &head, voice: &vh },
-                    now_ms(),
-                )
-                .map_err(|e| write_failed("resign", e))?;
-                return Ok(self.sign_put(&w, &d, "resign").await?.0);
+        // `refs.trusted_through` (persist 62.0.5, CC M10.6): the leaver's
+        // newest rows this node holds good, at most 64. Unread names none.
+        let trusted: Vec<[u8; 32]> = match self.engine.trusted_through_of(&w.pen.iss).await {
+            Ok(rows) => rows.into_iter().map(|r| r.0).collect(),
+            Err(e) => {
+                self.note(format!("resign: trusted_through of {} unread ({e}); the row names none", w.pen.iss));
+                Vec::new()
             }
-            None => ResignRefs::PublicRoom { head: &head },
         };
-        let d = pr::resign(&w.pen, GroupKind::Community, &room.group, &refs, now_ms())
+        let vh = match &voice {
+            Some(v) => Some(v.head().map_err(store)?),
+            None => None,
+        };
+        let refs = match &vh {
+            Some(vh) => ResignRefs::PrivateRoom { head: &head, voice: vh, trusted_through: &trusted },
+            None => ResignRefs::PublicRoom { head: &head, trusted_through: &trusted },
+        };
+        let d = pr::resign(&w.pen, GroupKind::Community, &room.group, &refs, None, now_ms())
             .map_err(|e| write_failed("resign", e))?;
         Ok(self.sign_put(&w, &d, "resign").await?.0)
     }

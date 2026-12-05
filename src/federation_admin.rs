@@ -964,7 +964,19 @@ pub fn router(
             "/v1/federation/self-transport-destination",
             axum::routing::get(self_transport_destination),
         )
-        .route("/v1/federation/peering", axum::routing::post(peering))
+        // 0.6: peering took a 0.5 SignedKeyRecord that no 0.6 route serves;
+        // two people's nodes are linked by a contact code. Named, not a
+        // parse error.
+        .route(
+            "/v1/federation/peering",
+            axum::routing::post(|| async {
+                crate::auth::refusal::refuse(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "federation.peering_not_in_0_6",
+                    "Linking two nodes this way isn't available on this node. Add the person by their contact code instead.",
+                )
+            }),
+        )
         // The explicit consent act — author a consent:replication grant at an
         // already-admitted peer (the agent wizard calls this on owner opt-in).
         .route("/v1/federation/consent", axum::routing::post(consent))

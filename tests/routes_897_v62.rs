@@ -219,12 +219,29 @@ async fn the_897_routes_are_retired_or_answer() {
     }
     let (st, got, _) = reason(get("/v1/auth/device/grants", true).send().await.unwrap()).await;
     assert_eq!((st, got.as_str()), (501, "auth.delegation_unavailable"));
-    // The stated age band waits on persist's producer: named, not a bare 404.
-    let r = http.post(format!("{base}/v1/self/age")).bearer_auth(&token).json(&serde_json::json!({"band": "adult"})).send().await.unwrap();
+    // THE PERSON'S OWN AGE BAND (persist 62.0.5): stated by the owner's key,
+    // kept at self, read back only by the owner's own session.
+    let r = http.post(format!("{base}/v1/self/age")).bearer_auth(&token).json(&serde_json::json!({"band": "elderly"})).send().await.unwrap();
     let (st, got, _) = reason(r).await;
-    assert_eq!((st, got.as_str()), (501, "self.age_awaits_persist"));
-    let (st, got, _) = reason(get("/v1/self/age", true).send().await.unwrap()).await;
-    assert_eq!((st, got.as_str()), (501, "self.age_awaits_persist"));
+    assert_eq!((st, got.as_str()), (400, "self.age_band_unknown"));
+    assert_eq!(http.post(format!("{base}/v1/self/age")).json(&serde_json::json!({"band": "13_15"})).send().await.unwrap().status().as_u16(), 401, "no session");
+    assert_eq!(get("/v1/self/age", false).send().await.unwrap().status().as_u16(), 401, "no session");
+    let r = http.post(format!("{base}/v1/self/age")).bearer_auth(&token).json(&serde_json::json!({"band": "13_15"})).send().await.unwrap();
+    let st = r.status().as_u16();
+    let stated: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(st, 200, "the owner states their band: {stated}");
+    assert_eq!(stated["stated"], serde_json::json!("13_15"), "{stated}");
+    assert_eq!(stated["scope"], serde_json::json!("self"), "{stated}");
+    let r = get("/v1/self/age", true).send().await.unwrap();
+    let st = r.status().as_u16();
+    let read: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(st, 200, "the owner reads their own band: {read}");
+    assert_eq!(read["band"], serde_json::json!("13_15"), "{read}");
+    // A later statement replaces it; a self-declared adult reads unknown.
+    let r = http.post(format!("{base}/v1/self/age")).bearer_auth(&token).json(&serde_json::json!({"band": "adult"})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let read: serde_json::Value = get("/v1/self/age", true).send().await.unwrap().json().await.unwrap();
+    assert_eq!(read["band"], serde_json::json!("unknown"), "{read}");
 
     // TRUST ROOT.
     let (st, _, v) = reason(get("/v1/trust-root", false).send().await.unwrap()).await;

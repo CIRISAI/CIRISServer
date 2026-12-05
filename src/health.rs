@@ -70,6 +70,9 @@ async fn plain_health() -> Json<serde_json::Value> {
         // up: a bind-collision probe needs the holder's name to classify the
         // collision (see `crate::node_identity::port_holder_verdict`).
         "node": crate::node_identity::wire_json(),
+        // Whether this node's mesh is running: the read API answers 200 with
+        // or without it (a bind that failed leaves a node serving alone).
+        "mesh": if crate::mesh_runtime::current().is_some() { "up" } else { "down" },
     }))
 }
 

@@ -91,7 +91,15 @@ fn assemble(c: &TraceCapture, thought: &str, events: &[(&str, Value)]) -> (Strin
             agent_id_hash: "a1b2c3d4".into(),
             timestamp: now_iso((i - n) * 10),
             trace_level: None,
-            data: data.clone(),
+            // The agent stamps `run_kind` on every component, and persist
+            // 62.0.5 refuses a component that states none.
+            data: {
+                let mut d = data.clone();
+                if let Some(o) = d.as_object_mut() {
+                    o.entry("run_kind").or_insert(json!("qa"));
+                }
+                d
+            },
         }));
     }
     match last {
@@ -237,7 +245,7 @@ async fn a_trace_is_captured_signed_stored_and_read_back() {
     assert!(store::list_shared(&engine, &agent).await.unwrap().is_empty(), "the local path signs no row");
     // The one-call path (the Rust twin of `LensClient.capture_event`).
     let c2 = capture("generic");
-    for (t, d) in [("THOUGHT_START", json!({})), ("ACTION_RESULT", json!({}))] {
+    for (t, d) in [("THOUGHT_START", json!({"run_kind": "qa"})), ("ACTION_RESULT", json!({"run_kind": "qa"}))] {
         let out = store::capture_and_store(&engine, &c2, None, InboundEvent {
             event_type: t.into(), thought_id: "th-oneshot".into(), task_id: None,
             agent_id_hash: "a1b2c3d4".into(), timestamp: now_iso(0), trace_level: None, data: d,
@@ -404,7 +412,9 @@ async fn a_mock_run_is_refused_by_its_run_kind_alone() {
     assert_eq!(e.kind, seal::REFUSAL_MOCK_LLM);
     assert!(store::list_local(&engine, None).await.unwrap().is_empty());
     assert!(store::list_shared(&engine, &agent).await.unwrap().is_empty());
-    match feed("th-live-rk", "live").await.expect("a live run is kept") {
+    // persist 62.0.5 names the run kinds: production, prod-personal,
+    // prod-managed, qa, battery, mock.
+    match feed("th-live-rk", "production").await.expect("a live run is kept") {
         store::Outcome::KeptLocal { .. } => {}
         other => panic!("a live run is kept: {other:?}"),
     }
@@ -625,6 +635,8 @@ async fn the_server_neither_adds_nor_strips_members() {
     assert_eq!(t["task_id"], json!("task-th-verbatim"));
     let mut want = data.as_object().unwrap().clone();
     want.insert("attempt_index".into(), json!(0));
+    // The test helper states the run kind the agent stamps on every component.
+    want.insert("run_kind".into(), json!("qa"));
     assert_eq!(data_of(&t, "ACTION_RESULT"), &Value::Object(want));
     let _ = std::fs::remove_dir_all(home);
 }

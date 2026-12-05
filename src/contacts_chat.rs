@@ -848,7 +848,7 @@ async fn add_contact(
 /// key body arrives (#777), so the completion is the same code path, not a copy.
 /// `true` while the pinned persist cannot hold an addressed owner binding
 /// safely (see [`add_contact_for_owner`]). Flip at the 62.0.5 re-pin.
-const ADDRESSED_ROWS_AWAIT_PERSIST: bool = true;
+const ADDRESSED_ROWS_AWAIT_PERSIST: bool = false;
 
 async fn add_contact_for_owner(
     st: ChatState,
@@ -1362,6 +1362,7 @@ pub fn router(
         .merge(crate::call_routes::routes())
         .merge(crate::emergency_compose::routes())
         .merge(crate::capacity_consent::routes())
+        .merge(crate::self_age::routes())
         .with_state(state)
 }
 

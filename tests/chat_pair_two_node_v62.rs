@@ -275,7 +275,6 @@ async fn both_open_at_once_settle_on_one_room() {
 /// addressed row to that person's nodes). A's invite then asks B's node for
 /// B's rows (edge `fetch_person`) and the invitation leaves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "#921: persist b2917703's door refuses the addressed occurrence on the signer's own node (asked persist 12-05)"]
 async fn an_invite_finds_the_invitees_rows_without_an_introduction() {
     let a_listen: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let mut pb = free_port();
@@ -299,6 +298,21 @@ async fn an_invite_finds_the_invitees_rows_without_an_introduction() {
     .await;
     assert!(linked.is_some(), "no attributed link between A and B within 120 s");
 
+    // A has announced its node, as the first-run wizard does (the owner
+    // binding at federation): B's node can then read that A's node is A's,
+    // which is how persist decides an addressed row may be served to it.
+    ciris_server::auth::ownership::promote_owner_binding_to_federation(&a.engine, a.pen.signer(), &a.node_key)
+        .await
+        .expect("A announces its node");
+    let knows = rooms_support::until(90, || async {
+        let dir = b.engine.federation_directory();
+        (ciris_server::auth::ownership::owner_of(dir.as_ref(), &a.node_key).await.ok().flatten().as_deref()
+            == Some(a.person.as_str()))
+        .then_some(())
+    })
+    .await;
+    assert!(knows.is_some(), "B's node never read that A's node is A's (the announced owner binding did not arrive)");
+
     // B takes A as a contact: what `POST /v1/contacts` does with B's pen
     // after recording the code (`RoomsHost::address_to_contact`). The route
     // itself is not driven here: two nodes in one test process share the
@@ -310,4 +324,34 @@ async fn an_invite_finds_the_invitees_rows_without_an_introduction() {
     let (st, first) = a.post("/v1/chat", json!({"key_id": b.person})).await;
     assert_eq!(st.as_u16(), 200, "{first}");
     assert!(!first["invitation_id"].is_null(), "#921: the invitation must leave with no introduction: {first}");
+    let room = first["community_id"].as_str().unwrap().to_owned();
+
+    // B accepts from the INBOX (not through "open chat"): the room is B's
+    // pair chat with A all the same, and B's own "open chat" founds no
+    // second room (Client 12-05: the invitee read is_pair_room false).
+    let held = rooms_support::until(90, || async {
+        let (_, v) = b.get("/v1/self/invites").await;
+        v["invites"].as_array().and_then(|l| l.iter().find(|i| i["group_id"] == json!(room)).cloned())
+    })
+    .await
+    .expect("B's inbox never held the invitation");
+    assert!(held["expires_at"].is_string(), "the inbox entry says when its proposal closes: {held}");
+    let (st, acc) = b.post(&format!("/v1/self/invites/{room}/accept"), json!({})).await;
+    assert_eq!(st.as_u16(), 200, "B accepts from the inbox: {acc}");
+    let seated = rooms_support::until(90, || async {
+        let _ = a.get("/v1/self/invites").await;
+        let (st, v) = b.get(&format!("/v1/communities/{room}")).await;
+        let v = if v.get("community_id").is_some() { v } else { v["data"].clone() };
+        (st.as_u16() == 200 && v["member_count"].as_u64() == Some(2)).then_some(v)
+    })
+    .await
+    .expect("B never read the room with two members");
+    assert_eq!(seated["is_pair_room"], json!(true), "B's side: {seated}");
+    assert_eq!(seated["chat_with"], json!(a.person), "B's side: {seated}");
+    let members = seated["members"].as_array().expect("members");
+    assert_eq!(members.iter().filter(|m| m["is_me"] == json!(true)).count(), 1, "{seated}");
+    let (st, dry) = b.post("/v1/chat", json!({"key_id": a.person, "dry_run": true})).await;
+    assert_eq!(st.as_u16(), 200, "{dry}");
+    assert_eq!(dry["state"], json!("already_member"), "B's open chat founds no second room: {dry}");
+    assert_eq!(dry["community_id"], json!(room), "{dry}");
 }
