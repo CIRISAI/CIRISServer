@@ -116,6 +116,9 @@ pub const FOUNDING_DUTY: &str = "moderate";
 pub const CONSENSUS: &str = "majority";
 /// How long an invitation envelope may live, seconds (edge's ceiling).
 pub const INVITE_TTL_S: u32 = 7200;
+/// How long an invite waits for a contact's device rows it asked for
+/// (CIRISServer#921) before refusing as it did without them.
+pub const INVITEE_ROWS_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// The flat token of a sealed envelope edge will not carry
 /// (`SendOutcome::Invalid`, or past `frame::MAX_SEALED_LEN`).
 pub const ENVELOPE_INVALID: &str = "mailbox.envelope_invalid";
@@ -2192,6 +2195,39 @@ impl RoomsHost {
         self.voices().await.ok()?.superseded(group).await.ok().flatten()
     }
 
+    /// The contact's node for `person` (this node's dial hints), asked for
+    /// the rows it holds about them. `None` when no contact names a node for
+    /// the person, or no mesh runs here.
+    async fn fetch_invitee_rows(&self, person: &str) -> Option<String> {
+        let mesh = self.mesh()?;
+        let dir = self.engine.federation_directory();
+        let hints = ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await.ok()?;
+        // Where the person's rows are: the node a contact names for them,
+        // else the nodes this store already reads as theirs, else every node
+        // this one is linked to (a peer that never saw them answers empty).
+        let mut nodes: Vec<String> = hints
+            .iter()
+            .filter(|h| h.identity.as_deref() == Some(person))
+            .map(|h| h.node.clone())
+            .collect();
+        if nodes.is_empty() {
+            nodes = crate::auth::ownership::nodes_owned_by(dir.as_ref(), person).await.unwrap_or_default();
+        }
+        if nodes.is_empty() {
+            nodes = mesh.attributed_peers();
+        }
+        nodes.sort();
+        nodes.dedup();
+        let mut said = Vec::new();
+        for node in nodes {
+            match mesh.fetch_person(&node, person).await {
+                Ok(a) => said.push(format!("{node}: {a}")),
+                Err(e) => said.push(format!("{node}: {e:#}")),
+            }
+        }
+        (!said.is_empty()).then(|| said.join("; "))
+    }
+
     /// [`Self::invite`]; `pair` marks the invitation as a two-person chat
     /// (the invitee's inbox shows it on the inviter's contact row).
     pub async fn invite_with(
@@ -2210,14 +2246,37 @@ impl RoomsHost {
             self.admit_carried(st, "the invitee's introduction row").await;
         }
         let dir = self.engine.federation_directory();
-        let read = seats::devices_of(dir.as_ref(), &invitee.to_owned(), false).await;
-        let mut kems: Vec<Vec<u8>> = match &read {
-            Ok(devs) => devs.iter().filter_map(|d| d.room_binding_xwing_pubkey.clone()).collect(),
-            Err(e) => {
-                tracing::debug!(error = %e, "rooms: devices_of(invitee) undecided");
-                Vec::new()
+        let kems_of = |read: &Result<Vec<seats::Device>, _>| -> Vec<Vec<u8>> {
+            match read {
+                Ok(devs) => devs.iter().filter_map(|d: &seats::Device| d.room_binding_xwing_pubkey.clone()).collect(),
+                Err(e) => {
+                    tracing::debug!(error = %e, "rooms: devices_of(invitee) undecided");
+                    Vec::new()
+                }
             }
         };
+        let mut read = seats::devices_of(dir.as_ref(), &invitee.to_owned(), false).await;
+        let mut kems: Vec<Vec<u8>> = kems_of(&read);
+        // CIRISServer#921: none held here, so ask the contact's node for the
+        // person's rows (edge `fetch_person`) and wait for them to land
+        // through the door, instead of a by-hand introduction.
+        let mut asked = "no fetch: an introduction was given or a key is held".to_owned();
+        if kems.is_empty() && introduction.is_empty() {
+            let fetched = self.fetch_invitee_rows(invitee).await;
+            asked = fetched.clone().unwrap_or_else(|| "no node to ask (no contact, owned node or linked peer), or no mesh runs".into());
+            if let Some(fetched) = fetched {
+                self.note(format!("invite: fetched the rows of {invitee}: {fetched}"));
+                let until = std::time::Instant::now() + INVITEE_ROWS_WAIT;
+                while std::time::Instant::now() < until {
+                    read = seats::devices_of(dir.as_ref(), &invitee.to_owned(), false).await;
+                    kems = kems_of(&read);
+                    if !kems.is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+            }
+        }
         kems.sort();
         kems.dedup();
         if kems.is_empty() {
@@ -2234,7 +2293,7 @@ impl RoomsHost {
                 "membership.invitee_has_no_binding_key",
                 format!(
                     "no live device occurrence of the invitee held here carries a \
-                     room_binding_xwing_pubkey ({seen}; {} introduction row(s))",
+                     room_binding_xwing_pubkey ({seen}; {} introduction row(s); asked the contact's node: {asked})",
                     introduction.len()
                 ),
             ));

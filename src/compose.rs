@@ -1201,20 +1201,31 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // external client/agent to act on the OWNER's behalf via the
                     // node API. code → owner-approve (hardware fed-ID session) →
                     // poll → DELEGATED token (owner authority + actor attribution).
-                    .merge(crate::auth::device_grant::router(
-                        Arc::clone(&engine),
-                        // The LOCAL responsible-owner's fed-ID (the delegates_to
-                        // issuer) + where its signer re-opens (hardware presence
-                        // prompted on approve/revoke).
-                        format!("{}-user", cfg.keystore_alias),
-                        crate::user_seed_dir(&cfg),
+                    // 0.6: delegation (another person's device, or an agent acting
+                    // for the owner) waits on CIRISPersist#1296; the 0.5 device grant
+                    // wrote its edge through the retired attestation path. The
+                    // routes answer one named refusal instead of a store error.
+                    .merge(crate::not_in_0_6::router(
+                        &[
+                            ("/v1/auth/device/code", "post"),
+                            ("/v1/auth/device/delegate", "post"),
+                            ("/v1/auth/device/claim", "post"),
+                            ("/v1/auth/device/approve", "post"),
+                            ("/v1/auth/device/deny", "post"),
+                            ("/v1/auth/device/token", "post"),
+                            ("/v1/auth/device/grants", "get"),
+                            ("/v1/auth/device/revoke", "post"),
+                        ],
+                        "auth.delegation_unavailable",
+                        "Acting on someone's behalf is not available on this node yet.",
                     ))
-                    // attestation / consent / erasure (CEG-native)
-                    .merge(crate::auth::attestation::router(
-                        Arc::clone(&engine),
-                        strict,
+                    // 0.6: the 0.5 local attestation and consent writes have no
+                    // form on persist 62 (attestation_upsert_local is retired).
+                    .merge(crate::not_in_0_6::router(
+                        &[("/v1/auth/attestation", "post"), ("/v1/auth/consent", "post")],
+                        "auth.attestation_unavailable",
+                        "This kind of statement can't be recorded on this node yet.",
                     ))
-                    .merge(crate::auth::consent::router(Arc::clone(&engine), strict))
                     .merge(crate::auth::erasure::router(Arc::clone(&engine), strict))
                     // device-auth setup (scaffold). The session file lives under
                     // the node home (Server 0.5 — no CIRIS_HOME/$HOME env).

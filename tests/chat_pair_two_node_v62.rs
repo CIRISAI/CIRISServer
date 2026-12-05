@@ -219,3 +219,42 @@ async fn both_open_at_once_settle_on_one_room() {
         println!("no race this run: one open accepted the other's invitation");
     }
 }
+
+/// CIRISServer#921: an invite needs no by-hand introduction. A asks B's node
+/// for B's rows (edge `fetch_person`) and the invitation leaves.
+///
+/// Ignored until persist 62.0.5: B's node serves A only an occurrence ADDRESSED
+/// to A (`for_key_id` = A's person, CC 6.1.9 / part_5 "an occurrence follows its
+/// bindings"); at the pinned persist `may_receive` serves commons rows only, so
+/// the fetch answers `NotReachableWithoutCode`. At the re-pin this test gains
+/// B's contact add of A (the addressed owner-binding and occurrence) before A
+/// opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "#921: needs persist 62.0.5 addressed occurrences (may_receive) and the contact add that places them"]
+async fn an_invite_finds_the_invitees_rows_without_an_introduction() {
+    let a_listen: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut pb = free_port();
+    while pb == a_listen.port() {
+        pb = free_port();
+    }
+    let b_listen: SocketAddr = format!("127.0.0.1:{pb}").parse().unwrap();
+    let a = rooms_support::node("a921", 0x63, Some((a_listen, Vec::new()))).await;
+    let b = rooms_support::node("b921", 0x64, Some((b_listen, vec![a_listen]))).await;
+    for n in [&a, &b] {
+        if let Err(e) = &n.claimed {
+            panic!("claim of node {}: {e}", n.name);
+        }
+    }
+    let (ma, mb) = (a.mesh.clone().unwrap(), b.mesh.clone().unwrap());
+    let linked = rooms_support::until(120, || {
+        let (ma, mb) = (ma.clone(), mb.clone());
+        let (ak, bk) = (a.node_key.clone(), b.node_key.clone());
+        async move { (ma.knows_peer(&bk) && mb.knows_peer(&ak)).then_some(()) }
+    })
+    .await;
+    assert!(linked.is_some(), "no attributed link between A and B within 120 s");
+
+    let (st, first) = a.post("/v1/chat", json!({"key_id": b.person})).await;
+    assert_eq!(st.as_u16(), 200, "{first}");
+    assert!(!first["invitation_id"].is_null(), "#921: the invitation must leave with no introduction: {first}");
+}

@@ -187,6 +187,21 @@ async fn the_897_routes_are_retired_or_answer() {
         assert_eq!(get(path, true).send().await.unwrap().status().as_u16(), 404, "{path} is not a 0.6 route");
     }
 
+    // NOT IN 0.6: delegation (CIRISPersist#1296) and the 0.5 local
+    // attestation/consent writes answer one named refusal.
+    for (p, why) in [
+        ("/v1/auth/device/code", "auth.delegation_unavailable"),
+        ("/v1/auth/device/approve", "auth.delegation_unavailable"),
+        ("/v1/auth/attestation", "auth.attestation_unavailable"),
+        ("/v1/auth/consent", "auth.attestation_unavailable"),
+    ] {
+        let r = http.post(format!("{base}{p}")).bearer_auth(&token).json(&serde_json::json!({})).send().await.unwrap();
+        let (st, got, _) = reason(r).await;
+        assert_eq!((st, got.as_str()), (501, why), "{p}");
+    }
+    let (st, got, _) = reason(get("/v1/auth/device/grants", true).send().await.unwrap()).await;
+    assert_eq!((st, got.as_str()), (501, "auth.delegation_unavailable"));
+
     // TRUST ROOT.
     let (st, _, v) = reason(get("/v1/trust-root", false).send().await.unwrap()).await;
     println!("GET /v1/trust-root -> {st} {v}");

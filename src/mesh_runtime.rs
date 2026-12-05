@@ -623,6 +623,13 @@ impl MeshRuntime {
                     crate::field_log::spawn_refusals(rx);
                 }
                 let pairing = handle.pairing_events();
+                // CIRISServer#921: serve the rows this node holds about a
+                // person to a linked contact that asks (edge PERSON_ROWS); the
+                // asker takes them through its own door.
+                handle.on_request(
+                    ciris_edge::mesh::person_rows::PERSON_ROWS_KIND,
+                    handle.person_rows_handler(),
+                );
                 *handle_cell.write().await = Some(handle);
                 let rt = Arc::new(Self {
                     handle: handle_cell,
@@ -911,6 +918,29 @@ impl MeshRuntime {
     #[must_use]
     pub fn store_counters(&self) -> ciris_edge::store_port::persist::PersistCounters {
         self.store.counters()
+    }
+
+    /// CIRISServer#921: ask `node` (a contact's node) for the rows it holds
+    /// about `person` (edge `fetch_person`). The rows arrive through the
+    /// ordinary replication door; the answer only says what was offered.
+    ///
+    /// # Errors
+    /// No route in force to `node`, a node id that is not an identity
+    /// reference, or edge's refusal.
+    pub async fn fetch_person(&self, node: &str, person: &str) -> Result<String> {
+        let kid = ciris_verify_core::edition2::identity_ref_thumbprint(node)
+            .ok_or_else(|| anyhow!("{node} is not an identity reference"))?;
+        let destination = match self.route_of(node).await? {
+            RouteAnswer::Usable { route, .. } => route.destination_hash,
+            other => return Err(anyhow!("no route in force to {node}: {other:?}")),
+        };
+        let g = self.handle().await;
+        let h = g.as_ref().ok_or_else(|| anyhow!("the mesh is stopped"))?;
+        let got = h
+            .fetch_person(destination, &kid, person)
+            .await
+            .map_err(|e| anyhow!("fetch_person: {e}"))?;
+        Ok(format!("{got:?}"))
     }
 
     /// The route in force for `peer`, read from the store now.

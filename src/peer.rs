@@ -1001,7 +1001,7 @@ async fn bound_own_key_for(
         // anchor), not the purpose-filtered `owner_of`: the author and the reader
         // must agree on which grants count, or a grant is authored for a key the
         // fold will never match it to.
-        if let Ok(stewards) = engine.steward_bindings_of(&k).await {
+        if let Ok(stewards) = stewards_of(engine, &k).await {
             if stewards.iter().any(|st| st == author) {
                 return Some(k);
             }
@@ -1293,10 +1293,9 @@ pub async fn consent_grantors_for(engine: &Engine, node_key_id: &str) -> Result<
             keys.push(node);
         }
     }
-    for steward in engine
-        .steward_bindings_of(node_key_id)
+    for steward in stewards_of(engine, node_key_id)
         .await
-        .map_err(|e| anyhow::anyhow!("steward_bindings_of({node_key_id}): {e}"))?
+        .map_err(|e| anyhow::anyhow!("stewards_of({node_key_id}): {e}"))?
     {
         if !keys.contains(&steward) {
             keys.push(steward);
@@ -1415,10 +1414,9 @@ pub async fn live_consent_grants_for_machine(
     // and one of them getting it wrong. Order is documented, so first-match is
     // correct by construction.
     let mut rows = Vec::new();
-    let stewards = engine
-        .steward_bindings_of(k)
+    let stewards = stewards_of(engine, k)
         .await
-        .map_err(|e| anyhow::anyhow!("steward_bindings_of({k}): {e}"))?;
+        .map_err(|e| anyhow::anyhow!("stewards_of({k}): {e}"))?;
     for steward in stewards {
         let theirs = dir
             .list_live_consent_grants_by(&steward)
@@ -1511,10 +1509,9 @@ pub async fn live_consent_grants(
 /// as chat-ineligible — and the next `POST /v1/contacts` after they claim a
 /// node widens onto it.
 pub async fn bound_nodes_of(engine: &Engine, person_key_id: &str) -> Result<Vec<String>> {
-    let stewarded = engine
-        .nodes_stewarded_by(person_key_id)
+    let stewarded = crate::auth::ownership::nodes_owned_by(engine.federation_directory().as_ref(), person_key_id)
         .await
-        .map_err(|e| anyhow::anyhow!("nodes_stewarded_by({person_key_id}): {e}"))?;
+        .map_err(|e| anyhow::anyhow!("nodes_owned_by({person_key_id}): {e}"))?;
     // `nodes_stewarded_by` answers OWNERSHIP, deliberately including U itself
     // (self-stewardship) and U's device OCCURRENCES. A replication grant's
     // subject must be a TRANSPORT peer, and the discriminator is the registered
@@ -1692,7 +1689,7 @@ async fn cover_other_own_keys<S: AsRef<str>>(
         if k == node_key_id {
             continue;
         }
-        let bound = match engine.steward_bindings_of(&k).await {
+        let bound = match stewards_of(engine, &k).await {
             Ok(stewards) => !stewards.is_empty(),
             Err(_) => false,
         };
@@ -2181,4 +2178,12 @@ async fn owner_of_any(engine: &crate::gone::persist::prelude::Engine, own: &[Str
         }
     }
     None
+}
+
+/// 0.6: who stands for `k` (persist 62 retired `steward_bindings_of`, which
+/// unioned every live delegates_to granter; CC no longer resolves ownership
+/// from delegates_to). The steward of a node is its owner by the 0.6 owner
+/// reading; a key no owner reading names has none.
+async fn stewards_of(engine: &Engine, k: &str) -> Result<Vec<String>, String> {
+    Ok(crate::auth::ownership::node_owner(engine, k).await?.into_iter().collect())
 }

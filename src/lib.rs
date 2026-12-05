@@ -41,6 +41,7 @@ pub mod accord_duty;
 pub mod accord_halt;
 pub mod accord_halt_status;
 pub mod accord_invoke;
+pub mod not_in_0_6;
 pub mod accord_provision;
 /// HUMANITY_ACCORD reactivation (CIRISServer#41, CC 4.2.1 §69) — the offline
 /// `accord reactivate` op: a verified 2/3 `accord:lifecycle:active` clears the halt
