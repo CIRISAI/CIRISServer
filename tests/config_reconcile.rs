@@ -65,15 +65,12 @@ async fn register_self(engine: &Engine) {
     // identity type nor either pubkey, and persist v31 refuses it — an envelope
     // that does not name its subject stands for any record it is pasted onto
     // (CIRISPersist#659).
-    ciris_server::attest::register_key(
-        engine,
-        ciris_server::attest::KeySigner::Engine(engine),
-        &key_id,
-        identity_type::STEWARD,
-        serde_json::Value::Null,
-    )
-    .await
-    .expect("register node steward key via admission gate");
+    // 0.6: the node's own key:record through persist 62's door.
+    let registered = engine
+        .register_self_federation_key("node", None, None)
+        .await
+        .expect("register the node key (key:record)");
+    assert_eq!(registered, key_id);
 }
 
 async fn set(engine: &Arc<Engine>, key: &str, value: ConfigValue) {

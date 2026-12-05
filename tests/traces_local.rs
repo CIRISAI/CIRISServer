@@ -1028,3 +1028,73 @@ fn a_restart_continues_the_local_copy_numbering() {
 fn rand_tag() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos().into()
 }
+
+/// The agent's own 3.0 traces (trace format 4.0.0, the locked schema, blob
+/// a678e501 in persist 62.0.5): six detailed mock runs as the agent emitted
+/// them, carrying the nine section-8 members (ActionResultData
+/// call_manifest_digests, manifest_digest_alg, task_manifests_digest,
+/// task_policy_digests, task_thought_ids, task_thought_manifests,
+/// thought_manifests_digest; ConscienceResultData's verdict reads where the
+/// run had them). Each one seals under the agent's key (the row binds the
+/// blob, the signer is the agent) and is kept locally and read back with
+/// every component's data byte-identical. A persist pin that vendors an
+/// older schema refuses them (`schema_trace_format_violation`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agents_4_0_0_traces_seal_and_keep_on_the_locked_schema() {
+    let (engine, agent, home) = agent_engine("t400", 0x4a).await;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/trace_4_0_0");
+    let mut files: Vec<_> = std::fs::read_dir(&dir).expect("fixtures").flatten().map(|e| e.path()).collect();
+    files.sort();
+    assert_eq!(files.len(), 6, "{files:?}");
+    // Every action result carries these; the task_* four ride only on the
+    // thought that closes its task (the defer run here).
+    let every = ["call_manifest_digests", "manifest_digest_alg", "thought_manifests_digest"];
+    let nine = [
+        "call_manifest_digests",
+        "manifest_digest_alg",
+        "task_manifests_digest",
+        "task_policy_digests",
+        "task_thought_ids",
+        "task_thought_manifests",
+        "thought_manifests_digest",
+        "verdict_read_calls",
+        "verdict_read_stages",
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    for f in &files {
+        let trace: Value = serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap();
+        assert_eq!(trace["trace_schema_version"], "4.0.0", "{}", f.display());
+        let level = trace["trace_level"].as_str().unwrap().to_owned();
+        let ar = trace["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["event_type"] == "ACTION_RESULT")
+            .expect("an action result");
+        for m in every {
+            assert!(ar["data"].get(m).is_some(), "{}: ACTION_RESULT carries {m}", f.display());
+        }
+        for c in trace["components"].as_array().unwrap() {
+            if let Some(d) = c["data"].as_object() {
+                seen.extend(nine.iter().filter(|m| d.contains_key(**m)).copied());
+            }
+        }
+
+        let signer = engine.composite_signer("test").expect("composite");
+        let sealed = seal::seal(signer, &trace, &level).await.unwrap_or_else(|e| panic!("seal {}: {e}", f.display()));
+        let (iss, _) = ciris_persist::ingest::check_trace_row_shape(&sealed.statement, &sealed.trace_blob)
+            .unwrap_or_else(|e| panic!("{}: the row binds the blob: {e}", f.display()));
+        assert_eq!(iss, agent, "the row is signed by the agent's key");
+
+        let trace_id = trace["trace_id"].as_str().unwrap();
+        let kept = store::keep_local(&engine, &trace).await.unwrap_or_else(|e| panic!("keep {}: {e}", f.display()));
+        assert_eq!(kept.events, trace["components"].as_array().unwrap().len());
+        let back = store::read_local(&engine, trace_id).await.expect("read").expect("kept");
+        assert_eq!(back.trace_schema_version, "4.0.0");
+        for (b, s) in back.components.iter().zip(trace["components"].as_array().unwrap()) {
+            assert_eq!(jcs(&b["data"]), jcs(&s["data"]), "{}: {} data byte-identical", f.display(), s["event_type"]);
+        }
+    }
+    assert_eq!(seen.len(), nine.len(), "the six traces together carry all nine: {seen:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}

@@ -54,5 +54,11 @@ async fn a_key_is_set_renewed_read_back_and_deleted() {
     // Delete: a tombstone; the key reads as absent.
     graph_config::delete_config(e, key, &a.person).await.expect("delete");
     assert!(graph_config::get_config(e, key).await.expect("read").is_none());
+    // A deleted key can be written again, and reads the new value.
+    graph_config::set_config(e, key, ConfigValue::I64(1_800), &a.person, ConfigScope::default())
+        .await
+        .expect("write after delete");
+    let back = graph_config::get_config(e, key).await.expect("read").expect("written again");
+    assert_eq!(back.value.as_i64(), Some(1_800));
     let _ = std::fs::remove_dir_all(&a.home);
 }

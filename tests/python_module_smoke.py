@@ -673,13 +673,15 @@ if mode == "agent":
     print("fold(agent): the node's key:", key)
     assert key != agent_key, ("the node ran on the agent's key", key)
     assert ciris_server.signer_key_id() == agent_key, "the engine's key is still the agent's"
-    # The agent registering its key again while the node runs: the held record
-    # stands, or persist refuses by name because the store's node seat is the
-    # node key's now (`node_key_conflict`). Never a second type on the key.
+    # The agent registering its key again while the node runs stands, and
+    # leaves the store's node seat on the node key (persist 5fb7c40d).
+    assert agent_engine.register_self_federation_key("agent") == agent_key
+    # A second type on the agent's key is refused before anything is written.
     try:
-        agent_engine.register_self_federation_key("agent")
-    except Exception as e:
-        assert "node_key_conflict" in str(e), f"re-registering the same type: {e}"
+        agent_engine.register_self_federation_key("node")
+        raise AssertionError("the agent's key took a second type")
+    except ValueError as e:
+        assert "key_record_identity_type_change" in str(e), e
     stance = ciris_server.capacity_analysis_consent()
     print("fold(agent): capacity_analysis_consent ->", stance)
     assert stance != "single_key", stance
