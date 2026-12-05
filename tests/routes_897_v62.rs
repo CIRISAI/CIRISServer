@@ -200,6 +200,20 @@ async fn the_897_routes_are_retired_or_answer() {
     println!("GET /v1/trust-root/transit-row -> {st} {why}");
     assert!(st == 200 || (st, why.as_str()) == (404, "trust_root.not_a_seat"), "{st} {why}");
 
+    // EMERGENCY SHUTDOWN COMPOSE: the owner's session signs; no session, no command.
+    let compose = format!("{base}/v1/emergency/shutdown/compose");
+    let r = http.post(&compose).json(&serde_json::json!({"reason": "x"})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 401, "compose without a session");
+    let (st, why, v) = reason(http.post(&compose).bearer_auth(&token).json(&serde_json::json!({"reason": "route check"})).send().await.unwrap()).await;
+    println!("POST /v1/emergency/shutdown/compose -> {st} {why} {v}");
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["command_type"], "SHUTDOWN_NOW");
+    assert!(v["signer_key_id"].as_str().unwrap().starts_with("urn:ietf:params:oauth:ckt:sha-256:"), "{v}");
+    assert!(v["expires_at"].is_null() && v["target_agent_id"].is_null(), "{v}");
+    assert_eq!(v["signature"].as_str().map(str::len), Some(4500), "3373 bytes as padded base64: {v}");
+    let (st, why, _) = reason(http.post(&compose).bearer_auth(&token).json(&serde_json::json!({"reason": " "})).send().await.unwrap()).await;
+    assert_eq!((st, why.as_str()), (400, "emergency.compose.reason_required"));
+
     drop(_stop);
     let panics: Vec<String> = std::fs::read_to_string(root.join("node.log"))
         .unwrap_or_default()
