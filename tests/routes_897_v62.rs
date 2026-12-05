@@ -216,8 +216,38 @@ async fn the_897_routes_are_retired_or_answer() {
     // A resume needs no body: one step, no field.
     let (st, _, v) = reason(http.post(&resume).bearer_auth(&token).send().await.unwrap()).await;
     assert_eq!((st, v["command_type"].as_str(), v["reason"].as_str()), (200, Some("RESUME"), Some("owner resumes the agent")), "{v}");
-    let (st, why, _) = reason(http.post(&compose).bearer_auth(&token).json(&serde_json::json!({"reason": " "})).send().await.unwrap()).await;
-    assert_eq!((st, why.as_str()), (400, "emergency.compose.reason_required"));
+    // A stop needs no body either; its reason defaults.
+    let (st, _, v) = reason(http.post(&compose).bearer_auth(&token).send().await.unwrap()).await;
+    assert_eq!((st, v["reason"].as_str()), (200, Some("owner stops the agent")), "{v}");
+
+    // The open co-scrub partial door is not mounted on 0.6.
+    let r = http.post(format!("{base}/v1/accord/canonical/gossip-partial")).json(&serde_json::json!({"partial": {}})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 404, "gossip-partial is unmounted");
+
+    // The holders in force: open, by key reference.
+    let (st, _, v) = reason(http.get(format!("{base}/v1/accord/holders")).send().await.unwrap()).await;
+    println!("GET /v1/accord/holders -> {st} {v}");
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["holders"].as_array().map(Vec::len), Some(3), "{v}");
+    assert!(v["holders"][0]["identity_ref"].as_str().unwrap().starts_with("urn:ietf:params:oauth:ckt:sha-256:"), "{v}");
+
+    // CONFIG: the capture switch is the owner's write; unset reads 404 by name.
+    let cap = format!("{base}/v1/config/traces.capture");
+    let (st, why, _) = reason(http.get(&cap).send().await.unwrap()).await;
+    assert_eq!((st, why.as_str()), (401, "config.missing_bearer"));
+    let (st, why, _) = reason(http.get(&cap).bearer_auth(&token).send().await.unwrap()).await;
+    assert_eq!((st, why.as_str()), (404, "config.not_set"));
+    let (st, _, v) = reason(http.put(&cap).bearer_auth(&token).json(&serde_json::json!({"value": true})).send().await.unwrap()).await;
+    assert_eq!((st, &v["value"], v["version"].as_u64()), (200, &serde_json::json!(true), Some(1)), "{v}");
+    let (st, _, v) = reason(http.get(&cap).bearer_auth(&token).send().await.unwrap()).await;
+    assert_eq!((st, &v["value"]), (200, &serde_json::json!(true)), "{v}");
+
+    // A HOLDER'S HALT AND DRILL: mounted; a body naming no key is refused by name.
+    for path in ["/v1/accord/halt", "/v1/accord/drill"] {
+        let (st, why, v) = reason(http.post(format!("{base}{path}")).json(&serde_json::json!({"key_id": "A1"})).send().await.unwrap()).await;
+        println!("POST {path} -> {st} {why}");
+        assert_eq!((st, why.as_str()), (400, "accord.invoke.bad_request"), "{v}");
+    }
 
     // CONSENT TO CAPACITY ANALYSIS: the owner's routes.
     let consent = format!("{base}/v1/self/consent/capacity-analysis");

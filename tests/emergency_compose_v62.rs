@@ -63,7 +63,13 @@ async fn a_composed_command_verifies_by_directory_and_a_changed_one_does_not() {
         );
     }
 
-    let e = compose(&a.pen, SHUTDOWN_NOW, "  ", None, None, now).await.expect_err("no reason");
+    // A stop with no reason takes the default, and no two commands composed
+    // here carry the same second (CC 7.5.5: accepted only if issued later).
+    let one = compose(&a.pen, SHUTDOWN_NOW, "  ", None, None, now).await.expect("a stop needs no reason");
+    assert_eq!(one["reason"], "owner stops the agent");
+    let two = compose(&a.pen, RESUME, "", Some("urn:x"), None, now).await.expect("resume");
+    assert!(two["issued_at"].as_str() > one["issued_at"].as_str(), "{one} then {two}");
+    let e = compose(&a.pen, "OTHER", " ", None, None, now).await.expect_err("no reason");
     assert_eq!(e.0, "emergency.compose.reason_required");
     let e = compose(&a.pen, RESUME, "r", None, Some("2020-01-01T00:00:00Z"), now).await.expect_err("past");
     assert_eq!(e.0, "emergency.compose.bad_expires_at");

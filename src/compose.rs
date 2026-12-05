@@ -674,6 +674,8 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // once from this snapshot, reconcile on next boot (the value now lives in CEG,
     // not env). The config reconciler (spawned below) re-resolves + republishes on
     // its cadence + a `POST /v1/config` nudge.
+    // A process started to capture has the NODE author the switch for itself.
+    crate::graph_config::author_capture_from_setting(&engine).await;
     let initial_config = crate::config_reconcile::resolve(&engine).await;
     tracing::info!(
         ?initial_config,
@@ -1359,7 +1361,14 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // so this ONE endpoint must NOT be loopback-gated. Shares the pending
                     // store with the loopback `GET /pending` the client reads. Structural
                     // validation + bounded; the security gate stays at persist's m-of-n.
-                    .merge(provision.gossip)
+                    // 0.6: NOT mounted. The partial fed a display list whose only
+                    // consumers (canonical cosign / withdraw / supersede) answer 501
+                    // on persist 62, so the one open accord write took peer input for
+                    // nothing (found by the client's review, 12-04).
+                    .merge({
+                        drop(provision.gossip);
+                        axum::Router::new()
+                    })
                     // FEDERATION PEERS (agent-compat Network card): GET
                     // /v1/federation/peers + GET /v1/federation/peers/{key_id}
                     // — projects the federation_directory `federation_keys`
@@ -2820,6 +2829,21 @@ async fn arm_backend_node_key(engine: &Arc<Engine>) -> Result<()> {
 /// is the only writer of the key-record payload; the server only asks. A restart
 /// re-registers nothing when the held record still stands (CIRISPersist#1146).
 pub async fn register_self_key(engine: &Arc<Engine>, cfg: &ServerConfig) -> Result<()> {
+    // One key, one identity set. A key that already holds a record of another
+    // type (an agent registers its engine key as "agent" before the node
+    // boots) is left exactly as it stands: registering it as "node" too would
+    // leave its type undetermined and hold every row it signs. The node then
+    // mints its own key (`resolve_node_identity`, next).
+    if let Some(held) = crate::node_key::identity_type_of(engine, &cfg.key_id).await {
+        if held != configured_key_identity_type() {
+            tracing::info!(
+                key_id = %cfg.key_id,
+                identity_type = %held,
+                "the configured key already holds a key:record of another type; it is not re-registered as the node's"
+            );
+            return Ok(());
+        }
+    }
     let identity_ref = engine
         .register_self_federation_key(
             configured_key_identity_type(),
@@ -2875,10 +2899,21 @@ async fn node_self_code(
         None => {
             // 0.6: the key id and the Ed25519 half come from the engine's
             // composite signer, the same key `register_self_key` registered.
-            let signer = engine
+            // On a split home both are the NODE's (the key peers dial), read
+            // from the node-signed engine.
+            let split = crate::node_key::held_node_signer().is_some();
+            let node = crate::node_key::node_engine(engine).map_err(|e| anyhow::anyhow!("node self code: {e}"))?;
+            let signer = node
                 .composite_signer("node_self_code")
                 .map_err(|e| anyhow::anyhow!("node self code: {e}"))?;
-            (cfg.key_id.clone(), signer.public_key_b64())
+            let key_id = if split {
+                node.local_derived_key_id()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("node self code: the node key's id: {e}"))?
+            } else {
+                cfg.key_id.clone()
+            };
+            (key_id, signer.public_key_b64())
         }
     };
     Ok(crate::federation_nodecode::build_node_code(

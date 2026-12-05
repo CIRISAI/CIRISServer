@@ -529,11 +529,11 @@ async fn gate(
         if !post || crate::auth::loopback::caller_is_loopback(ext) {
             return Ok(());
         }
-        return Err((
+        return Err(crate::auth::refusal::refuse(
             StatusCode::FORBIDDEN,
-            "setup routes are localhost-only (run the wizard on the node's own host)",
-        )
-            .into_response());
+            "auth.loopback_only",
+            "This can only be done on the device itself, not over the network.",
+        ));
     }
     crate::federation_peers::require_owner_session(&st.engine, headers)
         .await

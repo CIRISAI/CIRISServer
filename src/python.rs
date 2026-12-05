@@ -513,10 +513,20 @@ fn start_mesh(
         .collect::<PyResult<Vec<_>>>()?;
     let home = std::path::PathBuf::from(home);
     block(py, async move {
-        let key_id = engine
-            .register_self_federation_key("node", None, None)
+        // A key that already holds a record keeps it (an agent registers its
+        // own engine key as "agent" before anything else runs): this entry
+        // never re-types a key.
+        let own = engine
+            .local_derived_key_id()
             .await
-            .map_err(|e| fed_err("register_self_federation_key", e))?;
+            .map_err(|e| PyRuntimeError::new_err(format!("start_mesh: this engine's key: {e}")))?;
+        let key_id = match crate::node_key::identity_type_of(&engine, &own).await {
+            Some(_) => own,
+            None => engine
+                .register_self_federation_key("node", None, None)
+                .await
+                .map_err(|e| fed_err("register_self_federation_key", e))?,
+        };
         let owned = crate::auth::ownership::node_owner(&engine, &key_id)
             .await
             .map(|o| o.is_some())

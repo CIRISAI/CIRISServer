@@ -180,7 +180,7 @@ impl PyLensClient {
             } => (trace_id, trace, level, consent_timestamp),
         };
         if let Some(dir) = &self.tee {
-            seal::tee(dir, &self.capture.next_tee_name(), &serde_json::to_vec(&trace).unwrap_or_default());
+            seal::tee(dir, &self.capture.next_tee_name_in(dir), &serde_json::to_vec(&trace).unwrap_or_default());
         }
         if seal::has_mock_llm_call(&trace) {
             return Err(PyRuntimeError::new_err(format!(
@@ -356,6 +356,41 @@ fn capacity_analysis_consent(py: Python<'_>) -> PyResult<&'static str> {
     })
 }
 
+/// `config_value(key) -> str | None` — what stands for `key` on this node's
+/// config plane, as JSON text (`"true"`, `"false"`, a number, a quoted
+/// string, ...), or `None` when no row stands. The owner's row is read over
+/// the node's. RAISES when the answer cannot be told: two claims standing
+/// with none in force (`config.key_undecided`) or a row in force that does
+/// not read (`config.row_unreadable`). The agent READS config; the owner
+/// writes it on the node (`POST /v1/config`, `PUT /v1/config/{key}`). One
+/// store read per call. `traces.capture` (bool, absent = off) is the capture
+/// switch.
+#[pyfunction]
+fn config_value(py: Python<'_>, key: &str) -> PyResult<Option<String>> {
+    let eng = engine()?;
+    let key = key.to_owned();
+    block(py, async move {
+        let v = crate::graph_config::value_strict(&eng, &key)
+            .await
+            .map_err(|e| PyRuntimeError::new_err(format!("config_value: {e}")))?;
+        v.map(|v| serde_json::to_string(&v).map_err(|e| PyRuntimeError::new_err(format!("config_value: {e}"))))
+            .transpose()
+    })
+}
+
+/// `config_author(key) -> "owner" | "node" | None` — who authored the row in
+/// force for `key` on this node's config plane. Raises as `config_value`.
+#[pyfunction]
+fn config_author(py: Python<'_>, key: &str) -> PyResult<Option<&'static str>> {
+    let eng = engine()?;
+    let key = key.to_owned();
+    block(py, async move {
+        crate::graph_config::author_in_force(&eng, &key)
+            .await
+            .map_err(|e| PyRuntimeError::new_err(format!("config_author: {e}")))
+    })
+}
+
 /// `seal_trace_for_sharing(trace) -> {"statement": bytes, "trace_blob": bytes}`
 /// — the SHARE path's seal, for a trace re-stamped to federation level for
 /// sharing: persist's `seal_trace_row` scrubs it at its `trace_level` and the
@@ -460,6 +495,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(keep_trace_local, m)?)?;
     m.add_function(wrap_pyfunction!(seal_trace_for_sharing, m)?)?;
     m.add_function(wrap_pyfunction!(capacity_analysis_consent, m)?)?;
+    m.add_function(wrap_pyfunction!(config_value, m)?)?;
+    m.add_function(wrap_pyfunction!(config_author, m)?)?;
     m.add_function(wrap_pyfunction!(amendment_profile, m)?)?;
     m.add_function(wrap_pyfunction!(trace_capabilities, m)?)?;
     m.add_function(wrap_pyfunction!(verify_trace_v3, m)?)?;

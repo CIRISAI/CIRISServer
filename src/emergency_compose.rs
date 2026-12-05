@@ -119,14 +119,19 @@ pub async fn compose(
     expires_at: Option<&str>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Value, (&'static str, String)> {
-    // A resume is one step with no field in the app: its reason defaults.
+    // A stop or a resume is one step with no field in the app: its reason
+    // defaults. A sent reason always stands.
     let reason = match (reason.trim(), command_type) {
         ("", RESUME) => "owner resumes the agent",
+        ("", SHUTDOWN_NOW) => "owner stops the agent",
         (r, _) => r,
     };
     if reason.is_empty() {
         return Err(("emergency.compose.reason_required", "a shutdown command states its reason".into()));
     }
+    // CC 7.5.5: a command is accepted only if issued later than the last one
+    // accepted. Two commands composed here never carry the same second.
+    let now = later_than_the_last(now);
     let expires_at = match expires_at {
         None => None,
         Some(s) => {
@@ -157,6 +162,16 @@ pub async fn compose(
     Ok(cmd.document(&sig))
 }
 
+/// `now`, or one second after the last instant this node issued a command
+/// at, whichever is later; remembered.
+fn later_than_the_last(now: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+    static LAST: std::sync::Mutex<i64> = std::sync::Mutex::new(i64::MIN);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let secs = now.timestamp().max(last.saturating_add(1));
+    *last = secs;
+    chrono::DateTime::from_timestamp(secs, 0).unwrap_or(now)
+}
+
 #[derive(Deserialize)]
 struct Body {
     #[serde(default)]
@@ -167,7 +182,8 @@ struct Body {
     expires_at: Option<String>,
 }
 
-async fn stop(st: State<ChatState>, headers: HeaderMap, body: Json<Body>) -> Response {
+async fn stop(st: State<ChatState>, headers: HeaderMap, body: Option<Json<Body>>) -> Response {
+    let body = body.unwrap_or_else(|| Json(Body { reason: String::new(), target_agent_id: None, expires_at: None }));
     route(SHUTDOWN_NOW, st, headers, body).await
 }
 
@@ -181,11 +197,30 @@ async fn route(command_type: &'static str, State(st): State<ChatState>, headers:
         Ok(o) => o,
         Err(r) => return r,
     };
+    // Only the owner's own session: a delegate never stops or restarts the
+    // owner's agent in the owner's name.
+    if owner.caller.actor.is_some() {
+        return crate::auth::refusal::refuse(
+            StatusCode::FORBIDDEN,
+            "emergency.compose.delegated_session",
+            "Only the owner can stop or resume their agent; a delegated session can't.",
+        );
+    }
     let pen = match crate::communities::pen_of(&st, &headers, &owner).await {
         Ok(p) => p,
         Err(r) => return r,
     };
-    match compose(&pen, command_type, &body.reason, body.target_agent_id.as_deref(), body.expires_at.as_deref(), chrono::Utc::now()).await {
+    // CC 7.5.5: a command names the one agent it is for. Unsent, it is the
+    // agent this node carries (none on a node with no agent: the command then
+    // names nobody, which an agent accepts for a stop and refuses for a resume).
+    let target: Option<String> = body
+        .target_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| crate::node_key::actor_identity().map(str::to_owned));
+    match compose(&pen, command_type, &body.reason, target.as_deref(), body.expires_at.as_deref(), chrono::Utc::now()).await {
         Ok(v) => {
             tracing::warn!(signer = %pen.iss(), command_id = %v["command_id"], command_type, "an emergency command was composed and signed by the owner");
             (StatusCode::OK, Json(v)).into_response()
@@ -197,12 +232,13 @@ async fn route(command_type: &'static str, State(st): State<ChatState>, headers:
     }
 }
 
-/// The route, loopback callers only.
+/// The routes: the owner's own session, from wherever the owner reaches this
+/// node (Eric 11-05: remote admin is standard), as every other act signed
+/// with the owner's key here.
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route("/v1/self/emergency-shutdown/compose", axum::routing::post(stop))
         .route("/v1/self/emergency-shutdown/resume/compose", axum::routing::post(resume))
-        .layer(axum::middleware::from_fn(crate::auth::loopback::require_loopback))
 }
 
 #[cfg(test)]

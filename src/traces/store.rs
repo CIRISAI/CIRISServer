@@ -109,7 +109,7 @@ pub async fn capture_and_store(
         Prepared::Ready { trace_id, trace, .. } => (trace_id, trace),
     };
     if let Some(dir) = tee_dir {
-        seal::tee(dir, &capture.next_tee_name(), &serde_json::to_vec(&trace).unwrap_or_default());
+        seal::tee(dir, &capture.next_tee_name_in(dir), &serde_json::to_vec(&trace).unwrap_or_default());
     }
     if seal::has_mock_llm_call(&trace) {
         return Err(SealError {

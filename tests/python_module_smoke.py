@@ -86,9 +86,10 @@ def main() -> int:
     ed_seed = os.path.join(home, "node.ed25519.seed")
     pqc_seed = os.path.join(home, "node.mldsa65.seed")
     for path in (ed_seed, pqc_seed):
-        with open(path, "wb") as f:
-            f.write(secrets.token_bytes(32))
-        os.chmod(path, 0o600)
+        if not os.path.exists(path):  # a restart is the same agent
+            with open(path, "wb") as f:
+                f.write(secrets.token_bytes(32))
+            os.chmod(path, 0o600)
 
     engine = ciris_server.Engine(
         f"sqlite:///{os.path.join(home, 'persist.db')}",
@@ -314,6 +315,9 @@ def main() -> int:
     #     method, shutdown_node. In a child: this process has an Engine open
     #     on another home, and the fold serves on the open Engine.
     _fold_smoke()
+    # 20. the same fold in the agent's order: the agent's key is registered
+    #     "agent" first; the node mints and runs on its own key.
+    _fold_smoke("agent")
     for name in ("serve_with_python_adapter", "shutdown_node"):
         assert name in ciris_server.__all__ and hasattr(ciris_server, name), name
 
@@ -564,7 +568,31 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ciris_server
 
 home, port = sys.argv[1], int(sys.argv[2])
+mode = sys.argv[3] if len(sys.argv) > 3 else ""
 seen = []
+
+# The agent's order (agent 3.0, node_fold.py): the agent builds its Engine and
+# registers that engine's key as "agent" BEFORE the node's serve starts in the
+# same process. The node must then leave that key alone and run on its own.
+agent_key = None
+if mode == "agent":
+    import os, secrets
+    seeds = []
+    for n in ("agent.ed25519.seed", "agent.mldsa65.seed"):
+        path = os.path.join(home, n)
+        if not os.path.exists(path):  # a restart is the same agent
+            with open(path, "wb") as f:
+                f.write(secrets.token_bytes(32))
+            os.chmod(path, 0o600)
+        seeds.append(path)
+    agent_engine = ciris_server.Engine(
+        f"sqlite:///{os.path.join(home, 'persist.db')}", "fold-agent",
+        local_key_id="fold-agent", local_key_path=seeds[0],
+        local_pqc_key_id="fold-agent-pqc", local_pqc_key_path=seeds[1],
+        replication_sweeper_enabled=False,
+    )
+    agent_key = agent_engine.register_self_federation_key("agent")
+    print("fold(agent): the agent registered its own key as agent:", agent_key)
 
 class Brain(BaseHTTPRequestHandler):
     def _echo(self):
@@ -641,6 +669,27 @@ assert health is not None, ("never answered", err)
 print(f"fold: node up in {time.time() - t0:.1f} s; start() x{adapter.started}")
 assert adapter.started == 1
 key = health["data"]["node"]["key_id"]
+if mode == "agent":
+    print("fold(agent): the node's key:", key)
+    assert key != agent_key, ("the node ran on the agent's key", key)
+    assert ciris_server.signer_key_id() == agent_key, "the engine's key is still the agent's"
+    # The agent registering its key again while the node runs: the held record
+    # stands, or persist refuses by name because the store's node seat is the
+    # node key's now (`node_key_conflict`). Never a second type on the key.
+    try:
+        agent_engine.register_self_federation_key("agent")
+    except Exception as e:
+        assert "node_key_conflict" in str(e), f"re-registering the same type: {e}"
+    stance = ciris_server.capacity_analysis_consent()
+    print("fold(agent): capacity_analysis_consent ->", stance)
+    assert stance != "single_key", stance
+    # The process was started to capture (CIRIS_TRACES_CAPTURE=true): the NODE
+    # wrote the switch for itself, under its own key; the agent only reads.
+    cv = ciris_server.config_value("traces.capture")
+    who = ciris_server.config_author("traces.capture")
+    print("fold(agent): config_value('traces.capture') ->", cv, "authored by", who)
+    assert (cv, who) == ("true", "node"), (cv, who)
+    assert ciris_server.config_value("traces.nothing_here") is None
 
 st, h, v = call("GET", "/v1/agent/status?x=1", headers={"x-test": "get-through"})
 assert st == 201 and v["path"] == "/v1/agent/status?x=1" and v["x_test"] == "get-through", (st, v)
@@ -671,16 +720,26 @@ print("FOLD OK")
 """
 
 
-def _fold_smoke() -> None:
+def _fold_smoke(mode: str = "") -> None:
     node_home = tempfile.mkdtemp(prefix="ciris06-fold-")
     port = _free_port_pair()
     env = dict(os.environ)
     env.setdefault("CIRIS_CAPACITY_MONITOR", "1")
-    r = subprocess.run([sys.executable, "-I", "-c", _FOLD_CHILD, node_home, str(port)],
-                       capture_output=True, text=True, env=env, timeout=400)
-    for line in r.stdout.splitlines():
-        print("  " + line)
-    assert r.returncode == 0 and "FOLD OK" in r.stdout, (r.returncode, r.stdout[-3000:], r.stderr[-4000:])
+    if mode == "agent":
+        env["CIRIS_TRACES_CAPTURE"] = "true"
+    # An agent home boots twice: a restart keeps the agent's key and the
+    # node's key (the node key is opened, not minted again).
+    keys = []
+    for boot in ((1, 2) if mode == "agent" else (1,)):
+        r = subprocess.run([sys.executable, "-I", "-c", _FOLD_CHILD, node_home, str(port), mode],
+                           capture_output=True, text=True, env=env, timeout=400)
+        for line in r.stdout.splitlines():
+            print(f"  [{boot}] " + line if mode == "agent" else "  " + line)
+        assert r.returncode == 0 and "FOLD OK" in r.stdout, (r.returncode, r.stdout[-3000:], r.stderr[-4000:])
+        keys.append(sorted(l.split(": ", 1)[1] for l in r.stdout.splitlines() if l.startswith("fold(agent): the ")))
+        port = _free_port_pair()
+    if mode == "agent":
+        assert len(keys[0]) == 2 and keys[0] == keys[1], ("a restart changed a key", keys)
 
 
 def _ed_pub_hex(engine) -> str:

@@ -202,24 +202,56 @@ async fn sign(a: &Args, bytes: &[u8], user_pin: Option<String>) -> Result<Signed
         "opening {}'s YubiKey and ML-DSA key; touch the YubiKey when it blinks",
         a.key_id
     );
-    let (ed, ml) = match &a.mldsa_seed {
-        None => crate::accord_provision::open_holder_signers(&a.key_id, &a.usb, &pkcs11)
+    let usb = (!a.usb.is_empty()).then_some(a.usb.as_str());
+    let (public_key, _, signature) =
+        sign_with_holder(&a.key_id, usb, a.mldsa_seed.as_deref(), &pkcs11, |_| Ok(bytes.to_vec())).await?;
+    Ok(Signed { identity_ref: String::new(), public_key, signature })
+}
+
+/// Open a holder's two halves (the YubiKey's Ed25519, and the ML-DSA-65 key
+/// from `usb` or from a plain seed file), hand `message_for` the composite
+/// public key, and sign what it answers. Returns `(public key, the signed
+/// bytes, the composite signature)`. The caller that must name the key inside
+/// what it signs (an accord invocation) builds its bytes in `message_for`.
+#[cfg(feature = "pkcs11")]
+pub(crate) async fn sign_with_holder(
+    key_id: &str,
+    usb: Option<&str>,
+    mldsa_seed: Option<&str>,
+    pkcs11: &crate::accord_provision::ProvisionPkcs11,
+    message_for: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let (ed, ml) = match (usb, mldsa_seed) {
+        (Some(usb), None) => crate::accord_provision::open_holder_signers(key_id, usb, pkcs11)
             .await
             .map_err(|(_, msg)| anyhow!(msg))?,
-        Some(path) => {
-            let ml = open_seed_file(path, &a.key_id)?;
-            let ed = crate::accord_provision::open_holder_ed25519(&a.key_id, &pkcs11)
-                .map_err(|(_, msg)| anyhow!(msg))?;
+        (None, Some(path)) => {
+            let ml = open_seed_file(path, key_id)?;
+            let ed = crate::accord_provision::open_holder_ed25519(key_id, pkcs11).map_err(|(_, msg)| anyhow!(msg))?;
             (ed, ml)
         }
+        _ => bail!("exactly one of the USB directory and the ML-DSA seed file is needed"),
     };
     let public = ciris_keyring::composite::composite_public_key(ed.as_ref(), ml.as_ref())
         .await
         .map_err(|e| anyhow!("read the token's composite public key: {e}"))?;
-    let signature = ciris_keyring::composite::composite_sign(ed.as_ref(), ml.as_ref(), &public, bytes)
+    let message = message_for(public.as_bytes())?;
+    let signature = ciris_keyring::composite::composite_sign(ed.as_ref(), ml.as_ref(), &public, &message)
         .await
         .map_err(|e| anyhow!("hardware sign failed (touch timed out?): {e}"))?;
-    Ok(Signed { identity_ref: String::new(), public_key: public.as_bytes().to_vec(), signature })
+    Ok((public.as_bytes().to_vec(), message, signature))
+}
+
+/// Without the hardware backend nothing opens a holder's key.
+#[cfg(not(feature = "pkcs11"))]
+pub(crate) async fn sign_with_holder(
+    _key_id: &str,
+    _usb: Option<&str>,
+    _mldsa_seed: Option<&str>,
+    _pkcs11: &crate::accord_provision::ProvisionPkcs11,
+    _message_for: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    bail!("signing as an accord holder needs the `pkcs11` feature (on by default); rebuild with it")
 }
 
 /// The 11-21 genesis ML-DSA-65 half: a file holding the 32-byte seed as 64

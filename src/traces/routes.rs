@@ -29,7 +29,7 @@ pub struct AgentQuery {
 }
 
 fn refuse(status: StatusCode, error: &str, detail: impl Into<String>) -> Response {
-    (status, Json(json!({"error": error, "detail": detail.into()}))).into_response()
+    (status, Json(json!({"error": error, "reason_id": error, "detail": detail.into()}))).into_response()
 }
 
 async fn gate(engine: &Engine, headers: &HeaderMap) -> Result<(), Response> {

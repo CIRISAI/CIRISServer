@@ -49,6 +49,16 @@ struct ConfigApiState {
 /// 62 has no config-plane producer (CIRISServer#899), else 500 with the cause.
 fn write_failed(what: &str, e: &anyhow::Error) -> Response {
     let msg = format!("{what}: {e}");
+    for id in ["config.owner_row_in_force", "config.key_undecided"] {
+        if msg.contains(id) {
+            return crate::auth::refusal::refuse_detail(
+                StatusCode::CONFLICT,
+                if id == "config.owner_row_in_force" { "config.owner_row_in_force" } else { "config.key_undecided" },
+                "That setting already has an answer this node can't replace.",
+                msg,
+            );
+        }
+    }
     if msg.contains("config.set_awaits_persist") {
         return crate::auth::refusal::refuse_detail(
             StatusCode::NOT_IMPLEMENTED,
@@ -65,8 +75,34 @@ fn write_failed(what: &str, e: &anyhow::Error) -> Response {
     )
 }
 
+/// A refusal: the sentence in `error`, its id in `reason_id` (one per
+/// status and cause; the sentence is not a contract).
 fn err(code: StatusCode, msg: impl Into<String>) -> Response {
-    (code, Json(serde_json::json!({ "error": msg.into() }))).into_response()
+    let msg = msg.into();
+    let id = match code {
+        StatusCode::UNAUTHORIZED if msg.starts_with("missing bearer") => "config.missing_bearer",
+        StatusCode::UNAUTHORIZED => "config.invalid_session",
+        StatusCode::FORBIDDEN if msg.contains("owner-binding") => "config.node_unowned",
+        StatusCode::FORBIDDEN if msg.contains("delegated") => "config.delegated_session",
+        StatusCode::FORBIDDEN => "config.not_owner",
+        StatusCode::BAD_REQUEST => "config.bad_request",
+        StatusCode::NOT_FOUND => "config.not_set",
+        StatusCode::SERVICE_UNAVAILABLE => "config.store_unavailable",
+        _ => "config.read_failed",
+    };
+    (code, Json(serde_json::json!({ "error": msg, "reason_id": id }))).into_response()
+}
+
+/// Keys only the owner's own session writes, never a delegate's (CC 3.1.9:
+/// the capture switch is authored by the node or its live owner).
+fn owner_only_key(key: &str) -> bool {
+    key == graph_config::TRACES_CAPTURE
+}
+
+fn delegate_may_not(caller: &SessionCaller, key: &str) -> Option<Response> {
+    (caller.actor.is_some() && owner_only_key(key)).then(|| {
+        err(StatusCode::FORBIDDEN, "a delegated session can't change this setting; only the owner can")
+    })
 }
 
 /// Owner-authority gate — IDENTICAL to [`crate::federation_admin`]'s `require_owner`:
@@ -189,6 +225,9 @@ async fn set_config(
         return err(StatusCode::BAD_REQUEST, e.to_string());
     }
 
+    if let Some(resp) = delegate_may_not(&caller, &req.key) {
+        return resp;
+    }
     // `updated_by` = the authenticated owner identity (the directing party) —
     // the session's `wa_id` (the absorbed login identifier).
     let updated_by = caller.wa_id.clone();
@@ -294,6 +333,9 @@ async fn update_config(
         Ok(r) => r,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("bad request: {e}")),
     };
+    if let Some(resp) = delegate_may_not(&caller, &key) {
+        return resp;
+    }
     let updated_by = caller.wa_id.clone();
     match graph_config::set_config(
         &st.engine,

@@ -123,6 +123,8 @@ pub struct TraceCapture {
     pub config: CaptureConfig,
     active: Mutex<(HashMap<String, Open>, HashMap<(String, String), u32>)>,
     tee_seq: std::sync::atomic::AtomicU64,
+    /// Whether [`Self::tee_seq`] was started past what the directory holds.
+    tee_seeded: std::sync::Once,
 }
 
 impl TraceCapture {
@@ -132,6 +134,7 @@ impl TraceCapture {
             config,
             active: Mutex::new((HashMap::new(), HashMap::new())),
             tee_seq: std::sync::atomic::AtomicU64::new(0),
+            tee_seeded: std::sync::Once::new(),
         }
     }
 
@@ -139,6 +142,30 @@ impl TraceCapture {
     /// One thought's trace per file, exactly as the agent emitted it (0.6 keeps
     /// local traces unsealed; RATCHET reads `trace-*.json`). Each client numbers
     /// its files from 0. 0.5's sealed `lens-batch-*.json` no longer exists.
+    ///
+    /// The numbering continues past the highest `trace-<n>.json` already in
+    /// `dir`: a restarted process appends to the directory, it never
+    /// overwrites an earlier run's files.
+    pub fn next_tee_name_in(&self, dir: &std::path::Path) -> String {
+        self.tee_seeded.call_once(|| {
+            let next = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name();
+                    let n = name.to_str()?.strip_prefix("trace-")?.strip_suffix(".json")?;
+                    n.parse::<u64>().ok()
+                })
+                .max()
+                .map_or(0, |m| m + 1);
+            self.tee_seq.fetch_max(next, std::sync::atomic::Ordering::Relaxed);
+        });
+        self.next_tee_name()
+    }
+
+    /// [`Self::next_tee_name_in`] without the directory read (numbers from
+    /// where this client stands).
     pub fn next_tee_name(&self) -> String {
         let seq = self.tee_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         format!("trace-{seq:08}.json")

@@ -868,65 +868,38 @@ pub async fn node_signer(
 /// Producer, bridge, or a non-conflict registration failure.
 pub async fn register_node_key(
     engine: &crate::gone::persist::prelude::Engine,
-    identity: &crate::gone::verify::self_at_login::HardwareRootedIdentity,
+    signer: &Arc<crate::gone::persist::prelude::LocalSigner>,
 ) -> Result<String> {
-    register_node_key_with_record(engine, identity)
+    register_node_key_with_record(engine, signer)
         .await
         .map(|(key_id, _record_json)| key_id)
 }
 
-/// [`register_node_key`], also returning the node's self-signed
-/// `SignedKeyRecord` as JSON — the public record a peer registers to admit
-/// this node's rows, served by `GET /v1/federation/self-key-record` on a split
-/// node (Codex on #564).
+/// Register the minted node key (persist 62): an engine over the same store
+/// whose signer is the node key (`Engine::try_split_node_engine`) drafts,
+/// signs and admits the node's own `key:record` statement
+/// (`register_self_federation_key("node")`). Persist is the only writer of the
+/// record; the key id returned is the record's identity reference.
+///
+/// The 0.5 `SignedKeyRecord` JSON is gone with the record's old form: the
+/// second value is empty until `GET /v1/federation/self-key-record` is ported.
 ///
 /// # Errors
-/// As [`register_node_key`].
+/// The store already names another key as its node, or the statement door
+/// refuses the record.
 pub async fn register_node_key_with_record(
     engine: &crate::gone::persist::prelude::Engine,
-    identity: &crate::gone::verify::self_at_login::HardwareRootedIdentity,
+    signer: &Arc<crate::gone::persist::prelude::LocalSigner>,
 ) -> Result<(String, String)> {
-    use crate::gone::persist::federation::{Error as FederationError, SignedKeyRecord};
-    use crate::gone::verify::federation_self_record::produce_self_key_record;
-
-    let valid_from = chrono::Utc::now().to_rfc3339();
-    let v_rec = produce_self_key_record(
-        identity,
-        identity_type::NODE,
-        &valid_from,
-        crate::identity_ttl::valid_until_str().as_deref(),
-        &[],
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("produce node self key record: {e}"))?;
-    let mut signed: SignedKeyRecord = serde_json::from_value(serde_json::to_value(&v_rec)?)
-        .map_err(|e| anyhow::anyhow!("bridge verify→persist node SignedKeyRecord: {e}"))?;
-    // See `compose::build_self_key_record`: under a live TEST anchor the node key
-    // may be a root's charter holder, and persist v47.3.0 (CIRISPersist#901)
-    // reads an evidence-less holder as an invalid root. Row metadata, outside
-    // the signed envelope; served to peers in `record_json` as is.
-    if crate::test_anchor_marker_active() {
-        signed.record.attestation_evidence = Some(crate::software_only_test_marker());
-    }
-    let key_id = signed.record.key_id.clone();
-    let pair = (
-        signed.record.pubkey_ed25519_base64.clone(),
-        signed.record.pubkey_ml_dsa_65_base64.clone(),
-    );
-    let record_json = serde_json::to_string(&signed)
-        .map_err(|e| anyhow::anyhow!("serialize node SignedKeyRecord: {e}"))?;
-
-    match engine.register_federation_key(signed).await {
-        Ok(()) => {
-            tracing::info!(node_key_id = %key_id, "node key registered (identity_type=node)");
-        }
-        Err(FederationError::Conflict(_)) => {
-            refuse_a_second_pair(engine, &key_id, &pair).await?;
-            tracing::debug!(node_key_id = %key_id, "node key already registered — idempotent");
-        }
-        Err(e) => return Err(anyhow::anyhow!("register node key {key_id}: {e}")),
-    }
-    Ok((key_id, record_json))
+    let node = engine
+        .try_split_node_engine(signer.clone())
+        .map_err(|e| anyhow::anyhow!("build the node-signed engine: {e}"))?;
+    let key_id = node
+        .register_self_federation_key(identity_type::NODE, crate::identity_ttl::valid_until(), None)
+        .await
+        .map_err(|e| anyhow::anyhow!("register node key (key:record): {e}"))?;
+    tracing::info!(node_key_id = %key_id, "node key registered (identity_type=node)");
+    Ok((key_id, String::new()))
 }
 
 /// A `Conflict` from registering a key is "already registered" ONLY when the
@@ -1093,7 +1066,7 @@ pub async fn resolve_node_identity(
             )
             .await?;
             let (node_key_id, record_json) =
-                register_node_key_with_record(engine, &identity).await?;
+                register_node_key_with_record(engine, &signer).await?;
             // The process holds the node's pen — and its public record — from
             // here on (CIRISServer#563).
             set_node_signer(signer.clone(), record_json);
@@ -1959,7 +1932,7 @@ pub async fn provision_node_identity(
         Some(engine.federation_directory().as_ref()),
     )
     .await?;
-    let (key_id, record_json) = register_node_key_with_record(engine, &identity).await?;
+    let (key_id, record_json) = register_node_key_with_record(engine, &signer).await?;
 
     // ── The readiness gate: edge must not start on a half-provisioned identity ──
     //
@@ -2137,7 +2110,9 @@ pub fn set_node_signer(
     key_record_json: String,
 ) {
     let attempted = signer.derived_key_id();
-    let _ = NODE_KEY_RECORD.set(key_record_json);
+    if !key_record_json.is_empty() {
+        let _ = NODE_KEY_RECORD.set(key_record_json);
+    }
     if let Err(_rejected) = NODE_SIGNER.set(signer) {
         let already = NODE_SIGNER.get().map(|s| s.derived_key_id());
         if already.as_deref() != Some(attempted.as_str()) {
@@ -2192,12 +2167,14 @@ pub fn node_engine(
     // 0.6: the standalone node (no split) is the engine itself, ported. A
     // split home's node-signed engine used `Engine::from_shared_with_local`,
     // which persist v62 does not have: still a port item.
+    // Persist 62.0.3 `Engine::try_split_node_engine`: an engine over the same
+    // backend whose signer is the held node key. A backend that already
+    // knows another key as its node is refused by persist, by name.
     match held_node_signer() {
         None => Ok(engine.clone()),
-        Some(_) => Err(format!(
-            "{SPLIT_ENGINE_AWAITS_PERSIST}: a split home's node-signed engine needs persist's \
-             Engine::from_shared_with_local, which v62 does not have"
-        )),
+        Some(node) => engine
+            .try_split_node_engine(node)
+            .map_err(|e| format!("{SPLIT_ENGINE_AWAITS_PERSIST}: the node-signed engine could not be built: {e}")),
     }
 }
 

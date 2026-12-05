@@ -524,10 +524,132 @@ pub async fn snapshot(engine: &Arc<Engine>) -> Result<Arc<ConfigSnapshot>> {
 /// and the read now derive the SAME identity from the SAME source, so the fork
 /// is structurally unwritable.
 pub async fn self_key_id(engine: &Arc<Engine>) -> Result<String> {
-    engine
+    plane_engine(engine)?
         .local_derived_key_id()
         .await
         .map_err(|e| anyhow::anyhow!("resolve config-plane identity: {e}"))
+}
+
+/// The capture switch: `true` captures the agent's traces, absent or `false`
+/// does not. Written by the owner (`PUT /v1/config/traces.capture`) or by the
+/// node for itself at start ([`author_capture_from_setting`]); the owner's
+/// row stands over the node's. The agent only reads it.
+pub const TRACES_CAPTURE: &str = "traces.capture";
+
+/// The setting a process is started with to have the NODE author
+/// [`TRACES_CAPTURE`] for itself (CC 3.1.9, 3.4.5): `true` / `false`.
+pub const TRACES_CAPTURE_SETTING: &str = "CIRIS_TRACES_CAPTURE";
+
+/// At start: when the process was configured to capture (or not to), the node
+/// writes its own `traces.capture` row under the node's key. No owner session;
+/// the setting never arms capture by itself, the signed row does. An owner's
+/// row in force is left standing (it wins, either way), a node row that
+/// already says the same is left alone, and an unreadable plane writes nothing.
+pub async fn author_capture_from_setting(engine: &Arc<Engine>) {
+    let want = match std::env::var(TRACES_CAPTURE_SETTING).ok().as_deref().map(str::trim) {
+        Some("true" | "1") => true,
+        Some("false" | "0") => false,
+        Some(other) if !other.is_empty() => {
+            tracing::warn!(setting = TRACES_CAPTURE_SETTING, value = other, "not true or false; the capture switch is not written");
+            return;
+        }
+        _ => return,
+    };
+    // The owner's answer stands over the node's, on or off: a row the owner
+    // set (by their own key, or by the node on the owner's session) is never
+    // replaced from a start setting.
+    match author_in_force(engine, TRACES_CAPTURE).await {
+        Ok(Some("owner")) => {
+            tracing::info!("the owner's traces.capture answer stands; the node's start setting does not replace it");
+            return;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "the capture switch cannot be read; the node writes nothing");
+            return;
+        }
+    }
+    match value_strict(engine, TRACES_CAPTURE).await {
+        Ok(Some(ConfigValue::Bool(b))) if b == want => return,
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "the capture switch cannot be read; the node writes nothing");
+            return;
+        }
+    }
+    let by = match self_key_id(engine).await {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!(error = %e, "the capture switch is not written: no node identity");
+            return;
+        }
+    };
+    match set_config(engine, TRACES_CAPTURE, ConfigValue::Bool(want), &by, ConfigScope::default()).await {
+        Ok(e) => tracing::info!(capture = want, version = e.version, "the node authored traces.capture for itself from its start setting"),
+        Err(e) if e.to_string().contains("config.owner_row_in_force") => {
+            tracing::info!("the owner's traces.capture row stands; the node's start setting does not replace it");
+        }
+        Err(e) => tracing::warn!(error = %e, "the node could not author traces.capture"),
+    }
+}
+
+/// Whose answer the row in force for `key` is: `"node"` (the node wrote it
+/// for itself), `"owner"` (signed by another author persist reads as in
+/// force for this node, or written by the node on the owner's session: its
+/// `updated_by` is the owner's, not the node's), or `None` when no row
+/// stands. Errors as [`value_strict`].
+pub async fn author_in_force(engine: &Arc<Engine>, key: &str) -> Result<Option<&'static str>> {
+    use ciris_persist::ask::claims::{live_config, ConfigLive};
+    let node = self_key_id(engine).await?;
+    let dir = engine.federation_directory();
+    let live = live_config(dir.as_ref(), &node).await.map_err(|e| anyhow!("live_config: {e}"))?;
+    match live.live.get(key) {
+        None | Some(ConfigLive::Unset) => Ok(None),
+        Some(ConfigLive::InForce { author, .. }) if *author != node => Ok(Some("owner")),
+        Some(ConfigLive::InForce { row, .. }) => match config_row_62(engine, row).await {
+            Some((_, entry, _)) if matches!(entry.value, ConfigValue::Null) => Ok(None),
+            Some((_, entry, _)) => Ok(Some(if entry.updated_by == node { "node" } else { "owner" })),
+            None => bail!("config.row_unreadable: the row in force for {key} does not read as a config entry"),
+        },
+        Some(ConfigLive::Undecided(claims)) => {
+            bail!("config.key_undecided: {key} has {} claims standing and none in force", claims.len())
+        }
+    }
+}
+
+/// The engine that signs and names the config plane: the NODE's. On a split
+/// home the engine handed in is the agent's, and node configuration is never
+/// signed by an agent's key (CC 3.3.1, 3.1.9); on a standalone node it is the
+/// engine itself.
+fn plane_engine(engine: &Engine) -> Result<Engine> {
+    crate::node_key::node_engine(engine).map_err(|e| anyhow!("config plane: {e}"))
+}
+
+/// What stands for `key` on this node's config plane, strictly: `Ok(None)`
+/// when no row stands (or a tombstone does), the value when one row is in
+/// force (the owner's over the node's, as persist reads it).
+///
+/// # Errors
+/// `config.key_undecided` when two claims stand and neither is in force;
+/// `config.row_unreadable` when the row in force does not read as an entry;
+/// the read's own failure. A caller that must tell "off" from "cannot tell"
+/// uses this, never the snapshot (which answers a default for both).
+pub async fn value_strict(engine: &Arc<Engine>, key: &str) -> Result<Option<ConfigValue>> {
+    use ciris_persist::ask::claims::{live_config, ConfigLive};
+    let node = self_key_id(engine).await?;
+    let dir = engine.federation_directory();
+    let live = live_config(dir.as_ref(), &node).await.map_err(|e| anyhow!("live_config: {e}"))?;
+    match live.live.get(key) {
+        None | Some(ConfigLive::Unset) => Ok(None),
+        Some(ConfigLive::InForce { row, .. }) => match config_row_62(engine, row).await {
+            Some((_, entry, _)) if matches!(entry.value, ConfigValue::Null) => Ok(None),
+            Some((_, entry, _)) => Ok(Some(entry.value)),
+            None => bail!("config.row_unreadable: the row in force for {key} does not read as a config entry"),
+        },
+        Some(ConfigLive::Undecided(claims)) => {
+            bail!("config.key_undecided: {key} has {} claims standing and none in force", claims.len())
+        }
+    }
 }
 
 /// Page size for the filtered config read. `config:*` is a small,
@@ -977,7 +1099,8 @@ pub async fn set_config(
     use ciris_persist::ask::claims::{live_config, ConfigLive};
     use ciris_persist::ask::produce::{config_set, ClaimScope, ConfigSet};
     config_key_is_a_leaf(key)?;
-    let pen = node_pen(engine).await?;
+    let signing = plane_engine(engine)?;
+    let pen = node_pen(&signing).await?;
     let dir = engine.federation_directory();
     let live = live_config(dir.as_ref(), &pen.iss)
         .await
@@ -1024,7 +1147,7 @@ pub async fn set_config(
         },
     )
     .map_err(|e| anyhow!("config_set draft: {e}"))?;
-    let statement = engine.sign_draft(&draft).await.map_err(|e| anyhow!("sign the config row: {e}"))?;
+    let statement = signing.sign_draft(&draft).await.map_err(|e| anyhow!("sign the config row: {e}"))?;
     engine
         .put_edition2_statement(&statement, None)
         .await

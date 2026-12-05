@@ -996,3 +996,35 @@ async fn a_trace_is_shared_only_while_the_owner_consents() {
     assert_eq!(store::list_shared(&engine, &agent).await.unwrap().len(), 1, "nothing more is shared after the revocation");
     let _ = std::fs::remove_dir_all(home);
 }
+
+/// A restarted process appends to the local copy directory: the numbering
+/// continues past the highest `trace-<n>.json` already there, so an earlier
+/// run's files are never overwritten (the agent's end-to-end run, 12-04:
+/// stop, restart, resume in one home left 6 files where more were sealed).
+#[test]
+fn a_restart_continues_the_local_copy_numbering() {
+    let dir = std::env::temp_dir().join(format!("ciris-tee-{}-{:x}", std::process::id(), rand_tag()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = || CaptureConfig {
+        consent_timestamp: None,
+        trace_level: "generic",
+        trace_schema_version: ciris_server::traces::trace_schema_version().to_owned(),
+        deployment_profile: None,
+    };
+    let first = TraceCapture::new(cfg());
+    let names: Vec<String> = (0..3).map(|_| first.next_tee_name_in(&dir)).collect();
+    assert_eq!(names, ["trace-00000000.json", "trace-00000001.json", "trace-00000002.json"]);
+    for n in &names {
+        std::fs::write(dir.join(n), b"{}").unwrap();
+    }
+    std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+    // The next process start: a new client over the same directory.
+    let second = TraceCapture::new(cfg());
+    assert_eq!(second.next_tee_name_in(&dir), "trace-00000003.json");
+    assert_eq!(second.next_tee_name_in(&dir), "trace-00000004.json");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn rand_tag() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos().into()
+}

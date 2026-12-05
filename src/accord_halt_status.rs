@@ -52,7 +52,8 @@ pub fn router(engine: Arc<Engine>, home: Option<PathBuf>) -> Router {
     Router::new()
         .route("/v1/accord/halt-status", axum::routing::get(halt_status))
         .route("/v1/accord/rows", axum::routing::post(put_accord_row))
-        .with_state(HaltStatusState { engine, home })
+        .with_state(HaltStatusState { engine: Arc::clone(&engine), home })
+        .merge(crate::accord_invoke::router(engine))
 }
 
 /// **`POST /v1/accord/rows {statement_hex}`** (persist 62.0.3): a holder's
@@ -70,7 +71,6 @@ pub fn router(engine: Arc<Engine>, home: Option<PathBuf>) -> Router {
 /// it needs is not held (retry); 422 `accord.row_refused` with persist's
 /// token otherwise.
 async fn put_accord_row(State(st): State<HaltStatusState>, Json(body): Json<Value>) -> Response {
-    use ciris_persist::federation::edition2::halt::{self as h, AccordRowOutcome, LifecycleOutcome};
     let Some(bytes) = body
         .get("statement_hex")
         .and_then(Value::as_str)
@@ -82,8 +82,15 @@ async fn put_accord_row(State(st): State<HaltStatusState>, Json(body): Json<Valu
         )
             .into_response();
     };
-    let dir = st.engine.federation_directory();
-    match h::put_accord_row(dir.as_ref(), &bytes).await {
+    put_row(&st.engine, &bytes).await
+}
+
+/// Put one signed accord row through persist's door and answer as
+/// `POST /v1/accord/rows` does.
+pub(crate) async fn put_row(engine: &Engine, bytes: &[u8]) -> Response {
+    use ciris_persist::federation::edition2::halt::{self as h, AccordRowOutcome, LifecycleOutcome};
+    let dir = engine.federation_directory();
+    match h::put_accord_row(dir.as_ref(), bytes).await {
         Ok(AccordRowOutcome::Invocation(o)) => {
             if o.latched {
                 tracing::warn!(target: "ciris_field", "accord: a constitutional halt latched here (POST /v1/accord/rows)");
