@@ -1,4 +1,4 @@
-//! `POST /v1/emergency/shutdown/compose` — **the owner signs an emergency
+//! `POST /v1/self/emergency-shutdown/compose` — **the owner signs an emergency
 //! shutdown command** for an agent on this node.
 //!
 //! The agent verifies a shutdown command (`POST /v1/emergency/shutdown` on the
@@ -17,6 +17,9 @@
 //! UTC in whole seconds with `Z`. The one composite (ML-DSA-65-Ed25519, 3373
 //! bytes) is over persist's `domain_preimage(EmergencyShutdown, bytes)` and
 //! travels as padded standard base64 under `signature`.
+//!
+//! The path is under `/v1/self` because an embedded agent owns `/v1/emergency`
+//! (the node proxies that prefix to it, and refuses to start on a collision).
 //!
 //! A node claimed from another device holds no owner key and answers
 //! `community.author_signer_unavailable`; that owner signs on their device.
@@ -176,7 +179,7 @@ async fn route(State(st): State<ChatState>, headers: HeaderMap, Json(body): Json
 /// The route, loopback callers only.
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
-        .route("/v1/emergency/shutdown/compose", axum::routing::post(route))
+        .route("/v1/self/emergency-shutdown/compose", axum::routing::post(route))
         .layer(axum::middleware::from_fn(crate::auth::loopback::require_loopback))
 }
 

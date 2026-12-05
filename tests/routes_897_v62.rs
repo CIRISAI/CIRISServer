@@ -201,11 +201,11 @@ async fn the_897_routes_are_retired_or_answer() {
     assert!(st == 200 || (st, why.as_str()) == (404, "trust_root.not_a_seat"), "{st} {why}");
 
     // EMERGENCY SHUTDOWN COMPOSE: the owner's session signs; no session, no command.
-    let compose = format!("{base}/v1/emergency/shutdown/compose");
+    let compose = format!("{base}/v1/self/emergency-shutdown/compose");
     let r = http.post(&compose).json(&serde_json::json!({"reason": "x"})).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 401, "compose without a session");
     let (st, why, v) = reason(http.post(&compose).bearer_auth(&token).json(&serde_json::json!({"reason": "route check"})).send().await.unwrap()).await;
-    println!("POST /v1/emergency/shutdown/compose -> {st} {why} {v}");
+    println!("POST /v1/self/emergency-shutdown/compose -> {st} {why} {v}");
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["command_type"], "SHUTDOWN_NOW");
     assert!(v["signer_key_id"].as_str().unwrap().starts_with("urn:ietf:params:oauth:ckt:sha-256:"), "{v}");
