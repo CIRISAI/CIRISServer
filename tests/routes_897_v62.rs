@@ -219,6 +219,17 @@ async fn the_897_routes_are_retired_or_answer() {
     let (st, why, _) = reason(http.post(&compose).bearer_auth(&token).json(&serde_json::json!({"reason": " "})).send().await.unwrap()).await;
     assert_eq!((st, why.as_str()), (400, "emergency.compose.reason_required"));
 
+    // CONSENT TO CAPACITY ANALYSIS: the owner's routes.
+    let consent = format!("{base}/v1/self/consent/capacity-analysis");
+    assert_eq!(http.get(&consent).send().await.unwrap().status().as_u16(), 401);
+    assert_eq!(http.post(&consent).send().await.unwrap().status().as_u16(), 401);
+    // This node is one key (no separate agent): a named 409, never a 5xx.
+    for send in [http.get(&consent), http.post(&consent), http.delete(&consent)] {
+        let (st, why, v) = reason(send.bearer_auth(&token).send().await.unwrap()).await;
+        println!("/v1/self/consent/capacity-analysis -> {st} {why}");
+        assert_eq!((st, why.as_str()), (409, "consent.single_key_node"), "{v}");
+    }
+
     drop(_stop);
     let panics: Vec<String> = std::fs::read_to_string(root.join("node.log"))
         .unwrap_or_default()

@@ -1330,6 +1330,7 @@ pub fn router(
         // CALLS (0.6 rev 7): the 0.5.255 member call routes on edge 47.
         .merge(crate::call_routes::routes())
         .merge(crate::emergency_compose::routes())
+        .merge(crate::capacity_consent::routes())
         .with_state(state)
 }
 

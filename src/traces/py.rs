@@ -330,41 +330,22 @@ fn keep_trace_local<'py>(py: Python<'py>, trace: &Bound<'py, PyAny>) -> PyResult
     to_py(py, &serde_json::json!({"events": kept.events, "llm_calls": kept.llm_calls}))
 }
 
-/// `grant_capacity_analysis() -> str | None` — the open Engine's key (the
-/// agent) grants `analyze:capacity`: its own `consent:state:granted:v1` row.
-/// From then on every captured trace is also shared (a signed
-/// `trace:complete:v1` row through the batch door). Returns the row, or
-/// `None` when the grant already stands.
-#[pyfunction]
-fn grant_capacity_analysis(py: Python<'_>) -> PyResult<Option<String>> {
-    let eng = engine()?;
-    block(py, async move {
-        let scorer = crate::node_key::this_node_id(&eng).await.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        super::share::grant_analysis(&eng, &scorer).await.map_err(|e| PyRuntimeError::new_err(e.to_string()))
-    })
-}
-
-/// `revoke_capacity_analysis() -> str | None` — the agent withdraws that
-/// consent (`consent:state:revoked:v1`); captured traces stay local from
-/// then on. `None` when no grant stands.
-#[pyfunction]
-fn revoke_capacity_analysis(py: Python<'_>) -> PyResult<Option<String>> {
-    let eng = engine()?;
-    block(py, async move {
-        let scorer = crate::node_key::this_node_id(&eng).await.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        super::share::revoke_analysis(&eng, &scorer).await.map_err(|e| PyRuntimeError::new_err(e.to_string()))
-    })
-}
-
 /// `capacity_analysis_consent() -> "granted" | "revoked" | "expired" |
-/// "unspecified"` — the agent's stance on `analyze:capacity` as persist
-/// reads it for this node: what the share trigger follows.
+/// "unspecified" | "single_key"` (the node and the agent are one key:
+/// nothing is shared) — whether consent to `analyze:capacity` stands for the
+/// agent's key, as persist reads it for this node: what the share trigger
+/// follows. The agent READS it; the owner states and withdraws it
+/// (`POST` / `DELETE /v1/self/consent/capacity-analysis`).
 #[pyfunction]
 fn capacity_analysis_consent(py: Python<'_>) -> PyResult<&'static str> {
     use ciris_persist::federation::hard_case::ConsentState;
     let eng = engine()?;
     block(py, async move {
         let scorer = crate::node_key::this_node_id(&eng).await.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let agent = super::share::trace_signer(&eng).await.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        if agent == scorer {
+            return Ok("single_key");
+        }
         let st = super::share::consent_to_analysis(&eng, &scorer).await.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(match st {
             ConsentState::Granted => "granted",
@@ -478,8 +459,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(read_trace, m)?)?;
     m.add_function(wrap_pyfunction!(keep_trace_local, m)?)?;
     m.add_function(wrap_pyfunction!(seal_trace_for_sharing, m)?)?;
-    m.add_function(wrap_pyfunction!(grant_capacity_analysis, m)?)?;
-    m.add_function(wrap_pyfunction!(revoke_capacity_analysis, m)?)?;
     m.add_function(wrap_pyfunction!(capacity_analysis_consent, m)?)?;
     m.add_function(wrap_pyfunction!(amendment_profile, m)?)?;
     m.add_function(wrap_pyfunction!(trace_capabilities, m)?)?;

@@ -287,6 +287,7 @@ pub mod call_wire;
 pub mod call_ring;
 /// The member call routes (0.5.246-0.5.255, restored at 0.6 rev 7).
 pub mod call_routes;
+pub mod capacity_consent;
 pub mod emergency_compose;
 /// The owner's own devices (`FSD/ROSTER_AND_DRIVE_CRUD.md` §2): release a node
 /// from its owner (a signed `withdraws` of the owner-binding) and relabel a

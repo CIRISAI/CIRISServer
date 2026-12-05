@@ -921,16 +921,44 @@ async fn a_trace_over_one_mib_on_each_path() {
     let _ = std::fs::remove_dir_all(home);
 }
 
-/// **The share trigger follows the agent's own consent** (#931, #900): no
-/// grant, the trace stays local; the agent grants `analyze:capacity`, the
-/// next trace is also a signed shared row; it revokes, the next stays local.
+/// **The share trigger follows the OWNER's consent for the agent** (#931,
+/// #900; Eric 2026-10-16: consent is authored by the human). No grant, the
+/// trace stays local; a key that is not the owner cannot grant; the owner
+/// grants `analyze:capacity` for the agent's key and the next trace is also
+/// a signed shared row; the owner revokes and the next stays local.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_trace_is_shared_only_while_the_agent_consents() {
+async fn a_trace_is_shared_only_while_the_owner_consents() {
+    use ciris_persist::ask::produce::{further_voice, owner_binding, BindingScope, Pen};
+    use ciris_persist::federation::edition2::emit::key_record_draft;
+    use ciris_persist::federation::edition2::produce::{composite_public_key, signer_identity};
     use ciris_persist::federation::hard_case::ConsentState;
+    use ciris_server::rooms::Writer;
     use ciris_server::traces::share::{self, Shared};
     let (engine, agent, home) = agent_engine("trigger", 0x3c).await;
+    let (kid, iss) = signer_identity(engine.composite_signer("t").unwrap()).await.expect("the agent's identity");
+    assert_eq!(iss, agent);
+    let agent_pen = Pen { kid, iss };
     // The node that would score: another key (a key never scores itself).
     let scorer = "urn:ietf:params:oauth:ckt:sha-256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    // W, a person, owns the agent; X is a person who does not.
+    let mut people = Vec::new();
+    for seed in [0xB7u8, 0xB8] {
+        let sg = signer(seed, &format!("trace-trigger-person-{seed:x}"));
+        let key = composite_public_key(&sg).await.expect("key");
+        let rec = key_record_draft(&key, &["user"], 0, None, None).expect("record");
+        let sig = sg.sign_composite(&rec.sig_structure).await.expect("sign");
+        engine.put_edition2_statement(&rec.assemble(sig), None).await.expect("the person's record is held");
+        people.push(Writer::of(sg).await.expect("writer"));
+    }
+    let (w, x) = (&people[0], &people[1]);
+    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+    let bd = owner_binding(&w.pen, &agent, &["infra:serve".to_owned()], &BindingScope::Federation, now_ms - 60_000).expect("binding");
+    let by_w = w.sign(&bd).await.expect("W signs");
+    let by_agent = engine.sign_draft(&further_voice(&by_w, &agent_pen).expect("voice")).await.expect("the agent voices");
+    engine.put_edition2_statement(&by_w, None).await.expect("the binding is held");
+    engine.put_edition2_statement(&by_agent, None).await.expect("the agent's voice is held");
+
     let c = capture("generic");
     let one = |n: usize| {
         let (_, trace, _, consent) = assemble(&c, &format!("th-trig-{n}"), &[
@@ -942,24 +970,29 @@ async fn a_trace_is_shared_only_while_the_agent_consents() {
 
     assert_eq!(share::consent_to_analysis(&engine, scorer).await.expect("read"), ConsentState::Unspecified);
     let (t, ts) = one(1);
-    let r = share::share_if_consented_for(&engine, scorer, &t, &ts).await;
-    assert_eq!(r, Shared::NotConsented("unspecified"));
+    assert_eq!(share::share_if_consented_for(&engine, scorer, &t, &ts).await, Shared::NotConsented("unspecified"));
     assert!(store::list_shared(&engine, &agent).await.unwrap().is_empty(), "nothing shared without a grant");
 
-    let row = share::grant_analysis(&engine, scorer).await.expect("grant");
+    // Not the owner: refused by name, nothing written.
+    let e = share::grant_analysis(&engine, x, &agent, scorer).await.expect_err("X does not own the agent");
+    assert_eq!(e.kind, "consent_signer_not_owner", "{e}");
+    assert_eq!(share::consent_to_analysis(&engine, scorer).await.expect("read"), ConsentState::Unspecified);
+
+    // The owner grants.
+    let row = share::grant_analysis(&engine, w, &agent, scorer).await.unwrap_or_else(|e| panic!("the owner grants: {e}"));
     assert!(row.is_some(), "the grant is written");
-    assert_eq!(share::grant_analysis(&engine, scorer).await.expect("again"), None, "a standing grant is not rewritten");
+    assert_eq!(share::grant_analysis(&engine, w, &agent, scorer).await.expect("again"), None, "a standing grant is not rewritten");
     assert_eq!(share::consent_to_analysis(&engine, scorer).await.expect("read"), ConsentState::Granted);
     let (t, ts) = one(2);
     let r = share::share_if_consented_for(&engine, scorer, &t, &ts).await;
     assert!(matches!(r, Shared::Shared(ref s) if s.trace_events_inserted == 2), "{r:?}");
     assert_eq!(store::list_shared(&engine, &agent).await.unwrap().len(), 1, "one shared row");
 
-    assert!(share::revoke_analysis(&engine, scorer).await.expect("revoke").is_some());
-    assert_eq!(share::revoke_analysis(&engine, scorer).await.expect("again"), None);
+    // The owner revokes.
+    assert!(share::revoke_analysis(&engine, w, &agent, scorer).await.unwrap_or_else(|e| panic!("revoke: {e}")).is_some());
+    assert_eq!(share::revoke_analysis(&engine, w, &agent, scorer).await.expect("again"), None);
     let (t, ts) = one(3);
-    let r = share::share_if_consented_for(&engine, scorer, &t, &ts).await;
-    assert_eq!(r, Shared::NotConsented("revoked"));
+    assert_eq!(share::share_if_consented_for(&engine, scorer, &t, &ts).await, Shared::NotConsented("revoked"));
     assert_eq!(store::list_shared(&engine, &agent).await.unwrap().len(), 1, "nothing more is shared after the revocation");
     let _ = std::fs::remove_dir_all(home);
 }
