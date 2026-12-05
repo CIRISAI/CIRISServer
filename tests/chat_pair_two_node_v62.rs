@@ -150,6 +150,48 @@ async fn one_pair_room_per_person() {
     assert_eq!(st.as_u16(), 409, "step 5: {wide}");
     assert_eq!(wide["reason_id"], json!("community.pair_room_fixed"), "step 5: {wide}");
     println!("step 5: the pair room names its contact and refuses a third member");
+
+    // 6. Each reads what the other said, with its body (Client 12-05 F4: B
+    // listed A's message with body null, unopened_reason malformed_body).
+    for (who, from, to, text) in [("A→B", &a, &b, "hello pair B"), ("B→A", &b, &a, "hello pair A")] {
+        let (st, s) = from.post(&format!("/v1/chat/{room}/messages"), json!({"body": text})).await;
+        assert_eq!(st.as_u16(), 200, "step 6 {who} send: {s}");
+        let read = rooms_support::until(90, || async {
+            let (st, t) = to.get(&format!("/v1/chat/{room}/messages")).await;
+            (st.as_u16() == 200
+                && t["messages"].as_array().is_some_and(|l| l.iter().any(|m| m["body"].as_str() == Some(text))))
+            .then_some(())
+        })
+        .await;
+        let (_, t) = to.get(&format!("/v1/chat/{room}/messages")).await;
+        if read.is_none() {
+            // Why: persist serves a room row's disclosures to a peer node
+            // owned in-room by an audience room key (`may_receive`), and the
+            // receiver keeps them from such a sender.
+            let id = s["attestation_id"].as_str().or_else(|| s["id"].as_str()).unwrap_or_default().to_owned();
+            let rid = hex::decode(&id)
+                .ok()
+                .and_then(|v| <[u8; 32]>::try_from(v).ok())
+                .map(ciris_persist::federation::edition2::names::RowId);
+            let mut why = format!("sent {s}; row {id}");
+            if let Some(rid) = rid {
+                for (label, on, peer) in [("sender serves receiver", from, &to.node_key), ("receiver keeps from sender", to, &from.node_key)] {
+                    let mr = ciris_persist::ask::audience::may_receive(on.engine.federation_directory().as_ref(), &rid, peer).await;
+                    let opened = on.engine.row_payload_opened(&rid).await.map(|o| {
+                        o.map(|v| {
+                            let b = v.get_text("body").cloned();
+                            let mut s = format!("{b:?}");
+                            s.truncate(400);
+                            s
+                        })
+                    });
+                    why.push_str(&format!("\n  {label}: may_receive({}) = {mr:?}; opened here = {opened:?}", peer));
+                }
+            }
+            panic!("step 6 {who}: the reader never opened the body: {t}\n{why}");
+        }
+    }
+    println!("step 6: each reads the other's words");
 }
 
 /// Both people open the chat at once (each with the other's introduction),

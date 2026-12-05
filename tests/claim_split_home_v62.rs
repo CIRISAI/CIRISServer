@@ -262,5 +262,26 @@ async fn a_split_home_is_claimed_and_owned_on_v62() {
     want.sort();
     assert_eq!(issuers, want, "one statement by the owner, one by the node");
 
+    // The owner announces (Client 12-05 F1: POST /v1/federation/announce
+    // answered 409 because the signer was compared by its label). The
+    // signer's own key reference is the owner; a second binding stands at
+    // `federation`; the owner reading is unchanged; a re-announce is a no-op.
+    use ciris_server::auth::ownership as own;
+    assert!(!own::owner_binding_is_announced(&engine, &node, &person).await.expect("announced?"));
+    let promoted = own::promote_owner_binding_to_federation(&engine, &person_signer, &node)
+        .await
+        .expect("the owner announces their node");
+    assert_eq!(promoted.responsible_user_key_id, person);
+    assert!(promoted.attestation_id.is_some(), "a new binding at federation");
+    assert!(own::owner_binding_is_announced(&engine, &node, &person).await.expect("announced?"));
+    assert_eq!(own::owner_of(dir_.as_ref(), &node).await.expect("owner_of"), Some(person.clone()));
+    let again = own::promote_owner_binding_to_federation(&engine, &person_signer, &node)
+        .await
+        .expect("a re-announce");
+    assert!(again.attestation_id.is_none(), "already announced: nothing new is signed");
+    // A key that is not the owner's (here the node's own) may not announce.
+    let refused = own::promote_owner_binding_to_federation(&engine, &node_signer, &node).await;
+    assert!(matches!(refused, Err(own::OwnershipError::Validation(_))), "a key that is not the owner's is refused");
+
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -1323,36 +1323,31 @@ pub async fn promote_owner_binding_to_federation(
     owner_signer: &LocalSigner,
     node_key_id: &str,
 ) -> Result<PromotedOwnerBinding, OwnershipError> {
-    // The node MUST already be owned — `is_steward_bound` resolves the responsible
-    // owner. (You cannot announce an ownership you do not hold.)
-    let owner = is_steward_bound(engine, node_key_id).await.ok_or_else(|| {
-        OwnershipError::Validation(
-            "node is not owner-bound — claim ownership before announcing it to the federation"
-                .into(),
-        )
-    })?;
+    // The node MUST already be owned (you cannot announce an ownership you
+    // do not hold).
+    let owner = node_owner(engine, node_key_id)
+        .await
+        .map_err(OwnershipError::Persist)?
+        .ok_or_else(|| {
+            OwnershipError::Validation(
+                "node is not owner-bound — claim ownership before announcing it to the federation"
+                    .into(),
+            )
+        })?;
 
-    // …and the key doing the promoting MUST be that owner's. Widening the
-    // audience of an ownership claim is the claimant's act; a different signer
-    // making it is a third party publishing someone else's claim.
-    // An OCCURRENCE of the owner is the owner (CIRISServer#391) — a device enrolled
-    // the correct way signs with its OWN fresh key, bound as an occurrence, so an
-    // id equality check here would refuse every such device from announcing.
-    if !crate::auth::verify::signer_acts_for(engine, owner_signer.key_id(), &owner).await {
+    // …and the key doing the promoting MUST be that owner's: the signer's own
+    // identity reference (0.6: the thumbprint of its composite key, never the
+    // signer's label), or another key of the same person's roster.
+    let (signer_ref, _) = person_key_of(owner_signer).await?;
+    if !crate::auth::verify::signer_is_owner(engine, &signer_ref, &owner).await {
         return Err(OwnershipError::Validation(format!(
             "promote refused: this node is owner-bound to {owner}, but the promotion would be \
-             signed by {}, which is neither that identity nor an active occurrence of it. \
-             Widening the audience of an ownership claim is the OWNER's act — CIRISPersist#643 \
-             puts `cohort_scope` inside the signed bytes precisely so a node cannot publish its \
-             owner's claim more widely than the owner stated",
-            owner_signer.key_id(),
+             signed by {signer_ref}, which is not a key of that person. Widening the audience \
+             of an ownership claim is the owner's act"
         )));
     }
 
-    let rows = owner_binding_rows(engine, node_key_id, &owner).await?;
-
-    // Idempotent: already federation-scoped ⇒ nothing to widen. The one
-    // predicate (`owner_binding_is_announced`), not a second spelling of it.
+    // Idempotent: already federation-scoped ⇒ nothing to widen.
     if owner_binding_is_announced(engine, node_key_id, &owner).await? {
         tracing::info!(
             responsible_user = %owner,
@@ -1365,27 +1360,31 @@ pub async fn promote_owner_binding_to_federation(
         });
     }
 
-    // The narrower binding whose scopes the wider claim carries forward. Read the
-    // scope set off the ROW rather than re-deriving it from the constant: the
-    // promotion must say what the owner already said, at a wider audience, and
-    // nothing more.
-    let existing = rows.first().ok_or_else(|| {
-        OwnershipError::Validation(
-            "no responsible-party owner-binding found on this node to promote".into(),
-        )
-    })?;
-    let infra_scopes = scope_set_of(&existing.attestation_envelope);
-
-    // A NEW binding, freshly signed by the owner at the wider cohort. The old one
-    // is left in place: it is a true statement about a narrower audience, and
-    // `is_steward_bound` folds both.
-    let attestation_id =
-        emit_steward_binding(engine, owner_signer, node_key_id, &infra_scopes).await?;
+    // A NEW binding, freshly signed by the owner at `federation` (persist 62
+    // `owner_binding_draft`), put through the same door as the claim: the
+    // node adds its own voice. The `self` binding stays as it is.
+    let scopes: Vec<String> = OWNER_BINDING_INFRA_SCOPES.iter().map(|s| (*s).to_owned()).collect();
+    let binding = build_signed_owner_binding(
+        engine,
+        owner_signer,
+        node_key_id,
+        &scopes,
+        cohort_scope::FEDERATION,
+    )
+    .await?;
+    let applied = apply_signed_owner_binding(
+        engine,
+        node_key_id,
+        cohort_scope::FEDERATION,
+        HybridPolicy,
+        &binding,
+    )
+    .await?;
 
     tracing::info!(
         responsible_user = %owner,
         node_key_id = %node_key_id,
-        attestation_id = %attestation_id,
+        attestation_id = %applied.attestation_id,
         "promoted owner-binding to cohort_scope=federation (owner re-signed at the wider audience)"
     );
     // The route published before this announce states `self`; republish it
@@ -1393,38 +1392,52 @@ pub async fn promote_owner_binding_to_federation(
     crate::mesh_runtime::republish_own_route_after_announce(node_key_id).await;
     Ok(PromotedOwnerBinding {
         responsible_user_key_id: owner,
-        attestation_id: Some(attestation_id),
+        attestation_id: Some(applied.attestation_id),
     })
 }
 
-/// The owner-binding rows on `node_key_id` signed by `owner` (or a key that
-/// signs for them): the live `delegates_to(owner → node)` with the
-/// owner-binding purpose, at whatever cohort each was signed for.
+/// The cohort each held owner binding of `node_key_id` by `owner` (or a key
+/// of the same person) is placed at: the ownership family's rows about the
+/// node (persist 62 `rows_about_in_family`), in-room bindings left out.
 ///
 /// # Errors
 /// The directory read failed.
-pub async fn owner_binding_rows(
+pub async fn owner_binding_scopes(
     engine: &Engine,
     node_key_id: &str,
     owner: &str,
-) -> Result<Vec<Attestation>, OwnershipError> {
-    let rows = engine
-        .federation_directory()
-        .attestations_to_all(node_key_id)
+) -> Result<Vec<String>, OwnershipError> {
+    let dir = engine.federation_directory();
+    let family = ciris_verify_core::namespace_match::family_id(OWNERSHIP_FAMILY);
+    let ids = ciris_persist::ask::rows::rows_about_in_family(dir.as_ref(), &family, node_key_id)
         .await
-        .map_err(|e| OwnershipError::Persist(e.to_string()))?;
-    let owner_keys = owner_signing_keys(engine, owner).await;
-    Ok(rows
-        .into_iter()
-        .filter(|a| {
-            a.attestation_type == attestation_type::DELEGATES_TO
-                && owner_keys.contains(&a.attesting_key_id)
-                && a.attestation_envelope
-                    .get("delegation_purpose")
-                    .and_then(|v| v.as_str())
-                    == Some(OWNER_BINDING_PURPOSE)
-        })
-        .collect())
+        .map_err(|e| OwnershipError::Persist(format!("rows_about_in_family(ownership): {e}")))?;
+    let mut out = Vec::new();
+    for id in ids {
+        let Some(st) = dir
+            .edition2_voices(&id)
+            .await
+            .map_err(|e| OwnershipError::Persist(e.to_string()))?
+            .into_iter()
+            .next()
+        else {
+            continue;
+        };
+        if crate::room_binding::in_room_binding_of(&st).is_some() {
+            continue;
+        }
+        let Ok(row) = ciris_persist::ask::rows::decode_statement(&st) else {
+            continue;
+        };
+        let author = row.author.clone().unwrap_or_else(|| row.iss.clone());
+        if author != owner && !crate::auth::verify::signer_is_owner(engine, &author, owner).await {
+            continue;
+        }
+        if let Some(c) = row.payload.get_text("cohort_scope").and_then(|v| v.as_text()) {
+            out.push(c.to_owned());
+        }
+    }
+    Ok(out)
 }
 
 /// **Has `owner` announced `node_key_id`?** Its owner-binding stands at
@@ -1438,10 +1451,10 @@ pub async fn owner_binding_is_announced(
     node_key_id: &str,
     owner: &str,
 ) -> Result<bool, OwnershipError> {
-    Ok(owner_binding_rows(engine, node_key_id, owner)
+    Ok(owner_binding_scopes(engine, node_key_id, owner)
         .await?
         .iter()
-        .any(|a| a.cohort_scope == cohort_scope::FEDERATION))
+        .any(|c| c == cohort_scope::FEDERATION))
 }
 
 /// Errors [`emit_steward_binding`] can surface.

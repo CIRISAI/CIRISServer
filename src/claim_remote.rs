@@ -1797,15 +1797,20 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
     {
         Ok(p) => p,
         Err(e) => {
-            let code = match e {
-                ownership::OwnershipError::Validation(_) => StatusCode::CONFLICT,
-                ownership::OwnershipError::Persist(_) => StatusCode::INTERNAL_SERVER_ERROR,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            let (code, reason): (StatusCode, &str) = match &e {
+                ownership::OwnershipError::Validation(_) => (StatusCode::CONFLICT, "federation.announce_refused"),
+                ownership::OwnershipError::Held { token, .. } => (StatusCode::CONFLICT, token),
+                ownership::OwnershipError::Verify(_) => (StatusCode::CONFLICT, "federation.announce_refused"),
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, "federation.announce_failed"),
             };
-            return err(
+            return (
                 code,
-                format!("announce (promote owner-binding) failed: {e}"),
-            );
+                Json(serde_json::json!({
+                    "error": format!("announce (promote owner-binding) failed: {e}"),
+                    "reason_id": reason,
+                })),
+            )
+                .into_response();
         }
     };
 
