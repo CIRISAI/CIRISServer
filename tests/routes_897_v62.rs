@@ -298,6 +298,44 @@ async fn the_897_routes_are_retired_or_answer() {
         assert_eq!((st, why.as_str()), (409, "consent.single_key_node"), "{v}");
     }
 
+    // THE ROUTE LIST the wheel ships (python/ciris_server/routes.tsv, written
+    // by tools/gen_routes.py from the route declarations): every line is a
+    // path this node mounts with that verb, and the file is not stale. A
+    // method no route takes is sent to each path, so no handler runs: a
+    // mounted path answers 405 and names its verbs in `Allow`; an unmounted
+    // one answers axum's 404.
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fresh = Command::new("python3").arg(repo.join("tools/gen_routes.py")).arg("--check").output().expect("python3");
+    assert!(fresh.status.success(), "{}", String::from_utf8_lossy(&fresh.stderr));
+    let listed = std::fs::read_to_string(repo.join("python/ciris_server/routes.tsv")).expect("routes.tsv");
+    assert!(listed.lines().count() > 100, "routes.tsv lists {} routes", listed.lines().count());
+    let probe = reqwest::Method::from_bytes(b"PROBE").unwrap();
+    let mut wrong: Vec<String> = Vec::new();
+    for line in listed.lines() {
+        let (verb, path) = line.split_once('\t').expect("VERB<TAB>/path");
+        let mut concrete = String::new();
+        let mut in_param = false;
+        for c in path.chars() {
+            match c {
+                '{' => {
+                    in_param = true;
+                    concrete.push('x');
+                }
+                '}' => in_param = false,
+                _ if in_param => {}
+                c => concrete.push(c),
+            }
+        }
+        let r = http.request(probe.clone(), format!("{base}{concrete}")).send().await.unwrap();
+        let status = r.status().as_u16();
+        let allow = r.headers().get("allow").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+        let has_verb = allow.split(',').any(|a| a.trim().eq_ignore_ascii_case(verb));
+        if status != 405 || !has_verb {
+            wrong.push(format!("{verb} {path}: {status} allow=[{allow}]"));
+        }
+    }
+    assert!(wrong.is_empty(), "routes.tsv lists {} route(s) this node does not mount as listed:\n{}", wrong.len(), wrong.join("\n"));
+
     drop(_stop);
     let panics: Vec<String> = std::fs::read_to_string(root.join("node.log"))
         .unwrap_or_default()

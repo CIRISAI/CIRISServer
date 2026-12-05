@@ -124,3 +124,15 @@ __all__ = [
     "shutdown_node",
     "__version__",
 ]
+
+
+def routes():
+    """The routes this wheel's node mounts on its read API, as ``(verb, path)``
+    pairs (``routes.tsv`` beside this module: generated from the route
+    declarations and checked against a booted node at build time). A route
+    that answers 501 by name (a door not in this cut) is listed: it is mounted.
+    """
+    import pathlib
+
+    text = (pathlib.Path(__file__).parent / "routes.tsv").read_text()
+    return [tuple(line.split("\t", 1)) for line in text.splitlines() if line]
