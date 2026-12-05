@@ -687,6 +687,11 @@ pub async fn apply_signed_owner_binding(
     verify_signed_owner_binding(this_node_key_id, policy, binding)?;
     let key_record = unhex("owner_binding.key_record_statement_hex", &binding.key_record_statement_hex)?;
     let statement = unhex("owner_binding.statement_hex", &binding.statement_hex)?;
+    // The node's own voice is added only by an engine whose key IS the
+    // binding's `sub` (persist `submit_owner_binding`). On a split home the
+    // engine handed in is the agent's; submit through the node-signed one.
+    let node_engine = crate::node_key::node_engine(engine).map_err(OwnershipError::Persist)?;
+    let engine = &node_engine;
     engine
         .put_edition2_statement(&key_record, None)
         .await
@@ -1441,6 +1446,9 @@ pub fn held_token_of(reason: &str, detail: &str) -> &'static str {
             _ => "auth.claim.waits_on_key",
         },
         "waits_on_rows" => "auth.claim.waits_on_rows",
+        // persist 62.0.5: the node's own voice is missing (the binding was
+        // submitted through an engine whose key is not its `sub`).
+        "waits_on_node_voice" => "auth.claim.waits_on_node_voice",
         _ => "auth.claim.held",
     }
 }

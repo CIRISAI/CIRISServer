@@ -141,7 +141,8 @@ impl PyLensClient {
     /// | "rejected" (+ "raw") | "consent_blocked" (+ "reason") |
     /// "sealed_and_persisted" (+ "trace_id", "trace_events_inserted",
     /// "trace_llm_calls_inserted", "signatures_verified" (0: the local path
-    /// signs nothing), "path": "local" | "host" | "host_declined")}`. The
+    /// signs nothing), "path": "local" | "host" | "host_declined")} | "not_kept" (path
+    /// "host_declined": the host engine has no local door, nothing kept)`. The
     /// outcome keeps its 0.5 name; the trace was kept locally. A store
     /// refusal raises `RuntimeError("capture_event: <token>: <detail>")`; a
     /// mock-LLM trace raises with `trace_mock_llm_refused` after the tee
@@ -222,7 +223,8 @@ impl PyLensClient {
                 (kept.events, kept.llm_calls, "local")
             }
         };
-        out.set_item("outcome", "sealed_and_persisted")?;
+        // A host engine with no local door kept nothing: say so, not "persisted".
+        out.set_item("outcome", if path == "host_declined" { "not_kept" } else { "sealed_and_persisted" })?;
         out.set_item("trace_id", trace_id)?;
         out.set_item("trace_events_inserted", inserted)?;
         out.set_item("trace_llm_calls_inserted", llm_calls)?;

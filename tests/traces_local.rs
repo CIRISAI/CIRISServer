@@ -371,6 +371,47 @@ async fn a_mock_llm_trace_is_not_stored() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+/// The second lock: a mock run is refused by its `run_kind` alone, with no
+/// mock LLM call in it (the agent stamps `run_kind` on every component); a
+/// live run's `run_kind` is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mock_run_is_refused_by_its_run_kind_alone() {
+    let (engine, agent, home) = agent_engine("mockrk", 0x34).await;
+    let c = capture("generic");
+    let tee = home.join("tee");
+    let feed = |thought: &'static str, kind: &'static str| {
+        let c = &c;
+        let engine = &engine;
+        let tee = &tee;
+        async move {
+            let mut last = None;
+            for (t, d) in [
+                ("THOUGHT_START", json!({"run_kind": kind})),
+                ("ACTION_RESULT", json!({"run_kind": kind})),
+            ] {
+                last = Some(
+                    store::capture_and_store(engine, c, Some(tee), InboundEvent {
+                        event_type: t.into(), thought_id: thought.into(), task_id: None,
+                        agent_id_hash: "a1b2c3d4".into(), timestamp: now_iso(0), trace_level: None, data: d,
+                    })
+                    .await,
+                );
+            }
+            last.unwrap()
+        }
+    };
+    let e = feed("th-mock-rk", "mock").await.expect_err("a mock run is refused");
+    assert_eq!(e.kind, seal::REFUSAL_MOCK_LLM);
+    assert!(store::list_local(&engine, None).await.unwrap().is_empty());
+    assert!(store::list_shared(&engine, &agent).await.unwrap().is_empty());
+    match feed("th-live-rk", "live").await.expect("a live run is kept") {
+        store::Outcome::KeptLocal { .. } => {}
+        other => panic!("a live run is kept: {other:?}"),
+    }
+    assert_eq!(store::list_local(&engine, None).await.unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(home);
+}
+
 // ── RATCHET E1–E5 (TRACE_ENHANCEMENTS.md d7de910 + the 12-01 corrections) ──
 
 /// E1 `ACTION_RESULT.effect_refs` (D): kinds and ids carried verbatim at

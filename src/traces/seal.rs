@@ -27,8 +27,13 @@ pub const MOCK_LLM_MODEL: &str = "mock-model";
 /// the only copy.
 pub const REFUSAL_MOCK_LLM: &str = "trace_mock_llm_refused";
 
-/// Does this trace carry an LLM call made by the mock LLM? Only an `LLM_CALL`
-/// component whose `data.model` is exactly [`MOCK_LLM_MODEL`] counts.
+/// The `run_kind` the agent stamps on every component of a mock run.
+pub const MOCK_RUN_KIND: &str = "mock";
+
+/// Is this a mock run? Two locks, either one refuses: an `LLM_CALL`
+/// component whose `data.model` is exactly [`MOCK_LLM_MODEL`], or ANY
+/// component whose `data.run_kind` is [`MOCK_RUN_KIND`] (the agent's 3.0
+/// stamp, which also covers a mock run that made no LLM call).
 #[must_use]
 pub fn has_mock_llm_call(trace: &Value) -> bool {
     trace
@@ -36,11 +41,12 @@ pub fn has_mock_llm_call(trace: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|cs| {
             cs.iter().any(|c| {
-                c.get("event_type").and_then(Value::as_str) == Some("LLM_CALL")
-                    && c.get("data")
-                        .and_then(|d| d.get("model"))
-                        .and_then(Value::as_str)
-                        == Some(MOCK_LLM_MODEL)
+                let data = c.get("data");
+                let model_lock = c.get("event_type").and_then(Value::as_str) == Some("LLM_CALL")
+                    && data.and_then(|d| d.get("model")).and_then(Value::as_str) == Some(MOCK_LLM_MODEL);
+                let run_kind_lock =
+                    data.and_then(|d| d.get("run_kind")).and_then(Value::as_str) == Some(MOCK_RUN_KIND);
+                model_lock || run_kind_lock
             })
         })
 }
