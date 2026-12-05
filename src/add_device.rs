@@ -81,6 +81,8 @@ pub const SEAT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const CONTACT_DIAL_WAIT: Duration = Duration::from_secs(20);
 /// How long a join whose link is not up yet is asked again.
 pub const DIAL_RETRY: Duration = Duration::from_secs(45);
+/// How long the owner session a join earned waits to be collected.
+pub const JOIN_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
 /// How long A keeps a seated-but-unvoiced device for its second round.
 pub const AWAIT_TTL: Duration = Duration::from_secs(15 * 60);
 /// What an answer may carry (edge's `MAX_OPAQUE_PAYLOAD` is 8 KiB; the rest
@@ -104,6 +106,9 @@ pub const TEXTS: &[(&str, &str)] = &[
     ("add_device.own_node", "That code is this device's own. Use the code your other device shows."),
     ("add_device.device_class_unknown", "That kind of device isn't one a person's device can be."),
     ("add_device.malformed_body", "The request to add a device is malformed."),
+    ("add_device.session_not_ready", "This device isn't yours yet, so there is no sign-in to collect."),
+    ("add_device.session_pickup_invalid", "That sign-in can only be collected by the app that asked to join."),
+    ("add_device.session_collected", "This device's sign-in was already collected, or its time ran out. Sign in with your key."),
     ("add_device.request_unknown", "no such pending request"),
     ("add_device.not_waiting", "That join request was already decided."),
     ("add_device.owner_pen_unavailable", "This device can't sign for you right now, so it can't add the device."),
@@ -256,6 +261,16 @@ pub struct Progress {
     pub node_owner_reason_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_owner_detail: Option<String>,
+    /// The owner session this join earned on this device: `waiting` (collect
+    /// it with `POST /v1/setup/add-device/session`), `collected`, or
+    /// `unavailable` (the owner's account could not be written here). Absent
+    /// until the node is the person's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Only in the answer to `POST /v1/setup/add-device`: what collects the
+    /// session. Never shown again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_pickup: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,6 +294,12 @@ struct Outgoing {
     target_destination: [u8; 16],
     target_node: String,
     task: Option<tokio::task::AbortHandle>,
+    /// The secret the join's caller was answered with: it alone collects the
+    /// owner session this join earns (`POST /v1/setup/add-device/session`).
+    pickup: String,
+    /// The owner's account on this node once the join made the node theirs,
+    /// and when; taken by the one collection.
+    session_for: Option<(String, Instant)>,
 }
 
 #[derive(Default)]
@@ -797,6 +818,14 @@ impl AddDevice {
     /// # Errors
     /// `add_device.join_in_flight` while one runs.
     pub fn start_join(self: &Arc<Self>, target: Target, device_class: String, label: String, via_code: bool) -> Result<Progress, &'static str> {
+        let mut raw = [0u8; 32];
+        if ciris_crypto::random::fill(&mut raw).is_err() {
+            return Err("add_device.no_transport");
+        }
+        let pickup = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+        };
         let progress = Progress {
             state: "dialling".into(),
             person: Some(target.person.clone()),
@@ -815,6 +844,8 @@ impl AddDevice {
                 target_destination: target.destination,
                 target_node: target.node.clone(),
                 task: None,
+                pickup: pickup.clone(),
+                session_for: None,
             });
         }
         let me = Arc::clone(self);
@@ -822,7 +853,37 @@ impl AddDevice {
         if let Some(o) = self.lock().outgoing.as_mut() {
             o.task = Some(task.abort_handle());
         }
-        Ok(progress)
+        Ok(Progress { session_pickup: Some(pickup), ..progress })
+    }
+
+    /// Collect the owner session this device's join earned: once, by the
+    /// caller that started the join (it holds `pickup`), within
+    /// [`JOIN_SESSION_TTL`] of the node becoming the person's.
+    ///
+    /// # Errors
+    /// The refusal's status and id.
+    pub fn collect_session(&self, pickup: &str) -> Result<String, (StatusCode, &'static str)> {
+        use subtle::ConstantTimeEq as _;
+        let mut g = self.lock();
+        let Some(o) = g.outgoing.as_mut() else {
+            return Err((StatusCode::CONFLICT, "add_device.session_not_ready"));
+        };
+        let same: bool = pickup.as_bytes().ct_eq(o.pickup.as_bytes()).into();
+        if !same {
+            return Err((StatusCode::UNAUTHORIZED, "add_device.session_pickup_invalid"));
+        }
+        match o.session_for.take() {
+            Some((wa_id, at)) if at.elapsed() <= JOIN_SESSION_TTL => {
+                o.progress.session = Some("collected".into());
+                Ok(wa_id)
+            }
+            Some(_) => {
+                o.progress.session = None;
+                Err((StatusCode::NOT_FOUND, "add_device.session_collected"))
+            }
+            None if o.progress.session.as_deref() == Some("collected") => Err((StatusCode::NOT_FOUND, "add_device.session_collected")),
+            None => Err((StatusCode::CONFLICT, "add_device.session_not_ready")),
+        }
     }
 
     /// Cancel this device's join: the request is dropped, nothing is put.
@@ -985,9 +1046,29 @@ impl AddDevice {
         } else {
             NodeOwner::refused("add_device.seat_failed", String::from("the device is not seated here"))
         };
+        // The node is the person's: their account stands here, and the app that
+        // asked to join may collect their session (once, over loopback).
+        let session = if here && matches!(node_owner.state.as_str(), "bound" | "already_owned") {
+            match crate::auth::bootstrap::auto_mint_root_if_needed(&self.rooms.engine, &target.person, true).await {
+                Ok(_) => {
+                    let wa_id = crate::auth::bootstrap::root_wa_id_for_identity(&target.person);
+                    if let Some(o) = self.lock().outgoing.as_mut() {
+                        o.session_for = Some((wa_id, Instant::now()));
+                    }
+                    Some("waiting")
+                }
+                Err(e) => {
+                    tracing::warn!(person = %target.person, error = %e, "add-device: the owner's account could not be written here");
+                    Some("unavailable")
+                }
+            }
+        } else {
+            None
+        };
         tracing::info!(person = %target.person, device = %device, seated_here = here, seated_at_owner,
-            node_owner = %node_owner.state, "add-device: this device's join finished");
+            node_owner = %node_owner.state, session = ?session, "add-device: this device's join finished");
         self.update(|p| {
+            p.session = session.map(str::to_owned);
             p.state = if here { "seated" } else { "failed" }.into();
             p.seated_at_owner = Some(seated_at_owner);
             p.node_owner = Some(node_owner.state.clone());
@@ -1416,6 +1497,31 @@ async fn status(State(st): State<AddDeviceRoutes>) -> Response {
     Json(add.progress()).into_response()
 }
 
+#[derive(Deserialize)]
+struct SessionBody {
+    pickup: String,
+}
+
+/// `POST /v1/setup/add-device/session {pickup}` — the app that asked to join
+/// collects the owner's session on this device, once the join made this node
+/// the person's (`session: "waiting"` in the status). Loopback only; `pickup`
+/// is the `session_pickup` the join's own answer carried. Answers what
+/// `POST /v1/auth/login` answers. After the window, the owner signs in with
+/// their key (`/v1/auth/owner/login`).
+async fn session(State(st): State<AddDeviceRoutes>, body: axum::body::Bytes) -> Response {
+    let Some(add) = st.add.as_ref() else {
+        return no_mesh();
+    };
+    let req: SessionBody = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return by_id(StatusCode::BAD_REQUEST, "add_device.malformed_body", e),
+    };
+    match add.collect_session(&req.pickup) {
+        Ok(wa_id) => Json(crate::auth::session::SessionGrant::issue(&wa_id, &crate::auth::roles::UserRole::SystemAdmin)).into_response(),
+        Err((code, id)) => by_id(code, id, ""),
+    }
+}
+
 /// `DELETE /v1/setup/add-device` — cancel this device's join.
 async fn cancel(State(st): State<AddDeviceRoutes>) -> Response {
     let Some(add) = st.add.as_ref() else {
@@ -1441,6 +1547,7 @@ pub fn router(engine: Arc<Engine>, user_seed_dir: std::path::PathBuf, rooms: Roo
             "/v1/setup/add-device",
             axum::routing::post(join).get(status).delete(cancel),
         )
+        .route("/v1/setup/add-device/session", axum::routing::post(session))
         .layer(axum::middleware::from_fn(crate::auth::loopback::require_loopback))
         .with_state(state.clone());
     let owner = Router::new()

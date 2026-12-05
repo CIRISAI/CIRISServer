@@ -463,7 +463,7 @@ pub fn test_support_root_wa_id(identity_key_id: &str) -> String {
     root_wa_id_for_identity(identity_key_id)
 }
 
-fn root_wa_id_for_identity(identity_key_id: &str) -> String {
+pub(crate) fn root_wa_id_for_identity(identity_key_id: &str) -> String {
     format!("wa-root-{identity_key_id}")
 }
 

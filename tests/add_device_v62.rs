@@ -208,6 +208,22 @@ async fn a_confirm_also_makes_the_new_devices_node_the_persons() {
     assert_eq!(end["node_owner"], "bound", "{end}");
     let owner = ciris_server::auth::ownership::node_owner(&p.b.engine, &p.b.node_key).await.unwrap();
     assert_eq!(owner.as_deref(), Some(p.a.person.as_str()), "B's node is the person's");
+
+    // The app that asked to join collects the owner's session on B: once,
+    // with what the join's own answer carried.
+    let pickup = started["session_pickup"].as_str().expect("the join's answer carries the pickup").to_owned();
+    assert!(end.get("session_pickup").is_none(), "the pickup is never shown again: {end}");
+    assert_eq!(end["session"], "waiting", "{end}");
+    let (st, no) = call(&p.rb, "POST", "/v1/setup/add-device/session", None, Some(json!({ "pickup": "not-it" }))).await;
+    assert_eq!((st.as_u16(), no["reason_id"].as_str()), (401, Some("add_device.session_pickup_invalid")), "{no}");
+    let (st, grant) = call(&p.rb, "POST", "/v1/setup/add-device/session", None, Some(json!({ "pickup": pickup }))).await;
+    assert_eq!(st, 200, "collect: {grant}");
+    let token = grant["access_token"].as_str().expect("a session").to_owned();
+    let (st, list) = call(&p.rb, "GET", "/v1/self/add-device", Some(&token), None).await;
+    assert_eq!(st, 200, "the collected session is the owner's on B: {list}");
+    let (st, again) = call(&p.rb, "POST", "/v1/setup/add-device/session", None, Some(json!({ "pickup": pickup }))).await;
+    assert_eq!((st.as_u16(), again["reason_id"].as_str()), (404, Some("add_device.session_collected")), "{again}");
+    assert_eq!(b_status(&p).await["session"], "collected");
     stop(p).await;
 }
 

@@ -78,7 +78,7 @@ async fn put_accord_row(State(st): State<HaltStatusState>, Json(body): Json<Valu
     else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "accord.bad_request", "detail": "statement_hex: the signed accord row, hex"})),
+            Json(json!({"error": "accord.bad_request", "reason_id": "accord.bad_request", "detail": "statement_hex: the signed accord row, hex"})),
         )
             .into_response();
     };
@@ -112,6 +112,7 @@ async fn put_accord_row(State(st): State<HaltStatusState>, Json(body): Json<Valu
                 if waiting { StatusCode::CONFLICT } else { StatusCode::UNPROCESSABLE_ENTITY },
                 Json(json!({
                     "error": if waiting { "accord.waiting" } else { "accord.row_refused" },
+                    "reason_id": if waiting { "accord.waiting" } else { "accord.row_refused" },
                     "detail": detail,
                 })),
             )
@@ -201,7 +202,8 @@ async fn halt_status(State(st): State<HaltStatusState>) -> Response {
                             "received_at": rec.received_at().to_rfc3339(),
                             "fuse_secs": rec.fuse_secs(),
                             "lapses_at": lapses_at,
-                            "confirmed": rec.confirmed,
+                            "confirmed": rec.confirmed.is_some(),
+                            "confirmation": rec.confirmed,
                             "valid_signers": rec.valid_signers,
                         }),
                         record,

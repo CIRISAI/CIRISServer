@@ -1037,7 +1037,7 @@ async fn one_holder_constitutional_latches_and_the_node_keeps_serving() {
         status["halt"]["lapses_at"].is_string(),
         "an unconfirmed halt names its lapse: {status}"
     );
-    assert!(status["halt"]["confirmed"].is_null(), "{status}");
+    assert_eq!(status["halt"]["confirmed"], false, "{status}");
 
     // Idempotent: the same row again changes nothing and still reads halted.
     let again = client
@@ -2358,7 +2358,7 @@ async fn a_majority_lifecycle_confirmed_within_the_fuse_keeps_the_halt_and_after
         "confirmed: it no longer lapses: {after}"
     );
     assert_eq!(
-        after["halt"]["confirmed"]["invocation_id"], "confirm-001",
+        after["halt"]["confirmation"]["invocation_id"], "confirm-001",
         "{after}"
     );
 
