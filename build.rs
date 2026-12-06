@@ -70,6 +70,12 @@ fn node_routes() {
     let mut routes = std::collections::BTreeSet::new();
     for f in files {
         let Ok(src) = std::fs::read_to_string(&f) else { continue };
+        // A Windows checkout has CRLF line ends: without this the test-module
+        // marker below never matches there, the tests' routes are scraped too,
+        // and the brain fold is refused on Windows only (`/v1/agent/echo`,
+        // `/v1/agent/ping` from `proxy.rs`'s test; CIRISAgent five-platform
+        // run, 0.6.0 prerelease).
+        let src = src.replace("\r\n", "\n");
         let src = match src.find("#[cfg(test)]\nmod tests") {
             Some(i) => &src[..i],
             None => &src[..],
