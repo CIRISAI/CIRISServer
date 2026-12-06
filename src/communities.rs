@@ -1596,7 +1596,7 @@ async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Pa
                 return crate::auth::refusal::refuse_detail(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "files.custody_read_failed",
-                    "This node couldn't read who keeps copies of this file. Try again.",
+                    "This node couldn't read who keeps copies of this file.",
                     e,
                 )
             }
