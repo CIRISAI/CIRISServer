@@ -639,6 +639,85 @@ def _seated(ctx: Ctx, tag: str, room: str, nodes: List[Node], wait: float) -> No
             raise
 
 
+def stage_share(ctx: Ctx) -> None:
+    """A SCREEN SHARE'S EVENTS reach the other member: in a live call A
+    starts a share; B's call socket carries `stream_added` (kind share) and
+    `share_started`; A stops; B's socket carries `stream_ended` and
+    `share_stopped`; stopping again is done, not a conflict."""
+    a, b = _people(ctx, 2)
+    room = ctx.values.get("room")
+    wait = min(ctx.args.arrive_wait, 60)
+    if not room:
+        raise MeshError("the share stage follows a chat stage (it needs the room)")
+    st, joined = a.api("POST", f"/v1/chat/{room}/call", {"alert": "ring", "video": True})
+    try:
+        wait_for(f"{b.name} to hear the ring", lambda: _ringing(b, room), wait, every=1)
+    except MeshError:
+        ctx.step.fail("share:ring_NOT", "B never heard A's ring", [a, b], r"ring|call")
+    st2, bj = b.api("POST", f"/v1/chat/{room}/call", {"video": True})
+    same = st == 200 and st2 == 200 and (bj or {}).get("call_id") == (joined or {}).get("call_id")
+    ctx.step("share:call", proves="A and B are in one call", a=st, b=st2, same_call=same)
+    if not same:
+        ctx.step.fail("share:call_NOT", "the two must be in one call", [a, b], r"call|join")
+        raise MeshError("no call to share in")
+    wsb = WebSocket(b.url, f"/v1/chat/{room}/call/frames", b.token)
+    wsa = WebSocket(a.url, f"/v1/chat/{room}/call/frames", a.token)
+    try:
+        wait_for("A to see two attendees", lambda: (lambda s: s if len((((s or {}).get("joined") or {})
+                 .get("attendees")) or []) >= 2 else None)(a.api("GET", f"/v1/chat/{room}/call")[1]), wait, every=1)
+        st, sh = a.api("POST", f"/v1/chat/{room}/call/share", {})
+        sid = (sh or {}).get("stream_id") if isinstance(sh, dict) else None
+        ctx.step("share:start", proves="A's node publishes a share stream", status=st, stream_id=sid)
+        if st != 200 or not sid:
+            ctx.step.fail("share:start_NOT", "POST …/call/share must answer the share's stream id", [a], r"share|call")
+            raise MeshError(f"no share: {sh}")
+        got: Dict[str, Any] = {}
+
+        def want_start(e: Dict[str, Any]) -> bool:
+            if e.get("stream_id") == sid and e.get("type") in ("stream_added", "share_started"):
+                got[e["type"]] = e
+            return "stream_added" in got and "share_started" in got
+
+        _, seen = _events(wsb, want_start, wait)
+        ok = ("stream_added" in got and got["stream_added"].get("kind") == "share" and "share_started" in got)
+        ctx.step("share:seen_started", proves="B's call socket carries stream_added (kind share) and "
+                 "share_started for A's share, by its full stream id", stream_added=got.get("stream_added"),
+                 share_started=got.get("share_started"), seen=seen[-12:])
+        if not ok:
+            ctx.step.fail("share:seen_started_NOT", "the viewer's socket never carried the share's start events",
+                          [a, b], r"share|track|stream|call")
+        st, stop = a.api("DELETE", f"/v1/chat/{room}/call/share")
+        ctx.step("share:stop", proves="A stops the share", status=st, answer=stop)
+        got2: Dict[str, Any] = {}
+
+        def want_stop(e: Dict[str, Any]) -> bool:
+            if e.get("stream_id") == sid and e.get("type") in ("stream_ended", "share_stopped"):
+                got2[e["type"]] = e
+            return "stream_ended" in got2 and "share_stopped" in got2
+
+        _, seen = _events(wsb, want_stop, wait)
+        if "stream_ended" in got2 and "share_stopped" in got2:
+            ctx.step("share:seen_stopped", proves="B's call socket carries stream_ended and share_stopped",
+                     stream_ended=got2.get("stream_ended"), seen=seen[-12:])
+        else:
+            ctx.step.fail("share:seen_stopped_NOT", "the viewer's socket never carried the share's end events",
+                          [a, b], r"share|track|stream|call", got=list(got2), seen=seen[-12:])
+        st, again = a.api("DELETE", f"/v1/chat/{room}/call/share")
+        ok = st == 200 and isinstance(again, dict) and again.get("already_stopped") is True
+        ctx.step("share:stop_again", proves="stopping a share that already ended is done, not a conflict",
+                 status=st, answer=again)
+        if not ok:
+            ctx.step.fail("share:stop_again_NOT", "a second stop must answer 200 already_stopped", [a], r"share")
+    finally:
+        for w in (wsa, wsb):
+            try:
+                w.close()
+            except Exception:  # noqa: BLE001
+                pass
+        for n in (b, a):
+            n.api("DELETE", f"/v1/chat/{room}/call")
+
+
 def stage_codes_restart(ctx: Ctx) -> None:
     """A RESTARTED node is reachable again with nobody inviting anybody: B
     stops and starts; B's node re-dials its contacts' codes at boot; the two
@@ -749,7 +828,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "boot": stage_boot, "claim": stage_claim, "contact": stage_contact, "chat": stage_chat,
     "room_file": stage_room_file, "call": stage_call, "traces": stage_traces,
     "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3,
-    "codes_restart": stage_codes_restart,
+    "codes_restart": stage_codes_restart, "share": stage_share,
 }
 
 # scenario → (default topology, stages)
@@ -765,6 +844,7 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     # Codes are the only link (no canonical, no bootstrap anywhere).
     "codes": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "codes_restart"]),
     "codes3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3"]),
+    "share": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "share"]),
 }
 
 PLANS: Dict[str, str] = {
@@ -780,6 +860,7 @@ PLANS: Dict[str, str] = {
              "node must come to hold a link to the other's node by dialling the code's address",
     "codes_chat": "A opens a chat with B's person with NO introduction; B accepts from the inbox; both read a "
                   "pair chat; a message each way",
+    "share": "in a live call A shares a screen: B's call socket carries the share's start and end events",
     "codes_restart": "B's node stops and starts; with no invitation the two nodes link again (boot re-dial) and "
                      "a message crosses each way",
     "codes_room3": "a private room of three linked by codes alone: found, invite, accept, voice, and every "
