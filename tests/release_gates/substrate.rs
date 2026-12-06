@@ -14,7 +14,7 @@ use crate::ladder::{
 /// three deliberately, in one commit.
 pub const TARGET_VERIFY: &str = "v23.15.0";
 pub const TARGET_PERSIST: &str = "v62.1.0";
-pub const TARGET_EDGE: &str = "v47.0.1";
+pub const TARGET_EDGE: &str = "v47.0.2";
 
 /// Every substrate repo we pin by git tag, and the crate names that come out of
 /// it. All crates from one repo MUST carry ONE tag.
