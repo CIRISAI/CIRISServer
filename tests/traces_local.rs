@@ -1093,7 +1093,6 @@ fn rand_tag() -> u64 {
 /// every component's data byte-identical. A persist pin that vendors an
 /// older schema refuses them (`schema_trace_format_violation`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "persist v62.1.0 re-pinned trace format 4.0.0 (ACTION_RESULT requires the three manifest digests and profile_in_force_status); fixtures are replaced from agent d2b65ab8's first pass on this wheel"]
 async fn the_agents_4_0_0_traces_seal_and_keep_on_the_locked_schema() {
     let (engine, agent, home) = agent_engine("t400", 0x4a).await;
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/trace_4_0_0");
@@ -1150,5 +1149,21 @@ async fn the_agents_4_0_0_traces_seal_and_keep_on_the_locked_schema() {
         }
     }
     assert_eq!(seen.len(), nine.len(), "the six traces together carry all nine: {seen:?}");
+    // The five rows persist v62.1.0's re-pinned 4.0.0 adds to ACTION_RESULT
+    // (RATCHET crc-v1e §10): the three manifest digests and the status on
+    // every one, the profile digest once the base link is approved.
+    let mut with_profile = 0;
+    for f in &files {
+        let trace: Value = serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap();
+        for c in trace["components"].as_array().unwrap().iter().filter(|c| c["event_type"] == "ACTION_RESULT") {
+            for m in ["accord_manifest_sha256", "template_manifest_sha256", "reasoning_manifest_sha256", "profile_in_force_status"] {
+                assert!(c["data"].get(m).is_some(), "{}: ACTION_RESULT carries {m}", f.display());
+            }
+            if c["data"].get("profile_in_force_sha256").is_some() {
+                with_profile += 1;
+            }
+        }
+    }
+    assert!(with_profile > 0, "at least one trace names the profile in force");
     let _ = std::fs::remove_dir_all(&home);
 }
