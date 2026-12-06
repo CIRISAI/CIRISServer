@@ -1934,18 +1934,14 @@ pub async fn announced_nodes_of(engine: &Engine, owner: &str) -> Result<Vec<Stri
     nodes.dedup();
     let mut announced = Vec::new();
     for node in nodes {
-        // `widest_owner_binding` reads only `delegates_to` rows: seek those,
-        // never every row about the node (the canonical's own node has
-        // thousands, and this pass runs every minute on a relay).
-        let inbound = crate::attestation_reads::attestations_of_types(
-            dir.as_ref(),
-            &node,
-            false,
-            &[attestation_type::DELEGATES_TO],
-        )
-        .await
-        .map_err(|e| format!("delegates_to to({node}): {e:#}"))?;
-        if widest_owner_binding(&inbound, &owner_keys).is_some_and(|a| is_federation_placed(&a)) {
+        // The binding's scope as persist 62 holds it (`owner_binding_scopes`).
+        // The typed `delegates_to` seek this used before returns no edition-2
+        // rows, so every node read as unannounced: a seat claimed at federation
+        // scope logged NOT_ANNOUNCED at boot and `people/{id}/nodes` was empty.
+        let at_federation = owner_binding_is_announced(engine, &node, owner)
+            .await
+            .map_err(|e| format!("owner binding scopes of {node}: {e:?}"))?;
+        if at_federation {
             announced.push(node);
         }
     }

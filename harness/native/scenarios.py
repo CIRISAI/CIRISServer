@@ -1126,6 +1126,23 @@ def stage_claim_portable(ctx: Ctx) -> None:
     if not announced:
         ctx.step.fail("claim_portable:scope_NOT", "a federation-scope claim left the node unannounced", [new],
                       r"owner|announce", seen=str(owned)[:300])
+    import urllib.parse
+    owner_id = str(got.get("identity_key_id"))
+    st3, listed = new.api("GET", "/v1/federation/people/" + urllib.parse.quote(owner_id, safe="") + "/nodes", token=None)
+    in_list = isinstance(listed, dict) and new.node_code().get("key_id") in (listed.get("nodes") or [])
+    ctx.step("claim_portable:listed", proves="the person's announced nodes (the read a seat's boot check uses) name this node",
+             status=st3, listed=str(listed)[:300], names_this_node=in_list)
+    if not in_list:
+        ctx.step.fail("claim_portable:listed_NOT", "the announced-nodes read does not see a federation-scope claim",
+                      [new], r"announce|owner", seen=str(listed)[:300])
+    new.stop()
+    new.start(health_timeout=ctx.args.ready_wait)
+    st4, listed2 = new.api("GET", "/v1/federation/people/" + urllib.parse.quote(owner_id, safe="") + "/nodes", token=None)
+    ctx.step("claim_portable:listed_after_restart", proves="and still does after a restart", status=st4,
+             listed=str(listed2)[:300])
+    if not (isinstance(listed2, dict) and new.node_code().get("key_id") in (listed2.get("nodes") or [])):
+        ctx.step.fail("claim_portable:listed_after_restart_NOT", "after a restart the node is not among the owner's "
+                      "announced nodes", [new], r"announce|owner|SEATED", seen=str(listed2)[:300])
     me = new.whoami()
     ctx.step("claim_portable:owner", proves="/v1/auth/me names the portable key's person as the owner", person=me[:70],
              matches=bool(me) and me == str(got.get("identity_key_id")))
