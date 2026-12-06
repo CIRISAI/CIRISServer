@@ -943,6 +943,37 @@ impl MeshRuntime {
         Ok(format!("{got:?}"))
     }
 
+    /// **Dial a contact code** (edge `MeshHandle::dial_contact_code`): open a
+    /// link to the node the code names, at the address the code carries. The
+    /// store must already hold the code's contact record (`put_dial_hints`).
+    /// A named wait is called again every half second, up to `wait`.
+    ///
+    /// # Errors
+    /// The mesh is stopped; edge refused the dial (its token); or the wait
+    /// ran out (the wait's name).
+    pub async fn dial_contact_code(&self, code: &str, wait: Duration) -> std::result::Result<(), String> {
+        use ciris_edge::mesh::wire::anchor::DialError;
+        let code = ciris_edge::store_port::ContactCode::new(code.as_bytes());
+        let t0 = std::time::Instant::now();
+        loop {
+            let waited = {
+                let g = self.handle().await;
+                let Some(h) = g.as_ref() else {
+                    return Err("the mesh is stopped".to_owned());
+                };
+                match h.dial_contact_code(&code).await {
+                    Ok(_) => return Ok(()),
+                    Err(DialError::Waiting(t)) => t.to_string(),
+                    Err(e) => return Err(format!("{e:?}")),
+                }
+            };
+            if t0.elapsed() >= wait {
+                return Err(format!("still waiting: {waited}"));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
     /// The route in force for `peer`, read from the store now.
     pub async fn route_of(&self, peer: &str) -> Result<RouteAnswer> {
         self.store

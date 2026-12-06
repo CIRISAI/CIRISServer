@@ -462,7 +462,7 @@ dependencies = [
  "bitflags 2.13.1",
  "cexpr",
  "clang-sys",
- "itertools 0.12.1",
+ "itertools 0.10.5",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -862,8 +862,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-crypto"
-version = "23.9.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.9.0#5deb3b44e82b468ca4fd3d7427447710248b9d59"
+version = "23.15.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.15.0#0302027f1523afdb34329147f253bd58864f1d02"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305",
@@ -891,8 +891,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-edge"
-version = "47.0.0"
-source = "git+https://github.com/CIRISAI/CIRISEdge?tag=v47.0.0#ad0b2103a9dd62837c7b17c29fbcca583e324948"
+version = "47.0.1"
+source = "git+https://github.com/CIRISAI/CIRISEdge?tag=v47.0.1#45aa67252d0eee399eea082d846df641222d4d5d"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -923,13 +923,13 @@ dependencies = [
 
 [[package]]
 name = "ciris-kernel"
-version = "0.6.2"
-source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.6.2#6f7222ddc072fcf73943bb66a641bcf441427ed3"
+version = "0.6.22"
+source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.6.22#69bcd6a5dc140f559352ba2de14629e2f9c7d7dc"
 
 [[package]]
 name = "ciris-keyring"
-version = "23.9.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.9.0#5deb3b44e82b468ca4fd3d7427447710248b9d59"
+version = "23.15.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.15.0#0302027f1523afdb34329147f253bd58864f1d02"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -965,8 +965,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-persist"
-version = "62.0.2"
-source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v62.0.2#54d0c9abb6e6d0b26c36def3a41e148292887933"
+version = "62.1.0"
+source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v62.1.0#ba4820eff5a70fcf944d75d331b13da0e9a3ae89"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "ciris-server"
-version = "0.5.255"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1065,8 +1065,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-verify-core"
-version = "23.9.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.9.0#5deb3b44e82b468ca4fd3d7427447710248b9d59"
+version = "23.15.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.15.0#0302027f1523afdb34329147f253bd58864f1d02"
 dependencies = [
  "android_system_properties",
  "async-trait",
@@ -1111,8 +1111,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-verify-ffi"
-version = "23.9.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.9.0#5deb3b44e82b468ca4fd3d7427447710248b9d59"
+version = "23.15.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.15.0#0302027f1523afdb34329147f253bd58864f1d02"
 dependencies = [
  "aes-gcm",
  "android_logger",

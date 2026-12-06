@@ -642,6 +642,34 @@ impl Voices {
             .map_err(|e| anyhow!("{e}"))
     }
 
+    /// The contact code a node was added by: kept so the node can be dialled
+    /// again (a code's address is the only link to a node no mesh lists).
+    async fn put_contact_code(&self, node: &str, code: &str) -> Result<()> {
+        self.kv
+            .put(format!("contactcode/{node}").as_bytes(), code.as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn contact_code(&self, node: &str) -> Result<Option<String>> {
+        Ok(self
+            .kv
+            .get(format!("contactcode/{node}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .and_then(|v| String::from_utf8(v).ok()))
+    }
+
+    /// Every node a contact code is kept for.
+    async fn contact_code_nodes(&self) -> Result<Vec<String>> {
+        let rows = self.kv.list(b"contactcode/").await.map_err(|e| anyhow!("{e}"))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(k, _)| String::from_utf8(k).ok())
+            .filter_map(|k| k.strip_prefix("contactcode/").map(str::to_owned))
+            .collect())
+    }
+
     /// Whether this person's device rows were already addressed to `contact`.
     async fn addressed_to(&self, person: &str, contact: &str) -> Result<bool> {
         Ok(self
@@ -847,6 +875,58 @@ impl RoomsHost {
         let st = first_statement(&self.engine, &id).await.ok().flatten()?;
         let row = rows::decode_statement(&st).ok()?;
         row.payload.get_text("expires_at").and_then(Value::as_u64)
+    }
+
+    /// Keep the code each of `nodes` was added by.
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn remember_contact_code(&self, nodes: &[String], code: &str) -> Result<(), Refusal> {
+        let voices = self.voices().await?;
+        for n in nodes {
+            voices.put_contact_code(n, code).await.map_err(store)?;
+        }
+        Ok(())
+    }
+
+    /// **Dial the code `node` was added by**, when one is kept and no route
+    /// to the node is in force. `None`: a route is in force, or no code is
+    /// kept, or there is no mesh. `Some(Ok)`: a link was opened.
+    pub async fn dial_contact(&self, node: &str, wait: std::time::Duration) -> Option<Result<(), String>> {
+        let mesh = self.mesh()?;
+        if matches!(mesh.route_of(node).await, Ok(ciris_edge::store_port::RouteAnswer::Usable { .. })) && mesh.knows_peer(node) {
+            return None;
+        }
+        let code = self.voices().await.ok()?.contact_code(node).await.ok().flatten()?;
+        let out = mesh.dial_contact_code(&code, wait).await;
+        self.note(match &out {
+            Ok(()) => format!("contact {node}: dialled by its code, a link is open"),
+            Err(e) => format!("contact {node}: the dial by its code did not open a link: {e}"),
+        });
+        Some(out)
+    }
+
+    /// **Dial every contact this node holds no link to**, by the code each
+    /// was added by. A node dials nobody on its own after a restart, and an
+    /// incoming message makes no one dial, so without this a restarted
+    /// device is unreachable until someone invites it again. Run at boot and
+    /// on a slow tick (the room mail loop). Answers how many were dialled
+    /// and how many of those opened a link.
+    pub async fn redial_contacts(&self, wait: std::time::Duration) -> (usize, usize) {
+        let Ok(voices) = self.voices().await else {
+            return (0, 0);
+        };
+        let nodes = voices.contact_code_nodes().await.unwrap_or_default();
+        let (mut tried, mut opened) = (0, 0);
+        for node in nodes {
+            if let Some(out) = self.dial_contact(&node, wait).await {
+                tried += 1;
+                if out.is_ok() {
+                    opened += 1;
+                }
+            }
+        }
+        (tried, opened)
     }
 
     /// The person behind `room_key` in `room`, when this node has opened
@@ -2087,43 +2167,16 @@ impl RoomsHost {
             return Ok(false);
         }
         self.ensure_device_occurrence(person).await?;
-        // The addressed owner binding of this node, with the node's voice.
-        let node_engine = crate::node_key::node_engine(&self.engine)
-            .map_err(|e| write_failed("addressed owner_binding (node engine)", e))?;
-        let node = node_engine
-            .composite_signer("addressed owner binding")
-            .map_err(|e| write_failed("addressed owner_binding (node signer)", e))?;
-        let nkey = ciris_persist::federation::edition2::produce::composite_public_key(node)
-            .await
-            .map_err(|e| write_failed("addressed owner_binding (node key)", e))?;
-        let nkid = thumbprint(&nkey);
-        let node_pen = Pen {
-            kid: nkid,
-            iss: identity_ref(&nkid),
-        };
-        let scopes: Vec<String> = crate::auth::ownership::OWNER_BINDING_INFRA_SCOPES
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        let d = pr::owner_binding_for(
-            &person.pen,
-            &node_pen.iss,
-            &scopes,
-            &ciris_persist::ask::produce::BindingScope::SelfScope,
-            Some(contact),
-            now_ms(),
-        )
-        .map_err(|e| write_failed("addressed owner_binding", e))?;
-        let (_, owner_st) = self.sign_put(person, &d, "owner_binding (addressed to a contact)").await?;
-        let nd = pr::further_voice(&owner_st, &node_pen)
-            .map_err(|e| write_failed("addressed owner_binding node voice", e))?;
-        let sig = node
-            .sign_composite(&nd.sig_structure)
-            .await
-            .map_err(|e| write_failed("addressed owner_binding node voice", e))?;
-        // The node's voice right after the owner's (persist 62.0.5: between
-        // the two, the owner's other addressed rows are refused here).
-        self.put(&nd.assemble(sig), "owner_binding node voice (addressed)").await?;
+        // NO addressed owner binding is written (persist v62.1.0): an owner
+        // binding of this node that names a contact joins the rows persist
+        // reads for "who owns this node" (`live_owner_of`), that reading then
+        // answers nobody, and the node's own door refuses every addressed
+        // row sent to it (`federation_addressed_not_recipient`): after a
+        // MUTUAL add neither node could take the other's device occurrence,
+        // and each read itself as unowned (Client 12-05; harness `codes`).
+        // The door asks for no binding beside an addressed occurrence, so the
+        // occurrence alone is written. CC part 5 pairs the two; the binding
+        // returns when persist's owner reading leaves addressed copies out.
         // The addressed device occurrence.
         let dw = Writer::of(voices.device(person.iss()).await.map_err(store)?)
             .await
@@ -2349,9 +2402,30 @@ impl RoomsHost {
         nodes.dedup();
         let mut said = Vec::new();
         for node in nodes {
-            match mesh.fetch_person(&node, person).await {
-                Ok(a) => said.push(format!("{node}: {a}")),
-                Err(e) => said.push(format!("{node}: {e:#}")),
+            // A contact's code may be the only link to its node (no mesh in
+            // common): with no route in force, dial the code first, then ask
+            // until the new link answers.
+            let dialled = self.dial_contact(&node, std::time::Duration::from_secs(20)).await;
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(if dialled.is_some() { 15 } else { 0 });
+            loop {
+                match mesh.fetch_person(&node, person).await {
+                    Ok(a) => {
+                        said.push(format!("{node}: {a}"));
+                        break;
+                    }
+                    Err(_) if std::time::Instant::now() < until => {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                    Err(e) => {
+                        let dial = match &dialled {
+                            Some(Err(d)) => format!(" (dial by code: {d})"),
+                            Some(Ok(())) => " (dialled by code)".to_owned(),
+                            None => String::new(),
+                        };
+                        said.push(format!("{node}: {e:#}{dial}"));
+                        break;
+                    }
+                }
             }
         }
         (!said.is_empty()).then(|| said.join("; "))

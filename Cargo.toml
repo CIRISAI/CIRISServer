@@ -1,6 +1,6 @@
 [package]
 name = "ciris-server"
-version = "0.5.255" # 0.5.255 (OPENED): the call says who it is waiting on: `reach` on the join answer and call state (per member node: in_call, last heard, reachable_now null until edge 45.3) and a `connecting` event on open and again after 20 s with no ready; the join answer speaks tokens (call_id hex, service_tier load_tier:N, state live|degraded|ended); the desktop UI run from its private copy finds FFmpeg again (the manifest Class-Path comes with the jar, so calls have video); client floor 0.5.243. edge v45.3.1 (paced egress with the R35 budget controller, peer_reach, KeyframeWanted; leviculum v0.34.0+ciris.5) / persist v61.4.4 / verify v22.2.4; KNOWN LIMIT (edge 45.3.1, Eric 2026-11-28 "ship on 45.3.1, calls of 4"): while one caller's uplink is capped, listeners hear the part of that caller the link carries, on time (under 800 ms; 45.2.1 delivered more but seconds late): about 46% at 300 kbit/s and 17% at 250 kbit/s in the av_mesh matrix at four people; after the cap lifts delivery recovers to 99.4-100%; six people at 250 kbit/s does not recover (84%), so calls stay at four
+version = "0.6.0" # 0.6.0 (OPENED): persist 62 / edge 47 / Kernel 0.6; see CHANGELOG. Was: 0.5.255 (OPENED): the call says who it is waiting on: `reach` on the join answer and call state (per member node: in_call, last heard, reachable_now null until edge 45.3) and a `connecting` event on open and again after 20 s with no ready; the join answer speaks tokens (call_id hex, service_tier load_tier:N, state live|degraded|ended); the desktop UI run from its private copy finds FFmpeg again (the manifest Class-Path comes with the jar, so calls have video); client floor 0.5.243. edge v45.3.1 (paced egress with the R35 budget controller, peer_reach, KeyframeWanted; leviculum v0.34.0+ciris.5) / persist v61.4.4 / verify v22.2.4; KNOWN LIMIT (edge 45.3.1, Eric 2026-11-28 "ship on 45.3.1, calls of 4"): while one caller's uplink is capped, listeners hear the part of that caller the link carries, on time (under 800 ms; 45.2.1 delivered more but seconds late): about 46% at 300 kbit/s and 17% at 250 kbit/s in the av_mesh matrix at four people; after the cap lifts delivery recovers to 99.4-100%; six people at 250 kbit/s does not recover (84%), so calls stay at four
 # 0.5.252 (TAGGED 2026-11-20, 906ed2c7): edge v45.1.7 / persist v61.4.2 / verify v22.2.0 — a shipped template is pre-approved: an identity amendment may name a shipped template's DERIVED base as `prev="template:<template checksum>"` (stored verbatim in `refs.prev`), so the agent anchors its profile at first boot with no WA base-link deferral (Eric 2026-11-20, CIRISAgent 2.23.2)
 # 0.5.251 (TAGGED 2026-11-20, 2fd2267c): edge v45.1.7 / persist v61.4.2 / verify v22.2.0 — an identity amendment names the link it follows: `emit_identity_amendment(..., prev=None)` writes the identity profile chain position into the signed row (`refs.prev`, rc21 §3; absent on the base link), so an agent can anchor its profile and land corrections on persist v61 (CIRISAgent 2.23.1, Market 4)
 # 0.5.250 (TAGGED 2026-11-20, 0d9fbc8a): edge v45.1.7 / persist v61.4.2 / verify v22.2.0 — VIDEO CALLS ON AN AGENT INSTALL: calls work on a split home (edge acts as the node with the node key; every agent install failed `call.plumbing`), the capsule routes every directory call it stubbed (persist 61.4.2), the first bootstrap peer facilitates direct links on the fold (edge 45.1.7); share a screen, an app or a window in a call (CSD-134); image renditions for chat and drive (display / thumb / thumbhash; GIF, WebP and APNG animate with loop, once or still; a shared photo loses its location); per-call leg metrics over GET /v1/telemetry/otlp/metrics; a star room's key wraps reach every member (CIRISEdge#1014); an identity amendment is the exact text the Wise Authority approved (`amendment_digest`, `amendment_digest_mismatch`); the desktop app can stop the node before a reset (POST /v1/system/local-shutdown, loopback only)
@@ -130,8 +130,8 @@ h3o = "0.7"
 # `cirislens_wa_cert` + `cirislens_service_token_revocation` expose the auth
 # substrate the fabric absorbs (CIRISServer#9, src/auth): the agent's `wa_cert`
 # table (users/WA/OAuth/api-keys) + the `revoked_service_tokens` table.
-ciris-persist     = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v62.0.2", features = ["sqlite", "scrub", "cirisgraph", "cirislens_wa_cert", "cirislens_service_token_revocation", "cirisaudit", "cirislens_tasks", "cirislens_thoughts", "cirislens_tickets", "cirislens_correlations", "cirislens_deferral_reports", "cirislens_maintenance_locks", "cirislens_creation_ceremonies", "cirislens_legacy_migration", "cirisincident", "telemetry", "secrets"] }
-ciris-edge        = { git = "https://github.com/CIRISAI/CIRISEdge", tag = "v47.0.0", features = ["transport-reticulum"] }
+ciris-persist     = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v62.1.0", features = ["sqlite", "scrub", "cirisgraph", "cirislens_wa_cert", "cirislens_service_token_revocation", "cirisaudit", "cirislens_tasks", "cirislens_thoughts", "cirislens_tickets", "cirislens_correlations", "cirislens_deferral_reports", "cirislens_maintenance_locks", "cirislens_creation_ceremonies", "cirislens_legacy_migration", "cirisincident", "telemetry", "secrets"] }
+ciris-edge        = { git = "https://github.com/CIRISAI/CIRISEdge", tag = "v47.0.1", features = ["transport-reticulum"] }
 # Founder-quorum verification + key-id fingerprint at the composition root
 # (threshold:: module path — NOT re-exported at the crate root).
 # LOCKSTEP: persist v9.4.0 transitively pins verify-core v6.6.x — the whole
@@ -163,21 +163,21 @@ ciris-edge        = { git = "https://github.com/CIRISAI/CIRISEdge", tag = "v47.0
 #
 # What that ceiling costs us is recorded where it bites, not here:
 # src/hardware_attestation.rs (CIRISServer#339 / CIRISVerify#199).
-ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.9.0" }
+ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.15.0" }
 # The verify FFI (C ABI), folded into `ciris_server._native.so` (CIRISServer#232)
 # so the agent rides the server's verify (no second verify wheel, no skew).
 # Pinned against `--gc-sections` by the `#[used]` link anchor in src/python.rs.
 # Same tag as the rest of the verify family.
-ciris-verify-ffi = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.9.0", optional = true }
+ciris-verify-ffi = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.15.0", optional = true }
 # The hybrid crypto primitives (Ed25519 + ML-DSA-65 software signers) — used by
 # the portable software identity occurrence to build a `HybridSigningIdentity`
 # over two software seeds. Same tag as the rest of the verify family.
-ciris-crypto = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.9.0", features = ["pqc-ml-dsa", "self-enc"] }
+ciris-crypto = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.15.0", features = ["pqc-ml-dsa", "self-enc"] }
 # Hardware-backed transport-identity keystore (verify v5.2.0 #68 / edge #99).
 # Base = software keystore + byte-identical migration of an existing .rid (works
 # everywhere, no libtss2). The real TPM-2.0 / SE / StrongBox backend rides the
 # `tpm` feature; runtime auto-detects hardware and falls back to software.
-ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.9.0", features = ["software", "pqc-ml-dsa"] }
+ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.15.0", features = ["software", "pqc-ml-dsa"] }
 
 tokio   = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
 anyhow  = "1"
@@ -265,16 +265,16 @@ tracing-appender = "0.2"
 # - keyring `tpm` (tss-esapi / TPM 2.0) — the real hardware backend; needs
 #   libtss2 (Linux build dep). Other targets keep the software keystore.
 [target.'cfg(target_os = "linux")'.dependencies]
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v62.0.2", features = ["postgres", "scrub", "cirisgraph", "cirislens_wa_cert", "cirislens_service_token_revocation", "cirisaudit", "cirislens_tasks", "cirislens_thoughts", "cirislens_tickets", "cirislens_correlations", "cirislens_deferral_reports", "cirislens_maintenance_locks", "cirislens_creation_ceremonies", "cirislens_legacy_migration", "cirisincident", "telemetry", "secrets"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v62.1.0", features = ["postgres", "scrub", "cirisgraph", "cirislens_wa_cert", "cirislens_service_token_revocation", "cirisaudit", "cirislens_tasks", "cirislens_thoughts", "cirislens_tickets", "cirislens_correlations", "cirislens_deferral_reports", "cirislens_maintenance_locks", "cirislens_creation_ceremonies", "cirislens_legacy_migration", "cirisincident", "telemetry", "secrets"] }
 # keyring `tpm` (TPM-at-rest, Linux-only via tss-esapi). `pkcs11` is no longer
 # per-target — it rides the global `pkcs11` feature now that cryptoki builds on all
 # targets (CIRISVerify v6.12.0).
-ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.9.0", features = ["tpm-plugin"] }
+ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.15.0", features = ["tpm-plugin"] }
 
 # Android (arm64/arm32/x86_64): the keyring `android` backend (JNI → Android
 # Keystore/StrongBox); sqlite bundles, no postgres/tpm. Mirrors persist/edge.
 [target.'cfg(target_os = "android")'.dependencies]
-ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.9.0", features = ["android"] }
+ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.15.0", features = ["android"] }
 
 # serialport (the RNode LoRa driver dep, src/radio.rs) pulls libudev-sys on Linux,
 # which only resolves where libudev exists: desktop/server Linux (gnu, x86_64 or
@@ -294,7 +294,7 @@ ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.9.0
 # `full_traces` at Detailed and RELABELS the trace `detailed`, loudly. A mobile
 # node therefore never ships content claiming a scrub it did not receive; it
 # simply cannot offer the NER tier.
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v62.0.2", features = ["scrub-ner"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v62.1.0", features = ["scrub-ner"] }
 serialport = "4"
 
 # libsqlite3-sys (pulled by persist's `sqlite` feature) links the SYSTEM libsqlite3
@@ -347,14 +347,14 @@ http-body-util   = "0.1"
 # The PQC primitives the realtime-A/V E2E bench drives directly: hybrid KEX
 # (X25519 + ML-KEM-768) for the per-Link transit key, AES-256-GCM for the
 # two-layer chunk seal. Same pin/features edge composes (tag parity).
-ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.9.0", features = ["hybrid-kex", "aes-gcm", "pqc-ml-dsa", "self-enc"] }
+ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.15.0", features = ["hybrid-kex", "aes-gcm", "pqc-ml-dsa", "self-enc"] }
 # Enable edge's OWN fountain codec (`codec-fountain`, L1-A) for the survival-floor
 # proof — dev/test ONLY (feature unification applies to test/bench builds; the
 # shipped wheel stays codec-free, since a relay forwards sealed symbols opaquely
 # and never encodes/decodes). This lets tests/chaos_mesh.rs exercise the SUBSTRATE
 # codec (`fountain_encode`/`fountain_decode`) directly — a real MEASURED proof,
 # not a reference stand-in.
-ciris-edge    = { git = "https://github.com/CIRISAI/CIRISEdge", tag = "v47.0.0" }
+ciris-edge    = { git = "https://github.com/CIRISAI/CIRISEdge", tag = "v47.0.1" }
 # Enable persist's TEST-ONLY genesis-seam (`test-genesis-seam`, CIRISPersist#387) for the
 # accord ceremony tests (tests/accord.rs): `Engine::with_signer_pre_genesis` yields a clean
 # engine with the HUMANITY_ACCORD genesis seed SKIPPED, so those tests can stand up their OWN
@@ -366,7 +366,7 @@ ciris-edge    = { git = "https://github.com/CIRISAI/CIRISEdge", tag = "v47.0.0" 
 # without one. Pre-genesis is now a supported boot mode, not a test seam, and an Engine built
 # that way reports `GenesisPosture::PreGenesis` while every ROOT_REQUIRING_GATES gate refuses
 # with `NoConstitutionalRootYet`. A node that trusts nothing is not a node that checks nothing.
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v62.0.2" }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v62.1.0" }
 
 # The QA runner exercises the family/accord ceremony surfaces against a
 # CONTROLLABLE roster — holders it can sign as. persist v31.0.0 made roster growth
@@ -565,7 +565,3 @@ opt-level = 3
 
 [profile.test]
 debug = "line-tables-only"
-
-
-
-

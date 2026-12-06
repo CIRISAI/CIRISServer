@@ -887,6 +887,26 @@ async fn add_contact_for_owner(
             );
         }
     }
+    // The code is the link (a node no mesh lists is reached only at the
+    // address its code carries): keep it, and dial it now in the background
+    // so the two nodes are linked before the first invitation needs them.
+    let named: Vec<String> = records.iter().map(|h| h.node.clone()).collect();
+    if let Err(e) = st.rooms.remember_contact_code(&named, &key_id).await {
+        tracing::warn!(error = %e, "contacts: the contact's code is not kept; it cannot be dialled again");
+    }
+    {
+        let rooms = st.rooms.clone();
+        tokio::spawn(async move {
+            for node in named {
+                if let Some(out) = rooms.dial_contact(&node, std::time::Duration::from_secs(60)).await {
+                    match out {
+                        Ok(()) => tracing::info!(node = %node, "contacts: linked to the contact's node by its code"),
+                        Err(e) => tracing::warn!(node = %node, error = %e, "contacts: the contact's node was not reached by its code (it is dialled again when needed)"),
+                    }
+                }
+            }
+        });
+    }
     let first = &records[0];
     // #921: address this person's owner binding and device occurrence to the
     // contact (a person, never a bare node), so the contact's node can fetch

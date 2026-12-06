@@ -55,6 +55,19 @@ BUILTIN: Dict[str, Decl] = {
         {"id": "alice"},
         {"id": "bob", "dial": ["alice"]},
     ]},
+    # CODES ONLY: no canonical, nobody dials anybody. The only link between
+    # the people's nodes is the contact code each gives the other (the
+    # address the code carries). Eric 12-05: peer to peer must work by code
+    # exchange alone while the canonical has not rolled.
+    "pair-codes-only": {"nodes": [
+        {"id": "alice"},
+        {"id": "bob"},
+    ]},
+    "trio-codes-only": {"nodes": [
+        {"id": "alice"},
+        {"id": "bob"},
+        {"id": "carol"},
+    ]},
     # Agent 3.0's fold: Alice is a binary node, Bob boots as the agent does.
     "fold-pair": {"nodes": [
         {"id": "canonical", "canonical": True, "claim": True},

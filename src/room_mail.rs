@@ -85,6 +85,11 @@ impl PenSource {
     }
 }
 
+/// How often a node re-dials the contacts it holds no link to.
+pub const CONTACT_REDIAL_EVERY: Duration = Duration::from_secs(60);
+/// How long one re-dial may wait on edge's named waits.
+pub const CONTACT_REDIAL_WAIT: Duration = Duration::from_secs(15);
+
 /// The next wait after a pass.
 #[must_use]
 pub fn next_delay(prev: Duration, pass: Option<crate::rooms::MailPass>) -> Duration {
@@ -106,9 +111,27 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
     let mut pen: Option<(Writer, tokio::time::Instant)> = None;
     let mut last_pen_refusal: Option<String> = None;
     let mut pen_opened_once: Option<()> = None;
+    // Contacts are re-dialled by their codes at boot and then on a slow
+    // tick, apart from the mail (it needs no pen and must not hold the mail
+    // up while a dial waits).
+    let mut redialled: Option<tokio::time::Instant> = None;
+    let redialling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
         if *stop.borrow() {
             break;
+        }
+        if redialled.is_none_or(|at| at.elapsed() >= CONTACT_REDIAL_EVERY)
+            && !redialling.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            redialled = Some(tokio::time::Instant::now());
+            let (h, flag) = (host.clone(), std::sync::Arc::clone(&redialling));
+            tokio::spawn(async move {
+                let (tried, opened) = h.redial_contacts(CONTACT_REDIAL_WAIT).await;
+                if tried > 0 {
+                    tracing::info!(tried, opened, "contacts: re-dialled by their codes (no link was held)");
+                }
+                flag.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
         }
         if pen.as_ref().is_some_and(|(_, at)| at.elapsed() >= PEN_REFRESH) {
             pen = None;

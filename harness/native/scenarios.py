@@ -496,6 +496,236 @@ def media(ctx: Ctx, a: Node, b: Node, room: str, label: str) -> None:
     wb.close()
 
 
+def _people(ctx: Ctx, n: int) -> List[Node]:
+    people = [x for x in ctx.mesh.people if x.token]
+    if len(people) < n:
+        raise MeshError(f"this stage needs {n} claimed people's nodes; the topology has "
+                        f"{[x.name for x in ctx.mesh.people]}")
+    return people[:n]
+
+
+def stage_codes(ctx: Ctx) -> None:
+    """CODES ARE THE ONLY LINK. Each person announces their node (the first-run
+    wizard's step), then every pair exchanges person contact codes. No node
+    bootstraps to any other: a link exists only if the node dials the address
+    in the code it was given."""
+    people = [x for x in ctx.mesh.people if x.token]
+    wait = ctx.args.arrive_wait
+    for n in people:
+        n.node_code()  # learn the node's key id
+        boot = n.dial or "none"
+        ctx.step(f"codes:isolated:{n.name}", proves="this node bootstraps to nobody", bootstrap=boot)
+        if n.dial:
+            ctx.step.fail(f"codes:isolated_NOT:{n.name}", "the codes-only stage needs nodes with no bootstrap",
+                          [n], r"bootstrap")
+        st, body = n.api("POST", "/v1/federation/announce", {})
+        ctx.step(f"codes:announce:{n.name}", proves="the owner announces their node (ownership readable by a "
+                 "contact's node)", status=st, body=str(body)[:160])
+        if st not in (200, 201):
+            ctx.step.fail(f"codes:announce_NOT:{n.name}", "the announce was refused", [n], r"announce|owner")
+    codes: Dict[str, str] = {}
+    for n in people:
+        st, body = n.api("GET", "/v1/self/contact-code")
+        code = (body or {}).get("code") if isinstance(body, dict) else None
+        hints = sum(int(x.get("dial_hints") or 0) for x in (body or {}).get("included_nodes", [])) if isinstance(body, dict) else 0
+        ctx.step(f"codes:own_code:{n.name}", proves="the person's code names their node and carries its address",
+                 status=st, included=len((body or {}).get("included_nodes", [])) if isinstance(body, dict) else 0,
+                 dial_hints=hints, reachable_without_directory=(body or {}).get("reachable_without_directory"))
+        if st != 200 or not code or hints < 1:
+            ctx.step.fail(f"codes:own_code_NOT:{n.name}", "the person's code must include the node with a dial "
+                          "hint, or it links nothing", [n], r"contact|code")
+            raise MeshError(f"{n.name} has no usable contact code: {body}")
+        codes[n.name] = code
+    for a in people:
+        for b in people:
+            if a is b:
+                continue
+            st, body = a.api("POST", "/v1/contacts", {"key_id": codes[b.name]})
+            ok = st in (200, 201) and isinstance(body, dict) and body.get("identity") == b.person
+            ctx.step(f"codes:add:{a.name}+{b.name}", proves="a person is added by their code alone",
+                     status=st, identity=(body or {}).get("identity") if isinstance(body, dict) else None,
+                     device_rows_addressed=(body or {}).get("device_rows_addressed") if isinstance(body, dict) else None,
+                     reason=(body or {}).get("device_rows_not_addressed_reason") if isinstance(body, dict) else None)
+            if not ok or not body.get("device_rows_addressed"):
+                ctx.step.fail(f"codes:add_NOT:{a.name}+{b.name}", "the add must name the person and address this "
+                              "person's device rows to them", [a], r"contact|addressed|code", seen=str(body)[:400])
+    # THE LINK: with no bootstrap anywhere, a peer appears only if the code was dialled.
+    for a in people:
+        for b in people:
+            if a is b:
+                continue
+            t0 = time.monotonic()
+            try:
+                wait_for(f"{a.name} to be linked to {b.name}'s node", lambda a=a, b=b: _linked_to(a, b), wait)
+                ctx.step(f"codes:linked:{a.name}->{b.name}", proves="the code's address was dialled: the two nodes "
+                         "hold a link with no mesh in common", secs=round(time.monotonic() - t0, 1))
+            except MeshError:
+                ctx.step.fail(f"codes:linked_NOT:{a.name}->{b.name}", "no link to the contact's node: the code's "
+                              "dial hint was not dialled, or the dial did not open",
+                              [a, b], r"contact|dial|link|route|code")
+                raise
+
+
+def _linked_to(a: Node, b: Node) -> bool:
+    st, body = a.api("GET", "/v1/federation/peers")
+    return st == 200 and bool(b.node_key_id) and b.node_key_id in json.dumps(body)
+
+
+def stage_codes_chat(ctx: Ctx) -> None:
+    """A pair chat started from the app's own calls, with NO introduction:
+    A opens a chat with B's person; B accepts from the inbox; a message each
+    way; the room is a pair chat on both sides."""
+    a, b = _people(ctx, 2)
+    wait = ctx.args.arrive_wait
+    st, chat = a.api("POST", "/v1/chat", {"key_id": b.person})
+    room = (chat or {}).get("community_id") if isinstance(chat, dict) else None
+    left = bool((chat or {}).get("invitation_id")) if isinstance(chat, dict) else False
+    ctx.step("codes_chat:open", proves="A's invitation leaves with no introduction (the invitee's device rows "
+             "were fetched from the invitee's node over the code's link)", status=st, room=room, invitation_left=left,
+             refused=(chat or {}).get("invitation_refused") if isinstance(chat, dict) else None)
+    if not room or not left:
+        ctx.step.fail("codes_chat:open_NOT", "POST /v1/chat with only a person's key must leave an invitation",
+                      [a, b], r"chat|invit|binding|fetch|route|dial")
+        raise MeshError(f"no invitation: {chat}")
+    ctx.values["room"] = room
+    t0 = time.monotonic()
+    try:
+        wait_for(f"{b.name} to hold the invitation", lambda: _invited(b, room), wait)
+    except MeshError:
+        ctx.step.fail("codes_chat:invited_NOT", "the invitation never reached B's inbox", [a, b], r"invit|deliver|envelope")
+        raise
+    ctx.step("codes_chat:invited", proves="the invitation crossed", secs=round(time.monotonic() - t0, 1))
+    st, body = b.api("POST", f"/v1/self/invites/{room}/accept", {})
+    ctx.step("codes_chat:accept", status=st, body=str(body)[:160])
+    if st not in (200, 201, 202):
+        ctx.step.fail("codes_chat:accept_NOT", "B could not accept", [b], r"invit|accept|room")
+        raise MeshError(f"accept {st}: {body}")
+    _seated(ctx, "codes_chat", room, [a, b], wait)
+    for n, other in ((a, b), (b, a)):
+        st, row = n.api("GET", f"/v1/communities/{room}")
+        row = row if isinstance(row, dict) and row.get("community_id") else (row or {}).get("data", {})
+        ok = row.get("is_pair_room") is True and row.get("chat_with") == other.person
+        ctx.step(f"codes_chat:pair:{n.name}", proves="the room is this person's pair chat with the other",
+                 is_pair_room=row.get("is_pair_room"), chat_with_other=row.get("chat_with") == other.person)
+        if not ok:
+            ctx.step.fail(f"codes_chat:pair_NOT:{n.name}", "both sides must read the room as their pair chat",
+                          [n], r"pair|chat")
+    for src, dst in ((a, b), (b, a)):
+        deliver(ctx, src, dst, room, f"{src.name} to {dst.name} {os.urandom(3).hex()}", wait, label=":codes")
+
+
+def _seated(ctx: Ctx, tag: str, room: str, nodes: List[Node], wait: float) -> None:
+    """Every node lists the room with `len(nodes)` members."""
+    want = len(nodes)
+
+    def count(n: Node) -> Optional[int]:
+        st, row = n.api("GET", f"/v1/communities/{room}")
+        if st != 200:
+            # Reading the inbox is what advances a pending seat on this node.
+            n.api("GET", "/v1/self/invites")
+            return None
+        row = row if isinstance(row, dict) and row.get("community_id") else (row or {}).get("data", {})
+        return row.get("member_count")
+
+    for n in nodes:
+        t0 = time.monotonic()
+        try:
+            wait_for(f"{n.name} to read {want} members", lambda n=n: count(n) == want or None, wait)
+            ctx.step(f"{tag}:seated:{n.name}", proves=f"this node reads the room with {want} members",
+                     secs=round(time.monotonic() - t0, 1))
+        except MeshError:
+            ctx.step.fail(f"{tag}:seated_NOT:{n.name}", f"this node never read the room with {want} members",
+                          nodes, r"room|widening|accept|proposal|binding|deliver", seen=count(n))
+            raise
+
+
+def stage_codes_restart(ctx: Ctx) -> None:
+    """A RESTARTED node is reachable again with nobody inviting anybody: B
+    stops and starts; B's node re-dials its contacts' codes at boot; the two
+    are linked again; a message A sends afterwards opens on B, and one back."""
+    a, b = _people(ctx, 2)
+    wait = ctx.args.arrive_wait
+    room = ctx.values.get("room")
+    if not room:
+        raise MeshError("the restart stage follows codes_chat (it needs the pair room)")
+    b.stop()
+    try:
+        wait_for(f"{a.name} to lose its link to {b.name}", lambda: (not _linked_to(a, b)) or None, 60)
+        lost = True
+    except MeshError:
+        lost = False
+    ctx.step("codes_restart:down", proves="B's node is stopped", a_lost_the_link=lost)
+    secs = b.start(health_timeout=ctx.args.ready_wait)
+    b.login()
+    ctx.step("codes_restart:up", proves="B's node is back on the same home, with an owner session", secs=secs)
+    for x, y in ((b, a), (a, b)):
+        t0 = time.monotonic()
+        try:
+            wait_for(f"{x.name} to be linked to {y.name}'s node again", lambda x=x, y=y: _linked_to(x, y), wait)
+            ctx.step(f"codes_restart:linked:{x.name}->{y.name}", proves="the link is back with no invitation and "
+                     "no client act: the restarted node dialled its contact's code", secs=round(time.monotonic() - t0, 1))
+        except MeshError:
+            ctx.step.fail(f"codes_restart:linked_NOT:{x.name}->{y.name}", "after a restart the two nodes never "
+                          "linked again", [a, b], r"contact|dial|re-dial|link|code")
+            raise
+    for src, dst in ((a, b), (b, a)):
+        deliver(ctx, src, dst, room, f"{src.name} to {dst.name} after the restart {os.urandom(3).hex()}", wait,
+                label=":after_restart")
+
+
+def stage_codes_room3(ctx: Ctx) -> None:
+    """A room of THREE, the nodes linked by codes alone: A founds it and
+    invites B and C; each accepts; a member's voice concludes the second
+    admission; every member's message opens on the other two."""
+    a, b, c = _people(ctx, 3)
+    wait = ctx.args.arrive_wait
+    st, made = a.api("POST", "/v1/communities", {"name": "three by code", "private": True})
+    room = (made or {}).get("community_id") if isinstance(made, dict) else None
+    ctx.step("room3:found", proves="A founds a private room", status=st, room=room)
+    if st not in (200, 201) or not room:
+        ctx.step.fail("room3:found_NOT", "the room was not founded", [a], r"communit|room|found", seen=str(made)[:300])
+        raise MeshError(f"no room: {made}")
+    ctx.values["room3"] = room
+    seated = [a]
+    for inv in (b, c):
+        st, body = a.api("POST", f"/v1/communities/{room}/members", {"key_id": inv.person})
+        ctx.step(f"room3:invite:{inv.name}", proves="the invitation leaves with no introduction", status=st,
+                 body=str(body)[:200])
+        if st not in (200, 201, 202):
+            ctx.step.fail(f"room3:invite_NOT:{inv.name}", "the invitation did not leave", [a, inv],
+                          r"invit|binding|fetch|route|dial")
+            raise MeshError(f"invite {inv.name} {st}: {body}")
+        wait_for(f"{inv.name} to hold the invitation", lambda inv=inv: _invited(inv, room), wait)
+        st, body = inv.api("POST", f"/v1/self/invites/{room}/accept", {})
+        ctx.step(f"room3:accept:{inv.name}", status=st, body=str(body)[:160])
+        if st not in (200, 201, 202):
+            raise MeshError(f"accept {inv.name} {st}: {body}")
+        # Past the founder alone, an admission waits on the seated members' voices.
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            for m in seated:
+                m.api("GET", "/v1/self/invites")
+                st, pend = m.api("GET", f"/v1/chat/{room}/pending")
+                for p in (pend or {}).get("pending", []) if isinstance(pend, dict) else []:
+                    pid = p.get("attestation_id") or p.get("row") or p.get("id")
+                    if pid and p.get("may_voice"):
+                        vs, vb = m.api("POST", f"/v1/chat/{room}/pending/{pid}/voice", {})
+                        ctx.step(f"room3:voice:{m.name}:{inv.name}", status=vs, body=str(vb)[:120])
+            st, row = a.api("GET", f"/v1/communities/{room}")
+            row = row if isinstance(row, dict) and row.get("community_id") else (row or {}).get("data", {})
+            if row.get("member_count") == len(seated) + 1:
+                break
+            time.sleep(2)
+        seated.append(inv)
+        _seated(ctx, f"room3:{inv.name}", room, seated, wait)
+    for src in (a, b, c):
+        text = f"{src.name} to the room {os.urandom(3).hex()}"
+        for dst in (a, b, c):
+            if dst is not src:
+                deliver(ctx, src, dst, room, text, wait, label=":room3")
+                text = f"{src.name} to the room {os.urandom(3).hex()}"
+
+
 def stage_traces(ctx: Ctx) -> None:
     """The owner's trace read route (FSD/SERVER_0_6_TRACES_LOCAL.md §6)."""
     for n in ctx.mesh.people:
@@ -518,6 +748,8 @@ def stage_traces(ctx: Ctx) -> None:
 STAGES: Dict[str, Callable[[Ctx], None]] = {
     "boot": stage_boot, "claim": stage_claim, "contact": stage_contact, "chat": stage_chat,
     "room_file": stage_room_file, "call": stage_call, "traces": stage_traces,
+    "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3,
+    "codes_restart": stage_codes_restart,
 }
 
 # scenario → (default topology, stages)
@@ -530,6 +762,9 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "traces": ("pair", ["boot", "claim", "traces"]),
     "fold": ("fold-pair", ["boot", "claim", "chat", "call"]),
     "all": ("pair", ["boot", "claim", "contact", "chat", "room_file", "call", "traces"]),
+    # Codes are the only link (no canonical, no bootstrap anywhere).
+    "codes": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "codes_restart"]),
+    "codes3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3"]),
 }
 
 PLANS: Dict[str, str] = {
@@ -541,6 +776,14 @@ PLANS: Dict[str, str] = {
                  "body+file (known red #922)",
     "call": "A rings (video), B hears it and answers, a video frame crosses; A rings again, B declines busy, A hears it",
     "traces": "the owner-only trace routes on each claimed node",
+    "codes": "no node bootstraps to another: each owner announces, every pair exchanges person codes, and each "
+             "node must come to hold a link to the other's node by dialling the code's address",
+    "codes_chat": "A opens a chat with B's person with NO introduction; B accepts from the inbox; both read a "
+                  "pair chat; a message each way",
+    "codes_restart": "B's node stops and starts; with no invitation the two nodes link again (boot re-dial) and "
+                     "a message crosses each way",
+    "codes_room3": "a private room of three linked by codes alone: found, invite, accept, voice, and every "
+                   "member's message opens on the other two",
 }
 
 
