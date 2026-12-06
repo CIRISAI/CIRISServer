@@ -878,6 +878,7 @@ fn message_json(rooms: &rooms::RoomsHost, room: &RoomView, owner: &Owner, m: &Me
                 // (they are wherever the message opens, nothing is pulled).
                 "attestation_id": rooms::hex_of(&m.id),
                 "in_message": kind.as_deref() == Some("file"),
+                "bytes_in_row": (kind.as_deref() == Some("file")).then_some(true),
             })
         }),
         _ => None,
@@ -1136,6 +1137,7 @@ async fn upload_file(
                 "community_id": room.group,
                 "size": data.len(),
                 "inline": false,
+                "bytes_in_row": bytes_in_row(&st, &row).await,
             })),
         )
             .into_response(),
@@ -1158,6 +1160,28 @@ async fn files_and_messages_with_a_file(st: &ChatState, owner: &Owner, id: &str)
         m.dimension == rooms::FILE_DIMENSION || m.inner.as_ref().and_then(|v| inner_text(v, "t")).as_deref() == Some("file")
     };
     Ok((room, ms.into_iter().filter(has_file).collect()))
+}
+
+/// `bytes_in_row` for a file row: true when its bytes travel with the row
+/// (the file opens on every device that holds the row), false when they are
+/// a separate blob another device must fetch. `None` when the row is not a
+/// held file row.
+async fn bytes_in_row(st: &ChatState, row: &ciris_persist::federation::edition2::names::RowId) -> Option<bool> {
+    let dir = st.engine.federation_directory();
+    ciris_persist::ask::blobs::file_row_of(dir.as_ref(), row)
+        .await
+        .ok()
+        .flatten()
+        .map(|f| f.bytes.is_some())
+}
+
+/// [`file_json`] with `bytes_in_row`.
+async fn file_json_full(st: &ChatState, room: &RoomView, m: &Message) -> serde_json::Value {
+    let mut j = file_json(room, m);
+    if let (Some(b), Some(o)) = (bytes_in_row(st, &m.id).await, j.as_object_mut()) {
+        o.insert("bytes_in_row".into(), serde_json::json!(b));
+    }
+    j
 }
 
 fn file_json(room: &RoomView, m: &Message) -> serde_json::Value {
@@ -1184,11 +1208,13 @@ async fn list_files(State(st): State<ChatState>, headers: HeaderMap, Path(id): P
         Err(r) => return r,
     };
     match files(&st, &owner, &id).await {
-        Ok((room, fs)) => Json(serde_json::json!({
-            "community_id": room.group,
-            "files": fs.iter().map(|m| file_json(&room, m)).collect::<Vec<_>>(),
-        }))
-        .into_response(),
+        Ok((room, fs)) => {
+            let mut out = Vec::with_capacity(fs.len());
+            for m in &fs {
+                out.push(file_json_full(&st, &room, m).await);
+            }
+            Json(serde_json::json!({ "community_id": room.group, "files": out })).into_response()
+        }
         Err(r) => r,
     }
 }
@@ -1334,11 +1360,11 @@ async fn read_drive(State(st): State<ChatState>, headers: HeaderMap) -> Response
     let mut files_ = Vec::new();
     for room in &rooms_ {
         match st.rooms.messages(room, &owner.key_id).await {
-            Ok(ms) => files_.extend(
-                ms.iter()
-                    .filter(|m| m.dimension == rooms::FILE_DIMENSION && m.status == "live")
-                    .map(|m| file_json(room, m)),
-            ),
+            Ok(ms) => {
+                for m in ms.iter().filter(|m| m.dimension == rooms::FILE_DIMENSION && m.status == "live") {
+                    files_.push(file_json_full(&st, room, m).await);
+                }
+            }
             Err(r) => return answer(r),
         }
     }
@@ -1502,7 +1528,7 @@ async fn file_meta_by_row(State(st): State<ChatState>, headers: HeaderMap, Path(
         Err(r) => return r,
     };
     match find_file(&st, &owner, &id).await {
-        Ok((room, m)) => Json(file_json(&room, &m)).into_response(),
+        Ok((room, m)) => Json(file_json_full(&st, &room, &m).await).into_response(),
         Err(r) => r,
     }
 }

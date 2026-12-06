@@ -307,7 +307,7 @@ def stage_room_file(ctx: Ctx) -> None:
                    {"name": "harness.bin", "data_base64": base64.b64encode(data).decode()})
     fid = (up or {}).get("attestation_id") if isinstance(up, dict) else None
     ctx.step("file:upload", proves="a room file is written on the uploader's node", status=st,
-             attestation_id=fid, size=(up or {}).get("size"))
+             attestation_id=fid, size=(up or {}).get("size"), bytes_in_row=(up or {}).get("bytes_in_row"))
     if st != 201 or not fid:
         ctx.step.fail("file:upload_NOT", "POST /v1/chat/{room}/files must answer 201 with the row",
                       [a], r"file|blob|room")
@@ -330,7 +330,9 @@ def stage_room_file(ctx: Ctx) -> None:
             b.api("GET", f"/v1/chat/{room}/files/{sid}")), ctx.args.arrive_wait)
         same = base64.b64decode(got[1].get("data_base64") or "") == small
         ctx.step("file:small_across", proves="a room file of 10,000 bytes opens on another member's node",
-                 same=same, size=got[1].get("size"))
+                 same=same, size=got[1].get("size"), bytes_in_row=(up2 or {}).get("bytes_in_row"),
+                 listed_on_reader=[f.get("bytes_in_row") for f in (b.api("GET", f"/v1/chat/{room}/files")[1] or {}).get("files", [])],
+                 policy_max=b.api("GET", "/v1/media/policy")[1].get("files_cross_devices_max_bytes"))
         if not same:
             ctx.step.fail("file:small_across_NOT", "the bytes read on the other node differ", [a, b], r"file|blob")
     except MeshError as e:

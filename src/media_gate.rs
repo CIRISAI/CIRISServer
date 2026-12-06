@@ -307,6 +307,12 @@ pub fn policy() -> serde_json::Value {
     const MB: u64 = 1_000_000;
     serde_json::json!({
         "policy_version": 1,
+        // The largest file (in STORED bytes) known to open on a member's
+        // other devices: one whose bytes ride in its row. A number while a
+        // larger file's bytes do not cross (CIRISPersist#1312); null once
+        // they do. A file with `bytes_in_row: false` may not open elsewhere
+        // while this is a number.
+        "files_cross_devices_max_bytes": ciris_persist::ask::produce::FILE_BYTES_IN_ROW_MAX,
         "source": "CC 5.3.2.6 recommended set, as tabulated in CIRISClient FSD/MEDIA_EDGE.md §3",
         "tier_a": {
             "image/jpeg": {"max_bytes": 16 * MB, "max_pixels": 33_000_000},
