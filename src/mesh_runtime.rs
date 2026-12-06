@@ -146,6 +146,29 @@ pub struct MeshRuntime {
 
 static CURRENT: RwLock<Option<Arc<MeshRuntime>>> = RwLock::new(None);
 
+/// **The public keys this node's mesh is RUNNING on**, read from the keys in
+/// use (never from a stored or baked row): the transit X-Wing key and the
+/// onion hop key by SHA-256, the Reticulum keys and the destination in hex.
+/// A seat's operator compares these with the genesis bundle's binding before
+/// the node is opened to the mesh: every one of these keys is minted when
+/// its file is absent, so a node can boot cleanly and still not be the seat.
+/// `None` before the mesh has started.
+#[must_use]
+pub fn own_keys_in_use() -> Option<serde_json::Value> {
+    use sha2::{Digest, Sha256};
+    let g = OWN_ROUTE.read().ok()?;
+    let t = &g.as_ref()?.transport;
+    let sha = |b: &[u8]| hex::encode(Sha256::digest(b));
+    let destination = current().map(|m| hex::encode(m.destination()));
+    Some(serde_json::json!({
+        "transit_xwing_pubkey_sha256": t.transit_xwing_pubkey.as_deref().map(sha),
+        "onion_hop_xwing_pubkey_sha256": t.onion_hop_xwing_pubkey.as_deref().map(sha),
+        "reticulum_x25519_pubkey_hex": hex::encode(&t.reticulum_x25519_pubkey),
+        "reticulum_ed25519_pubkey_hex": hex::encode(&t.reticulum_ed25519_pubkey),
+        "destination_hash_hex": destination,
+    }))
+}
+
 /// The running mesh of this process, if one started.
 #[must_use]
 pub fn current() -> Option<Arc<MeshRuntime>> {

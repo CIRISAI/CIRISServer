@@ -142,6 +142,10 @@ pub async fn identity(engine: &Engine, mesh: Option<&MeshRuntime>, operator: boo
         "crate_version": ciris_edge::version::VERSION,
         "server_version": env!("CARGO_PKG_VERSION"),
         "capabilities": capabilities(),
+        // The public keys the mesh is running on (all public by
+        // construction: they ride the node's route row). A seat's operator
+        // checks them against the genesis binding before opening the node.
+        "keys_in_use": crate::mesh_runtime::own_keys_in_use(),
     });
     if operator {
         let (total, canonical, standing) = peer_counts(engine, mesh).await;
