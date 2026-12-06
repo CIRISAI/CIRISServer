@@ -912,7 +912,15 @@ impl AddDevice {
         let Some(h) = g.as_ref() else {
             return self.fail("failed", "add_device.no_transport", String::from("the mesh stopped"));
         };
-        if via_code {
+        // THE CODE IS DIALLED FIRST, always. A new device on its first run
+        // shares no mesh with the owner's node: the address the code carries
+        // is the only way to it (Client 12-06: with no bootstrap the default
+        // path ended `add_device.unreachable` and the owner's node saw no
+        // inbound). With `via: "contact_code"` a dial that does not open is
+        // the join's failure, as before; by default it is tried and, if it
+        // does not open, the request below still goes out over whatever
+        // route the mesh has.
+        {
             let code = ContactCode::new(target.code.as_bytes());
             let t0 = Instant::now();
             loop {
@@ -931,11 +939,21 @@ impl AddDevice {
                     Err(DialError::Waiting(t)) => {
                         self.update(|p| p.waiting_on = Some(t.to_owned()));
                         if t0.elapsed() >= CONTACT_DIAL_WAIT {
-                            return self.fail("failed", "add_device.contact_dial_waiting", t);
+                            if via_code {
+                                return self.fail("failed", "add_device.contact_dial_waiting", t);
+                            }
+                            tracing::info!(waiting = t, "add device: the code's dial is still waiting; asking over the mesh");
+                            break;
                         }
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
-                    Err(e) => return self.fail("failed", "add_device.contact_dial_refused", e.token()),
+                    Err(e) => {
+                        if via_code {
+                            return self.fail("failed", "add_device.contact_dial_refused", e.token());
+                        }
+                        tracing::info!(refusal = e.token(), "add device: the code's dial did not open; asking over the mesh");
+                        break;
+                    }
                 }
             }
         }

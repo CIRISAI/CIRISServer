@@ -730,6 +730,76 @@ def stage_call_pair(ctx: Ctx) -> None:
     _call_all(ctx, room, _people(ctx, 2), f"call_pair{n}")
 
 
+def stage_add_device(ctx: Ctx) -> None:
+    """A NEW DEVICE JOINS BY THE CODE ALONE: the owner opens "add a device";
+    an unclaimed first-run node with no bootstrap is given the code; the
+    owner sees the request with the same digits the new device shows, and
+    confirms; the new device ends seated."""
+    owner = next(n for n in ctx.mesh.people if n.token)
+    new = next(n for n in ctx.mesh.nodes.values() if not n.token)
+    wait = min(ctx.args.arrive_wait, 90)
+    ctx.step("add_device:isolated", proves="neither node bootstraps to the other",
+             owner=owner.dial or "none", new=new.dial or "none", new_first_run=new.setup_status().get("is_first_run"))
+    st, opened = owner.api("POST", "/v1/self/add-device", {})
+    code = (opened or {}).get("code") if isinstance(opened, dict) else None
+    ctx.step("add_device:open", proves="the owner opens the window and is given a code", status=st,
+             window_secs=(opened or {}).get("window_secs") if isinstance(opened, dict) else None, has_code=bool(code))
+    if st != 200 or not code:
+        ctx.step.fail("add_device:open_NOT", "the owner's window did not open", [owner], r"add.device")
+        raise MeshError(f"no code: {opened}")
+    st, asked = new.api("POST", "/v1/setup/add-device", {"code": code, "label": "harness phone", "device_class": "phone"},
+                        token=None)
+    ctx.step("add_device:ask", proves="the new device asks to join, by the code only", status=st,
+             via=(asked or {}).get("via") if isinstance(asked, dict) else None)
+    if st != 202:
+        ctx.step.fail("add_device:ask_NOT", "the new device's request was not taken", [new], r"add.device", seen=str(asked)[:300])
+        raise MeshError(f"join {st}: {asked}")
+
+    def held() -> Optional[Dict[str, Any]]:
+        st, l = owner.api("GET", "/v1/self/add-device")
+        return next((r for r in (l or {}).get("requests", []) if r.get("state") == "held"), None) if st == 200 else None
+
+    def shows() -> Optional[Dict[str, Any]]:
+        st, s = new.api("GET", "/v1/setup/add-device", token=None)
+        if st == 200 and isinstance(s, dict) and s.get("state") in ("failed", "denied", "expired"):
+            raise MeshError(f"the new device's join ended: {s}")
+        return s if st == 200 and isinstance(s, dict) and s.get("digits") else None
+
+    t0 = time.monotonic()
+    try:
+        h = wait_for("the owner to hold the request", held, wait, every=1)
+        s = wait_for("the new device to show its code", shows, 30, every=1)
+    except MeshError as e:
+        ctx.step.fail("add_device:held_NOT", "the request never reached the owner's node (the code's address was "
+                      "not dialled, or the dial did not open)", [owner, new], r"add.device|dial|code|link",
+                      error=str(e)[:400], new_state=new.api("GET", "/v1/setup/add-device", token=None)[1])
+        raise
+    same = h.get("digits") == s.get("digits")
+    ctx.step("add_device:held", proves="the request crossed with no mesh in common, and both ends show the same digits",
+             secs=round(time.monotonic() - t0, 1), same_digits=same)
+    if not same:
+        ctx.step.fail("add_device:digits_NOT", "the two ends show different digits", [owner, new], r"add.device")
+    st, conf = owner.api("POST", f"/v1/self/add-device/{h['link']}/confirm", {})
+    ctx.step("add_device:confirm", proves="the owner confirms", status=st, answer=str(conf)[:200])
+    if st != 200:
+        ctx.step.fail("add_device:confirm_NOT", "the owner's confirm was refused", [owner], r"add.device|pen|sign")
+        raise MeshError(f"confirm {st}: {conf}")
+
+    def seated() -> Optional[Dict[str, Any]]:
+        st, s = new.api("GET", "/v1/setup/add-device", token=None)
+        if st == 200 and isinstance(s, dict) and s.get("state") in ("failed", "denied", "expired"):
+            raise MeshError(f"the new device's join ended: {s}")
+        return s if st == 200 and isinstance(s, dict) and s.get("state") == "seated" else None
+
+    try:
+        s = wait_for("the new device to be seated", seated, wait, every=1)
+        ctx.step("add_device:seated", proves="the new device is seated as the person's", state=s.get("state"),
+                 session=s.get("session"))
+    except MeshError as e:
+        ctx.step.fail("add_device:seated_NOT", "the new device never ended seated", [owner, new],
+                      r"add.device|seat|voice", error=str(e)[:400])
+
+
 def stage_call_open_join(ctx: Ctx) -> None:
     """A call opened WITHOUT a ring is joined by the next member who presses
     call: one call id in the room, both listed."""
@@ -955,7 +1025,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "room_file": stage_room_file, "call": stage_call, "traces": stage_traces,
     "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3,
     "codes_restart": stage_codes_restart, "share": stage_share, "call_open_join": stage_call_open_join,
-    "call3": stage_call3, "call_pair": stage_call_pair,
+    "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
 }
 
 # scenario → (default topology, stages)
@@ -973,6 +1043,7 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "codes3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3"]),
     "share": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_open_join", "share"]),
     "call3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3", "call3"]),
+    "add_device": ("new-device", ["boot", "claim", "add_device"]),
     "call_restart": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_pair", "codes_restart", "call_pair"]),
 }
 
@@ -989,6 +1060,7 @@ PLANS: Dict[str, str] = {
              "node must come to hold a link to the other's node by dialling the code's address",
     "codes_chat": "A opens a chat with B's person with NO introduction; B accepts from the inbox; both read a "
                   "pair chat; a message each way",
+    "add_device": "an unclaimed first-run node with no bootstrap joins the owner by the add-device code alone",
     "call3": "a call of three: the first rings, two answer, and audio from each opens on each other",
     "call_pair": "a call of two in the pair room: each hears the other (run before and after a restart)",
     "share": "in a live call A shares a screen: B's call socket carries the share's start and end events",

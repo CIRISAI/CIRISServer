@@ -63,6 +63,12 @@ BUILTIN: Dict[str, Decl] = {
         {"id": "alice"},
         {"id": "bob"},
     ]},
+    # A NEW DEVICE on its first run: unclaimed, no bootstrap; the owner's
+    # add-device code is its only way to the owner's node.
+    "new-device": {"nodes": [
+        {"id": "alice"},
+        {"id": "phone", "claim": False},
+    ]},
     "trio-codes-only": {"nodes": [
         {"id": "alice"},
         {"id": "bob"},
