@@ -1364,6 +1364,55 @@ pub fn open_portable_identity_transiently(
     build()
 }
 
+/// **A portable keyset as the owner's signer, read in place and never kept.**
+///
+/// Reads `<alias>.ed25519.seed` and `<alias>.mldsa65.seed` (32 raw bytes each)
+/// from `dir`, for example an operator's removable medium, and builds the same
+/// composite signer [`hardware_user_local_signer`] returns for a home's own
+/// key. Nothing is written to `dir` or anywhere else, nothing is sealed, and
+/// the seeds are wiped when this returns. `ciris-server claim --owner-key-dir`
+/// uses it so an owner can claim a node without first installing their key
+/// into a home.
+pub async fn portable_owner_local_signer(
+    dir: &std::path::Path,
+    alias: &str,
+) -> Result<crate::gone::persist::prelude::LocalSigner> {
+    let read32 = |name: String| -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        let path = dir.join(&name);
+        let bytes = zeroize::Zeroizing::new(
+            std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
+        );
+        let len = bytes.len();
+        Ok(zeroize::Zeroizing::new(<[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+            anyhow::anyhow!("{} is {len} bytes, not the 32 a seed must be", path.display())
+        })?))
+    };
+    let ed_seed = read32(portable_ed_seed_name(alias))?;
+    let ml_seed = read32(portable_mldsa_seed_name(alias)).with_context(|| {
+        format!("the ML-DSA-65 half of {alias:?} is not in {}: an owner binding needs both halves", dir.display())
+    })?;
+    let ed = ciris_keyring::Ed25519SoftwareSigner::from_bytes(&*ed_seed, alias.to_owned())
+        .map_err(|e| anyhow::anyhow!("build the Ed25519 half from its seed: {e}"))?;
+    let pqc_key_id = format!("{alias}-pqc");
+    let ml = ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&*ml_seed, pqc_key_id.clone())
+        .map_err(|e| anyhow::anyhow!("build the ML-DSA-65 half from its seed: {e}"))?;
+    let classical: Arc<dyn HardwareSigner> = Arc::new(ed);
+    let ed_pub = classical
+        .public_key()
+        .await
+        .map_err(|e| anyhow::anyhow!("read the Ed25519 public key: {e}"))?;
+    let derived_key_id = fedcode::derive_key_id(alias, &ed_pub);
+    let pqc: Arc<dyn PqcSigner> = Arc::new(ml);
+    crate::gone::persist::prelude::LocalSigner::from_hardware_parts(
+        classical,
+        derived_key_id,
+        Some(pqc),
+        Some(pqc_key_id),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("compose the owner signer from the portable keyset: {e}"))
+}
+
 /// Discover the portable keyset's **alias** in `dir` by its `<alias>.ed25519.seed`
 /// file. Errors if none / more than one (ambiguous). The alias is what the install
 /// + re-open key on (re-opening under it reproduces the occurrence `key_id`).

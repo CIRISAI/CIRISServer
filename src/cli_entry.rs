@@ -29,6 +29,12 @@ usage: ciris-server claim --node-code <CIRIS-V1-...> (--claim-pin-file <path>|- 
                           [--home <owner home>] [--key-id <name>]
                           [--backend software|platform-sealed|pkcs11] [--piv-slot 9c] [--pkcs11-module <path>]
                           [--cohort-scope self] [--owner-username <name>] [--owner-password <password>]
+                          [--owner-key-dir <dir> [--owner-key-alias <alias>]]
+
+--owner-key-dir signs with a portable keyset read in place (<alias>.ed25519.seed
+and <alias>.mldsa65.seed, 32 bytes each, e.g. on removable media). Nothing is
+written there or copied; no owner home is opened or made. --owner-key-alias
+picks the keyset when the folder holds more than one.
 
 Claims a node for the owner identity this home holds (`ciris-server identity
 create --home <owner home> --backend software` mints one; its seed never goes
@@ -456,6 +462,8 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut target_url: Option<String> = None;
     let mut owner_password: Option<String> = None;
     let mut owner_username: Option<String> = None;
+    let mut owner_key_dir: Option<String> = None;
+    let mut owner_key_alias: Option<String> = None;
 
     while let Some(arg) = args.next() {
         let need = |a: &mut dyn Iterator<Item = String>, f: &str| -> Result<String> {
@@ -467,6 +475,8 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--backend" => backend_name = Some(need(&mut args, "--backend")?),
             "--piv-slot" => piv_slot = need(&mut args, "--piv-slot")?,
             "--pkcs11-module" => pkcs11_module = Some(need(&mut args, "--pkcs11-module")?),
+            "--owner-key-dir" => owner_key_dir = Some(need(&mut args, "--owner-key-dir")?),
+            "--owner-key-alias" => owner_key_alias = Some(need(&mut args, "--owner-key-alias")?),
             "--node-code" => node_code = Some(need(&mut args, "--node-code")?),
             "--claim-pin" => claim_pin = Some(need(&mut args, "--claim-pin")?),
             // 0.6 rev 16: the PIN from a file, or `-` for stdin, so it stays
@@ -502,26 +512,45 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
         anyhow::anyhow!("--target-url required (the target read-API URL, e.g. http://1.2.3.4:4243)")
     })?;
 
-    // Open YOUR local user fed-ID exactly as the node resolves it: alias
-    // `<keystore_alias>-user` at the conventional user-seed path.
-    let home = std::path::PathBuf::from(
-        home.unwrap_or_else(|| crate::config::DEFAULT_CIRIS_HOME.to_string()),
-    );
-    let key_id = key_id.unwrap_or_else(|| crate::home_key_id(&home));
-    let cfg = crate::ServerConfig::from_home(home, key_id)?;
-    let seed_dir = crate::user_seed_dir(&cfg);
-    // The owner key this home holds: the mint's pointer, else the names the home
-    // used before (`active_user_alias` is read-only).
-    let user_key_id =
-        crate::active_user_alias(&seed_dir, &format!("{}-user", cfg.keystore_alias));
-    let signer = open_owner_signer_for_cli(
-        backend_name.as_deref(),
-        &piv_slot,
-        pkcs11_module,
-        &user_key_id,
-        seed_dir,
-    )
-    .await?;
+    let signer = if let Some(dir) = owner_key_dir {
+        // A portable keyset read in place: no owner home is opened or made.
+        if home.is_some() || key_id.is_some() || backend_name.is_some() {
+            return Err(anyhow::anyhow!(
+                "--owner-key-dir reads the key from that folder; it does not go with --home, --key-id or --backend"
+            ));
+        }
+        let dir = std::path::PathBuf::from(dir);
+        let alias = match owner_key_alias {
+            Some(a) => a,
+            None => crate::identity::find_portable_alias(&dir)?,
+        };
+        eprintln!("signing with the portable keyset {alias} in {} (read in place, nothing kept)", dir.display());
+        crate::identity::portable_owner_local_signer(&dir, &alias).await?
+    } else {
+        if owner_key_alias.is_some() {
+            return Err(anyhow::anyhow!("--owner-key-alias goes with --owner-key-dir"));
+        }
+        // Open YOUR local user fed-ID exactly as the node resolves it: alias
+        // `<keystore_alias>-user` at the conventional user-seed path.
+        let home = std::path::PathBuf::from(
+            home.unwrap_or_else(|| crate::config::DEFAULT_CIRIS_HOME.to_string()),
+        );
+        let key_id = key_id.unwrap_or_else(|| crate::home_key_id(&home));
+        let cfg = crate::ServerConfig::from_home(home, key_id)?;
+        let seed_dir = crate::user_seed_dir(&cfg);
+        // The owner key this home holds: the mint's pointer, else the names the home
+        // used before (`active_user_alias` is read-only).
+        let user_key_id =
+            crate::active_user_alias(&seed_dir, &format!("{}-user", cfg.keystore_alias));
+        open_owner_signer_for_cli(
+            backend_name.as_deref(),
+            &piv_slot,
+            pkcs11_module,
+            &user_key_id,
+            seed_dir,
+        )
+        .await?
+    };
 
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))

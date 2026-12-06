@@ -1064,12 +1064,80 @@ def stage_traces(ctx: Ctx) -> None:
                           [n], r"trace")
 
 
+def stage_claim_portable(ctx: Ctx) -> None:
+    """THE OWNER'S KEY STAYS ON ITS MEDIUM: an unclaimed node is claimed with
+    a portable keyset (`<alias>.ed25519.seed` + `<alias>.mldsa65.seed`) read in
+    place by `ciris-server claim --owner-key-dir`, at federation scope. The
+    folder is left exactly as it was, and no owner home is made."""
+    import hashlib, os, subprocess
+    new = next(n for n in ctx.mesh.nodes.values() if not n.token)
+    keys = ctx.mesh.work / "portable-owner"
+    keys.mkdir(mode=0o700, exist_ok=True)
+    alias = "harness-portable-owner"
+    for half in ("ed25519", "mldsa65"):
+        f = keys / f"{alias}.{half}.seed"
+        f.write_bytes(os.urandom(32))
+        f.chmod(0o600)
+    (keys / f"{alias}.backend").write_text("software")
+
+    def listing() -> Dict[str, str]:
+        return {f.name: hashlib.sha256(f.read_bytes()).hexdigest()[:12] for f in sorted(keys.iterdir())}
+
+    before = listing()
+    code = new.node_code()["code"]
+    pin_file = wait_for(f"{new.name} claim_pin_file", lambda: new.setup_status().get("claim_pin_file"), 90)
+    out = subprocess.run([str(new.binary), "claim", "--owner-key-dir", str(keys), "--node-code", code,
+                          "--claim-pin-file", pin_file, "--cohort-scope", "federation", "--target-url", new.url],
+                         capture_output=True, text=True, timeout=180)
+    blob = out.stdout[out.stdout.find("{"):] if "{" in out.stdout else ""
+    try:
+        got = json.loads(blob)
+    except Exception:  # noqa: BLE001
+        got = {}
+    token = got.get("access_token") or ""
+    ctx.step("claim_portable:claimed", proves="the claim is taken with the key read from its folder",
+             exit=out.returncode, has_token=bool(token), owner=str(got.get("identity_key_id"))[:60],
+             binding=bool(got.get("owner_binding_attestation_id")))
+    if out.returncode != 0 or not token:
+        ctx.step.fail("claim_portable:claimed_NOT", "the claim with a portable keyset was refused", [new], r"claim|owner",
+                      seen=(out.stderr or out.stdout)[-600:])
+        raise MeshError("portable claim failed")
+    after = listing()
+    ctx.step("claim_portable:folder_untouched", proves="nothing was written beside the seeds, and they are unchanged",
+             same=before == after, files=sorted(after))
+    if before != after:
+        ctx.step.fail("claim_portable:folder_CHANGED", "the claim wrote to the key folder", [new], r"claim", before=before, after=after)
+    new.token = token
+    status = new.setup_status()
+    st, again = new.api("POST", "/v1/setup/root", {"node_code": code, "claim_pin": "AAAA-AAAA", "cohort_scope": "self"},
+                        token=None)
+    ctx.step("claim_portable:closed", proves="first run is over, no PIN file is named, and a second claim is refused",
+             is_first_run=status.get("is_first_run"), pin_file=status.get("claim_pin_file"), second_claim=st)
+    if status.get("is_first_run") is not False or status.get("claim_pin_file") or st not in (401, 409):
+        ctx.step.fail("claim_portable:closed_NOT", "the node still takes a first-run claim", [new], r"claim|setup",
+                      seen=str(again)[:300])
+    st, owned = new.api("GET", "/v1/setup/owned-nodes", token=None)
+    st2, health = new.api("GET", "/health", token=None)
+    ctx.step("claim_portable:scope", proves="the binding was born at federation scope: the node reads as announced",
+             owned_status=st, owned=str(owned)[:400], canonical_announce=((health or {}).get("node") or {}).get("canonical_announce")
+             if isinstance(health, dict) else None)
+    announced = any(n.get("is_self") and n.get("announced") for n in (owned or {}).get("nodes", [])) \
+        if isinstance(owned, dict) else False
+    if not announced:
+        ctx.step.fail("claim_portable:scope_NOT", "a federation-scope claim left the node unannounced", [new],
+                      r"owner|announce", seen=str(owned)[:300])
+    me = new.whoami()
+    ctx.step("claim_portable:owner", proves="/v1/auth/me names the portable key's person as the owner", person=me[:70],
+             matches=bool(me) and me == str(got.get("identity_key_id")))
+
+
 STAGES: Dict[str, Callable[[Ctx], None]] = {
     "boot": stage_boot, "claim": stage_claim, "contact": stage_contact, "chat": stage_chat,
     "room_file": stage_room_file, "call": stage_call, "traces": stage_traces,
     "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3,
     "codes_restart": stage_codes_restart, "share": stage_share, "call_open_join": stage_call_open_join,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
+    "claim_portable": stage_claim_portable,
 }
 
 # scenario → (default topology, stages)
@@ -1089,6 +1157,7 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "share": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_open_join", "share"]),
     "call3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3", "call3"]),
     "add_device": ("new-device", ["boot", "claim", "add_device"]),
+    "claim_portable": ("new-device", ["boot", "claim", "claim_portable"]),
     "call_restart": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_pair", "codes_restart", "call_pair"]),
 }
 
@@ -1106,6 +1175,7 @@ PLANS: Dict[str, str] = {
     "codes_chat": "A opens a chat with B's person with NO introduction; B accepts from the inbox; both read a "
                   "pair chat; a message each way",
     "add_device": "an unclaimed first-run node with no bootstrap joins the owner by the add-device code alone",
+    "claim_portable": "an unclaimed node is claimed at federation scope with a portable keyset read in place",
     "call3": "a call of three: the first rings, two answer, and audio from each opens on each other",
     "call_pair": "a call of two in the pair room: each hears the other (run before and after a restart)",
     "share": "in a live call A shares a screen: B's call socket carries the share's start and end events",
