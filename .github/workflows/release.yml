@@ -1,9 +1,9 @@
-name: Release
+name: Preview release (test only, never PyPI)
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches:
+      - 'preview/**'
 
 env:
   # CIRISServer#129 — crates.io HTTP/2 multiplexing flake hardening. The CDN
@@ -433,10 +433,14 @@ jobs:
   ios-asset:
     name: ios asset
     uses: ./.github/workflows/ios-asset.yml
+  wheels:
+    name: wheels (all platforms)
+    uses: ./.github/workflows/build-wheels.yml
+    secrets: inherit
 
   create-release:
     name: Create Release
-    needs: [build-native, build-musl, ios-asset]
+    needs: [build-native, build-musl, ios-asset, wheels]
     # Run as long as the build stage finished (not cancelled) — the allowed-to-fail
     # ARM lanes (armv7 cross, aarch64 musl) must not skip the release; it ships
     # whatever built (x86_64 linux/mac/win + aarch64-linux-gnu native). Same
@@ -449,9 +453,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+      - name: The preview tag
+        run: |
+          V=$(grep -m1 '^version' Cargo.toml | sed -E 's/version *= *"([^"]+)".*/\1/')
+          echo "PREVIEW_TAG=test-${V}-${GITHUB_SHA::8}" >> "$GITHUB_ENV"
       - name: Package + checksum
         run: |
           mkdir -p release
+          # The platform wheels (build-wheels.yml), under their own names.
+          for w in artifacts/wheels-*/*.whl; do [ -f "$w" ] && cp "$w" release/; done
           for dir in artifacts/ciris-server-*; do
             [ -d "$dir" ] || continue
             target=$(basename "$dir" | sed 's/ciris-server-//')
@@ -486,7 +496,7 @@ jobs:
                 ;;
               ios-ios-*) continue ;;
             esac
-            tar -czvf "release/ciris-server-${{ github.ref_name }}-${target}.tar.gz" -C "$dir" .
+            tar -czvf "release/ciris-server-${PREVIEW_TAG}-${target}.tar.gz" -C "$dir" .
           done
           # The client's release-existence check greps `.assets[].name` for
           # /ios/i and refuses to refresh when nothing matches — which is how
@@ -537,8 +547,15 @@ jobs:
             release/SHA256SUMS
             release/SHA256SUMS.sig
             release/SHA256SUMS.pem
-          generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-spec') || contains(github.ref_name, '-beta') }}
+          tag_name: ${{ env.PREVIEW_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ env.PREVIEW_TAG }} (test only, not for production)
+          body: |
+            TEST ONLY, not for production, not on PyPI. Built in CI from ${{ github.sha }}
+            (branch ${{ github.ref_name }}). Substrate pins are in Cargo.toml at that commit.
+          generate_release_notes: false
+          prerelease: true
+          draft: true
 
       # ── The release is UPLOADED above; now say whether it is COMPLETE ───────
       #
