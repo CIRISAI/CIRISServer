@@ -45,7 +45,7 @@ KNOWN_RED: Dict[str, str] = {
     "CIRISServer#921": "POST /v1/chat without an introduction answers invitation_id null: the invitee "
                        "is never invited",
     "CIRISServer#922": "a message with a body AND a file drops the body",
-    "edge 47.0.1": "a room file pulled across nodes: edge's bulk sender lands in 47.0.1",
+    "edge 47.0.1": "a room file over 16 KiB pulled across nodes (a private room's pull ends not_audience on 47.0.1)",
 }
 
 
@@ -320,6 +320,45 @@ def stage_room_file(ctx: Ctx) -> None:
     listed = a.api("GET", f"/v1/chat/{room}/files")[1]
     ctx.step("file:listed", listed=fid in json.dumps(listed))
 
+    # A SMALL room file (its bytes ride in its row) opens on the other node.
+    small = os.urandom(10_000)
+    st, up2 = a.api("POST", f"/v1/chat/{room}/files",
+                    {"name": "small.bin", "data_base64": base64.b64encode(small).decode()})
+    sid = (up2 or {}).get("attestation_id") if isinstance(up2, dict) else None
+    try:
+        got = wait_for(f"{b.name} to read the small file", lambda: (lambda r: r if r[0] == 200 else None)(
+            b.api("GET", f"/v1/chat/{room}/files/{sid}")), ctx.args.arrive_wait)
+        same = base64.b64decode(got[1].get("data_base64") or "") == small
+        ctx.step("file:small_across", proves="a room file of 10,000 bytes opens on another member's node",
+                 same=same, size=got[1].get("size"))
+        if not same:
+            ctx.step.fail("file:small_across_NOT", "the bytes read on the other node differ", [a, b], r"file|blob")
+    except MeshError as e:
+        ctx.step.fail("file:small_across_NOT", "a small room file (bytes in its row) never opened on the other "
+                      "member's node", [a, b], r"file|blob", error=str(e)[:300],
+                      last=b.api("GET", f"/v1/chat/{room}/files/{sid}"))
+
+    # A file sent IN a message (at most 48 KiB), with words: both arrive.
+    inmsg = os.urandom(int(os.environ.get("HARNESS_INMSG_BYTES", "12000")))
+    words = f"words with a file {os.urandom(3).hex()}"
+    st, sent = a.api("POST", f"/v1/chat/{room}/messages", {"body": words, "file": {
+        "name": "photo.bin", "mime": "application/octet-stream", "data_base64": base64.b64encode(inmsg).decode()}})
+    mid = (sent or {}).get("attestation_id") if isinstance(sent, dict) else None
+    try:
+        m = wait_for(f"the message on {b.name}", lambda: next(
+            (m for m in b.messages(room) if m.get("attestation_id") == mid and m.get("file")), None), ctx.args.arrive_wait)
+        st, got = b.api("GET", f"/v1/chat/{room}/files/{m['file'].get('attestation_id')}")
+        same = st == 200 and base64.b64decode(got.get("data_base64") or "") == inmsg
+        ctx.step("file:in_message_across", proves="a file sent in a message, and its words, open on "
+                 "another member's node", status=st, same=same, words=m.get("body") == words,
+                 file={k: m["file"].get(k) for k in ("name", "mime", "size", "in_message")})
+        if not (same and m.get("body") == words):
+            ctx.step.fail("file:in_message_across_NOT", "the file in the message or its words did not arrive whole",
+                          [a, b], r"file|chat", body=m.get("body"), status=st)
+    except MeshError as e:
+        ctx.step.fail("file:in_message_across_NOT", "the message with a file never opened on the other node",
+                      [a, b], r"file|chat", error=str(e)[:300], sent=str(sent)[:300])
+
     def pulled() -> Tuple[bool, Any]:
         got = wait_for(f"{b.name} to pull the file", lambda: (lambda r: r if r[0] == 200 else None)(
             b.api("GET", f"/v1/chat/{room}/files/{fid}")), ctx.args.arrive_wait)
@@ -337,7 +376,10 @@ def stage_room_file(ctx: Ctx) -> None:
             (m for m in a.messages(room) if m.get("attestation_id") == (sent or {}).get("attestation_id")), None), 30)
         return mine.get("body") == text, {"body": mine.get("body"), "file": bool(mine.get("file"))}
 
-    ctx.step.known_red("file:body_and_file", "CIRISServer#922", body_and_file, [a])
+    ok, seen = body_and_file()
+    ctx.step("file:body_and_file", proves="a message with words and a file keeps both (CIRISServer#922)", ok=ok, seen=seen)
+    if not ok:
+        ctx.step.fail("file:body_and_file_NOT", "a message with a body AND a file dropped the body", [a], r"file|chat")
 
 
 def _events(ws: WebSocket, want: Callable[[Dict[str, Any]], bool], timeout: float) -> Tuple[Optional[Dict[str, Any]], List[Any]]:
@@ -1034,6 +1076,7 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "contact": ("pair", ["boot", "claim", "contact"]),
     "chat": ("pair", ["boot", "claim", "chat"]),
     "room_file": ("pair", ["boot", "claim", "chat", "room_file"]),
+    "codes_file": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "room_file"]),
     "call": ("pair", ["boot", "claim", "chat", "call"]),
     "traces": ("pair", ["boot", "claim", "traces"]),
     "fold": ("fold-pair", ["boot", "claim", "chat", "call"]),

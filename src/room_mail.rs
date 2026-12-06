@@ -109,6 +109,7 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
     tracing::info!("room mail loop started");
     let mut delay = MIN_POLL;
     let mut pen: Option<(Writer, tokio::time::Instant)> = None;
+    let mut receipts_taken = false;
     let mut last_pen_refusal: Option<String> = None;
     let mut pen_opened_once: Option<()> = None;
     // Contacts are re-dialled by their codes at boot and then on a slow
@@ -122,6 +123,23 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
         }
         // Opened bindings: read back once after a restart, kept as they change.
         host.sync_bindings().await;
+        // Private rooms' file receipts: edge asks, the room key signs.
+        if !receipts_taken {
+            if let Some(mut ev) = host.blob_events().await {
+                receipts_taken = true;
+                let h = host.clone();
+                tokio::spawn(async move {
+                    use ciris_edge::mesh::wire::blob::BlobEvent;
+                    use ciris_edge::store_port::ReceiptState;
+                    while let Some(BlobEvent::ReceiptToSign { row, state, .. }) = ev.recv().await {
+                        let row = crate::rooms::row_id(row.0);
+                        if let Err(e) = h.sign_blob_receipt(&row, matches!(state, ReceiptState::Here)).await {
+                            tracing::warn!(row = %hex::encode(row.0), error = %e, "rooms: a private room file's receipt was not signed");
+                        }
+                    }
+                });
+            }
+        }
         if redialled.is_none_or(|at| at.elapsed() >= CONTACT_REDIAL_EVERY)
             && !redialling.swap(true, std::sync::atomic::Ordering::SeqCst)
         {

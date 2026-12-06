@@ -134,7 +134,7 @@ async fn a_public_room_on_one_node_below_the_owner_gate() {
     let reply = r.send(&room, &a.pen, &rooms::text_inner("a reply"), Some(m1)).await.expect("reply").id;
     let reaction = r.send(&room, &a.pen, &rooms::reaction_inner("+1"), Some(m1)).await.expect("reaction").id;
     let att = r
-        .send(&room, &a.pen, &rooms::file_inner("a.txt", "text/plain", b"tiny"), None)
+        .send(&room, &a.pen, &rooms::file_inner("a.txt", "text/plain", b"tiny", ""), None)
         .await
         .expect("a file attached inside a chat message")
         .id;

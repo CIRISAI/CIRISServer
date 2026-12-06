@@ -793,7 +793,17 @@ async fn send_message(
                 ),
             );
         }
-        rooms::file_inner(&f.name, f.mime.as_deref().unwrap_or("application/octet-stream"), &data)
+        if data.len() + req.body.len() > rooms::MAX_FILE_AND_TEXT_BYTES {
+            return refuse(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "chat.file_too_large_inline",
+                format!(
+                    "a file in a message and its words are at most {} bytes together",
+                    rooms::MAX_FILE_AND_TEXT_BYTES
+                ),
+            );
+        }
+        rooms::file_inner(&f.name, f.mime.as_deref().or(f.format.as_deref()).unwrap_or("application/octet-stream"), &data, &req.body)
     } else {
         if req.body.is_empty() || req.body.len() > rooms::MAX_TEXT_BYTES {
             return refuse(
@@ -848,7 +858,7 @@ fn message_json(rooms: &rooms::RoomsHost, room: &RoomView, owner: &Owner, m: &Me
     let kind = inner.and_then(|v| inner_text(v, "t"));
     let body = match kind.as_deref() {
         Some("text") => inner.and_then(|v| inner_text(v, "text")),
-        Some("file") => Some(String::new()),
+        Some("file") => Some(inner.and_then(|v| inner_text(v, "text")).unwrap_or_default()),
         _ => None,
     };
     let reaction = match kind.as_deref() {
@@ -862,6 +872,12 @@ fn message_json(rooms: &rooms::RoomsHost, room: &RoomView, owner: &Owner, m: &Me
                 "mime": inner_text(v, "mime").or_else(|| inner_text(v, "format")),
                 "size": v.get_text("size").and_then(Value::as_u64),
                 "sha256": inner_text(v, "sha256").or_else(|| inner_text(v, "digest")),
+                // Where the bytes are read: `GET /v1/chat/{room}/files/{id}`
+                // with this id, for a file sent in a message and for a room
+                // file alike. `in_message`: the bytes ride in the message
+                // (they are wherever the message opens, nothing is pulled).
+                "attestation_id": rooms::hex_of(&m.id),
+                "in_message": kind.as_deref() == Some("file"),
             })
         }),
         _ => None,
@@ -1133,6 +1149,17 @@ async fn files(st: &ChatState, owner: &Owner, id: &str) -> Result<(RoomView, Vec
     Ok((room, ms.into_iter().filter(|m| m.dimension == rooms::FILE_DIMENSION).collect()))
 }
 
+/// The room's file rows AND its messages that carry a file (`{"t":"file"}`):
+/// what `GET …/files/{id}` reads bytes for.
+async fn files_and_messages_with_a_file(st: &ChatState, owner: &Owner, id: &str) -> Result<(RoomView, Vec<Message>), Response> {
+    let room = room_as_member(st, owner, id).await?;
+    let ms = st.rooms.messages(&room, &owner.key_id).await.map_err(answer)?;
+    let has_file = |m: &Message| {
+        m.dimension == rooms::FILE_DIMENSION || m.inner.as_ref().and_then(|v| inner_text(v, "t")).as_deref() == Some("file")
+    };
+    Ok((room, ms.into_iter().filter(has_file).collect()))
+}
+
 fn file_json(room: &RoomView, m: &Message) -> serde_json::Value {
     let v = m.inner.as_ref();
     let get = |k: &str| v.and_then(|v| inner_text(v, k));
@@ -1175,7 +1202,7 @@ async fn download_file(
         Ok(o) => o,
         Err(r) => return r,
     };
-    let (room, fs) = match files(&st, &owner, &id).await {
+    let (room, fs) = match files_and_messages_with_a_file(&st, &owner, &id).await {
         Ok(x) => x,
         Err(r) => return r,
     };
@@ -1190,14 +1217,26 @@ async fn download_file(
     if m.status != "live" {
         return refuse(StatusCode::GONE, "files.withdrawn", format!("the file row is {}", m.status));
     }
-    match st.rooms.file_bytes(&room, &m.id).await {
+    // A file sent IN a message: its bytes are in the message's own (sealed)
+    // body, so they are here whenever the message opened here.
+    let in_message = m.dimension != rooms::FILE_DIMENSION;
+    let bytes = if in_message {
+        match m.inner.as_ref().and_then(|v| v.get_text("data")).and_then(Value::as_bytes) {
+            Some(b) => Ok(b.to_vec()),
+            None => return refuse(StatusCode::NOT_FOUND, "files.bytes_not_held", "the message carries no file bytes"),
+        }
+    } else {
+        st.rooms.file_bytes(&room, &m.id).await
+    };
+    match bytes {
         Ok(bytes) => {
             let get = |k: &str| m.inner.as_ref().and_then(|v| inner_text(v, k));
             Json(serde_json::json!({
                 "attestation_id": rooms::hex_of(&m.id),
                 "community_id": room.group,
                 "name": get("name"),
-                "format": get("format"),
+                "format": get("format").or_else(|| get("mime")),
+                "in_message": in_message,
                 "size": bytes.len(),
                 "sha256": hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)),
                 "data_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),

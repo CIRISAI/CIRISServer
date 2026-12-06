@@ -106,7 +106,14 @@ pub const WRAP_ALGORITHM: &str = "xwing_hpke_aes256_gcm_hkdf_sha256";
 /// A row is replicated whole to every member. A `file:v1` row never carries
 /// bytes (CC: no `data` member): its bytes are one blob on edge's Blobs plane,
 /// addressed by `digest`.
-pub const MAX_INLINE_FILE_BYTES: usize = 48 * 1024;
+///
+/// 12 KiB, not the 48 KiB first written: a message row is carried whole on the
+/// shaped link, and one with a 40,000-byte file was taken (200) and never
+/// reached the other member's node, while 10,000 bytes crossed (harness
+/// `codes_file`, 12-06). A message that is taken must arrive.
+pub const MAX_INLINE_FILE_BYTES: usize = 12 * 1024;
+/// The most bytes a message's file and its words come to together.
+pub const MAX_FILE_AND_TEXT_BYTES: usize = 14 * 1024;
 /// The largest text body.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 /// The duty every founding declares, and names its founder for (the server's
@@ -950,6 +957,65 @@ impl RoomsHost {
     /// the kept state back once, then writes it whenever something was
     /// opened or noted since. Called by the room mail loop and before a call
     /// is joined.
+    /// **Sign this node's receipt for a private room's file** (edge's
+    /// `BlobEvent::ReceiptToSign`). A file's bytes move between two nodes
+    /// only when each holds the other's signed receipt (`custody:ack:v1`). At
+    /// a clear scope edge has the node key sign it; in a private room the
+    /// signer is the room key this node keeps, which edge does not hold. With
+    /// nobody answering the event, the holder never offered a private room's
+    /// file and no other member's node could open it (Client 12-06).
+    ///
+    /// # Errors
+    /// What stopped it, in words (logged by the caller).
+    pub async fn sign_blob_receipt(&self, row: &RowId, here: bool) -> Result<(), String> {
+        use ciris_persist::federation::custody_ack::CustodyState;
+        let st = first_statement(&self.engine, row)
+            .await
+            .map_err(|r| r.to_string())?
+            .ok_or_else(|| String::from("the file row is not held"))?;
+        let r = rows::decode_statement(&st).map_err(str::to_owned)?;
+        let group = text_of(&r.payload, "group").ok_or_else(|| String::from("the file row names no room"))?;
+        let voice = self
+            .voices()
+            .await
+            .map_err(|r| r.to_string())?
+            .get(&group)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("this node keeps no room key in {group}"))?;
+        let w = voice.writer().await.map_err(|e| e.to_string())?;
+        let head = voice.head().map_err(|e| e.to_string())?;
+        let dir = self.engine.federation_directory();
+        let draft = ciris_persist::ask::blobs::own_receipt(
+            dir.as_ref(),
+            &w.pen,
+            row,
+            if here { CustodyState::Here } else { CustodyState::None },
+            RoomVoice::Private(&head),
+            now_ms(),
+        )
+        .await
+        .map_err(|e| format!("own_receipt: {e}"))?;
+        let signed = w.sign(&draft).await.map_err(|e| format!("sign: {e}"))?;
+        let m = self.mesh().ok_or_else(|| String::from("no mesh"))?;
+        let blobs = {
+            let g = m.handle().await;
+            g.as_ref().and_then(|h| h.blobs()).ok_or_else(|| String::from("no Files plane"))?
+        };
+        let out = blobs.put_receipt(signed.into()).await.map_err(|e| format!("put_receipt: {e:?}"))?;
+        tracing::info!(room = %group, row = %row_hex(row), here, outcome = ?out, "rooms: this node's receipt for a private room's file is signed");
+        self.wake().await;
+        Ok(())
+    }
+
+    /// Edge's file events, taken once the mesh is up (`None` until then, and
+    /// after they were taken).
+    pub async fn blob_events(&self) -> Option<tokio::sync::mpsc::Receiver<ciris_edge::mesh::wire::blob::BlobEvent>> {
+        let m = self.mesh()?;
+        let g = m.handle().await;
+        g.as_ref().and_then(|h| h.blobs()).and_then(|b| b.events())
+    }
+
     pub async fn sync_bindings(&self) {
         let Ok(voices) = self.voices().await else {
             return;
@@ -4305,7 +4371,13 @@ impl RoomsHost {
         // 0.6 rev 16: a shaped_only node carries no file over the shaped-link
         // ceiling; refused before any pull (a held copy is still read: the
         // check is on the link, so it applies to what would be pulled).
-        let held_here = {
+        // persist 62.0.3: a file of at most 16,384 stored bytes carries them
+        // IN ITS ROW and has no blob. The row is the copy: a member's node
+        // that holds the row holds the bytes, and nothing is pulled. (Read
+        // from the blob store only, such a file opened on the node that wrote
+        // it and on no other: Client 12-06, a 10,000-byte file.)
+        let in_row = f.bytes.clone();
+        let held_here = in_row.is_some() || {
             let backend = self.engine.sqlite_backend();
             match backend {
                 Some(b) => blobs::get(b.as_ref(), &sha).await.ok().flatten().is_some(),
@@ -4319,9 +4391,12 @@ impl RoomsHost {
             .engine
             .sqlite_backend()
             .ok_or_else(|| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", "the blob plane reads a sqlite store"))?;
-        let mut held = blobs::get(backend.as_ref(), &sha)
-            .await
-            .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?;
+        let mut held = match in_row {
+            Some(b) => Some(b),
+            None => blobs::get(backend.as_ref(), &sha)
+                .await
+                .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?,
+        };
         let mut waits_on: Option<&'static str> = None;
         if held.is_none()
             && (blobs::cut_if_withdrawn(backend.as_ref(), row, &self.holder_key().await.unwrap_or_default())
@@ -4719,8 +4794,8 @@ pub fn reaction_inner(emoji: &str) -> Value {
 
 /// The inner map of a small inline file in a chat message.
 #[must_use]
-pub fn file_inner(name: &str, mime: &str, data: &[u8]) -> Value {
-    map(vec![
+pub fn file_inner(name: &str, mime: &str, data: &[u8], text: &str) -> Value {
+    let mut m = vec![
         ("t", t("file")),
         ("name", t(name)),
         ("mime", t(mime)),
@@ -4730,7 +4805,12 @@ pub fn file_inner(name: &str, mime: &str, data: &[u8]) -> Value {
             t(&hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data))),
         ),
         ("data", Value::Bytes(data.to_vec())),
-    ])
+    ];
+    // The words sent with the file (CIRISServer#922: they were dropped).
+    if !text.is_empty() {
+        m.push(("text", t(text)));
+    }
+    map(m)
 }
 
 /// Hex of a row id.
@@ -4798,3 +4878,9 @@ fn shaped_link_allows(mesh: Option<&crate::mesh_runtime::MeshRuntime>, size: u64
 }
 
 
+
+/// A row id from its 32 bytes (edge names rows by the same bytes).
+#[must_use]
+pub fn row_id(b: [u8; 32]) -> RowId {
+    RowId(b)
+}
