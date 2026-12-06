@@ -16,6 +16,13 @@ use std::net::{SocketAddr, TcpListener};
 use ciris_persist::federation::FederationDirectory as _;
 use serde_json::json;
 
+/// One at a time. Each test boots two nodes in THIS process, and a node
+/// keeps process-wide state (its owner-seed location, its wire identity, the
+/// current mesh): two tests overlapping answered 403
+/// `community.author_signer_unavailable` ("Key not found: mldsa65.seed")
+/// on whichever lost the race. A production process is one node.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn free_port() -> u16 {
     for _ in 0..200 {
         let l = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -29,6 +36,7 @@ fn free_port() -> u16 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_pair_room_per_person() {
+    let _serial = ONE_AT_A_TIME.lock().await;
     let a_listen: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let mut pb = free_port();
     while pb == a_listen.port() {
@@ -208,6 +216,7 @@ async fn one_pair_room_per_person() {
 /// `superseded`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_open_at_once_settle_on_one_room() {
+    let _serial = ONE_AT_A_TIME.lock().await;
     let a_listen: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let mut pb = free_port();
     while pb == a_listen.port() {
@@ -276,6 +285,7 @@ async fn both_open_at_once_settle_on_one_room() {
 /// B's rows (edge `fetch_person`) and the invitation leaves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_invite_finds_the_invitees_rows_without_an_introduction() {
+    let _serial = ONE_AT_A_TIME.lock().await;
     let a_listen: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let mut pb = free_port();
     while pb == a_listen.port() {
