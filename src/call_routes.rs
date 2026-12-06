@@ -1972,7 +1972,12 @@ async fn unshare(State(st): State<ChatState>, headers: HeaderMap, Path(room): Pa
     };
     match stop_share(&calls, &j).await {
         Some(s) => (StatusCode::OK, Json(json!({ "room": room, "stopped": hex::encode(s.0) }))).into_response(),
-        None => refuse_with(StatusCode::CONFLICT, "call.no_share", "You aren't sharing your screen.", json!({})),
+        // Nothing is live: the share already ended (the node ends it itself
+        // when the share's frames socket closes, so an app that closes the
+        // socket and then asks to stop finds none). Stopping what is already
+        // stopped is done, not a conflict (Client 12-06: 409 call.no_share
+        // 5 ms after the socket's close had ended the stream).
+        None => (StatusCode::OK, Json(json!({ "room": room, "stopped": serde_json::Value::Null, "already_stopped": true }))).into_response(),
     }
 }
 
