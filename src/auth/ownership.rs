@@ -871,15 +871,19 @@ where
     // 0.6 rev 10: a room key's IN-ROOM owner binding of this node (placed in
     // a community) is the room's delivery row, not the node's owner: it is
     // left out of the owner reading, which would otherwise see two owners.
+    //
+    // A row this node holds NO statement of is left out too. It is not
+    // evidence of an owner (there is no signature to read), and persist's
+    // reading answers "waiting" for the whole node while one is in the set:
+    // a device added by code held its owner binding, then a device row
+    // addressed to one of the person's contacts arrived without its author's
+    // statement, and the device read as unowned from then on, every owner
+    // route 403 (Client 12-06). When the statement arrives the row is read.
     let mut owned = Vec::with_capacity(ids.len());
     for id in ids {
-        let in_room = dir
-            .edition2_voices(&id)
-            .await
-            .ok()
-            .and_then(|v| v.first().map(|st| crate::room_binding::in_room_binding_of(st).is_some()))
-            .unwrap_or(false);
-        if !in_room {
+        let voices = dir.edition2_voices(&id).await.unwrap_or_default();
+        let Some(first) = voices.first() else { continue };
+        if crate::room_binding::in_room_binding_of(first).is_none() {
             owned.push(id);
         }
     }

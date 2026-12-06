@@ -563,6 +563,11 @@ impl Calls {
                         .unwrap_or("cancelled"),
                     _ => "cancelled",
                 };
+                // The caller stopped ringing with nobody in the call: that
+                // call is over. (Answered, here or elsewhere, is a live call.)
+                if !matches!(why, "answered" | "answered_elsewhere") {
+                    crate::call_routes::mark_call_over(call_id);
+                }
                 let _ = self.ring.end_incoming(&room, Some(&call_id), why);
             }
             Wire::Decline {
@@ -789,6 +794,9 @@ impl Calls {
     /// stop ringing here. `None` when nothing is ringing in that room.
     pub(crate) async fn decline_ring(&self, room: &str, reason: &str, from: Option<From>) -> Option<serde_json::Value> {
         let i = self.ring.end_incoming(room, None, "declined")?;
+        // Declined here: pressing call afterwards starts a call, it does not
+        // walk into the one just declined.
+        crate::call_routes::mark_call_over(i.call_id);
         let told = match from {
             Some(from) => {
                 let msg = Wire::Decline {

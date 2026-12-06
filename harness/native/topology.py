@@ -69,6 +69,13 @@ BUILTIN: Dict[str, Decl] = {
         {"id": "alice"},
         {"id": "phone", "claim": False},
     ]},
+    # An owner WITH a chat adds a device: two people on codes, and an unclaimed
+    # first-run node the first of them adds.
+    "pair-plus-device": {"nodes": [
+        {"id": "alice"},
+        {"id": "bob"},
+        {"id": "phone", "claim": False},
+    ]},
     "trio-codes-only": {"nodes": [
         {"id": "alice"},
         {"id": "bob"},

@@ -774,6 +774,58 @@ def stage_call_pair(ctx: Ctx) -> None:
     _call_all(ctx, room, _people(ctx, 2), f"call_pair{n}")
 
 
+def stage_call_again(ctx: Ctx) -> None:
+    """PRESSING CALL AFTER A CALL ENDED RINGS: (a) A rings, B declines, A
+    leaves, B presses call 3 s later; (b) the two talk, both leave, B presses
+    call 5 s later. Each time B must open a NEW call that rings A, never walk
+    alone into the call that just ended (Client 12-06)."""
+    room = ctx.values.get("room")
+    if not room:
+        raise MeshError("call_again follows a chat stage")
+    a, b = _people(ctx, 2)
+    wait = min(ctx.args.arrive_wait, 60)
+
+    def ring(frm: Node, to: Node, label: str, not_ids: List[str]) -> Optional[str]:
+        st, j = frm.api("POST", f"/v1/chat/{room}/call", {"alert": "ring", "video": False})
+        cid = (j or {}).get("call_id") if isinstance(j, dict) else None
+        fresh = st == 200 and bool(cid) and cid not in not_ids
+        heard = False
+        if fresh:
+            try:
+                wait_for(f"{to.name} to hear {frm.name}'s ring", lambda: _ringing(to, room), wait, every=1)
+                heard = True
+            except MeshError:
+                heard = False
+        ctx.step(f"call_again:{label}", proves=f"{frm.name} pressing call opens a new call and {to.name} is rung",
+                 status=st, new_call=fresh, rung=heard, call_id=cid)
+        if not (fresh and heard):
+            ctx.step.fail(f"call_again:{label}_NOT", "pressing call joined the call that had ended, or nobody was rung",
+                          [frm, to], r"call: join|call: left|ring|withdrawn", earlier=not_ids, got=cid)
+        return cid
+
+    first = ring(a, b, "a_rings", [])
+    st, said = b.api("POST", f"/v1/chat/{room}/call/decline", {"reason": "busy"})
+    ctx.step("call_again:declined", proves="B declines", status=st)
+    a.api("DELETE", f"/v1/chat/{room}/call")
+    time.sleep(3)
+    second = ring(b, a, "after_decline", [first or ""])
+    st, j = a.api("POST", f"/v1/chat/{room}/call", {"video": False})
+    ctx.step("call_again:answered", proves="A answers B's call: the same call", status=st,
+             same_call=isinstance(j, dict) and j.get("call_id") == second)
+    time.sleep(3)
+    for n in (a, b):
+        n.api("DELETE", f"/v1/chat/{room}/call")
+    time.sleep(5)
+    third = ring(b, a, "after_a_call_ended", [first or "", second or ""])
+    b.api("DELETE", f"/v1/chat/{room}/call")
+    a.api("POST", f"/v1/chat/{room}/call/decline", {"reason": "busy"})
+    time.sleep(3)
+    # The opener's side too: A, who was rung and never answered the third.
+    ring(a, b, "the_other_way", [first or "", second or "", third or ""])
+    a.api("DELETE", f"/v1/chat/{room}/call")
+    b.api("POST", f"/v1/chat/{room}/call/decline", {"reason": "busy"})
+
+
 def stage_add_device(ctx: Ctx) -> None:
     """A NEW DEVICE JOINS BY THE CODE ALONE: the owner opens "add a device";
     an unclaimed first-run node with no bootstrap is given the code; the
@@ -842,6 +894,44 @@ def stage_add_device(ctx: Ctx) -> None:
     except MeshError as e:
         ctx.step.fail("add_device:seated_NOT", "the new device never ended seated", [owner, new],
                       r"add.device|seat|voice", error=str(e)[:400])
+        return
+    # The NEW device is the person's ON ITSELF, and stays so: it names its
+    # owner, and an owner session on it reads contacts (Client 12-06: seated at
+    # the owner, unowned on itself, every owner route 403).
+    pickup = (asked or {}).get("session_pickup") if isinstance(asked, dict) else None
+    st, sess = new.api("POST", "/v1/setup/add-device/session", {"pickup": pickup}, token=None)
+    token = (sess or {}).get("access_token") if isinstance(sess, dict) else None
+    ctx.step("add_device:session", proves="the new device hands the app its owner session, once", status=st,
+             has_token=bool(token), node_owner=s.get("node_owner"))
+    if token:
+        new.token = token
+    owner_person = owner.person
+    seen: Dict[str, Any] = {}
+
+    def owned_here() -> bool:
+        st, o = new.api("GET", "/v1/setup/owned-nodes", token=None)
+        seen["owned"] = (st, o)
+        return st == 200 and isinstance(o, dict) and o.get("owner") == owner_person
+    held_for = 0
+    try:
+        wait_for("the new device to name its owner", lambda: True if owned_here() else None, 30, every=1)
+        # ...and still does after the rows that follow the seat have arrived.
+        t1 = time.monotonic()
+        while time.monotonic() - t1 < 40:
+            if not owned_here():
+                break
+            held_for = round(time.monotonic() - t1)
+            time.sleep(4)
+    except MeshError:
+        pass
+    st, contacts = new.api("GET", "/v1/contacts") if token else (0, None)
+    ok = owned_here() and st == 200
+    ctx.step("add_device:owned_on_itself", proves="the new device names the person as its owner for 40 s after the "
+             "seat, and its owner session reads contacts", owned=str(seen.get("owned"))[:300], held_secs=held_for,
+             contacts_status=st)
+    if not ok:
+        ctx.step.fail("add_device:owned_on_itself_NOT", "the new device is seated at the owner but unowned on itself",
+                      [new], r"owner reading|NoAuthorStatement|owner.s pen|owner_gate|now the person", contacts=str(contacts)[:200])
 
 
 def stage_call_open_join(ctx: Ctx) -> None:
@@ -1154,7 +1244,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3,
     "codes_restart": stage_codes_restart, "share": stage_share, "call_open_join": stage_call_open_join,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
-    "claim_portable": stage_claim_portable,
+    "claim_portable": stage_claim_portable, "call_again": stage_call_again,
 }
 
 # scenario → (default topology, stages)
@@ -1175,6 +1265,8 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "call3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3", "call3"]),
     "add_device": ("new-device", ["boot", "claim", "add_device"]),
     "claim_portable": ("new-device", ["boot", "claim", "claim_portable"]),
+    "add_device_chat": ("pair-plus-device", ["boot", "claim", "codes", "codes_chat", "add_device"]),
+    "call_again": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_again"]),
     "call_restart": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_pair", "codes_restart", "call_pair"]),
 }
 
@@ -1193,6 +1285,7 @@ PLANS: Dict[str, str] = {
                   "pair chat; a message each way",
     "add_device": "an unclaimed first-run node with no bootstrap joins the owner by the add-device code alone",
     "claim_portable": "an unclaimed node is claimed at federation scope with a portable keyset read in place",
+    "call_again": "pressing call just after a call ended (declined, or hung up) opens a new call that rings",
     "call3": "a call of three: the first rings, two answer, and audio from each opens on each other",
     "call_pair": "a call of two in the pair room: each hears the other (run before and after a restart)",
     "share": "in a live call A shares a screen: B's call socket carries the share's start and end events",

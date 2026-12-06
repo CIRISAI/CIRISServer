@@ -1196,6 +1196,20 @@ impl Calls {
         json!({ "view": "this_node", "members": out })
     }
 
+    /// Withdraw the call row this node wrote when it opened a call that is
+    /// now over. Best effort: a failure is logged and the leave stands.
+    pub async fn withdraw_call_row(&self, room: &str, person: &Writer, row_hex: &str) {
+        let Some(id) = crate::rooms::row_of_hex(row_hex) else { return };
+        let view = match self.rooms.view(room).await {
+            Ok(Some(v)) => v,
+            _ => return,
+        };
+        match self.rooms.retract(&view, person, &id, false).await {
+            Ok(_) => tracing::info!(room, "call: the opener left an empty call; its call row is withdrawn"),
+            Err(e) => tracing::info!(room, error = %e, "call: the ended call's row was not withdrawn"),
+        }
+    }
+
     /// Leave this node's call in `room`, if any.
     pub async fn leave_room(&self, room: &str, why: &str) -> Option<serde_json::Value> {
         let j = self.forget(room)?;
@@ -1440,8 +1454,17 @@ pub const LIVE_WINDOW_MS: u64 = 60_000;
 /// most this old (and opens a new call otherwise).
 pub const JOIN_EXISTING_WINDOW_MS: u64 = 10 * 60 * 1000;
 
-/// The calls this process was in and left (ids are random, so one set).
+/// The calls that are over as far as this process knows: the ones it was in
+/// and left, the rings it declined, and the rings whose caller gave up (ids
+/// are random, so one set). A call in here is never the room's "live call"
+/// that pressing call joins.
 static LEFT_CALLS: StdMutex<std::collections::BTreeSet<[u8; 32]>> = StdMutex::new(std::collections::BTreeSet::new());
+
+/// This node learned that call `id` is over for it (declined here, or its
+/// caller stopped ringing with nobody in it).
+pub(crate) fn mark_call_over(id: [u8; 32]) {
+    lock(&LEFT_CALLS).insert(id);
+}
 
 fn frame_budget(video: bool) -> serde_json::Value {
     if video {
@@ -1641,7 +1664,22 @@ async fn leave(
             json!({ "accepted": ["left", "backgrounded"] }),
         );
     };
-    match st.rooms.calls().leave_room(&room, why).await {
+    let calls = st.rooms.calls();
+    // The opener leaving a call nobody else is in: the call is over, and its
+    // row says so (a withdrawn call row is not rung and is never joined). A
+    // member who was never in it (declined, or away) and presses call a
+    // moment later must ring, not sit alone in the ended call (Client 12-06).
+    let ended_row = calls
+        .current(&room)
+        .filter(|j| j.opened && j.others_linked().is_empty())
+        .and_then(|j| j.call_row());
+    let out = calls.leave_room(&room, why).await;
+    if let (Some(row), Some(_)) = (ended_row, &out) {
+        if let Ok(pen) = owner_pen(&st, &headers).await {
+            calls.withdraw_call_row(&room, &pen, &row).await;
+        }
+    }
+    match out {
         Some(s) => (StatusCode::OK, Json(s)).into_response(),
         None => (StatusCode::OK, Json(json!({ "room": room, "left": "not_in_call" }))).into_response(),
     }
