@@ -126,8 +126,11 @@ requires-python = ">=3.10"
 # carries call.full and call.shaped_only, so they leave KNOWN_UNLOCALIZED.
 # FLOOR 0.5.244 (2026-11-29): the first client carrying call.alert_unknown and
 # call.decline_reason_unknown (ringing), so they leave KNOWN_UNLOCALIZED.
+# 0.6.1 (2026-12-06): 0.6.0 shipped still bounded <0.6, so ciris-server 0.6.0
+# and ciris-client 0.6.0 could not be installed together. The 0.6 line pairs
+# with the 0.6 client.
 dependencies = [
-    "ciris-client>=0.5.244,<0.6",
+    "ciris-client>=0.6.0,<0.7",
 ]
 
 [project.urls]
