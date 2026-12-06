@@ -670,6 +670,20 @@ impl Voices {
             .collect())
     }
 
+    async fn put_kept_bindings(&self, kept: &crate::room_binding::KeptBindings) -> Result<()> {
+        let bytes = serde_json::to_vec(kept).map_err(|e| anyhow!("{e}"))?;
+        self.kv.put(b"bindings/kept", &bytes).await.map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn kept_bindings(&self) -> Result<Option<crate::room_binding::KeptBindings>> {
+        Ok(self
+            .kv
+            .get(b"bindings/kept")
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .and_then(|v| serde_json::from_slice(&v).ok()))
+    }
+
     /// Whether this person's device rows were already addressed to `contact`.
     async fn addressed_to(&self, person: &str, contact: &str) -> Result<bool> {
         Ok(self
@@ -927,6 +941,35 @@ impl RoomsHost {
             }
         }
         (tried, opened)
+    }
+
+    /// **Keep and read back this node's opened bindings** (Client 12-06 /
+    /// CIRISServer#925: after a restart the node no longer knew which node a
+    /// room member's key runs on, so a call seated nobody but itself and
+    /// edge refused the other side's media as "not on the roster"). Reads
+    /// the kept state back once, then writes it whenever something was
+    /// opened or noted since. Called by the room mail loop and before a call
+    /// is joined.
+    pub async fn sync_bindings(&self) {
+        let Ok(voices) = self.voices().await else {
+            return;
+        };
+        if self.bindings.needs_restore() {
+            match voices.kept_bindings().await {
+                Ok(Some(kept)) => {
+                    let (h, n) = (kept.held.len(), kept.nodes.len());
+                    self.bindings.restore(kept);
+                    self.note(format!("bindings: read back {h} opened and {n} noted node(s) kept before the restart"));
+                }
+                Ok(None) => {}
+                Err(e) => self.note(format!("bindings: the kept state is unread: {e}")),
+            }
+        }
+        if self.bindings.take_dirty() {
+            if let Err(e) = voices.put_kept_bindings(&self.bindings.kept()).await {
+                self.note(format!("bindings: not kept: {e}"));
+            }
+        }
     }
 
     /// The person behind `room_key` in `room`, when this node has opened
@@ -3996,7 +4039,13 @@ impl RoomsHost {
             let opened = self.bindings.open_confirmation(&from, &ctx, conf, &p.challenge, &p.secret, &xw, &p.person);
             self.bindings.drop_pending(&room, &from);
             match opened {
-                Ok(b) => self.note(format!("binding opened: {from} in {room} is {}", b.person)),
+                Ok(b) => {
+                    self.note(format!("binding opened: {from} in {room} is {}", b.person));
+                    // Kept across a restart, and a call already live in this
+                    // room learns the member's node now.
+                    self.sync_bindings().await;
+                    self.calls().roster_may_have_changed(&room).await;
+                }
                 Err(e) => self.note(format!("binding: the confirmation from {from} did not open: {e:?}")),
             }
         }

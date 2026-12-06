@@ -83,6 +83,20 @@ pub struct OpenedBindings {
     /// The node an in-room owner binding authored by the room key names,
     /// from a carried row (checked against the store when read).
     nodes: Mutex<BTreeMap<(String, String), String>>,
+    /// Something was opened or noted since the last [`Self::take_dirty`].
+    dirty: std::sync::atomic::AtomicBool,
+    /// The kept state was read back once ([`Self::restore`]).
+    restored: std::sync::atomic::AtomicBool,
+}
+
+/// What this node keeps of its opened bindings across a restart: every
+/// binding it opened and every node a room key's in-room binding named.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct KeptBindings {
+    /// `(room, room key, person, binding key name hex)`.
+    pub held: Vec<(String, String, String, String)>,
+    /// `(room, room key, node)`.
+    pub nodes: Vec<(String, String, String)>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -129,7 +143,48 @@ impl OpenedBindings {
             binding_key: binding_key_name(context.binding_key)?,
         };
         lock(&self.held).insert((context.room.to_owned(), room_key.to_owned()), b.clone());
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
         Ok(b)
+    }
+
+    /// Whether anything was opened or noted since the last call (and clear).
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// The state to keep across a restart.
+    #[must_use]
+    pub fn kept(&self) -> KeptBindings {
+        KeptBindings {
+            held: lock(&self.held)
+                .iter()
+                .map(|((r, k), b)| (r.clone(), k.clone(), b.person.clone(), hex::encode(b.binding_key)))
+                .collect(),
+            nodes: lock(&self.nodes).iter().map(|((r, k), n)| (r.clone(), k.clone(), n.clone())).collect(),
+        }
+    }
+
+    /// Whether the kept state still has to be read back (true once).
+    pub fn needs_restore(&self) -> bool {
+        !self.restored.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Read back what this node itself opened before it restarted (its own
+    /// sealed store: a binding enters there only after `open_confirmation`
+    /// opened it on this node). An entry already held is left as it is.
+    pub fn restore(&self, kept: KeptBindings) {
+        let mut held = lock(&self.held);
+        for (room, key, person, bk) in kept.held {
+            let Some(binding_key) = hex::decode(&bk).ok().and_then(|v| <Digest32>::try_from(v).ok()) else {
+                continue;
+            };
+            held.entry((room, key)).or_insert(OpenedBinding { person, binding_key });
+        }
+        drop(held);
+        let mut nodes = lock(&self.nodes);
+        for (room, key, node) in kept.nodes {
+            nodes.entry((room, key)).or_insert(node);
+        }
     }
 
     /// A claim heard for `room_key` in `room`: the person it names.
@@ -176,6 +231,7 @@ impl OpenedBindings {
     /// A carried in-room owner binding: `room_key` names `node` in `room`.
     pub fn note_node(&self, room: &str, room_key: &str, node: &str) {
         lock(&self.nodes).insert((room.to_owned(), room_key.to_owned()), node.to_owned());
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn noted_node(&self, room: &str, room_key: &str) -> Option<String> {
@@ -238,6 +294,33 @@ pub async fn owned_in_room(engine: &Engine, room: &str, room_key: &str, node: &s
         }
     }
     false
+}
+
+/// **Every (room key, node) pair of `room` by its in-room owner bindings**:
+/// the concluded ownership rows placed in the room, each authored by a room
+/// key and naming the node that key runs on (signed by the room key AND the
+/// node). This is what a CALL needs to name a member's node: the pair is in
+/// the room's own rows, held by every member, whether or not this node has
+/// opened that room key's person binding (which only says WHO the member
+/// is, and is opened pairwise). Without it, in a room of three the two
+/// invitees could not name each other's nodes, and no call of three worked.
+pub async fn nodes_in_room(engine: &Engine, room: &str) -> Vec<(String, String)> {
+    let dir = engine.federation_directory();
+    let family = ciris_verify_core::namespace_match::family_id(crate::auth::ownership::OWNERSHIP_FAMILY);
+    let Ok(ids) = ciris_persist::ask::rows::rows_by_family(dir.as_ref(), &family).await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for id in ids {
+        let Ok(voices) = dir.edition2_voices(&id).await else { continue };
+        let Some((author, node, r)) = voices.iter().find_map(|st| in_room_binding_of(st)) else {
+            continue;
+        };
+        if r == room && seats::row_concluded(dir.as_ref(), &id).await.unwrap_or(false) {
+            out.push((author, node));
+        }
+    }
+    out
 }
 
 /// The node `room_key` reaches in `room`, by the chain above; `None` when any

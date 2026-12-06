@@ -639,6 +639,132 @@ def _seated(ctx: Ctx, tag: str, room: str, nodes: List[Node], wait: float) -> No
             raise
 
 
+def _call_all(ctx: Ctx, room: str, nodes: List[Node], label: str) -> None:
+    """EVERY member hears EVERY other: the first rings, the rest answer, and
+    an audio frame from each opens on each other's call socket."""
+    wait = min(ctx.args.arrive_wait, 90)
+    first = nodes[0]
+    st, joined = first.api("POST", f"/v1/chat/{room}/call", {"alert": "ring", "video": False})
+    call_id = (joined or {}).get("call_id") if isinstance(joined, dict) else None
+    ctx.step(f"{label}:open", proves=f"{first.name} rings the room", status=st, call_id=call_id)
+    if st != 200:
+        ctx.step.fail(f"{label}:open_NOT", "the call did not open", [first], r"call")
+        raise MeshError(f"no call: {joined}")
+    for n in nodes[1:]:
+        try:
+            wait_for(f"{n.name} to hear the ring", lambda n=n: _ringing(n, room), wait, every=1)
+        except MeshError:
+            ctx.step.fail(f"{label}:ring_NOT:{n.name}", "the ring never arrived", nodes, r"ring|call")
+        st, j = n.api("POST", f"/v1/chat/{room}/call", {"video": False})
+        same = st == 200 and (j or {}).get("call_id") == call_id
+        ctx.step(f"{label}:answer:{n.name}", proves="the answer lands in the same call", status=st, same_call=same)
+        if not same:
+            ctx.step.fail(f"{label}:answer_NOT:{n.name}", "the answer must join the ringing call", nodes, r"call|join")
+            raise MeshError(f"{n.name} is not in the call")
+    socks = {n.name: WebSocket(n.url, f"/v1/chat/{room}/call/frames", n.token) for n in nodes}
+    tags = {n.name: b"hx-" + n.name.encode() + b"-" + os.urandom(6).hex().encode() for n in nodes}
+    heard: Dict[str, set] = {n.name: set() for n in nodes}
+    want = {n.name: {m.name for m in nodes if m is not n} for n in nodes}
+    stop = threading.Event()
+
+    def pump(name: str) -> None:
+        ws = socks[name]
+        while not stop.is_set() and heard[name] != want[name]:
+            r = ws.recv(timeout=1)
+            if r and r[0] == 0x2:
+                for other, tag in tags.items():
+                    if other != name and tag in r[1]:
+                        heard[name].add(other)
+
+    threads = [threading.Thread(target=pump, args=(n.name,), daemon=True) for n in nodes]
+    for t in threads:
+        t.start()
+    t0 = time.monotonic()
+    deadline = t0 + wait
+    sent = 0
+    while time.monotonic() < deadline and any(heard[n.name] != want[n.name] for n in nodes):
+        for n in nodes:
+            # call_frames VERSION 1, codec 0xFF (opaque: audio), base layer.
+            socks[n.name].send(0x2, bytes([1, 0xFF, 0, 0, 0]) + tags[n.name] + os.urandom(64))
+        sent += 1
+        time.sleep(0.2)
+    stop.set()
+    for t in threads:
+        t.join(timeout=3)
+    states = {n.name: ((n.api("GET", f"/v1/chat/{room}/call")[1] or {}).get("joined") or {}) for n in nodes}
+    ok = all(heard[n.name] == want[n.name] for n in nodes)
+    ctx.step(f"{label}:heard", proves="an audio frame from every member opens on every other member's socket",
+             secs=round(time.monotonic() - t0, 1), rounds=sent,
+             heard={k: sorted(v) for k, v in heard.items()},
+             attendees={k: len(v.get("attendees") or []) for k, v in states.items()},
+             legs={k: v.get("legs") for k, v in states.items()})
+    if not ok:
+        missing = {k: sorted(want[k] - heard[k]) for k in heard if want[k] != heard[k]}
+        ctx.step.fail(f"{label}:heard_NOT", "not every member heard every other", nodes,
+                      r"call|frame|stream|leg|roster|alm|media", missing=missing)
+    for ws in socks.values():
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+    for n in reversed(nodes):
+        n.api("DELETE", f"/v1/chat/{room}/call")
+    time.sleep(2)
+
+
+def stage_call3(ctx: Ctx) -> None:
+    """A call of THREE in the room of three: everyone hears everyone."""
+    room = ctx.values.get("room3")
+    if not room:
+        raise MeshError("the call of three follows codes_room3")
+    _call_all(ctx, room, _people(ctx, 3), "call3")
+
+
+def stage_call_pair(ctx: Ctx) -> None:
+    """A call of two in the pair room: each hears the other."""
+    room = ctx.values.get("room")
+    if not room:
+        raise MeshError("the pair call follows a chat stage")
+    n = ctx.values.get("pair_calls", 0) + 1
+    ctx.values["pair_calls"] = n
+    _call_all(ctx, room, _people(ctx, 2), f"call_pair{n}")
+
+
+def stage_call_open_join(ctx: Ctx) -> None:
+    """A call opened WITHOUT a ring is joined by the next member who presses
+    call: one call id in the room, both listed."""
+    a, b = _people(ctx, 2)
+    room = ctx.values.get("room")
+    wait = min(ctx.args.arrive_wait, 60)
+    st, joined = a.api("POST", f"/v1/chat/{room}/call", {"alert": "open", "video": False})
+    call_id = (joined or {}).get("call_id") if isinstance(joined, dict) else None
+    ctx.step("call_open:open", proves="A opens a call with no ring", status=st, call_id=call_id)
+    try:
+        def b_holds() -> Optional[Any]:
+            st, t = b.api("GET", f"/v1/chat/{room}/messages")
+            return True if st == 200 and "chat:call:v1" in json.dumps(t) else None
+        wait_for(f"{b.name} to hold the call row", b_holds, wait, every=1)
+    except MeshError:
+        ctx.step.fail("call_open:row_NOT", "B never held A's call row", [a, b], r"call|row")
+    st2, bj = b.api("POST", f"/v1/chat/{room}/call", {"video": False})
+    same = st2 == 200 and (bj or {}).get("call_id") == call_id
+    ctx.step("call_open:join", proves="B's call lands in A's call (one call id in the room)", status=st2,
+             same_call=same, b_call_id=(bj or {}).get("call_id") if isinstance(bj, dict) else None)
+    if not same:
+        ctx.step.fail("call_open:join_NOT", "a member pressing call while one is live must join it, not "
+                      "open a second", [a, b], r"call|join")
+    else:
+        try:
+            wait_for("A to see two attendees", lambda: (lambda s: s if len((((s or {}).get("joined") or {})
+                     .get("attendees")) or []) >= 2 else None)(a.api("GET", f"/v1/chat/{room}/call")[1]), wait, every=1)
+            ctx.step("call_open:both_in", proves="A's call lists both")
+        except MeshError:
+            ctx.step.fail("call_open:both_in_NOT", "A's call never listed B", [a, b], r"call|leg|join")
+    for n in (b, a):
+        n.api("DELETE", f"/v1/chat/{room}/call")
+    time.sleep(2)
+
+
 def stage_share(ctx: Ctx) -> None:
     """A SCREEN SHARE'S EVENTS reach the other member: in a live call A
     starts a share; B's call socket carries `stream_added` (kind share) and
@@ -828,7 +954,8 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "boot": stage_boot, "claim": stage_claim, "contact": stage_contact, "chat": stage_chat,
     "room_file": stage_room_file, "call": stage_call, "traces": stage_traces,
     "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3,
-    "codes_restart": stage_codes_restart, "share": stage_share,
+    "codes_restart": stage_codes_restart, "share": stage_share, "call_open_join": stage_call_open_join,
+    "call3": stage_call3, "call_pair": stage_call_pair,
 }
 
 # scenario → (default topology, stages)
@@ -844,7 +971,9 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     # Codes are the only link (no canonical, no bootstrap anywhere).
     "codes": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "codes_restart"]),
     "codes3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3"]),
-    "share": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "share"]),
+    "share": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_open_join", "share"]),
+    "call3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3", "call3"]),
+    "call_restart": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_pair", "codes_restart", "call_pair"]),
 }
 
 PLANS: Dict[str, str] = {
@@ -860,6 +989,8 @@ PLANS: Dict[str, str] = {
              "node must come to hold a link to the other's node by dialling the code's address",
     "codes_chat": "A opens a chat with B's person with NO introduction; B accepts from the inbox; both read a "
                   "pair chat; a message each way",
+    "call3": "a call of three: the first rings, two answer, and audio from each opens on each other",
+    "call_pair": "a call of two in the pair room: each hears the other (run before and after a restart)",
     "share": "in a live call A shares a screen: B's call socket carries the share's start and end events",
     "codes_restart": "B's node stops and starts; with no invitation the two nodes link again (boot re-dial) and "
                      "a message crosses each way",

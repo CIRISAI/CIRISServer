@@ -120,6 +120,8 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
         if *stop.borrow() {
             break;
         }
+        // Opened bindings: read back once after a restart, kept as they change.
+        host.sync_bindings().await;
         if redialled.is_none_or(|at| at.elapsed() >= CONTACT_REDIAL_EVERY)
             && !redialling.swap(true, std::sync::atomic::Ordering::SeqCst)
         {

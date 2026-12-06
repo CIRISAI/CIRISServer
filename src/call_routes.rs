@@ -475,7 +475,11 @@ impl Calls {
     }
 
     fn forget(&self, room: &str) -> Option<Arc<Joined>> {
-        lock(&self.joined).remove(room)
+        let j = lock(&self.joined).remove(room);
+        if let Some(j) = &j {
+            lock(&LEFT_CALLS).insert(j.call_id);
+        }
+        j
     }
 
     /// The ring events of this node (`call_ringing`, `call_ring_ended`, …).
@@ -559,10 +563,43 @@ impl Calls {
 
     /// A node joined this node's call in `room` (an answer to its ring, or
     /// the call's own reach): put it on the roster and the attendees.
+    /// Seat, in the call book, the node of every voice of `roster` this node
+    /// can name (a binding it opened for that room key). Answers how many
+    /// besides its own.
+    async fn seat_room(&self, book: &crate::call_wire::CallBook, room: &str, roster: &[String], me: &str) -> usize {
+        // By the room's own in-room owner bindings (room key ↔ node, held by
+        // every member), for the voices on the roster.
+        let mut n = 0;
+        for (voice, node) in crate::room_binding::nodes_in_room(&self.engine, room).await {
+            if voice != me && node != self.node && roster.contains(&voice) {
+                book.seat(room, &node, &voice);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// The room's members were bound or seated since the call was joined
+    /// (a binding opened mid-call): seat them and tell edge the roster.
+    pub(crate) async fn roster_may_have_changed(&self, room: &str) {
+        let Some(j) = self.current(room) else { return };
+        let Some(book) = self.book() else { return };
+        let Ok(Some(view)) = self.rooms.view(room).await else { return };
+        self.seat_room(&book, room, &view.roster, &j.me.voice).await;
+        let Some(wire) = self.wire().await else { return };
+        let roster = crate::call_wire::roster(&self.engine, &book, room).await;
+        if let Err(e) = wire.call_roster_changed(roster) {
+            tracing::info!(room, error = %e, "call: roster change not taken");
+        }
+    }
+
     pub(crate) async fn member_joined(&self, room: &str, node: &str) {
         let Some(j) = self.current(room) else { return };
         let fresh = lock(&j.attendees).insert(node.to_owned());
         let Some(book) = self.book() else { return };
+        if let Ok(Some(view)) = self.rooms.view(room).await {
+            self.seat_room(&book, room, &view.roster, &j.me.voice).await;
+        }
         let Some(wire) = self.wire().await else { return };
         let roster = crate::call_wire::roster(&self.engine, &book, room).await;
         if let Err(e) = wire.call_roster_changed(roster) {
@@ -631,6 +668,12 @@ impl Calls {
             tracing::info!(room, error = %e, "call: held grants not installed at join");
         }
         book.seat(room, &self.node, &me.voice);
+        // EVERY member's node this node can name goes on the call's roster,
+        // not only the caller's (Client 12-06: in a call of three, B never
+        // named C, so B refused A's relay of C's stream as naming an
+        // ancestor off its roster, and held no leg to C).
+        self.rooms.sync_bindings().await;
+        self.seat_room(&book, &view.group, &view.roster, &me.voice).await;
         let answering = self.ring.incoming_in(room);
         let mut attendees: BTreeSet<String> = BTreeSet::new();
         attendees.insert(self.node.clone());
@@ -644,11 +687,45 @@ impl Calls {
                 }
                 (i.call_id, false)
             }
+            // No ring heard. A call opened WITHOUT a ring (alert open or
+            // notify) leaves no incoming here, so a member pressing "call"
+            // used to open a second call beside the live one (Client 12-06:
+            // B opened its own call id 21 s after A's). The room's newest
+            // call row, when it is recent and this node can read its call
+            // id, IS the room's call: join it. A room has no "call ended"
+            // row, so recency is the only liveness there is; joining an id
+            // nobody is in any more is the same as opening one, and everyone
+            // who presses call in the window meets on the same id.
             None => {
-                let mut id = [0u8; 32];
-                ciris_crypto::random::fill(&mut id)
-                    .map_err(|e| refusal(503, "call.plumbing", "Calls aren't available on this device right now.", e.to_string()))?;
-                (id, true)
+                let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+                let live = self
+                    .rooms
+                    .call_rows(&view)
+                    .await
+                    .into_iter()
+                    .filter(|r| !r.withdrawn && now.saturating_sub(r.at_ms) <= JOIN_EXISTING_WINDOW_MS)
+                    // A call this node was in and left is not rejoined: the
+                    // person pressing call again is starting one.
+                    .filter(|r| r.call_id.is_some_and(|id| !lock(&LEFT_CALLS).contains(&id)))
+                    .max_by_key(|r| r.at_ms);
+                match live.and_then(|r| r.call_id.map(|id| (id, r.author))) {
+                    Some((id, opener)) => {
+                        if opener != me.voice {
+                            if let Some(n) = self.rooms.node_of_room_key(room, &opener).await {
+                                book.seat(room, &n, &opener);
+                                attendees.insert(n);
+                            }
+                        }
+                        tracing::info!(room, "call: joining the room's live call (no ring was heard)");
+                        (id, false)
+                    }
+                    None => {
+                        let mut id = [0u8; 32];
+                        ciris_crypto::random::fill(&mut id)
+                            .map_err(|e| refusal(503, "call.plumbing", "Calls aren't available on this device right now.", e.to_string()))?;
+                        (id, true)
+                    }
+                }
             }
         };
         let roster = crate::call_wire::roster(&self.engine, &book, room).await;
@@ -1358,6 +1435,13 @@ pub const MEDIA_REFUSED_NOT_ON_ROSTER: &str = "mesh_media_refused_not_on_roster"
 
 /// A call row this recent counts as live.
 pub const LIVE_WINDOW_MS: u64 = 60_000;
+
+/// A member pressing "call" joins the room's newest call row when it is at
+/// most this old (and opens a new call otherwise).
+pub const JOIN_EXISTING_WINDOW_MS: u64 = 10 * 60 * 1000;
+
+/// The calls this process was in and left (ids are random, so one set).
+static LEFT_CALLS: StdMutex<std::collections::BTreeSet<[u8; 32]>> = StdMutex::new(std::collections::BTreeSet::new());
 
 fn frame_budget(video: bool) -> serde_json::Value {
     if video {
