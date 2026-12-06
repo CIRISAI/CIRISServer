@@ -821,9 +821,48 @@ def stage_call_again(ctx: Ctx) -> None:
     a.api("POST", f"/v1/chat/{room}/call/decline", {"reason": "busy"})
     time.sleep(3)
     # The opener's side too: A, who was rung and never answered the third.
-    ring(a, b, "the_other_way", [first or "", second or "", third or ""])
-    a.api("DELETE", f"/v1/chat/{room}/call")
-    b.api("POST", f"/v1/chat/{room}/call/decline", {"reason": "busy"})
+    fourth = ring(a, b, "the_other_way", [first or "", second or "", third or ""])
+    # A call that ended by both leaving, then B's node restarts, then B
+    # presses call (Client 12-06: 12 s after the restart B joined the ended
+    # call, opened=false, and A was never rung).
+    st, j = b.api("POST", f"/v1/chat/{room}/call", {"video": False})
+    ctx.step("call_again:answered2", proves="B answers A's call", status=st,
+             same_call=isinstance(j, dict) and j.get("call_id") == fourth)
+    time.sleep(3)
+    for n in (b, a):
+        n.api("DELETE", f"/v1/chat/{room}/call")
+    time.sleep(2)
+    b.stop()
+    b.start(health_timeout=ctx.args.ready_wait)
+    b.login()
+    try:
+        wait_for("the two nodes to be linked again", lambda: _linked_to(b, a) and _linked_to(a, b), wait, every=1)
+    except MeshError:
+        ctx.step.fail("call_again:relinked_NOT", "the nodes did not link again after B's restart", [a, b], r"dial|link")
+    time.sleep(8)
+    fifth = ring(b, a, "after_a_restart", [first or "", second or "", third or "", fourth or ""])
+    b.api("DELETE", f"/v1/chat/{room}/call")
+    a.api("POST", f"/v1/chat/{room}/call/decline", {"reason": "busy"})
+    # ...and the opener restarting: B opened the fifth and left it alone.
+    time.sleep(2)
+    b.stop()
+    b.start(health_timeout=ctx.args.ready_wait)
+    b.login()
+    try:
+        wait_for("the two nodes to be linked again", lambda: _linked_to(b, a) and _linked_to(a, b), wait, every=1)
+    except MeshError:
+        pass
+    time.sleep(8)
+    ring(b, a, "opener_after_a_restart", [first or "", second or "", third or "", fourth or "", fifth or ""])
+    b.api("DELETE", f"/v1/chat/{room}/call")
+    a.api("POST", f"/v1/chat/{room}/call/decline", {"reason": "busy"})
+
+
+def stage_second_away(ctx: Ctx) -> None:
+    """The second person's node stops (their rows can no longer be fetched)."""
+    b = _people(ctx, 2)[1]
+    b.stop()
+    ctx.step("second_away", proves=f"{b.name}'s node is stopped; {_people(ctx, 2)[0].name} still holds the chat and the contact")
 
 
 def stage_add_device(ctx: Ctx) -> None:
@@ -1244,7 +1283,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3,
     "codes_restart": stage_codes_restart, "share": stage_share, "call_open_join": stage_call_open_join,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
-    "claim_portable": stage_claim_portable, "call_again": stage_call_again,
+    "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away,
 }
 
 # scenario → (default topology, stages)
@@ -1266,6 +1305,7 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "add_device": ("new-device", ["boot", "claim", "add_device"]),
     "claim_portable": ("new-device", ["boot", "claim", "claim_portable"]),
     "add_device_chat": ("pair-plus-device", ["boot", "claim", "codes", "codes_chat", "add_device"]),
+    "add_device_away": ("pair-plus-device", ["boot", "claim", "codes", "codes_chat", "second_away", "add_device"]),
     "call_again": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_again"]),
     "call_restart": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_pair", "codes_restart", "call_pair"]),
 }

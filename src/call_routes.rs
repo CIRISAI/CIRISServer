@@ -477,7 +477,7 @@ impl Calls {
     fn forget(&self, room: &str) -> Option<Arc<Joined>> {
         let j = lock(&self.joined).remove(room);
         if let Some(j) = &j {
-            lock(&LEFT_CALLS).insert(j.call_id);
+            mark_call_over(j.call_id);
         }
         j
     }
@@ -706,7 +706,7 @@ impl Calls {
                     .filter(|r| !r.withdrawn && now.saturating_sub(r.at_ms) <= JOIN_EXISTING_WINDOW_MS)
                     // A call this node was in and left is not rejoined: the
                     // person pressing call again is starting one.
-                    .filter(|r| r.call_id.is_some_and(|id| !lock(&LEFT_CALLS).contains(&id)))
+                    .filter(|r| r.call_id.is_some_and(|id| !call_is_over(&id)))
                     .max_by_key(|r| r.at_ms);
                 match live.and_then(|r| r.call_id.map(|id| (id, r.author))) {
                     Some((id, opener)) => {
@@ -1458,12 +1458,61 @@ pub const JOIN_EXISTING_WINDOW_MS: u64 = 10 * 60 * 1000;
 /// and left, the rings it declined, and the rings whose caller gave up (ids
 /// are random, so one set). A call in here is never the room's "live call"
 /// that pressing call joins.
-static LEFT_CALLS: StdMutex<std::collections::BTreeSet<[u8; 32]>> = StdMutex::new(std::collections::BTreeSet::new());
+static LEFT_CALLS: StdMutex<Option<std::collections::VecDeque<[u8; 32]>>> = StdMutex::new(None);
 
-/// This node learned that call `id` is over for it (declined here, or its
-/// caller stopped ringing with nobody in it).
+/// How many ended calls are remembered (far more than ten minutes of calls).
+const OVER_KEPT: usize = 256;
+/// Where they are kept across a restart, under the node home: a member whose
+/// node restarts between a call ending and their next press of call must not
+/// walk into the ended call (Client 12-06).
+const OVER_FILE: &str = "calls_over.json";
+
+fn over_path() -> Option<std::path::PathBuf> {
+    crate::halt_gate::home().map(|h| h.join(OVER_FILE))
+}
+
+fn with_over<R>(f: impl FnOnce(&mut std::collections::VecDeque<[u8; 32]>) -> R) -> R {
+    let mut g = lock(&LEFT_CALLS);
+    let q = g.get_or_insert_with(|| {
+        over_path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+            .map(|v| {
+                v.iter()
+                    .filter_map(|h| hex::decode(h).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    f(q)
+}
+
+/// Is call `id` over as far as this node knows?
+fn call_is_over(id: &[u8; 32]) -> bool {
+    with_over(|q| q.contains(id))
+}
+
+/// This node learned that call `id` is over for it: it left it, declined its
+/// ring, or its caller stopped ringing with nobody in it.
 pub(crate) fn mark_call_over(id: [u8; 32]) {
-    lock(&LEFT_CALLS).insert(id);
+    let snapshot = with_over(|q| {
+        if q.contains(&id) {
+            return None;
+        }
+        q.push_back(id);
+        while q.len() > OVER_KEPT {
+            q.pop_front();
+        }
+        Some(q.iter().map(hex::encode).collect::<Vec<String>>())
+    });
+    if let (Some(v), Some(p)) = (snapshot, over_path()) {
+        if let Ok(bytes) = serde_json::to_vec(&v) {
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &p)).is_err() {
+                tracing::debug!(path = %p.display(), "ended calls not written");
+            }
+        }
+    }
 }
 
 fn frame_budget(video: bool) -> serde_json::Value {
@@ -1669,9 +1718,11 @@ async fn leave(
     // row says so (a withdrawn call row is not rung and is never joined). A
     // member who was never in it (declined, or away) and presses call a
     // moment later must ring, not sit alone in the ended call (Client 12-06).
+    // In a room of two the opener leaving ends the call whoever is linked.
+    let pair = matches!(st.rooms.view(&room).await, Ok(Some(v)) if v.roster.len() <= 2);
     let ended_row = calls
         .current(&room)
-        .filter(|j| j.opened && j.others_linked().is_empty())
+        .filter(|j| j.opened && (pair || j.others_linked().is_empty()))
         .and_then(|j| j.call_row());
     let out = calls.leave_room(&room, why).await;
     if let (Some(row), Some(_)) = (ended_row, &out) {

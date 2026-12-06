@@ -813,7 +813,36 @@ pub async fn ensure_agent_owned(
 /// # Errors
 /// A directory read, or the reading waits on rows not held (named).
 pub async fn node_owner(engine: &Engine, node: &str) -> Result<Option<String>, String> {
-    node_owner_in(engine.federation_directory().as_ref(), node).await
+    let read = node_owner_in(engine.federation_directory().as_ref(), node).await;
+    // Only for THIS node's own key: what it last confirmed about itself.
+    if crate::node_key::wire_identity() != Some(node) {
+        return read;
+    }
+    match read {
+        Ok(owner) => {
+            last_confirmed_owner::remember(node, owner.as_deref());
+            Ok(owner)
+        }
+        // "Waiting" is not an answer. Persist's reading waits for the whole
+        // node while any row in the owner's lane is held without its author's
+        // statement (CIRISPersist#1315), and that row need not be about this
+        // node at all: a device added by code read its owner, then refused a
+        // batch of the owner's rows, held one in a single voice, and read as
+        // unowned from then on, every owner route 403 (Client 12-06). The
+        // owner this node last confirmed stands until the reading answers
+        // again; `is_steward_bound` still checks revocations.
+        Err(e) if e.contains("owner_reading: waiting on") => match last_confirmed_owner::get(node) {
+            Some(o) => {
+                if last_confirmed_owner::warn_now() {
+                    tracing::warn!(node = %node, owner = %o, error = %e,
+                        "owner reading: waiting; the owner last confirmed on this node stands (said at most once a minute)");
+                }
+                Ok(Some(o))
+            }
+            None => Err(e),
+        },
+        Err(e) => Err(e),
+    }
 }
 
 /// [`node_owner`] over a directory. The 0.6 answer to persist's retired
@@ -879,13 +908,29 @@ where
     // addressed to one of the person's contacts arrived without its author's
     // statement, and the device read as unowned from then on, every owner
     // route 403 (Client 12-06). When the statement arrives the row is read.
+    // The same holds for a row held only in a voice that is not its author's.
     let mut owned = Vec::with_capacity(ids.len());
     for id in ids {
         let voices = dir.edition2_voices(&id).await.unwrap_or_default();
         let Some(first) = voices.first() else { continue };
-        if crate::room_binding::in_room_binding_of(first).is_none() {
-            owned.push(id);
+        if crate::room_binding::in_room_binding_of(first).is_some() {
+            continue;
         }
+        // Held in a voice that is not its author's (the node's own second
+        // voice, say, while the author's statement can't be fetched because
+        // its node is away): persist presents a row by the statement whose
+        // `iss` is the row's author, and has none to present.
+        let rows: Vec<_> = voices
+            .iter()
+            .filter_map(|st| ciris_persist::ask::rows::decode_statement(st).ok())
+            .collect();
+        let author = rows.iter().find_map(|r| r.author.clone());
+        if let Some(a) = author {
+            if !rows.iter().any(|r| r.iss == a) {
+                continue;
+            }
+        }
+        owned.push(id);
     }
     let ids = owned;
     if ids.is_empty() {
@@ -1137,6 +1182,67 @@ pub async fn is_steward_bound(engine: &Engine, node_key_id: &str) -> Option<Stri
         Some(owner)
     } else {
         None
+    }
+}
+
+/// The owner each node key was last CONFIRMED to have by persist's owner
+/// reading, kept in memory and in `<home>/owner_last_confirmed.json` so it
+/// holds across a restart. Written only when the answer changes. Used only
+/// when the reading answers "waiting" ([`is_steward_bound`]).
+mod last_confirmed_owner {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    const FILE: &str = "owner_last_confirmed.json";
+    static MAP: Mutex<Option<BTreeMap<String, String>>> = Mutex::new(None);
+    static WARNED: Mutex<Option<Instant>> = Mutex::new(None);
+
+    fn path() -> Option<std::path::PathBuf> {
+        crate::halt_gate::home().map(|h| h.join(FILE))
+    }
+
+    fn with<R>(f: impl FnOnce(&mut BTreeMap<String, String>) -> R) -> R {
+        let mut g = MAP.lock().unwrap_or_else(|p| p.into_inner());
+        let m = g.get_or_insert_with(|| {
+            path()
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default()
+        });
+        f(m)
+    }
+
+    pub(super) fn get(node: &str) -> Option<String> {
+        with(|m| m.get(node).cloned())
+    }
+
+    pub(super) fn remember(node: &str, owner: Option<&str>) {
+        let changed = with(|m| match owner {
+            Some(o) if m.get(node).map(String::as_str) == Some(o) => None,
+            Some(o) => {
+                m.insert(node.to_owned(), o.to_owned());
+                Some(m.clone())
+            }
+            None => m.remove(node).map(|_| m.clone()),
+        });
+        if let (Some(m), Some(p)) = (changed, path()) {
+            if let Ok(bytes) = serde_json::to_vec(&m) {
+                let tmp = p.with_extension("json.tmp");
+                if std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &p)).is_err() {
+                    tracing::debug!(path = %p.display(), "last confirmed owner not written");
+                }
+            }
+        }
+    }
+
+    pub(super) fn warn_now() -> bool {
+        let mut g = WARNED.lock().unwrap_or_else(|p| p.into_inner());
+        let due = g.is_none_or(|t| t.elapsed().as_secs() >= 60);
+        if due {
+            *g = Some(Instant::now());
+        }
+        due
     }
 }
 
