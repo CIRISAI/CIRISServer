@@ -130,7 +130,7 @@ static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 ///
 /// A poisoned lock recomputes rather than failing: a status surface that goes dark
 /// because of its own cache is worse than one that costs a query.
-pub async fn cached(engine: &std::sync::Arc<ciris_persist::prelude::Engine>) -> MeshStatus {
+pub async fn cached(engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>) -> MeshStatus {
     if let Some(snap) = fresh_snapshot(Instant::now()) {
         return snap;
     }
@@ -170,7 +170,7 @@ pub async fn cached(engine: &std::sync::Arc<ciris_persist::prelude::Engine>) -> 
 /// guard lived in the request it would release while the walk was still running,
 /// and the next request would start a second one — repeated cancellation against a
 /// public endpoint would then defeat single-flight entirely.
-fn spawn_refresh(engine: &std::sync::Arc<ciris_persist::prelude::Engine>, flight: RefreshFlight) {
+fn spawn_refresh(engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>, flight: RefreshFlight) {
     let engine = std::sync::Arc::clone(engine);
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
@@ -223,7 +223,7 @@ impl Drop for RefreshFlight {
 
 /// Take a new snapshot, reading each figure independently so one failure does not
 /// blank the rest.
-pub async fn refresh(engine: &ciris_persist::prelude::Engine) -> MeshStatus {
+pub async fn refresh(engine: &crate::gone::persist::prelude::Engine) -> MeshStatus {
     let mut unavailable: Vec<String> = Vec::new();
 
     let (identities, trace_events) = match engine.storage_summary().await {
@@ -270,7 +270,7 @@ pub async fn refresh(engine: &ciris_persist::prelude::Engine) -> MeshStatus {
 /// A refresh that FAILED is still worth caching: its `unavailable` notes are the
 /// current truth, and discarding it would leave callers reading a healthy older
 /// snapshot while the store is unreadable.
-async fn refresh_into_cache(engine: &ciris_persist::prelude::Engine) -> MeshStatus {
+async fn refresh_into_cache(engine: &crate::gone::persist::prelude::Engine) -> MeshStatus {
     let fresh = refresh(engine).await;
     if let Ok(mut guard) = CACHE.lock() {
         *guard = Some((Instant::now(), fresh.clone()));

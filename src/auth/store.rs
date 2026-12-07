@@ -50,10 +50,10 @@
 //! delegates to the fabric routes — no schema fork, because both sides were
 //! always the same table.
 
-use ciris_persist::prelude::Engine;
-use ciris_persist::service_token_revocation::sqlite::SqliteServiceTokenRevocationBackend;
-use ciris_persist::wa_cert::sqlite::SqliteWaCertBackend;
-use ciris_persist::wa_cert::{Error as WaCertBackendError, WaCert, WaCertService, WaRole};
+use crate::gone::persist::prelude::Engine;
+use crate::gone::persist::service_token_revocation::sqlite::SqliteServiceTokenRevocationBackend;
+use crate::gone::persist::wa_cert::sqlite::SqliteWaCertBackend;
+use crate::gone::persist::wa_cert::{Error as WaCertBackendError, WaCert, WaCertService, WaRole};
 // Only the postgres arms hold an `Arc<PostgresBackend>`, and those exist on
 // Linux alone — so the import is unused elsewhere and `-D warnings` fails.
 #[cfg(target_os = "linux")]
@@ -71,9 +71,9 @@ pub enum StoreError {
     /// points debugging at the storage layer instead of at auth support.
     NoAuthBackend,
     /// A substrate `wa_cert` call failed.
-    WaCert(ciris_persist::wa_cert::Error),
+    WaCert(crate::gone::persist::wa_cert::Error),
     /// A substrate `revoked_service_tokens` call failed.
-    Revocation(ciris_persist::service_token_revocation::Error),
+    Revocation(crate::gone::persist::service_token_revocation::Error),
     /// **More than one LIVE cert claims one provider identity** (#397). Not a
     /// lookup failure — a broken invariant. Answering it by picking a cert is
     /// how a human gets signed in with the wrong rights and no error.
@@ -129,13 +129,13 @@ impl std::fmt::Display for StoreError {
 }
 impl std::error::Error for StoreError {}
 
-impl From<ciris_persist::wa_cert::Error> for StoreError {
-    fn from(e: ciris_persist::wa_cert::Error) -> Self {
+impl From<crate::gone::persist::wa_cert::Error> for StoreError {
+    fn from(e: crate::gone::persist::wa_cert::Error) -> Self {
         StoreError::WaCert(e)
     }
 }
-impl From<ciris_persist::service_token_revocation::Error> for StoreError {
-    fn from(e: ciris_persist::service_token_revocation::Error) -> Self {
+impl From<crate::gone::persist::service_token_revocation::Error> for StoreError {
+    fn from(e: crate::gone::persist::service_token_revocation::Error) -> Self {
         StoreError::Revocation(e)
     }
 }
@@ -154,7 +154,7 @@ pub enum AuthCertBackend {
     // VARIANT rather than just its construction keeps the exhaustive match a
     // compile-time proof on every platform.
     #[cfg(target_os = "linux")]
-    Postgres(Arc<ciris_persist::store::PostgresBackend>),
+    Postgres(Arc<crate::gone::persist::store::PostgresBackend>),
 }
 
 impl WaCertService for AuthCertBackend {
@@ -247,16 +247,16 @@ pub enum AuthRevocationBackend {
     // VARIANT rather than just its construction keeps the exhaustive match a
     // compile-time proof on every platform.
     #[cfg(target_os = "linux")]
-    Postgres(Arc<ciris_persist::store::PostgresBackend>),
+    Postgres(Arc<crate::gone::persist::store::PostgresBackend>),
 }
 
-impl ciris_persist::service_token_revocation::ServiceTokenRevocationService
+impl crate::gone::persist::service_token_revocation::ServiceTokenRevocationService
     for AuthRevocationBackend
 {
     async fn record_revocation(
         &self,
-        revocation: ciris_persist::service_token_revocation::RevokedServiceToken,
-    ) -> Result<(), ciris_persist::service_token_revocation::Error> {
+        revocation: crate::gone::persist::service_token_revocation::RevokedServiceToken,
+    ) -> Result<(), crate::gone::persist::service_token_revocation::Error> {
         match self {
             Self::Sqlite(b) => b.record_revocation(revocation).await,
             #[cfg(target_os = "linux")]
@@ -266,8 +266,8 @@ impl ciris_persist::service_token_revocation::ServiceTokenRevocationService
     async fn list_revocations(
         &self,
     ) -> Result<
-        Vec<ciris_persist::service_token_revocation::RevokedServiceToken>,
-        ciris_persist::service_token_revocation::Error,
+        Vec<crate::gone::persist::service_token_revocation::RevokedServiceToken>,
+        crate::gone::persist::service_token_revocation::Error,
     > {
         match self {
             Self::Sqlite(b) => b.list_revocations().await,
@@ -279,8 +279,8 @@ impl ciris_persist::service_token_revocation::ServiceTokenRevocationService
         &self,
         token_hash: &str,
     ) -> Result<
-        Option<ciris_persist::service_token_revocation::RevokedServiceToken>,
-        ciris_persist::service_token_revocation::Error,
+        Option<crate::gone::persist::service_token_revocation::RevokedServiceToken>,
+        crate::gone::persist::service_token_revocation::Error,
     > {
         match self {
             Self::Sqlite(b) => b.check_revocation(token_hash).await,

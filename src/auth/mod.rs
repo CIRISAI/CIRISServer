@@ -48,6 +48,8 @@ pub mod gate;
 pub mod loopback;
 pub mod oauth;
 pub mod oauth_link;
+/// 0.6 rev 16: the owner logs in by signing a node-issued challenge.
+pub mod owner_login;
 /// Self-occurrence **enrollment** (CIRISServer#76): add a second device (e.g. a
 /// phone) as an occurrence of your self so a hardware-sealed fed-ID survives the
 /// loss of its first device, and revoke a lost/stolen device. The clean,

@@ -11,7 +11,8 @@
 //! * **A2, the server's own series.** Requests per matched route TEMPLATE, by status class
 //!   and duration ([`attribute_request`]), and the loop registry ([`register_loop`],
 //!   [`LoopPass`]): name, interval, passes by outcome, pass duration. Rendered as OTLP by
-//!   `telemetry_otlp`.
+//!   `telemetry_otlp` (`GET /v1/node/telemetry/otlp/metrics`, 0.6 rev 20: under the node's own
+//!   prefix, since the agent fold proxies `/v1/telemetry/*` to its brain).
 //! * **A6, quiet repeats.** [`say_on_change`]: a line that a loop would print on every
 //!   tick is printed when its state CHANGES, and the repeats are counted instead.
 //!
@@ -40,7 +41,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{MatchedPath, Request};
 use axum::middleware::Next;
 use axum::response::Response;
-use ciris_persist::observe::{caller_scope, current_caller, Caller, MAX_CALLER_LABELS};
+use crate::gone::persist::observe::{caller_scope, current_caller, Caller, MAX_CALLER_LABELS};
 
 /// The persist caller-label cap at which the server interns its fine labels.
 pub const FINE_LABELS_FROM_CAP: usize = 64;
@@ -76,6 +77,9 @@ pub const ROUTE_GROUPS: &[(&str, &str)] = &[
     ("/v1/traces", "server.route.federation"),
     ("/lens-api", "server.route.federation"),
     ("/v1/telemetry", "server.route.telemetry"),
+    // 0.6 rev 20: the node's OTLP export lives under `/v1/node` (the agent
+    // fold proxies `/v1/telemetry/*` to its brain); first match wins.
+    ("/v1/node/telemetry", "server.route.telemetry"),
     ("/v1/health", "server.route.health"),
     ("/v1/system", "server.route.health"),
     ("/health", "server.route.health"),
@@ -455,7 +459,7 @@ mod tests {
             ("/v1/mesh-config/x", "server.route.admin"),
             ("/v1/mesh/relay", "server.route.federation"),
             ("/lens-api/api/v1/accord/events", "server.route.federation"),
-            ("/v1/telemetry/otlp/metrics", "server.route.telemetry"),
+            ("/v1/node/telemetry/otlp/metrics", "server.route.telemetry"),
             ("/v1/system/health", "server.route.health"),
             ("/health", "server.route.health"),
             ("/healthz", "server.route.other"),
@@ -475,13 +479,13 @@ mod tests {
     #[test]
     fn every_label_fits_persists_grammar() {
         for (_, g) in ROUTE_GROUPS {
-            ciris_persist::observe::validate_caller_label(g).expect(g);
+            crate::gone::persist::observe::validate_caller_label(g).expect(g);
         }
-        ciris_persist::observe::validate_caller_label(OTHER_GROUP).unwrap();
-        ciris_persist::observe::validate_caller_label(COARSE_LABEL).unwrap();
+        crate::gone::persist::observe::validate_caller_label(OTHER_GROUP).unwrap();
+        crate::gone::persist::observe::validate_caller_label(COARSE_LABEL).unwrap();
         for name in crate::loop_cadence::LOOPS {
             let l = loop_label(name);
-            ciris_persist::observe::validate_caller_label(&l).expect(&l);
+            crate::gone::persist::observe::validate_caller_label(&l).expect(&l);
         }
         let groups: std::collections::BTreeSet<_> = ROUTE_GROUPS.iter().map(|(_, g)| *g).collect();
         assert!(groups.len() < 12, "the group budget: {groups:?}");

@@ -14,7 +14,7 @@
 //! (§5.6.8.8 occurrence binding).
 
 use axum::http::HeaderMap;
-use ciris_persist::prelude::{verify_hybrid_via_directory, Engine, HybridPolicy};
+use crate::gone::persist::prelude::{verify_hybrid_via_directory, Engine, HybridPolicy};
 
 /// `x-ciris-signing-key-id` — the signer's `federation_keys.key_id`.
 pub const HEADER_KEY_ID: &str = "x-ciris-signing-key-id";
@@ -39,6 +39,22 @@ pub enum VerifyError {
     NoDirectory,
     /// The hybrid signature did not verify under the active policy.
     SignatureInvalid(String),
+    /// 0.6 rev 17: persist 62.0.2 cannot verify a detached signature against
+    /// a directory key (`edition2::composite_verify::verify_composite_via_directory`
+    /// answers `Unsupported`), so no signed request is verified yet.
+    AwaitsPersist,
+}
+
+/// The reason every caller answers [`VerifyError::AwaitsPersist`] with (501).
+pub const AWAITS_PERSIST_REASON: &str = "auth.signed_request_awaits_persist";
+
+/// The 501 for [`VerifyError::AwaitsPersist`].
+pub fn awaits_persist() -> axum::response::Response {
+    crate::auth::refusal::refuse(
+        axum::http::StatusCode::NOT_IMPLEMENTED,
+        "auth.signed_request_awaits_persist",
+        "This node can't check signed requests yet.",
+    )
 }
 
 /// Verify the `x-ciris-*` hybrid signature over `body` against the federation
@@ -50,27 +66,11 @@ pub async fn verify_request(
     body: &[u8],
     policy: HybridPolicy,
 ) -> Result<VerifiedCaller, VerifyError> {
-    let key_id = header(headers, HEADER_KEY_ID)?;
-    let ed25519 = header(headers, HEADER_ED25519)?;
-    let ml_dsa_65 = headers
-        .get(HEADER_ML_DSA_65)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_owned());
-
-    let directory = engine.federation_directory();
-    verify_hybrid_via_directory(
-        &*directory,
-        body,
-        &key_id,
-        &ed25519,
-        ml_dsa_65.as_deref(),
-        policy,
-        None,
-    )
-    .await
-    .map_err(|e| VerifyError::SignatureInvalid(format!("{e}")))?;
-
-    Ok(VerifiedCaller { key_id })
+    // The headers first: a request that carries none is refused as before.
+    let _key_id = header(headers, HEADER_KEY_ID)?;
+    let _ed25519 = header(headers, HEADER_ED25519)?;
+    let _ = (engine, body, policy);
+    Err(VerifyError::AwaitsPersist)
 }
 
 /// True if `signer` may act for `identity_key_id`: it **is** the identity, or an
@@ -101,13 +101,16 @@ pub async fn signer_is_owner(engine: &Engine, signer: &str, owner: &str) -> bool
     if signer == owner {
         return true;
     }
+    // 0.6 (persist 62): each key's person, read now (`seats::person_of_key`;
+    // `self_of_at` is retired). A key that is not exactly one person's is
+    // "not one person", never itself: no match.
     let directory = engine.federation_directory();
-    let now = chrono::Utc::now();
-    let selves = tokio::join!(
-        ciris_persist::federation::self_roster::self_of_at(directory.as_ref(), signer, now),
-        ciris_persist::federation::self_roster::self_of_at(directory.as_ref(), owner, now),
+    let (sk, ok) = (signer.to_owned(), owner.to_owned());
+    let (a, b) = tokio::join!(
+        ciris_persist::ask::seats::person_of_key(directory.as_ref(), &sk),
+        ciris_persist::ask::seats::person_of_key(directory.as_ref(), &ok),
     );
-    matches!(selves, (Ok(a), Ok(b)) if a == b)
+    matches!((a, b), (Ok(Some(a)), Ok(Some(b))) if a == b)
 }
 
 fn header(headers: &HeaderMap, name: &'static str) -> Result<String, VerifyError> {

@@ -1,39 +1,41 @@
-//! **An agent's deferral and the identity amendment it authorises, as signed
-//! rows** (CIRISAgent#1316; CC rc10 3.1.9.4 and 3.1.5, catalogue v5 T7).
+//! 0.6 rev 10: an agent's deferral and the identity amendment it may lead to,
+//! as persist 62's drafts (`ask::produce::{deferral_request,
+//! deferral_response, identity_amendment}`), read back with
+//! `ask::reads::deferrals_of`. The 0.5 server's `agent_deferral` ported onto
+//! them (CIRISAgent#1316; CC 3.1.9.4, 3.1.5).
 //!
-//! - `deferral:request:v1`: the agent defers one question to a Wise Authority.
-//!   Signed by the agent's OCCURRENCE key (this engine's key), about the agent's
-//!   IDENTITY key, addressed to the cell (`self`), never a federation broadcast.
-//! - `deferral:response:{approved|rejected}:v1`: the WA's answer, signed by the
-//!   WA's OWN key through the resolver's session (`owner_signer_capsule`).
+//! - `deferral:request:v1`: the agent's own row about itself (`sub` = the
+//!   agent, signed by this engine's key, the agent's). Its members are
+//!   closed: `deferral_id` and `reason_digest` only (the reason text, the
+//!   task and the thought stay local to the agent).
+//! - `deferral:response:{approved|rejected}:v1`: the Wise Authority's answer,
+//!   signed by the WA's OWN key: on this node, the node owner's key through
+//!   an owner session (`owner_signer_capsule::acquire`). Never the node key,
+//!   never a delegated session. `sub` = the agent, `refs.answers` = the
+//!   request; `deferral_id` and the room are the request's.
+//! - `identity_amendment:v1`: the agent's own row: `amendment_digest`, the
+//!   approving response under `refs.also.cites`, the previous amendment under
+//!   `refs.prev` (absent on the base link).
 //!
-//! All three live in the ROOM of the agent's conversation with the person (Eric,
-//! 2026-10-22: deferrals are not chat messages, but they use the same room): the
-//! request names it, the response and the amendment inherit it.
-//! - `identity_amendment:v1`: the agent applied the change an approved response
-//!   authorised. Occurrence key, about the identity key, carrying
-//!   `amendment_digest` and `authorized_by`, `evidence_refs` → the response.
+//! # What this module does NOT decide (see `crate::amendment_profile`)
 //!
-//! # The admission rule, enforced at THIS door
-//!
-//! CC 3.1.5: an amendment is admitted only when the cited response is admitted,
-//! approved, about this agent, and signed by a key that held a WA seat at its
-//! `asserted_at`; otherwise `identity_amendment_unauthorized`. The general
-//! admission gate (one that also refuses a REPLICATED amendment from another
-//! producer) belongs in persist (CIRISPersist#1120); when it lands this copy goes. Until it lands this door
-//! refuses to author an unauthorised one, which is the only way this node makes
-//! one.
-//!
-//! **Who is a seated WA** (Eric, 2026-10-22): the node's OWNER is the seated WA
-//! for their own agent; that is the only pen a node can reach. A non-owner WA
-//! signing with their own key is CIRISServer#814.
+//! Whether an amendment is authorised (its cited response approved, answering
+//! this agent's request, with the same `amendment_digest`, in an uncontested
+//! and anchored profile chain) is the KERNEL's chain verdict (0.5.7 / 0.6:
+//! `profile_contested`, `profile_unanchored`, `amendment_digest_mismatch`).
+//! "One approval authorises one amendment" is NOT the rule and is not
+//! enforced here. With persist 62.0.2's producers no amendment counts (the response names no `refs.head`). `amendment_digest` is opaque
+//! bytes, compared byte for byte by whoever compares it; this module only
+//! carries it.
 
-use ciris_persist::federation::admission::{envelope_dimension, owner_of};
-use ciris_persist::federation::envelope::paths;
-use ciris_persist::federation::types::{attestation_type, cohort_scope};
+use std::sync::Arc;
+
+use ciris_persist::ask::produce::{self as pr, DeferralAnswer, Pen};
+use ciris_persist::ask::rows;
+use ciris_persist::federation::edition2::emit::Draft;
+use ciris_persist::federation::edition2::names::RowId;
 use ciris_persist::prelude::Engine;
-
-use crate::attest::{self, KeySigner, Spec};
+use ciris_verify_core::edition2::{identity_ref, thumbprint, Digest32};
 
 /// `deferral:request:v1`.
 pub const DEFERRAL_REQUEST: &str = "deferral:request:v1";
@@ -44,106 +46,36 @@ pub const DEFERRAL_REJECTED: &str = "deferral:response:rejected:v1";
 /// `identity_amendment:v1`.
 pub const IDENTITY_AMENDMENT: &str = "identity_amendment:v1";
 
-/// The member, in both the approving answer and the amendment, carrying the
-/// SHA-256 of the amendment text (persist `AMENDMENT_DIGEST_MEMBER`).
-pub const AMENDMENT_DIGEST: &str =
-    ciris_persist::federation::identity_amendment::AMENDMENT_DIGEST_MEMBER;
+// The identity profile (the kernel's chain verdict and the profile digest
+// SHA-256(CDE(["CEG-profile/2", [-16, d0], .., [-16, dn]]))) is
+// `crate::amendment_profile` (0.6 rev 15, kernel 0.6.2 `amendment::profile`).
 
-/// The row's namespace (`deferral:request:v1`, …) — the envelope's signed
-/// `dimension` member. The verb is always `scores` (the closed verb set); the
-/// dimension is what these rows ARE.
-#[must_use]
-pub fn dimension_of(a: &ciris_persist::federation::types::Attestation) -> Option<&str> {
-    envelope_dimension(&a.attestation_envelope)
-}
-
-/// One of these rows: `scores` under `dimension`, weight 1.0, cohort `self`.
-fn spec(dimension: &str, mut body: serde_json::Value) -> Spec {
-    body[paths::DIMENSION] = serde_json::Value::String(dimension.to_owned());
-    Spec::new(attestation_type::SCORES, cohort_scope::SELF, body).weighing(Some(1.0))
-}
-
-/// What the agent supplies when it defers.
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct DeferralRequest {
-    /// The agent's own deferral id.
-    pub deferral_id: String,
-    /// The task the deferral belongs to.
-    pub task_id: String,
-    /// The thought that deferred.
-    pub thought_id: String,
-    /// Lowercase hex SHA-256 of the deferral reason (the text stays local).
-    pub reason_digest: String,
-    /// Which WA domain the question is for, when the agent knows.
-    #[serde(default)]
-    pub domain_hint: Option<String>,
-    /// The room this deferral belongs to: the agent's conversation with the
-    /// person (Eric, 2026-10-22: deferrals are not chat messages, but they live
-    /// in the same room). A `chat:pair:v1:` or `chat:room:v1:` id, carried as the
-    /// envelope's `community_key_id` (the member persist reads as the row's
-    /// cohort target, as chat rows carry it). The response and the amendment
-    /// inherit it from the row they cite.
-    #[serde(default)]
-    pub room_id: Option<String>,
-}
-
-/// The envelope member that names a row's room — edge's
-/// `chat::FIELD_COMMUNITY_ID`, one of persist's `COHORT_TARGET_ENVELOPE_FIELDS`.
-pub const ROOM_FIELD: &str = ciris_edge::chat::FIELD_COMMUNITY_ID;
-
-fn room_ok(room: &str) -> Result<(), AgentRowError> {
-    if room.starts_with(ciris_edge::chat::PAIR_COMMUNITY_PREFIX)
-        || room.starts_with(ciris_edge::chat::ROOM_COMMUNITY_PREFIX)
-    {
-        Ok(())
-    } else {
-        Err(AgentRowError::BadInput(format!(
-            "room_id {room:?} is not a chat room id ({}… or {}…)",
-            ciris_edge::chat::PAIR_COMMUNITY_PREFIX,
-            ciris_edge::chat::ROOM_COMMUNITY_PREFIX
-        )))
-    }
-}
-
-/// Carry the cited row's room onto a new body.
-fn inherit_room(body: &mut serde_json::Value, cited: &serde_json::Value) {
-    if let Some(room) = cited.get(ROOM_FIELD) {
-        body[ROOM_FIELD] = room.clone();
-    }
-}
-
-/// Why a row was not authored. [`Self::reason_id`] is the stable code the agent
-/// branches on.
+/// Why a row was not written. [`Self::reason_id`] is the stable code the
+/// agent branches on; it leads every message.
 #[derive(Debug)]
 pub enum AgentRowError {
     /// An input is malformed (a digest that is not lowercase hex64, an empty id).
     BadInput(String),
-    /// The deferral the response names is not an admitted `deferral:request:v1`.
+    /// The row a response or amendment names is not a held row of the kind needed.
     UnknownDeferral(String),
     /// No session presented for the response.
     NotSignedIn,
     /// A delegated session: answering a deferral is the WA's own act.
     Delegated,
-    /// The resolver is signed in but holds no key this node can sign with: only
-    /// the node's owner is a seated WA here (a non-owner WA is CIRISServer#814).
+    /// Signed in, but this node holds no key for the resolver (only the
+    /// node's owner is a seated WA here).
     ResolverHasNoKey,
     /// The owner exists but has not minted a federation ID yet.
     NoIdentity,
-    /// The approval already authorised an amendment; one response, one amendment.
-    ResponseAlreadyUsed(String),
-    /// CC 3.1.5's admission rule: the cited response does not authorise this
-    /// amendment. The text says which condition failed.
-    Unauthorized(String),
-    /// The amendment is not the text the Wise Authority approved: the cited
-    /// response carries no `amendment_digest`, or a different one (Eric
-    /// 2026-11-18, CIRISAgent#1366: the amendment is the EXACT approved text).
-    AmendmentDigestMismatch(String),
-    /// The directory read or the write failed.
+    /// The store's door refused the signed row (a refusal of standing, not an
+    /// outage): the row is not written.
+    Refused(String),
+    /// The draft, the signature or the store failed.
     Store(String),
 }
 
 impl AgentRowError {
-    /// The stable code (the agent branches on it; it leads every message).
+    /// The stable code.
     #[must_use]
     pub fn reason_id(&self) -> &'static str {
         match self {
@@ -153,9 +85,7 @@ impl AgentRowError {
             Self::Delegated => "deferral.delegated",
             Self::ResolverHasNoKey => "deferral.resolver_has_no_key",
             Self::NoIdentity => "deferral.no_identity",
-            Self::ResponseAlreadyUsed(_) => "deferral.response_already_used",
-            Self::Unauthorized(_) => "identity_amendment_unauthorized",
-            Self::AmendmentDigestMismatch(_) => "amendment_digest_mismatch",
+            Self::Refused(_) => "deferral.refused",
             Self::Store(_) => "deferral.store",
         }
     }
@@ -165,21 +95,17 @@ impl std::fmt::Display for AgentRowError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: ", self.reason_id())?;
         match self {
-            Self::BadInput(m) => write!(f, "bad input: {m}"),
-            Self::UnknownDeferral(m) => write!(f, "{m}"),
+            Self::BadInput(m) | Self::UnknownDeferral(m) => f.write_str(m),
             Self::NotSignedIn => f.write_str("answering a deferral needs the WA's own session"),
             Self::Delegated => f.write_str(
-                "a delegated session cannot answer a deferral — it is the Wise Authority's own act",
+                "a delegated session cannot answer a deferral: it is the Wise Authority's own act",
             ),
             Self::ResolverHasNoKey => f.write_str(
                 "signed in, but this node holds no key for you: only its owner is a seated Wise \
-                 Authority here (a non-owner WA signing with their own key: CIRISServer#814)",
+                 Authority here",
             ),
-            Self::NoIdentity => {
-                f.write_str("the owner has no federation ID yet — mint one before answering")
-            }
-            Self::ResponseAlreadyUsed(m) => write!(f, "{m}"),
-            Self::Unauthorized(m) | Self::AmendmentDigestMismatch(m) => write!(f, "{m}"),
+            Self::NoIdentity => f.write_str("the owner has no federation ID yet"),
+            Self::Refused(m) => write!(f, "the store refused the row: {m}"),
             Self::Store(m) => write!(f, "store: {m}"),
         }
     }
@@ -187,17 +113,21 @@ impl std::fmt::Display for AgentRowError {
 
 impl std::error::Error for AgentRowError {}
 
-fn hex64(field: &str, v: &str) -> Result<(), AgentRowError> {
-    if v.len() == 64
-        && v.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        Ok(())
-    } else {
-        Err(AgentRowError::BadInput(format!(
-            "{field} must be lowercase hex SHA-256 (64 chars), got {v:?}"
-        )))
-    }
+fn now_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
+}
+
+/// A lowercase hex SHA-256 as 32 bytes. Opaque: never interpreted.
+fn digest_hex(field: &str, v: &str) -> Result<Digest32, AgentRowError> {
+    let ok = v.len() == 64 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let bytes = ok.then(|| hex::decode(v).ok()).flatten();
+    bytes
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        .ok_or_else(|| AgentRowError::BadInput(format!("{field} must be lowercase hex SHA-256 (64 chars), got {v:?}")))
+}
+
+fn row_hex(r: &RowId) -> String {
+    hex::encode(r.0)
 }
 
 fn nonempty(field: &str, v: &str) -> Result<(), AgentRowError> {
@@ -208,143 +138,170 @@ fn nonempty(field: &str, v: &str) -> Result<(), AgentRowError> {
     }
 }
 
-/// This engine's occurrence key and the AGENT identity it belongs to.
-///
-/// Not `active_identity_for_occurrence`: on a claimed node the agent's
-/// occurrence is also anchored under its OWNER (the login ceremony), and that
-/// resolver can return the owner — a deferral "about" the owner is a row about
-/// the wrong party. The agent's identity is the principal registered as an
-/// `agent` (a multi-occurrence agent's shared root, e.g. a scout), else the
-/// occurrence key itself (an agent occurrence is its own self by default).
-async fn occurrence_and_identity(engine: &Engine) -> Result<(String, String), AgentRowError> {
-    let occurrence = engine
-        .local_derived_key_id()
+/// This engine's pen: the agent's key (the engine the agent opened).
+async fn engine_pen(engine: &Engine) -> Result<Pen, AgentRowError> {
+    let signer = engine
+        .composite_signer("agent_deferral")
+        .map_err(|e| AgentRowError::Store(format!("this engine's key: {e}")))?;
+    let key = ciris_persist::federation::edition2::produce::composite_public_key(signer)
         .await
-        .map_err(|e| AgentRowError::Store(format!("this engine's key: {e:#}")))?;
-    let dir = engine.federation_directory();
-    let principals = dir
-        .active_identities_for_occurrence(&occurrence)
-        .await
-        .map_err(|e| AgentRowError::Store(format!("principals of {occurrence}: {e:#}")))?;
-    for p in principals.into_iter().filter(|p| *p != occurrence) {
-        let is_agent = dir
-            .lookup_public_key(&p)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|rec| {
-                ciris_persist::federation::types::identity_type::set_contains(
-                    &rec.identity_type,
-                    ciris_persist::federation::types::identity_type::AGENT,
-                )
-            });
-        if is_agent {
-            return Ok((occurrence, p));
-        }
-    }
-    Ok((occurrence.clone(), occurrence))
+        .map_err(|e| AgentRowError::Store(format!("this engine's composite key: {e}")))?;
+    let kid = thumbprint(&key);
+    Ok(Pen { kid, iss: identity_ref(&kid) })
 }
 
-/// The room of the agent's conversation with its owner — the pair room of the
-/// agent's identity and the owner's self — for a request that names none.
-async fn owner_pair_room(
-    engine: &Engine,
-    node_key_id: &str,
-    identity: &str,
-) -> Result<Option<String>, AgentRowError> {
-    let dir = engine.federation_directory();
-    let Some(owner) = owner_of(dir.as_ref(), node_key_id)
+/// This engine's own identity reference (the agent's, on an agent install).
+///
+/// # Errors
+/// [`AgentRowError::Store`] when the engine's key cannot be read.
+pub async fn own_identity(engine: &Engine) -> Result<String, AgentRowError> {
+    Ok(engine_pen(engine).await?.iss)
+}
+
+/// A door's answer as the error class the caller sees: the backend, its pool
+/// or a verb the store does not build is an outage ([`AgentRowError::Store`]);
+/// a row the door finds malformed is bad input; any other refusal is a
+/// refusal of standing ([`AgentRowError::Refused`]).
+fn put_error(what: &str, e: &ciris_persist::federation::Error) -> AgentRowError {
+    use ciris_persist::federation::Error as F;
+    let msg = format!("{what}: {} ({e})", e.kind());
+    match e {
+        F::Backend(_) | F::PoolExhausted { .. } | F::Unsupported { .. } => AgentRowError::Store(msg),
+        F::InvalidArgument(_)
+        | F::MalformedRow { .. }
+        | F::EnvelopeSchemaViolation { .. }
+        | F::SetSemanticsUnsorted(_) => AgentRowError::BadInput(msg),
+        _ => AgentRowError::Refused(msg),
+    }
+}
+
+/// Put a signed statement and wake edge.
+async fn put(engine: &Engine, st: &[u8], what: &str) -> Result<RowId, AgentRowError> {
+    engine
+        .put_edition2_statement(st, None)
         .await
-        .map_err(|e| AgentRowError::Store(format!("owner_of({node_key_id}): {e:#}")))?
-    else {
+        .map_err(|e| put_error(what, &e))?;
+    crate::mesh_runtime::wake_store().await;
+    RowId::of_statement(st).ok_or_else(|| AgentRowError::Store(format!("{what}: no row id")))
+}
+
+async fn sign_as_engine(engine: &Engine, d: &Draft, what: &str) -> Result<RowId, AgentRowError> {
+    let st = engine
+        .sign_draft(d)
+        .await
+        .map_err(|e| AgentRowError::Store(format!("{what}: sign: {e}")))?;
+    put(engine, &st, what).await
+}
+
+/// A held row by id, decoded, with its dimension.
+async fn held_row(engine: &Engine, id: &RowId) -> Result<Option<(ciris_persist::federation::edition2::door::AdmittedRow, Option<String>)>, AgentRowError> {
+    let voices = engine
+        .federation_directory()
+        .edition2_voices(id)
+        .await
+        .map_err(|e| AgentRowError::Store(format!("edition2_voices({}): {e}", row_hex(id))))?;
+    let Some(first) = voices.first() else {
         return Ok(None);
     };
-    let owner_self = self_at(engine, &owner, chrono::Utc::now()).await?;
-    Ok(Some(ciris_edge::chat::pair_community_key_id(
-        identity,
-        &owner_self,
-    )))
+    let r = rows::decode_statement(first).map_err(|e| AgentRowError::Store(format!("decode {}: {e}", row_hex(id))))?;
+    let dim = r
+        .payload
+        .get_text(ciris_persist::federation::envelope::paths::DIMENSION)
+        .and_then(|v| v.as_text())
+        .map(str::to_owned);
+    Ok(Some((r, dim)))
 }
 
-async fn self_at(
-    engine: &Engine,
-    key: &str,
-    at: chrono::DateTime<chrono::Utc>,
-) -> Result<String, AgentRowError> {
-    ciris_persist::federation::self_roster::self_of_at(
-        engine.federation_directory().as_ref(),
-        key,
-        at,
-    )
-    .await
-    .map_err(|e| AgentRowError::Store(format!("self_of_at({key}): {e:#}")))
+fn row_id_hex(field: &str, v: &str) -> Result<RowId, AgentRowError> {
+    digest_hex(field, v).map(RowId)
 }
 
-/// **Sign and store `deferral:request:v1`** with this engine's (occurrence) key.
-/// Returns the row's `attestation_id`, which the WA's response references.
+fn room_of(payload: &ciris_verify_core::cde::Value) -> Option<String> {
+    payload.get_text("community_id").and_then(|v| v.as_text()).map(str::to_owned)
+}
+
+/// **Sign and store `deferral:request:v1`** with this engine's (the agent's)
+/// key. Returns the row id (hex), which the WA's response answers.
 ///
-/// `room_id` absent ⇒ the pair room of the agent and the owner of `node_key_id`
-/// (until CIRISAgent#1300 builds the agent's real room); an unowned node writes
-/// no room.
+/// # Errors
+/// [`AgentRowError`].
 pub async fn emit_deferral_request(
     engine: &Engine,
-    node_key_id: &str,
-    req: &DeferralRequest,
+    deferral_id: &str,
+    reason_digest: &str,
+    room: Option<&str>,
 ) -> Result<String, AgentRowError> {
-    nonempty("deferral_id", &req.deferral_id)?;
-    nonempty("task_id", &req.task_id)?;
-    nonempty("thought_id", &req.thought_id)?;
-    hex64("reason_digest", &req.reason_digest)?;
-    let (occurrence, identity) = occurrence_and_identity(engine).await?;
-    let mut body = serde_json::json!({
-        "deferral_id": req.deferral_id,
-        "task_id": req.task_id,
-        "thought_id": req.thought_id,
-        "reason_digest": req.reason_digest,
-        // persist's cirisnode wire shape for a deferral (CC 3.1.9.4).
-        "contribution_type": "deferral_request",
-    });
-    if let Some(d) = req.domain_hint.as_deref().filter(|d| !d.trim().is_empty()) {
-        body["domain_hint"] = serde_json::Value::String(d.to_owned());
-    }
-    let room = match req
-        .room_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-    {
-        Some(r) => {
-            room_ok(r)?;
-            Some(r.to_owned())
-        }
-        None => owner_pair_room(engine, node_key_id, &identity).await?,
-    };
-    if let Some(room) = room {
-        body[ROOM_FIELD] = serde_json::Value::String(room);
-    }
-    let id = attest::emit(
-        engine,
-        KeySigner::Engine(engine),
-        spec(DEFERRAL_REQUEST, body).about(&identity),
-    )
-    .await
-    .map_err(|e| AgentRowError::Store(format!("emit {DEFERRAL_REQUEST}: {e}")))?;
-    tracing::info!(
-        attestation_id = %id,
-        occurrence = %occurrence,
-        identity = %identity,
-        deferral_id = %req.deferral_id,
-        "deferral:request:v1 signed — the agent is inactive on this question until a WA answers"
-    );
-    Ok(id)
+    nonempty("deferral_id", deferral_id)?;
+    let reason = digest_hex("reason_digest", reason_digest)?;
+    let room = room.map(str::trim).filter(|r| !r.is_empty());
+    let pen = engine_pen(engine).await?;
+    let d = pr::deferral_request(&pen, deferral_id, &reason, room, now_ms())
+        .map_err(|e| AgentRowError::BadInput(format!("deferral_request: {e}")))?;
+    let id = sign_as_engine(engine, &d, DEFERRAL_REQUEST).await?;
+    tracing::info!(row = %row_hex(&id), agent = %pen.iss, deferral_id, "deferral:request:v1 signed");
+    Ok(row_hex(&id))
 }
 
-/// **Sign and store the WA's answer**, `deferral:response:{approved|rejected}:v1`,
-/// with the RESOLVER's own pen: `bearer` is the resolver's session, and only the
-/// node's owner (a non-delegated session) gets a pen here. `user_key_id` /
-/// `seed_dir` locate the owner's seed, as for every owner-pen door.
+/// **Sign and store the WA's answer** with the Wise Authority's own pen
+/// (`wa`). The caller holds the pen only through the owner's session
+/// ([`emit_deferral_response`]); a test may hand the owner's pen directly.
+///
+/// # Errors
+/// [`AgentRowError`].
+pub async fn sign_deferral_response(
+    engine: &Engine,
+    wa: &crate::rooms::Writer,
+    request_id: &str,
+    approved: bool,
+    amendment_digest: Option<&str>,
+) -> Result<String, AgentRowError> {
+    let req_id = row_id_hex("request_id", request_id)?;
+    let amendment = amendment_digest.map(|d| digest_hex("amendment_digest", d)).transpose()?;
+    if amendment.is_some() && !approved {
+        return Err(AgentRowError::BadInput(
+            "a rejection approves no text, so it carries no amendment_digest".to_owned(),
+        ));
+    }
+    let (req, dim) = held_row(engine, &req_id)
+        .await?
+        .ok_or_else(|| AgentRowError::UnknownDeferral(format!("{request_id} is not a held row")))?;
+    if dim.as_deref() != Some(DEFERRAL_REQUEST) {
+        return Err(AgentRowError::UnknownDeferral(format!("{request_id} is {dim:?}, not {DEFERRAL_REQUEST}")));
+    }
+    let deferral_id = req
+        .payload
+        .get_text("deferral_id")
+        .and_then(|v| v.as_text())
+        .ok_or_else(|| AgentRowError::UnknownDeferral(format!("{request_id} names no deferral_id")))?
+        .to_owned();
+    let room = room_of(&req.payload);
+    let answer = if approved {
+        DeferralAnswer::Approved { amendment_digest: amendment.as_ref() }
+    } else {
+        DeferralAnswer::Rejected
+    };
+    // 62.0.3 `refs.head`: the row the WA's seat is read at. The request is
+    // held and concludes after whatever seats the WA for this agent, so the
+    // seat reading (kernel `amendment::profile`) sees it; with no head the
+    // answer reads unseated and an amendment it approves is refused.
+    let d = pr::deferral_response(&wa.pen, &req.sub, &req_id.0, Some(&req_id.0), &deferral_id, answer, room.as_deref(), now_ms())
+        .map_err(|e| AgentRowError::BadInput(format!("deferral_response: {e}")))?;
+    let st = wa.sign(&d).await.map_err(|e| AgentRowError::Store(format!("sign the response: {e}")))?;
+    let dimension = if approved { DEFERRAL_APPROVED } else { DEFERRAL_REJECTED };
+    let id = put(engine, &st, dimension).await?;
+    tracing::info!(row = %row_hex(&id), request = %request_id, wa = %wa.iss(), agent = %req.sub, dimension,
+        "the Wise Authority answered a deferral with their own key");
+    Ok(row_hex(&id))
+}
+
+/// **The WA's answer through the owner's session**: `bearer` is the
+/// resolver's session; only the node's owner (not delegated) gets a pen.
+/// `user_key_id` / `seed_dir` locate the owner's seed.
+///
+/// # Errors
+/// [`AgentRowError`].
 pub async fn emit_deferral_response(
-    engine: &std::sync::Arc<Engine>,
+    engine: &Arc<Engine>,
     bearer: Option<&str>,
     user_key_id: &str,
     seed_dir: std::path::PathBuf,
@@ -354,419 +311,142 @@ pub async fn emit_deferral_response(
 ) -> Result<String, AgentRowError> {
     use crate::owner_signer_capsule::{acquire, CapsuleRefusal};
     nonempty("request_id", request_id)?;
-    // The request first: an unknown deferral is refused before any pen is opened.
-    admitted_request(engine, request_id).await?;
-    let capsule = acquire(engine, bearer, user_key_id, seed_dir)
+    let capsule = acquire(engine, bearer, user_key_id, seed_dir).await.map_err(|r| match r {
+        CapsuleRefusal::NotSignedIn => AgentRowError::NotSignedIn,
+        CapsuleRefusal::Delegated => AgentRowError::Delegated,
+        CapsuleRefusal::NotTheOwner | CapsuleRefusal::Unowned => AgentRowError::ResolverHasNoKey,
+        CapsuleRefusal::NoFedIdentity => AgentRowError::NoIdentity,
+        CapsuleRefusal::Unavailable(e) => AgentRowError::Store(e),
+    })?;
+    let wa = crate::rooms::Writer::of(capsule.local_signer_arc())
         .await
-        .map_err(|r| match r {
-            CapsuleRefusal::NotSignedIn => AgentRowError::NotSignedIn,
-            CapsuleRefusal::Delegated => AgentRowError::Delegated,
-            CapsuleRefusal::NotTheOwner | CapsuleRefusal::Unowned => {
-                AgentRowError::ResolverHasNoKey
-            }
-            CapsuleRefusal::NoFedIdentity => AgentRowError::NoIdentity,
-            CapsuleRefusal::Unavailable(e) => AgentRowError::Store(e),
-        })?;
-    sign_deferral_response(
-        engine,
-        capsule.local_signer(),
-        request_id,
-        approved,
-        amendment_digest,
-    )
-    .await
+        .map_err(|e| AgentRowError::Store(format!("the owner's pen: {e}")))?;
+    sign_deferral_response(engine, &wa, request_id, approved, amendment_digest).await
 }
 
-async fn admitted_request(
-    engine: &Engine,
-    request_id: &str,
-) -> Result<ciris_persist::federation::types::Attestation, AgentRowError> {
-    engine
-        .federation_directory()
-        .get_attestation(request_id)
-        .await
-        .map_err(|e| AgentRowError::Store(format!("get_attestation({request_id}): {e:#}")))?
-        .filter(|r| dimension_of(r) == Some(DEFERRAL_REQUEST))
-        .ok_or_else(|| {
-            AgentRowError::UnknownDeferral(format!(
-                "{request_id} is not an admitted {DEFERRAL_REQUEST}"
-            ))
-        })
-}
-
-/// The answer, signed with `wa_pen` — the half of [`emit_deferral_response`]
-/// after the session check. Public so a test can sign as the owner without a
-/// session; production reaches it only through the capsule, so holding the pen
-/// is already the authorization.
+/// **Sign and store `identity_amendment:v1`** with this engine's (the
+/// agent's) key: `amendment_digest` (opaque), the approving response
+/// `authorized_by` (a held `deferral:response:approved:v1`), and `prev`, the
+/// amendment it follows (`None` = the base link). The room is the response's.
+/// No authorisation verdict is made here (the kernel's; see the module docs).
 ///
-/// `amendment_digest`: the SHA-256 of the exact amendment text the Wise
-/// Authority approved, signed into the answer with their own pen. An identity
-/// amendment is admitted only with this digest ([`emit_identity_amendment`]).
-/// A rejection approves no text, so it carries none.
-pub async fn sign_deferral_response(
-    engine: &Engine,
-    wa_pen: &ciris_persist::prelude::LocalSigner,
-    request_id: &str,
-    approved: bool,
-    amendment_digest: Option<&str>,
-) -> Result<String, AgentRowError> {
-    if let Some(d) = amendment_digest {
-        hex64("amendment_digest", d)?;
-        if !approved {
-            return Err(AgentRowError::BadInput(
-                "a rejection approves no text, so it carries no amendment_digest".to_owned(),
-            ));
-        }
-    }
-    let request = admitted_request(engine, request_id).await?;
-    let dimension = if approved {
-        DEFERRAL_APPROVED
-    } else {
-        DEFERRAL_REJECTED
-    };
-    let mut body = serde_json::json!({
-        (paths::REFERENCES_ATTESTATION_ID): request_id,
-    });
-    if let Some(d) = request.attestation_envelope.get("deferral_id") {
-        body["deferral_id"] = d.clone();
-    }
-    if let Some(d) = amendment_digest {
-        body[AMENDMENT_DIGEST] = serde_json::Value::String(d.to_owned());
-    }
-    inherit_room(&mut body, &request.attestation_envelope);
-    let id = attest::emit(
-        engine,
-        KeySigner::Local(wa_pen),
-        // `attested_to`, not `about`: the answer is ABOUT the agent, and is not
-        // the agent's to withdraw (subject_key_ids grants revocation authority).
-        spec(dimension, body).attested_to(&request.attested_key_id),
-    )
-    .await
-    .map_err(|e| AgentRowError::Store(format!("emit {dimension}: {e}")))?;
-    tracing::info!(
-        attestation_id = %id,
-        request = %request_id,
-        wa = %wa_pen.key_id(),
-        agent = %request.attested_key_id,
-        dimension,
-        "the Wise Authority answered a deferral, signed with their own key"
-    );
-    Ok(id)
-}
-
-/// **Check CC 3.1.5's rule for the response `authorized_by` names, then sign
-/// and store `identity_amendment:v1`.** `node_key_id` is the node whose owner is
-/// the seated WA (the node key on a split home, this engine's key otherwise).
-///
-/// `request_id` binds the amendment to ONE deferral: the response must answer
-/// that request (its `references_attestation_id`), and the request must be this
-/// agent's. One approval authorises one amendment.
+/// # Errors
+/// [`AgentRowError`].
 pub async fn emit_identity_amendment(
     engine: &Engine,
-    node_key_id: &str,
     amendment_digest: &str,
     authorized_by: &str,
-    request_id: &str,
-) -> Result<String, AgentRowError> {
-    emit_identity_amendment_after(
-        engine,
-        node_key_id,
-        amendment_digest,
-        authorized_by,
-        request_id,
-        None,
-    )
-    .await
-}
-
-/// The envelope member that names the amendment a link follows: `refs.prev`
-/// (rc21 §3, the identity profile chain; CC `family_payloads_v2.cddl` puts the
-/// same `refs.prev` on the edition-2 form).
-pub const REFS: &str = "refs";
-/// The member under [`REFS`].
-pub const PREV: &str = "prev";
-/// A `prev` naming a shipped template's DERIVED base link (Eric, 2026-11-20:
-/// "the template ships pre-approved"): `template:<64 lowercase hex>`, the
-/// sha256 of the template file, as its holder-signed pre-approved manifest
-/// lists it. No row stands for that base; the agent verifies the manifest and
-/// the template itself, and the first amendment names it by this sentinel.
-pub const TEMPLATE_PREV_PREFIX: &str = "template:";
-
-/// The template checksum a `prev` of the form `template:<64 hex>` names, or
-/// `None` when `prev` is not one (then it must be an amendment row id).
-#[must_use]
-pub fn template_base(prev: &str) -> Option<&str> {
-    let hex = prev.strip_prefix(TEMPLATE_PREV_PREFIX)?;
-    (hex.len() == 64
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-    .then_some(hex)
-}
-
-/// [`emit_identity_amendment`] at a position in the agent's identity profile
-/// chain (rc21 §3; CIRISAgent 2.23.1 `deferral_rows.emit_base_link`).
-///
-/// - `prev = None`: the BASE link. The signed envelope carries no `refs.prev`,
-///   and its `amendment_digest` is the base template's.
-/// - `prev = Some(id)`: the link follows the amendment `id`. The envelope
-///   carries `refs: {"prev": id}`, inside the signature. `id` must be an
-///   admitted `identity_amendment:v1` about this same agent, or
-///   `template:<64 lowercase hex>` ([`template_base`]): the first amendment
-///   over a shipped, pre-approved template's derived base, named by the
-///   template's checksum. Any other value is refused.
-///
-/// The agent reads the chain back through `deferral_rows`, which returns the
-/// envelope whole. Persist v61's admission reads only `amendment_digest`,
-/// `authorized_by` and `evidence_refs`, so `refs` is stored verbatim. Nothing
-/// migrates to v62, which re-emits the chain as edition-2 rows.
-pub async fn emit_identity_amendment_after(
-    engine: &Engine,
-    node_key_id: &str,
-    amendment_digest: &str,
-    authorized_by: &str,
-    request_id: &str,
     prev: Option<&str>,
 ) -> Result<String, AgentRowError> {
-    hex64("amendment_digest", amendment_digest)?;
-    nonempty("authorized_by", authorized_by)?;
-    nonempty("request_id", request_id)?;
-    let (occurrence, identity) = occurrence_and_identity(engine).await?;
-    let dir = engine.federation_directory();
-    let unauthorized = |m: String| AgentRowError::Unauthorized(m);
-
-    // Admitted: the row is in this node's store, past persist's gates.
-    let response = dir
-        .get_attestation(authorized_by)
-        .await
-        .map_err(|e| AgentRowError::Store(format!("get_attestation({authorized_by}): {e:#}")))?
-        .ok_or_else(|| unauthorized(format!("no admitted row {authorized_by}")))?;
-    // Approved.
-    if dimension_of(&response) != Some(DEFERRAL_APPROVED) {
-        return Err(unauthorized(format!(
-            "{authorized_by} is {:?}, not {DEFERRAL_APPROVED}",
-            dimension_of(&response)
-        )));
-    }
-    // About this agent.
-    if response.attested_key_id != identity {
-        return Err(unauthorized(format!(
-            "the response is about {:?}, not this agent ({identity})",
-            response.attested_key_id
-        )));
-    }
-    // Answers THIS deferral, which is this agent's.
-    let answers = response
-        .attestation_envelope
-        .get(paths::REFERENCES_ATTESTATION_ID)
-        .and_then(|v| v.as_str());
-    if answers != Some(request_id) {
-        return Err(unauthorized(format!(
-            "{authorized_by} answers {answers:?}, not the deferral {request_id}"
-        )));
-    }
-    // The EXACT text the Wise Authority approved: the digest they signed into
-    // the answer. No legacy grace: an approval without one saw no text.
-    match response
-        .attestation_envelope
-        .get(AMENDMENT_DIGEST)
-        .and_then(|v| v.as_str())
-    {
-        Some(approved) if approved == amendment_digest => {}
-        Some(approved) => {
-            return Err(AgentRowError::AmendmentDigestMismatch(format!(
-                "{authorized_by} approved the text with digest {approved}, not {amendment_digest}"
+    let digest = digest_hex("amendment_digest", amendment_digest)?;
+    let by = row_id_hex("authorized_by", authorized_by)?;
+    let prev = match prev.map(str::trim).filter(|p| !p.is_empty()) {
+        None => None,
+        // A template is not a row. On 62 the base link is itself a row
+        // (CC 2.7.11): an identity_amendment with no prev whose
+        // amendment_digest is the template manifest's digest, citing the
+        // owner's approval of it. The first amendment names THAT row as prev.
+        // Writing this one with no prev would make an amendment read as a
+        // base link, so it is refused.
+        Some(p) if p.starts_with("template:") => {
+            return Err(AgentRowError::BadInput(format!(
+                "prev {p:?}: a template base is not a row; write the base link first (an \
+                 identity_amendment with no prev, amendment_digest = the template manifest's \
+                 digest, authorized by the owner's approval) and name that row as prev"
             )))
         }
-        None => {
-            return Err(AgentRowError::AmendmentDigestMismatch(format!(
-                "{authorized_by} approved no amendment text (no amendment_digest in the answer): \
-                 the Wise Authority approves the exact text"
-            )))
-        }
-    }
-    dir.get_attestation(request_id)
-        .await
-        .map_err(|e| AgentRowError::Store(format!("get_attestation({request_id}): {e:#}")))?
-        .filter(|r| dimension_of(r) == Some(DEFERRAL_REQUEST) && r.attested_key_id == identity)
-        .ok_or_else(|| {
-            unauthorized(format!(
-                "{request_id} is not an admitted deferral by this agent"
-            ))
-        })?;
-    // Signed by a seated WA at its asserted_at: the node's owner (or a roster key
-    // of the owner's self), compared self to self at that instant.
-    let owner = owner_of(dir.as_ref(), node_key_id)
-        .await
-        .map_err(|e| AgentRowError::Store(format!("owner_of({node_key_id}): {e:#}")))?
-        .ok_or_else(|| unauthorized(format!("node {node_key_id} has no owner, so no seated WA")))?;
-    let signer_self = self_at(engine, &response.attesting_key_id, response.asserted_at).await?;
-    let owner_self = self_at(engine, &owner, response.asserted_at).await?;
-    if signer_self != owner_self {
-        return Err(unauthorized(format!(
-            "the response is signed by {:?} (self {signer_self:?}), not a seated WA — this \
-             node's WA is its owner (self {owner_self:?})",
-            response.attesting_key_id
-        )));
-    }
-
-    // One response, one amendment.
-    let prior = dir
-        .list_attestations_citing_by_dimension(IDENTITY_AMENDMENT, authorized_by)
-        .await
-        .map_err(|e| AgentRowError::Store(format!("amendments citing {authorized_by}: {e:#}")))?;
-    if let Some(p) = prior.first() {
-        return Err(AgentRowError::ResponseAlreadyUsed(format!(
-            "{authorized_by} already authorised amendment {}",
-            p.attestation_id
-        )));
-    }
-
-    // The link it follows: an admitted amendment of THIS agent, or none (the
-    // base link).
-    if let Some(p) = prev.filter(|p| template_base(p).is_none()) {
-        nonempty("prev", p)?;
-        dir.get_attestation(p)
-            .await
-            .map_err(|e| AgentRowError::Store(format!("get_attestation({p}): {e:#}")))?
-            .filter(|r| {
-                dimension_of(r) == Some(IDENTITY_AMENDMENT) && r.attested_key_id == identity
-            })
-            .ok_or_else(|| {
-                unauthorized(format!(
-                    "prev {p} is not an admitted {IDENTITY_AMENDMENT} of this agent"
-                ))
-            })?;
-    }
-
-    let mut body = serde_json::json!({
-        (AMENDMENT_DIGEST): amendment_digest,
-        "authorized_by": authorized_by,
-        "evidence_refs": [authorized_by],
-    });
-    if let Some(p) = prev {
-        body[REFS] = serde_json::json!({ (PREV): p });
-    }
-    inherit_room(&mut body, &response.attestation_envelope);
-    let id = match attest::emit(
-        engine,
-        KeySigner::Engine(engine),
-        spec(IDENTITY_AMENDMENT, body).about(&identity),
-    )
-    .await
-    {
-        Ok(id) => id,
-        // persist's own CC 3.1.5 gate (CIRISPersist#1120) refused it: an
-        // authorization answer, never an outage (CIRISServer#871).
-        Err(e) if e.to_string().contains("identity_amendment_unauthorized") => {
-            log_seat_resolution(
-                engine,
-                node_key_id,
-                &occurrence,
-                &identity,
-                &response,
-                &owner,
-            )
-            .await;
-            return Err(unauthorized(format!("persist refused it: {e}")));
-        }
-        Err(e) => {
-            return Err(AgentRowError::Store(format!(
-                "emit {IDENTITY_AMENDMENT}: {e}"
-            )))
-        }
+        Some(p) => Some(row_id_hex("prev", p)?),
     };
-    tracing::info!(
-        attestation_id = %id,
-        occurrence = %occurrence,
-        identity = %identity,
-        authorized_by = %authorized_by,
-        wa = %response.attesting_key_id,
-        "identity_amendment:v1 signed, citing the WA's approval"
-    );
-    Ok(id)
+    let (resp, dim) = held_row(engine, &by)
+        .await?
+        .ok_or_else(|| AgentRowError::UnknownDeferral(format!("{authorized_by} is not a held row")))?;
+    if dim.as_deref() != Some(DEFERRAL_APPROVED) {
+        return Err(AgentRowError::UnknownDeferral(format!("{authorized_by} is {dim:?}, not {DEFERRAL_APPROVED}")));
+    }
+    let room = room_of(&resp.payload);
+    let pen = engine_pen(engine).await?;
+    let d = pr::identity_amendment(&pen, &digest, &by.0, prev.as_ref().map(|p| &p.0), room.as_deref(), now_ms())
+        .map_err(|e| AgentRowError::BadInput(format!("identity_amendment: {e}")))?;
+    let id = sign_as_engine(engine, &d, IDENTITY_AMENDMENT).await?;
+    tracing::info!(row = %row_hex(&id), agent = %pen.iss, authorized_by, "identity_amendment:v1 signed");
+    Ok(row_hex(&id))
 }
 
-/// CIRISServer#871 — when persist's gate refuses an amendment this door passed,
-/// log every read both rules depend on, so the refusal names its own cause.
-/// This door seats the owner of the NODE; persist seats the owner of the
-/// amendment's signer, else of the agent, else the newest `user` principal of
-/// the signing occurrence. On a split home only the last one can answer.
-async fn log_seat_resolution(
-    engine: &Engine,
-    node_key_id: &str,
-    occurrence: &str,
-    identity: &str,
-    response: &ciris_persist::federation::types::Attestation,
-    owner: &str,
-) {
-    use ciris_persist::federation::admission::owner_of;
+/// The deferral rows held about `agent` (this engine's agent when `None`):
+/// `{agent, requests, responses, amendments}`, row ids in hex.
+///
+/// # Errors
+/// [`AgentRowError::Store`].
+pub async fn deferrals_of(engine: &Engine, agent: Option<&str>) -> Result<serde_json::Value, AgentRowError> {
+    let agent = match agent.map(str::trim) {
+        Some(a) if ciris_verify_core::edition2::identity_ref_thumbprint(a).is_none() => {
+            return Err(AgentRowError::BadInput(format!(
+                "agent {a:?} is not an identity reference (urn:ietf:params:oauth:ckt:sha-256:...)"
+            )))
+        }
+        Some(a) => a.to_owned(),
+        None => engine_pen(engine).await?.iss,
+    };
     let dir = engine.federation_directory();
-    let at = response.asserted_at;
-    let principals = dir.active_identities_for_occurrence(occurrence).await;
-    let mut typed = Vec::new();
-    if let Ok(ps) = &principals {
-        for p in ps {
-            let ty = dir
-                .lookup_public_key(p)
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.identity_type);
-            let p_self = self_at(engine, p, at).await.ok();
-            typed.push(format!("{p} type={ty:?} self={p_self:?}"));
+    let d = ciris_persist::ask::reads::deferrals_of(dir.as_ref(), &agent)
+        .await
+        .map_err(|e| AgentRowError::Store(format!("deferrals_of({agent}): {e}")))?;
+    let hexes = |v: &[RowId]| v.iter().map(row_hex).collect::<Vec<_>>();
+    Ok(serde_json::json!({
+        "agent": agent,
+        "requests": hexes(&d.requests),
+        "responses": hexes(&d.responses),
+        "amendments": hexes(&d.amendments),
+    }))
+}
+
+/// Each row id (hex) as the held row: `{row, dimension, iss, sub, author,
+/// asserted_at_ms, deferral_id, reason_digest, amendment_digest, answers,
+/// cites, prev, room}` (digests in hex), or `null` when not held.
+///
+/// # Errors
+/// [`AgentRowError`].
+pub async fn deferral_rows(engine: &Engine, ids: &[String]) -> Result<Vec<serde_json::Value>, AgentRowError> {
+    use ciris_verify_core::cde::Value;
+    fn digest(v: Option<&Value>) -> Option<String> {
+        // A hash digest is `[-16, bytes]`; a row reference may wrap one.
+        let a = v?.as_array()?;
+        match a {
+            [_, inner] if inner.as_array().is_some() => digest(Some(inner)),
+            [_, b] => b.as_bytes().map(hex::encode),
+            _ => None,
         }
     }
-    let all = dir
-        .list_identity_occurrences_by_occurrence_key(occurrence)
-        .await;
-    let rows: Vec<String> = all
-        .map(|v| {
-            v.iter()
-                .map(|o| {
-                    format!(
-                        "{} at {} valid_until={:?}",
-                        o.identity_key_id, o.asserted_at, o.valid_until
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_else(|e| vec![format!("read failed: {e:#}")]);
-    tracing::warn!(
-        node = %node_key_id,
-        occurrence = %occurrence,
-        identity = %identity,
-        wa = %response.attesting_key_id,
-        response_at = %at,
-        door_owner = %owner,
-        door_owner_self = ?self_at(engine, owner, at).await.ok(),
-        wa_self = ?self_at(engine, &response.attesting_key_id, at).await.ok(),
-        owner_of_occurrence = ?owner_of(dir.as_ref(), occurrence).await.ok().flatten(),
-        owner_of_identity = ?owner_of(dir.as_ref(), identity).await.ok().flatten(),
-        identity_for_occurrence = ?dir.active_identity_for_occurrence(occurrence).await.ok(),
-        principals = ?typed,
-        occurrence_rows = ?rows,
-        "identity amendment: persist's seat rule refused what this door's rule passed \
-         (tracked: CIRISServer#871) — the reads both rules use"
-    );
-}
-
-/// **Read rows back by id** (T7's chain check): the request, response and
-/// amendment ids the three emits returned, each read from this node's own store
-/// as stored — not through a caller-scoped read, which could hide the owner's
-/// self-scoped response from the agent's key. An unknown id is `None`.
-pub async fn deferral_rows(
-    engine: &Engine,
-    ids: &[String],
-) -> Result<Vec<Option<ciris_persist::federation::types::Attestation>>, AgentRowError> {
-    let dir = engine.federation_directory();
-    let mut out = Vec::with_capacity(ids.len());
+    let mut out = Vec::new();
     for id in ids {
-        out.push(
-            dir.get_attestation(id)
-                .await
-                .map_err(|e| AgentRowError::Store(format!("get_attestation({id}): {e:#}")))?,
-        );
+        let rid = row_id_hex("id", id)?;
+        let Some((r, dim)) = held_row(engine, &rid).await? else {
+            out.push(serde_json::Value::Null);
+            continue;
+        };
+        let p = &r.payload;
+        let refs = p.get_text("refs");
+        let cites: Vec<String> = refs
+            .and_then(|x| x.get_text("also"))
+            .and_then(|x| x.get_text("cites"))
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|c| digest(Some(c))).collect())
+            .unwrap_or_default();
+        out.push(serde_json::json!({
+            "row": id,
+            "dimension": dim,
+            "iss": r.iss,
+            "sub": r.sub,
+            "author": r.author,
+            "asserted_at_ms": r.asserted_at_ms,
+            "deferral_id": p.get_text("deferral_id").and_then(Value::as_text),
+            "reason_digest": digest(p.get_text("reason_digest")),
+            "amendment_digest": digest(p.get_text("amendment_digest")),
+            "answers": digest(refs.and_then(|x| x.get_text("answers"))),
+            "cites": cites,
+            "prev": digest(refs.and_then(|x| x.get_text("prev"))),
+            "room": room_of(p),
+        }));
     }
     Ok(out)
 }

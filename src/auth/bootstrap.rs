@@ -56,8 +56,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::prelude::{Engine, HybridPolicy};
-use ciris_persist::wa_cert::{TokenType, WaCert, WaRole};
+use crate::gone::persist::prelude::{Engine, HybridPolicy};
+use crate::gone::persist::wa_cert::{TokenType, WaCert, WaRole};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -463,7 +463,7 @@ pub fn test_support_root_wa_id(identity_key_id: &str) -> String {
     root_wa_id_for_identity(identity_key_id)
 }
 
-fn root_wa_id_for_identity(identity_key_id: &str) -> String {
+pub(crate) fn root_wa_id_for_identity(identity_key_id: &str) -> String {
     format!("wa-root-{identity_key_id}")
 }
 
@@ -714,7 +714,7 @@ struct SetupRootRequest {
     /// directory entry, not a grant: nothing replicates to it until an
     /// owner-binding or a consent names it.
     #[serde(default)]
-    claimer_key_record: Option<ciris_persist::federation::types::SignedKeyRecord>,
+    claimer_key_record: Option<crate::gone::persist::federation::types::SignedKeyRecord>,
     /// OPTIONAL — the fedID behind a roster-key signer (CIRISServer#806): its key
     /// record and the occurrence row(s) naming the binding's signer under it.
     /// Admitted only for THAT signer and only after the PIN, each through
@@ -831,7 +831,7 @@ fn verify_node_code_pin(st: &SetupState, req: &SetupRootRequest) -> Option<Respo
         // so the auth-bootstrap NodeCode pin can never silently diverge from the
         // wire spec. `fedcode::decode` round-trips legacy `CIRIS-V1-` codes; the
         // nodecode↔fedcode cross-fidelity test pins them byte-for-byte.
-        match ciris_verify_core::fedcode::decode(code) {
+        match crate::gone::verify::fedcode::decode(code) {
             Ok(fc) => (fc.key_id, fc.pubkey_ed25519_base64),
             Err(e) => {
                 return Some(super::refusal::refuse(
@@ -955,7 +955,7 @@ fn verify_claim_pin(st: &SetupState, req: &SetupRootRequest) -> Option<Response>
 /// First-run authorization is unchanged: the claim PIN still proves physical
 /// possession, and the route is still loopback-gated. This decides what a
 /// SUCCESSFUL claim does about a placeholder, never who may claim.
-async fn adoptable_oauth_placeholder(engine: &Engine) -> Option<ciris_persist::wa_cert::WaCert> {
+async fn adoptable_oauth_placeholder(engine: &Engine) -> Option<crate::gone::persist::wa_cert::WaCert> {
     let roots = store::list_by_role(engine, WaRole::Root, 8).await.ok()?;
     let [only] = roots.as_slice() else {
         return None;
@@ -1115,32 +1115,16 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
         );
     };
 
-    // (4a) The fedID behind a roster-key signer (CIRISServer#806): its record goes
-    //      in BEFORE the binding, the occurrence rows after it (they name the
-    //      signer's key, which the binding registers). Only rows about THIS
-    //      binding's signer are taken: setup/root is not a door for other rows.
-    let roster_proof = req
-        .owner_roster_proof
-        .as_ref()
-        .and_then(|p| crate::claim_remote::roster_proof_about(p, &owner_binding.attesting_key_id));
-    if let Some(p) = roster_proof {
-        if let Err(e) = st
-            .engine
-            .register_federation_key(p.identity_key_record.clone())
-            .await
-        {
-            tracing::warn!(
-                identity = %p.identity_key_record.record.key_id,
-                error = %format!("{e:#}"),
-                "setup/root: the claimer's fedID record was not admitted (already held, or refused) \
-                 — the owner may resolve to the roster key until the roster replicates (history: CIRISServer#806)"
-            );
-        }
+    // (4a) 0.6: the v39 roster proof (`owner_roster_proof`) is not day one:
+    //      the binding carries the person's own key record. A proof sent is
+    //      ignored.
+    if req.owner_roster_proof.is_some() {
+        tracing::info!("setup/root: 0.6 ignores owner_roster_proof (not ported)");
     }
 
-    // Validate + verify (Strict hybrid against the user's supplied pubkeys) +
-    // register the user as identity_type "user" + persist the GENUINELY USER-SIGNED
-    // delegates_to(user -> THIS node, infra:*). All crypto in the substrate.
+    // 0.6 (persist v62): admit the person's key record, then the owner's
+    // statement of the binding; persist adds this node's statement
+    // (`Engine::submit_owner_binding`). All crypto in the substrate.
     let applied = match super::ownership::apply_signed_owner_binding(
         &st.engine,
         &st.node_key_id,
@@ -1155,7 +1139,12 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
         Ok(a) => a,
         Err(e) => {
             // Map the substrate error to the right HTTP status.
+            if let super::ownership::OwnershipError::Held { token, detail } = &e {
+                // A wait (persist holds the binding), by its flat token.
+                return super::refusal::refuse(StatusCode::CONFLICT, *token, detail.clone());
+            }
             let code = match e {
+                super::ownership::OwnershipError::Held { .. } => StatusCode::CONFLICT,
                 super::ownership::OwnershipError::AgencyScopeRefused
                 | super::ownership::OwnershipError::Validation(_)
                 | super::ownership::OwnershipError::Canonicalize(_) => StatusCode::BAD_REQUEST,
@@ -1170,25 +1159,6 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
             );
         }
     };
-
-    if let Some(p) = roster_proof {
-        for occ in &p.occurrences {
-            if let Err(e) = st
-                .engine
-                .federation_directory()
-                .put_identity_occurrence(occ.clone())
-                .await
-            {
-                tracing::warn!(
-                    identity = %p.identity_key_record.record.key_id,
-                    occurrence = %occ.identity_occurrence.occurrence_key_id,
-                    error = %format!("{e:#}"),
-                    "setup/root: the claimer's roster occurrence was refused — the owner \
-                     resolves to the roster key until the roster replicates (history: CIRISServer#806)"
-                );
-            }
-        }
-    }
 
     // (5) Bind this responsible user as ROOT (race-narrowed: re-check + claim).
     if let Ok(v) = store::list_by_role(&st.engine, WaRole::Root, 1).await {
@@ -1366,56 +1336,17 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
             //
             // Spawned and never awaited: fire-and-forget per edge's contract, and
             // the claim response must not wait on a peer being reachable.
-            {
-                let engine_for_pull = Arc::clone(&st.engine);
-                let node = st.node_key_id.clone();
-                tokio::spawn(async move {
-                    crate::receive_axis::pull_owner_testimony(&engine_for_pull, &node).await;
-                });
-            }
-            // THE ACTOR BECOMES ITS HUMAN'S OCCURRENCE AT CLAIM (CIRISServer#632).
-            // The claim-remote arms anchor the agent; this 1-phase first-run claim
-            // did not, and it is the path a fresh install takes. Without the anchor
-            // `steward_bindings_of(actor)` is empty, the human's covering consent
-            // skips the actor, and persist's promotion sweep (which reads the
-            // ENGINE key) finds no grant — measured on the production-shaped
-            // ladder as `offerable=0` on persist v48.0.0. Idempotent; `Ok(None)`
-            // on an unsplit home or when the owner's pen is not on this host.
-            match crate::node_key::anchor_agent_to_owner(&st.engine).await {
-                Ok(Some(pair)) => tracing::info!(
-                    pair_id = %pair,
-                    "first-run claim: agent anchored to owner (the actor is an occurrence of its human)"
-                ),
-                Ok(None) => tracing::info!(
-                    "first-run claim: no agent to anchor (not a split home, already anchored, or no owner pen on this host)"
-                ),
-                Err(e) => tracing::warn!(
-                    error = %format!("{e:#}"),
-                    "first-run claim: anchoring the agent to its owner FAILED (non-fatal) — the covering consent door retries"
-                ),
-            }
-            // THE OWNER ACCEPTS THE ROOT AT CLAIM (CIRISServer#632 step 2). A
-            // peer's Rooted walk reads the OWNER's trust:accepts edge
-            // (CIRISEdge#659), which this path left to the next boot — so a
-            // freshly claimed node was Rooted by nobody until it restarted
-            // (measured on the final-genesis dry run, native harness). The
-            // claim-remote arms already accept here; same call as boot.
-            match crate::node_key::accept_roots_as_owner(&st.engine).await {
-                Ok(Some(newly)) if !newly.is_empty() => {
-                    tracing::info!(roots = ?newly, "first-run claim: the OWNER accepted the root(s)");
-                    crate::compose::kick_replication("owner accepted the root at claim");
+            // 0.6 rev 16: the 0.5 claim-time one-shots (`anchor_agent_to_owner`,
+            // `accept_roots_as_owner`) are not run: both start at
+            // `admission::owner_of` (Unsupported on persist 62) and are 0.5
+            // planes (the split home; `delegates_to(owner → root)`). See
+            // compose.rs.
+            // SETUP COMPLETE (0.6): a home that held a 0.5 mesh keeps its
+            // archive 30 days from now, then the sweep deletes it.
+            if let Some(home) = st.claim_pin_file.as_ref().and_then(|p| p.parent()) {
+                if let Err(e) = crate::prior_mesh::mark_setup_complete(home, chrono::Utc::now()) {
+                    tracing::warn!(error = %format!("{e:#}"), "prior mesh: could not record setup complete");
                 }
-                Ok(Some(_)) => {
-                    tracing::info!("first-run claim: the owner's root acceptance already on record")
-                }
-                Ok(None) => tracing::info!(
-                    "first-run claim: no owner pen on this host — the owner's root acceptance is \
-                     written where the pen is"
-                ),
-                Err(e) => tracing::warn!(
-                    error = %format!("{e:#}"),
-                    "first-run claim: the owner's root acceptance FAILED (non-fatal) — retried at boot"
-                ),
             }
             let claimed_by_other_device = match req.claimer_key_record.as_ref() {
                 Some(r) => !names_this_node(&st.engine, &st.node_key_id, &r.record.key_id).await,
@@ -1613,7 +1544,7 @@ async fn claimed_session(Json(req): Json<ClaimedSessionRequest>) -> Response {
 async fn admit_claimer_key(
     engine: &Arc<Engine>,
     node_key_id: &str,
-    record: Option<ciris_persist::federation::types::SignedKeyRecord>,
+    record: Option<crate::gone::persist::federation::types::SignedKeyRecord>,
 ) -> Option<bool> {
     let record = record?;
     let key_id = record.record.key_id.clone();
@@ -1631,7 +1562,6 @@ async fn admit_claimer_key(
                 "setup/root: admitted the key of the device that claimed this node — its first \
                  replication round is answered, not dropped (CIRISServer#678)"
             );
-            crate::replication_reconcile::nudge("claimed by the owner's other device");
             Some(true)
         }
         Err(e) => {
@@ -1695,6 +1625,11 @@ struct SetupStatusData {
     /// instead of showing a node that went away.
     #[serde(skip_serializing_if = "Option::is_none")]
     wiped_after_release_at: Option<String>,
+    /// **This home held a 0.5.x mesh** (`crate::prior_mesh`): `{edition,
+    /// reset_at, archive_until}` from the archive move until setup completes,
+    /// then absent. Absent on a fresh install.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prior_mesh: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1757,7 +1692,7 @@ async fn owned_nodes_of(engine: &Engine, this_node: &str) -> (Option<String>, Ve
                 let announced = super::ownership::owner_binding_is_announced(engine, &key_id, user)
                     .await
                     .ok();
-                let agents = ciris_persist::federation::community_trust_consent::community_trust_consent_for(
+                let agents = crate::gone::persist::federation::community_trust_consent::community_trust_consent_for(
                     dir.as_ref(),
                     &key_id,
                 )
@@ -1851,6 +1786,11 @@ async fn setup_status(State(st): State<SetupState>) -> Response {
                 } else {
                     None
                 },
+                prior_mesh: st
+                    .claim_pin_file
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .and_then(crate::prior_mesh::status_view),
             },
         }),
     )

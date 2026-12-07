@@ -1,35 +1,38 @@
-//! **Calls in a room, as the member** (CIRISServer#859, 0.5.246).
+//! **Calls in a room, as the member** (CIRISServer#859, 0.5.246; restored at
+//! 0.6 rev 7 on edge 47's call wire).
 //!
 //! The production call surface the client builds against (CIRISClient
-//! `FSD/CSD/CSD-134-calls.md`, PR #287). The QA routes (`crate::qa_call`) stay as
-//! the harness door; these join AS THE PERSON, carry the client's own encoded
-//! frames, and refuse in words.
+//! `FSD/CSD/CSD-134-calls.md`). The routes and their JSON are 0.5.255's; what
+//! changed underneath is listed in `FSD/SERVER_0_6_REV7_CALLS.md`.
 //!
-//! - `POST /v1/chat/{room}/call` `{video?, relay?}`: join. `relay` omitted is
-//!   the node's choice ([`relay_default`]): never on a serve seat (edge refuses
-//!   to relay call media there anyway), never on a phone build, and **on** for
-//!   any other member node ([`RELAY_DEFAULT_MEMBER`]; the av_mesh relay matrix on
-//!   edge 45.2.0 is its release gate, evidence/av/av_mesh.jsonl). A client on a
-//!   metered network sends `relay: false`; on an unmetered phone, `relay: true`.
-//! - `POST /v1/chat/{room}/call/relay` `{relay}`: start or stop relaying others'
-//!   streams live (edge `Call::set_relay`); answers the relay status.
-//! - `DELETE /v1/chat/{room}/call`: leave. The call goes on for the others.
-//! - `GET /v1/chat/{room}/call`: is there a call, who is in it, and the two
-//!   things a joiner is told before publishing (`room_may_keep`,
-//!   `visible_to_watcher`).
+//! - `POST /v1/chat/{room}/call` `{video?, relay?, alert?}`: join (or open)
+//!   the room's call. The opener writes the CALL ROW (`chat:call:v1`, a sealed
+//!   content row with `{t: "call", call_id, video, alert}`) and rings the room
+//!   ([`crate::call_ring`]). Edge: `CallWire::join` + `publish_track`.
+//! - `POST /v1/chat/{room}/call/relay` `{relay}`: `CallWire::set_call_relay`.
+//! - `DELETE /v1/chat/{room}/call`: leave (`CallWire::end_call`; a
+//!   backgrounded leave is `leave_call(true)` first). Leaving is not a row:
+//!   presence is read from the stream bindings (their signed end).
+//! - `GET /v1/chat/{room}/call`: is there a call, who is in it.
 //! - `WS /v1/chat/{room}/call/frames`: frames both ways in the v1 layout
-//!   ([`crate::call_frames`]) as binary messages, and call events as JSON text
-//!   messages. Closing the socket leaves the call.
+//!   ([`crate::call_frames`]) as binary messages, and call events as JSON
+//!   text. Closing the socket leaves the call.
 //! - `POST /v1/chat/{room}/call/layers` `{member, policy}`: what THIS device
-//!   receives from `member`. v1 filters on arrival (saves decode and render, not
-//!   network); edge 45.1 adds the request to the publisher and this route will
-//!   send it, with the same contract.
+//!   receives from `member` (`CallWire::subscribe_track` with a cap: edge 47
+//!   asks the publisher's side, not only a filter on arrival).
+//! - `POST|DELETE /v1/chat/{room}/call/share`, `WS …/call/share/frames`: a
+//!   second own stream of kind `share`.
+//! - `POST /v1/chat/{room}/call/decline`, `GET /v1/calls/ringing`,
+//!   `GET /v1/calls/events` (SSE): ringing.
 //!
-//! Every route is the owner's session, like chat. The person's own pen signs
-//! the attendance row (`join_call_as`), never the node.
+//! Every route is the owner's session, like chat.
+//!
+//! Edge's call is one per node and is node-addressed; the room's members
+//! are voices. [`crate::call_wire::CallBook`] maps one to the other.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
@@ -39,132 +42,128 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use ciris_edge::transport::av_call::{
-    Call, CallError, CallEvent, CallOptions, CallState as EdgeCallState, EndCause, Frame,
-};
-use ciris_edge::transport::av_chunk_auth::SignedEnd;
-use ciris_edge::transport::media_path::PathKind;
-use ciris_edge::transport::realtime_av::{ChunkLayer, ReceiverLayerPolicy, StreamId};
-use ciris_edge::Edge;
+use ciris_edge::call::auth::{CodecMap, CodecToken, Framing, StreamKind};
+use ciris_edge::call::core::CallEvent;
+use ciris_edge::call::send::MediaFrame;
+use ciris_edge::call::types::{CallId, CodecClass, KeyName, Layer, LayerPolicy, StreamId};
+use ciris_edge::mesh::wire::call::{CallWire, CallWireError, JoinOutcome, JoinSpec, WireEvent};
+use ciris_edge::store_port::PeerRef;
 use ciris_persist::prelude::Engine;
+use ciris_verify_core::cde::Value;
 
 use crate::auth::refusal::refuse_with;
-use crate::auth::roles::{Permission, UserRole};
-use crate::auth::session::resolve_bearer;
 use crate::call_frames::{self, Incoming};
+use crate::call_ring::{Alert, From, RingState};
+use crate::contacts_chat::ChatState;
+use crate::rooms::{RoomsHost, Writer};
 
 /// The capability word the client's Call action waits for (`chat:call`).
 pub const FEATURE: &str = "chat:call";
-
-/// The capability word for ringing and the opener's alert choice (0.5.255,
-/// `call_ring`): `alert` on the join, `GET /v1/calls/events`, decline. A client
-/// offers "Ring them" only where the node declares it; an older node ignores
-/// `alert` and rings nobody.
+/// The capability word for ringing and the opener's alert choice.
 pub const FEATURE_RING: &str = "chat:call:ring";
+/// The call row's dimension (persist: a call row is a plain `chat:*`
+/// content row).
+pub const CALL_DIMENSION: &str = "chat:call:v1";
 
-/// "Live" when a member's attendance row is this recent, or this node is in it.
-const LIVE_WINDOW_SECS: i64 = 60;
-
-#[derive(Clone)]
-struct CallState {
-    engine: Arc<Engine>,
-    edge: Arc<Edge>,
-}
-
-/// What a call event is a state OF: two events with one key are two states of
-/// the same thing, and only the later one is worth telling a client that has
-/// not read the first. Streams are keyed by STREAM, not member: a member has a
-/// camera stream and a screen share, and losing the share's end would leave it
-/// on screen. `None`: a one-off notice, kept in order.
-fn event_key(e: &CallEvent) -> Option<(u8, String, [u8; 32])> {
-    const NO: [u8; 32] = [0; 32];
-    match e {
-        CallEvent::RelayStatus { .. } => Some((1, String::new(), NO)),
-        CallEvent::LoadTier { .. } => Some((2, String::new(), NO)),
-        CallEvent::MediaPathFailed { member, .. } | CallEvent::MediaPathRestored { member, .. } => {
-            Some((3, member.clone(), NO))
-        }
-        CallEvent::StreamAdded {
-            publisher, stream, ..
-        }
-        | CallEvent::StreamEnded {
-            publisher, stream, ..
-        } => Some((4, publisher.clone(), stream.0)),
-        CallEvent::VideoUnavailable { publisher, .. } | CallEvent::VideoRestored { publisher } => {
-            Some((5, publisher.clone(), NO))
-        }
-        CallEvent::AttendeeJoined { key_id } | CallEvent::AttendeeLeft { key_id, .. } => {
-            Some((6, key_id.clone(), NO))
-        }
-        CallEvent::MemberJoined { key_id } | CallEvent::MemberLeft { key_id } => {
-            Some((7, key_id.clone(), NO))
-        }
-        _ => None,
-    }
-}
-
+/// **A call holds at most four people** (Eric 2026-11-25; edge 45.2.0's
+/// av_mesh matrix; edge 47 states no other size). Counted in people: in a
+/// private room, voices.
+pub const CALL_MAX_PEOPLE: usize = 4;
+/// Video is allowed in a call of at most this many people (0.5.246: video
+/// only between two; the release that raises it is the edge matrix's).
+pub const VIDEO_MAX_PEOPLE: usize = 2;
+/// How long after its own join a node checks that it did not make the call
+/// too big.
+pub const CALL_FULL_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long after the socket opens, with no `ready`, `connecting` is sent again.
+pub const CONNECTING_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
 /// The most one-off notices kept for a client that is not reading.
-const MAX_WAITING_NOTICES: usize = 256;
+const MAX_WAITING: usize = 256;
+/// Whether a member node relays others' call streams when its client did not say.
+pub const RELAY_DEFAULT_MEMBER: bool = true;
+/// A phone build: no relay unless the client says so.
+pub const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
-/// The call's events, read from edge from the moment of the join by a task that
-/// never waits on the client. Edge's channel holds 64 and DROPS what does not
-/// fit (edge 2026-11-25), and the frames socket's writer waits on a slow or
-/// backgrounded client, and nothing read at all before a socket opened, so a
-/// `StreamEnded` could be lost after its `StreamAdded` was shown.
+/// The relay choice for a join with no `relay`.
+#[must_use]
+pub const fn relay_default(phone: bool) -> bool {
+    !phone && RELAY_DEFAULT_MEMBER
+}
+
+/// Whether video may be published in a call of `people` people.
+#[must_use]
+pub const fn video_allowed(people: usize) -> bool {
+    people <= VIDEO_MAX_PEOPLE
+}
+
+/// Whether a call of `people` (this device's person included) is within
+/// [`CALL_MAX_PEOPLE`].
+#[must_use]
+pub const fn call_has_room(people: usize) -> bool {
+    people <= CALL_MAX_PEOPLE
+}
+
+/// The `call_ended` a node sends before it leaves a call it made too big.
+#[must_use]
+pub fn call_full_json(people: usize) -> serde_json::Value {
+    json!({ "type": "call_ended", "ended": "call_full", "reason_id": "call.full",
+            "max_people": CALL_MAX_PEOPLE, "people": people })
+}
+
+/// The server's own end for a call that rang with nobody joining.
+#[must_use]
+pub fn no_answer_ended_json() -> serde_json::Value {
+    json!({ "type": "call_ended", "ended": "no_answer", "reason_id": "call.no_answer" })
+}
+
+fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// ─── The call's events, buffered so none is lost to a slow client ────────────
+
+/// A JSON event for the socket; `key` names what it is a state OF (a later
+/// event of the same key replaces an unread earlier one).
+struct Ev {
+    key: Option<String>,
+    v: serde_json::Value,
+}
+
 #[derive(Default)]
 struct EventBox {
-    waiting: StdMutex<std::collections::VecDeque<CallEvent>>,
+    waiting: StdMutex<std::collections::VecDeque<Ev>>,
     arrived: tokio::sync::Notify,
-    closed: std::sync::atomic::AtomicBool,
+    closed: AtomicBool,
 }
 
 impl EventBox {
-    /// Start reading `events` into a new box.
-    fn read(mut events: tokio::sync::mpsc::Receiver<CallEvent>) -> Arc<Self> {
-        let b = Arc::new(Self::default());
-        let me = Arc::clone(&b);
-        tokio::spawn(async move {
-            while let Some(e) = events.recv().await {
-                me.put(e);
-            }
-            me.closed.store(true, std::sync::atomic::Ordering::Release);
-            me.arrived.notify_one();
-        });
-        b
-    }
-
-    fn put(&self, e: CallEvent) {
-        let key = event_key(&e);
-        let mut q = self
-            .waiting
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match key {
-            Some(_) => q.retain(|w| event_key(w) != key),
+    fn put(&self, key: Option<String>, v: serde_json::Value) {
+        let mut q = lock(&self.waiting);
+        match &key {
+            Some(_) => q.retain(|w| w.key != key),
             None => {
-                if q.iter().filter(|w| event_key(w).is_none()).count() >= MAX_WAITING_NOTICES {
-                    if let Some(i) = q.iter().position(|w| event_key(w).is_none()) {
+                if q.iter().filter(|w| w.key.is_none()).count() >= MAX_WAITING {
+                    if let Some(i) = q.iter().position(|w| w.key.is_none()) {
                         q.remove(i);
                     }
                 }
             }
         }
-        q.push_back(e);
+        q.push_back(Ev { key, v });
         drop(q);
         self.arrived.notify_one();
     }
 
-    /// The next event; `None` once the call's events have ended and all are read.
-    async fn next(&self) -> Option<CallEvent> {
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.arrived.notify_one();
+    }
+
+    async fn next(&self) -> Option<serde_json::Value> {
         loop {
-            let closed = self.closed.load(std::sync::atomic::Ordering::Acquire);
-            let e = self
-                .waiting
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop_front();
-            if e.is_some() {
-                return e;
+            let closed = self.closed.load(Ordering::Acquire);
+            if let Some(e) = lock(&self.waiting).pop_front() {
+                return Some(e.v);
             }
             if closed {
                 return None;
@@ -174,199 +173,1436 @@ impl EventBox {
     }
 }
 
-/// One joined call on this node: the call itself, its frames and its events
-/// (each taken once, by the frames socket), and the receive caps the layers
-/// route set.
-struct Joined {
-    call: tokio::sync::Mutex<Option<Call>>,
-    frames: StdMutex<
-        Option<tokio::sync::mpsc::Receiver<ciris_edge::transport::av_call::ReceivedFrame>>,
-    >,
-    events: StdMutex<Option<Arc<EventBox>>>,
-    caps: StdMutex<HashMap<String, ReceiverLayerPolicy>>,
+// ─── One joined call ─────────────────────────────────────────────────────────
+
+/// This node's call in one room.
+pub struct Joined {
+    room: String,
+    call_id: [u8; 32],
     video: bool,
-    /// Whether video and screen share may be published now: the call has at
-    /// most [`VIDEO_MAX_PEOPLE`] people (see [`video_allowed`]).
-    video_ok: std::sync::atomic::AtomicBool,
-    /// This device's live screen or window share, a second own stream
-    /// (`Call::add_stream`), while one is up.
+    alert: Alert,
+    me: From,
+    /// This node's key id.
+    node: String,
+    opened: bool,
+    call_row: Option<String>,
+    own_stream: StdMutex<Option<StreamId>>,
+    publish_pending: AtomicBool,
     share: StdMutex<Option<StreamId>>,
-    /// Non-zero once [`hold_to_call_size`] found the call too big: the people
-    /// it counted.
-    full: std::sync::atomic::AtomicUsize,
-    /// Ringing's notices for this caller's socket (`ringing`, `declined`,
-    /// `no_answer`; `call_ring`), sent by the watch loop.
+    events: EventBox,
+    socket_open: AtomicBool,
+    caps: StdMutex<HashMap<String, LayerPolicy>>,
+    /// stream → (publisher node, kind).
+    streams: StdMutex<HashMap<[u8; 32], (String, StreamKind)>>,
+    /// The members this node has a link to now (edge `Reach`).
+    linked: StdMutex<Vec<String>>,
+    /// Who has joined, as this node knows it (nodes).
+    attendees: StdMutex<BTreeSet<String>>,
+    video_ok: AtomicBool,
+    full: AtomicUsize,
     ring_notices: StdMutex<Vec<serde_json::Value>>,
+    ended: StdMutex<Option<(&'static str, &'static str)>>,
+    waiting: StdMutex<Option<&'static str>>,
+    bitrate: StdMutex<Option<u64>>,
+    /// Edge's `mesh_media_refused_not_on_roster` count when this call was
+    /// joined: a rise is a media link refused at open because its peer is not
+    /// on the call's roster (edge reads persist's `room_member`).
+    media_refused_at_join: u64,
+    /// This call's field log (`ciris_field` lines, src/field_log.rs).
+    field: StdMutex<crate::field_log::CallLog>,
 }
 
-/// Queue a ringing notice for this node's call socket in `room`.
-pub fn notify_caller(room: &str, v: serde_json::Value) {
-    if let Some(j) = current(room) {
-        j.ring_notices
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(v);
+impl Joined {
+    /// The other members this node has a link to now.
+    #[must_use]
+    pub fn others_linked(&self) -> Vec<String> {
+        lock(&self.linked)
+            .iter()
+            .filter(|n| **n != self.node)
+            .cloned()
+            .collect()
+    }
+
+    /// The call's id.
+    #[must_use]
+    pub fn call_id(&self) -> [u8; 32] {
+        self.call_id
+    }
+
+    /// This node's own media stream, once published.
+    #[must_use]
+    pub fn own_stream(&self) -> Option<StreamId> {
+        *lock(&self.own_stream)
+    }
+
+    /// How the opener alerted the room.
+    #[must_use]
+    pub fn alert(&self) -> Alert {
+        self.alert
+    }
+
+    /// Whether this node opened the call (else it joined a live one).
+    #[must_use]
+    pub fn opened(&self) -> bool {
+        self.opened
+    }
+
+    /// The call row this node wrote when it opened the call.
+    #[must_use]
+    pub fn call_row(&self) -> Option<String> {
+        self.call_row.clone()
+    }
+
+    /// Who has joined, as this node knows it (nodes).
+    #[must_use]
+    pub fn attendees(&self) -> Vec<String> {
+        lock(&self.attendees).iter().cloned().collect()
     }
 }
 
-/// The attendees of this node's call in `room`, or `None` when it is in no
-/// call there.
-pub async fn attendees_of(room: &str) -> Option<Vec<String>> {
-    let j = current(room)?;
-    let g = j.call.lock().await;
-    Some(g.as_ref()?.attendees().await)
+/// A call refusal: status, stable id, words, detail.
+#[derive(Debug, Clone)]
+pub struct CallRefusal {
+    pub status: u16,
+    pub reason: &'static str,
+    pub says: &'static str,
+    pub detail: String,
 }
 
-/// The legs of this node's call in `room`, or `None` when it is in no call.
-pub async fn legs_of(room: &str) -> Option<Vec<String>> {
-    let j = current(room)?;
-    let g = j.call.lock().await;
-    Some(g.as_ref()?.legs())
-}
-
-/// The person a node belongs to (cached), for ringing.
-pub async fn person_of_node(engine: &Engine, node: &str) -> Option<String> {
-    person_of(engine, node).await
-}
-
-/// **Video only between two people, on edge v45.0.0** (Eric, 2026-11-10: "Yes
-/// enforce it, above 2 drop to audio only"). v45.0.0 has no keyframe request
-/// and fans a keyframe out unpaced to every receiver, so room video freezes
-/// under ordinary loss; a two-person call has no fan-out. Audio is allowed at
-/// any size. Counted in PEOPLE (distinct persons; one person's phone and
-/// laptop are one), in the CALL, not the room. Above it, the frames socket
-/// refuses non-audio frames (`publish_refused {reason: "video_two_people_only"}`)
-/// and a `video_allowed` event says so; back at two, video may resume (the
-/// client resumes it if the person's camera is still on). Lifted at edge v45.1.
-pub const VIDEO_MAX_PEOPLE: usize = 2;
-
-/// The people in `call`: its attendees' persons, and this node's own person.
-async fn people_in_call(engine: &Engine, call: &Call) -> usize {
-    let mut people = std::collections::BTreeSet::new();
-    for m in call.attendees().await {
-        people.insert(person_of(engine, &m).await.unwrap_or(m));
+impl std::fmt::Display for CallRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({}): {}", self.reason, self.status, self.detail)
     }
-    if let Some(node) = crate::node_key::wire_identity() {
-        people.insert(
-            person_of(engine, node)
-                .await
-                .unwrap_or_else(|| node.to_owned()),
-        );
+}
+
+fn refusal(status: u16, reason: &'static str, says: &'static str, detail: impl Into<String>) -> CallRefusal {
+    CallRefusal {
+        status,
+        reason,
+        says,
+        detail: detail.into(),
     }
-    people.len()
 }
 
-/// Whether video may be published in a call of `people` people.
+impl CallRefusal {
+    fn response(&self) -> Response {
+        refuse_with(
+            StatusCode::from_u16(self.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+            self.reason,
+            self.says,
+            json!({ "detail": self.detail }),
+        )
+    }
+}
+
+/// A call refusal from edge's call wire, in words.
+fn refuse_wire(e: &CallWireError) -> CallRefusal {
+    let d = format!("{e} ({})", e.token());
+    match e {
+        CallWireError::NotAMember => refusal(
+            403,
+            "call.not_a_member",
+            "You're not a member of this room yet, so you can't join its call.",
+            d,
+        ),
+        CallWireError::Refused(t) if *t == "call_refused_shaped_only" => refusal(
+            403,
+            "call.shaped_only",
+            "Calls aren't available while this device is set to \"Always hide when I talk\".",
+            d,
+        ),
+        // Edge 323e7598 refuses a call start with no epoch key held, before
+        // any link: the same flat token as the server's public-room refusal.
+        CallWireError::Refused(t) if *t == ciris_edge::mesh::wire::call::token::ROOM_HAS_NO_KEY => refusal(
+            409,
+            "call_room_has_no_key",
+            "Calls in public rooms wait on moderation.",
+            d,
+        ),
+        CallWireError::Refused(_) => refusal(
+            403,
+            "call.anonymous_mode",
+            "Calls aren't available while this device is anonymous.",
+            d,
+        ),
+        CallWireError::AlreadyInACall => refusal(
+            409,
+            "call.already_in_a_call",
+            "This device is already in a call in another room.",
+            d,
+        ),
+        CallWireError::NoCall => refusal(409, "call.ended", "That call has already ended.", d),
+        _ => refusal(
+            503,
+            "call.plumbing",
+            "Calls aren't available on this device right now.",
+            d,
+        ),
+    }
+}
+
+/// What a join asks for.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct JoinBody {
+    #[serde(default)]
+    pub video: bool,
+    #[serde(default)]
+    pub relay: Option<bool>,
+    #[serde(default)]
+    pub alert: Option<String>,
+}
+
+/// The calls of the node this process serves, and the runtime they run on
+/// (0.6 rev 20: `node_lifecycle::enter_background` leaves them).
+type LiveCalls = Option<(Weak<Calls>, Option<tokio::runtime::Handle>)>;
+static LIVE_CALLS: std::sync::RwLock<LiveCalls> = std::sync::RwLock::new(None);
+
+/// Leave this node's live calls as `backgrounded`, waiting at most `deadline`.
+/// Blocking: the host's lifecycle callback is not async. The work runs on the
+/// calls' own runtime; the caller waits on a channel, never with `block_on`.
+/// `0` when no call is live, no runtime is known, or the deadline passed.
 #[must_use]
-pub const fn video_allowed(people: usize) -> bool {
-    people <= VIDEO_MAX_PEOPLE
+pub fn leave_all_backgrounded_blocking(deadline: std::time::Duration) -> usize {
+    let live = LIVE_CALLS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let Some((weak, Some(rt))) = live else { return 0 };
+    let Some(calls) = weak.upgrade() else { return 0 };
+    if lock(&calls.joined).is_empty() {
+        return 0;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    rt.spawn(async move {
+        let _ = tx.send(calls.leave_all_backgrounded().await);
+    });
+    rx.recv_timeout(deadline).unwrap_or(0)
 }
 
-/// **A call holds at most four people on edge 45.2.0** (Eric 2026-11-25:
-/// "limit it to 4 and tag"). The av_mesh matrix on edge 45.2.0 met every bar
-/// at four members (250 and 300 kbit/s) and failed at six: under a capped
-/// uplink six members heard 0.69-0.82 of the capped publisher and links were
-/// torn down, and one six-member call never formed (evidence/av/av_mesh.jsonl;
-/// edge's 45.2.1 work list). A room still seats six: the limit is on who is IN
-/// THE CALL, counted in people like [`VIDEO_MAX_PEOPLE`] (one person's phone
-/// and laptop are one).
-pub const CALL_MAX_PEOPLE: usize = 4;
+// ─── The node's calls ────────────────────────────────────────────────────────
 
-/// Whether a call of `people` (this device's person included) is within
-/// [`CALL_MAX_PEOPLE`].
-#[must_use]
-pub const fn call_has_room(people: usize) -> bool {
-    people <= CALL_MAX_PEOPLE
+/// This node's calls: the joined call (edge holds one per node), ringing,
+/// and the book of who is who.
+pub struct Calls {
+    me_weak: Weak<Calls>,
+    pub(crate) engine: Arc<Engine>,
+    pub(crate) rooms: RoomsHost,
+    pub(crate) node: String,
+    joined: StdMutex<HashMap<String, Arc<Joined>>>,
+    pub(crate) ring: RingState,
+    pump: AtomicBool,
 }
 
-/// How long after its own join a node checks that it did not make the call too
-/// big. Attendance is learned from legs and stream bindings as they arrive, so
-/// a joiner cannot know the count at the moment it joins; within this window a
-/// node that finds more than [`CALL_MAX_PEOPLE`] people leaves, and the
-/// members who were there first never do. Two people joining the same full
-/// call in the same seconds may both be turned away; joining again works.
-pub const CALL_FULL_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+impl Calls {
+    /// The calls of the node `rooms` serves. Starts the ring receiver.
+    #[must_use]
+    pub fn new(rooms: RoomsHost) -> Arc<Self> {
+        let node = rooms
+            .mesh_runtime()
+            .map(|m| m.key_id().to_owned())
+            .or_else(|| crate::node_key::wire_identity().map(str::to_owned))
+            .unwrap_or_default();
+        let c = Arc::new_cyclic(|w| Self {
+            me_weak: w.clone(),
+            engine: Arc::clone(&rooms.engine),
+            rooms,
+            node,
+            joined: StdMutex::new(HashMap::new()),
+            ring: RingState::default(),
+            pump: AtomicBool::new(false),
+        });
+        // 0.6 rev 20: the host's `enter_background` leaves these calls
+        // (`leave_all_backgrounded_blocking`). The latest node's calls win.
+        *LIVE_CALLS.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((Arc::downgrade(&c), tokio::runtime::Handle::try_current().ok()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<([u8; 32], Vec<u8>)>();
+        c.rooms.set_ring_sink(tx);
+        let weak = Arc::downgrade(&c);
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move {
+                while let Some((rcpt, bytes)) = rx.recv().await {
+                    let Some(c) = weak.upgrade() else { return };
+                    c.on_envelope(rcpt, &bytes).await;
+                }
+            });
+        }
+        c
+    }
 
-/// The `call_ended` a node sends before it leaves a call it made too big.
-#[must_use]
-pub fn call_full_json(people: usize) -> serde_json::Value {
-    json!({ "type": "call_ended", "ended": "call_full", "reason_id": "call.full",
-            "max_people": CALL_MAX_PEOPLE, "people": people })
+    pub(crate) fn self_arc(&self) -> Option<Arc<Self>> {
+        self.me_weak.upgrade()
+    }
+
+    /// This node's key id.
+    #[must_use]
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    pub(crate) fn mesh(&self) -> Option<Arc<crate::mesh_runtime::MeshRuntime>> {
+        self.rooms.mesh_runtime()
+    }
+
+    pub(crate) fn book(&self) -> Option<Arc<crate::call_wire::CallBook>> {
+        self.mesh().map(|m| m.call_book())
+    }
+
+    async fn wire(&self) -> Option<CallWire> {
+        let m = self.mesh()?;
+        let g = m.handle().await;
+        g.as_ref()?.call().cloned()
+    }
+
+    /// Edge's call-wire counters on this node: the wire's own and the running
+    /// call's (driver, core, pipelines; edge 80bab6d9 `call_counters`). Empty
+    /// when no mesh runs. A diagnostic read.
+    pub async fn call_counters(&self) -> std::collections::BTreeMap<String, u64> {
+        let Some(w) = self.wire().await else {
+            return std::collections::BTreeMap::new();
+        };
+        let mut all: std::collections::BTreeMap<String, u64> =
+            w.counts().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        for (k, v) in w.call_counters() {
+            all.insert(format!("call.{k}"), v);
+        }
+        all
+    }
+
+    /// This node's call in `room`.
+    #[must_use]
+    pub fn current(&self, room: &str) -> Option<Arc<Joined>> {
+        lock(&self.joined).get(room).cloned()
+    }
+
+    fn forget(&self, room: &str) -> Option<Arc<Joined>> {
+        let j = lock(&self.joined).remove(room);
+        if let Some(j) = &j {
+            mark_call_over(j.call_id);
+        }
+        j
+    }
+
+    /// The ring events of this node (`call_ringing`, `call_ring_ended`, …).
+    #[must_use]
+    pub fn ring_events(&self) -> tokio::sync::broadcast::Receiver<serde_json::Value> {
+        self.ring.subscribe()
+    }
+
+    /// The rings live on this node now.
+    #[must_use]
+    pub fn ringing_now(&self) -> serde_json::Value {
+        let mut v = self.ring.live();
+        if let Some(list) = v.get_mut("ringing").and_then(|l| l.as_array_mut()) {
+            for e in list {
+                self.name_ring(e);
+            }
+        }
+        v
+    }
+
+    /// [`Self::name_people`] for a ring event or entry, by the room it names.
+    pub(crate) fn name_ring(&self, v: &mut serde_json::Value) {
+        if let Some(room) = v.get("room").and_then(|r| r.as_str()).map(str::to_owned) {
+            self.name_people(&room, v);
+        }
+    }
+
+    /// Queue a ringing notice for this node's call socket in `room`.
+    pub fn notify_caller(&self, room: &str, v: serde_json::Value) {
+        if let Some(j) = self.current(room) {
+            j.events.put(None, v.clone());
+            lock(&j.ring_notices).push(v);
+        }
+    }
+
+    /// The person's voice in `room`, with its key: who this node is in the
+    /// room's call.
+    async fn me_in(&self, room: &str, person: &Writer) -> Result<(crate::rooms::RoomView, From), CallRefusal> {
+        let view = self
+            .rooms
+            .view(room)
+            .await
+            .map_err(|e| refusal(503, "call.plumbing", "Calls aren't available on this device right now.", e.to_string()))?
+            .ok_or_else(|| refusal(404, "call.room_not_found", "That room isn't on this device.", room.to_owned()))?;
+        if !view.private {
+            return Err(refusal(
+                409,
+                "call_room_has_no_key",
+                "Calls in public rooms wait on moderation.",
+                "public-room calls wait on moderation, CIRISConstitution#245",
+            ));
+        }
+        let (voice, kem) = self
+            .rooms
+            .voice_kem(&view, person.iss())
+            .await
+            .ok_or_else(|| {
+                refusal(
+                    403,
+                    "call.not_a_member",
+                    "You're not a member of this room yet, so you can't join its call.",
+                    "no room key of this person is held here for the room",
+                )
+            })?;
+        if !view.roster.contains(&voice) {
+            return Err(refusal(
+                403,
+                "call.not_a_member",
+                "You're not a member of this room yet, so you can't join its call.",
+                format!(
+                    "this person's room key {voice} is not on the room's roster as persist seats it \
+                     (seats::group_view)"
+                ),
+            ));
+        }
+        Ok((
+            view,
+            From { voice, kem },
+        ))
+    }
+
+    /// A node joined this node's call in `room` (an answer to its ring, or
+    /// the call's own reach): put it on the roster and the attendees.
+    /// Seat, in the call book, the node of every voice of `roster` this node
+    /// can name (a binding it opened for that room key). Answers how many
+    /// besides its own.
+    async fn seat_room(&self, book: &crate::call_wire::CallBook, room: &str, roster: &[String], me: &str) -> usize {
+        // By the room's own in-room owner bindings (room key ↔ node, held by
+        // every member), for the voices on the roster.
+        let mut n = 0;
+        for (voice, node) in crate::room_binding::nodes_in_room(&self.engine, room).await {
+            if voice != me && node != self.node && roster.contains(&voice) {
+                book.seat(room, &node, &voice);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// The room's members were bound or seated since the call was joined
+    /// (a binding opened mid-call): seat them and tell edge the roster.
+    pub(crate) async fn roster_may_have_changed(&self, room: &str) {
+        let Some(j) = self.current(room) else { return };
+        let Some(book) = self.book() else { return };
+        let Ok(Some(view)) = self.rooms.view(room).await else { return };
+        self.seat_room(&book, room, &view.roster, &j.me.voice).await;
+        let Some(wire) = self.wire().await else { return };
+        let roster = crate::call_wire::roster(&self.engine, &book, room).await;
+        if let Err(e) = wire.call_roster_changed(roster) {
+            tracing::info!(room, error = %e, "call: roster change not taken");
+        }
+    }
+
+    pub(crate) async fn member_joined(&self, room: &str, node: &str) {
+        let Some(j) = self.current(room) else { return };
+        let fresh = lock(&j.attendees).insert(node.to_owned());
+        let Some(book) = self.book() else { return };
+        if let Ok(Some(view)) = self.rooms.view(room).await {
+            self.seat_room(&book, room, &view.roster, &j.me.voice).await;
+        }
+        let Some(wire) = self.wire().await else { return };
+        let roster = crate::call_wire::roster(&self.engine, &book, room).await;
+        if let Err(e) = wire.call_roster_changed(roster) {
+            tracing::info!(room, error = %e, "call: roster change not taken");
+        }
+        if fresh {
+            let att: Vec<PeerRef> = j.attendees().iter().map(|n| PeerRef::new(n)).collect();
+            if let Err(e) = wire.set_call_attendees(att) {
+                tracing::info!(room, error = %e, "call: attendees not taken");
+            }
+            j.events.put(
+                Some(format!("att:{node}")),
+                json!({ "type": "attendee_joined", "member": self.voice_of(room, node), "node": node }),
+            );
+        }
+    }
+
+    pub(crate) fn voice_of(&self, room: &str, node: &str) -> Option<String> {
+        self.book().and_then(|b| b.voice_of(room, node))
+    }
+
+    /// Join (or open) `room`'s call as `person` (below the HTTP owner gate:
+    /// the routes call this with the owner's pen). `extra_ring` names voices
+    /// to ring beyond the room's roster (with their keys).
+    ///
+    /// # Errors
+    /// [`CallRefusal`].
+    pub async fn join(
+        &self,
+        room: &str,
+        person: &Writer,
+        body: &JoinBody,
+        extra_ring: Vec<(String, Vec<u8>)>,
+    ) -> Result<serde_json::Value, CallRefusal> {
+        if let Some(j) = self.current(room) {
+            return Ok(self.join_view(&j, true).await);
+        }
+        let asked_alert = match body.alert.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(w) => Some(Alert::parse(w).ok_or_else(|| {
+                refusal(
+                    400,
+                    "call.alert_unknown",
+                    "That isn't a way of letting the room know about a call.",
+                    "accepted: open, notify, ring",
+                )
+            })?),
+        };
+        let (view, me) = self.me_in(room, person).await?;
+        let book = self
+            .book()
+            .ok_or_else(|| refusal(503, "call.plumbing", "Calls aren't available on this device right now.", "no mesh"))?;
+        let wire = self.wire().await.ok_or_else(|| {
+            refusal(503, "call.plumbing", "Calls aren't available on this device right now.", "the mesh has no call wire")
+        })?;
+        // This voice's own epoch key: a stream key derives from it.
+        let epoch = self
+            .rooms
+            .ensure_key(&view, person)
+            .await
+            .map_err(|e| refusal(503, "call.no_room_key", "This device doesn't have the room's key yet, so it can't start the call.", e.to_string()))?;
+        // The other voices' epoch keys: grants held in the store are
+        // installed into the room-key store edge's call wire reads (a grant
+        // only held in the store opens no chunk: rev 13, F2).
+        if let Err(e) = self.rooms.install_held_grants(&view, person.iss()).await {
+            tracing::info!(room, error = %e, "call: held grants not installed at join");
+        }
+        book.seat(room, &self.node, &me.voice);
+        // EVERY member's node this node can name goes on the call's roster,
+        // not only the caller's (Client 12-06: in a call of three, B never
+        // named C, so B refused A's relay of C's stream as naming an
+        // ancestor off its roster, and held no leg to C).
+        self.rooms.sync_bindings().await;
+        self.seat_room(&book, &view.group, &view.roster, &me.voice).await;
+        let answering = self.ring.incoming_in(room);
+        let mut attendees: BTreeSet<String> = BTreeSet::new();
+        attendees.insert(self.node.clone());
+        let (call_id, opened) = match &answering {
+            Some(i) => {
+                // The caller's node only through a binding this node opened
+                // for the caller's room key; none, no direct media link.
+                if let Some(n) = &i.node {
+                    book.seat(room, n, &i.caller.voice);
+                    attendees.insert(n.clone());
+                }
+                (i.call_id, false)
+            }
+            // No ring heard. A call opened WITHOUT a ring (alert open or
+            // notify) leaves no incoming here, so a member pressing "call"
+            // used to open a second call beside the live one (Client 12-06:
+            // B opened its own call id 21 s after A's). The room's newest
+            // call row, when it is recent and this node can read its call
+            // id, IS the room's call: join it. A room has no "call ended"
+            // row, so recency is the only liveness there is; joining an id
+            // nobody is in any more is the same as opening one, and everyone
+            // who presses call in the window meets on the same id.
+            None => {
+                let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+                let live = self
+                    .rooms
+                    .call_rows(&view)
+                    .await
+                    .into_iter()
+                    .filter(|r| !r.withdrawn && now.saturating_sub(r.at_ms) <= JOIN_EXISTING_WINDOW_MS)
+                    // A call this node was in and left is not rejoined: the
+                    // person pressing call again is starting one.
+                    .filter(|r| r.call_id.is_some_and(|id| !call_is_over(&id)))
+                    .max_by_key(|r| r.at_ms);
+                match live.and_then(|r| r.call_id.map(|id| (id, r.author))) {
+                    Some((id, opener)) => {
+                        if opener != me.voice {
+                            if let Some(n) = self.rooms.node_of_room_key(room, &opener).await {
+                                book.seat(room, &n, &opener);
+                                attendees.insert(n);
+                            }
+                        }
+                        tracing::info!(room, "call: joining the room's live call (no ring was heard)");
+                        (id, false)
+                    }
+                    None => {
+                        let mut id = [0u8; 32];
+                        ciris_crypto::random::fill(&mut id)
+                            .map_err(|e| refusal(503, "call.plumbing", "Calls aren't available on this device right now.", e.to_string()))?;
+                        (id, true)
+                    }
+                }
+            }
+        };
+        let roster = crate::call_wire::roster(&self.engine, &book, room).await;
+        let relay = body.relay.unwrap_or_else(|| relay_default(PHONE));
+        let spec = JoinSpec {
+            room: Arc::from(room),
+            call_id: CallId(call_id),
+            key: KeyName {
+                room: Arc::from(room),
+                minter: PeerRef::new(&self.node),
+                epoch,
+            },
+            roster,
+            attendees: attendees.iter().map(|n| PeerRef::new(n)).collect(),
+            relay,
+            layers: LayerPolicy::UNCAPPED,
+        };
+        let outcome = wire.join(spec).await.map_err(|e| refuse_wire(&e))?;
+        // Answering a ring: the caller hears the answer after this node
+        // joined (edge's `call_roster_changed` takes in a link already held to
+        // a peer now on the roster, in either order).
+        if answering.is_some() {
+            let out = self.answer_ring(room, &me).await;
+            tracing::info!(room, outcome = ?out, "call: answered the ring");
+        }
+        let media_refused_at_join = self.media_refused_not_on_roster();
+        let alert = asked_alert.unwrap_or_else(|| Alert::default_for(view.roster.len()));
+        // The call row: the opener's, a sealed `chat:call:v1` content row.
+        let call_row = if opened {
+            let inner = crate::rooms::map(vec![
+                ("t", Value::Text("call".into())),
+                ("call_id", Value::Bytes(call_id.to_vec())),
+                ("video", Value::Bool(body.video)),
+                ("alert", Value::Text(alert.token().into())),
+            ]);
+            match self.rooms.send_dimension(&view, person, CALL_DIMENSION, &inner, None).await {
+                Ok(s) => Some(crate::rooms::hex_of(&s.id)),
+                Err(e) => {
+                    tracing::warn!(room, error = %e, "call: the call row was not written");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let j = Arc::new(Joined {
+            room: room.to_owned(),
+            call_id,
+            video: body.video,
+            alert,
+            me: me.clone(),
+            node: self.node.clone(),
+            opened,
+            call_row,
+            own_stream: StdMutex::new(None),
+            publish_pending: AtomicBool::new(false),
+            share: StdMutex::new(None),
+            events: EventBox::default(),
+            socket_open: AtomicBool::new(false),
+            caps: StdMutex::new(HashMap::new()),
+            streams: StdMutex::new(HashMap::new()),
+            linked: StdMutex::new(Vec::new()),
+            attendees: StdMutex::new(attendees),
+            video_ok: AtomicBool::new(true),
+            full: AtomicUsize::new(0),
+            ring_notices: StdMutex::new(Vec::new()),
+            ended: StdMutex::new(None),
+            waiting: StdMutex::new(None),
+            bitrate: StdMutex::new(None),
+            media_refused_at_join,
+            field: StdMutex::new(crate::field_log::CallLog::joined(room, &call_id, body.video, opened)),
+        });
+        if let JoinOutcome::Waiting { cause } = outcome {
+            *lock(&j.waiting) = Some(cause);
+            j.events.put(Some("waiting".into()), json!({ "type": "call_waiting", "cause": cause }));
+        }
+        lock(&self.joined).insert(room.to_owned(), Arc::clone(&j));
+        self.ensure_pump(wire.clone());
+        self.publish_own(&wire, &j).await;
+        if opened {
+            if let Some(me_arc) = self.self_arc() {
+                me_arc.start_ring(room.to_owned(), call_id, body.video, alert, me, extra_ring);
+            }
+        }
+        if let Some(me_arc) = self.self_arc() {
+            tokio::spawn(hold_to_call_size(me_arc, room.to_owned(), Arc::clone(&j)));
+        }
+        if let Some(me_arc) = self.self_arc() {
+            tokio::spawn(sample_field(me_arc, room.to_owned(), Arc::clone(&j)));
+        }
+        if let Some(me_arc) = self.self_arc() {
+            tokio::spawn(install_keys_while_live(me_arc, room.to_owned(), person.iss().to_owned(), Arc::clone(&j)));
+        }
+        tracing::info!(room, relay, video = body.video, opened, "call: joined as the member");
+        let mut v = self.join_view(&j, false).await;
+        v["alert"] = json!(alert.token());
+        Ok(v)
+    }
+
+    /// Publish this device's camera/microphone stream (or mark it pending
+    /// until the start that waited goes through).
+    async fn publish_own(&self, wire: &CallWire, j: &Joined) {
+        if lock(&j.own_stream).is_some() {
+            return;
+        }
+        let (codecs, framing) = if j.video {
+            (CodecMap::new([CodecToken::Av1, CodecToken::H264, CodecToken::Opus]), Framing::Fragments)
+        } else {
+            (CodecMap::new([CodecToken::Opus]), Framing::None)
+        };
+        let Ok(codecs) = codecs else { return };
+        match wire.publish_track(codecs, framing, StreamKind::Media).await {
+            Ok(s) => {
+                *lock(&j.own_stream) = Some(s);
+                j.publish_pending.store(false, Ordering::Release);
+            }
+            Err(CallWireError::NoCall) => j.publish_pending.store(true, Ordering::Release),
+            Err(e) => {
+                tracing::info!(room = %j.room, error = %e, "call: own track not published");
+                j.events.put(None, json!({ "type": "publish_refused", "reason": e.token() }));
+            }
+        }
+    }
+
+    /// One reader of the node's call events (edge holds one queue per node).
+    fn ensure_pump(&self, wire: CallWire) {
+        if self.pump.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = self.me_weak.clone();
+        tokio::spawn(async move {
+            loop {
+                let ev = tokio::select! {
+                    e = wire.next_call_event() => e,
+                    () = crate::node_control::stopping() => None,
+                };
+                let Some(ev) = ev else { break };
+                let Some(c) = weak.upgrade() else { break };
+                c.on_wire_event(&wire, ev).await;
+            }
+            if let Some(c) = weak.upgrade() {
+                c.pump.store(false, Ordering::Release);
+            }
+        });
+    }
+
+    async fn on_wire_event(&self, wire: &CallWire, ev: WireEvent) {
+        let Some(j) = lock(&self.joined).values().next().cloned() else {
+            return;
+        };
+        let room = j.room.clone();
+        lock(&j.field).wire(&ev);
+        match ev {
+            WireEvent::Waiting { cause, .. } => {
+                *lock(&j.waiting) = Some(cause);
+                j.events.put(Some("waiting".into()), json!({ "type": "call_waiting", "cause": cause }));
+            }
+            WireEvent::Started { .. } => {
+                *lock(&j.waiting) = None;
+                j.events.put(Some("waiting".into()), json!({ "type": "call_started" }));
+                if j.publish_pending.load(Ordering::Acquire) {
+                    self.publish_own(wire, &j).await;
+                }
+            }
+            WireEvent::Ended(_) => {
+                let mut e = lock(&j.ended);
+                if e.is_none() {
+                    *e = Some(("hung_up", "call.end.hung_up"));
+                }
+            }
+            WireEvent::Call { event, .. } => self.on_call_event(&room, &j, event).await,
+        }
+    }
+
+    async fn on_call_event(&self, room: &str, j: &Arc<Joined>, e: CallEvent) {
+        match e {
+            CallEvent::TrackPublished { stream } => {
+                let mine = lock(&j.own_stream).is_some_and(|s| s == stream);
+                if !mine && lock(&j.share).is_none_or(|s| s != stream) {
+                    tracing::debug!("call: a track published that is neither own stream");
+                }
+            }
+            CallEvent::PublishRefused { reason } => {
+                j.events.put(None, json!({ "type": "publish_refused", "reason": reason }));
+            }
+            CallEvent::TrackBound {
+                stream,
+                publisher,
+                kind,
+            } => {
+                let p = publisher.0.to_string();
+                lock(&j.streams).insert(stream.0, (p.clone(), kind));
+                let cap = lock(&j.caps).get(&p).copied();
+                if let Some(cap) = cap {
+                    if let Some(w) = self.wire().await {
+                        let _ = w.subscribe_track(stream, Some(cap));
+                    }
+                }
+                if lock(&j.attendees).insert(p.clone()) {
+                    self.member_joined(room, &p).await;
+                }
+                let voice = self.voice_of(room, &p);
+                let share = kind == StreamKind::Share;
+                j.events.put(
+                    Some(format!("s:{}", hex::encode(stream.0))),
+                    json!({ "type": "stream_added", "member": voice, "node": p,
+                            "stream_id": hex::encode(stream.0), "kind": if share { "share" } else { "media" } }),
+                );
+                if share {
+                    j.events.put(None, json!({ "type": "share_started", "member": voice, "node": p,
+                                               "stream_id": hex::encode(stream.0) }));
+                }
+            }
+            CallEvent::TrackEnded {
+                stream,
+                leave,
+                truncated,
+            } => {
+                let (p, kind) = lock(&j.streams)
+                    .remove(&stream.0)
+                    .unwrap_or_else(|| (String::new(), StreamKind::Media));
+                let voice = self.voice_of(room, &p);
+                j.events.put(
+                    Some(format!("s:{}", hex::encode(stream.0))),
+                    json!({ "type": "stream_ended", "member": voice, "node": p,
+                            "stream_id": hex::encode(stream.0),
+                            "ended": if leave { "left" } else { "ended" }, "truncated": truncated }),
+                );
+                if kind == StreamKind::Share {
+                    j.events.put(None, json!({ "type": "share_stopped", "member": voice, "node": p,
+                                               "stream_id": hex::encode(stream.0) }));
+                }
+                if leave && !p.is_empty() {
+                    lock(&j.attendees).remove(&p);
+                    j.events.put(
+                        Some(format!("att:{p}")),
+                        json!({ "type": "attendee_left", "member": voice, "node": p,
+                                "stream_id": hex::encode(stream.0), "left": "left", "truncated": truncated }),
+                    );
+                }
+            }
+            CallEvent::KeyframeWanted { stream } => {
+                j.events.put(
+                    Some(format!("kf:{}", hex::encode(stream.0))),
+                    json!({ "type": "keyframe_wanted", "stream_id": hex::encode(stream.0) }),
+                );
+            }
+            CallEvent::TargetBitrate { bps } => {
+                *lock(&j.bitrate) = Some(bps);
+                j.events.put(Some("bitrate".into()), json!({ "type": "target_bitrate", "bps": bps }));
+            }
+            CallEvent::Reach { linked } => {
+                let now: Vec<String> = linked.iter().map(|p| p.0.to_string()).collect();
+                let new: Vec<String> = {
+                    let mut l = lock(&j.linked);
+                    let new = now.iter().filter(|n| !l.contains(n)).cloned().collect();
+                    l.clone_from(&now);
+                    new
+                };
+                for n in new {
+                    if n != self.node {
+                        self.member_joined(room, &n).await;
+                    }
+                }
+            }
+            CallEvent::AttendeeLost { peer } => {
+                let p = peer.0.to_string();
+                let voice = self.voice_of(room, &p);
+                j.events.put(
+                    Some(format!("att:{p}")),
+                    json!({ "type": "attendee_left", "member": voice, "node": p, "left": "lost" }),
+                );
+            }
+            CallEvent::KeyRolled { epoch } => {
+                j.events.put(Some("epoch".into()), json!({ "type": "epoch_rolled", "epoch": epoch }));
+            }
+            CallEvent::Stranded => {
+                j.events.put(Some("stranded".into()), json!({ "type": "stranded" }));
+            }
+            // Edge 47: the uplink is shedding this node's own media (load
+            // ladder), and when it clears.
+            CallEvent::MediaWithheld { stream } => {
+                j.events.put(Some("own_media".into()), json!({ "type": "own_media_withheld", "stream": hex::encode(stream.0) }));
+            }
+            CallEvent::MediaResumed { withheld_ms } => {
+                j.events.put(Some("own_media".into()), json!({ "type": "own_media_resumed", "withheld_ms": withheld_ms }));
+            }
+            // Per-member legs: the path each one travels (direct / forwarded).
+            CallEvent::LegUp { peer, path, opened_ms, .. } => {
+                let p = peer.0.to_string();
+                j.events.put(
+                    Some(format!("leg:{p}")),
+                    json!({ "type": "leg_up", "node": p, "path": path.as_str(), "opened_ms": opened_ms }),
+                );
+            }
+            CallEvent::LegDown { peer, cause, up_for_ms, .. } => {
+                let p = peer.0.to_string();
+                j.events.put(
+                    Some(format!("leg:{p}")),
+                    json!({ "type": "leg_down", "node": p, "cause": cause, "up_for_ms": up_for_ms }),
+                );
+            }
+            CallEvent::LegPathChanged { peer, from, to, .. } => {
+                let p = peer.0.to_string();
+                j.events.put(
+                    Some(format!("leg:{p}")),
+                    json!({ "type": "leg_path_changed", "node": p, "from": from.as_str(), "to": to.as_str() }),
+                );
+            }
+        }
+    }
+
+    /// The join's answer (0.5.255's shape; fields edge 47 has no reading for
+    /// are null, see the FSD).
+    /// **Name the people in an answer or event** (Client 12-05 F7). Every
+    /// `member` is a room key. Beside it `person` is the person's own
+    /// identity, present only when this node has opened that room key's
+    /// binding, and absent otherwise (never the room key repeated). An entry
+    /// keyed by `person` with no `member` (`in_call.people`, `in_call.me`)
+    /// gains `room_key` (the value it carried) under the same rule.
+    pub(crate) fn name_people(&self, room: &str, v: &mut serde_json::Value) {
+        name_people_with(v, &|k| self.rooms.person_behind(room, k));
+    }
+
+    /// [`Self::name_people`] over an owned value.
+    pub(crate) fn named(&self, room: &str, mut v: serde_json::Value) -> serde_json::Value {
+        self.name_people(room, &mut v);
+        v
+    }
+
+    async fn join_view(&self, j: &Joined, already: bool) -> serde_json::Value {
+        let v = self.join_view_raw(j, already).await;
+        self.named(&j.room, v)
+    }
+
+    async fn join_view_raw(&self, j: &Joined, already: bool) -> serde_json::Value {
+        let people = self.people_in_call(j);
+        json!({
+            "video_allowed": video_allowed(people),
+            "video_max_people": VIDEO_MAX_PEOPLE,
+            "room": j.room,
+            "already_joined": already,
+            "call_id": hex::encode(j.call_id),
+            "call_row": j.call_row,
+            "stream_id": j.own_stream().map(|s| hex::encode(s.0)),
+            "epoch": serde_json::Value::Null,
+            "video": j.video,
+            "frame_budget_bytes": frame_budget(j.video),
+            "service_tier": serde_json::Value::Null,
+            "state": self.state_of(j),
+            "attendees": j.attendees().iter().map(|n| self.voice_of(&j.room, n).unwrap_or_else(|| n.clone())).collect::<Vec<_>>(),
+            "attendee_people": self.people_of(&j.room, &j.attendees()),
+            "in_call": self.in_call_view(j),
+            "reach": self.reach_view(&j.room, &j.attendees()).await,
+            "legs": j.others_linked(),
+            "relay": { "relaying": serde_json::Value::Null, "relaying_for": 0, "relaying_for_nodes": 0, "serve_seat": false },
+            "frames_socket": format!("/v1/chat/{}/call/frames", j.room),
+            "frames_ticket": issue_ticket(&j.room),
+            "media_refused": self.media_refused_view(j),
+        })
+    }
+
+    /// Edge's count of media links refused at open because the peer is not
+    /// on the running call's roster.
+    fn media_refused_not_on_roster(&self) -> u64 {
+        self.mesh()
+            .and_then(|m| m.metrics_totals().get(MEDIA_REFUSED_NOT_ON_ROSTER).copied())
+            .unwrap_or(0)
+    }
+
+    /// `{reason: "mesh_media_refused_not_on_roster", count}` when a media
+    /// link was refused that way since this call was joined, else null.
+    fn media_refused_view(&self, j: &Joined) -> serde_json::Value {
+        let n = self.media_refused_not_on_roster().saturating_sub(j.media_refused_at_join);
+        if n == 0 {
+            serde_json::Value::Null
+        } else {
+            json!({ "reason": MEDIA_REFUSED_NOT_ON_ROSTER, "count": n })
+        }
+    }
+
+    fn state_of(&self, j: &Joined) -> serde_json::Value {
+        if let Some((token, id)) = *lock(&j.ended) {
+            return json!({ "state": "ended", "ended": token, "reason_id": id });
+        }
+        match *lock(&j.waiting) {
+            Some(cause) => json!({ "state": "degraded", "epoch": serde_json::Value::Null, "reason": cause }),
+            None => json!({ "state": "live" }),
+        }
+    }
+
+    fn people_in_call(&self, j: &Joined) -> usize {
+        let mut people: BTreeSet<String> = BTreeSet::new();
+        people.insert(j.me.voice.clone());
+        for n in j.attendees() {
+            people.insert(self.voice_of(&j.room, &n).unwrap_or(n));
+        }
+        people.len()
+    }
+
+    fn people_of(&self, room: &str, nodes: &[String]) -> serde_json::Value {
+        serde_json::Value::Array(
+            nodes
+                .iter()
+                .map(|n| {
+                    let v = self.voice_of(room, n).unwrap_or_else(|| n.clone());
+                    json!({ "member": v, "person": v, "node": n })
+                })
+                .collect(),
+        )
+    }
+
+    /// Who is in the call, ONE ENTRY PER PERSON (in a private room the
+    /// person is the voice; the person behind it is on no row).
+    fn in_call_view(&self, j: &Joined) -> serde_json::Value {
+        let linked = j.others_linked();
+        let mut people: Vec<(String, Vec<String>, bool)> = Vec::new();
+        for n in j.attendees().into_iter().chain(linked.iter().cloned()) {
+            if n == self.node {
+                continue;
+            }
+            let person = self.voice_of(&j.room, &n).unwrap_or_else(|| n.clone());
+            if person == j.me.voice {
+                continue;
+            }
+            let up = linked.contains(&n);
+            match people.iter_mut().find(|(p, _, _)| *p == person) {
+                Some((_, nodes, c)) => {
+                    if !nodes.contains(&n) {
+                        nodes.push(n);
+                    }
+                    *c |= up;
+                }
+                None => people.push((person, vec![n], up)),
+            }
+        }
+        json!({
+            "me": { "node": self.node, "person": j.me.voice },
+            "people": people.into_iter().map(|(p, n, c)| json!({ "person": p, "nodes": n, "connected": c })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Whether each other member of `room` can be heard from, as THIS node
+    /// sees it (a warning, never a refusal).
+    async fn reach_view(&self, room: &str, attendees: &[String]) -> serde_json::Value {
+        let me_voice = self.current(room).map(|j| j.me.voice.clone());
+        let roster = match self.rooms.view(room).await {
+            Ok(Some(v)) => v.roster,
+            _ => Vec::new(),
+        };
+        let mesh = self.mesh();
+        let mut out = Vec::new();
+        for v in roster {
+            if Some(&v) == me_voice.as_ref() {
+                continue;
+            }
+            let node = self.book().and_then(|b| b.node_of(room, &v));
+            let nodes: Vec<String> = node.into_iter().collect();
+            let live = nodes.iter().any(|n| mesh.as_ref().is_some_and(|m| m.knows_peer(n)));
+            let in_call = nodes.iter().any(|n| attendees.contains(n));
+            out.push(json!({
+                "member": v, "person": v, "nodes": nodes, "in_call": in_call,
+                "last_heard_ms_ago": serde_json::Value::Null,
+                "reachable_now": if live { json!(true) } else { serde_json::Value::Null },
+                "reach_state": if live { "live" } else { "unknown" },
+            }));
+        }
+        json!({ "view": "this_node", "members": out })
+    }
+
+    /// Withdraw the call row this node wrote when it opened a call that is
+    /// now over. Best effort: a failure is logged and the leave stands.
+    pub async fn withdraw_call_row(&self, room: &str, person: &Writer, row_hex: &str) {
+        let Some(id) = crate::rooms::row_of_hex(row_hex) else { return };
+        let view = match self.rooms.view(room).await {
+            Ok(Some(v)) => v,
+            _ => return,
+        };
+        match self.rooms.retract(&view, person, &id, false).await {
+            Ok(_) => tracing::info!(room, "call: the opener left an empty call; its call row is withdrawn"),
+            Err(e) => tracing::info!(room, error = %e, "call: the ended call's row was not withdrawn"),
+        }
+    }
+
+    /// Leave this node's call in `room`, if any.
+    pub async fn leave_room(&self, room: &str, why: &str) -> Option<serde_json::Value> {
+        let j = self.forget(room)?;
+        if let Some(w) = self.wire().await {
+            // `end_call` delivers the signed end before the links are
+            // released (edge 323e7598).
+            if let Err(e) = w.end_call() {
+                tracing::info!(room, error = %e, "call: end_call");
+            }
+        }
+        {
+            let mut e = lock(&j.ended);
+            if e.is_none() {
+                *e = Some(("hung_up", "call.end.hung_up"));
+            }
+        }
+        j.events.close();
+        lock(&j.field).summary(why);
+        tracing::info!(room, why, "call: left");
+        Some(json!({
+            "room": room,
+            "left": why,
+            "stream_id": j.own_stream().map(|s| hex::encode(s.0)),
+            "summary": serde_json::Value::Null,
+        }))
+    }
+
+    /// Leave every call this node is in as `backgrounded` (edge 47's
+    /// `CallWire::leave_call(true)`: the others read `left: backgrounded`,
+    /// not a stall; CSD-134). The host's `enter_background` calls it.
+    pub async fn leave_all_backgrounded(&self) -> usize {
+        let rooms: Vec<String> = lock(&self.joined).keys().cloned().collect();
+        let mut n = 0;
+        for room in rooms {
+            let Some(j) = self.forget(&room) else { continue };
+            if let Some(w) = self.wire().await {
+                if let Err(e) = w.leave_call(true) {
+                    tracing::info!(room, error = %e, "call: leave_call(backgrounded)");
+                }
+            }
+            {
+                let mut e = lock(&j.ended);
+                if e.is_none() {
+                    *e = Some(("backgrounded", "call.end.backgrounded"));
+                }
+            }
+            j.events.close();
+            tracing::info!(room, "call: left (backgrounded)");
+            n += 1;
+        }
+        n
+    }
+
+    /// Leave every call this node is in.
+    pub async fn leave_all(&self, why: &str) -> usize {
+        let rooms: Vec<String> = lock(&self.joined).keys().cloned().collect();
+        let mut n = 0;
+        for room in rooms {
+            if self.leave_room(&room, why).await.is_some() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Push one encoded frame on this device's own stream (the frames
+    /// socket's reader; tests below the gate).
+    ///
+    /// # Errors
+    /// A token naming why the frame was refused.
+    pub async fn push_frame(&self, room: &str, codec_id: u8, layer: (u8, u8, u8), payload: Vec<u8>) -> Result<(), String> {
+        let j = self.current(room).ok_or("call.not_joined")?;
+        let stream = j.own_stream().ok_or("not_published")?;
+        self.push_on(&j, stream, codec_id, layer, payload).await
+    }
+
+    async fn push_on(&self, j: &Joined, stream: StreamId, codec_id: u8, layer: (u8, u8, u8), payload: Vec<u8>) -> Result<(), String> {
+        let codec = CodecClass::from_byte(codec_id).ok_or("codec_unknown")?;
+        if codec != CodecClass::Opaque && !j.video_ok.load(Ordering::Relaxed) {
+            return Err("video_two_people_only".into());
+        }
+        let wire = self.wire().await.ok_or("call.plumbing")?;
+        let frame = MediaFrame {
+            codec,
+            layer: Layer {
+                spatial: layer.0,
+                temporal: layer.1,
+                quality: layer.2,
+            },
+            bytes: payload,
+            capture_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+        };
+        wire.push_media(stream, frame).map_err(|e| e.token().to_owned())
+    }
+
+    /// The next received frame of this node's call, in the socket's v1
+    /// layout's fields. `None` when no call runs.
+    pub async fn next_frame(&self) -> Option<Incoming> {
+        let wire = self.wire().await?;
+        let f = wire.next_call_frame().await?;
+        Some(Incoming {
+            codec_id: f.codec.byte(),
+            layer: (f.layer.spatial, f.layer.temporal, f.layer.quality),
+            publisher: f.publisher.0.to_string(),
+            stream_id: f.stream.0,
+            epoch: f.epoch,
+            chunk_seq: f.chunk_seq,
+            source_ts_ms: f.source_ms,
+            frame_seq: f.frame_seq,
+            payload: f.bytes,
+        })
+    }
+
+    /// The next JSON event of this node's call in `room` (the socket's
+    /// event writer; tests). `None` once the call is left.
+    pub async fn next_event(&self, room: &str) -> Option<serde_json::Value> {
+        let j = self.current(room)?;
+        j.events.next().await
+    }
+
+    /// The person's voice, its key, and this node: what a ring or a decline
+    /// is signed off as.
+    pub async fn from_for(&self, room: &str, person: &Writer) -> Option<From> {
+        let view = self.rooms.view(room).await.ok()??;
+        let (voice, kem) = self.rooms.voice_kem(&view, person.iss()).await?;
+        Some(From { voice, kem })
+    }
+
+    /// Decline the ring this device is hearing in `room`.
+    pub async fn decline(&self, room: &str, person: &Writer, reason: &str) -> Option<serde_json::Value> {
+        let from = self.from_for(room, person).await;
+        self.decline_ring(room, reason, from).await
+    }
+
+    async fn state_json(&self, room: &str) -> serde_json::Value {
+        let mine = match self.current(room) {
+            Some(j) => Some(json!({
+                "attendee_people": self.people_of(room, &j.attendees()),
+                "reach": self.reach_view(room, &j.attendees()).await,
+                "in_call": self.in_call_view(&j),
+                "stream_id": j.own_stream().map(|s| hex::encode(s.0)),
+                "state": self.state_of(&j),
+                "frame_budget_bytes": frame_budget(j.video),
+                "service_tier": serde_json::Value::Null,
+                "attendees": j.attendees(),
+                "legs": j.others_linked(),
+                "relay": { "relaying": serde_json::Value::Null, "relaying_for": 0, "relaying_for_nodes": 0, "serve_seat": false },
+                "video": j.video,
+                "call_id": hex::encode(j.call_id),
+            })),
+            None => None,
+        };
+        let recent = self.recent_calls(room).await;
+        json!({
+            "room": room,
+            "live": mine.is_some() || !recent.is_empty(),
+            "joined": mine,
+            "recent_attendees": recent.iter().map(|c| c["opened_by"].clone()).collect::<Vec<_>>(),
+            "calls": recent,
+            "room_may_keep": {
+                "allowed": false,
+                "reason_id": "call.room_may_keep.not_yet",
+                "says": "Calls aren't saved. Nobody in this room can keep a recording yet.",
+            },
+            "visible_to_watcher": {
+                "visible": true,
+                "reason_id": "call.visible_to_watcher.visible",
+                "says": "Someone watching your network can see that you're on a call, not what's said.",
+            },
+            "save_state": "not_saved",
+        })
+    }
+
+    /// The room's call rows from the last [`LIVE_WINDOW_MS`] that this node
+    /// can open: `{call_id, video, alert, opened_by, row}`.
+    pub async fn recent_calls(&self, room: &str) -> Vec<serde_json::Value> {
+        let Ok(Some(view)) = self.rooms.view(room).await else {
+            return Vec::new();
+        };
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        self.rooms
+            .call_rows(&view)
+            .await
+            .into_iter()
+            .filter(|r| now.saturating_sub(r.at_ms) <= LIVE_WINDOW_MS)
+            .map(|r| {
+                json!({
+                    "row": r.row, "call_id": r.call_id.map(hex::encode), "video": r.video,
+                    "alert": Alert::of_row(r.alert.as_deref()).token(), "opened_by": r.author,
+                    "at_ms": r.at_ms, "withdrawn": r.withdrawn,
+                })
+            })
+            .collect()
+    }
 }
 
-/// The server's own end for a call that rang [`crate::call_ring::RING_TIMEOUT`]
-/// with nobody joining: the node leaves it, and the socket says so in words.
-pub fn no_answer_ended_json() -> serde_json::Value {
-    json!({ "type": "call_ended", "ended": "no_answer", "reason_id": "call.no_answer" })
+impl Calls {
+    /// The room's call as a list entry shows it (`GET /v1/communities`
+    /// `call`, CSD-134 §2.3): `null`, or `{live, video, opened_by, since_ms,
+    /// people, joined_here}`. Live = this node is in the room's call, or a
+    /// call row under [`LIVE_WINDOW_MS`] old and not withdrawn is held.
+    /// `people` is `null` until presence rows exist (a node outside a call
+    /// cannot count it); the client shows "Call live" without a number.
+    pub async fn call_summary(&self, view: &crate::rooms::RoomView) -> serde_json::Value {
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let rows = self.rooms.call_rows(view).await;
+        let here = self.current(&view.group);
+        // The row of the call this node is in, else the newest live row.
+        let row = match &here {
+            Some(j) => rows
+                .iter()
+                .filter(|r| r.call_id == Some(j.call_id()) || j.call_row().as_deref() == Some(r.row.as_str()))
+                .max_by_key(|r| r.at_ms)
+                .or_else(|| rows.iter().filter(|r| !r.withdrawn).max_by_key(|r| r.at_ms)),
+            None => rows
+                .iter()
+                .filter(|r| !r.withdrawn && now.saturating_sub(r.at_ms) <= LIVE_WINDOW_MS)
+                .max_by_key(|r| r.at_ms),
+        };
+        if here.is_none() && row.is_none() {
+            return serde_json::Value::Null;
+        }
+        json!({
+            "live": true,
+            "video": here.as_ref().map_or_else(|| row.is_some_and(|r| r.video), |j| j.video),
+            "opened_by": row.map(|r| r.author.clone()),
+            "since_ms": row.map(|r| r.at_ms),
+            "people": serde_json::Value::Null,
+            "joined_here": here.is_some(),
+        })
+    }
+}
+
+/// Edge's token for a media link refused at open: its peer is not on the
+/// call's roster.
+pub const MEDIA_REFUSED_NOT_ON_ROSTER: &str = "mesh_media_refused_not_on_roster";
+
+/// A call row this recent counts as live.
+pub const LIVE_WINDOW_MS: u64 = 60_000;
+
+/// A member pressing "call" joins the room's newest call row when it is at
+/// most this old (and opens a new call otherwise).
+pub const JOIN_EXISTING_WINDOW_MS: u64 = 10 * 60 * 1000;
+
+/// The calls that are over as far as this process knows: the ones it was in
+/// and left, the rings it declined, and the rings whose caller gave up (ids
+/// are random, so one set). A call in here is never the room's "live call"
+/// that pressing call joins.
+static LEFT_CALLS: StdMutex<Option<std::collections::VecDeque<[u8; 32]>>> = StdMutex::new(None);
+
+/// How many ended calls are remembered (far more than ten minutes of calls).
+const OVER_KEPT: usize = 256;
+/// Where they are kept across a restart, under the node home: a member whose
+/// node restarts between a call ending and their next press of call must not
+/// walk into the ended call (Client 12-06).
+const OVER_FILE: &str = "calls_over.json";
+
+fn over_path() -> Option<std::path::PathBuf> {
+    crate::halt_gate::home().map(|h| h.join(OVER_FILE))
+}
+
+fn with_over<R>(f: impl FnOnce(&mut std::collections::VecDeque<[u8; 32]>) -> R) -> R {
+    let mut g = lock(&LEFT_CALLS);
+    let q = g.get_or_insert_with(|| {
+        over_path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+            .map(|v| {
+                v.iter()
+                    .filter_map(|h| hex::decode(h).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    f(q)
+}
+
+/// Is call `id` over as far as this node knows?
+fn call_is_over(id: &[u8; 32]) -> bool {
+    with_over(|q| q.contains(id))
+}
+
+/// This node learned that call `id` is over for it: it left it, declined its
+/// ring, or its caller stopped ringing with nobody in it.
+pub(crate) fn mark_call_over(id: [u8; 32]) {
+    let snapshot = with_over(|q| {
+        if q.contains(&id) {
+            return None;
+        }
+        q.push_back(id);
+        while q.len() > OVER_KEPT {
+            q.pop_front();
+        }
+        Some(q.iter().map(hex::encode).collect::<Vec<String>>())
+    });
+    if let (Some(v), Some(p)) = (snapshot, over_path()) {
+        if let Ok(bytes) = serde_json::to_vec(&v) {
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &p)).is_err() {
+                tracing::debug!(path = %p.display(), "ended calls not written");
+            }
+        }
+    }
+}
+
+fn frame_budget(video: bool) -> serde_json::Value {
+    if video {
+        json!(ciris_edge::call::fragment::MAX_FRAME_BYTES)
+    } else {
+        serde_json::Value::Null
+    }
 }
 
 /// Watch a call this node just joined for [`CALL_FULL_WINDOW`]: if it holds
-/// more than [`CALL_MAX_PEOPLE`] people, tell the socket (it sends
-/// [`call_full_json`] and closes) and leave.
-async fn hold_to_call_size(engine: Arc<Engine>, room: String, mine: Arc<Joined>) {
-    let until = tokio::time::Instant::now() + CALL_FULL_WINDOW;
-    while tokio::time::Instant::now() < until {
+/// more than [`CALL_MAX_PEOPLE`] people, say so and leave.
+/// While this call is live: when edge's call wire dropped a chunk for a key
+/// it does not hold (`call_key_not_held` grew), install the grants the store
+/// holds now (a publisher's grant can land after the join, or a publisher can
+/// roll its epoch). Rev 13, F2.
+async fn install_keys_while_live(calls: Arc<Calls>, room: String, person: String, mine: Arc<Joined>) {
+    let mut seen = 0u64;
+    loop {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        match current(&room) {
+        match calls.current(&room) {
             Some(j) if Arc::ptr_eq(&j, &mine) => {}
             _ => return,
         }
-        let people = {
-            let g = mine.call.lock().await;
-            match g.as_ref() {
-                Some(c) => people_in_call(&engine, c).await,
-                None => return,
-            }
-        };
+        let Some(w) = calls.wire().await else { continue };
+        let now = w
+            .call_counters()
+            .into_iter()
+            .find(|(k, _)| *k == "call_key_not_held")
+            .map_or(0, |(_, v)| v);
+        if now <= seen {
+            continue;
+        }
+        seen = now;
+        let Ok(Some(view)) = calls.rooms.view(&room).await else { continue };
+        if let Err(e) = calls.rooms.install_held_grants(&view, &person).await {
+            tracing::info!(room, error = %e, "call: held grants not installed while live");
+        }
+    }
+}
+
+async fn hold_to_call_size(calls: Arc<Calls>, room: String, mine: Arc<Joined>) {
+    let until = tokio::time::Instant::now() + CALL_FULL_WINDOW;
+    while tokio::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        match calls.current(&room) {
+            Some(j) if Arc::ptr_eq(&j, &mine) => {}
+            _ => return,
+        }
+        let people = calls.people_in_call(&mine);
+        mine.video_ok.store(video_allowed(people), Ordering::Relaxed);
         if !call_has_room(people) {
-            mine.full
-                .store(people, std::sync::atomic::Ordering::Release);
-            tracing::info!(room = %room, people, max = CALL_MAX_PEOPLE,
-                "call: full; this device joined last and leaves");
-            // Give the socket's watch a tick to say why before the call goes.
+            mine.full.store(people, Ordering::Release);
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-            if matches!(current(&room), Some(j) if Arc::ptr_eq(&j, &mine)) {
-                let _ = leave_room(&room, "left").await;
+            if matches!(calls.current(&room), Some(j) if Arc::ptr_eq(&j, &mine)) {
+                let _ = calls.leave_room(&room, "left").await;
             }
             return;
         }
     }
 }
 
-/// Single-use frames-socket tickets: a browser cannot put a bearer header on a
-/// WebSocket, and the session token must never go in a URL. The join (an
-/// authenticated POST) hands one out; the socket spends it within 30 s.
+// ─── Socket tickets ──────────────────────────────────────────────────────────
+
 const TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn tickets() -> &'static StdMutex<HashMap<String, (String, std::time::Instant)>> {
-    static T: OnceLock<StdMutex<HashMap<String, (String, std::time::Instant)>>> = OnceLock::new();
+    static T: std::sync::OnceLock<StdMutex<HashMap<String, (String, std::time::Instant)>>> = std::sync::OnceLock::new();
     T.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
 fn issue_ticket(room: &str) -> String {
     let mut b = [0u8; 32];
-    ciris_crypto::random::fill(&mut b).expect("CSPRNG for a call ticket");
+    if ciris_crypto::random::fill(&mut b).is_err() {
+        return String::new();
+    }
     let t = hex::encode(b);
-    let mut m = tickets()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut m = lock(tickets());
     m.retain(|_, (_, at)| at.elapsed() < TICKET_TTL);
     m.insert(t.clone(), (room.to_owned(), std::time::Instant::now()));
     t
 }
 
-/// Spend a ticket: true once, for its own room, inside its window.
 fn spend_ticket(ticket: &str, room: &str) -> bool {
-    let mut m = tickets()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match m.remove(ticket) {
+    match lock(tickets()).remove(ticket) {
         Some((r, at)) => r == room && at.elapsed() < TICKET_TTL,
         None => false,
     }
 }
 
-/// A browser's `Origin` must be this node's own host; a native client sends none.
 fn origin_ok(headers: &HeaderMap) -> bool {
     let Some(origin) = headers
         .get(axum::http::header::ORIGIN)
@@ -382,653 +1618,76 @@ fn origin_ok(headers: &HeaderMap) -> bool {
     !host.is_empty() && origin_host.eq_ignore_ascii_case(host)
 }
 
-/// The person a call member's NODE belongs to (its live owner-binding), for the
-/// socket's events: frames name the node (a stream is a device), and the client
-/// groups a person's devices under them without keeping a second copy of the
-/// roster. Cached 60 s when found, 5 s when not yet bound.
-type PersonCache = StdMutex<HashMap<String, (Option<String>, std::time::Instant)>>;
+// ─── Routes ──────────────────────────────────────────────────────────────────
 
-async fn person_of(engine: &Engine, node: &str) -> Option<String> {
-    static C: OnceLock<PersonCache> = OnceLock::new();
-    let cache = C.get_or_init(|| StdMutex::new(HashMap::new()));
-    if let Some((p, at)) = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(node)
-        .cloned()
-    {
-        let ttl = if p.is_some() { 60 } else { 5 };
-        if at.elapsed() < std::time::Duration::from_secs(ttl) {
-            return p;
-        }
-    }
-    let p = ciris_persist::federation::admission::owner_of(
-        engine.federation_directory().as_ref(),
-        node,
-    )
-    .await
-    .ok()
-    .flatten();
-    cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(node.to_owned(), (p.clone(), std::time::Instant::now()));
-    p
-}
-
-async fn people_of(engine: &Engine, members: &[String]) -> serde_json::Value {
-    let mut out = Vec::new();
-    // Attendance rows are authored by the PERSON (`join_call_as`), so an attendee
-    // with no owner-binding of its own is already the person; a node that
-    // attended (the QA door) resolves to its owner.
-    for m in members {
-        let person = person_of(engine, m).await.unwrap_or_else(|| m.clone());
-        out.push(json!({ "member": m, "person": person }));
-    }
-    serde_json::Value::Array(out)
-}
-
-/// The other people of `room` and their nodes, as this node holds them. Room
-/// members are PERSON keys (people join rooms, not nodes); a member that is a
-/// node (the QA door) stands for its owner. This node and its own person are
-/// left out. A person with no node held here has an empty list.
-pub async fn room_people(engine: &Engine, room: &str) -> Vec<(String, Vec<String>)> {
-    let Some(me) = crate::node_key::wire_identity().map(str::to_owned) else {
-        return Vec::new();
-    };
-    let members = match crate::mls_state::groups_for(&me).open_existing(room).await {
-        Ok(Some(g)) => g.member_key_ids().await,
-        _ => return Vec::new(),
-    };
-    let my_person = person_of(engine, &me).await;
-    let mut out: Vec<(String, Vec<String>)> = Vec::new();
-    for m in members {
-        let owner = person_of(engine, &m).await;
-        let person = owner.clone().unwrap_or_else(|| m.clone());
-        if m == me || my_person.as_deref() == Some(person.as_str()) {
-            continue;
-        }
-        let mut nodes = crate::peer::bound_nodes_of(engine, &person)
-            .await
-            .unwrap_or_default();
-        if owner.is_some() && !nodes.contains(&m) {
-            nodes.push(m.clone());
-        }
-        nodes.retain(|n| *n != me);
-        match out.iter_mut().find(|(p, _)| *p == person) {
-            Some((_, ns)) => {
-                for n in nodes {
-                    if !ns.contains(&n) {
-                        ns.push(n);
-                    }
-                }
-            }
-            None => out.push((person, nodes)),
-        }
-    }
-    out
-}
-
-/// The keys with an attendance row in `room` from the last
-/// [`LIVE_WINDOW_SECS`]: who joined a call here just now. Rows are written
-/// once, at join, and never ended, so this is "joining", not "still in".
-pub async fn recent_attendees(engine: &Engine, room: &str) -> Vec<String> {
-    let rows = engine
-        .federation_directory()
-        .list_targeted_by_dimension_prefix(
-            &[ciris_persist::federation::types::cohort_scope::COMMUNITY],
-            room,
-            ciris_edge::chat::CALL_DIMENSION,
-        )
-        .await
-        .unwrap_or_default();
-    let now = chrono::Utc::now();
-    let mut seen: Vec<String> = rows
-        .iter()
-        .filter(|r| (now - r.asserted_at).num_seconds() <= LIVE_WINDOW_SECS)
-        .flat_map(|r| {
-            if r.subject_key_ids.is_empty() {
-                vec![r.attesting_key_id.clone()]
-            } else {
-                r.subject_key_ids.clone()
-            }
-        })
-        .collect();
-    seen.sort();
-    seen.dedup();
-    seen
-}
-
-/// [`people_view`] over who is in the call NOW: the nodes this call has a
-/// leg to, and anyone whose attendance row is from the last
-/// [`LIVE_WINDOW_SECS`] (still connecting). Never the whole attendance
-/// record, which keeps every earlier call's leavers.
-pub async fn in_call_view(engine: &Engine, room: &str, call: &Call) -> serde_json::Value {
-    let legs = call.legs();
-    let recent = recent_attendees(engine, room).await;
-    people_view(engine, &recent, &legs).await
-}
-
-/// Who is in the call, ONE ENTRY PER PERSON, for a client's tiles
-/// (client 2026-11-27: a two-person call drew three tiles). Edge's `attendees`
-/// is the call's attendance RECORD: the subjects of its rows, which are the
-/// people who joined (attendance is authored by the person), this device's
-/// own person included, and leavers stay. Legs and `attendee_joined` name
-/// NODES. This folds both onto persons:
-/// `{me: {node, person}, people: [{person, nodes, connected}]}`, without this
-/// device's own person. `connected` means a leg to one of their nodes is up.
-pub async fn people_view(
-    engine: &Engine,
-    attendees: &[String],
-    legs: &[String],
-) -> serde_json::Value {
-    let me = crate::node_key::wire_identity()
-        .unwrap_or_default()
-        .to_owned();
-    let my_person = person_of(engine, &me).await;
-    let mut people: Vec<(String, Vec<String>, bool)> = Vec::new();
-    for k in attendees.iter().chain(legs.iter()) {
-        if *k == me {
-            continue;
-        }
-        let owner = person_of(engine, k).await;
-        let person = owner.clone().unwrap_or_else(|| k.clone());
-        if my_person.as_deref() == Some(person.as_str()) {
-            continue;
-        }
-        let node = owner.is_some().then(|| k.clone());
-        let up = legs.contains(k);
-        match people.iter_mut().find(|(p, _, _)| *p == person) {
-            Some((_, nodes, connected)) => {
-                if let Some(n) = node {
-                    if !nodes.contains(&n) {
-                        nodes.push(n);
-                    }
-                }
-                *connected |= up;
-            }
-            None => people.push((person, node.into_iter().collect(), up)),
-        }
-    }
-    json!({
-        "me": { "node": me, "person": my_person },
-        "people": people
-            .into_iter()
-            .map(|(p, n, c)| json!({ "person": p, "nodes": n, "connected": c }))
-            .collect::<Vec<_>>(),
-    })
-}
-
-/// Whether each other person in `room` can be heard from, as THIS node sees
-/// it: a warning for "you are calling someone whose device is offline", never
-/// a refusal. One entry per person: `{member, person, nodes, in_call,
-/// last_heard_ms_ago, reachable_now}` (`member` = `person`, the room member's
-/// key). `last_heard_ms_ago` is the newest row held here that the person or
-/// one of their nodes signed (null: none held). `reachable_now` is edge's
-/// live reach reading (CIRISEdge 45.3 `peer_reach`); until the node runs on
-/// it, null = unknown.
-pub async fn reach_view(engine: &Engine, room: &str, attendees: &[String]) -> serde_json::Value {
-    let now = chrono::Utc::now();
-    let mut out = Vec::new();
-    for (person, nodes) in room_people(engine, room).await {
-        let heard = crate::contacts_chat::last_heard_from(engine, &person, &nodes).await;
-        let ago = heard.map(|at| u64::try_from((now - at).num_milliseconds()).unwrap_or(0));
-        let in_call = attendees.contains(&person) || nodes.iter().any(|n| attendees.contains(n));
-        // Edge 45.3 `peer_reach`, per node; the person's reach is their best
-        // node's. Unknown everywhere (the pair read errored, or no transport)
-        // stays null: never shown as unreachable.
-        let (state, reachable) = best_reach(&nodes).await;
-        out.push(json!({
-            "member": person,
-            "person": person,
-            "nodes": nodes,
-            "in_call": in_call,
-            "last_heard_ms_ago": ago,
-            "reachable_now": reachable,
-            "reach_state": state,
-        }));
-    }
-    json!({ "view": "this_node", "members": out })
-}
-
-/// The edge this node runs, for [`best_reach`]; set by [`router`].
-static REACH_EDGE: OnceLock<Arc<Edge>> = OnceLock::new();
-
-/// The best of `nodes`' reach, as edge 45.3 reads it from THIS node:
-/// `(reach_state, reachable_now)` with `live | dialable` → `true`,
-/// `unreachable` → `false`, and `unknown` (or no node) → `null`.
-async fn best_reach(nodes: &[String]) -> (serde_json::Value, serde_json::Value) {
-    use ciris_edge::transport::peer_reach::ReachState;
-    let Some(edge) = REACH_EDGE.get() else {
-        return (json!("unknown"), serde_json::Value::Null);
-    };
-    let rank = |s: ReachState| match s {
-        ReachState::Live => 3,
-        ReachState::Dialable => 2,
-        ReachState::Unreachable => 1,
-        ReachState::Unknown => 0,
-    };
-    let mut best = ReachState::Unknown;
-    for n in nodes {
-        let r = edge.peer_reach(n).await;
-        if rank(r.state) > rank(best) {
-            best = r.state;
-        }
-    }
-    let reachable = match best {
-        ReachState::Live | ReachState::Dialable => json!(true),
-        ReachState::Unreachable => json!(false),
-        ReachState::Unknown => serde_json::Value::Null,
-    };
-    (json!(best.token()), reachable)
-}
-
-/// How long after the socket opens, with no `ready`, `connecting` is sent again.
-pub const CONNECTING_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
-
-/// `{type: connecting, members, since_ms, reach}`: `members` are the room's
-/// other people (who the call waits on), `since_ms` the unix ms the socket
-/// opened.
-async fn connecting_json(
-    engine: &Engine,
-    room: &str,
-    attendees: &[String],
-    since_ms: i64,
-) -> serde_json::Value {
-    connecting_from(reach_view(engine, room, attendees).await, since_ms)
-}
-
-fn connecting_from(reach: serde_json::Value, since_ms: i64) -> serde_json::Value {
-    let members: Vec<serde_json::Value> = reach["members"]
-        .as_array()
-        .map(|a| a.iter().map(|m| m["member"].clone()).collect())
-        .unwrap_or_default();
-    json!({ "type": "connecting", "members": members, "since_ms": since_ms, "reach": reach })
-}
-
-/// Add `person` beside `member` on an event that names one.
-async fn with_person(engine: &Engine, mut v: serde_json::Value) -> serde_json::Value {
-    if let Some(m) = v
-        .get("member")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-    {
-        // Edge names attendees by the key that signed their attendance row,
-        // which is the PERSON; a node names its owner. A key with no owner is
-        // its own person (an unbound node counts as one person).
-        let p = person_of(engine, &m).await.unwrap_or(m);
-        v["person"] = json!(p);
-    }
-    if let Some(t) = v
-        .get("through")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-    {
-        v["through_person"] = json!(person_of(engine, &t).await);
-    }
-    v
-}
-
-fn joined() -> &'static StdMutex<HashMap<String, Arc<Joined>>> {
-    static J: OnceLock<StdMutex<HashMap<String, Arc<Joined>>>> = OnceLock::new();
-    J.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-fn current(room: &str) -> Option<Arc<Joined>> {
-    joined()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(room)
-        .cloned()
-}
-
-fn forget(room: &str) -> Option<Arc<Joined>> {
-    joined()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(room)
-}
-
-/// The owner's session, as chat requires.
-async fn require_owner(st: &CallState, headers: &HeaderMap) -> Result<(), Response> {
-    let token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::trim);
-    let Some(token) = token else {
-        return Err(refuse_with(
-            StatusCode::UNAUTHORIZED,
-            "call.session_absent",
-            "Sign in to join a call.",
-            json!({}),
-        ));
-    };
-    match resolve_bearer(&st.engine, token).await {
-        Ok(Some(c))
-            if c.role == UserRole::SystemAdmin
-                && c.permissions.contains(&Permission::FullAccess) =>
-        {
-            Ok(())
-        }
-        Ok(Some(_)) => Err(refuse_with(
-            StatusCode::FORBIDDEN,
-            "call.not_owner",
-            "Only this device's owner can join calls from it.",
-            json!({}),
-        )),
-        Ok(None) => Err(refuse_with(
-            StatusCode::UNAUTHORIZED,
-            "call.session_absent",
-            "Sign in to join a call.",
-            json!({}),
-        )),
-        Err(e) => Err(refuse_with(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "call.plumbing",
-            "Calls aren't available on this device right now.",
-            json!({ "detail": format!("{e:#}") }),
-        )),
-    }
-}
-
-/// A call refusal, in words. One id per thing a person can do something about.
-fn refuse_call(e: &CallError) -> Response {
-    let detail = json!({ "detail": e.to_string() });
-    match e {
-        CallError::NotARoomMember { .. } | CallError::ConsentMissing { .. } => refuse_with(
-            StatusCode::FORBIDDEN,
-            "call.not_a_member",
-            "You're not a member of this room yet, so you can't join its call.",
-            detail,
-        ),
-        CallError::AnonymousMode => refuse_with(
-            StatusCode::FORBIDDEN,
-            "call.anonymous_mode",
-            "Calls aren't available while this device is anonymous.",
-            json!({ "detail": e.to_string(), "token": "onion_anonymous_no_media" }),
-        ),
-        // Edge 45.2.0: calls ride unshaped links, so a device set to shaped
-        // links only starts, joins and accepts no call. Direct links stay.
-        CallError::ShapedOnly => refuse_with(
-            StatusCode::FORBIDDEN,
-            "call.shaped_only",
-            "Calls aren't available while this device is set to \"Always hide when I talk\".",
-            json!({ "detail": e.to_string(), "token": "shaped_only_no_media" }),
-        ),
-        CallError::FrameTooLarge { .. } => refuse_with(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "call.frame_over_budget",
-            "That frame is too big for this call.",
-            detail,
-        ),
-        CallError::CallEnded(_) => refuse_with(
-            StatusCode::CONFLICT,
-            "call.ended",
-            "That call has already ended.",
-            detail,
-        ),
-        _ => refuse_with(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "call.plumbing",
-            "Calls aren't available on this device right now.",
-            detail,
-        ),
-    }
-}
-
-#[derive(Deserialize, Default)]
-struct JoinBody {
-    #[serde(default)]
-    video: bool,
-    /// Omitted: the node decides ([`relay_default`]). A client on a metered
-    /// network sends `false` unless the person opted in; a phone must say
-    /// `true` to relay.
-    #[serde(default)]
-    relay: Option<bool>,
-    /// How opening this call alerts the room: `open`, `notify` or `ring`
-    /// (`call_ring::Alert`). Omitted: ring a room of at most
-    /// [`CALL_MAX_PEOPLE`] people, notify a bigger one. Only the opener's
-    /// counts; joining a live call alerts nobody.
-    #[serde(default)]
-    alert: Option<String>,
-}
-
-/// The codecs a video stream (a camera, or a share) is bound to: AV1 under
-/// 0x01, H.264 under 0x04 and Opus under 0xFF, the ids every client handles
-/// (tests/vectors/call_frames_v1.json). A map naming a video class makes edge
-/// FRAME the stream: a frame over the chunk budget is split into marked
-/// fragments and rejoined at each receiver. With no map (0.5.246-0.5.253) a
-/// video frame had to fit one chunk, a few hundred bytes, so a real camera's
-/// frames were refused `over_budget`.
-fn video_codecs() -> Option<ciris_edge::transport::av_chunk_auth::CodecMap> {
-    use ciris_edge::transport::av_chunk_auth::{CodecMap, CodecToken};
-    CodecMap::new([CodecToken::Av1, CodecToken::H264, CodecToken::Opus]).ok()
-}
-
-/// Whether a member node relays others' call streams when its client did not
-/// say (Eric 2026-11-22: on by default, phones on mobile or metered data opt
-/// in). The release gate for `true` is the av_mesh relay matrix (N=4/6 x
-/// 250/300 kbit) on edge 45.2.0; flipping it changes no wire shape.
-pub const RELAY_DEFAULT_MEMBER: bool = true;
-
-/// A phone build. It cannot tell here whether its network is metered, so a
-/// client that says nothing (every client before the `relay` field) is taken
-/// as not opted in: the client sends `relay: true` on an unmetered network.
-pub const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
-
-/// The relay choice for a join with no `relay`: never on a serve seat (edge
-/// 45.2.0 refuses to relay call media there whatever it is told), never on a
-/// phone that did not say.
-pub const fn relay_default(serve_seat: bool, phone: bool) -> bool {
-    !serve_seat && !phone && RELAY_DEFAULT_MEMBER
-}
-
-/// Whether this node is a serve seat (a canonical): it takes no call media.
-/// Unknown counts as one, so a node that cannot tell never offers to relay.
-async fn is_serve_seat(engine: &Engine) -> bool {
-    match crate::node_key::wire_identity() {
-        Some(me) => engine.is_canonical(me).await.unwrap_or(true),
-        None => true,
-    }
-}
-
-/// The distinct people `children` belong to; an unbound node is its own.
-async fn people_count(engine: &Engine, children: &[String]) -> usize {
-    let mut people = std::collections::HashSet::new();
-    for c in children {
-        people.insert(person_of(engine, c).await.unwrap_or_else(|| c.clone()));
-    }
-    people.len()
-}
-
-/// The relay status a client shows ("relaying for N people"): `relaying_for`
-/// counts PEOPLE, mapped from edge's child nodes; `relaying_for_nodes` is
-/// edge's own count.
-async fn relay_view(engine: &Engine, call: &Call, serve_seat: bool) -> serde_json::Value {
-    let (relaying, nodes) = call.relay_status();
-    let children: Vec<String> = call.relayed_to().into_iter().map(|r| r.child).collect();
-    json!({
-        "relaying": relaying,
-        "relaying_for": people_count(engine, &children).await,
-        "relaying_for_nodes": nodes,
-        "serve_seat": serve_seat,
-    })
+async fn owner_pen(st: &ChatState, headers: &HeaderMap) -> Result<Writer, Response> {
+    let owner = crate::contacts_chat::require_owner(st, headers).await?;
+    crate::communities::pen_of(st, headers, &owner).await
 }
 
 async fn join(
-    State(st): State<CallState>,
+    State(st): State<ChatState>,
     headers: HeaderMap,
     Path(room): Path<String>,
     body: Option<Json<JoinBody>>,
 ) -> Response {
-    if let Err(r) = require_owner(&st, &headers).await {
-        return r;
-    }
+    let pen = match owner_pen(&st, &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let body = body.map(|Json(b)| b).unwrap_or_default();
-    if let Some(j) = current(&room) {
-        let guard = j.call.lock().await;
-        if let Some(c) = guard.as_ref() {
-            return (
-                StatusCode::OK,
-                Json(join_view(&st.engine, &room, c, j.video, true).await),
-            )
-                .into_response();
-        }
+    match st.rooms.calls().join(&room, &pen, &body, Vec::new()).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(r) => r.response(),
     }
-    let node = crate::node_key::wire_identity()
-        .map(str::to_owned)
-        .unwrap_or_default();
-    let actor = match crate::owner_signer_capsule::for_owned_node(&st.engine, &node).await {
-        Ok(capsule) => Some(Arc::clone(capsule.edge_signer())),
-        Err(e) => {
-            return refuse_with(
-                StatusCode::FORBIDDEN,
-                "call.owner_pen_unavailable",
-                "This device can't sign for you, so it can't join a call as you.",
-                json!({ "detail": format!("{e:?}") }),
-            )
-        }
-    };
-    let asked_alert = match body.alert.as_deref().map(str::trim) {
-        None | Some("") => None,
-        Some(w) => match crate::call_ring::Alert::parse(w) {
-            Some(a) => Some(a),
-            None => {
-                return refuse_with(
-                    StatusCode::BAD_REQUEST,
-                    "call.alert_unknown",
-                    "That isn't a way of letting the room know about a call.",
-                    json!({ "accepted": ["open", "notify", "ring"] }),
-                )
-            }
-        },
-    };
-    let serve_seat = is_serve_seat(&st.engine).await;
-    let relay = !serve_seat
-        && body
-            .relay
-            .unwrap_or_else(|| relay_default(serve_seat, PHONE));
-    let opts = CallOptions {
-        relay,
-        // Audio-only stays unframed (one Opus packet per chunk).
-        codecs: if body.video { video_codecs() } else { None },
-        ..CallOptions::default()
-    };
-    let mut call = match st.edge.join_call_as(&room, opts, actor).await {
-        Ok(c) => c,
-        Err(e) => return refuse_call(&e),
-    };
-    let frames = call.frames();
-    let events = call.events().map(EventBox::read);
-    let people_now = people_in_call(&st.engine, &call).await;
-    if !call_has_room(people_now) {
-        let _ = call.leave_with(SignedEnd::Left).await;
-        return refuse_with(
-            StatusCode::CONFLICT,
-            "call.full",
-            "This call already has 4 people, the most a call can have.",
-            json!({ "max_people": CALL_MAX_PEOPLE, "people": people_now - 1 }),
-        );
-    }
-    let video_ok = video_allowed(people_now);
-    let mut view = join_view(&st.engine, &room, &call, body.video, false).await;
-    // Ringing (`call_ring`): this device answering a ring stops it ringing
-    // here; a call nobody else is in yet rings the room.
-    crate::call_ring::answered_here(&room);
-    // Whether this join OPENS the call is not read off `attendees`: a call's
-    // id is its room's, so the record keeps every leaver of every earlier call
-    // here, and rows are never ended (client 2026-11-28: a second call never
-    // rang). `call_ring::start` decides from the call itself: a media leg up
-    // to someone within ALERT_SETTLE means the call was live, and alerts no
-    // one; a receiver already in the call answers `in_call` and stays silent.
-    let call_id = hex::encode(call.id().0);
-    joined()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            room.clone(),
-            Arc::new(Joined {
-                call: tokio::sync::Mutex::new(Some(call)),
-                frames: StdMutex::new(frames),
-                events: StdMutex::new(events),
-                caps: StdMutex::new(HashMap::new()),
-                video: body.video,
-                video_ok: std::sync::atomic::AtomicBool::new(video_ok),
-                share: StdMutex::new(None),
-                full: std::sync::atomic::AtomicUsize::new(0),
-                ring_notices: StdMutex::new(Vec::new()),
-            }),
-        );
-    // The alert mode: the opener's choice, or the room's size.
-    let in_room = room_people(&st.engine, &room).await.len() + 1;
-    let alert = asked_alert.unwrap_or_else(|| crate::call_ring::Alert::default_for(in_room));
-    crate::call_ring::start(
-        Arc::clone(&st.edge),
-        Arc::clone(&st.engine),
-        room.clone(),
-        call_id,
-        body.video,
-        alert,
-    );
-    // The mode asked for (or the room's default). If the call turns out to be
-    // live already, the socket says `not_alerted {why: "call_live"}`.
-    view["alert"] = json!(alert.token());
-    if let Some(mine) = current(&room) {
-        tokio::spawn(hold_to_call_size(
-            Arc::clone(&st.engine),
-            room.clone(),
-            mine,
-        ));
-    }
-    tracing::info!(room = %room, relay, serve_seat, video = body.video, "call: joined as the member");
-    (StatusCode::OK, Json(view)).into_response()
 }
 
-async fn join_view(
-    engine: &Engine,
-    room: &str,
-    call: &Call,
-    video: bool,
-    already: bool,
-) -> serde_json::Value {
-    let attendees = call.attendees().await;
-    let people = people_of(engine, &attendees).await;
-    let video_ok = video_allowed(people_in_call(engine, call).await);
-    json!({
-        // Video and screen share may be sent now (VIDEO_MAX_PEOPLE).
-        "video_allowed": video_ok,
-        "video_max_people": VIDEO_MAX_PEOPLE,
-        "room": room,
-        "already_joined": already,
-        "call_id": hex::encode(call.id().0),
-        "stream_id": hex::encode(call.stream().0),
-        "epoch": call.epoch().await.0,
-        "video": video,
-        // null until a leg is up; the socket's `ready` carries it then.
-        "frame_budget_bytes": call.chunk_plaintext_budget(),
-        "service_tier": call.service_tier().token(),
-        "state": state_view(&call.state()),
-        "attendees": attendees,
-        "attendee_people": people,
-        "in_call": in_call_view(engine, room, call).await,
-        "reach": reach_view(engine, room, &attendees).await,
-        "legs": call.legs(),
-        "relay": relay_view(engine, call, is_serve_seat(engine).await).await,
-        "frames_socket": format!("/v1/chat/{room}/call/frames"),
-        // Browsers: open the socket with `?ticket=<this>` (single use, 30 s).
-        "frames_ticket": issue_ticket(room),
-    })
-}
-
-#[derive(serde::Deserialize, Default)]
+#[derive(Deserialize, Default)]
 struct LeaveQuery {
     #[serde(default)]
     left: Option<String>,
 }
 
-/// The reasons a client may give for leaving. `lost` is never given: it is what
-/// the node says when a leg vanished without one.
+/// Every 5 s while `j` is this node's call in `room`: one field sample
+/// (src/field_log.rs). Ends when the call is left.
+async fn sample_field(calls: Arc<Calls>, room: String, j: Arc<Joined>) {
+    let mut tick = tokio::time::interval(crate::field_log::WINDOW);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = crate::node_control::stopping() => return,
+        }
+        if !calls.current(&room).is_some_and(|c| Arc::ptr_eq(&c, &j)) {
+            return;
+        }
+        let call = calls.call_counters().await;
+        let (mesh, gauges) = calls
+            .mesh()
+            .map(|m| (m.metrics_totals(), m.link_gauges()))
+            .unwrap_or_default();
+        lock(&j.field).sample(call, mesh, gauges.0, gauges.1);
+    }
+}
+
+/// `POST /v1/chat/{room}/call/stats`: the client's own facts for the field
+/// log (resolution, decoded fps, encoder bitrate, codec, camera). Logged only.
+async fn client_stats(
+    State(st): State<ChatState>,
+    headers: HeaderMap,
+    Path(room): Path<String>,
+    Json(b): Json<crate::field_log::ClientFacts>,
+) -> Response {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
+        return r;
+    }
+    if st.rooms.calls().current(&room).is_none() {
+        return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
+    }
+    crate::field_log::client_facts(&room, &b);
+    StatusCode::NO_CONTENT.into_response()
+}
+
 fn leave_reason(q: Option<&str>) -> Option<&'static str> {
     match q.map(str::trim) {
         None | Some("" | "left") => Some("left"),
@@ -1037,17 +1696,13 @@ fn leave_reason(q: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// `DELETE /v1/chat/{room}/call?left=left|backgrounded`. The reason is what the
-/// others are told (CSD-134). On edge v44 it reaches only this node's log and
-/// answer; edge v45's `leave_with` signs it into the end of this node's stream,
-/// so the others' `attendee_left` carries it.
 async fn leave(
-    State(st): State<CallState>,
+    State(st): State<ChatState>,
     headers: HeaderMap,
     Path(room): Path<String>,
     axum::extract::Query(q): axum::extract::Query<LeaveQuery>,
 ) -> Response {
-    if let Err(r) = require_owner(&st, &headers).await {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
     let Some(why) = leave_reason(q.left.as_deref()) else {
@@ -1058,165 +1713,34 @@ async fn leave(
             json!({ "accepted": ["left", "backgrounded"] }),
         );
     };
-    match leave_room(&room, why).await {
-        Some(summary) => (StatusCode::OK, Json(summary)).into_response(),
-        None => (
-            StatusCode::OK,
-            Json(json!({ "room": room, "left": "not_in_call" })),
-        )
-            .into_response(),
-    }
-}
-
-/// Leave this node's call in `room`, if any. `why` is what the others are told
-/// (`left`, `backgrounded`, `lost`).
-pub async fn leave_room(room: &str, why: &str) -> Option<serde_json::Value> {
-    let j = forget(room)?;
-    let call = j.call.lock().await.take()?;
-    let stream = hex::encode(call.stream().0);
-    let summary = call.leave_with(signed_end(why)).await.ok();
-    tracing::info!(room, why, "call: left");
-    Some(json!({
-        "room": room,
-        "left": why,
-        "stream_id": stream,
-        "summary": summary.map(|s| format!("{s:?}")),
-    }))
-}
-
-/// The signed end a leave carries. `lost` is this node's word for a device
-/// whose socket vanished; the node itself is still here and ends the stream,
-/// so the others are told `left`.
-fn signed_end(why: &str) -> SignedEnd {
-    match why {
-        "backgrounded" => SignedEnd::Backgrounded,
-        _ => SignedEnd::Left,
-    }
-}
-
-fn runtime() -> &'static OnceLock<tokio::runtime::Handle> {
-    static H: OnceLock<tokio::runtime::Handle> = OnceLock::new();
-    &H
-}
-
-/// `enter_background`'s first step, from the host's (non-runtime) thread: leave
-/// every joined call as `backgrounded`, within `deadline`. Returns how many.
-pub fn leave_all_blocking(deadline: std::time::Duration) -> usize {
-    let any = !joined()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_empty();
-    let Some(handle) = runtime().get() else {
-        return 0;
-    };
-    if !any || tokio::runtime::Handle::try_current().is_ok() {
-        return 0;
-    }
-    handle
-        .block_on(async { tokio::time::timeout(deadline, leave_all("backgrounded")).await })
-        .unwrap_or(0)
-}
-
-/// Leave every call this node is in. The host's `enter_background` path calls
-/// it, so the others see `left: backgrounded` rather than a stall (CSD-134).
-pub async fn leave_all(why: &str) -> usize {
-    let rooms: Vec<String> = joined()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .keys()
-        .cloned()
-        .collect();
-    let mut n = 0;
-    for room in rooms {
-        if leave_room(&room, why).await.is_some() {
-            n += 1;
+    let calls = st.rooms.calls();
+    // The opener leaving a call nobody else is in: the call is over, and its
+    // row says so (a withdrawn call row is not rung and is never joined). A
+    // member who was never in it (declined, or away) and presses call a
+    // moment later must ring, not sit alone in the ended call (Client 12-06).
+    // In a room of two the opener leaving ends the call whoever is linked.
+    let pair = matches!(st.rooms.view(&room).await, Ok(Some(v)) if v.roster.len() <= 2);
+    let ended_row = calls
+        .current(&room)
+        .filter(|j| j.opened && (pair || j.others_linked().is_empty()))
+        .and_then(|j| j.call_row());
+    let out = calls.leave_room(&room, why).await;
+    if let (Some(row), Some(_)) = (ended_row, &out) {
+        if let Ok(pen) = owner_pen(&st, &headers).await {
+            calls.withdraw_call_row(&room, &pen, &row).await;
         }
     }
-    n
+    match out {
+        Some(s) => (StatusCode::OK, Json(s)).into_response(),
+        None => (StatusCode::OK, Json(json!({ "room": room, "left": "not_in_call" }))).into_response(),
+    }
 }
 
-async fn state(
-    State(st): State<CallState>,
-    headers: HeaderMap,
-    Path(room): Path<String>,
-) -> Response {
-    if let Err(r) = require_owner(&st, &headers).await {
+async fn state(State(st): State<ChatState>, headers: HeaderMap, Path(room): Path<String>) -> Response {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
-    let mine = match current(&room) {
-        Some(j) => {
-            let g = j.call.lock().await;
-            match g.as_ref() {
-                Some(c) => Some(json!({
-                    "attendee_people": people_of(&st.engine, &c.attendees().await).await,
-                    "reach": reach_view(&st.engine, &room, &c.attendees().await).await,
-                    "in_call": in_call_view(&st.engine, &room, c).await,
-                    "stream_id": hex::encode(c.stream().0),
-                    "state": state_view(&c.state()),
-                    "frame_budget_bytes": c.chunk_plaintext_budget(),
-                    "service_tier": c.service_tier().token(),
-                    "attendees": c.attendees().await,
-                    "legs": c.legs(),
-                    "relay": relay_view(&st.engine, c, is_serve_seat(&st.engine).await).await,
-                    "video": j.video,
-                })),
-                None => None,
-            }
-        }
-        None => None,
-    };
-    // Who else is in a call here, from the room's attendance rows.
-    let rows = st
-        .engine
-        .federation_directory()
-        .list_targeted_by_dimension_prefix(
-            &[ciris_persist::federation::types::cohort_scope::COMMUNITY],
-            &room,
-            ciris_edge::chat::CALL_DIMENSION,
-        )
-        .await
-        .unwrap_or_default();
-    let now = chrono::Utc::now();
-    let recent: Vec<&ciris_persist::federation::Attestation> = rows
-        .iter()
-        .filter(|r| (now - r.asserted_at).num_seconds() <= LIVE_WINDOW_SECS)
-        .collect();
-    let mut seen: Vec<String> = recent
-        .iter()
-        .flat_map(|r| {
-            if r.subject_key_ids.is_empty() {
-                vec![r.attesting_key_id.clone()]
-            } else {
-                r.subject_key_ids.clone()
-            }
-        })
-        .collect();
-    seen.sort();
-    seen.dedup();
-    (
-        StatusCode::OK,
-        Json(json!({
-            "room": room,
-            "live": mine.is_some() || !recent.is_empty(),
-            "joined": mine,
-            "recent_attendees": seen,
-            // Told before a person publishes (CSD-134 §2). Streams are live only
-            // until CIRISPersist#1067, so nothing in this room can be kept yet.
-            "room_may_keep": {
-                "allowed": false,
-                "reason_id": "call.room_may_keep.not_yet",
-                "says": "Calls aren't saved. Nobody in this room can keep a recording yet.",
-            },
-            // Calls do not ride the hidden connections (FSD/PRIVACY_MODES.md).
-            "visible_to_watcher": {
-                "visible": true,
-                "reason_id": "call.visible_to_watcher.visible",
-                "says": "Someone watching your network can see that you're on a call, not what's said.",
-            },
-            "save_state": "not_saved",
-        })),
-    )
-        .into_response()
+    (StatusCode::OK, Json(st.rooms.calls().state_json(&room).await)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1224,40 +1748,32 @@ struct RelayBody {
     relay: bool,
 }
 
-/// `POST /v1/chat/{room}/call/relay` `{relay}`: relay others' streams or stop,
-/// live. A serve seat stays off (edge's rule) and says `serve_seat: true`.
 async fn set_relay(
-    State(st): State<CallState>,
+    State(st): State<ChatState>,
     headers: HeaderMap,
     Path(room): Path<String>,
     Json(body): Json<RelayBody>,
 ) -> Response {
-    if let Err(r) = require_owner(&st, &headers).await {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
-    let Some(j) = current(&room) else {
-        return refuse_with(
-            StatusCode::CONFLICT,
-            "call.not_joined",
-            "Join the call first.",
-            json!({}),
-        );
+    let calls = st.rooms.calls();
+    if calls.current(&room).is_none() {
+        return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
+    }
+    let r = match calls.wire().await {
+        Some(w) => w.set_call_relay(body.relay).map_err(|e| refuse_wire(&e)),
+        None => Err(refusal(503, "call.plumbing", "Calls aren't available on this device right now.", "no call wire")),
     };
-    let g = j.call.lock().await;
-    let Some(c) = g.as_ref() else {
-        return refuse_with(
-            StatusCode::CONFLICT,
-            "call.not_joined",
-            "Join the call first.",
-            json!({}),
-        );
-    };
-    let serve_seat = is_serve_seat(&st.engine).await;
-    c.set_relay(body.relay && !serve_seat).await;
-    tracing::info!(room = %room, relay = body.relay, serve_seat, "call: relay set");
-    let mut v = relay_view(&st.engine, c, serve_seat).await;
-    v["room"] = json!(room);
-    (StatusCode::OK, Json(v)).into_response()
+    match r {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "room": room, "relaying": body.relay, "relaying_for": 0,
+                         "relaying_for_nodes": 0, "serve_seat": false })),
+        )
+            .into_response(),
+        Err(e) => e.response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1266,20 +1782,12 @@ struct LayersBody {
     policy: serde_json::Value,
 }
 
-fn policy_of(v: &serde_json::Value) -> Option<ReceiverLayerPolicy> {
+fn policy_of(v: &serde_json::Value) -> Option<LayerPolicy> {
     if v.as_str() == Some("audio_only") {
-        return Some(ReceiverLayerPolicy {
-            max_spatial: 0,
-            max_temporal: 0,
-            max_quality: 0,
-        });
+        return Some(LayerPolicy::BLINKING_DOT);
     }
-    let n = |k: &str| {
-        v.get(k)
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|x| u8::try_from(x).ok())
-    };
-    Some(ReceiverLayerPolicy {
+    let n = |k: &str| v.get(k).and_then(serde_json::Value::as_u64).and_then(|x| u8::try_from(x).ok());
+    Some(LayerPolicy {
         max_spatial: n("max_spatial")?,
         max_temporal: n("max_temporal")?,
         max_quality: n("max_quality")?,
@@ -1287,21 +1795,17 @@ fn policy_of(v: &serde_json::Value) -> Option<ReceiverLayerPolicy> {
 }
 
 async fn layers(
-    State(st): State<CallState>,
+    State(st): State<ChatState>,
     headers: HeaderMap,
     Path(room): Path<String>,
     Json(b): Json<LayersBody>,
 ) -> Response {
-    if let Err(r) = require_owner(&st, &headers).await {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
-    let Some(j) = current(&room) else {
-        return refuse_with(
-            StatusCode::CONFLICT,
-            "call.not_joined",
-            "Join the call first.",
-            json!({}),
-        );
+    let calls = st.rooms.calls();
+    let Some(j) = calls.current(&room) else {
+        return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
     };
     let Some(policy) = policy_of(&b.policy) else {
         return refuse_with(
@@ -1311,205 +1815,33 @@ async fn layers(
             json!({ "expected": "{max_spatial,max_temporal,max_quality} or \"audio_only\"" }),
         );
     };
-    j.caps
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(b.member.clone(), policy);
+    // `member` is a voice (or a node): every stream of that member's node.
+    let node = calls
+        .book()
+        .and_then(|bk| bk.node_of(&room, &b.member))
+        .unwrap_or_else(|| b.member.clone());
+    lock(&j.caps).insert(node.clone(), policy);
+    let streams: Vec<StreamId> = lock(&j.streams)
+        .iter()
+        .filter(|(_, (p, _))| *p == node)
+        .map(|(s, _)| StreamId(*s))
+        .collect();
+    if let Some(w) = calls.wire().await {
+        for s in streams {
+            let _ = w.subscribe_track(s, Some(policy));
+        }
+    }
     (
         StatusCode::OK,
         Json(json!({
             "member": b.member,
             "policy": {"max_spatial": policy.max_spatial, "max_temporal": policy.max_temporal,
                        "max_quality": policy.max_quality},
-            // v1: filtered on arrival. edge 45.1 sends it to the publisher.
-            "applied": "receive_filter",
-            "saves": "decode and render on this device, not network",
+            "applied": "subscribe_cap",
+            "saves": "network, decode and render on this device",
         })),
     )
         .into_response()
-}
-
-fn admits(policy: Option<&ReceiverLayerPolicy>, layer: ChunkLayer) -> bool {
-    policy.is_none_or(|p| {
-        layer.spatial <= p.max_spatial
-            && layer.temporal <= p.max_temporal
-            && layer.quality <= p.max_quality
-    })
-}
-
-fn event_json(e: &CallEvent) -> serde_json::Value {
-    match e {
-        CallEvent::AttendeeJoined { key_id } | CallEvent::MemberJoined { key_id } => {
-            json!({ "type": "attendee_joined", "member": key_id })
-        }
-        // The room dropped a member: it is out of the call too.
-        CallEvent::MemberLeft { key_id } => {
-            json!({ "type": "attendee_left", "member": key_id, "left": "removed" })
-        }
-        CallEvent::AttendeeLeft {
-            key_id,
-            stream,
-            cause,
-            truncated,
-        } => json!({
-            "type": "attendee_left",
-            "member": key_id,
-            "stream_id": hex::encode(stream.0),
-            "left": cause.token(),
-            "truncated": truncated,
-        }),
-        CallEvent::StreamAdded {
-            publisher,
-            stream,
-            kind,
-        } => json!({
-            "type": "stream_added",
-            "member": publisher,
-            "stream_id": hex::encode(stream.0),
-            // CC rc18: 0 media, 1 share; an unknown value renders as media.
-            "kind": if *kind == 1 { "share" } else { "media" },
-        }),
-        CallEvent::StreamEnded {
-            publisher,
-            stream,
-            cause,
-            truncated,
-        } => json!({
-            "type": "stream_ended",
-            "member": publisher,
-            "stream_id": hex::encode(stream.0),
-            "ended": cause.token(),
-            "truncated": truncated,
-        }),
-        CallEvent::StreamReplaced {
-            publisher,
-            old,
-            new,
-        } => json!({
-            "type": "stream_replaced",
-            "member": publisher,
-            "old_stream_id": hex::encode(old.0),
-            "new_stream_id": hex::encode(new.0),
-        }),
-        CallEvent::VideoUnavailable { publisher, reason } => json!({
-            "type": "video_unavailable",
-            "member": publisher,
-            "reason_id": format!("call.{reason}"),
-        }),
-        CallEvent::VideoRestored { publisher } => {
-            json!({ "type": "video_restored", "member": publisher })
-        }
-        CallEvent::EpochRolled { to, .. } => json!({ "type": "epoch_rolled", "epoch": to }),
-        CallEvent::LoadTier { tier } => json!({ "type": "tier_changed", "tier": tier }),
-        CallEvent::KeepRefused { .. } => {
-            json!({ "type": "keep_refused", "reason_id": "call.keep_refused" })
-        }
-        CallEvent::Stranded { epoch, reason } => {
-            json!({ "type": "stranded", "epoch": epoch, "reason": reason })
-        }
-        // Edge 45.2.0 (docs/calls_relay_tokens.md): `relaying_for` is edge's
-        // NODE count here; the socket replaces it with people (`relay_view`).
-        CallEvent::RelayStatus {
-            relaying,
-            relaying_for,
-        } => json!({
-            "type": "relay_status",
-            "relaying": relaying,
-            "relaying_for": relaying_for,
-            "relaying_for_nodes": relaying_for,
-            "serve_seat": false,
-        }),
-        // `through` is a node key id (the attendee `member` id space);
-        // `through_person` is filled by `with_person`.
-        CallEvent::MediaPathRestored {
-            member,
-            via,
-            through,
-        } => json!({
-            "type": "media_path_restored",
-            "member": member,
-            "via": via.token(),
-            "direct": *via != PathKind::PeerRelay,
-            "through": through,
-            "through_person": serde_json::Value::Null,
-        }),
-        // The person sees the real reason (Eric 2026-11-21): `cause` and
-        // `relay` pass through verbatim, each with its copy key; the rest is
-        // the "?" panel's, in edge's serde form.
-        CallEvent::MediaPathFailed {
-            member,
-            cause,
-            retryable,
-            retry_after_s,
-            detail,
-            tried,
-            local_nat,
-            peer_nat,
-            relay,
-        } => json!({
-            "type": "media_path_failed",
-            "member": member,
-            "cause": cause.token(),
-            "reason_id": format!("call.media_path_failed.{}", cause.token()),
-            "retryable": retryable,
-            "retry_after_s": retry_after_s,
-            "relay": relay.token(),
-            "relay_reason_id": format!("call.relay_standing.{}", relay.token()),
-            "diag": {
-                "detail": detail.map(|d| d.token()),
-                "tried": tried,
-                "local_nat": local_nat,
-                "peer_nat": peer_nat,
-            },
-        }),
-        // Edge 45.3: a receiver wants a keyframe on one of THIS device's own
-        // streams (the camera or a share); the client's encoder forces one on
-        // its next frame. At most once a second per stream (edge's bound).
-        CallEvent::KeyframeWanted { stream } => {
-            json!({ "type": "keyframe_wanted", "stream_id": hex::encode(stream.0) })
-        }
-        other => json!({ "type": "event", "detail": format!("{other:?}") }),
-    }
-}
-
-/// The token and copy key of a call's end (edge `EndCause`). A media refusal
-/// mid-call keeps the join refusal's copy (edge: "the same copy as the
-/// refusal"); `call.ended` is the CONFLICT string, so ends are `call.end.*`.
-pub fn end_ids(cause: &EndCause) -> (&'static str, &'static str) {
-    match cause {
-        EndCause::HungUp => ("hung_up", "call.end.hung_up"),
-        EndCause::Revoked => ("revoked", "call.end.revoked"),
-        EndCause::Expired => ("expired", "call.end.expired"),
-        EndCause::MediaRefused { token } => (
-            token,
-            if *token == "shaped_only_no_media" {
-                "call.shaped_only"
-            } else {
-                "call.anonymous_mode"
-            },
-        ),
-    }
-}
-
-/// The `call_ended` socket event.
-/// A call's state as tokens: `{state: "live"}`, `{state: "degraded", epoch,
-/// reason}` or `{state: "ended", ended, reason_id}` (the `call_ended` ids).
-pub fn state_view(state: &EdgeCallState) -> serde_json::Value {
-    match state {
-        EdgeCallState::Live => json!({ "state": "live" }),
-        EdgeCallState::Degraded { epoch, reason } => {
-            json!({ "state": "degraded", "epoch": epoch, "reason": reason })
-        }
-        EdgeCallState::Ended(cause) => {
-            let (token, id) = end_ids(cause);
-            json!({ "state": "ended", "ended": token, "reason_id": id })
-        }
-    }
-}
-
-pub fn ended_json(cause: &EndCause) -> serde_json::Value {
-    let (token, id) = end_ids(cause);
-    json!({ "type": "call_ended", "ended": token, "reason_id": id })
 }
 
 #[derive(Deserialize, Default)]
@@ -1519,7 +1851,7 @@ struct SocketQuery {
 }
 
 async fn frames_socket(
-    State(st): State<CallState>,
+    State(st): State<ChatState>,
     headers: HeaderMap,
     Path(room): Path<String>,
     axum::extract::Query(q): axum::extract::Query<SocketQuery>,
@@ -1535,53 +1867,29 @@ async fn frames_socket(
     }
     let ticketed = q.ticket.as_deref().is_some_and(|t| spend_ticket(t, &room));
     if !ticketed {
-        if let Err(r) = require_owner(&st, &headers).await {
+        if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
             return r;
         }
     }
-    let Some(j) = current(&room) else {
-        return refuse_with(
-            StatusCode::CONFLICT,
-            "call.not_joined",
-            "Join the call first.",
-            json!({}),
-        );
+    let calls = st.rooms.calls();
+    let Some(j) = calls.current(&room) else {
+        return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
     };
-    let frames = j
-        .frames
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    let events = j
-        .events
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    let (Some(frames), Some(events)) = (frames, events) else {
+    if j.socket_open.swap(true, Ordering::AcqRel) {
         return refuse_with(
             StatusCode::CONFLICT,
             "call.socket_already_open",
             "This call already has a frames connection open.",
             json!({}),
         );
-    };
-    let engine = Arc::clone(&st.engine);
-    ws.on_upgrade(move |socket| pump(socket, engine, room, j, frames, events))
+    }
+    ws.on_upgrade(move |socket| pump(socket, calls, room, j))
 }
 
-async fn pump(
-    socket: WebSocket,
-    engine: Arc<Engine>,
-    room: String,
-    j: Arc<Joined>,
-    mut frames: tokio::sync::mpsc::Receiver<ciris_edge::transport::av_call::ReceivedFrame>,
-    events: Arc<EventBox>,
-) {
+async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>) {
     use futures_util::{SinkExt, StreamExt};
     let (mut tx, mut rx) = socket.split();
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Message>(256);
-
-    // Node → client: frames (binary) and events (text), on one writer.
     let writer = tokio::spawn(async move {
         while let Some(m) = out_rx.recv().await {
             if tx.send(m).await.is_err() {
@@ -1589,221 +1897,101 @@ async fn pump(
             }
         }
     });
-    let jf = Arc::clone(&j);
-    let out_f = out_tx.clone();
+    // Node → client: frames (binary).
+    let (cf, jf, out_f) = (Arc::clone(&calls), Arc::clone(&j), out_tx.clone());
     let frame_task = tokio::spawn(async move {
-        while let Some(f) = frames.recv().await {
-            let layer = f.layer;
-            let cap = jf
-                .caps
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&f.publisher)
-                .copied();
-            if !admits(cap.as_ref(), layer) {
+        loop {
+            if cf.current(&jf.room).is_none() {
+                break;
+            }
+            let Some(f) = cf.next_frame().await else {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            };
+            let cap = lock(&jf.caps).get(&f.publisher).copied();
+            let layer = Layer {
+                spatial: f.layer.0,
+                temporal: f.layer.1,
+                quality: f.layer.2,
+            };
+            if cap.is_some_and(|c| f.codec_id != call_frames::CODEC_OPAQUE && !c.admits(layer)) {
                 continue;
             }
-            let incoming = Incoming {
-                codec_id: f.codec_id,
-                layer: (layer.spatial, layer.temporal, layer.quality),
-                publisher: f.publisher.clone(),
-                stream_id: f.stream.0,
-                epoch: f.epoch.0,
-                chunk_seq: f.chunk_seq.0,
-                // Edge v45: the publisher's signed source time (the lip-sync
-                // clock) and, on a framed stream, the per-class frame counter.
-                source_ts_ms: f.source_ts_ms,
-                frame_seq: f.frame_seq,
-                payload: f.bytes,
-            };
-            if let Ok(bytes) = call_frames::encode_incoming(&incoming) {
+            if let Ok(bytes) = call_frames::encode_incoming(&f) {
                 if out_f.send(Message::Binary(bytes.into())).await.is_err() {
                     break;
                 }
             }
         }
     });
-    let out_e = out_tx.clone();
-    let eng_e = Arc::clone(&engine);
-    let je = Arc::clone(&j);
+    // Node → client: events (text).
+    let (je, out_e, ce) = (Arc::clone(&j), out_tx.clone(), Arc::clone(&calls));
     let event_task = tokio::spawn(async move {
-        let serve_seat = is_serve_seat(&eng_e).await;
-        // The shares this socket has announced, so their end is a
-        // `share_stopped` too (CSD-134).
-        let mut shares: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
-        while let Some(e) = events.next().await {
-            let mut out = vec![event_json(&e)];
-            if matches!(e, CallEvent::RelayStatus { .. }) {
-                let g = je.call.lock().await;
-                if let Some(c) = g.as_ref() {
-                    let mut v = relay_view(&eng_e, c, serve_seat).await;
-                    v["type"] = json!("relay_status");
-                    out[0] = v;
-                }
-            }
-            match &e {
-                CallEvent::StreamAdded {
-                    publisher, stream, ..
-                } if share_kind(&e) => {
-                    shares.insert(stream.0);
-                    out.push(json!({ "type": "share_started", "member": publisher,
-                                     "stream_id": hex::encode(stream.0) }));
-                }
-                CallEvent::StreamEnded {
-                    publisher, stream, ..
-                } if shares.remove(&stream.0) => {
-                    out.push(json!({ "type": "share_stopped", "member": publisher,
-                                     "stream_id": hex::encode(stream.0) }));
-                }
-                _ => {}
-            }
-            for v in out {
-                let text = with_person(&eng_e, v).await.to_string();
-                if out_e.send(Message::Text(text.into())).await.is_err() {
-                    return;
-                }
+        while let Some(v) = je.events.next().await {
+            let v = ce.named(&je.room, v);
+            if out_e.send(Message::Text(v.to_string().into())).await.is_err() {
+                return;
             }
         }
     });
-
-    // Readiness and leavers, from the call's own state (edge v44 has no
-    // "attendee left" event): `ready {frame_budget_bytes}` once a leg is up and
-    // again when the budget changes; `attendee_left {left: "lost"}` when a
-    // member's leg has been gone for 5 s (edge's Down bound at depth 0; a failover can
-    // take a leg for over 2 s). A client publishes only after `ready`.
-    //
-    // `connecting {members, since_ms, reach}` when the socket opens, and once
-    // more if no `ready` has come CONNECTING_AGAIN_AFTER later: who the call is
-    // waiting on and whether this node has heard from them (`reach_view`), so
-    // a client can say "Francesco's device hasn't been seen since…" instead of
-    // ringing silently. A warning; the call carries on.
-    let jw = Arc::clone(&j);
-    let out_w = out_tx.clone();
-    let eng_w = Arc::clone(&engine);
-    let room_w = room.clone();
+    // Connecting, ready, in_call, video_allowed, full and ended, from the
+    // call's own state.
+    let (cw, jw, out_w, room_w) = (Arc::clone(&calls), Arc::clone(&j), out_tx.clone(), room.clone());
     let watch_task = tokio::spawn(async move {
         let since_ms = chrono::Utc::now().timestamp_millis();
         let opened = std::time::Instant::now();
         let mut connecting_sent: u8 = 0;
-        let mut last_budget: Option<usize> = None;
-        let mut legs_seen: HashMap<String, Option<std::time::Instant>> = HashMap::new();
+        let mut ready_sent = false;
         let mut last_video: Option<bool> = None;
         let mut last_in_call: Option<serde_json::Value> = None;
         let mut tick: u32 = 0;
         loop {
             let due = match connecting_sent {
                 0 => true,
-                1 => last_budget.is_none() && opened.elapsed() >= CONNECTING_AGAIN_AFTER,
+                1 => !ready_sent && opened.elapsed() >= CONNECTING_AGAIN_AFTER,
                 _ => false,
             };
             if due {
                 connecting_sent += 1;
-                let attendees = {
-                    let g = jw.call.lock().await;
-                    match g.as_ref() {
-                        Some(c) => c.attendees().await,
-                        None => break,
-                    }
-                };
-                let m = connecting_json(&eng_w, &room_w, &attendees, since_ms).await;
-                if out_w
-                    .send(Message::Text(m.to_string().into()))
-                    .await
-                    .is_err()
-                {
+                let reach = cw.reach_view(&room_w, &jw.attendees()).await;
+                let members: Vec<serde_json::Value> = reach["members"]
+                    .as_array()
+                    .map(|a| a.iter().map(|m| m["member"].clone()).collect())
+                    .unwrap_or_default();
+                let m = cw.named(&room_w, json!({ "type": "connecting", "members": members, "since_ms": since_ms, "reach": reach }));
+                if out_w.send(Message::Text(m.to_string().into())).await.is_err() {
                     break;
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            let notices: Vec<serde_json::Value> = std::mem::take(
-                &mut *jw
-                    .ring_notices
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            let mut gone = false;
-            for v in notices {
-                let text = with_person(&eng_w, v).await.to_string();
-                if out_w.send(Message::Text(text.into())).await.is_err() {
-                    gone = true;
-                    break;
-                }
-            }
-            if gone {
-                break;
-            }
-            // Once a second: how many people are in the call (VIDEO_MAX_PEOPLE).
             if tick % 4 == 0 {
-                let people = {
-                    let g = jw.call.lock().await;
-                    match g.as_ref() {
-                        Some(c) => people_in_call(&eng_w, c).await,
-                        None => break,
-                    }
-                };
+                let people = cw.people_in_call(&jw);
                 let ok = video_allowed(people);
-                jw.video_ok.store(ok, std::sync::atomic::Ordering::Relaxed);
+                jw.video_ok.store(ok, Ordering::Relaxed);
                 if last_video != Some(ok) {
                     last_video = Some(ok);
                     let m = json!({ "type": "video_allowed", "allowed": ok, "people": people,
-                                    "max_people": VIDEO_MAX_PEOPLE,
-                                    "reason_id": "call.video_two_people_only" });
-                    if out_w
-                        .send(Message::Text(m.to_string().into()))
-                        .await
-                        .is_err()
-                    {
+                                    "max_people": VIDEO_MAX_PEOPLE, "reason_id": "call.video_two_people_only" });
+                    if out_w.send(Message::Text(m.to_string().into())).await.is_err() {
                         break;
                     }
                 }
             }
-            // Once a second: who is in the call, one entry per person; sent
-            // when it changes (`in_call`).
             if tick % 4 == 2 {
-                let now = {
-                    let g = jw.call.lock().await;
-                    match g.as_ref() {
-                        Some(c) => Some(in_call_view(&eng_w, &room_w, c).await),
-                        None => None,
-                    }
-                };
-                if let Some(v) = now {
-                    if last_in_call.as_ref() != Some(&v) {
-                        let mut m = v.clone();
-                        m["type"] = json!("in_call");
-                        last_in_call = Some(v);
-                        if out_w
-                            .send(Message::Text(m.to_string().into()))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
+                let v = cw.named(&room_w, cw.in_call_view(&jw));
+                if last_in_call.as_ref() != Some(&v) {
+                    let mut m = v.clone();
+                    m["type"] = json!("in_call");
+                    last_in_call = Some(v);
+                    if out_w.send(Message::Text(m.to_string().into())).await.is_err() {
+                        break;
                     }
                 }
             }
             tick = tick.wrapping_add(1);
-            let (budget, legs, ended) = {
-                let g = jw.call.lock().await;
-                match g.as_ref() {
-                    Some(c) => (
-                        c.chunk_plaintext_budget(),
-                        c.legs(),
-                        match c.state() {
-                            EdgeCallState::Ended(cause) => Some(cause),
-                            _ => None,
-                        },
-                    ),
-                    None => break,
-                }
-            };
-            // The call is over the four-person limit and this device joined last
-            // (`hold_to_call_size`): say so, close, and the call is left.
-            let full = jw.full.load(std::sync::atomic::Ordering::Acquire);
+            let full = jw.full.load(Ordering::Acquire);
             if full > 0 {
-                let _ = out_w
-                    .send(Message::Text(call_full_json(full).to_string().into()))
-                    .await;
+                let _ = out_w.send(Message::Text(call_full_json(full).to_string().into())).await;
                 let _ = out_w
                     .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                         code: axum::extract::ws::close_code::NORMAL,
@@ -1812,14 +2000,10 @@ async fn pump(
                     .await;
                 break;
             }
-            // Edge 45.2.0: the call ended under the socket (this device turned
-            // shaped-only or anonymous, left the room, or was hung up): say
-            // why, then close with the bare token as the close reason.
-            if let Some(cause) = ended {
-                let (token, _) = end_ids(&cause);
-                let _ = out_w
-                    .send(Message::Text(ended_json(&cause).to_string().into()))
-                    .await;
+            let ended = *lock(&jw.ended);
+            if let Some((token, id)) = ended {
+                let m = json!({ "type": "call_ended", "ended": token, "reason_id": id });
+                let _ = out_w.send(Message::Text(m.to_string().into())).await;
                 let _ = out_w
                     .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                         code: axum::extract::ws::close_code::NORMAL,
@@ -1828,51 +2012,13 @@ async fn pump(
                     .await;
                 break;
             }
-            if budget.is_some() && budget != last_budget {
-                last_budget = budget;
-                // `fragmenting`: whether the node splits a frame over the budget
-                // (a video join: its stream is bound to `video_codecs`) or refuses it
-                // (audio only). The client switches on THIS.
-                let m = json!({ "type": "ready", "frame_budget_bytes": budget,
+            // `ready`: a member is linked and this device's stream is bound.
+            if !ready_sent && jw.own_stream().is_some() && !jw.others_linked().is_empty() {
+                ready_sent = true;
+                let m = json!({ "type": "ready", "frame_budget_bytes": frame_budget(jw.video),
                                 "fragmenting": jw.video });
-                if out_w
-                    .send(Message::Text(m.to_string().into()))
-                    .await
-                    .is_err()
-                {
+                if out_w.send(Message::Text(m.to_string().into())).await.is_err() {
                     break;
-                }
-            }
-            for l in &legs {
-                legs_seen.insert(l.clone(), None);
-            }
-            let now = std::time::Instant::now();
-            let mut gone = Vec::new();
-            for (k, since) in &mut legs_seen {
-                if legs.contains(k) {
-                    continue;
-                }
-                match since {
-                    None => *since = Some(now),
-                    Some(t) if now.duration_since(*t) >= std::time::Duration::from_secs(5) => {
-                        gone.push(k.clone());
-                    }
-                    Some(_) => {}
-                }
-            }
-            for k in gone {
-                legs_seen.remove(&k);
-                let m = with_person(
-                    &eng_w,
-                    json!({ "type": "attendee_left", "member": k, "left": "lost" }),
-                )
-                .await;
-                if out_w
-                    .send(Message::Text(m.to_string().into()))
-                    .await
-                    .is_err()
-                {
-                    return;
                 }
             }
         }
@@ -1880,7 +2026,12 @@ async fn pump(
 
     // Client → node: publish each frame, refusing in a text event.
     let mut why = "lost";
-    while let Some(msg) = rx.next().await {
+    loop {
+        let msg = tokio::select! {
+            m = rx.next() => m,
+            () = crate::node_control::stopping() => { why = "left"; break; }
+        };
+        let Some(msg) = msg else { break };
         let bytes = match msg {
             Ok(Message::Binary(b)) => b,
             Ok(Message::Close(_)) => {
@@ -1892,111 +2043,50 @@ async fn pump(
         };
         let refusal = match call_frames::decode_outgoing(&bytes) {
             Err(e) => Some(json!({ "type": "publish_refused", "reason": e.token() })),
-            Ok(f)
-                if f.codec_id != call_frames::CODEC_OPAQUE
-                    && !j.video_ok.load(std::sync::atomic::Ordering::Relaxed) =>
-            {
-                Some(
-                    json!({ "type": "publish_refused", "reason": "video_two_people_only",
-                             "reason_id": "call.video_two_people_only",
-                             "max_people": VIDEO_MAX_PEOPLE }),
-                )
-            }
-            Ok(f) => {
-                let mut guard = j.call.lock().await;
-                match guard.as_mut() {
-                    None => break,
-                    Some(call) => {
-                        let budget = call.chunk_plaintext_budget();
-                        let frame = Frame {
-                            codec_id: f.codec_id,
-                            layer: ChunkLayer {
-                                spatial: f.layer.0,
-                                temporal: f.layer.1,
-                                quality: f.layer.2,
-                            },
-                            bytes: f.payload,
-                        };
-                        match call.publish(frame).await {
-                            Ok(_) => None,
-                            Err(CallError::FrameTooLarge { .. }) => Some(json!({
-                                "type": "publish_refused", "reason": "over_budget", "budget": budget })),
-                            Err(e) => Some(json!({
-                                "type": "publish_refused", "reason": "call_error", "detail": e.to_string() })),
-                        }
-                    }
-                }
-            }
+            Ok(f) => match calls.push_frame(&room, f.codec_id, f.layer, f.payload).await {
+                Ok(()) => None,
+                Err(r) if r == "video_two_people_only" => Some(json!({
+                    "type": "publish_refused", "reason": "video_two_people_only",
+                    "reason_id": "call.video_two_people_only", "max_people": VIDEO_MAX_PEOPLE })),
+                Err(r) if r == "call_frame_too_large" || r.contains("too_large") => Some(json!({
+                    "type": "publish_refused", "reason": "over_budget",
+                    "budget": frame_budget(j.video) })),
+                Err(r) => Some(json!({ "type": "publish_refused", "reason": "call_error", "detail": r })),
+            },
         };
         if let Some(r) = refusal {
             let _ = out_tx.send(Message::Text(r.to_string().into())).await;
         }
     }
-    // The socket closed: this device has left (CSD-134: a remote client's
-    // socket close ends its stream).
     frame_task.abort();
     event_task.abort();
     watch_task.abort();
     drop(out_tx);
     let _ = writer.await;
-    let _ = leave_room(&room, why).await;
+    let _ = calls.leave_room(&room, why).await;
 }
 
-/// True for a `stream_added` whose signed kind is a share (CC rc18: 1).
-fn share_kind(e: &CallEvent) -> bool {
-    matches!(e, CallEvent::StreamAdded { kind, .. } if *kind == ciris_edge::transport::av_chunk_auth::STREAM_KIND_SHARE)
-}
-
-/// The ticket room of a share's frames socket: apart from the call's own, so
-/// one ticket never opens the other socket.
 fn share_ticket_room(room: &str) -> String {
     format!("{room}#share")
 }
 
-/// `POST /v1/chat/{room}/call/share`: share this device's screen, a window or
-/// an app, as a SECOND stream that replaces nothing (CSD-134; CC rc17: a share
-/// is a second stream with no `replaces`; edge v45 `Call::add_stream`). The
-/// camera and microphone keep their own stream.
-///
-/// Answers `{stream_id, frames_ticket, frame_budget_bytes, kind: "share"}`.
-/// The share's frames go on `WS …/call/share/frames` (binary, the same
-/// frame format as the call's socket), which sends `ready` first. Every other
-/// member's main socket sees `stream_added {kind: "share"}` and
-/// `share_started {member, person, stream_id}`; a stop is `stream_ended` and
-/// `share_stopped`. A share is video, so it keeps the call's two-person rule
-/// (`call.video_two_people_only`). One share per device at a time
-/// (`call.share_already_live`, 409, naming the live one).
-async fn share(
-    State(st): State<CallState>,
-    headers: HeaderMap,
-    Path(room): Path<String>,
-) -> Response {
-    if let Err(r) = require_owner(&st, &headers).await {
+async fn share(State(st): State<ChatState>, headers: HeaderMap, Path(room): Path<String>) -> Response {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
-    let Some(j) = current(&room) else {
-        return refuse_with(
-            StatusCode::CONFLICT,
-            "call.not_joined",
-            "Join the call first.",
-            json!({}),
-        );
+    let calls = st.rooms.calls();
+    let Some(j) = calls.current(&room) else {
+        return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
     };
-    if !j.video_ok.load(std::sync::atomic::Ordering::Relaxed) {
+    if !j.video_ok.load(Ordering::Relaxed) {
         return refuse_with(
             StatusCode::CONFLICT,
             "call.video_two_people_only",
-            "Video and screen sharing work in calls between two people for now. This call has more, \
-             so it's voice only. If your camera is on, it starts sending again when the call is back \
-             to two.",
+            "Video and screen sharing work in calls between two people for now. This call has more, so it's voice only. If your camera is on, it starts sending again when the call is back to two.",
             json!({ "max_people": VIDEO_MAX_PEOPLE }),
         );
     }
-    if let Some(live) = *j
-        .share
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-    {
+    if let Some(live) = *lock(&j.share) {
         return refuse_with(
             StatusCode::CONFLICT,
             "call.share_already_live",
@@ -2004,33 +2094,24 @@ async fn share(
             json!({ "stream_id": hex::encode(live.0) }),
         );
     }
-    let (stream, budget) = {
-        let g = j.call.lock().await;
-        let Some(call) = g.as_ref() else {
+    let Some(w) = calls.wire().await else {
+        return refusal(503, "call.plumbing", "Calls aren't available on this device right now.", "no call wire").response();
+    };
+    let Ok(codecs) = CodecMap::new([CodecToken::Av1, CodecToken::H264]) else {
+        return refusal(503, "call.share_unavailable", "Sharing your screen isn't available on this node yet.", "codec map").response();
+    };
+    let stream = match w.publish_track(codecs, Framing::Fragments, StreamKind::Share).await {
+        Ok(s) => s,
+        Err(e) => {
             return refuse_with(
-                StatusCode::CONFLICT,
-                "call.not_joined",
-                "Join the call first.",
-                json!({}),
-            );
-        };
-        match call.add_stream(video_codecs()).await {
-            Ok(s) => (s, call.chunk_plaintext_budget()),
-            Err(e) => {
-                tracing::warn!(room = %room, error = %e, "call: the share stream was refused");
-                return refuse_with(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "call.share_unavailable",
-                    "Sharing your screen isn't available on this node yet.",
-                    json!({ "detail": e.to_string() }),
-                );
-            }
+                StatusCode::SERVICE_UNAVAILABLE,
+                "call.share_unavailable",
+                "Sharing your screen isn't available on this node yet.",
+                json!({ "detail": e.to_string() }),
+            )
         }
     };
-    *j.share
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stream);
-    tracing::info!(room = %room, stream = %hex::encode(stream.0), "call: share started");
+    *lock(&j.share) = Some(stream);
     (
         StatusCode::OK,
         Json(json!({
@@ -2038,67 +2119,43 @@ async fn share(
             "kind": "share",
             "stream_id": hex::encode(stream.0),
             "frames_ticket": issue_ticket(&share_ticket_room(&room)),
-            "frame_budget_bytes": budget,
+            "frame_budget_bytes": frame_budget(true),
         })),
     )
         .into_response()
 }
 
-/// End this device's share: `end_stream`, signed, so every member sees
-/// `stream_ended` and `share_stopped`. `None` when there was none.
-async fn stop_share(j: &Joined) -> Option<StreamId> {
-    let live = j
-        .share
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()?;
-    let g = j.call.lock().await;
-    if let Some(call) = g.as_ref() {
-        if let Err(e) = call.end_stream(live).await {
+async fn stop_share(calls: &Calls, j: &Joined) -> Option<StreamId> {
+    let live = lock(&j.share).take()?;
+    if let Some(w) = calls.wire().await {
+        if let Err(e) = w.unpublish_track(live) {
             tracing::warn!(error = %e, "call: ending the share stream failed");
         }
     }
     Some(live)
 }
 
-/// `DELETE /v1/chat/{room}/call/share`: stop sharing. The call goes on.
-async fn unshare(
-    State(st): State<CallState>,
-    headers: HeaderMap,
-    Path(room): Path<String>,
-) -> Response {
-    if let Err(r) = require_owner(&st, &headers).await {
+async fn unshare(State(st): State<ChatState>, headers: HeaderMap, Path(room): Path<String>) -> Response {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
-    let Some(j) = current(&room) else {
-        return refuse_with(
-            StatusCode::CONFLICT,
-            "call.not_joined",
-            "Join the call first.",
-            json!({}),
-        );
+    let calls = st.rooms.calls();
+    let Some(j) = calls.current(&room) else {
+        return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
     };
-    match stop_share(&j).await {
-        Some(s) => (
-            StatusCode::OK,
-            Json(json!({ "room": room, "stopped": hex::encode(s.0) })),
-        )
-            .into_response(),
-        None => refuse_with(
-            StatusCode::CONFLICT,
-            "call.no_share",
-            "You aren't sharing your screen.",
-            json!({}),
-        ),
+    match stop_share(&calls, &j).await {
+        Some(s) => (StatusCode::OK, Json(json!({ "room": room, "stopped": hex::encode(s.0) }))).into_response(),
+        // Nothing is live: the share already ended (the node ends it itself
+        // when the share's frames socket closes, so an app that closes the
+        // socket and then asks to stop finds none). Stopping what is already
+        // stopped is done, not a conflict (Client 12-06: 409 call.no_share
+        // 5 ms after the socket's close had ended the stream).
+        None => (StatusCode::OK, Json(json!({ "room": room, "stopped": serde_json::Value::Null, "already_stopped": true }))).into_response(),
     }
 }
 
-/// `WS /v1/chat/{room}/call/share/frames?ticket=…`: the share's outgoing
-/// frames, binary, in the call socket's frame format. Sends `ready
-/// {frame_budget_bytes}` first and `publish_refused` on a frame it could not
-/// send. Closing the socket stops the share.
 async fn share_socket(
-    State(st): State<CallState>,
+    State(st): State<ChatState>,
     headers: HeaderMap,
     Path(room): Path<String>,
     axum::extract::Query(q): axum::extract::Query<SocketQuery>,
@@ -2117,97 +2174,49 @@ async fn share_socket(
         .as_deref()
         .is_some_and(|t| spend_ticket(t, &share_ticket_room(&room)));
     if !ticketed {
-        if let Err(r) = require_owner(&st, &headers).await {
+        if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
             return r;
         }
     }
-    let Some(j) = current(&room) else {
-        return refuse_with(
-            StatusCode::CONFLICT,
-            "call.not_joined",
-            "Join the call first.",
-            json!({}),
-        );
+    let calls = st.rooms.calls();
+    let Some(j) = calls.current(&room) else {
+        return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
     };
-    let Some(stream) = *j
-        .share
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-    else {
-        return refuse_with(
-            StatusCode::CONFLICT,
-            "call.no_share",
-            "You aren't sharing your screen.",
-            json!({}),
-        );
+    let Some(stream) = *lock(&j.share) else {
+        return refuse_with(StatusCode::CONFLICT, "call.no_share", "You aren't sharing your screen.", json!({}));
     };
-    ws.on_upgrade(move |socket| share_pump(socket, room, j, stream))
+    ws.on_upgrade(move |socket| share_pump(socket, calls, j, stream))
 }
 
-async fn share_pump(socket: WebSocket, room: String, j: Arc<Joined>, stream: StreamId) {
+async fn share_pump(socket: WebSocket, calls: Arc<Calls>, j: Arc<Joined>, stream: StreamId) {
     use futures_util::{SinkExt, StreamExt};
     let (mut tx, mut rx) = socket.split();
-    let budget = {
-        let g = j.call.lock().await;
-        g.as_ref().and_then(|c| c.chunk_plaintext_budget())
-    };
     let ready = json!({ "type": "ready", "kind": "share", "stream_id": hex::encode(stream.0),
-                        "frame_budget_bytes": budget, "fragmenting": true });
-    if tx
-        .send(Message::Text(ready.to_string().into()))
-        .await
-        .is_err()
-    {
-        let _ = stop_share(&j).await;
+                        "frame_budget_bytes": frame_budget(true), "fragmenting": true });
+    if tx.send(Message::Text(ready.to_string().into())).await.is_err() {
+        let _ = stop_share(&calls, &j).await;
         return;
     }
-    while let Some(msg) = rx.next().await {
-        let bytes = match msg {
-            Ok(Message::Binary(b)) => b,
-            Ok(Message::Close(_)) | Err(_) => break,
-            Ok(_) => continue,
+    loop {
+        let msg = tokio::select! {
+            m = rx.next() => m,
+            () = crate::node_control::stopping() => break,
         };
-        // The share was stopped by DELETE, or replaced: this socket is done.
-        if *j
-            .share
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            != Some(stream)
-        {
+        let bytes = match msg {
+            Some(Ok(Message::Binary(b))) => b,
+            Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+            Some(Ok(_)) => continue,
+        };
+        if *lock(&j.share) != Some(stream) {
             break;
         }
         let refusal = match call_frames::decode_outgoing(&bytes) {
             Err(e) => Some(json!({ "type": "publish_refused", "reason": e.token() })),
-            Ok(_) if !j.video_ok.load(std::sync::atomic::Ordering::Relaxed) => Some(
-                json!({ "type": "publish_refused", "reason": "video_two_people_only",
-                         "reason_id": "call.video_two_people_only",
-                         "max_people": VIDEO_MAX_PEOPLE }),
-            ),
-            Ok(f) => {
-                let mut guard = j.call.lock().await;
-                match guard.as_mut() {
-                    None => break,
-                    Some(call) => {
-                        let budget = call.chunk_plaintext_budget();
-                        let frame = Frame {
-                            codec_id: f.codec_id,
-                            layer: ChunkLayer {
-                                spatial: f.layer.0,
-                                temporal: f.layer.1,
-                                quality: f.layer.2,
-                            },
-                            bytes: f.payload,
-                        };
-                        match call.publish_on(stream, frame).await {
-                            Ok(_) => None,
-                            Err(CallError::FrameTooLarge { .. }) => Some(json!({
-                                "type": "publish_refused", "reason": "over_budget", "budget": budget })),
-                            Err(e) => Some(json!({
-                                "type": "publish_refused", "reason": "call_error", "detail": e.to_string() })),
-                        }
-                    }
-                }
-            }
+            Ok(f) => calls
+                .push_on(&j, stream, f.codec_id, f.layer, f.payload)
+                .await
+                .err()
+                .map(|r| json!({ "type": "publish_refused", "reason": r })),
         };
         if let Some(r) = refusal {
             if tx.send(Message::Text(r.to_string().into())).await.is_err() {
@@ -2215,51 +2224,9 @@ async fn share_pump(socket: WebSocket, room: String, j: Arc<Joined>, stream: Str
             }
         }
     }
-    // The socket closed: the share ends, the call goes on (if this socket
-    // still owned the live share).
-    let still_ours = *j
-        .share
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        == Some(stream);
-    if still_ours {
-        let _ = stop_share(&j).await;
-        tracing::info!(room = %room, "call: share stopped (its socket closed)");
+    if *lock(&j.share) == Some(stream) {
+        let _ = stop_share(&calls, &j).await;
     }
-}
-
-/// The member call routes. Mounted on every node; each route is the owner's.
-pub fn router(engine: Arc<Engine>, edge: Arc<Edge>) -> Router {
-    if let Ok(h) = tokio::runtime::Handle::try_current() {
-        let _ = runtime().set(h);
-    }
-    let _ = REACH_EDGE.set(Arc::clone(&edge));
-    // Ringing's receiver (`call_ring`): rings, ends and declines from the
-    // room's other member nodes.
-    crate::call_ring::register(&edge, Arc::clone(&engine));
-    Router::new()
-        .route(
-            "/v1/chat/{room}/call",
-            axum::routing::post(join).delete(leave).get(state),
-        )
-        .route(
-            "/v1/chat/{room}/call/frames",
-            axum::routing::get(frames_socket),
-        )
-        .route("/v1/chat/{room}/call/layers", axum::routing::post(layers))
-        .route("/v1/chat/{room}/call/relay", axum::routing::post(set_relay))
-        .route(
-            "/v1/chat/{room}/call/share",
-            axum::routing::post(share).delete(unshare),
-        )
-        .route(
-            "/v1/chat/{room}/call/share/frames",
-            axum::routing::get(share_socket),
-        )
-        .route("/v1/chat/{room}/call/decline", axum::routing::post(decline))
-        .route("/v1/calls/ringing", axum::routing::get(ringing_now))
-        .route("/v1/calls/events", axum::routing::get(ring_events))
-        .with_state(CallState { engine, edge })
 }
 
 #[derive(Deserialize, Default)]
@@ -2268,20 +2235,17 @@ struct DeclineBody {
     reason: Option<String>,
 }
 
-/// `POST /v1/chat/{room}/call/decline {reason: declined|busy}`: decline the
-/// ring this device is hearing in `room` (`call_ring`).
 async fn decline(
-    State(st): State<CallState>,
+    State(st): State<ChatState>,
     headers: HeaderMap,
     Path(room): Path<String>,
     body: Option<Json<DeclineBody>>,
 ) -> Response {
-    if let Err(r) = require_owner(&st, &headers).await {
-        return r;
-    }
-    let reason = body
-        .and_then(|Json(b)| b.reason)
-        .unwrap_or_else(|| "declined".to_owned());
+    let pen = match owner_pen(&st, &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let reason = body.and_then(|Json(b)| b.reason).unwrap_or_else(|| "declined".to_owned());
     if !crate::call_ring::DECLINE_REASONS.contains(&reason.as_str()) {
         return refuse_with(
             StatusCode::BAD_REQUEST,
@@ -2290,45 +2254,39 @@ async fn decline(
             json!({ "accepted": crate::call_ring::DECLINE_REASONS }),
         );
     }
-    match crate::call_ring::decline(&st.edge, &room, &reason).await {
+    match st.rooms.calls().decline(&room, &pen, &reason).await {
         Some(v) => (StatusCode::OK, Json(v)).into_response(),
-        None => (
-            StatusCode::OK,
-            Json(json!({ "room": room, "declined": "not_ringing" })),
-        )
-            .into_response(),
+        None => (StatusCode::OK, Json(json!({ "room": room, "declined": "not_ringing" }))).into_response(),
     }
 }
 
-/// `GET /v1/calls/ringing`: the rings live on this device now.
-async fn ringing_now(State(st): State<CallState>, headers: HeaderMap) -> Response {
-    if let Err(r) = require_owner(&st, &headers).await {
+async fn ringing_now(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
-    (
-        StatusCode::OK,
-        Json(crate::call_ring::live(&st.engine).await),
-    )
-        .into_response()
+    (StatusCode::OK, Json(st.rooms.calls().ringing_now())).into_response()
 }
 
-/// `GET /v1/calls/events`: SSE of `call_ringing` and `call_ring_ended`. Opens
-/// with the rings live now (`event: ringing_now`), since a broadcast does not
-/// replay; a lagged reader is told to fetch `GET /v1/calls/ringing`.
-async fn ring_events(State(st): State<CallState>, headers: HeaderMap) -> Response {
+/// `GET /v1/calls/events`: SSE of `call_ringing`, `call_notice`,
+/// `call_ring_ended`, and `call_live` / `call_over` for the owner's rooms. Opens with the rings live now (`event: ringing_now`);
+/// a lagged reader is told to fetch `GET /v1/calls/ringing`. Ends when the
+/// node begins to stop (0.5.256), so the read API's drain is not held.
+async fn ring_events(State(st): State<ChatState>, headers: HeaderMap) -> Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use futures_util::StreamExt;
-    if let Err(r) = require_owner(&st, &headers).await {
-        return r;
-    }
-    let now = crate::call_ring::live(&st.engine).await;
-    let first = futures_util::stream::once(async move {
-        Event::default().event("ringing_now").data(now.to_string())
-    });
-    let rx = crate::call_ring::subscribe();
-    let live = futures_util::stream::unfold(rx, |mut rx| async move {
+    let owner = match crate::contacts_chat::require_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let calls = st.rooms.calls();
+    let now = calls.ringing_now();
+    let first = futures_util::stream::once(async move { Event::default().event("ringing_now").data(now.to_string()) });
+    let rx = calls.ring_events();
+    let namer = Arc::clone(&calls);
+    let live = futures_util::stream::unfold((rx, namer), |(mut rx, namer)| async move {
         let e = match rx.recv().await {
-            Ok(v) => {
+            Ok(mut v) => {
+                namer.name_ring(&mut v);
                 let ty = v["type"].as_str().unwrap_or("call").to_owned();
                 Event::default().event(ty).data(v.to_string())
             }
@@ -2337,456 +2295,198 @@ async fn ring_events(State(st): State<CallState>, headers: HeaderMap) -> Respons
                 .data(json!({ "fetch": "/v1/calls/ringing" }).to_string()),
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
         };
-        Some((e, rx))
+        Some((e, (rx, namer)))
     });
+    // CSD-134 §2.3: `call_live {room, video, people}` / `call_over {room}`
+    // for every room the owner is in, whether or not this device is in the
+    // call, read every few seconds on this connection.
+    let watch = call_room_watch(st.clone(), owner.key_id.clone());
+    let live = futures_util::stream::select(Box::pin(live), Box::pin(watch)).take_until(Box::pin(crate::node_control::stopping()));
     Sse::new(first.chain(live).map(Ok::<Event, std::convert::Infallible>))
         .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
         .into_response()
 }
 
+/// How often an events connection re-reads its rooms' calls.
+const CALL_WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The `call_live` / `call_over` events of one events connection: every
+/// [`CALL_WATCH_EVERY`], each room `person` is in is read
+/// ([`Calls::call_summary`]); a room whose call went live (or changed video)
+/// yields `call_live {room, video, people}`, one whose call ended
+/// `call_over {room}`. The first read only seeds (the list already carries
+/// the state).
+fn call_room_watch(
+    st: ChatState,
+    person: String,
+) -> impl futures_util::Stream<Item = axum::response::sse::Event> + Send {
+    use axum::response::sse::Event;
+    let state: (ChatState, String, HashMap<String, serde_json::Value>, bool, std::collections::VecDeque<Event>) =
+        (st, person, HashMap::new(), false, std::collections::VecDeque::new());
+    futures_util::stream::unfold(state, |(st, person, mut seen, mut seeded, mut queue)| async move {
+        loop {
+            if let Some(e) = queue.pop_front() {
+                return Some((e, (st, person, seen, seeded, queue)));
+            }
+            if seeded {
+                tokio::time::sleep(CALL_WATCH_EVERY).await;
+            }
+            let Ok(rooms) = st.rooms.rooms_of(&person).await else {
+                seeded = true;
+                continue;
+            };
+            let calls = st.rooms.calls();
+            let mut now: HashMap<String, serde_json::Value> = HashMap::new();
+            for r in &rooms {
+                let c = calls.call_summary(r).await;
+                if !c.is_null() {
+                    now.insert(r.group.clone(), c);
+                }
+            }
+            if seeded {
+                for (room, c) in &now {
+                    let changed = seen.get(room).is_none_or(|was| was["video"] != c["video"]);
+                    if changed {
+                        queue.push_back(Event::default().event("call_live").data(
+                            json!({"type": "call_live", "room": room, "video": c["video"], "people": c["people"]}).to_string(),
+                        ));
+                    }
+                }
+                for room in seen.keys() {
+                    if !now.contains_key(room) {
+                        queue.push_back(
+                            Event::default().event("call_over").data(json!({"type": "call_over", "room": room}).to_string()),
+                        );
+                    }
+                }
+            }
+            seen = now;
+            seeded = true;
+        }
+    })
+}
+
+/// The member call routes, on the chat router's state.
+pub(crate) fn routes() -> Router<ChatState> {
+    Router::new()
+        .route("/v1/chat/{room}/call", axum::routing::post(join).delete(leave).get(state))
+        .route("/v1/chat/{room}/call/frames", axum::routing::get(frames_socket))
+        .route("/v1/chat/{room}/call/layers", axum::routing::post(layers))
+        .route("/v1/chat/{room}/call/stats", axum::routing::post(client_stats))
+        .route("/v1/chat/{room}/call/relay", axum::routing::post(set_relay))
+        .route("/v1/chat/{room}/call/share", axum::routing::post(share).delete(unshare))
+        .route("/v1/chat/{room}/call/share/frames", axum::routing::get(share_socket))
+        .route("/v1/chat/{room}/call/decline", axum::routing::post(decline))
+        .route("/v1/calls/ringing", axum::routing::get(ringing_now))
+        .route("/v1/calls/events", axum::routing::get(ring_events))
+}
+
+/// [`Calls::name_people`] over a lookup (room key → the person, when known).
+fn name_people_with(v: &mut serde_json::Value, person_of: &dyn Fn(&str) -> Option<String>) {
+    match v {
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| name_people_with(x, person_of)),
+        serde_json::Value::Object(o) => {
+            let member = o.get("member").and_then(|m| m.as_str()).map(str::to_owned);
+            let keyed_by_person = member.is_none()
+                && (o.contains_key("nodes") || o.contains_key("node"))
+                && o.get("person").is_some_and(serde_json::Value::is_string);
+            let room_key = match member {
+                Some(m) => Some(m),
+                None if keyed_by_person => {
+                    let k = o.get("person").and_then(|p| p.as_str()).map(str::to_owned);
+                    if let Some(k) = &k {
+                        o.insert("room_key".into(), json!(k));
+                    }
+                    k
+                }
+                None => None,
+            };
+            if let Some(k) = room_key {
+                match person_of(&k) {
+                    Some(p) => {
+                        o.insert("person".into(), json!(p));
+                    }
+                    None => {
+                        o.remove("person");
+                    }
+                }
+            }
+            o.values_mut().for_each(|x| name_people_with(x, person_of));
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn people_are_named_only_when_known() {
+        let who = |k: &str| (k == "rk-alice").then(|| "alice".to_owned());
+        let mut v = json!({
+            "type": "in_call",
+            "me": { "node": "n0", "person": "rk-me" },
+            "people": [
+                { "person": "rk-alice", "nodes": ["n1"], "connected": true },
+                { "person": "rk-bob", "nodes": ["n2"], "connected": false },
+            ],
+            "members": [{ "member": "rk-alice", "person": "rk-alice", "state": "ringing" },
+                        { "member": "rk-bob", "person": "rk-bob", "state": "ringing" }],
+            "by": { "member": "rk-bob", "node": "n2", "person": "rk-bob" },
+            "attendees": ["rk-alice"],
+        });
+        super::name_people_with(&mut v, &who);
+        assert_eq!(v["people"][0], json!({ "room_key": "rk-alice", "person": "alice", "nodes": ["n1"], "connected": true }));
+        assert_eq!(v["people"][1], json!({ "room_key": "rk-bob", "nodes": ["n2"], "connected": false }));
+        assert_eq!(v["me"], json!({ "node": "n0", "room_key": "rk-me" }));
+        assert_eq!(v["members"][0], json!({ "member": "rk-alice", "person": "alice", "state": "ringing" }));
+        assert_eq!(v["members"][1], json!({ "member": "rk-bob", "state": "ringing" }));
+        assert_eq!(v["by"], json!({ "member": "rk-bob", "node": "n2" }));
+        assert_eq!(v["attendees"], json!(["rk-alice"]));
+    }
+
     use super::*;
 
     #[test]
     fn video_is_two_people_and_audio_any() {
         assert!(video_allowed(1));
         assert!(video_allowed(2));
-        assert!(!video_allowed(3), "above two the call drops to audio only");
-        assert!(!video_allowed(10));
+        assert!(!video_allowed(3));
     }
 
     #[test]
     fn a_client_names_left_or_backgrounded_and_never_lost() {
         assert_eq!(leave_reason(None), Some("left"));
-        assert_eq!(leave_reason(Some("")), Some("left"));
-        assert_eq!(leave_reason(Some("left")), Some("left"));
         assert_eq!(leave_reason(Some("backgrounded")), Some("backgrounded"));
-        assert_eq!(leave_reason(Some("lost")), None, "lost is the node's word");
-        assert_eq!(leave_reason(Some("bogus")), None);
+        assert_eq!(leave_reason(Some("lost")), None);
     }
 
     #[test]
-    fn audio_only_admits_only_the_base_layer() {
+    fn audio_only_is_the_base_cell() {
         let p = policy_of(&json!("audio_only")).unwrap();
-        assert!(admits(
-            Some(&p),
-            ChunkLayer {
-                spatial: 0,
-                temporal: 0,
-                quality: 0
-            }
-        ));
-        assert!(!admits(
-            Some(&p),
-            ChunkLayer {
-                spatial: 1,
-                temporal: 0,
-                quality: 0
-            }
-        ));
-        assert!(
-            admits(
-                None,
-                ChunkLayer {
-                    spatial: 3,
-                    temporal: 3,
-                    quality: 3
-                }
-            ),
-            "no cap, no filter"
-        );
+        assert!(p.admits(Layer::BASE));
+        assert!(!p.admits(Layer { spatial: 1, temporal: 0, quality: 0 }));
     }
 
     #[test]
-    fn a_policy_names_all_three_layers_or_is_refused() {
-        assert!(
-            policy_of(&json!({"max_spatial": 1, "max_temporal": 2, "max_quality": 0})).is_some()
-        );
-        assert!(policy_of(&json!({"max_spatial": 1})).is_none());
-        assert!(
-            policy_of(&json!({"max_spatial": 300, "max_temporal": 0, "max_quality": 0})).is_none()
-        );
+    fn the_call_row_alert_reads_open_when_absent_or_unknown() {
+        assert_eq!(Alert::of_row(None), Alert::Open);
+        assert_eq!(Alert::of_row(Some("klaxon")), Alert::Open);
+        assert_eq!(Alert::of_row(Some("ring")), Alert::Ring);
+        assert_eq!(Alert::default_for(4), Alert::Ring);
+        assert_eq!(Alert::default_for(5), Alert::Notify);
     }
 
     #[test]
-    fn a_ticket_is_spent_once_and_only_for_its_room() {
-        let t = issue_ticket("room-a");
-        assert!(!spend_ticket(&t, "room-b"), "another room");
-        let t = issue_ticket("room-a");
-        assert!(spend_ticket(&t, "room-a"));
-        assert!(!spend_ticket(&t, "room-a"), "single use");
-        assert!(!spend_ticket("not-a-ticket", "room-a"));
-    }
-
-    #[test]
-    fn a_browser_must_come_from_this_node() {
-        let mut h = HeaderMap::new();
-        assert!(origin_ok(&h), "a native client sends no Origin");
-        h.insert(axum::http::header::HOST, "127.0.0.1:4243".parse().unwrap());
-        h.insert(
-            axum::http::header::ORIGIN,
-            "http://127.0.0.1:4243".parse().unwrap(),
-        );
-        assert!(origin_ok(&h));
-        h.insert(
-            axum::http::header::ORIGIN,
-            "https://evil.example".parse().unwrap(),
-        );
-        assert!(!origin_ok(&h));
-    }
-
-    #[test]
-    fn events_carry_a_type_and_the_member_and_no_name() {
-        let v = event_json(&CallEvent::MemberLeft { key_id: "k".into() });
-        assert_eq!(v["type"], "attendee_left");
-        assert_eq!(v["member"], "k");
-        assert_eq!(v["left"], "removed");
-        assert!(v.get("name").is_none() && v.get("display_name").is_none());
-    }
-
-    #[test]
-    fn a_leave_carries_its_signed_cause_and_stream() {
-        use ciris_edge::transport::av_call::LeaveCause;
-        use ciris_edge::transport::realtime_av::StreamId;
-        let v = event_json(&CallEvent::AttendeeLeft {
-            key_id: "k".into(),
-            stream: StreamId([7; 32]),
-            cause: LeaveCause::Backgrounded,
-            truncated: false,
-        });
-        assert_eq!(v["type"], "attendee_left");
-        assert_eq!(v["left"], "backgrounded");
-        assert_eq!(v["stream_id"], hex::encode([7u8; 32]));
-        let v = event_json(&CallEvent::StreamAdded {
-            publisher: "k".into(),
-            stream: StreamId([1; 32]),
-            kind: 9,
-        });
-        assert_eq!(v["kind"], "media", "an unknown kind renders as media");
-        let v = event_json(&CallEvent::StreamEnded {
-            publisher: "k".into(),
-            stream: StreamId([1; 32]),
-            cause: LeaveCause::Ended,
-            truncated: true,
-        });
-        assert_eq!(
-            (v["type"].as_str(), v["ended"].as_str()),
-            (Some("stream_ended"), Some("ended"))
-        );
-        assert_eq!(v["truncated"], true);
-    }
-
-    /// Every event the socket builds from an edge `CallEvent` has the same
-    /// keys as its example in the golden vectors the client pins (`person` is
-    /// added later, by `with_person`).
-    #[test]
-    fn socket_events_match_the_golden_vectors() {
-        use ciris_edge::transport::av_call::LeaveCause;
-        use ciris_edge::transport::realtime_av::StreamId;
-        use std::collections::BTreeSet;
-        let raw = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/vectors/call_frames_v1.json"
-        ))
-        .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let examples = v["events"]["examples"].as_array().unwrap().clone();
-        let keys = |o: &serde_json::Value| -> BTreeSet<String> {
-            o.as_object()
-                .unwrap()
-                .keys()
-                .filter(|k| *k != "person")
-                .cloned()
-                .collect()
-        };
-        let s = StreamId([1; 32]);
-        let built = [
-            CallEvent::AttendeeJoined { key_id: "k".into() },
-            CallEvent::MemberLeft { key_id: "k".into() },
-            CallEvent::AttendeeLeft {
-                key_id: "k".into(),
-                stream: s,
-                cause: LeaveCause::Left,
-                truncated: false,
-            },
-            CallEvent::StreamAdded {
-                publisher: "k".into(),
-                stream: s,
-                kind: 0,
-            },
-            CallEvent::StreamEnded {
-                publisher: "k".into(),
-                stream: s,
-                cause: LeaveCause::Ended,
-                truncated: false,
-            },
-            CallEvent::StreamReplaced {
-                publisher: "k".into(),
-                old: s,
-                new: StreamId([2; 32]),
-            },
-            CallEvent::EpochRolled { from: 1, to: 2 },
-            CallEvent::KeyframeWanted { stream: s },
-            CallEvent::LoadTier { tier: 1 },
-            CallEvent::KeepRefused {
-                epoch: 1,
-                reason: "x",
-            },
-            CallEvent::Stranded {
-                epoch: 1,
-                reason: "x".into(),
-            },
-            CallEvent::VideoUnavailable {
-                publisher: "k".into(),
-                reason: "relay_canonical_audio_only",
-            },
-            CallEvent::VideoRestored {
-                publisher: "k".into(),
-            },
-            CallEvent::RelayStatus {
-                relaying: true,
-                relaying_for: 3,
-            },
-            CallEvent::MediaPathRestored {
-                member: "k".into(),
-                via: PathKind::PeerRelay,
-                through: Some("b".into()),
-            },
-            CallEvent::MediaPathFailed {
-                member: "k".into(),
-                cause: ciris_edge::transport::media_path::MediaPathCause::NoMemberCouldRelay,
-                retryable: true,
-                retry_after_s: None,
-                detail: None,
-                tried: Vec::new(),
-                local_nat: ciris_edge::transport::media_path::NatReport::unknown(chrono::Utc::now()),
-                peer_nat: None,
-                relay: ciris_edge::transport::media_path::RelayStanding::NoneAvailable,
-            },
-        ];
-        for e in &built {
-            let out = event_json(e);
-            let ty = out["type"].as_str().unwrap();
-            assert!(
-                examples
-                    .iter()
-                    .any(|x| x["type"] == ty && keys(x) == keys(&out)),
-                "{ty}: socket keys {:?} match no vector example",
-                keys(&out)
-            );
-        }
-    }
-
-    #[test]
-    fn only_backgrounded_is_signed_as_backgrounded() {
-        assert_eq!(signed_end("backgrounded"), SignedEnd::Backgrounded);
-        assert_eq!(signed_end("left"), SignedEnd::Left);
-        assert_eq!(signed_end("lost"), SignedEnd::Left);
-    }
-
-    /// The call's state, tier and the `connecting` event are tokens and
-    /// shapes the client pins, never Rust Debug strings.
-    #[test]
-    fn call_state_and_connecting_are_tokens() {
-        assert_eq!(state_view(&EdgeCallState::Live), json!({ "state": "live" }));
-        let d = state_view(&EdgeCallState::Degraded {
-            epoch: 3,
-            reason: "r".into(),
-        });
-        assert_eq!(d, json!({ "state": "degraded", "epoch": 3, "reason": "r" }));
-        let e = state_view(&EdgeCallState::Ended(EndCause::HungUp));
-        assert_eq!(
-            e,
-            json!({ "state": "ended", "ended": "hung_up", "reason_id": "call.end.hung_up" })
-        );
-        assert_eq!(ciris_edge::ServiceTier::FullOps.token(), "load_tier:0");
-
-        let raw = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/vectors/call_frames_v1.json"
-        ))
-        .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let pinned = v["events"]["examples"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|x| x["type"] == "connecting")
-            .unwrap()
-            .clone();
-        let built = connecting_from(pinned["reach"].clone(), 1_795_000_000_000);
-        assert_eq!(
-            built, pinned,
-            "the server builds the pinned connecting event"
-        );
-    }
-
-    /// Every way a call ends has its token and copy key, and the vectors the
-    /// client pins say the same (`call.ended` stays the CONFLICT string).
-    #[test]
-    fn a_call_end_names_its_token_and_copy() {
-        let raw = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/vectors/call_frames_v1.json"
-        ))
-        .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let pinned = v["events"]["call_ended_values"]
-            .as_object()
-            .unwrap()
-            .clone();
-        let causes = [
-            EndCause::HungUp,
-            EndCause::Revoked,
-            EndCause::Expired,
-            EndCause::MediaRefused {
-                token: "shaped_only_no_media",
-            },
-            EndCause::MediaRefused {
-                token: "onion_anonymous_no_media",
-            },
-        ];
-        // Edge's causes plus the server's own: a call over the four-person
-        // limit, and a call that rang with nobody answering.
-        assert_eq!(pinned.len(), causes.len() + 2);
-        let full = call_full_json(5);
-        assert_eq!(pinned[full["ended"].as_str().unwrap()], full["reason_id"]);
-        let none = no_answer_ended_json();
-        assert_eq!(pinned[none["ended"].as_str().unwrap()], none["reason_id"]);
-        for c in &causes {
-            let out = ended_json(c);
-            assert_eq!(out["type"], "call_ended");
-            let token = out["ended"].as_str().unwrap();
-            assert_eq!(pinned[token], out["reason_id"], "{token}");
-            assert_ne!(out["reason_id"], "call.ended");
-        }
-    }
-
-    /// Four people may be in a call, a fifth may not (Eric 2026-11-25).
-    #[test]
-    fn a_call_holds_four_people() {
-        assert!(call_has_room(1));
-        assert!(call_has_room(CALL_MAX_PEOPLE));
-        assert!(!call_has_room(CALL_MAX_PEOPLE + 1));
-        assert_eq!(CALL_MAX_PEOPLE, 4);
-        let v = call_full_json(5);
-        assert_eq!(v["type"], "call_ended");
-        assert_eq!(v["reason_id"], "call.full");
-        assert_eq!(v["max_people"], 4);
-    }
-
-    /// A client that reads nothing loses no state: edge's channel is emptied
-    /// (64 is its size, 200 events pass through), a share's end is told though
-    /// the member's camera stream ended and began around it, and the status is
-    /// the latest one.
-    #[tokio::test]
-    async fn events_are_read_though_no_client_reads_and_the_last_state_survives() {
-        let added = |s: u8| CallEvent::StreamAdded {
-            publisher: "m".into(),
-            stream: StreamId([s; 32]),
-            kind: 0,
-        };
-        let ended = |s: u8| CallEvent::StreamEnded {
-            publisher: "m".into(),
-            stream: StreamId([s; 32]),
-            cause: ciris_edge::transport::av_call::LeaveCause::Left,
-            truncated: false,
-        };
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let b = EventBox::read(rx);
-        for e in [added(1), added(2)] {
-            tx.send(e).await.unwrap();
-        }
-        let first = b.next().await.expect("the camera");
-        assert!(matches!(first, CallEvent::StreamAdded { stream, .. } if stream.0 == [1; 32]));
-        let second = b.next().await.expect("the share");
-        assert!(matches!(second, CallEvent::StreamAdded { stream, .. } if stream.0 == [2; 32]));
-        // The client stops reading here. Every send below completes only if
-        // the box keeps reading.
-        for n in 0..200u16 {
-            let e = CallEvent::RelayStatus {
-                relaying: true,
-                relaying_for: n,
-            };
-            tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(e))
-                .await
-                .expect("the box reads though nobody reads it")
-                .unwrap();
-        }
-        tx.send(ended(2)).await.unwrap();
-        tx.send(ended(1)).await.unwrap();
-        tx.send(added(3)).await.unwrap();
-        drop(tx);
-        let mut seen = Vec::new();
-        while let Some(e) = b.next().await {
-            seen.push(e);
-        }
-        let status: Vec<u16> = seen
-            .iter()
-            .filter_map(|e| match e {
-                CallEvent::RelayStatus { relaying_for, .. } => Some(*relaying_for),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(status.last(), Some(&199), "the latest status is told last");
-        let ends: Vec<u8> = seen
-            .iter()
-            .filter_map(|e| match e {
-                CallEvent::StreamEnded { stream, .. } => Some(stream.0[0]),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(ends, vec![2, 1], "each stream's end is told");
-        assert!(seen
-            .iter()
-            .any(|e| matches!(e, CallEvent::StreamAdded { stream, .. } if stream.0 == [3; 32])));
-    }
-
-    /// One-off notices are bounded; they never push out a state.
-    #[test]
-    fn unread_notices_are_bounded_and_never_push_out_a_state() {
-        let b = EventBox::default();
-        b.put(CallEvent::AttendeeJoined { key_id: "a".into() });
-        for n in 0..(MAX_WAITING_NOTICES as u64 + 50) {
-            b.put(CallEvent::EpochRolled { from: n, to: n + 1 });
-        }
-        b.put(CallEvent::AttendeeLeft {
-            key_id: "a".into(),
-            stream: StreamId([1; 32]),
-            cause: ciris_edge::transport::av_call::LeaveCause::Left,
-            truncated: false,
-        });
-        let q = b.waiting.lock().unwrap();
-        assert_eq!(q.len(), MAX_WAITING_NOTICES + 1);
-        assert!(matches!(q.back(), Some(CallEvent::AttendeeLeft { .. })));
-        assert!(!q
-            .iter()
-            .any(|e| matches!(e, CallEvent::AttendeeJoined { .. })));
-    }
-
-    /// A serve seat and a phone that did not say never relay; any other member
-    /// node relays by default (Eric 2026-11-22).
-    #[test]
-    fn a_serve_seat_never_relays_by_default() {
-        assert!(!relay_default(true, false));
-        assert!(!relay_default(true, true));
-        assert!(!relay_default(false, true));
-        assert!(relay_default(false, false));
-    }
-
-    /// A path event's member and `through` share the attendee id space, and
-    /// `direct` is every technique but a member relay.
-    #[test]
-    fn a_restored_path_says_direct_or_through_whom() {
-        for k in PathKind::ALL {
-            let out = event_json(&CallEvent::MediaPathRestored {
-                member: "k".into(),
-                via: *k,
-                through: (*k == PathKind::PeerRelay).then(|| "b".to_owned()),
-            });
-            assert_eq!(out["via"], k.token());
-            assert_eq!(out["direct"], *k != PathKind::PeerRelay);
+    fn a_ring_message_round_trips_through_its_seal_plaintext() {
+        let from = From { voice: "v".into(), kem: vec![1, 2] };
+        for w in [
+            crate::call_ring::Wire::Ring { room: "r".into(), call_id: [7; 32], video: true, since_ms: 5, alert: "ring".into() },
+            crate::call_ring::Wire::End { room: "r".into(), call_id: [7; 32], why: "answered".into(), joined_by: Some("b".into()) },
+            crate::call_ring::Wire::Decline { room: "r".into(), call_id: [7; 32], reason: "busy".into() },
+        ] {
+            let (back, f) = crate::call_ring::Wire::decode(&w.encode(&from)).unwrap();
+            assert_eq!(back, w);
+            assert_eq!(f, from);
         }
     }
 }

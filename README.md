@@ -27,6 +27,35 @@ The fabric IS the config, the same way the agent IS its graph.
 > manifest lives in [`FSD/NAMESPACE_SUPERSETS.md`](FSD/NAMESPACE_SUPERSETS.md)
 > (versioned; regenerated against pinned constitution + registry revs). Start there.
 
+## Where the server sits in the stack
+
+CEWP is built bottom up, each layer using only the ones below it:
+
+1. **[CIRISConstitution](https://github.com/CIRISAI/CIRISConstitution)** and
+   **[CIRISVerify](https://github.com/CIRISAI/CIRISVerify)**: the rules (the
+   CEG spec and its formal models) and the cryptography that checks evidence
+   (Ed25519 + ML-DSA-65, X-Wing).
+2. **[CIRISKernel](https://github.com/CIRISAI/CIRISKernel)** and
+   **[CIRISPersist](https://github.com/CIRISAI/CIRISPersist)**: the kernel
+   decides what a set of signed rows means (who owns what, who may read it);
+   persist stores the rows and admits only what the kernel allows.
+3. **[Leviculum](https://github.com/CIRISAI/leviculum)** and **[CIRISEdge](https://github.com/CIRISAI/CIRISEdge)**:
+   leviculum is the Reticulum transport; edge carries rows, rooms, files and
+   calls between nodes over it, to the people consent lets learn of them.
+4. **[CIRISAgent](https://github.com/CIRISAI/CIRISAgent)** and
+   **CIRISServer** (this repo): the server composes the layers below into one
+   node (binary or Python wheel); the agent is a brain folded into that node.
+   The lens and its capacity scorer live in the server now
+   ([`crates/ciris-lens-core`](crates/ciris-lens-core)); there is no separate
+   CIRISLens deployment.
+5. **[CIRISClient](https://github.com/CIRISAI/CIRISClient)**: the app people
+   use, on desktop, Android and iOS, talking to their own node.
+
+**This release (0.6.1)** pins persist **v62.1.0**, edge **v47.0.2** and verify
+**v23.15.0** (Kernel 0.6.22 comes through persist), and pairs with ciris-client
+0.6. 0.6 is a fresh genesis and a wire break from 0.5: a 0.5 node and a 0.6 node
+do not talk.
+
 ## What ciris-server does
 
 ```
@@ -321,6 +350,18 @@ registry, one shared engine, one edge runtime.
 
 ## Status
 
+**v0.6.1 (2026-12-06): persist 62 / edge 47, a fresh genesis.** The production
+canonical runs 0.6 under the genesis signed on 2026-11-21. What 0.6.0 does:
+two people link by a contact code alone; pair and group chat with no
+introduction; calls of up to four with audio, video and screen share for two;
+add a device by code; a serve seat claimed with its operator's key read in place
+(`ciris-server claim --owner-key-dir`). Known limits are tracked as issues
+(#933–#946): files over 16 KiB cross devices only in public rooms, a newly added
+device starts with the owner only, and about a quarter of detailed-level traces
+are refused at share until persist's scrub fix.
+
+### History: the 0.5 line
+
 **v0.5.x — the CEG-native node, rooted, and carrying live traffic.**
 Config-as-CEG shipped (zero env vars, owner-authored, hot-reconciled). The
 federation trace arc is proven end to end across the substrate triple — seal →
@@ -351,7 +392,7 @@ itself, while a quorum roots to `humanity-accord`. The charter is 2-of-2 over a
 — a replicated row proves its own m-of-n rather than deferring to the bundle it
 arrived in. Two humans to halt, two to legitimize.
 
-Substrate pins: **persist v61.4.4 / edge v45.3.1 / verify v22.2.4** — hybrid PQ
+0.5.255's substrate pins: **persist v61.4.4 / edge v45.3.1 / verify v22.2.4** — hybrid PQ
 throughout, Registry-of-Record admission, drift-witnessed policy hashes. Edge
 v15.7.x adds the realtime A/V spine (MLS X-Wing epoch keys, signed Welcome,
 fragment ARQ); the server exercises publisher → relay → subscriber
@@ -363,8 +404,9 @@ proven consumable rather than only internally green.
 deployment is retired — a central dashboard the whole federation reads is
 itself the singleton this architecture forbids.
 
-Roadmap (the CIRISAgent train): **0.5** config-as-CEG (here) → **0.6**
-+registry authority → **1.0** +node consensus, the complete fabric node.
+Roadmap (the CIRISAgent train): **0.5** config-as-CEG → **0.6** persist 62 /
+edge 47, fresh genesis, agent 3.0 folds into the node (here) → **1.0** +node
+consensus, the complete fabric node.
 
 ## Sister repos
 
@@ -384,6 +426,12 @@ Roadmap (the CIRISAgent train): **0.5** config-as-CEG (here) → **0.6**
   whether evidence about a machine, build or key is worth believing.*
 - [`CIRISAgent`](https://github.com/CIRISAI/CIRISAgent) — the brain; embeds this
   node via the one wheel and emits the signed traces it federates.
+- [`CIRISKernel`](https://github.com/CIRISAI/CIRISKernel) — the rules engine
+  persist asks what a set of rows means (ownership, audiences, seats); reached
+  through persist.
+- [`leviculum`](https://github.com/CIRISAI/leviculum) — the Reticulum transport edge runs on.
+- [`CIRISClient`](https://github.com/CIRISAI/CIRISClient) — the app; installs
+  this node as its dependency (`ciris-client` 0.6 pairs with this server 0.6).
 
 ## License
 

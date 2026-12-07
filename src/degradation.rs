@@ -1320,198 +1320,10 @@ pub struct RoundWindow {
     pub total: u64,
 }
 
-/// **Cumulative counters are not a health reading.** This is the bridge.
-///
-/// Every counter on [`EdgeMetricsBundle`] is monotonic for the process
-/// lifetime. Health is a question about NOW. Feeding a lifetime total to
-/// [`report_network_rounds`] would mean a node that timed out badly during a
-/// two-minute network partition on Tuesday still reads `degraded` on Friday —
-/// and, worse, a node that is timing out RIGHT NOW but has a long healthy
-/// history reads fine, because the fresh failures are diluted by a denominator
-/// that only ever grows. Both errors are silent.
-///
-/// So the window lives here, in ONE place, rather than in each caller. The
-/// previous snapshot is process-global for the same reason the registry is:
-/// there is one edge runtime per process, and two callers differencing against
-/// two different baselines would produce two different verdicts about the same
-/// node.
-static LAST_EDGE_COUNTERS: std::sync::Mutex<Option<EdgeCounters>> = std::sync::Mutex::new(None);
 
-#[derive(Clone, Copy, Default)]
-struct EdgeCounters {
-    completed: u64,
-    timed_out: u64,
-    refused: u64,
-    error: u64,
-    rounds_total: u64,
-    backpressure_drops: u64,
-}
 
-/// The window between two reads of one counter.
-///
-/// A counter that went BACKWARDS means the edge runtime restarted and zeroed
-/// its metrics. The honest window is then "everything since the restart" —
-/// i.e. `now` itself, measured from zero.
-///
-/// **The first cut wrote `now.saturating_sub(then)` and a doc claiming exactly
-/// the behaviour above** (codex review, PR #483). Saturating returns 0 for any
-/// counter that moved backwards, so a runtime that restarted and then failed
-/// before the next sample had those failures silently discarded — permanently,
-/// because the post-restart snapshot becomes the new baseline. The comment
-/// described the right rule and the code did the opposite, which is worse than
-/// either alone: it reads as considered.
-///
-/// The saturation still matters for the ordinary case, where it prevents an
-/// underflow panic on a 32-bit debug build.
-const fn window(now: u64, then: u64) -> u64 {
-    if now < then {
-        // Reset detected: everything the counter holds was accumulated after
-        // the restart, so all of it belongs to this window.
-        now
-    } else {
-        now - then
-    }
-}
 
-/// Read edge's own round + back-pressure counters and raise what they say.
-///
-/// **Nothing here is re-derived.** Edge books `RoundOutcome` at the scheduler
-/// and `replication_inbound_backpressure_drops` at the coordinator drain; this
-/// differences those two counters and hands them to the raise points. Counting
-/// rounds from this side would be a second implementation of a number edge
-/// already owns — the [`crate::operator_surface`] rule, and the shape
-/// CIRISPersist#541 cost a week.
-///
-/// Call it on a cadence from wherever the bundle is already in hand. The FIRST
-/// call establishes the baseline and raises nothing: with no previous snapshot
-/// the only available window is "since process start", which is the lifetime
-/// total this function exists to avoid.
-pub fn report_edge_metrics(bundle: &ciris_edge::observability::EdgeMetricsBundle) {
-    report_edge_metrics_with_topology(bundle, None);
-}
 
-/// **An EMPTY TOPOLOGY is positive evidence; an idle one is not** (codex
-/// review, PR #483).
-///
-/// `report_network_rounds` keeps its verdict over an empty window, because "no
-/// rounds ran" says nothing about whether the failing ones recovered. That is
-/// right while there are peers to converge with — and it becomes a TRAP the
-/// moment there are none.
-///
-/// The recovery an operator actually performs is to remove or revoke the
-/// failing relationship. Every window after that has `total == 0` forever, so
-/// the alarm they just fixed stands permanently, and nothing they can do will
-/// clear it. A health surface with no path back to healthy is one people learn
-/// to ignore, which is the failure this module exists to prevent, reached from
-/// the direction of being too careful.
-///
-/// So the caller supplies what only it knows: how many peers this node is
-/// currently expected to converge with. ZERO is a real measurement — there is
-/// no one to fail with — and it clears. Any other count leaves the no-evidence
-/// rule intact. `None` means the caller could not say, which is neither.
-pub fn report_edge_metrics_with_topology(
-    bundle: &ciris_edge::observability::EdgeMetricsBundle,
-    consent_peers: Option<usize>,
-) {
-    use ciris_edge::observability::RoundOutcome;
-
-    let at = |o: RoundOutcome| -> u64 {
-        bundle
-            .replication_round_outcomes_total
-            .get(&o)
-            .copied()
-            .unwrap_or(0)
-    };
-    let now = EdgeCounters {
-        completed: at(RoundOutcome::Completed),
-        timed_out: at(RoundOutcome::TimedOut),
-        refused: at(RoundOutcome::Refused),
-        error: at(RoundOutcome::Error),
-        // `sum()` would panic on overflow in a debug build. These are
-        // free-running counters read on a health path that must not be able to
-        // take a node down — on a 32-bit target (arm32, some Home Assistant
-        // installs) an integer panic here would be an outage caused by the
-        // instrument. Saturating is also the honest arithmetic: a total that
-        // has run to u64::MAX is "more than any window cares about", not a
-        // wrapped small number.
-        rounds_total: bundle
-            .replication_round_outcomes_total
-            .values()
-            .fold(0u64, |a, b| a.saturating_add(*b)),
-        backpressure_drops: bundle.replication_inbound_backpressure_drops,
-    };
-
-    // Poison-recovering, like every other lock in this module: a panic in one
-    // reporter must not blind the node for the rest of its life.
-    let mut slot = LAST_EDGE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
-    let previous = slot.replace(now);
-    drop(slot);
-
-    let Some(previous) = previous else {
-        // Baseline established. Raising nothing here is deliberate and is NOT
-        // "all clear" — the very next call has a real window.
-        return;
-    };
-
-    // **ONE RESET DECISION FOR THE WHOLE BUNDLE** (codex review, PR #483).
-    //
-    // Differencing each counter independently MIXES EPOCHS when a restart lands
-    // between samples. Worked example, and it is not a corner: previously
-    // `{completed: 1, timed_out: 9, total: 10}`; edge restarts; two rounds run
-    // and both COMPLETE, giving `{completed: 2, total: 2}`. Per-counter,
-    // `completed` did not go backwards (2 >= 1) so its window is 1, while
-    // `total` did (2 < 10) so its window is 2 — and the verdict reads 50%
-    // failure over a window in which everything succeeded.
-    //
-    // The counters move together or not at all, so the RESET is a property of
-    // the BUNDLE, not of any one field. Detected once on the aggregates that
-    // cannot decrease without a restart, and the whole window is then measured
-    // from zero.
-    // ANY counter going backwards is a reset — not just the aggregates.
-    //
-    // The first cut of this fix checked `rounds_total` and
-    // `backpressure_drops` only, which is the SAME defect it was fixing, one
-    // level in: a short-lived pre-restart total can be EXCEEDED by the
-    // post-restart one inside a single 30s window. Previously
-    // `{completed: 1, timed_out: 1, total: 2}`; restart; five rounds all
-    // complete, giving `{completed: 5, total: 5}`. `total` did not go backwards
-    // (5 > 2), so no reset was detected — while `timed_out` went 1 -> 0, which
-    // it cannot do without one.
-    //
-    // Every counter here is monotonic within an epoch, so a decrease ANYWHERE
-    // is proof of a new epoch, and that is the whole test.
-    let reset = now.rounds_total < previous.rounds_total
-        || now.backpressure_drops < previous.backpressure_drops
-        || now.completed < previous.completed
-        || now.timed_out < previous.timed_out
-        || now.refused < previous.refused
-        || now.error < previous.error;
-    let baseline = if reset {
-        // Everything the counters hold accumulated after the restart, so all of
-        // it belongs to this window.
-        EdgeCounters::default()
-    } else {
-        previous
-    };
-
-    if consent_peers == Some(0) {
-        // No peers: this node is not failing to converge with anyone, because
-        // there is no one. The distinction from an idle window is the whole
-        // point — an idle window has peers and simply did not run.
-        clear("network.rounds_timing_out");
-        report_backpressure_drops(window(now.backpressure_drops, baseline.backpressure_drops));
-        return;
-    }
-
-    report_network_rounds(RoundWindow {
-        completed: window(now.completed, baseline.completed),
-        timed_out: window(now.timed_out, baseline.timed_out),
-        refused: window(now.refused, baseline.refused),
-        error: window(now.error, baseline.error),
-        total: window(now.rounds_total, baseline.rounds_total),
-    });
-    report_backpressure_drops(window(now.backpressure_drops, baseline.backpressure_drops));
-}
 
 /// **Back-pressure that DROPS is not back-pressure that holds** (CIRISEdge#373).
 ///
@@ -1593,60 +1405,6 @@ mod tests {
         );
     }
 
-    /// **The first call must not alarm, and the second must.**
-    ///
-    /// The failure this pins is the one that makes cumulative counters
-    /// dangerous in a health surface: if the baseline were treated as zero, a
-    /// process whose edge had ever timed out would raise on its very first
-    /// health read and stay raised, because the lifetime total is not a window.
-    #[test]
-    fn the_first_edge_report_establishes_a_baseline_and_raises_nothing() {
-        use ciris_edge::observability::RoundOutcome;
-        let _g = exclusive();
-        *LAST_EDGE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-
-        let mut bundle = ciris_edge::observability::EdgeMetrics::new().snapshot();
-        // A long, ugly history: 90 of 100 rounds timed out before we ever looked.
-        bundle
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::TimedOut, 90);
-        bundle
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::Completed, 10);
-        bundle.replication_inbound_backpressure_drops = 4_000;
-
-        report_edge_metrics(&bundle);
-        assert!(
-            snapshot().is_empty(),
-            "the first read has no window — it must establish a baseline silently, \
-             not convict the process of its whole history: {:?}",
-            snapshot()
-        );
-
-        // Second read, same counters: nothing happened SINCE, so nothing is wrong.
-        report_edge_metrics(&bundle);
-        assert!(
-            snapshot().is_empty(),
-            "an unchanged counter is an idle window, not a failing one: {:?}",
-            snapshot()
-        );
-
-        // Now the window carries real failures.
-        bundle
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::TimedOut, 96);
-        bundle
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::Completed, 14);
-        report_edge_metrics(&bundle);
-        let raised = snapshot();
-        let codes: Vec<&str> = raised.iter().map(|w| w.code.as_str()).collect();
-        assert!(
-            codes.contains(&"network.rounds_timing_out"),
-            "6 of 10 rounds in the window timed out and nothing was raised: {codes:?}"
-        );
-        assert!(degraded_mode(), "a 60% timeout window is not an advisory");
-    }
 
     /// **A dropped inbound frame has no advisory band.**
     ///
@@ -1672,30 +1430,6 @@ mod tests {
         );
     }
 
-    /// A counter that went backwards means edge restarted and zeroed its
-    /// metrics. The window must not underflow into a colossal false alarm.
-    #[test]
-    fn a_counter_reset_does_not_underflow_into_a_false_alarm() {
-        use ciris_edge::observability::RoundOutcome;
-        let _g = exclusive();
-        *LAST_EDGE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-
-        let mut bundle = ciris_edge::observability::EdgeMetrics::new().snapshot();
-        bundle
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::Completed, 5_000);
-        bundle.replication_inbound_backpressure_drops = 77;
-        report_edge_metrics(&bundle);
-
-        // Edge restarted: every counter is back to zero.
-        let fresh = ciris_edge::observability::EdgeMetrics::new().snapshot();
-        report_edge_metrics(&fresh);
-        assert!(
-            snapshot().is_empty(),
-            "a metrics reset must read as an empty window, never as u64 wraparound: {:?}",
-            snapshot()
-        );
-    }
 
     /// **An empty window must not clear a standing timeout alarm**
     /// (codex review, PR #483).
@@ -1844,45 +1578,6 @@ mod tests {
         );
     }
 
-    /// **A restart rebases the WHOLE bundle, not each counter separately**
-    /// (codex review, PR #483).
-    ///
-    /// The worked case, and it is not a corner: previously
-    /// `{completed: 1, timed_out: 9, total: 10}`; edge restarts; two rounds run
-    /// and BOTH COMPLETE, giving `{completed: 2, total: 2}`. Differenced
-    /// per-counter, `completed` did not go backwards (2 >= 1) so its window is
-    /// 1, while `total` did (2 < 10) so its window is 2 — and the verdict reads
-    /// 50% failure over a window in which everything succeeded.
-    #[test]
-    fn a_restart_rebases_every_counter_together_not_one_at_a_time() {
-        use ciris_edge::observability::{EdgeMetrics, RoundOutcome};
-        let _g = exclusive();
-        *LAST_EDGE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-
-        let mut before = EdgeMetrics::new().snapshot();
-        before
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::Completed, 1);
-        before
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::TimedOut, 9);
-        report_edge_metrics(&before); // baseline: 10 rounds, 9 bad
-
-        // Restart, then two rounds that BOTH COMPLETE.
-        let mut after = EdgeMetrics::new().snapshot();
-        after
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::Completed, 2);
-        report_edge_metrics(&after);
-
-        assert!(
-            !degraded_mode(),
-            "both post-restart rounds COMPLETED and the node reported failure. `completed` did \
-             not appear to go backwards (2 >= 1) while `total` did, so the two counters were \
-             differenced against different epochs: {:?}",
-            snapshot()
-        );
-    }
 
     /// **The attribution check must use the directory the PROBE selected**
     /// (codex review, PR #483).
@@ -1918,65 +1613,6 @@ mod tests {
         }
     }
 
-    /// **An EMPTY TOPOLOGY clears; an IDLE window does not** (codex review,
-    /// PR #483).
-    ///
-    /// Keeping the verdict over an empty window is right while there are peers
-    /// to converge with, and becomes a TRAP the moment there are none: the
-    /// recovery an operator actually performs is to remove the failing
-    /// relationship, after which every window is empty forever and the alarm
-    /// they just fixed can never clear. A health surface with no path back to
-    /// healthy is one people learn to ignore.
-    #[test]
-    fn removing_every_peer_clears_a_timeout_alarm_but_going_idle_does_not() {
-        use ciris_edge::observability::{EdgeMetrics, RoundOutcome};
-        let _g = exclusive();
-        *LAST_EDGE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-
-        let mut bad = EdgeMetrics::new().snapshot();
-        bad.replication_round_outcomes_total
-            .insert(RoundOutcome::TimedOut, 10);
-        report_edge_metrics_with_topology(&EdgeMetrics::new().snapshot(), Some(3));
-        report_edge_metrics_with_topology(&bad, Some(3));
-        assert!(degraded_mode(), "fixture: 10/10 timing out must degrade");
-
-        // IDLE: peers exist, no rounds ran. Nothing was learned, so the verdict
-        // stands.
-        report_edge_metrics_with_topology(&bad, Some(3));
-        assert!(
-            degraded_mode(),
-            "an idle window with peers still configured cleared the alarm — nothing about \
-             recovery was measured: {:?}",
-            snapshot()
-        );
-
-        // EMPTY: the operator removed the failing relationship. There is nobody
-        // to fail to converge WITH, which is a real measurement.
-        report_edge_metrics_with_topology(&bad, Some(0));
-        assert!(
-            !degraded_mode(),
-            "every peer was removed and the alarm stood anyway, so the operator's actual \
-             remedy could never restore health: {:?}",
-            snapshot()
-        );
-
-        // And "the caller could not say" is neither. Re-raise with counters
-        // that actually MOVED — re-reporting the same bundle is a zero window,
-        // which is the no-evidence case rather than a fresh failure.
-        let mut worse = EdgeMetrics::new().snapshot();
-        worse
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::TimedOut, 20);
-        report_edge_metrics_with_topology(&worse, Some(3));
-        assert!(degraded_mode(), "fixture: re-raise on a moved counter");
-        report_edge_metrics_with_topology(&worse, None);
-        assert!(
-            degraded_mode(),
-            "an unknown topology was treated as an empty one — absence of an answer is not \
-             the answer zero: {:?}",
-            snapshot()
-        );
-    }
 
     /// **This host is not namespaced, and the probe must say so.**
     ///
@@ -2049,58 +1685,6 @@ mod tests {
         );
     }
 
-    /// The reset detector must not have the defect it was written to fix.
-    ///
-    /// A busy pre-restart process can have its total EXCEEDED by the
-    /// post-restart one inside a single window, so watching the AGGREGATES
-    /// alone misses the epoch change — while an individual counter that went
-    /// backwards proves it. Every counter is monotonic within an epoch, so a
-    /// decrease anywhere is the test.
-    ///
-    /// The numbers below are chosen so the two detectors give OPPOSITE
-    /// VERDICTS, not merely different bookkeeping: an aggregate-only check
-    /// computes a tiny `total` window against a large `completed` one, the
-    /// subtraction saturates to zero failures, and a window that is genuinely
-    /// half-failing reads CLEAN.
-    #[test]
-    fn a_reset_is_detected_even_when_the_aggregate_grew_through_it() {
-        use ciris_edge::observability::{EdgeMetrics, RoundOutcome};
-        let _g = exclusive();
-        *LAST_EDGE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-
-        // A healthy, busy process: 10 rounds, 9 of them fine.
-        let mut before = EdgeMetrics::new().snapshot();
-        before
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::Completed, 9);
-        before
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::TimedOut, 1);
-        report_edge_metrics(&before);
-
-        // Restart, then 12 rounds of which HALF time out. `total` went 10 -> 12,
-        // so the aggregate never decreased; `completed` went 9 -> 6, which it
-        // cannot do without a restart.
-        let mut after = EdgeMetrics::new().snapshot();
-        after
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::Completed, 6);
-        after
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::TimedOut, 6);
-        report_edge_metrics(&after);
-
-        assert!(
-            degraded_mode(),
-            "half of the post-restart rounds timed out and the node reported CLEAN. The \
-             aggregate grew THROUGH the restart, so watching it alone missed the epoch \
-             change: the `total` window (2) came out smaller than the `completed` window \
-             (6), the subtraction saturated to zero failures, and a half-failing window \
-             read healthy. That is the defect this detector exists to prevent, one level \
-             in: {:?}",
-            snapshot()
-        );
-    }
 
     /// **A verdict must name WHOSE limit it is measuring against**
     /// (self-review after the ancestor walk).
@@ -2335,49 +1919,6 @@ mod tests {
         );
     }
 
-    /// **A counter reset means "everything since the restart", as documented.**
-    ///
-    /// Saturating subtraction returned 0 for any counter that moved backwards,
-    /// so a runtime that restarted and then failed before the next sample had
-    /// those failures discarded permanently — the post-restart snapshot becomes
-    /// the new baseline. The doc described the right rule; the code did the
-    /// opposite.
-    #[test]
-    fn a_reset_counter_reports_everything_since_the_restart() {
-        use ciris_edge::observability::{EdgeMetrics, RoundOutcome};
-        let _g = exclusive();
-        *LAST_EDGE_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-
-        let mut bundle = EdgeMetrics::new().snapshot();
-        bundle
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::Completed, 5_000);
-        bundle.replication_inbound_backpressure_drops = 0;
-        report_edge_metrics(&bundle); // baseline
-
-        // Edge restarts, and immediately drops frames + times out rounds.
-        let mut after = EdgeMetrics::new().snapshot();
-        after
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::TimedOut, 8);
-        after
-            .replication_round_outcomes_total
-            .insert(RoundOutcome::Completed, 2);
-        after.replication_inbound_backpressure_drops = 17;
-        report_edge_metrics(&after);
-
-        let codes: Vec<String> = snapshot().into_iter().map(|w| w.code).collect();
-        assert!(
-            codes.contains(&"network.inbound_frames_dropped".to_string()),
-            "17 frames were dropped after an edge restart and the window reported ZERO — those \
-             drops are now permanently invisible, because this snapshot becomes the baseline: \
-             {codes:?}"
-        );
-        assert!(
-            codes.contains(&"network.rounds_timing_out".to_string()),
-            "8 of 10 post-restart rounds timed out and the window reported nothing: {codes:?}"
-        );
-    }
 
     /// The three verdict fields come from ONE registry read and cannot disagree.
     #[test]

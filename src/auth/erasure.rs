@@ -28,7 +28,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::prelude::{Engine, HybridPolicy};
+use crate::gone::persist::prelude::{Engine, HybridPolicy};
 use serde::{Deserialize, Serialize};
 
 use super::verify::{self, VerifyError};
@@ -37,6 +37,29 @@ use super::verify::{self, VerifyError};
 struct ErasureState {
     engine: Arc<Engine>,
     policy: HybridPolicy,
+}
+
+/// The flat refusal token of an erasure persist 62.0 does not perform.
+pub const ERASURE_NOT_IN_62: &str = "erasure_not_in_62";
+
+/// Whether a persist error is its `Unsupported` answer (a retired or not
+/// yet built call), by the error's own words.
+pub(crate) fn is_unsupported(e: &impl std::fmt::Display) -> bool {
+    let s = e.to_string();
+    s.contains("Unsupported") || s.contains("unsupported")
+}
+
+/// `501 {reason_id: "erasure_not_in_62"}`: persist 62.0.0 answers
+/// `Unsupported` for `method`; no workaround is attempted.
+pub(crate) fn erasure_not_in_62(method: &str, e: &impl std::fmt::Display) -> Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(serde_json::json!({
+            "error": format!("erasure is not performed by persist 62.0 ({method}: {e})"),
+            "reason_id": ERASURE_NOT_IN_62,
+        })),
+    )
+        .into_response()
 }
 
 fn err(code: StatusCode, msg: impl Into<String>) -> Response {
@@ -65,6 +88,7 @@ async fn erasure(State(st): State<ErasureState>, headers: HeaderMap, body: Bytes
         Err(VerifyError::MissingHeader(h)) => {
             return err(StatusCode::UNAUTHORIZED, format!("missing {h}"))
         }
+        Err(VerifyError::AwaitsPersist) => return crate::auth::verify::awaits_persist(),
         Err(VerifyError::NoDirectory) => {
             return err(StatusCode::SERVICE_UNAVAILABLE, "no federation directory")
         }
@@ -92,7 +116,18 @@ async fn erasure(State(st): State<ErasureState>, headers: HeaderMap, body: Bytes
 
     // The NODE retracts its holding claims for the erased bytes
     // (`node_key::node_engine`): it signed them.
-    match crate::node_key::node_engine(&st.engine)
+    let node_engine = match crate::node_key::node_engine(&st.engine) {
+        Ok(e) => e,
+        Err(e) => {
+            return crate::auth::refusal::refuse_detail(
+                StatusCode::NOT_IMPLEMENTED,
+                "node_key.split_engine_awaits_persist",
+                "This node can't sign for itself on a split home yet.",
+                e,
+            )
+        }
+    };
+    match node_engine
         .evict_actor(&req.attesting_key_id, chrono::Utc::now())
         .await
     {
@@ -106,6 +141,8 @@ async fn erasure(State(st): State<ErasureState>, headers: HeaderMap, body: Bytes
             }),
         )
             .into_response(),
+        // persist 62.0.0 answers Unsupported (erasure returns after the tag).
+        Err(e) if is_unsupported(&e) => erasure_not_in_62("evict_actor", &e),
         Err(e) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("evict_actor: {e}"),

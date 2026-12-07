@@ -31,9 +31,22 @@
 //! on iOS, inside `beginBackgroundTask` and ending it when this returns
 //! (<https://developer.apple.com/documentation/uikit/uiapplication/beginbackgroundtask(withname:expirationhandler:)>).
 //!
-//! This pauses the SERVER's loops, then edge's transport through its own
-//! `suspend` / `resume` ([`crate::edge_hooks`]). [`BackgroundReport`] says whether
-//! the transport actually closed.
+//! This leaves this device's live calls as `backgrounded` (edge 47's
+//! `CallWire::leave_call(true)`, through [`crate::call_routes`]), pauses the
+//! SERVER's loops, then the transport through whatever [`set_transport`]
+//! registered. [`BackgroundReport`] says whether the transport actually closed,
+//! and [`BackgroundReport::transport`] why not.
+//!
+//! **0.6 rev 20 (CIRISServer#912): edge 47.0.0 has no transport sleep.** 0.5
+//! wired `Edge::suspend` / `Edge::resume` and `Edge::set_load_pressure` through
+//! `edge_hooks`. Edge v47.0.0's `MeshHandle` exposes neither, and
+//! `RnsLink::shutdown` stops the Reticulum node with no way to start it again.
+//! Eric put both verbs into edge 47.0.1; the binding point is
+//! [`crate::edge_hooks::register_mesh`] (marked `EDGE-47.0.1`), which binds
+//! nothing on 47.0.0. So a background pauses the server's loops and leaves
+//! calls, the links stay up, and the report says `transport:
+//! "none_registered"`. A mesh stop/restart is not used as a stand-in.
+//! `FSD/SERVER_0_6_REV20_SERVER_ONLY.md` §1.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -85,6 +98,24 @@ static TRANSPORT: std::sync::RwLock<Option<std::sync::Arc<dyn TransportSleep>>> 
 pub fn set_transport(t: std::sync::Arc<dyn TransportSleep>) {
     *TRANSPORT.write().unwrap_or_else(|p| p.into_inner()) = Some(t);
 }
+
+/// Forget the registered transport (a mesh that stopped; tests).
+pub fn clear_transport() {
+    *TRANSPORT.write().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
+/// Whether a transport sleep is registered.
+#[must_use]
+pub fn transport_registered() -> bool {
+    transport().is_some()
+}
+
+/// [`BackgroundReport::transport`]: the transport closed inside the deadline.
+pub const TRANSPORT_SUSPENDED: &str = "suspended";
+/// [`BackgroundReport::transport`]: the registered transport did not close in time.
+pub const TRANSPORT_NOT_QUIESCENT: &str = "not_quiescent";
+/// [`BackgroundReport::transport`]: nothing is registered (edge 47: no sleep verb).
+pub const TRANSPORT_NONE_REGISTERED: &str = "none_registered";
 
 fn transport() -> Option<std::sync::Arc<dyn TransportSleep>> {
     TRANSPORT.read().unwrap_or_else(|p| p.into_inner()).clone()
@@ -140,6 +171,11 @@ pub struct BackgroundReport {
     /// The registered transport closed everything inside the deadline. `false`
     /// when none is registered, as on a node with no transport.
     pub transport_suspended: bool,
+    /// Why, in one word: [`TRANSPORT_SUSPENDED`], [`TRANSPORT_NOT_QUIESCENT`]
+    /// or [`TRANSPORT_NONE_REGISTERED`].
+    pub transport: &'static str,
+    /// Live calls this device left as `backgrounded` before the loops paused.
+    pub calls_left: usize,
 }
 
 /// Background the node: no loop starts a new pass, and the call waits up to
@@ -152,12 +188,9 @@ pub fn enter_background(deadline: Duration) -> BackgroundReport {
     let start = Instant::now();
     // A live call first (CSD-134): the others are told `left: backgrounded`
     // rather than hearing this device stall when its links close.
-    let calls_left = crate::call_routes::leave_all_blocking(deadline / 2);
+    let calls_left = crate::call_routes::leave_all_backgrounded_blocking(deadline / 2);
     if calls_left > 0 {
-        tracing::info!(
-            calls_left,
-            "background: left this device's calls as backgrounded"
-        );
+        tracing::info!(calls_left, "LIFECYCLE background — left this device's calls as backgrounded");
     }
     let was = phase_tx().send_replace(Phase::Background);
     while in_pass() > 0 && start.elapsed() < deadline {
@@ -166,19 +199,30 @@ pub fn enter_background(deadline: Duration) -> BackgroundReport {
     let drained = in_pass() == 0;
     // The loops first (they may be mid-send), then the transport, with what is
     // left of the host's deadline.
-    let transport_suspended =
-        transport().is_some_and(|t| t.suspend(deadline.saturating_sub(start.elapsed())));
+    let (transport_suspended, transport_word) = match transport() {
+        None => (false, TRANSPORT_NONE_REGISTERED),
+        Some(t) => {
+            if t.suspend(deadline.saturating_sub(start.elapsed())) {
+                (true, TRANSPORT_SUSPENDED)
+            } else {
+                (false, TRANSPORT_NOT_QUIESCENT)
+            }
+        }
+    };
     let report = BackgroundReport {
         drained,
         still_in_pass: in_pass(),
         waited: start.elapsed(),
         transport_suspended,
+        transport: transport_word,
+        calls_left,
     };
     if report.drained {
         tracing::info!(
             was = was.as_str(),
             waited_ms = report.waited.as_millis() as u64,
             transport_suspended = report.transport_suspended,
+            transport = report.transport,
             "LIFECYCLE background — every periodic loop is paused at its next tick and no \
              pass is running; transport_suspended says whether the transport closed too"
         );

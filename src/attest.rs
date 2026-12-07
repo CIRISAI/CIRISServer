@@ -68,10 +68,10 @@
 //! It is named in `tests/one_author_per_row.rs` so the exemption is a decision on
 //! the record rather than a hole in a grep.
 
-use ciris_persist::federation::envelope::EnvelopeCore;
-use ciris_persist::federation::types::{Attestation, SignedAttestation};
-use ciris_persist::federation::{attestation_emit, EmitAttestationInput};
-use ciris_persist::prelude::{Engine, LocalSigner};
+use crate::gone::persist::federation::envelope::EnvelopeCore;
+use crate::gone::persist::federation::types::{Attestation, SignedAttestation};
+use crate::gone::persist::federation::{attestation_emit, EmitAttestationInput};
+use crate::gone::persist::prelude::{Engine, LocalSigner};
 
 /// Who signs — the node's own engine identity, or a `LocalSigner` held for some
 /// other party.
@@ -112,17 +112,8 @@ impl KeySigner<'_> {
     }
 
     async fn sign_hybrid(&self, bytes: &[u8]) -> Result<ciris_crypto::HybridSignature, Error> {
-        match self {
-            Self::Engine(e) => e
-                .sign_hybrid(bytes)
-                .await
-                .map_err(|e| Error::Sign(e.to_string())),
-            Self::Local(s) | Self::LocalAs(s, _) => s
-                .sign_hybrid(bytes)
-                .await
-                .map_err(|e| Error::Sign(e.to_string())),
-        }
-    }
+    Err(Error::Sign("attest.sign_awaits_persist: Engine::sign_hybrid is not in persist 62".into()))
+}
 }
 
 /// What a caller wants said, as columns. Everything a producer decides; nothing
@@ -244,7 +235,7 @@ impl Spec {
 #[allow(clippy::result_large_err)]
 pub fn envelope_core(
     mut envelope: serde_json::Value,
-) -> Result<EnvelopeCore, ciris_persist::federation::Error> {
+) -> Result<EnvelopeCore, crate::gone::persist::federation::Error> {
     if let Some(members) = envelope.as_object_mut() {
         members.retain(|k, v| !v.is_null() || k == "role");
     }
@@ -483,11 +474,8 @@ impl Emit {
     /// [`Self::canonical`]. Every mirrored column is read back out of the signed
     /// envelope by the substrate, and the binding is re-checked at the mint.
     pub fn assemble(self, sig: ciris_crypto::HybridSignature) -> Result<Attestation, Error> {
-        let (row, _) =
-            attestation_emit::assemble(self.attesting_key_id, &self.canonical, sig, self.input)
-                .map_err(|e| Error::Substrate(e.to_string()))?;
-        Ok(row)
-    }
+    Err(Error::Substrate("attest.assemble_awaits_persist: the 0.5 attestation assembly is not in persist 62".into()))
+}
 
     /// **Stage 2′ — assemble** from base64 signature halves produced elsewhere:
     /// the claim path (the owner signs on their own node) and the co-signed
@@ -551,7 +539,7 @@ pub async fn put(engine: &Engine, row: Attestation) -> Result<String, Error> {
     let kind = row.attestation_type.clone();
     let touches_config = crate::graph_config::is_config_dimension(
         row.attestation_envelope
-            .get(ciris_persist::federation::envelope::paths::DIMENSION)
+            .get(crate::gone::persist::federation::envelope::paths::DIMENSION)
             .and_then(|d| d.as_str()),
     );
     engine
@@ -569,8 +557,8 @@ pub async fn put(engine: &Engine, row: Attestation) -> Result<String, Error> {
     // retire one: the config snapshot folds all of that at scan time, so the
     // next read must scan (CIRISServer#557).
     if touches_config
-        || kind == ciris_persist::federation::types::attestation_type::WITHDRAWS
-        || kind == ciris_persist::federation::types::attestation_type::RECANTS
+        || kind == crate::gone::persist::federation::types::attestation_type::WITHDRAWS
+        || kind == crate::gone::persist::federation::types::attestation_type::RECANTS
     {
         crate::graph_config::invalidate_engine(engine);
     }
@@ -619,17 +607,17 @@ pub async fn emit(engine: &Engine, signer: KeySigner<'_>, spec: Spec) -> Result<
 /// same claim, and without this the duplicate arm stops firing on any widened
 /// row exactly the way `original_content_hash` broke it in v31.
 pub const ROW_BOOKKEEPING: [&str; 4] = [
-    ciris_persist::federation::envelope::paths::ROW,
-    ciris_persist::federation::envelope::paths::ASSERTED_AT,
-    ciris_persist::federation::envelope::paths::EXPIRES_AT,
-    ciris_persist::federation::envelope::paths::WIDENED_AT,
+    crate::gone::persist::federation::envelope::paths::ROW,
+    crate::gone::persist::federation::envelope::paths::ASSERTED_AT,
+    crate::gone::persist::federation::envelope::paths::EXPIRES_AT,
+    crate::gone::persist::federation::envelope::paths::WIDENED_AT,
 ];
 
 /// The members that describe a WIDENING's placement rather than its claim.
 /// Removed only when the envelope IS a placement widening — see [`claim_view`].
 pub const WIDENING_BOOKKEEPING: [&str; 2] = [
-    ciris_persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID,
-    ciris_persist::federation::envelope::paths::DIFFERS_IN,
+    crate::gone::persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID,
+    crate::gone::persist::federation::envelope::paths::DIFFERS_IN,
 ];
 
 /// The envelope with [`ROW_BOOKKEEPING`] removed — **what the attester actually
@@ -661,12 +649,26 @@ pub fn claim_view(envelope: &serde_json::Value) -> serde_json::Value {
     // Conditional, and that matters: on a REAL `supersedes` or `withdraws`,
     // `references_attestation_id` is the claim — it names what is being retracted
     // — and stripping it there would make every composer look alike.
-    if crate::attestation_crossing::is_placement_widening_envelope(envelope) {
+    if is_placement_widening_envelope(envelope) {
         for k in WIDENING_BOOKKEEPING {
             out.remove(k);
         }
     }
     serde_json::Value::Object(out)
+}
+
+/// A row that is a placement widening (it carries `widened_at`). Moved here from
+/// the deleted `attestation_crossing` module (0.6 rev1).
+pub fn is_placement_widening_envelope(envelope: &serde_json::Value) -> bool {
+    envelope
+        .get(crate::gone::persist::federation::envelope::paths::WIDENED_AT)
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+
+/// [`is_placement_widening_envelope`] over a stored row.
+pub fn is_placement_widening(row: &crate::gone::persist::federation::types::Attestation) -> bool {
+    is_placement_widening_envelope(&row.attestation_envelope)
 }
 
 // ─── The KEY plane: the registration envelope and its columns ───────────────
@@ -705,7 +707,7 @@ pub async fn register_key(
 ) -> Result<(), Error> {
     use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine as _;
-    use ciris_persist::federation::types::{algorithm, KeyRecord, SignedKeyRecord};
+    use crate::gone::persist::federation::types::{algorithm, KeyRecord, SignedKeyRecord};
     use sha2::{Digest, Sha256};
 
     let probe = signer
@@ -720,7 +722,7 @@ pub async fn register_key(
             dst.insert(k.clone(), v.clone());
         }
     }
-    ciris_persist::federation::admission::bind_subject_into_envelope(
+    crate::gone::persist::federation::admission::bind_subject_into_envelope(
         &mut envelope,
         key_id,
         identity_type,
@@ -730,7 +732,7 @@ pub async fn register_key(
     )
     .map_err(Error::Envelope)?;
 
-    let canonical = ciris_persist::verify::canonical::ceg_produce_canonicalize(&envelope)
+    let canonical = crate::gone::persist::verify::canonical::ceg_produce_canonicalize(&envelope)
         .map_err(|e| Error::Substrate(e.to_string()))?;
     let sig = signer.sign_hybrid(&canonical).await?;
     let now = chrono::Utc::now();

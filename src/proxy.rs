@@ -50,6 +50,23 @@ pub fn reverse_proxy_router(prefix: &str, upstream: &str) -> Router {
         .with_state(state)
 }
 
+/// 0.6 rev 21 (CIRISServer#917): reverse-proxy only the WRITE methods
+/// (`POST`, `PUT`, `PATCH`, `DELETE`) of each exact `path` to `upstream`, for a
+/// prefix the node splits by method (`/v1/memory`: `GET` is the node's own read,
+/// writes are the brain's). Merge beside the node's `GET` routes on the same
+/// paths; axum joins the two method sets.
+pub fn reverse_proxy_writes(paths: &[&str], upstream: &str) -> Router {
+    let state = ProxyState {
+        upstream: upstream.trim_end_matches('/').to_string(),
+        client: reqwest::Client::new(),
+    };
+    let mut r = Router::new();
+    for p in paths {
+        r = r.route(p, axum::routing::post(proxy).put(proxy).patch(proxy).delete(proxy));
+    }
+    r.with_state(state)
+}
+
 async fn proxy(State(st): State<ProxyState>, req: Request) -> Response {
     let path = req.uri().path().to_string();
     let query = req

@@ -1,0 +1,45 @@
+accord.canonical_supersede_awaits_persist	Changing a seat isn't available on this node yet. A seat changes through the genesis ceremony's amendment.
+accord.canonical_withdraw_awaits_persist	Leaving a seat isn't available on this node yet. A seat leaves through the genesis ceremony's amendment.
+accord.coscrub_awaits_persist	Co-signing a key upgrade isn't available on this node yet.
+accord.family_cosign_awaits_persist	Co-signing for a household isn't available on this node yet.
+accord.remint_retired	Re-minting by propose and co-sign is retired; the genesis is already signed.
+auth.owner_login.bad_request	The sign-in request couldn't be read.
+auth.owner_login.bad_signature	The sign-in signature doesn't match the owner's key.
+auth.owner_login.challenge_unknown	That sign-in challenge expired or was already used. Try again.
+auth.owner_login.no_key_record	This node doesn't hold its owner's key yet.
+auth.owner_login.no_owner_account	This node's owner account is missing or inactive.
+auth.owner_login.node_unresolved	This node can't identify itself right now.
+auth.owner_login.not_the_owner	That key isn't this node's owner.
+auth.owner_login.owner_unreadable	This node couldn't read who owns it.
+auth.owner_login.store_unavailable	This node couldn't read its owner's account.
+auth.owner_login.unowned	This node has no owner yet.
+auth.self_login_awaits_persist	Signing in this way isn't available on this node yet.
+auth.signed_request_awaits_persist	This node can't check signed requests yet.
+config.set_awaits_persist	This node can't change its settings yet.
+config.write_failed	This node couldn't save that setting.
+contacts.no_contact_record	They aren't one of your contacts on this node.
+drive.delegated_session	A delegated sign-in can't open the drive or notes.
+families.awaits_persist_family_scope	Household invitations and membership changes aren't available on this node yet.
+federation.adopt_scrubbed_awaits_persist	Adopting a co-signed key upgrade isn't available on this node yet.
+federation.people_nodes_not_in_62	This node can't list a person's devices yet.
+federation.people_nodes_unavailable	This node couldn't read that person's devices.
+files.custody_awaits_persist	This node can't show who keeps copies of a file yet.
+files.custody_of_a_stream	A large file is kept in parts, so there's no single list of who keeps it.
+files.custody_read_failed	This node couldn't read who keeps copies of this file.
+files.not_yours	Only the person who shared a file can withdraw it.
+files.revision_awaits_persist	Renaming, moving or replacing a file isn't available yet.
+node_key.split_engine_awaits_persist	This node can't sign for itself on a split home yet.
+notes.no_self_room	Notes live in a room of your own. Create a private room with no one else in it first.
+notes.not_yours	Only the person who wrote a note can edit it.
+self.portable_occurrence.not_the_owner	This device's key isn't the owner this node belongs to, so it can't add a portable key.
+self.portable_occurrence_awaits_persist	Adding a portable key to your identity isn't available yet.
+self.portable_occurrence_failed	This node couldn't add that portable key to your identity.
+self_identity.alias_held	This home already has a key with that name. Choose another label.
+server.not_in_0_6	This isn't available in this version yet.
+traces.delegated_session	A delegated sign-in can't read the owner's agent traces.
+traces.owner_session_required	Only this node's owner, signed in, can read its agent's traces.
+trust_root.genesis_unreadable	This node couldn't read its genesis records.
+trust_root.import_refused	This node didn't accept those genesis statements.
+trust_root.malformed_body	The request must list the genesis statements, each in base64.
+trust_root.not_a_seat	This node isn't a counted seat in the current genesis.
+mesh_wire_shape_never_shaped	At this node's privacy level, files aren't carried yet ({size} bytes).

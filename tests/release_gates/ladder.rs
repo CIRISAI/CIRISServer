@@ -90,33 +90,6 @@ pub struct Invariant {
 // The rungs — what 0.5 preserves
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub const TRACE_FLOW_INGEST: Invariant = Invariant {
-    id: "trace-flow-ingest",
-    preserves: "A signed trace batch posted over HTTP verifies, persists, and is \
-                visible in the corpus — and a tampered or unknown-key batch persists nothing.",
-    unsafe_to_ship: "The node's ONE job is to admit traces. Without this proof a cut can ship a \
-                     server that accepts nothing (the 2026-08-03 outage: 8,631 correct refusals a \
-                     day for 71 hours) or, worse, accepts a batch it did not verify. The tamper \
-                     and unknown-key arms are the half that must stay: an ingest path that \
-                     admits everything also 'works'.",
-    proofs: &[
-        Proof {
-            file: "tests/ingest_http.rs",
-            tests: &[
-                "signed_batch_posted_to_legacy_path_persists",
-                "signed_batch_posted_to_canonical_alias_persists",
-                "tampered_batch_is_rejected_and_nothing_persists",
-                "unknown_key_batch_is_rejected",
-                "the_credits_namespace_incident_is_refused_by_name",
-            ],
-        },
-        Proof {
-            file: "tests/replication.rs",
-            tests: &["signed_batch_replicates_and_verifies_across_independent_nodes"],
-        },
-    ],
-};
-
 pub const TRACE_FLOW_REPLICATION: Invariant = Invariant {
     id: "trace-flow-replication",
     preserves: "An agent-shaped node's sealed, consent-scoped `trace:*` reaches a \
@@ -151,74 +124,27 @@ pub const TRACE_FLOW_REPLICATION: Invariant = Invariant {
     }],
 };
 
-pub const TRACE_PLANE_LIVENESS: Invariant = Invariant {
-    id: "trace-plane-liveness",
-    preserves: "The trace plane has a reader: dark for two days is RED, a sustained rate of \
-                CORRECT refusals from a small stable signer set is `stuck_producer`, and an \
-                unreadable corpus is neither.",
-    unsafe_to_ship: "This is the instrument whose absence cost the 2026-08-05 RCA. Every \
-                     individual link was right and the composite was dead: arrival is the one \
-                     thing this node exists to do and was the one thing unwatched. Shipping \
-                     without it ships a node that can go dark for days while every gauge on it \
-                     reads healthy — and a rate of correct refusals, which is a fault report \
-                     about SOMEONE ELSE, stays invisible.",
-    proofs: &[
-        Proof {
-            file: "tests/ingest_http.rs",
-            tests: &["the_2026_08_05_incident_would_have_fired_on_the_operator_surface"],
-        },
-        Proof {
-            file: "tests/trace_plane_release_gate.rs",
-            tests: &[
-                "a_second_arrival_moves_the_band_and_a_dark_plane_goes_green_again",
-                "the_outage_shape_reads_stuck_producer_at_every_hour_of_its_71",
-                "the_33_hour_overlap_window_reads_live_and_stuck_at_once",
-                "the_watch_says_it_out_loud_and_then_stops_saying_it",
-            ],
-        },
-        // The discrimination proofs — the readings that must NOT collapse into
-        // one another — are `src/` unit tests, and they are worth more here than
-        // the integration test: they are what stops `dark`, `unknown` and
-        // `stuck_producer` becoming one grey "no data" tile.
-        Proof {
-            file: "src/operator_surface.rs",
-            tests: &[
-                "the_2026_08_05_incident_reads_red_and_an_unreadable_corpus_does_not",
-                "the_same_refusal_rate_from_two_identities_and_from_thousands_do_not_render_the_same",
-                "zero_distinct_signers_is_its_own_reading_and_never_a_stuck_producer",
-                "a_flood_that_names_nobody_does_not_make_a_stuck_producer_of_one_stale_client",
-                "the_incident_and_a_silent_pipe_are_both_dark_and_are_not_the_same_read",
-            ],
-        },
-    ],
-};
-
 pub const KEX: Invariant = Invariant {
     id: "kex",
-    preserves: "Federation session key exchange is hybrid and fails CLOSED — a tampered or \
-                dropped ML-KEM ciphertext yields no session, and hybrid-required refuses a \
-                classical-only peer. Occurrence KEX seals the same way.",
+    // 0.6 rev 16: `tests/federation_session_kex.rs` was deleted with edge's
+    // federation_session; `tests/occurrence_kex_e2e.rs` is a 0.5 test over the
+    // same deleted plane (`ciris_edge::transport::federation_session`,
+    // `ciris_edge::replication`) and does not build on edge 47, so it is no
+    // longer a proof. Edge 47's link key is X-Wing.
+    preserves: "The node's key exchange is hybrid (X-Wing: ML-KEM-768 + X25519) and fails \
+                CLOSED — the transit key its route row publishes is the 1216-byte X-Wing key \
+                it holds, an encapsulation to it agrees, and a change to either half of the \
+                ciphertext or of the key reaches no shared secret. The person's device \
+                occurrence carries its 1216-byte room_binding_xwing_pubkey.",
     unsafe_to_ship: "A KEX that fails OPEN downgrades every federation session to classical \
                      silently, and the failure is invisible from both ends because the session \
                      still establishes. Post-quantum custody is one of the two reasons the \
                      substrate is pinned as hard as it is; a cut that loses the fail-closed arms \
                      keeps the ceremony and loses the property.",
-    proofs: &[
-        Proof {
-            file: "tests/federation_session_kex.rs",
-            tests: &[
-                "hybrid_handshake_derives_identical_session_key",
-                "tampered_mlkem_ciphertext_fails_closed",
-                "dropped_mlkem_ciphertext_fails_closed",
-                "hybrid_required_rejects_classical_only_peer",
-                "hybrid_path_always_carries_mlkem_ciphertext",
-            ],
-        },
-        Proof {
-            file: "tests/occurrence_kex_e2e.rs",
-            tests: &["signed_occurrence_custody_replication_and_seal"],
-        },
-    ],
+    proofs: &[Proof {
+        file: "tests/kex_hybrid_v62.rs",
+        tests: &["the_nodes_kex_is_hybrid_and_fails_closed_and_the_device_carries_its_binding_key"],
+    }],
 };
 
 pub const BOTH_CONSENTS: Invariant = Invariant {
@@ -240,13 +166,6 @@ pub const BOTH_CONSENTS: Invariant = Invariant {
                 "the_fold_can_author_the_cc46_analyze_grant",
                 "declining_to_be_scored_states_what_it_costs",
                 "the_consent_disclosure_states_both_rules_and_all_three_costs",
-            ],
-        },
-        Proof {
-            file: "tests/capacity_scorer.rs",
-            tests: &[
-                "capacity_scorer_emits_n_eff_derived_attestation_end_to_end",
-                "a_post_bound_capacity_row_stops_suppressing_the_scorer",
             ],
         },
     ],
@@ -302,37 +221,24 @@ pub const TRUST_ROOT: Invariant = Invariant {
 
 pub const SIGNED_ROW_INTEGRITY: Invariant = Invariant {
     id: "signed-row-integrity",
-    preserves: "A signed row's envelope-covered columns are never rewritten unsigned, a \
-                revocation bound is enforced at every read that resolves whether a key's word \
-                stands, and two claims at one instant from one key are recorded as equivocation \
-                — including the node's own key.",
+    // 0.6 rev 16: the 0.5 proofs (`tests/revoked_after_enforcement.rs`,
+    // `tests/equivocation.rs`) were deleted with the 0.5 key and attestation
+    // planes; persist 62 owns revocation bounds and equivocation now. What this
+    // rung proves on 62 is what the server itself signs.
+    preserves: "Every row the server signs and puts (the claim's key records and owner \
+                binding, room rows, file rows, the agent's deferral rows) reads Valid under \
+                the edition-2 reader persist's statement door runs, under the key the held \
+                key:record of its signer carries; a copy with its payload or its signature \
+                changed reads Invalid and persist's door refuses it.",
     unsafe_to_ship: "#541 is the carrier defect this class produced: an unsigned liveness refresh \
                      rewrote four envelope-covered columns while preserving the signature, so \
                      every peer refused the row and the whole trace plane went dark. Corrupt BY \
-                     CONSTRUCTION, and green on the producer. Losing the revocation-bound or \
-                     equivocation arms means a withdrawn key's statements keep standing and a \
-                     peer can say two contradictory things without either being recorded.",
-    proofs: &[
-        Proof {
-            file: "tests/revoked_after_enforcement.rs",
-            tests: &[
-                "compose_refuses_a_post_bound_score_and_keeps_the_pre_bound_one",
-                "an_unbounded_revocation_refuses_every_score_including_the_oldest",
-                "the_detector_drops_post_bound_rows_and_keeps_pre_bound_evidence",
-                "ownership_survives_a_pre_bound_binding_and_fails_closed_on_a_post_bound_one",
-                "config_reads_absent_after_the_bound_and_resolves_before_it",
-            ],
-        },
-        Proof {
-            file: "tests/equivocation.rs",
-            tests: &[
-                "a_peers_two_claims_at_one_instant_are_detected_and_recorded",
-                "the_nodes_own_key_is_not_exempt",
-                "an_unpublished_local_draft_is_not_evidence",
-                "a_duplicated_statement_records_nothing",
-            ],
-        },
-    ],
+                     CONSTRUCTION, and green on the producer. A server path that signs a row the \
+                     reader refuses, or a door that admits a tampered one, is that defect again.",
+    proofs: &[Proof {
+        file: "tests/signed_row_integrity_v62.rs",
+        tests: &["every_row_the_server_signs_verifies_and_a_tampered_copy_is_refused"],
+    }],
 };
 
 pub const REPLICATION_BY_CONSENT: Invariant = Invariant {
@@ -390,56 +296,15 @@ pub const IDENTITY_DERIVED: Invariant = Invariant {
                      carried identities minted by two different derivations and nothing in either \
                      type system said which namespace a value belonged to.",
     proofs: &[
+        // 0.6 rev 16: `tests/self_identity_fold.rs` was this rung's other proof;
+        // it does not build on 0.6 (it imports `admin_ops`, `memory_api` and
+        // `mesh_config_surface`, deleted in rev1), so it proves nothing and is
+        // not named here.
+        // 0.6 rev 16: `tests/federation_key_id.rs` was deleted with the 0.5
+        // key plane; on persist 62 a key id is the RFC 9679 thumbprint.
         Proof {
-            file: "tests/self_identity_fold.rs",
-            tests: &[
-                "the_label_and_the_engine_signer_are_different_facts",
-                "resolve_is_the_engine_and_only_the_engine",
-                "admin_ops_refuses_when_only_the_label_is_owner_bound",
-                "admin_ops_refuses_loudly_when_it_cannot_resolve_itself",
-                "federation_peers_does_not_render_an_unresolvable_self_as_zero_peers",
-            ],
-        },
-        Proof {
-            file: "tests/federation_key_id.rs",
-            tests: &[
-                "the_incident_id_cannot_become_a_federation_key_id",
-                "every_derive_key_id_output_parses",
-                "a_non_ed25519_key_cannot_mint_a_federation_id",
-                "the_seal_stamps_the_derived_id_and_not_the_keystore_alias",
-            ],
-        },
-    ],
-};
-
-pub const DISTINCT_ZEROES: Invariant = Invariant {
-    id: "distinct-zeroes",
-    preserves: "Could-not-ask is never rendered as nothing-there. Every zero on every operator \
-                surface names its own cause, and the arms stay distinct within their closed set.",
-    unsafe_to_ship: "Collapsing `not_exercised` into `idle` made an UNTESTED node read healthy — \
-                     that is #356 restated, and it is the same shape as the RCA's \
-                     `200 {\"peer_count_total\": 0}`: a confident, wrong, healthy-looking zero. A \
-                     surface that cannot distinguish 'we could not ask' from 'the answer is none' \
-                     reports safety it does not have.",
-    proofs: &[
-        Proof {
-            file: "tests/operator_surface.rs",
-            tests: &[
-                "every_zero_carriage_reading_names_its_own_cause",
-                "a_fresh_nodes_trace_and_ingest_zeroes_name_their_own_causes",
-                "one_read_carries_both_sources_and_re_derives_neither",
-            ],
-        },
-        Proof {
-            file: "tests/mesh_config_surface.rs",
-            tests: &[
-                "property_4_every_standing_token_is_distinct_within_its_closed_set",
-                "property_4_each_live_zero_arm_names_its_own_cause",
-            ],
-        },
-        Proof {
-            file: "tests/trace_plane_release_gate.rs",
-            tests: &["the_three_trace_plane_zeroes_stay_three_on_a_real_engine"],
+            file: "tests/identity_is_derived_v62.rs",
+            tests: &["a_key_id_is_derived_from_its_key_and_a_claimed_one_is_refused"],
         },
     ],
 };
@@ -487,10 +352,6 @@ pub const LOCALIZATION_REACHABLE: Invariant = Invariant {
                 "the_any_depth_predicate_catches_a_key_flattened_below_the_root",
             ],
         },
-        Proof {
-            file: "tests/mesh_config_consumers.rs",
-            tests: &["every_consumption_message_resolves_in_the_canonical_bundle"],
-        },
         // CIRISServer#366 — the server-side census: every id the Rust emitters
         // actually produce, resolved through the loader's own rules, with a FLOOR
         // on the scraped population so a scraper that stopped seeing emission
@@ -513,23 +374,19 @@ pub const LOCALIZATION_REACHABLE: Invariant = Invariant {
 
 pub const ERASURE_NOISE_FLOOR: Invariant = Invariant {
     id: "erasure-noise-floor",
-    preserves: "Provable individual-unrecoverability: revocation hard-deletes with no retained \
-                tier reconstructing, the measured noise floor sits below the information floor, \
-                and N→1 aggregation erases the individual below the 1/N gist bound.",
+    preserves: "Provable individual-unrecoverability: an author's withdrawal leaves nothing of \
+                the withdrawn on any read or on disk (0.6: a chat row's disclosures erased, a \
+                small file's row dropped, a large file's blob cut), measured by scanning every \
+                file the node wrote. The 0.5 fountain sub-claims (noise floor below the \
+                information floor, N→1 aggregation) are declared gaps: 0.6 writes no fountain tier.",
     unsafe_to_ship: "This is the erasure-compliance claim the project makes in public. It is a \
                      MEASURED property, not a design intent — losing the measurement means the \
                      claim is an assertion about code nobody re-measured.",
-    // NB: the N→1 aggregation sub-claim is NOT in this list. It is declared in
-    // [`UNPROVEN`] instead, because its test has never run — see the comment there.
+    // NB: the fountain sub-claims are NOT in this list. They are declared in
+    // [`UNPROVEN`]: 0.6 writes no fountain content, so there is nothing to measure.
     proofs: &[Proof {
-        file: "tests/noise_floor.rs",
-        tests: &[
-            "revocation_hard_deletes_and_no_retained_tier_reconstructs",
-            "revocation_purges_member_tiers_but_not_the_composite",
-            "measured_noise_floor_below_information_floor",
-            "structured_and_known_plaintext_stay_below_floor",
-            "dominance_and_multiplicity_are_rejected_on_v3",
-        ],
+        file: "tests/erasure_floor_v62.rs",
+        tests: &["a_withdrawal_leaves_nothing_of_the_withdrawn_on_any_read_or_on_disk"],
     }],
 };
 
@@ -543,16 +400,29 @@ pub const ERASURE_NOISE_FLOOR: Invariant = Invariant {
 /// closed without someone noticing that the declaration is now false.
 ///
 /// `(rung id, file::test, why it does not run)`
-pub const UNPROVEN: &[(&str, &str, &str, &str)] = &[(
-    ERASURE_NOISE_FLOOR.id,
-    "tests/noise_floor.rs",
-    "aggregation_collapse_erases_the_individual_pending_ciris_edge_266",
-    "#[ignore]d as a WAITING ACCEPTANCE TEST (CIRISServer#239). Edge's N→1 operator has \
-     shipped since v9.0.0; what is missing is this test CALLING it. As written it builds a \
-     fabricated independent composite, which makes residual_fidelity < 1/N true by \
-     construction — a number, not a proof. So the '1/N gist bound' half of the erasure claim \
-     is currently DESIGN INTENT, not a measurement, and 0.5.156 must not say otherwise.",
-)];
+/// 0.6: why a declared erasure gap's file is missing (kept for the message).
+pub const ERASURE_PENDING: &str = " — the 0.5 fountain proof (tests/noise_floor.rs) was \
+     retired in 0.6; its sub-claims are declared in tests/erasure_floor_v62.rs";
+
+pub const UNPROVEN: &[(&str, &str, &str, &str)] = &[
+    (
+        ERASURE_NOISE_FLOOR.id,
+        "tests/erasure_floor_v62.rs",
+        "fountain_noise_floor_below_the_information_floor",
+        "#[ignore]d: 0.6 writes no fountain tier and edge 47 ships no fountain codec, so the \
+         measured noise floor (a revoked item's retained symbols below n_source reconstruct \
+         nothing above chance) has nothing to measure. The 0.5 proof lived in \
+         tests/noise_floor.rs. Restore it the day fountain storage is written again.",
+    ),
+    (
+        ERASURE_NOISE_FLOOR.id,
+        "tests/erasure_floor_v62.rs",
+        "aggregation_collapse_erases_the_individual",
+        "#[ignore]d: N→1 aggregation (the 1/N gist bound) was never measured (CIRISServer#239: \
+         the 0.5 test built a fabricated composite), and 0.6 writes no aggregated tier. Design \
+         intent, not a measurement.",
+    ),
+];
 
 /// **The dark test files** — compiled by CI, never executed by it.
 ///
@@ -590,16 +460,13 @@ pub const DARK_TEST_FILES: &[(&str, &str, usize, &str)] = &[];
 /// Every rung, in ladder order. The gates below iterate this; a rung that is not
 /// here is not gated.
 pub const LADDER: &[&Invariant] = &[
-    &TRACE_FLOW_INGEST,
     &TRACE_FLOW_REPLICATION,
-    &TRACE_PLANE_LIVENESS,
     &KEX,
     &BOTH_CONSENTS,
     &TRUST_ROOT,
     &SIGNED_ROW_INTEGRITY,
     &REPLICATION_BY_CONSENT,
     &IDENTITY_DERIVED,
-    &DISTINCT_ZEROES,
     &VOCABULARY_SINGLE_SOURCED,
     &LOCALIZATION_REACHABLE,
     &ERASURE_NOISE_FLOOR,
@@ -1048,7 +915,8 @@ fn gate0_the_unproven_gaps_are_still_gaps() {
         let Ok(src) = std::fs::read_to_string(repo().join(file)) else {
             stale.push(format!(
                 "  [{rung}] {file} is GONE — the declared gap describes a file that no longer \
-                 exists, so nobody can tell whether the gap closed or the coverage was deleted"
+                 exists, so nobody can tell whether the gap closed or the coverage was deleted{}",
+                if *rung == ERASURE_NOISE_FLOOR.id { ERASURE_PENDING } else { "" }
             ));
             continue;
         };

@@ -506,10 +506,10 @@ jobs:
           # cannot change under it. `trace` refuses a catalogue that does not
           # evaluate clean, which fails the release rather than publishing it.
           python3 -m pip install --quiet pyyaml
-          cp harness/native/topologies/catalog/requirements.yaml release/csd4-requirements.yaml
-          cp harness/native/topologies/catalog/topology_vocabulary.json release/csd4-topology_vocabulary.json
-          cp harness/native/topologies/catalog/topology_vocabulary.pin release/csd4-topology_vocabulary.pin
-          python3 -m harness.native trace > release/csd4-traces.json
+          cp harness/csd4/catalog/requirements.yaml release/csd4-requirements.yaml
+          cp harness/csd4/catalog/topology_vocabulary.json release/csd4-topology_vocabulary.json
+          cp harness/csd4/catalog/topology_vocabulary.pin release/csd4-topology_vocabulary.pin
+          python3 -m harness.csd4 trace > release/csd4-traces.json
           cd release
           # shellcheck disable=SC2012
           sha256sum $(ls *.tar.gz *.whl csd4-* 2>/dev/null) > SHA256SUMS

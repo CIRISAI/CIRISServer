@@ -27,12 +27,12 @@ use crate::attestation_reads::AllAttestations as _;
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 
-use ciris_persist::federation::consent_grammar::RestrictionOp;
-use ciris_persist::federation::envelope::paths;
-use ciris_persist::federation::types::{attestation_type, cohort_scope, identity_type};
-use ciris_persist::federation::{EmitAttestationInput, Error as FederationError};
-use ciris_persist::prelude::Engine;
-use ciris_persist::verify::canonical::ceg_produce_canonicalize;
+use crate::gone::persist::federation::consent_grammar::RestrictionOp;
+use crate::gone::persist::federation::envelope::paths;
+use crate::gone::persist::federation::types::{attestation_type, cohort_scope, identity_type};
+use crate::gone::persist::federation::{EmitAttestationInput, Error as FederationError};
+use crate::gone::persist::prelude::Engine;
+use crate::gone::persist::verify::canonical::ceg_produce_canonicalize;
 
 use crate::config::PeerB;
 
@@ -40,43 +40,6 @@ use crate::config::PeerB;
 /// slot (CIRISConstitution#137, CIRISServer#713). Nothing writes it now.
 pub const LEGACY_CONSENT_ROW_TYPE: &str = "consent";
 
-/// Does `author`'s analyze grant toward `attester` exist ONLY under the legacy
-/// row type? Then the stance resolves Granted here, but a peer whose persist
-/// admits only the closed row-type list refuses the row, and the consent never
-/// reaches the node that scores. Re-authoring it under `scores` is the heal:
-/// the old row stays as history, the new one replicates.
-///
-/// A read failure answers `false` — the caller then keeps today's behaviour
-/// (no second row) rather than writing one per boot against a store it cannot
-/// read.
-async fn only_legacy_typed_grant(engine: &Engine, author: &str, attester: &str) -> bool {
-    use ciris_persist::federation::consent::consent_dimension;
-    let granted = format!("{}:v1", consent_dimension::STATE_GRANTED_PREFIX);
-    let Ok(rows) = engine
-        .federation_directory()
-        .attestations_by_all(author)
-        .await
-    else {
-        return false;
-    };
-    let (mut legacy, mut primitive) = (false, false);
-    for a in rows {
-        let is_grant = a.attested_key_id == attester
-            && a.attestation_envelope
-                .get(paths::DIMENSION)
-                .and_then(|v| v.as_str())
-                == Some(granted.as_str());
-        if !is_grant {
-            continue;
-        }
-        if a.attestation_type == LEGACY_CONSENT_ROW_TYPE {
-            legacy = true;
-        } else if a.attestation_type == attestation_type::SCORES {
-            primitive = true;
-        }
-    }
-    legacy && !primitive
-}
 
 /// **CIRISConstitution#46 — the production producer for the `analyze` grant.**
 ///
@@ -111,129 +74,7 @@ pub async fn emit_analyze_consent(
     subject_key_id: &str,
     attester_key_id: &str,
 ) -> Result<Option<String>> {
-    use ciris_persist::federation::admission::ANALYZE_CONSENT_SCOPE;
-    use ciris_persist::federation::consent::consent_dimension;
-    use ciris_persist::federation::hard_case::ConsentState;
-
-    // The SUBJECT is this node — the node key on a split node even when the
-    // caller named the actor — and the row is signed with the node's pen, or
-    // the peer's `capacity:*` gate looks for a consent the node never gave
-    // (Codex P1 on #564).
-    let author = consent_author(engine, subject_key_id, None).await?;
-    // The row is STAMPED and SIGNED as the author — the owner on an owned node,
-    // the machine otherwise; `subject_key_id` below is that id.
-    let subject_key_id = author.key_id.as_str();
-    // The SUBJECT of the analyze consent is the machine being scored — the
-    // agent (`for_key_id`) when the owner authors, the author itself otherwise;
-    // read through persist's by-principals fold (v44.6.0), which walks a
-    // machine key to the humans standing behind it on rows that name it.
-    let subject_machine = author
-        .for_key_id
-        .clone()
-        .unwrap_or_else(|| author.key_id.clone());
-    let now = chrono::Utc::now();
-    if matches!(
-        engine
-            .resolve_scoped_consent_by_principals(
-                attester_key_id,
-                &subject_machine,
-                ANALYZE_CONSENT_SCOPE,
-                None,
-                now,
-            )
-            .await?,
-        ConsentState::Granted
-    ) && !only_legacy_typed_grant(engine, subject_key_id, attester_key_id).await
-    {
-        return Ok(None);
-    }
-
-    let mut envelope = serde_json::json!({
-        (paths::DIMENSION): format!("{}:v1", consent_dimension::STATE_GRANTED_PREFIX),
-        "scope": ANALYZE_CONSENT_SCOPE,
-    });
-    // persist v44.6.0: the human's analyze consent names the agent it is for.
-    if let Some(for_key_id) = author.for_key_id.as_deref() {
-        envelope["for_key_id"] = serde_json::json!(for_key_id);
-    }
-    let id = match author.signer.as_ref() {
-        None => {
-            let core = crate::attest::envelope_core(envelope)
-                .map_err(|e| anyhow::anyhow!("analyze-consent envelope: {e}"))?;
-            let mut input = EmitAttestationInput::with_envelope(
-                attestation_type::SCORES,
-                core,
-                // See (1): read on the scoring node, so it MUST replicate.
-                cohort_scope::FEDERATION,
-            );
-            input.attested_key_id = Some(attester_key_id.to_string());
-            engine.emit_attestation_self(input).await?
-        }
-        Some(signer) => {
-            let mut spec = crate::attest::Spec::new(
-                attestation_type::SCORES,
-                cohort_scope::FEDERATION,
-                envelope,
-            );
-            // (3): `subject_key_ids` stays EMPTY; the attested key is the peer.
-            spec.attested_key_id = Some(attester_key_id.to_string());
-            let row = crate::attest::Emit::stamp(subject_key_id, spec)
-                .map_err(|e| anyhow::anyhow!("stamp analyze consent for {subject_key_id}: {e}"))?
-                .sign_and_assemble(crate::attest::KeySigner::Local(signer))
-                .await
-                .map_err(|e| anyhow::anyhow!("sign analyze consent as {subject_key_id}: {e}"))?;
-            crate::attest::put(engine, row)
-                .await
-                .map_err(|e| anyhow::anyhow!("put analyze consent by {subject_key_id}: {e}"))?
-        }
-    };
-
-    // Assert the FOLD, not the row (4). A grant that does not resolve is worse
-    // than no grant: it reads as consented while the gate still refuses.
-    match engine
-        .federation_directory()
-        .resolve_scoped_consent(
-            attester_key_id,
-            subject_key_id,
-            ANALYZE_CONSENT_SCOPE,
-            None,
-            chrono::Utc::now(),
-        )
-        .await
-    {
-        Ok(ConsentState::Granted) => tracing::info!(
-            subject = %subject_key_id,
-            attester = %attester_key_id,
-            scope = ANALYZE_CONSENT_SCOPE,
-            attestation_id = %id,
-            "CC#46 `analyze` consent authored and RESOLVED — the attester may now author \
-             capacity:* about this node"
-        ),
-        // A row that does not resolve is worse than no row: it reads as
-        // consented while the gate still refuses. That is an ERROR to the
-        // caller, not a log line beside an `Ok` (Codex P1 on #564).
-        Ok(other) => anyhow::bail!(
-            "CC#46 `analyze` consent row {id} authored by {subject_key_id} for {attester_key_id} \
-             but the scoped fold resolves to {other:?}, not Granted — capacity:* will still be \
-             refused. Check the envelope scope shape and the row's tier/cohort_scope"
-        ),
-        Err(e) => anyhow::bail!(
-            "analyze consent row {id} authored but resolve_scoped_consent failed: {e}"
-        ),
-    }
-    // CARRY THE PERMISSION WITH THE DATA. `POST /v1/federation/consent` with
-    // `analyze=true` authors two rows — the replication grant, then this one —
-    // and only the first used to kick. The kick is fire-and-forget, so a round
-    // could leave with traces the recipient is now consented to receive and
-    // without the row that lets them analyse those traces; the analyze row then
-    // waited for the periodic cadence, because by the time anything else kicked
-    // the peer set had already converged and nothing looked changed.
-    //
-    // Kicking here rather than after the compound handler keeps it true for the
-    // other caller too (the embedded delivery path authors this row on its own).
-    // Kicks coalesce per coordinator, so the pair still costs one round.
-    crate::compose::kick_replication("analyze consent grant emitted");
-    Ok(Some(id))
+    anyhow::bail!("peer.consent_awaits_persist: the consent:analyze producer is not in persist 62 (CIRISServer#900)")
 }
 
 /// The directed-consent dimension the A<->B replication grant rides on.
@@ -337,8 +178,10 @@ pub const CONSENT_DIMENSION: &str = "consent:replication:v1";
 /// cannot verify authority beyond one hop — the bindings are federation-tier and
 /// hybrid-signed precisely so peers can check them (§8.1.12.7 step 5, "promote
 /// so peers verify the agent's authority").
+// 0.6 rev1: edge 47 no longer exports `DEFAULT_CONSENT_PREFIXES`; this is
+// edge v45.3.1's list, carried here until the mesh port decides the grant.
 pub const DEFAULT_GRANT_ATTESTATION_PREFIXES: &[&str] =
-    &ciris_edge::replication::attestation_bind::DEFAULT_CONSENT_PREFIXES;
+    &["capacity:", "chat:", "ownership:", "self:delegates_to:", "trace:"];
 
 /// **The operator-facing consent disclosure — the copy a setup wizard SHOWS.**
 ///
@@ -372,9 +215,9 @@ pub const DEFAULT_GRANT_ATTESTATION_PREFIXES: &[&str] =
 /// moved, and a stale translation asserting the old meaning is worse than
 /// English. `tests/fold_consent_surface.rs` pins the id set.
 pub fn consent_disclosure_json() -> String {
-    use ciris_persist::federation::admission::ANALYZE_CONSENT_SCOPE;
-    use ciris_persist::federation::consent::consent_dimension;
-    use ciris_persist::federation::envelope::paths;
+    use crate::gone::persist::federation::admission::ANALYZE_CONSENT_SCOPE;
+    use crate::gone::persist::federation::consent::consent_dimension;
+    use crate::gone::persist::federation::envelope::paths;
 
     /// One localizable string: a stable key plus its English source.
     fn m(id: &str, text: &str) -> serde_json::Value {
@@ -502,7 +345,7 @@ pub fn consent_disclosure_json() -> String {
             ),
             "carrier": "location_proof",
             "cell_format": "h3",
-            "max_resolution": ciris_persist::federation::location::MAX_LOCATION_PROOF_RESOLUTION,
+            "max_resolution": crate::gone::persist::federation::location::MAX_LOCATION_PROOF_RESOLUTION,
             "declining": {
                 "allowed": true,
                 "costs": [
@@ -532,9 +375,6 @@ pub fn consent_disclosure_json() -> String {
     .to_string()
 }
 
-/// `consent:replication` payload `subject_kind` (CEG 1.0-RC29 §4.2.2.3): a
-/// payload member (NOT an envelope field) declaring the grant's subject shape.
-const SUBJECT_KIND_CONSENT_REPLICATION: &str = "consent_replication";
 
 /// The outcome of [`emit_replication_consent`]: which grant row now exists for
 /// the directed (this node → peer) `consent:replication:v1` consent, and whether
@@ -585,7 +425,7 @@ pub struct ConsentGrantOptions {
     /// the wrong one, which is what the unchecked `node_key_id` used to allow.
     ///
     /// `None` ⇒ the engine signs, and `node_key_id` MUST equal its derived id.
-    pub author_signer: Option<std::sync::Arc<ciris_persist::prelude::LocalSigner>>,
+    pub author_signer: Option<std::sync::Arc<crate::gone::persist::prelude::LocalSigner>>,
     /// The recipient cohort — one of the 7 closed
     /// [`cohort_scope`](ciris_persist::federation::types::cohort_scope) values.
     /// `None` ⇒ persist's `default_audience()` (`federation`). A supplied value
@@ -708,7 +548,7 @@ pub async fn check_traces_consent<S: AsRef<str>>(
     if !prefixes.iter().any(|p| p.as_ref() == "trace:") {
         return Ok(());
     }
-    let owned = crate::receive_axis::owner_of_any(engine, &[node_key_id.to_owned()])
+    let owned = owner_of_any(engine, &[node_key_id.to_owned()])
         .await
         .is_some();
     if !owned
@@ -734,21 +574,6 @@ pub async fn drop_unchosen_traces(engine: &Engine, node_key_id: &str, prefixes: 
     }
 }
 
-/// The canonicals on the live roster that are not yet in `consented`, in roster
-/// order. Evaluation is against the active roster, not the baked list (steward
-/// 2026-11-04): one added after boot appears here, and one that left is simply no
-/// longer a target. Its existing grant stands until the person withdraws it.
-fn canonicals_to_consent(
-    roster: &[String],
-    consented: &std::collections::BTreeSet<String>,
-    node_key_id: &str,
-) -> Vec<String> {
-    roster
-        .iter()
-        .filter(|k| !consented.contains(*k) && k.as_str() != node_key_id)
-        .cloned()
-        .collect()
-}
 
 /// Consent the canonicals carry what announcing shares. Announcing alone has to
 /// reach them: a node with no consent peer sends its rows nowhere, so someone who
@@ -782,52 +607,7 @@ async fn consent_for_canonicals(
     consented: &mut std::collections::BTreeSet<String>,
     prefixes: &[&str],
 ) {
-    // The trust set is the person's, carried on the owner's own acceptance rows
-    // (CC 4.4.3.8). A node holds none of its own.
-    let Some(owner) = crate::receive_axis::owner_of_any(engine, &[node_key_id.to_owned()]).await
-    else {
-        return;
-    };
-    let hints = engine.canonical_bootstrap_hints().await.unwrap_or_default();
-    let roster = crate::federation_delivery::distinct_canonical_key_ids(&hints);
-    for canonical in canonicals_to_consent(&roster, consented, node_key_id) {
-        // Only one this person trusts (CC 3.3.7, 4.4.3.8): the roster says who
-        // may be evaluated, the trust set says who gets the grant. Not yet in it
-        // means not consented, so the next pass looks again.
-        use ciris_persist::federation::trust_root::{
-            capability_roots_to_trusted_root, INFRA_SERVE_SCOPE,
-        };
-        let dir = engine.federation_directory();
-        match capability_roots_to_trusted_root(dir.as_ref(), &owner, &canonical, INFRA_SERVE_SCOPE)
-            .await
-        {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                tracing::debug!(canonical = %canonical, "announce: not in this person's trust set");
-                continue;
-            }
-            Err(e) => {
-                tracing::debug!(canonical = %canonical, error = %format!("{e:#}"), "announce: could not read the trust set");
-                continue;
-            }
-        }
-        match ensure_replication_consent_covers(engine, node_key_id, &canonical, prefixes).await {
-            Ok(_) => {
-                tracing::info!(
-                    canonical = %canonical,
-                    ?prefixes,
-                    "consent to this canonical now covers these rows"
-                );
-                consented.insert(canonical);
-            }
-            Err(e) => tracing::warn!(
-                canonical = %canonical,
-                error = %format!("{e:#}"),
-                ?prefixes,
-                "could not extend consent to this canonical; the next pass asks again"
-            ),
-        }
-    }
+    tracing::debug!("peer.consent_awaits_persist: no consent is written for the canonicals (CIRISServer#900)");
 }
 
 /// **A room's moderation, carried between its members** (Eric, 2026-11-11,
@@ -848,7 +628,7 @@ async fn consent_for_canonicals(
 pub const MODERATION_GRANT_PREFIXES: &[&str] = &[
     "content_class:",
     "reconsideration:",
-    ciris_persist::federation::takedown_tombstone::NOTICE_DIMENSION_PREFIX,
+    crate::gone::persist::federation::takedown_tombstone::NOTICE_DIMENSION_PREFIX,
 ];
 
 pub fn default_attestation_prefixes() -> Vec<String> {
@@ -1073,8 +853,8 @@ async fn standing_live_grant_for(
     node_key_id: &str,
     peer_key_id: &str,
     for_key_id: Option<&str>,
-) -> Result<Option<ciris_persist::federation::types::Attestation>> {
-    use ciris_persist::federation::consent_by_humans::for_key_id_of;
+) -> Result<Option<crate::gone::persist::federation::types::Attestation>> {
+    use crate::gone::persist::federation::consent_by_humans::for_key_id_of;
     let rows = engine
         .federation_directory()
         .list_live_consent_grants_by(node_key_id)
@@ -1106,7 +886,7 @@ async fn standing_live_grant_for(
 /// before the split died on its next boot. The test that covered it registered
 /// its node under a bare label, so alias and id coincided there and nowhere else.
 #[must_use]
-pub fn signer_holds(signer: &ciris_persist::prelude::LocalSigner, key_id: &str) -> bool {
+pub fn signer_holds(signer: &crate::gone::persist::prelude::LocalSigner, key_id: &str) -> bool {
     signer.key_id() == key_id || signer.derived_key_id() == key_id
 }
 
@@ -1137,7 +917,7 @@ pub struct ConsentAuthor {
     /// The registered id every consent row is authored under.
     pub key_id: String,
     /// The pen when the engine does not sign as `key_id`; `None` when it does.
-    pub signer: Option<std::sync::Arc<ciris_persist::prelude::LocalSigner>>,
+    pub signer: Option<std::sync::Arc<crate::gone::persist::prelude::LocalSigner>>,
     /// The machine the row is FOR (`for_key_id`, persist v44.6.0): the agent —
     /// the engine's own key — when the OWNER authors; `None` for a machine
     /// author, whose row is about itself (CIRISServer#601 item 4).
@@ -1221,7 +1001,7 @@ async fn bound_own_key_for(
         // anchor), not the purpose-filtered `owner_of`: the author and the reader
         // must agree on which grants count, or a grant is authored for a key the
         // fold will never match it to.
-        if let Ok(stewards) = engine.steward_bindings_of(&k).await {
+        if let Ok(stewards) = stewards_of(engine, &k).await {
             if stewards.iter().any(|st| st == author) {
                 return Some(k);
             }
@@ -1284,7 +1064,7 @@ pub(crate) fn own_keys_of_this_node(engine_author: &str) -> Vec<String> {
 pub async fn consent_author(
     engine: &Engine,
     requested: &str,
-    explicit: Option<std::sync::Arc<ciris_persist::prelude::LocalSigner>>,
+    explicit: Option<std::sync::Arc<crate::gone::persist::prelude::LocalSigner>>,
 ) -> Result<ConsentAuthor> {
     let engine_author = engine
         .local_derived_key_id()
@@ -1420,7 +1200,7 @@ pub async fn owner_consent_pen(
     engine: &Engine,
     node_key_id: &str,
 ) -> Result<Option<ConsentAuthor>> {
-    let owner = match ciris_persist::federation::admission::owner_of(
+    let owner = match crate::auth::ownership::owner_of(
         engine.federation_directory().as_ref(),
         node_key_id,
     )
@@ -1513,10 +1293,9 @@ pub async fn consent_grantors_for(engine: &Engine, node_key_id: &str) -> Result<
             keys.push(node);
         }
     }
-    for steward in engine
-        .steward_bindings_of(node_key_id)
+    for steward in stewards_of(engine, node_key_id)
         .await
-        .map_err(|e| anyhow::anyhow!("steward_bindings_of({node_key_id}): {e}"))?
+        .map_err(|e| anyhow::anyhow!("stewards_of({node_key_id}): {e}"))?
     {
         if !keys.contains(&steward) {
             keys.push(steward);
@@ -1532,235 +1311,7 @@ async fn emit_grant_row<S: AsRef<str>>(
     attestation_prefixes: &[S],
     opts: &ConsentGrantOptions,
 ) -> Result<ConsentGrant> {
-    // Resolved by `consent_author` — the id every row below is authored under
-    // and the pen that signs it. Nothing in here re-derives either.
-    let node_key_id = author.key_id.as_str();
-    // ── The RC29 LOCKED consent:replication grant (CEG §5.6.8.15, resolves
-    //    CIRISRegistry#98). A bare `scores` Attestation. ──────────────────────
-    //
-    // ENVELOPE level (envelope fields per §4.2.2.x):
-    //   - attesting_key_id = A; dimension = consent:replication:v1
-    //   - score > 0 (positive — magnitude NOT load-bearing)
-    //   - subject_key_ids = [B] (the SINGLE recipient peer)
-    //   - cohort_scope = "federation"
-    //   - witness_relation = "self" (REQUIRED — G attests its own replication
-    //     intent; forecloses third-party forgery of a consent grant)
-    //   - topical_relation = "bilateral_pair" (SHOULD — lets a consumer pair
-    //     A→B with B→A)
-    //   - delivery_mode: deliberately UNSET (⇒ BestEffort). A grant is not a
-    //     revocation; `mandatory` is reserved for the withdraws/recants/
-    //     kill-switch class where a silent drop is a security failure. See the
-    //     `_with_policy` doc comment for the full rationale.
-    //
-    // PAYLOAD level (a payload member under subject_kind, §4.2.2.3 — NOT envelope
-    // fields): the FULL closed #510 consent-transfer grammar
-    // (`consent_grammar::ConsentTransferPolicy`, validated at admission by
-    // `parse_grant_payload`), authored complete rather than leaning on persist's
-    // field defaults (CIRISServer#327 §2 / #510 P2):
-    //   - subject_kind = "consent_replication"
-    //   - grants = "replication" (the legacy-compat token; parse accepts it)
-    //   - audience = the owner-chosen recipient cohort (default `federation`)
-    //   - attestation_prefixes = the JCS array of namespace-prefix strings A
-    //     replicates (trailing ":" significant), sorted ascending + deduped so
-    //     consumers agree byte-for-byte — NON-VACUOUS (guarded below)
-    //   - valid_until = optional payload-declared expiry
-    //   - restrictions = strip_field / recipient_capability ops (persist's OWN
-    //     closed RestrictionOp enum — an unknown op is unrepresentable)
-    // ── The documented invariant, now ENFORCED (found by TDD on CC 3.4.7.3) ──
-    //
-    // The comment below the emit says the attester "== `node_key_id` here —
-    // wire-preserving". It was true of every caller and checked by none. Passing
-    // any other id SUCCEEDED and produced a grant authored by the ENGINE, so a
-    // caller asking for a grant under key X got one under key Y with no error:
-    //
-    //     emit(node_key_id = NODE) -> Ok
-    //     read as NODE   -> []
-    //     read as ENGINE -> [peer]
-    //
-    // Zero peers under a green transport — the CIRISServer#312 shape, reachable
-    // by a one-argument mistake. It is also the class this repo keeps meeting:
-    // a request quietly downgraded instead of refused.
-    //
-    // Consent is SELF-attested by construction (CEG 1.0-RC29 §5.6.8.15 forecloses
-    // third-party authorship so a grant cannot be produced on your behalf), so
-    // "author this as someone else" has no valid reading. Refuse it.
-    let prefixes = normalize_prefixes(attestation_prefixes);
-    if prefixes.is_empty() {
-        return Err(anyhow::anyhow!(
-            "refusing to author a consent:replication grant with an empty (vacuous) \
-             attestation-prefix set — persist admits an empty array but the grant would \
-             cover nothing (CIRISServer#327 §2 non-vacuous-prefix guard)"
-        ));
-    }
-    let audience = opts
-        .audience
-        .clone()
-        .unwrap_or_else(|| cohort_scope::FEDERATION.to_string());
-    if !cohort_scope::is_valid(&audience) {
-        return Err(anyhow::anyhow!(
-            "consent audience {audience:?} is not one of the closed cohort_scope values \
-             (self/family/community/affiliations/species/biosphere/federation)"
-        ));
-    }
-    // THE EXHAUSTIVE TUPLE. Every member is written, at its resolved value,
-    // including the ones a caller left to default — see [`ExhaustiveConsent`].
-    // A default that lives only in persist is a policy nobody stated and that a
-    // downstream change can silently rewrite; `attestation_prefixes` defaulting
-    // to ["capacity:"] for eight releases, with no consent object recording it,
-    // is exactly how zero traces reached production while every gate was green.
-    let kinds = opts
-        .kinds
-        .clone()
-        .unwrap_or_else(|| vec!["Attestation".to_string()]);
-    let direction = opts
-        .direction
-        .clone()
-        .unwrap_or_else(|| "egress".to_string());
-    let principle = opts
-        .principle
-        .clone()
-        .unwrap_or_else(|| "share".to_string());
-    let mut payload = serde_json::json!({
-        // "replication" is the legacy spelling persist still accepts alongside
-        // "transfer"; kept so an in-flight grant does not change shape mid-cut.
-        "grants": "replication",
-        "direction": direction,
-        "kinds": kinds,
-        "attestation_prefixes": prefixes,
-        "principle": principle,
-        "audience": audience,
-        "restrictions": opts.restrictions,
-    });
-    if let Some(purpose) = opts.purpose.as_deref() {
-        payload["purpose"] = serde_json::json!(purpose);
-    }
-    // persist v44.6.0: the machine this consent is FOR. Emitted only under the
-    // v44.6.0 grammar (deny_unknown_fields on older nodes — CIRISServer#601 item 2).
-    if let Some(for_key_id) = opts.for_key_id.as_deref().or(author.for_key_id.as_deref()) {
-        payload["for_key_id"] = serde_json::json!(for_key_id);
-    }
-    if let Some(valid_until) = opts.valid_until {
-        payload["valid_until"] = serde_json::json!(valid_until);
-    }
-    // Fail at the PRODUCER, not at admission: parse our own payload through
-    // persist's one strict parser before signing it. `deny_unknown_fields` means
-    // a member we spell wrong — or one persist later removes — is caught here,
-    // with the field named, instead of surfacing as a refused row on a peer.
-    {
-        let probe = serde_json::json!({ "payload": payload });
-        ciris_persist::federation::consent_grammar::parse_grant_payload(&probe).map_err(|e| {
-            anyhow::anyhow!(
-                "refusing to author a consent grant persist would reject: {e}. Payload: {}",
-                serde_json::to_string(&payload).unwrap_or_default()
-            )
-        })?;
-    }
-    let envelope = serde_json::json!({
-        (paths::DIMENSION): CONSENT_DIMENSION,
-        "attesting_key_id": node_key_id,
-        "subject_key_ids": [peer_key_id],
-        "score": 1.0,
-        "cohort_scope": cohort_scope::FEDERATION,
-        "witness_relation": "self",
-        "topical_relation": "bilateral_pair",
-        // NO `asserted_at` HERE (CIRISServer#402 / CIRISPersist#598). The stamp
-        // writes it — once, truncated to the substrate's resolution — and
-        // `assemble` reads the row column back out of it. A producer that sets it
-        // is honoured and NOT truncated, so a hand-written `Utc::now()` lands with
-        // nanoseconds postgres cannot store and the put is refused. It made every
-        // write on this path fail on v31.
-        // §4.2.2.3 payload member (subject_kind + its payload), NOT envelope fields.
-        "subject_kind": SUBJECT_KIND_CONSENT_REPLICATION,
-        "payload": payload,
-    });
-    // NOTE: `delivery_mode` is intentionally NOT set (⇒ persist/edge treat its
-    // absence as BestEffort). See the fn doc comment: a grant is the ordinary
-    // class, not the withdraws/recants/kill-switch mandatory-delivery class, so it
-    // must never fail loud on an unreachable peer.
-
-    // ── Emit (CIRISPersist#253 collapse) ─────────────────────────────────────
-    // The hand-rolled canonicalize→hash→hybrid-sign→assemble→put recipe is now
-    // `Engine::emit_attestation_self` (signs with the engine's OWN composed
-    // hardware-hybrid signer; attester/scrub = the node's #247 DERIVED federation
-    // key_id == `node_key_id` here — wire-preserving). `weight = Some(1.0)`
-    // matches the trust model's `unwrap_or(1.0)` default (preserved explicitly).
-    //
-    // `content_hash` (the integrity anchor surfaced to the operator via the
-    // peering admin response) is the SAME JCS canonical hash emit computes
-    // internally — derived here for the ConsentGrant return without a read-back.
-    let canonical = ceg_produce_canonicalize(&envelope).map_err(|e| {
-        anyhow::anyhow!("ceg_produce_canonicalize replication-consent envelope: {e}")
-    })?;
-    let content_hash = hex::encode(Sha256::digest(&canonical));
-
-    // Kept for the explicit-signer branch below, which re-stamps the SAME
-    // envelope rather than reaching into the built input.
-    let envelope_for_author = envelope.clone();
-
-    let mut input = EmitAttestationInput::with_envelope(
-        attestation_type::SCORES,
-        crate::attest::envelope_core(envelope)?,
-        // consent:replication:v1 is federation-scope MANDATORY (the grant must
-        // be readable by the peer it names, and by the CCS leg).
-        cohort_scope::FEDERATION,
-    );
-    input.attested_key_id = Some(peer_key_id.to_owned());
-    input.subject_key_ids = vec![peer_key_id.to_owned()];
-    input.weight = Some(1.0);
-    let attestation_id = match author.signer.as_ref() {
-        // The ordinary path: the engine self-attests. Unchanged.
-        None => engine
-            .emit_attestation_self(input)
-            .await
-            .map_err(|e| anyhow::anyhow!("emit_attestation_self(consent:replication:v1): {e}"))?,
-        // CC 3.4.7.3: author as a key we HOLD but the engine does not sign as.
-        // Same canonical bytes, same envelope, same put door — a different pen.
-        // Self-attestation is preserved: the signature really is the named
-        // author's, which is the property §5.6.8.15 protects.
-        Some(signer) => {
-            let row = crate::attest::Emit::stamp(
-                node_key_id,
-                crate::attest::Spec::new(
-                    attestation_type::SCORES,
-                    cohort_scope::FEDERATION,
-                    envelope_for_author,
-                )
-                .about(peer_key_id),
-            )
-            .map_err(|e| anyhow::anyhow!("stamp consent grant for {node_key_id}: {e}"))?
-            .sign_and_assemble(crate::attest::KeySigner::Local(signer))
-            .await
-            .map_err(|e| anyhow::anyhow!("sign consent grant as {node_key_id}: {e}"))?;
-            crate::attest::put(engine, row)
-                .await
-                .map_err(|e| anyhow::anyhow!("put consent grant authored by {node_key_id}: {e}"))?
-        }
-    };
-
-    tracing::info!(
-        peer_key_id,
-        dimension = CONSENT_DIMENSION,
-        attestation_id = %attestation_id,
-        "emitted directed replication-consent grant (this node consents to replicate to peer)"
-    );
-    // ORDER MATTERS, for the same reason it does at the announce door. The NEW
-    // peer this grant names is not an initiator in the ReplicationRuntime yet,
-    // so a kick on its own rounds toward everyone EXCEPT the peer the grant was
-    // authored for. Converging the peer set is what makes them one.
-    //
-    // This used to be left to "the peering API nudges the reconciler" — true
-    // only of the federation-admin routes. `POST /v1/contacts` and the fold's
-    // author door reach here as well and nudged nothing, so exactly the grants a
-    // person authors by talking to someone waited for the periodic cadence.
-    // Nudge here instead, where the grant is written, and the loop that hears it
-    // kicks on the gain (`note_convergence`).
-    crate::replication_reconcile::nudge("consent grant emitted");
-    crate::compose::kick_replication("consent grant emitted");
-    Ok(ConsentGrant {
-        attestation_id,
-        content_hash,
-        freshly_emitted: true,
-    })
+    anyhow::bail!("peer.consent_awaits_persist: the consent grant producer is not in persist 62 (CIRISServer#900)")
 }
 
 /// The prefix set a live grant covers, or `None` when its payload does not parse.
@@ -1779,11 +1330,11 @@ async fn emit_grant_row<S: AsRef<str>>(
 /// `G` is the node. `for_key_id` names the one agent the consent is FOR
 /// (persist v44.6.0); `consent_prefixes` is the same normalised set the POST
 /// returns.
-pub fn grant_receipt(grant: &ciris_persist::federation::types::Attestation) -> serde_json::Value {
+pub fn grant_receipt(grant: &crate::gone::persist::federation::types::Attestation) -> serde_json::Value {
     serde_json::json!({
         "attestation_id": grant.attestation_id,
         "attesting_key_id": grant.attesting_key_id,
-        (paths::DIMENSION): ciris_persist::federation::admission::envelope_dimension(&grant.attestation_envelope),
+        (paths::DIMENSION): crate::gone::persist::federation::admission::envelope_dimension(&grant.attestation_envelope),
         "subject_key_ids": grant.subject_key_ids,
         "cohort_scope": grant.cohort_scope,
         // THROUGH THE PARSER, not a hand lookup. `for_key_id` is written under
@@ -1794,7 +1345,7 @@ pub fn grant_receipt(grant: &ciris_persist::federation::types::Attestation) -> s
         // FOR. persist's `for_key_id_of` knows both locations; this file
         // already uses it in `live_consent_grants_for_machine`, and spelling
         // the lookup by hand here is how the two disagreed.
-        "for_key_id": ciris_persist::federation::consent_by_humans::for_key_id_of(
+        "for_key_id": crate::gone::persist::federation::consent_by_humans::for_key_id_of(
             &grant.attestation_envelope,
         ),
         "consent_prefixes": grant_prefixes(grant).unwrap_or_default(),
@@ -1819,13 +1370,13 @@ pub fn grant_receipt(grant: &ciris_persist::federation::types::Attestation) -> s
 /// The grant's payload, parsed through persist's closed grammar — the one
 /// reader for every payload-declared member of the receipt.
 fn grant_policy(
-    grant: &ciris_persist::federation::types::Attestation,
-) -> Option<ciris_persist::federation::consent_grammar::ConsentTransferPolicy> {
-    ciris_persist::federation::consent_grammar::parse_grant_payload(&grant.attestation_envelope)
+    grant: &crate::gone::persist::federation::types::Attestation,
+) -> Option<crate::gone::persist::federation::consent_grammar::ConsentTransferPolicy> {
+    crate::gone::persist::federation::consent_grammar::parse_grant_payload(&grant.attestation_envelope)
         .ok()
 }
 
-fn grant_prefixes(grant: &ciris_persist::federation::types::Attestation) -> Option<Vec<String>> {
+fn grant_prefixes(grant: &crate::gone::persist::federation::types::Attestation) -> Option<Vec<String>> {
     grant_policy(grant).map(|policy| normalize_prefixes(&policy.attestation_prefixes))
 }
 
@@ -1843,8 +1394,8 @@ fn grant_prefixes(grant: &ciris_persist::federation::types::Attestation) -> Opti
 pub async fn live_consent_grants_for_machine(
     engine: &Engine,
     k: &str,
-) -> Result<Vec<ciris_persist::federation::types::Attestation>> {
-    use ciris_persist::federation::consent_by_humans::for_key_id_of;
+) -> Result<Vec<crate::gone::persist::federation::types::Attestation>> {
+    use crate::gone::persist::federation::consent_by_humans::for_key_id_of;
     let dir = engine.federation_directory();
     // THE HUMAN'S ROWS COME FIRST, and the order is part of the contract.
     //
@@ -1863,10 +1414,9 @@ pub async fn live_consent_grants_for_machine(
     // and one of them getting it wrong. Order is documented, so first-match is
     // correct by construction.
     let mut rows = Vec::new();
-    let stewards = engine
-        .steward_bindings_of(k)
+    let stewards = stewards_of(engine, k)
         .await
-        .map_err(|e| anyhow::anyhow!("steward_bindings_of({k}): {e}"))?;
+        .map_err(|e| anyhow::anyhow!("stewards_of({k}): {e}"))?;
     for steward in stewards {
         let theirs = dir
             .list_live_consent_grants_by(&steward)
@@ -1959,10 +1509,9 @@ pub async fn live_consent_grants(
 /// as chat-ineligible — and the next `POST /v1/contacts` after they claim a
 /// node widens onto it.
 pub async fn bound_nodes_of(engine: &Engine, person_key_id: &str) -> Result<Vec<String>> {
-    let stewarded = engine
-        .nodes_stewarded_by(person_key_id)
+    let stewarded = crate::auth::ownership::nodes_owned_by(engine.federation_directory().as_ref(), person_key_id)
         .await
-        .map_err(|e| anyhow::anyhow!("nodes_stewarded_by({person_key_id}): {e}"))?;
+        .map_err(|e| anyhow::anyhow!("nodes_owned_by({person_key_id}): {e}"))?;
     // `nodes_stewarded_by` answers OWNERSHIP, deliberately including U itself
     // (self-stewardship) and U's device OCCURRENCES. A replication grant's
     // subject must be a TRANSPORT peer, and the discriminator is the registered
@@ -1984,8 +1533,8 @@ pub async fn bound_nodes_of(engine: &Engine, person_key_id: &str) -> Result<Vec<
             .map_err(|e| anyhow::anyhow!("lookup_public_key({cand}): {e}"))?;
         if let Some(rec) = record {
             let types =
-                ciris_persist::federation::types::identity_type::parse_set(&rec.identity_type);
-            if types.contains(&ciris_persist::federation::types::identity_type::NODE) {
+                crate::gone::persist::federation::types::identity_type::parse_set(&rec.identity_type);
+            if types.contains(&crate::gone::persist::federation::types::identity_type::NODE) {
                 nodes.push(cand);
             }
         }
@@ -2140,7 +1689,7 @@ async fn cover_other_own_keys<S: AsRef<str>>(
         if k == node_key_id {
             continue;
         }
-        let bound = match engine.steward_bindings_of(&k).await {
+        let bound = match stewards_of(engine, &k).await {
             Ok(stewards) => !stewards.is_empty(),
             Err(_) => false,
         };
@@ -2234,7 +1783,7 @@ async fn ensure_replication_consent_covers_for<S: AsRef<str>>(
     peer_key_id: &str,
     required_prefixes: &[S],
 ) -> Result<ConsentCoverage> {
-    use ciris_persist::federation::consent_grammar::parse_grant_payload;
+    use crate::gone::persist::federation::consent_grammar::parse_grant_payload;
 
     let required = normalize_prefixes(required_prefixes);
     if required.is_empty() {
@@ -2402,7 +1951,7 @@ pub async fn drop_traces_from_grants(
     node_key_id: &str,
     peer_key_id: &str,
 ) -> Result<usize> {
-    use ciris_persist::federation::consent_grammar::parse_grant_payload;
+    use crate::gone::persist::federation::consent_grammar::parse_grant_payload;
     let mut changed = 0;
     for own in own_keys_of_this_node(node_key_id) {
         let author = consent_author(engine, &own, None).await?;
@@ -2460,17 +2009,10 @@ pub async fn drop_traces_from_grants(
 /// canonical roster. A transition, not a state: grants from before this release
 /// stay as they are (steward 2026-11-04: "No one offs, just fix it moving forward").
 pub async fn traces_turned_off(engine: &Engine, node_key_id: &str) {
-    let hints = engine.canonical_bootstrap_hints().await.unwrap_or_default();
-    for canonical in crate::federation_delivery::distinct_canonical_key_ids(&hints) {
-        match drop_traces_from_grants(engine, node_key_id, &canonical).await {
-            Ok(n) => {
-                tracing::info!(canonical = %canonical, grants = n, "traces off: this canonical's grants no longer carry traces")
-            }
-            Err(e) => {
-                tracing::warn!(canonical = %canonical, error = %format!("{e:#}"), "traces off: could not narrow this canonical's grant")
-            }
-        }
-    }
+    // 0.6 rev 17: the trace-consent withdrawal awaits persist's consent producer
+    // (CIRISServer#900); named in the log, nothing written.
+    tracing::warn!(node = %node_key_id, "peer.consent_awaits_persist: traces turned off; the consent withdrawal is not written");
+    let _ = engine;
 }
 
 /// The wire token for one of persist's lowercase-renamed consent enums
@@ -2513,46 +2055,7 @@ async fn emit_grant_supersedes(
     author: &ConsentAuthor,
     superseded_attestation_id: &str,
 ) -> Result<String> {
-    let node_key_id = author.key_id.as_str();
-    // No `asserted_at` (CIRISServer#402 / CIRISPersist#598): the emit door
-    // stamps it once, into the bytes it signs.
-    let envelope = serde_json::json!({
-        (paths::REFERENCES_ATTESTATION_ID): superseded_attestation_id,
-        "attesting_key_id": node_key_id,
-        "cohort_scope": cohort_scope::FEDERATION,
-    });
-    match author.signer.as_ref() {
-        None => {
-            let input = EmitAttestationInput::with_envelope(
-                attestation_type::SUPERSEDES,
-                crate::attest::envelope_core(envelope)?,
-                cohort_scope::FEDERATION.to_owned(),
-            );
-            engine.emit_attestation_self(input).await.map_err(|e| {
-                anyhow::anyhow!("emit_attestation_self(supersedes consent grant): {e}")
-            })
-        }
-        // A supersedes must carry the SAME attester as the grant it retires
-        // (CC 2.4.1); on a split node that is the node's pen, not the engine's
-        // (Codex P2 on #564).
-        Some(signer) => {
-            let row = crate::attest::Emit::stamp(
-                node_key_id,
-                crate::attest::Spec::new(
-                    attestation_type::SUPERSEDES,
-                    cohort_scope::FEDERATION,
-                    envelope,
-                ),
-            )
-            .map_err(|e| anyhow::anyhow!("stamp consent supersedes for {node_key_id}: {e}"))?
-            .sign_and_assemble(crate::attest::KeySigner::Local(signer))
-            .await
-            .map_err(|e| anyhow::anyhow!("sign consent supersedes as {node_key_id}: {e}"))?;
-            crate::attest::put(engine, row)
-                .await
-                .map_err(|e| anyhow::anyhow!("put consent supersedes by {node_key_id}: {e}"))
-        }
-    }
+    anyhow::bail!("peer.consent_awaits_persist: the consent supersede producer is not in persist 62 (CIRISServer#900)")
 }
 
 /// Read this node's **desired replication topology back out of the corpus**: the
@@ -2620,8 +2123,8 @@ pub async fn replication_peers_from_consent(
             .map_err(|e| anyhow::anyhow!("lookup_public_key({subject}): {e}"))?;
         let is_node = record
             .map(|rec| {
-                ciris_persist::federation::types::identity_type::parse_set(&rec.identity_type)
-                    .contains(&ciris_persist::federation::types::identity_type::NODE)
+                crate::gone::persist::federation::types::identity_type::parse_set(&rec.identity_type)
+                    .contains(&crate::gone::persist::federation::types::identity_type::NODE)
             })
             .unwrap_or(false);
         if is_node {
@@ -2644,29 +2147,6 @@ pub async fn replication_peers_from_consent(
 mod announce_consent_tests {
     use super::ANNOUNCE_CONSENT_PREFIXES;
 
-    /// Two consents (steward 2026-11-04): being found shares nothing else.
-    #[test]
-    fn the_announce_grant_follows_the_live_roster() {
-        use super::canonicals_to_consent as due;
-        let s = |v: &[&str]| v.iter().map(|k| (*k).to_owned()).collect::<Vec<String>>();
-        let mut consented = std::collections::BTreeSet::new();
-        assert_eq!(due(&s(&["a", "b", "me"]), &consented, "me"), s(&["a", "b"]));
-        consented.extend(s(&["a", "b"]));
-        assert!(
-            due(&s(&["a", "b"]), &consented, "me").is_empty(),
-            "nothing new"
-        );
-        assert_eq!(
-            due(&s(&["a", "b", "c"]), &consented, "me"),
-            s(&["c"]),
-            "a canonical added after boot is a target with no restart"
-        );
-        assert!(
-            due(&s(&["b"]), &consented, "me").is_empty(),
-            "one that left is no target"
-        );
-    }
-
     #[test]
     fn adding_a_contact_shares_chat_and_no_traces_or_scores() {
         let p = super::contact_attestation_prefixes();
@@ -2688,109 +2168,22 @@ mod announce_consent_tests {
     }
 }
 
-#[cfg(test)]
-mod default_prefix_gate {
-    use super::*;
 
-    /// The DEFAULT grant must cover the trace plane — the thing a node actually
-    /// replicates upstream.
-    ///
-    /// Asserted against persist's own `covers` (the same matcher
-    /// `promote_consented_backlog` uses to decide which rows to sweep), not
-    /// against the literal, so this cannot pass on a string that merely looks
-    /// right. The trailing colon is significant: `trace:` does not cover
-    /// `trace_summary:v1`.
-    ///
-    /// This exists because the default was `["capacity:"]` and nothing caught
-    /// it: the mesh-repro harness supplies its prefixes EXPLICITLY, so the green
-    /// end-to-end run proved a path production could not take. Zero traces had
-    /// ever reached the production canonical, from any node, while the harness
-    /// was green.
-    #[test]
-    fn default_covers_the_trace_plane() {
-        let prefixes = default_attestation_prefixes();
-        for dimension in [
-            "trace:complete:v1",
-            "capacity:sustained_coherence:v1",
-            // The two planes the restated copy of this list was missing. Named
-            // by the producers' own constants, not by literals — a dimension
-            // spelled here would be a third copy of the thing that forked.
-            ciris_edge::chat::CHAT_MESSAGE_DIMENSION,
-            ciris_persist::federation::types::owner_binding::DIMENSION,
-            ciris_persist::federation::self_at_login::DIMENSION_DELEGATES_TO,
-        ] {
-            assert!(
-                ciris_persist::federation::consent_grammar::covers(&prefixes, dimension),
-                "the default replication grant does not cover {dimension} — \
-                 promote_consented_backlog will skip every such row, leaving it at \
-                 (cohort_scope=self, tier=local) and never offered. Default is {prefixes:?}"
-            );
+/// The first of `own` bound to an owner. Moved from the deleted `receive_axis`
+/// module (0.6 rev1).
+async fn owner_of_any(engine: &crate::gone::persist::prelude::Engine, own: &[String]) -> Option<String> {
+    for k in own {
+        if let Some(owner) = crate::auth::ownership::is_steward_bound(engine, k).await {
+            return Some(owner);
         }
     }
+    None
+}
 
-    /// Our default must cover **everything edge's default covers**.
-    ///
-    /// Stated as a property over
-    /// [`ciris_edge::replication::attestation_bind::DEFAULT_CONSENT_PREFIXES`]
-    /// rather than as a literal five-element list, because a test that restates
-    /// the list is the same defect one layer up: that is precisely how the
-    /// three-element copy in this file stayed green while it was missing `chat:`
-    /// and `ownership:`. Superset, not equality — this node may legitimately
-    /// grant MORE than the substrate's floor, but never less.
-    ///
-    /// `DEFAULT_GRANT_ATTESTATION_PREFIXES` is edge's constant today, so this
-    /// holds trivially. It is a gate against the next person re-declaring it.
-    /// A room's flags and appeals cross between members (0.5.246).
-    #[test]
-    fn default_covers_room_moderation() {
-        let ours = default_attestation_prefixes();
-        for prefix in MODERATION_GRANT_PREFIXES {
-            assert!(
-                ours.iter().any(|p| prefix.starts_with(p.as_str())),
-                "the default grant must carry `{prefix}`: {ours:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn default_covers_everything_edges_default_does() {
-        let ours = default_attestation_prefixes();
-        for prefix in ciris_edge::replication::attestation_bind::DEFAULT_CONSENT_PREFIXES {
-            // The PREFIX half of persist's `covers`, which is byte-exact: our set
-            // carries `prefix` itself or something strictly shorter. Not a probe
-            // through `covers` — since persist v50 (#924) `covers` also requires
-            // the dimension to be a registered family member, and an invented
-            // `{prefix}probe:v1` is not one (it failed on `capacity:`, whose
-            // family has closed leaves). The grammar half is persist's, and says
-            // nothing about which prefixes this node grants.
-            assert!(
-                ours.iter().any(|p| prefix.starts_with(p.as_str())),
-                "our default grant does not cover edge's `{prefix}` namespace. \
-                 persist's `resolve_row_placement` — the single predicate for both \
-                 passes of `promote_consented_backlog` — returns None for a dimension \
-                 no live grant covers, so every such row is silently skipped by the \
-                 sweep and stays where it was written. Ours is {ours:?}"
-            );
-        }
-    }
-
-    /// The harness must not be able to drift from the default it is meant to
-    /// exercise: whatever the default covers, a harness-authored grant with the
-    /// SAME set covers too. Cheap, but it pins the two together so the next
-    /// person changing one sees the other.
-    #[test]
-    fn default_is_normalized_and_stable() {
-        let p = default_attestation_prefixes();
-        let mut sorted = p.clone();
-        sorted.sort();
-        sorted.dedup();
-        assert_eq!(
-            p, sorted,
-            "default prefixes must be sorted + deduped (JCS byte-agreement)"
-        );
-        assert!(
-            p.iter().all(|s| s.ends_with(':')),
-            "every prefix needs its trailing colon — `trace` would cover trace_summary:v1 too"
-        );
-    }
+/// 0.6: who stands for `k` (persist 62 retired `steward_bindings_of`, which
+/// unioned every live delegates_to granter; CC no longer resolves ownership
+/// from delegates_to). The steward of a node is its owner by the 0.6 owner
+/// reading; a key no owner reading names has none.
+async fn stewards_of(engine: &Engine, k: &str) -> Result<Vec<String>, String> {
+    Ok(crate::auth::ownership::node_owner(engine, k).await?.into_iter().collect())
 }

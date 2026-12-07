@@ -24,9 +24,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::engine::{SelfAtLoginInput, SelfAtLoginOccurrence};
-use ciris_persist::federation::EncryptionPubkeys;
-use ciris_persist::prelude::{Engine, HybridPolicy};
+use crate::gone::persist::engine::{SelfAtLoginInput, SelfAtLoginOccurrence};
+use crate::gone::persist::federation::EncryptionPubkeys;
+use crate::gone::persist::prelude::{Engine, HybridPolicy};
 use serde::{Deserialize, Serialize};
 
 use super::refusal::refuse;
@@ -70,17 +70,6 @@ struct OccurrenceDto {
     transport_destinations: Vec<(String, String)>,
 }
 
-impl From<OccurrenceDto> for SelfAtLoginOccurrence {
-    fn from(d: OccurrenceDto) -> Self {
-        SelfAtLoginOccurrence {
-            occurrence_key_id: d.occurrence_key_id,
-            device_class: d.device_class,
-            hardware_attestation: d.hardware_attestation,
-            encryption_pubkeys: d.encryption_pubkeys.map(Into::into),
-            transport_destinations: d.transport_destinations,
-        }
-    }
-}
 
 #[derive(Debug, Deserialize)]
 struct SelfLoginRequest {
@@ -92,16 +81,6 @@ struct SelfLoginRequest {
     delegation_scope: Option<Vec<String>>,
 }
 
-#[derive(Debug, Serialize)]
-struct SelfLoginResponse {
-    partnership_grant_id: String,
-    partnership_accept_id: String,
-    delegation_id: String,
-    delegation_promoted: bool,
-    self_dek_granted: usize,
-    self_dek_excluded: Vec<String>,
-    transport_destinations_registered: usize,
-}
 
 async fn self_login(State(st): State<SelfLoginState>, headers: HeaderMap, body: Bytes) -> Response {
     // EVERY refusal below is typed + logged via `refuse` (CIRISServer#389).
@@ -119,6 +98,7 @@ async fn self_login(State(st): State<SelfLoginState>, headers: HeaderMap, body: 
                 format!("missing {h}"),
             )
         }
+        Err(VerifyError::AwaitsPersist) => return crate::auth::verify::awaits_persist(),
         Err(VerifyError::NoDirectory) => {
             return refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -157,62 +137,14 @@ async fn self_login(State(st): State<SelfLoginState>, headers: HeaderMap, body: 
         );
     }
 
-    // (4) Drive the substrate flow.
-    let input = SelfAtLoginInput {
-        identity_key_id: req.identity_key_id,
-        // v39.0.0: the identity's OWN signer, when the caller holds it — the
-        // `delegates_to` from the identity to the agent is the identity's claim
-        // to make. This is an HTTP endpoint: the signer here is a remote user's
-        // FedID, whose key this node does not hold and must not stand in for.
-        // Absent, persist emits the delegation only if the identity IS this
-        // node's composed signer, and otherwise stages it local to wait
-        // (`delegation_promoted = false`) — which is the honest outcome.
-        identity_signer: None,
-        app: req.app.into(),
-        agent: req.agent.into(),
-        bilateral_pair_id: req.bilateral_pair_id,
-        delegation_scope: req.delegation_scope,
-    };
-    match st.engine.self_at_login(input).await {
-        Ok(o) => {
-            // The ceremony may have re-signed {owner, this node} as the identity;
-            // the node's own agreement must stay the current row or peers stop
-            // counting this node as the owner's device (`node_key::reaffirm_node_occurrence`).
-            crate::node_key::reaffirm_node_occurrence(&st.engine).await;
-            crate::compose::wrote_rows("sign-in: this node's occurrence reaffirmed");
-            // Auto-mint ROOT for an admin-eligible founder identity (CIRISServer#19,
-            // port of `_auto_mint_system_admin_if_needed`): on a successful login the
-            // founder's identity becomes WaRole::Root → UserRole::SystemAdmin, so the
-            // owner-gated POST /v1/federation/peering is reachable. Non-eligible
-            // signers are a no-op; a store failure is logged, never fatal to login
-            // (the agent's `except: warn; user can mint manually`).
-            let eligible = super::bootstrap::is_admin_eligible(&caller.key_id, &st.admin_key_ids);
-            if let Err(e) =
-                super::bootstrap::auto_mint_root_if_needed(&st.engine, &caller.key_id, eligible)
-                    .await
-            {
-                tracing::warn!(error = %e, identity = %caller.key_id, "auto-mint ROOT on self-login failed (founder can claim manually)");
-            }
-            (
-                StatusCode::OK,
-                Json(SelfLoginResponse {
-                    partnership_grant_id: o.partnership_grant_id,
-                    partnership_accept_id: o.partnership_accept_id,
-                    delegation_id: o.delegation_id,
-                    delegation_promoted: o.delegation_promoted,
-                    self_dek_granted: o.self_dek_granted,
-                    self_dek_excluded: o.self_dek_excluded,
-                    transport_destinations_registered: o.transport_destinations_registered,
-                }),
-            )
-                .into_response()
-        }
-        Err(e) => refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "auth.self_login.substrate_error",
-            format!("self_at_login: {e}"),
-        ),
-    }
+    // (4) 0.6 rev 17: persist 62 has no `self_at_login` ceremony (the
+    // partnership grant + delegation + self-DEK cascade in one act).
+    let _ = (req.app, req.agent, req.bilateral_pair_id, req.delegation_scope);
+    refuse(
+        StatusCode::NOT_IMPLEMENTED,
+        "auth.self_login_awaits_persist",
+        "Signing in this way isn't available on this node yet.",
+    )
 }
 
 /// The `/v1/self/login` router — merge onto the read-API listener alongside

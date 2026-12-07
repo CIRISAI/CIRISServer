@@ -121,6 +121,7 @@ async fn the_transport_sleeps_after_the_loops_and_wakes_before_them() {
         r.transport_suspended,
         "a quiescent transport is reported: {r:?}"
     );
+    assert_eq!(r.transport, TRANSPORT_SUSPENDED, "{r:?}");
     let asked = t.suspends.lock().unwrap().clone();
     assert_eq!(asked.len(), 1, "suspended once");
     assert!(
@@ -141,5 +142,36 @@ async fn the_transport_sleeps_after_the_loops_and_wakes_before_them() {
         .await
         .unwrap();
     assert!(!r.transport_suspended, "{r:?}");
+    assert_eq!(r.transport, TRANSPORT_NOT_QUIESCENT, "{r:?}");
     enter_foreground();
+    clear_transport();
+}
+
+/// 0.6 rev 20: edge 47.0.0 binds no transport sleep (EDGE-47.0.1). A background
+/// still pauses the loops, and the report says why the links stayed up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_no_transport_bound_a_background_says_so_and_foreground_resumes() {
+    let _s = SERIAL.lock().await;
+    enter_foreground();
+    clear_transport();
+    assert!(!transport_registered());
+    let passes = Arc::new(AtomicU32::new(0));
+    let h = spawn_loop(passes.clone(), Duration::from_millis(5));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let r = tokio::task::spawn_blocking(|| enter_background(Duration::from_secs(2)))
+        .await
+        .unwrap();
+    assert!(r.drained, "{r:?}");
+    assert!(!r.transport_suspended, "{r:?}");
+    assert_eq!(r.transport, TRANSPORT_NONE_REGISTERED, "{r:?}");
+    assert_eq!(r.calls_left, 0, "no call is live: {r:?}");
+    assert_eq!(phase(), Phase::Background, "the loops are suspended");
+    let frozen = passes.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(passes.load(Ordering::SeqCst), frozen, "background: no pass");
+    enter_foreground();
+    assert_eq!(phase(), Phase::Foreground, "resumed");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(passes.load(Ordering::SeqCst) > frozen, "foreground: the loop runs again");
+    h.abort();
 }

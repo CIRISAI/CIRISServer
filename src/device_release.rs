@@ -29,7 +29,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 
 use crate::attestation_reads::AllAttestations as _;
 use serde::{Deserialize, Serialize};
@@ -107,7 +107,7 @@ pub async fn released_by(
 /// # Errors
 /// A directory read failed.
 pub async fn released_by_keys(
-    dir: &dyn ciris_persist::federation::FederationDirectory,
+    dir: &dyn crate::gone::persist::federation::FederationDirectory,
     mine: &[String],
 ) -> anyhow::Result<Option<Released>> {
     // WHOSE release counts: the node's owner, never a former one (CC 3.2, the
@@ -128,7 +128,7 @@ pub async fn released_by_keys(
     // was asked, so a node now owned by B was wiped by A's old revocations.
     let mut live: Vec<String> = Vec::new();
     for key in mine {
-        match ciris_persist::federation::admission::owner_of(dir, key).await {
+        match crate::auth::ownership::owner_of(dir, key).await {
             Ok(Some(o)) => {
                 if !live.contains(&o) {
                     live.push(o);
@@ -144,7 +144,7 @@ pub async fn released_by_keys(
         }
     }
     let attesters: Vec<String> = if live.is_empty() {
-        let mut latest: Option<ciris_persist::federation::types::Attestation> = None;
+        let mut latest: Option<crate::gone::persist::federation::types::Attestation> = None;
         for key in mine {
             let rows = dir
                 .attestations_to_all(key)
@@ -152,7 +152,7 @@ pub async fn released_by_keys(
                 .map_err(|e| anyhow::anyhow!("attestations_to_all({key}): {e}"))?;
             for r in rows.into_iter().filter(|r| {
                 r.attestation_type
-                    == ciris_persist::federation::types::attestation_type::DELEGATES_TO
+                    == crate::gone::persist::federation::types::attestation_type::DELEGATES_TO
                     && r.attestation_envelope
                         .get("delegation_purpose")
                         .and_then(serde_json::Value::as_str)
@@ -173,7 +173,7 @@ pub async fn released_by_keys(
     // The owner as the self it signed for (a roster key resolves to its fedID).
     let mut owners: Vec<String> = Vec::new();
     for a in attesters {
-        let me = ciris_persist::federation::self_roster::self_of_at(dir, &a, chrono::Utc::now())
+        let me = crate::gone::persist::federation::self_roster::self_of_at(dir, &a, chrono::Utc::now())
             .await
             .unwrap_or(a);
         if !owners.contains(&me) {
@@ -273,45 +273,10 @@ pub fn wipe_if_released(cfg: &ServerConfig) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// How often a running node asks whether it has been released.
-const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// **Watch for this node's release** for the life of the process: on the
-/// first tick that finds it released, mark the home and stop the node.
-pub fn spawn_release_watch(
-    engine: Arc<Engine>,
-    home: std::path::PathBuf,
-    roster_key: Option<String>,
-) {
-    crate::workload::spawn_loop("device_release", async move {
-        let mut cadence = crate::loop_cadence::Cadence::new("device_release", WATCH_EVERY);
-        loop {
-            cadence.tick().await;
-            match released_by(&engine, roster_key.as_deref()).await {
-                Ok(Some(released)) => {
-                    match mark_released(&home, &released) {
-                        Ok(()) => tracing::warn!(
-                            owner = %released.owner_key_id,
-                            occurrences = ?released.occurrences,
-                            "this node was RELEASED by its owner's roster (the eviction \
-                             landed) — stopping; it wipes itself and starts over unclaimed at \
-                             the next boot"
-                        ),
-                        Err(e) => {
-                            tracing::error!(error = %format!("{e:#}"), "release marker not written; \
-                                will retry");
-                            continue;
-                        }
-                    }
-                    crate::node_control::request_shutdown_from("released by its owner's roster");
-                    return;
-                }
-                Ok(None) => {}
-                Err(e) => tracing::debug!(error = %format!("{e:#}"), "release watch: read failed"),
-            }
-        }
-    });
-}
+// 0.6 rev 16: `spawn_release_watch` (the "device_release" loop) is removed:
+// on persist 62 `owner_of` is Unsupported and no 0.5 release row is written,
+// so the watch could never fire (see compose.rs). `released_by_keys` stays for
+// its tests; `wipe_if_released` / `mark_released` stay for the marker file.
 
 #[cfg(test)]
 mod tests {

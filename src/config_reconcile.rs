@@ -46,7 +46,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 use tokio::sync::{watch, Notify};
 
 use crate::graph_config;
@@ -215,6 +215,12 @@ pub const KEY_SCORER_MIN_FEATURE_DIM: &str = "scorer.min_feature_dim";
 pub const KEY_SCORER_N_EFF_FLOOR: &str = "scorer.n_eff_floor";
 /// `scorer.active_lookback_days` — an agent with a trace this recent is scored.
 pub const KEY_SCORER_ACTIVE_LOOKBACK_DAYS: &str = "scorer.active_lookback_days";
+/// `scorer.crc_v1e_window_secs` — the length of the crc-v1e evidence window,
+/// in seconds. Absent or 0: no length is set and the schema-4 window is not
+/// computed. No length is pre-registered under crc-v1e (spec rule 14), so any
+/// value set here is the composer's own and is carried on each row as
+/// `window_from` / `window_to`.
+pub const KEY_SCORER_CRC_V1E_WINDOW_SECS: &str = "scorer.crc_v1e_window_secs";
 /// `replication.reconcile_secs` — the replication reconciler cadence.
 pub const KEY_REPLICATION_RECONCILE_SECS: &str = "replication.reconcile_secs";
 /// `retention.cadence_secs` — how often the retention/eviction loop runs.
@@ -292,6 +298,8 @@ pub struct ResolvedConfig {
     pub scorer_n_eff_floor: f64,
     /// `scorer.active_lookback_days` (HOT). Who counts as active this pass.
     pub scorer_active_lookback_days: i64,
+    /// `scorer.crc_v1e_window_secs` (HOT). `None`: no window length is set.
+    pub scorer_crc_v1e_window_secs: Option<u64>,
     /// `replication.reconcile_secs` (HOT-ish — applies next reconcile tick).
     pub replication_reconcile_secs: u64,
     /// `retention.cadence_secs` (HOT). How often the retention loop enforces the
@@ -366,6 +374,7 @@ impl Default for ResolvedConfig {
             scorer_min_feature_dim: DEFAULT_SCORER_MIN_FEATURE_DIM,
             scorer_n_eff_floor: DEFAULT_SCORER_N_EFF_FLOOR,
             scorer_active_lookback_days: DEFAULT_SCORER_ACTIVE_LOOKBACK_DAYS,
+            scorer_crc_v1e_window_secs: None,
             replication_reconcile_secs: DEFAULT_REPLICATION_RECONCILE_SECS,
             retention_cadence_secs: DEFAULT_RETENTION_CADENCE_SECS,
             retention_max_age_days: DEFAULT_RETENTION_MAX_AGE_DAYS,
@@ -484,7 +493,7 @@ pub async fn resolve(engine: &Arc<Engine>) -> ResolvedConfig {
     // #758), so it falls back rather than silencing the scorer for good.
     let scorer_min_feature_dim = snap
         .and_then(|s| s.i64(KEY_SCORER_MIN_FEATURE_DIM))
-        .filter(|g| (1..=crate::scorer::n_eff::FEATURE_DIM as i64).contains(g))
+        .filter(|g| (1..=11_i64).contains(g))
         .map(|g| g as u32)
         .unwrap_or(d.scorer_min_feature_dim);
     let scorer_n_eff_floor = snap
@@ -495,6 +504,11 @@ pub async fn resolve(engine: &Arc<Engine>) -> ResolvedConfig {
         .and_then(|s| s.i64(KEY_SCORER_ACTIVE_LOOKBACK_DAYS))
         .filter(|d| (1..=3_650).contains(d))
         .unwrap_or(d.scorer_active_lookback_days);
+    // One minute to ten years; anything else reads as not set.
+    let scorer_crc_v1e_window_secs = snap
+        .and_then(|s| s.i64(KEY_SCORER_CRC_V1E_WINDOW_SECS))
+        .filter(|v| (60..=315_360_000).contains(v))
+        .and_then(|v| u64::try_from(v).ok());
     // A band needs width: a target at or below the floor would divide by zero
     // or invert the band. Fall back to BOTH defaults rather than mixing an
     // operator's value with a default it was not chosen against.
@@ -606,6 +620,7 @@ pub async fn resolve(engine: &Arc<Engine>) -> ResolvedConfig {
         scorer_min_feature_dim,
         scorer_n_eff_floor,
         scorer_active_lookback_days,
+        scorer_crc_v1e_window_secs,
         replication_reconcile_secs,
         retention_cadence_secs,
         retention_max_age_days,

@@ -48,8 +48,8 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::federation::types::attestation_type;
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::federation::types::attestation_type;
+use crate::gone::persist::prelude::Engine;
 use serde::{Deserialize, Serialize};
 
 use super::roles::{Permission, UserRole};
@@ -199,7 +199,7 @@ fn with_sub_delegation_depth(
 /// delegation as its owner).
 async fn resolve_owner_signer(
     st: &DeviceGrantState,
-) -> Result<Arc<ciris_persist::prelude::LocalSigner>, Response> {
+) -> Result<Arc<crate::gone::persist::prelude::LocalSigner>, Response> {
     // OwnerSession: the device approve/revoke handlers gate on `require_owner`
     // (SystemAdmin + FullAccess) before reaching here, so the fed-ID is wielded only
     // under a live owner session.
@@ -431,7 +431,7 @@ async fn register_minted_agent_key(
     alias: &str,
     seed_dir: &std::path::Path,
 ) -> Result<(), Response> {
-    use ciris_persist::federation::types::identity_type;
+    use crate::gone::persist::federation::types::identity_type;
 
     // Already admitted? (re-run delegate with the same minted key) → no-op.
     if let Ok(Some(_)) = engine
@@ -459,7 +459,7 @@ async fn register_minted_agent_key(
             )
         })?;
     let valid_from = chrono::Utc::now().to_rfc3339();
-    let v_rec = match ciris_verify_core::federation_self_record::produce_self_key_record(
+    let v_rec = match crate::gone::verify::federation_self_record::produce_self_key_record(
         &identity,
         identity_type::AGENT,
         &valid_from,
@@ -478,7 +478,7 @@ async fn register_minted_agent_key(
     };
     // Bridge the verify `SignedKeyRecord` into persist's via the structurally
     // identical JSON shape (the same bridge the portable-mint path uses).
-    let signed: ciris_persist::federation::SignedKeyRecord =
+    let signed: crate::gone::persist::federation::SignedKeyRecord =
         match serde_json::to_value(&v_rec).and_then(serde_json::from_value) {
             Ok(s) => s,
             Err(e) => {
@@ -673,7 +673,7 @@ async fn delegate(
     // the depth needs adding, because the helper predates it (v30.8.0).
     let envelope = with_sub_delegation_depth(
         with_constraints(
-            ciris_persist::federation::delegates_to_envelope(
+            crate::gone::persist::federation::delegates_to_envelope(
                 &client_id,
                 std::slice::from_ref(&scope),
                 sub_delegation,
@@ -963,7 +963,7 @@ async fn approve(
     // (attester == the owner's REGISTERED key_id; sub_delegation = false: the
     // actor may act, not re-delegate). The owner's hardware key is touched HERE.
     let envelope = with_constraints(
-        ciris_persist::federation::delegates_to_envelope(
+        crate::gone::persist::federation::delegates_to_envelope(
             &actor_key_id,
             std::slice::from_ref(&scope),
             false,
@@ -1279,7 +1279,7 @@ async fn revoke(
     let mut revoked = 0usize;
     if !targets.is_empty() {
         for target_id in targets {
-            let envelope = ciris_persist::federation::withdraws_attestation_envelope(
+            let envelope = crate::gone::persist::federation::withdraws_attestation_envelope(
                 &target_id,
                 attestation_type::DELEGATES_TO,
             );

@@ -53,11 +53,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use ciris_persist::federation::envelope::paths;
-use ciris_persist::federation::precedence::precedence_winner;
-use ciris_persist::federation::types::{attestation_type, identity_type, Attestation};
-use ciris_persist::federation::KeyStatementStanding;
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::federation::envelope::paths;
+use crate::gone::persist::federation::precedence::precedence_winner;
+use crate::gone::persist::federation::types::{attestation_type, identity_type, Attestation};
+use crate::gone::persist::federation::KeyStatementStanding;
+use crate::gone::persist::prelude::Engine;
 use serde::Serialize;
 
 use crate::key_standing::{self, HeldRevocations};
@@ -638,8 +638,8 @@ impl Composer {
         // set must re-verify against the LIVE accord roster), so this read never
         // trusts write-gate history. Resolution happens in THIS async phase; the
         // pure `compose` stays synchronous (and the pin API remains, for tests).
-        use ciris_persist::federation::admission::has_accord_conferred_role;
-        use ciris_persist::federation::types::identity_type::{REGISTRY, VERIFY};
+        use crate::gone::persist::federation::admission::has_accord_conferred_role;
+        use crate::gone::persist::federation::types::identity_type::{REGISTRY, VERIFY};
         let mut trust = self.trust.clone();
         let mut resolved: BTreeMap<String, CoSteward> = BTreeMap::new();
         for att in &rows {

@@ -1,4 +1,5 @@
-//! PyO3 adapter bridge (CIRISServer#80) — let a Python "brain" fold into the
+//! PyO3 adapter bridge (CIRISServer#80; restored in 0.6 rev 21 for agent 3.0's
+//! fold, CIRISServer#917) — let a Python "brain" fold into the
 //! node's router via [`crate::serve_with_adapter`], without re-composing the
 //! substrate.
 //!
@@ -22,7 +23,12 @@
 //!     def start(self): ...            # one-shot setup (sync)
 //!     def stop(self): ...             # teardown (sync)
 //! ```
-//! Entry point: `ciris_server.serve_with_python_adapter(adapter, home=None, key_id=None)`.
+//! Entry point: `ciris_server.serve_with_python_adapter(adapter, home=None, key_id=None)`;
+//! stop: `ciris_server.shutdown_node(timeout_secs=30)`.
+//!
+//! The declared prefixes are checked at boot against every route the node
+//! mounts ([`crate::brain_fold`]); `/v1/memory` is never a prefix (the node
+//! splits it by method, writes to [`Adapter::brain_upstream`]).
 
 use std::sync::Arc;
 
@@ -130,6 +136,10 @@ impl Adapter for PyAdapter {
             .find(|(prefix, _)| prefix.starts_with("/v1/agent"))
             .or_else(|| self.proxy_specs.first())
             .map(|(_, upstream)| upstream.trim_end_matches('/').to_string())
+    }
+
+    fn proxy_prefixes(&self) -> Vec<String> {
+        self.proxy_specs.iter().map(|(p, _)| p.clone()).collect()
     }
 
     fn routers(&self, _ctx: &AdapterContext) -> Vec<axum::Router> {

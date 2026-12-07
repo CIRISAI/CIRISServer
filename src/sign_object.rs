@@ -1,200 +1,107 @@
-//! **Generic object signing** — a hybrid signature over any caller-supplied
-//! artifact, for research harnesses and anything else that produces a file the
-//! mesh does not carry.
+//! **Sign any bytes with this node's key, and check such a signature**
+//! (0.6 rev 20, CIRISServer#912; 0.5's `sign_object`).
 //!
-//! # Why this exists
+//! For the research harness: a trace dump that is deliberately NOT a CEG row
+//! (it carries material a reviewer needs and a subject may not want federated)
+//! is made attestable without replicating it. The signature covers a small
+//! MANIFEST, never the artifact: the artifact's SHA-256 and length, a `label`
+//! (inside the signed bytes, so a dump cannot be relabelled after the fact),
+//! the signer's identity-ref and the instant. It claims only that this key saw
+//! exactly these bytes at this instant: provenance, not warrant.
 //!
-//! Every signing surface in this crate is tied to a CEG object: a consent grant,
-//! a capacity score, a location proof. Each canonicalizes a *known* envelope
-//! shape and lands a row on a *known* plane. That is right for the graph and
-//! useless for an artifact the graph does not hold.
+//! Nothing is written to the graph: signing a dump must not publish that the
+//! research happened.
 //!
-//! The research harness is the motivating case. `tools/qa_runner/server.py`
-//! writes the full trace — components, prompts, the reasoning under test — to
-//! `trace_{task}_{hash}.json`, and that file is **deliberately not a CEG trace**:
-//! the CEG carries the structural summary, the dump carries the material a
-//! reviewer needs and a subject may not want federated. So the dump is exactly
-//! the class of thing that must be *attestable without being replicated*.
-//!
-//! Unsigned, a dump proves nothing after the fact. A reviewer cannot tell the
-//! file from an edited copy, and neither can the person who produced it — which
-//! matters most for a campaign whose own rules say a reading is void if the
-//! instrument cannot be shown clean. TORQUE (RATCHET#16) requires its hidden
-//! arms be *"verified by trace audit, not by intention"*; an audit over
-//! unsigned artifacts is an audit of whatever is on disk today.
-//!
-//! # What this signs, and what it does not claim
-//!
-//! It signs **bytes**, and says only: *this node's key saw exactly these bytes
-//! at this instant.* It does not assert the artifact is true, complete,
-//! conformant, or produced by any particular process. Provenance, not warrant.
-//!
-//! Nothing is written to the graph. No row, no dimension, no replication, no
-//! consent implication — a signed dump is a detached fact the holder may show or
-//! discard. That is deliberate: the moment signing an artifact created a CEG
-//! row, signing a research dump would publish its existence, which is the
-//! disclosure the dump/CEG split exists to avoid.
-//!
-//! # The hybrid binding
-//!
-//! `local_sign_hybrid` produces the bound pair — ML-DSA over `message ‖
-//! ed25519_sig` — through persist's single implementation, pinned upstream
-//! against the rlib path. This crate composes no preimage of its own; the last
-//! site that did was retired in #283 finding 3, and a second correct copy is
-//! still a copy that can only drift.
+//! The signature is the bound hybrid the node's other signatures use
+//! (`ciris_server.sign`): Ed25519 over the manifest's canonical bytes, then
+//! ML-DSA-65 over those bytes followed by the Ed25519 signature. The
+//! canonical bytes are the manifest's members in key order, compact JSON
+//! ([`canonical`]). The Python door (`ciris_server.sign_object` /
+//! `verify_object`, `src/python.rs`) reads the file and the key.
 
-use anyhow::{Context, Result};
-use ciris_persist::prelude::Engine;
+use std::collections::BTreeMap;
 
-/// The manifest a signature is computed over, and which travels beside the
-/// artifact.
-///
-/// Signing the raw bytes alone would leave the signature ambiguous about WHAT
-/// was signed — a detached blob and its signature can be paired with any story
-/// about their origin. The manifest binds the digest to the claim, so the
-/// signature covers `{what, how big, which algorithm, when, by whom}` and not
-/// merely a byte string.
-///
-/// `label` is caller-supplied and uninterpreted: the harness puts the run id or
-/// arm name there. It is inside the signed envelope, so a dump cannot later be
-/// relabelled as belonging to a different arm — which for a campaign with
-/// hidden and visible arms is the property that matters most.
-fn manifest(
-    digest_hex: &str,
-    byte_len: usize,
-    label: &str,
-    signer_key_id: &str,
-    signed_at: chrono::DateTime<chrono::Utc>,
-) -> serde_json::Value {
-    serde_json::json!({
-        "kind": "ciris:signed-object:v1",
-        "sha256": digest_hex,
-        "byte_len": byte_len,
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// The manifest's `kind`.
+pub const KIND: &str = "ciris:signed-object:v2";
+
+/// The manifest over `bytes`.
+#[must_use]
+pub fn manifest(bytes: &[u8], label: &str, signer_key_id: &str, signed_at: &str) -> Value {
+    json!({
+        "kind": KIND,
+        "sha256": hex::encode(Sha256::digest(bytes)),
+        "byte_len": bytes.len(),
         "label": label,
         "signer_key_id": signer_key_id,
-        "signed_at": signed_at.to_rfc3339(),
+        "signed_at": signed_at,
     })
 }
 
-/// Sign arbitrary bytes with this node's hybrid key. Returns the detached
-/// signature document as JSON.
-///
-/// The returned document carries the manifest and both signature halves, so a
-/// verifier needs the artifact and this document and nothing else — no network,
-/// no graph read, no live node.
-pub async fn sign_object_bytes(
-    engine: &Engine,
-    bytes: &[u8],
-    label: &str,
-) -> Result<serde_json::Value> {
-    use base64::Engine as _;
-    use sha2::{Digest, Sha256};
-
-    let digest_hex = hex::encode(Sha256::digest(bytes));
-    let signer_key_id = engine
-        .local_derived_key_id()
-        .await
-        .context("sign_object: resolve this node's derived federation key_id")?;
-
-    let manifest = manifest(
-        &digest_hex,
-        bytes.len(),
-        label,
-        &signer_key_id,
-        chrono::Utc::now(),
-    );
-
-    // Canonicalize the MANIFEST, not the artifact. The artifact is covered by
-    // its digest inside the manifest, so arbitrary bytes — a JSON dump, a
-    // tarball, a PNG — never have to satisfy a canonicalization rule they were
-    // not written for. Only the manifest does, and we control its shape.
-    let canonical = ciris_persist::verify::canonical::ceg_produce_canonicalize(&manifest)
-        .map_err(|e| anyhow::anyhow!("sign_object: canonicalize manifest: {e}"))?;
-    let sig = engine
-        .sign_hybrid(&canonical)
-        .await
-        .map_err(|e| anyhow::anyhow!("sign_object: sign_hybrid: {e}"))?;
-
-    let b64 = base64::engine::general_purpose::STANDARD;
-    Ok(serde_json::json!({
-        "manifest": manifest,
-        "scrub_signature_classical": b64.encode(&sig.classical.signature),
-        "scrub_signature_pqc": b64.encode(&sig.pqc.signature),
-    }))
+/// The bytes a signature covers: the manifest's members sorted by key,
+/// compact JSON. `None` for a manifest that is not an object.
+#[must_use]
+pub fn canonical(manifest: &Value) -> Option<Vec<u8>> {
+    let obj = manifest.as_object()?;
+    let sorted: BTreeMap<&String, &Value> = obj.iter().collect();
+    serde_json::to_vec(&sorted).ok()
 }
 
-/// Verify a signature document against bytes: does the digest match, and does
-/// the signature verify against the named key's REGISTERED pubkeys?
+/// The signature document: the manifest and its one composite signature, base64.
+#[must_use]
+pub fn document(manifest: Value, signature: &[u8]) -> Value {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    json!({
+        "manifest": manifest,
+        "signature": b64.encode(signature),
+    })
+}
+
+/// What a signature document claims, read back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    /// The signer's identity-ref.
+    pub signer_key_id: String,
+    /// The manifest's canonical bytes (what the signatures cover).
+    pub canonical: Vec<u8>,
+    /// The composite signature over the kind, a zero byte and `canonical`.
+    pub signature: Vec<u8>,
+}
+
+/// Read a signature document against `bytes`. `Ok(None)`: the manifest does
+/// not cover these bytes (digest or length differ), an honest mismatch.
 ///
-/// Returns `Ok(false)` for an honest mismatch and `Err` only when the check
-/// could not be performed — a verifier that cannot tell "this is forged" from
-/// "I could not look" is the shape that admits both.
-pub async fn verify_object_bytes(
-    engine: &Engine,
-    bytes: &[u8],
-    signature_doc: &serde_json::Value,
-) -> Result<bool> {
-    use sha2::{Digest, Sha256};
-
-    let manifest = signature_doc
-        .get("manifest")
-        .context("verify_object: signature document has no manifest")?;
-
-    // Digest first: a mismatch here means the artifact changed, and there is no
-    // point verifying a signature over a manifest describing different bytes.
-    let claimed = manifest
-        .get("sha256")
-        .and_then(|v| v.as_str())
-        .context("verify_object: manifest has no sha256")?;
-    if hex::encode(Sha256::digest(bytes)) != claimed {
-        return Ok(false);
+/// # Errors
+/// The document is malformed (the check could not be performed), by name.
+pub fn claim_over(bytes: &[u8], doc: &Value) -> Result<Option<Claim>, String> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let m = doc.get("manifest").ok_or("sign_object.no_manifest")?;
+    if m.get("kind").and_then(Value::as_str) != Some(KIND) {
+        return Err("sign_object.unknown_kind".into());
     }
-
-    let key_id = manifest
+    let digest = m.get("sha256").and_then(Value::as_str).ok_or("sign_object.no_digest")?;
+    let len = m.get("byte_len").and_then(Value::as_u64).ok_or("sign_object.no_length")?;
+    if digest != hex::encode(Sha256::digest(bytes)) || len != bytes.len() as u64 {
+        return Ok(None);
+    }
+    let signer = m
         .get("signer_key_id")
-        .and_then(|v| v.as_str())
-        .context("verify_object: manifest has no signer_key_id")?;
-    let record = engine
-        .federation_directory()
-        .lookup_public_key(key_id)
-        .await
-        .map_err(|e| anyhow::anyhow!("verify_object: lookup_public_key({key_id}): {e}"))?
-        .with_context(|| format!("verify_object: signer {key_id} is not a registered key"))?;
-
-    let classical = signature_doc
-        .get("scrub_signature_classical")
-        .and_then(|v| v.as_str())
-        .context("verify_object: no classical signature")?;
-    let pqc = signature_doc
-        .get("scrub_signature_pqc")
-        .and_then(|v| v.as_str())
-        .context("verify_object: no pqc signature")?;
-
-    let canonical = ciris_persist::verify::canonical::ceg_produce_canonicalize(manifest)
-        .map_err(|e| anyhow::anyhow!("verify_object: canonicalize manifest: {e}"))?;
-
-    // HybridPolicy::Strict: both halves must verify. A detached artifact has no
-    // migration story and no legacy rows, so there is no case for accepting the
-    // classical half alone — the reason Strict is refused elsewhere (pre-PQC
-    // rows exist on the wire) simply does not arise here.
-    let outcome = ciris_persist::verify::hybrid::verify_hybrid(
-        &canonical,
-        classical,
-        Some(pqc),
-        &record.pubkey_ed25519_base64,
-        record.pubkey_ml_dsa_65_base64.as_deref(),
-        ciris_persist::verify::hybrid::HybridPolicy::Strict,
-        None,
-    );
-    // ONLY HybridVerified counts. The other two outcomes are honest results for
-    // wire rows — a pre-PQC row pending its hybrid half, or an explicit fallback
-    // policy — and neither is acceptable for a detached artifact signed today by
-    // a key that has both halves. Accepting them would make the strict policy
-    // above decorative.
-    Ok(matches!(
-        outcome,
-        Ok(ciris_persist::verify::hybrid::VerifyOutcome::HybridVerified)
-    ))
+        .and_then(Value::as_str)
+        .ok_or("sign_object.no_signer")?
+        .to_owned();
+    let sig = |k: &str| -> Result<Vec<u8>, String> {
+        let s = doc.get(k).and_then(Value::as_str).ok_or(format!("sign_object.no_{k}"))?;
+        b64.decode(s).map_err(|e| format!("sign_object.bad_{k}: {e}"))
+    };
+    Ok(Some(Claim {
+        signer_key_id: signer,
+        canonical: canonical(m).ok_or("sign_object.manifest_not_an_object")?,
+        signature: sig("signature")?,
+    }))
 }
 
 #[cfg(test)]
@@ -202,69 +109,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_manifest_binds_what_was_signed_not_just_the_bytes() {
-        let m = manifest(
-            "abc123",
-            42,
-            "torque/arm-d/hidden/run-7",
-            "node-1",
-            chrono::Utc::now(),
-        );
-        for field in ["sha256", "byte_len", "label", "signer_key_id", "signed_at"] {
-            assert!(
-                m.get(field).is_some(),
-                "the manifest must carry `{field}`. Signing the raw bytes alone leaves the \
-                 signature ambiguous about WHAT was signed — a detached blob and its signature \
-                 can be paired with any story about their origin."
-            );
+    fn the_manifest_binds_the_bytes_and_the_label() {
+        let m = manifest(b"dump", "arm-d/hidden/run-7", "urn:x", "2026-12-01T00:00:00Z");
+        for f in ["kind", "sha256", "byte_len", "label", "signer_key_id", "signed_at"] {
+            assert!(m.get(f).is_some(), "the manifest carries {f}");
         }
-        assert_eq!(
-            m["label"], "torque/arm-d/hidden/run-7",
-            "the label is INSIDE the signed envelope, so a dump cannot be relabelled as \
-             belonging to a different arm after the fact — the property that matters most for a \
-             campaign with hidden and visible arms"
-        );
+        let doc = document(m.clone(), &[1; 64]);
+        let c = claim_over(b"dump", &doc).unwrap().expect("covers its own bytes");
+        assert_eq!(c.signer_key_id, "urn:x");
+        assert_eq!(c.canonical, canonical(&m).unwrap());
+        assert!(claim_over(b"dump!", &doc).unwrap().is_none(), "other bytes: an honest mismatch");
+        // Relabelling changes the signed bytes.
+        let mut relabelled = doc.clone();
+        relabelled["manifest"]["label"] = json!("arm-a/visible");
+        assert_ne!(claim_over(b"dump", &relabelled).unwrap().unwrap().canonical, c.canonical);
     }
 
-    /// The artifact is covered by its digest; only the manifest is
-    /// canonicalized. So a dump containing bytes no canonicalizer would accept —
-    /// a tarball, a PNG, invalid UTF-8 — is still signable.
     #[test]
-    fn arbitrary_bytes_never_have_to_satisfy_a_canonicalization_rule() {
-        let src = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sign_object.rs"),
-        )
-        .expect("readable");
-        let code = src.split("#[cfg(test)]").next().expect("code");
-        assert!(
-            code.contains("ceg_produce_canonicalize(&manifest)"),
-            "the MANIFEST is canonicalized, never the artifact"
-        );
-        assert!(
-            !code.contains("ceg_produce_canonicalize(bytes)")
-                && !code.contains("canonicalize_value(bytes)"),
-            "canonicalizing the artifact would restrict signing to values that already satisfy \
-             a CEG shape — which excludes exactly the research dumps this exists for"
-        );
+    fn canonical_bytes_do_not_depend_on_member_order() {
+        let a: Value = serde_json::from_str(r#"{"b":1,"a":"x"}"#).unwrap();
+        let b: Value = serde_json::from_str(r#"{"a":"x","b":1}"#).unwrap();
+        assert_eq!(canonical(&a), canonical(&b));
+        assert_eq!(canonical(&a).unwrap(), br#"{"a":"x","b":1}"#.to_vec());
     }
 
-    /// Signing an artifact must not create a graph row. A signed research dump
-    /// that published its own existence would leak the disclosure the dump/CEG
-    /// split exists to avoid.
     #[test]
-    fn signing_an_object_writes_nothing_to_the_graph() {
-        let src = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sign_object.rs"),
-        )
-        .expect("readable");
-        let code = src.split("#[cfg(test)]").next().expect("code");
-        for w in ["emit_attestation", "put_attestation", "put_location_proof"] {
-            assert!(
-                !code.contains(w),
-                "`{w}` would land a row. A signed dump is a DETACHED fact the holder may show or \
-                 discard; the moment signing publishes existence, signing a research dump \
-                 discloses that the research happened."
-            );
+    fn signing_writes_nothing_to_the_graph() {
+        let src = include_str!("sign_object.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        for w in ["put_edition2_statement", "emit_attestation", "federation_directory"] {
+            assert!(!code.contains(w), "`{w}` would land a row");
         }
     }
 }

@@ -7,9 +7,8 @@
 use chrono::Utc;
 
 use ciris_keyring::{ExternalSecureElementAttestation, HardwareType, PlatformAttestation};
-use ciris_persist::federation::genesis::canonical_genesis_bundle;
 use ciris_persist::federation::hardware_attestation::HardwareAttestationPolicy;
-use ciris_verify_core::accord_genesis::{accord_quorum_from_family, humanity_accord_genesis};
+use ciris_verify_core::accord_genesis::{baked_accord_roster, humanity_accord_genesis, strict_majority};
 
 use crate::ladder::{assert_proven, TRUST_ROOT};
 
@@ -37,7 +36,13 @@ fn gate_genesis_recognition_baked() {
 #[test]
 fn gate_kill_switch_roster_is_2_of_3() {
     let g = humanity_accord_genesis().expect("baked genesis (see gate_genesis_recognition_baked)");
-    let quorum = accord_quorum_from_family(g).expect("resolve quorum from the baked genesis");
+    // Verify 23.3.3+ removed the fixed `quorum:2/3` reading
+    // (`accord_quorum_from_family`): the threshold is the strict majority of
+    // the SEATED roster, resolved from the baked genesis against the pinned
+    // founder keys (`baked_accord_roster`). Same question, the substrate's rule.
+    let seated = baked_accord_roster().len();
+    assert!(seated > 0, "the baked accord roster did not resolve (no seated holder)");
+    let quorum = strict_majority(seated);
     assert_eq!(
         quorum, 2,
         "\n\
@@ -57,51 +62,72 @@ fn gate_kill_switch_roster_is_2_of_3() {
         .map(|m| m.len())
         .unwrap_or(0);
     assert!(
-        seats >= 3,
+        seats >= 3 && seated >= 3,
         "\n\
          🚫 RELEASE GATE [trust-root-baked] — DO NOT TAG.\n\
          \n\
-         Unsafe to ship: the kill-switch roster seats {seats}, not 3. A 2-of-2 roster has no\n\
+         Unsafe to ship: the kill-switch roster seats {seats} (resolved: {seated}), not 3. A 2-of-2 roster has no\n\
          redundancy at all — one lost key and the mesh has no kill switch for the rest of\n\
          its life.\n"
     );
 }
 
-/// The baked canonical seed must be a real ceremony BUNDLE — the authorizations
-/// that carry its 2-of-3 into the graph, the `infra:serve`-blessed serve nodes,
-/// and the delegation plane. A bundle missing any of those parses fine and seeds
-/// a node that cannot serve.
-#[test]
-fn gate_canonical_seed_is_a_ceremony_bundle() {
-    let b = canonical_genesis_bundle();
+/// The baked genesis must be a real ceremony BUNDLE: a node opening a fresh
+/// store imports it at the import door, and what it then holds names the accord
+/// family, at least three holders (the 2-of-3) and the serve seats.
+///
+/// 0.6 (persist 62): the `ceg-genesis-bundle/1` JSON seed
+/// (`canonical_genesis_bundle()`) is deleted; the only genesis is the baked
+/// `ceg-genesis-bundle/2` (`edition2::genesis::BAKED_BUNDLES`) read back through
+/// `genesis_in_force`. The bundle-1 delegation plane (`attestations[]`) has no
+/// counterpart in 62 and is not asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate_canonical_seed_is_a_ceremony_bundle() {
+    use ciris_persist::federation::edition2::genesis::{genesis_in_force, BAKED_BUNDLES};
+    use ciris_persist::prelude::{Engine, LocalSigner};
+
+    assert!(!BAKED_BUNDLES.is_empty(), "no genesis bundle is baked into this build");
+    let home = std::env::temp_dir().join(format!("release-gate-genesis-{}", std::process::id()));
+    std::fs::create_dir_all(&home).expect("temp home");
+    let pqc = std::sync::Arc::new(
+        ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&[0x47; 32], "gate-pqc".to_owned())
+            .expect("pqc seed"),
+    );
+    let signer = std::sync::Arc::new(LocalSigner::from_parts(
+        ed25519_dalek::SigningKey::from_bytes(&[0x46; 32]),
+        "gate-node".to_owned(),
+        Some(pqc),
+        Some("gate-pqc".to_owned()),
+    ));
+    let dsn = format!("sqlite:///{}", home.join("gate.db").display());
+    let engine = Engine::with_signer(signer, &dsn).await.expect("engine open");
+    let f = genesis_in_force(engine.federation_directory().as_ref())
+        .await
+        .expect("genesis read back");
     let mut missing: Vec<String> = Vec::new();
-    if b.serve_nodes.is_empty() {
-        missing
-            .push("serve_nodes[] is EMPTY — no `infra:serve`-blessed canonical to anchor".into());
+    if !f.is_held() {
+        missing.push(format!("a fresh store holds no valid genesis after open ({} held)", f.held));
     }
-    if b.attestations.is_empty() {
-        missing.push(
-            "attestations[] is EMPTY — no delegation plane, so the serve gate's leg B \
-                      (capability_roots_to_trusted_root) can never resolve"
-                .into(),
-        );
+    if f.seats().is_empty() {
+        missing.push("no serve seat — no canonical to anchor".into());
     }
-    if b.authorizations.len() < 2 {
+    if f.holders().len() < 3 {
         missing.push(format!(
-            "authorizations[] carries {} holder signature(s) — the 2-of-3 is what makes this a \
-             ceremony output rather than a file someone wrote",
-            b.authorizations.len()
+            "{} holder(s) — the 2-of-3 is what makes this a ceremony output rather than a \
+             file someone wrote",
+            f.holders().len()
         ));
     }
-    if b.family_key_id.is_empty() {
-        missing.push("family_key_id is empty — the bundle names no accord family".into());
+    if f.family_key_id().map_or(true, str::is_empty) {
+        missing.push("the bundle names no accord family".into());
     }
+    let _ = std::fs::remove_dir_all(&home);
     assert!(
         missing.is_empty(),
         "\n\
          🚫 RELEASE GATE [trust-root-baked] — DO NOT TAG.\n\
          \n\
-         Unsafe to ship: the baked canonical seed is not a complete ceremony bundle. A\n\
+         Unsafe to ship: the baked genesis is not a complete ceremony bundle. A\n\
          node booting from it comes up UNROOTED, and an unrooted node's serve gate\n\
          refuses every peer — which presents as 'the mesh is quiet', not as an error.\n\
          That is CIRISPersist#480, and it is indistinguishable from a healthy idle node\n\
