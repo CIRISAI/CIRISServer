@@ -886,6 +886,24 @@ pub struct RoomsHost {
     grants_waiting: Arc<std::sync::Mutex<BTreeSet<String>>>,
 }
 
+/// The room each file row was read in on this node (a private room's file
+/// row does not name its room in clear; the holder's receipt needs it).
+static FILE_ROOMS: std::sync::Mutex<Option<std::collections::HashMap<[u8; 32], String>>> =
+    std::sync::Mutex::new(None);
+
+fn note_file_room(row: &RowId, group: &str) {
+    let mut g = FILE_ROOMS.lock().unwrap_or_else(|p| p.into_inner());
+    let m = g.get_or_insert_with(std::collections::HashMap::new);
+    if m.len() > 4096 {
+        m.clear();
+    }
+    m.insert(row.0, group.to_owned());
+}
+
+fn file_room_noted(row: &RowId) -> Option<String> {
+    FILE_ROOMS.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|m| m.get(&row.0).cloned())
+}
+
 impl RoomsHost {
     /// This node's calls (0.6 rev 7), made on first use.
     #[must_use]
@@ -974,7 +992,20 @@ impl RoomsHost {
             .map_err(|r| r.to_string())?
             .ok_or_else(|| String::from("the file row is not held"))?;
         let r = rows::decode_statement(&st).map_err(str::to_owned)?;
-        let group = text_of(&r.payload, "group").ok_or_else(|| String::from("the file row names no room"))?;
+        // A private room's file row does not carry its room in clear: the
+        // room is the one this node pulled it in (`file_bytes` notes it).
+        let group = text_of(&r.payload, "group")
+            .or_else(|| file_room_noted(row))
+            .ok_or_else(|| String::from("the file row names no room, and no pull in a room noted it"))?;
+        self.sign_blob_receipt_in(&group, row, here).await
+    }
+
+    /// [`Self::sign_blob_receipt`] for a file row of room `group` this node
+    /// already knows the room of (its own new file: a private room's row does
+    /// not carry the room in clear).
+    pub async fn sign_blob_receipt_in(&self, group: &str, row: &RowId, here: bool) -> Result<(), String> {
+        use ciris_persist::federation::custody_ack::CustodyState;
+        let group = group.to_owned();
         let voice = self
             .voices()
             .await
@@ -4332,6 +4363,16 @@ impl RoomsHost {
         match kept {
             Ok(PutOutcome::Stored(_) | PutOutcome::AlreadyHeld(_)) => {
                 tracing::info!(room = %room.group, row = %row_hex(&row), size = blob.len(), "rooms: a file's bytes are kept");
+                // A private room's file is found by the other members' nodes
+                // through its holders' `here` receipts: without one from the
+                // node that kept the bytes, a pull ends
+                // `blob_no_candidate_holder` (CIRISServer#934, persist #1312).
+                if room.private && blob.len() as u64 > ciris_persist::ask::produce::FILE_BYTES_IN_ROW_MAX {
+                    if let Err(e) = self.sign_blob_receipt_in(&room.group, &row, true).await {
+                        tracing::warn!(room = %room.group, row = %row_hex(&row), error = %e,
+                            "rooms: the holder's receipt for a kept file was not signed; other devices cannot find it yet");
+                    }
+                }
                 Ok(row)
             }
             Ok(PutOutcome::ChunkedNotServed) => Err(chunked_not_served(blob.len())),
@@ -4349,6 +4390,7 @@ impl RoomsHost {
     /// digest here, and opened under the room key in a private room.
     pub async fn file_bytes(&self, room: &RoomView, row: &RowId) -> Result<Vec<u8>, Refusal> {
         use ciris_persist::ask::blobs::{self, FileAddress};
+        note_file_room(row, &room.group);
         let dir = self.engine.federation_directory();
         let found = blobs::file_row_of(dir.as_ref(), row)
             .await

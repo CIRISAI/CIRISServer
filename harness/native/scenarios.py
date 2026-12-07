@@ -45,6 +45,8 @@ KNOWN_RED: Dict[str, str] = {
     "CIRISServer#921": "POST /v1/chat without an introduction answers invitation_id null: the invitee "
                        "is never invited",
     "CIRISServer#922": "a message with a body AND a file drops the body",
+    "CIRISServer#949": "a device added later is not seated in the owner's EXISTING rooms: the chat the owner "
+                       "already has answers 404 community.not_found on the new device",
     "CIRISServer#942": "a device added by an owner who has a contact gets neither the contact nor the chat "
                        "(the addressed device row is held half-voiced; persist #1315)",
     "edge 47.0.1": "a room file over 16 KiB pulled across nodes (a private room's pull ends not_audience on 47.0.1)",
@@ -974,19 +976,47 @@ def stage_add_device(ctx: Ctx) -> None:
     if room and others and token:
         peer = others[0]
 
-        def contact_and_chat() -> Tuple[bool, Any]:
+        last: Dict[str, Any] = {}
+
+        def contact_listed() -> Tuple[bool, Any]:
             def has() -> Optional[Dict[str, Any]]:
                 st1, c = new.api("GET", "/v1/contacts")
-                st2, m = new.api("GET", f"/v1/chat/{room}/messages")
-                listed = st1 == 200 and peer.person in json.dumps(c)
-                return {"contacts": st1, "messages": st2} if listed and st2 == 200 else None
+                st2, o = new.api("GET", "/v1/setup/owned-nodes", token=None)
+                n = len((o or {}).get("nodes") or []) if isinstance(o, dict) else 0
+                last.update(contacts=st1, listed=peer.person in json.dumps(c), owned_nodes=n)
+                return dict(last) if last["listed"] and n >= 2 else None
             try:
-                got = wait_for("the new device to show the contact and open the chat", has, 90, every=3)
-                return True, got
-            except MeshError as e:
-                return False, str(e)[:300]
-        ctx.step.known_red("add_device:contact_and_chat", "CIRISServer#942", contact_and_chat, [owner, new],
+                return True, wait_for("the new device to show the owner's contact and both nodes", has, 90, every=3)
+            except MeshError:
+                return False, dict(last)
+        ctx.step.known_red("add_device:contact_listed", "CIRISServer#942", contact_listed, [owner, new],
                            r"addressed|not_recipient|NoAuthorStatement|owner reading")
+
+        def chat_opens() -> Tuple[bool, Any]:
+            def has() -> Optional[int]:
+                st2, _ = new.api("GET", f"/v1/chat/{room}/messages")
+                last["messages"] = st2
+                return st2 if st2 == 200 else None
+            try:
+                return True, wait_for("the new device to open the owner's existing chat", has, 60, every=3)
+            except MeshError:
+                return False, dict(last)
+        ctx.step.known_red("add_device:existing_chat", "CIRISServer#949", chat_opens, [owner, new],
+                           r"room|member|grant|key")
+        # PROBE (#949): the owner's first device invites its own person into
+        # the existing room; the new device accepts.
+        if os.environ.get("HARNESS_PROBE_SELF_INVITE") == "1":
+            st, inv = owner.api("POST", f"/v1/communities/{room}/invites", {"key_id": owner.person})
+            ctx.step("probe:self_invite", status=st, answer=str(inv)[:300])
+            try:
+                wait_for("the new device to hold the invitation", lambda: _invited(new, room), 30, every=1)
+                st2, acc = new.api("POST", f"/v1/self/invites/{room}/accept", {})
+                ctx.step("probe:accept", status=st2, answer=str(acc)[:300])
+                got = wait_for("the chat to open on the new device",
+                               lambda: (lambda r: r if r[0] == 200 else None)(new.api("GET", f"/v1/chat/{room}/messages")), 60, every=2)
+                ctx.step("probe:opened", status=got[0], n=len((got[1] or {}).get("messages", [])) if isinstance(got[1], dict) else None)
+            except MeshError as e:
+                ctx.step("probe:NOT", error=str(e)[:300])
     ctx.step("add_device:owned_on_itself", proves="the new device names the person as its owner for 40 s after the "
              "seat, and its owner session reads contacts", owned=str(seen.get("owned"))[:300], held_secs=held_for,
              contacts_status=st)
