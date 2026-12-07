@@ -1308,6 +1308,12 @@ impl RoomsHost {
         for v in self.voices().await?.all().await.map_err(store)? {
             if let Ok(w) = v.writer().await {
                 ids.insert(w.pen.kid);
+                // Mail is addressed to a person's roster, never one of its
+                // keys (Eric, 2026-12-07): a later device's key answers for
+                // the voice it is a key of.
+                if let Some(voice) = identity_ref_thumbprint(&w.pen.iss) {
+                    ids.insert(voice);
+                }
             }
         }
         let changed = {
@@ -2148,9 +2154,16 @@ impl RoomsHost {
         let fam = family_of_dimension(KEY_GRANT_DIMENSION)
             .ok_or_else(|| store("no key_grant family"))?;
         let dir = self.engine.federation_directory();
-        let ids = rows::rows_about_in_family(dir.as_ref(), &fam, w.iss())
+        let mut ids = rows::rows_about_in_family(dir.as_ref(), &fam, w.iss())
             .await
             .map_err(store)?;
+        // A FURTHER key of a voice (a later device) is granted under its own
+        // identity reference (CIRISEdge#1085 grants to the key, not the
+        // voice): read those too.
+        let own = identity_ref(&w.pen.kid);
+        if own != w.iss() {
+            ids.extend(rows::rows_about_in_family(dir.as_ref(), &fam, &own).await.map_err(store)?);
+        }
         let sk = voice.xwing().map_err(store)?;
         for id in ids {
             let Some(st) = first_statement(&self.engine, &id).await? else {

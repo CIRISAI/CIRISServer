@@ -1004,7 +1004,14 @@ def stage_add_device(ctx: Ctx) -> None:
                     last["readable"] = sum(1 for x in ms if isinstance(x, dict) and x.get("body"))
                 return st2 if st2 == 200 else None
             try:
-                return True, wait_for("the new device to open the owner's existing chat", has, 60, every=3)
+                wait_for("the new device to open the owner's existing chat", has, 60, every=3)
+            except MeshError:
+                return False, dict(last)
+            # And to READ what was said before it joined (CIRISEdge#1085).
+            try:
+                wait_for("the new device to read the chat's earlier messages",
+                         lambda: True if (has() and last.get("readable", 0) >= 2) else None, 90, every=3)
+                return True, dict(last)
             except MeshError:
                 return False, dict(last)
         ctx.step.known_red("add_device:existing_chat", "CIRISServer#949", chat_opens, [owner, new],
