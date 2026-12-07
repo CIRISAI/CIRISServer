@@ -716,6 +716,26 @@ impl Voices {
             .is_some())
     }
 
+    /// Whether `person` removed `contact` on this node (a contact adopted
+    /// from the person's other devices is then not adopted again here).
+    async fn contact_removed(&self, person: &str, contact: &str) -> Result<bool> {
+        Ok(self
+            .kv
+            .get(format!("contact_removed/{person}/{contact}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .is_some())
+    }
+
+    async fn set_contact_removed(&self, person: &str, contact: &str, removed: bool) -> Result<()> {
+        let k = format!("contact_removed/{person}/{contact}");
+        if removed {
+            self.kv.put(k.as_bytes(), b"1").await.map_err(|e| anyhow!("{e}"))
+        } else {
+            self.kv.delete(k.as_bytes()).await.map_err(|e| anyhow!("{e}")).map(|_| ())
+        }
+    }
+
     async fn mark_addressed_to(&self, person: &str, contact: &str) -> Result<()> {
         self.kv
             .put(format!("addressed/{person}/{contact}").as_bytes(), b"1")
@@ -935,6 +955,28 @@ impl RoomsHost {
     ///
     /// # Errors
     /// The sealed store.
+    /// Record that `person` removed (or, `removed` false, added again) each of
+    /// `contacts` on this node: GET /v1/contacts does not adopt a removed
+    /// contact back from the person's other devices.
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn set_contacts_removed(&self, person: &str, contacts: &[String], removed: bool) -> Result<(), Refusal> {
+        let voices = self.voices().await?;
+        for c in contacts {
+            voices.set_contact_removed(person, c, removed).await.map_err(store)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `person` removed `contact` on this node.
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn contact_removed(&self, person: &str, contact: &str) -> Result<bool, Refusal> {
+        self.voices().await?.contact_removed(person, contact).await.map_err(store)
+    }
+
     pub async fn remember_contact_code(&self, nodes: &[String], code: &str) -> Result<(), Refusal> {
         let voices = self.voices().await?;
         for n in nodes {
@@ -1032,24 +1074,53 @@ impl RoomsHost {
         let w = voice.writer().await.map_err(|e| e.to_string())?;
         let head = voice.head().map_err(|e| e.to_string())?;
         let dir = self.engine.federation_directory();
-        let draft = ciris_persist::ask::blobs::own_receipt(
-            dir.as_ref(),
-            &w.pen,
-            row,
-            if here { CustodyState::Here } else { CustodyState::None },
-            RoomVoice::Private(&head),
-            now_ms(),
-        )
-        .await
-        .map_err(|e| format!("own_receipt: {e}"))?;
-        let signed = w.sign(&draft).await.map_err(|e| format!("sign: {e}"))?;
+        let state = if here { CustodyState::Here } else { CustodyState::None };
+        // A chunked file is received per stored object (persist refuses a
+        // whole-row receipt for one): the manifest and each chunk, each its
+        // own `custody:ack:v1`.
+        let chunked = matches!(
+            ciris_persist::ask::blobs::file_row_of(dir.as_ref(), row).await.map_err(|e| format!("file_row_of: {e}"))?,
+            Some(ciris_persist::ask::blobs::FileRow { address: ciris_persist::ask::blobs::FileAddress::Stream(_), .. })
+        );
+        let mut drafts = Vec::new();
+        if chunked {
+            let plan = self
+                .engine
+                .file_plan(row)
+                .await
+                .map_err(|e| format!("file_plan: {e}"))?
+                .ok_or_else(|| String::from("the chunked file's manifest is not held"))?;
+            let mut shas = vec![plan.manifest];
+            if let Some(list) = self.engine.file_chunks(row, 0, 1 << 20).await.map_err(|e| format!("file_chunks: {e}"))? {
+                shas.extend(list.into_iter().map(|c| c.sha256));
+            }
+            for sha in shas {
+                drafts.push(
+                    self.engine
+                        .own_file_blob_receipt(&w.pen, row, &sha, state, RoomVoice::Private(&head), now_ms())
+                        .await
+                        .map_err(|e| format!("own_file_blob_receipt: {e}"))?,
+                );
+            }
+        } else {
+            drafts.push(
+                ciris_persist::ask::blobs::own_receipt(dir.as_ref(), &w.pen, row, state, RoomVoice::Private(&head), now_ms())
+                    .await
+                    .map_err(|e| format!("own_receipt: {e}"))?,
+            );
+        }
         let m = self.mesh().ok_or_else(|| String::from("no mesh"))?;
         let blobs = {
             let g = m.handle().await;
             g.as_ref().and_then(|h| h.blobs()).ok_or_else(|| String::from("no Files plane"))?
         };
-        let out = blobs.put_receipt(signed.into()).await.map_err(|e| format!("put_receipt: {e:?}"))?;
-        tracing::info!(room = %group, row = %row_hex(row), here, outcome = ?out, "rooms: this node's receipt for a private room's file is signed");
+        let n = drafts.len();
+        let mut last = None;
+        for draft in drafts {
+            let signed = w.sign(&draft).await.map_err(|e| format!("sign: {e}"))?;
+            last = Some(blobs.put_receipt(signed.into()).await.map_err(|e| format!("put_receipt: {e:?}"))?);
+        }
+        tracing::info!(room = %group, row = %row_hex(row), here, receipts = n, outcome = ?last, "rooms: this node's receipt for a private room's file is signed");
         self.wake().await;
         Ok(())
     }
@@ -4589,8 +4660,8 @@ impl RoomsHost {
         if data.is_empty() {
             return Err(Refusal::new(400, "files.empty", "A file can't be empty."));
         }
-        if data.len() > MAX_INLINE_BLOB_BYTES {
-            return Err(chunked_not_served(data.len()));
+        if data.len() > CHUNKED_FROM_BYTES {
+            return self.put_chunked_file(room, person, name, format, data).await;
         }
         shaped_link_allows(self.mesh.as_deref(), data.len() as u64)?;
         let (w, voice) = self.writer_in(room, person).await?;
@@ -4685,6 +4756,252 @@ impl RoomsHost {
     /// The bytes of the file row `row` in `room`, read from persist's blob
     /// plane (`ask::blobs::get` at the row's `digest`), checked against the
     /// digest here, and opened under the room key in a private room.
+    /// A room file past one blob (persist 62.2 chunks, edge 47.1.0's chunked
+    /// pull): a `file:v1` row addressed by a fresh stream id (`file-` and 64
+    /// hex), its bytes planned into chunks (`ask::chunks::plan_file`), sealed
+    /// in a private room under the stream key the writer's current room key
+    /// derives for that stream (`Rooms::stream_dek`, the key's epoch), and
+    /// kept with the manifest and its signed head (edge
+    /// `PersistStore::keep_planned`). The row states the STORED size. This
+    /// node then signs its `here` so other nodes find it as a holder.
+    async fn put_chunked_file(
+        &self,
+        room: &RoomView,
+        person: &Writer,
+        name: &str,
+        format: &str,
+        data: &[u8],
+    ) -> Result<RowId, Refusal> {
+        use ciris_persist::ask::chunks::{plan_file, StreamKey, DEFAULT_CHUNK_BYTES};
+        use ciris_persist::ask::produce::{FileAddress, FileBody};
+        shaped_link_allows(self.mesh.as_deref(), data.len() as u64)?;
+        let (w, voice) = self.writer_in(room, person).await?;
+        let sid_bytes = rand32().map_err(store)?;
+        let stream_id = format!("file-{}", hex::encode(sid_bytes));
+        let head = self.head(&room.group).await?;
+        let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
+        let facts = ContentFacts {
+            kind: GroupKind::Community,
+            group: &room.group,
+            head: &head,
+            prev: None,
+            further_prev: &[],
+            answers: None,
+            voice: vhead.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
+            asserted_at_ms: now_ms(),
+        };
+        let (key, sealed_parts) = match &voice {
+            None => (None, None),
+            Some(v) => {
+                let inner = map(vec![("name", t(name)), ("format", t(format))]);
+                let (sealed_body, _, _) = self.body_for(room, &w, Some(v), FILE_DIMENSION, &inner).await?;
+                let epoch = sealed_body
+                    .get_text("epoch")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| write_failed("file:v1 seal", "no epoch"))?;
+                let minter = text_of(&sealed_body, "minter").ok_or_else(|| write_failed("file:v1 seal", "no minter"))?;
+                let sealed = bytes_of(&sealed_body, "sealed").ok_or_else(|| write_failed("file:v1 seal", "no sealed"))?;
+                let rid = RoomId(room.group.clone());
+                let dek = {
+                    let g = self.keys().await?;
+                    g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
+                    let kname = KeyName { room: rid, minter: minter.clone(), epoch };
+                    let handle = g
+                        .k()
+                        .keys_under(&kname)
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| write_failed("chunked file", "the room key the descriptor is sealed under is not held"))?;
+                    *g.k().stream_dek(&handle, &sid_bytes).map_err(keys_err)?.as_bytes()
+                };
+                (Some(StreamKey { dek, epoch }), Some((epoch, minter, sealed)))
+            }
+        };
+        let plan = plan_file(&stream_id, data, DEFAULT_CHUNK_BYTES, key.as_ref())
+            .map_err(|e| write_failed("plan_file (chunked file)", e))?;
+        let d = match &sealed_parts {
+            Some((epoch, minter, sealed)) => pr::file_row(
+                &w.pen,
+                FileAddress::Stream(&stream_id),
+                plan.size,
+                None,
+                &FileBody::Private { epoch: *epoch, minter, sealed },
+                &facts,
+            ),
+            None => pr::file_row(
+                &w.pen,
+                FileAddress::Stream(&stream_id),
+                plan.size,
+                None,
+                &FileBody::Public { format, name, codec: None },
+                &facts,
+            ),
+        }
+        .map_err(|e| write_failed("file_row (file:v1, chunked)", e))?;
+        let row = self.sign_put_blind(&w, &d, "file_row (file:v1, chunked)").await?;
+        // The stream's head is the FILE ROW SIGNER's (persist refuses another
+        // `NotTheHead`): this writer's key signs it, then the manifest and
+        // every chunk are kept through persist's doors.
+        {
+            use ciris_persist::ask::chunks::{ChunkOutcome, ManifestOutcome};
+            let fail = |what: String| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", what);
+            let leaves = plan.leaves();
+            let sth = ciris_persist::federation::stream_sth::produce_stream_sth(
+                w.signer(),
+                &stream_id,
+                &leaves,
+                leaves.len() as u64,
+                chrono::Utc::now(),
+            )
+            .await
+            .map_err(|e| fail(format!("produce_stream_sth: {e}")))?;
+            match self.engine.put_file_manifest(&row, &plan.manifest, &sth).await {
+                Ok(ManifestOutcome::Stored(_) | ManifestOutcome::AlreadyHeld(_)) => {}
+                Ok(other) => return Err(fail(format!("put_file_manifest: {other:?}"))),
+                Err(e) => return Err(fail(format!("put_file_manifest: {e}"))),
+            }
+            for (seq, c) in plan.chunks.iter().enumerate() {
+                match self.engine.put_file_chunk(&row, seq as u64, c).await {
+                    Ok(ChunkOutcome::Stored(_) | ChunkOutcome::AlreadyHeld(_)) => {}
+                    Ok(other) => return Err(fail(format!("put_file_chunk {seq}: {other:?}"))),
+                    Err(e) => return Err(fail(format!("put_file_chunk {seq}: {e}"))),
+                }
+            }
+        }
+        let erow = ciris_edge::store_port::RowId(row.0);
+        tracing::info!(room = %room.group, row = %row_hex(&row), chunks = plan.chunks.len(), stored = plan.size, plain = data.len(),
+            "rooms: a chunked file's manifest and chunks are kept");
+        if room.private {
+            if let Err(e) = self.sign_blob_receipt_in(&room.group, &row, true).await {
+                tracing::warn!(room = %room.group, row = %row_hex(&row), error = %e,
+                    "rooms: the holder's receipt for a chunked file was not signed; other devices cannot find it yet");
+            }
+        } else {
+            use ciris_edge::store_port::{BlobId, OwnReceipt, ReceiptState, StorePort};
+            // A clear scope's receipts are the NODE key's.
+            let pstore = match crate::node_key::node_engine(&self.engine) {
+                Ok(node) => PersistStore::new(Arc::new(node)),
+                Err(e) => {
+                    tracing::warn!(row = %row_hex(&row), error = %e, "rooms: no node engine; a chunked file's receipts are not signed");
+                    self.wake().await;
+                    return Ok(row);
+                }
+            };
+            let mut ids = vec![BlobId(sid_bytes)];
+            ids.extend(plan.leaves().into_iter().map(BlobId));
+            for id in ids {
+                let signed = match pstore.own_blob_receipt(&erow, &id, ReceiptState::Here).await {
+                    Ok(OwnReceipt::Draft(d)) => pstore.sign_blob_receipt(&d).await,
+                    Ok(OwnReceipt::ToHost) => continue,
+                    Err(e) => Err(e),
+                };
+                match signed {
+                    Ok(st) => {
+                        if let Err(e) = pstore.put(st, None).await {
+                            tracing::warn!(row = %row_hex(&row), error = ?e, "rooms: a chunked file's receipt was not put");
+                        }
+                    }
+                    Err(e) => tracing::warn!(row = %row_hex(&row), error = ?e, "rooms: a chunked file's receipt was not signed"),
+                }
+            }
+        }
+        self.wake().await;
+        Ok(row)
+    }
+
+    /// Every chunk of the chunked file `row` held here, in position order,
+    /// with its stored bytes; `None` while the manifest or any chunk is not.
+    async fn held_chunks(&self, row: &RowId) -> Result<Option<Vec<(ciris_persist::ask::chunks::ChunkAt, Vec<u8>)>>, Refusal> {
+        let fail = |e: String| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e);
+        let Some(list) = self.engine.file_chunks(row, 0, 1 << 20).await.map_err(|e| fail(format!("file_chunks: {e}")))? else {
+            return Ok(None);
+        };
+        if list.is_empty() {
+            return Ok(None);
+        }
+        let backend = self.engine.sqlite_backend().ok_or_else(|| fail("the blob plane reads a sqlite store".into()))?;
+        let mut out = Vec::with_capacity(list.len());
+        for c in list {
+            match ciris_persist::ask::chunks::chunk(backend.as_ref(), row, c.seq)
+                .await
+                .map_err(|e| fail(format!("chunk {}: {e}", c.seq)))?
+            {
+                Some(b) => out.push((c, b)),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// The plaintext of the chunked file `row` (stream `stream_id`): its
+    /// chunks as held, or pulled over edge's blob plane (47.1.0 pulls a
+    /// chunked file from every holder), each opened in a private room with
+    /// the stream key of the room key the row names, at its slot (its
+    /// position, and whether it is the last).
+    async fn chunked_file_bytes(&self, room: &RoomView, row: &RowId, stream_id: &str, size: u64) -> Result<Vec<u8>, Refusal> {
+        let dir = self.engine.federation_directory();
+        let mut got = self.held_chunks(row).await?;
+        let mut waits_on: Option<&'static str> = None;
+        if got.is_none() {
+            if author_withdrew(dir.as_ref(), row).await? {
+                return Err(Refusal::new(404, "files.bytes_not_held", format!("file row {} is withdrawn; its bytes are cut", row_hex(row))));
+            }
+            shaped_link_allows(self.mesh.as_deref(), size)?;
+            let (end, parked) = self.pull_blob(room, row).await;
+            tracing::info!(row = %row_hex(row), end = ?end, parked = ?parked, "rooms: a chunked file's pull");
+            waits_on = parked.or(if end.is_none() { Some(ciris_edge::mesh::wire::blob::NO_CANDIDATE) } else { None });
+            got = self.held_chunks(row).await?;
+        }
+        let chunks = got.ok_or_else(|| match waits_on {
+            Some(token) => Refusal::new(409, token, format!("the chunks of file row {} are not all here yet: the pull waits ({token})", row_hex(row))),
+            None => Refusal::new(409, "files.chunks_pending", format!("the chunks of file row {} are not all here yet", row_hex(row))),
+        })?;
+        let n = chunks.len();
+        let keys: Vec<ciris_persist::ask::chunks::StreamKey> = if room.private {
+            let st = first_statement(&self.engine, row)
+                .await?
+                .ok_or_else(|| Refusal::new(404, "files.not_found", row_hex(row)))?;
+            let r = rows::decode_statement(&st).map_err(store)?;
+            let body = r.payload.get_text("body").cloned().ok_or_else(|| store("file row has no body"))?;
+            let (Some(minter), Some(epoch)) = (text_of(&body, "minter"), body.get_text("epoch").and_then(Value::as_u64)) else {
+                return Err(store("a private file row names no minter or epoch"));
+            };
+            let sid: [u8; 32] = stream_id
+                .strip_prefix("file-")
+                .and_then(|h| hex::decode(h).ok())
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| store("a stream id that is not file- and 64 hex"))?;
+            let rid = RoomId(room.group.clone());
+            let g = self.keys().await?;
+            g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
+            let handles = g.k().keys_under(&KeyName { room: rid, minter, epoch });
+            if handles.is_empty() {
+                return Err(Refusal::new(409, "files.key_not_held", row_hex(row)));
+            }
+            handles
+                .iter()
+                .filter_map(|h| g.k().stream_dek(h, &sid).ok())
+                .map(|d| ciris_persist::ask::chunks::StreamKey { dek: *d.as_bytes(), epoch })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        for (i, (c, stored)) in chunks.into_iter().enumerate() {
+            if !room.private {
+                out.extend_from_slice(&stored);
+                continue;
+            }
+            let slot = (u32::try_from(i).unwrap_or(u32::MAX), i + 1 == n);
+            let plain = keys
+                .iter()
+                .find_map(|k| ciris_persist::ask::chunks::open_chunk(stream_id, k, c.seq, slot, &stored).ok())
+                .ok_or_else(|| Refusal::new(500, "files.chunk_did_not_open", format!("file row {} chunk {}", row_hex(row), c.seq)))?;
+            out.extend_from_slice(&plain);
+        }
+        Ok(out)
+    }
+
     pub async fn file_bytes(&self, room: &RoomView, row: &RowId) -> Result<Vec<u8>, Refusal> {
         use ciris_persist::ask::blobs::{self, FileAddress};
         note_file_room(row, &room.group);
@@ -4705,7 +5022,7 @@ impl RoomsHost {
         };
         let sha = match f.address {
             FileAddress::Digest(d) => d,
-            FileAddress::Stream(_) => return Err(chunked_not_served(usize::try_from(f.size).unwrap_or(usize::MAX))),
+            FileAddress::Stream(sid) => return self.chunked_file_bytes(room, row, &sid, f.size).await,
         };
         // 0.6 rev 16: a shaped_only node carries no file over the shaped-link
         // ceiling; refused before any pull (a held copy is still read: the
@@ -4913,6 +5230,11 @@ pub const PULL_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// is inline). Past it a file is chunked (`stream_id`), which persist 62.0
 /// names but does not serve.
 pub const MAX_INLINE_BLOB_BYTES: usize = 1024 * 1024;
+
+/// A file whose plaintext is larger than this is written chunked: one blob
+/// stays under [`MAX_INLINE_BLOB_BYTES`] once sealed (the seal adds a few
+/// hundred bytes; 64 KiB keeps any envelope clear of it).
+pub const CHUNKED_FROM_BYTES: usize = MAX_INLINE_BLOB_BYTES - 64 * 1024;
 
 /// A chunked file: not served in persist 62.0.
 fn chunked_not_served(len: usize) -> Refusal {

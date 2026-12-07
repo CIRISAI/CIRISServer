@@ -814,6 +814,9 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
         if held.contains(&c.contact) || !seen.insert(c.contact.clone()) {
             continue;
         }
+        if st.rooms.contact_removed(&owner.key_id, &c.contact).await.unwrap_or(false) {
+            continue;
+        }
         let Some(code) = c.contact_code.as_deref() else {
             tracing::info!(contact = %c.contact, "contacts: a contact of this person states no code; it is not dialled from here");
             continue;
@@ -959,6 +962,12 @@ async fn add_contact_for_owner(
     let named: Vec<String> = records.iter().map(|h| h.node.clone()).collect();
     if let Err(e) = st.rooms.remember_contact_code(&named, &key_id).await {
         tracing::warn!(error = %e, "contacts: the contact's code is not kept; it cannot be dialled again");
+    }
+    // Added (again): no longer a removed contact on this node.
+    let mut again: Vec<String> = records.iter().filter_map(|h| h.identity.clone()).collect();
+    again.extend(named.iter().cloned());
+    if let Err(e) = st.rooms.set_contacts_removed(&owner.key_id, &again, false).await {
+        tracing::warn!(error = %e, "contacts: a re-added contact's removal mark was not cleared");
     }
     {
         let rooms = st.rooms.clone();
@@ -1287,6 +1296,16 @@ async fn remove_contact(
         .filter(|h| h.node == key_id || h.identity.as_deref() == Some(key_id.as_str()))
         .map(|h| h.node.clone())
         .collect();
+    // The contact as the person's other devices name it (their addressed
+    // owner bindings): not adopted back here once removed.
+    let mut names: Vec<String> = held
+        .iter()
+        .filter(|h| h.node == key_id || h.identity.as_deref() == Some(key_id.as_str()))
+        .filter_map(|h| h.identity.clone())
+        .collect();
+    names.push(key_id.clone());
+    names.sort();
+    names.dedup();
     if nodes.is_empty() {
         return refuse(
             StatusCode::NOT_FOUND,
@@ -1308,6 +1327,9 @@ async fn remove_contact(
                 )
             }
         }
+    }
+    if let Err(e) = st.rooms.set_contacts_removed(&owner.key_id, &names, true).await {
+        tracing::warn!(error = %e, "contacts: the removal is not kept; the contact may be adopted back from another device");
     }
     crate::contact_trace::contact(crate::contact_trace::REMOVED, &owner.key_id, &key_id, &format!("nodes={removed:?}"));
     (

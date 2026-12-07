@@ -303,19 +303,28 @@ pub fn sanitize_filename(name: &str) -> Option<(String, bool)> {
 /// (CC 5.3.2.6's recommended set); an operator narrowing is a later knob.
 /// `renditions: false` says no rendition will come, so a client can say "no
 /// preview on this node" instead of waiting.
-/// The store's one-blob cap (1 MiB): edge 47.0.3 carries a blob of one piece
-/// (`ciris_edge::blob::wire::MAX_BLOB_LEN` is this plus envelope overhead).
-pub const FILES_CROSS_DEVICES_MAX_BYTES: u64 = 1 << 20;
+/// No cap since edge 47.1.0 (a chunked blob crosses); 0.6.3 stated 1 MiB,
+/// edge 47.0.3's one-piece blob.
+pub const FILES_CROSS_DEVICES_MAX_BYTES: Option<u64> = None;
+
+/// The largest room file a node takes (the policy's largest tier-A type,
+/// video/mp4 at 100 MB); `communities::UPLOAD_BODY_MAX` admits it as base64.
+pub const ROOM_FILE_MAX_BYTES: u64 = 100 * 1_000_000;
 
 pub fn policy() -> serde_json::Value {
     const MB: u64 = 1_000_000;
     serde_json::json!({
         "policy_version": 1,
         // The largest file (in STORED bytes) known to open on a member's
-        // other devices: the store's one-blob cap (edge 47.0.3 carries a blob
-        // of one piece; a chunked blob crosses from edge 47.1.0). A number
-        // while a larger file's bytes do not cross; null once they do.
+        // other devices; null: edge 47.1.0 carries a chunked blob, so every
+        // size the tiers below admit crosses (a phone holds owed files up to
+        // edge's device-class cap and pulls the rest when opened).
         "files_cross_devices_max_bytes": FILES_CROSS_DEVICES_MAX_BYTES,
+        // 0.6.4: the largest room file `POST /v1/chat/{id}/files` takes (the
+        // largest tier-A type below). A client sizes its picker and its
+        // pre-send check from this, never from a compiled number. Past
+        // ~1 MiB the file is written chunked (edge 47.1.0).
+        "room_file_max_bytes": ROOM_FILE_MAX_BYTES,
         "source": "CC 5.3.2.6 recommended set, as tabulated in CIRISClient FSD/MEDIA_EDGE.md §3",
         "tier_a": {
             "image/jpeg": {"max_bytes": 16 * MB, "max_pixels": 33_000_000},

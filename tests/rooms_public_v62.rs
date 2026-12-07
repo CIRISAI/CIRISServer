@@ -75,15 +75,19 @@ async fn a_public_room_on_one_node() {
         assert_eq!(st.as_u16(), 200, "{f}");
         assert_eq!(f["data_base64"].as_str(), Some(data.as_str()), "the bytes read back");
     }
+    // 0.6.4: past one blob a file is written chunked, and reads back whole.
     let huge = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 1024 * 1024 + 1]);
     let (st, r) = a
         .post(&files, json!({"name": "huge.bin", "format": "application/octet-stream", "data_base64": huge}))
         .await;
-    assert_eq!(st.as_u16(), 413, "{r}");
-    assert_eq!(r["reason_id"], json!("files_chunked_not_served"), "{r}");
+    assert_eq!(st.as_u16(), 201, "{r}");
+    let big_row = r["attestation_id"].as_str().unwrap().to_owned();
+    let (st, f) = a.get(&format!("{files}/{big_row}")).await;
+    assert_eq!(st.as_u16(), 200, "{f}");
+    assert_eq!(f["data_base64"].as_str(), Some(huge.as_str()), "the chunked file reads back whole");
     let (st, fl) = a.get(&files).await;
     assert_eq!(st.as_u16(), 200, "{fl}");
-    assert_eq!(fl["files"].as_array().unwrap().len(), 2, "two file:v1 rows: {fl}");
+    assert_eq!(fl["files"].as_array().unwrap().len(), 3, "three file:v1 rows: {fl}");
 
     // Revisions.
     let (st, e) = a

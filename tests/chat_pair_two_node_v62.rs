@@ -328,8 +328,8 @@ async fn an_invite_finds_the_invitees_rows_without_an_introduction() {
     // itself is not driven here: two nodes in one test process share the
     // process's current mesh, so A's `GET /v1/self/contact-code` would name
     // B's node. The route is covered by the two-app run.
-    assert!(b.rooms.address_to_contact(&b.pen, &a.person).await.expect("B addresses its device rows to A"));
-    assert!(!b.rooms.address_to_contact(&b.pen, &a.person).await.expect("again"), "once per contact");
+    assert!(b.rooms.address_to_contact(&b.pen, &a.person, None).await.expect("B addresses its device rows to A"));
+    assert!(!b.rooms.address_to_contact(&b.pen, &a.person, None).await.expect("again"), "once per contact");
 
     let (st, first) = a.post("/v1/chat", json!({"key_id": b.person})).await;
     assert_eq!(st.as_u16(), 200, "{first}");

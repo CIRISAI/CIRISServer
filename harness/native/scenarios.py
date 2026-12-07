@@ -376,8 +376,8 @@ def stage_room_file(ctx: Ctx) -> None:
         ctx.step.fail("file:pulled_across_NOT", "a room file over 16 KiB never opened on the other member's node",
                       [a, b], r"blob|file|bulk", error=str(e)[:300])
 
-    # A room file near the one-blob cap (the policy's files_cross_devices_max_bytes).
-    big = os.urandom(int(os.environ.get("HARNESS_BIG_FILE_BYTES", "1000000")))
+    # A room file over 1 MiB: a chunked blob (edge 47.1.0's multi-piece pull).
+    big = os.urandom(int(os.environ.get("HARNESS_BIG_FILE_BYTES", "3000000")))
     st, up3 = a.api("POST", f"/v1/chat/{room}/files",
                     {"name": "big.bin", "data_base64": base64.b64encode(big).decode()})
     bid = (up3 or {}).get("attestation_id") if isinstance(up3, dict) else None
@@ -391,7 +391,7 @@ def stage_room_file(ctx: Ctx) -> None:
             ctx.step.fail("file:large_across_NOT", "the large file's bytes differ on the other node", [a, b],
                           r"blob|file|bulk")
     except MeshError as e:
-        ctx.step.fail("file:large_across_NOT", "a room file near 1 MiB never opened on the other member's node",
+        ctx.step.fail("file:large_across_NOT", "a room file over 1 MiB never opened on the other member's node",
                       [a, b], r"blob|file|bulk", error=str(e)[:300], upload_status=st, upload=str(up3)[:300])
 
     def body_and_file() -> Tuple[bool, Any]:
@@ -989,14 +989,19 @@ def stage_add_device(ctx: Ctx) -> None:
             time.sleep(4)
     except MeshError:
         pass
-    st, contacts = new.api("GET", "/v1/contacts") if token else (0, None)
-    ok = owned_here() and st == 200
+    contacts_st, contacts = new.api("GET", "/v1/contacts") if token else (0, None)
+    ok = owned_here() and contacts_st == 200
     # An owner who already has a contact and a chat: the new device must come
     # to show that contact and open that chat (CIRISServer#942).
     room = ctx.values.get("room")
     others = [p for p in ctx.mesh.people if p.token and p is not owner and p is not new]
     if room and others and token:
         peer = others[0]
+        # `second_away` stops the contact's node: its messages' keys are
+        # granted only by it (CC 4.4.3.22, the minter's work list), so while
+        # it is away the new device reads the owner's messages, not its.
+        peer_up = getattr(peer, "proc", None) is not None
+        want_readable = 2 if peer_up else 1
 
         last: Dict[str, Any] = {}
 
@@ -1037,7 +1042,7 @@ def stage_add_device(ctx: Ctx) -> None:
             # And to READ what was said before it joined (CIRISEdge#1085).
             try:
                 wait_for("the new device to read the chat's earlier messages",
-                         lambda: True if (has() and last.get("readable", 0) >= 2) else None, 90, every=3)
+                         lambda: True if (has() and last.get("readable", 0) >= want_readable) else None, 90, every=3)
                 return True, dict(last)
             except MeshError:
                 return False, dict(last)
@@ -1058,7 +1063,7 @@ def stage_add_device(ctx: Ctx) -> None:
             ctx.step.fail("add_device:posts_NOT", "the new device could not post in the existing room",
                           [new], r"author_signer|pen|room", status=st)
         else:
-            for reader in (owner, peer):
+            for reader in ((owner, peer) if peer_up else (owner,)):
                 try:
                     wait_for(f"{reader.name} to read the new device's message", lambda r=reader: next(
                         (m for m in r.messages(room) if m.get("body") == words), None), ctx.args.arrive_wait)
@@ -1084,7 +1089,7 @@ def stage_add_device(ctx: Ctx) -> None:
                 ctx.step("probe:NOT", error=str(e)[:300])
     ctx.step("add_device:owned_on_itself", proves="the new device names the person as its owner for 40 s after the "
              "seat, and its owner session reads contacts", owned=str(seen.get("owned"))[:300], held_secs=held_for,
-             contacts_status=st)
+             contacts_status=contacts_st)
     if not ok:
         ctx.step.fail("add_device:owned_on_itself_NOT", "the new device is seated at the owner but unowned on itself",
                       [new], r"owner reading|NoAuthorStatement|owner.s pen|owner_gate|now the person", contacts=str(contacts)[:200])

@@ -1121,6 +1121,10 @@ struct FileRequest {
     data_base64: String,
 }
 
+/// The largest request body `POST /v1/chat/{id}/files` reads: the media
+/// policy's largest file (100 MB) as base64, with room for the JSON around it.
+pub const UPLOAD_BODY_MAX: usize = 140 * 1024 * 1024;
+
 async fn upload_file(
     State(st): State<ChatState>,
     headers: HeaderMap,
@@ -1139,6 +1143,16 @@ async fn upload_file(
         Ok(d) => d,
         Err(r) => return r,
     };
+    if data.len() as u64 > crate::media_gate::ROOM_FILE_MAX_BYTES {
+        return refuse(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "chat.file_too_large_inline",
+            format!(
+                "a room file is at most {} bytes (GET /v1/media/policy room_file_max_bytes)",
+                crate::media_gate::ROOM_FILE_MAX_BYTES
+            ),
+        );
+    }
     let room = match room_as_member(&st, &owner, &id).await {
         Ok(r) => r,
         Err(r) => return r,
@@ -1698,7 +1712,10 @@ pub(crate) fn routes() -> Router<ChatState> {
         )
         .route(
             "/v1/chat/{community_id}/files",
-            get(list_files).post(upload_file),
+            // A file arrives base64 in JSON: the largest the media policy
+            // admits (100 MB) is ~134 MB on the wire. Axum's default (2 MB)
+            // refused any file over ~1.5 MB before it was read.
+            get(list_files).post(upload_file).layer(axum::extract::DefaultBodyLimit::max(UPLOAD_BODY_MAX)),
         )
         .route(
             "/v1/chat/{community_id}/files/{attestation_id}",
