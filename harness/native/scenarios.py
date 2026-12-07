@@ -49,7 +49,6 @@ KNOWN_RED: Dict[str, str] = {
                        "already has answers 404 community.not_found on the new device",
     "CIRISServer#942": "a device added by an owner who has a contact gets neither the contact nor the chat "
                        "(the addressed device row is held half-voiced; persist #1315)",
-    "edge 47.0.1": "a room file over 16 KiB pulled across nodes (a private room's pull ends not_audience on 47.0.1)",
 }
 
 
@@ -302,7 +301,7 @@ def deliver(ctx: Ctx, src: Node, dst: Node, room: str, text: str, wait: float, l
 
 
 def stage_room_file(ctx: Ctx) -> None:
-    """A room file on one node; across nodes waits on edge 47.0.1."""
+    """A room file on one node, then on another member's node."""
     a, b = ctx.pair()
     room = ctx.values["room"]
     data = os.urandom(20_000)
@@ -370,7 +369,34 @@ def stage_room_file(ctx: Ctx) -> None:
             b.api("GET", f"/v1/chat/{room}/files/{fid}")), ctx.args.arrive_wait)
         return got[1].get("sha256") == digest, {"status": got[0], "sha256": got[1].get("sha256")}
 
-    ctx.step.known_red("file:pulled_across", "edge 47.0.1", pulled, [a, b], r"blob|file|bulk")
+    try:
+        ok, seen = pulled()
+        ctx.step("file:pulled_across", proves="a room file of 20,000 bytes (its bytes in a blob, not its row) "
+                 "opens on another member's node", same=ok, **seen)
+        if not ok:
+            ctx.step.fail("file:pulled_across_NOT", "the bytes pulled differ from those written", [a, b],
+                          r"blob|file|bulk", seen=seen)
+    except MeshError as e:
+        ctx.step.fail("file:pulled_across_NOT", "a room file over 16 KiB never opened on the other member's node",
+                      [a, b], r"blob|file|bulk", error=str(e)[:300])
+
+    # A room file near the one-blob cap (the policy's files_cross_devices_max_bytes).
+    big = os.urandom(int(os.environ.get("HARNESS_BIG_FILE_BYTES", "1000000")))
+    st, up3 = a.api("POST", f"/v1/chat/{room}/files",
+                    {"name": "big.bin", "data_base64": base64.b64encode(big).decode()})
+    bid = (up3 or {}).get("attestation_id") if isinstance(up3, dict) else None
+    try:
+        got = wait_for(f"{b.name} to pull the large file", lambda: (lambda r: r if r[0] == 200 else None)(
+            b.api("GET", f"/v1/chat/{room}/files/{bid}")), ctx.args.arrive_wait)
+        same = got[1].get("sha256") == hashlib.sha256(big).hexdigest()
+        ctx.step("file:large_across", proves=f"a room file of {len(big):,} bytes opens on another member's node",
+                 upload_status=st, size=(up3 or {}).get("size"), same=same)
+        if not same:
+            ctx.step.fail("file:large_across_NOT", "the large file's bytes differ on the other node", [a, b],
+                          r"blob|file|bulk")
+    except MeshError as e:
+        ctx.step.fail("file:large_across_NOT", "a room file near 1 MiB never opened on the other member's node",
+                      [a, b], r"blob|file|bulk", error=str(e)[:300], upload_status=st, upload=str(up3)[:300])
 
     def body_and_file() -> Tuple[bool, Any]:
         text = f"body with a file {os.urandom(3).hex()}"

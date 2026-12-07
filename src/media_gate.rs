@@ -303,16 +303,19 @@ pub fn sanitize_filename(name: &str) -> Option<(String, bool)> {
 /// (CC 5.3.2.6's recommended set); an operator narrowing is a later knob.
 /// `renditions: false` says no rendition will come, so a client can say "no
 /// preview on this node" instead of waiting.
+/// The store's one-blob cap (1 MiB): edge 47.0.3 carries a blob of one piece
+/// (`ciris_edge::blob::wire::MAX_BLOB_LEN` is this plus envelope overhead).
+pub const FILES_CROSS_DEVICES_MAX_BYTES: u64 = 1 << 20;
+
 pub fn policy() -> serde_json::Value {
     const MB: u64 = 1_000_000;
     serde_json::json!({
         "policy_version": 1,
         // The largest file (in STORED bytes) known to open on a member's
-        // other devices: one whose bytes ride in its row. A number while a
-        // larger file's bytes do not cross (CIRISPersist#1312); null once
-        // they do. A file with `bytes_in_row: false` may not open elsewhere
-        // while this is a number.
-        "files_cross_devices_max_bytes": ciris_persist::ask::produce::FILE_BYTES_IN_ROW_MAX,
+        // other devices: the store's one-blob cap (edge 47.0.3 carries a blob
+        // of one piece; a chunked blob crosses from edge 47.1.0). A number
+        // while a larger file's bytes do not cross; null once they do.
+        "files_cross_devices_max_bytes": FILES_CROSS_DEVICES_MAX_BYTES,
         "source": "CC 5.3.2.6 recommended set, as tabulated in CIRISClient FSD/MEDIA_EDGE.md §3",
         "tier_a": {
             "image/jpeg": {"max_bytes": 16 * MB, "max_pixels": 33_000_000},
