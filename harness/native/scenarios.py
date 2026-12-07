@@ -45,6 +45,8 @@ KNOWN_RED: Dict[str, str] = {
     "CIRISServer#921": "POST /v1/chat without an introduction answers invitation_id null: the invitee "
                        "is never invited",
     "CIRISServer#922": "a message with a body AND a file drops the body",
+    "CIRISServer#942": "a device added by an owner who has a contact gets neither the contact nor the chat "
+                       "(the addressed device row is held half-voiced; persist #1315)",
     "edge 47.0.1": "a room file over 16 KiB pulled across nodes (a private room's pull ends not_audience on 47.0.1)",
 }
 
@@ -965,6 +967,26 @@ def stage_add_device(ctx: Ctx) -> None:
         pass
     st, contacts = new.api("GET", "/v1/contacts") if token else (0, None)
     ok = owned_here() and st == 200
+    # An owner who already has a contact and a chat: the new device must come
+    # to show that contact and open that chat (CIRISServer#942).
+    room = ctx.values.get("room")
+    others = [p for p in ctx.mesh.people if p.token and p is not owner and p is not new]
+    if room and others and token:
+        peer = others[0]
+
+        def contact_and_chat() -> Tuple[bool, Any]:
+            def has() -> Optional[Dict[str, Any]]:
+                st1, c = new.api("GET", "/v1/contacts")
+                st2, m = new.api("GET", f"/v1/chat/{room}/messages")
+                listed = st1 == 200 and peer.person in json.dumps(c)
+                return {"contacts": st1, "messages": st2} if listed and st2 == 200 else None
+            try:
+                got = wait_for("the new device to show the contact and open the chat", has, 90, every=3)
+                return True, got
+            except MeshError as e:
+                return False, str(e)[:300]
+        ctx.step.known_red("add_device:contact_and_chat", "CIRISServer#942", contact_and_chat, [owner, new],
+                           r"addressed|not_recipient|NoAuthorStatement|owner reading")
     ctx.step("add_device:owned_on_itself", proves="the new device names the person as its owner for 40 s after the "
              "seat, and its owner session reads contacts", owned=str(seen.get("owned"))[:300], held_secs=held_for,
              contacts_status=st)
