@@ -118,6 +118,15 @@ def main() -> int:
         create_identity_if_missing=True,
     )
     log(f"engine open (alias {alias}); the node composes on it")
+    # As agent 3.0 does: the engine's own key is registered as "agent" before
+    # the node composes, so the node splits off a minted node key
+    # (CIRISServer#947). HARNESS_FOLD_AGENT_KEY=0 keeps the unsplit fold.
+    if os.environ.get("HARNESS_FOLD_AGENT_KEY", "1") != "0":
+        try:
+            kid = engine.register_self_federation_key("agent")
+            log(f"engine key registered as agent: {kid}")
+        except Exception as e:  # noqa: BLE001
+            log(f"engine key NOT registered as agent: {type(e).__name__}: {str(e)[:200]}")
     boot = [] if a.bootstrap in ("", "none") else [p for p in a.bootstrap.split(",") if p]
     log(f"serve_with_python_adapter(home={home}, key_id={alias}, listen={a.listen}, bootstrap={boot})")
     ciris_server.serve_with_python_adapter(adapter, str(home), alias, listen=a.listen, bootstrap=boot)

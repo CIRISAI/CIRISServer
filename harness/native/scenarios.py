@@ -45,6 +45,8 @@ KNOWN_RED: Dict[str, str] = {
     "CIRISServer#921": "POST /v1/chat without an introduction answers invitation_id null: the invitee "
                        "is never invited",
     "CIRISServer#922": "a message with a body AND a file drops the body",
+    "CIRISServer#942": "a device added by an owner who has a contact gets neither the contact nor the chat "
+                       "(the addressed device row is held half-voiced; persist #1315)",
     "edge 47.0.1": "a room file over 16 KiB pulled across nodes (a private room's pull ends not_audience on 47.0.1)",
 }
 
@@ -965,6 +967,26 @@ def stage_add_device(ctx: Ctx) -> None:
         pass
     st, contacts = new.api("GET", "/v1/contacts") if token else (0, None)
     ok = owned_here() and st == 200
+    # An owner who already has a contact and a chat: the new device must come
+    # to show that contact and open that chat (CIRISServer#942).
+    room = ctx.values.get("room")
+    others = [p for p in ctx.mesh.people if p.token and p is not owner and p is not new]
+    if room and others and token:
+        peer = others[0]
+
+        def contact_and_chat() -> Tuple[bool, Any]:
+            def has() -> Optional[Dict[str, Any]]:
+                st1, c = new.api("GET", "/v1/contacts")
+                st2, m = new.api("GET", f"/v1/chat/{room}/messages")
+                listed = st1 == 200 and peer.person in json.dumps(c)
+                return {"contacts": st1, "messages": st2} if listed and st2 == 200 else None
+            try:
+                got = wait_for("the new device to show the contact and open the chat", has, 90, every=3)
+                return True, got
+            except MeshError as e:
+                return False, str(e)[:300]
+        ctx.step.known_red("add_device:contact_and_chat", "CIRISServer#942", contact_and_chat, [owner, new],
+                           r"addressed|not_recipient|NoAuthorStatement|owner reading")
     ctx.step("add_device:owned_on_itself", proves="the new device names the person as its owner for 40 s after the "
              "seat, and its owner session reads contacts", owned=str(seen.get("owned"))[:300], held_secs=held_for,
              contacts_status=st)
@@ -1277,13 +1299,66 @@ def stage_claim_portable(ctx: Ctx) -> None:
              matches=bool(me) and me == str(got.get("identity_key_id")))
 
 
+def stage_fed_claim_link(ctx: Ctx) -> None:
+    """A NODE CLAIMED AT FEDERATION SCOPE IS HELD BY THE NODE IT DIALS: alice
+    announces; phone (dialling alice, unclaimed until now) is claimed at
+    federation with a portable key; then alice must come to list phone's node
+    among its owner's announced nodes, which only rows crossing a completed
+    link can do (CI 12-06: the canonical refused every agent 3.0 node,
+    `mesh_peer_no_route_after_hello`, because their route still said `self`)."""
+    import os, subprocess, urllib.parse
+    alice = ctx.mesh.nodes["alice"]
+    phone = ctx.mesh.nodes["phone"]
+    st, body = alice.api("POST", "/v1/federation/announce", {})
+    ctx.step("fed_link:alice_announced", proves="the dialled node is announced (a seat)", status=st)
+    keys = ctx.mesh.work / "fed-owner"
+    keys.mkdir(mode=0o700, exist_ok=True)
+    alias = "harness-fed-owner"
+    for half in ("ed25519", "mldsa65"):
+        f = keys / f"{alias}.{half}.seed"
+        f.write_bytes(os.urandom(32))
+        f.chmod(0o600)
+    code = phone.node_code()["code"]
+    pin_file = wait_for("phone claim_pin_file", lambda: phone.setup_status().get("claim_pin_file"), 90)
+    out = subprocess.run([str(phone.binary), "claim", "--owner-key-dir", str(keys), "--node-code", code,
+                          "--claim-pin-file", pin_file, "--cohort-scope", "federation", "--target-url", phone.url],
+                         capture_output=True, text=True, timeout=180)
+    blob = out.stdout[out.stdout.find("{"):] if "{" in out.stdout else ""
+    got = json.loads(blob) if blob else {}
+    owner = str(got.get("identity_key_id") or "")
+    ctx.step("fed_link:claimed", proves="phone is claimed at federation from first run", exit=out.returncode,
+             owner=owner[:60])
+    if not owner:
+        ctx.step.fail("fed_link:claimed_NOT", "the claim failed", [phone], r"claim", seen=(out.stderr or out.stdout)[-400:])
+        raise MeshError("claim failed")
+    phone_node = phone.node_code().get("key_id")
+    t0 = time.monotonic()
+
+    def held() -> Optional[bool]:
+        st, l = alice.api("GET", "/v1/federation/people/" + urllib.parse.quote(owner, safe="") + "/nodes", token=None)
+        return True if st == 200 and phone_node in ((l or {}).get("nodes") or []) else None
+    try:
+        wait_for("alice to hold phone's announced node", held, min(ctx.args.arrive_wait, 90), every=2)
+        ctx.step("fed_link:held", proves="alice holds phone's federation rows: the link completed and rows crossed",
+                 secs=round(time.monotonic() - t0, 1))
+    except MeshError:
+        ctx.step.fail("fed_link:held_NOT", "alice never held phone's rows: the link to it did not complete",
+                      [alice, phone], r"no_route_after_hello|promotion_timeout|handshake|own route")
+    # ...and across a restart of phone (the route kept must still say federation).
+    phone.stop()
+    phone.start(health_timeout=ctx.args.ready_wait)
+    lines = [l for l in phone.grep(r"own route") if "federation" in l or "kept" in l or "published" in l]
+    ctx.step("fed_link:restart", proves="after a restart phone's route in force states federation",
+             own_route=[l[-160:] for l in lines[-3:]])
+
+
 STAGES: Dict[str, Callable[[Ctx], None]] = {
     "boot": stage_boot, "claim": stage_claim, "contact": stage_contact, "chat": stage_chat,
     "room_file": stage_room_file, "call": stage_call, "traces": stage_traces,
     "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3,
     "codes_restart": stage_codes_restart, "share": stage_share, "call_open_join": stage_call_open_join,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
-    "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away,
+    "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "fed_claim_link": stage_fed_claim_link,
 }
 
 # scenario → (default topology, stages)
@@ -1305,6 +1380,7 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "add_device": ("new-device", ["boot", "claim", "add_device"]),
     "claim_portable": ("new-device", ["boot", "claim", "claim_portable"]),
     "add_device_chat": ("pair-plus-device", ["boot", "claim", "codes", "codes_chat", "add_device"]),
+    "fed_claim_link": ("dial-fresh", ["boot", "claim", "fed_claim_link"]),
     "add_device_away": ("pair-plus-device", ["boot", "claim", "codes", "codes_chat", "second_away", "add_device"]),
     "call_again": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_again"]),
     "call_restart": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_pair", "codes_restart", "call_pair"]),

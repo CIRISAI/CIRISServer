@@ -76,6 +76,12 @@ BUILTIN: Dict[str, Decl] = {
         {"id": "bob"},
         {"id": "phone", "claim": False},
     ]},
+    # A seat-like node and a new node that dials it and is claimed at
+    # federation scope from first run (as agent 3.0's setup does).
+    "dial-fresh": {"nodes": [
+        {"id": "alice"},
+        {"id": "phone", "claim": False, "dial": ["alice"]},
+    ]},
     "trio-codes-only": {"nodes": [
         {"id": "alice"},
         {"id": "bob"},
