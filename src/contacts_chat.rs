@@ -755,6 +755,9 @@ async fn list_contacts(State(st): State<ChatState>, headers: HeaderMap) -> Respo
         return resp;
     }
     let dir = st.engine.federation_directory();
+    // A contact added on ANOTHER node of this person (a device added later,
+    // CIRISServer#942) is recorded here from its addressed owner binding.
+    adopt_contacts_of_owner(&st, &owner).await;
     match ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await {
         Ok(rows) => {
             let contacts: Vec<serde_json::Value> = rows
@@ -782,6 +785,69 @@ async fn list_contacts(State(st): State<ChatState>, headers: HeaderMap) -> Respo
 
 
 
+
+/// CC rc23 2.6.8 (persist v62.3 `ask::person::contacts_of`): the person's
+/// contacts are their owner bindings addressed to one contact, each with the
+/// code it was added from, and they replicate to every node of the person.
+/// Record the dial hints of any contact this node has not recorded, from its
+/// code, so a contact added on another of the person's devices lists and
+/// dials here too. Best effort: a contact whose code is absent or does not
+/// decode is skipped (logged), and nothing is refused.
+pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> usize {
+    let dir = st.engine.federation_directory();
+    let contacts = match ciris_persist::ask::person::contacts_of(dir.as_ref(), &owner.key_id).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::info!(owner = %owner.key_id, error = %e, "contacts: the person's contacts are not read yet");
+            return 0;
+        }
+    };
+    tracing::debug!(owner = %owner.key_id, contacts = contacts.len(), "contacts: the person's contacts, as their bindings state them");
+    let held: std::collections::BTreeSet<String> =
+        match ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await {
+            Ok(l) => l.into_iter().filter_map(|h| h.identity).collect(),
+            Err(_) => return 0,
+        };
+    let mut adopted = 0;
+    let mut seen = std::collections::BTreeSet::new();
+    for c in contacts {
+        if held.contains(&c.contact) || !seen.insert(c.contact.clone()) {
+            continue;
+        }
+        let Some(code) = c.contact_code.as_deref() else {
+            tracing::info!(contact = %c.contact, "contacts: a contact of this person states no code; it is not dialled from here");
+            continue;
+        };
+        let records = match dial_hints_of_code(code, owner, now_ms()) {
+            Ok(r) => r,
+            Err(_) => {
+                tracing::warn!(contact = %c.contact, "contacts: a contact's code did not decode; skipped");
+                continue;
+            }
+        };
+        let mut ok = true;
+        for h in &records {
+            if let Err(e) = dir.put_dial_hints(h).await {
+                tracing::warn!(contact = %c.contact, error = %e, "contacts: a contact's dial hints were not recorded");
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let named: Vec<String> = records.iter().map(|h| h.node.clone()).collect();
+        if let Err(e) = st.rooms.remember_contact_code(&named, code).await {
+            tracing::warn!(error = %e, "contacts: an adopted contact's code is not kept");
+        }
+        tracing::info!(contact = %c.contact, nodes = named.len(), "contacts: recorded a contact added on another device of this person");
+        adopted += 1;
+    }
+    if adopted > 0 {
+        crate::mesh_runtime::wake_store().await;
+    }
+    adopted
+}
 
 // ─── POST /v1/contacts ──────────────────────────────────────────────────────
 
@@ -918,7 +984,7 @@ async fn add_contact_for_owner(
     // it until the re-pin.
     let addressed: Result<bool, String> = match (&pen, first.identity.as_deref()) {
         _ if ADDRESSED_ROWS_AWAIT_PERSIST => Err("contacts.addressed_rows_await_persist".to_owned()),
-        (Some(pen), Some(contact)) => st.rooms.address_to_contact(pen, contact).await.map_err(|e| e.to_string()),
+        (Some(pen), Some(contact)) => st.rooms.address_to_contact(pen, contact, Some(&key_id)).await.map_err(|e| e.to_string()),
         (None, Some(_)) => Err("the owner's signing key is not open on this node".to_owned()),
         (_, None) => Ok(false),
     };

@@ -45,10 +45,6 @@ KNOWN_RED: Dict[str, str] = {
     "CIRISServer#921": "POST /v1/chat without an introduction answers invitation_id null: the invitee "
                        "is never invited",
     "CIRISServer#922": "a message with a body AND a file drops the body",
-    "CIRISServer#949": "a device added later is not seated in the owner's EXISTING rooms: the chat the owner "
-                       "already has answers 404 community.not_found on the new device",
-    "CIRISServer#942": "a device added by an owner who has a contact gets neither the contact nor the chat "
-                       "(the addressed device row is held half-voiced; persist #1315)",
 }
 
 
@@ -1015,8 +1011,13 @@ def stage_add_device(ctx: Ctx) -> None:
                 return True, wait_for("the new device to show the owner's contact and both nodes", has, 90, every=3)
             except MeshError:
                 return False, dict(last)
-        ctx.step.known_red("add_device:contact_listed", "CIRISServer#942", contact_listed, [owner, new],
-                           r"addressed|not_recipient|NoAuthorStatement|owner reading")
+        ok, seen942 = contact_listed()
+        ctx.step("add_device:contact_listed", proves="the new device lists the owner's contact and both nodes "
+                 "(CIRISServer#942)", ok=ok, seen=seen942)
+        if not ok:
+            ctx.step.fail("add_device:contact_listed_NOT", "the new device does not list the owner's contact",
+                          [owner, new], r"addressed|not_recipient|NoAuthorStatement|owner reading|contacts:",
+                          seen=seen942)
 
         def chat_opens() -> Tuple[bool, Any]:
             def has() -> Optional[int]:
@@ -1040,8 +1041,33 @@ def stage_add_device(ctx: Ctx) -> None:
                 return True, dict(last)
             except MeshError:
                 return False, dict(last)
-        ctx.step.known_red("add_device:existing_chat", "CIRISServer#949", chat_opens, [owner, new],
-                           r"room|member|grant|key")
+        ok, seen949 = chat_opens()
+        ctx.step("add_device:existing_chat", proves="the new device opens the owner's existing chat and reads "
+                 "the messages sent before it joined (CIRISServer#949)", ok=ok, seen=seen949)
+        if not ok:
+            ctx.step.fail("add_device:existing_chat_NOT", "the new device did not open, or could not read, the "
+                          "owner's existing chat", [owner, new], r"room|member|grant|key", seen=seen949)
+
+        # CIRISServer#951: the new device posts in that room, and the owner's
+        # first node and the contact read it.
+        words = f"from the new device {os.urandom(3).hex()}"
+        st, sent = new.api("POST", f"/v1/chat/{room}/messages", {"body": words})
+        ctx.step("add_device:posts", proves="the new device posts in the person's existing room (CIRISServer#951)",
+                 status=st, answer=str(sent)[:200] if st >= 300 else None)
+        if st >= 300:
+            ctx.step.fail("add_device:posts_NOT", "the new device could not post in the existing room",
+                          [new], r"author_signer|pen|room", status=st)
+        else:
+            for reader in (owner, peer):
+                try:
+                    wait_for(f"{reader.name} to read the new device's message", lambda r=reader: next(
+                        (m for m in r.messages(room) if m.get("body") == words), None), ctx.args.arrive_wait)
+                    ctx.step(f"add_device:post_read:{reader.name}", proves="the new device's message opens on "
+                             "another node of the room")
+                except MeshError as e:
+                    ctx.step.fail(f"add_device:post_read_NOT:{reader.name}", "the new device's message never "
+                                  "opened on another node of the room", [new, reader], r"grant|key|room",
+                                  error=str(e)[:300])
         # PROBE (#949): the owner's first device invites its own person into
         # the existing room; the new device accepts.
         if os.environ.get("HARNESS_PROBE_SELF_INVITE") == "1":

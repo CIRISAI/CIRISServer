@@ -446,6 +446,12 @@ impl Voices {
     /// `user`, never the node key): the occurrence key of the person's
     /// `identity:occurrence` (device under person) that carries this
     /// device's `room_binding_xwing_pubkey`. Minted here once, sealed at rest.
+    /// Whether a device key of `person` was ever minted here.
+    async fn has_device(&self, person: &str) -> Result<bool> {
+        let k = format!("device/{person}");
+        Ok(self.kv.get(k.as_bytes()).await.map_err(|e| anyhow!("{e}"))?.is_some())
+    }
+
     async fn device(&self, person: &str) -> Result<Arc<LocalSigner>> {
         let k = format!("device/{person}");
         let seeds = match self.kv.get(k.as_bytes()).await.map_err(|e| anyhow!("{e}"))? {
@@ -1860,11 +1866,14 @@ impl RoomsHost {
         if current.is_some() {
             return Ok(Vec::new());
         }
-        let wrap: Vec<String> = self
+        // Every key of every seated voice but the one writing (this voice's
+        // other keys, a person's later devices, are recipients too).
+        let own = identity_ref(&w.pen.kid);
+        let wrap: Vec<seats::WrapTo> = self
             .wrap_set(&room.group)
             .await?
             .into_iter()
-            .filter(|k| *k != minter)
+            .filter(|t| t.key != own)
             .collect();
         let at = now_ms();
         let (name, handle) = {
@@ -1876,8 +1885,8 @@ impl RoomsHost {
         self.grant(room, w, voice, &name, handle, &wrap).await
     }
 
-    /// Grant the key under `handle` to `recipients` (room keys), one
-    /// `key_grant:epoch:v1` row each.
+    /// Grant the key under `handle` to `recipients` (each a key of a seated
+    /// voice), one `key_grant:epoch:v1` row each.
     async fn grant(
         &self,
         room: &RoomView,
@@ -1885,27 +1894,30 @@ impl RoomsHost {
         voice: &Voice,
         name: &KeyName,
         handle: ciris_edge::rooms::keys::KeyHandle,
-        recipients: &[String],
+        recipients: &[seats::WrapTo],
     ) -> Result<Vec<String>, Refusal> {
         let head = self.head(&room.group).await?;
         let vhead = voice.head().map_err(store)?;
         let mut excluded = Vec::new();
         for r in recipients {
-            let Some(kem) = self.kem_of(r).await? else {
-                excluded.push(r.clone());
+            let Some(kem) = self.kem_of(&r.key).await? else {
+                excluded.push(r.key.clone());
                 continue;
             };
             let Ok(kem): Result<[u8; 1216], _> = kem.try_into() else {
-                excluded.push(r.clone());
+                excluded.push(r.key.clone());
                 continue;
             };
             let g = {
                 let kg = self.keys().await?;
                 kg.k().grant_to_room_key(&handle, &kem).await.map_err(keys_err)?
             };
+            // CC rc23 3.3.2 (persist v62.3, #1323): addressed to the VOICE,
+            // `recipient_key` the one key the wrap is to, citing the heads of
+            // the voice's key roster that seat it.
             let d = pr::key_grant(
                 &w.pen,
-                r,
+                &r.grant_to(),
                 &GrantAxis::Epoch {
                     community: &room.group,
                     minter: &name.minter,
@@ -1927,13 +1939,62 @@ impl RoomsHost {
         Ok(excluded)
     }
 
-    /// The wrap set: persist's `seats::wrap_set`.
-    async fn wrap_set(&self, group: &str) -> Result<Vec<String>, Refusal> {
+    /// Grant one mint of this voice to every key of the room it has not
+    /// reached (persist `key_grants::unreached`, CC 4.4.3.22): a member
+    /// seated since, or a later device of a seated person. This node's own
+    /// key is left out (it holds the key).
+    async fn reach_mint(
+        &self,
+        room: &RoomView,
+        w: &Writer,
+        voice: &Voice,
+        name: &KeyName,
+        handle: ciris_edge::rooms::keys::KeyHandle,
+    ) -> Result<Vec<String>, Refusal> {
+        let dir = self.engine.federation_directory();
+        let own = identity_ref(&w.pen.kid);
+        let to: Vec<seats::WrapTo> =
+            ciris_persist::ask::key_grants::unreached(dir.as_ref(), &room.group, &name.minter, name.epoch)
+                .await
+                .map_err(|e| said(503, "community.undecided", "The room has no member list yet.", format!("persist key_grants::unreached({}): {e}", room.group)))?
+                .into_iter()
+                .filter(|t| t.key != own)
+                .collect();
+        if to.is_empty() {
+            return Ok(Vec::new());
+        }
+        tracing::info!(room = %room.group, epoch = name.epoch, keys = to.len(), "rooms: granting a mint to keys it has not reached");
+        self.grant(room, w, voice, name, handle, &to).await
+    }
+
+    /// Every mint of this voice in the room, each to the keys it has not
+    /// reached: the sweep that seats a later device's key in the room's
+    /// earlier epochs and reaches a member whose seat concluded after the
+    /// mint (CIRISServer#949).
+    async fn reach_room(&self, room: &RoomView, v: &Voice) -> Result<(), Refusal> {
+        let w = v.writer().await.map_err(store)?;
+        let rid = RoomId(room.group.clone());
+        let mine: Vec<(KeyName, ciris_edge::rooms::keys::KeyHandle)> = {
+            let g = self.keys().await?;
+            g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
+            g.k().keys_of(&rid).into_iter().filter(|(n, _)| n.minter == w.iss()).collect()
+        };
+        for (name, handle) in mine {
+            if let Err(e) = self.reach_mint(room, &w, v, &name, handle).await {
+                tracing::debug!(refusal = %e, room = %room.group, epoch = name.epoch, "rooms: a mint's reach waits");
+            }
+        }
+        Ok(())
+    }
+
+    /// The wrap set: persist's `seats::wrap_set_to`, each key with its voice
+    /// and the heads of the voice's key roster that seat it.
+    async fn wrap_set(&self, group: &str) -> Result<Vec<seats::WrapTo>, Refusal> {
         let gid = seats::group_id32(group)
             .ok_or_else(|| Refusal::new(404, "community.not_found", group.to_owned()))?;
         let dir = self.engine.federation_directory();
-        seats::wrap_set(dir.as_ref(), &gid).await.map_err(|e| {
-            said(503, "community.undecided", "The room has no member list yet.", format!("persist seats::wrap_set({group}): {e}"))
+        seats::wrap_set_to(dir.as_ref(), &gid).await.map_err(|e| {
+            said(503, "community.undecided", "The room has no member list yet.", format!("persist seats::wrap_set_to({group}): {e}"))
         })
     }
 
@@ -2154,16 +2215,18 @@ impl RoomsHost {
         let fam = family_of_dimension(KEY_GRANT_DIMENSION)
             .ok_or_else(|| store("no key_grant family"))?;
         let dir = self.engine.federation_directory();
-        let mut ids = rows::rows_about_in_family(dir.as_ref(), &fam, w.iss())
-            .await
-            .map_err(store)?;
-        // A FURTHER key of a voice (a later device) is granted under its own
-        // identity reference (CIRISEdge#1085 grants to the key, not the
-        // voice): read those too.
+        // A grant is about the VOICE (`sub`); it concludes only where the
+        // roster reads its `recipient_key` as a live key of that voice, and
+        // only a grant to THIS key opens with this key's secret.
+        let _ = fam;
         let own = identity_ref(&w.pen.kid);
-        if own != w.iss() {
-            ids.extend(rows::rows_about_in_family(dir.as_ref(), &fam, &own).await.map_err(store)?);
-        }
+        let ids: Vec<RowId> = ciris_persist::ask::key_grants::concluded_grants_to(dir.as_ref(), &w.iss().to_owned())
+            .await
+            .map_err(|e| store(format!("persist key_grants::concluded_grants_to: {e}")))?
+            .into_iter()
+            .filter(|(_, key)| *key == own)
+            .map(|(row, _)| row)
+            .collect();
         let sk = voice.xwing().map_err(store)?;
         for id in ids {
             let Some(st) = first_statement(&self.engine, &id).await? else {
@@ -2466,7 +2529,12 @@ impl RoomsHost {
     ///
     /// # Errors
     /// A producer's or the door's refusal.
-    pub async fn address_to_contact(&self, person: &Writer, contact: &str) -> Result<bool, Refusal> {
+    pub async fn address_to_contact(
+        &self,
+        person: &Writer,
+        contact: &str,
+        contact_code: Option<&str>,
+    ) -> Result<bool, Refusal> {
         if contact == person.iss() {
             return Ok(false);
         }
@@ -2475,16 +2543,45 @@ impl RoomsHost {
             return Ok(false);
         }
         self.ensure_device_occurrence(person).await?;
-        // NO addressed owner binding is written (persist v62.1.0): an owner
-        // binding of this node that names a contact joins the rows persist
-        // reads for "who owns this node" (`live_owner_of`), that reading then
-        // answers nobody, and the node's own door refuses every addressed
-        // row sent to it (`federation_addressed_not_recipient`): after a
-        // MUTUAL add neither node could take the other's device occurrence,
-        // and each read itself as unowned (Client 12-05; harness `codes`).
-        // The door asks for no binding beside an addressed occurrence, so the
-        // occurrence alone is written. CC part 5 pairs the two; the binding
-        // returns when persist's owner reading leaves addressed copies out.
+        // The addressed owner binding of this node (CC rc23 2.6.1.4 / 2.6.8,
+        // persist v62.3): P's binding of this node addressed to the contact,
+        // with the code the contact was added from. Its audience is P's self
+        // and the contact, so every node of P reads it back as one of P's
+        // contacts (`ask::person::contacts_of`), a device added later too.
+        let node_engine = crate::node_key::node_engine(&self.engine)
+            .map_err(|e| write_failed("addressed owner_binding (node engine)", e))?;
+        let node = node_engine
+            .composite_signer("addressed owner binding")
+            .map_err(|e| write_failed("addressed owner_binding (node signer)", e))?;
+        let nkey = ciris_persist::federation::edition2::produce::composite_public_key(node)
+            .await
+            .map_err(|e| write_failed("addressed owner_binding (node key)", e))?;
+        let nkid = thumbprint(&nkey);
+        let node_pen = Pen {
+            kid: nkid,
+            iss: identity_ref(&nkid),
+        };
+        let scopes: Vec<String> = crate::auth::ownership::OWNER_BINDING_INFRA_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let d = pr::owner_binding_for(
+            &person.pen,
+            &node_pen.iss,
+            &scopes,
+            &ciris_persist::ask::produce::BindingScope::SelfScope,
+            Some(&ciris_persist::ask::produce::Addressed { contact, contact_code }),
+            now_ms(),
+        )
+        .map_err(|e| write_failed("addressed owner_binding", e))?;
+        let (_, owner_st) = self.sign_put(person, &d, "owner_binding (addressed to a contact)").await?;
+        let nd = pr::further_voice(&owner_st, &node_pen)
+            .map_err(|e| write_failed("addressed owner_binding node voice", e))?;
+        let sig = node
+            .sign_composite(&nd.sig_structure)
+            .await
+            .map_err(|e| write_failed("addressed owner_binding node voice", e))?;
+        self.put(&nd.assemble(sig), "owner_binding node voice (addressed)").await?;
         // The addressed device occurrence.
         let dw = Writer::of(voices.device(person.iss()).await.map_err(store)?)
             .await
@@ -3500,7 +3597,11 @@ impl RoomsHost {
         match cur {
             Some((name, handle)) => {
                 let room = self.view(&room.group).await?.unwrap_or_else(|| room.clone());
-                self.grant(&room, w, voice, &name, handle, &[joiner.to_owned()]).await?;
+                // Every key the current mint has not reached, the joiner's
+                // once its seat concludes (the admission sweep reaches it
+                // when it concludes later).
+                let _ = joiner;
+                self.reach_mint(&room, w, voice, &name, handle).await?;
             }
             None => {
                 self.ensure_mint(room, w, voice).await?;
@@ -3818,6 +3919,21 @@ impl RoomsHost {
     /// The start-up sweep (the first pass after a start): for every private
     /// room this node holds a voice in, install the held grants and close the
     /// keys for every concluded removal or resignation not yet acted on.
+    /// [`Self::reach_room`] over every private room this node holds a voice in.
+    async fn reach_all(&self) {
+        let Ok(voices) = self.voices().await else { return };
+        let Ok(all) = voices.all().await else { return };
+        for v in all {
+            let Ok(Some(room)) = self.view(&v.group).await else { continue };
+            if !room.private {
+                continue;
+            }
+            if let Err(e) = self.reach_room(&room, &v).await {
+                tracing::debug!(refusal = %e, room = %room.group, "rooms: mints not reached");
+            }
+        }
+    }
+
     async fn membership_admitted(&self) -> Result<(), Refusal> {
         let all = self.voices().await?.all().await.map_err(store)?;
         if all.is_empty() {
@@ -3833,6 +3949,9 @@ impl RoomsHost {
             }
             if let Err(e) = self.install_grants(&room, &v).await {
                 tracing::debug!(refusal = %e, room = %room.group, "rooms: grants not installed on admission");
+            }
+            if let Err(e) = self.reach_room(&room, &v).await {
+                tracing::debug!(refusal = %e, room = %room.group, "rooms: mints not reached on admission");
             }
             self.close_ended(&room, &v, &ends).await?;
         }
@@ -3886,6 +4005,16 @@ impl RoomsHost {
             self.membership_admitted().await?;
         } else {
             self.on_admitted(&items).await?;
+            // A seating, a later device's key or a roster change can arrive
+            // under several families; any row that is not room content may
+            // leave a mint unreached.
+            let content: BTreeSet<String> = [CHAT_DIMENSION, FILE_DIMENSION, KEY_GRANT_DIMENSION]
+                .iter()
+                .filter_map(|d| family_of_dimension(d))
+                .collect();
+            if items.iter().any(|it| !content.contains(&it.family)) {
+                self.reach_all().await;
+            }
         }
         if let Some(c) = cursor {
             voices.put_admitted_cursor(&c).await.map_err(store)?;

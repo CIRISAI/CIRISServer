@@ -1622,7 +1622,7 @@ fn origin_ok(headers: &HeaderMap) -> bool {
 
 async fn owner_pen(st: &ChatState, headers: &HeaderMap) -> Result<Writer, Response> {
     let owner = crate::contacts_chat::require_owner(st, headers).await?;
-    crate::communities::pen_of(st, headers, &owner).await
+    crate::communities::chat_pen_of(st, headers, &owner).await
 }
 
 async fn join(

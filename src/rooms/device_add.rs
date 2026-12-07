@@ -316,6 +316,48 @@ impl RoomsHost {
         Ok(recs + occ)
     }
 
+    /// CIRISServer#951: the person's pen on a device added later, which never
+    /// holds the person's own key. Its device key is a key of the person
+    /// (its `key:record` is issued by the person, and the person's voice
+    /// placed it), so it signs AS the person: `iss` the person, `kid` the
+    /// device key. `None` until that device is a live device of the person
+    /// (`seats::devices_of`), and when no device key was ever minted here.
+    ///
+    /// # Errors
+    /// The sealed store; the seat lane's.
+    pub async fn seated_device_pen(&self, person: &str) -> Result<Option<Writer>, Refusal> {
+        let voices = self.voices().await?;
+        if !voices.has_device(person).await.map_err(store)? {
+            return Ok(None);
+        }
+        let mut dw = Writer::of(voices.device(person).await.map_err(store)?)
+            .await
+            .map_err(store)?;
+        if !self.device_seated(person, &dw.pen.iss).await? {
+            return Ok(None);
+        }
+        dw.pen.iss = person.to_owned();
+        Ok(Some(dw))
+    }
+
+    /// The person whose device key on this node is a live device of theirs,
+    /// with that device's pen ([`Self::seated_device_pen`]): the room-mail
+    /// loop's pen on a device added later.
+    ///
+    /// # Errors
+    /// As [`Self::seated_device_pen`].
+    pub async fn any_seated_device_pen(&self) -> Result<Option<Writer>, Refusal> {
+        let mut people: Vec<String> = self.voices().await?.all().await.map_err(store)?.into_iter().map(|v| v.person).collect();
+        people.sort();
+        people.dedup();
+        for p in people {
+            if let Some(w) = self.seated_device_pen(&p).await? {
+                return Ok(Some(w));
+            }
+        }
+        Ok(None)
+    }
+
     /// The device key `person` has on this node, as an identity reference
     /// (minted once).
     ///

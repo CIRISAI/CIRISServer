@@ -68,8 +68,23 @@ async fn writer(st: &ChatState, headers: &HeaderMap) -> Result<(Owner, Writer), 
     ) {
         return Err(r);
     }
-    let pen = pen_of(st, headers, &owner).await?;
+    let pen = chat_pen_of(st, headers, &owner).await?;
     Ok((owner, pen))
+}
+
+/// The pen a chat act is signed with: the person's own ([`pen_of`]), or on a
+/// device added later, which never holds the person's key, that device's
+/// key as a key of the person (CIRISServer#951,
+/// `RoomsHost::seated_device_pen`). Consent and other owner acts keep
+/// [`pen_of`].
+pub(crate) async fn chat_pen_of(st: &ChatState, headers: &HeaderMap, owner: &Owner) -> Result<Writer, Response> {
+    match pen_of(st, headers, owner).await {
+        Ok(w) => Ok(w),
+        Err(refused) => match st.rooms.seated_device_pen(&owner.key_id).await {
+            Ok(Some(w)) => Ok(w),
+            _ => Err(refused),
+        },
+    }
 }
 
 pub(crate) async fn pen_of(st: &ChatState, headers: &HeaderMap, owner: &Owner) -> Result<Writer, Response> {
@@ -117,7 +132,7 @@ async fn read_mail(st: &ChatState, headers: &HeaderMap, owner: &Owner) {
     if owner.caller.actor.is_some() {
         return;
     }
-    if let Ok(w) = pen_of(st, headers, owner).await {
+    if let Ok(w) = chat_pen_of(st, headers, owner).await {
         if let Err(e) = st.rooms.read_mail(&w).await {
             tracing::info!(error = %e, "rooms: mail not read");
         }

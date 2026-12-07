@@ -70,13 +70,23 @@ impl PenSource {
         match self {
             Self::Fixed(w) => Ok(w.clone()),
             Self::OwnedNode { node_key, seed_dir } => {
-                let capsule = crate::owner_signer_capsule::for_owned_node_in(
+                let capsule = match crate::owner_signer_capsule::for_owned_node_in(
                     &host.engine,
                     node_key,
                     seed_dir.clone(),
                 )
                 .await
-                .map_err(|e| format!("{e}"))?;
+                {
+                    Ok(c) => c,
+                    // CIRISServer#951: a device added later holds no key of
+                    // the person but its own seated device key.
+                    Err(e) => {
+                        return match host.any_seated_device_pen().await {
+                            Ok(Some(w)) => Ok(w),
+                            _ => Err(format!("{e}")),
+                        }
+                    }
+                };
                 Writer::of(capsule.local_signer_arc())
                     .await
                     .map_err(|e| e.to_string())
