@@ -849,10 +849,30 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // edge refuses is logged by token and the node serves on without a mesh.
     crate::compose_status::phase("mesh_start");
     let rooms_inbox = crate::rooms::Inbox::new();
+    // The mesh is the NODE on the wire: on a split home (an agent's key
+    // configured, a node key minted beside it) its route, its Hello and
+    // its sessions are the node key's, signed by the node's pen. With the
+    // actor's key the route was the agent's occurrence, which no other
+    // node resolves at the node's destination: the canonical closed every
+    // link (`mesh_peer_no_route_after_hello`, CIRISServer#947).
+    let mesh_key = crate::node_key::wire_identity()
+        .map(str::to_owned)
+        .unwrap_or_else(|| cfg.key_id.clone());
+    let mesh_engine = match crate::node_key::node_engine(&engine) {
+        Ok(e) => Arc::new(e),
+        Err(e) => {
+            tracing::error!(error = %e, "mesh: the node-signed engine could not be built; the mesh starts on this engine");
+            Arc::clone(&engine)
+        }
+    };
+    if mesh_key != cfg.key_id {
+        tracing::info!(node_key_id = %mesh_key, actor_key_id = %cfg.key_id,
+            "mesh: runs as the node key (split home); the actor key stays the brain's");
+    }
     let mesh = {
         // The first-run choices (GET/POST /v1/setup/options), kept in the home.
         let setup_choices = crate::setup_options::load(&cfg.home);
-        let owned = match crate::auth::ownership::node_owner(&engine, &cfg.key_id).await {
+        let owned = match crate::auth::ownership::node_owner(&engine, &mesh_key).await {
             Ok(b) => b.is_some(),
             Err(e) => {
                 tracing::warn!(error = %e, "mesh: owner binding read failed; starting as unowned");
@@ -862,7 +882,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         let start = crate::mesh_runtime::MeshStart {
             identity_dir: cfg.identity_dir.clone(),
             data_dir: cfg.data_dir.clone(),
-            key_id: cfg.key_id.clone(),
+            key_id: mesh_key.clone(),
             listen: Some(cfg.listen_addr),
             bootstrap: cfg
                 .bootstrap_peers
@@ -880,7 +900,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
             // 0.6 rev 20: an RNode LoRa radio when `net.radio.*` asks for one.
             interfaces: crate::radio::interface(&initial_config).into_iter().collect(),
         };
-        match crate::mesh_runtime::MeshRuntime::start(Arc::clone(&engine), start).await {
+        match crate::mesh_runtime::MeshRuntime::start(Arc::clone(&mesh_engine), start).await {
             Ok(m) => {
                 // 0.6 rev 20: the lifecycle and load seams (EDGE-47.0.1).
                 if let Some(rt) = &m {
@@ -945,8 +965,10 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     };
     // ROOMS AND CHAT (0.6 rev 6): persist's producers, edge's room keys and
     // mailbox (the inbox was handed to the mesh at its start).
+    // Rooms speak as the node too (the in-room owner binding of THIS node,
+    // the holder a withdrawal cuts): the same node-signed engine as the mesh.
     let rooms_host = crate::rooms::RoomsHost::new(
-        Arc::clone(&engine),
+        Arc::clone(&mesh_engine),
         cfg.data_dir.clone(),
         mesh.clone(),
         Arc::clone(&rooms_inbox),
@@ -959,7 +981,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         crate::room_mail::spawn(
             rooms_host.clone(),
             crate::room_mail::PenSource::OwnedNode {
-                node_key: cfg.key_id.clone(),
+                node_key: mesh_key.clone(),
                 seed_dir: crate::user_seed_dir(&cfg),
             },
             room_mail_sd_rx,
