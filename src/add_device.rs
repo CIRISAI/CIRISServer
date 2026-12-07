@@ -774,6 +774,42 @@ impl AddDevice {
                     None => said("add_device.malformed_body", format!("no carried row {i}")),
                 }
             }
+            // CIRISServer#949: the person's rooms, device to device (never a
+            // signed list), and the placement of the new device's own room
+            // key in the person's voice in one of them.
+            "rooms" => match self.rooms.person_room_voices(&person).await {
+                Ok(list) => (
+                    Status::Ok,
+                    cde::encode(&crate::rooms::map(vec![(
+                        "rooms",
+                        Value::Array(
+                            list.iter()
+                                .map(|(g, v)| crate::rooms::map(vec![("group", s(g)), ("voice", s(v))]))
+                                .collect(),
+                        ),
+                    )])),
+                ),
+                Err(r) => said(seat_reason(r.reason), r.detail),
+            },
+            "room_key" => {
+                let (Some(group), Some(record)) = (text_of(&p, "group"), bytes_of(&p, "record")) else {
+                    return said("add_device.malformed_body", String::from("room_key lacks group or record"));
+                };
+                match self.rooms.place_device_room_key(&group, &record).await {
+                    Ok(st) => (Status::Ok, cde::encode(&crate::rooms::map(vec![("statement", b(&st))]))),
+                    Err(r) => said(seat_reason(r.reason), r.detail),
+                }
+            }
+            "room_key_done" => {
+                let sts: Vec<Vec<u8>> = match p.get_text("statements") {
+                    Some(Value::Array(a)) => a.iter().filter_map(Value::as_bytes).map(<[u8]>::to_vec).collect(),
+                    _ => Vec::new(),
+                };
+                let n = self.rooms.admit_device_room_key(&sts).await;
+                tracing::info!(person = %person, device = %device, admitted = n, of = sts.len(),
+                    "add-device: a later device's room key statements are held here");
+                (Status::Ok, cde::encode(&crate::rooms::map(vec![("admitted", Value::Uint(n as u64))])))
+            }
             // 0.6 rev 20: the owner binding of the new device's node.
             "owner_binding" => match owner_binding {
                 Ok(st) => (
@@ -1083,8 +1119,16 @@ impl AddDevice {
         } else {
             None
         };
+        // CIRISServer#949: this device's own room key in each of the person's
+        // rooms, so their rows (chats, files, roster) replicate here.
+        let rooms_seated = if here && matches!(node_owner.state.as_str(), "bound" | "already_owned") {
+            Some(self.seat_in_person_rooms(&target, &device).await)
+        } else {
+            None
+        };
         tracing::info!(person = %target.person, device = %device, seated_here = here, seated_at_owner,
-            node_owner = %node_owner.state, session = ?session, "add-device: this device's join finished");
+            node_owner = %node_owner.state, session = ?session, rooms_seated = ?rooms_seated,
+            "add-device: this device's join finished");
         self.update(|p| {
             p.session = session.map(str::to_owned);
             p.state = if here { "seated" } else { "failed" }.into();
@@ -1102,6 +1146,96 @@ impl AddDevice {
 }
 
 impl AddDevice {
+    /// B: take this device's own room key in every private room its person
+    /// holds a voice in on the owner's node (CIRISServer#949; CC 3.3.6.4).
+    /// Per room: mint the key in the person's voice here, have the owner's
+    /// node place it (its room key signs), cosign it and bind this node in
+    /// the room. Answers (seated, tried). A room that fails is logged and the
+    /// rest go on.
+    async fn seat_in_person_rooms(&self, target: &Target, device: &str) -> (usize, usize) {
+        // The owner's seat door answers one request at a time: `Busy` while
+        // the previous one is still in hand is a wait, not a refusal.
+        let ask = |p: Value| async move {
+            let body = cde::encode(&p);
+            let mut tries = 0;
+            loop {
+                let g = self.mesh.handle().await;
+                let out = match g.as_ref() {
+                    Some(h) => h.request(target.destination, &target.node_kid, SEAT_KIND, body.clone(), SEAT_TIMEOUT).await
+                        .map_err(|e| format!("{e:?}")),
+                    None => return Err(String::from("the mesh stopped")),
+                };
+                drop(g);
+                match out {
+                    Ok((Status::Busy, _)) if tries < 20 => {
+                        tries += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                    other => return other,
+                }
+            }
+        };
+        let list = match ask(crate::rooms::map(vec![("op", s("rooms")), ("device", s(device))])).await {
+            Ok((Status::Ok, body)) => match cde::decode(&body).ok().and_then(|v| v.get_text("rooms").cloned()) {
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .filter_map(|r| Some((text_of(r, "group")?, text_of(r, "voice")?)))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            },
+            other => {
+                tracing::warn!(person = %target.person, answer = ?other, "add-device: the owner's node did not list the person's rooms");
+                return (0, 0);
+            }
+        };
+        let mut seated = 0;
+        for (group, voice) in &list {
+            let record = match self.rooms.mint_device_room_key(&target.person, group, voice).await {
+                Ok(r) => r,
+                Err(r) => {
+                    tracing::warn!(room = %group, reason = r.reason, detail = %r.detail, "add-device: no room key minted for a room of the person");
+                    continue;
+                }
+            };
+            let placed = match ask(crate::rooms::map(vec![
+                ("op", s("room_key")),
+                ("device", s(device)),
+                ("group", s(group)),
+                ("record", b(&record)),
+            ]))
+            .await
+            {
+                Ok((Status::Ok, body)) => cde::decode(&body).ok().and_then(|v| bytes_of(&v, "statement")),
+                other => {
+                    tracing::warn!(room = %group, answer = ?other, "add-device: the owner's node did not place this device's room key");
+                    None
+                }
+            };
+            let Some(placed) = placed else { continue };
+            match self.rooms.finish_device_room_key(group, &placed).await {
+                Ok(back) => {
+                    // One statement per request: a composite-signed statement
+                    // is several KB, and the request payload is bounded.
+                    for st in &back {
+                        let answer = ask(crate::rooms::map(vec![
+                            ("op", s("room_key_done")),
+                            ("device", s(device)),
+                            ("statements", Value::Array(vec![b(st)])),
+                        ]))
+                        .await;
+                        if !matches!(answer, Ok((Status::Ok, _))) {
+                            tracing::warn!(room = %group, answer = ?answer, "add-device: the owner's node did not take a statement of this device's room key");
+                        }
+                    }
+                    seated += 1;
+                    tracing::info!(room = %group, "add-device: this device holds its own room key in a room of the person");
+                }
+                Err(r) => tracing::warn!(room = %group, reason = r.reason, detail = %r.detail, "add-device: this device's room key was not concluded"),
+            }
+        }
+        (seated, list.len())
+    }
+
     /// B: apply the person's owner binding of this node (the owner's answer
     /// to `owner_binding`). A node already the person's is left as it is; a
     /// node someone else owns is left alone.

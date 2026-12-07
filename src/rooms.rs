@@ -327,6 +327,11 @@ pub struct Voice {
     pub record_row: String,
     /// The record statement, hex (carried in an answer envelope).
     pub record_statement: String,
+    /// The person's voice this key is a FURTHER key of (a later device's own
+    /// room key, CC 3.3.6.4): the key signs as that voice (`iss` = the voice,
+    /// `kid` = this key). `None` for a voice's first key.
+    #[serde(default)]
+    pub of_voice: Option<String>,
 }
 
 impl std::fmt::Debug for Voice {
@@ -365,7 +370,11 @@ impl Voice {
     /// # Errors
     /// A corrupt seed.
     pub async fn writer(&self) -> Result<Writer> {
-        Writer::of(self.signer()?).await
+        let mut w = Writer::of(self.signer()?).await?;
+        if let Some(v) = &self.of_voice {
+            w.pen.iss = v.clone();
+        }
+        Ok(w)
     }
 
     fn xwing(&self) -> Result<XWingSecretKey> {
@@ -1588,6 +1597,21 @@ impl RoomsHost {
         at: u64,
         nonce: &[u8; 32],
     ) -> Result<(Voice, Writer), Refusal> {
+        self.new_voice_of(person, group, at, nonce, None).await
+    }
+
+    /// [`Self::new_voice_for`], and when `of_voice` names an existing voice
+    /// of the person in the room, the new key is a FURTHER key of that voice
+    /// (a person's later device, CC 3.3.6.4: "each device holds its own room
+    /// key in the person's voice"): its record names the voice.
+    async fn new_voice_of(
+        &self,
+        person: &str,
+        group: Option<&str>,
+        at: u64,
+        nonce: &[u8; 32],
+        of_voice: Option<&str>,
+    ) -> Result<(Voice, Writer), Refusal> {
         let (ed, pqc, xw, seat_nonce) = (
             rand32().map_err(store)?,
             rand32().map_err(store)?,
@@ -1603,6 +1627,7 @@ impl RoomsHost {
             nonce: hex::encode(seat_nonce),
             record_row: String::new(),
             record_statement: String::new(),
+            of_voice: of_voice.map(str::to_owned),
         };
         let w = v.writer().await.map_err(store)?;
         let group = match group {
@@ -1640,7 +1665,7 @@ impl RoomsHost {
                 kind: GroupKind::Community,
                 kem_xwing_pubkey: &kem,
                 seat_commitment: &commitment,
-                voice: None,
+                voice: of_voice,
             }),
             // A voice's FIRST room key is its own voice: `iss` is the key's
             // own identity reference (a further key of the voice would name
@@ -1653,6 +1678,136 @@ impl RoomsHost {
         v.record_statement = hex::encode(&st);
         self.voices().await?.put(&v).await.map_err(store)?;
         Ok((v, w))
+    }
+
+    // ─── A person's later device in the person's rooms (CIRISServer#949) ───
+
+    /// The private rooms `person` holds a voice in on this node, with the
+    /// voice's identity reference: what a later device of the person needs to
+    /// take its own key in each. Sent device to device, never as a signed
+    /// row (CC 3.1.3.2: a signed tie of a room key to a person makes the
+    /// person's room history provable).
+    pub async fn person_room_voices(&self, person: &str) -> Result<Vec<(String, String)>, Refusal> {
+        let mut out = Vec::new();
+        for v in self.voices().await?.all().await.map_err(store)? {
+            if v.person != person || v.group.is_empty() {
+                continue;
+            }
+            if self.voices().await?.superseded(&v.group).await.map_err(store)?.is_some() {
+                continue;
+            }
+            let w = v.writer().await.map_err(store)?;
+            out.push((v.group.clone(), w.iss().to_owned()));
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// The later device's side, step 1: mint this device's own room key in
+    /// `room` as a further key of the person's voice `voice_iss`; answers the
+    /// key's `key:record` statement for the first device to place. The key is
+    /// kept, and becomes this node's voice in the room at step 3.
+    pub async fn mint_device_room_key(&self, person: &str, room: &str, voice_iss: &str) -> Result<Vec<u8>, Refusal> {
+        if let Some(v) = self.voices().await?.get(room).await.map_err(store)? {
+            return hex::decode(&v.record_statement).map_err(store);
+        }
+        let (v, _) = self.new_voice_of(person, Some(room), now_ms(), &[0; 32], Some(voice_iss)).await?;
+        hex::decode(&v.record_statement).map_err(store)
+    }
+
+    /// The first device's side, step 2: place the later device's room key
+    /// `record` in this node's voice in `room`: an `identity:occurrence`
+    /// (identity = the voice, occurrence = the new key) signed by this
+    /// node's room key; the new key cosigns at step 3. Answers the statement.
+    pub async fn place_device_room_key(&self, room: &str, record: &[u8]) -> Result<Vec<u8>, Refusal> {
+        use ciris_persist::ask::produce::{Occurrence, OccurrenceKind};
+        let v = self
+            .voices()
+            .await?
+            .get(room)
+            .await
+            .map_err(store)?
+            .ok_or_else(|| Refusal::new(404, "community.not_found", room.to_owned()))?;
+        let w = v.writer().await.map_err(store)?;
+        self.admit_carried(record, "a later device's room key record").await;
+        let new_kid = rows::decode_statement(record).map_err(|e| store(format!("room key record: {e}")))?.kid;
+        let record_row = RowId::of_statement(record).ok_or_else(|| store("the room key record is no row"))?;
+        let new_key = identity_ref(&new_kid);
+        let dir = self.engine.federation_directory();
+        let heads = ciris_persist::federation::edition2::occurrence::current_roster_heads(dir.as_ref(), w.iss())
+            .await
+            .ok()
+            .flatten();
+        let (head, further) = match heads {
+            Some((h, f)) => (h.0, f.into_iter().map(|r| r.0).collect::<Vec<_>>()),
+            None => (v.head().map_err(store)?, Vec::new()),
+        };
+        let d = pr::occurrence(
+            &w.pen,
+            &Occurrence {
+                kind: OccurrenceKind::DeviceUnderPerson { bound_key_types: &["user"] },
+                identity_key_id: w.iss(),
+                occurrence_key_id: &new_key,
+                device_class: DEVICE_CLASS,
+                asserted_at_ms: now_ms(),
+                valid_until_ms: None,
+                hardware_attestation: None,
+                encryption_pubkeys: None,
+                transport: None,
+                dial_hints: &[],
+                head: &head,
+                further_heads: &further,
+                // The new key's own record (persist's later_device witness).
+                cites: &[record_row.0],
+                room_binding_xwing_pubkey: None,
+                at: ciris_persist::ask::produce::BindingScope::Community(room),
+                for_key_id: None,
+            },
+        )
+        .map_err(|e| write_failed("identity:occurrence (a further room key of the voice)", e))?;
+        let (_, st) = self.sign_put(&w, &d, "identity:occurrence (a further room key of the voice)").await?;
+        Ok(st)
+    }
+
+    /// The later device's side, step 3: admit the first device's placement,
+    /// cosign it with this device's room key, and bind this node in the room
+    /// by that key (the binding that puts this node in the room's audience).
+    pub async fn finish_device_room_key(&self, room: &str, placement: &[u8]) -> Result<Vec<Vec<u8>>, Refusal> {
+        let v = self
+            .voices()
+            .await?
+            .get(room)
+            .await
+            .map_err(store)?
+            .ok_or_else(|| Refusal::new(404, "community.not_found", room.to_owned()))?;
+        let w = v.writer().await.map_err(store)?;
+        self.admit_carried(placement, "the first device's placement of this room key").await;
+        let d = pr::further_voice(placement, &w.pen).map_err(|e| write_failed("room key placement (cosign)", e))?;
+        let (_, cosign) = self.sign_put(&w, &d, "room key placement (cosign)").await?;
+        let binding = self.ensure_in_room_binding(&v).await?;
+        self.wake().await;
+        // Carried back to the first device: this node holds none of the
+        // room's rows yet, so it cannot offer these by replication; the
+        // first device admits them and its audience then includes this node.
+        let mut out = vec![cosign];
+        out.extend(binding);
+        Ok(out)
+    }
+
+    /// The first device's side, step 4: admit what the later device carried
+    /// back (its cosign of the placement and its in-room owner binding).
+    pub async fn admit_device_room_key(&self, statements: &[Vec<u8>]) -> usize {
+        let mut n = 0;
+        for st in statements {
+            if self.admit_carried(st, "a later device's room key statements").await.is_some() {
+                n += 1;
+            }
+            self.note_in_room_binding(st);
+        }
+        self.sync_bindings().await;
+        self.wake().await;
+        n
     }
 
     // ─── Content ────────────────────────────────────────────────────────────

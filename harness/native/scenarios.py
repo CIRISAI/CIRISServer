@@ -994,8 +994,14 @@ def stage_add_device(ctx: Ctx) -> None:
 
         def chat_opens() -> Tuple[bool, Any]:
             def has() -> Optional[int]:
-                st2, _ = new.api("GET", f"/v1/chat/{room}/messages")
+                st2, m = new.api("GET", f"/v1/chat/{room}/messages")
                 last["messages"] = st2
+                if st2 == 200 and isinstance(m, dict):
+                    ms = m.get("messages") or []
+                    last["listed"] = len(ms)
+                    # Readable = a body in clear (history needs the room's
+                    # earlier epoch keys: CIRISEdge#1085).
+                    last["readable"] = sum(1 for x in ms if isinstance(x, dict) and x.get("body"))
                 return st2 if st2 == 200 else None
             try:
                 return True, wait_for("the new device to open the owner's existing chat", has, 60, every=3)

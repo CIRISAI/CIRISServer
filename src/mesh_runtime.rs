@@ -557,9 +557,25 @@ impl MeshRuntime {
             // the two screens (up to the pairing code's ttl); the door must
             // keep the request pending that long, or a confirmed join's answer
             // finds no pending request and is never sent.
-            request_door: RequestDoorConfig {
-                pending_ttl_ms: ciris_edge::mesh::wire::pairing::PAIRING_TTL_MS + 30_000,
-                ..RequestDoorConfig::default()
+            request_door: {
+                let mut d = RequestDoorConfig {
+                    pending_ttl_ms: ciris_edge::mesh::wire::pairing::PAIRING_TTL_MS + 30_000,
+                    ..RequestDoorConfig::default()
+                };
+                // A device being added asks the owner's node several times in
+                // a row (voice, carried rows, owner binding, its person's
+                // rooms, a room key per room): its own lane, so the default 3
+                // per key per minute does not answer `Busy` halfway through.
+                // The seat door itself answers only the device it awaits.
+                d.lanes.push((
+                    crate::add_device::SEAT_KIND,
+                    ciris_edge::mesh::request::LaneBudget {
+                        per_key_per_window: 60,
+                        per_link_per_window: 60,
+                        max_pending: 4,
+                    },
+                ));
+                d
             },
             admit: AdmitConfig::default(),
             wire,
