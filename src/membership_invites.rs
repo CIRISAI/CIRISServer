@@ -135,7 +135,7 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
     Json(serde_json::json!({
         "invitee_key_id": owner.key_id,
         "invites": invites,
-        "contact_requests": [],
+        "contact_requests": crate::contacts_chat::contact_requests_of(&st, &owner).await.unwrap_or_default(),
     }))
     .into_response()
 }

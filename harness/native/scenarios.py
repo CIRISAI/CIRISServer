@@ -574,6 +574,69 @@ def _people(ctx: Ctx, n: int) -> List[Node]:
     return people[:n]
 
 
+def stage_contact_request(ctx: Ctx) -> None:
+    """ONE person adds the other by code; the other SEES the request, accepts it
+    by its own `accept` call, and both rows read mutual (0.5.237's contact
+    requests, FSD/MEMBERSHIP_INVITES.md §8; the agent's cross-NAT gate)."""
+    a, b = ctx.pair()
+    wait = ctx.args.arrive_wait
+    for n in (a, b):
+        n.node_code()
+        st, body = n.api("POST", "/v1/federation/announce", {})
+        ctx.step(f"request:announce:{n.name}", status=st)
+    st, body = b.api("GET", "/v1/self/contact-code")
+    code = (body or {}).get("code") if isinstance(body, dict) else None
+    st, added = a.api("POST", "/v1/contacts", {"key_id": code})
+    ctx.step("request:add", proves="A adds B by B's code; B has not added A", status=st,
+             identity=(added or {}).get("identity") if isinstance(added, dict) else None)
+    if st not in (200, 201):
+        ctx.step.fail("request:add_NOT", "the add by code was refused", [a], r"contact|code", seen=str(added)[:300])
+        raise MeshError("add refused")
+
+    def request_of(n: Node, who: str) -> Optional[Dict[str, Any]]:
+        st, inv = n.api("GET", "/v1/self/invites")
+        reqs = (inv or {}).get("contact_requests") if isinstance(inv, dict) else None
+        return next((r for r in (reqs or []) if r.get("requester_key_id") == who), None)
+
+    t0 = time.monotonic()
+    try:
+        entry = wait_for(f"{b.name} to see {a.name}'s request", lambda: request_of(b, a.person), wait)
+        ctx.step("request:seen", proves="B's inbox shows A's contact request", secs=round(time.monotonic() - t0, 1),
+                 accept=entry.get("accept"))
+    except MeshError:
+        ctx.step.fail("request:seen_NOT", "A's request never reached B's contact_requests", [a, b],
+                      r"contacts:|addressed|asked the linked|withheld|person", last=str(b.api("GET", "/v1/self/invites"))[:300])
+        raise
+    acc = entry.get("accept") or {}
+    st, back = b.api(acc.get("method", "POST"), acc.get("path", "/v1/contacts"), acc.get("body"))
+    ctx.step("request:accept", proves="B accepts with the entry's own accept call (add back by fed ID)", status=st,
+             answer=str(back)[:200] if st >= 300 else None)
+    if st not in (200, 201):
+        ctx.step.fail("request:accept_NOT", "the accept call was refused", [b], r"contact", seen=str(back)[:300])
+        raise MeshError("accept refused")
+    try:
+        wait_for("the request to leave B's list", lambda: True if request_of(b, a.person) is None else None, 30)
+        ctx.step("request:cleared", proves="an accepted request leaves the list")
+    except MeshError:
+        ctx.step.fail("request:cleared_NOT", "the request stayed after B added A back", [b], r"contact")
+
+    def mutual(n: Node, who: str) -> Optional[bool]:
+        st, c = n.api("GET", "/v1/contacts")
+        rows = (c or {}).get("contacts") if isinstance(c, dict) else None
+        return True if any(r.get("identity") == who and r.get("mutual") is True for r in (rows or [])) else None
+
+    for n, other in ((b, a), (a, b)):
+        t0 = time.monotonic()
+        try:
+            wait_for(f"{n.name}'s row for {other.name} to read mutual", lambda n=n, other=other: mutual(n, other.person), wait)
+            ctx.step(f"request:mutual:{n.name}", proves="the row reads mutual once the other person added back",
+                     secs=round(time.monotonic() - t0, 1))
+        except MeshError:
+            ctx.step.fail(f"request:mutual_NOT:{n.name}", "the contact row never read mutual", [a, b],
+                          r"contacts:|addressed|withheld", last=str(n.api("GET", "/v1/contacts"))[:300])
+            raise
+
+
 def stage_codes(ctx: Ctx) -> None:
     """CODES ARE THE ONLY LINK. Each person announces their node (the first-run
     wizard's step), then every pair exchanges person contact codes. No node
@@ -1456,6 +1519,7 @@ def stage_fed_claim_link(ctx: Ctx) -> None:
 
 STAGES: Dict[str, Callable[[Ctx], None]] = {
     "boot": stage_boot, "claim": stage_claim, "contact": stage_contact, "chat": stage_chat,
+    "contact_request": stage_contact_request,
     "room_file": stage_room_file, "call": stage_call, "traces": stage_traces,
     "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3,
     "codes_restart": stage_codes_restart, "share": stage_share, "call_open_join": stage_call_open_join,
@@ -1466,6 +1530,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
 # scenario → (default topology, stages)
 SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "claim": ("pair", ["boot", "claim"]),
+    "contact_request": ("pair-via-canonical", ["boot", "claim", "contact_request", "codes_chat"]),
     "contact": ("pair", ["boot", "claim", "contact"]),
     "chat": ("pair", ["boot", "claim", "chat"]),
     "room_file": ("pair", ["boot", "claim", "chat", "room_file"]),

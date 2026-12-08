@@ -520,7 +520,42 @@ pub(crate) async fn contact_requests_split(
     owner_key_id: &str,
     node_key_id: &str,
 ) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String> {
+    let _ = (engine, owner_key_id, node_key_id);
     Err("contacts.awaits_persist: the 0.5 consent-grant read (PersistLens) is not in persist 62".into())
+}
+
+/// **0.6 contact requests** (FSD/MEMBERSHIP_INVITES.md §8 on the 0.6 rows):
+/// the people who addressed an owner binding to this owner and are not yet
+/// this owner's contacts. Accepting is adding the person back
+/// (`POST /v1/contacts {key_id: <their fedID>}`), which clears the entry.
+pub(crate) async fn contact_requests_of(st: &ChatState, owner: &Owner) -> Result<Vec<serde_json::Value>, String> {
+    let inbound = st.rooms.inbound_contact_bindings(&owner.key_id).await.map_err(|e| e.to_string())?;
+    let dir = st.engine.federation_directory();
+    let mine: std::collections::BTreeSet<String> =
+        ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref())
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter_map(|h| h.identity)
+            .collect();
+    Ok(inbound
+        .into_iter()
+        .filter(|(who, ..)| !mine.contains(who))
+        .map(|(who, node, row, at)| {
+            serde_json::json!({
+                "kind": "contact",
+                "requester_key_id": who,
+                "requester_label": serde_json::Value::Null,
+                "requester_node_key_id": node,
+                "grant_attestation_id": row,
+                "granted_by_key_id": who,
+                "granted_to_key_id": owner.key_id,
+                "requested_at": chrono::DateTime::from_timestamp_millis(i64::try_from(at).unwrap_or(0))
+                    .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+                "accept": {"method": "POST", "path": "/v1/contacts", "body": {"key_id": who}},
+            })
+        })
+        .collect())
 }
 
 
@@ -539,7 +574,7 @@ async fn list_contact_requests(State(st): State<ChatState>, headers: HeaderMap) 
     ) {
         return resp;
     }
-    match contact_requests_split(&st.engine, &owner.key_id, &owner.node_key_id).await {
+    match contact_requests_of(&st, &owner).await.map(|r| (r, Vec::<serde_json::Value>::new())) {
         Ok((requests, ignored)) => {
             let total = requests.len();
             (
@@ -758,12 +793,25 @@ async fn list_contacts(State(st): State<ChatState>, headers: HeaderMap) -> Respo
     // A contact added on ANOTHER node of this person (a device added later,
     // CIRISServer#942) is recorded here from its addressed owner binding.
     adopt_contacts_of_owner(&st, &owner).await;
+    // `mutual`: the person has addressed an owner binding to this owner (they
+    // added this owner too). Unreadable: `null`, never `false`.
+    let added_me: Option<std::collections::BTreeSet<String>> = st
+        .rooms
+        .inbound_contact_bindings(&owner.key_id)
+        .await
+        .ok()
+        .map(|v| v.into_iter().map(|(who, ..)| who).collect());
     match ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await {
         Ok(rows) => {
             let contacts: Vec<serde_json::Value> = rows
                 .iter()
                 .map(|h| {
+                    let mutual = match (&added_me, h.identity.as_ref()) {
+                        (Some(set), Some(person)) => serde_json::json!(set.contains(person)),
+                        _ => serde_json::Value::Null,
+                    };
                     serde_json::json!({
+                        "mutual": mutual,
                         "key_id": h.identity.clone().unwrap_or_else(|| h.node.clone()),
                         "node": h.node,
                         "identity": h.identity,
@@ -930,9 +978,47 @@ async fn add_contact_for_owner(
     // served). The code is decoded by Verify's edition-2 codec; persist stores
     // the decoded fields. Dialling a recorded contact (edge `wire::anchor`,
     // the pre-seal answer, the owner rows) is not wired in edge 47.0.0.
-    let records = match dial_hints_of_code(&key_id, &owner, now_ms()) {
-        Ok(r) => r,
-        Err(r) => return r,
+    // Adding back by a fed ID (the request's `accept`): the person addressed
+    // an owner binding to this owner, so their node is known from that row and
+    // its route from the rows it carried or the canonical serves. The record
+    // names no transport identity (edge then dials the route the store holds).
+    let by_fed_id = key_id.starts_with("urn:ietf:params:oauth:ckt:sha-256:");
+    let records = if by_fed_id {
+        let nodes: Vec<String> = match st.rooms.inbound_contact_bindings(&owner.key_id).await {
+            Ok(v) => v.into_iter().filter(|(who, ..)| *who == key_id).map(|(_, node, ..)| node).collect(),
+            Err(_) => Vec::new(),
+        };
+        if key_id == owner.key_id || nodes.iter().any(|n| *n == owner.node_key_id) {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                "contacts.self_contact",
+                "That's your own ID — you can't add yourself as a contact.",
+            );
+        }
+        if nodes.is_empty() {
+            return crate::auth::refusal::refuse_detail(
+                StatusCode::NOT_FOUND,
+                "contacts.unknown_fed_id",
+                "We can't find them yet. Ask them for their contact code and paste that instead: a contact code works even before their details reach this device.",
+                "no owner binding addressed to this owner is held from that identity",
+            );
+        }
+        nodes
+            .into_iter()
+            .map(|node| ciris_persist::federation::edition2::contact::DialHints {
+                node,
+                transport_identity: vec![0u8; 64],
+                hints: Vec::new(),
+                identity: Some(key_id.clone()),
+                kind: Some(ciris_persist::federation::edition2::contact::ContactKind::User),
+                recorded_at_ms: now_ms(),
+            })
+            .collect()
+    } else {
+        match dial_hints_of_code(&key_id, &owner, now_ms()) {
+            Ok(r) => r,
+            Err(r) => return r,
+        }
     };
     let dir = st.engine.federation_directory();
     // New vs already held: any node this code names that wasn't recorded
@@ -960,8 +1046,10 @@ async fn add_contact_for_owner(
     // address its code carries): keep it, and dial it now in the background
     // so the two nodes are linked before the first invitation needs them.
     let named: Vec<String> = records.iter().map(|h| h.node.clone()).collect();
-    if let Err(e) = st.rooms.remember_contact_code(&named, &key_id).await {
-        tracing::warn!(error = %e, "contacts: the contact's code is not kept; it cannot be dialled again");
+    if !by_fed_id {
+        if let Err(e) = st.rooms.remember_contact_code(&named, &key_id).await {
+            tracing::warn!(error = %e, "contacts: the contact's code is not kept; it cannot be dialled again");
+        }
     }
     // Added (again): no longer a removed contact on this node.
     let mut again: Vec<String> = records.iter().filter_map(|h| h.identity.clone()).collect();
@@ -1025,7 +1113,11 @@ async fn add_contact_for_owner(
     // it until the re-pin.
     let addressed: Result<bool, String> = match (&pen, first.identity.as_deref()) {
         _ if ADDRESSED_ROWS_AWAIT_PERSIST => Err("contacts.addressed_rows_await_persist".to_owned()),
-        (Some(pen), Some(contact)) => st.rooms.address_to_contact(pen, contact, Some(&key_id)).await.map_err(|e| e.to_string()),
+        (Some(pen), Some(contact)) => st
+            .rooms
+            .address_to_contact(pen, contact, (!by_fed_id).then_some(key_id.as_str()))
+            .await
+            .map_err(|e| e.to_string()),
         (None, Some(_)) => Err("the owner's signing key is not open on this node".to_owned()),
         (_, None) => Ok(false),
     };

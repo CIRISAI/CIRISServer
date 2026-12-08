@@ -988,6 +988,45 @@ impl RoomsHost {
     /// **Dial the code `node` was added by**, when one is kept and no route
     /// to the node is in force. `None`: a route is in force, or no code is
     /// kept, or there is no mesh. `Some(Ok)`: a link was opened.
+    /// **The people who addressed an owner binding to `owner`** (CC 5.4.6, CC
+    /// 2.6.8; 0.5.237's contact requests on the 0.6 rows): each live
+    /// `ownership:*` row whose `for_key_id` is `owner`, authored by another
+    /// person, as `(requester, the node it binds, row id hex, asserted_at
+    /// ms)`. One entry per requester (the newest). Read from persist's
+    /// addressed index (`edition2_rows_addressed_to`), never a scan.
+    ///
+    /// # Errors
+    /// The store's.
+    pub async fn inbound_contact_bindings(&self, owner: &str) -> Result<Vec<(String, String, String, u64)>, Refusal> {
+        let dir = self.engine.federation_directory();
+        let ids = dir.edition2_rows_addressed_to(owner, None, 512).await.map_err(store)?;
+        let mut newest: BTreeMap<String, (String, String, u64)> = BTreeMap::new();
+        for id in ids {
+            let Some(st) = first_statement(&self.engine, &id).await? else { continue };
+            let Ok(r) = rows::decode_statement(&st) else { continue };
+            if !r.family.starts_with("ownership:") {
+                continue;
+            }
+            if text_of(&r.payload, "for_key_id").as_deref() != Some(owner) {
+                continue;
+            }
+            // The person who signed it: the stated author, else the issuer
+            // (the node's own voice of the same row names the node as `iss`).
+            let requester = r.author.clone().unwrap_or_else(|| r.iss.clone());
+            if requester == owner || requester == r.sub {
+                continue;
+            }
+            let e = (r.sub.clone(), row_hex(&id), r.asserted_at_ms);
+            match newest.get(&requester) {
+                Some(have) if have.2 >= e.2 => {}
+                _ => {
+                    newest.insert(requester, e);
+                }
+            }
+        }
+        Ok(newest.into_iter().map(|(who, (node, row, at))| (who, node, row, at)).collect())
+    }
+
     /// What this node holds toward a contact's node, for the log: the route
     /// in force, whether a link is attributed, whether its code is kept.
     pub async fn contact_link_state(&self, node: &str) -> String {
