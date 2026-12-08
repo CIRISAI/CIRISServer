@@ -19,6 +19,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -598,8 +599,9 @@ def stage_contact_request(ctx: Ctx) -> None:
     wait = ctx.args.arrive_wait
     for n in (a, b):
         n.node_code()
-        st, body = n.api("POST", "/v1/federation/announce", {})
-        ctx.step(f"request:announce:{n.name}", status=st)
+        if ctx.values.get("request_announce", True):
+            st, body = n.api("POST", "/v1/federation/announce", {})
+            ctx.step(f"request:announce:{n.name}", status=st)
     by_id = ctx.values.get("add_by") == "id"
     if by_id:
         # B's person key id and nothing else: A has never held a code for B.
@@ -1051,7 +1053,7 @@ def _direct(n: Node) -> Dict[str, int]:
     say whether a code's hint attached an interface to the peer."""
     st, m = n.api("GET", "/v1/federation/metrics", token=None)
     tot = ((m or {}).get("data") or {}).get("metrics_totals") or {}
-    return {k: int(v) for k, v in tot.items() if k.startswith(("direct_", "mesh_code_hint"))}
+    return {k: int(v) for k, v in tot.items() if k.startswith(("direct_", "mesh_code_hint", "mesh_owner_rows"))}
 
 
 def stage_direct_after_accept(ctx: Ctx) -> None:
@@ -1168,6 +1170,124 @@ def stage_direct_after_accept(ctx: Ctx) -> None:
             # pair can chat over the relay is a separate fact worth having.
             ctx.step.fail("direct:after_accept_NOT", "after B accepted, no direct link was accepted within the wait",
                           [a, b], r"direct link|CONTACT", a=da2, b=db2, waited_s=round(time.monotonic() - t_acc, 1))
+
+
+def _tcp_bytes(pid: int) -> Tuple[int, int]:
+    """(bytes received, bytes sent) over every TCP socket the process holds
+    now, from the kernel's tcp_info (`ss -tinp`). The relay's mesh links are
+    TCP; a socket that closed inside the window drops out, so keep windows
+    short and the links up."""
+    out = subprocess.run(["ss", "-tinpH"], capture_output=True, text=True, timeout=10).stdout
+    rx = tx = 0
+    owned = False
+    for line in out.splitlines():
+        if not line.startswith((" ", "\t")):
+            owned = f"pid={pid}," in line
+            continue
+        if owned:
+            m1 = re.search(r"bytes_received:(\d+)", line)
+            m2 = re.search(r"bytes_sent:(\d+)", line)
+            rx += int(m1.group(1)) if m1 else 0
+            tx += int(m2.group(1)) if m2 else 0
+    return rx, tx
+
+
+# The relay's bytes on the wire per byte of media, per direction. From the
+# wire format (edge #1107): video carries ~245 B of media in a ~540 B packet
+# (~2.2x), voice 60 B of Opus in a ~350 B datagram (~5.8x). A change that adds
+# per-packet bytes, or carries a leg twice, goes red here, not on the seat's bill.
+RELAY_BOUND = {"video": 3.0, "voice": 7.0}
+
+
+def stage_relay_cost(ctx: Ctx) -> None:
+    """A call between two nodes that reach each other only through the
+    canonical: A streams video, then voice, to B; the canonical's TCP bytes in
+    and out over each stream, against the media A sent, minus the canonical's
+    own bytes over an idle window of the same length (Eric 2026-12-08: catch
+    the relay's overhead factor on every run)."""
+    a, b = ctx.pair()
+    canon = ctx.mesh.canonicals[0]
+    room = ctx.values.get("room")
+    if not room or not canon.proc:
+        raise MeshError("relay_cost follows codes_chat on a topology with a canonical")
+    # A video call: its stream is published with fragment framing, so a
+    # frame over one chunk's 245 media bytes is split, as a real client's is.
+    st, _ = a.api("POST", f"/v1/chat/{room}/call", {"alert": "ring", "video": True})
+    try:
+        wait_for(f"{b.name} to hear the ring", lambda: _ringing(b, room), min(ctx.args.arrive_wait, 60), every=1)
+    except MeshError:
+        ctx.step.fail("relay_cost:ring_NOT", "B never heard A's ring", [a, b], r"ring|call")
+        raise
+    st2, jb = b.api("POST", f"/v1/chat/{room}/call", {"video": True})
+    ctx.step("relay_cost:call", proves="A rings, B answers", status=[st, st2])
+    wa = WebSocket(a.url, f"/v1/chat/{room}/call/frames", a.token)
+    wb = WebSocket(b.url, f"/v1/chat/{room}/call/frames", b.token)
+    got = {"bytes": 0, "frames": 0}
+    stop = threading.Event()
+
+    def pump() -> None:
+        while not stop.is_set():
+            r = wb.recv(timeout=0.5)
+            if r and r[0] == 0x2:
+                got["frames"] += 1
+                got["bytes"] += max(0, len(r[1]) - 5)
+
+    th = threading.Thread(target=pump, daemon=True)
+    th.start()
+    pid = canon.proc.pid
+    secs = float(ctx.values.get("relay_secs", 15))
+    # Media must flow before the window opens: the legs take a moment.
+    end = time.monotonic() + 30
+    while time.monotonic() < end and not got["frames"]:
+        wa.send(0x2, bytes([1, 0x01, 0, 0, 0]) + os.urandom(1200))
+        time.sleep(0.1)
+    if not got["frames"]:
+        ctx.step.fail("relay_cost:media_NOT", "no frame crossed the canonical before the window", [a, b, canon],
+                      r"call|frame|leg|media")
+        stop.set(); wa.close(); wb.close()
+        raise MeshError("no media")
+    time.sleep(2)
+    r0 = _tcp_bytes(pid)
+    time.sleep(secs)
+    r1 = _tcp_bytes(pid)
+    idle = (r1[0] - r0[0], r1[1] - r0[1])
+    results = {}
+    failed = []
+    for kind, codec, size, per_s in (("video", 0x01, 1200, 25), ("voice", 0xFF, 60, 50)):
+        got["bytes"] = got["frames"] = 0
+        sent = 0
+        t0 = _tcp_bytes(pid)
+        start = time.monotonic()
+        n = 0
+        while time.monotonic() - start < secs:
+            wa.send(0x2, bytes([1, codec, 0, 0, 0]) + os.urandom(size))
+            sent += size
+            n += 1
+            ahead = n / per_s - (time.monotonic() - start)
+            if ahead > 0:
+                time.sleep(ahead)
+        time.sleep(1.5)
+        t1 = _tcp_bytes(pid)
+        rx = max(0, t1[0] - t0[0] - idle[0])
+        tx = max(0, t1[1] - t0[1] - idle[1])
+        ratio = round(max(rx, tx) / sent, 2) if sent else None
+        results[kind] = {"payload_sent": sent, "payload_delivered": got["bytes"],
+                         "relay_in": rx, "relay_out": tx, "ratio_in": round(rx / sent, 2), "ratio_out": round(tx / sent, 2),
+                         "bound": RELAY_BOUND[kind]}
+        if ratio is None or ratio > RELAY_BOUND[kind] or got["bytes"] < sent * 0.5:
+            failed.append(kind)
+    stop.set()
+    th.join(timeout=3)
+    wa.close()
+    wb.close()
+    for n_ in (a, b):
+        n_.api("DELETE", f"/v1/chat/{room}/call")
+    ctx.step("relay_cost:bytes", proves="the relay's bytes in and out per byte of media stay under the bound "
+             "(video 3.0x, voice 7.0x); the canonical's idle bytes over the same window are taken off",
+             idle_in=idle[0], idle_out=idle[1], secs=secs, **results)
+    if failed:
+        ctx.step.fail("relay_cost:bytes_NOT", f"the relay carried more than the bound per media byte, or under "
+                      f"half the media arrived: {failed}", [canon], r"media|leg|relay", **results)
 
 
 def stage_call_again(ctx: Ctx) -> None:
@@ -2066,6 +2186,46 @@ def stage_direct_after_accept_by_id(ctx: Ctx) -> None:
     stage_direct_after_accept(ctx)
 
 
+def stage_codes_both_ways(ctx: Ctx) -> None:
+    """Two people who have NOT announced hand each other their codes, and
+    each adds the other (CC on CIRISPersist#1140: "that is how they
+    connect"). With `hidden` nodes the only link crosses the canonical: the
+    field's two phones behind NAT."""
+    a, b = ctx.pair()
+    for n in (a, b):
+        n.node_code()
+    codes = {}
+    for n in (a, b):
+        st, body = n.api("GET", "/v1/self/contact-code")
+        codes[n.name] = (body or {}).get("code") if isinstance(body, dict) else None
+    for n, other in ((a, b), (b, a)):
+        st, added = n.api("POST", "/v1/contacts", {"key_id": codes[other.name]})
+        if st in (200, 201):
+            time.sleep(8)
+            ctx.step(f"codes_both:owner_rows:{n.name}", proves="the code dial asked the other node for its owner rows "
+                     "(CIRISEdge#1104)", mine=_direct(n), theirs=_direct(other))
+        ctx.step(f"codes_both:add:{n.name}", proves=f"{n.name} adds {other.name} by {other.name}'s code", status=st)
+        if st not in (200, 201):
+            ctx.step.fail(f"codes_both:add_NOT:{n.name}", "the add by code was refused", [n], r"contact|code",
+                          seen=str(added)[:300])
+            raise MeshError("add refused")
+        time.sleep(3)
+
+
+def stage_contact_request_unannounced(ctx: Ctx) -> None:
+    """Two people who have NOT announced: A adds B by B's node code, and B
+    SEES the request with no add-back and no canonical in the way: the code
+    carries B's transport hint (Eric 2026-12-08: "If you have a nodecode, and
+    send an invite, the other person sees it, without the canonical")."""
+    ctx.values["request_announce"] = False
+    try:
+        stage_contact_request(ctx)
+    finally:
+        a, b = ctx.pair()
+        ctx.step("request:owner_rows", proves="the code dial's owner rows, both sides (CIRISEdge#1104)",
+                 a=_direct(a), b=_direct(b))
+
+
 def stage_contact_request_by_id(ctx: Ctx) -> None:
     """The contact request with the add made by the person's ID alone."""
     ctx.values["add_by"] = "id"
@@ -2084,6 +2244,9 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "call_both": stage_call_both, "call_after_both": stage_call_after_both,
     "direct_after_accept": stage_direct_after_accept,
     "direct_after_accept_unannounced": stage_direct_after_accept_unannounced,
+    "codes_both_ways": stage_codes_both_ways,
+    "contact_request_unannounced": stage_contact_request_unannounced,
+    "relay_cost": stage_relay_cost,
     "direct_after_accept_by_id": stage_direct_after_accept_by_id,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
     "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "fed_claim_link": stage_fed_claim_link,
@@ -2118,6 +2281,10 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "share": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_open_join", "share"]),
     # Both press call at once: linked by code, and linked only through the canonical.
     "direct_after_accept": ("pair-hidden-via-canonical", ["boot", "claim", "direct_after_accept", "codes_chat"]),
+    "relay_cost": ("pair-hidden-via-canonical", ["boot", "claim", "contact_request", "codes_chat", "relay_cost"]),
+    "contact_request_unannounced": ("pair-hidden-via-canonical",
+                                    ["boot", "claim", "contact_request_unannounced", "codes_chat", "room_file"]),
+    "codes_hidden_chat": ("pair-hidden-via-canonical", ["boot", "claim", "codes_both_ways", "codes_chat", "room_file"]),
     "direct_after_accept_unannounced": ("pair-hidden-via-canonical",
                                         ["boot", "claim", "direct_after_accept_unannounced", "codes_chat"]),
     "direct_after_accept_by_id": ("pair-hidden-via-canonical",
