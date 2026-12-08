@@ -914,6 +914,25 @@ impl MeshRuntime {
         .unwrap_or_default()
     }
 
+    /// 0.6.5: edge's persist store-port counters (`PersistStore::counters`),
+    /// by name: audience waits and lacks, refused routes, feed skips.
+    #[must_use]
+    pub fn store_counts(&self) -> Vec<(&'static str, u64)> {
+        let c = self.store.counters();
+        vec![
+            ("store_port_feed_non_row_skipped", c.store_port_feed_non_row_skipped),
+            ("store_port_route_contested", c.store_port_route_contested),
+            ("store_port_route_unusable", c.store_port_route_unusable),
+            ("store_port_audience_waits", c.store_port_audience_waits),
+            ("store_port_audience_lacks", c.store_port_audience_lacks),
+            ("store_port_accord_cited_other", c.store_port_accord_cited_other),
+            ("store_port_hello_objects_named", c.store_port_hello_objects_named),
+            ("store_port_accord_uncounted", c.store_port_accord_uncounted),
+            ("store_port_destination_ambiguous", c.store_port_destination_ambiguous),
+            ("store_port_get_for_peer_unservable", c.store_port_get_for_peer_unservable),
+        ]
+    }
+
     /// 0.6 rev 20: the Reticulum layer's own counters, by name.
     #[must_use]
     pub fn layer_counts(&self) -> Vec<(&'static str, u64)> {

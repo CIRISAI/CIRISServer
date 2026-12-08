@@ -78,6 +78,8 @@ pub struct EdgeReadings {
     pub call_live: BTreeMap<String, u64>,
     /// The Reticulum layer's counters.
     pub layer: Vec<(&'static str, u64)>,
+    /// Edge's persist store-port counters (0.6.5).
+    pub store: Vec<(&'static str, u64)>,
 }
 
 impl EdgeReadings {
@@ -90,6 +92,7 @@ impl EdgeReadings {
             call_wire,
             call_live,
             layer: mesh.layer_counts(),
+            store: mesh.store_counts(),
         }
     }
 }
@@ -154,6 +157,12 @@ fn edge_metrics(e: &EdgeReadings, now: u128, filter: &[(String, String)]) -> Vec
             "1",
             "The Reticulum layer's counters (edge 47 RnsLink::counters)",
             tokens(e.layer.iter().map(|(k, v)| (*k, *v)), now, filter),
+        ),
+        sum_of(
+            "ciris.edge.store_port",
+            "1",
+            "Edge's persist store-port counters (PersistStore::counters): audience waits and lacks, refused routes, feed skips",
+            tokens(e.store.iter().map(|(k, v)| (*k, *v)), now, filter),
         ),
     ]
     .into_iter()
@@ -365,6 +374,43 @@ fn server_metrics(
             "1",
             "Repeated log lines counted instead of logged, by site",
             suppressed,
+        ),
+        // 0.6.5: the process itself (`capacity_monitor`, sampled each second).
+        gauge_of(
+            "ciris.server.process.cpu_share",
+            "1",
+            "Process CPU as a share of all its cores, over the last second",
+            crate::capacity_monitor::last().map(|g| unlabelled(V::Real(g.cpu_share))).unwrap_or_default(),
+        ),
+        gauge_of(
+            "ciris.server.process.hottest_thread",
+            "1",
+            "The busiest thread's CPU as a share of one core, over the last second",
+            crate::capacity_monitor::last().map(|g| unlabelled(V::Real(g.hottest_thread))).unwrap_or_default(),
+        ),
+        gauge_of(
+            "ciris.server.process.cores",
+            "1",
+            "The cores the process may run on",
+            crate::capacity_monitor::last().map(|g| unlabelled(V::Real(g.cores))).unwrap_or_default(),
+        ),
+        gauge_of(
+            "ciris.server.process.threads",
+            "1",
+            "The process's thread count",
+            crate::capacity_monitor::last().map(|g| unlabelled(V::Int(g.threads))).unwrap_or_default(),
+        ),
+        gauge_of(
+            "ciris.server.process.rss",
+            "By",
+            "Resident memory",
+            crate::capacity_monitor::last().map(|g| unlabelled(V::Int(g.rss_bytes))).unwrap_or_default(),
+        ),
+        gauge_of(
+            "ciris.server.process.memory_share",
+            "1",
+            "Resident memory over the memory limit (cgroup, else the machine)",
+            crate::capacity_monitor::last().map(|g| unlabelled(V::Real(g.memory_share))).unwrap_or_default(),
         ),
         gauge_of(
             "ciris.server.attribution.caller_label_cap",

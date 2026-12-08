@@ -215,6 +215,15 @@ mod host {
         out
     }
 
+    /// Resident memory, bytes.
+    pub fn rss_bytes() -> Option<u64> {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let rss_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        // SAFETY: sysconf reads a process-wide constant.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        Some(rss_pages * u64::try_from(page).unwrap_or(4096))
+    }
+
     /// Resident bytes over the memory limit (cgroup v2, else the machine).
     pub fn memory_share() -> Option<f64> {
         let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
@@ -238,6 +247,34 @@ mod host {
             })?;
         (limit > 0.0).then(|| rss / limit)
     }
+}
+
+/// The process's latest reading, for `GET /v1/node/telemetry/otlp/metrics`
+/// (0.6.5: canonical-1's CPU after the 0.6.4 roll was found by `strace`, not
+/// from a dashboard; these gauges are what a dashboard needed).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ProcessGauges {
+    /// Process CPU as a share of all cores (0..1), over the last second.
+    pub cpu_share: f64,
+    /// The busiest thread's CPU, as a share of one core.
+    pub hottest_thread: f64,
+    /// Resident memory over the limit (cgroup, else the machine).
+    pub memory_share: f64,
+    /// Resident memory, bytes.
+    pub rss_bytes: u64,
+    /// The process's thread count.
+    pub threads: u64,
+    /// The cores the process may run on.
+    pub cores: f64,
+}
+
+static LAST: std::sync::Mutex<Option<ProcessGauges>> = std::sync::Mutex::new(None);
+
+/// The latest [`ProcessGauges`]; `None` before the monitor's second sample,
+/// with the monitor off, or on a platform without `/proc`.
+#[must_use]
+pub fn last() -> Option<ProcessGauges> {
+    *LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Raw per-second readings, before smoothing.
@@ -270,10 +307,19 @@ impl Sampler {
             .filter_map(|(tid, t)| th0.get(tid).map(|t0| t.saturating_sub(*t0)))
             .max()
             .map_or(0.0, |d| d as f64 / hz / secs);
+        let memory = host::memory_share().unwrap_or(0.0);
+        *LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ProcessGauges {
+            cpu_share: process_cpu,
+            hottest_thread,
+            memory_share: memory,
+            rss_bytes: host::rss_bytes().unwrap_or(0),
+            threads: threads.len() as u64,
+            cores: host::cores(),
+        });
         Some(Reading {
             process_cpu,
             hottest_thread,
-            memory: host::memory_share().unwrap_or(0.0),
+            memory,
         })
     }
 
