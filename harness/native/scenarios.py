@@ -1600,6 +1600,9 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "claim": ("pair", ["boot", "claim"]),
     "contact_request": ("pair-via-canonical", ["boot", "claim", "contact_request", "codes_chat"]),
     "contact_request_away": ("pair-via-canonical", ["boot", "claim", "contact_request_away"]),
+    # The contact request, the pair room and a room file, each person linked
+    # only to the canonical (the cross-NAT pair's shape on one host).
+    "contact_request_file": ("pair-via-canonical", ["boot", "claim", "contact_request", "codes_chat", "room_file"]),
     "contact": ("pair", ["boot", "claim", "contact"]),
     "chat": ("pair", ["boot", "claim", "chat"]),
     "room_file": ("pair", ["boot", "claim", "chat", "room_file"]),
