@@ -1889,6 +1889,9 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
         );
     }
 
+    // The person's device occurrence is now due at `federation` too (the mail
+    // pass writes it): run a pass now, not at the next idle poll.
+    crate::room_mail::poke();
     tracing::info!(
         responsible_user = %promoted.responsible_user_key_id,
         node_key_id = %st.node_key_id,

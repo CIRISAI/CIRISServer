@@ -892,6 +892,26 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // edge refuses is logged by token and the node serves on without a mesh.
     crate::compose_status::phase("mesh_start");
     let rooms_inbox = crate::rooms::Inbox::new();
+    // The nodes that carry and hold this node's sealed envelopes (CC 5.4.6):
+    // the canonical group by default (the baked seats), plus any the operator
+    // names in CIRIS_MAIL_FORWARDERS (comma-separated key ids; the harness,
+    // and a deployment with its own trusted relay).
+    {
+        let mut fw: Vec<String> = match engine.canonical_bootstrap_hints().await {
+            Ok(h) => h.into_iter().map(|(k, _)| k).collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "mail forwarders: the canonical seats could not be read");
+                Vec::new()
+            }
+        };
+        if let Ok(v) = std::env::var("CIRIS_MAIL_FORWARDERS") {
+            fw.extend(v.split(',').map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned));
+        }
+        fw.sort();
+        fw.dedup();
+        tracing::info!(forwarders = fw.len(), "mail forwarders named (the canonical group and CIRIS_MAIL_FORWARDERS)");
+        rooms_inbox.set_forwarders(fw);
+    }
     // The mesh is the NODE on the wire: on a split home (an agent's key
     // configured, a node key minted beside it) its route, its Hello and
     // its sessions are the node key's, signed by the node's pen. With the

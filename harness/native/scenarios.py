@@ -143,6 +143,11 @@ def stage_boot(ctx: Ctx) -> None:
     for spec in topo.boot_order(t):
         n = ctx.mesh.add(spec["id"], canonical=spec["canonical"], dial=spec.get("dial"),
                          fold=spec.get("fold", False), start=False)
+        if not spec["canonical"]:
+            # A harness node bootstraps by address (no baked seats), so it is
+            # told which keys carry and hold its sealed mail: the canonicals.
+            keys = [c.node_code().get("key_id") for c in ctx.mesh.canonicals]
+            n.env["CIRIS_MAIL_FORWARDERS"] = ",".join(k for k in keys if k)
         secs = n.start(health_timeout=ctx.args.ready_wait)
         ctx.step(f"boot:{n.name}", proves="the node serves /health and its mesh started (no port collision)",
                  canonical=n.canonical, bootstrap=n.dial or "none", secs=secs, fold=n.fold,
@@ -635,6 +640,72 @@ def stage_contact_request(ctx: Ctx) -> None:
             ctx.step.fail(f"request:mutual_NOT:{n.name}", "the contact row never read mutual", [a, b],
                           r"contacts:|addressed|withheld", last=str(n.api("GET", "/v1/contacts"))[:300])
             raise
+
+
+def stage_contact_request_away(ctx: Ctx) -> None:
+    """The contact is AWAY when it is added: the sealed request is held by the
+    canonical (the mail forwarder) and delivered when the contact's node
+    returns (CC 5.4.6, first contact through a forwarder)."""
+    a, b = ctx.pair()
+    canon = ctx.mesh.canonicals[0]
+    wait = ctx.args.arrive_wait
+    # A node holds mail for others only when it STARTED owned (edge fixes
+    # `owned` at mesh start), and the harness claims the canonical after its
+    # first boot: restart it, as a production seat was long since.
+    canon.stop()
+    secs = canon.start(health_timeout=ctx.args.ready_wait)
+    ctx.step("away:canonical_restarted", proves="the canonical runs owned, so it holds mail", secs=secs)
+    for n in (a, b):
+        n.node_code()
+        wait_for(f"{n.name} to be linked to the canonical again", lambda n=n: _linked_to(n, canon), wait)
+        st, _ = n.api("POST", "/v1/federation/announce", {})
+        ctx.step(f"away:announce:{n.name}", status=st)
+    st, body = b.api("GET", "/v1/self/contact-code")
+    code = (body or {}).get("code") if isinstance(body, dict) else None
+    # B's announce package (its federation device occurrence included) must be
+    # at the canonical before B leaves: that is what A seals to.
+    time.sleep(8)
+
+    def mail(n: Node) -> Dict[str, int]:
+        st, m = n.api("GET", "/v1/federation/metrics", token=None)
+        tot = ((m or {}).get("data") or {}).get("metrics_totals") or {}
+        return {k: int(v) for k, v in tot.items() if k.startswith("mesh_mail")}
+
+    before = mail(canon)
+    b.stop()
+    ctx.step("away:stopped", proves=f"{b.name}'s node is down before it is added")
+    st, added = a.api("POST", "/v1/contacts", {"key_id": code})
+    ctx.step("away:add", proves="A adds B by code while B's node is down", status=st)
+    if st not in (200, 201):
+        ctx.step.fail("away:add_NOT", "the add by code was refused", [a], r"contact|code", seen=str(added)[:300])
+        raise MeshError("add refused")
+    try:
+        held = wait_for("the canonical to hold A's sealed request",
+                        lambda: (lambda m: m if m.get("mesh_mail_held", 0) > before.get("mesh_mail_held", 0) else None)(mail(canon)),
+                        wait, every=2)
+        ctx.step("away:held", proves="the canonical holds the sealed request while B is away", canonical_mail=held)
+    except MeshError:
+        ctx.step.fail("away:held_NOT", "the canonical never held a sealed envelope for the absent contact",
+                      [a, canon], r"contacts:|mail|sealed|forward", canonical_mail=mail(canon), before=before)
+        raise
+    secs = b.start(health_timeout=ctx.args.ready_wait)
+    ctx.step("away:returned", secs=secs)
+
+    def request_of(n: Node, who: str) -> Optional[Dict[str, Any]]:
+        st, inv = n.api("GET", "/v1/self/invites")
+        reqs = (inv or {}).get("contact_requests") if isinstance(inv, dict) else None
+        return next((r for r in (reqs or []) if r.get("requester_key_id") == who), None)
+
+    t0 = time.monotonic()
+    try:
+        wait_for(f"{b.name} to see {a.name}'s request", lambda: request_of(b, a.person), wait)
+        ctx.step("away:seen", proves="the returned contact sees the request", secs=round(time.monotonic() - t0, 1),
+                 canonical_mail=mail(canon))
+    except MeshError:
+        ctx.step.fail("away:seen_NOT", "the request never reached the returned contact", [a, b, canon],
+                      r"contacts:|mail|sealed|envelope|carried", canonical_mail=mail(canon),
+                      last=str(b.api("GET", "/v1/self/invites"))[:300])
+        raise
 
 
 def stage_codes(ctx: Ctx) -> None:
@@ -1520,6 +1591,7 @@ def stage_fed_claim_link(ctx: Ctx) -> None:
 STAGES: Dict[str, Callable[[Ctx], None]] = {
     "boot": stage_boot, "claim": stage_claim, "contact": stage_contact, "chat": stage_chat,
     "contact_request": stage_contact_request,
+    "contact_request_away": stage_contact_request_away,
     "room_file": stage_room_file, "call": stage_call, "traces": stage_traces,
     "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3,
     "codes_restart": stage_codes_restart, "share": stage_share, "call_open_join": stage_call_open_join,
@@ -1531,6 +1603,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
 SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "claim": ("pair", ["boot", "claim"]),
     "contact_request": ("pair-via-canonical", ["boot", "claim", "contact_request", "codes_chat"]),
+    "contact_request_away": ("pair-via-canonical", ["boot", "claim", "contact_request_away"]),
     "contact": ("pair", ["boot", "claim", "contact"]),
     "chat": ("pair", ["boot", "claim", "chat"]),
     "room_file": ("pair", ["boot", "claim", "chat", "room_file"]),

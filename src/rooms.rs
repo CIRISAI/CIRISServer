@@ -777,6 +777,10 @@ pub struct Inbox {
     /// ([`crate::room_mail`]) reads an envelope as it arrives. A delivery
     /// while no pass waits leaves one permit: the next wait returns at once.
     arrived: tokio::sync::Notify,
+    /// 0.6.5: the nodes this node hands envelopes to carry and hold (CC
+    /// 5.4.6: a serve seat; the canonical group by default). Edge asks
+    /// [`MailHost::is_forwarder`] once, when a link is attributed.
+    forwarders: Mutex<BTreeSet<String>>,
 }
 
 impl Inbox {
@@ -784,6 +788,15 @@ impl Inbox {
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Name the nodes that carry and hold this node's sealed envelopes: a
+    /// request, an acceptance or an invitation for a person this node holds
+    /// no link to goes to one of them. Set before the mesh starts.
+    pub fn set_forwarders(&self, keys: impl IntoIterator<Item = String>) {
+        let mut g = self.forwarders.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.clear();
+        g.extend(keys);
     }
 
     /// Resolves when an envelope was delivered since the last wait
@@ -849,8 +862,11 @@ impl MailHost for Inbox {
 
     fn count(&self, _token: &'static str) {}
 
-    fn is_forwarder(&self, _peer: &PeerRef) -> bool {
-        false
+    fn is_forwarder(&self, peer: &PeerRef) -> bool {
+        self.forwarders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&*peer.0)
     }
 
     fn is_carrier(&self, _peer: &PeerRef) -> bool {
@@ -2905,6 +2921,80 @@ impl RoomsHost {
             out.extend(dir.edition2_voices(&id).await.map_err(store)?);
         }
         Ok(out)
+    }
+
+    /// **The rows a contact needs from this person, and no other contact's:**
+    /// the person's key record, this node's key record, the device key's
+    /// record, and every statement of the owner binding and of the device
+    /// occurrence ADDRESSED to `contact` (CC 5.4.6: they ride sealed inside
+    /// the contact request and inside the acceptance).
+    async fn contact_rows_for(&self, person: &Writer, contact: &str) -> Result<Vec<Vec<u8>>, Refusal> {
+        let dir = self.engine.federation_directory();
+        let device = self.ensure_device_occurrence(person).await?;
+        let mut out = Vec::new();
+        if let Some(r) = self.person_record(person.iss()).await? {
+            out.push(r);
+        }
+        let node = crate::node_key::wire_identity().map(str::to_owned).unwrap_or_default();
+        for key in [node.as_str(), device.as_str()] {
+            if let Some(st) = dir.edition2_statements_about("key:record", key).await.map_err(store)?.into_iter().next() {
+                out.push(st);
+            }
+        }
+        let addressed_to_contact = |st: &[u8]| {
+            rows::decode_statement(st).ok().and_then(|r| text_of(&r.payload, "for_key_id")).as_deref() == Some(contact)
+        };
+        let own_fam = ciris_verify_core::namespace_match::family_id(crate::auth::ownership::OWNERSHIP_FAMILY);
+        let occ_fam = ciris_verify_core::namespace_match::family_id(
+            ciris_persist::federation::edition2::occurrence::OCCURRENCE_FAMILY,
+        );
+        for (fam, about) in [(&own_fam, node.as_str()), (&occ_fam, device.as_str())] {
+            for id in rows::rows_about_in_family(dir.as_ref(), fam, &about.to_owned()).await.map_err(store)? {
+                let voices = dir.edition2_voices(&id).await.map_err(store)?;
+                if voices.first().is_some_and(|st| addressed_to_contact(st)) {
+                    out.extend(voices);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// **The sealed contact request, and the sealed acceptance** (CC 5.4.6,
+    /// "first contact through a forwarder"): this person's rows for `contact`
+    /// ([`Self::contact_rows_for`]) sealed to each binding key of the
+    /// contact's devices held here, addressed to the contact's person key,
+    /// and handed to the mailbox. A node with a link that answers for the
+    /// contact gets them directly; otherwise a forwarder (the canonical
+    /// group) carries them, and holds them while the contact is away. Each
+    /// call uses fresh envelope ids (a forwarder does not forward one id
+    /// twice). Answers the envelopes' recipients (device keys sealed to); 0
+    /// when no binding key of the contact is held yet.
+    ///
+    /// # Errors
+    /// The store, the seal, or the mailbox.
+    pub async fn send_contact_rows_sealed(&self, person: &Writer, contact: &str) -> Result<usize, Refusal> {
+        let rcpt = identity_ref_thumbprint(contact).ok_or_else(|| {
+            said(400, "contacts.malformed_body", "That person's identity couldn't be read.", "the contact is not an identity reference")
+        })?;
+        let dir = self.engine.federation_directory();
+        let mut kems: Vec<Vec<u8>> = match seats::devices_of(dir.as_ref(), &contact.to_owned(), false).await {
+            Ok(devs) => devs.into_iter().filter_map(|d| d.room_binding_xwing_pubkey).collect(),
+            Err(e) => {
+                tracing::debug!(error = %e, "contacts: devices_of(contact) undecided");
+                Vec::new()
+            }
+        };
+        kems.sort();
+        kems.dedup();
+        if kems.is_empty() {
+            return Ok(0);
+        }
+        let rows = self.contact_rows_for(person, contact).await?;
+        for kem in &kems {
+            self.send_rows("", rcpt, kem, &rows).await?;
+        }
+        self.note(format!("contact rows for {contact}: {} row statement(s) sealed to {} device key(s)", rows.len(), kems.len()));
+        Ok(kems.len())
     }
 
     /// Invite `invitee` (a person's identity reference) into `room`: a sealed

@@ -110,6 +110,16 @@ pub fn next_delay(prev: Duration, pass: Option<crate::rooms::MailPass>) -> Durat
     }
 }
 
+static POKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Run a mail pass now: something the pass acts on changed outside the mail
+/// (the node was just claimed or announced, so the owner's pen opens and the
+/// person's device occurrence is due at `federation`). Without it the pass
+/// waits out its idle delay, up to [`MAX_IDLE_POLL`].
+pub fn poke() {
+    POKE.notify_one();
+}
+
 /// Start the loop. It ends when `stop` turns `true` (or its sender drops).
 pub fn spawn(host: RoomsHost, pens: PenSource, stop: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
     crate::workload::spawn_loop("room_mail", run(host, pens, stop))
@@ -233,6 +243,11 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                 }
             }
             () = host.inbox().arrived() => {
+                delay = MIN_POLL;
+            }
+            () = POKE.notified() => {
+                // The owner or the announce changed: re-open the pen now.
+                pen = None;
                 delay = MIN_POLL;
             }
             () = tokio::time::sleep(delay) => {}

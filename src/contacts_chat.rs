@@ -1057,9 +1057,33 @@ async fn add_contact_for_owner(
     if let Err(e) = st.rooms.set_contacts_removed(&owner.key_id, &again, false).await {
         tracing::warn!(error = %e, "contacts: a re-added contact's removal mark was not cleared");
     }
+    let first = &records[0];
+    // #921: address this person's owner binding and device occurrence to the
+    // contact (a person, never a bare node), so the contact's node can fetch
+    // them and invite with no by-hand introduction.
+    // HELD OFF until persist 62.0.5: on b2917703 an addressed owner binding
+    // held in one voice makes persist's `live_owner_of(this node)` answer no
+    // owner (persist 12-05), which would break the node's own rooms. The
+    // verb stays (`RoomsHost::address_to_contact`); the route does not call
+    // it until the re-pin.
+    let addressed: Result<bool, String> = match (&pen, first.identity.as_deref()) {
+        _ if ADDRESSED_ROWS_AWAIT_PERSIST => Err("contacts.addressed_rows_await_persist".to_owned()),
+        (Some(pen), Some(contact)) => st
+            .rooms
+            .address_to_contact(pen, contact, (!by_fed_id).then_some(key_id.as_str()))
+            .await
+            .map_err(|e| e.to_string()),
+        (None, Some(_)) => Err("the owner's signing key is not open on this node".to_owned()),
+        (_, None) => Ok(false),
+    };
+    if let Err(e) = &addressed {
+        tracing::warn!(owner = %owner.key_id, error = %e, "contacts: device rows not addressed to the contact");
+    }
+    // After the addressed rows exist: the fetch, the dial and the sealed rows.
     {
         let rooms = st.rooms.clone();
         let contact_person = records[0].identity.clone();
+        let seal_pen = pen.clone();
         tokio::spawn(async move {
             // The contact's announce package, from the nodes already linked
             // (the canonical holds it, on request): before, and whether or
@@ -1082,6 +1106,27 @@ async fn add_contact_for_owner(
                 }
             };
             let mut fetched = ask(rooms.clone(), contact_person.clone(), 1).await;
+            // The sealed request (or, when adding back, the acceptance): this
+            // person's rows for the contact through the mailbox, so they
+            // arrive with no link between the two nodes, and are held at the
+            // canonical while the contact is away. Sent once a binding key of
+            // the contact is held (their federation occurrence, fetched above,
+            // or the addressed one they sent), and once more at the end.
+            let seal = |rooms: crate::rooms::RoomsHost, pen: Option<crate::rooms::Writer>, person: Option<String>| async move {
+                let (Some(pen), Some(person)) = (pen, person) else { return false };
+                match rooms.send_contact_rows_sealed(&pen, &person).await {
+                    Ok(0) => false,
+                    Ok(n) => {
+                        tracing::info!(contact = %person, device_keys = n, "contacts: this person's rows for the contact went sealed through the mailbox");
+                        true
+                    }
+                    Err(e) => {
+                        tracing::warn!(contact = %person, error = %e, "contacts: the sealed contact rows were not sent");
+                        false
+                    }
+                }
+            };
+            let mut sealed = seal(rooms.clone(), seal_pen.clone(), contact_person.clone()).await;
             for node in &named {
                 match rooms.dial_contact(node, std::time::Duration::from_secs(30)).await {
                     Some(Ok(())) => tracing::info!(node = %node, "contacts: linked to the contact's node by its code"),
@@ -1098,31 +1143,16 @@ async fn add_contact_for_owner(
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(wait_s)).await;
                 fetched = ask(rooms.clone(), contact_person.clone(), attempt).await;
+                if !sealed {
+                    sealed = seal(rooms.clone(), seal_pen.clone(), contact_person.clone()).await;
+                }
+            }
+            if !sealed {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let _ = seal(rooms.clone(), seal_pen.clone(), contact_person.clone()).await;
             }
 
         });
-    }
-    let first = &records[0];
-    // #921: address this person's owner binding and device occurrence to the
-    // contact (a person, never a bare node), so the contact's node can fetch
-    // them and invite with no by-hand introduction.
-    // HELD OFF until persist 62.0.5: on b2917703 an addressed owner binding
-    // held in one voice makes persist's `live_owner_of(this node)` answer no
-    // owner (persist 12-05), which would break the node's own rooms. The
-    // verb stays (`RoomsHost::address_to_contact`); the route does not call
-    // it until the re-pin.
-    let addressed: Result<bool, String> = match (&pen, first.identity.as_deref()) {
-        _ if ADDRESSED_ROWS_AWAIT_PERSIST => Err("contacts.addressed_rows_await_persist".to_owned()),
-        (Some(pen), Some(contact)) => st
-            .rooms
-            .address_to_contact(pen, contact, (!by_fed_id).then_some(key_id.as_str()))
-            .await
-            .map_err(|e| e.to_string()),
-        (None, Some(_)) => Err("the owner's signing key is not open on this node".to_owned()),
-        (_, None) => Ok(false),
-    };
-    if let Err(e) = &addressed {
-        tracing::warn!(owner = %owner.key_id, error = %e, "contacts: device rows not addressed to the contact");
     }
     crate::mesh_runtime::wake_store().await;
     crate::contact_trace::contact(
