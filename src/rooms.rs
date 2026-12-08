@@ -1058,7 +1058,7 @@ impl RoomsHost {
     /// serves, and each member's node of every room this node holds a voice
     /// in. Cheap for a peer already wanted or linked; one with no route held
     /// yet is asked again on the next pass. Answers `(named, wanted now)`.
-    pub async fn want_needed_peers(&self) -> (usize, usize) {
+    pub async fn want_needed_peers(&self, site: &'static str) -> (usize, usize) {
         let Some(mesh) = self.mesh() else { return (0, 0) };
         let dir = self.engine.federation_directory();
         let me = crate::node_key::wire_identity().map(str::to_owned).unwrap_or_default();
@@ -1089,12 +1089,23 @@ impl RoomsHost {
         }
         nodes.remove(&me);
         let (named, mut wanted) = (nodes.len(), 0);
+        let mut no_route: Vec<String> = Vec::new();
         for n in nodes {
             match mesh.want_peer(&n).await {
-                Ok(true) => wanted += 1,
-                Ok(false) => {}
-                Err(e) => tracing::debug!(node = %n, error = %e, "rooms: a needed peer was not named to edge"),
+                Ok(true) => {
+                    wanted += 1;
+                    // Said once per peer at info: when it was first wanted.
+                    if crate::mesh_runtime::first_want(&n) {
+                        tracing::info!(site, node = %n, "mesh: a peer this node needs is named to edge (it is dialled, through a relay if need be)");
+                    }
+                }
+                Ok(false) => no_route.push(n),
+                Err(e) => tracing::debug!(site, node = %n, error = %e, "mesh: a needed peer was not named to edge"),
             }
+        }
+        crate::mesh_runtime::count_want(wanted, no_route.len());
+        if named > 0 {
+            tracing::debug!(site, named, wanted, no_route = ?no_route, "mesh: the peers this node needs (no_route: no usable route held yet, asked again on the next pass)");
         }
         (named, wanted)
     }
@@ -3437,7 +3448,7 @@ impl RoomsHost {
         if read > 0 {
             // Rows that just arrived may carry a member's or a contact's
             // route: the nodes this one needs are named to edge now.
-            let _ = self.want_needed_peers().await;
+            let _ = self.want_needed_peers("mail_read").await;
             self.note_mutual_contacts(person.iss()).await;
         }
         // Rev 14: the admitted-row hook rides the mail pass (persist's

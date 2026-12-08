@@ -416,6 +416,33 @@ fn explain(e: &MeshError) -> &'static str {
     }
 }
 
+/// The peers already said to be wanted (one info line each), and the pass's
+/// totals for the metrics export (CIRISServer#952).
+static WANTED_SAID: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> = std::sync::Mutex::new(None);
+static WANT_OK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WANT_NO_ROUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// True the first time `node` is reported wanted in this process.
+pub fn first_want(node: &str) -> bool {
+    let mut g = WANTED_SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.get_or_insert_with(Default::default).insert(node.to_owned())
+}
+
+/// Book one needed-peer pass: peers edge took, and peers with no route yet.
+pub fn count_want(wanted: usize, no_route: usize) {
+    WANT_OK.fetch_add(wanted as u64, std::sync::atomic::Ordering::Relaxed);
+    WANT_NO_ROUTE.fetch_add(no_route as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// (peers named to edge, peers with no route yet), summed over every pass.
+#[must_use]
+pub fn want_totals() -> (u64, u64) {
+    (
+        WANT_OK.load(std::sync::atomic::Ordering::Relaxed),
+        WANT_NO_ROUTE.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// What the node hands edge for direct links (NAT traversal).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectSettings {

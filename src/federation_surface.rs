@@ -212,5 +212,18 @@ pub fn metrics(mesh: Option<&MeshRuntime>) -> Value {
         ),
     );
     data.insert("metrics_totals".into(), json!(totals));
+    // The host's own facts beside edge's counters: the needed-peer pass
+    // (CIRISServer#952) and the links on a punched path now (#953).
+    let (want_named, want_no_route) = crate::mesh_runtime::want_totals();
+    let (direct_links, media_links) = mesh.map(MeshRuntime::link_gauges).unwrap_or((0, 0));
+    data.insert(
+        "host".into(),
+        json!({
+            "want_peer_named": want_named,
+            "want_peer_no_route": want_no_route,
+            "direct_links": direct_links,
+            "media_links": media_links,
+        }),
+    );
     json!({ "data": Value::Object(data) })
 }

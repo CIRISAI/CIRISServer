@@ -1799,13 +1799,20 @@ pub async fn announce_bundle(engine: &Engine, owner: &str, node_key_id: &str) ->
         .unwrap_or_default();
     let owner_keys = owner_signing_keys(engine, owner).await;
     let binding = widest_owner_binding(&inbound, &owner_keys);
+    // 0.6: the owner binding is an edition-2 row, which the read above does
+    // not list. Its placement is read where the rest of 0.6 reads it; without
+    // this an announced node warned "announce INCOMPLETE" at every announce.
+    let announced_e2 = owner_binding_is_announced(engine, node_key_id, owner).await.unwrap_or(false);
     rows.push(AnnouncedRow {
         role: "owner_binding",
         key_id: node_key_id.to_string(),
         attestation_id: binding.as_ref().map(|a| a.attestation_id.clone()),
-        cohort_scope: binding.as_ref().map(|a| a.cohort_scope.clone()),
+        cohort_scope: binding
+            .as_ref()
+            .map(|a| a.cohort_scope.clone())
+            .or_else(|| announced_e2.then(|| cohort_scope::FEDERATION.to_owned())),
         identity_type: None,
-        federation_visible: binding.as_ref().is_some_and(is_federation_placed),
+        federation_visible: announced_e2 || binding.as_ref().is_some_and(is_federation_placed),
         needed_for: "a peer walks node → owner (and fedID → nodes); without it this node is \
                      in no community audience",
     });

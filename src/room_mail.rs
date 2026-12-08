@@ -169,10 +169,7 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                 // The nodes this one needs links to, named to edge first (a
                 // contact, a room member or an own device behind a relay is
                 // dialled only if wanted).
-                let (named, wanted) = h.want_needed_peers().await;
-                if named > 0 {
-                    tracing::debug!(named, wanted, "mesh: the peers this node needs are named to edge");
-                }
+                let _ = h.want_needed_peers("tick").await;
                 let (tried, opened) = h.redial_contacts(CONTACT_REDIAL_WAIT).await;
                 if tried > 0 {
                     tracing::info!(tried, opened, "contacts: re-dialled by their codes (no link was held)");
