@@ -116,6 +116,7 @@ pub fn render(
             "scopeMetrics": [
                 { "scope": { "name": "ciris-edge" }, "metrics": edge.map(|e| edge_metrics(e, now, filter)).unwrap_or_default() },
                 { "scope": { "name": "ciris-server" }, "metrics": server_metrics(server, now, filter) },
+                { "scope": { "name": "ciris-persist" }, "metrics": persist_metrics(now, filter) },
             ],
         }]
     })
@@ -170,6 +171,43 @@ fn edge_metrics(e: &EdgeReadings, now: u128, filter: &[(String, String)]) -> Vec
     .collect()
 }
 
+
+/// Persist's read-side work counters (62.5.0 `ask::counters()`), cumulative
+/// per process, by name. The seat's cost is read here: `scans_built` is one
+/// whole-store scan, and it should rise at most once per stored statement;
+/// `scans_shared`, `lineage_shared` and `contexts_shared` are the reads a kept
+/// result answered.
+#[must_use]
+pub fn persist_ask_counters() -> [(&'static str, u64); 8] {
+    let c = ciris_persist::ask::counters();
+    [
+        ("scans_built", c.scans_built),
+        ("scans_shared", c.scans_shared),
+        ("lineage_reads", c.lineage_reads),
+        ("lineage_shared", c.lineage_shared),
+        ("contexts_built", c.contexts_built),
+        ("contexts_shared", c.contexts_shared),
+        ("standings_read", c.standings_read),
+        ("seat_gathers", c.seat_gathers),
+    ]
+}
+
+fn persist_metrics(now: u128, filter: &[(String, String)]) -> Vec<Value> {
+    sum_of(
+        "ciris.persist.ask",
+        "1",
+        "Persist's read-side work (ask::counters): whole-store scans built and shared, lineage reads, audience contexts, standings, seat gathers",
+        persist_ask_counters()
+            .iter()
+            .filter_map(|(k, v)| {
+                let a = pairs(&[("ciris.persist.counter", k)]);
+                keeps(&a, filter).then(|| point(&a, V::Int(*v), now))
+            })
+            .collect(),
+    )
+    .into_iter()
+    .collect()
+}
 
 /// `attr=k:v` pairs, percent-decoded. A pair without `:` is ignored.
 fn parse_filter(query: &str) -> Vec<(String, String)> {

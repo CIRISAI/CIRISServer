@@ -43,6 +43,13 @@ BUILTIN: Dict[str, Decl] = {
         {"id": "alice"},
         {"id": "bob"},
     ]},
+    # The seat's shape: the canonical first, loaded by the `churn` stage; the
+    # two people start only at the `arrive` stage, so they meet a full seat.
+    "seat-pair": {"nodes": [
+        {"id": "canonical", "canonical": True, "claim": True},
+        {"id": "alice", "late": True},
+        {"id": "bob", "late": True},
+    ]},
     # No canonical: the proven 0.6 two-node recipe (Bob dials Alice).
     "pair-direct": {"nodes": [
         {"id": "alice"},

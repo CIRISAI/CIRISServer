@@ -225,5 +225,16 @@ pub fn metrics(mesh: Option<&MeshRuntime>) -> Value {
             "media_links": media_links,
         }),
     );
+    // Persist's read-side work (62.5.0): what the seat-shaped harness case and
+    // the seat's operator read beside edge's counters.
+    data.insert(
+        "persist_ask".into(),
+        Value::Object(
+            crate::telemetry_otlp::persist_ask_counters()
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), json!(v)))
+                .collect(),
+        ),
+    );
     json!({ "data": Value::Object(data) })
 }

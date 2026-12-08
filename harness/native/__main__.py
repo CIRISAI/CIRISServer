@@ -55,6 +55,14 @@ def main() -> int:
     ap.add_argument("--ready-wait", type=float, default=240)
     ap.add_argument("--arrive-wait", type=float, default=180)
     ap.add_argument("--rust-log", default="info")
+    ap.add_argument("--churn", type=int, default=150, help="seat_churn: throwaway claimed nodes the seat meets first")
+    ap.add_argument("--churn-wave", type=int, default=6, help="seat_churn: throwaway nodes alive at once")
+    ap.add_argument("--seat-env", action="append", default=[], metavar="K=V",
+                    help="an environment setting for the canonical(s) (repeatable)")
+    ap.add_argument("--seat-idle-cpu", type=float, default=0.5,
+                    help="seat_churn: the seat's CPU budget (cores) a minute after the pair left")
+    ap.add_argument("--seat-ids-per-row", type=float, default=0.0,
+                    help="seat_churn: budget for ids advertised per row served while the pair is up (0: report only)")
     ap.add_argument("--fold-python", default="", help="fold: a Python with the 0.6 ciris_server wheel")
     ap.add_argument("--agent-dir", default=os.environ.get("HARNESS_AGENT_DIR", ""),
                     help="fold: a CIRISAgent checkout; its BrainAdapter is the fold's adapter")

@@ -19,6 +19,8 @@ import base64
 import hashlib
 import json
 import os
+import signal
+import subprocess
 import threading
 import time
 from datetime import datetime, timezone
@@ -140,9 +142,16 @@ def _directly_linked(ctx: Ctx, a: Node, b: Node) -> bool:
 def stage_boot(ctx: Ctx) -> None:
     """The topology, canonical(s) first; every other node bootstraps to them."""
     t = ctx.values["topology"]
+    late = ctx.values.pop("arriving", False)
     for spec in topo.boot_order(t):
+        if bool(spec.get("late")) != late:
+            continue
         n = ctx.mesh.add(spec["id"], canonical=spec["canonical"], dial=spec.get("dial"),
                          fold=spec.get("fold", False), start=False)
+        if spec["canonical"]:
+            for kv in getattr(ctx.args, "seat_env", None) or []:
+                k, _, v = kv.partition("=")
+                n.env[k] = v
         if not spec["canonical"]:
             # A harness node bootstraps by address (no baked seats), so it is
             # told which keys carry and hold its sealed mail: the canonicals.
@@ -171,7 +180,9 @@ def stage_boot(ctx: Ctx) -> None:
 def stage_claim(ctx: Ctx) -> None:
     """Each node the topology claims: first-run before, an owner session after."""
     for spec in topo.boot_order(ctx.values["topology"]):
-        n = ctx.mesh.nodes[spec["id"]]
+        n = ctx.mesh.nodes.get(spec["id"])
+        if n is None or n.token:
+            continue  # not arrived yet (a `late` node), or claimed by an earlier pass
         if not spec.get("claim", not spec["canonical"]):
             ctx.step(f"claim:{n.name}", note="left unclaimed by the topology",
                      first_run=n.setup_status().get("is_first_run"))
@@ -1584,7 +1595,195 @@ def stage_fed_claim_link(ctx: Ctx) -> None:
              own_route=[l[-160:] for l in lines[-3:]])
 
 
+# ── the seat's shape ─────────────────────────────────────────────────────────
+#
+# A seat's cost is set by what it HOLDS and by who ARRIVES, and a three-node
+# mesh with fifty rows shows neither. `churn` loads the canonical the way one
+# day of CI did (2026-12-08: about 1,250 claimed, announced nodes that then
+# vanished, each leaving key records and occurrence rows); `arrive` starts the
+# two people against that seat; `seat_cost` reads what serving them cost.
+
+SEAT_TOKENS = ("mesh_advertise_ids_first_sync", "mesh_advertise_ids_class0", "mesh_advertise_withheld",
+               "mesh_advertise_withheld_dropped", "mesh_advertise_rewind", "mesh_advertise_reask_rewalk",
+               "mesh_readvertise_pass", "mesh_row_served", "mesh_row_served_bytes", "mesh_load_page_lowered",
+               "mesh_repl_started", "mesh_link_closed_peer")
+
+
+def _cpu_ticks(pid: int) -> int:
+    with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+        rest = f.read().rsplit(")", 1)[1].split()
+    return int(rest[11]) + int(rest[12])
+
+
+def _seat_sample(n: Node) -> Record:
+    """The seat's CPU so far (seconds) and its mesh counters."""
+    st, body = n.api("GET", "/v1/federation/metrics", token=None, timeout=20)
+    data = (body or {}).get("data") or {} if st == 200 else {}
+    totals = data.get("metrics_totals") or {}
+    pid = n.proc.pid if n.proc else 0
+    return {"cpu_s": round(_cpu_ticks(pid) / os.sysconf("SC_CLK_TCK"), 2) if pid else None,
+            "at": time.monotonic(), "host": data.get("host"),
+            **{t.replace("mesh_", ""): int(totals.get(t, 0)) for t in SEAT_TOKENS},
+            # persist 62.5.0's read-side work; absent on an older pin.
+            **{f"persist_{k}": int(v) for k, v in (data.get("persist_ask") or {}).items()}}
+
+
+def _seat_store(n: Node) -> Record:
+    """What the seat's store holds, read from its file (counts only)."""
+    import sqlite3
+    db = n.home / "data" / "ciris_engine.db"
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+        try:
+            rows, size = con.execute("select count(*), coalesce(sum(length(statement)),0) from ceg_statements").fetchone()
+            keys = con.execute("select count(*) from federation_keys").fetchone()[0]
+            try:  # persist V307: the store's change counter
+                gen = max((v for v in con.execute("select * from ceg_generation").fetchone() or () if isinstance(v, int)),
+                          default=None)
+            except sqlite3.Error:
+                gen = None
+        finally:
+            con.close()
+        return {"statements": rows, "statement_bytes": size, "keys": keys, "generation": gen}
+    except Exception as e:  # noqa: BLE001
+        return {"unread": str(e)[:200]}
+
+
+def _delta(a: Record, b: Record) -> Record:
+    return {k: round(b[k] - a[k], 2) for k in b if isinstance(b.get(k), (int, float)) and isinstance(a.get(k), (int, float))}
+
+
+def stage_churn(ctx: Ctx) -> None:
+    """Throwaway nodes, `--churn-wave` at a time: each boots against the
+    canonical, is claimed by a fresh person, announces, and is then KILLED
+    (no clean stop, as a CI runner ends). Their rows stay on the seat."""
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
+    seat = ctx.mesh.canonicals[0]
+    total, wave = int(ctx.args.churn), max(1, int(ctx.args.churn_wave))
+    keys = [c.node_code().get("key_id") for c in ctx.mesh.canonicals]
+    before, store0 = _seat_sample(seat), _seat_store(seat)
+    ctx.step("churn:start", proves="the seat before any throwaway node", nodes=total, wave=wave, store=store0)
+    done = failed = 0
+    errors: List[str] = []
+
+    def one(i: int) -> Optional[str]:
+        name = f"churn{i:04d}"
+        n = None
+        try:
+            n = ctx.mesh.add(name, start=False)
+            n.env["CIRIS_MAIL_FORWARDERS"] = ",".join(k for k in keys if k)
+            n.start(health_timeout=ctx.args.ready_wait)
+            n.claim()
+            st, _ = n.api("POST", "/v1/federation/announce", {})
+            if st not in (200, 201):
+                return f"{name}: announce {st}"
+            # Its announce package must reach the seat before it vanishes.
+            who = n.node_code().get("key_id") or ""
+            wait_for(f"{name} known to the seat", lambda: seat.api(
+                "GET", f"/v1/federation/peers/{who}", timeout=10)[0] == 200, 60, every=2.0)
+            return None
+        except MeshError as e:
+            return f"{name}: {str(e)[:160]}"
+        finally:
+            if n is not None:
+                if n.proc and n.proc.poll() is None:
+                    try:
+                        os.killpg(n.proc.pid, signal.SIGKILL)
+                        n.proc.wait(timeout=10)
+                    except (ProcessLookupError, subprocess.TimeoutExpired):
+                        pass
+                n.proc = None
+                ctx.mesh.nodes.pop(name, None)
+                shutil.rmtree(n.home.parent, ignore_errors=True)
+
+    t0 = time.monotonic()
+    for start in range(0, total, wave):
+        with ThreadPoolExecutor(max_workers=wave) as pool:
+            for err in pool.map(one, range(start, min(total, start + wave))):
+                if err:
+                    failed += 1
+                    errors.append(err)
+                else:
+                    done += 1
+        if (start // wave) % 10 == 9 or start + wave >= total:
+            s = _seat_sample(seat)
+            ctx.step("churn:progress", done=done, failed=failed, secs=round(time.monotonic() - t0),
+                     seat_cpu_s=s["cpu_s"], first_sync=s["advertise_ids_first_sync"], store=_seat_store(seat))
+    after = _seat_sample(seat)
+    ctx.values["seat_after_churn"] = after
+    ctx.step("churn:done", proves="the seat holds the rows of nodes that are gone", done=done, failed=failed,
+             errors=errors[:5], seat=_delta(before, after), store=_seat_store(seat))
+    if done < total * 0.9:
+        ctx.step.fail("churn_NOT", "fewer than nine in ten throwaway nodes reached the seat: the seat is not "
+                      "loaded as intended, so its cost below is not the cost asked about", [seat], r"claim|announce|WARN")
+
+
+def stage_arrive(ctx: Ctx) -> None:
+    """The topology's `late` nodes start now: fresh nodes meeting a full seat."""
+    seat = ctx.mesh.canonicals[0]
+    # Let the churn's tail drain first, so what follows is the pair's cost.
+    time.sleep(30)
+    ctx.values["seat_at_arrive"] = _seat_sample(seat)
+    ctx.values["seat_store_at_arrive"] = _seat_store(seat)
+    ctx.values["arriving"] = True
+    stage_boot(ctx)
+
+
+def stage_seat_cost(ctx: Ctx) -> None:
+    """What serving two fresh people cost the seat, and whether it goes quiet
+    when they leave."""
+    seat = ctx.mesh.canonicals[0]
+    start, end = ctx.values["seat_at_arrive"], _seat_sample(seat)
+    d = _delta(start, end)
+    store0, store1 = ctx.values.get("seat_store_at_arrive") or {}, _seat_store(seat)
+    wall = max(1.0, end["at"] - start["at"])
+    served = max(1, int(d.get("row_served", 0)))
+    advertised = int(d.get("advertise_ids_first_sync", 0)) + int(d.get("advertise_ids_class0", 0))
+    per_row = round(advertised / served, 1)
+    ctx.step("seat_cost:pair_up", proves="the seat's cost while two fresh claimed nodes sync, add each other, "
+             "chat and pass a file", wall_s=round(wall), cpu_s=d.get("cpu_s"), cores=round((d.get("cpu_s") or 0) / wall, 2),
+             ids_advertised=advertised, rows_served=d.get("row_served"), ids_per_row_served=per_row,
+             rewalks=d.get("advertise_reask_rewalk"), rewinds=d.get("advertise_rewind"),
+             page_lowered=d.get("load_page_lowered"), sessions=d.get("repl_started"), store=store1,
+             persist={k[8:]: v for k, v in d.items() if k.startswith("persist_")})
+    # Persist 62.5.0: one whole-store scan per store change, shared by every
+    # reader. More than that is the seat's old cost (a scan per feed page).
+    if "persist_scans_built" in d and isinstance(store0.get("generation"), int) and isinstance(store1.get("generation"), int):
+        changes = store1["generation"] - store0["generation"]
+        scans = int(d["persist_scans_built"])
+        ctx.step("seat_cost:scans", proves="the seat builds at most one whole-store scan per store change",
+                 scans_built=scans, store_changes=changes, scans_shared=d.get("persist_scans_shared"))
+        if scans > changes + 2:
+            ctx.step.fail("seat_cost:scans_NOT", f"{scans} whole-store scans for {changes} store changes: a reader "
+                          "is rebuilding the scan instead of sharing it", [seat], r"CAPACITY|advertise")
+    budget = float(getattr(ctx.args, "seat_ids_per_row", 0) or 0)
+    if budget and per_row > budget:
+        ctx.step.fail("seat_cost:ids_per_row_NOT", f"the seat advertised {per_row} ids for each row it served "
+                      f"(budget {budget}): a fresh node is told about the whole feed to be given a few rows",
+                      [seat], r"CAPACITY|advertise")
+    if int(d.get("load_page_lowered", 0)) > 0:
+        ctx.step.fail("seat_cost:page_lowered_NOT", "edge lowered its replication page on the seat: the load "
+                      "verdict is feeding the walk (each page pays a fixed cost)", [seat], r"CAPACITY|LOAD PRESSURE")
+    # The pair leaves the way a CI runner does.
+    for n in ctx.mesh.people:
+        if n.proc and n.proc.poll() is None:
+            os.killpg(n.proc.pid, signal.SIGKILL)
+            n.proc.wait(timeout=10)
+    time.sleep(60)
+    a = _seat_sample(seat)
+    time.sleep(30)
+    b = _seat_sample(seat)
+    idle = round((b["cpu_s"] - a["cpu_s"]) / max(1.0, b["at"] - a["at"]), 2)
+    ctx.step("seat_cost:after", proves="a minute after the pair left, the seat is quiet", cores=idle,
+             budget=ctx.args.seat_idle_cpu, first_sync_still_climbing=b["advertise_ids_first_sync"] - a["advertise_ids_first_sync"])
+    if idle > float(ctx.args.seat_idle_cpu):
+        ctx.step.fail("seat_cost:idle_NOT", f"the seat still uses {idle} cores with nobody linked: work for peers "
+                      "that are gone", [seat], r"CAPACITY|advertise|stall")
+
+
 STAGES: Dict[str, Callable[[Ctx], None]] = {
+    "churn": stage_churn, "arrive": stage_arrive, "seat_cost": stage_seat_cost,
     "boot": stage_boot, "claim": stage_claim, "contact": stage_contact, "chat": stage_chat,
     "contact_request": stage_contact_request,
     "contact_request_away": stage_contact_request_away,
@@ -1603,6 +1802,10 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     # The contact request, the pair room and a room file, each person linked
     # only to the canonical (the cross-NAT pair's shape on one host).
     "contact_request_file": ("pair-via-canonical", ["boot", "claim", "contact_request", "codes_chat", "room_file"]),
+    # The canonical loaded with the rows of many vanished nodes, then two fresh
+    # people: contact, chat and a file through it, and what that cost the seat.
+    "seat_churn": ("seat-pair", ["boot", "claim", "churn", "arrive", "claim", "contact_request", "codes_chat",
+                                 "room_file", "seat_cost"]),
     "contact": ("pair", ["boot", "claim", "contact"]),
     "chat": ("pair", ["boot", "claim", "chat"]),
     "room_file": ("pair", ["boot", "claim", "chat", "room_file"]),
