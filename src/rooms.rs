@@ -3010,6 +3010,12 @@ impl RoomsHost {
                 }
             }
         }
+        // This node's route: the contact's node dials it from this.
+        for st in self.node_route_rows().await? {
+            if !out.contains(&st) {
+                out.push(st);
+            }
+        }
         Ok(out)
     }
 
@@ -3392,6 +3398,11 @@ impl RoomsHost {
     pub async fn mail_pass(&self, person: &Writer) -> Result<MailPass, Refusal> {
         let _one = self.mail_lock.lock().await;
         let read = self.read_mail_locked(person).await?;
+        if read > 0 {
+            // Rows that just arrived may carry a member's or a contact's
+            // route: the nodes this one needs are named to edge now.
+            let _ = self.want_needed_peers().await;
+        }
         // Rev 14: the admitted-row hook rides the mail pass (persist's
         // statements-since cursor) until edge names an admission event.
         if let Err(r) = self.admitted_pass().await {
@@ -4571,13 +4582,40 @@ impl RoomsHost {
         }
     }
 
+    /// **This node's key record and its route** (its `identity:occurrence`
+    /// rows): what another node needs to dial this one. CC 5.4.6: an owned
+    /// node's route is handed by its owner, inside the sealed request, the
+    /// acceptance and a room's sealed rows, and served by no forwarder. With
+    /// it the other side can name this node to edge (`want_peer`) and reach
+    /// it through a relay; without it two NAT'd members of a private room
+    /// hold no link, and the room's rows cross nowhere else.
+    async fn node_route_rows(&self) -> Result<Vec<Vec<u8>>, Refusal> {
+        let Some(node) = crate::node_key::wire_identity().map(str::to_owned) else {
+            return Ok(Vec::new());
+        };
+        let dir = self.engine.federation_directory();
+        let mut out = Vec::new();
+        if let Some(st) = dir.edition2_statements_about("key:record", &node).await.map_err(store)?.into_iter().next() {
+            out.push(st);
+        }
+        let fam = ciris_verify_core::namespace_match::family_id(
+            ciris_persist::federation::edition2::occurrence::OCCURRENCE_FAMILY,
+        );
+        for id in rows::rows_about_in_family(dir.as_ref(), &fam, &node).await.map_err(store)? {
+            out.extend(dir.edition2_voices(&id).await.map_err(store)?);
+        }
+        Ok(out)
+    }
+
     /// The rows the other side needs to read this voice's bindings: the
-    /// in-room owner binding, the room key's record, the person's record and
-    /// the person's device rows on this node.
+    /// in-room owner binding, the room key's record, the person's record,
+    /// the person's device rows on this node, and this node's key record and
+    /// route (so the member's node can dial this one).
     async fn binding_rows(&self, person: &Writer, voice: &Voice) -> Result<Vec<Vec<u8>>, Refusal> {
         let mut out = self.ensure_in_room_binding(voice).await?;
         out.push(hex::decode(&voice.record_statement).map_err(store)?);
         out.extend(self.device_rows(person).await?);
+        out.extend(self.node_route_rows().await?);
         Ok(out)
     }
 
