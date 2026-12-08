@@ -370,6 +370,9 @@ pub mod peer;
 /// sibling service's upstream base URL, so an out-of-process brain folds onto the
 /// node's one read-API. Used by the Python adapter bridge (`py_adapter`).
 pub mod proxy;
+/// Registry fold evaluation (#537).
+pub mod registry;
+pub mod registry_slice;
 /// 0.6 rev 21: a folded brain's proxy prefixes against the node's own routes (CIRISServer#917).
 pub mod brain_fold;
 /// 0.6 rev 21: memory READS on the node over persist 62's graph reads (CIRISServer#916).
