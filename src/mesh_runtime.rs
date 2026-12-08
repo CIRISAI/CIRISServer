@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use ciris_edge::mesh::admit::AdmitConfig;
-use ciris_edge::mesh::dialer::DialerConfig;
+use ciris_edge::mesh::dialer::{DialAnnounced, DialerConfig};
 use ciris_edge::mesh::driver::{Clock, DriverConfig, SystemClock};
 use ciris_edge::mesh::keys::{NodeLinkKeys, OwnRoute, StaticKeySource};
 use ciris_edge::mesh::link::LinkLayer;
@@ -462,6 +462,35 @@ pub fn replicate_settings(max_withheld: Option<&str>, reask_max_ms: Option<&str>
     )
 }
 
+/// Two more seat settings, both edge's own config (`None` keeps its default):
+///
+/// - `CIRIS_MESH_REASK_MIN_INTERVAL_MS`: the shortest gap between two re-ask
+///   passes of one session (edge's default is one second). Measured on the
+///   canonical 2026-12-08: 21 store changes cost 23,771 audience questions
+///   in a minute over four links, because a young session re-asks its whole
+///   withheld set on every store change. The cost of raising it: a row that
+///   newly opens for a peer reaches it through this node up to that much
+///   later. Under one second, over ten minutes, and unparsable are ignored.
+/// - `CIRIS_MESH_DIAL_ANNOUNCED` (`all` | `direct` | `never`): which merely
+///   announced destinations the node dials. A seat hears every node that
+///   connects to it announce one hop away and dialled each of them, then
+///   redialled each after it left; nodes dial their seat, so a seat sets
+///   `never` (preferred and wanted destinations are always dialled).
+#[must_use]
+pub fn seat_dial_settings(reask_min_ms: Option<&str>, dial_announced: Option<&str>) -> (Option<u64>, Option<DialAnnounced>) {
+    (
+        reask_min_ms
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|ms| (1_000..=600_000).contains(ms)),
+        dial_announced.and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(DialAnnounced::All),
+            "direct" | "direct_only" => Some(DialAnnounced::DirectOnly),
+            "never" => Some(DialAnnounced::Never),
+            _ => None,
+        }),
+    )
+}
+
 /// What the node hands edge for direct links (NAT traversal).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectSettings {
@@ -724,6 +753,10 @@ impl MeshRuntime {
             .ok_or_else(|| anyhow!("own key:record is not held"))?;
         mesh_start_step("own_key_record", step_t0);
         let clock = Arc::new(SystemClock::with_wall_base(wall_now_ms()));
+        let seat_dial = seat_dial_settings(
+            std::env::var("CIRIS_MESH_REASK_MIN_INTERVAL_MS").ok().as_deref(),
+            std::env::var("CIRIS_MESH_DIAL_ANNOUNCED").ok().as_deref(),
+        );
         let cfg = MeshConfig {
             store: Arc::clone(&store) as Arc<dyn StorePort>,
             layer: Arc::clone(&layer) as Arc<dyn LinkLayer>,
@@ -735,7 +768,13 @@ impl MeshRuntime {
                 own_route: OwnRoute::Publish,
             },
             prefer: Vec::new(),
-            dialer: DialerConfig::default(),
+            dialer: {
+                let mut dialer = DialerConfig::default();
+                if let Some(d) = seat_dial.1 {
+                    dialer.dial_announced = d;
+                }
+                dialer
+            },
             driver: {
                 let (max_withheld, reask_max_ms) = replicate_settings(
                     std::env::var("CIRIS_MESH_MAX_WITHHELD").ok().as_deref(),
@@ -748,10 +787,17 @@ impl MeshRuntime {
                 if let Some(ms) = reask_max_ms {
                     driver.replicate.reask_max_interval_ms = ms;
                 }
+                // The floor never passes the ceiling.
+                if let Some(ms) = seat_dial.0 {
+                    driver.replicate.reask_min_interval_ms = ms.min(driver.replicate.reask_max_interval_ms);
+                }
                 tracing::info!(
                     max_withheld = driver.replicate.max_withheld,
                     reask_max_interval_ms = driver.replicate.reask_max_interval_ms,
                     from_settings = max_withheld.is_some() || reask_max_ms.is_some(),
+                    reask_min_interval_ms = driver.replicate.reask_min_interval_ms,
+                    dial_announced = ?seat_dial.1.unwrap_or_default(),
+                    dial_from_settings = seat_dial.0.is_some() || seat_dial.1.is_some(),
                     "mesh: replication limits (a serve seat sets CIRIS_MESH_MAX_WITHHELD and \
                      CIRIS_MESH_REASK_MAX_INTERVAL_MS; a person's node keeps edge's defaults)"
                 );
@@ -1369,6 +1415,17 @@ mod direct_settings_tests {
         assert_eq!(replicate_settings(Some("4096"), Some(" 300000 ")), (Some(4096), Some(300_000)));
         assert_eq!(replicate_settings(Some("0"), Some("10")), (None, None));
         assert_eq!(replicate_settings(Some("many"), Some("")), (None, None));
+    }
+
+    #[test]
+    fn a_seat_sets_its_reask_floor_and_stops_dialling_what_it_only_heard_announce() {
+        use super::seat_dial_settings;
+        use ciris_edge::mesh::dialer::DialAnnounced;
+        assert_eq!(seat_dial_settings(None, None), (None, None));
+        assert_eq!(seat_dial_settings(Some("10000"), Some(" Never ")), (Some(10_000), Some(DialAnnounced::Never)));
+        assert_eq!(seat_dial_settings(Some("999"), Some("sometimes")), (None, None));
+        assert_eq!(seat_dial_settings(Some("600001"), Some("direct")), (None, Some(DialAnnounced::DirectOnly)));
+        assert_eq!(seat_dial_settings(Some(""), Some("all")), (None, Some(DialAnnounced::All)));
     }
 
     fn a(s: &str) -> std::net::SocketAddr {

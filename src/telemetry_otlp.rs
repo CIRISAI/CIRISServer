@@ -178,7 +178,7 @@ fn edge_metrics(e: &EdgeReadings, now: u128, filter: &[(String, String)]) -> Vec
 /// `scans_shared`, `lineage_shared` and `contexts_shared` are the reads a kept
 /// result answered.
 #[must_use]
-pub fn persist_ask_counters() -> [(&'static str, u64); 9] {
+pub fn persist_ask_counters() -> [(&'static str, u64); 16] {
     let c = ciris_persist::ask::counters();
     [
         // The store generations the scan memo met: the denominator for
@@ -192,6 +192,18 @@ pub fn persist_ask_counters() -> [(&'static str, u64); 9] {
         ("contexts_shared", c.contexts_shared),
         ("standings_read", c.standings_read),
         ("seat_gathers", c.seat_gathers),
+        // persist 62.5.1: a kept scan ADVANCED over the change log instead of
+        // rebuilt (and the rows re-folded doing it), a scan built outside the
+        // shared one, and rows loaded against rows served from the row cache.
+        ("scans_advanced", c.scans_advanced),
+        ("scan_rows_refolded", c.scan_rows_refolded),
+        ("scans_unshared", c.scans_unshared),
+        ("rows_read", c.rows_read),
+        ("rows_shared", c.rows_shared),
+        // Why a whole scan was read although one was kept: the change log
+        // could not vouch for it, or too many rows had changed.
+        ("scans_reread_unvouched", c.scans_reread_unvouched),
+        ("scans_reread_many", c.scans_reread_many),
     ]
 }
 
