@@ -736,6 +736,15 @@ impl Voices {
         }
     }
 
+    /// A one-way local mark.
+    async fn flag(&self, name: &str) -> Result<bool> {
+        Ok(self.kv.get(format!("flag/{name}").as_bytes()).await.map_err(|e| anyhow!("{e}"))?.is_some())
+    }
+
+    async fn set_flag(&self, name: &str) -> Result<()> {
+        self.kv.put(format!("flag/{name}").as_bytes(), b"1").await.map_err(|e| anyhow!("{e}"))
+    }
+
     async fn mark_addressed_to(&self, person: &str, contact: &str) -> Result<()> {
         self.kv
             .put(format!("addressed/{person}/{contact}").as_bytes(), b"1")
@@ -2622,7 +2631,7 @@ impl RoomsHost {
         if held {
             return Ok(dw.pen.iss.clone());
         }
-        let row = self.put_device_occurrence(person, &dw, &bpub, None).await?;
+        let row = self.put_device_occurrence(person, &dw, &bpub, None, false).await?;
         let live = seats::devices_of(dir.as_ref(), &person.iss().to_owned(), false).await;
         if !live.as_ref().is_ok_and(|d| d.iter().any(|d| d.key == dw.pen.iss)) {
             let lacks = ciris_persist::ask::admit::lacks(dir.as_ref(), &row).await;
@@ -2713,7 +2722,7 @@ impl RoomsHost {
             .await
             .map_err(store)?;
         let bpub = voices.binding(person.iss()).await.map_err(store)?.public_key().as_bytes().to_vec();
-        let row = self.put_device_occurrence(person, &dw, &bpub, Some(contact)).await?;
+        let row = self.put_device_occurrence(person, &dw, &bpub, Some(contact), false).await?;
         voices.mark_addressed_to(person.iss(), contact).await.map_err(store)?;
         self.note(format!("device occurrence {} of {} addressed to contact {contact}", row_hex(&row), person.iss()));
         self.wake().await;
@@ -2731,6 +2740,7 @@ impl RoomsHost {
         dw: &Writer,
         bpub: &[u8],
         for_key_id: Option<&str>,
+        at_federation: bool,
     ) -> Result<RowId, Refusal> {
         use ciris_persist::ask::produce::{Occurrence, OccurrenceKind};
         let dir = self.engine.federation_directory();
@@ -2774,7 +2784,9 @@ impl RoomsHost {
         // the person's newest occurrence row is placed at `self` (never
         // served to the contact), while the key record travels with the
         // person's rows (persist 62.0.5, #921).
-        let heads = if for_key_id.is_some() {
+        let heads = if for_key_id.is_some() || at_federation {
+            // (At `federation` too: a stranger holds the person's key record,
+            // never their self-placed roster head.)
             None
         } else {
             ciris_persist::federation::edition2::occurrence::current_roster_heads(dir.as_ref(), person.iss())
@@ -2814,7 +2826,11 @@ impl RoomsHost {
                 room_binding_xwing_pubkey: Some(bpub),
                 // At the person's self; addressed, it also reaches the one
                 // contact it names (CC 6.1.9).
-                at: ciris_persist::ask::produce::BindingScope::SelfScope,
+                at: if at_federation {
+                    ciris_persist::ask::produce::BindingScope::Federation
+                } else {
+                    ciris_persist::ask::produce::BindingScope::SelfScope
+                },
                 for_key_id,
             },
         )
@@ -2823,6 +2839,41 @@ impl RoomsHost {
         let dv = pr::further_voice(&pst, &dw.pen).map_err(|e| write_failed("identity:occurrence device voice", e))?;
         self.sign_put(&dw, &dv, "identity:occurrence (device's voice)").await?;
         Ok(row)
+    }
+
+    /// CC 5.4.6 ("an occurrence follows its bindings"): where a node's owner
+    /// binding is placed at `federation` (the node is announced), the owner's
+    /// nodes sign one occurrence row of each device there too. It carries the
+    /// device's room-binding key, which is what lets a stranger seal a contact
+    /// request or an invitation to the person; the canonical serves it with
+    /// the person's rows. Written once per person on this node; nothing is
+    /// written for an unannounced node (its occurrence rides sealed inside the
+    /// request instead). Answers whether a row was written now.
+    pub async fn ensure_federation_device_occurrence(&self, person: &Writer) -> Result<bool, Refusal> {
+        let voices = self.voices().await?;
+        if voices.flag(&format!("occ_fed/{}", person.iss())).await.map_err(store)? {
+            return Ok(false);
+        }
+        let Some(node) = crate::node_key::wire_identity() else { return Ok(false) };
+        match crate::auth::ownership::owner_binding_is_announced(&self.engine, node, person.iss()).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(e) => {
+                tracing::debug!(error = %e, "rooms: announced state unread; the federation device occurrence waits");
+                return Ok(false);
+            }
+        }
+        let dw = Writer::of(voices.device(person.iss()).await.map_err(store)?)
+            .await
+            .map_err(store)?;
+        let bpub = voices.binding(person.iss()).await.map_err(store)?.public_key().as_bytes().to_vec();
+        let row = self.put_device_occurrence(person, &dw, &bpub, None, true).await?;
+        voices.set_flag(&format!("occ_fed/{}", person.iss())).await.map_err(store)?;
+        tracing::info!(person = %person.iss(), row = %row_hex(&row),
+            "rooms: the person's device occurrence is placed at federation (this node is announced): strangers can seal to them");
+        self.answer_for(person.iss()).await?;
+        self.wake().await;
+        Ok(true)
     }
 
     /// This node's device binding key of the person (the X-Wing key their
@@ -3210,6 +3261,9 @@ impl RoomsHost {
         // once; a failure is logged and the mail is still read.
         if let Err(r) = self.ensure_device_occurrence(person).await {
             tracing::warn!(refusal = %r, "rooms: the person's device occurrence was not published");
+        }
+        if let Err(r) = self.ensure_federation_device_occurrence(person).await {
+            tracing::warn!(refusal = %r, "rooms: the person's device occurrence was not placed at federation");
         }
         self.answer_for(person.iss()).await?;
         let mail = self.inbox.take();
