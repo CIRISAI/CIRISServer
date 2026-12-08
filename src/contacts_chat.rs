@@ -1106,6 +1106,9 @@ async fn add_contact_for_owner(
                 }
             };
             let mut fetched = ask(rooms.clone(), contact_person.clone(), 1).await;
+            // The contact's node is needed from now: name it (and the rest)
+            // to edge, so it is dialled through the relay.
+            let _ = rooms.want_needed_peers().await;
             // The sealed request (or, when adding back, the acceptance): this
             // person's rows for the contact through the mailbox, so they
             // arrive with no link between the two nodes, and are held at the
@@ -1143,6 +1146,7 @@ async fn add_contact_for_owner(
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(wait_s)).await;
                 fetched = ask(rooms.clone(), contact_person.clone(), attempt).await;
+                let _ = rooms.want_needed_peers().await;
                 if !sealed {
                     sealed = seal(rooms.clone(), seal_pen.clone(), contact_person.clone()).await;
                 }
@@ -1481,6 +1485,9 @@ async fn remove_contact(
                 )
             }
         }
+    }
+    for n in &removed {
+        st.rooms.unwant_peer(n).await;
     }
     if let Err(e) = st.rooms.set_contacts_removed(&owner.key_id, &names, true).await {
         tracing::warn!(error = %e, "contacts: the removal is not kept; the contact may be adopted back from another device");

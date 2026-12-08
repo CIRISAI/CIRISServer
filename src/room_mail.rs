@@ -166,6 +166,13 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
             redialled = Some(tokio::time::Instant::now());
             let (h, flag) = (host.clone(), std::sync::Arc::clone(&redialling));
             tokio::spawn(async move {
+                // The nodes this one needs links to, named to edge first (a
+                // contact, a room member or an own device behind a relay is
+                // dialled only if wanted).
+                let (named, wanted) = h.want_needed_peers().await;
+                if named > 0 {
+                    tracing::debug!(named, wanted, "mesh: the peers this node needs are named to edge");
+                }
                 let (tried, opened) = h.redial_contacts(CONTACT_REDIAL_WAIT).await;
                 if tried > 0 {
                     tracing::info!(tried, opened, "contacts: re-dialled by their codes (no link was held)");
@@ -181,6 +188,13 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                 Ok(w) => {
                     if last_pen_refusal.take().is_some() || pen_opened_once.is_none() {
                         tracing::info!(person = %w.iss(), "room mail loop: the owner's pen opened");
+                        // An owned node holds mail for others (edge reads
+                        // `owned` at mesh start; a node claimed since says so now).
+                        if let Some(m) = host.mesh_runtime() {
+                            if m.set_owned(true) {
+                                tracing::info!("mesh: this node is owned: it holds sealed mail for recipients that are away");
+                            }
+                        }
                         host.note(format!("room mail loop: the owner's pen opened ({})", w.iss()));
                         pen_opened_once = Some(());
                     }
@@ -246,8 +260,10 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                 delay = MIN_POLL;
             }
             () = POKE.notified() => {
-                // The owner or the announce changed: re-open the pen now.
+                // The owner, the announce or the contacts changed: re-open
+                // the pen and name the needed peers now.
                 pen = None;
+                redialled = None;
                 delay = MIN_POLL;
             }
             () = tokio::time::sleep(delay) => {}

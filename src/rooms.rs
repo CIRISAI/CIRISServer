@@ -1052,6 +1052,53 @@ impl RoomsHost {
         Ok(newest.into_iter().map(|(who, (node, row, at))| (who, node, row, at)).collect())
     }
 
+    /// **Every node this one needs a link to is named to edge** (edge 47.1.3:
+    /// a node heard only through a relay is no longer dialled on its
+    /// announce): each contact's node, each other node of the people this node
+    /// serves, and each member's node of every room this node holds a voice
+    /// in. Cheap for a peer already wanted or linked; one with no route held
+    /// yet is asked again on the next pass. Answers `(named, wanted now)`.
+    pub async fn want_needed_peers(&self) -> (usize, usize) {
+        let Some(mesh) = self.mesh() else { return (0, 0) };
+        let dir = self.engine.federation_directory();
+        let me = crate::node_key::wire_identity().map(str::to_owned).unwrap_or_default();
+        let mut nodes: BTreeSet<String> = BTreeSet::new();
+        if let Ok(hints) = ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await {
+            nodes.extend(hints.into_iter().map(|h| h.node));
+        }
+        let mut people: BTreeSet<String> = BTreeSet::new();
+        if let Ok(voices) = self.voices().await {
+            for v in voices.all().await.unwrap_or_default() {
+                if !v.person.is_empty() {
+                    people.insert(v.person.clone());
+                }
+                if !v.group.is_empty() {
+                    for (_, node) in crate::room_binding::nodes_in_room(&self.engine, &v.group).await {
+                        nodes.insert(node);
+                    }
+                }
+            }
+        }
+        if let Ok(Some(owner)) = crate::auth::ownership::node_owner(&self.engine, &me).await {
+            people.insert(owner);
+        }
+        for p in people {
+            if let Ok(owned) = crate::auth::ownership::nodes_owned_by(dir.as_ref(), &p).await {
+                nodes.extend(owned);
+            }
+        }
+        nodes.remove(&me);
+        let (named, mut wanted) = (nodes.len(), 0);
+        for n in nodes {
+            match mesh.want_peer(&n).await {
+                Ok(true) => wanted += 1,
+                Ok(false) => {}
+                Err(e) => tracing::debug!(node = %n, error = %e, "rooms: a needed peer was not named to edge"),
+            }
+        }
+        (named, wanted)
+    }
+
     /// What this node holds toward a contact's node, for the log: the route
     /// in force, whether a link is attributed, whether its code is kept.
     pub async fn contact_link_state(&self, node: &str) -> String {
@@ -1426,6 +1473,13 @@ impl RoomsHost {
 
     fn mesh(&self) -> Option<Arc<crate::mesh_runtime::MeshRuntime>> {
         self.mesh.clone().or_else(crate::mesh_runtime::current)
+    }
+
+    /// This node no longer needs a link to `node` (a removed contact).
+    pub async fn unwant_peer(&self, node: &str) {
+        if let Some(m) = self.mesh() {
+            m.unwant_peer(node).await;
+        }
     }
 
     async fn voices(&self) -> Result<&Voices, Refusal> {

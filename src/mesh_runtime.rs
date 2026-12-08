@@ -1040,6 +1040,36 @@ impl MeshRuntime {
         }
     }
 
+    /// **This node needs a link to `node`** (edge 47.1.3 `MeshHandle::want_peer`):
+    /// it is dialled however far it is, through a transport node. Edge no
+    /// longer dials a node merely because a relay carried its announce, so
+    /// every peer the host needs is named here: a contact's node, the
+    /// person's other nodes, a room member's node. `Ok(false)`: no usable
+    /// route to it is held yet (ask again when its rows land).
+    ///
+    /// # Errors
+    /// The mesh is stopped, or edge refused.
+    pub async fn want_peer(&self, node: &str) -> Result<bool> {
+        let g = self.handle().await;
+        let h = g.as_ref().ok_or_else(|| anyhow!("the mesh is stopped"))?;
+        h.want_peer(&PeerRef::new(node)).await.map_err(|e| anyhow!("want_peer: {e}"))
+    }
+
+    /// The host no longer needs a link to `node` (a removed contact, a room
+    /// left): it is not redialled; a link that is up stays until it closes.
+    pub async fn unwant_peer(&self, node: &str) {
+        let g = self.handle().await;
+        if let Some(h) = g.as_ref() {
+            let _ = h.unwant_peer(&PeerRef::new(node));
+        }
+    }
+
+    /// Tell edge's mailbox this node is owned now (a claim after the mesh
+    /// started): it holds mail for recipients that are away from then on.
+    pub fn set_owned(&self, owned: bool) -> bool {
+        self.with_handle(|h| h.set_owned(owned).is_ok()).unwrap_or(false)
+    }
+
     /// The route in force for `peer`, read from the store now.
     pub async fn route_of(&self, peer: &str) -> Result<RouteAnswer> {
         self.store

@@ -1318,6 +1318,9 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
                     ),
                 }
             }
+            // The node has an owner now: the mail loop opens their pen and
+            // tells edge the node is owned (it holds mail from here on).
+            crate::room_mail::poke();
             tracing::info!(
                 identity = %identity_key_id,
                 wa_id = %wa_id,

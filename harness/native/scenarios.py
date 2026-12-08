@@ -649,15 +649,11 @@ def stage_contact_request_away(ctx: Ctx) -> None:
     a, b = ctx.pair()
     canon = ctx.mesh.canonicals[0]
     wait = ctx.args.arrive_wait
-    # A node holds mail for others only when it STARTED owned (edge fixes
-    # `owned` at mesh start), and the harness claims the canonical after its
-    # first boot: restart it, as a production seat was long since.
-    canon.stop()
-    secs = canon.start(health_timeout=ctx.args.ready_wait)
-    ctx.step("away:canonical_restarted", proves="the canonical runs owned, so it holds mail", secs=secs)
+    # The canonical was claimed AFTER its mesh started: the server tells edge
+    # it is owned at the claim (`set_owned`, edge 47.1.3), so it holds mail
+    # with no restart.
     for n in (a, b):
         n.node_code()
-        wait_for(f"{n.name} to be linked to the canonical again", lambda n=n: _linked_to(n, canon), wait)
         st, _ = n.api("POST", "/v1/federation/announce", {})
         ctx.step(f"away:announce:{n.name}", status=st)
     st, body = b.api("GET", "/v1/self/contact-code")
