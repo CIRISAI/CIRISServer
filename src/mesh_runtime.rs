@@ -443,6 +443,25 @@ pub fn want_totals() -> (u64, u64) {
     )
 }
 
+/// Two of edge's replication limits, as a deployment sets them for a SERVE
+/// SEAT (`CIRIS_MESH_MAX_WITHHELD`, `CIRIS_MESH_REASK_MAX_INTERVAL_MS`).
+/// `None` keeps edge's default, which is right on a person's node: there a
+/// prompt re-ask is what opens a room's history to a member who just joined.
+///
+/// Why a seat sets them (measured on the canonical, 2026-12-08): a seat
+/// withholds every other node's `self`-placed rows from a stranger. Once that
+/// count passes `max_withheld` (default 1,024) every re-ask pass re-walks the
+/// whole feed, and a re-ask is owed on every store change, which on a seat is
+/// every arriving node. Values that do not parse, zero, and a re-ask interval
+/// under one second are ignored.
+#[must_use]
+pub fn replicate_settings(max_withheld: Option<&str>, reask_max_ms: Option<&str>) -> (Option<usize>, Option<u64>) {
+    (
+        max_withheld.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0),
+        reask_max_ms.and_then(|v| v.trim().parse::<u64>().ok()).filter(|ms| *ms >= 1_000),
+    )
+}
+
 /// What the node hands edge for direct links (NAT traversal).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectSettings {
@@ -716,7 +735,27 @@ impl MeshRuntime {
             },
             prefer: Vec::new(),
             dialer: DialerConfig::default(),
-            driver: DriverConfig::default(),
+            driver: {
+                let (max_withheld, reask_max_ms) = replicate_settings(
+                    std::env::var("CIRIS_MESH_MAX_WITHHELD").ok().as_deref(),
+                    std::env::var("CIRIS_MESH_REASK_MAX_INTERVAL_MS").ok().as_deref(),
+                );
+                let mut driver = DriverConfig::default();
+                if let Some(n) = max_withheld {
+                    driver.replicate.max_withheld = n;
+                }
+                if let Some(ms) = reask_max_ms {
+                    driver.replicate.reask_max_interval_ms = ms;
+                }
+                tracing::info!(
+                    max_withheld = driver.replicate.max_withheld,
+                    reask_max_interval_ms = driver.replicate.reask_max_interval_ms,
+                    from_settings = max_withheld.is_some() || reask_max_ms.is_some(),
+                    "mesh: replication limits (a serve seat sets CIRIS_MESH_MAX_WITHHELD and \
+                     CIRIS_MESH_REASK_MAX_INTERVAL_MS; a person's node keeps edge's defaults)"
+                );
+                driver
+            },
             session: SessionConfig::default(),
             // 0.6 rev 19: a device join is HELD by edge until the owner matches
             // the two screens (up to the pairing code's ttl); the door must
@@ -1321,6 +1360,15 @@ pub fn router() -> axum::Router {
 #[cfg(test)]
 mod direct_settings_tests {
     use super::direct_settings;
+
+    #[test]
+    fn a_seat_sets_its_replication_limits_and_a_bad_value_keeps_the_default() {
+        use super::replicate_settings;
+        assert_eq!(replicate_settings(None, None), (None, None));
+        assert_eq!(replicate_settings(Some("4096"), Some(" 300000 ")), (Some(4096), Some(300_000)));
+        assert_eq!(replicate_settings(Some("0"), Some("10")), (None, None));
+        assert_eq!(replicate_settings(Some("many"), Some("")), (None, None));
+    }
 
     fn a(s: &str) -> std::net::SocketAddr {
         s.parse().unwrap()
