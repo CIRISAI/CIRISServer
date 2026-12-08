@@ -967,6 +967,32 @@ async fn add_contact(
 /// safely (see [`add_contact_for_owner`]). Flip at the 62.0.5 re-pin.
 const ADDRESSED_ROWS_AWAIT_PERSIST: bool = false;
 
+/// The rows the asked nodes offered, read from edge's answers as the lookup
+/// carries them (`… Fetched { pages: 1, offered: 9, already_held: 0, … }`,
+/// one per node). Offered is not held: the ids were handed to the session.
+pub(crate) fn rows_offered(answers: &str) -> u32 {
+    answers
+        .split("offered: ")
+        .skip(1)
+        .filter_map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok())
+        .fold(0u32, u32::saturating_add)
+}
+
+#[cfg(test)]
+mod rows_offered_tests {
+    use super::rows_offered;
+
+    #[test]
+    fn a_lookup_that_was_offered_rows_says_how_many() {
+        let field = "urn:ietf:params:oauth:ckt:sha-256:IiG: Fetched { pages: 1, offered: 9, already_held: 0, complete: true, resume: None }";
+        assert_eq!(rows_offered(field), 9);
+        let two = format!("{field}; urn:x: Fetched {{ pages: 0, offered: 0, already_held: 0, complete: true, resume: None }}; urn:y: Fetched {{ pages: 2, offered: 14, already_held: 3, complete: true, resume: None }}");
+        assert_eq!(rows_offered(&two), 23);
+        assert_eq!(rows_offered("urn:a: NotReachableWithoutCode; urn:b: NoSession"), 0);
+        assert_eq!(rows_offered(""), 0);
+    }
+}
+
 /// How long an add by ID alone waits for a linked node to serve the person's
 /// announce package before it answers "we can't find them yet".
 const BY_ID_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
@@ -1003,6 +1029,7 @@ async fn add_contact_for_owner(
         // their announce package is public, and the linked nodes (the
         // canonical group by default) serve it on request. Look them up
         // before saying they cannot be found.
+        let mut offered = 0u32;
         let nodes = if nodes.is_empty() {
             let t0 = std::time::Instant::now();
             let (found, answers) = st
@@ -1016,6 +1043,7 @@ async fn add_contact_for_owner(
                 answers = %answers,
                 "contacts: looked the person up by their ID (the linked nodes were asked for their announce package)"
             );
+            offered = rows_offered(&answers);
             found
         } else {
             nodes
@@ -1025,7 +1053,18 @@ async fn add_contact_for_owner(
                 StatusCode::NOT_FOUND,
                 "contacts.unknown_fed_id",
                 "We can't find them yet. Ask them for their contact code and paste that instead: a contact code works even before their details reach this device.",
-                "no linked node served an announce package for that identity, and no owner binding addressed to this owner is held from it",
+                // A linked node that answered with rows has only OFFERED
+                // them: they arrive on the replication session, behind
+                // whatever that session is already bringing (a new node's
+                // first sync with a canonical; CIRISEdge#1103). Say so: the
+                // same add works once they are in.
+                if offered > 0 {
+                    format!(
+                        "a linked node offered {offered} rows of that identity's announce package and they have not arrived on this node yet (it is still syncing); asking again shortly works"
+                    )
+                } else {
+                    "no linked node served an announce package for that identity, and no owner binding addressed to this owner is held from it".to_owned()
+                },
             );
         }
         nodes

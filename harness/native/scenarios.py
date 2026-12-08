@@ -1090,12 +1090,23 @@ def stage_direct_after_accept(ctx: Ctx) -> None:
         reqs = (inv or {}).get("contact_requests") if isinstance(inv, dict) else None
         return next((r for r in (reqs or []) if r.get("requester_key_id") == who), None)
 
-    try:
-        entry = wait_for(f"{b.name} to see {a.name}'s request", lambda: request_of(b, a.person), wait)
-    except MeshError:
-        ctx.step.fail("direct:request_NOT", "A's request never reached B", [a, b], r"contacts:|withheld|person")
-        raise
-    ctx.step("direct:request_seen", proves="the request crossed the canonical", secs=round(time.monotonic() - t_add, 1))
+    entry: Dict[str, Any] = {}
+    if announce:
+        try:
+            entry = wait_for(f"{b.name} to see {a.name}'s request", lambda: request_of(b, a.person), wait)
+        except MeshError:
+            ctx.step.fail("direct:request_NOT", "A's request never reached B", [a, b], r"contacts:|withheld|person")
+            raise
+        ctx.step("direct:request_seen", proves="the request crossed the canonical", secs=round(time.monotonic() - t_add, 1))
+    else:
+        # Two people who have not announced connect by handing over their
+        # codes (CC on CIRISPersist#1140): no request crosses before B has
+        # added A, because nothing of B's is A's to receive until then. B's
+        # acceptance below is B adding A by A's code.
+        st, body = a.api("GET", "/v1/self/contact-code")
+        entry = {"accept": {"method": "POST", "path": "/v1/contacts", "body": {"key_id": (body or {}).get("code")}}}
+        ctx.step("direct:code_handed", proves="A's code is handed to B (no request crosses for people who have "
+                 "not announced)", status=st)
     # The hold: long enough for A's proposal, B's 4 s standing wait, and A's
     # first retry (edge's base is 60 s).
     hold = float(ctx.values.get("direct_hold", 75))
@@ -1139,7 +1150,7 @@ def stage_direct_after_accept(ctx: Ctx) -> None:
         return None
 
     try:
-        da2, db2 = wait_for("the link to go direct after acceptance", gone_direct, min(wait, 90), every=1)
+        da2, db2 = wait_for("the link to go direct after acceptance", gone_direct, max(wait, 90), every=1)
         ctx.step("direct:after_accept", proves="after B accepts, the link goes direct on both nodes; the proposal "
                  "that goes through is B's (its store changed), not a late retry of A's",
                  secs=round(time.monotonic() - t_acc, 1), a=da2, b=db2,
@@ -1153,9 +1164,10 @@ def stage_direct_after_accept(ctx: Ctx) -> None:
             ctx.step("direct:after_accept", proves="after B accepts, a proposal is ACCEPTED (the punch itself did not "
                      "complete on this host: see the failure tokens)", punched=False, a=da2, b=db2)
         else:
+            # Recorded as a failure, and the scenario goes on: whether the
+            # pair can chat over the relay is a separate fact worth having.
             ctx.step.fail("direct:after_accept_NOT", "after B accepted, no direct link was accepted within the wait",
-                          [a, b], r"direct link|CONTACT", a=da2, b=db2)
-            raise
+                          [a, b], r"direct link|CONTACT", a=da2, b=db2, waited_s=round(time.monotonic() - t_acc, 1))
 
 
 def stage_call_again(ctx: Ctx) -> None:
@@ -2041,6 +2053,19 @@ def stage_seat_cost(ctx: Ctx) -> None:
                       "that are gone", [seat], r"CAPACITY|advertise|stall")
 
 
+def stage_direct_after_accept_unannounced(ctx: Ctx) -> None:
+    """The hold for two people who have NOT announced (their nodes are in
+    their codes): before acceptance neither store can say yes."""
+    ctx.values["direct_announce"] = False
+    stage_direct_after_accept(ctx)
+
+
+def stage_direct_after_accept_by_id(ctx: Ctx) -> None:
+    """The hold with the add made by the person's ID alone."""
+    ctx.values["add_by"] = "id"
+    stage_direct_after_accept(ctx)
+
+
 def stage_contact_request_by_id(ctx: Ctx) -> None:
     """The contact request with the add made by the person's ID alone."""
     ctx.values["add_by"] = "id"
@@ -2058,6 +2083,8 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "codes_restart": stage_codes_restart, "share": stage_share, "call_open_join": stage_call_open_join,
     "call_both": stage_call_both, "call_after_both": stage_call_after_both,
     "direct_after_accept": stage_direct_after_accept,
+    "direct_after_accept_unannounced": stage_direct_after_accept_unannounced,
+    "direct_after_accept_by_id": stage_direct_after_accept_by_id,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
     "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "fed_claim_link": stage_fed_claim_link,
 }
@@ -2091,6 +2118,10 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "share": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_open_join", "share"]),
     # Both press call at once: linked by code, and linked only through the canonical.
     "direct_after_accept": ("pair-hidden-via-canonical", ["boot", "claim", "direct_after_accept", "codes_chat"]),
+    "direct_after_accept_unannounced": ("pair-hidden-via-canonical",
+                                        ["boot", "claim", "direct_after_accept_unannounced", "codes_chat"]),
+    "direct_after_accept_by_id": ("pair-hidden-via-canonical",
+                                  ["boot", "claim", "direct_after_accept_by_id", "codes_chat", "room_file"]),
     "call_both": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_both", "call_after_both"]),
     "call_both_seat": ("pair-via-canonical", ["boot", "claim", "contact_request", "codes_chat", "call_both", "call_after_both"]),
     "call3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3", "call3"]),
