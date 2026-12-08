@@ -988,6 +988,22 @@ impl RoomsHost {
     /// **Dial the code `node` was added by**, when one is kept and no route
     /// to the node is in force. `None`: a route is in force, or no code is
     /// kept, or there is no mesh. `Some(Ok)`: a link was opened.
+    /// What this node holds toward a contact's node, for the log: the route
+    /// in force, whether a link is attributed, whether its code is kept.
+    pub async fn contact_link_state(&self, node: &str) -> String {
+        let Some(mesh) = self.mesh() else { return "no mesh".to_owned() };
+        let route = match mesh.route_of(node).await {
+            Ok(ciris_edge::store_port::RouteAnswer::Usable { .. }) => "usable".to_owned(),
+            Ok(other) => format!("{other:?}").chars().take(60).collect(),
+            Err(e) => format!("unread: {e}").chars().take(60).collect(),
+        };
+        let code = match self.voices().await {
+            Ok(v) => v.contact_code(node).await.ok().flatten().is_some(),
+            Err(_) => false,
+        };
+        format!("route={route} linked={} code_kept={code}", mesh.knows_peer(node))
+    }
+
     pub async fn dial_contact(&self, node: &str, wait: std::time::Duration) -> Option<Result<(), String>> {
         let mesh = self.mesh()?;
         if matches!(mesh.route_of(node).await, Ok(ciris_edge::store_port::RouteAnswer::Usable { .. })) && mesh.knows_peer(node) {
@@ -2853,9 +2869,19 @@ impl RoomsHost {
         self.voices().await.ok()?.superseded(group).await.ok().flatten()
     }
 
-    /// The contact's node for `person` (this node's dial hints), asked for
-    /// the rows it holds about them. `None` when no contact names a node for
-    /// the person, or no mesh runs here.
+    /// [`Self::fetch_invitee_rows`], for the contact add: the person's
+    /// announce package is asked of the linked nodes (the canonical) as soon
+    /// as the contact is recorded, so this node reads who owns the contact's
+    /// node, and so may serve it the rows addressed to the person, without a
+    /// direct link to it.
+    pub async fn fetch_person_rows(&self, person: &str) -> Option<String> {
+        self.fetch_invitee_rows(person).await
+    }
+
+    /// The nodes this one is linked to (the canonical first among them) and
+    /// the contact's node for `person` (this node's dial hints), each asked
+    /// for the rows it holds about them. `None` when nobody was asked, or no
+    /// mesh runs here.
     async fn fetch_invitee_rows(&self, person: &str) -> Option<String> {
         let mesh = self.mesh()?;
         let dir = self.engine.federation_directory();
@@ -2871,11 +2897,19 @@ impl RoomsHost {
         if nodes.is_empty() {
             nodes = crate::auth::ownership::nodes_owned_by(dir.as_ref(), person).await.unwrap_or_default();
         }
-        if nodes.is_empty() {
-            nodes = mesh.attributed_peers();
-        }
         nodes.sort();
         nodes.dedup();
+        // The person's announce package (their key record, their node's key
+        // record, owner binding and occurrence at `federation`) is held by
+        // the canonical and by any other announced node, available on
+        // request: ask every node this one is already linked to FIRST (no
+        // dial, an answer in one round trip), then the person's own nodes.
+        // Two NAT'd nodes may never link directly (CIRISServer#944).
+        let mut linked: Vec<String> = mesh.attributed_peers().into_iter().filter(|p| !nodes.contains(p)).collect();
+        linked.sort();
+        linked.dedup();
+        linked.extend(nodes);
+        let nodes = linked;
         let mut said = Vec::new();
         for node in nodes {
             // A contact's code may be the only link to its node (no mesh in

@@ -971,15 +971,47 @@ async fn add_contact_for_owner(
     }
     {
         let rooms = st.rooms.clone();
+        let contact_person = records[0].identity.clone();
         tokio::spawn(async move {
-            for node in named {
-                if let Some(out) = rooms.dial_contact(&node, std::time::Duration::from_secs(60)).await {
-                    match out {
-                        Ok(()) => tracing::info!(node = %node, "contacts: linked to the contact's node by its code"),
-                        Err(e) => tracing::warn!(node = %node, error = %e, "contacts: the contact's node was not reached by its code (it is dialled again when needed)"),
+            // The contact's announce package, from the nodes already linked
+            // (the canonical holds it, on request): before, and whether or
+            // not, a direct link to the contact's node opens (#944).
+            // Asked again while nobody has answered with rows: a contact
+            // added seconds after the other side announced is asked before
+            // the canonical holds their package.
+            let ask = |rooms: crate::rooms::RoomsHost, person: Option<String>, attempt: u32| async move {
+                let Some(person) = person else { return true };
+                match rooms.fetch_person_rows(&person).await {
+                    Some(said) => {
+                        let fetched = said.contains("Fetched");
+                        tracing::info!(contact = %person, attempt, fetched, answers = %said, "contacts: asked the linked nodes for the contact's rows");
+                        fetched
+                    }
+                    None => {
+                        tracing::info!(contact = %person, attempt, "contacts: nobody to ask for the contact's rows yet");
+                        false
+                    }
+                }
+            };
+            let mut fetched = ask(rooms.clone(), contact_person.clone(), 1).await;
+            for node in &named {
+                match rooms.dial_contact(node, std::time::Duration::from_secs(30)).await {
+                    Some(Ok(())) => tracing::info!(node = %node, "contacts: linked to the contact's node by its code"),
+                    Some(Err(e)) => tracing::warn!(node = %node, error = %e, "contacts: the contact's node was not reached by its code (it is dialled again when needed)"),
+                    None => {
+                        let state = rooms.contact_link_state(node).await;
+                        tracing::info!(node = %node, state = %state, "contacts: no dial by code (a route is in force, or no code is kept)");
                     }
                 }
             }
+            for (attempt, wait_s) in [(2u32, 5u64), (3, 10), (4, 20), (5, 30), (6, 60)] {
+                if fetched {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(wait_s)).await;
+                fetched = ask(rooms.clone(), contact_person.clone(), attempt).await;
+            }
+
         });
     }
     let first = &records[0];
