@@ -178,9 +178,12 @@ fn edge_metrics(e: &EdgeReadings, now: u128, filter: &[(String, String)]) -> Vec
 /// `scans_shared`, `lineage_shared` and `contexts_shared` are the reads a kept
 /// result answered.
 #[must_use]
-pub fn persist_ask_counters() -> [(&'static str, u64); 8] {
+pub fn persist_ask_counters() -> [(&'static str, u64); 9] {
     let c = ciris_persist::ask::counters();
     [
+        // The store generations the scan memo met: the denominator for
+        // "scans built per store change" (scans_built <= generations_seen).
+        ("generations_seen", c.generations_seen),
         ("scans_built", c.scans_built),
         ("scans_shared", c.scans_shared),
         ("lineage_reads", c.lineage_reads),

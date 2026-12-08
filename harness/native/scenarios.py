@@ -1635,16 +1635,11 @@ def _seat_store(n: Node) -> Record:
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
         try:
-            rows, size = con.execute("select count(*), coalesce(sum(length(statement)),0) from ceg_statements").fetchone()
+            rows, size = con.execute("select count(*), coalesce(sum(length(bytes)),0) from ceg_statements").fetchone()
             keys = con.execute("select count(*) from federation_keys").fetchone()[0]
-            try:  # persist V307: the store's change counter
-                gen = max((v for v in con.execute("select * from ceg_generation").fetchone() or () if isinstance(v, int)),
-                          default=None)
-            except sqlite3.Error:
-                gen = None
         finally:
             con.close()
-        return {"statements": rows, "statement_bytes": size, "keys": keys, "generation": gen}
+        return {"statements": rows, "statement_bytes": size, "keys": keys}
     except Exception as e:  # noqa: BLE001
         return {"unread": str(e)[:200]}
 
@@ -1667,12 +1662,9 @@ def stage_churn(ctx: Ctx) -> None:
     done = failed = 0
     errors: List[str] = []
 
-    def one(i: int) -> Optional[str]:
-        name = f"churn{i:04d}"
-        n = None
+    def one(n: Node) -> Optional[str]:
+        name = n.name
         try:
-            n = ctx.mesh.add(name, start=False)
-            n.env["CIRIS_MAIL_FORWARDERS"] = ",".join(k for k in keys if k)
             n.start(health_timeout=ctx.args.ready_wait)
             n.claim()
             st, _ = n.api("POST", "/v1/federation/announce", {})
@@ -1686,26 +1678,34 @@ def stage_churn(ctx: Ctx) -> None:
         except MeshError as e:
             return f"{name}: {str(e)[:160]}"
         finally:
-            if n is not None:
-                if n.proc and n.proc.poll() is None:
-                    try:
-                        os.killpg(n.proc.pid, signal.SIGKILL)
-                        n.proc.wait(timeout=10)
-                    except (ProcessLookupError, subprocess.TimeoutExpired):
-                        pass
-                n.proc = None
-                ctx.mesh.nodes.pop(name, None)
-                shutil.rmtree(n.home.parent, ignore_errors=True)
+            if n.proc and n.proc.poll() is None:
+                try:
+                    os.killpg(n.proc.pid, signal.SIGKILL)
+                    n.proc.wait(timeout=10)
+                except (ProcessLookupError, subprocess.TimeoutExpired):
+                    pass
+            n.proc = None
 
     t0 = time.monotonic()
     for start in range(0, total, wave):
+        # Ports are handed out here, one thread, before the wave starts.
+        batch = []
+        for i in range(start, min(total, start + wave)):
+            n = ctx.mesh.add(f"churn{i:04d}", start=False)
+            n.env["CIRIS_MAIL_FORWARDERS"] = ",".join(k for k in keys if k)
+            batch.append(n)
         with ThreadPoolExecutor(max_workers=wave) as pool:
-            for err in pool.map(one, range(start, min(total, start + wave))):
+            for err in pool.map(one, batch):
                 if err:
                     failed += 1
                     errors.append(err)
                 else:
                     done += 1
+        for n in batch:
+            ctx.mesh.nodes.pop(n.name, None)
+            shutil.rmtree(n.home.parent, ignore_errors=True)
+        # A killed node's ports come back before the next wave takes them.
+        time.sleep(1)
         if (start // wave) % 10 == 9 or start + wave >= total:
             s = _seat_sample(seat)
             ctx.step("churn:progress", done=done, failed=failed, secs=round(time.monotonic() - t0),
@@ -1749,12 +1749,12 @@ def stage_seat_cost(ctx: Ctx) -> None:
              persist={k[8:]: v for k, v in d.items() if k.startswith("persist_")})
     # Persist 62.5.0: one whole-store scan per store change, shared by every
     # reader. More than that is the seat's old cost (a scan per feed page).
-    if "persist_scans_built" in d and isinstance(store0.get("generation"), int) and isinstance(store1.get("generation"), int):
-        changes = store1["generation"] - store0["generation"]
+    if "persist_scans_built" in d and "persist_generations_seen" in d:
+        changes = int(d["persist_generations_seen"])
         scans = int(d["persist_scans_built"])
         ctx.step("seat_cost:scans", proves="the seat builds at most one whole-store scan per store change",
                  scans_built=scans, store_changes=changes, scans_shared=d.get("persist_scans_shared"))
-        if scans > changes + 2:
+        if scans > changes:
             ctx.step.fail("seat_cost:scans_NOT", f"{scans} whole-store scans for {changes} store changes: a reader "
                           "is rebuilding the scan instead of sharing it", [seat], r"CAPACITY|advertise")
     budget = float(getattr(ctx.args, "seat_ids_per_row", 0) or 0)

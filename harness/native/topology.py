@@ -139,7 +139,7 @@ def check(t: Decl) -> None:
     if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
         raise Unrealizable(f"node ids must be unique non-empty strings: {ids}")
     for n in nodes:
-        unknown = set(n) - {"id", "canonical", "claim", "dial", "fold"}
+        unknown = set(n) - {"id", "canonical", "claim", "dial", "fold", "late"}
         if unknown:
             raise Unrealizable(f"{n['id']}: unknown keys {sorted(unknown)}")
     order = [n["id"] for n in boot_order(t)]
