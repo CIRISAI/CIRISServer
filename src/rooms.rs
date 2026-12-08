@@ -3165,6 +3165,83 @@ impl RoomsHost {
         self.fetch_invitee_rows(person).await
     }
 
+    /// **A person looked up by their ID alone.** The nodes their announce
+    /// package names, once this node holds it.
+    ///
+    /// An announced person's package (their key record, each node's key
+    /// record, the owner bindings and device occurrences at `federation`) is
+    /// public and is served on request by any node that holds it: the
+    /// canonical group by default, and every other linked node. So an add by
+    /// ID asks the linked nodes, waits for the rows they offer to land, and
+    /// reads the person's nodes from this store. Returns the nodes (never
+    /// `own_node`) and what each asked node answered. Empty after `wait`: the
+    /// person has not announced, does not exist, or no linked node holds them
+    /// yet (the asker cannot tell which).
+    pub async fn lookup_person_nodes(&self, person: &str, own_node: &str, wait: std::time::Duration) -> (Vec<String>, String) {
+        let dir = self.engine.federation_directory();
+        let deadline = std::time::Instant::now() + wait;
+        let mut said = String::new();
+        let mut linked: Vec<String> = Vec::new();
+        let mut round = 0u32;
+        loop {
+            // A read that cannot answer yet (a row of the package still on
+            // its way) is carried in the answer, never dropped: "nobody by
+            // that ID" and "their rows are half here" are different findings.
+            let (nodes, waiting): (Vec<String>, Option<String>) =
+                match crate::auth::ownership::nodes_owned_by(dir.as_ref(), person).await {
+                    Ok(v) => (v.into_iter().filter(|n| n != own_node).collect(), None),
+                    Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+                };
+            if !nodes.is_empty() || std::time::Instant::now() >= deadline {
+                if let Some(w) = waiting {
+                    said = format!("{said}; own store: {w}");
+                }
+                if !linked.is_empty() {
+                    said = format!("{said}; linking to: {}", linked.join(" "));
+                }
+                return (nodes, said);
+            }
+            // The package is held but cannot be read yet: a node's route row
+            // names the rows before it, and the first of those was written
+            // before the node was announced, so no third party serves it. The
+            // node itself hands them over when a link to it opens. So the
+            // nodes the person's bindings NAME are named to edge (dialled,
+            // through a relay if need be); the reading then answers.
+            if waiting.is_some() && round % 4 == 0 {
+                if let (Some(mesh), Ok(cands)) = (
+                    self.mesh(),
+                    crate::auth::ownership::owner_binding_candidates(dir.as_ref(), person).await,
+                ) {
+                    for n in cands.iter().filter(|n| n.as_str() != own_node) {
+                        let r = match mesh.want_peer(n).await {
+                            Ok(true) => "wanted",
+                            Ok(false) => "no_usable_route",
+                            Err(_) => "refused",
+                        };
+                        let line = format!("{n}={r}");
+                        if !linked.contains(&line) {
+                            linked.push(line);
+                        }
+                    }
+                }
+            }
+            // Ask at once, then again every few seconds: a seat that has not
+            // admitted the package yet answers empty the first time. (Edge
+            // answers a repeat inside a minute without asking; the first
+            // answer is the one kept.)
+            if round % 4 == 0 {
+                if let Some(s) = self.fetch_person_rows(person).await {
+                    if said.is_empty() {
+                        said = s;
+                    }
+                }
+                crate::mesh_runtime::wake_store().await;
+            }
+            round += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+        }
+    }
+
     /// The nodes this one is linked to (the canonical first among them) and
     /// the contact's node for `person` (this node's dial hints), each asked
     /// for the rows it holds about them. `None` when nobody was asked, or no

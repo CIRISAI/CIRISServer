@@ -752,7 +752,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         tracing::info!(total = peers.len(), "bootstrap dial set = the --bootstrap override (no canonical hints)");
         cfg.bootstrap_peers = peers.clone();
     } else {
-        let mut peers = canonical_bootstrap_addrs(&engine).await;
+        let mut peers = canonical_bootstrap_addrs(&engine, &this_node).await;
         let n_canonical = peers.len();
         peers.extend(crate::config::parse_bootstrap_peers(
             initial_config.bootstrap_peers.iter().cloned(),
@@ -3186,9 +3186,21 @@ async fn open_engine_for_cli(cfg: &ServerConfig) -> Result<(Arc<Engine>, ServerC
 /// pubkey-derived overlay address (not an internet bootstrap target) and is skipped.
 /// Returns empty on a substrate whose canonical records carry no `transport_hints`
 /// yet (forward-compatible: a pre-#381 record simply has no such envelope key).
-pub(crate) async fn canonical_bootstrap_addrs(engine: &Engine) -> Vec<std::net::SocketAddr> {
+pub(crate) async fn canonical_bootstrap_addrs(engine: &Engine, this_node: &str) -> Vec<std::net::SocketAddr> {
     match engine.canonical_bootstrap_hints().await {
         Ok(hints) => {
+            // A canonical is not its own bootstrap peer. Its own signed hint
+            // was in the dial set, so canonical-1 dialled itself at every
+            // retry and took itself as its direct-link facilitator (the first
+            // bootstrap peer), proposing links through its own port.
+            let all = hints.len();
+            let hints = without_own_hints(hints, this_node);
+            if hints.len() != all {
+                tracing::info!(
+                    own_hints = all - hints.len(),
+                    "bootstrap dial set: this node is a canonical; its own address is left out"
+                );
+            }
             let (mut out, names) = split_hints(&hints);
             // A hostname hint is looked up, bounded so a dead resolver never
             // holds the boot.
@@ -3217,6 +3229,12 @@ pub(crate) async fn canonical_bootstrap_addrs(engine: &Engine) -> Vec<std::net::
             Vec::new()
         }
     }
+}
+
+/// The canonical hints without this node's own (a canonical's key is in the
+/// baked set beside the others').
+pub(crate) fn without_own_hints<H>(hints: Vec<(String, H)>, this_node: &str) -> Vec<(String, H)> {
+    hints.into_iter().filter(|(k, _)| k != this_node).collect()
 }
 
 /// Pure extraction of dialable `ip` bootstrap addresses from persist's
@@ -3262,6 +3280,19 @@ pub(crate) fn split_hints(
 mod canonical_hint_tests {
     use super::split_hints;
     use crate::gone::verify::edition2::fedcode::Hint;
+
+    #[test]
+    fn a_canonical_is_not_its_own_bootstrap_peer() {
+        let hints = vec![
+            ("urn:canon-1".to_owned(), Hint::Tcp { host: "203.0.113.7".into(), port: 4242 }),
+            ("urn:canon-2".to_owned(), Hint::Tcp { host: "203.0.113.8".into(), port: 4242 }),
+            ("urn:canon-1".to_owned(), Hint::Tcp { host: "2001:db8::1".into(), port: 4242 }),
+        ];
+        let seen_by_1 = super::without_own_hints(hints.clone(), "urn:canon-1");
+        assert_eq!(split_hints(&seen_by_1).0, vec!["203.0.113.8:4242".parse().unwrap()]);
+        // Any other node dials every canonical.
+        assert_eq!(super::without_own_hints(hints, "urn:someone").len(), 3);
+    }
 
     #[test]
     fn v4_v6_and_hostname_hints() {

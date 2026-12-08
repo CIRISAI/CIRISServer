@@ -967,6 +967,10 @@ async fn add_contact(
 /// safely (see [`add_contact_for_owner`]). Flip at the 62.0.5 re-pin.
 const ADDRESSED_ROWS_AWAIT_PERSIST: bool = false;
 
+/// How long an add by ID alone waits for a linked node to serve the person's
+/// announce package before it answers "we can't find them yet".
+const BY_ID_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
+
 async fn add_contact_for_owner(
     st: ChatState,
     owner: Owner,
@@ -995,12 +999,33 @@ async fn add_contact_for_owner(
                 "That's your own ID — you can't add yourself as a contact.",
             );
         }
+        // A STRANGER by ID alone (no code, and they have not asked first):
+        // their announce package is public, and the linked nodes (the
+        // canonical group by default) serve it on request. Look them up
+        // before saying they cannot be found.
+        let nodes = if nodes.is_empty() {
+            let t0 = std::time::Instant::now();
+            let (found, answers) = st
+                .rooms
+                .lookup_person_nodes(&key_id, &owner.node_key_id, BY_ID_LOOKUP_WAIT)
+                .await;
+            tracing::info!(
+                contact = %key_id,
+                nodes = found.len(),
+                took_ms = t0.elapsed().as_millis() as u64,
+                answers = %answers,
+                "contacts: looked the person up by their ID (the linked nodes were asked for their announce package)"
+            );
+            found
+        } else {
+            nodes
+        };
         if nodes.is_empty() {
             return crate::auth::refusal::refuse_detail(
                 StatusCode::NOT_FOUND,
                 "contacts.unknown_fed_id",
                 "We can't find them yet. Ask them for their contact code and paste that instead: a contact code works even before their details reach this device.",
-                "no owner binding addressed to this owner is held from that identity",
+                "no linked node served an announce package for that identity, and no owner binding addressed to this owner is held from it",
             );
         }
         nodes

@@ -870,8 +870,36 @@ where
     D: crate::gone::persist::federation::FederationDirectory + ?Sized,
 {
     use crate::gone::persist::federation::Error as FedError;
+    let subs = owner_binding_candidates(dir, person).await?;
+    let mut out = Vec::new();
+    for node in subs {
+        if node_owner_in(dir, &node).await.map_err(FedError::Backend)?.as_deref() == Some(person) {
+            out.push(node);
+        }
+    }
+    Ok(out)
+}
+
+/// The nodes a held owner binding signed by `person` NAMES: candidates only.
+/// Whether `person` owns one is persist's reading ([`nodes_owned_by`]), which
+/// can wait on a row this node does not hold yet; a caller that must go and
+/// get that row (by linking to the node) starts from these.
+///
+/// # Errors
+/// The directory read failed.
+pub async fn owner_binding_candidates<D>(
+    dir: &D,
+    person: &str,
+) -> Result<std::collections::BTreeSet<String>, crate::gone::persist::federation::Error>
+where
+    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
+{
+    use crate::gone::persist::federation::Error as FedError;
     let family = ciris_verify_core::namespace_match::family_id(OWNERSHIP_FAMILY);
-    let scan = ciris_persist::ask::rows::Scan::of(dir)
+    // The SHARED scan (persist 62.5.0: one per store change, for every
+    // reader). `Scan::of` here built a whole-store scan of its own on every
+    // needed-peer pass, once a minute on every node, a seat included.
+    let scan = ciris_persist::ask::rows::Scan::shared(dir)
         .await
         .map_err(|e| FedError::Backend(format!("scan: {e}")))?;
     let subs: std::collections::BTreeSet<String> = scan
@@ -880,13 +908,7 @@ where
         .filter(|r| r.family == family && r.keys.iter().any(|k| k.as_str() == person))
         .map(|r| r.sub.clone())
         .collect();
-    let mut out = Vec::new();
-    for node in subs {
-        if node_owner_in(dir, &node).await.map_err(FedError::Backend)?.as_deref() == Some(person) {
-            out.push(node);
-        }
-    }
-    Ok(out)
+    Ok(subs)
 }
 
 async fn node_owner_in<D>(dir: &D, node: &str) -> Result<Option<String>, String>

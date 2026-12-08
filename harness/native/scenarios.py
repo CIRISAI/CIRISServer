@@ -600,13 +600,26 @@ def stage_contact_request(ctx: Ctx) -> None:
         n.node_code()
         st, body = n.api("POST", "/v1/federation/announce", {})
         ctx.step(f"request:announce:{n.name}", status=st)
-    st, body = b.api("GET", "/v1/self/contact-code")
-    code = (body or {}).get("code") if isinstance(body, dict) else None
-    st, added = a.api("POST", "/v1/contacts", {"key_id": code})
-    ctx.step("request:add", proves="A adds B by B's code; B has not added A", status=st,
-             identity=(added or {}).get("identity") if isinstance(added, dict) else None)
+    by_id = ctx.values.get("add_by") == "id"
+    if by_id:
+        # B's person key id and nothing else: A has never held a code for B.
+        # B's announce package is public; A's node asks the canonical for it.
+        t_add = time.monotonic()
+        st, added = a.api("POST", "/v1/contacts", {"key_id": b.person}, timeout=40)
+        asked = [line[line.index("contacts:"):][:420] for line in a.grep(r"looked the person up by their ID")[-1:]]
+        ctx.step("request:add_by_id", proves="A adds B by B's ID alone: A's node asks the linked nodes (the canonical) "
+                 "for B's announce package and finds B's node", status=st, secs=round(time.monotonic() - t_add, 1),
+                 lookup=asked, identity=(added or {}).get("identity") if isinstance(added, dict) else None)
+    else:
+        st, body = b.api("GET", "/v1/self/contact-code")
+        code = (body or {}).get("code") if isinstance(body, dict) else None
+        st, added = a.api("POST", "/v1/contacts", {"key_id": code})
+        ctx.step("request:add", proves="A adds B by B's code; B has not added A", status=st,
+                 identity=(added or {}).get("identity") if isinstance(added, dict) else None)
     if st not in (200, 201):
-        ctx.step.fail("request:add_NOT", "the add by code was refused", [a], r"contact|code", seen=str(added)[:300])
+        ctx.step.fail("request:add_NOT", "the add by ID alone was refused: the person's announce package was not "
+                      "found through the linked nodes" if by_id else "the add by code was refused", [a],
+                      r"contact|code|looked the person up", seen=str(added)[:300])
         raise MeshError("add refused")
 
     def request_of(n: Node, who: str) -> Optional[Dict[str, Any]]:
@@ -1621,8 +1634,26 @@ def _seat_sample(n: Node) -> Record:
     data = (body or {}).get("data") or {} if st == 200 else {}
     totals = data.get("metrics_totals") or {}
     pid = n.proc.pid if n.proc else 0
+    # The Reticulum layer's own counters (vanished, idle_reaped, stalled, …)
+    # are on the operator's OTLP export only.
+    layer: Dict[str, int] = {}
+    st2, otlp = n.api("GET", "/v1/node/telemetry/otlp/metrics", timeout=20)
+    if st2 == 200:
+        try:
+            for m in otlp["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]:
+                if m.get("name") == "ciris.edge.layer":
+                    for dp in m["sum"]["dataPoints"]:
+                        tok = next((a["value"].get("stringValue") for a in dp.get("attributes", [])
+                                    if a.get("key") == "ciris.edge.token"), None)
+                        if tok:
+                            layer[f"layer_{tok}"] = int(dp.get("asInt", 0))
+        except (KeyError, IndexError, TypeError, ValueError):
+            pass
     return {"cpu_s": round(_cpu_ticks(pid) / os.sysconf("SC_CLK_TCK"), 2) if pid else None,
             "at": time.monotonic(), "host": data.get("host"),
+            # every mesh counter, so a window's deltas can be read in full
+            **{k.replace("mesh_", "", 1): int(v) for k, v in totals.items() if isinstance(v, int)},
+            **layer,
             **{t.replace("mesh_", ""): int(totals.get(t, 0)) for t in SEAT_TOKENS},
             # persist 62.5.0's read-side work; absent on an older pin.
             **{f"persist_{k}": int(v) for k, v in (data.get("persist_ask") or {}).items()}}
@@ -1715,8 +1746,16 @@ def stage_churn(ctx: Ctx) -> None:
                      seat_cpu_s=s["cpu_s"], first_sync=s["advertise_ids_first_sync"], store=_seat_store(seat))
     after = _seat_sample(seat)
     ctx.values["seat_after_churn"] = after
+    ctx.values["last_kill_at"] = time.monotonic()
+    brief = ("cpu_s", "advertise_ids_first_sync", "advertise_ids_live", "advertise_ids_class0", "advertise_withheld",
+             "advertise_rewind", "advertise_reask_pass", "advertise_reask_asked", "advertise_reask_rewalk",
+             "readvertise_pass", "row_served", "row_served_bytes", "node_repl_started", "node_repl_ended",
+             "node_links_dropped", "load_page_lowered", "load_page_paused", "layer_vanished", "layer_idle_reaped",
+             "layer_stalled")
+    d = _delta(before, after)
     ctx.step("churn:done", proves="the seat holds the rows of nodes that are gone", done=done, failed=failed,
-             errors=errors[:5], seat=_delta(before, after), store=_seat_store(seat))
+             errors=errors[:5], seat={k: d.get(k) for k in brief if k in d},
+             persist={k[8:]: v for k, v in d.items() if k.startswith("persist_")}, store=_seat_store(seat))
     if done < total * 0.9:
         ctx.step.fail("churn_NOT", "fewer than nine in ten throwaway nodes reached the seat: the seat is not "
                       "loaded as intended, so its cost below is not the cost asked about", [seat], r"claim|announce|WARN")
@@ -1727,8 +1766,15 @@ def stage_arrive(ctx: Ctx) -> None:
     seat = ctx.mesh.canonicals[0]
     # Let the churn's tail drain first, so what follows is the pair's cost.
     time.sleep(30)
-    ctx.values["seat_at_arrive"] = _seat_sample(seat)
+    s = _seat_sample(seat)
+    ctx.values["seat_at_arrive"] = s
     ctx.values["seat_store_at_arrive"] = _seat_store(seat)
+    ctx.step("arrive:seat", proves="what the seat still carries for the nodes that are gone, as the pair arrives",
+             secs_since_last_kill=round(time.monotonic() - ctx.values.get("last_kill_at", time.monotonic())),
+             sessions_live=s.get("node_repl_started", 0) - s.get("node_repl_ended", 0),
+             sessions_started=s.get("node_repl_started"), sessions_ended=s.get("node_repl_ended"),
+             links=(s.get("host") or {}), layer_vanished=s.get("layer_vanished"), layer_idle_reaped=s.get("layer_idle_reaped"),
+             store=ctx.values["seat_store_at_arrive"])
     ctx.values["arriving"] = True
     stage_boot(ctx)
 
@@ -1742,13 +1788,15 @@ def stage_seat_cost(ctx: Ctx) -> None:
     store0, store1 = ctx.values.get("seat_store_at_arrive") or {}, _seat_store(seat)
     wall = max(1.0, end["at"] - start["at"])
     served = max(1, int(d.get("row_served", 0)))
-    advertised = int(d.get("advertise_ids_first_sync", 0)) + int(d.get("advertise_ids_class0", 0))
+    # first_sync and live are disjoint; class0 overlaps both and is not added.
+    advertised = int(d.get("advertise_ids_first_sync", 0)) + int(d.get("advertise_ids_live", 0))
     per_row = round(advertised / served, 1)
     ctx.step("seat_cost:pair_up", proves="the seat's cost while two fresh claimed nodes sync, add each other, "
              "chat and pass a file", wall_s=round(wall), cpu_s=d.get("cpu_s"), cores=round((d.get("cpu_s") or 0) / wall, 2),
              ids_advertised=advertised, rows_served=d.get("row_served"), ids_per_row_served=per_row,
              rewalks=d.get("advertise_reask_rewalk"), rewinds=d.get("advertise_rewind"),
-             page_lowered=d.get("load_page_lowered"), sessions=d.get("repl_started"), store=store1,
+             page_lowered=d.get("load_page_lowered"), page_paused=d.get("load_page_paused"),
+             sessions=d.get("node_repl_started"), store=store1,
              persist={k[8:]: v for k, v in d.items() if k.startswith("persist_")})
     # Persist 62.5.0: one whole-store scan per store change, shared by every
     # reader. More than that is the seat's old cost (a scan per feed page).
@@ -1763,12 +1811,15 @@ def stage_seat_cost(ctx: Ctx) -> None:
         if scans > changes:
             ctx.step.fail("seat_cost:scans_NOT", f"{scans} whole-store scans for {changes} store changes: a reader "
                           "is rebuilding the scan instead of sharing it", [seat], r"CAPACITY|advertise")
+    ctx.step("seat_cost:tokens", proves="every seat counter that moved while the pair was up",
+             moved={k: v for k, v in sorted(d.items()) if v and k not in ("at", "cpu_s") and not k.startswith("persist_")},
+             sessions_live_at_end=end.get("node_repl_started", 0) - end.get("node_repl_ended", 0))
     budget = float(getattr(ctx.args, "seat_ids_per_row", 0) or 0)
     if budget and per_row > budget:
         ctx.step.fail("seat_cost:ids_per_row_NOT", f"the seat advertised {per_row} ids for each row it served "
                       f"(budget {budget}): a fresh node is told about the whole feed to be given a few rows",
                       [seat], r"CAPACITY|advertise")
-    if int(d.get("load_page_lowered", 0)) > 0:
+    if int(d.get("load_page_lowered", 0) or 0) > 0:
         ctx.step.fail("seat_cost:page_lowered_NOT", "edge lowered its replication page on the seat: the load "
                       "verdict is feeding the walk (each page pays a fixed cost)", [seat], r"CAPACITY|LOAD PRESSURE")
     # The pair leaves the way a CI runner does.
@@ -1788,7 +1839,14 @@ def stage_seat_cost(ctx: Ctx) -> None:
                       "that are gone", [seat], r"CAPACITY|advertise|stall")
 
 
+def stage_contact_request_by_id(ctx: Ctx) -> None:
+    """The contact request with the add made by the person's ID alone."""
+    ctx.values["add_by"] = "id"
+    stage_contact_request(ctx)
+
+
 STAGES: Dict[str, Callable[[Ctx], None]] = {
+    "contact_request_by_id": stage_contact_request_by_id,
     "churn": stage_churn, "arrive": stage_arrive, "seat_cost": stage_seat_cost,
     "boot": stage_boot, "claim": stage_claim, "contact": stage_contact, "chat": stage_chat,
     "contact_request": stage_contact_request,
@@ -1812,6 +1870,9 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     # people: contact, chat and a file through it, and what that cost the seat.
     "seat_churn": ("seat-pair", ["boot", "claim", "churn", "arrive", "claim", "contact_request", "codes_chat",
                                  "room_file", "seat_cost"]),
+    # The same, with the add made by the person's ID alone (no code): the
+    # canonical serves the person's announce package on request.
+    "contact_request_by_id": ("pair-via-canonical", ["boot", "claim", "contact_request_by_id", "codes_chat", "room_file"]),
     "contact": ("pair", ["boot", "claim", "contact"]),
     "chat": ("pair", ["boot", "claim", "chat"]),
     "room_file": ("pair", ["boot", "claim", "chat", "room_file"]),
