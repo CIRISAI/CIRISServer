@@ -1687,8 +1687,11 @@ def stage_churn(ctx: Ctx) -> None:
             n.proc = None
 
     t0 = time.monotonic()
+    port_base = ctx.mesh._next_port  # noqa: SLF001
     for start in range(0, total, wave):
-        # Ports are handed out here, one thread, before the wave starts.
+        # Ports are handed out here, one thread, before the wave starts; a
+        # wave reuses the pairs the killed wave before it gave back.
+        ctx.mesh._next_port = port_base  # noqa: SLF001
         batch = []
         for i in range(start, min(total, start + wave)):
             n = ctx.mesh.add(f"churn{i:04d}", start=False)
@@ -1750,10 +1753,13 @@ def stage_seat_cost(ctx: Ctx) -> None:
     # Persist 62.5.0: one whole-store scan per store change, shared by every
     # reader. More than that is the seat's old cost (a scan per feed page).
     if "persist_scans_built" in d and "persist_generations_seen" in d:
-        changes = int(d["persist_generations_seen"])
-        scans = int(d["persist_scans_built"])
+        # Since boot, not since the pair arrived: a window can cut between a
+        # generation being met and its scan being built.
+        changes = int(end["persist_generations_seen"])
+        scans = int(end["persist_scans_built"])
         ctx.step("seat_cost:scans", proves="the seat builds at most one whole-store scan per store change",
-                 scans_built=scans, store_changes=changes, scans_shared=d.get("persist_scans_shared"))
+                 scans_built=scans, store_changes=changes, scans_shared=end.get("persist_scans_shared"),
+                 while_pair_up={"scans_built": d["persist_scans_built"], "store_changes": d["persist_generations_seen"]})
         if scans > changes:
             ctx.step.fail("seat_cost:scans_NOT", f"{scans} whole-store scans for {changes} store changes: a reader "
                           "is rebuilding the scan instead of sharing it", [seat], r"CAPACITY|advertise")
