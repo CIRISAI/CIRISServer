@@ -891,8 +891,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-edge"
-version = "47.2.3"
-source = "git+https://github.com/CIRISAI/CIRISEdge?tag=v47.2.3#bdb75111fffa7b5a0ce61577a16c0ad9bd5cf20a"
+version = "47.3.0"
+source = "git+https://github.com/CIRISAI/CIRISEdge?rev=d326a706#d326a7067cc9de245f85220e9a8661568f95e7e5"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -965,8 +965,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-persist"
-version = "62.5.3"
-source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v62.5.3#37a52c0f8cb0c086f07bb145b7cff82c07de0dff"
+version = "62.6.0"
+source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v62.6.0#5026df4628c56490a6e52bb04810f36a36e9725a"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "ciris-server"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1373,6 +1373,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b2a41393f66f16b0823bb79094d54ac5fbd34ab292ddafb9a0456ac9f87d201"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "crab_nat"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6571f33e3d6520c5b08e54b1202836c6ebe68b950f450951804d037a875c25c"
+dependencies = [
+ "bytes",
+ "displaydoc",
+ "num_enum",
+ "rand 0.10.2",
+ "thiserror 2.0.20",
+ "tokio",
 ]
 
 [[package]]
@@ -3229,6 +3243,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "igd-next"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c71312255fdc5364bff7eec0adf68146bc4e72aba85075261af40d234c11be99"
+dependencies = [
+ "bytes",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "log",
+ "rand 0.10.2",
+ "thiserror 2.0.20",
+ "tokio",
+ "url",
+ "xml-rs",
+ "xmltree",
+]
+
+[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3569,7 +3604,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 [[package]]
 name = "leviculum-announce-policy"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.5#1af9a23e44c0ef961ea6ed9b0656e1c47870ffc2"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc5296fb4a8f439d8644a7d3a3a157684048"
 dependencies = [
  "leviculum-telemetry-policy",
 ]
@@ -3577,7 +3612,7 @@ dependencies = [
 [[package]]
 name = "leviculum-ble-tx"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.5#1af9a23e44c0ef961ea6ed9b0656e1c47870ffc2"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc5296fb4a8f439d8644a7d3a3a157684048"
 dependencies = [
  "embassy-sync",
  "leviculum-core",
@@ -3586,15 +3621,15 @@ dependencies = [
 [[package]]
 name = "leviculum-channel-access"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.5#1af9a23e44c0ef961ea6ed9b0656e1c47870ffc2"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc5296fb4a8f439d8644a7d3a3a157684048"
 dependencies = [
  "leviculum-core",
 ]
 
 [[package]]
 name = "leviculum-core"
-version = "0.34.0+ciris.5"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.5#1af9a23e44c0ef961ea6ed9b0656e1c47870ffc2"
+version = "0.34.0+ciris.6"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc5296fb4a8f439d8644a7d3a3a157684048"
 dependencies = [
  "aes",
  "cbc",
@@ -3611,8 +3646,8 @@ dependencies = [
 
 [[package]]
 name = "leviculum-lxmf"
-version = "0.34.0+ciris.5"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.5#1af9a23e44c0ef961ea6ed9b0656e1c47870ffc2"
+version = "0.34.0+ciris.6"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc5296fb4a8f439d8644a7d3a3a157684048"
 dependencies = [
  "leviculum-core",
  "rand_core 0.6.4",
@@ -3624,20 +3659,22 @@ dependencies = [
 [[package]]
 name = "leviculum-queue-budget"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.5#1af9a23e44c0ef961ea6ed9b0656e1c47870ffc2"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc5296fb4a8f439d8644a7d3a3a157684048"
 
 [[package]]
 name = "leviculum-std"
-version = "0.34.0+ciris.5"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.5#1af9a23e44c0ef961ea6ed9b0656e1c47870ffc2"
+version = "0.34.0+ciris.6"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc5296fb4a8f439d8644a7d3a3a157684048"
 dependencies = [
  "bluer",
  "clap 4.6.6",
+ "crab_nat",
  "critical-section",
  "dbus",
  "futures",
  "hmac 0.12.1",
  "if-addrs",
+ "igd-next",
  "leviculum-announce-policy",
  "leviculum-ble-tx",
  "leviculum-channel-access",
@@ -3666,7 +3703,7 @@ dependencies = [
 [[package]]
 name = "leviculum-telemetry-policy"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.5#1af9a23e44c0ef961ea6ed9b0656e1c47870ffc2"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc5296fb4a8f439d8644a7d3a3a157684048"
 
 [[package]]
 name = "libbz2-rs-sys"
@@ -4355,6 +4392,28 @@ checksum = "91df4bbde75afed763b708b7eee1e8e7651e02d97f6d5dd763e89367e957b23b"
 dependencies = [
  "hermit-abi 0.5.2",
  "libc",
+]
+
+[[package]]
+name = "num_enum"
+version = "0.7.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d0bca838442ec211fa11de3a8b0e0e8f3a4522575b5c4c06ed722e005036f26"
+dependencies = [
+ "num_enum_derive",
+ "rustversion",
+]
+
+[[package]]
+name = "num_enum_derive"
+version = "0.7.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "680998035259dcfcafe653688bf2aa6d3e2dc05e98be6ab46afb089dc84f1df8"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -7863,6 +7922,21 @@ checksum = "ec1cdab258fb55c0da61328dc52c8764709b249011b2cad0454c72f0bf10a1f6"
 dependencies = [
  "libc",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "xml-rs"
+version = "0.8.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
+name = "xmltree"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7d8a75eaf6557bb84a65ace8609883db44a29951042ada9b393151532e41fcb"
+dependencies = [
+ "xml-rs",
 ]
 
 [[package]]
