@@ -13,6 +13,10 @@
 pub const ADDED: &str = "added";
 /// See [`ADDED`].
 pub const REMOVED: &str = "removed";
+/// The owner added back a person who had asked (the request is accepted).
+pub const ACCEPT: &str = "accept";
+/// A person this owner added has added the owner back.
+pub const MUTUAL: &str = "mutual";
 /// See [`ADDED`].
 pub const REQUEST_IGNORED: &str = "request_ignored";
 /// See [`ADDED`].

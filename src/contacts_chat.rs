@@ -1159,6 +1159,20 @@ async fn add_contact_for_owner(
         });
     }
     crate::mesh_runtime::wake_store().await;
+    // Adding back a person who had asked accepts their request: one line for
+    // it, before the `added` line (the cross-NAT check reads it).
+    if let Some(who) = first.identity.as_deref() {
+        let asked = st
+            .rooms
+            .inbound_contact_bindings(&owner.key_id)
+            .await
+            .map(|v| v.iter().any(|(r, ..)| r == who))
+            .unwrap_or(false);
+        if asked {
+            st.rooms.mark_mutual_said(&owner.key_id, who).await;
+            crate::contact_trace::contact(crate::contact_trace::ACCEPT, &owner.key_id, who, "request=addressed_owner_binding");
+        }
+    }
     crate::contact_trace::contact(
         crate::contact_trace::ADDED,
         &owner.key_id,

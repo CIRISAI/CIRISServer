@@ -1099,6 +1099,42 @@ impl RoomsHost {
         (named, wanted)
     }
 
+    /// **One `CONTACT mutual` line** the first time a person this owner added
+    /// is found to have added the owner back (their addressed owner binding
+    /// is held). `said` marks the accepting side, which writes `CONTACT
+    /// accept` at the add and no second line.
+    pub async fn note_mutual_contacts(&self, owner: &str) {
+        let Ok(inbound) = self.inbound_contact_bindings(owner).await else { return };
+        if inbound.is_empty() {
+            return;
+        }
+        let dir = self.engine.federation_directory();
+        let Ok(hints) = ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await else {
+            return;
+        };
+        let mine: BTreeSet<String> = hints.into_iter().filter_map(|h| h.identity).collect();
+        let Ok(voices) = self.voices().await else { return };
+        for (who, node, ..) in inbound {
+            if !mine.contains(&who) {
+                continue;
+            }
+            let mark = format!("mutual_said/{owner}/{who}");
+            if voices.flag(&mark).await.unwrap_or(true) {
+                continue;
+            }
+            let _ = voices.set_flag(&mark).await;
+            crate::contact_trace::contact(crate::contact_trace::MUTUAL, owner, &who, &format!("node={node}"));
+        }
+    }
+
+    /// The accepting side's mark: its `CONTACT accept` line stands for the
+    /// pair, so [`Self::note_mutual_contacts`] writes nothing more for it.
+    pub async fn mark_mutual_said(&self, owner: &str, contact: &str) {
+        if let Ok(voices) = self.voices().await {
+            let _ = voices.set_flag(&format!("mutual_said/{owner}/{contact}")).await;
+        }
+    }
+
     /// What this node holds toward a contact's node, for the log: the route
     /// in force, whether a link is attributed, whether its code is kept.
     pub async fn contact_link_state(&self, node: &str) -> String {
@@ -3402,6 +3438,7 @@ impl RoomsHost {
             // Rows that just arrived may carry a member's or a contact's
             // route: the nodes this one needs are named to edge now.
             let _ = self.want_needed_peers().await;
+            self.note_mutual_contacts(person.iss()).await;
         }
         // Rev 14: the admitted-row hook rides the mail pass (persist's
         // statements-since cursor) until edge names an admission event.

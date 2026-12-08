@@ -41,7 +41,7 @@ use ciris_edge::mesh::link::LinkLayer;
 use ciris_edge::mesh::node::{MeshError, RequestSigner, WireConfig};
 use ciris_edge::mesh::peer::{LinkState, SessionConfig};
 use ciris_edge::mesh::request::{ProofVerifier, RequestDoorConfig};
-use ciris_edge::mesh::rns::{RnsConfig, RnsIdentity, RnsLink};
+use ciris_edge::mesh::rns::{RnsConfig, RnsDirectConfig, RnsIdentity, RnsLink};
 use ciris_edge::mesh::{Mesh, MeshConfig, MeshHandle};
 use ciris_edge::store_port::persist::{PersistStore, SealedKv};
 use ciris_edge::store_port::{PeerRef, RouteAnswer, StorePort};
@@ -416,6 +416,108 @@ fn explain(e: &MeshError) -> &'static str {
     }
 }
 
+/// What the node hands edge for direct links (NAT traversal).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectSettings {
+    /// The Reticulum layer's part: `None` leaves the layer off (no
+    /// facilitator and none served: every request is refused).
+    pub rns: Option<RnsDirectConfig>,
+    /// The node proposes upgrades.
+    pub proposing: bool,
+    /// A facilitator is set (proposing and accepting both need one).
+    pub has_facilitator: bool,
+}
+
+/// **Direct links through NAT**, as 0.5 set them (`compose::direct_links`,
+/// CIRISEdge#805/#915): ON by default.
+///
+/// - A node with a bootstrap peer proposes through it. `facilitator`
+///   (`CIRIS_DIRECT_LINK_FACILITATOR`) names another `host:port`; `bootstrap`
+///   or unset is the first bootstrap peer; `off` or empty turns proposing off.
+/// - The second NAT observer is the bootstrap peer's port + 1 (a facilitator
+///   named by hand has none).
+/// - A transport node serves a facilitator on UDP beside its listener
+///   (`port_override`, `CIRIS_DIRECT_LINK_FACILITATOR_PORT`, moves it; 0 turns
+///   serving off) and answers on the next port too.
+///
+/// Whether an address may be shown to a given peer is edge's question of the
+/// store (CC 5.4.6), asked per proposal; nothing here decides it.
+#[must_use]
+pub fn direct_settings(
+    transport: bool,
+    listen: Option<SocketAddr>,
+    bootstrap: &[SocketAddr],
+    facilitator: Option<&str>,
+    port_override: Option<&str>,
+) -> DirectSettings {
+    let chosen = facilitator.map(str::trim);
+    let proposing = !chosen.is_some_and(|v| v.is_empty() || v.eq_ignore_ascii_case("off"));
+    let by_hand = matches!(chosen, Some(v) if proposing && !v.eq_ignore_ascii_case("bootstrap"));
+    let first = bootstrap.first();
+    let (facilitator, facilitator2) = if !proposing {
+        (None, None)
+    } else if by_hand {
+        (chosen.map(str::to_owned), None)
+    } else {
+        (
+            first.map(ToString::to_string),
+            first.and_then(|a| a.port().checked_add(1).map(|p| SocketAddr::new(a.ip(), p).to_string())),
+        )
+    };
+    let serve_facilitator = match (transport, listen) {
+        (true, Some(l)) => match port_override.map(str::trim) {
+            Some(v) => match v.parse::<u16>() {
+                Ok(0) => None,
+                Ok(p) => Some(p),
+                Err(_) => Some(l.port()),
+            },
+            None => Some(l.port()),
+        },
+        _ => None,
+    };
+    let has_facilitator = facilitator.is_some();
+    let rns = (has_facilitator || serve_facilitator.is_some()).then(|| RnsDirectConfig {
+        facilitator,
+        facilitator2,
+        serve_facilitator,
+        serve_second_port: serve_facilitator.is_some(),
+        accept: true,
+    });
+    DirectSettings { rns, proposing, has_facilitator }
+}
+
+/// One log line per direct-link transition, from edge's path feed: a link
+/// moving onto a punched path, an upgrade that ended without one, and a
+/// punched path going down. The cross-NAT check reads these lines.
+fn spawn_path_log(mut rx: tokio::sync::mpsc::Receiver<ciris_edge::mesh::path_events::PathEvent>) {
+    use ciris_edge::mesh::path_events::PathEventKind as K;
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            let link = ev.link.map(|l| format!("{:016x}", l.0)).unwrap_or_default();
+            let peer = ev.peer.as_ref().map(ToString::to_string).unwrap_or_default();
+            match ev.kind {
+                K::DirectUp { proposed_by_us, took_ms, .. } => tracing::info!(
+                    link = %link, peer = %peer, proposed_by_us, took_ms,
+                    "direct link ESTABLISHED: this link moved onto a punched path"
+                ),
+                K::DirectDown { up_for_ms, back_on, cause } => tracing::info!(
+                    link = %link, peer = %peer, up_for_ms, back_on = ?back_on, cause,
+                    "direct link LOST: the link is back on its earlier path"
+                ),
+                K::DirectFailed { failure, reject_reason, proposed_by_us, attempt, retry_in_ms, .. } => tracing::info!(
+                    link = %link, peer = %peer, failure, reject_reason = ?reject_reason, proposed_by_us, attempt,
+                    retry_in_ms = ?retry_in_ms,
+                    "direct link not established: the link stays on the relay"
+                ),
+                K::PathChanged { from, to } => tracing::debug!(
+                    link = %link, peer = %peer, from = ?from, to = ?to, "mesh: a link's path changed"
+                ),
+                _ => {}
+            }
+        }
+    });
+}
+
 impl MeshRuntime {
     /// Start the mesh. `Ok(None)`: edge refused the start (logged by token);
     /// the node runs on without a mesh. `Err`: a host-side step failed.
@@ -443,6 +545,25 @@ impl MeshRuntime {
         rns.interfaces.extend(s.interfaces.iter().cloned());
         rns.enable_transport = s.transport;
         tracing::info!(transport = s.transport, "mesh: reticulum transport mode (forwards for linked nodes when on)");
+        // Direct links through NAT (CIRISServer#953). Two nodes joined
+        // through a transport node move onto a punched path when they can,
+        // so the relay carries the first contact and not the conversation.
+        let direct = direct_settings(
+            s.transport,
+            s.listen,
+            &s.bootstrap,
+            std::env::var("CIRIS_DIRECT_LINK_FACILITATOR").ok().as_deref(),
+            std::env::var("CIRIS_DIRECT_LINK_FACILITATOR_PORT").ok().as_deref(),
+        );
+        tracing::info!(
+            proposing = direct.proposing,
+            facilitator = ?direct.rns.as_ref().and_then(|d| d.facilitator.clone()),
+            second_observer = ?direct.rns.as_ref().and_then(|d| d.facilitator2.clone()),
+            serve_facilitator = ?direct.rns.as_ref().and_then(|d| d.serve_facilitator),
+            "direct links: NAT traversal settings handed to edge (a node proposes through its \
+             facilitator; a transport node serves one on UDP beside its listener)"
+        );
+        rns.direct.clone_from(&direct.rns);
         let idle = rns.idle_timeout;
         let step_t0 = std::time::Instant::now();
         let layer = Arc::new(
@@ -501,6 +622,15 @@ impl MeshRuntime {
         // Room keys: the engine's sealed key-value store.
         let mut wire = WireConfig::default();
         wire.mail_host = s.mail_host.clone();
+        // The direct-link policy core reads the same settings as the layer.
+        wire.direct = Some(ciris_edge::mesh::wire::direct::DirectWireConfig {
+            core: ciris_edge::mesh::direct::DirectConfig {
+                proposing: direct.proposing,
+                has_facilitator: direct.has_facilitator,
+                ..ciris_edge::mesh::direct::DirectConfig::default()
+            },
+            ..ciris_edge::mesh::wire::direct::DirectWireConfig::default()
+        });
         // The Files plane (0.6 rev 6). On persist at this pin every blob
         // verb answers `Unavailable`; the file routes fall back to inline
         // rows for small files and refuse larger ones by name.
@@ -668,6 +798,9 @@ impl MeshRuntime {
                 crate::field_log::build_line();
                 if let Some(rx) = handle.events() {
                     crate::field_log::spawn_refusals(rx);
+                }
+                if let Some(rx) = handle.path_events() {
+                    spawn_path_log(rx);
                 }
                 let pairing = handle.pairing_events();
                 // CIRISServer#921: serve the rows this node holds about a
@@ -1156,4 +1289,61 @@ pub fn router() -> axum::Router {
             }
         }),
     )
+}
+
+#[cfg(test)]
+mod direct_settings_tests {
+    use super::direct_settings;
+
+    fn a(s: &str) -> std::net::SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_node_with_a_bootstrap_peer_proposes_through_it() {
+        let d = direct_settings(false, None, &[a("203.0.113.9:4242")], None, None);
+        let r = d.rns.unwrap();
+        assert!(d.proposing && d.has_facilitator);
+        assert_eq!(r.facilitator.as_deref(), Some("203.0.113.9:4242"));
+        assert_eq!(r.facilitator2.as_deref(), Some("203.0.113.9:4243"));
+        assert_eq!(r.serve_facilitator, None);
+        assert!(r.accept && !r.serve_second_port);
+    }
+
+    #[test]
+    fn a_transport_node_serves_a_facilitator_beside_its_listener() {
+        let d = direct_settings(true, Some(a("0.0.0.0:4242")), &[], None, None);
+        let r = d.rns.unwrap();
+        assert_eq!(r.serve_facilitator, Some(4242));
+        assert!(r.serve_second_port);
+        assert!(!d.has_facilitator, "no bootstrap peer: it serves and proposes through nobody");
+        let moved = direct_settings(true, Some(a("0.0.0.0:4242")), &[], None, Some("5301"));
+        assert_eq!(moved.rns.unwrap().serve_facilitator, Some(5301));
+        let none = direct_settings(true, Some(a("0.0.0.0:4242")), &[], None, Some("0"));
+        assert!(none.rns.is_none());
+    }
+
+    #[test]
+    fn off_turns_proposing_off_and_a_transport_node_still_serves() {
+        let d = direct_settings(true, Some(a("0.0.0.0:4242")), &[a("203.0.113.9:4242")], Some("off"), None);
+        assert!(!d.proposing && !d.has_facilitator);
+        let r = d.rns.unwrap();
+        assert_eq!((r.facilitator, r.serve_facilitator), (None, Some(4242)));
+        assert!(direct_settings(false, None, &[a("203.0.113.9:4242")], Some(""), None).rns.is_none());
+    }
+
+    #[test]
+    fn a_facilitator_named_by_hand_has_no_second_observer() {
+        let d = direct_settings(false, None, &[a("203.0.113.9:4242")], Some("198.51.100.7:5000"), None);
+        let r = d.rns.unwrap();
+        assert_eq!(r.facilitator.as_deref(), Some("198.51.100.7:5000"));
+        assert_eq!(r.facilitator2, None);
+        let b = direct_settings(false, None, &[a("203.0.113.9:4242")], Some("bootstrap"), None);
+        assert_eq!(b.rns.unwrap().facilitator.as_deref(), Some("203.0.113.9:4242"));
+    }
+
+    #[test]
+    fn a_node_with_no_bootstrap_and_no_listener_leaves_the_layer_off() {
+        assert!(direct_settings(false, None, &[], None, None).rns.is_none());
+    }
 }
