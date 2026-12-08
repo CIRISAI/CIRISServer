@@ -3034,7 +3034,7 @@ impl RoomsHost {
     /// The store, the seal, or the mailbox.
     pub async fn send_contact_rows_sealed(&self, person: &Writer, contact: &str) -> Result<usize, Refusal> {
         let rcpt = identity_ref_thumbprint(contact).ok_or_else(|| {
-            said(400, "contacts.malformed_body", "That person's identity couldn't be read.", "the contact is not an identity reference")
+            said(400, "contacts.malformed_body", "key_id must be a non-empty federation key id", "the contact is not an identity reference")
         })?;
         let dir = self.engine.federation_directory();
         let mut kems: Vec<Vec<u8>> = match seats::devices_of(dir.as_ref(), &contact.to_owned(), false).await {
