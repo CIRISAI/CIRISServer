@@ -902,10 +902,67 @@ async fn register_target_key(
     if !resp.status().is_success() {
         return Err(format!("fetch {url}: HTTP {}", resp.status()));
     }
-    let signed: SignedKeyRecord = resp
+    let body: serde_json::Value = resp
         .json()
         .await
         .map_err(|e| format!("parse self-key-record from {url}: {e}"))?;
+
+    // 0.6 (CIRISServer#938): a 0.6 node serves its key record as the signed
+    // edition-2 `key:record` statement (`statement_hex`), never the 0.5
+    // `SignedKeyRecord`. The statement is offered to this node's own door,
+    // which verifies its signatures; then the directory must hold the NodeCode's
+    // key with the NodeCode's Ed25519 half.
+    if let Some(hexed) = body.get("statement_hex").and_then(|v| v.as_str()) {
+        // SECURITY — the record named MUST be the identity that offered the
+        // NodeCode (no substitution).
+        if body.get("key_id").and_then(|v| v.as_str()) != Some(nc.key_id.as_str()) {
+            return Err(format!(
+                "self-key-record key_id {:?} != claimed NodeCode key_id {} (identity substitution?)",
+                body.get("key_id"),
+                nc.key_id
+            ));
+        }
+        let statement = hex::decode(hexed).map_err(|e| format!("self-key-record statement_hex from {url}: {e}"))?;
+        // Safe-mesh floor: an `accord_holder` (kill-switch SEAT) is admitted
+        // ONLY through the custody-gated `POST /v1/accord/holder`.
+        let decoded = ciris_persist::ask::rows::decode_statement(&statement)
+            .map_err(|e| format!("self-key-record statement from {url} does not decode: {e}"))?;
+        let holder = decoded
+            .payload
+            .get_text("identity_types")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.iter().any(|t| t.as_text() == Some(identity_type::ACCORD_HOLDER)));
+        if holder {
+            return Err(
+                "refusing to admit an accord_holder key via claim — accord holders must go through \
+                 the custody-gated POST /v1/accord/holder"
+                    .to_string(),
+            );
+        }
+        let out = engine
+            .put_edition2_statement(&statement, None)
+            .await
+            .map_err(|e| format!("the target's key:record was refused at this node's door: {e}"))?;
+        tracing::info!(target = %nc.key_id, outcome = ?out, "claim-remote: the target's key:record offered to this node's door");
+        let rec = engine
+            .federation_directory()
+            .lookup_public_key(&nc.key_id)
+            .await
+            .map_err(|e| format!("lookup {}: {e}", nc.key_id))?
+            .ok_or_else(|| format!("the target's key:record was not admitted for {} ({out:?})", nc.key_id))?;
+        if rec.pubkey_ed25519_base64 != nc.pubkey_ed25519_base64 {
+            return Err(
+                "the admitted key:record's Ed25519 does not match the offered NodeCode Ed25519 \
+                 (identity substitution?)"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    }
+
+    // A 0.5 node: its `SignedKeyRecord`.
+    let signed: SignedKeyRecord =
+        serde_json::from_value(body).map_err(|e| format!("parse self-key-record from {url}: {e}"))?;
 
     // SECURITY — the fetched record MUST be the SAME identity that offered the
     // NodeCode: same key_id, and the operator-scanned Ed25519 must match the
@@ -1906,7 +1963,9 @@ pub fn router(
     // `self_key_record_json`), sent to every claimed target (CIRISServer#678).
     self_key_record_json: Option<String>,
 ) -> Router {
-    let self_key_record = self_key_record_json.and_then(|j| {
+    // 0.6: a node with no split serves no 0.5 record (compose passes "null"
+    // on purpose, #938); only a record that is there and does not parse warns.
+    let self_key_record = self_key_record_json.filter(|j| j.trim() != "null").and_then(|j| {
         serde_json::from_str::<crate::gone::persist::federation::types::SignedKeyRecord>(&j)
             .map_err(|e| {
                 tracing::warn!(

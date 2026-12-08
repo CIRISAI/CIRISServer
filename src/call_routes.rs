@@ -1651,11 +1651,10 @@ struct LeaveQuery {
 /// Every 5 s while `j` is this node's call in `room`: one field sample
 /// (src/field_log.rs). Ends when the call is left.
 async fn sample_field(calls: Arc<Calls>, room: String, j: Arc<Joined>) {
-    let mut tick = tokio::time::interval(crate::field_log::WINDOW);
-    tick.tick().await;
+    let mut tick = crate::loop_cadence::Cadence::new("call_field_sample", crate::field_log::WINDOW);
     loop {
         tokio::select! {
-            _ = tick.tick() => {}
+            () = tick.tick() => {}
             () = crate::node_control::stopping() => return,
         }
         if !calls.current(&room).is_some_and(|c| Arc::ptr_eq(&c, &j)) {

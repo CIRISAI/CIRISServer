@@ -99,14 +99,14 @@ impl Refusals {
 pub fn spawn_refusals(mut rx: tokio::sync::mpsc::Receiver<TelemetryEvent>) {
     tokio::spawn(async move {
         let mut acc = Refusals::default();
-        let mut tick = tokio::time::interval(WINDOW);
+        let mut tick = crate::loop_cadence::Cadence::new("field_refusals", WINDOW);
         loop {
             tokio::select! {
                 ev = rx.recv() => match ev {
                     Some(e) => acc.add(&e),
                     None => break,
                 },
-                _ = tick.tick() => { acc.flush(); }
+                () = tick.tick() => { acc.flush(); }
                 () = crate::node_control::stopping() => break,
             }
         }

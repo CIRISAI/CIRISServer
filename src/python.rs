@@ -531,6 +531,9 @@ fn start_mesh(
             .await
             .map(|o| o.is_some())
             .unwrap_or(false);
+        // A node with a listener that is not a phone forwards for the nodes
+        // linked to it (#944/#926).
+        let transport = listen.is_some() && !crate::setup_options::NodeClass::of_host().is_phone();
         let start = crate::mesh_runtime::MeshStart {
             identity_dir: home.join("identity"),
             data_dir: home.join("data"),
@@ -544,6 +547,7 @@ fn start_mesh(
             choices: crate::setup_options::load(&home)
                 .map(|c| (c, crate::setup_options::NodeClass::of_host())),
             interfaces: Vec::new(),
+            transport,
         };
         match crate::mesh_runtime::MeshRuntime::start(engine, start).await {
             Ok(Some(m)) => Ok(hex::encode(m.destination())),

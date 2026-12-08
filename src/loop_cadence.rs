@@ -78,9 +78,12 @@ use tokio::time::{sleep_until, Instant};
 ///
 /// Adding a loop here moves the others' slots. That is intended: the invariant
 /// is even spread, not a fixed offset for any one loop.
-pub const LOOPS: [&str; 4] = [
+pub const LOOPS: [&str; 8] = [
     "config_reconcile",
-    // 0.6 rev 12: `replication_reconcile`, `scorer`, `retention`,
+    // 0.6.5: the scorer's loop runs again (`crate::scorer`); unregistered it
+    // shared slot 0 with `config_reconcile` (seen on the canonical's 0.6.4 boot).
+    "scorer",
+    // 0.6 rev 12: `replication_reconcile`, `retention`,
     // `federation_delivery`, `mesh_config_effect`, `trace_plane_watch`,
     // `equivocation` and `scope_seal` are gone: 0.6 deleted their loops
     // (FSD/SERVER_0_6_REV1_PARKED.md), and a name with no loop holds a slot.
@@ -97,6 +100,13 @@ pub const LOOPS: [&str; 4] = [
     // to watch; compose.rs).
     // Being found follows the live canonical roster (`peer::consent_to_be_found`).
     "announce_consent",
+    // 0.6.5: three loops that ticked on a bare interval (tests/loop_cadence_gate.rs).
+    // The accord fuse checkpoint (`accord_halt_status::spawn_fuse_checkpoint`).
+    "accord_fuse_checkpoint",
+    // A joined call's 5 s field sample (`call_routes::sample_field`).
+    "call_field_sample",
+    // Edge's refusal feed, flushed once per window (`field_log::spawn_refusals`).
+    "field_refusals",
 ];
 
 /// The origin every cadence measures its phase from, captured once per process.

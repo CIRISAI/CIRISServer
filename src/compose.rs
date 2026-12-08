@@ -372,10 +372,53 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // See `crate::identity_gate` for why this is a boot error rather than a
     // warning, and why the comparison is on public-key bytes rather than key_ids.
     crate::compose_status::phase("identity_gate");
-    // 0.6 rev1: the identity gate probed `Engine::sign_hybrid`, which persist
-    // v62 removed. Port the probe to the v62 composite signer; until then the
-    // gate does not run.
-    tracing::warn!("identity gate SKIPPED (0.6 rev1: Engine::sign_hybrid is gone)");
+    // 0.6.5 (#938): the probe reads the v62 composite signer (persist removed
+    // `Engine::sign_hybrid`). A mismatch is LOGGED as an error, not yet a boot
+    // refusal: the 0.6 split-home and embedded-fold paths have not run this
+    // gate, and a wrong refusal would take a node down. Enforce once the
+    // canonical and the agent fold log it passing.
+    {
+        let compose_ed = signer
+            .public_key()
+            .await
+            .context("read the compose federation signer's Ed25519 public key (CIRISServer#380)")?;
+        let compose_pqc = pqc
+            .public_key()
+            .await
+            .context("read the compose federation PQC public key (CIRISServer#380)")?;
+        match engine.composite_signer("identity gate") {
+            Ok(es) => {
+                let engine_ed = {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(es.public_key_b64())
+                        .context("decode the engine signer's Ed25519 public key (CIRISServer#380)")?
+                };
+                let engine_pqc = match es.pqc_signer() {
+                    Some(p) => p.public_key().await.ok(),
+                    None => None,
+                };
+                let seed_path = cfg.seed_path();
+                let pqc_seed_path = cfg.identity_dir.join("ml_dsa_65.seed");
+                let facts = crate::identity_gate::IdentityFacts {
+                    engine_ed: &engine_ed[..],
+                    compose_ed: &compose_ed[..],
+                    engine_pqc: engine_pqc.as_deref(),
+                    compose_pqc: &compose_pqc[..],
+                    key_id: &cfg.key_id,
+                    seed_path: &seed_path,
+                    pqc_seed_path: &pqc_seed_path,
+                };
+                match crate::identity_gate::check(&facts) {
+                    Ok(()) => tracing::info!(key_id = %cfg.key_id, embedded,
+                        "identity gate: the engine and this process sign as one hybrid identity"),
+                    Err(e) => tracing::error!(key_id = %cfg.key_id, embedded,
+                        "identity gate FAILED (logged, not yet a boot refusal in 0.6): {e:#}"),
+                }
+            }
+            Err(e) => tracing::error!(key_id = %cfg.key_id, error = %e, "identity gate: the engine has no composite signer"),
+        }
+    }
 
     // ── The ADAPTER SEAM's shared-core handle (mirror of the agent adapter's
     //    `runtime`). Built ONCE the Engine exists; captured by clone into both
@@ -899,6 +942,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
             choices: setup_choices.map(|c| (c, crate::setup_options::NodeClass::of_host())),
             // 0.6 rev 20: an RNode LoRa radio when `net.radio.*` asks for one.
             interfaces: crate::radio::interface(&initial_config).into_iter().collect(),
+            // 0.6.5 (#944/#926): a server or home node is a Reticulum
+            // transport node unless its owner set `transport.node` off, as
+            // in 0.5; a phone never is.
+            transport: initial_config.transport_node
+                && !crate::setup_options::NodeClass::of_host().is_phone(),
         };
         match crate::mesh_runtime::MeshRuntime::start(Arc::clone(&mesh_engine), start).await {
             Ok(m) => {
@@ -2934,7 +2982,8 @@ pub async fn register_self_key(engine: &Arc<Engine>, cfg: &ServerConfig) -> Resu
 /// served is gone (the record is a `key:record` statement now) and the peering
 /// door that read it is not day one. The route serves `null` until it is ported.
 fn self_key_record_json_not_ported() -> String {
-    tracing::info!("0.6: self-key-record route not ported (serves null)");
+    // The route reads the node's edition-2 key:record at each ask
+    // (`federation_admin::self_key_record`); no 0.5 record is built at boot.
     "null".to_owned()
 }
 

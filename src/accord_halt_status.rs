@@ -136,8 +136,7 @@ pub(crate) async fn put_row(engine: &Engine, bytes: &[u8]) -> Response {
 /// period.
 pub fn spawn_fuse_checkpoint(engine: Arc<Engine>, every: std::time::Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut t = tokio::time::interval(every);
-        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut t = crate::loop_cadence::Cadence::new("accord_fuse_checkpoint", every);
         loop {
             t.tick().await;
             let dir = engine.federation_directory();

@@ -118,6 +118,12 @@ pub struct MeshStart {
     /// 0.6 rev 20: Reticulum interfaces beyond the TCP listen and bootstrap
     /// ones (an RNode LoRa radio when `net.radio.*` asks, `crate::radio`).
     pub interfaces: Vec<ciris_edge::mesh::rns::InterfaceConfig>,
+    /// Reticulum TRANSPORT mode: this node answers path requests for, and
+    /// forwards links between, the nodes linked to it. 0.5 ran every server
+    /// as a transport node (`transport.node`, default on); a NAT'd node
+    /// reaches another NAT'd node only through one (CIRISServer#944, #926).
+    /// Never on a phone.
+    pub transport: bool,
 }
 
 /// A running mesh, its store and its layer.
@@ -435,6 +441,8 @@ impl MeshRuntime {
         rns.listen = s.listen.into_iter().collect();
         rns.bootstrap = s.bootstrap.clone();
         rns.interfaces.extend(s.interfaces.iter().cloned());
+        rns.enable_transport = s.transport;
+        tracing::info!(transport = s.transport, "mesh: reticulum transport mode (forwards for linked nodes when on)");
         let idle = rns.idle_timeout;
         let step_t0 = std::time::Instant::now();
         let layer = Arc::new(
