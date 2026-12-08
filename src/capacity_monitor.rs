@@ -161,6 +161,45 @@ pub fn current() -> LoadPressure {
     crate::edge_hooks::current()
 }
 
+/// Whether a level caused by CPU is reported to edge's service ladder.
+///
+/// OFF on edge 47.1.x/47.2 (measured on the canonical seat, 2026-12-08): at
+/// Warning and Critical edge lowers its replication page (64 to 16 or 8), and
+/// each page pays a fixed cost before any row (persist rebuilds the audience
+/// context per page), so the same feed walk costs 3 to 6 times more CPU. The
+/// walk pins a worker, the hottest-thread rule says Critical, the page drops,
+/// the worker stays pinned: `mesh_load_page_lowered` rose 9,585 in 22 minutes
+/// and the seat sat at 2 to 3.7 cores. A lever that makes the same work cost
+/// more is not a shed. Memory is still reported. Turn this on again when
+/// edge's lever slows the walk instead of shrinking the page.
+pub const REPORT_CPU_TO_EDGE: bool = false;
+
+/// The level the CPU alone puts the host at (0 normal, 1 warning, 2 critical),
+/// reported to edge or not. The dashboard reads this, so a hot node is seen
+/// even while the ladder is not driven by it.
+static CPU_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The CPU's own level, whatever edge was told ([`REPORT_CPU_TO_EDGE`]).
+#[must_use]
+pub fn cpu_level() -> LoadPressure {
+    match CPU_LEVEL.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => LoadPressure::Critical,
+        1 => LoadPressure::Warning,
+        _ => LoadPressure::Normal,
+    }
+}
+
+/// The verdict for edge from a full assessment: the level and cause as
+/// assessed, or with the CPU left out.
+#[must_use]
+pub fn verdict_for_edge(r: &Reading, b: &Budget, report_cpu: bool) -> (LoadPressure, &'static str) {
+    if report_cpu {
+        assess(r, b)
+    } else {
+        assess(&Reading { process_cpu: 0.0, hottest_thread: 0.0, memory: r.memory }, b)
+    }
+}
+
 // ── /proc sampling ───────────────────────────────────────────────────────────
 
 /// Cumulative CPU ticks (utime + stime) from a `/proc/.../stat` line. Only
@@ -359,6 +398,8 @@ pub struct Monitor {
     budget: Budget,
     window: VecDeque<Reading>,
     hold: Hysteresis,
+    /// [`REPORT_CPU_TO_EDGE`], held per monitor so a test sets it.
+    report_cpu: bool,
 }
 
 impl Monitor {
@@ -368,7 +409,15 @@ impl Monitor {
             budget,
             window: VecDeque::with_capacity(WINDOW),
             hold: Hysteresis::new(cooldown),
+            report_cpu: REPORT_CPU_TO_EDGE,
         }
+    }
+
+    /// The same monitor with the CPU reported to edge, or not.
+    #[must_use]
+    pub fn reporting_cpu(mut self, report: bool) -> Self {
+        self.report_cpu = report;
+        self
     }
 
     /// Take one raw reading at `now`: smooth, assess, hold, then report the
@@ -379,7 +428,27 @@ impl Monitor {
         }
         self.window.push_back(r);
         let smoothed = smooth(&self.window);
-        let (assessed, cause) = assess(&smoothed, &self.budget);
+        // The CPU's own level: always known and said, reported to edge only
+        // when [`REPORT_CPU_TO_EDGE`].
+        let (cpu, cpu_cause) = assess(&Reading { memory: 0.0, ..smoothed }, &self.budget);
+        let cpu_was = cpu_level();
+        CPU_LEVEL.store(cpu as u8, std::sync::atomic::Ordering::Relaxed);
+        if cpu != cpu_was && !self.report_cpu {
+            let line = format!(
+                "CAPACITY cpu {} → {} — cause={cpu_cause} process_cpu={:.0}% hottest_thread={:.0}% \
+                 (seen, NOT reported to edge: its page lever makes a replication walk cost more)",
+                cpu_was.as_str(),
+                cpu.as_str(),
+                smoothed.process_cpu * 100.0,
+                smoothed.hottest_thread * 100.0,
+            );
+            if cpu > cpu_was {
+                tracing::warn!("{line}");
+            } else {
+                tracing::info!("{line}");
+            }
+        }
+        let (assessed, cause) = verdict_for_edge(&smoothed, &self.budget, self.report_cpu);
         let held = self.hold.step(assessed, now);
         // A rig holds a relay at a level without having to load it.
         #[cfg(feature = "test-anchor")]
@@ -505,7 +574,7 @@ mod tests {
         let fake = Arc::new(Fake(Mutex::new(Vec::new())));
         crate::edge_hooks::set_sink(fake.clone());
         let t0 = Instant::now();
-        let mut m = Monitor::new(Budget::default(), Duration::from_secs(30));
+        let mut m = Monitor::new(Budget::default(), Duration::from_secs(30)).reporting_cpu(true);
         let calm = Reading { process_cpu: 0.1, hottest_thread: 0.1, memory: 0.1 };
         let spin = Reading { hottest_thread: 1.0, ..calm };
         assert_eq!(m.feed(calm, t0), LoadPressure::Normal);
@@ -527,6 +596,43 @@ mod tests {
         assert!(seen.contains(&LoadPressure::Critical), "{seen:?}");
         assert_eq!(seen.last(), Some(&LoadPressure::Normal), "{seen:?}");
         crate::edge_hooks::clear_sink();
+    }
+
+    /// The seat's loop (2026-12-08): a replication walk pins a worker, the
+    /// verdict goes Critical, edge shrinks its page, the walk costs more. With
+    /// the CPU held back edge hears Normal, the CPU's level is still known,
+    /// and memory still reaches the ladder.
+    #[test]
+    fn a_pinned_thread_is_seen_but_not_reported_to_edge() {
+        use std::sync::{Arc, Mutex};
+        struct Fake(Mutex<Vec<LoadPressure>>);
+        impl crate::edge_hooks::PressureSink for Fake {
+            fn set_load_pressure(&self, p: LoadPressure) {
+                self.0.lock().unwrap().push(p);
+            }
+        }
+        let _g = crate::edge_hooks::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::edge_hooks::clear_sink();
+        crate::edge_hooks::report_pressure(LoadPressure::Normal);
+        let fake = Arc::new(Fake(Mutex::new(Vec::new())));
+        crate::edge_hooks::set_sink(fake.clone());
+        let t0 = Instant::now();
+        let mut m = Monitor::new(Budget::default(), Duration::from_secs(30)).reporting_cpu(false);
+        let calm = Reading { process_cpu: 0.1, hottest_thread: 0.1, memory: 0.1 };
+        let spin = Reading { process_cpu: 1.0, hottest_thread: 1.0, ..calm };
+        for i in 0..8 {
+            assert_eq!(m.feed(spin, t0 + Duration::from_secs(i)), LoadPressure::Normal);
+        }
+        assert_eq!(cpu_level(), LoadPressure::Critical, "the CPU's level is still known");
+        assert!(fake.0.lock().unwrap().iter().all(|p| *p == LoadPressure::Normal), "edge hears Normal");
+        let full = Reading { memory: 1.0, ..spin };
+        for i in 8..16 {
+            m.feed(full, t0 + Duration::from_secs(i));
+        }
+        assert_ne!(current(), LoadPressure::Normal, "memory still reaches the ladder");
+        crate::edge_hooks::report_pressure(LoadPressure::Normal);
+        crate::edge_hooks::clear_sink();
+        assert!(!REPORT_CPU_TO_EDGE, "the hold is the shipped setting until edge's page lever changes");
     }
 
     #[test]

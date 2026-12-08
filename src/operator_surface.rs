@@ -120,6 +120,8 @@ pub async fn state(
             "transport_sleep_bound": crate::node_lifecycle::transport_registered(),
             "load_pressure": crate::edge_hooks::current().as_str(),
             "load_sink_bound": crate::edge_hooks::sink_registered(),
+            "cpu_level": crate::capacity_monitor::cpu_level().as_str(),
+            "cpu_reported_to_edge": crate::capacity_monitor::REPORT_CPU_TO_EDGE,
         },
     })
 }
