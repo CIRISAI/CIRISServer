@@ -602,7 +602,8 @@ impl MeshRuntime {
             std::env::var("CIRIS_DIRECT_LINK_FACILITATOR_PORT").ok().as_deref(),
         );
         tracing::info!(
-            proposing = direct.proposing,
+            // A node proposes only when it is allowed to AND has someone to ask.
+            proposing = direct.proposing && direct.has_facilitator,
             facilitator = ?direct.rns.as_ref().and_then(|d| d.facilitator.clone()),
             second_observer = ?direct.rns.as_ref().and_then(|d| d.facilitator2.clone()),
             serve_facilitator = ?direct.rns.as_ref().and_then(|d| d.serve_facilitator),
