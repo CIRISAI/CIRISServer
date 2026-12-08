@@ -499,6 +499,15 @@ impl Calls {
                     if !yields_to_other_call(j.opened(), alone, &j.call_id(), &call_id)
                         || Alert::parse(&alert) == Some(Alert::Notify)
                     {
+                        // This node's call stays. In a room of two the other
+                        // call, when its id is the higher, is the one that
+                        // gives way (`yields_to_other_call`): it is over, and
+                        // pressing call later must not walk into it (its row
+                        // is recent, and its withdrawal may not have landed).
+                        let pair = matches!(self.rooms.view(&room).await, Ok(Some(v)) if v.roster.len() <= 2);
+                        if pair && j.opened() && j.call_id() < call_id {
+                            crate::call_routes::mark_call_over(call_id);
+                        }
                         return;
                     }
                     tracing::info!(
@@ -521,8 +530,16 @@ impl Calls {
                     lock(&self.ring.outgoing).remove(&room);
                     j.replaced_by(&call_id);
                     let (pen, body) = j.rejoin_terms();
+                    let own_row = j.call_row();
                     drop(j);
                     let _ = self.leave_room(&room, "replaced").await;
+                    // The call that gave way is over and its row says so, as
+                    // when an opener leaves an empty call: a withdrawn call
+                    // row is never joined. Left standing, the other member's
+                    // next "call" joined this dead call id and rang nobody.
+                    if let Some(row) = own_row {
+                        self.withdraw_call_row(&room, &pen, &row).await;
+                    }
                     match self.join(&room, &pen, &body, Vec::new()).await {
                         Ok(_) => tracing::info!(room = %room, "call: joined the other member's call"),
                         Err(e) => {

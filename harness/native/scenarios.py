@@ -147,7 +147,7 @@ def stage_boot(ctx: Ctx) -> None:
         if bool(spec.get("late")) != late:
             continue
         n = ctx.mesh.add(spec["id"], canonical=spec["canonical"], dial=spec.get("dial"),
-                         fold=spec.get("fold", False), start=False)
+                         fold=spec.get("fold", False), start=False, hidden=spec.get("hidden", False))
         if spec["canonical"]:
             for kv in getattr(ctx.args, "seat_env", None) or []:
                 k, _, v = kv.partition("=")
@@ -979,6 +979,7 @@ def stage_call_both(ctx: Ctx) -> None:
     for t in ts:
         t.join()
     (sa, ja), (sb, jb) = out[a.name], out[b.name]
+    ctx.values["both_first_ids"] = {a.name: (ja or {}).get("call_id"), b.name: (jb or {}).get("call_id")}
     ctx.step("call_both:pressed", proves="both members join inside one second, before either holds the other's ring",
              status=[sa, sb], opened=[(ja or {}).get("opened"), (jb or {}).get("opened")],
              same_call_at_once=(ja or {}).get("call_id") == (jb or {}).get("call_id"))
@@ -997,6 +998,7 @@ def stage_call_both(ctx: Ctx) -> None:
     t0 = time.monotonic()
     try:
         ja2, jb2 = wait_for("the two calls to become one", one_call, min(wait, 60), every=1)
+        ctx.values["both_kept_id"] = ja2.get("call_id")
         ctx.step("call_both:one_call", proves="the room has ONE call: the same call id on both, two attendees on each",
                  secs=round(time.monotonic() - t0, 1), legs=[ja2.get("legs"), jb2.get("legs")])
         media(ctx, a, b, room, ":both")
@@ -1012,6 +1014,148 @@ def stage_call_both(ctx: Ctx) -> None:
                                     if k.startswith("mesh_media_")} for n in (a, b)})
     for n in (b, a):
         n.api("DELETE", f"/v1/chat/{room}/call")
+
+
+def stage_call_after_both(ctx: Ctx) -> None:
+    """After two calls became one and both left: the member whose call was
+    KEPT calls again. It must open a NEW call that rings the other, not walk
+    into the call that gave way (whose row is minutes old)."""
+    a, b = ctx.pair()
+    room = ctx.values["room"]
+    first = ctx.values.get("both_first_ids") or {}
+    kept = ctx.values.get("both_kept_id")
+    if not kept:
+        raise MeshError("the call follows call_both")
+    stayed, gave = (a, b) if first.get(a.name) == kept else (b, a)
+    time.sleep(2)
+    st, j = stayed.api("POST", f"/v1/chat/{room}/call", {"alert": "ring"})
+    new_id = (j or {}).get("call_id")
+    fresh = st == 200 and new_id not in (kept, first.get(gave.name))
+    ctx.step("call_after_both:open", proves="the member whose call was kept opens a NEW call (not the kept one, "
+             "not the one that gave way)", status=st, who=stayed.name, new_call=fresh)
+    if not fresh:
+        ctx.step.fail("call_after_both:open_NOT", "pressing call after two calls became one walked into a call "
+                      "that is over", [stayed, gave], r"call: (joined|joining|left)",
+                      joined=str(new_id)[:12], kept=str(kept)[:12], gave_way=str(first.get(gave.name))[:12])
+    try:
+        wait_for(f"{gave.name} to hear the ring", lambda: _ringing(gave, room), min(ctx.args.arrive_wait, 45), every=1)
+        ctx.step("call_after_both:ringing", proves="the other member hears the new call ring")
+    except MeshError:
+        ctx.step.fail("call_after_both:ringing_NOT", "the new call rang nobody", [stayed, gave], r"ring|call")
+    for n in (gave, stayed):
+        n.api("DELETE", f"/v1/chat/{room}/call")
+
+
+def _direct(n: Node) -> Dict[str, int]:
+    """A node's direct-link tokens (edge totals since boot), with the two that
+    say whether a code's hint attached an interface to the peer."""
+    st, m = n.api("GET", "/v1/federation/metrics", token=None)
+    tot = ((m or {}).get("data") or {}).get("metrics_totals") or {}
+    return {k: int(v) for k, v in tot.items() if k.startswith(("direct_", "mesh_code_hint"))}
+
+
+def stage_direct_after_accept(ctx: Ctx) -> None:
+    """A direct link forms only after the contact is accepted (Eric
+    2026-10-30 "only after consent can we go direct", confirmed 2026-12-08).
+    A adds B; while B has not accepted, B accepts no direct link from A and
+    neither node holds one (a punch shows each node the other's public
+    address). After B accepts, the link goes direct. The two nodes cannot dial
+    each other (`pair-hidden-via-canonical`), so the link is a forwarded one."""
+    a, b = ctx.pair()
+    wait = ctx.args.arrive_wait
+    announce = ctx.values.get("direct_announce", True)
+    for n in (a, b):
+        n.node_code()
+        if announce:
+            st, _ = n.api("POST", "/v1/federation/announce", {})
+            ctx.step(f"direct:announce:{n.name}", status=st)
+    # Each node must hold a PATH to the other before the add: a request on a
+    # link whose path the responder does not know is answered "busy" (edge
+    # 47.2.1), which is not the store's answer and costs the proposer a retry
+    # window. Announces cross the canonical within a few seconds.
+    time.sleep(float(ctx.values.get("direct_settle", 15)))
+    if ctx.values.get("add_by") == "id":
+        st, added = a.api("POST", "/v1/contacts", {"key_id": b.person}, timeout=40)
+    else:
+        st, body = b.api("GET", "/v1/self/contact-code")
+        st, added = a.api("POST", "/v1/contacts", {"key_id": (body or {}).get("code")})
+    t_add = time.monotonic()
+    ctx.step("direct:add", proves="A adds B; B has not added A", status=st)
+    if st not in (200, 201):
+        ctx.step.fail("direct:add_NOT", "the add was refused", [a], r"contact|code", seen=str(added)[:300])
+        raise MeshError("add refused")
+
+    def request_of(n: Node, who: str) -> Optional[Dict[str, Any]]:
+        st, inv = n.api("GET", "/v1/self/invites")
+        reqs = (inv or {}).get("contact_requests") if isinstance(inv, dict) else None
+        return next((r for r in (reqs or []) if r.get("requester_key_id") == who), None)
+
+    try:
+        entry = wait_for(f"{b.name} to see {a.name}'s request", lambda: request_of(b, a.person), wait)
+    except MeshError:
+        ctx.step.fail("direct:request_NOT", "A's request never reached B", [a, b], r"contacts:|withheld|person")
+        raise
+    ctx.step("direct:request_seen", proves="the request crossed the canonical", secs=round(time.monotonic() - t_add, 1))
+    # The hold: long enough for A's proposal, B's 4 s standing wait, and A's
+    # first retry (edge's base is 60 s).
+    hold = float(ctx.values.get("direct_hold", 75))
+    seen_up: List[str] = []
+    end = time.monotonic() + hold
+    while time.monotonic() < end:
+        da, db = _direct(a), _direct(b)
+        if da.get("direct_up") or db.get("direct_up") or da.get("direct_accepted") or db.get("direct_accepted"):
+            seen_up.append(f"{round(time.monotonic() - t_add, 1)}s a={da} b={db}")
+            break
+        time.sleep(2)
+    da, db = _direct(a), _direct(b)
+    lines = [l[l.index("direct link"):][:160] for n in (a, b) for l in n.grep(r"direct link: (proposing|accepting|a peer's proposal)|direct link ESTABLISHED")[-3:]]
+    if seen_up:
+        ctx.step.fail("direct:before_accept_NOT", "a direct link was accepted or came up BEFORE the contact was "
+                      "accepted: a person who only holds the other's code learned that node's public address",
+                      [a, b], r"direct link|CONTACT", first=seen_up[0][:600], lines=lines)
+        raise MeshError("direct link before acceptance")
+    asked = sum(db.get(k, 0) for k in ("direct_request_refused_no_standing", "direct_request_not_yet"))
+    ctx.step("direct:before_accept", proves=f"for {int(hold)} s after the request arrived, B accepted no direct link "
+             "and neither node held one", a=da, b=db,
+             proposed_by_a=da.get("direct_proposed", 0), refused_by_b=asked)
+    if not asked and not da.get("direct_skipped_no_standing"):
+        # Silence proves nothing: on one host a link that is a neighbour is never proposed on.
+        ctx.step.fail("direct:asked_NOT", "no proposal reached B and A skipped none: the hold was not exercised "
+                      "(is the link forwarded? `direct_link_seen_forwarded`, edge 47.2.2)", [a, b],
+                      r"direct link|code hint", a=da, b=db)
+        raise MeshError("the hold was not exercised")
+    acc = entry.get("accept") or {}
+    st, back = b.api(acc.get("method", "POST"), acc.get("path", "/v1/contacts"), acc.get("body"))
+    t_acc = time.monotonic()
+    ctx.step("direct:accept", proves="B accepts the contact", status=st)
+    if st not in (200, 201):
+        ctx.step.fail("direct:accept_NOT", "the accept call was refused", [b], r"contact", seen=str(back)[:300])
+        raise MeshError("accept refused")
+
+    def gone_direct() -> Optional[Tuple[Dict[str, int], Dict[str, int]]]:
+        x, y = _direct(a), _direct(b)
+        if x.get("direct_up") and y.get("direct_up"):
+            return x, y
+        return None
+
+    try:
+        da2, db2 = wait_for("the link to go direct after acceptance", gone_direct, min(wait, 90), every=1)
+        ctx.step("direct:after_accept", proves="after B accepts, the link goes direct on both nodes; the proposal "
+                 "that goes through is B's (its store changed), not a late retry of A's",
+                 secs=round(time.monotonic() - t_acc, 1), a=da2, b=db2,
+                 proposed_by_b=db2.get("direct_proposed", 0), accepted_by_a=da2.get("direct_accepted", 0))
+    except MeshError:
+        da2, db2 = _direct(a), _direct(b)
+        answered = (db2.get("direct_proposed", 0) and da2.get("direct_accepted", 0)) or \
+                   (da2.get("direct_proposed", 0) > da.get("direct_proposed", 0) and db2.get("direct_accepted", 0))
+        if answered:
+            # The answer is the gate; the punch is the field job's (two NATs).
+            ctx.step("direct:after_accept", proves="after B accepts, a proposal is ACCEPTED (the punch itself did not "
+                     "complete on this host: see the failure tokens)", punched=False, a=da2, b=db2)
+        else:
+            ctx.step.fail("direct:after_accept_NOT", "after B accepted, no direct link was accepted within the wait",
+                          [a, b], r"direct link|CONTACT", a=da2, b=db2)
+            raise
 
 
 def stage_call_again(ctx: Ctx) -> None:
@@ -1912,7 +2056,8 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "room_file": stage_room_file, "call": stage_call, "traces": stage_traces,
     "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3,
     "codes_restart": stage_codes_restart, "share": stage_share, "call_open_join": stage_call_open_join,
-    "call_both": stage_call_both,
+    "call_both": stage_call_both, "call_after_both": stage_call_after_both,
+    "direct_after_accept": stage_direct_after_accept,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
     "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "fed_claim_link": stage_fed_claim_link,
 }
@@ -1945,8 +2090,9 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "codes3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3"]),
     "share": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_open_join", "share"]),
     # Both press call at once: linked by code, and linked only through the canonical.
-    "call_both": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_both"]),
-    "call_both_seat": ("pair-via-canonical", ["boot", "claim", "contact_request", "codes_chat", "call_both"]),
+    "direct_after_accept": ("pair-hidden-via-canonical", ["boot", "claim", "direct_after_accept", "codes_chat"]),
+    "call_both": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_both", "call_after_both"]),
+    "call_both_seat": ("pair-via-canonical", ["boot", "claim", "contact_request", "codes_chat", "call_both", "call_after_both"]),
     "call3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3", "call3"]),
     "add_device": ("new-device", ["boot", "claim", "add_device"]),
     "claim_portable": ("new-device", ["boot", "claim", "claim_portable"]),

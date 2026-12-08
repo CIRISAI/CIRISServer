@@ -130,6 +130,10 @@ class Node:
     # a Python whose `ciris_server` is the 0.6 wheel), not the binary.
     fold: bool = False
     fold_python: str = ""
+    # `hidden`: the node publishes NO dial hint (it listens on the unspecified
+    # address, for which the server writes none), so no other node can attach
+    # to it: every link to it crosses a transport node, as behind NAT.
+    hidden: bool = False
     proc: Optional[subprocess.Popen] = None
     token: str = ""
     person: str = ""          # the owner's fed-ID key id (GET /v1/auth/me, after "root:")
@@ -147,12 +151,16 @@ class Node:
 
     # -- process --
 
+    @property
+    def listen(self) -> str:
+        return f"0.0.0.0:{self.port}" if self.hidden else self.transport
+
     def command(self) -> List[str]:
         boot = ",".join(self.dial) if self.dial else "none"
         if self.fold:
             return [self.fold_python or sys.executable, "-I", str(HARNESS / "fold_node.py"),
-                    "--home", str(self.home), "--listen", self.transport, "--bootstrap", boot]
-        return [str(self.binary), "--home", str(self.home), "--listen", self.transport, "--bootstrap", boot]
+                    "--home", str(self.home), "--listen", self.listen, "--bootstrap", boot]
+        return [str(self.binary), "--home", str(self.home), "--listen", self.listen, "--bootstrap", boot]
 
     def start(self, health_timeout: float = 240.0) -> float:
         """Start and wait for /health. Returns the seconds it took."""
@@ -451,7 +459,7 @@ class Mesh:
         return [n for n in self.nodes.values() if not n.canonical]
 
     def add(self, name: str, canonical: bool = False, dial: Optional[List[str]] = None,
-            fold: bool = False, start: bool = True) -> Node:
+            fold: bool = False, start: bool = True, hidden: bool = False) -> Node:
         """A node. A canonical dials only `dial` (other canonicals); every
         other node dials every canonical, then `dial`."""
         upstream = [] if canonical else [c.transport for c in self.canonicals]
@@ -459,7 +467,7 @@ class Mesh:
         n = Node(name=name, binary=self.binary, home=self.work / name / "home", port=self._port(),
                  log_path=self.work / name / "node.log", canonical=canonical,
                  dial=list(dict.fromkeys(upstream + extra)), env={"RUST_LOG": self.rust_log},
-                 fold=fold, fold_python=self.fold_python)
+                 fold=fold, fold_python=self.fold_python, hidden=hidden)
         self.nodes[name] = n  # before start, so a failed boot is still torn down
         if start:
             n.start()
