@@ -50,7 +50,7 @@ on:
         # by 2026-11-20 (v0.5.250's upload), and 0.5.228-0.5.233 on 2026-11-26
         # (before v0.5.254's upload, the project at 9.94 GiB); 0.5.234 is the
         # oldest release this lane can still install.
-        default: "0.5.238"
+        default: "0.5.240"
   pull_request:
     paths:
       # Anything that can change how an EXISTING database is read or migrated.
@@ -79,7 +79,7 @@ jobs:
     env:
       # The floor we claim to support upgrading from. Logged every run, so a
       # jump that quietly shortens is visible rather than assumed.
-      FROM_VERSION: ${{ inputs.from-version || '0.5.238' }}
+      FROM_VERSION: ${{ inputs.from-version || '0.5.240' }}
     steps:
       - uses: actions/checkout@v4
 
