@@ -87,6 +87,13 @@ BUILTIN: Dict[str, Decl] = {
         {"id": "bob"},
         {"id": "carol"},
     ]},
+    # Two agent homes (the fold) that reach each other only through the
+    # canonical: the agent's cross-NAT pair (#944), on one host.
+    "fold-pair-via-canonical": {"nodes": [
+        {"id": "canonical", "canonical": True, "claim": True},
+        {"id": "alice", "fold": True},
+        {"id": "bob", "fold": True},
+    ]},
     # Agent 3.0's fold: Alice is a binary node, Bob boots as the agent does.
     "fold-pair": {"nodes": [
         {"id": "canonical", "canonical": True, "claim": True},

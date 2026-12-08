@@ -585,7 +585,9 @@ def stage_codes(ctx: Ctx) -> None:
         n.node_code()  # learn the node's key id
         boot = n.dial or "none"
         ctx.step(f"codes:isolated:{n.name}", proves="this node bootstraps to nobody", bootstrap=boot)
-        if n.dial:
+        # HARNESS_CODES_ALLOW_BOOTSTRAP=1: the same exchange on nodes that
+        # bootstrap to a canonical (the agent's cross-NAT pair, #944).
+        if n.dial and os.environ.get("HARNESS_CODES_ALLOW_BOOTSTRAP") != "1":
             ctx.step.fail(f"codes:isolated_NOT:{n.name}", "the codes-only stage needs nodes with no bootstrap",
                           [n], r"bootstrap")
         st, body = n.api("POST", "/v1/federation/announce", {})
