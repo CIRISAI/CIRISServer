@@ -185,6 +185,10 @@ pub struct Joined {
     /// This node's key id.
     node: String,
     opened: bool,
+    /// What a rejoin needs (#955: this node leaves the call it opened and
+    /// answers the other's): the owner's pen in the room and the relay choice.
+    pen: Writer,
+    relay: bool,
     call_row: Option<String>,
     own_stream: StdMutex<Option<StreamId>>,
     publish_pending: AtomicBool,
@@ -245,6 +249,26 @@ impl Joined {
     #[must_use]
     pub fn opened(&self) -> bool {
         self.opened
+    }
+
+    /// The pen and the join body this node joined with.
+    pub(crate) fn rejoin_terms(&self) -> (Writer, JoinBody) {
+        (
+            self.pen.clone(),
+            JoinBody {
+                video: self.video,
+                relay: Some(self.relay),
+                alert: None,
+            },
+        )
+    }
+
+    /// Tell the call's socket that this call gave way to another in the room.
+    pub(crate) fn replaced_by(&self, other: &[u8; 32]) {
+        self.events.put(
+            None,
+            json!({ "type": "call_replaced", "call_id": hex::encode(other), "why": "both_called" }),
+        );
     }
 
     /// The call row this node wrote when it opened the call.
@@ -779,6 +803,8 @@ impl Calls {
             me: me.clone(),
             node: self.node.clone(),
             opened,
+            pen: person.clone(),
+            relay,
             call_row,
             own_stream: StdMutex::new(None),
             publish_pending: AtomicBool::new(false),

@@ -489,8 +489,47 @@ impl Calls {
                     tracing::info!(room = %room, "call: rung too often by one voice; dropped");
                     return;
                 }
-                if self.current(&room).is_some() {
-                    // Already in this room's call: nothing to ring.
+                if let Some(j) = self.current(&room) {
+                    // Already in this room's call: nothing to ring. Unless
+                    // both members pressed call at once (#955): each opened a
+                    // call before the other's ring arrived, and each would sit
+                    // alone in its own until the ring ran out. The opener of
+                    // the HIGHER call id leaves its call and answers this one.
+                    let alone = j.others_linked().is_empty() && j.attendees().len() <= 1;
+                    if !yields_to_other_call(j.opened(), alone, &j.call_id(), &call_id)
+                        || Alert::parse(&alert) == Some(Alert::Notify)
+                    {
+                        return;
+                    }
+                    tracing::info!(
+                        room = %room,
+                        "call: both members opened a call at once; this node's call gives way and it answers the other's"
+                    );
+                    lock(&self.ring.incoming).insert(
+                        room.clone(),
+                        Incoming {
+                            call_id,
+                            caller: from,
+                            node,
+                            video,
+                            since_ms,
+                            heard: Instant::now(),
+                        },
+                    );
+                    // This node's own ring is over without a word: the other
+                    // side dropped it (it was in its own call).
+                    lock(&self.ring.outgoing).remove(&room);
+                    j.replaced_by(&call_id);
+                    let (pen, body) = j.rejoin_terms();
+                    drop(j);
+                    let _ = self.leave_room(&room, "replaced").await;
+                    match self.join(&room, &pen, &body, Vec::new()).await {
+                        Ok(_) => tracing::info!(room = %room, "call: joined the other member's call"),
+                        Err(e) => {
+                            tracing::warn!(room = %room, refusal = %e, "call: could not join the other member's call");
+                            let _ = self.ring.end_incoming(&room, Some(&call_id), "timeout");
+                        }
+                    }
                     return;
                 }
                 if Alert::parse(&alert) == Some(Alert::Notify) {
@@ -834,9 +873,28 @@ impl Calls {
     }
 }
 
+/// Both members opened a call in one room (#955): whether THIS node's call
+/// gives way to the one it just heard a ring for. Only a call this node
+/// opened and is still alone in; the lower call id stays, so the two nodes
+/// decide the same way without a further message.
+#[must_use]
+pub(crate) fn yields_to_other_call(opened: bool, alone: bool, own: &[u8; 32], other: &[u8; 32]) -> bool {
+    opened && alone && other < own
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn of_two_calls_opened_at_once_exactly_one_gives_way() {
+        let (lo, hi) = ([1u8; 32], [2u8; 32]);
+        assert!(yields_to_other_call(true, true, &hi, &lo), "the higher id's opener answers the other");
+        assert!(!yields_to_other_call(true, true, &lo, &hi), "the lower id's opener stays");
+        assert!(!yields_to_other_call(false, true, &hi, &lo), "a member who joined a call is not its opener");
+        assert!(!yields_to_other_call(true, false, &hi, &lo), "a call somebody already joined stays");
+        assert!(!yields_to_other_call(true, true, &lo, &lo), "the same call is no second call");
+    }
 
     #[test]
     fn a_ring_map_names_no_node_and_a_map_with_a_dek_is_no_ring() {

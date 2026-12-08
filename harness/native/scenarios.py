@@ -956,6 +956,64 @@ def stage_call_pair(ctx: Ctx) -> None:
     _call_all(ctx, room, _people(ctx, 2), f"call_pair{n}")
 
 
+def stage_call_both(ctx: Ctx) -> None:
+    """Both members press call inside one second (CIRISServer#955).
+
+    Neither has the other's ring when it joins, so each OPENS a call. The
+    room must still end up with one call: the same call id on both, two
+    attendees, and a frame across."""
+    import threading
+    a, b = ctx.pair()
+    room = ctx.values.get("room")
+    if not room:
+        raise MeshError("the call follows a chat stage")
+    wait = ctx.args.arrive_wait
+    out: Dict[str, Any] = {}
+
+    def press(n: Node) -> None:
+        out[n.name] = n.api("POST", f"/v1/chat/{room}/call", {"alert": "ring", "video": True})
+
+    ts = [threading.Thread(target=press, args=(n,)) for n in (a, b)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    (sa, ja), (sb, jb) = out[a.name], out[b.name]
+    ctx.step("call_both:pressed", proves="both members join inside one second, before either holds the other's ring",
+             status=[sa, sb], opened=[(ja or {}).get("opened"), (jb or {}).get("opened")],
+             same_call_at_once=(ja or {}).get("call_id") == (jb or {}).get("call_id"))
+    if sa != 200 or sb != 200:
+        ctx.step.fail("call_both:pressed_NOT", "both joins must answer", [a, b], r"call")
+        return
+
+    def one_call() -> Optional[Any]:
+        va = a.api("GET", f"/v1/chat/{room}/call")[1] or {}
+        vb = b.api("GET", f"/v1/chat/{room}/call")[1] or {}
+        ja2, jb2 = va.get("joined") or {}, vb.get("joined") or {}
+        same = ja2.get("call_id") and ja2.get("call_id") == jb2.get("call_id")
+        both = len(ja2.get("attendees") or []) >= 2 and len(jb2.get("attendees") or []) >= 2
+        return (ja2, jb2) if same and both else None
+
+    t0 = time.monotonic()
+    try:
+        ja2, jb2 = wait_for("the two calls to become one", one_call, min(wait, 60), every=1)
+        ctx.step("call_both:one_call", proves="the room has ONE call: the same call id on both, two attendees on each",
+                 secs=round(time.monotonic() - t0, 1), legs=[ja2.get("legs"), jb2.get("legs")])
+        media(ctx, a, b, room, ":both")
+    except MeshError:
+        va = (a.api("GET", f"/v1/chat/{room}/call")[1] or {}).get("joined") or {}
+        vb = (b.api("GET", f"/v1/chat/{room}/call")[1] or {}).get("joined") or {}
+        ctx.step.fail("call_both:one_call_NOT", "each member opened its own call and neither joined the other's "
+                      "(CIRISServer#955): two call ids, one attendee each, both rings run out", [a, b],
+                      r"call: (joined|ringing)|opened", call_ids=[str(va.get("call_id"))[:12], str(vb.get("call_id"))[:12]],
+                      attendees=[len(va.get("attendees") or []), len(vb.get("attendees") or [])],
+                      media_tokens={n.name: {k: v for k, v in ((n.api("GET", "/v1/federation/metrics", token=None)[1] or {})
+                                    .get("data", {}).get("metrics_totals") or {}).items()
+                                    if k.startswith("mesh_media_")} for n in (a, b)})
+    for n in (b, a):
+        n.api("DELETE", f"/v1/chat/{room}/call")
+
+
 def stage_call_again(ctx: Ctx) -> None:
     """PRESSING CALL AFTER A CALL ENDED RINGS: (a) A rings, B declines, A
     leaves, B presses call 3 s later; (b) the two talk, both leave, B presses
@@ -1854,6 +1912,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "room_file": stage_room_file, "call": stage_call, "traces": stage_traces,
     "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3,
     "codes_restart": stage_codes_restart, "share": stage_share, "call_open_join": stage_call_open_join,
+    "call_both": stage_call_both,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
     "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "fed_claim_link": stage_fed_claim_link,
 }
@@ -1885,6 +1944,9 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "codes": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "codes_restart"]),
     "codes3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3"]),
     "share": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_open_join", "share"]),
+    # Both press call at once: linked by code, and linked only through the canonical.
+    "call_both": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_both"]),
+    "call_both_seat": ("pair-via-canonical", ["boot", "claim", "contact_request", "codes_chat", "call_both"]),
     "call3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3", "call3"]),
     "add_device": ("new-device", ["boot", "claim", "add_device"]),
     "claim_portable": ("new-device", ["boot", "claim", "claim_portable"]),
@@ -1911,6 +1973,8 @@ PLANS: Dict[str, str] = {
     "add_device": "an unclaimed first-run node with no bootstrap joins the owner by the add-device code alone",
     "claim_portable": "an unclaimed node is claimed at federation scope with a portable keyset read in place",
     "call_again": "pressing call just after a call ended (declined, or hung up) opens a new call that rings",
+    "call_both": "both members press call inside one second: the room ends with one call, not two (#955)",
+    "call_both_seat": "the same, between two nodes linked only through the canonical",
     "call3": "a call of three: the first rings, two answer, and audio from each opens on each other",
     "call_pair": "a call of two in the pair room: each hears the other (run before and after a restart)",
     "share": "in a live call A shares a screen: B's call socket carries the share's start and end events",
