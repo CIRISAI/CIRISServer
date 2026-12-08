@@ -180,6 +180,8 @@ pub fn router(
 ) -> axum::Router {
     axum::Router::new()
         .route("/v1/node/telemetry/logs", axum::routing::get(get_logs))
+        // 0.5's path: dashboards and runbooks written before 0.6 read it here.
+        .route("/v1/telemetry/logs", axum::routing::get(get_logs))
         .route_layer(axum::middleware::from_fn_with_state(
             engine,
             crate::auth::operator_gate::require_operator,

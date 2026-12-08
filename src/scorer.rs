@@ -1026,6 +1026,11 @@ pub async fn run_pass(engine: &Engine, node_key_id: &str, cfg: &ScorerConfig) ->
                  coalescing bucket, or the window is still Indeterminate (steady state, not a \
                  fault)"
             );
+        } else if n_summaries == 0 && n_agents == 0 {
+            // No agent has sent this node a trace in the window: there is
+            // nothing to score, and that is the ordinary state of a node no
+            // agent reports to yet.
+            tracing::debug!(window = cfg.window, raw_trace_events, "capacity scorer pass: no traces in the window, nothing to score");
         } else {
             tracing::warn!(
                 n_summaries,

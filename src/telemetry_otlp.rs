@@ -43,6 +43,8 @@ use crate::mesh_runtime::MeshRuntime;
 pub fn router(engine: Arc<ciris_persist::prelude::Engine>) -> Router {
     Router::new()
         .route("/v1/node/telemetry/otlp/metrics", axum::routing::get(get_metrics))
+        // 0.5's path: dashboards and runbooks written before 0.6 read it here.
+        .route("/v1/telemetry/otlp/metrics", axum::routing::get(get_metrics))
         .route_layer(axum::middleware::from_fn_with_state(
             Arc::clone(&engine),
             crate::auth::operator_gate::require_operator,

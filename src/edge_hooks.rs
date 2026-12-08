@@ -134,71 +134,71 @@ pub fn report_pressure(p: LoadPressure) -> bool {
 /// set_sink(Arc::new(MeshPressure(Arc::clone(mesh))));
 /// ```
 pub fn register_mesh(mesh: &Arc<crate::mesh_runtime::MeshRuntime>) {
-    let _ = mesh;
-    crate::node_lifecycle::clear_transport();
-    clear_sink();
+    crate::node_lifecycle::set_transport(Arc::new(MeshSleep {
+        mesh: Arc::clone(mesh),
+        runtime: tokio::runtime::Handle::current(),
+    }));
+    set_sink(Arc::new(MeshPressure(Arc::clone(mesh))));
     tracing::info!(
-        "LIFECYCLE: edge 47.0.0's mesh has no suspend/resume and no set_load_pressure \
-         (EDGE-47.0.1); a background pauses the server's loops and leaves calls, the \
-         links stay up, and the load verdict is held without a ladder"
+        "LIFECYCLE: the mesh is bound: a background suspends it and a foreground resumes it; \
+         the host's load verdict reaches edge's service ladder (forwarding is never shed)"
     );
 }
 
-// ── EDGE-47.0.1: the binding, ready for the 47.0.1 pin (does not compile on
-//    47.0.0, whose MeshHandle lacks these verbs) ─────────────────────────────
-//
-// /// How long past its own deadline to wait for `suspend` to answer.
-// const SUSPEND_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
-// /// How long a foregrounding host waits for the transport before its loops resume.
-// const RESUME_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-//
-// /// Sleeps and wakes the mesh. The host calls these from its lifecycle
-// /// callback, so the work goes to the node's runtime and the caller waits on
-// /// a channel, never with `block_on` (0.5's `EdgeSleep`).
-// pub struct MeshSleep {
-//     pub mesh: Arc<crate::mesh_runtime::MeshRuntime>,
-//     pub runtime: tokio::runtime::Handle,
-// }
-//
-// impl crate::node_lifecycle::TransportSleep for MeshSleep {
-//     fn suspend(&self, deadline: std::time::Duration) -> bool {
-//         let (tx, rx) = std::sync::mpsc::channel();
-//         let mesh = Arc::clone(&self.mesh);
-//         self.runtime.spawn(async move {
-//             let g = mesh.handle().await;
-//             let q = match g.as_ref() { Some(h) => h.suspend(deadline).await, None => false };
-//             let _ = tx.send(q);
-//         });
-//         rx.recv_timeout(deadline + SUSPEND_GRACE).unwrap_or(false)
-//     }
-//     fn resume(&self) {
-//         let (tx, rx) = std::sync::mpsc::channel();
-//         let mesh = Arc::clone(&self.mesh);
-//         self.runtime.spawn(async move {
-//             let g = mesh.handle().await;
-//             if let Some(h) = g.as_ref() { h.resume().await; }
-//             let _ = tx.send(());
-//         });
-//         if rx.recv_timeout(RESUME_WAIT).is_err() {
-//             tracing::warn!("LIFECYCLE foreground — the mesh is still reopening; the loops resume anyway");
-//         }
-//     }
-// }
-//
-// /// Feeds the host's verdict to edge's service ladder (0.5's `EdgePressure`).
-// pub struct MeshPressure(pub Arc<crate::mesh_runtime::MeshRuntime>);
-//
-// impl PressureSink for MeshPressure {
-//     fn set_load_pressure(&self, p: LoadPressure) {
-//         let p = match p {
-//             LoadPressure::Normal => ciris_edge::load_ladder::LoadPressure::Normal,
-//             LoadPressure::Warning => ciris_edge::load_ladder::LoadPressure::Warning,
-//             LoadPressure::Critical => ciris_edge::load_ladder::LoadPressure::Critical,
-//         };
-//         // `with_handle` is a `try_read`: a verdict never waits on the handle.
-//         let _tier = self.0.with_handle(|h| h.set_load_pressure(p));
-//     }
-// }
+// ── The binding (edge 47.0.1+: suspend, resume, set_load_pressure) ──────────
+
+/// How long past its own deadline to wait for `suspend` to answer.
+const SUSPEND_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long a foregrounding host waits for the transport before its loops resume.
+const RESUME_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Sleeps and wakes the mesh. The host calls these from its lifecycle
+/// callback, so the work goes to the node's runtime and the caller waits on
+/// a channel, never with `block_on` (0.5's `EdgeSleep`).
+pub struct MeshSleep {
+    pub mesh: Arc<crate::mesh_runtime::MeshRuntime>,
+    pub runtime: tokio::runtime::Handle,
+}
+
+impl crate::node_lifecycle::TransportSleep for MeshSleep {
+    fn suspend(&self, deadline: std::time::Duration) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mesh = Arc::clone(&self.mesh);
+        self.runtime.spawn(async move {
+            let g = mesh.handle().await;
+            let q = match g.as_ref() { Some(h) => h.suspend(deadline).await, None => false };
+            let _ = tx.send(q);
+        });
+        rx.recv_timeout(deadline + SUSPEND_GRACE).unwrap_or(false)
+    }
+    fn resume(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mesh = Arc::clone(&self.mesh);
+        self.runtime.spawn(async move {
+            let g = mesh.handle().await;
+            if let Some(h) = g.as_ref() { h.resume().await; }
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(RESUME_WAIT).is_err() {
+            tracing::warn!("LIFECYCLE foreground — the mesh is still reopening; the loops resume anyway");
+        }
+    }
+}
+
+/// Feeds the host's verdict to edge's service ladder (0.5's `EdgePressure`).
+pub struct MeshPressure(pub Arc<crate::mesh_runtime::MeshRuntime>);
+
+impl PressureSink for MeshPressure {
+    fn set_load_pressure(&self, p: LoadPressure) {
+        let p = match p {
+            LoadPressure::Normal => ciris_edge::load_ladder::LoadPressure::Normal,
+            LoadPressure::Warning => ciris_edge::load_ladder::LoadPressure::Warning,
+            LoadPressure::Critical => ciris_edge::load_ladder::LoadPressure::Critical,
+        };
+        // `with_handle` is a `try_read`: a verdict never waits on the handle.
+        let _tier = self.0.with_handle(|h| h.set_load_pressure(p));
+    }
+}
 
 #[cfg(test)]
 mod tests {

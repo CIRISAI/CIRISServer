@@ -542,9 +542,9 @@ pub async fn prime_capabilities(engine: &Arc<Engine>) {
             "conferred capability set primed for /v1/federation/conformance (boot-computed; \
              a conferral surfaces on the next restart)"
         ),
-        None => tracing::warn!(
-            "conferred capability set could NOT be read at boot — /v1/federation/conformance \
-             will report `null` (unknown), never an empty set"
+        None => tracing::info!(
+            "conferred capability set unknown at boot (the reason is the line above): \
+             /v1/federation/conformance reports `null`, never an empty set"
         ),
     }
     // REPLACE, so a re-composition re-primes rather than being ignored.
@@ -569,11 +569,17 @@ async fn node_conferred_capabilities(engine: &Arc<Engine>) -> Option<Vec<String>
         Some(k) => k.to_string(),
         None => engine.local_derived_key_id().await.ok()?,
     };
-    let record = engine
-        .federation_directory()
-        .lookup_public_key(&key_id)
-        .await
-        .ok()??;
+    let record = match engine.federation_directory().lookup_public_key(&key_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            tracing::info!(key_id = %key_id, "conformance: this node's key has no directory record yet, so its conferred set is unknown");
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(key_id = %key_id, error = %e, "conformance: this node's key record could not be read");
+            return None;
+        }
+    };
     Some(crate::mesh_genesis::conferred_scopes(&SignedKeyRecord {
         record,
     }))
