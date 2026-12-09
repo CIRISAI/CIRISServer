@@ -921,6 +921,22 @@ def stage_seat_gap(ctx: Ctx) -> None:
                           r"content row|grant|mint|key_not_held|open_failed|deliver", unopened=unopened)
 
 
+    # The People row names the chat it opens (CIRISClient#372, #373).
+    for n, other in ((a, b), (b, a)):
+        st, got = n.api("GET", "/v1/contacts")
+        rows = (got or {}).get("contacts") or [] if isinstance(got, dict) else []
+        row = next((r for r in rows if r.get("fed_id") == other.person), None) or {}
+        ok = row.get("chat_community_id") == room and row.get("chat_started") is True
+        if ok:
+            ctx.step(f"seat_gap:contact_row:{n.name}", proves="the contact's row carries the person's fed ID and "
+                     "the pair room it opens", chat_started=row.get("chat_started"))
+        else:
+            ctx.step.fail(f"seat_gap:contact_row_NOT:{n.name}", "the contact's row must name the person (fed_id) "
+                          "and the pair room (chat_community_id, chat_started)", [n], r"contacts|pair",
+                          status=st, row={k: row.get(k) for k in ("fed_id", "chat_community_id", "chat_started")},
+                          rows=len(rows))
+
+
 def _seated(ctx: Ctx, tag: str, room: str, nodes: List[Node], wait: float) -> None:
     """Every node lists the room with `len(nodes)` members."""
     want = len(nodes)

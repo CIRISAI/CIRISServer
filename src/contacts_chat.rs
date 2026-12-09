@@ -803,26 +803,39 @@ async fn list_contacts(State(st): State<ChatState>, headers: HeaderMap) -> Respo
         .map(|v| v.into_iter().map(|(who, ..)| who).collect());
     match ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await {
         Ok(rows) => {
-            let contacts: Vec<serde_json::Value> = rows
-                .iter()
-                .map(|h| {
-                    let mutual = match (&added_me, h.identity.as_ref()) {
-                        (Some(set), Some(person)) => serde_json::json!(set.contains(person)),
-                        _ => serde_json::Value::Null,
-                    };
-                    serde_json::json!({
-                        "mutual": mutual,
-                        "key_id": h.identity.clone().unwrap_or_else(|| h.node.clone()),
-                        "node": h.node,
-                        "identity": h.identity,
-                        "kind": h.kind,
-                        "dial_hints": h.hints.len(),
-                        "recorded_at": chrono::DateTime::from_timestamp_millis(h.recorded_at_ms)
-                            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-                        "contact": true,
-                    })
-                })
-                .collect();
+            let mut contacts: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
+            for h in &rows {
+                let mutual = match (&added_me, h.identity.as_ref()) {
+                    (Some(set), Some(person)) => serde_json::json!(set.contains(person)),
+                    _ => serde_json::Value::Null,
+                };
+                // The pair room this owner holds with the person, when there
+                // is one (CIRISClient#372: the row said "No messages yet"
+                // beside a live chat because the node named no room).
+                // Unreadable: `null`, never `false`.
+                let pair = match h.identity.as_deref() {
+                    Some(person) => st.rooms.pair_room(&owner.key_id, person).await.ok(),
+                    None => Some(None),
+                };
+                let chat_community_id = pair.as_ref().and_then(|r| r.as_ref().map(|r| r.group.clone()));
+                let chat_started = pair.as_ref().map(Option::is_some);
+                contacts.push(serde_json::json!({
+                    "mutual": mutual,
+                    "key_id": h.identity.clone().unwrap_or_else(|| h.node.clone()),
+                    // The PERSON's fed ID, when the code named one
+                    // (CIRISClient#373); `key_id` falls back to the node.
+                    "fed_id": h.identity,
+                    "node": h.node,
+                    "identity": h.identity,
+                    "kind": h.kind,
+                    "dial_hints": h.hints.len(),
+                    "recorded_at": chrono::DateTime::from_timestamp_millis(h.recorded_at_ms)
+                        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+                    "contact": true,
+                    "chat_community_id": chat_community_id,
+                    "chat_started": chat_started,
+                }));
+            }
             Json(serde_json::json!({"contacts": contacts, "total": contacts.len()})).into_response()
         }
         Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "contacts.store_unavailable", e.to_string()),
