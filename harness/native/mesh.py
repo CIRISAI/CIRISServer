@@ -233,6 +233,24 @@ class Node:
             pass
         return code
 
+    def kill(self) -> Optional[int]:
+        """SIGKILL this node's process group with no warning (a phone's
+        low-memory kill): nothing is flushed, no stop runs."""
+        code = None
+        if self.proc and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+                code = self.proc.wait(timeout=10)
+            except ProcessLookupError:
+                pass
+        self.proc = None
+        (self.log_path.parent / "pid").unlink(missing_ok=True)
+        try:
+            wait_for(f"{self.name} ports to free", lambda: port_pair_free(self.port), 30, every=0.5)
+        except MeshError:
+            pass
+        return code
+
     def log_tail(self, n: int = 60) -> str:
         try:
             lines = self.log_path.read_text(errors="replace").splitlines()
@@ -439,6 +457,7 @@ class Mesh:
         self.rust_log = rust_log
         self.fold_python = fold_python
         self.nodes: Dict[str, Node] = {}
+        self.proxies: Dict[str, List[Any]] = {}
         self._next_port = PORT_LO
 
     def _port(self) -> int:
@@ -450,6 +469,16 @@ class Mesh:
             p += 2
         raise MeshError(f"no free port pair in {PORT_LO}–{PORT_HI}")
 
+    def _proxy_port(self) -> int:
+        """A free port for a link proxy, taken from the top of the range."""
+        taken = {px.port for ps in self.proxies.values() for px in ps}
+        p = PORT_HI
+        while p > PORT_LO:
+            if p not in taken and port_pair_free(p - 1):
+                return p
+            p -= 2
+        raise MeshError("no free port for a link proxy")
+
     @property
     def canonicals(self) -> List[Node]:
         return [n for n in self.nodes.values() if n.canonical]
@@ -459,11 +488,22 @@ class Mesh:
         return [n for n in self.nodes.values() if not n.canonical]
 
     def add(self, name: str, canonical: bool = False, dial: Optional[List[str]] = None,
-            fold: bool = False, start: bool = True, hidden: bool = False) -> Node:
+            fold: bool = False, start: bool = True, hidden: bool = False, droppable: bool = False) -> Node:
         """A node. A canonical dials only `dial` (other canonicals); every
-        other node dials every canonical, then `dial`."""
+        other node dials every canonical, then `dial`. `droppable`: every
+        address it dials is reached through a `LinkProxy` the harness can cut
+        (`self.proxies[name]`)."""
         upstream = [] if canonical else [c.transport for c in self.canonicals]
         extra = [self.nodes[d].transport for d in (dial or [])]
+        if droppable:
+            from .flap import LinkProxy
+            via = []
+            for addr in dict.fromkeys(upstream + extra):
+                host, _, port = addr.rpartition(":")
+                px = LinkProxy((host, int(port)), self._proxy_port())
+                self.proxies.setdefault(name, []).append(px)
+                via.append(px.address)
+            upstream, extra = via, []
         n = Node(name=name, binary=self.binary, home=self.work / name / "home", port=self._port(),
                  log_path=self.work / name / "node.log", canonical=canonical,
                  dial=list(dict.fromkeys(upstream + extra)), env={"RUST_LOG": self.rust_log},
@@ -476,6 +516,9 @@ class Mesh:
     def stop(self) -> None:
         for n in reversed(list(self.nodes.values())):
             n.stop()
+        for ps in self.proxies.values():
+            for px in ps:
+                px.close()
 
     @staticmethod
     def down(work: Path) -> List[str]:

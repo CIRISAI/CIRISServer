@@ -52,6 +52,13 @@ BUILTIN: Dict[str, Decl] = {
         {"id": "alice", "hidden": True},
         {"id": "bob", "hidden": True},
     ]},
+    # The same, and bob's one link to the mesh runs through a proxy the
+    # harness can cut (`droppable`): a phone whose network comes and goes.
+    "pair-hidden-droppable": {"nodes": [
+        {"id": "canonical", "canonical": True, "claim": True},
+        {"id": "alice", "hidden": True},
+        {"id": "bob", "hidden": True, "droppable": True},
+    ]},
     # The seat's shape: the canonical first, loaded by the `churn` stage; the
     # two people start only at the `arrive` stage, so they meet a full seat.
     "seat-pair": {"nodes": [
@@ -148,7 +155,7 @@ def check(t: Decl) -> None:
     if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
         raise Unrealizable(f"node ids must be unique non-empty strings: {ids}")
     for n in nodes:
-        unknown = set(n) - {"id", "canonical", "claim", "dial", "fold", "late", "hidden"}
+        unknown = set(n) - {"id", "canonical", "claim", "dial", "fold", "late", "hidden", "droppable"}
         if unknown:
             raise Unrealizable(f"{n['id']}: unknown keys {sorted(unknown)}")
     order = [n["id"] for n in boot_order(t)]

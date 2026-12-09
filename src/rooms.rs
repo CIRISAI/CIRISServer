@@ -399,6 +399,24 @@ impl Voice {
 }
 
 /// The sealed store of voices and of the person's room-binding key.
+/// One envelope in the outbox ([`Voices::put_outbox`]): the sealed bytes as
+/// they were handed to edge, so a later send is the SAME envelope under the
+/// same id (a receiver that already took it answers as before and never
+/// stores it twice).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Outgoing {
+    /// The envelope id (hex).
+    id: String,
+    /// The recipient id (hex).
+    rcpt: String,
+    /// The sealed bytes (hex).
+    sealed: String,
+    /// The envelope's kind (`invite`, `answer`, `propose`, ...), for the log.
+    kind: String,
+    /// When its life ends (ms).
+    expires_ms: u64,
+}
+
 pub struct Voices {
     kv: SealedKv,
 }
@@ -613,15 +631,83 @@ impl Voices {
                 &serde_json::to_vec(&(inviter, inviter_kem_hex))?,
             )
             .await
-            .map_err(|e| anyhow!("{e}"))
+            .map_err(|e| anyhow!("{e}"))?;
+        self.put_accepted_at(room, now_ms()).await
     }
 
-    /// Drop a private room's accepted invitation: its room key is seated.
+    /// Drop a private room's accepted invitation: its room key is seated,
+    /// or the invitation's life ended.
     async fn drop_accepted(&self, room: &str) -> Result<()> {
         self.kv
             .delete(format!("accepted/{room}").as_bytes())
             .await
+            .map_err(|e| anyhow!("{e}"))?;
+        self.kv
+            .delete(format!("accepted_at/{room}").as_bytes())
+            .await
             .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// The proposal (row id, hex) this node's room key in `room` already
+    /// accepted: a second copy of it is skipped.
+    async fn answered(&self, room: &str) -> Result<Option<String>> {
+        Ok(self
+            .kv
+            .get(format!("answered/{room}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .map(|v| String::from_utf8_lossy(&v).into_owned()))
+    }
+
+    async fn put_answered(&self, room: &str, proposal_hex: &str) -> Result<()> {
+        self.kv
+            .put(format!("answered/{room}").as_bytes(), proposal_hex.as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// When this node's owner accepted `room`'s invitation (ms). Absent for
+    /// an acceptance kept by a build before 0.6.7.
+    async fn accepted_at(&self, room: &str) -> Result<Option<u64>> {
+        Ok(self
+            .kv
+            .get(format!("accepted_at/{room}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .and_then(|v| String::from_utf8_lossy(&v).parse().ok()))
+    }
+
+    async fn put_accepted_at(&self, room: &str, at_ms: u64) -> Result<()> {
+        self.kv
+            .put(format!("accepted_at/{room}").as_bytes(), at_ms.to_string().as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// A sealed envelope this node was asked to send, kept until edge says
+    /// it was delivered or held, or its life ends (CIRISServer#962: edge
+    /// keeps an outstanding envelope in memory only, so a node killed with
+    /// one outstanding lost it, and nobody sent it again).
+    async fn put_outbox(&self, e: &Outgoing) -> Result<()> {
+        self.kv
+            .put(format!("outbox/{}", e.id).as_bytes(), &serde_json::to_vec(e)?)
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn drop_outbox(&self, id: &str) -> Result<()> {
+        self.kv
+            .delete(format!("outbox/{id}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn outbox(&self) -> Result<Vec<Outgoing>> {
+        let rows = self.kv.list(b"outbox/").await.map_err(|e| anyhow!("{e}"))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(_, v)| serde_json::from_slice(&v).ok())
+            .collect())
     }
 
     async fn accepted(&self, room: &str) -> Result<Option<(String, String)>> {
@@ -829,6 +915,16 @@ impl Inbox {
     }
 }
 
+impl Inbox {
+    /// Forget what became of `id`: it is being sent again.
+    fn forget_outcome(&self, id: &[u8; 16]) {
+        self.outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id);
+    }
+}
+
 impl MailHost for Inbox {
     fn deliver(&self, _id: [u8; 16], recipient: [u8; 32], bytes: Arc<[u8]>) {
         tracing::info!(recipient = %hex::encode(&recipient[..6]), len = bytes.len(), "rooms: sealed envelope delivered");
@@ -940,6 +1036,9 @@ pub struct RoomsHost {
     notes: Arc<Mutex<Vec<String>>>,
     calls: Arc<std::sync::OnceLock<Arc<crate::call_routes::Calls>>>,
     bindings: Arc<crate::room_binding::OpenedBindings>,
+    /// Envelope ids this PROCESS handed to edge. An outbox entry not in it
+    /// was sent by an earlier process: edge no longer knows it.
+    handed: Arc<Mutex<BTreeSet<[u8; 16]>>>,
     /// The last of edge's file waits a pull of each row was parked on (a
     /// repeat pull of a parked row joins it and is told nothing new).
     parked_on: Arc<Mutex<BTreeMap<RowId, Option<&'static str>>>>,
@@ -1513,6 +1612,7 @@ impl RoomsHost {
             notes: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(std::sync::OnceLock::new()),
             bindings: Arc::new(crate::room_binding::OpenedBindings::default()),
+            handed: Arc::new(Mutex::new(BTreeSet::new())),
             parked_on: Arc::new(Mutex::new(BTreeMap::new())),
             mail_lock: Arc::new(tokio::sync::Mutex::new(())),
             admitted_primed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1571,8 +1671,13 @@ impl RoomsHost {
         if let Some(p) = identity_ref_thumbprint(person) {
             ids.insert(p);
         }
+        let mut unreadable = 0usize;
         for v in self.voices().await?.all().await.map_err(store)? {
-            if let Ok(w) = v.writer().await {
+            let w = v.writer().await;
+            if w.is_err() {
+                unreadable += 1;
+            }
+            if let Ok(w) = w {
                 ids.insert(w.pen.kid);
                 // Mail is addressed to a person's roster, never one of its
                 // keys (Eric, 2026-12-07): a later device's key answers for
@@ -1595,10 +1700,38 @@ impl RoomsHost {
             }
         };
         if changed {
-            if let Some(m) = self.mesh() {
-                let g = m.handle().await;
-                if let Some(h) = g.as_ref() {
-                    let _ = h.set_identity_recipients(ids.into_iter().collect());
+            // The set is remembered as told only once edge took it: a mesh
+            // that is not up yet, or a refused set, is told again on the
+            // next pass (CIRISServer#962).
+            let n = ids.len();
+            let told = match self.mesh() {
+                Some(m) => {
+                    let g = m.handle().await;
+                    match g.as_ref() {
+                        Some(h) => h
+                            .set_identity_recipients(ids.into_iter().collect())
+                            .map_err(|e| e.to_string()),
+                        None => Err("the mesh has no handle yet".to_owned()),
+                    }
+                }
+                None => Err("no mesh runs here".to_owned()),
+            };
+            match told {
+                Ok(()) => tracing::info!(
+                    recipients = n,
+                    voices_unreadable = unreadable,
+                    "rooms: the mailbox was told which keys this node answers for"
+                ),
+                Err(e) => {
+                    self.recipients
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
+                    tracing::warn!(
+                        recipients = n,
+                        error = %e,
+                        "rooms: the mailbox was NOT told which keys this node answers for; it is told again on the next pass"
+                    );
                 }
             }
         }
@@ -1768,6 +1901,25 @@ impl RoomsHost {
         };
         if voices.accepted(group).await.map_err(store)?.is_none() {
             return Ok(false);
+        }
+        // A seat is pending only while the invitation and its answer live
+        // (`INVITE_TTL_S`): past that nothing in flight can seat this key,
+        // and the person is told the room is not theirs (they ask to be
+        // invited again) instead of "still being added" for ever.
+        let life_ms = u64::from(INVITE_TTL_S) * 1000;
+        match voices.accepted_at(group).await.map_err(store)? {
+            Some(at) if now_ms().saturating_sub(at) > life_ms => {
+                if let Err(e) = voices.drop_accepted(group).await {
+                    tracing::debug!(error = %e, room = %group, "rooms: an ended acceptance is not dropped");
+                }
+                tracing::info!(room = %group, accepted_at_ms = at, "rooms: an accepted invitation's life ended with no seat; the seat is no longer pending");
+                return Ok(false);
+            }
+            Some(_) => {}
+            // Kept by a build before 0.6.7: its life starts now.
+            None => {
+                let _ = voices.put_accepted_at(group, now_ms()).await;
+            }
         }
         let key = v.writer().await.map_err(store)?.pen.iss;
         let seated = match self.view(group).await {
@@ -3461,6 +3613,27 @@ impl RoomsHost {
                 "inviter_record",
                 Value::Bytes(hex::decode(&v.record_statement).map_err(store)?),
             ));
+            // The inviting room key's in-room owner binding of THIS node
+            // (CIRISServer#962). The answer is addressed to that room key,
+            // and the invitee's mailbox routes it only to a link whose node
+            // the invitee's store places in the key's room (edge
+            // `mail_claim`: `room_of_key` + `node_member`). The invitation
+            // gives the invitee the founding and the key's record, so the
+            // store knows the key's room; without the binding it then reads
+            // this node as NOT standing there, and every link formed after
+            // the invitation arrived has this node's claim refused: the
+            // answer waited unsent and the invitee was never seated.
+            match self.ensure_in_room_binding(v).await {
+                Ok(sts) => members.push((
+                    "inviter_binding",
+                    Value::Array(sts.into_iter().map(Value::Bytes).collect()),
+                )),
+                Err(r) => tracing::warn!(
+                    room = %room.group,
+                    refusal = %r,
+                    "rooms: the invitation leaves without the inviter's in-room owner binding; the answer may not find this node after a reconnect"
+                ),
+            }
         } else if let Some(rec) = self.person_record(w.iss()).await? {
             // A public room's inviter is the person: their own `user` key
             // record goes with the invitation, so the invitee's node holds it
@@ -3561,9 +3734,109 @@ impl RoomsHost {
         let h = g
             .as_ref()
             .ok_or_else(|| Refusal::new(503, "membership.no_mesh", "The mesh isn't running on this node, so nothing can be sent."))?;
+        let len = sealed.len();
+        let kind = cde::decode(pt).ok().and_then(|v| text_of(&v, "t")).unwrap_or_default();
+        // Kept before it is handed over: edge holds an outstanding envelope
+        // in memory only (CIRISServer#962).
+        let kept = Outgoing {
+            id: hex::encode(id),
+            rcpt: hex::encode(rcpt),
+            sealed: hex::encode(&sealed),
+            kind: kind.clone(),
+            expires_ms: now_ms().saturating_add(u64::from(INVITE_TTL_S) * 1000),
+        };
+        match self.voices().await {
+            Ok(vs) => {
+                if let Err(e) = vs.put_outbox(&kept).await {
+                    tracing::warn!(envelope = %kept.id, error = %e, "rooms: a sealed envelope was not kept in the outbox; it is not sent again after a restart");
+                }
+            }
+            Err(r) => tracing::warn!(envelope = %kept.id, refusal = %r, "rooms: a sealed envelope was not kept in the outbox; it is not sent again after a restart"),
+        }
         h.send_sealed(id, rcpt, INVITE_TTL_S, SealedScope::Stranger, Arc::from(sealed))
             .map_err(|e| Refusal::new(503, "membership.mailbox_unavailable", e.to_string()))?;
+        self.handed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id);
+        tracing::info!(
+            envelope = %hex::encode(id),
+            kind = %kind,
+            recipient = %hex::encode(&rcpt[..6]),
+            len,
+            "rooms: sealed envelope handed to the mesh"
+        );
         Ok(hex::encode(id))
+    }
+
+    /// Settle the outbox: an envelope edge delivered, or a forwarder holds,
+    /// is done; one whose life ended is dropped; one edge could not route,
+    /// let expire, or never heard of in this process (the node restarted
+    /// with it outstanding) is handed over again, the same bytes under the
+    /// same id.
+    async fn settle_outbox(&self) {
+        let Ok(voices) = self.voices().await else { return };
+        let entries = match voices.outbox().await {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!(error = %e, "rooms: the outbox was not read");
+                return;
+            }
+        };
+        let now = now_ms();
+        for e in entries {
+            let mut id = [0u8; 16];
+            let mut rcpt = [0u8; 32];
+            let sealed = hex::decode(&e.sealed).unwrap_or_default();
+            if hex::decode_to_slice(&e.id, &mut id).is_err()
+                || hex::decode_to_slice(&e.rcpt, &mut rcpt).is_err()
+                || sealed.is_empty()
+            {
+                let _ = voices.drop_outbox(&e.id).await;
+                continue;
+            }
+            let outcome = self.inbox.outcome(&id);
+            let done = matches!(outcome.as_deref(), Some("delivered" | "held"))
+                || outcome.as_deref() == Some(ENVELOPE_INVALID);
+            let left_s = e.expires_ms.saturating_sub(now) / 1000;
+            if done || left_s == 0 {
+                if !done {
+                    tracing::info!(envelope = %e.id, kind = %e.kind, last = ?outcome, "rooms: a sealed envelope's life ended undelivered; it is dropped from the outbox");
+                }
+                let _ = voices.drop_outbox(&e.id).await;
+                self.handed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
+                continue;
+            }
+            let handed = self.handed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&id);
+            let again = match outcome.as_deref() {
+                Some("no_route" | "expired") => true,
+                // Edge still has it, unless an earlier process handed it over.
+                None => !handed,
+                Some(_) => false,
+            };
+            if !again {
+                continue;
+            }
+            let Some(m) = self.mesh() else { continue };
+            let g = m.handle().await;
+            let Some(h) = g.as_ref() else { continue };
+            self.inbox.forget_outcome(&id);
+            let ttl = u32::try_from(left_s).unwrap_or(INVITE_TTL_S).clamp(1, INVITE_TTL_S);
+            match h.send_sealed(id, rcpt, ttl, SealedScope::Stranger, Arc::from(sealed)) {
+                Ok(()) => {
+                    self.handed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
+                    tracing::info!(
+                        envelope = %e.id,
+                        kind = %e.kind,
+                        last = ?outcome,
+                        after_restart = !handed,
+                        ttl_s = ttl,
+                        "rooms: a sealed envelope from the outbox was handed to the mesh again"
+                    );
+                }
+                Err(err) => tracing::info!(envelope = %e.id, error = %err, "rooms: an outbox envelope was not handed over; tried again on the next pass"),
+            }
+        }
     }
 
     /// Read every delivered envelope: invitations go to the person's inbox,
@@ -3603,6 +3876,7 @@ impl RoomsHost {
             tracing::warn!(refusal = %r, "rooms: the person's device occurrence was not placed at federation");
         }
         self.answer_for(person.iss()).await?;
+        self.settle_outbox().await;
         let mail = self.inbox.take();
         let read = mail.len();
         if mail.is_empty() {
@@ -3613,26 +3887,55 @@ impl RoomsHost {
         let mine = identity_ref_thumbprint(person.iss());
         let all = voices.all().await.map_err(store)?;
         for (rcpt, bytes) in mail {
-            let sk = if Some(rcpt) == mine {
-                voices.binding(person.iss()).await.map_err(store)?
-            } else {
-                let mut found = None;
-                for v in &all {
-                    if v.writer().await.map_err(store)?.pen.kid == rcpt {
-                        found = Some(v.xwing().map_err(store)?);
+            // The keys the envelope may be sealed to. Addressed to the
+            // person: the person's binding key, or (0.6.7, CIRISServer#962)
+            // one of the person's room keys here, for mail that is FOR a
+            // room key not seated yet and so cannot be routed to it.
+            let mut sks = Vec::new();
+            if Some(rcpt) == mine {
+                sks.push(voices.binding(person.iss()).await.map_err(store)?);
+                for v in all.iter().filter(|v| v.person == person.iss()) {
+                    if let Ok(sk) = v.xwing() {
+                        sks.push(sk);
                     }
                 }
-                let Some(sk) = found else {
-                    tracing::info!("rooms: an envelope for a key this node no longer holds");
+            } else {
+                for v in &all {
+                    if v.writer().await.map_err(store)?.pen.kid == rcpt {
+                        sks.push(v.xwing().map_err(store)?);
+                    }
+                }
+                if sks.is_empty() {
+                    tracing::info!(recipient = %hex::encode(&rcpt[..6]), "rooms: an envelope for a key this node no longer holds");
                     continue;
-                };
-                sk
-            };
-            let Ok(pt) = Rooms::open_sealed(&sk, INVITATION_INFO.as_bytes(), &bytes) else {
-                tracing::info!("rooms: an envelope did not open");
+                }
+            }
+            let Some(pt) = sks
+                .iter()
+                .find_map(|sk| Rooms::open_sealed(sk, INVITATION_INFO.as_bytes(), &bytes).ok())
+            else {
+                tracing::info!(
+                    recipient = %hex::encode(&rcpt[..6]),
+                    to_person = Some(rcpt) == mine,
+                    keys_tried = sks.len(),
+                    len = bytes.len(),
+                    "rooms: an envelope did not open"
+                );
                 continue;
             };
-            let Ok(v) = cde::decode(&pt) else { continue };
+            let Ok(v) = cde::decode(&pt) else {
+                tracing::info!(len = bytes.len(), "rooms: an envelope opened but did not decode");
+                continue;
+            };
+            // One line per envelope read (CIRISServer#961, #962: an envelope
+            // that was delivered and then not acted on left no trace).
+            tracing::info!(
+                kind = %text_of(&v, "t").unwrap_or_default(),
+                room = %text_of(&v, "room").unwrap_or_default(),
+                len = bytes.len(),
+                to_person = Some(rcpt) == mine,
+                "rooms: envelope read"
+            );
             match text_of(&v, "t").as_deref() {
                 Some("invite") => {
                     let founding = bytes_of(&v, "founding").unwrap_or_default();
@@ -3646,6 +3949,15 @@ impl RoomsHost {
                         ("the proposal", proposal.clone()),
                     ] {
                         self.admit_carried(&st, what).await;
+                    }
+                    // The inviter's in-room owner binding places the
+                    // inviter's node in the room for this node's mailbox
+                    // (CIRISServer#962): held before the answer is sent.
+                    if let Some(Value::Array(ob)) = v.get_text("inviter_binding") {
+                        for st in ob.iter().filter_map(Value::as_bytes) {
+                            self.admit_carried(st, "the inviter's owner binding (room scope)").await;
+                            self.note_in_room_binding(st);
+                        }
                     }
                     let Some(proposal_row) = RowId::of_statement(&proposal) else {
                         self.note("an invitation without a proposal row, not held".into());
@@ -4588,6 +4900,7 @@ impl RoomsHost {
     /// (`propose_member` naming it, CC 3.1.3.2) and sends the proposal to it,
     /// sealed to its `kem_xwing_pubkey`.
     async fn on_key_offer(&self, person: &Writer, room: &RoomView, joiner: &str, v: &Value) -> Result<(), Refusal> {
+        let mut claimed_person: Option<String> = None;
         let room_id = room.group.clone();
         self.admit_carried(&bytes_of(v, "person_record").unwrap_or_default(), "the joiner's person record").await;
         let record = bytes_of(v, "record").unwrap_or_default();
@@ -4616,6 +4929,7 @@ impl RoomsHost {
                             self.admit_carried(st, "the joiner's claimed occurrence").await;
                         }
                         self.note(format!("binding claim heard: {joiner} in {room_id} claims {}", c.person));
+                        claimed_person = Some(c.person.clone());
                     }
                 }
                 Err(e) => self.note(format!("an answer's binding flows did not decode: {e:?}")),
@@ -4642,6 +4956,25 @@ impl RoomsHost {
         ]));
         let id = self.send_envelope(rcpt, &kem, &pt).await?;
         self.note(format!("proposal {} of room key {joiner} in {room_id} sent (envelope {id})", row_hex(&prow)));
+        // The same proposal, addressed to the joiner's PERSON and sealed to
+        // the same room key (CIRISServer#962). This node's mailbox routes
+        // mail for a room key only to a node its store places in the key's
+        // room (edge `mail_claim`), and the joiner's key is not seated until
+        // it accepts this very proposal: whenever the joiner's claim was
+        // checked after its key record landed here, the proposal above
+        // waited unsent and the person was never seated. A person's id is
+        // answered for by their owner binding, which this node holds. A
+        // joiner on 0.6.6 cannot open this copy and ignores it; one on 0.6.7
+        // acts on whichever arrives first and skips the other.
+        if let Some(rcpt_person) = claimed_person.as_deref().and_then(identity_ref_thumbprint) {
+            match self.send_envelope(rcpt_person, &kem, &pt).await {
+                Ok(id) => self.note(format!(
+                    "proposal {} of room key {joiner} in {room_id} also sent to the joiner's person (envelope {id})",
+                    row_hex(&prow)
+                )),
+                Err(r) => self.note(format!("the proposal's copy to the joiner's person was not sent: {r}")),
+            }
+        }
         Ok(())
     }
 
@@ -4677,6 +5010,14 @@ impl RoomsHost {
         if signer != inviter || p.iss != inviter {
             return Err(said(409, "membership.acceptance_mismatch", "That answer doesn't match the invitation it names.", format!("the proposal is signed by {}, the invitation by {inviter}", p.iss)));
         }
+        // One acceptance per proposal: the proposal arrives twice (to the
+        // room key and to the person), and again when the inviter's outbox
+        // sends it after a restart.
+        let pid = row_hex(&p.row_id);
+        if voices.answered(&room).await.map_err(store)?.as_deref() == Some(pid.as_str()) {
+            self.note(format!("proposal {pid} for {room} was already accepted here; this copy is skipped"));
+            return Ok(());
+        }
         self.admit_carried(&proposal, "the inviter's proposal of this room key").await;
         let d = pr::accept_invitation(
             &w.pen,
@@ -4701,6 +5042,7 @@ impl RoomsHost {
         let rcpt = identity_ref_thumbprint(&inviter).ok_or_else(|| store("the inviter is not an identity reference"))?;
         let kem = hex::decode(&inviter_kem).map_err(store)?;
         self.send_envelope(rcpt, &kem, &pt).await?;
+        voices.put_answered(&room, &pid).await.map_err(store)?;
         Ok(())
     }
 

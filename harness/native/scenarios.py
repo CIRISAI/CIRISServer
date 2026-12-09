@@ -148,7 +148,8 @@ def stage_boot(ctx: Ctx) -> None:
         if bool(spec.get("late")) != late:
             continue
         n = ctx.mesh.add(spec["id"], canonical=spec["canonical"], dial=spec.get("dial"),
-                         fold=spec.get("fold", False), start=False, hidden=spec.get("hidden", False))
+                         fold=spec.get("fold", False), start=False, hidden=spec.get("hidden", False),
+                         droppable=spec.get("droppable", False))
         if spec["canonical"]:
             for kv in getattr(ctx.args, "seat_env", None) or []:
                 k, _, v = kv.partition("=")
@@ -1828,6 +1829,261 @@ def stage_codes_restart(ctx: Ctx) -> None:
                 label=":after_restart")
 
 
+def _room_count(n: Node, room: str) -> Optional[int]:
+    """The member count this node reads for `room`, with NO inbox read: the
+    node's own mail loop has to do the seating."""
+    st, row = n.api("GET", f"/v1/communities/{room}")
+    if st != 200:
+        return None
+    row = row if isinstance(row, dict) and row.get("community_id") else (row or {}).get("data", {})
+    return row.get("member_count")
+
+
+def _seats_unaided(ctx: Ctx, tag: str, room: str, a: Node, b: Node, wait: float) -> None:
+    """Both nodes read two members, and nobody reads an inbox for them (a
+    phone whose app is in the background has no client asking)."""
+    for n in (a, b):
+        t0 = time.monotonic()
+        try:
+            wait_for(f"{n.name} to read 2 members", lambda n=n: _room_count(n, room) == 2 or None, wait)
+            ctx.step(f"{tag}:seated:{n.name}", proves="this node reads the room with 2 members, with no client "
+                     "reading its inbox", secs=round(time.monotonic() - t0, 1))
+        except MeshError:
+            st, body = n.api("GET", f"/v1/communities/{room}")
+            ctx.step.fail(f"{tag}:seated_NOT:{n.name}", "the invitee accepted and was never seated", [a, b],
+                          r"held|invit|accept|propos|widening|seat|mail|deliver|did not leave",
+                          status=st, seen=str(body)[:200], pending=str(a.api("GET", f"/v1/chat/{room}/pending"))[:300])
+            raise
+
+
+def _found(ctx: Ctx, tag: str, a: Node, name: str) -> str:
+    st, made = a.api("POST", "/v1/communities", {"name": name, "private": True})
+    room = (made or {}).get("community_id") if isinstance(made, dict) else None
+    if st not in (200, 201) or not room:
+        ctx.step.fail(f"{tag}:found_NOT", "the room was not founded", [a], r"communit|room|found", seen=str(made)[:300])
+        raise MeshError(f"no room: {made}")
+    ctx.step(f"{tag}:found", proves="A founds a private room", room=room)
+    return room
+
+
+def stage_invite_restart(ctx: Ctx) -> None:
+    """CIRISServer#962, from the field (2026-12-08): a founder's app was
+    killed by the phone after it invited; the invitee accepted and was never
+    seated.
+
+    Leg 1, the acceptance arrives while the founder is down: A founds and
+    invites; B holds the invitation; A is SIGKILLed; B accepts; A starts
+    again. Leg 2, the invitation itself is held: B is down when A invites; A
+    is SIGKILLed; B starts, then A. In both, B is seated with nobody reading
+    an inbox for either node, and a message crosses each way."""
+    a, b = _people(ctx, 2)
+    wait = ctx.args.arrive_wait
+
+    # Leg 1.
+    room = _found(ctx, "invite_restart:1", a, "accepted while the founder is down")
+    st, body = a.api("POST", f"/v1/communities/{room}/members", {"key_id": b.person})
+    ctx.step("invite_restart:1:invite", proves="the invitation is sent", status=st, body=str(body)[:200])
+    if st not in (200, 201, 202):
+        raise MeshError(f"invite {st}: {body}")
+    wait_for(f"{b.name} to hold the invitation", lambda: _invited(b, room), wait)
+    a.kill()
+    ctx.step("invite_restart:1:founder_killed", proves="A's node is gone with no stop (SIGKILL)")
+    if os.environ.get("INVITE_RESTART_WAIT_LINK_LOSS"):
+        try:
+            wait_for(f"{b.name} to lose its link to {a.name}", lambda: (not _linked_to(b, a)) or None, 90)
+            ctx.step("invite_restart:1:link_lost", proves="B's node has noticed the founder is gone")
+        except MeshError:
+            ctx.step("invite_restart:1:link_not_lost", proves="B's node still lists a link to the dead founder after 90 s")
+    st, body = b.api("POST", f"/v1/self/invites/{room}/accept", {})
+    ctx.step("invite_restart:1:accept", proves="B accepts while the founder is down", status=st, body=str(body)[:160])
+    if st not in (200, 201, 202):
+        ctx.step.fail("invite_restart:1:accept_NOT", "the acceptance was refused while the founder was down",
+                      [b], r"accept|invit|room")
+        raise MeshError(f"accept {st}: {body}")
+    st, body = b.api("GET", f"/v1/communities/{room}")
+    if _seating_or_ok(st, body):
+        ctx.step("invite_restart:1:invitee_waits", proves="while the founder is down the invitee's node says "
+                 "the seat is pending (retryable), not that the room is gone", status=st,
+                 reason=(body or {}).get("reason_id") if isinstance(body, dict) else None)
+    else:
+        ctx.step.fail("invite_restart:1:invitee_waits_NOT", "the invitee's node must answer the retryable 409 "
+                      "community.seating while its seat is pending", [b], r"seating|not_found|room", status=st,
+                      seen=str(body)[:200])
+    time.sleep(5)
+    secs = a.start(health_timeout=ctx.args.ready_wait)
+    a.login()
+    ctx.step("invite_restart:1:founder_back", proves="A's node is back on the same home", secs=secs)
+    _seats_unaided(ctx, "invite_restart:1", room, a, b, wait)
+    for src, dst in ((b, a), (a, b)):
+        deliver(ctx, src, dst, room, f"{src.name} to {dst.name} after the kill {os.urandom(3).hex()}", wait,
+                label=":invite_restart:1")
+
+    # Leg 2.
+    room = _found(ctx, "invite_restart:2", a, "invited while the invitee is down")
+    b.stop()
+    try:
+        wait_for(f"{a.name} to lose its link to {b.name}", lambda: (not _linked_to(a, b)) or None, 60)
+    except MeshError:
+        pass
+    st, body = a.api("POST", f"/v1/communities/{room}/members", {"key_id": b.person})
+    ctx.step("invite_restart:2:invite", proves="the invitation is taken while the invitee is unreachable",
+             status=st, body=str(body)[:240])
+    if st not in (200, 201, 202):
+        ctx.step.fail("invite_restart:2:invite_NOT", "an invitation to an unreachable person was refused", [a],
+                      r"invit|held|did not leave|route")
+        raise MeshError(f"invite {st}: {body}")
+    time.sleep(5)
+    a.kill()
+    ctx.step("invite_restart:2:founder_killed", proves="A's node is gone with the invitation still held")
+    b.start(health_timeout=ctx.args.ready_wait)
+    b.login()
+    secs = a.start(health_timeout=ctx.args.ready_wait)
+    a.login()
+    ctx.step("invite_restart:2:both_back", proves="both nodes are up again", secs=secs)
+    t0 = time.monotonic()
+    try:
+        wait_for(f"{b.name} to hold the invitation", lambda: _invited(b, room), wait)
+        ctx.step("invite_restart:2:delivered", proves="the held invitation reaches the invitee after the founder's "
+                 "restart, with nobody sending it again", secs=round(time.monotonic() - t0, 1))
+    except MeshError:
+        ctx.step.fail("invite_restart:2:delivered_NOT", "an invitation held when the founder was killed never "
+                      "reached the invitee after both nodes came back", [a, b],
+                      r"held|invit|did not leave|mail|deliver|route|dial")
+        raise
+    st, body = b.api("POST", f"/v1/self/invites/{room}/accept", {})
+    ctx.step("invite_restart:2:accept", status=st, body=str(body)[:160])
+    if st not in (200, 201, 202):
+        raise MeshError(f"accept {st}: {body}")
+    _seats_unaided(ctx, "invite_restart:2", room, a, b, wait)
+    for src, dst in ((b, a), (a, b)):
+        deliver(ctx, src, dst, room, f"{src.name} to {dst.name} in the held room {os.urandom(3).hex()}", wait,
+                label=":invite_restart:2")
+
+
+def _opens_at(dst: Node, room: str, texts: List[str], deadline: float) -> Dict[str, float]:
+    """When each of `texts` first opens on `dst` (monotonic), polling twice a
+    second until all have or `deadline` passes."""
+    seen: Dict[str, float] = {}
+    while len(seen) < len(texts) and time.monotonic() < deadline:
+        bodies = {m.get("body") for m in dst.messages(room)}
+        now = time.monotonic()
+        for t in texts:
+            if t in bodies and t not in seen:
+                seen[t] = now
+        if len(seen) < len(texts):
+            time.sleep(0.5)
+    return seen
+
+
+# A client polls a chat every 5 s, one request at a time: an answer slower
+# than this stalls the screen.
+READ_BOUND_S = 3.0
+
+
+def stage_link_flap(ctx: Ctx) -> None:
+    """CIRISServer#961, from the field (2026-12-08): messages reached one
+    phone minutes late while its link dropped and re-formed every minute or
+    two. B's one link to the mesh is cut for a while, again and again
+    (`pair-hidden-droppable`); A keeps sending through each cut and B sends
+    once from inside it. Every message opens on the other side within
+    `FLAP_BOUND_S` (default 30) of the link's return, and none is lost."""
+    a, b = _people(ctx, 2)
+    room = ctx.values.get("room")
+    if not room:
+        raise MeshError("the link_flap stage follows codes_chat (it needs the pair room)")
+    px = (ctx.mesh.proxies.get(b.name) or [None])[0]
+    if px is None:
+        raise MeshError(f"{b.name} has no droppable link in this topology (use pair-hidden-droppable)")
+    bound = float(os.environ.get("FLAP_BOUND_S", "30"))
+    holds = [float(x) for x in os.environ.get("FLAP_HOLDS_S", "10,20,30,45").split(",")]
+
+    # Baseline: the link is up.
+    base: List[float] = []
+    for i in range(3):
+        text = f"baseline {i} {os.urandom(3).hex()}"
+        st, body = a.say(room, text)
+        t0 = time.monotonic()
+        if st >= 300:
+            ctx.step.fail("link_flap:baseline_send_NOT", "the sender's node refused a message on a live link",
+                          [a], r"chat|room|send", status=st, seen=str(body)[:200])
+            raise MeshError(f"baseline send {st}")
+        got = _opens_at(b, room, [text], t0 + ctx.args.arrive_wait)
+        if text not in got:
+            ctx.step.fail("link_flap:baseline_NOT", "a message on a live link never opened on the receiver",
+                          [a, b], r"content row|envelope|unopened|not opened")
+            raise MeshError("baseline message never arrived")
+        base.append(round(got[text] - t0, 1))
+    ctx.step("link_flap:baseline", proves="with the link up a message opens on the other node", secs=base)
+
+    worst = 0.0
+    lost: List[str] = []
+    for r, hold in enumerate(holds, 1):
+        cut = px.drop(hold=hold)
+        t_cut = time.monotonic()
+        sent_a: List[str] = []
+        sent_b: List[str] = []
+        refused: List[Any] = []
+        reads: Dict[str, float] = {a.name: 0.0, b.name: 0.0}
+        sends: Dict[str, float] = {a.name: 0.0, b.name: 0.0}
+        while time.monotonic() < t_cut + hold:
+            # What a client's 5 s poll costs on each node while the link is
+            # down: a local read must not wait on the network.
+            for n in (a, b):
+                t1 = time.monotonic()
+                n.messages(room)
+                reads[n.name] = max(reads[n.name], round(time.monotonic() - t1, 2))
+            text = f"flap {r} a{len(sent_a)} {os.urandom(3).hex()}"
+            t1 = time.monotonic()
+            st, body = a.say(room, text)
+            sends[a.name] = max(sends[a.name], round(time.monotonic() - t1, 2))
+            (sent_a if st < 300 else refused).append(text if st < 300 else (a.name, st, str(body)[:120]))
+            if not sent_b and time.monotonic() > t_cut + hold / 2:
+                text = f"flap {r} b0 {os.urandom(3).hex()}"
+                t1 = time.monotonic()
+                st, body = b.say(room, text)
+                sends[b.name] = max(sends[b.name], round(time.monotonic() - t1, 2))
+                (sent_b if st < 300 else refused).append(text if st < 300 else (b.name, st, str(body)[:120]))
+            time.sleep(5)
+        t_back = t_cut + hold
+        try:
+            wait_for(f"{b.name}'s link to come back", lambda: px.live() > 0 or None, 120, every=0.5)
+            relinked = round(time.monotonic() - t_back, 1)
+        except MeshError:
+            ctx.step.fail(f"link_flap:{r}:relink_NOT", "the node did not redial its mesh address within 120 s of "
+                          "the network's return", [b], r"connection lost|reconnect|connect to|dial")
+            raise
+        deadline = time.monotonic() + ctx.args.arrive_wait
+        on_b = _opens_at(b, room, sent_a, deadline)
+        on_a = _opens_at(a, room, sent_b, deadline)
+        late = [round(on_b[t] - t_back, 1) for t in sent_a if t in on_b] + \
+               [round(on_a[t] - t_back, 1) for t in sent_b if t in on_a]
+        missing = [t for t in sent_a if t not in on_b] + [t for t in sent_b if t not in on_a]
+        lost += missing
+        worst = max([worst] + late)
+        slow = {k: v for k, v in {**{f"read:{k}": v for k, v in reads.items()},
+                                  **{f"send:{k}": v for k, v in sends.items()}}.items() if v > READ_BOUND_S}
+        if slow:
+            ctx.step.fail(f"link_flap:{r}:local_NOT", f"a read or a send on a node took more than {READ_BOUND_S:.0f} s "
+                          "while the link was down: the client polls one request at a time, so a slow answer "
+                          "stalls its screen", [a, b], r"mail|pass|lock|deadline|abandon", slowest=slow)
+        else:
+            ctx.step(f"link_flap:{r}:local", proves="reads and sends answer promptly on both nodes while the link "
+                     "is down", slowest_read_secs=reads, slowest_send_secs=sends)
+        ok = not missing and not refused and all(x <= bound for x in late)
+        if ok:
+            ctx.step(f"link_flap:{r}", proves=f"every message sent during a {hold:.0f} s cut opens on the other "
+                     f"node within {bound:.0f} s of the link's return", cut_links=cut, relinked_after=relinked,
+                     sent=len(sent_a) + len(sent_b), opened_after_return_secs=late)
+        else:
+            ctx.step.fail(f"link_flap:{r}_NOT", f"a message sent during a {hold:.0f} s cut was refused, lost, or "
+                          f"opened more than {bound:.0f} s after the link's return", [a, b],
+                          r"content row|envelope|unopened|not opened|connection lost|reconnect|withheld|reask",
+                          cut_links=cut, relinked_after=relinked, opened_after_return_secs=late,
+                          never_opened=missing, refused=refused)
+    ctx.step("link_flap:summary", proves="the worst delay after a link's return, over every cut",
+             worst_secs=worst, lost=len(lost), cuts=len(holds), baseline_secs=base)
+
+
 def stage_codes_room3(ctx: Ctx) -> None:
     """A room of THREE, the nodes linked by codes alone: A founds it and
     invites B and C; each accepts; a member's voice concludes the second
@@ -2334,7 +2590,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "contact_request": stage_contact_request,
     "contact_request_away": stage_contact_request_away,
     "room_file": stage_room_file, "call": stage_call, "traces": stage_traces,
-    "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3,
+    "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3, "link_flap": stage_link_flap, "invite_restart": stage_invite_restart,
     "seat_gap": stage_seat_gap,
     "codes_restart": stage_codes_restart, "share": stage_share, "call_open_join": stage_call_open_join,
     "call_both": stage_call_both, "call_after_both": stage_call_after_both,
@@ -2367,6 +2623,8 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     # the canonical, as two phones are, and two linked by code alone.
     "seat_gap": ("pair-hidden-via-canonical", ["boot", "claim", "contact_request", "seat_gap"]),
     "seat_gap_codes": ("pair-codes-only", ["boot", "claim", "codes", "seat_gap"]),
+    "invite_restart": ("pair-codes-only", ["boot", "claim", "codes", "invite_restart"]),
+    "link_flap": ("pair-hidden-droppable", ["boot", "claim", "contact_request", "codes_chat", "link_flap"]),
     "contact": ("pair", ["boot", "claim", "contact"]),
     "chat": ("pair", ["boot", "claim", "chat"]),
     "room_file": ("pair", ["boot", "claim", "chat", "room_file"]),
@@ -2424,6 +2682,11 @@ PLANS: Dict[str, str] = {
     "call3": "a call of three: the first rings, two answer, and audio from each opens on each other",
     "call_pair": "a call of two in the pair room: each hears the other (run before and after a restart)",
     "share": "in a live call A shares a screen: B's call socket carries the share's start and end events",
+    "link_flap": "#961: B's one link to the mesh is cut for 10 to 45 s, four times; A sends through each cut and "
+                 "B sends once from inside it; every message opens within 30 s of the link's return, none is lost",
+    "invite_restart": "#962: the founder's node is SIGKILLed after inviting; the invitee accepts while it is down "
+                      "(leg 1) or was itself down when invited (leg 2); after the restart the invitee is seated "
+                      "with nobody reading an inbox, and a message crosses each way",
     "codes_restart": "B's node stops and starts; with no invitation the two nodes link again (boot re-dial) and "
                      "a message crosses each way",
     "codes_room3": "a private room of three linked by codes alone: found, invite, accept, voice, and every "
