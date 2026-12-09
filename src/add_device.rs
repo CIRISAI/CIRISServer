@@ -415,6 +415,7 @@ impl AddDevice {
                                 o.progress.words = Some(c.words.iter().map(|w| (*w).to_owned()).collect());
                                 if o.progress.state == "dialling" {
                                     o.progress.state = "waiting_for_owner".into();
+                                    tracing::info!(link, "add device: this join's pairing code is up (the request left on this link); waiting for the owner");
                                 }
                             })
                         });
@@ -965,6 +966,7 @@ impl AddDevice {
                         // The dialled link may already be folded into another
                         // to the same node; the survivor is the one to watch.
                         let link = h.current_link(link).unwrap_or(link);
+                        tracing::info!(link = link.0, "add device: the code's dial opened a link to the owner's node");
                         if let Some(o) = self.lock().outgoing.as_mut() {
                             o.expect_link = Some(link.0);
                             o.progress.link = Some(link.0);
@@ -1005,6 +1007,12 @@ impl AddDevice {
         // again for a bounded while; anything that reached the owner's node is
         // never sent twice.
         let t0 = Instant::now();
+        tracing::info!(
+            node = %target.node,
+            link = ?self.lock().outgoing.as_ref().and_then(|o| o.expect_link),
+            wait_secs = JOIN_TIMEOUT.as_secs(),
+            "add device: the join request is handed to the mesh (link is the code's dialled link, or none: it goes over whatever route the mesh has)"
+        );
         let answer = loop {
             let a = h
                 .request(target.destination, &target.node_kid, JOIN_KIND, payload.clone(), JOIN_TIMEOUT)
