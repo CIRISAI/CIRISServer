@@ -842,9 +842,19 @@ async fn list_contacts(State(st): State<ChatState>, headers: HeaderMap) -> Respo
                     "recorded_at": chrono::DateTime::from_timestamp_millis(h.recorded_at_ms)
                         .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
                     "contact": true,
-                    "chat_community_id": chat_community_id,
-                    "chat_started": chat_started,
                 }));
+                // A member this node cannot state is LEFT OUT, never sent as
+                // null: ciris-client 0.6.4 and earlier declare both as
+                // non-null with a default, and an explicit null failed the
+                // whole list there (found on 0.6.7 candidate 1).
+                if let Some(o) = contacts.last_mut().and_then(serde_json::Value::as_object_mut) {
+                    if let Some(room) = chat_community_id {
+                        o.insert("chat_community_id".into(), serde_json::json!(room));
+                    }
+                    if let Some(started) = chat_started {
+                        o.insert("chat_started".into(), serde_json::json!(started));
+                    }
+                }
             }
             Json(serde_json::json!({"contacts": contacts, "total": contacts.len()})).into_response()
         }

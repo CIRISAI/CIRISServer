@@ -906,6 +906,19 @@ def stage_codes(ctx: Ctx) -> None:
             if not ok or not body.get("device_rows_addressed"):
                 ctx.step.fail(f"codes:add_NOT:{a.name}+{b.name}", "the add must name the person and address this "
                               "person's device rows to them", [a], r"contact|addressed|code", seen=str(body)[:400])
+    # A contact with no chat yet: a member the node cannot state is left out,
+    # never sent as null. ciris-client 0.6.4 and earlier declare
+    # chat_community_id and chat_started as non-null with a default; an
+    # explicit null failed their whole contacts list (0.6.7 candidate 1).
+    for n in people:
+        st, body = n.api("GET", "/v1/contacts")
+        rows = (body or {}).get("contacts") or [] if st == 200 else []
+        nulls = sorted({k for r in rows for k in ("chat_community_id", "chat_started") if k in r and r[k] is None})
+        ctx.step(f"codes:row_no_nulls:{n.name}", proves="a contact row with no chat carries no null for a member "
+                 "older clients read as non-null", rows=len(rows), nulls=nulls)
+        if st != 200 or not rows or nulls:
+            ctx.step.fail(f"codes:row_nulls:{n.name}", "a contact row must leave out chat_community_id and "
+                          "chat_started when it has no value, not send null", [n], r"contacts", nulls=nulls)
     # THE LINK: with no bootstrap anywhere, a peer appears only if the code was dialled.
     for a in people:
         for b in people:
