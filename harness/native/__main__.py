@@ -4,6 +4,10 @@
     python3 -m harness.native roll --binary OLD --roll-to NEW [--topology pair]
     python3 -m harness.native topologies          # the built-in topologies
     python3 -m harness.native down --work DIR     # stop a --keep mesh
+    python3 -m harness.native peer up|code|add|chat|accept|say|name|status|down --work DIR
+                                                  # a FIELD PEER: one kept node on the LAN address
+                                                  # that a phone or desktop app adds by contact code
+                                                  # (peer.py; `peer --help`)
 
 Scenarios: claim, contact, chat, room_file, call, traces, fold, all.
 
@@ -43,6 +47,10 @@ def _fold_python(args: argparse.Namespace) -> tuple[str, str]:
 
 
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "peer":
+        # A field peer: one kept node a real device can add (peer.py).
+        from .peer import main as peer_main
+        return peer_main(sys.argv[2:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("verb", choices=sorted(sc.SCENARIOS) + ["roll", "topologies", "down"])
     ap.add_argument("--binary", type=Path, help="the ciris-server to run (roll: the OLD one)")

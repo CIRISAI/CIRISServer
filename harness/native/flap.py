@@ -21,8 +21,11 @@ from typing import List, Tuple
 
 
 class LinkProxy:
-    def __init__(self, target: Tuple[str, int], port: int, host: str = "127.0.0.1") -> None:
+    def __init__(self, target: Tuple[str, int], port: int, host: str = "127.0.0.1", source: str = "") -> None:
         self.target = target
+        # `source`: the local address the forwarded connection leaves from
+        # (mesh.Node's loopback door to a node bound to a LAN address).
+        self.source = source
         self.host, self.port = host, port
         self._lock = threading.Lock()
         self._conns: List[socket.socket] = []
@@ -50,7 +53,8 @@ class LinkProxy:
                 self._shut(c)
                 continue
             try:
-                u = socket.create_connection(self.target, timeout=5)
+                u = socket.create_connection(self.target, timeout=5,
+                                             source_address=(self.source, 0) if self.source else None)
             except OSError:
                 self._shut(c)
                 continue

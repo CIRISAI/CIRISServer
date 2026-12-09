@@ -53,18 +53,21 @@ class MeshError(RuntimeError):
     """A step could not do what it says. Carries the evidence, never a guess."""
 
 
-def port_pair_free(p: int) -> bool:
-    for q in (p, p + 1):
-        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
-            with socket.socket(socket.AF_INET, kind) as s:
-                # As a server binds: a port whose old connections sit in
-                # TIME_WAIT (a node just stopped) is free to listen on again.
-                if kind == socket.SOCK_STREAM:
-                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                try:
-                    s.bind(("127.0.0.1", q))
-                except OSError:
-                    return False
+def port_pair_free(p: int, host: str = "127.0.0.1") -> bool:
+    """`p` and `p + 1` are free on loopback, and on `host` when that is
+    another address (a field peer listens on the LAN address)."""
+    for addr in dict.fromkeys(("127.0.0.1", host)):
+        for q in (p, p + 1):
+            for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+                with socket.socket(socket.AF_INET, kind) as s:
+                    # As a server binds: a port whose old connections sit in
+                    # TIME_WAIT (a node just stopped) is free to listen on again.
+                    if kind == socket.SOCK_STREAM:
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    try:
+                        s.bind((addr, q))
+                    except OSError:
+                        return False
     return True
 
 
@@ -134,6 +137,15 @@ class Node:
     # address, for which the server writes none), so no other node can attach
     # to it: every link to it crosses a transport node, as behind NAT.
     hidden: bool = False
+    # `host`: the address the mesh listens on and publishes as its dial hint.
+    # Loopback keeps a node inside this machine; a LAN address makes it
+    # reachable by a real device (harness/native/peer.py).
+    host: str = "127.0.0.1"
+    # `production_mesh`: start with NO --bootstrap, so the node dials the
+    # release's own bootstrap peers (the production canonicals). Only the
+    # field peer sets it, and only when asked to.
+    production_mesh: bool = False
+    door: Any = None          # the loopback door to a LAN-bound read API (`url`)
     proc: Optional[subprocess.Popen] = None
     token: str = ""
     person: str = ""          # the owner's fed-ID key id (GET /v1/auth/me, after "root:")
@@ -143,11 +155,35 @@ class Node:
 
     @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self.port + 1}"
+        """Where this node's read API is reached FROM LOOPBACK.
+
+        The read API binds beside the mesh, on the listen host and the next
+        port, and its first-run and console routes trust only a caller whose
+        address is loopback. A node on loopback, or a `hidden` one (every
+        address), is reached directly. A node bound to a LAN address is
+        reached through `door`: a forwarder on loopback whose connection to
+        the node also LEAVES from loopback, which is what a console on the
+        same machine is."""
+        if self.hidden or self.host.startswith("127."):
+            return f"http://127.0.0.1:{self.port + 1}"
+        return f"http://127.0.0.1:{self.open_door().port}"
+
+    def open_door(self) -> Any:
+        if self.door is None:
+            from .flap import LinkProxy
+            for q in range(PORT_HI, PORT_LO, -1):
+                try:
+                    self.door = LinkProxy((self.host, self.port + 1), q, source="127.0.0.1")
+                    break
+                except OSError:
+                    continue
+            else:
+                raise MeshError(f"{self.name}: no free loopback port for the read-API door")
+        return self.door
 
     @property
     def transport(self) -> str:
-        return f"127.0.0.1:{self.port}"
+        return f"{self.host}:{self.port}"
 
     # -- process --
 
@@ -160,13 +196,14 @@ class Node:
         if self.fold:
             return [self.fold_python or sys.executable, "-I", str(HARNESS / "fold_node.py"),
                     "--home", str(self.home), "--listen", self.listen, "--bootstrap", boot]
-        return [str(self.binary), "--home", str(self.home), "--listen", self.listen, "--bootstrap", boot]
+        cmd = [str(self.binary), "--home", str(self.home), "--listen", self.listen]
+        return cmd if self.production_mesh else cmd + ["--bootstrap", boot]
 
     def start(self, health_timeout: float = 240.0) -> float:
         """Start and wait for /health. Returns the seconds it took."""
         self.home.mkdir(parents=True, exist_ok=True)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        if not port_pair_free(self.port):
+        if not port_pair_free(self.port, self.host):
             raise MeshError(f"{self.name}: port {self.port} or {self.port + 1} is taken before boot")
         try:
             self._log_mark = self.log_path.stat().st_size
@@ -228,7 +265,7 @@ class Node:
         (self.log_path.parent / "pid").unlink(missing_ok=True)
         # The node's ports come back before the next start.
         try:
-            wait_for(f"{self.name} ports to free", lambda: port_pair_free(self.port), 30, every=0.5)
+            wait_for(f"{self.name} ports to free", lambda: port_pair_free(self.port, self.host), 30, every=0.5)
         except MeshError:
             pass
         return code
@@ -246,7 +283,7 @@ class Node:
         self.proc = None
         (self.log_path.parent / "pid").unlink(missing_ok=True)
         try:
-            wait_for(f"{self.name} ports to free", lambda: port_pair_free(self.port), 30, every=0.5)
+            wait_for(f"{self.name} ports to free", lambda: port_pair_free(self.port, self.host), 30, every=0.5)
         except MeshError:
             pass
         return code
