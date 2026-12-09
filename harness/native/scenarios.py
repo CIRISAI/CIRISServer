@@ -292,6 +292,134 @@ def stage_chat(ctx: Ctx) -> None:
         deliver(ctx, src, dst, room, text, wait)
 
 
+
+def stage_names(ctx: Ctx) -> None:
+    """DISPLAY NAMES (0.6.7): a name a person states on their own node is read
+    on the other person's node from the first's signed row in the room they
+    share; the reader's own label for a person, and for a room, wins on the
+    reader's node and goes nowhere else."""
+    a, b = ctx.pair()
+    wait = ctx.args.arrive_wait
+    room = ctx.values["room"]
+    name = f"Ada {os.urandom(2).hex()} Lovelace"
+
+    st, before = a.api("GET", "/v1/self/name")
+    ctx.step("names:self_before", proves="the owner's own name is readable (null, or the label typed at setup)",
+             status=st, body=before)
+    if st != 200:
+        ctx.step.fail("names:self_NOT", "GET /v1/self/name must answer the owner", [a], r"names")
+        raise MeshError(f"self name {st}: {before}")
+
+    st, long = a.api("PUT", "/v1/self/name", {"display_name": "x" * 65})
+    refused = st == 400 and "names.not_a_name" in str(long)
+    ctx.step("names:too_long_refused", proves="a name over 64 characters is refused by name", status=st, ok=refused)
+    if not refused:
+        ctx.step.fail("names:too_long_NOT", "a 65-character name must be refused names.not_a_name", [a], r"names")
+
+    st, put = a.api("PUT", "/v1/self/name", {"display_name": f"  {name}  "})
+    ok = st == 200 and (put or {}).get("display_name") == name and ((put or {}).get("rooms_written") or 0) >= 1
+    ctx.step("names:state", proves="A states a name; it is trimmed and written into A's rooms", status=st, body=put)
+    if not ok:
+        ctx.step.fail("names:state_NOT", "PUT /v1/self/name must answer the trimmed name and write it into "
+                      "the pair room", [a], r"names|content_row")
+        raise MeshError(f"state name {st}: {put}")
+
+    def contact_row(n: Node, person: str) -> Optional[Dict[str, Any]]:
+        st, body = n.api("GET", "/v1/contacts")
+        rows = (body or {}).get("contacts") or [] if st == 200 else []
+        return next((r for r in rows if r.get("fed_id") == person), None)
+
+    t0 = time.monotonic()
+    try:
+        row = wait_for(f"{b.name} to read {a.name}'s name",
+                       lambda: (lambda r: r if r and r.get("given_name") == name else None)(contact_row(b, a.person)),
+                       wait)
+    except MeshError:
+        ctx.step.fail("names:arrive_NOT", "B's contact row for A never carried A's name: the name row did not "
+                      "cross, did not open, or its room key was not tied to A", [a, b], r"names|binding|content row",
+                      row=contact_row(b, a.person))
+        raise
+    ctx.step("names:contact", proves="B's contact row names A as A named themselves",
+             secs=round(time.monotonic() - t0, 1), display_name=row.get("display_name"), alias=row.get("alias"))
+    if row.get("display_name") != name or row.get("alias") is not None:
+        ctx.step.fail("names:contact_shape_NOT", "with no label of B's own, display_name is the given name and "
+                      "alias is null", [b], r"names", row=row)
+
+    st, r = b.api("GET", f"/v1/communities/{room}")
+    member = next((m for m in (r or {}).get("members") or [] if m.get("person") == a.person), None)
+    ok = st == 200 and (r or {}).get("display_name") == name and (member or {}).get("display_name") == name
+    ctx.step("names:room", proves="B's two-person chat is named for A, and A's member entry carries the name",
+             status=st, room_display_name=(r or {}).get("display_name"), member=member, ok=ok)
+    if not ok:
+        ctx.step.fail("names:room_NOT", "the pair room and A's member entry must carry A's name on B", [b], r"names")
+
+    text = f"named {os.urandom(3).hex()}"
+    deliver(ctx, a, b, room, text, wait, label=":named")
+    got = _reads(b, room, text) or {}
+    stray = [m for m in b.messages(room) if m.get("dimension") == "chat:name:v1"]
+    ok = got.get("author_name") == name and not stray
+    ctx.step("names:author", proves="a message from A reads with A's name on B, and a name row is not a message",
+             author_name=got.get("author_name"), name_rows_listed=len(stray), ok=ok)
+    if not ok:
+        ctx.step.fail("names:author_NOT", "author_name must be A's name and no chat:name:v1 row may be listed "
+                      "as a message", [b], r"names")
+
+    st, lab = b.api("PUT", f"/v1/contacts/{a.person}/name", {"display_name": "Sis"})
+    row = contact_row(b, a.person) or {}
+    ok = (st == 200 and row.get("display_name") == "Sis" and row.get("alias") == "Sis"
+          and row.get("given_name") == name)
+    ctx.step("names:alias", proves="B's own label for A wins on B; A's own name is still beside it",
+             status=st, body=lab, ok=ok)
+    if not ok:
+        ctx.step.fail("names:alias_NOT", "B's label must win as display_name with given_name kept", [b], r"names",
+                      row=row)
+    mine = contact_row(a, b.person) or {}
+    ctx.step("names:alias_stays_local", proves="B's label for A is not on A's node",
+             a_row_alias=mine.get("alias"), a_self=a.api("GET", "/v1/self/name")[1])
+
+    st, lab = b.api("PUT", f"/v1/communities/{room}/name", {"display_name": "Family"})
+    st2, r = b.api("GET", f"/v1/communities/{room}")
+    ok = st == 200 and (r or {}).get("display_name") == "Family" and (r or {}).get("label") == "Family"
+    ctx.step("names:room_label", proves="B's own label for the room wins on B", status=st, body=lab, ok=ok)
+    if not ok:
+        ctx.step.fail("names:room_label_NOT", "B's room label must be the room's display_name on B", [b], r"names")
+    st, ar = a.api("GET", f"/v1/communities/{room}")
+    if (ar or {}).get("label") is not None:
+        ctx.step.fail("names:room_label_leaked", "B's label for the room must not appear on A", [a], r"names",
+                      a_room=ar)
+
+    for path in (f"/v1/contacts/{a.person}/name", f"/v1/communities/{room}/name"):
+        b.api("PUT", path, {"display_name": None})
+    row = contact_row(b, a.person) or {}
+    st, r = b.api("GET", f"/v1/communities/{room}")
+    ok = row.get("display_name") == name and row.get("alias") is None and (r or {}).get("display_name") == name
+    ctx.step("names:cleared", proves="clearing B's labels shows A's own name again", ok=ok,
+             contact=row.get("display_name"), room=(r or {}).get("display_name"))
+    if not ok:
+        ctx.step.fail("names:cleared_NOT", "a cleared label falls back to the person's own name", [b], r"names")
+
+    st, hint = a.api("GET", "/v1/auth/owner-hint", token=None)
+    first = ((hint or {}).get("owner_hint") or {}).get("first_name") if isinstance(hint, dict) else None
+    ok = st == 200 and first == name.split()[0]
+    ctx.step("names:owner_hint", proves="the sign-in hint names the owner by their own name's first word",
+             status=st, first_name=first, ok=ok)
+    if not ok:
+        ctx.step.fail("names:owner_hint_NOT", "GET /v1/auth/owner-hint must answer the owner's name", [a],
+                      r"names|owner", body=hint)
+
+    renamed = f"Grace {os.urandom(2).hex()}"
+    a.must("PUT", "/v1/self/name", {"display_name": renamed})
+    try:
+        wait_for(f"{b.name} to read the new name",
+                 lambda: (lambda r: r if r and r.get("given_name") == renamed else None)(contact_row(b, a.person)),
+                 wait)
+        ctx.step("names:renamed", proves="a later name replaces the earlier one on the other node", display_name=renamed)
+    except MeshError:
+        ctx.step.fail("names:rename_NOT", "A's later name never replaced the earlier one on B", [a, b], r"names",
+                      row=contact_row(b, a.person))
+        raise
+
+
 def deliver(ctx: Ctx, src: Node, dst: Node, room: str, text: str, wait: float, label: str = "") -> bool:
     """One message src → dst in `room`; a step either way."""
     t0 = time.monotonic()
@@ -2593,6 +2721,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "contact_request_by_id": stage_contact_request_by_id,
     "churn": stage_churn, "arrive": stage_arrive, "seat_cost": stage_seat_cost,
     "boot": stage_boot, "claim": stage_claim, "contact": stage_contact, "chat": stage_chat,
+    "names": stage_names,
     "contact_request": stage_contact_request,
     "contact_request_away": stage_contact_request_away,
     "room_file": stage_room_file, "call": stage_call, "traces": stage_traces,
@@ -2641,6 +2770,7 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "all": ("pair", ["boot", "claim", "contact", "chat", "room_file", "call", "traces"]),
     # Codes are the only link (no canonical, no bootstrap anywhere).
     "codes": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "codes_restart"]),
+    "names": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "names"]),
     "codes3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3"]),
     "share": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_open_join", "share"]),
     # Both press call at once: linked by code, and linked only through the canonical.

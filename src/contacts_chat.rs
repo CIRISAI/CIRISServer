@@ -801,6 +801,7 @@ async fn list_contacts(State(st): State<ChatState>, headers: HeaderMap) -> Respo
         .await
         .ok()
         .map(|v| v.into_iter().map(|(who, ..)| who).collect());
+    st.rooms.names_ready().await;
     match ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await {
         Ok(rows) => {
             let mut contacts: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
@@ -819,7 +820,16 @@ async fn list_contacts(State(st): State<ChatState>, headers: HeaderMap) -> Respo
                 };
                 let chat_community_id = pair.as_ref().and_then(|r| r.as_ref().map(|r| r.group.clone()));
                 let chat_started = pair.as_ref().map(Option::is_some);
+                // The name to show (0.6.7): the owner's own label for the
+                // person, else what the person calls themselves, else null.
+                let (alias, given) = match h.identity.as_deref() {
+                    Some(person) => st.rooms.names_for(&owner.key_id, person),
+                    None => (None, None),
+                };
                 contacts.push(serde_json::json!({
+                    "display_name": alias.clone().or_else(|| given.clone()),
+                    "alias": alias,
+                    "given_name": given,
                     "mutual": mutual,
                     "key_id": h.identity.clone().unwrap_or_else(|| h.node.clone()),
                     // The PERSON's fed ID, when the code named one
@@ -1690,6 +1700,13 @@ pub fn router(
     user_seed_dir: std::path::PathBuf,
     rooms: crate::rooms::RoomsHost,
 ) -> Router {
+    crate::names::configure(user_seed_dir.clone());
+    // The kept names are read at boot, so the sign-in screen can name the
+    // owner before anyone has signed in.
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let r = rooms.clone();
+        rt.spawn(async move { r.names_ready().await });
+    }
     let state = ChatState {
         engine,
         user_seed_dir,
@@ -1723,6 +1740,7 @@ pub fn router(
         .merge(crate::emergency_compose::routes())
         .merge(crate::capacity_consent::routes())
         .merge(crate::self_age::routes())
+        .merge(crate::names::routes())
         .with_state(state)
 }
 

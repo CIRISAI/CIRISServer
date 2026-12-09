@@ -1321,7 +1321,15 @@ async fn owner_hint(State(st): State<SessionState>) -> Response {
             .map(mask_email);
         OwnerHint {
             masked_email: email,
-            first_name: c.name.split_whitespace().next().map(str::to_owned),
+            // The owner's display name (0.6.7) when the node holds one: on
+            // 0.6 the cert's own name is `root:<key id>`, which is not a
+            // name. Its first word only, as before.
+            first_name: c
+                .name
+                .strip_prefix("root:")
+                .and_then(crate::names::owner_hint_name)
+                .or_else(|| (!c.name.starts_with("root:")).then(|| c.name.clone()))
+                .and_then(|n| n.split_whitespace().next().map(str::to_owned)),
             auth_type: Some(c.token_type.as_sql_str().to_string()),
             oauth_provider: c.oauth_provider,
         }

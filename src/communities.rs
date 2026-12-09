@@ -177,7 +177,10 @@ pub(crate) async fn settle_pair_races(st: &ChatState, owner: &str, w: &Writer) {
     }
 }
 
-async fn room_as_member(st: &ChatState, owner: &Owner, id: &str) -> Result<RoomView, Response> {
+pub(crate) async fn room_as_member(st: &ChatState, owner: &Owner, id: &str) -> Result<RoomView, Response> {
+    // The kept display names are in memory before any row of the room is
+    // named (0.6.7).
+    st.rooms.names_ready().await;
     let nf = || {
         refuse(
             StatusCode::NOT_FOUND,
@@ -225,6 +228,21 @@ fn rfc3339(ms: u64) -> String {
         .to_rfc3339()
 }
 
+/// The one name to show for a room to `owner` (0.6.7): the owner's own
+/// label for it; else, for a two-person chat, the name of the person it is
+/// with; else the name its founding states; `None` when none of those.
+pub(crate) async fn room_display_name(st: &ChatState, room: &RoomView, owner: &Owner) -> Option<String> {
+    st.rooms.names_ready().await;
+    if let Some(l) = st.rooms.room_label(&owner.key_id, &room.group) {
+        return Some(l);
+    }
+    if let Some(other) = st.rooms.pair_with(&room.group).await {
+        // A two-person chat's founding name is not a name anyone chose.
+        return st.rooms.display_name(&owner.key_id, &other);
+    }
+    room.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned)
+}
+
 async fn room_json(st: &ChatState, room: &RoomView, owner: &Owner) -> serde_json::Value {
     let me = st
         .rooms
@@ -244,9 +262,15 @@ async fn room_json(st: &ChatState, room: &RoomView, owner: &Owner) -> serde_json
         roles.entry(role_of(k)).or_default().push(k);
     }
     let pair_with = st.rooms.pair_with(&room.group).await;
+    let display_name = room_display_name(st, room, owner).await;
     serde_json::json!({
         "community_id": room.group,
         "name": room.name,
+        // The name to show (0.6.7): the reader's own label for the room,
+        // else the other person's name in a two-person chat, else `name`.
+        // `label` is the reader's own label alone (null when unset).
+        "display_name": display_name,
+        "label": st.rooms.room_label(&owner.key_id, &room.group),
         "kind": "room",
         // A two-person chat: the contact it is with (its roster is fixed).
         "is_pair_room": pair_with.is_some(),
@@ -280,6 +304,8 @@ async fn room_json(st: &ChatState, room: &RoomView, owner: &Owner) -> serde_json
                 "is_me": is_me,
             });
             if let (Some(p), Some(o)) = (person, m.as_object_mut()) {
+                // The name to show for the person (0.6.7), null when none.
+                o.insert("display_name".into(), serde_json::json!(st.rooms.display_name(&owner.key_id, &p)));
                 o.insert("person".into(), serde_json::json!(p));
             }
             m
@@ -955,6 +981,9 @@ fn message_json(rooms: &rooms::RoomsHost, room: &RoomView, owner: &Owner, m: &Me
         (ciris_persist::federation::envelope::paths::DIMENSION): m.dimension,
     });
     if let (Some(p), Some(o)) = (author_person, out.as_object_mut()) {
+        // The name to show for the author (0.6.7), null when none: present
+        // exactly when `author_person` is.
+        o.insert("author_name".into(), serde_json::json!(rooms.display_name(&owner.key_id, &p)));
         o.insert("author_person".into(), serde_json::json!(p));
     }
     out

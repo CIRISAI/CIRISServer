@@ -704,6 +704,11 @@ pub async fn mint_user_identity(
     // succeeded, not the one requested) and WHICH alias is now current. Every
     // caller gets them, and the route's own copies are gone.
     write_user_backend_marker(&cfg.seed_dir, key_id_alias, backend.label());
+    // The label as typed, kept beside the key (0.6.7): the owner's display
+    // name until they state another (`crate::names`).
+    if let Some(l) = label {
+        crate::names::remember_label(&cfg.seed_dir, key_id_alias, l);
+    }
     if active == ActiveAlias::Adopt {
         if let Err(e) = crate::write_active_user_alias(&cfg.seed_dir, key_id_alias) {
             // Not fatal — the identity IS minted and the seed IS on disk. But say

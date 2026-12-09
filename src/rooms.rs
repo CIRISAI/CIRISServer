@@ -92,6 +92,12 @@ use ciris_verify_core::edition2::{identity_ref, identity_ref_thumbprint, thumbpr
 /// The chat content dimension: text, reaction and small inline files ride
 /// one row kind, told apart by the sealed inner map's `t`.
 pub const CHAT_DIMENSION: &str = "chat:message:v1";
+/// A person's display name in a room (0.6.7): a `chat:*` content row whose
+/// body is `{t: "name", name}`, signed by the person's key in that room and
+/// sealed like a message. The latest row of an author is their name.
+pub const NAME_DIMENSION: &str = "chat:name:v1";
+/// The longest display name, in characters.
+pub const NAME_MAX_CHARS: usize = 64;
 /// The file dimension (CC: a file is its own `file:v1` row).
 pub const FILE_DIMENSION: &str = "file:v1";
 /// The key grant dimension of an epoch key.
@@ -852,6 +858,73 @@ impl Voices {
             .await
             .map_err(|e| anyhow!("{e}"))
     }
+
+    /// Display names kept here (`name/...`, 0.6.7): see [`Names`].
+    async fn name_get(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .kv
+            .get(key.as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .map(|v| String::from_utf8_lossy(&v).into_owned()))
+    }
+
+    async fn name_put(&self, key: &str, value: &str) -> Result<()> {
+        self.kv
+            .put(key.as_bytes(), value.as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn name_del(&self, key: &str) -> Result<()> {
+        self.kv.delete(key.as_bytes()).await.map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn name_list(&self) -> Result<Vec<(String, String)>> {
+        let rows = self.kv.list(b"name/").await.map_err(|e| anyhow!("{e}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|(k, v)| (String::from_utf8_lossy(&k).into_owned(), String::from_utf8_lossy(&v).into_owned()))
+            .collect())
+    }
+}
+
+/// The display names this node keeps, read from the sealed store once and
+/// held in memory so a row can be named without a read.
+///
+/// A name is a LABEL, never an identity: two people may use the same one.
+/// - `own`: what each owner here calls themselves (`name/self/{owner}`); an
+///   empty value is a name that was cleared.
+/// - `given`: what another person calls themselves, as their own signed
+///   `chat:name:v1` row in a room shared with them said
+///   (`name/given/{person}` = `{at_ms}\n{name}`).
+/// - `alias`: what an owner here calls another person
+///   (`name/alias/{owner}/{person}`); it wins over `given` for that owner.
+/// - `room`: what an owner here calls a room (`name/room/{owner}/{group}`).
+#[derive(Default)]
+struct Names {
+    own: BTreeMap<String, String>,
+    given: BTreeMap<String, (u64, String)>,
+    alias: BTreeMap<(String, String), String>,
+    room: BTreeMap<(String, String), String>,
+}
+
+/// A display name as typed: trimmed; `None` when empty.
+///
+/// # Errors
+/// A token: longer than [`NAME_MAX_CHARS`], or it holds a control character.
+pub fn clean_name(raw: &str) -> Result<Option<String>, &'static str> {
+    let n = raw.trim();
+    if n.is_empty() {
+        return Ok(None);
+    }
+    if n.chars().count() > NAME_MAX_CHARS {
+        return Err("too_long");
+    }
+    if n.chars().any(char::is_control) {
+        return Err("control_character");
+    }
+    Ok(Some(n.to_owned()))
 }
 
 // ─── The mailbox's host side ─────────────────────────────────────────────────
@@ -1043,6 +1116,14 @@ pub struct RoomsHost {
     /// seated yet. When the key is seated the claim is made again
     /// ([`Self::answer_for`]).
     claimed_unseated: Arc<Mutex<BTreeSet<[u8; 32]>>>,
+    /// The display names kept here ([`Names`]).
+    names: Arc<Mutex<Names>>,
+    names_loaded: Arc<tokio::sync::OnceCell<()>>,
+    /// Rooms whose `chat:name:v1` rows are to be read, with the passes left
+    /// to try (a row whose key or author is not known yet is read again).
+    names_pending: Arc<Mutex<BTreeMap<String, u8>>>,
+    /// The owner's own name is to be written into rooms that lack it.
+    names_dirty: Arc<std::sync::atomic::AtomicBool>,
     /// The last of edge's file waits a pull of each row was parked on (a
     /// repeat pull of a parked row joins it and is told nothing new).
     parked_on: Arc<Mutex<BTreeMap<RowId, Option<&'static str>>>>,
@@ -1443,6 +1524,279 @@ impl RoomsHost {
     /// The person behind `room_key` in `room`, when this node has opened
     /// that room key's binding. `None`: not known here (never a guess).
     #[must_use]
+    // ─── display names (0.6.7) ───────────────────────────────────────────
+
+    fn names(&self) -> std::sync::MutexGuard<'_, Names> {
+        self.names.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Read the kept names into memory, once. Call before naming rows.
+    pub async fn names_ready(&self) {
+        let _ = self
+            .names_loaded
+            .get_or_try_init(|| async {
+                let rows = self.voices().await.map_err(|e| e.to_string())?.name_list().await.map_err(|e| e.to_string())?;
+                let mut n = self.names();
+                for (k, v) in rows {
+                    let mut it = k.splitn(4, '/');
+                    let (_, kind, a, b) = (it.next(), it.next(), it.next(), it.next());
+                    match (kind, a, b) {
+                        (Some("self"), Some(owner), None) => {
+                            crate::names::remember_owner_name(owner, &v);
+                            n.own.insert(owner.to_owned(), v);
+                        }
+                        (Some("given"), Some(person), None) => {
+                            if let Some((at, name)) = v.split_once('\n') {
+                                n.given.insert(person.to_owned(), (at.parse().unwrap_or(0), name.to_owned()));
+                            }
+                        }
+                        (Some("alias"), Some(owner), Some(person)) => {
+                            n.alias.insert((owner.to_owned(), person.to_owned()), v);
+                        }
+                        (Some("room"), Some(owner), Some(group)) => {
+                            n.room.insert((owner.to_owned(), group.to_owned()), v);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|e| tracing::warn!(error = %e, "rooms: the kept display names were not read"));
+    }
+
+    /// What `owner` calls themselves here, and where that came from: `set`
+    /// (stated through the node), or `setup` (the label typed when the
+    /// owner's key was made on this device, adopted the first time it is
+    /// read). `None`: no name.
+    pub async fn own_name(&self, owner: &str) -> Option<(String, &'static str)> {
+        self.names_ready().await;
+        if let Some(n) = self.names().own.get(owner).cloned() {
+            return (!n.is_empty()).then_some((n, "set"));
+        }
+        let label = crate::names::setup_label().and_then(|l| clean_name(&l).ok().flatten())?;
+        // Adopted: it is this person's name from now on, and it is written
+        // into their rooms like one they stated.
+        if self.set_own_name(owner, Some(label.clone())).await.is_ok() {
+            tracing::info!(owner, "names: the label typed at setup is adopted as the owner's display name");
+        }
+        Some((label, "setup"))
+    }
+
+    /// State (or clear, `None`) what `owner` calls themselves. It is written
+    /// into the owner's rooms by [`Self::publish_name`].
+    pub async fn set_own_name(&self, owner: &str, name: Option<String>) -> Result<(), Refusal> {
+        self.names_ready().await;
+        let v = name.unwrap_or_default();
+        self.voices().await?.name_put(&format!("name/self/{owner}"), &v).await.map_err(store)?;
+        self.names().own.insert(owner.to_owned(), v.clone());
+        crate::names::remember_owner_name(owner, &v);
+        self.names_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// What `owner` calls `person` (`None` clears it).
+    pub async fn set_alias(&self, owner: &str, person: &str, name: Option<String>) -> Result<(), Refusal> {
+        self.names_ready().await;
+        let key = format!("name/alias/{owner}/{person}");
+        let k = (owner.to_owned(), person.to_owned());
+        match name {
+            Some(n) => {
+                self.voices().await?.name_put(&key, &n).await.map_err(store)?;
+                self.names().alias.insert(k, n);
+            }
+            None => {
+                self.voices().await?.name_del(&key).await.map_err(store)?;
+                self.names().alias.remove(&k);
+            }
+        }
+        Ok(())
+    }
+
+    /// What `owner` calls the room `group` (`None` clears it).
+    pub async fn set_room_label(&self, owner: &str, group: &str, name: Option<String>) -> Result<(), Refusal> {
+        self.names_ready().await;
+        let key = format!("name/room/{owner}/{group}");
+        let k = (owner.to_owned(), group.to_owned());
+        match name {
+            Some(n) => {
+                self.voices().await?.name_put(&key, &n).await.map_err(store)?;
+                self.names().room.insert(k, n);
+            }
+            None => {
+                self.voices().await?.name_del(&key).await.map_err(store)?;
+                self.names().room.remove(&k);
+            }
+        }
+        Ok(())
+    }
+
+    /// `(alias, given)` for `person` as `owner` sees them: the owner's own
+    /// label for them, and what the person calls themselves.
+    #[must_use]
+    pub fn names_for(&self, owner: &str, person: &str) -> (Option<String>, Option<String>) {
+        let n = self.names();
+        let alias = n.alias.get(&(owner.to_owned(), person.to_owned())).cloned();
+        let given = if owner == person {
+            n.own.get(owner).cloned()
+        } else {
+            n.given.get(person).map(|(_, name)| name.clone())
+        }
+        .filter(|g| !g.is_empty());
+        (alias, given)
+    }
+
+    /// The one name to show for `person` to `owner`: the owner's label for
+    /// them, else what the person calls themselves, else none. Memory only:
+    /// call [`Self::names_ready`] first.
+    #[must_use]
+    pub fn display_name(&self, owner: &str, person: &str) -> Option<String> {
+        let (alias, given) = self.names_for(owner, person);
+        alias.or(given)
+    }
+
+    /// The owner's own label for a room. Memory only.
+    #[must_use]
+    pub fn room_label(&self, owner: &str, group: &str) -> Option<String> {
+        self.names().room.get(&(owner.to_owned(), group.to_owned())).cloned()
+    }
+
+    /// Write the owner's name into every room of theirs that does not carry
+    /// it yet: one `chat:name:v1` row per room, signed by their key there.
+    /// Returns the rows written. A room the person is not seated in yet is
+    /// tried again on a later pass.
+    pub async fn publish_name(&self, person: &Writer) -> usize {
+        let owner = person.iss().to_owned();
+        // Adopts the label typed at setup when no name was stated yet.
+        let _ = self.own_name(&owner).await;
+        let Some(raw) = self.names().own.get(&owner).cloned() else {
+            return 0;
+        };
+        let Ok(voices) = self.voices().await else { return 0 };
+        let Ok(rooms) = self.rooms_of(&owner).await else {
+            self.names_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            return 0;
+        };
+        let mut wrote = 0usize;
+        for room in rooms {
+            let key = format!("name/sent/{owner}/{}", room.group);
+            let sent = voices.name_get(&key).await.ok().flatten();
+            if sent.as_deref() == Some(raw.as_str()) || (sent.is_none() && raw.is_empty()) {
+                continue;
+            }
+            let inner = map(vec![("t", t("name")), ("name", t(&raw))]);
+            match self.send_dimension(&room, person, NAME_DIMENSION, &inner, None).await {
+                Ok(_) => {
+                    if let Err(e) = voices.name_put(&key, &raw).await {
+                        tracing::debug!(error = %e, "names: the sent marker was not kept; the name row is written again later");
+                    }
+                    wrote += 1;
+                }
+                Err(r) => {
+                    // Not seated yet, or no key to seal under: a later pass.
+                    self.names_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                    tracing::debug!(room = %room.group, refusal = %r, "names: the owner's name row was not written in this room yet");
+                }
+            }
+        }
+        if wrote > 0 {
+            tracing::info!(owner = %owner, rooms = wrote, "names: the owner's display name was written into their rooms");
+        }
+        wrote
+    }
+
+    /// Read the `chat:name:v1` rows of the rooms that received one, and keep
+    /// each author's latest as what that person calls themselves. A row is
+    /// attributed only to the person a binding THIS node opened names for
+    /// the room key that signed it (a public room's key is the person).
+    pub async fn learn_names(&self) {
+        let pending: Vec<(String, u8)> = {
+            let p = self.names_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            p.iter().map(|(g, n)| (g.clone(), *n)).collect()
+        };
+        if pending.is_empty() {
+            return;
+        }
+        self.names_ready().await;
+        for (group, left) in pending {
+            let unresolved = self.learn_names_in(&group).await.unwrap_or(true);
+            let mut p = self.names_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if unresolved && left > 1 {
+                p.insert(group, left - 1);
+            } else {
+                p.remove(&group);
+            }
+        }
+    }
+
+    /// `Ok(true)` when a name row in `group` could not be read or attributed
+    /// yet.
+    async fn learn_names_in(&self, group: &str) -> Result<bool, Refusal> {
+        let Some(view) = self.view(group).await? else {
+            return Ok(true);
+        };
+        let voices = self.voices().await?;
+        let mine: Option<String> = match voices.get(group).await.map_err(store)? {
+            Some(v) => v.writer().await.ok().map(|w| w.pen.iss),
+            None => None,
+        };
+        let held = self.held_in(group, NAME_DIMENSION).await?;
+        let mut unresolved = false;
+        let mut latest: BTreeMap<String, (u64, String)> = BTreeMap::new();
+        for h in held.iter().filter(|h| h.row.row_type == "scores") {
+            let dim = text_of(&h.row.payload, ciris_persist::federation::envelope::paths::DIMENSION);
+            if dim.as_deref() != Some(NAME_DIMENSION) {
+                continue;
+            }
+            let Some(author) = h.row.author.clone() else { continue };
+            if mine.as_deref() == Some(author.as_str()) {
+                continue;
+            }
+            let Some(inner) = self.open(&view, h).await.ok().and_then(|o| o.0) else {
+                unresolved = true;
+                continue;
+            };
+            if text_of(&inner, "t").as_deref() != Some("name") {
+                continue;
+            }
+            // A name this node would not accept from its own owner is not
+            // kept from anyone else; an empty one clears.
+            let Ok(name) = clean_name(&text_of(&inner, "name").unwrap_or_default()) else {
+                continue;
+            };
+            let at = h.row.asserted_at_ms;
+            if latest.get(&author).is_none_or(|(t0, _)| at >= *t0) {
+                latest.insert(author, (at, name.unwrap_or_default()));
+            }
+        }
+        for (author, (at, name)) in latest {
+            let person = if view.private { self.person_behind(group, &author) } else { Some(author.clone()) };
+            let Some(person) = person else {
+                unresolved = true;
+                continue;
+            };
+            let newer = self.names().given.get(&person).is_none_or(|(t0, _)| at > *t0);
+            if newer {
+                voices
+                    .name_put(&format!("name/given/{person}"), &format!("{at}\n{name}"))
+                    .await
+                    .map_err(store)?;
+                self.names().given.insert(person.clone(), (at, name));
+                tracing::info!(person = %person, room = %group, "names: a person's display name was read from their signed row");
+            }
+        }
+        Ok(unresolved)
+    }
+
+    /// A `chat:name:v1` row was admitted in `group`, or a binding opened
+    /// there: its name rows are read on the next pass.
+    fn names_seen_in(&self, group: &str) {
+        self.names_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(group.to_owned(), 12);
+    }
+
     pub fn person_behind(&self, room: &str, room_key: &str) -> Option<String> {
         self.bindings.get(room, room_key).map(|b| b.person)
     }
@@ -1618,6 +1972,10 @@ impl RoomsHost {
             bindings: Arc::new(crate::room_binding::OpenedBindings::default()),
             handed: Arc::new(Mutex::new(BTreeSet::new())),
             claimed_unseated: Arc::new(Mutex::new(BTreeSet::new())),
+            names: Arc::new(Mutex::new(Names::default())),
+            names_loaded: Arc::new(tokio::sync::OnceCell::new()),
+            names_pending: Arc::new(Mutex::new(BTreeMap::new())),
+            names_dirty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             parked_on: Arc::new(Mutex::new(BTreeMap::new())),
             mail_lock: Arc::new(tokio::sync::Mutex::new(())),
             admitted_primed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2859,6 +3217,10 @@ impl RoomsHost {
         }
         let mut out: Vec<((u64, RowId), Message)> = Vec::new();
         for h in all.iter().filter(|h| h.row.row_type == "scores") {
+            // A display-name row is not a message (0.6.7).
+            if text_of(&h.row.payload, ciris_persist::federation::envelope::paths::DIMENSION).as_deref() == Some(NAME_DIMENSION) {
+                continue;
+            }
             // Walk the author's edit chain to its head.
             let mut cur: &Held = h;
             let mut prev: Option<RowId> = None;
@@ -3946,6 +4308,7 @@ impl RoomsHost {
         if let Err(r) = self.admitted_pass().await {
             self.note(format!("admitted-row pass refused: {r}"));
         }
+        self.learn_names().await;
         Ok(MailPass { read, waiting: self.bindings.unchallenged().len() + self.bindings.pending_count() })
     }
 
@@ -4095,6 +4458,11 @@ impl RoomsHost {
         // claim is made again now, not on the next pass.
         if let Err(r) = self.answer_for(person.iss()).await {
             tracing::debug!(refusal = %r, "rooms: the mailbox claim after the mail pass was not made");
+        }
+        // The owner's display name goes into rooms that lack it: after a
+        // name was stated, at boot, and when mail may have seated them.
+        if self.names_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) || read > 0 {
+            self.publish_name(person).await;
         }
         Ok(read)
     }
@@ -4799,6 +5167,11 @@ impl RoomsHost {
                     minter = %body.and_then(|b| text_of(b, "minter")).unwrap_or_default(),
                     "rooms: content row admitted"
                 );
+                if text_of(&r.payload, ciris_persist::federation::envelope::paths::DIMENSION).as_deref() == Some(NAME_DIMENSION) {
+                    if let Some(g) = text_of(&r.payload, "community_id") {
+                        self.names_seen_in(&g);
+                    }
+                }
                 continue;
             }
             if grant {
@@ -5451,6 +5824,7 @@ impl RoomsHost {
             match opened {
                 Ok(b) => {
                     self.note(format!("binding opened: {from} in {room} is {}", b.person));
+                    self.names_seen_in(&room);
                     // Kept across a restart, and a call already live in this
                     // room learns the member's node now.
                     self.sync_bindings().await;
