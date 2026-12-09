@@ -66,10 +66,46 @@ def strip_comments(src):
     return "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("//"))
 
 
+def drop_test_modules(src):
+    """`src` without its `#[cfg(test)] mod … { … }` blocks, wherever they sit.
+
+    The file used to be cut at its FIRST `#[cfg(test)]`, which is right only
+    while every test module is at the end: a test module in the middle of
+    `contacts_chat.rs` hid the router declared after it, and a regenerated
+    table dropped seven mounted routes. A `#[cfg(test)]` on anything but a
+    module (an item, a field) is left alone; one whose block cannot be
+    matched cuts the rest of the file, as before."""
+    out, i = [], 0
+    for m in re.finditer(r"#\[cfg\(test\)\]\s*(?:pub(?:\([a-z]+\))?\s+)?mod\s+\w+\s*\{", src):
+        if m.start() < i:
+            continue
+        out.append(src[i : m.start()])
+        depth, k, in_str = 1, m.end(), False
+        while k < len(src) and depth:
+            c = src[k]
+            if in_str:
+                if c == "\\":
+                    k += 1
+                elif c == '"':
+                    in_str = False
+            elif c == "'" and src[k + 2 : k + 3] == "'":
+                k += 2  # a one-character literal: '"', '{', '}'
+            elif c == '"':
+                in_str = True
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+            k += 1
+        if depth:
+            return "".join(out)
+        i = k
+    out.append(src[i:])
+    return "".join(out)
+
+
 def routes_of(path):
-    src = strip_comments(path.read_text())
-    if "#[cfg(test)]" in src:
-        src = src.split("#[cfg(test)]")[0]
+    src = drop_test_modules(strip_comments(path.read_text()))
     out = set()
     for arg in calls(src, ".route("):
         m = re.match(r'\s*"([^"]+)"\s*,(.*)', arg, re.S)
