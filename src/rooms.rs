@@ -1039,6 +1039,10 @@ pub struct RoomsHost {
     /// Envelope ids this PROCESS handed to edge. An outbox entry not in it
     /// was sent by an earlier process: edge no longer knows it.
     handed: Arc<Mutex<BTreeSet<[u8; 16]>>>,
+    /// Room-key ids this node claimed at the mailbox while the key was not
+    /// seated yet. When the key is seated the claim is made again
+    /// ([`Self::answer_for`]).
+    claimed_unseated: Arc<Mutex<BTreeSet<[u8; 32]>>>,
     /// The last of edge's file waits a pull of each row was parked on (a
     /// repeat pull of a parked row joins it and is told nothing new).
     parked_on: Arc<Mutex<BTreeMap<RowId, Option<&'static str>>>>,
@@ -1613,6 +1617,7 @@ impl RoomsHost {
             calls: Arc::new(std::sync::OnceLock::new()),
             bindings: Arc::new(crate::room_binding::OpenedBindings::default()),
             handed: Arc::new(Mutex::new(BTreeSet::new())),
+            claimed_unseated: Arc::new(Mutex::new(BTreeSet::new())),
             parked_on: Arc::new(Mutex::new(BTreeMap::new())),
             mail_lock: Arc::new(tokio::sync::Mutex::new(())),
             admitted_primed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1672,18 +1677,96 @@ impl RoomsHost {
             ids.insert(p);
         }
         let mut unreadable = 0usize;
+        // A room key claimed BEFORE it is seated is claimed again once it is
+        // (CIRISServer 0.6.7). A peer's mailbox checks a claim against its
+        // own store (edge `mail_claim`): a room key it knows, of a node it
+        // does not yet place in the room, is REFUSED, and a refused claim is
+        // put to the store again only 30 s after the store next changes.
+        // Until then nothing addressed to the key is routed to this node:
+        // a call's ring had no route for the first half minute in a room.
+        // A list without the id drops the peer's refusal; the full list
+        // that follows is checked afresh, against a store that now seats
+        // the key.
+        let told_before = self
+            .recipients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let waiting = self
+            .claimed_unseated
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut reclaim: BTreeSet<[u8; 32]> = BTreeSet::new();
         for v in self.voices().await?.all().await.map_err(store)? {
             let w = v.writer().await;
             if w.is_err() {
                 unreadable += 1;
             }
             if let Ok(w) = w {
-                ids.insert(w.pen.kid);
+                let mut of_voice = vec![w.pen.kid];
                 // Mail is addressed to a person's roster, never one of its
                 // keys (Eric, 2026-12-07): a later device's key answers for
                 // the voice it is a key of.
                 if let Some(voice) = identity_ref_thumbprint(&w.pen.iss) {
-                    ids.insert(voice);
+                    of_voice.push(voice);
+                }
+                let was_waiting = of_voice.iter().any(|i| waiting.contains(i));
+                let first_tell = of_voice.iter().any(|i| !told_before.contains(i));
+                if was_waiting || first_tell {
+                    let seated = matches!(
+                        self.view(&v.group).await,
+                        Ok(Some(room)) if room.roster.contains(&w.pen.iss)
+                    );
+                    let mut cu = self
+                        .claimed_unseated
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if seated {
+                        for i in &of_voice {
+                            cu.remove(i);
+                        }
+                        if was_waiting {
+                            reclaim.extend(of_voice.iter().copied());
+                        }
+                    } else {
+                        cu.extend(of_voice.iter().copied());
+                    }
+                }
+                ids.extend(of_voice);
+            }
+        }
+        if !reclaim.is_empty() {
+            let without: Vec<[u8; 32]> = ids.iter().filter(|i| !reclaim.contains(*i)).copied().collect();
+            let dropped = match self.mesh() {
+                Some(m) => {
+                    let g = m.handle().await;
+                    match g.as_ref() {
+                        Some(h) => h.set_identity_recipients(without).map_err(|e| e.to_string()),
+                        None => Err("the mesh has no handle yet".to_owned()),
+                    }
+                }
+                None => Err("no mesh runs here".to_owned()),
+            };
+            match dropped {
+                Ok(()) => {
+                    // The full set below is sent as a change.
+                    self.recipients
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
+                    tracing::info!(
+                        keys = reclaim.len(),
+                        "rooms: a room key of this node is seated now; its mailbox claim is made again"
+                    );
+                }
+                Err(e) => {
+                    // Tried again on the next pass.
+                    self.claimed_unseated
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend(reclaim.iter().copied());
+                    tracing::warn!(error = %e, "rooms: a seated room key's mailbox claim was not made again");
                 }
             }
         }
@@ -4008,6 +4091,11 @@ impl RoomsHost {
             }
         }
         self.advance_bindings(person).await;
+        // The mail just read may have seated a room key of this node: its
+        // claim is made again now, not on the next pass.
+        if let Err(r) = self.answer_for(person.iss()).await {
+            tracing::debug!(refusal = %r, "rooms: the mailbox claim after the mail pass was not made");
+        }
         Ok(read)
     }
 

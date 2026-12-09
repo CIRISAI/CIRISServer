@@ -1986,7 +1986,13 @@ def stage_link_flap(ctx: Ctx) -> None:
     two. B's one link to the mesh is cut for a while, again and again
     (`pair-hidden-droppable`); A keeps sending through each cut and B sends
     once from inside it. Every message opens on the other side within
-    `FLAP_BOUND_S` (default 30) of the link's return, and none is lost."""
+    `FLAP_BOUND_S` (default 45) of the link's return, and none is lost.
+
+    The bound is edge's, not a target: after a link returns, the rows written
+    during the cut cross at the next re-ask (`reask_max_interval_ms`, 30 s on
+    a person's node), so the measured wait is anywhere from 3 s to about 37 s
+    (four cuts, 2026-12-09). CIRISEdge#1114 asks for the exchange at link-up;
+    when that lands this default comes down."""
     a, b = _people(ctx, 2)
     room = ctx.values.get("room")
     if not room:
@@ -1994,7 +2000,7 @@ def stage_link_flap(ctx: Ctx) -> None:
     px = (ctx.mesh.proxies.get(b.name) or [None])[0]
     if px is None:
         raise MeshError(f"{b.name} has no droppable link in this topology (use pair-hidden-droppable)")
-    bound = float(os.environ.get("FLAP_BOUND_S", "30"))
+    bound = float(os.environ.get("FLAP_BOUND_S", "45"))
     holds = [float(x) for x in os.environ.get("FLAP_HOLDS_S", "10,20,30,45").split(",")]
 
     # Baseline: the link is up.

@@ -1039,6 +1039,25 @@ fn py_main(py: Python<'_>) -> PyResult<()> {
     })
 }
 
+/// Is `data` (the host's `CIRIS_DATA_DIR`) outside `home`? Compared as given,
+/// component by component: neither path is resolved, since the directory may
+/// not exist (which is the case this is asked for).
+fn data_dir_is_outside(home: &std::path::Path, data: &std::path::Path) -> bool {
+    !data.starts_with(home)
+}
+
+/// Does the node's own data directory hold keyring files while the keyring
+/// the environment names (`data/keyring`) holds none? Then an earlier run
+/// sealed its seed under `<home>/data/keyring` and this run looks elsewhere
+/// (iPhone, 2026-12-09: setup ran with `CIRIS_DATA_DIR=<home>/data`, the
+/// saved `.env` said `<home>`, and the relaunch refused to start).
+fn keyring_is_stranded(own: &std::path::Path, data: &std::path::Path) -> bool {
+    fn holds_files(dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some())
+    }
+    own != data && holds_files(&own.join("keyring")) && !holds_files(&data.join("keyring"))
+}
+
 /// `serve_with_python_adapter(adapter, home=None, key_id=None, worker_threads=None,
 /// *, listen=None, bootstrap=None)` — boot the node with agent 3.0's brain
 /// folded in (CIRISServer#917; 0.5's entry, restored). Blocks until the node
@@ -1098,6 +1117,28 @@ fn py_serve_with_python_adapter(
         home.display()
     );
     crate::init_tracing_with(Some(&home.join("logs")));
+    // The platform keyring and persist's sealed seed live under
+    // `$CIRIS_DATA_DIR/keyring`, which the HOST's environment sets, not this
+    // home. A value left over from another home (an iOS app whose container
+    // path changed under a saved `.env`, 2026-12-09; a copied `.env`) points
+    // the keyring at a directory this process cannot use, and the node then
+    // refuses to start with an at-rest-crypto error that does not name the
+    // path. Said here, before compose, so the log names both.
+    if let Some(data) = std::env::var_os("CIRIS_DATA_DIR").filter(|d| !d.is_empty()) {
+        let data = std::path::PathBuf::from(data);
+        let own = home.join("data");
+        let stranded = keyring_is_stranded(&own, &data);
+        if data_dir_is_outside(&home, &data) || stranded {
+            tracing::warn!(
+                home = %home.display(),
+                ciris_data_dir = %data.display(),
+                data_dir_exists = data.is_dir(),
+                node_data_dir = %own.display(),
+                keyring_left_in_node_data_dir = stranded,
+                "CIRIS_DATA_DIR does not name this node's data directory: the store is <home>/data, but the keyring and the sealed seed are read from CIRIS_DATA_DIR/keyring. A value left from another home or another run (a saved .env, a moved app container) makes the node's keys unreachable; when keyring_left_in_node_data_dir is true the sealed files are under <home>/data/keyring and this run will not find them"
+            );
+        }
+    }
     let adapter = crate::py_adapter::build(py, adapter)?;
     let key_id = key_id.unwrap_or_else(|| crate::home_key_id(&home));
     let mut cfg = crate::config::ServerConfig::from_home(home, key_id)
