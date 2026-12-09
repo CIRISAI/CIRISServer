@@ -110,6 +110,19 @@ $P down   --work W                                # the home is kept; `up` start
 - A new refusal id needs an entry for the localization guard
   (`tools/check_server_localization.py --strict`).
 
+## Rows a released client already decodes
+
+- A member added to such a row is LEFT OUT when the node has no value for
+  it. Do not send an explicit null unless the released client declares that
+  member nullable: 0.6.7 candidate 1 sent `"chat_community_id": null`, and
+  ciris-client 0.6.4 (which declares it `String = ""`) failed to decode the
+  whole contacts list (#965).
+- Before adding a member, read its declaration in the released client tag
+  (CIRISClient, `client/shared/src/commonMain/.../models/`). A client can
+  declare a member before the server ever sends it.
+- The harness guard is `codes:row_no_nulls` in `scenarios.py`; add the new
+  member's name to its list.
+
 ## Display names (0.6.7, #964)
 
 `src/names.rs` states the model. A name is a label, never an identity. A
