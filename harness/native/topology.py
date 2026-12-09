@@ -92,6 +92,14 @@ BUILTIN: Dict[str, Decl] = {
         {"id": "alice"},
         {"id": "phone", "claim": False},
     ]},
+    # The field's shape (2026-12-09): the OWNER is a phone behind NAT (no dial
+    # hint in its code), the new device is a fresh install; the only path
+    # between them is the canonical both bootstrap to.
+    "new-device-hidden-owner": {"nodes": [
+        {"id": "canonical", "canonical": True, "claim": True},
+        {"id": "alice", "hidden": True},
+        {"id": "phone", "claim": False},
+    ]},
     # An owner WITH a chat adds a device: two people on codes, and an unclaimed
     # first-run node the first of them adds.
     "pair-plus-device": {"nodes": [

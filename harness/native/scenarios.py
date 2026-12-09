@@ -2651,6 +2651,7 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "call_both_seat": ("pair-via-canonical", ["boot", "claim", "contact_request", "codes_chat", "call_both", "call_after_both"]),
     "call3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3", "call3"]),
     "add_device": ("new-device", ["boot", "claim", "add_device"]),
+    "add_device_hidden_owner": ("new-device-hidden-owner", ["boot", "claim", "add_device"]),
     "claim_portable": ("new-device", ["boot", "claim", "claim_portable"]),
     "add_device_chat": ("pair-plus-device", ["boot", "claim", "codes", "codes_chat", "add_device"]),
     "fed_claim_link": ("dial-fresh", ["boot", "claim", "fed_claim_link"]),
