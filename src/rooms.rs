@@ -616,6 +616,14 @@ impl Voices {
             .map_err(|e| anyhow!("{e}"))
     }
 
+    /// Drop a private room's accepted invitation: its room key is seated.
+    async fn drop_accepted(&self, room: &str) -> Result<()> {
+        self.kv
+            .delete(format!("accepted/{room}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
     async fn accepted(&self, room: &str) -> Result<Option<(String, String)>> {
         let Some(v) = self
             .kv
@@ -1747,6 +1755,36 @@ impl RoomsHost {
         }
     }
 
+    /// Whether `person` accepted an invitation to the private room `group`
+    /// and the seat has not concluded on this node yet (CIRISServer#960): a
+    /// room key of the person's is held for the room, the accepted invitation
+    /// is kept, and the key is not on the roster this node reads. The
+    /// accepted invitation is dropped once the seat is read here, so a member
+    /// removed later is not answered "seating".
+    pub async fn seating(&self, group: &str, person: &str) -> Result<bool, Refusal> {
+        let voices = self.voices().await?;
+        let Some(v) = voices.get(group).await.map_err(store)?.filter(|v| v.person == person) else {
+            return Ok(false);
+        };
+        if voices.accepted(group).await.map_err(store)?.is_none() {
+            return Ok(false);
+        }
+        let key = v.writer().await.map_err(store)?.pen.iss;
+        let seated = match self.view(group).await {
+            Ok(Some(room)) => room.roster.contains(&key),
+            // No room rows, or a member list persist cannot decide yet: the
+            // seat has not been read here.
+            Ok(None) | Err(_) => false,
+        };
+        if seated {
+            if let Err(e) = voices.drop_accepted(group).await {
+                tracing::debug!(error = %e, room = %group, "rooms: the accepted invitation of a seated room key is not dropped");
+            }
+            tracing::info!(room = %group, key = %key, "rooms: this node's room key is seated; the accepted invitation is settled");
+        }
+        Ok(!seated)
+    }
+
     /// The rooms `person` is seated in, by persist (public: the person;
     /// private: the person's room keys held here).
     pub async fn rooms_of(&self, person: &str) -> Result<Vec<RoomView>, Refusal> {
@@ -2301,6 +2339,18 @@ impl RoomsHost {
         let d = pr::content_row(&w.pen, dimension, &body, &facts)
             .map_err(|e| write_failed("content_row", e))?;
         let id = self.sign_put_blind(&w, &d, "content_row").await?;
+        // One line per row this node writes (CIRISServer#961): what a late
+        // arrival on another node is measured from.
+        tracing::info!(
+            room = %room.group,
+            row = %row_hex(&id),
+            dimension,
+            author = %w.iss(),
+            asserted_at_ms = at,
+            seated = room.roster.len(),
+            excluded = excluded.len(),
+            "rooms: content row written"
+        );
         Ok(Sent { id, excluded })
     }
 
@@ -2694,6 +2744,7 @@ impl RoomsHost {
         let aad = chat_aad(&RoomId(room.group.clone()), &author, &minter, epoch, &h.row.family);
         let kid = h.row.kid;
         let rid = RoomId(room.group.clone());
+        let name_minter = minter.clone();
         let opened = {
             let g = self.keys().await?;
             let name = KeyName {
@@ -2710,8 +2761,14 @@ impl RoomsHost {
                 Ok(v) => (Some(v), None),
                 Err(_) => (None, Some("malformed_body")),
             },
-            Ok(OpenOutcome::Wait) => (None, Some("key_not_held")),
-            Err(_) => (None, Some("open_failed")),
+            Ok(OpenOutcome::Wait) => {
+                tracing::info!(room = %room.group, row = %row_hex(&h.row.row_id), author = %author, minter = %name_minter, epoch, reason = "key_not_held", "rooms: content row not opened");
+                (None, Some("key_not_held"))
+            }
+            Err(e) => {
+                tracing::info!(room = %room.group, row = %row_hex(&h.row.row_id), author = %author, minter = %name_minter, epoch, reason = "open_failed", refusal = %e, "rooms: content row not opened");
+                (None, Some("open_failed"))
+            }
         })
     }
 
@@ -4312,14 +4369,38 @@ impl RoomsHost {
             &mut *self.grants_waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         let mut ends: Vec<(RowId, String, String)> = Vec::new();
+        let chat_family = family_of_dimension(CHAT_DIMENSION);
         for it in items {
             let grant = grant_family.as_deref() == Some(it.family.as_str());
             let stage = stage_family.as_deref() == Some(it.family.as_str());
-            if !grant && !stage {
+            let chat = chat_family.as_deref() == Some(it.family.as_str());
+            if !grant && !stage && !chat {
                 continue;
             }
             let Some(st) = first_statement(&self.engine, &it.row).await? else { continue };
             let Ok(r) = rows::decode_statement(&st) else { continue };
+            if chat {
+                // One line per content row admitted here (CIRISServer#961),
+                // this node's own included: `lag_ms` is the time from the
+                // author's signed instant to this node holding the row.
+                let body = r.payload.get_text("body");
+                // Read outside the macro: tracing brings its own `Value` into
+                // scope for field expressions.
+                let epoch = body.and_then(|b| b.get_text("epoch")).and_then(Value::as_u64);
+                tracing::info!(
+                    room = %text_of(&r.payload, "community_id").unwrap_or_default(),
+                    row = %row_hex(&it.row),
+                    dimension = %text_of(&r.payload, ciris_persist::federation::envelope::paths::DIMENSION).unwrap_or_default(),
+                    row_type = %r.row_type,
+                    author = %r.author.clone().unwrap_or_default(),
+                    asserted_at_ms = r.asserted_at_ms,
+                    lag_ms = now_ms().saturating_sub(r.asserted_at_ms),
+                    epoch = ?epoch,
+                    minter = %body.and_then(|b| text_of(b, "minter")).unwrap_or_default(),
+                    "rooms: content row admitted"
+                );
+                continue;
+            }
             if grant {
                 if let Some(g) = text_of(&r.payload, "community") {
                     grant_rooms.insert(g);

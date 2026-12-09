@@ -186,14 +186,37 @@ async fn room_as_member(st: &ChatState, owner: &Owner, id: &str) -> Result<RoomV
         )
     };
     let Some(room) = st.rooms.view(id).await.map_err(answer)? else {
-        return Err(nf());
+        return Err(if st.rooms.seating(id, &owner.key_id).await.map_err(answer)? { seating(id) } else { nf() });
     };
     let me = st.rooms.speaker(&room, &owner.key_id).await.map_err(answer)?;
     if me.is_some_and(|k| room.roster.contains(&k)) {
         Ok(room)
+    } else if st.rooms.seating(id, &owner.key_id).await.map_err(answer)? {
+        Err(seating(id))
     } else {
         Err(nf())
     }
+}
+
+/// How long a client waits before asking again while a seat is confirmed.
+const SEATING_RETRY_AFTER_SECS: u64 = 2;
+
+/// 409 `community.seating` with `Retry-After` (CIRISServer#960): the person
+/// accepted the invitation and the room has not seated their key yet. The
+/// same call succeeds once it has, so a client holds the act and asks again;
+/// a 404 here told it the room was gone and it dropped the message.
+fn seating(id: &str) -> Response {
+    tracing::info!(room = %id, retry_after_secs = SEATING_RETRY_AFTER_SECS, "chat: the room is still seating this person; the caller is told to ask again");
+    let mut r = refuse(
+        StatusCode::CONFLICT,
+        "community.seating",
+        "You're still being added to this room. Try again in a moment.",
+    );
+    r.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from(SEATING_RETRY_AFTER_SECS),
+    );
+    r
 }
 
 fn rfc3339(ms: u64) -> String {

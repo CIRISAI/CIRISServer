@@ -842,6 +842,85 @@ def stage_codes_chat(ctx: Ctx) -> None:
         deliver(ctx, src, dst, room, f"{src.name} to {dst.name} {os.urandom(3).hex()}", wait, label=":codes")
 
 
+def _seating_or_ok(st: int, body: Any) -> bool:
+    """A 2xx, or the retryable 409 `community.seating` (CIRISServer#960)."""
+    return st < 300 or (st == 409 and isinstance(body, dict) and body.get("reason_id") == "community.seating")
+
+
+def stage_seat_gap(ctx: Ctx) -> None:
+    """What a person does: accept the invitation and type at once. B accepts
+    and, with NO wait for the seat, reads the room and sends ONE message; A
+    sends one in the same instant. Neither call may answer 404: while the
+    seat is confirmed the node answers 409 `community.seating`, which a
+    client retries (CIRISServer#960; field report 2026-12-08, where two
+    messages sent in this window were dropped). Then B's held message goes
+    out on retry, and each side opens the other's, the one A wrote before B
+    was seated included."""
+    a, b = _people(ctx, 2)
+    wait = ctx.args.arrive_wait
+    st, chat = a.api("POST", "/v1/chat", {"key_id": b.person})
+    room = (chat or {}).get("community_id") if isinstance(chat, dict) else None
+    if not room or not (chat or {}).get("invitation_id"):
+        ctx.step.fail("seat_gap:open_NOT", "POST /v1/chat must leave an invitation", [a, b], r"chat|invit|binding|fetch")
+        raise MeshError(f"no invitation: {chat}")
+    ctx.values["room"] = room
+    wait_for(f"{b.name} to hold the invitation", lambda: _invited(b, room), wait)
+    st, body = b.api("POST", f"/v1/self/invites/{room}/accept", {})
+    if st not in (200, 201, 202):
+        ctx.step.fail("seat_gap:accept_NOT", "B could not accept", [b], r"invit|accept|room")
+        raise MeshError(f"accept {st}: {body}")
+    t0 = time.monotonic()
+    # At once, no wait and no retry: the first answers are the test.
+    g_st, g_body = b.api("GET", f"/v1/communities/{room}")
+    b_text = f"{b.name} at once {os.urandom(3).hex()}"
+    s_st, s_body = b.say(room, b_text)
+    a_text = f"{a.name} before the seat {os.urandom(3).hex()}"
+    a_st, a_body = a.say(room, a_text)
+    first = {"read": g_st, "read_reason": (g_body or {}).get("reason_id") if isinstance(g_body, dict) else None,
+             "send": s_st, "send_reason": (s_body or {}).get("reason_id") if isinstance(s_body, dict) else None}
+    if _seating_or_ok(g_st, g_body) and _seating_or_ok(s_st, s_body):
+        ctx.step("seat_gap:first_answers", proves="right after accept the invitee's node answers success or the "
+                 "retryable 409 community.seating, never 404", **first)
+    else:
+        ctx.step.fail("seat_gap:first_answers_NOT", "right after accept the invitee's read or send was refused "
+                      "with something a client cannot retry (a 404 drops the message)", [b],
+                      r"seating|not_found|no room|accept|proposal", **first)
+    if a_st >= 300:
+        ctx.step.fail("seat_gap:inviter_send_NOT", "the inviter could not write to its own room", [a], r"chat|room|mint",
+                      status=a_st, body=str(a_body)[:200])
+    # The client's side of the contract: keep the message, ask again.
+    sent_at = None
+    tries = 1
+    worst = None
+    if s_st < 300:
+        sent_at = 0.0
+    deadline = time.monotonic() + wait
+    while sent_at is None and time.monotonic() < deadline:
+        time.sleep(1)
+        tries += 1
+        r_st, r_body = b.say(room, b_text)
+        if r_st < 300:
+            sent_at = round(time.monotonic() - t0, 1)
+        elif not _seating_or_ok(r_st, r_body):
+            worst = {"status": r_st, "body": str(r_body)[:200]}
+            break
+    if sent_at is None:
+        ctx.step.fail("seat_gap:retry_NOT", "the invitee's held message never went out on retry", [a, b],
+                      r"seating|widening|accept|proposal|binding|deliver", tries=tries, last=worst)
+        raise MeshError("the invitee was never seated")
+    ctx.step("seat_gap:retry", proves="the held message goes out once the seat is confirmed", secs=sent_at, tries=tries)
+    for src, dst, text, tag in ((b, a, b_text, "invitee->inviter"), (a, b, a_text, "inviter_before_seat->invitee")):
+        t1 = time.monotonic()
+        try:
+            wait_for(f"{dst.name} to read it", lambda dst=dst, text=text: _reads(dst, room, text), wait)
+            ctx.step(f"seat_gap:{tag}", proves="the message opens on the other node",
+                     secs=round(time.monotonic() - t1, 1), since_accept=round(time.monotonic() - t0, 1))
+        except MeshError:
+            unopened = [m.get("unopened_reason") for m in dst.messages(room) if m.get("unopened_reason")]
+            ctx.step.fail(f"seat_gap:{tag}_NOT", "the message never opened on the receiver", [src, dst],
+                          r"content row|grant|mint|key_not_held|open_failed|deliver", unopened=unopened)
+
+
 def _seated(ctx: Ctx, tag: str, room: str, nodes: List[Node], wait: float) -> None:
     """Every node lists the room with `len(nodes)` members."""
     want = len(nodes)
@@ -2240,6 +2319,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "contact_request_away": stage_contact_request_away,
     "room_file": stage_room_file, "call": stage_call, "traces": stage_traces,
     "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3,
+    "seat_gap": stage_seat_gap,
     "codes_restart": stage_codes_restart, "share": stage_share, "call_open_join": stage_call_open_join,
     "call_both": stage_call_both, "call_after_both": stage_call_after_both,
     "direct_after_accept": stage_direct_after_accept,
@@ -2267,6 +2347,10 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     # The same, with the add made by the person's ID alone (no code): the
     # canonical serves the person's announce package on request.
     "contact_request_by_id": ("pair-via-canonical", ["boot", "claim", "contact_request_by_id", "codes_chat", "room_file"]),
+    # Accept and type at once (CIRISServer#960): two people linked only through
+    # the canonical, as two phones are, and two linked by code alone.
+    "seat_gap": ("pair-hidden-via-canonical", ["boot", "claim", "contact_request", "seat_gap"]),
+    "seat_gap_codes": ("pair-codes-only", ["boot", "claim", "codes", "seat_gap"]),
     "contact": ("pair", ["boot", "claim", "contact"]),
     "chat": ("pair", ["boot", "claim", "chat"]),
     "room_file": ("pair", ["boot", "claim", "chat", "room_file"]),
@@ -2312,6 +2396,8 @@ PLANS: Dict[str, str] = {
     "traces": "the owner-only trace routes on each claimed node",
     "codes": "no node bootstraps to another: each owner announces, every pair exchanges person codes, and each "
              "node must come to hold a link to the other's node by dialling the code's address",
+    "seat_gap": "B accepts and at once reads and sends with no wait: never a 404, only success or the retryable "
+                "409 community.seating; the held message goes out on retry; A's message from before the seat opens on B",
     "codes_chat": "A opens a chat with B's person with NO introduction; B accepts from the inbox; both read a "
                   "pair chat; a message each way",
     "add_device": "an unclaimed first-run node with no bootstrap joins the owner by the add-device code alone",
