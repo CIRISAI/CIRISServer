@@ -6632,6 +6632,42 @@
               ],
               "title": "Redirect Uri"
             }
+          },
+          {
+            "name": "app_nonce",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "App Nonce",
+              "description": "A desktop app's nonce: the result is parked for the app to collect on the loopback hand-off."
+            },
+            "description": "A desktop app's nonce: the result is parked for the app to collect on the loopback hand-off."
+          },
+          {
+            "name": "intent",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Intent",
+              "description": "`hold`: verify the sign-in and stop (no user, session or claim); needs `app_nonce` and a caller on this machine. Any other value is refused."
+            },
+            "description": "`hold`: verify the sign-in and stop (no user, session or claim); needs `app_nonce` and a caller on this machine. Any other value is refused."
           }
         ],
         "responses": {
@@ -22310,7 +22346,12 @@
           "id_token": {
             "type": "string",
             "title": "Id Token",
-            "description": "Google ID token from native Sign-In"
+            "description": "The provider's ID token from a native sign-in. Required unless `hold` is given."
+          },
+          "hold": {
+            "type": "string",
+            "title": "Hold",
+            "description": "The one-use value of a held sign-in (GET /v1/auth/oauth/{provider}/login?app_nonce=\u2026&intent=hold), in place of `id_token`. Accepted from this machine only."
           },
           "provider": {
             "type": "string",
@@ -22320,11 +22361,8 @@
           }
         },
         "type": "object",
-        "required": [
-          "id_token"
-        ],
         "title": "NativeTokenRequest",
-        "description": "Request model for native app token exchange."
+        "description": "Request model for native app token exchange: an `id_token`, or the `hold` value of a held sign-in."
       },
       "NativeTokenResponse": {
         "properties": {

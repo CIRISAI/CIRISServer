@@ -879,6 +879,14 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # ALL FIFTEEN PAID AT CLIENT 0.5.230 (2026-10-22, for 0.5.233): the bundle
     # v4 plan, the amend, the transit row, the held approval and the self
     # roster's refusals; the floor in pyproject.toml is 0.5.230.
+    # HELD SIGN-IN (CIRISServer#980, 0.6.8): the three refusals of a hold value
+    # at Apply, and a `/login` link that asks for what the node does not
+    # offer. Queued for the client bundle with their English; they leave at
+    # the floor that pins the client release carrying them.
+    "auth.oauth.hold_expired",
+    "auth.oauth.hold_unknown",
+    "auth.oauth.hold_wrong_provider",
+    "auth.oauth.intent_invalid",
     "accord.duty.assemble",
     "accord.duty.holder_identity_mismatch",
     "accord.duty.no_duty",
