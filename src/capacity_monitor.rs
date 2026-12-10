@@ -263,13 +263,36 @@ mod host {
         Some(rss_pages * u64::try_from(page).unwrap_or(4096))
     }
 
-    /// Resident bytes over the memory limit (cgroup v2, else the machine).
+    /// The resident bytes the kernel cannot drop: anonymous and shared
+    /// memory (`RssAnon` + `RssShmem` in `/proc/self/status`). Resident FILE
+    /// pages are left out: they are the mapped store and the binary, clean
+    /// pages the kernel gives back under pressure. Counting them had
+    /// canonical-1 report `memory=78%` and shed by tier with 400 MB of a
+    /// 2 GiB limit actually held (2026-12-10).
+    #[must_use]
+    pub fn held_bytes_of(status: &str) -> Option<u64> {
+        let kb = |name: &str| -> Option<u64> {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(name))?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        };
+        Some((kb("RssAnon:")? + kb("RssShmem:").unwrap_or(0)) * 1024)
+    }
+
+    /// Held bytes ([`held_bytes_of`]) over the memory limit (cgroup v2, else
+    /// the machine). Where the kernel does not split resident memory by
+    /// kind, all of it counts.
     pub fn memory_share() -> Option<f64> {
-        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-        let rss_pages: f64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-        // SAFETY: sysconf reads a process-wide constant.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64;
-        let rss = rss_pages * page;
+        let held = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| held_bytes_of(&s))
+            .or_else(rss_bytes)?;
+        #[allow(clippy::cast_precision_loss)]
+        let rss = held as f64;
         let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
@@ -531,6 +554,17 @@ mod tests {
             ..calm
         };
         assert_eq!(assess(&mem, &b), (LoadPressure::Warning, "memory"));
+    }
+
+    /// The memory share counts what the process HOLDS, not the store file the
+    /// kernel has mapped for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_held_leaves_out_resident_file_pages() {
+        let status = "Name:\tciris-server\nVmRSS:\t 1370000 kB\nRssAnon:\t  400000 kB\n\
+                      RssFile:\t  876000 kB\nRssShmem:\t    2000 kB\nThreads:\t40\n";
+        assert_eq!(host::held_bytes_of(status), Some(402_000 * 1024));
+        assert_eq!(host::held_bytes_of("VmRSS:\t 10 kB\n"), None, "an old kernel: the caller falls back to all of it");
     }
 
     #[test]

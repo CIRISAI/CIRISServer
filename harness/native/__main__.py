@@ -134,6 +134,7 @@ def main() -> int:
         print(f"report: {mesh.work / 'report.json'}")
         if args.keep:
             print(f"nodes left running — `python3 -m harness.native down --work {mesh.work}` stops them")
+            mesh.write_tokens()
             print(json.dumps(mesh.state(), indent=1))
     return code
 

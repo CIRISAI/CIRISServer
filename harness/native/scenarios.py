@@ -2694,7 +2694,9 @@ def _seat_sample(n: Node) -> Record:
             **layer,
             **{t.replace("mesh_", ""): int(totals.get(t, 0)) for t in SEAT_TOKENS},
             # persist 62.5.0's read-side work; absent on an older pin.
-            **{f"persist_{k}": int(v) for k, v in (data.get("persist_ask") or {}).items()}}
+            **{f"persist_{k}": int(v) for k, v in (data.get("persist_ask") or {}).items()},
+            # edge's kept-session gauges (CIRISEdge#1117); absent before its fix.
+            **{f"sessions_{k}": int(v) for k, v in (data.get("replication_sessions") or {}).items()}}
 
 
 def _seat_store(n: Node) -> Record:
@@ -2834,7 +2836,17 @@ def stage_seat_memory(ctx: Ctx) -> None:
                       "settled": _mb(s.get("heap_in_use"))},
              rss_anon_mb={"before": round(before.get("rss_anon_kb", 0) / 1024), "settled": round(s.get("rss_anon_kb", 0) / 1024)},
              sessions_started=s.get("node_repl_started"), sessions_ended=s.get("node_repl_ended"),
-             sessions_live=s.get("node_repl_started", 0) - s.get("node_repl_ended", 0), store=_seat_store(seat))
+             sessions_live=s.get("node_repl_started", 0) - s.get("node_repl_ended", 0), store=_seat_store(seat),
+             # What each layer says it holds, where its pin reports it:
+             # persist 62.6.1's kept-state gauges (CIRISPersist#1330) and
+             # edge's kept-session counters (CIRISEdge#1117).
+             kept_state={k: s[k] for k in ("persist_scan_rows", "persist_scan_generations_kept",
+                                           "persist_row_cache_bytes", "persist_row_cache_rows",
+                                           "persist_row_cache_evicted", "persist_scans_built",
+                                           "persist_scans_advanced", "persist_generations_seen",
+                                           "node_repl_kept_evicted", "node_repl_kept_expired", "sessions_live",
+                                           "sessions_kept", "sessions_kept_bulk", "sessions_kept_bytes",
+                                           "sessions_evicted", "sessions_expired") if k in s})
     if per_peer_kb > budget:
         ctx.step.fail("seat_memory:per_peer_NOT", f"the seat still holds {per_peer_kb} KiB of heap per peer that has "
                       f"gone (budget {budget} KiB): its memory grows with every peer that ever connected "

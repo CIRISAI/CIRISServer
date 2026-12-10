@@ -593,6 +593,22 @@ fn spawn_path_log(mut rx: tokio::sync::mpsc::Receiver<ciris_edge::mesh::path_eve
     });
 }
 
+/// The bootstrap peers edge reads as LAN peers (RFC 1918, link-local,
+/// unique-local), by edge's own classifier, so this host and edge cannot
+/// disagree about which address needs the user's consent.
+fn lan_bootstrap(bootstrap: &[std::net::SocketAddr]) -> Vec<std::net::SocketAddr> {
+    use ciris_edge::mesh::rns::InterfaceConfig;
+    bootstrap
+        .iter()
+        .copied()
+        .filter(|target| {
+            InterfaceConfig::TcpClient { target: *target, transit: None, ifac: None }
+                .local_network_use()
+                .is_some()
+        })
+        .collect()
+}
+
 impl MeshRuntime {
     /// Start the mesh. `Ok(None)`: edge refused the start (logged by token);
     /// the node runs on without a mesh. `Err`: a host-side step failed.
@@ -617,6 +633,23 @@ impl MeshRuntime {
         );
         rns.listen = s.listen.into_iter().collect();
         rns.bootstrap = s.bootstrap.clone();
+        // Edge v47.3.0 builds nothing that touches the local network unless
+        // the host records the user's consent. The one such thing this host
+        // configures is a bootstrap peer at a LAN address, and that address is
+        // one its operator named (`--bootstrap`, the config file): naming it is
+        // the choice, so it is recorded as one. A node whose peers are all
+        // public or loopback records nothing, and asks for nothing local.
+        // Router port mapping stays off: it has its own switch, and its own
+        // question to the user.
+        let lan_peers = lan_bootstrap(&s.bootstrap);
+        if !lan_peers.is_empty() {
+            tracing::info!(
+                peers = lan_peers.len(),
+                "mesh: a bootstrap peer at a LAN address was configured; recording local-network \
+                 consent for it (edge refuses a LAN peer without it)"
+            );
+            rns = rns.with_local_network_consent(ciris_edge::mesh::rns::ConsentReason::UserStartedDiscovery);
+        }
         rns.interfaces.extend(s.interfaces.iter().cloned());
         rns.enable_transport = s.transport;
         tracing::info!(transport = s.transport, "mesh: reticulum transport mode (forwards for linked nodes when on)");
@@ -1406,6 +1439,25 @@ pub fn router() -> axum::Router {
 
 #[cfg(test)]
 mod direct_settings_tests {
+
+    /// Edge v47.3.0: only a LAN bootstrap peer needs the consent this host
+    /// records; loopback (every harness mesh) and public peers do not.
+    #[test]
+    fn only_a_lan_bootstrap_peer_needs_local_network_consent() {
+        let peers: Vec<std::net::SocketAddr> = [
+            "127.0.0.1:4242",
+            "108.61.242.236:4242",
+            "192.168.1.20:4242",
+            "10.0.0.7:4242",
+            "[fd12:3456::1]:4242",
+        ]
+        .iter()
+        .map(|a| a.parse().expect("address"))
+        .collect();
+        let lan: Vec<String> = super::lan_bootstrap(&peers).iter().map(ToString::to_string).collect();
+        assert_eq!(lan, ["192.168.1.20:4242", "10.0.0.7:4242", "[fd12:3456::1]:4242"]);
+        assert!(super::lan_bootstrap(&peers[..2]).is_empty());
+    }
     use super::direct_settings;
 
     #[test]

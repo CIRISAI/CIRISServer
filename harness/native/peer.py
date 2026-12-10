@@ -30,8 +30,8 @@ A device elsewhere needs `--production-mesh` (the node then starts with no
 `--bootstrap`, so it dials the release's own canonicals and can be relayed).
 That puts a throwaway identity on the production mesh: do it only when asked.
 
-The owner's session token is kept in `<work>/peer.json` (mode 600) and is
-never printed.
+The owner's session token is kept in `<work>/peer/token` (mode 600), never in
+`peer.json`, and is never printed.
 """
 from __future__ import annotations
 
@@ -67,7 +67,8 @@ def _state_path(work: Path) -> Path:
 def _save(work: Path, n: Node, extra: Dict[str, Any]) -> None:
     st = {"name": n.name, "binary": str(n.binary), "home": str(n.home), "host": n.host, "port": n.port,
           "log": str(n.log_path), "dial": n.dial, "production_mesh": n.production_mesh,
-          "token": n.token, "person": n.person, "node_key_id": n.node_key_id, **extra}
+          "person": n.person, "node_key_id": n.node_key_id, **extra}
+    n.write_token()
     p = _state_path(work)
     p.touch(mode=0o600, exist_ok=True)
     p.chmod(0o600)
@@ -85,7 +86,10 @@ def _node(st: Dict[str, Any]) -> Node:
     n = Node(name="peer", binary=Path(st["binary"]), home=Path(st["home"]), port=int(st["port"]),
              log_path=Path(st["log"]), dial=list(st.get("dial") or []), env={"RUST_LOG": "info"},
              host=st["host"], production_mesh=bool(st.get("production_mesh")))
-    n.token, n.person, n.node_key_id = st.get("token", ""), st.get("person", ""), st.get("node_key_id", "")
+    # A `peer.json` written before CIRISServer#977 still carries the token;
+    # the next save drops it.
+    n.token = n.read_token() or st.get("token", "")
+    n.person, n.node_key_id = st.get("person", ""), st.get("node_key_id", "")
     return n
 
 

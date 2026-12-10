@@ -9,7 +9,7 @@ canonical on purpose, to harden it before scale.
 
 Each throwaway node is a RELEASE build started with no `--bootstrap`, so it
 dials the release's own canonicals. It is claimed by a fresh person, announces,
-waits until it has pulled rows from the mesh, and is then KILLED (no clean
+waits until its first sync has finished (its admitted rows stop rising), and is then KILLED (no clean
 stop, as a CI runner ends). Its home is deleted. Its identity rows carry an
 expiry (`CIRIS_NODE_IDENTITY_TTL_S`, `--ttl`).
 
@@ -70,7 +70,7 @@ def say(step: str, **kw: Any) -> None:
     print(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "step": step, **kw}), flush=True)
 
 
-def one(n: Node, ready_wait: float, sync_wait: float) -> Optional[str]:
+def one(n: Node, ready_wait: float, sync_wait: float, quiet: float) -> Optional[str]:
     """Start, claim, announce, pull rows from the mesh, die."""
     try:
         n.start(health_timeout=ready_wait)
@@ -79,13 +79,23 @@ def one(n: Node, ready_wait: float, sync_wait: float) -> Optional[str]:
         if st not in (200, 201):
             return f"{n.name}: announce {st}"
 
+        # A FULL first sync, not its first rows: the node's admitted-row count
+        # has stopped rising for `quiet` seconds. (A node killed on its first
+        # rows cost the seat about 1.9 MB served where a whole sync is about
+        # 24 MB, and a seat's kept state for a peer is built over the whole
+        # sync.)
+        last = {"rows": -1, "at": time.monotonic()}
+
         def synced() -> Optional[bool]:
             st, body = n.api("GET", "/v1/federation/metrics", token=None, timeout=10)
             t = ((body or {}).get("data") or {}).get("metrics_totals") or {} if st == 200 else {}
-            return True if int(t.get("mesh_node_repl_started") or 0) >= 1 and int(t.get("mesh_row_admitted") or 0) > 0 else None
-        wait_for(f"{n.name} to pull rows from the mesh", synced, sync_wait, every=2.0)
-        # The first sync's tail: the seat keeps advertising for a few seconds.
-        time.sleep(5)
+            rows = int(t.get("mesh_row_admitted") or 0)
+            if rows != last["rows"]:
+                last["rows"], last["at"] = rows, time.monotonic()
+                return None
+            started = int(t.get("mesh_node_repl_started") or 0) >= 1
+            return True if started and rows > 0 and time.monotonic() - last["at"] >= quiet else None
+        wait_for(f"{n.name} to finish its first sync", synced, sync_wait, every=2.0)
         return None
     except MeshError as e:
         return f"{n.name}: {str(e)[:200]}"
@@ -111,7 +121,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--settle", type=int, default=300, help="seconds after the last node is gone before the last sample")
     ap.add_argument("--peer-heap-kb", type=float, default=64.0, help="budget: heap the seat still holds per departed peer (KiB)")
     ap.add_argument("--ready-wait", type=float, default=240.0)
-    ap.add_argument("--sync-wait", type=float, default=120.0)
+    ap.add_argument("--sync-wait", type=float, default=600.0)
+    ap.add_argument("--quiet", type=float, default=15.0,
+                    help="a node's first sync is over when its admitted rows have not risen for this many seconds")
     a = ap.parse_args(argv)
     binary = a.binary.resolve()
     if not binary.is_file():
@@ -145,7 +157,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not batch:
             raise MeshError("no free port pair in 4800–4899")
         with ThreadPoolExecutor(max_workers=len(batch)) as pool:
-            for err in pool.map(lambda n: one(n, a.ready_wait, a.sync_wait), batch):
+            for err in pool.map(lambda n: one(n, a.ready_wait, a.sync_wait, a.quiet), batch):
                 if err:
                     failed += 1
                     errors.append(err)
@@ -170,7 +182,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     per_peer = round(kept / max(1, done) / 1024, 1)
     per_session = round(kept / max(1, sessions) / 1024, 1)
     ok = done > 0 and per_peer <= a.peer_heap_kb
-    verdict = {"verdict": "PASS" if ok else "FAIL", "peers": done, "failed": failed,
+    # A seat whose heap FELL across the run was not at rest when it began (its
+    # own store changes move tens of MB by themselves): that says nothing
+    # about what it keeps per peer, in either direction.
+    word = "INCONCLUSIVE" if kept < 0 else ("PASS" if ok else "FAIL")
+    peak = max(samples, key=lambda s: s["rss_anon_kb"])
+    verdict = {"verdict": word, "peers": done, "failed": failed,
+               "rss_anon_mb": {"before": round(before["rss_anon_kb"] / 1024), "peak": round(peak["rss_anon_kb"] / 1024),
+                               "peak_at": peak["label"], "settled": round(settled["rss_anon_kb"] / 1024)},
                "seat_sessions_started_in_window": sessions,
                "heap_mb": {"before": mb(before["heap_in_use"]), "after_last": mb(after["heap_in_use"]),
                            "settled": mb(settled["heap_in_use"])},
@@ -181,7 +200,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     say("verdict", **verdict)
     (work / "prod_churn.json").write_text(json.dumps({"samples": samples, **verdict, "errors": errors}, indent=1),
                                           encoding="utf-8")
-    return 0 if ok else 1
+    return {"PASS": 0, "FAIL": 1}.get(word, 3)
 
 
 if __name__ == "__main__":

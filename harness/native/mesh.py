@@ -185,6 +185,27 @@ class Node:
     def transport(self) -> str:
         return f"{self.host}:{self.port}"
 
+    @property
+    def token_path(self) -> Path:
+        """Where this node's owner session token is kept when it is kept at
+        all: beside its log, mode 600, outside every record the run writes."""
+        return self.log_path.parent / "token"
+
+    def write_token(self) -> None:
+        if not self.token:
+            return
+        p = self.token_path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch(mode=0o600, exist_ok=True)
+        p.chmod(0o600)
+        p.write_text(self.token, encoding="utf-8")
+
+    def read_token(self) -> str:
+        try:
+            return self.token_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
     # -- process --
 
     @property
@@ -572,10 +593,19 @@ class Mesh:
         return stopped
 
     def state(self) -> Dict[str, Any]:
+        """What the run's record says of each node. Never a session token
+        (CIRISServer#977: `report.json` is uploaded as an artifact): a node
+        left running keeps its token in `token_file` (`write_tokens`)."""
         return {n: {"url": x.url, "transport": x.transport, "canonical": x.canonical, "dial": x.dial,
-                    "token": x.token, "person": x.person, "node_key_id": x.node_key_id,
+                    "token_file": str(x.token_path), "person": x.person, "node_key_id": x.node_key_id,
                     "binaries_run": x.binaries_run, "home": str(x.home), "log": str(x.log_path)}
                 for n, x in self.nodes.items()}
+
+    def write_tokens(self) -> None:
+        """For nodes left running (`--keep`): each owner's session token in a
+        file only this user reads."""
+        for x in self.nodes.values():
+            x.write_token()
 
     def __enter__(self) -> "Mesh":
         if self.work.exists() and not self.keep:
