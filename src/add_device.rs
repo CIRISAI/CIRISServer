@@ -88,6 +88,14 @@ pub const AWAIT_TTL: Duration = Duration::from_secs(15 * 60);
 /// What an answer may carry (edge's `MAX_OPAQUE_PAYLOAD` is 8 KiB; the rest
 /// is the map around it).
 const ANSWER_BUDGET: usize = 7_600;
+/// A node asks its person's other nodes for the person's rooms this long
+/// after it starts, then this often (CIRISServer#976). A node whose key in a
+/// room becomes seated also tells them at once, so the timer is only for a
+/// telling that was missed (a node that was away).
+pub const FOLLOW_FIRST: Duration = Duration::from_secs(20);
+pub const FOLLOW_EVERY: Duration = Duration::from_secs(300);
+/// How long the telling waits for each of the person's other nodes.
+pub const TELL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Device classes a person's device may state (persist refuses `agent`).
 pub const DEVICE_CLASSES: &[&str] = &["phone", "laptop", "server", "embedded", "service"];
 
@@ -336,6 +344,12 @@ pub struct AddDevice {
     rooms: RoomsHost,
     mesh: Arc<MeshRuntime>,
     st: Mutex<HostState>,
+    /// Told to take this node's own key in the person's rooms it lacks one
+    /// in: by the timer's task, and by another node of the person.
+    follow: tokio::sync::Notify,
+    /// One such pass at a time.
+    following: tokio::sync::Mutex<()>,
+    follow_task: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl AddDevice {
@@ -352,6 +366,9 @@ impl AddDevice {
             rooms,
             mesh: Arc::clone(&mesh),
             st: Mutex::new(HostState::default()),
+            follow: tokio::sync::Notify::new(),
+            following: tokio::sync::Mutex::new(()),
+            follow_task: Mutex::new(None),
         });
         {
             let g = mesh.handle().await;
@@ -360,11 +377,17 @@ impl AddDevice {
             h.on_request(SEAT_KIND, Arc::new(SeatHandler(Arc::clone(&me))));
         }
         tokio::spawn(Arc::clone(&me).pump(events));
+        let follow = tokio::spawn(Arc::clone(&me).follow_loop()).abort_handle();
+        *me.follow_task.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(follow);
         Some(me)
     }
 
-    /// Stop the new device's join, if one runs (before the mesh stops).
+    /// Stop the new device's join, if one runs, and the following of the
+    /// person's rooms (before the mesh stops).
     pub fn stop(&self) {
+        if let Some(t) = self.follow_task.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            t.abort();
+        }
         if let Some(o) = self.lock().outgoing.as_mut() {
             if let Some(t) = o.task.take() {
                 t.abort();
@@ -725,15 +748,20 @@ impl AddDevice {
         let (Some(op), Some(device)) = (text_of(&p, "op"), text_of(&p, "device")) else {
             return said("add_device.malformed_body", String::from("the seat payload lacks op or device"));
         };
-        let (row, person, link, carry, owner_binding) = {
+        let awaited = {
             let mut g = self.lock();
             g.sweep();
             match g.awaiting.get(&device) {
                 Some(a) if a.sender == req.sender_key_id => {
-                    (a.row.clone(), a.person.clone(), a.link, a.carry.clone(), a.owner_binding.clone())
+                    Some((a.row.clone(), a.person.clone(), a.link, a.carry.clone(), a.owner_binding.clone()))
                 }
-                _ => return said("add_device.not_awaiting", device),
+                _ => None,
             }
+        };
+        let Some((row, person, link, carry, owner_binding)) = awaited else {
+            // Outside a join: a node this node's own person owns asks for the
+            // person's rooms at any time (CIRISServer#976).
+            return self.on_own_node(&op, &device, &p, &req.sender_key_id).await;
         };
         match op.as_str() {
             "voice" => {
@@ -775,10 +803,31 @@ impl AddDevice {
                     None => said("add_device.malformed_body", format!("no carried row {i}")),
                 }
             }
+            "rooms" | "room_key" | "room_key_done" => self.room_op(&op, &person, &device, &p).await,
+            // The device a join is still awaited for is the person's node
+            // too: its word that its rooms changed is taken the same way.
+            "rooms_changed" => self.on_own_node(&op, &device, &p, &req.sender_key_id).await,
+            // 0.6 rev 20: the owner binding of the new device's node.
+            "owner_binding" => match owner_binding {
+                Ok(st) => (
+                    Status::Ok,
+                    cde::encode(&crate::rooms::map(vec![("statement", b(&st)), ("person", s(&person))])),
+                ),
+                Err(e) => said("add_device.owner_binding_unavailable", e),
+            },
+            other => said("add_device.malformed_body", format!("unknown op {other}")),
+        }
+    }
+
+    /// The person's rooms, and a device's own key in one of them: asked by a
+    /// joining device ([`Self::on_seat`]) and by any node of the person later
+    /// ([`Self::on_own_node`]).
+    async fn room_op(&self, op: &str, person: &str, device: &str, p: &Value) -> (Status, Vec<u8>) {
+        match op {
             // CIRISServer#949: the person's rooms, device to device (never a
             // signed list), and the placement of the new device's own room
             // key in the person's voice in one of them.
-            "rooms" => match self.rooms.person_room_voices(&person).await {
+            "rooms" => match self.rooms.person_room_voices(person).await {
                 Ok(list) => (
                     Status::Ok,
                     cde::encode(&crate::rooms::map(vec![(
@@ -793,7 +842,7 @@ impl AddDevice {
                 Err(r) => said(seat_reason(r.reason), r.detail),
             },
             "room_key" => {
-                let (Some(group), Some(record)) = (text_of(&p, "group"), bytes_of(&p, "record")) else {
+                let (Some(group), Some(record)) = (text_of(p, "group"), bytes_of(p, "record")) else {
                     return said("add_device.malformed_body", String::from("room_key lacks group or record"));
                 };
                 match self.rooms.place_device_room_key(&group, &record).await {
@@ -809,18 +858,54 @@ impl AddDevice {
                 let n = self.rooms.admit_device_room_key(&sts).await;
                 tracing::info!(person = %person, device = %device, admitted = n, of = sts.len(),
                     "add-device: a later device's room key statements are held here");
+                // The device's key is now in the room: the room mail pass
+                // grants it the room's epoch keys. Run it now, not at its
+                // next idle poll (up to 30 s, during which the device holds
+                // the room's rows and opens none: CIRISServer#976).
+                crate::room_mail::poke();
                 (Status::Ok, cde::encode(&crate::rooms::map(vec![("admitted", Value::Uint(n as u64))])))
             }
-            // 0.6 rev 20: the owner binding of the new device's node.
-            "owner_binding" => match owner_binding {
-                Ok(st) => (
-                    Status::Ok,
-                    cde::encode(&crate::rooms::map(vec![("statement", b(&st)), ("person", s(&person))])),
-                ),
-                Err(e) => said("add_device.owner_binding_unavailable", e),
-            },
             other => said("add_device.malformed_body", format!("unknown op {other}")),
         }
+    }
+
+    /// This node, and the person who owns it.
+    async fn own_person(&self) -> Option<(String, String)> {
+        let me = crate::node_key::wire_identity()?.to_owned();
+        let person = crate::auth::ownership::node_owner(&self.rooms.engine, &me).await.ok().flatten()?;
+        Some((me, person))
+    }
+
+    /// The nodes this node's person owns, other than this one.
+    async fn own_other_nodes(&self) -> Option<(String, Vec<String>)> {
+        let (me, person) = self.own_person().await?;
+        let dir = self.rooms.engine.federation_directory();
+        let mut nodes = crate::auth::ownership::nodes_owned_by(dir.as_ref(), &person).await.unwrap_or_default();
+        nodes.retain(|n| *n != me);
+        Some((person, nodes))
+    }
+
+    /// A seat request from outside a join (CIRISServer#976). It is answered
+    /// only for a node this node's own person owns (the person's signed
+    /// owner binding of the sender, as this node's store reads it): the
+    /// person's rooms, the placement of that node's own key in one, and the
+    /// word that the sender's rooms changed. Anything else is refused as a
+    /// request no join waits for.
+    async fn on_own_node(&self, op: &str, device: &str, p: &Value, sender: &str) -> (Status, Vec<u8>) {
+        if !matches!(op, "rooms" | "room_key" | "room_key_done" | "rooms_changed") {
+            return said("add_device.not_awaiting", device);
+        }
+        let Some((person, nodes)) = self.own_other_nodes().await else {
+            return said("add_device.not_awaiting", device);
+        };
+        if !nodes.iter().any(|n| n == sender) {
+            return said("add_device.not_awaiting", device);
+        }
+        if op == "rooms_changed" {
+            self.follow.notify_one();
+            return (Status::Ok, cde::encode(&crate::rooms::map(vec![])));
+        }
+        self.room_op(op, &person, device, p).await
     }
 
     // ── B: the new device's side ──
@@ -1130,7 +1215,7 @@ impl AddDevice {
         // CIRISServer#949: this device's own room key in each of the person's
         // rooms, so their rows (chats, files, roster) replicate here.
         let rooms_seated = if here && matches!(node_owner.state.as_str(), "bound" | "already_owned") {
-            Some(self.seat_in_person_rooms(&target, &device).await)
+            Some(self.seat_in_rooms_at(target.destination, &target.node_kid, &target.person, &device, true).await)
         } else {
             None
         };
@@ -1154,13 +1239,25 @@ impl AddDevice {
 }
 
 impl AddDevice {
-    /// B: take this device's own room key in every private room its person
-    /// holds a voice in on the owner's node (CIRISServer#949; CC 3.3.6.4).
-    /// Per room: mint the key in the person's voice here, have the owner's
-    /// node place it (its room key signs), cosign it and bind this node in
-    /// the room. Answers (seated, tried). A room that fails is logged and the
-    /// rest go on.
-    async fn seat_in_person_rooms(&self, target: &Target, device: &str) -> (usize, usize) {
+    /// Take this node's own room key in every private room its person holds
+    /// a seated voice in on another node of theirs (CIRISServer#949; CC
+    /// 3.3.6.4), at `destination`. Per room this node holds no standing key
+    /// in: mint the key in the person's voice here, have the other node
+    /// place it (its room key signs), cosign it and bind this node in the
+    /// room. Answers (seated, tried). A room that fails is logged and the
+    /// rest go on; a key minted and not concluded is taken up again.
+    ///
+    /// Run at the end of a join (`at_join`), and again whenever the person's
+    /// rooms may have grown ([`Self::follow_person_rooms`], CIRISServer#976:
+    /// a room founded or joined after the join reached no later device).
+    async fn seat_in_rooms_at(
+        &self,
+        destination: [u8; 16],
+        node_kid: &[u8; 32],
+        person: &str,
+        device: &str,
+        at_join: bool,
+    ) -> (usize, usize) {
         // The owner's seat door answers one request at a time: `Busy` while
         // the previous one is still in hand is a wait, not a refusal.
         let ask = |p: Value| async move {
@@ -1169,7 +1266,7 @@ impl AddDevice {
             loop {
                 let g = self.mesh.handle().await;
                 let out = match g.as_ref() {
-                    Some(h) => h.request(target.destination, &target.node_kid, SEAT_KIND, body.clone(), SEAT_TIMEOUT).await
+                    Some(h) => h.request(destination, node_kid, SEAT_KIND, body.clone(), SEAT_TIMEOUT).await
                         .map_err(|e| format!("{e:?}")),
                     None => return Err(String::from("the mesh stopped")),
                 };
@@ -1192,13 +1289,22 @@ impl AddDevice {
                 _ => Vec::new(),
             },
             other => {
-                tracing::warn!(person = %target.person, answer = ?other, "add-device: the owner's node did not list the person's rooms");
+                if at_join {
+                    tracing::warn!(person = %person, answer = ?other, "add-device: the owner's node did not list the person's rooms");
+                } else {
+                    tracing::debug!(person = %person, answer = ?other, "add-device: another node of the person did not list the person's rooms");
+                }
                 return (0, 0);
             }
         };
-        let mut seated = 0;
+        let (mut seated, mut tried) = (0, 0);
         for (group, voice) in &list {
-            let record = match self.rooms.mint_device_room_key(&target.person, group, voice).await {
+            // A room this node already holds a standing key in is done.
+            if matches!(self.rooms.device_room_key(group).await, Ok(crate::rooms::DeviceRoomKey::Held)) {
+                continue;
+            }
+            tried += 1;
+            let record = match self.rooms.mint_device_room_key(person, group, voice).await {
                 Ok(r) => r,
                 Err(r) => {
                     tracing::warn!(room = %group, reason = r.reason, detail = %r.detail, "add-device: no room key minted for a room of the person");
@@ -1241,7 +1347,72 @@ impl AddDevice {
                 Err(r) => tracing::warn!(room = %group, reason = r.reason, detail = %r.detail, "add-device: this device's room key was not concluded"),
             }
         }
-        (seated, list.len())
+        (seated, tried)
+    }
+
+    /// **A node's seats follow its person's rooms** (CIRISServer#976). Ask
+    /// each other node of this node's person for the person's rooms, and
+    /// take this node's own key in every one it holds none in. Any node of
+    /// the person asks any other: the first device learns of a room a later
+    /// device founded the same way.
+    async fn follow_person_rooms(&self) {
+        if self.lock().outgoing_live() {
+            return;
+        }
+        let _one = self.following.lock().await;
+        let Some((person, nodes)) = self.own_other_nodes().await else { return };
+        let device = match self.rooms.own_device_key(&person).await {
+            Ok(Some(d)) => d,
+            _ => person.clone(),
+        };
+        for node in nodes {
+            let Some(kid) = ciris_verify_core::edition2::identity_ref_thumbprint(&node) else { continue };
+            let Some(destination) = self.rooms.route_to(&node).await else { continue };
+            let (seated, tried) = self.seat_in_rooms_at(destination, &kid, &person, &device, false).await;
+            if tried > 0 {
+                tracing::info!(person = %person, node = %node, seated, tried,
+                    "add-device: this node took its own key in rooms of its person it held none in");
+            }
+        }
+    }
+
+    /// Tell the person's other nodes that this node's rooms changed: each
+    /// then runs [`Self::follow_person_rooms`]. A node that does not answer
+    /// learns it at its next timed pass.
+    async fn tell_own_nodes(&self) {
+        let Some((person, nodes)) = self.own_other_nodes().await else { return };
+        let device = match self.rooms.own_device_key(&person).await {
+            Ok(Some(d)) => d,
+            _ => person.clone(),
+        };
+        let body = cde::encode(&crate::rooms::map(vec![("op", s("rooms_changed")), ("device", s(&device))]));
+        for node in nodes {
+            let Some(kid) = ciris_verify_core::edition2::identity_ref_thumbprint(&node) else { continue };
+            let Some(destination) = self.rooms.route_to(&node).await else { continue };
+            let g = self.mesh.handle().await;
+            let Some(h) = g.as_ref() else { return };
+            let answer = h.request(destination, &kid, SEAT_KIND, body.clone(), TELL_TIMEOUT).await;
+            drop(g);
+            tracing::debug!(node = %node, told = matches!(answer, Ok((Status::Ok, _))),
+                "add-device: another node of the person was told this node's rooms changed");
+        }
+    }
+
+    /// The task behind [`Self::follow_person_rooms`]: on a timer, when
+    /// another node of the person says its rooms changed, and (the other
+    /// way) telling them when this node's did.
+    async fn follow_loop(self: Arc<Self>) {
+        let mut next = tokio::time::Instant::now() + FOLLOW_FIRST;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(next) => {
+                    self.follow_person_rooms().await;
+                    next = tokio::time::Instant::now() + FOLLOW_EVERY;
+                }
+                () = self.follow.notified() => self.follow_person_rooms().await,
+                () = self.rooms.rooms_changed() => self.tell_own_nodes().await,
+            }
+        }
     }
 
     /// B: apply the person's owner binding of this node (the owner's answer

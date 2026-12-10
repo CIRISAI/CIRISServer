@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 
 use crate::auth::gate::CapabilityVerb;
-use crate::contacts_chat::{bearer_of, require_owner, require_verb, ChatState};
+use crate::contacts_chat::{require_owner, require_verb, ChatState};
 use crate::rooms::Writer;
 
 /// How long an invitation stands, days (the client's default display).
@@ -47,29 +47,24 @@ async fn pen(st: &ChatState, headers: &HeaderMap) -> Result<(crate::contacts_cha
     if let Some(r) = require_verb(&owner, CapabilityVerb::ChatAuthor, "membership.delegate_may_not_answer") {
         return Err(r);
     }
-    let capsule = crate::owner_signer_capsule::acquire(
-        &st.engine,
-        bearer_of(headers),
-        &owner.key_id,
-        st.user_seed_dir.clone(),
-    )
-    .await
-    .map_err(|e| {
-        refuse(
-            StatusCode::FORBIDDEN,
-            "membership.author_signer_unavailable",
-            "This node can't sign for you right now.",
-            e.to_string(),
-        )
-    })?;
-    let w = Writer::of(capsule.local_signer_arc()).await.map_err(|e| {
-        refuse(
-            StatusCode::FORBIDDEN,
-            "membership.author_signer_unavailable",
-            "This node can't sign for you right now.",
-            e.to_string(),
-        )
-    })?;
+    // The person's own pen, or on a device added later (which holds no
+    // person key) that device's key as a key of the person: such a device
+    // lists and answers the person's invitations too (CIRISServer#976; 0.6.7
+    // answered 403 there).
+    let w = match crate::communities::person_pen(st, headers, &owner).await {
+        Ok(w) => w,
+        Err(why) => match st.rooms.seated_device_pen(&owner.key_id).await {
+            Ok(Some(w)) => w,
+            _ => {
+                return Err(refuse(
+                    StatusCode::FORBIDDEN,
+                    "membership.author_signer_unavailable",
+                    "This node can't sign for you right now.",
+                    why,
+                ))
+            }
+        },
+    };
     Ok((owner, w))
 }
 

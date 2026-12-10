@@ -1124,6 +1124,11 @@ pub struct RoomsHost {
     names_pending: Arc<Mutex<BTreeMap<String, u8>>>,
     /// The owner's own name is to be written into rooms that lack it.
     names_dirty: Arc<std::sync::atomic::AtomicBool>,
+    /// Told when this node's key in a room is read as seated (a room
+    /// founded, an invitation concluded, a further key placed): the
+    /// person's other nodes are then told to take their own key in it
+    /// (CIRISServer#976).
+    rooms_changed: Arc<tokio::sync::Notify>,
     /// The last of edge's file waits a pull of each row was parked on (a
     /// repeat pull of a parked row joins it and is told nothing new).
     parked_on: Arc<Mutex<BTreeMap<RowId, Option<&'static str>>>>,
@@ -1154,6 +1159,18 @@ fn note_file_room(row: &RowId, group: &str) {
 
 fn file_room_noted(row: &RowId) -> Option<String> {
     FILE_ROOMS.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|m| m.get(&row.0).cloned())
+}
+
+/// What a node holds in a room, for a person's device following the
+/// person's rooms ([`RoomsHost::device_room_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceRoomKey {
+    /// No key of this node in the room.
+    None,
+    /// A further key of the person's voice, minted and not yet concluded.
+    Pending,
+    /// A key that stands (a first key, or a concluded further key).
+    Held,
 }
 
 impl RoomsHost {
@@ -1976,6 +1993,7 @@ impl RoomsHost {
             names_loaded: Arc::new(tokio::sync::OnceCell::new()),
             names_pending: Arc::new(Mutex::new(BTreeMap::new())),
             names_dirty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            rooms_changed: Arc::new(tokio::sync::Notify::new()),
             parked_on: Arc::new(Mutex::new(BTreeMap::new())),
             mail_lock: Arc::new(tokio::sync::Mutex::new(())),
             admitted_primed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2087,6 +2105,10 @@ impl RoomsHost {
                         if was_waiting {
                             reclaim.extend(of_voice.iter().copied());
                         }
+                        // This node's key in the room is seated, read for
+                        // the first time since it started: the person's
+                        // other nodes take their own key in it (#976).
+                        self.rooms_changed.notify_one();
                     } else {
                         cu.extend(of_voice.iter().copied());
                     }
@@ -2592,11 +2614,57 @@ impl RoomsHost {
                 continue;
             }
             let w = v.writer().await.map_err(store)?;
+            // Only a room this node's key is SEATED in (CIRISServer#976: the
+            // list is asked for at any time, not only at a join). A key
+            // still waiting on its invitation has no voice to place a
+            // further key in, and a device's own key not yet concluded is
+            // not a seat. The asker comes back for the room once it is.
+            let seated = matches!(self.view(&v.group).await, Ok(Some(room)) if room.roster.contains(&w.pen.iss));
+            if !seated || self.device_room_key(&v.group).await? == DeviceRoomKey::Pending {
+                continue;
+            }
             out.push((v.group.clone(), w.iss().to_owned()));
         }
         out.sort();
         out.dedup();
         Ok(out)
+    }
+
+    /// What this node holds in `room`: nothing, a further key of the
+    /// person's voice that is not concluded yet (minted, its placement not
+    /// cosigned and bound here), or a key that stands.
+    pub async fn device_room_key(&self, room: &str) -> Result<DeviceRoomKey, Refusal> {
+        let voices = self.voices().await?;
+        Ok(match voices.get(room).await.map_err(store)? {
+            None => DeviceRoomKey::None,
+            Some(v) if v.of_voice.is_some() && voices.in_room(room).await.map_err(store)?.is_none() => {
+                DeviceRoomKey::Pending
+            }
+            Some(_) => DeviceRoomKey::Held,
+        })
+    }
+
+    /// The device key `person` has on this node when one was minted (a node
+    /// that joined as a later device). Never mints one.
+    pub async fn own_device_key(&self, person: &str) -> Result<Option<String>, Refusal> {
+        if !self.voices().await?.has_device(person).await.map_err(store)? {
+            return Ok(None);
+        }
+        self.device_key_of(person).await.map(Some)
+    }
+
+    /// Resolves when this node's key in a room is next read as seated.
+    pub async fn rooms_changed(&self) {
+        self.rooms_changed.notified().await;
+    }
+
+    /// This node's route to `node` (edge's read of the store): its
+    /// destination, when a usable route is held.
+    pub async fn route_to(&self, node: &str) -> Option<[u8; 16]> {
+        match self.mesh()?.route_of(node).await {
+            Ok(ciris_edge::store_port::RouteAnswer::Usable { route, .. }) => Some(route.destination_hash),
+            _ => None,
+        }
     }
 
     /// The later device's side, step 1: mint this device's own room key in

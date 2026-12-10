@@ -65,6 +65,10 @@ def main() -> int:
     ap.add_argument("--rust-log", default="info")
     ap.add_argument("--churn", type=int, default=150, help="seat_churn: throwaway claimed nodes the seat meets first")
     ap.add_argument("--churn-wave", type=int, default=6, help="seat_churn: throwaway nodes alive at once")
+    ap.add_argument("--settle", type=int, default=120,
+                    help="seat_peer_memory: seconds after the last throwaway node is gone before the seat's heap is read")
+    ap.add_argument("--peer-heap-kb", type=float, default=64.0,
+                    help="seat_peer_memory: budget for heap the seat still holds per peer that has gone (KiB)")
     ap.add_argument("--seat-env", action="append", default=[], metavar="K=V",
                     help="an environment setting for the canonical(s) (repeatable)")
     ap.add_argument("--seat-idle-cpu", type=float, default=0.5,

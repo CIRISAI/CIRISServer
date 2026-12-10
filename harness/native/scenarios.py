@@ -48,6 +48,8 @@ KNOWN_RED: Dict[str, str] = {
     "CIRISServer#921": "POST /v1/chat without an introduction answers invitation_id null: the invitee "
                        "is never invited",
     "CIRISServer#922": "a message with a body AND a file drops the body",
+    "CIRISServer#982": "a person's invitation lists only on the device that received it; the person's other "
+                       "devices list nothing",
 }
 
 
@@ -1618,6 +1620,198 @@ def stage_second_away(ctx: Ctx) -> None:
     ctx.step("second_away", proves=f"{b.name}'s node is stopped; {_people(ctx, 2)[0].name} still holds the chat and the contact")
 
 
+def stage_later_rooms(ctx: Ctx) -> None:
+    """ROOMS AFTER THE JOIN (CIRISServer#976): a room the person founds after a
+    device joined reaches that device. 0.6.7 seated a device in the person's
+    rooms once, at the end of its join, so the Just me room founded on the
+    first file (and any chat opened later) never reached a device that was
+    already there. Both ways: the first device's file opens on the later one,
+    and the later device's file opens on the first."""
+    owner, new = ctx.values.get("device_owner"), ctx.values.get("device_new")
+    if not owner or not new or not new.token:
+        ctx.step.fail("later_rooms:no_device_NOT", "this stage follows add_device, which left no joined device", [])
+        return
+    wait = max(ctx.args.arrive_wait, 90)
+
+    def write(node: Node, name: str) -> Tuple[Optional[str], bytes]:
+        data = os.urandom(6_000)
+        st, up = node.api("POST", "/v1/files", {"name": name, "data_base64": base64.b64encode(data).decode()})
+        fid = (up or {}).get("attestation_id") if isinstance(up, dict) else None
+        ctx.step(f"later_rooms:write:{node.name}", proves="a file is written in Just me", status=st,
+                 attestation_id=fid, answer=str(up)[:200] if st >= 300 else None)
+        return (fid if st == 201 else None), data
+
+    def opens(node: Node, fid: str, data: bytes) -> Tuple[bool, Dict[str, Any]]:
+        last: Dict[str, Any] = {}
+
+        def has() -> Optional[bool]:
+            st, d = node.api("GET", "/v1/drive")
+            last.update(drive=st, self_rooms=len((d or {}).get("self_rooms") or []) if isinstance(d, dict) else None,
+                        listed=fid in json.dumps(d))
+            if not last["listed"]:
+                return None
+            st, f = node.api("GET", f"/v1/files/{fid}")
+            last["read"] = st
+            return True if st == 200 and base64.b64decode((f or {}).get("data_base64") or "") == data else None
+        t0 = time.monotonic()
+        try:
+            wait_for(f"the file on {node.name}", has, wait, every=2)
+            last["seconds"] = round(time.monotonic() - t0, 1)
+            return True, last
+        except MeshError:
+            return False, last
+
+    fid, data = write(owner, "after-join.bin")
+    if not fid:
+        ctx.step.fail("later_rooms:write_NOT", "the owner's first file in Just me was not written", [owner], r"drive|file")
+        return
+    ok, seen = opens(new, fid, data)
+    ctx.step("later_rooms:reaches_later_device", proves="a Just me room founded after a device joined reaches that "
+             "device: the file lists and opens there (CIRISServer#976)", ok=ok, seen=seen)
+    if not ok:
+        ctx.step.fail("later_rooms:reaches_later_device_NOT", "the file written after the join never opened on the "
+                      "device that had joined", [owner, new], r"add-device|rooms|room key|drive", seen=seen)
+        return
+    fid2, data2 = write(new, "from-later-device.bin")
+    if not fid2:
+        ctx.step.fail("later_rooms:device_write_NOT", "the later device could not write a file in Just me",
+                      [new], r"drive|file|pen")
+        return
+    ok, seen = opens(owner, fid2, data2)
+    rooms = {n.name: (n.api("GET", "/v1/drive")[1] or {}).get("self_rooms") for n in (owner, new)}
+    ctx.step("later_rooms:from_later_device", proves="a file the later device writes opens on the first device, "
+             "in the one Just me room", ok=ok, seen=seen, self_rooms=rooms,
+             one_room=all(isinstance(r, list) and len(r) == 1 for r in rooms.values()) and len({json.dumps(r) for r in rooms.values()}) == 1)
+    if not ok:
+        ctx.step.fail("later_rooms:from_later_device_NOT", "the later device's file never opened on the first device",
+                      [owner, new], r"add-device|rooms|room key|drive", seen=seen)
+
+
+def stage_later_chat(ctx: Ctx) -> None:
+    """A CHAT OPENED AFTER THE JOIN (CIRISServer#976): the person's later
+    device comes to hold the chat, reads it and posts in it."""
+    new, room = ctx.values.get("device_new"), ctx.values.get("room")
+    if not new or not new.token or not room:
+        ctx.step.fail("later_chat:no_device_NOT", "this stage follows add_device and a chat opened after it", [])
+        return
+    owner = ctx.values["device_owner"]
+    peer = next(p for p in ctx.mesh.people if p.token and p is not owner and p is not new)
+    wait = max(ctx.args.arrive_wait, 90)
+    last: Dict[str, Any] = {}
+
+    def readable() -> Optional[bool]:
+        st, m = new.api("GET", f"/v1/chat/{room}/messages")
+        ms = (m or {}).get("messages") or [] if isinstance(m, dict) else []
+        last.update(status=st, listed=len(ms), readable=sum(1 for x in ms if isinstance(x, dict) and x.get("body")))
+        return True if st == 200 and last["readable"] >= 1 else None
+    t0 = time.monotonic()
+    try:
+        wait_for("the later device to read the chat opened after it joined", readable, wait, every=2)
+        ok = True
+    except MeshError:
+        ok = False
+    ctx.step("later_chat:reaches_later_device", proves="a chat opened after a device joined reaches that device, "
+             "readable (CIRISServer#976)", ok=ok, seconds=round(time.monotonic() - t0, 1), seen=dict(last))
+    if not ok:
+        ctx.step.fail("later_chat:reaches_later_device_NOT", "the chat opened after the join never opened on the "
+                      "device that had joined", [owner, new], r"add-device|rooms|room key", seen=dict(last))
+        return
+    words = f"from the later device {os.urandom(3).hex()}"
+    st, sent = new.api("POST", f"/v1/chat/{room}/messages", {"body": words})
+    try:
+        wait_for(f"{peer.name} to read the later device's message",
+                 lambda: True if any(m.get("body") == words for m in peer.messages(room)) else None, wait, every=2)
+        ok = True
+    except MeshError:
+        ok = False
+    ctx.step("later_chat:posts", proves="the later device posts in that chat and the other person reads it",
+             status=st, ok=ok)
+    if not ok:
+        ctx.step.fail("later_chat:posts_NOT", "the later device's message in the later chat was not read by the "
+                      "other person", [new, peer], r"room|member|grant|key", status=st, answer=str(sent)[:200])
+
+
+def stage_later_invite(ctx: Ctx) -> None:
+    """AN INVITATION ANSWERED ON THE LATER DEVICE (CIRISServer#976): another
+    person opens a chat with the owner after the owner's second device
+    joined. The second device lists the invitation (0.6.7 answered 403 there:
+    it holds no person key of its own). The invitation itself does not reach
+    it yet (#982, known red), so the first device accepts; the chat then
+    reaches the later device, which can post in it."""
+    owner, new = ctx.values.get("device_owner"), ctx.values.get("device_new")
+    if not owner or not new or not new.token:
+        ctx.step.fail("later_invite:no_device_NOT", "this stage follows add_device, which left no joined device", [])
+        return
+    peer = next(p for p in ctx.mesh.people if p.token and p is not owner and p is not new)
+    wait = max(ctx.args.arrive_wait, 90)
+    st, chat = peer.api("POST", "/v1/chat", {"key_id": owner.person})
+    room = (chat or {}).get("community_id") if isinstance(chat, dict) else None
+    ctx.step("later_invite:open", proves="the other person's invitation leaves", status=st, room=room,
+             invitation_left=bool((chat or {}).get("invitation_id")) if isinstance(chat, dict) else False)
+    if not room:
+        ctx.step.fail("later_invite:open_NOT", "the other person could not open a chat with the owner", [peer],
+                      r"chat|invit")
+        return
+    ctx.values["room"] = room
+    st0, _first = new.api("GET", "/v1/self/invites")
+    ctx.step("later_invite:inbox_answers", ok=st0 == 200, status=st0,
+             proves="the later device's invitation list answers (0.6.7: 403, it holds no person key of its own)")
+    if st0 != 200:
+        ctx.step.fail("later_invite:inbox_answers_NOT", "the later device's invitation list is refused", [new],
+                      r"invit|membership|signer")
+        return
+
+    def listed() -> Tuple[bool, Any]:
+        try:
+            wait_for("the later device to hold the invitation", lambda: _invited(new, room), wait)
+            return True, "listed"
+        except MeshError:
+            return False, new.api("GET", "/v1/self/invites")[0]
+    on_later = ctx.step.known_red("later_invite:listed_on_later_device", "CIRISServer#982", listed, [new, peer],
+                                  r"invit|membership|signer")
+    # Whoever lists it answers it: the later device once #982 is fixed, the
+    # first device until then.
+    answerer = new if on_later else owner
+    try:
+        wait_for(f"{answerer.name} to hold the invitation", lambda: _invited(answerer, room), wait)
+    except MeshError:
+        ctx.step.fail("later_invite:listed_NOT", "the invitation never listed on the person's device", [answerer, peer],
+                      r"invit|membership|signer")
+        return
+    st, body = answerer.api("POST", f"/v1/self/invites/{room}/accept", {})
+    ctx.step("later_invite:accept", proves="the person accepts on one device", by=answerer.name, status=st,
+             body=str(body)[:160])
+    if st not in (200, 201, 202):
+        ctx.step.fail("later_invite:accept_NOT", "the invitation could not be accepted", [answerer],
+                      r"invit|accept|room|signer")
+        return
+    other = owner if answerer is new else new
+    _seated(ctx, "later_invite", room, [peer, answerer], wait)
+    text = f"{peer.name} after the accept {os.urandom(3).hex()}"
+    deliver(ctx, peer, answerer, room, text, wait, label=":later_invite")
+    last: Dict[str, Any] = {}
+
+    def on_other() -> Optional[bool]:
+        st, m = other.api("GET", f"/v1/chat/{room}/messages")
+        ms = (m or {}).get("messages") or [] if isinstance(m, dict) else []
+        last.update(status=st, listed=len(ms), readable=sum(1 for x in ms if isinstance(x, dict) and x.get("body")))
+        return True if st == 200 and last["readable"] >= 1 else None
+    t0 = time.monotonic()
+    try:
+        wait_for("the person's other device to hold the chat accepted on one device", on_other, wait, every=2)
+        ok = True
+    except MeshError:
+        ok = False
+    ctx.step("later_invite:reaches_other_device", proves="a chat accepted on one device reaches the person's other "
+             "device, readable", ok=ok, other=other.name, seconds=round(time.monotonic() - t0, 1), seen=dict(last))
+    if not ok:
+        ctx.step.fail("later_invite:reaches_other_device_NOT", "the chat accepted on one device never opened on the "
+                      "person's other device", [owner, new], r"add-device|rooms|room key", seen=dict(last))
+        return
+    deliver(ctx, other, peer, room, f"{other.name} from the other device {os.urandom(3).hex()}", wait,
+            label=":later_invite_other")
+
+
 def stage_add_device(ctx: Ctx) -> None:
     """A NEW DEVICE JOINS BY THE CODE ALONE: the owner opens "add a device";
     an unclaimed first-run node with no bootstrap is given the code; the
@@ -1697,6 +1891,7 @@ def stage_add_device(ctx: Ctx) -> None:
              has_token=bool(token), node_owner=s.get("node_owner"))
     if token:
         new.token = token
+    ctx.values["device_owner"], ctx.values["device_new"] = owner, new
     owner_person = owner.person
     seen: Dict[str, Any] = {}
 
@@ -2481,8 +2676,19 @@ def _seat_sample(n: Node) -> Record:
                             layer[f"layer_{tok}"] = int(dp.get("asInt", 0))
         except (KeyError, IndexError, TypeError, ValueError):
             pass
+    # The allocator's own count of bytes in use (CIRISEdge#1117): what the
+    # process holds, as opposed to what the allocator has not given back.
+    heap: Dict[str, int] = {}
+    st3, mem = n.api("GET", "/v1/node/diagnostics/memory", timeout=20)
+    if st3 == 200 and isinstance(mem, dict):
+        mem = mem.get("data") or mem
+        try:
+            heap["heap_in_use"] = int((mem.get("mallinfo2") or {}).get("uordblks") or 0)
+            heap["rss_anon_kb"] = int(str((mem.get("proc") or {}).get("RssAnon") or "0").split()[0])
+        except (TypeError, ValueError):
+            pass
     return {"cpu_s": round(_cpu_ticks(pid) / os.sysconf("SC_CLK_TCK"), 2) if pid else None,
-            "at": time.monotonic(), "host": data.get("host"),
+            "at": time.monotonic(), "host": data.get("host"), **heap,
             # every mesh counter, so a window's deltas can be read in full
             **{k.replace("mesh_", "", 1): int(v) for k, v in totals.items() if isinstance(v, int)},
             **layer,
@@ -2521,7 +2727,9 @@ def stage_churn(ctx: Ctx) -> None:
     total, wave = int(ctx.args.churn), max(1, int(ctx.args.churn_wave))
     keys = [c.node_code().get("key_id") for c in ctx.mesh.canonicals]
     before, store0 = _seat_sample(seat), _seat_store(seat)
-    ctx.step("churn:start", proves="the seat before any throwaway node", nodes=total, wave=wave, store=store0)
+    ctx.values["seat_before_churn"] = before
+    ctx.step("churn:start", proves="the seat before any throwaway node", nodes=total, wave=wave, store=store0,
+             heap_mb=_mb(before.get("heap_in_use")))
     done = failed = 0
     errors: List[str] = []
 
@@ -2575,9 +2783,11 @@ def stage_churn(ctx: Ctx) -> None:
         if (start // wave) % 10 == 9 or start + wave >= total:
             s = _seat_sample(seat)
             ctx.step("churn:progress", done=done, failed=failed, secs=round(time.monotonic() - t0),
-                     seat_cpu_s=s["cpu_s"], first_sync=s["advertise_ids_first_sync"], store=_seat_store(seat))
+                     seat_cpu_s=s["cpu_s"], first_sync=s["advertise_ids_first_sync"], store=_seat_store(seat),
+                     heap_mb=_mb(s.get("heap_in_use")), sessions_started=s.get("node_repl_started"))
     after = _seat_sample(seat)
     ctx.values["seat_after_churn"] = after
+    ctx.values["churn_done"] = done
     ctx.values["last_kill_at"] = time.monotonic()
     brief = ("cpu_s", "advertise_ids_first_sync", "advertise_ids_live", "advertise_ids_class0", "advertise_withheld",
              "advertise_rewind", "advertise_reask_pass", "advertise_reask_asked", "advertise_reask_rewalk",
@@ -2591,6 +2801,44 @@ def stage_churn(ctx: Ctx) -> None:
     if done < total * 0.9:
         ctx.step.fail("churn_NOT", "fewer than nine in ten throwaway nodes reached the seat: the seat is not "
                       "loaded as intended, so its cost below is not the cost asked about", [seat], r"claim|announce|WARN")
+
+
+def _mb(v: Any) -> Optional[float]:
+    return round(int(v) / 2**20, 1) if v else None
+
+
+def stage_seat_memory(ctx: Ctx) -> None:
+    """CIRISEdge#1117: what the seat still holds in memory for peers that are
+    gone. Every throwaway node was killed; after `--settle` seconds the seat's
+    heap in use is read again. Kept per peer ever seen = (settled - before) /
+    peers. The budget is `--peer-heap-kb`."""
+    seat = ctx.mesh.canonicals[0]
+    before, after = ctx.values["seat_before_churn"], ctx.values["seat_after_churn"]
+    done = max(1, int(ctx.values.get("churn_done") or 0))
+    if not before.get("heap_in_use"):
+        ctx.step.fail("seat_memory_NOT", "the seat's memory report did not answer, so nothing was measured", [seat], r"diagnostics")
+        return
+    settle = max(0, int(ctx.args.settle))
+    waited = time.monotonic() - ctx.values.get("last_kill_at", time.monotonic())
+    if waited < settle:
+        time.sleep(settle - waited)
+    s = _seat_sample(seat)
+    kept = int(s.get("heap_in_use", 0)) - int(before["heap_in_use"])
+    per_peer_kb = round(kept / done / 1024, 1)
+    budget = float(ctx.args.peer_heap_kb)
+    ctx.step("seat_memory:per_peer",
+             ok=per_peer_kb <= budget,
+             proves="the seat's memory does not grow with the number of peers that have ever connected",
+             peers=done, settle_s=settle, budget_kb_per_peer=budget, kept_kb_per_peer=per_peer_kb,
+             heap_mb={"before": _mb(before.get("heap_in_use")), "after_churn": _mb(after.get("heap_in_use")),
+                      "settled": _mb(s.get("heap_in_use"))},
+             rss_anon_mb={"before": round(before.get("rss_anon_kb", 0) / 1024), "settled": round(s.get("rss_anon_kb", 0) / 1024)},
+             sessions_started=s.get("node_repl_started"), sessions_ended=s.get("node_repl_ended"),
+             sessions_live=s.get("node_repl_started", 0) - s.get("node_repl_ended", 0), store=_seat_store(seat))
+    if per_peer_kb > budget:
+        ctx.step.fail("seat_memory:per_peer_NOT", f"the seat still holds {per_peer_kb} KiB of heap per peer that has "
+                      f"gone (budget {budget} KiB): its memory grows with every peer that ever connected "
+                      "(CIRISEdge#1117: ended replication sessions are kept)", [seat], r"repl|session|memory")
 
 
 def stage_arrive(ctx: Ctx) -> None:
@@ -2738,7 +2986,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "contact_request": stage_contact_request,
     "contact_request_away": stage_contact_request_away,
     "room_file": stage_room_file, "call": stage_call, "traces": stage_traces,
-    "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3, "link_flap": stage_link_flap, "invite_restart": stage_invite_restart,
+    "codes": stage_codes, "codes_chat": stage_codes_chat, "codes_room3": stage_codes_room3, "link_flap": stage_link_flap, "seat_memory": stage_seat_memory, "invite_restart": stage_invite_restart,
     "seat_gap": stage_seat_gap,
     "codes_restart": stage_codes_restart, "share": stage_share, "call_open_join": stage_call_open_join,
     "call_both": stage_call_both, "call_after_both": stage_call_after_both,
@@ -2749,6 +2997,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "relay_cost": stage_relay_cost,
     "direct_after_accept_by_id": stage_direct_after_accept_by_id,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
+    "later_rooms": stage_later_rooms, "later_chat": stage_later_chat, "later_invite": stage_later_invite,
     "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "fed_claim_link": stage_fed_claim_link,
 }
 
@@ -2764,6 +3013,9 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     # people: contact, chat and a file through it, and what that cost the seat.
     "seat_churn": ("seat-pair", ["boot", "claim", "churn", "arrive", "claim", "contact_request", "codes_chat",
                                  "room_file", "seat_cost"]),
+    # CIRISEdge#1117: the same throwaway nodes, then only the question of what
+    # the seat still holds in memory for them once they are gone.
+    "seat_peer_memory": ("seat-pair", ["boot", "claim", "churn", "seat_memory"]),
     # The same, with the add made by the person's ID alone (no code): the
     # canonical serves the person's announce package on request.
     "contact_request_by_id": ("pair-via-canonical", ["boot", "claim", "contact_request_by_id", "codes_chat", "room_file"]),
@@ -2800,6 +3052,10 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "call_both_seat": ("pair-via-canonical", ["boot", "claim", "contact_request", "codes_chat", "call_both", "call_after_both"]),
     "call3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3", "call3"]),
     "add_device": ("new-device", ["boot", "claim", "add_device"]),
+    # CIRISServer#976: rooms the person founds AFTER the device joined.
+    "add_device_later_rooms": ("new-device", ["boot", "claim", "add_device", "later_rooms"]),
+    "add_device_later_chat": ("pair-plus-device", ["boot", "claim", "codes", "add_device", "codes_chat", "later_chat"]),
+    "add_device_later_invite": ("pair-plus-device", ["boot", "claim", "codes", "add_device", "later_invite"]),
     "add_device_hidden_owner": ("new-device-hidden-owner", ["boot", "claim", "add_device"]),
     "claim_portable": ("new-device", ["boot", "claim", "claim_portable"]),
     "add_device_chat": ("pair-plus-device", ["boot", "claim", "codes", "codes_chat", "add_device"]),

@@ -78,16 +78,26 @@ async fn writer(st: &ChatState, headers: &HeaderMap) -> Result<(Owner, Writer), 
 /// `RoomsHost::seated_device_pen`). Consent and other owner acts keep
 /// [`pen_of`].
 pub(crate) async fn chat_pen_of(st: &ChatState, headers: &HeaderMap, owner: &Owner) -> Result<Writer, Response> {
-    match pen_of(st, headers, owner).await {
+    match person_pen(st, headers, owner).await {
         Ok(w) => Ok(w),
-        Err(refused) => match st.rooms.seated_device_pen(&owner.key_id).await {
+        // The refusal is made (and logged) only when there is no device pen
+        // either: a device added later has no person key by design.
+        Err(why) => match st.rooms.seated_device_pen(&owner.key_id).await {
             Ok(Some(w)) => Ok(w),
-            _ => Err(refused),
+            _ => Err(refuse(StatusCode::FORBIDDEN, "community.author_signer_unavailable", why)),
         },
     }
 }
 
 pub(crate) async fn pen_of(st: &ChatState, headers: &HeaderMap, owner: &Owner) -> Result<Writer, Response> {
+    person_pen(st, headers, owner)
+        .await
+        .map_err(|why| refuse(StatusCode::FORBIDDEN, "community.author_signer_unavailable", why))
+}
+
+/// The person's own pen on this node, or why it cannot be opened (the
+/// detail of the caller's refusal).
+pub(crate) async fn person_pen(st: &ChatState, headers: &HeaderMap, owner: &Owner) -> Result<Writer, String> {
     let capsule = crate::owner_signer_capsule::acquire(
         &st.engine,
         bearer_of(headers),
@@ -96,31 +106,17 @@ pub(crate) async fn pen_of(st: &ChatState, headers: &HeaderMap, owner: &Owner) -
     )
     .await
     .map_err(|e| {
-        refuse(
-            StatusCode::FORBIDDEN,
-            "community.author_signer_unavailable",
-            format!(
-                "a room row is signed by the person who writes it, and this node cannot wield that \
-                 identity right now: {e}"
-            ),
+        format!(
+            "a room row is signed by the person who writes it, and this node cannot wield that \
+             identity right now: {e}"
         )
     })?;
-    let w = Writer::of(capsule.local_signer_arc()).await.map_err(|e| {
-        refuse(
-            StatusCode::FORBIDDEN,
-            "community.author_signer_unavailable",
-            e.to_string(),
-        )
-    })?;
+    let w = Writer::of(capsule.local_signer_arc()).await.map_err(|e| e.to_string())?;
     if w.iss() != owner.key_id {
-        return Err(refuse(
-            StatusCode::FORBIDDEN,
-            "community.author_signer_unavailable",
-            format!(
-                "the pen this node opened speaks for {}, not for the owner {}",
-                w.iss(),
-                owner.key_id
-            ),
+        return Err(format!(
+            "the pen this node opened speaks for {}, not for the owner {}",
+            w.iss(),
+            owner.key_id
         ));
     }
     Ok(w)
