@@ -232,9 +232,27 @@ pub fn metrics(mesh: Option<&MeshRuntime>) -> Value {
         Value::Object(
             crate::telemetry_otlp::persist_ask_counters()
                 .iter()
+                .chain(crate::telemetry_otlp::persist_kept_state().iter())
                 .map(|(k, v)| ((*k).to_owned(), json!(v)))
                 .collect(),
         ),
     );
+    // Edge's replication sessions now (CIRISEdge#1117): running and kept per
+    // lane, the bytes the kept ones hold, and how many were dropped by the
+    // count bound and by the idle bound. Absent without a mesh.
+    if let Some(r) = mesh.and_then(|m| m.with_handle(ciris_edge::mesh::MeshHandle::replication_sessions)) {
+        data.insert(
+            "replication_sessions".into(),
+            json!({
+                "live": r.live,
+                "live_bulk": r.live_bulk,
+                "kept": r.kept,
+                "kept_bulk": r.kept_bulk,
+                "kept_bytes": r.kept_bytes,
+                "evicted": r.evicted,
+                "expired": r.expired,
+            }),
+        );
+    }
     json!({ "data": Value::Object(data) })
 }

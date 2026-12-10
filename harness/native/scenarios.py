@@ -22,6 +22,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -2684,6 +2685,13 @@ def _seat_sample(n: Node) -> Record:
         mem = mem.get("data") or mem
         try:
             heap["heap_in_use"] = int((mem.get("mallinfo2") or {}).get("uordblks") or 0)
+            # What the allocator holds from the system (arena + mmapped) and
+            # how much of that is free inside it: memory the node has let go
+            # of but the kernel has not necessarily got back.
+            mi = mem.get("mallinfo2") or {}
+            heap["heap_arena"] = int(mi.get("arena") or 0)
+            heap["heap_free"] = int(mi.get("fordblks") or 0)
+            heap["heap_mmapped"] = int(mi.get("hblkhd") or 0)
             heap["rss_anon_kb"] = int(str((mem.get("proc") or {}).get("RssAnon") or "0").split()[0])
         except (TypeError, ValueError):
             pass
@@ -2809,6 +2817,39 @@ def _mb(v: Any) -> Optional[float]:
     return round(int(v) / 2**20, 1) if v else None
 
 
+def _seat_tools(ctx: Ctx, seat: Node) -> None:
+    """Run read-only diagnostic scripts against the settled seat, IN THIS
+    PROCESS. `CIRIS_HARNESS_SEAT_TOOLS` is `;`-separated `path [args…]`; each
+    script runs with `sys.argv = [path, <seat pid>, args…]` and its output
+    goes to `<work>/seat-tool-<n>-<name>.txt`.
+
+    In this process because of who may read `/proc/<pid>/mem`: under the
+    usual ptrace scope only an ancestor of the seat, which the harness is and
+    a separate command is not. Meant for the heap walkers that told what a
+    seat's memory was made of (CIRISEdge#1117, CIRISPersist#1330)."""
+    spec = os.environ.get("CIRIS_HARNESS_SEAT_TOOLS", "").strip()
+    if not spec or not seat.proc:
+        return
+    import contextlib
+    import runpy
+    for i, one in enumerate(x.strip() for x in spec.split(";") if x.strip()):
+        path, *args = one.split()
+        out = ctx.mesh.work / f"seat-tool-{i}-{Path(path).stem}.txt"
+        argv, t0, err = sys.argv, time.monotonic(), None
+        try:
+            sys.argv = [path, str(seat.proc.pid), *args]
+            with open(out, "w", encoding="utf-8") as fh, contextlib.redirect_stdout(fh):
+                runpy.run_path(path, run_name="__main__")
+        except SystemExit:
+            pass
+        except Exception as e:  # noqa: BLE001
+            err = f"{type(e).__name__}: {e}"[:300]
+        finally:
+            sys.argv = argv
+        ctx.step(f"seat_tool:{Path(path).stem}", ok=err is None, output=str(out), error=err,
+                 secs=round(time.monotonic() - t0, 1), proves="a diagnostic read of the settled seat")
+
+
 def stage_seat_memory(ctx: Ctx) -> None:
     """CIRISEdge#1117: what the seat still holds in memory for peers that are
     gone. Every throwaway node was killed; after `--settle` seconds the seat's
@@ -2827,6 +2868,7 @@ def stage_seat_memory(ctx: Ctx) -> None:
     s = _seat_sample(seat)
     kept = int(s.get("heap_in_use", 0)) - int(before["heap_in_use"])
     per_peer_kb = round(kept / done / 1024, 1)
+    _seat_tools(ctx, seat)
     budget = float(ctx.args.peer_heap_kb)
     ctx.step("seat_memory:per_peer",
              ok=per_peer_kb <= budget,
@@ -2834,7 +2876,16 @@ def stage_seat_memory(ctx: Ctx) -> None:
              peers=done, settle_s=settle, budget_kb_per_peer=budget, kept_kb_per_peer=per_peer_kb,
              heap_mb={"before": _mb(before.get("heap_in_use")), "after_churn": _mb(after.get("heap_in_use")),
                       "settled": _mb(s.get("heap_in_use"))},
-             rss_anon_mb={"before": round(before.get("rss_anon_kb", 0) / 1024), "settled": round(s.get("rss_anon_kb", 0) / 1024)},
+             rss_anon_mb={"before": round(before.get("rss_anon_kb", 0) / 1024),
+                          "after_churn": round(after.get("rss_anon_kb", 0) / 1024),
+                          "settled": round(s.get("rss_anon_kb", 0) / 1024)},
+             # Given back: resident memory should follow the heap down once
+             # the peers are gone. `allocator_mb` is what malloc holds from
+             # the system and how much of it is free inside the arenas.
+             allocator_mb={"arena": _mb(s.get("heap_arena")), "free_inside": _mb(s.get("heap_free")),
+                           "mmapped": _mb(s.get("heap_mmapped"))},
+             resident_growth_over_heap_growth=round(
+                 (s.get("rss_anon_kb", 0) - before.get("rss_anon_kb", 0)) * 1024 / max(1, kept), 2) if kept > 0 else None,
              sessions_started=s.get("node_repl_started"), sessions_ended=s.get("node_repl_ended"),
              sessions_live=s.get("node_repl_started", 0) - s.get("node_repl_ended", 0), store=_seat_store(seat),
              # What each layer says it holds, where its pin reports it:

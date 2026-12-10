@@ -28,6 +28,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -145,6 +146,11 @@ class Node:
     # release's own bootstrap peers (the production canonicals). Only the
     # field peer sets it, and only when asked to.
     production_mesh: bool = False
+    # `wrap`: a command the node is started UNDER (its arguments come first).
+    # For a diagnostic that must be the node's parent, such as a debugger
+    # used as a sampling profiler where perf is not allowed. The mesh sets it
+    # on canonicals from `CIRIS_HARNESS_SEAT_WRAP`.
+    wrap: List[str] = field(default_factory=list)
     door: Any = None          # the loopback door to a LAN-bound read API (`url`)
     proc: Optional[subprocess.Popen] = None
     token: str = ""
@@ -217,7 +223,7 @@ class Node:
         if self.fold:
             return [self.fold_python or sys.executable, "-I", str(HARNESS / "fold_node.py"),
                     "--home", str(self.home), "--listen", self.listen, "--bootstrap", boot]
-        cmd = [str(self.binary), "--home", str(self.home), "--listen", self.listen]
+        cmd = self.wrap + [str(self.binary), "--home", str(self.home), "--listen", self.listen]
         return cmd if self.production_mesh else cmd + ["--bootstrap", boot]
 
     def start(self, health_timeout: float = 240.0) -> float:
@@ -565,7 +571,8 @@ class Mesh:
         n = Node(name=name, binary=self.binary, home=self.work / name / "home", port=self._port(),
                  log_path=self.work / name / "node.log", canonical=canonical,
                  dial=list(dict.fromkeys(upstream + extra)), env={"RUST_LOG": self.rust_log},
-                 fold=fold, fold_python=self.fold_python, hidden=hidden)
+                 fold=fold, fold_python=self.fold_python, hidden=hidden,
+                 wrap=shlex.split(os.environ.get("CIRIS_HARNESS_SEAT_WRAP", "")) if canonical and not fold else [])
         self.nodes[name] = n  # before start, so a failed boot is still torn down
         if start:
             n.start()

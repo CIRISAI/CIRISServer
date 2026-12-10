@@ -116,7 +116,7 @@ pub fn render(
             "scopeMetrics": [
                 { "scope": { "name": "ciris-edge" }, "metrics": edge.map(|e| edge_metrics(e, now, filter)).unwrap_or_default() },
                 { "scope": { "name": "ciris-server" }, "metrics": server_metrics(server, now, filter) },
-                { "scope": { "name": "ciris-persist" }, "metrics": persist_metrics(now, filter) },
+                { "scope": { "name": "ciris-persist" }, "metrics": persist_metrics(now, filter).into_iter().chain(persist_kept_metrics(now, filter)).collect::<Vec<Value>>() },
             ],
         }]
     })
@@ -205,6 +205,41 @@ pub fn persist_ask_counters() -> [(&'static str, u64); 16] {
         ("scans_reread_unvouched", c.scans_reread_unvouched),
         ("scans_reread_many", c.scans_reread_many),
     ]
+}
+
+/// Persist 62.6.1's kept-state gauges (CIRISPersist#1330): what the store's
+/// kept index and row cache hold NOW. Levels, not counts: `scan_rows` is the
+/// rows in the present index, `scan_generations_kept` how many generations of
+/// it are alive, `row_cache_bytes` an estimate against a 64 MiB budget.
+/// `row_cache_evicted` is a count and rides here so the cache reads in one
+/// place.
+#[must_use]
+pub fn persist_kept_state() -> [(&'static str, u64); 5] {
+    let c = ciris_persist::ask::counters();
+    [
+        ("scan_rows", c.scan_rows),
+        ("scan_generations_kept", c.scan_generations_kept),
+        ("row_cache_bytes", c.row_cache_bytes),
+        ("row_cache_rows", c.row_cache_rows),
+        ("row_cache_evicted", c.row_cache_evicted),
+    ]
+}
+
+fn persist_kept_metrics(now: u128, filter: &[(String, String)]) -> Vec<Value> {
+    gauge_of(
+        "ciris.persist.kept",
+        "1",
+        "What persist's kept index and row cache hold now (ask::counters gauges): rows in the scan, generations alive, row-cache bytes and rows",
+        persist_kept_state()
+            .iter()
+            .filter_map(|(k, v)| {
+                let a = pairs(&[("ciris.persist.gauge", k)]);
+                keeps(&a, filter).then(|| point(&a, V::Int(*v), now))
+            })
+            .collect(),
+    )
+    .into_iter()
+    .collect()
 }
 
 fn persist_metrics(now: u128, filter: &[(String, String)]) -> Vec<Value> {
