@@ -1,0 +1,20 @@
+# CIRISServer harness/runs/longjump.yaml: boot THIS code against a database an OLDER RELEASE created (#586).
+# The from-version is a release on PyPI, installed in its own venv by the harness; the to-version is the server
+# `resolve` decided for the run (the caller's `server` input). The oracle is the server's own
+# tools/release/check_longjump_state.py: the identity baseline before, the same identity after.
+harness_run: 1
+run: longjump
+says: "an old release's home opens on this code, as the same node"
+components: {server: "build:.", client: none, agent: none}
+roll:
+  component: server
+  from: "pypi:0.6.0"                 # the floor; the `target` input (pypi:X.Y.Z) moves it per dispatch
+  boot:
+    cmd: "{bin} --home {home} --key-id longjump-node"
+    env: {CIRIS_ENVIRONMENT: production}
+    ready: "compose phase.*(transport|read_api|serve)|listening|bound"
+    timeout_s: 240
+  baseline: "python tools/release/check_longjump_state.py --home {home} --emit-baseline"
+  check: "python tools/release/check_longjump_state.py --home {home} --baseline {baseline}"
+  deny: ["checksum mismatch", "divergent", "RuntimeError", "Traceback"]   # case-blind, as the original grep -i
+duration_minutes: 20

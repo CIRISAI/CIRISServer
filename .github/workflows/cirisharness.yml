@@ -1,6 +1,7 @@
 # The server's scenarios through CIRISHarness (CIRISServer#987): the manifest's build.server builds this
-# commit once, the mesh job runs harness/runs/native.yaml on it. Beside mesh-harness.yml until one real run
-# passes; then mesh-harness.yml becomes this caller and the nightly moves here. Copied from CIRISHarness
+# commit once, the mesh job runs harness/runs/native.yaml on it (every scenario, then the roll rehearsal).
+# It replaced mesh-harness.yml (same two runs) after its first real run on PR #989, and ci.yml's
+# `harness.native call` step; the nightly is here. Copied from CIRISHarness
 # examples/server/harness-caller.yml at v0.2.0, moved to v0.2.1 (its line-by-line coverage note is there).
 name: cirisharness
 on:
@@ -9,6 +10,7 @@ on:
       include_known_red: {type: boolean, default: false, description: "run the known_red steps too"}
       target:            {type: string, default: all, description: "a scenario of harness/native, or all"}
       server:            {type: string, default: "", description: "empty: this commit, built (build); or build:<sha> | test-X.Y.Z-<8hex> | pypi:X.Y.Z | wheel:<url>#sha256=<hex> | vX.Y.Z"}
+  schedule: [{cron: "20 4 * * *"}]
   pull_request:
     paths: ["Cargo.toml", "Cargo.lock", "src/compose.rs", "src/contacts_chat.rs", "src/communities.rs", "src/rooms.rs",
             "src/room_*.rs", "src/call*.rs", "src/traces/**", "src/auth/**", "src/federation_nodecode.rs",

@@ -438,12 +438,6 @@ jobs:
       # a frame, a busy decline the caller hears). Known reds are reported by
       # issue and do not fail it. The full set and the roll run in
       # mesh-harness.yml.
-      - name: chat and calls (0.6 native mesh, Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          cargo build --bin ciris-server
-          python3 -m harness.native call --binary target/debug/ciris-server --work "$RUNNER_TEMP/h-call"
       # Evidence registry (CIRISServer#155 / CIRISConstitution#17): every impl:
       # pointer in evidence/cc_impl.tsv MUST resolve at the pinned crate version —
       # a moved/renamed symbol is a spec-regression failure. Runs here because the
