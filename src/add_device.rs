@@ -929,14 +929,24 @@ impl AddDevice {
             Ok(w) => return said("add_device.owner_binding_unavailable", format!("the pen here speaks for {}, not {person}", w.iss())),
             Err(e) => return said("add_device.owner_binding_unavailable", e.to_string()),
         };
-        match self.rooms.address_to_contact(&pen, &contact, code.as_deref()).await {
-            Ok(fresh) => {
-                tracing::info!(person = %person, contact = %contact, fresh,
-                    "add-device: the person's rows are addressed to a contact another node of theirs added");
-                (Status::Ok, cde::encode(&crate::rooms::map(vec![("addressed", Value::Bool(true))])))
-            }
-            Err(r) => said(seat_reason(r.reason), r.detail),
+        if let Err(r) = self.rooms.address_to_contact(&pen, &contact, code.as_deref()).await {
+            return said(seat_reason(r.reason), r.detail);
         }
+        // The asking device's own occurrence, addressed to the contact: the
+        // person's voice here, the device's voice there (CC 3.3.6). Mail the
+        // contact seals to the person can then open on that device too.
+        let device = text_of(p, "device").unwrap_or_default();
+        let mut answer = vec![("addressed", Value::Bool(true))];
+        if !device.is_empty() && device != person {
+            match self.rooms.addressed_occurrence_for(&pen, &device, &contact).await {
+                Ok(st) => answer.push(("occurrence", b(&st))),
+                Err(r) => tracing::warn!(device = %device, contact = %contact, refusal = %r,
+                    "add-device: the asking device's occurrence was not addressed to the contact"),
+            }
+        }
+        tracing::info!(person = %person, contact = %contact,
+            "add-device: the person's rows are addressed to a contact another node of theirs added");
+        (Status::Ok, cde::encode(&crate::rooms::map(answer)))
     }
 
     /// This node holds no key of its person (it joined by the code): ask
@@ -970,7 +980,16 @@ impl AddDevice {
             let answer = h.request(destination, &kid, SEAT_KIND, body.clone(), SEAT_TIMEOUT).await;
             drop(g);
             match answer {
-                Ok((Status::Ok, _)) => return Ok(()),
+                Ok((Status::Ok, body)) => {
+                    // The person's voice over this device's occurrence,
+                    // addressed to the contact: add this device's voice.
+                    if let Some(st) = cde::decode(&body).ok().as_ref().and_then(|v| bytes_of(v, "occurrence")) {
+                        if let Err(r) = self.rooms.add_own_occurrence_voice(&person, &st).await {
+                            return Err(format!("{node}: this device's occurrence for the contact: {r}"));
+                        }
+                    }
+                    return Ok(());
+                }
                 Ok((st, b)) => said_.push(format!("{node}: {st:?} {}", String::from_utf8_lossy(&b).chars().take(200).collect::<String>())),
                 Err(e) => said_.push(format!("{node}: {e:?}")),
             }
