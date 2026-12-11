@@ -1,7 +1,7 @@
 # The server's scenarios through CIRISHarness (CIRISServer#987): the manifest's build.server builds this
 # commit once, the mesh job runs harness/runs/native.yaml on it. Beside mesh-harness.yml until one real run
 # passes; then mesh-harness.yml becomes this caller and the nightly moves here. Copied from CIRISHarness
-# examples/server/harness-caller.yml at v0.2.0 (its line-by-line coverage note is there).
+# examples/server/harness-caller.yml at v0.2.0, moved to v0.2.1 (its line-by-line coverage note is there).
 name: cirisharness
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ on:
             ".github/actions/harness-build-setup/**", ".github/workflows/cirisharness.yml"]
 jobs:
   native:
-    uses: CIRISAI/CIRISHarness/.github/workflows/harness.yml@v0.2.0
+    uses: CIRISAI/CIRISHarness/.github/workflows/harness.yml@v0.2.1
     permissions: {contents: read, actions: read}
     with:
       spec: harness/runs/native.yaml
