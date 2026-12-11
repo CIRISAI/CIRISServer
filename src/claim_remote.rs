@@ -1821,6 +1821,22 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
     // the signed typed-column mirror, so widening the audience means the owner
     // re-stating the claim at that audience — not this node re-filing their old
     // signature under a new label. See `promote_owner_binding_to_federation`.
+    // Already announced ⇒ nothing to sign: answered before any signer is
+    // looked for. A device joined by the add-device code holds no person key
+    // (503 "no federation ID") or a key it held before the join (409 "not a
+    // key of that person"), and its binding was announced at the join.
+    let already = match ownership::node_owner(&st.engine, &st.node_key_id).await {
+        Ok(Some(owner)) => match ownership::owner_binding_is_announced(&st.engine, &st.node_key_id, &owner).await {
+            Ok(true) => Some(owner),
+            _ => None,
+        },
+        _ => None,
+    };
+    let promoted = if let Some(owner) = already {
+        tracing::info!(responsible_user = %owner, node_key_id = %st.node_key_id,
+            "announce-self: the owner binding is already federation-scoped (no signer needed)");
+        ownership::PromotedOwnerBinding { responsible_user_key_id: owner, attestation_id: None }
+    } else {
     let owner_signer = match crate::compose::resolve_user_signer(
         &st.engine,
         crate::compose::FedIdUse::OwnerSession,
@@ -1845,7 +1861,7 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
             )
         }
     };
-    let promoted = match crate::auth::ownership::promote_owner_binding_to_federation(
+    match crate::auth::ownership::promote_owner_binding_to_federation(
         &st.engine,
         &owner_signer,
         &st.node_key_id,
@@ -1869,6 +1885,7 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
             )
                 .into_response();
         }
+    }
     };
 
     // (2) Enable the boot-structural Reticulum identity announce (owner-authored

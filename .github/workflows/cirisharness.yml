@@ -1,0 +1,28 @@
+# The server's scenarios through CIRISHarness (CIRISServer#987): the manifest's build.server builds this
+# commit once, the mesh job runs harness/runs/native.yaml on it. Beside mesh-harness.yml until one real run
+# passes; then mesh-harness.yml becomes this caller and the nightly moves here. Copied from CIRISHarness
+# examples/server/harness-caller.yml at v0.2.0, moved to v0.2.1 (its line-by-line coverage note is there).
+name: cirisharness
+on:
+  workflow_dispatch:
+    inputs:
+      include_known_red: {type: boolean, default: false, description: "run the known_red steps too"}
+      target:            {type: string, default: all, description: "a scenario of harness/native, or all"}
+      server:            {type: string, default: "", description: "empty: this commit, built (build); or build:<sha> | test-X.Y.Z-<8hex> | pypi:X.Y.Z | wheel:<url>#sha256=<hex> | vX.Y.Z"}
+  pull_request:
+    paths: ["Cargo.toml", "Cargo.lock", "src/compose.rs", "src/contacts_chat.rs", "src/communities.rs", "src/rooms.rs",
+            "src/room_*.rs", "src/call*.rs", "src/traces/**", "src/auth/**", "src/federation_nodecode.rs",
+            "src/self_devices.rs", "harness/native/**", "harness/runs/**", "ciris-harness.json",
+            ".github/actions/harness-build-setup/**", ".github/workflows/cirisharness.yml"]
+jobs:
+  native:
+    uses: CIRISAI/CIRISHarness/.github/workflows/harness.yml@v0.2.1
+    permissions: {contents: read, actions: read}
+    with:
+      spec: harness/runs/native.yaml
+      mode: suite
+      target: ${{ inputs.target || 'all' }}
+      # a pull request (and the nightly) tests its OWN build: the manifest's build.server at this commit
+      server: ${{ inputs.server || 'build' }}
+      include_known_red: ${{ inputs.include_known_red == true }}
+      duration_minutes: 45

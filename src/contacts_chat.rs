@@ -988,7 +988,9 @@ async fn add_contact(
         }
     };
     // #921: the person's pen, so their device rows can be addressed to the
-    // contact (best effort: the contact is recorded either way).
+    // contact (best effort: the contact is recorded either way). A device
+    // joined by the add-device code holds none: the add asks the person's
+    // other node to address them (below).
     let pen = crate::communities::pen_of(&st, &headers, &owner).await.ok();
     add_contact_for_owner(st, owner, req.key_id.trim().to_owned(), pen).await
 }
@@ -1170,7 +1172,18 @@ async fn add_contact_for_owner(
             .address_to_contact(pen, contact, (!by_fed_id).then_some(key_id.as_str()))
             .await
             .map_err(|e| e.to_string()),
-        (None, Some(_)) => Err("the owner's signing key is not open on this node".to_owned()),
+        // A device joined by the code holds no key of the person: the
+        // person's other node addresses the rows (field 12-11: rows signed
+        // with the device key are refused, CC 6.1.9, and a contact added
+        // here could never invite the person).
+        (None, Some(contact)) => match crate::add_device::current() {
+            Some(add) => add
+                .address_via_own_node(contact, (!by_fed_id).then_some(key_id.as_str()))
+                .await
+                .map(|()| true)
+                .map_err(|e| format!("the owner's signing key is not open on this node, and the person's other node did not address the rows: {e}")),
+            None => Err("the owner's signing key is not open on this node".to_owned()),
+        },
         (_, None) => Ok(false),
     };
     if let Err(e) = &addressed {

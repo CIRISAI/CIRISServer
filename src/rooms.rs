@@ -2904,31 +2904,46 @@ impl RoomsHost {
     ) -> Result<Vec<String>, Refusal> {
         let dir = self.engine.federation_directory();
         let own = identity_ref(&w.pen.kid);
+        // A mint of THIS voice goes to every key it has not reached. A mint
+        // of another voice that this node holds goes only to the keys of
+        // this node's own voice: the person's own later devices. The minter
+        // reaches them too when it is online; until then the person's
+        // device that holds the key forwards it to their new one, so a
+        // device added while the other member is away still reads the room.
+        let own_voice_only = name.minter != w.iss();
         let to: Vec<seats::WrapTo> =
             ciris_persist::ask::key_grants::unreached(dir.as_ref(), &room.group, &name.minter, name.epoch)
                 .await
                 .map_err(|e| said(503, "community.undecided", "The room has no member list yet.", format!("persist key_grants::unreached({}): {e}", room.group)))?
                 .into_iter()
                 .filter(|t| t.key != own)
+                .filter(|t| !own_voice_only || t.voice == w.iss())
                 .collect();
         if to.is_empty() {
             return Ok(Vec::new());
         }
-        tracing::info!(room = %room.group, epoch = name.epoch, keys = to.len(), "rooms: granting a mint to keys it has not reached");
+        tracing::info!(room = %room.group, epoch = name.epoch, minter = %name.minter, keys = to.len(),
+            forwarded = own_voice_only, "rooms: granting a mint to keys it has not reached");
         self.grant(room, w, voice, name, handle, &to).await
     }
 
-    /// Every mint of this voice in the room, each to the keys it has not
+    /// Every mint this node holds in the room, each to the keys it has not
     /// reached: the sweep that seats a later device's key in the room's
     /// earlier epochs and reaches a member whose seat concluded after the
-    /// mint (CIRISServer#949).
+    /// mint (CIRISServer#949). A mint of another voice is forwarded only to
+    /// this voice's own later keys, so a person's new device reads what the
+    /// other members wrote before it joined without waiting for them to be
+    /// online.
     async fn reach_room(&self, room: &RoomView, v: &Voice) -> Result<(), Refusal> {
         let w = v.writer().await.map_err(store)?;
         let rid = RoomId(room.group.clone());
         let mine: Vec<(KeyName, ciris_edge::rooms::keys::KeyHandle)> = {
             let g = self.keys().await?;
             g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
-            g.k().keys_of(&rid).into_iter().filter(|(n, _)| n.minter == w.iss()).collect()
+            // Every key this node holds in the room: its own mints, and the
+            // mints of other voices, which `reach_mint` forwards only to this
+            // voice's own later keys.
+            g.k().keys_of(&rid).into_iter().collect()
         };
         for (name, handle) in mine {
             if let Err(e) = self.reach_mint(room, &w, v, &name, handle).await {
@@ -3678,6 +3693,77 @@ impl RoomsHost {
         let dv = pr::further_voice(&pst, &dw.pen).map_err(|e| write_failed("identity:occurrence device voice", e))?;
         self.sign_put(&dw, &dv, "identity:occurrence (device's voice)").await?;
         Ok(row)
+    }
+
+    /// The person's voice over an occurrence of ANOTHER device of theirs,
+    /// addressed to `contact` (CC 6.1.9), for that device to add its own
+    /// voice (CC 3.3.6: the occurrence key's statement over the same payload
+    /// is its proof of possession; the row waits for it). Asked by a device
+    /// joined by the add-device code, which holds no key of the person, when
+    /// it adds a contact: without it the contact can seal only to the
+    /// person's other devices, and mail reaching the joined device does not
+    /// open there (field 12-11, CIRISServer#985). Answers the person-signed
+    /// statement; this node's door holds it until the device's voice comes.
+    ///
+    /// # Errors
+    /// 409 `rooms.device_not_live` when `device` is no live device of the
+    /// person with a room-binding key here; the signing door's.
+    pub async fn addressed_occurrence_for(&self, person: &Writer, device: &str, contact: &str) -> Result<Vec<u8>, Refusal> {
+        use ciris_persist::ask::produce::{Occurrence, OccurrenceKind};
+        let dir = self.engine.federation_directory();
+        let bpub = seats::devices_of(dir.as_ref(), &person.iss().to_owned(), false)
+            .await
+            .map_err(|e| store(format!("devices_of: {e}")))?
+            .into_iter()
+            .find(|d| d.key == device)
+            .and_then(|d| d.room_binding_xwing_pubkey)
+            .ok_or_else(|| Refusal::new(409, "rooms.device_not_live", format!("{device} is no live device of {} with a room-binding key here", person.iss())))?;
+        let st = self
+            .person_record(person.iss())
+            .await?
+            .ok_or_else(|| Refusal::new(409, "rooms.person_record_not_held", person.iss().to_owned()))?;
+        let head = RowId::of_statement(&st).ok_or_else(|| store("person key record"))?.0;
+        let d = pr::occurrence(
+            &person.pen,
+            &Occurrence {
+                kind: OccurrenceKind::DeviceUnderPerson { bound_key_types: &["user"] },
+                identity_key_id: person.iss(),
+                occurrence_key_id: device,
+                device_class: DEVICE_CLASS,
+                asserted_at_ms: now_ms(),
+                valid_until_ms: None,
+                hardware_attestation: None,
+                encryption_pubkeys: None,
+                transport: None,
+                dial_hints: &[],
+                head: &head,
+                further_heads: &[],
+                cites: &[],
+                room_binding_xwing_pubkey: Some(&bpub),
+                at: ciris_persist::ask::produce::BindingScope::SelfScope,
+                for_key_id: Some(contact),
+            },
+        )
+        .map_err(|e| write_failed("identity:occurrence (another device, addressed)", e))?;
+        let (_, pst) = self.sign_put(person, &d, "identity:occurrence (person's voice, for another device)").await?;
+        Ok(pst)
+    }
+
+    /// This device's own voice over an occurrence the person's other node
+    /// signed for it ([`Self::addressed_occurrence_for`]): the person's
+    /// statement is put here, then this device's.
+    ///
+    /// # Errors
+    /// The door's; the sealed store.
+    pub async fn add_own_occurrence_voice(&self, person: &str, pst: &[u8]) -> Result<(), Refusal> {
+        let dw = Writer::of(self.voices().await?.device(person).await.map_err(store)?)
+            .await
+            .map_err(store)?;
+        self.put(pst, "identity:occurrence (person's voice, from the person's node)").await?;
+        let dv = pr::further_voice(pst, &dw.pen).map_err(|e| write_failed("identity:occurrence device voice", e))?;
+        self.sign_put(&dw, &dv, "identity:occurrence (device's voice)").await?;
+        self.wake().await;
+        Ok(())
     }
 
     /// CC 5.4.6 ("an occurrence follows its bindings"): where a node's owner

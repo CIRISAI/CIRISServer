@@ -1732,6 +1732,119 @@ def stage_later_chat(ctx: Ctx) -> None:
                       "other person", [new, peer], r"room|member|grant|key", status=st, answer=str(sent)[:200])
 
 
+def stage_later_device_contact(ctx: Ctx) -> None:
+    """A CONTACT MADE ON THE LATER DEVICE (field 12-11). The person added a
+    second device by the add-device code, then exchanged codes with a new
+    contact FROM THAT DEVICE (the first device never adds them), and the new
+    contact opened a chat with the person. 0.6.8: the later device holds no
+    person key, so its contact add addressed none of the person's device rows
+    to the contact (`device_rows_addressed` false), the contact's node could
+    fetch no device of the person, and the chat answered 409
+    membership.invitee_has_no_binding_key. The later device's announce also
+    answered 409 although its binding was already announced."""
+    owner, new = ctx.values.get("device_owner"), ctx.values.get("device_new")
+    if not owner or not new or not new.token:
+        ctx.step.fail("later_contact:no_device_NOT", "this stage follows add_device, which left no joined device", [])
+        return
+    peer = next(p for p in ctx.mesh.people if p.token and p is not owner and p is not new)
+    wait = max(ctx.args.arrive_wait, 90)
+    for n in (new, peer):
+        n.node_code()
+        st, body = n.api("POST", "/v1/federation/announce", {})
+        ctx.step(f"later_contact:announce:{n.name}", proves="the node is announced (a no-op where it already is)",
+                 status=st, body=str(body)[:200])
+        if st not in (200, 201):
+            ctx.step.fail(f"later_contact:announce_NOT:{n.name}", "the announce was refused", [n], r"announce|owner|promote")
+    codes: Dict[str, str] = {}
+    for n in (new, peer):
+        st, body = n.api("GET", "/v1/self/contact-code")
+        code = (body or {}).get("code") if isinstance(body, dict) else None
+        ctx.step(f"later_contact:own_code:{n.name}", status=st, has_code=bool(code),
+                 proves="the node gives its person's contact code")
+        if st != 200 or not code:
+            ctx.step.fail(f"later_contact:own_code_NOT:{n.name}", "no contact code", [n], r"contact|code")
+            return
+        codes[n.name] = code
+    for a, b in ((new, peer), (peer, new)):
+        st, body = a.api("POST", "/v1/contacts", {"key_id": codes[b.name]})
+        addressed = (body or {}).get("device_rows_addressed") if isinstance(body, dict) else None
+        ctx.step(f"later_contact:add:{a.name}+{b.name}", proves="a person is added by their code, and this person's "
+                 "device rows are addressed to them", status=st, device_rows_addressed=addressed,
+                 reason=(body or {}).get("device_rows_not_addressed_reason") if isinstance(body, dict) else None)
+        if st not in (200, 201) or not addressed:
+            ctx.step.fail(f"later_contact:add_NOT:{a.name}+{b.name}", "the add must address this person's device "
+                          "rows to the contact", [a], r"contact|addressed|pen|signing key", seen=str(body)[:300])
+    t0 = time.monotonic()
+    last: Dict[str, Any] = {}
+
+    def invited() -> Optional[bool]:
+        st, chat = peer.api("POST", "/v1/chat", {"key_id": owner.person})
+        last.update(status=st, reason=(chat or {}).get("reason_id") if isinstance(chat, dict) else None,
+                    invitation=bool((chat or {}).get("invitation_id")) if isinstance(chat, dict) else False)
+        return True if st in (200, 201) and last["invitation"] else None
+    try:
+        wait_for("the new contact's invitation to the person to leave", invited, wait, every=5)
+        ok = True
+    except MeshError:
+        ok = False
+    ctx.step("later_contact:invite", proves="the new contact opens a chat with the person and the invitation leaves",
+             ok=ok, seconds=round(time.monotonic() - t0, 1), seen=dict(last))
+    if not ok:
+        ctx.step.fail("later_contact:invite_NOT", "the contact's chat with the person was refused",
+                      [peer, new, owner], r"invitee_has_no_binding_key|fetch|person_rows|addressed", seen=dict(last))
+        return
+    st, chat = peer.api("POST", "/v1/chat", {"key_id": owner.person})
+    room = (chat or {}).get("community_id") if isinstance(chat, dict) else None
+    if not room:
+        ctx.step.fail("later_contact:room_NOT", "the contact's chat names no room", [peer], r"chat", answer=str(chat)[:200])
+        return
+    # The person accepts on whichever device lists the invitation first (the
+    # later device's own listing is #982's).
+    acceptor = None
+    t1 = time.monotonic()
+    while acceptor is None and time.monotonic() - t1 < wait:
+        acceptor = next((d for d in (new, owner) if _invited(d, room)), None)
+        if acceptor is None:
+            time.sleep(2)
+    if acceptor is None:
+        ctx.step.fail("later_contact:invitation_listed_NOT", "the invitation never listed on a device of the person",
+                      [peer, new, owner], r"invit|mailbox|claim")
+        return
+    st, body = acceptor.api("POST", f"/v1/self/invites/{room}/accept", {})
+    ctx.step("later_contact:accept", proves="the person accepts the contact's chat", on=acceptor.name, status=st,
+             body=str(body)[:160])
+    if not _seating_or_ok(st, body):
+        ctx.step.fail("later_contact:accept_NOT", "the person's accept was refused", [acceptor], r"invit|accept|seat")
+        return
+    # Messages every way: the contact, the person's first device, the later
+    # device. Each of the three reads all three.
+    said: Dict[str, str] = {}
+    for n in (peer, owner, new):
+        text = f"from {n.name} {os.urandom(3).hex()}"
+
+        def sent() -> Optional[bool]:
+            stx, _ = n.say(room, text)
+            return True if stx in (200, 201) else None
+        try:
+            wait_for(f"{n.name} to post in the chat", sent, wait, every=3)
+            said[n.name] = text
+        except MeshError:
+            ctx.step.fail(f"later_contact:post_NOT:{n.name}", f"{n.name} could not post in the chat", [n],
+                          r"room|seat|member|signer")
+    for reader in (peer, owner, new):
+        for writer, text in said.items():
+            try:
+                wait_for(f"{reader.name} to read {writer}'s message", lambda: _reads(reader, room, text), wait, every=2)
+                got = True
+            except MeshError:
+                got = False
+            ctx.step(f"later_contact:reads:{reader.name}<{writer}", ok=got,
+                     proves="every device of the person and the contact reads every message")
+            if not got:
+                ctx.step.fail(f"later_contact:reads_NOT:{reader.name}<{writer}", f"{reader.name} never read "
+                              f"{writer}'s message", [reader], r"key_not_held|grant|not opened|room key")
+
+
 def stage_later_invite(ctx: Ctx) -> None:
     """AN INVITATION ANSWERED ON THE LATER DEVICE (CIRISServer#976): another
     person opens a chat with the owner after the owner's second device
@@ -1920,11 +2033,14 @@ def stage_add_device(ctx: Ctx) -> None:
     others = [p for p in ctx.mesh.people if p.token and p is not owner and p is not new]
     if room and others and token:
         peer = others[0]
-        # `second_away` stops the contact's node: its messages' keys are
-        # granted only by it (CC 4.4.3.22, the minter's work list), so while
-        # it is away the new device reads the owner's messages, not its.
+        # `second_away` stops the contact's node. Its messages' keys reach
+        # the new device anyway: the owner's first device holds them and
+        # forwards them to the person's own new key (0.6.9). Before, only
+        # the contact granted them (CC 4.4.3.22, the minter's work list), so
+        # a device added while the contact was away read only the owner's
+        # messages until the contact came back.
         peer_up = getattr(peer, "proc", None) is not None
-        want_readable = 2 if peer_up else 1
+        want_readable = 2
 
         last: Dict[str, Any] = {}
 
@@ -3061,7 +3177,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "direct_after_accept_by_id": stage_direct_after_accept_by_id,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
     "later_rooms": stage_later_rooms, "later_chat": stage_later_chat, "later_invite": stage_later_invite,
-    "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "fed_claim_link": stage_fed_claim_link,
+    "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "later_contact": stage_later_device_contact, "fed_claim_link": stage_fed_claim_link,
 }
 
 # scenario → (default topology, stages)
@@ -3124,6 +3240,9 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "add_device_chat": ("pair-plus-device", ["boot", "claim", "codes", "codes_chat", "add_device"]),
     "fed_claim_link": ("dial-fresh", ["boot", "claim", "fed_claim_link"]),
     "add_device_away": ("pair-plus-device", ["boot", "claim", "codes", "codes_chat", "second_away", "add_device"]),
+    # Field 12-11: a person added a second device, THEN a new contact added
+    # them by code and opened a chat: refused 409 invitee_has_no_binding_key.
+    "add_device_then_contact": ("pair-plus-device", ["boot", "claim", "add_device", "later_contact"]),
     "call_again": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_again"]),
     "call_restart": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_pair", "codes_restart", "call_pair"]),
 }
