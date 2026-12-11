@@ -1,0 +1,15 @@
+{
+  "harness": 2,
+  "$comment": "CIRISServer's manifest (requirements §2.7). The cards, registry and card model are needed only for card plans (the add_device dial); they are vendored at a CIRISClient commit with a PIN file.",
+  "host": "CIRISServer",
+  "runs": "harness/runs",
+  "topologies": "harness/native/topology.py",
+  "csd4_catalog": "harness/csd4/catalog",
+  "csd4_requirements": "harness/csd4/catalog/requirements.yaml",
+  "bindings": "harness/bindings.json",
+  "known_red": "harness/known_red.yaml",
+  "cards": "harness/cards",
+  "registry": "harness/cards/ui_primitives.json",
+  "card_model": "harness/cards/check_csd5.py",
+  "adapters": "harness.native.harness_adapters"
+}

@@ -350,6 +350,20 @@ pub struct AddDevice {
     /// One such pass at a time.
     following: tokio::sync::Mutex<()>,
     follow_task: Mutex<Option<tokio::task::AbortHandle>>,
+    /// The home's user seed directory: where this node opens its person's
+    /// pen for an act another node of the person asks of it (set by the
+    /// routes, which know it).
+    seed_dir: std::sync::OnceLock<std::path::PathBuf>,
+}
+
+/// The host this process installed, for a route outside the add-device
+/// routes (the contact add asks the person's other nodes through it).
+static CURRENT: std::sync::OnceLock<std::sync::Weak<AddDevice>> = std::sync::OnceLock::new();
+
+/// The installed host, while it lives.
+#[must_use]
+pub fn current() -> Option<Arc<AddDevice>> {
+    CURRENT.get().and_then(std::sync::Weak::upgrade)
 }
 
 impl AddDevice {
@@ -369,7 +383,9 @@ impl AddDevice {
             follow: tokio::sync::Notify::new(),
             following: tokio::sync::Mutex::new(()),
             follow_task: Mutex::new(None),
+            seed_dir: std::sync::OnceLock::new(),
         });
+        let _ = CURRENT.set(Arc::downgrade(&me));
         {
             let g = mesh.handle().await;
             let h = g.as_ref()?;
@@ -806,7 +822,7 @@ impl AddDevice {
             "rooms" | "room_key" | "room_key_done" => self.room_op(&op, &person, &device, &p).await,
             // The device a join is still awaited for is the person's node
             // too: its word that its rooms changed is taken the same way.
-            "rooms_changed" => self.on_own_node(&op, &device, &p, &req.sender_key_id).await,
+            "rooms_changed" | "address_contact" => self.on_own_node(&op, &device, &p, &req.sender_key_id).await,
             // 0.6 rev 20: the owner binding of the new device's node.
             "owner_binding" => match owner_binding {
                 Ok(st) => (
@@ -885,6 +901,83 @@ impl AddDevice {
         Some((person, nodes))
     }
 
+    /// The home's seed directory, once the routes are built.
+    pub fn set_seed_dir(&self, dir: std::path::PathBuf) {
+        let _ = self.seed_dir.set(dir);
+    }
+
+    /// Another node of the person, which holds no key of the person (a
+    /// device joined by the code), added a contact: address the person's
+    /// rows to that contact HERE, with the person's own pen (field 12-11:
+    /// rows a joined device signs with its device key are refused, CC 6.1.9,
+    /// so the contact's node fetched no device of the person and its
+    /// invitation answered 409 membership.invitee_has_no_binding_key).
+    async fn address_for_own_node(&self, person: &str, p: &Value) -> (Status, Vec<u8>) {
+        let Some(contact) = text_of(p, "contact") else {
+            return said("add_device.malformed_body", String::from("address_contact lacks contact"));
+        };
+        let code = text_of(p, "code");
+        let Some(seed_dir) = self.seed_dir.get().cloned() else {
+            return said("add_device.owner_binding_unavailable", String::from("this node's seed directory is not set"));
+        };
+        let capsule = match crate::owner_signer_capsule::for_owned_node_in(&self.rooms.engine, self.mesh.key_id(), seed_dir).await {
+            Ok(c) => c,
+            Err(e) => return said("add_device.owner_binding_unavailable", format!("the person's pen is not open here: {e}")),
+        };
+        let pen = match crate::rooms::Writer::of(capsule.local_signer_arc()).await {
+            Ok(w) if w.iss() == person => w,
+            Ok(w) => return said("add_device.owner_binding_unavailable", format!("the pen here speaks for {}, not {person}", w.iss())),
+            Err(e) => return said("add_device.owner_binding_unavailable", e.to_string()),
+        };
+        match self.rooms.address_to_contact(&pen, &contact, code.as_deref()).await {
+            Ok(fresh) => {
+                tracing::info!(person = %person, contact = %contact, fresh,
+                    "add-device: the person's rows are addressed to a contact another node of theirs added");
+                (Status::Ok, cde::encode(&crate::rooms::map(vec![("addressed", Value::Bool(true))])))
+            }
+            Err(r) => said(seat_reason(r.reason), r.detail),
+        }
+    }
+
+    /// This node holds no key of its person (it joined by the code): ask
+    /// the person's other nodes to address the person's rows to `contact`.
+    /// `Ok(())` once one did.
+    ///
+    /// # Errors
+    /// What each node answered, joined.
+    pub async fn address_via_own_node(&self, contact: &str, code: Option<&str>) -> Result<(), String> {
+        let Some((person, nodes)) = self.own_other_nodes().await else {
+            return Err(String::from("this node has no person, or no other node of theirs"));
+        };
+        let device = match self.rooms.own_device_key(&person).await {
+            Ok(Some(d)) => d,
+            _ => person.clone(),
+        };
+        let mut fields = vec![("op", s("address_contact")), ("device", s(&device)), ("contact", s(contact))];
+        if let Some(c) = code {
+            fields.push(("code", s(c)));
+        }
+        let body = cde::encode(&crate::rooms::map(fields));
+        let mut said_: Vec<String> = Vec::new();
+        for node in nodes {
+            let Some(kid) = ciris_verify_core::edition2::identity_ref_thumbprint(&node) else { continue };
+            let Some(destination) = self.rooms.route_to(&node).await else {
+                said_.push(format!("{node}: no route"));
+                continue;
+            };
+            let g = self.mesh.handle().await;
+            let Some(h) = g.as_ref() else { return Err(String::from("the mesh stopped")) };
+            let answer = h.request(destination, &kid, SEAT_KIND, body.clone(), SEAT_TIMEOUT).await;
+            drop(g);
+            match answer {
+                Ok((Status::Ok, _)) => return Ok(()),
+                Ok((st, b)) => said_.push(format!("{node}: {st:?} {}", String::from_utf8_lossy(&b).chars().take(200).collect::<String>())),
+                Err(e) => said_.push(format!("{node}: {e:?}")),
+            }
+        }
+        Err(if said_.is_empty() { String::from("no other node of the person") } else { said_.join("; ") })
+    }
+
     /// A seat request from outside a join (CIRISServer#976). It is answered
     /// only for a node this node's own person owns (the person's signed
     /// owner binding of the sender, as this node's store reads it): the
@@ -892,7 +985,7 @@ impl AddDevice {
     /// word that the sender's rooms changed. Anything else is refused as a
     /// request no join waits for.
     async fn on_own_node(&self, op: &str, device: &str, p: &Value, sender: &str) -> (Status, Vec<u8>) {
-        if !matches!(op, "rooms" | "room_key" | "room_key_done" | "rooms_changed") {
+        if !matches!(op, "rooms" | "room_key" | "room_key_done" | "rooms_changed" | "address_contact") {
             return said("add_device.not_awaiting", device);
         }
         let Some((person, nodes)) = self.own_other_nodes().await else {
@@ -904,6 +997,9 @@ impl AddDevice {
         if op == "rooms_changed" {
             self.follow.notify_one();
             return (Status::Ok, cde::encode(&crate::rooms::map(vec![])));
+        }
+        if op == "address_contact" {
+            return self.address_for_own_node(&person, p).await;
         }
         self.room_op(op, &person, device, p).await
     }
@@ -1864,6 +1960,9 @@ async fn cancel(State(st): State<AddDeviceRoutes>) -> Response {
 /// The routes. The new device's are loopback-only (first run, no session);
 /// the owner's are owner-session gated.
 pub fn router(engine: Arc<Engine>, user_seed_dir: std::path::PathBuf, rooms: RoomsHost, add: Option<Arc<AddDevice>>) -> Router {
+    if let Some(a) = &add {
+        a.set_seed_dir(user_seed_dir.clone());
+    }
     let state = AddDeviceRoutes {
         chat: crate::contacts_chat::ChatState {
             engine,
