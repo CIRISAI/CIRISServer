@@ -1,5 +1,6 @@
 {
   "harness": 2,
+  "$comment": "CIRISServer's manifest for CIRISHarness (requirements \u00a72.7). `build.server` is how a pull request tests its own build (`server: build`); .github/actions/harness-build-setup is copied from CIRISHarness examples/server/harness-build-setup/action.yml. Card-plan and CSD/4 catalog entries come with the branches that carry those files.",
   "host": "CIRISServer",
   "runs": "harness/runs",
   "topologies": "harness/native/topology.py",
