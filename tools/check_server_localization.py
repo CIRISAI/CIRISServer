@@ -879,6 +879,9 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # ALL FIFTEEN PAID AT CLIENT 0.5.230 (2026-10-22, for 0.5.233): the bundle
     # v4 plan, the amend, the transit row, the held approval and the self
     # roster's refusals; the floor in pyproject.toml is 0.5.230.
+    # 0.6.9 (CIRISServer#985): the person's node is asked for another
+    # device's addressed occurrence and that device is not live there.
+    "rooms.device_not_live",
     # HELD SIGN-IN (CIRISServer#980, 0.6.8): the three refusals of a hold value
     # at Apply, and a `/login` link that asks for what the node does not
     # offer. Queued for the client bundle with their English; they leave at
