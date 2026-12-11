@@ -1532,19 +1532,11 @@ pub async fn promote_owner_binding_to_federation(
             )
         })?;
 
-    // …and the key doing the promoting MUST be that owner's: the signer's own
-    // identity reference (0.6: the thumbprint of its composite key, never the
-    // signer's label), or another key of the same person's roster.
-    let (signer_ref, _) = person_key_of(owner_signer).await?;
-    if !crate::auth::verify::signer_is_owner(engine, &signer_ref, &owner).await {
-        return Err(OwnershipError::Validation(format!(
-            "promote refused: this node is owner-bound to {owner}, but the promotion would be \
-             signed by {signer_ref}, which is not a key of that person. Widening the audience \
-             of an ownership claim is the owner's act"
-        )));
-    }
-
-    // Idempotent: already federation-scoped ⇒ nothing to widen.
+    // Already federation-scoped ⇒ nothing to widen, and no signer is used.
+    // Checked BEFORE the signer: a device that joined a person by the
+    // add-device code is announced by the person's other device, and the
+    // signer this home resolves may be a key it held before the join, which
+    // is not the person's. Refusing there turned a no-op into a 409.
     if owner_binding_is_announced(engine, node_key_id, &owner).await? {
         tracing::info!(
             responsible_user = %owner,
@@ -1555,6 +1547,18 @@ pub async fn promote_owner_binding_to_federation(
             responsible_user_key_id: owner,
             attestation_id: None,
         });
+    }
+
+    // …and the key doing the promoting MUST be that owner's: the signer's own
+    // identity reference (0.6: the thumbprint of its composite key, never the
+    // signer's label), or another key of the same person's roster.
+    let (signer_ref, _) = person_key_of(owner_signer).await?;
+    if !crate::auth::verify::signer_is_owner(engine, &signer_ref, &owner).await {
+        return Err(OwnershipError::Validation(format!(
+            "promote refused: this node is owner-bound to {owner}, but the promotion would be \
+             signed by {signer_ref}, which is not a key of that person. Widening the audience \
+             of an ownership claim is the owner's act"
+        )));
     }
 
     // A NEW binding, freshly signed by the owner at `federation` (persist 62

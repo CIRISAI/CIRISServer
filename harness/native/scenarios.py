@@ -1920,11 +1920,14 @@ def stage_add_device(ctx: Ctx) -> None:
     others = [p for p in ctx.mesh.people if p.token and p is not owner and p is not new]
     if room and others and token:
         peer = others[0]
-        # `second_away` stops the contact's node: its messages' keys are
-        # granted only by it (CC 4.4.3.22, the minter's work list), so while
-        # it is away the new device reads the owner's messages, not its.
+        # `second_away` stops the contact's node. Its messages' keys reach
+        # the new device anyway: the owner's first device holds them and
+        # forwards them to the person's own new key (0.6.9). Before, only
+        # the contact granted them (CC 4.4.3.22, the minter's work list), so
+        # a device added while the contact was away read only the owner's
+        # messages until the contact came back.
         peer_up = getattr(peer, "proc", None) is not None
-        want_readable = 2 if peer_up else 1
+        want_readable = 2
 
         last: Dict[str, Any] = {}
 

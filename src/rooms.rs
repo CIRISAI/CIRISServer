@@ -2904,31 +2904,46 @@ impl RoomsHost {
     ) -> Result<Vec<String>, Refusal> {
         let dir = self.engine.federation_directory();
         let own = identity_ref(&w.pen.kid);
+        // A mint of THIS voice goes to every key it has not reached. A mint
+        // of another voice that this node holds goes only to the keys of
+        // this node's own voice: the person's own later devices. The minter
+        // reaches them too when it is online; until then the person's
+        // device that holds the key forwards it to their new one, so a
+        // device added while the other member is away still reads the room.
+        let own_voice_only = name.minter != w.iss();
         let to: Vec<seats::WrapTo> =
             ciris_persist::ask::key_grants::unreached(dir.as_ref(), &room.group, &name.minter, name.epoch)
                 .await
                 .map_err(|e| said(503, "community.undecided", "The room has no member list yet.", format!("persist key_grants::unreached({}): {e}", room.group)))?
                 .into_iter()
                 .filter(|t| t.key != own)
+                .filter(|t| !own_voice_only || t.voice == w.iss())
                 .collect();
         if to.is_empty() {
             return Ok(Vec::new());
         }
-        tracing::info!(room = %room.group, epoch = name.epoch, keys = to.len(), "rooms: granting a mint to keys it has not reached");
+        tracing::info!(room = %room.group, epoch = name.epoch, minter = %name.minter, keys = to.len(),
+            forwarded = own_voice_only, "rooms: granting a mint to keys it has not reached");
         self.grant(room, w, voice, name, handle, &to).await
     }
 
-    /// Every mint of this voice in the room, each to the keys it has not
+    /// Every mint this node holds in the room, each to the keys it has not
     /// reached: the sweep that seats a later device's key in the room's
     /// earlier epochs and reaches a member whose seat concluded after the
-    /// mint (CIRISServer#949).
+    /// mint (CIRISServer#949). A mint of another voice is forwarded only to
+    /// this voice's own later keys, so a person's new device reads what the
+    /// other members wrote before it joined without waiting for them to be
+    /// online.
     async fn reach_room(&self, room: &RoomView, v: &Voice) -> Result<(), Refusal> {
         let w = v.writer().await.map_err(store)?;
         let rid = RoomId(room.group.clone());
         let mine: Vec<(KeyName, ciris_edge::rooms::keys::KeyHandle)> = {
             let g = self.keys().await?;
             g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
-            g.k().keys_of(&rid).into_iter().filter(|(n, _)| n.minter == w.iss()).collect()
+            // Every key this node holds in the room: its own mints, and the
+            // mints of other voices, which `reach_mint` forwards only to this
+            // voice's own later keys.
+            g.k().keys_of(&rid).into_iter().collect()
         };
         for (name, handle) in mine {
             if let Err(e) = self.reach_mint(room, &w, v, &name, handle).await {
