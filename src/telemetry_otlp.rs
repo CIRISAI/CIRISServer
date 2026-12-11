@@ -214,7 +214,7 @@ pub fn persist_ask_counters() -> [(&'static str, u64); 16] {
 /// `row_cache_evicted` is a count and rides here so the cache reads in one
 /// place.
 #[must_use]
-pub fn persist_kept_state() -> [(&'static str, u64); 5] {
+pub fn persist_kept_state() -> [(&'static str, u64); 9] {
     let c = ciris_persist::ask::counters();
     [
         ("scan_rows", c.scan_rows),
@@ -222,6 +222,10 @@ pub fn persist_kept_state() -> [(&'static str, u64); 5] {
         ("row_cache_bytes", c.row_cache_bytes),
         ("row_cache_rows", c.row_cache_rows),
         ("row_cache_evicted", c.row_cache_evicted),
+        ("head_cache_bytes", c.head_cache_bytes),
+        ("head_cache_rows", c.head_cache_rows),
+        ("head_cache_evicted", c.head_cache_evicted),
+        ("key_lane_unsettled", c.key_lane_unsettled),
     ]
 }
 

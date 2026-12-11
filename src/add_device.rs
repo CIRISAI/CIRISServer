@@ -94,6 +94,17 @@ const ANSWER_BUDGET: usize = 7_600;
 /// telling that was missed (a node that was away).
 pub const FOLLOW_FIRST: Duration = Duration::from_secs(20);
 pub const FOLLOW_EVERY: Duration = Duration::from_secs(300);
+/// The first catch-up pass after start (persist `owed_by`, CIRISServer#985).
+pub const OWED_FIRST: Duration = Duration::from_secs(15);
+/// Catch-up passes after that: what a person owes is read from the rows and
+/// the duties this node can sign or seal are done.
+pub const OWED_EVERY: Duration = Duration::from_secs(20);
+/// Bytes of a held invitation's text carried in one seat answer (edge
+/// refuses an answer over its opaque payload bound).
+const INVITE_PART: usize = 6_000;
+/// The largest invitation text a device takes from another (edge's sealed
+/// envelope bound is 48 KiB).
+const INVITE_MAX: usize = 64 * 1024;
 /// How long the telling waits for each of the person's other nodes.
 pub const TELL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Device classes a person's device may state (persist refuses `agent`).
@@ -394,6 +405,7 @@ impl AddDevice {
         }
         tokio::spawn(Arc::clone(&me).pump(events));
         let follow = tokio::spawn(Arc::clone(&me).follow_loop()).abort_handle();
+        tokio::spawn(Arc::clone(&me).owed_loop());
         *me.follow_task.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(follow);
         Some(me)
     }
@@ -822,7 +834,7 @@ impl AddDevice {
             "rooms" | "room_key" | "room_key_done" => self.room_op(&op, &person, &device, &p).await,
             // The device a join is still awaited for is the person's node
             // too: its word that its rooms changed is taken the same way.
-            "rooms_changed" | "address_contact" => self.on_own_node(&op, &device, &p, &req.sender_key_id).await,
+            "rooms_changed" | "address_contact" | "occurrence_for" | "binding_for" | "invites" | "invite_part" | "invite_claim" => self.on_own_node(&op, &device, &p, &req.sender_key_id).await,
             // 0.6 rev 20: the owner binding of the new device's node.
             "owner_binding" => match owner_binding {
                 Ok(st) => (
@@ -944,9 +956,257 @@ impl AddDevice {
                     "add-device: the asking device's occurrence was not addressed to the contact"),
             }
         }
+
         tracing::info!(person = %person, contact = %contact,
             "add-device: the person's rows are addressed to a contact another node of theirs added");
         (Status::Ok, cde::encode(&crate::rooms::map(answer)))
+    }
+
+    /// The person's own pen on this node, when it opens here (never a
+    /// device key: a joined device answers `None`).
+    async fn person_pen_here(&self, person: &str) -> Option<crate::rooms::Writer> {
+        let seed_dir = self.seed_dir.get().cloned()?;
+        let capsule = crate::owner_signer_capsule::for_owned_node_in(&self.rooms.engine, self.mesh.key_id(), seed_dir)
+            .await
+            .ok()?;
+        let w = crate::rooms::Writer::of(capsule.local_signer_arc()).await.ok()?;
+        (w.iss() == person).then_some(w)
+    }
+
+    /// Another node of the person (a device joined by the code) owes its
+    /// occurrence to a contact the person added before it joined: sign the
+    /// person's voice over it here; that node adds its own (CC 3.3.6).
+    async fn occurrence_for_own_node(&self, person: &str, p: &Value) -> (Status, Vec<u8>) {
+        let (Some(device), Some(contact)) = (text_of(p, "device"), text_of(p, "contact")) else {
+            return said("add_device.malformed_body", String::from("occurrence_for lacks device or contact"));
+        };
+        let Some(pen) = self.person_pen_here(person).await else {
+            return said("add_device.owner_binding_unavailable", String::from("the person's pen is not open here"));
+        };
+        match self.rooms.addressed_occurrence_for(&pen, &device, &contact).await {
+            Ok(st) => (Status::Ok, cde::encode(&crate::rooms::map(vec![("occurrence", b(&st))]))),
+            Err(r) => said(seat_reason(r.reason), r.detail),
+        }
+    }
+
+    /// The asking NODE's owner binding, addressed to the contact, the
+    /// person's voice signed here: the contact's node serves the person's
+    /// rows only to nodes it reads as theirs (client dial 12-11, the joined
+    /// device's own invitation). Its own op: one answer carries one signed
+    /// statement (edge refuses a larger one, `answer_too_large`).
+    async fn binding_for_own_node(&self, person: &str, p: &Value) -> (Status, Vec<u8>) {
+        let (Some(node), Some(contact)) = (text_of(p, "node"), text_of(p, "contact")) else {
+            return said("add_device.malformed_body", String::from("binding_for lacks node or contact"));
+        };
+        let code = text_of(p, "code");
+        let Some(pen) = self.person_pen_here(person).await else {
+            return said("add_device.owner_binding_unavailable", String::from("the person's pen is not open here"));
+        };
+        match self.rooms.addressed_binding_for(&pen, &node, &contact, code.as_deref()).await {
+            Ok(st) => (Status::Ok, cde::encode(&crate::rooms::map(vec![("binding", b(&st))]))),
+            Err(r) => said(seat_reason(r.reason), r.detail),
+        }
+    }
+
+    /// **One catch-up pass** (persist `owed_by`, CIRISServer#985; Eric
+    /// 12-11: "what is needed to get a node caught up is a function of the
+    /// current rows"). What the person owes is read from the rows; this node
+    /// does the duties it can sign or seal: its own device's occurrence for
+    /// a contact (both voices here when it holds the person's pen, else the
+    /// person's voice asked of their other node), and an invitation its
+    /// voices sent, sealed again to an invitee's device that came later.
+    /// Answers (done, owed, waiting).
+    pub async fn owed_pass(&self) -> (usize, usize, usize) {
+        let Some((_, person)) = self.own_person().await else { return (0, 0, 0) };
+        let my_device = self.rooms.own_device_key(&person).await.ok().flatten();
+        let voices = self.rooms.own_voice_keys().await.unwrap_or_default();
+        let dir = self.rooms.engine.federation_directory();
+        let reading = match ciris_persist::ask::owed::owed_by(dir.as_ref(), &person, &voices).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!(error = %e, "catch-up: owed_by unread");
+                return (0, 0, 0);
+            }
+        };
+        let (owed, waiting) = (reading.owed.len(), reading.waiting.len());
+        let mut done = 0;
+        let mut pen: Option<Option<crate::rooms::Writer>> = None;
+        for o in reading.owed {
+            match &o.act {
+                ciris_persist::ask::owed::OwedAct::AddressedOccurrence { device, contact, .. } => {
+                    if my_device.as_deref() != Some(device.as_str()) {
+                        continue; // that device's own node does it
+                    }
+                    if pen.is_none() {
+                        pen = Some(self.person_pen_here(&person).await);
+                    }
+                    let r = match pen.as_ref().and_then(Option::as_ref) {
+                        Some(w) => self.rooms.address_own_occurrence(w, contact).await.map_err(|e| e.to_string()),
+                        None => self.occurrence_via_own_node(&person, device, contact).await,
+                    };
+                    match r {
+                        Ok(()) => done += 1,
+                        Err(e) => tracing::info!(contact = %contact, error = %e, "catch-up: this device's occurrence for a contact waits"),
+                    }
+                }
+                ciris_persist::ask::owed::OwedAct::InvitationSeal { proposal, invitee, device } => {
+                    if !voices.contains(&o.signer) && o.signer != person {
+                        continue;
+                    }
+                    match self.rooms.reseal_invitation(proposal, invitee, device).await {
+                        Ok(true) => done += 1,
+                        Ok(false) => {}
+                        Err(r) => tracing::info!(invitee = %invitee, refusal = %r, "catch-up: an invitation for a later device waits"),
+                    }
+                }
+                _ => {}
+            }
+        }
+        done += self.take_held_invitations(&person).await;
+        if done > 0 {
+            tracing::info!(person = %person, done, owed, waiting, "catch-up: owed duties done");
+        }
+        (done, owed, waiting)
+    }
+
+    /// **One device of a person answers an invitation** (CC 3.1.3.1: two
+    /// opposite replies by one invitee are contested and neither counts;
+    /// formal/held_invitation `nogate`). Before this device answers, the
+    /// person's other nodes are asked to yield; one that is answering the
+    /// same invitation refuses, and this device then does not answer. A
+    /// node that cannot be reached is not waited for: the claim is a guard
+    /// between the person's own honest devices, never proof.
+    ///
+    /// # Errors
+    /// The node that is answering it.
+    pub async fn claim_invitation_answer(&self, room: &str) -> Result<(), String> {
+        let Some((person, nodes)) = self.own_other_nodes().await else { return Ok(()) };
+        let device = match self.rooms.own_device_key(&person).await {
+            Ok(Some(d)) => d,
+            _ => person.clone(),
+        };
+        let _ = self.rooms.claim_invitation_answer(room, true).await;
+        let body = cde::encode(&crate::rooms::map(vec![("op", s("invite_claim")), ("device", s(&device)), ("room", s(room))]));
+        for node in nodes {
+            let Some(kid) = ciris_verify_core::edition2::identity_ref_thumbprint(&node) else { continue };
+            let Some(destination) = self.rooms.route_to(&node).await else { continue };
+            let g = self.mesh.handle().await;
+            let Some(h) = g.as_ref() else { break };
+            let answer = h.request(destination, &kid, SEAT_KIND, body.clone(), TELL_TIMEOUT).await;
+            drop(g);
+            // Only that answer stops this device: a node on an earlier
+            // release refuses the op itself, and is not waited for.
+            if matches!(&answer, Ok((Status::Refused(t), _)) if t == "add_device.invite_being_answered") {
+                let _ = self.rooms.claim_invitation_answer(room, false).await;
+                return Err(node);
+            }
+        }
+        Ok(())
+    }
+
+    /// **A held invitation reaches every device of its person**
+    /// (CIRISServer#982, formal/held_invitation). An invitation is sealed to
+    /// the devices the invitee had when it was sent, and the mailbox hands a
+    /// person's envelope to one node. So each node asks the person's other
+    /// nodes for the unanswered invitations they hold and takes the ones it
+    /// lacks, over the seat channel, in parts. The text is checked here as
+    /// mail is: its proposal must name this person. Answers how many were
+    /// taken.
+    async fn take_held_invitations(&self, person: &str) -> usize {
+        let Some((_, nodes)) = self.own_other_nodes().await else { return 0 };
+        let device = match self.rooms.own_device_key(person).await {
+            Ok(Some(d)) => d,
+            _ => person.to_owned(),
+        };
+        let mut taken = 0;
+        for node in nodes {
+            let Some(kid) = ciris_verify_core::edition2::identity_ref_thumbprint(&node) else { continue };
+            let Some(destination) = self.rooms.route_to(&node).await else { continue };
+            let ask = |fields: Vec<(&'static str, Value)>| {
+                let body = cde::encode(&crate::rooms::map(fields));
+                async move {
+                    let g = self.mesh.handle().await;
+                    let h = g.as_ref()?;
+                    match h.request(destination, &kid, SEAT_KIND, body, SEAT_TIMEOUT).await {
+                        Ok((Status::Ok, b)) => cde::decode(&b).ok(),
+                        _ => None,
+                    }
+                }
+            };
+            let Some(list) = ask(vec![("op", s("invites")), ("device", s(&device))]).await else { continue };
+            let Some(Value::Array(items)) = list.get_text("invites") else { continue };
+            for it in items {
+                let (Some(room), Some(len)) = (text_of(it, "room"), it.get_text("len").and_then(Value::as_u64)) else { continue };
+                let len = len as usize;
+                if len == 0 || len > INVITE_MAX || self.rooms.invitation_settled(&room).await.unwrap_or(true) {
+                    continue;
+                }
+                let mut pt: Vec<u8> = Vec::with_capacity(len);
+                while pt.len() < len {
+                    let Some(ans) = ask(vec![
+                        ("op", s("invite_part")),
+                        ("device", s(&device)),
+                        ("room", s(&room)),
+                        ("offset", Value::Uint(pt.len() as u64)),
+                    ])
+                    .await
+                    else {
+                        break;
+                    };
+                    match bytes_of(&ans, "part") {
+                        Some(part) if !part.is_empty() => pt.extend_from_slice(&part),
+                        _ => break,
+                    }
+                }
+                if pt.len() != len {
+                    tracing::debug!(room = %room, got = pt.len(), len, "catch-up: a held invitation was not read whole");
+                    continue;
+                }
+                match self.rooms.take_passed_invitation(person, &pt).await {
+                    Ok(true) => {
+                        taken += 1;
+                        tracing::info!(room = %room, from = %node, "catch-up: an invitation held by another device of the person is held here now");
+                    }
+                    Ok(false) => {}
+                    Err(r) => tracing::info!(room = %room, refusal = %r, "catch-up: a passed invitation was not held"),
+                }
+            }
+        }
+        taken
+    }
+
+    /// Ask the person's other node for the person's voice over this device's
+    /// occurrence addressed to `contact`, and add this device's voice.
+    async fn occurrence_via_own_node(&self, person: &str, device: &str, contact: &str) -> Result<(), String> {
+        let Some((_, nodes)) = self.own_other_nodes().await else {
+            return Err(String::from("no other node of the person"));
+        };
+        let body = cde::encode(&crate::rooms::map(vec![
+            ("op", s("occurrence_for")),
+            ("device", s(device)),
+            ("contact", s(contact)),
+        ]));
+        let mut said_: Vec<String> = Vec::new();
+        for node in nodes {
+            let Some(kid) = ciris_verify_core::edition2::identity_ref_thumbprint(&node) else { continue };
+            let Some(destination) = self.rooms.route_to(&node).await else { continue };
+            let g = self.mesh.handle().await;
+            let Some(h) = g.as_ref() else { return Err(String::from("the mesh stopped")) };
+            let answer = h.request(destination, &kid, SEAT_KIND, body.clone(), SEAT_TIMEOUT).await;
+            drop(g);
+            match answer {
+                Ok((Status::Ok, b)) => {
+                    let Some(st) = cde::decode(&b).ok().as_ref().and_then(|v| bytes_of(v, "occurrence")) else {
+                        said_.push(format!("{node}: no occurrence in the answer"));
+                        continue;
+                    };
+                    return self.rooms.add_own_occurrence_voice(person, &st).await.map_err(|r| r.to_string());
+                }
+                Ok((st, b)) => said_.push(format!("{node}: {st:?} {}", String::from_utf8_lossy(&b).chars().take(160).collect::<String>())),
+                Err(e) => said_.push(format!("{node}: {e:?}")),
+            }
+        }
+        Err(if said_.is_empty() { String::from("no route to another node of the person") } else { said_.join("; ") })
     }
 
     /// This node holds no key of its person (it joined by the code): ask
@@ -963,7 +1223,12 @@ impl AddDevice {
             Ok(Some(d)) => d,
             _ => person.clone(),
         };
-        let mut fields = vec![("op", s("address_contact")), ("device", s(&device)), ("contact", s(contact))];
+        let mut fields = vec![
+            ("op", s("address_contact")),
+            ("device", s(&device)),
+            ("contact", s(contact)),
+            ("node", s(self.mesh.key_id())),
+        ];
         if let Some(c) = code {
             fields.push(("code", s(c)));
         }
@@ -983,7 +1248,27 @@ impl AddDevice {
                 Ok((Status::Ok, body)) => {
                     // The person's voice over this device's occurrence,
                     // addressed to the contact: add this device's voice.
-                    if let Some(st) = cde::decode(&body).ok().as_ref().and_then(|v| bytes_of(v, "occurrence")) {
+                    let decoded = cde::decode(&body).ok();
+                    let mut bf = vec![("op", s("binding_for")), ("device", s(&device)), ("contact", s(contact)), ("node", s(self.mesh.key_id()))];
+                    if let Some(c) = code {
+                        bf.push(("code", s(c)));
+                    }
+                    let g = self.mesh.handle().await;
+                    let Some(h) = g.as_ref() else { return Err(String::from("the mesh stopped")) };
+                    let bans = h.request(destination, &kid, SEAT_KIND, cde::encode(&crate::rooms::map(bf)), SEAT_TIMEOUT).await;
+                    drop(g);
+                    match bans {
+                        Ok((Status::Ok, bb)) => {
+                            if let Some(st) = cde::decode(&bb).ok().as_ref().and_then(|v| bytes_of(v, "binding")) {
+                                if let Err(r) = self.rooms.add_own_binding_voice(&st).await {
+                                    return Err(format!("{node}: this node's binding for the contact: {r}"));
+                                }
+                            }
+                        }
+                        other => tracing::warn!(node = %node, answer = ?other.map(|(st, _)| st),
+                            "add-device: the person's node did not sign this node's binding for the contact"),
+                    }
+                    if let Some(st) = decoded.as_ref().and_then(|v| bytes_of(v, "occurrence")) {
                         if let Err(r) = self.rooms.add_own_occurrence_voice(&person, &st).await {
                             return Err(format!("{node}: this device's occurrence for the contact: {r}"));
                         }
@@ -1004,7 +1289,7 @@ impl AddDevice {
     /// word that the sender's rooms changed. Anything else is refused as a
     /// request no join waits for.
     async fn on_own_node(&self, op: &str, device: &str, p: &Value, sender: &str) -> (Status, Vec<u8>) {
-        if !matches!(op, "rooms" | "room_key" | "room_key_done" | "rooms_changed" | "address_contact") {
+        if !matches!(op, "rooms" | "room_key" | "room_key_done" | "rooms_changed" | "address_contact" | "occurrence_for" | "binding_for" | "invites" | "invite_part" | "invite_claim") {
             return said("add_device.not_awaiting", device);
         }
         let Some((person, nodes)) = self.own_other_nodes().await else {
@@ -1019,6 +1304,53 @@ impl AddDevice {
         }
         if op == "address_contact" {
             return self.address_for_own_node(&person, p).await;
+        }
+        if op == "occurrence_for" {
+            return self.occurrence_for_own_node(&person, p).await;
+        }
+        if op == "binding_for" {
+            return self.binding_for_own_node(&person, p).await;
+        }
+        // A held invitation, passed to another device of the person
+        // (formal/held_invitation: this door answers only for a node the
+        // person owns; only unanswered invitations are listed).
+        if op == "invites" {
+            return match self.rooms.passable_invitations().await {
+                Ok(list) => (
+                    Status::Ok,
+                    cde::encode(&crate::rooms::map(vec![(
+                        "invites",
+                        Value::Array(
+                            list.iter()
+                                .map(|(room, len)| crate::rooms::map(vec![("room", s(room)), ("len", Value::Uint(*len as u64))]))
+                                .collect(),
+                        ),
+                    )])),
+                ),
+                Err(r) => said(seat_reason(r.reason), r.detail),
+            };
+        }
+        // One device of the person answers an invitation: the asking
+        // device is about to; this one yields unless it is answering too.
+        if op == "invite_claim" {
+            let Some(room) = text_of(p, "room") else {
+                return said("add_device.malformed_body", String::from("invite_claim lacks room"));
+            };
+            return match self.rooms.yield_invitation_answer(&room).await {
+                Ok(true) => (Status::Ok, cde::encode(&crate::rooms::map(vec![("yielded", Value::Bool(true))]))),
+                Ok(false) => said("add_device.invite_being_answered", String::from("this device is answering that invitation")),
+                Err(r) => said(seat_reason(r.reason), r.detail),
+            };
+        }
+        if op == "invite_part" {
+            let (Some(room), Some(offset)) = (text_of(p, "room"), p.get_text("offset").and_then(Value::as_u64)) else {
+                return said("add_device.malformed_body", String::from("invite_part lacks room or offset"));
+            };
+            return match self.rooms.invitation_part(&room, offset as usize, INVITE_PART).await {
+                Ok(Some(bytes)) => (Status::Ok, cde::encode(&crate::rooms::map(vec![("part", b(&bytes))]))),
+                Ok(None) => said("add_device.not_awaiting", String::from("no such held invitation")),
+                Err(r) => said(seat_reason(r.reason), r.detail),
+            };
         }
         self.room_op(op, &person, device, p).await
     }
@@ -1516,6 +1848,17 @@ impl AddDevice {
     /// The task behind [`Self::follow_person_rooms`]: on a timer, when
     /// another node of the person says its rooms changed, and (the other
     /// way) telling them when this node's did.
+    /// The catch-up passes, in their own task: a pass waits on mesh
+    /// requests, and inside the follow loop it held up the word that the
+    /// person's rooms changed (a notification not waited on is lost).
+    async fn owed_loop(self: Arc<Self>) {
+        tokio::time::sleep(OWED_FIRST).await;
+        loop {
+            let _ = self.owed_pass().await;
+            tokio::time::sleep(OWED_EVERY).await;
+        }
+    }
+
     async fn follow_loop(self: Arc<Self>) {
         let mut next = tokio::time::Instant::now() + FOLLOW_FIRST;
         loop {

@@ -806,6 +806,13 @@ async fn list_contacts(State(st): State<ChatState>, headers: HeaderMap) -> Respo
         Ok(rows) => {
             let mut contacts: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
             for h in &rows {
+                // The person themselves is never their own contact: a device
+                // joined by the add-device code records the dial hint of the
+                // person's first node under the person's identity (client
+                // dial 12-11: the joined device listed its own person).
+                if h.identity.as_deref() == Some(owner.key_id.as_str()) {
+                    continue;
+                }
                 let mutual = match (&added_me, h.identity.as_ref()) {
                     (Some(set), Some(person)) => serde_json::json!(set.contains(person)),
                     _ => serde_json::Value::Null,
@@ -1047,6 +1054,16 @@ async fn add_contact_for_owner(
     // an owner binding to this owner, so their node is known from that row and
     // its route from the rows it carried or the canonical serves. The record
     // names no transport identity (edge then dials the route the store holds).
+    // A `user` code that names no node is the person's short code: it
+    // resolves through the federation directory like their bare ID (CC 2.6.8:
+    // "A code that carries none resolves through the federation directory").
+    // 0.6.9 refused it ("the code names no node").
+    let key_id = match ciris_verify_core::edition2::fedcode::FedCodeE2::decode(key_id.trim()) {
+        Ok(c) if c.kind == ciris_verify_core::edition2::fedcode::Kind::User && c.nodes.is_empty() => {
+            ciris_verify_core::edition2::identity_ref(&c.kid)
+        }
+        _ => key_id,
+    };
     let by_fed_id = key_id.starts_with("urn:ietf:params:oauth:ckt:sha-256:");
     let records = if by_fed_id {
         let nodes: Vec<String> = match st.rooms.inbound_contact_bindings(&owner.key_id).await {

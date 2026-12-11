@@ -223,6 +223,12 @@ fn bytes_of(v: &Value, k: &str) -> Option<Vec<u8>> {
     v.get_text(k).and_then(Value::as_bytes).map(<[u8]>::to_vec)
 }
 
+/// A short mark of a binding key, for "already sealed to it".
+fn kem_mark(kem: &[u8]) -> String {
+    use sha2::Digest as _;
+    hex::encode(&sha2::Sha256::digest(kem)[..12])
+}
+
 fn row_hex(r: &RowId) -> String {
     hex::encode(r.0)
 }
@@ -583,6 +589,27 @@ impl Voices {
             .await
             .map_err(|e| anyhow!("{e}"))?
             .map(|v| String::from_utf8_lossy(&v).into_owned()))
+    }
+
+    /// The invitation sent for proposal `row`: its recipient and plaintext,
+    /// so it can be sealed again to a device of the invitee that went live
+    /// after it left (CIRISServer#982, persist `owed_by` InvitationSeal).
+    async fn put_invitation(&self, row: &str, rcpt: &[u8; 32], pt: &[u8]) -> Result<()> {
+        let mut v = rcpt.to_vec();
+        v.extend_from_slice(pt);
+        self.kv.put(format!("invitation/{row}").as_bytes(), &v).await.map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn invitation(&self, row: &str) -> Result<Option<([u8; 32], Vec<u8>)>> {
+        let Some(v) = self.kv.get(format!("invitation/{row}").as_bytes()).await.map_err(|e| anyhow!("{e}"))? else {
+            return Ok(None);
+        };
+        if v.len() < 32 {
+            return Ok(None);
+        }
+        let mut r = [0u8; 32];
+        r.copy_from_slice(&v[..32]);
+        Ok(Some((r, v[32..].to_vec())))
     }
 
     async fn put_proposal(&self, row: &str, p: &Proposed) -> Result<()> {
@@ -1591,6 +1618,11 @@ impl RoomsHost {
         if let Some(n) = self.names().own.get(owner).cloned() {
             return (!n.is_empty()).then_some((n, "set"));
         }
+        // Set on another device of the person and published in their rooms
+        // (a device joined by the add-device code): the person set it.
+        if let Some((_, n)) = self.names().given.get(owner).cloned().filter(|(_, n)| !n.is_empty()) {
+            return Some((n, "set"));
+        }
         let label = crate::names::setup_label().and_then(|l| clean_name(&l).ok().flatten())?;
         // Adopted: it is this person's name from now on, and it is written
         // into their rooms like one they stated.
@@ -1655,7 +1687,15 @@ impl RoomsHost {
         let n = self.names();
         let alias = n.alias.get(&(owner.to_owned(), person.to_owned())).cloned();
         let given = if owner == person {
-            n.own.get(owner).cloned()
+            // A device joined by the add-device code never held the name
+            // its person set on their first device: it reads the name the
+            // person published in their rooms instead (client dial 12-11:
+            // "No name yet" on the joined device).
+            n.own
+                .get(owner)
+                .filter(|g| !g.is_empty())
+                .cloned()
+                .or_else(|| n.given.get(person).map(|(_, name)| name.clone()))
         } else {
             n.given.get(person).map(|(_, name)| name.clone())
         }
@@ -3695,6 +3735,130 @@ impl RoomsHost {
         Ok(row)
     }
 
+    /// The person's voice over the owner binding of ANOTHER node of theirs,
+    /// addressed to `contact` (CC 2.6.8, 5.4.6): asked by a device joined by
+    /// the add-device code when it adds a contact. The contact's node serves
+    /// the person's rows only to nodes it reads as the person's, and without
+    /// this binding it never read the joined node as one (field 12-11: the
+    /// joined device's invitation answered 409 invitee_has_no_binding_key,
+    /// its fetch NotReachableWithoutCode). That node adds its own voice.
+    ///
+    /// # Errors
+    /// The signing door's.
+    pub async fn addressed_binding_for(&self, person: &Writer, node: &str, contact: &str, contact_code: Option<&str>) -> Result<Vec<u8>, Refusal> {
+        let scopes: Vec<String> = crate::auth::ownership::OWNER_BINDING_INFRA_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let d = pr::owner_binding_for(
+            &person.pen,
+            node,
+            &scopes,
+            &ciris_persist::ask::produce::BindingScope::SelfScope,
+            Some(&ciris_persist::ask::produce::Addressed { contact, contact_code }),
+            now_ms(),
+        )
+        .map_err(|e| write_failed("addressed owner_binding (another node)", e))?;
+        let (_, st) = self.sign_put(person, &d, "owner_binding (another node, addressed to a contact)").await?;
+        Ok(st)
+    }
+
+    /// This node's own voice over its owner binding addressed to a contact,
+    /// which the person's other node signed ([`Self::addressed_binding_for`]).
+    ///
+    /// # Errors
+    /// The node signer; the door's.
+    pub async fn add_own_binding_voice(&self, owner_st: &[u8]) -> Result<(), Refusal> {
+        let node_engine = crate::node_key::node_engine(&self.engine)
+            .map_err(|e| write_failed("addressed owner_binding (node engine)", e))?;
+        let node = node_engine
+            .composite_signer("addressed owner binding")
+            .map_err(|e| write_failed("addressed owner_binding (node signer)", e))?;
+        let nkey = ciris_persist::federation::edition2::produce::composite_public_key(node)
+            .await
+            .map_err(|e| write_failed("addressed owner_binding (node key)", e))?;
+        let nkid = thumbprint(&nkey);
+        let node_pen = Pen { kid: nkid, iss: identity_ref(&nkid) };
+        self.put(owner_st, "owner_binding (addressed, from the person's node)").await?;
+        let nd = pr::further_voice(owner_st, &node_pen)
+            .map_err(|e| write_failed("addressed owner_binding node voice", e))?;
+        let sig = node
+            .sign_composite(&nd.sig_structure)
+            .await
+            .map_err(|e| write_failed("addressed owner_binding node voice", e))?;
+        self.put(&nd.assemble(sig), "owner_binding node voice (addressed)").await?;
+        self.wake().await;
+        Ok(())
+    }
+
+    /// Every voice key this node signs with in rooms (the `voices` persist's
+    /// `owed_by` takes: the inviting voices).
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn own_voice_keys(&self) -> Result<Vec<String>, Refusal> {
+        let mut out = Vec::new();
+        for v in self.voices().await?.all().await.map_err(store)? {
+            if let Ok(w) = v.writer().await {
+                out.push(w.iss().to_owned());
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Seal the invitation of `proposal` again, to `invitee`'s live device
+    /// `device` (persist `owed_by` InvitationSeal, CIRISServer#982): a device
+    /// that went live after the invitation left. Answers whether one was
+    /// sent now (`false`: not an invitation of this node, or already sealed
+    /// to that key).
+    ///
+    /// # Errors
+    /// The sealed store; the device read; the mail.
+    pub async fn reseal_invitation(&self, proposal: &RowId, invitee: &str, device: &str) -> Result<bool, Refusal> {
+        let voices = self.voices().await?;
+        let Some((rcpt, pt)) = voices.invitation(&row_hex(proposal)).await.map_err(store)? else {
+            return Ok(false);
+        };
+        let dir = self.engine.federation_directory();
+        let Some(kem) = seats::devices_of(dir.as_ref(), &invitee.to_owned(), false)
+            .await
+            .map_err(|e| store(format!("devices_of: {e}")))?
+            .into_iter()
+            .find(|d| d.key == device)
+            .and_then(|d| d.room_binding_xwing_pubkey)
+        else {
+            return Ok(false);
+        };
+        let mark = format!("inv_sealed/{}/{}", row_hex(proposal), kem_mark(&kem));
+        if voices.flag(&mark).await.map_err(store)? {
+            return Ok(false);
+        }
+        let id = self.send_envelope(rcpt, &kem, &pt).await?;
+        voices.set_flag(&mark).await.map_err(store)?;
+        tracing::info!(proposal = %row_hex(proposal), invitee = %invitee, device = %device, envelope = %id,
+            "rooms: an invitation was sealed again to a device of the invitee that came after it");
+        Ok(true)
+    }
+
+    /// This node's own device occurrence, addressed to `contact` with both
+    /// voices here (the person's pen and this node's device key): owed when
+    /// the contact was added before this device's occurrence existed there.
+    ///
+    /// # Errors
+    /// The sealed store; the signing door's.
+    pub async fn address_own_occurrence(&self, person: &Writer, contact: &str) -> Result<(), Refusal> {
+        let voices = self.voices().await?;
+        let dw = Writer::of(voices.device(person.iss()).await.map_err(store)?)
+            .await
+            .map_err(store)?;
+        let bpub = voices.binding(person.iss()).await.map_err(store)?.public_key().as_bytes().to_vec();
+        self.put_device_occurrence(person, &dw, &bpub, Some(contact), false).await?;
+        self.wake().await;
+        Ok(())
+    }
+
     /// The person's voice over an occurrence of ANOTHER device of theirs,
     /// addressed to `contact` (CC 6.1.9), for that device to add its own
     /// voice (CC 3.3.6: the occurrence key's statement over the same payload
@@ -4241,10 +4405,15 @@ impl RoomsHost {
             members.push(("inviter_record", Value::Bytes(rec)));
         }
         let pt = cde::encode(&map(members));
+        let voices_kv = self.voices().await?;
+        if let Err(e) = voices_kv.put_invitation(&row_hex(&prow), &rcpt, &pt).await {
+            tracing::warn!(error = %e, room = %room.group, "rooms: the invitation is not kept; a device of the invitee added later will not be sent it");
+        }
         let mut first = None;
         for kem in &kems {
             let id = self.send_envelope(rcpt, kem, &pt).await?;
             first.get_or_insert(id);
+            let _ = voices_kv.set_flag(&format!("inv_sealed/{}/{}", row_hex(&prow), kem_mark(kem))).await;
         }
         let id = first.unwrap_or_default();
         self.note(format!(
@@ -4538,44 +4707,7 @@ impl RoomsHost {
             );
             match text_of(&v, "t").as_deref() {
                 Some("invite") => {
-                    let founding = bytes_of(&v, "founding").unwrap_or_default();
-                    let proposal = bytes_of(&v, "proposal").unwrap_or_default();
-                    // The carried rows (the inviting voice's record, the
-                    // founding, the proposal) go through the door like any
-                    // row, in that order.
-                    for (what, st) in [
-                        ("the inviter's key record", bytes_of(&v, "inviter_record").unwrap_or_default()),
-                        ("the founding", founding.clone()),
-                        ("the proposal", proposal.clone()),
-                    ] {
-                        self.admit_carried(&st, what).await;
-                    }
-                    // The inviter's in-room owner binding places the
-                    // inviter's node in the room for this node's mailbox
-                    // (CIRISServer#962): held before the answer is sent.
-                    if let Some(Value::Array(ob)) = v.get_text("inviter_binding") {
-                        for st in ob.iter().filter_map(Value::as_bytes) {
-                            self.admit_carried(st, "the inviter's owner binding (room scope)").await;
-                            self.note_in_room_binding(st);
-                        }
-                    }
-                    let Some(proposal_row) = RowId::of_statement(&proposal) else {
-                        self.note("an invitation without a proposal row, not held".into());
-                        continue;
-                    };
-                    let inv = Invitation {
-                        room: text_of(&v, "room").unwrap_or_default(),
-                        name: text_of(&v, "name"),
-                        private: matches!(v.get_text("private"), Some(Value::Bool(true))),
-                        inviter: text_of(&v, "inviter").unwrap_or_default(),
-                        inviter_kem: hex::encode(bytes_of(&v, "inviter_kem").unwrap_or_default()),
-                        founding: hex::encode(founding),
-                        proposal_row: row_hex(&proposal_row),
-                        received_at_ms: now_ms(),
-                        pair_with: text_of(&v, "pair_with"),
-                    };
-                    tracing::info!(room = %inv.room, "rooms: an invitation arrived");
-                    voices.put_invite(&inv).await.map_err(store)?;
+                    self.hold_invitation(person.iss(), &v, &pt, "mail").await?;
                 }
                 Some("rows") => {
                     if let Some(Value::Array(sts)) = v.get_text("rows") {
@@ -4619,6 +4751,172 @@ impl RoomsHost {
             self.publish_name(person).await;
         }
         Ok(read)
+    }
+
+    /// Hold an invitation whose plaintext `pt` (decoded as `v`) reached this
+    /// node, from the mailbox or passed by another device of the person
+    /// (formal/held_invitation). It is listed only when its proposal names
+    /// THIS person (the envelope is unsigned: without the check, whoever
+    /// knows a device's binding key seals it an invitation made to someone
+    /// else, `HeldInvitation_nocheck`), and not once this device answered it
+    /// or holds a voice in the room. Answers whether it is held now.
+    async fn hold_invitation(&self, person: &str, v: &Value, pt: &[u8], by: &str) -> Result<bool, Refusal> {
+        let voices = self.voices().await?;
+        let room = text_of(v, "room").unwrap_or_default();
+        let founding = bytes_of(v, "founding").unwrap_or_default();
+        let proposal = bytes_of(v, "proposal").unwrap_or_default();
+        let Some(proposal_row) = RowId::of_statement(&proposal) else {
+            self.note("an invitation without a proposal row, not held".into());
+            return Ok(false);
+        };
+        match rows::decode_statement(&proposal) {
+            Ok(r) if r.sub == person => {}
+            Ok(r) => {
+                tracing::warn!(room = %room, invitee = %r.sub, by,
+                    "rooms: an invitation whose proposal names another person was not held");
+                return Ok(false);
+            }
+            Err(e) => {
+                tracing::warn!(room = %room, error = e, by, "rooms: an invitation whose proposal does not read was not held");
+                return Ok(false);
+            }
+        }
+        if voices.flag(&format!("inv_done/{room}")).await.map_err(store)?
+            || voices.get(&room).await.map_err(store)?.is_some()
+        {
+            return Ok(false);
+        }
+        // The carried rows (the inviting voice's record, the founding, the
+        // proposal) go through the door like any row, in that order.
+        for (what, st) in [
+            ("the inviter's key record", bytes_of(v, "inviter_record").unwrap_or_default()),
+            ("the founding", founding.clone()),
+            ("the proposal", proposal.clone()),
+        ] {
+            self.admit_carried(&st, what).await;
+        }
+        // The inviter's in-room owner binding places the inviter's node in
+        // the room for this node's mailbox (CIRISServer#962): held before
+        // the answer is sent.
+        if let Some(Value::Array(ob)) = v.get_text("inviter_binding") {
+            for st in ob.iter().filter_map(Value::as_bytes) {
+                self.admit_carried(st, "the inviter's owner binding (room scope)").await;
+                self.note_in_room_binding(st);
+            }
+        }
+        let inv = Invitation {
+            room: room.clone(),
+            name: text_of(v, "name"),
+            private: matches!(v.get_text("private"), Some(Value::Bool(true))),
+            inviter: text_of(v, "inviter").unwrap_or_default(),
+            inviter_kem: hex::encode(bytes_of(v, "inviter_kem").unwrap_or_default()),
+            founding: hex::encode(founding),
+            proposal_row: row_hex(&proposal_row),
+            received_at_ms: now_ms(),
+            pair_with: text_of(v, "pair_with"),
+        };
+        tracing::info!(room = %inv.room, by, "rooms: an invitation arrived");
+        voices.put_invite(&inv).await.map_err(store)?;
+        // Kept whole, so this device can pass it to a later device of the
+        // person (CIRISServer#982).
+        if let Err(e) = voices.kv.put(format!("invite_pt/{room}").as_bytes(), pt).await {
+            tracing::warn!(error = %e, room = %room, "rooms: the invitation's text is not kept; it cannot be passed to another device");
+        }
+        Ok(true)
+    }
+
+    /// The invitations this node holds and has not answered, each with the
+    /// length of its kept text: what it can pass to another device of its
+    /// person (formal/held_invitation: only unanswered ones are passed).
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn passable_invitations(&self) -> Result<Vec<(String, usize)>, Refusal> {
+        let voices = self.voices().await?;
+        let mut out = Vec::new();
+        for inv in voices.invites().await.map_err(store)? {
+            if let Ok(Some(pt)) = voices.kv.get(format!("invite_pt/{}", inv.room).as_bytes()).await {
+                out.push((inv.room, pt.len()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// A part of a held invitation's text.
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn invitation_part(&self, room: &str, offset: usize, max: usize) -> Result<Option<Vec<u8>>, Refusal> {
+        let voices = self.voices().await?;
+        if !voices.invites().await.map_err(store)?.iter().any(|i| i.room == room) {
+            return Ok(None);
+        }
+        let Some(pt) = voices.kv.get(format!("invite_pt/{room}").as_bytes()).await.map_err(store)? else {
+            return Ok(None);
+        };
+        Ok(Some(pt.iter().skip(offset).take(max).copied().collect()))
+    }
+
+    /// Whether this node already holds, or has dealt with, the invitation
+    /// to `room` (so it asks no other device for it).
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn invitation_settled(&self, room: &str) -> Result<bool, Refusal> {
+        let voices = self.voices().await?;
+        Ok(voices.invites().await.map_err(store)?.iter().any(|i| i.room == room)
+            || voices.flag(&format!("inv_done/{room}")).await.map_err(store)?
+            || voices.get(room).await.map_err(store)?.is_some())
+    }
+
+    /// Another device of the person is about to answer the invitation to
+    /// `room` (formal/held_invitation `Inv_OneAnswer`; CC 3.1.3.1: two
+    /// opposite replies by one invitee are contested and neither counts).
+    /// Yields unless THIS device is answering it or already did: the
+    /// invitation is no longer listed here. Answers whether it yielded.
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn yield_invitation_answer(&self, room: &str) -> Result<bool, Refusal> {
+        let voices = self.voices().await?;
+        if voices.flag(&format!("inv_claim/{room}")).await.map_err(store)? {
+            return Ok(false);
+        }
+        voices.set_flag(&format!("inv_done/{room}")).await.map_err(store)?;
+        voices.drop_invite(room).await.map_err(store)?;
+        let _ = voices.kv.delete(format!("invite_pt/{room}").as_bytes()).await;
+        Ok(true)
+    }
+
+    /// This device is answering the invitation to `room` (set before the
+    /// person's other devices are asked to yield).
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn claim_invitation_answer(&self, room: &str, on: bool) -> Result<(), Refusal> {
+        let voices = self.voices().await?;
+        let k = format!("flag/inv_claim/{room}");
+        if on {
+            voices.kv.put(k.as_bytes(), b"1").await.map_err(store)?;
+        } else {
+            let _ = voices.kv.delete(k.as_bytes()).await;
+        }
+        Ok(())
+    }
+
+    /// An invitation's text passed by another device of `person`: held here
+    /// under the same checks as one from the mailbox.
+    ///
+    /// # Errors
+    /// The sealed store; the door's.
+    pub async fn take_passed_invitation(&self, person: &str, pt: &[u8]) -> Result<bool, Refusal> {
+        let Ok(v) = cde::decode(pt) else {
+            return Ok(false);
+        };
+        if text_of(&v, "t").as_deref() != Some("invite") {
+            return Ok(false);
+        }
+        self.hold_invitation(person, &v, pt, "the person's other device").await
     }
 
     /// A carried row through the door; an answer that is not a row is noted.
@@ -4808,6 +5106,9 @@ impl RoomsHost {
             }
         }
         voices.drop_invite(room).await.map_err(store)?;
+        // Answered here: not listed again when another device passes it.
+        voices.set_flag(&format!("inv_done/{room}")).await.map_err(store)?;
+        let _ = voices.kv.delete(format!("invite_pt/{room}").as_bytes()).await;
         self.answer_for(person.iss()).await?;
         Ok(id)
     }

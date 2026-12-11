@@ -882,6 +882,9 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # 0.6.9 (CIRISServer#985): the person's node is asked for another
     # device's addressed occurrence and that device is not live there.
     "rooms.device_not_live",
+    # 0.6.10 (CIRISServer#982): one device of a person answers an invitation.
+    "membership.answered_on_another_device",
+    "add_device.invite_being_answered",
     # HELD SIGN-IN (CIRISServer#980, 0.6.8): the three refusals of a hold value
     # at Apply, and a `/login` link that asks for what the node does not
     # offer. Queued for the client bundle with their English; they leave at

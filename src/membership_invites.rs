@@ -143,6 +143,17 @@ async fn answer(st: ChatState, headers: HeaderMap, room: String, accept: bool) -
     if let Err(e) = st.rooms.read_mail(&w).await {
         tracing::info!(error = %e, "rooms: mail not read");
     }
+    // One device of the person answers (CC 3.1.3.1): the others yield first.
+    if let Some(add) = crate::add_device::current() {
+        if let Err(node) = add.claim_invitation_answer(&room).await {
+            return refuse(
+                StatusCode::CONFLICT,
+                "membership.answered_on_another_device",
+                "Another of your devices is answering this invitation.",
+                node,
+            );
+        }
+    }
     match st.rooms.answer(&w, &room, accept).await {
         Ok(env) => Json(serde_json::json!({
             "state": if accept { "accepted" } else { "declined" },

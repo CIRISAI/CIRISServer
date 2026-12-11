@@ -1733,6 +1733,18 @@ def stage_later_chat(ctx: Ctx) -> None:
 
 
 def stage_later_device_contact(ctx: Ctx) -> None:
+    _later_device_contact(ctx, new_opens=False)
+
+
+def stage_later_device_invites(ctx: Ctx) -> None:
+    """The same order, but the LATER DEVICE opens the chat with the new
+    contact (client dial 12-11 on 0.6.9: 409 invitee_has_no_binding_key,
+    then NotReachableWithoutCode: the contact's node did not read the joined
+    node as the person's and served it none of the contact's rows)."""
+    _later_device_contact(ctx, new_opens=True)
+
+
+def _later_device_contact(ctx: Ctx, new_opens: bool) -> None:
     """A CONTACT MADE ON THE LATER DEVICE (field 12-11). The person added a
     second device by the add-device code, then exchanged codes with a new
     contact FROM THAT DEVICE (the first device never adds them), and the new
@@ -1777,8 +1789,10 @@ def stage_later_device_contact(ctx: Ctx) -> None:
     t0 = time.monotonic()
     last: Dict[str, Any] = {}
 
+    opener, invitee_person = (new, peer.person) if new_opens else (peer, owner.person)
+
     def invited() -> Optional[bool]:
-        st, chat = peer.api("POST", "/v1/chat", {"key_id": owner.person})
+        st, chat = opener.api("POST", "/v1/chat", {"key_id": invitee_person})
         last.update(status=st, reason=(chat or {}).get("reason_id") if isinstance(chat, dict) else None,
                     invitation=bool((chat or {}).get("invitation_id")) if isinstance(chat, dict) else False)
         return True if st in (200, 201) and last["invitation"] else None
@@ -1793,17 +1807,17 @@ def stage_later_device_contact(ctx: Ctx) -> None:
         ctx.step.fail("later_contact:invite_NOT", "the contact's chat with the person was refused",
                       [peer, new, owner], r"invitee_has_no_binding_key|fetch|person_rows|addressed", seen=dict(last))
         return
-    st, chat = peer.api("POST", "/v1/chat", {"key_id": owner.person})
+    st, chat = opener.api("POST", "/v1/chat", {"key_id": invitee_person})
     room = (chat or {}).get("community_id") if isinstance(chat, dict) else None
     if not room:
-        ctx.step.fail("later_contact:room_NOT", "the contact's chat names no room", [peer], r"chat", answer=str(chat)[:200])
+        ctx.step.fail("later_contact:room_NOT", "the chat names no room", [opener], r"chat", answer=str(chat)[:200])
         return
-    # The person accepts on whichever device lists the invitation first (the
-    # later device's own listing is #982's).
+    # The invitee accepts on whichever of their devices lists it first.
     acceptor = None
     t1 = time.monotonic()
+    candidates = (peer,) if new_opens else (new, owner)
     while acceptor is None and time.monotonic() - t1 < wait:
-        acceptor = next((d for d in (new, owner) if _invited(d, room)), None)
+        acceptor = next((d for d in candidates if _invited(d, room)), None)
         if acceptor is None:
             time.sleep(2)
     if acceptor is None:
@@ -1845,6 +1859,59 @@ def stage_later_device_contact(ctx: Ctx) -> None:
                               f"{writer}'s message", [reader], r"key_not_held|grant|not opened|room key")
 
 
+def stage_pending_invite(ctx: Ctx) -> None:
+    """The contact invites the person and the invitation stays unanswered
+    (CIRISServer#982's setup: it is pending when a device joins)."""
+    a, b = _people(ctx, 2)
+    st, chat = b.api("POST", "/v1/chat", {"key_id": a.person})
+    room = (chat or {}).get("community_id") if isinstance(chat, dict) else None
+    ok = st in (200, 201) and bool(room) and bool((chat or {}).get("invitation_id"))
+    ctx.step("pending_invite:open", proves="the contact's invitation to the person leaves, and is not answered",
+             status=st, room=room, ok=ok)
+    if not ok:
+        ctx.step.fail("pending_invite:open_NOT", "the contact could not invite the person", [b], r"chat|invit")
+        return
+    # Not `room`: add_device reads that as a chat the person already holds.
+    ctx.values["pending_room"] = room
+    try:
+        wait_for(f"{a.name} to hold the invitation", lambda: _invited(a, room), max(ctx.args.arrive_wait, 90))
+    except MeshError:
+        ctx.step.fail("pending_invite:held_NOT", "the person's first device never listed the invitation", [a, b],
+                      r"invit|mail")
+
+
+def stage_pending_invite_reaches_later(ctx: Ctx) -> None:
+    """AN INVITATION PENDING WHEN A DEVICE JOINS (CIRISServer#982): the
+    inviter's node seals it again to the person's new device (persist
+    `owed_by` InvitationSeal), so the new device lists it and can accept."""
+    new, room = ctx.values.get("device_new"), ctx.values.get("pending_room")
+    if not new or not new.token or not room:
+        ctx.step.fail("pending_later:no_device_NOT", "this stage follows add_device and a pending invitation", [])
+        return
+
+    def listed() -> Tuple[bool, Any]:
+        try:
+            wait_for(f"{new.name} to list the pending invitation", lambda: _invited(new, room),
+                     max(ctx.args.arrive_wait, 120), every=3)
+            return True, "listed"
+        except MeshError:
+            return False, "not listed"
+    # The person's first device passes the held invitation to the new one
+    # (formal/held_invitation: the inviter's re-seal alone can reach the
+    # node that cannot open it).
+    ok, seen = listed()
+    ctx.step("pending_later:listed", ok=ok, seen=seen,
+             proves="an invitation pending when the device joined reaches that device (CIRISServer#982)")
+    if not ok:
+        ctx.step.fail("pending_later:listed_NOT", "the new device never listed the invitation that was pending when "
+                      "it joined", [new], r"invit|owed|seal|catch-up|passed|did not open")
+        return
+    st, body = new.api("POST", f"/v1/self/invites/{room}/accept", {})
+    ctx.step("pending_later:accept", status=st, proves="the new device accepts it")
+    if not _seating_or_ok(st, body):
+        ctx.step.fail("pending_later:accept_NOT", "the new device's accept was refused", [new], r"invit|accept|seat")
+
+
 def stage_later_invite(ctx: Ctx) -> None:
     """AN INVITATION ANSWERED ON THE LATER DEVICE (CIRISServer#976): another
     person opens a chat with the owner after the owner's second device
@@ -1881,10 +1948,14 @@ def stage_later_invite(ctx: Ctx) -> None:
             return True, "listed"
         except MeshError:
             return False, new.api("GET", "/v1/self/invites")[0]
-    on_later = ctx.step.known_red("later_invite:listed_on_later_device", "CIRISServer#982", listed, [new, peer],
-                                  r"invit|membership|signer")
-    # Whoever lists it answers it: the later device once #982 is fixed, the
-    # first device until then.
+    # 0.6.10 (CIRISServer#982, formal/held_invitation): the person's devices
+    # pass a held invitation to each other, so the later device lists it.
+    on_later, seen982 = listed()
+    ctx.step("later_invite:listed_on_later_device", ok=on_later, seen=str(seen982)[:120],
+             proves="an invitation reaches the person's later device too (CIRISServer#982)")
+    if not on_later:
+        ctx.step.fail("later_invite:listed_on_later_device_NOT", "the invitation never listed on the later device",
+                      [new, owner, peer], r"invit|catch-up|passed|held")
     answerer = new if on_later else owner
     try:
         wait_for(f"{answerer.name} to hold the invitation", lambda: _invited(answerer, room), wait)
@@ -2843,6 +2914,40 @@ def _delta(a: Record, b: Record) -> Record:
     return {k: round(b[k] - a[k], 2) for k in b if isinstance(b.get(k), (int, float)) and isinstance(a.get(k), (int, float))}
 
 
+def _churn_holdings(n: Node, out_dir: str) -> None:
+    """Wait until `n`'s store stops growing, then write its statements by
+    family (a read-only copy of the database; the node keeps running)."""
+    import sqlite3  # noqa: PLC0415
+    db = n.home / "data" / "ciris_engine.db"
+
+    def read() -> Dict[str, List[str]]:
+        try:
+            c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+            try:
+                rows = c.execute("SELECT hex(statement_id), COALESCE(family, typ) FROM ceg_statements").fetchall()
+            finally:
+                c.close()
+        except sqlite3.Error:
+            return {}
+        out: Dict[str, List[str]] = {}
+        for sid, fam in rows:
+            out.setdefault(str(fam), []).append(sid)
+        return out
+    last, quiet_since, t0 = -1, time.monotonic(), time.monotonic()
+    held: Dict[str, List[str]] = {}
+    while time.monotonic() - t0 < 180:
+        held = read()
+        count = sum(len(v) for v in held.values())
+        if count != last:
+            last, quiet_since = count, time.monotonic()
+        elif time.monotonic() - quiet_since >= 10:
+            break
+        time.sleep(2)
+    with open(os.path.join(out_dir, f"{n.name}.json"), "w") as fh:
+        json.dump({"waited_s": round(time.monotonic() - t0, 1), "count": last,
+                   "families": {k: sorted(v) for k, v in held.items()}}, fh)
+
+
 def stage_churn(ctx: Ctx) -> None:
     """Throwaway nodes, `--churn-wave` at a time: each boots against the
     canonical, is claimed by a fresh person, announces, and is then KILLED
@@ -2859,6 +2964,14 @@ def stage_churn(ctx: Ctx) -> None:
     done = failed = 0
     errors: List[str] = []
 
+    # CIRIS_HARNESS_CHURN_HOLDINGS=<dir>: before a peer is killed, wait until
+    # its store stops growing (10 s quiet, 180 s cap) and write what it holds
+    # (statement ids by family) to <dir>/<peer>.json, so two builds' serving
+    # can be compared row by row (persist 62.7.0 parity, 12-11).
+    holdings_dir = os.environ.get("CIRIS_HARNESS_CHURN_HOLDINGS", "").strip()
+    if holdings_dir:
+        os.makedirs(holdings_dir, exist_ok=True)
+
     def one(n: Node) -> Optional[str]:
         name = n.name
         try:
@@ -2871,6 +2984,8 @@ def stage_churn(ctx: Ctx) -> None:
             who = n.node_code().get("key_id") or ""
             wait_for(f"{name} known to the seat", lambda: seat.api(
                 "GET", f"/v1/federation/peers/{who}", timeout=10)[0] == 200, 60, every=2.0)
+            if holdings_dir:
+                _churn_holdings(n, holdings_dir)
             return None
         except MeshError as e:
             return f"{name}: {str(e)[:160]}"
@@ -3011,6 +3126,8 @@ def stage_seat_memory(ctx: Ctx) -> None:
                                            "persist_row_cache_bytes", "persist_row_cache_rows",
                                            "persist_row_cache_evicted", "persist_scans_built",
                                            "persist_scans_advanced", "persist_generations_seen",
+                                           "persist_head_cache_bytes", "persist_head_cache_rows",
+                                           "persist_head_cache_evicted", "persist_key_lane_unsettled",
                                            "node_repl_kept_evicted", "node_repl_kept_expired", "sessions_live",
                                            "sessions_kept", "sessions_kept_bulk", "sessions_kept_bytes",
                                            "sessions_evicted", "sessions_expired") if k in s})
@@ -3177,7 +3294,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "direct_after_accept_by_id": stage_direct_after_accept_by_id,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
     "later_rooms": stage_later_rooms, "later_chat": stage_later_chat, "later_invite": stage_later_invite,
-    "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "later_contact": stage_later_device_contact, "fed_claim_link": stage_fed_claim_link,
+    "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "later_invites": stage_later_device_invites, "pending_invite": stage_pending_invite, "pending_invite_later": stage_pending_invite_reaches_later, "later_contact": stage_later_device_contact, "fed_claim_link": stage_fed_claim_link,
 }
 
 # scenario → (default topology, stages)
@@ -3243,6 +3360,11 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     # Field 12-11: a person added a second device, THEN a new contact added
     # them by code and opened a chat: refused 409 invitee_has_no_binding_key.
     "add_device_then_contact": ("pair-plus-device", ["boot", "claim", "add_device", "later_contact"]),
+    # Client dial 12-11 on 0.6.9: the joined device opens the chat itself.
+    "add_device_then_invite": ("pair-plus-device", ["boot", "claim", "add_device", "later_invites"]),
+    # CIRISServer#982: an invitation pending when a device joins reaches it.
+    "add_device_pending_invite": ("pair-plus-device", ["boot", "claim", "codes", "pending_invite", "add_device",
+                                                       "pending_invite_later"]),
     "call_again": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_again"]),
     "call_restart": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "call_pair", "codes_restart", "call_pair"]),
 }
