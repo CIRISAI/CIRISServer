@@ -232,6 +232,13 @@ fn deferred_voices() -> &'static std::sync::Mutex<std::collections::HashMap<[u8;
     D.get_or_init(Default::default)
 }
 
+/// The device each claiming room key named in its claim, by (room, key).
+fn claimed_devices() -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), String>> {
+    static D: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(String, String), String>>> =
+        std::sync::OnceLock::new();
+    D.get_or_init(Default::default)
+}
+
 /// A short mark of a binding key, for "already sealed to it".
 fn kem_mark(kem: &[u8]) -> String {
     use sha2::Digest as _;
@@ -1853,7 +1860,18 @@ impl RoomsHost {
             let person = match &own_voice {
                 // This node's own voice is its own person's.
                 Some((iss, person)) if *iss == author => Some(person.clone()),
-                _ if view.private => self.person_behind(group, &author),
+                _ if view.private => match self.person_behind(group, &author) {
+                    Some(p) => Some(p),
+                    // No binding exchanged with that key (this node's key
+                    // came later, as its person's second device: the
+                    // exchange is inviter <-> joiner only). The key's in-room
+                    // owner binding names its node, a row every member holds,
+                    // and the node's owner is the person (CIRISServer#991).
+                    None => match self.bindings.noted_node(group, &author) {
+                        Some(node) => crate::auth::ownership::node_owner(&self.engine, &node).await.ok().flatten(),
+                        None => None,
+                    },
+                },
                 _ => Some(author.clone()),
             };
             let Some(person) = person else {
@@ -4128,6 +4146,33 @@ impl RoomsHost {
         }
     }
 
+    /// This device's own occurrence statements under `person`, for a
+    /// binding claim: the challenger then seals its challenge to THIS
+    /// device's binding key. Empty on a person's first device (its own key
+    /// is the person's).
+    async fn own_device_occurrence(&self, person: &str) -> Vec<Vec<u8>> {
+        let Ok(Some(device)) = self.own_device_key(person).await else { return Vec::new() };
+        let dir = self.engine.federation_directory();
+        let Ok(ds) = seats::devices_of(dir.as_ref(), &person.to_owned(), false).await else { return Vec::new() };
+        let Some(row) = ds.iter().find(|d| d.key == device).and_then(|d| d.occurrence_row) else { return Vec::new() };
+        dir.edition2_voices(&row).await.unwrap_or_default().into_iter().take(2).collect()
+    }
+
+    /// Remember which device a claiming room key named in its claim.
+    fn note_claimed_device(&self, room: &str, key: &str, occurrence: &[Vec<u8>]) {
+        for st in occurrence {
+            if let Ok(r) = rows::decode_statement(st) {
+                if let Some(dev) = r.payload.get_text("occurrence_key_id").and_then(Value::as_text) {
+                    claimed_devices()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert((room.to_owned(), key.to_owned()), dev.to_owned());
+                    return;
+                }
+            }
+        }
+    }
+
     /// Every voice key this node signs with in rooms (the `voices` persist's
     /// `owed_by` takes: the inviting voices).
     ///
@@ -4579,10 +4624,16 @@ impl RoomsHost {
             // answers a repeat inside a minute without asking; the first
             // answer is the one kept.)
             if round % 4 == 0 {
-                if let Some(s) = self.fetch_person_rows(person).await {
-                    if said.is_empty() {
-                        said = s;
-                    }
+                // Bounded by the lookup's own deadline: the fetch dials and
+                // asks each linked node in turn (up to 20 s + 15 s per node),
+                // and a device with several links answered long after its
+                // caller gave up (client dial 12-12: a short-code add on a
+                // joined device never answered within 30 s; CIRISServer#991).
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                match tokio::time::timeout(left, self.fetch_person_rows(person)).await {
+                    Ok(Some(s)) if said.is_empty() => said = s,
+                    Ok(_) => {}
+                    Err(_) => said = format!("{said}; the linked nodes did not answer within the lookup's wait"),
                 }
                 crate::mesh_runtime::wake_store().await;
             }
@@ -5493,7 +5544,7 @@ impl RoomsHost {
             let ob = self.ensure_in_room_binding(&v).await?;
             members.push(("owner_binding", Value::Array(ob.into_iter().map(Value::Bytes).collect())));
             let claim = RoomSealed {
-                claim: Some(BindingClaim { person: person.iss().to_owned(), occurrence: Vec::new() }),
+                claim: Some(BindingClaim { person: person.iss().to_owned(), occurrence: self.own_device_occurrence(person.iss()).await }),
                 ..RoomSealed::default()
             }
             .encode()
@@ -5549,7 +5600,7 @@ impl RoomsHost {
                 let ob = self.ensure_in_room_binding(&v).await?;
                 members.push(("owner_binding", Value::Array(ob.into_iter().map(Value::Bytes).collect())));
                 let claim = RoomSealed {
-                    claim: Some(BindingClaim { person: person.iss().to_owned(), occurrence: Vec::new() }),
+                    claim: Some(BindingClaim { person: person.iss().to_owned(), occurrence: self.own_device_occurrence(person.iss()).await }),
                     ..RoomSealed::default()
                 }
                 .encode()
@@ -5700,6 +5751,7 @@ impl RoomsHost {
                         for st in &c.occurrence {
                             self.admit_carried(st, "the joiner's claimed occurrence").await;
                         }
+                        self.note_claimed_device(&room_id, &joiner, &c.occurrence);
                         self.note(format!("binding claim heard: {joiner} in {room_id} claims {}", c.person));
                     }
                 }
@@ -6330,6 +6382,7 @@ impl RoomsHost {
                         for st in &c.occurrence {
                             self.admit_carried(st, "the joiner's claimed occurrence").await;
                         }
+                        self.note_claimed_device(&room_id, &joiner, &c.occurrence);
                         self.note(format!("binding claim heard: {joiner} in {room_id} claims {}", c.person));
                         claimed_person = Some(c.person.clone());
                     }
@@ -6636,10 +6689,22 @@ impl RoomsHost {
             };
             let dir = self.engine.federation_directory();
             let devices = seats::devices_of(dir.as_ref(), &claimed, false).await;
+            // The device the claiming key speaks from, when its claim named
+            // it: a person with several devices answers a challenge only
+            // with the binding key of the device that holds the claiming
+            // room key (CIRISServer#991: a challenge sealed to the person's
+            // other device was never answered, and the joiner never sat).
+            let claimed_device = claimed_devices().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(room.clone(), key.clone())).cloned();
             let Some(bk) = devices
                 .as_ref()
                 .ok()
-                .and_then(|ds| ds.iter().find(|d| d.live && d.room_binding_xwing_pubkey.is_some()))
+                .and_then(|ds| {
+                    claimed_device
+                        .as_deref()
+                        .and_then(|cd| ds.iter().find(|d| d.live && d.key == cd && d.room_binding_xwing_pubkey.is_some()))
+                        .or_else(|| ds.iter().find(|d| d.live && d.room_binding_xwing_pubkey.is_some()))
+                })
                 .and_then(|d| d.room_binding_xwing_pubkey.clone())
             else {
                 self.note(format!(
@@ -6680,7 +6745,7 @@ impl RoomsHost {
                 Err(e) => self.note(format!("binding: rows for {key} not read: {e}")),
             }
             let flows = RoomSealed {
-                claim: Some(BindingClaim { person: person.iss().to_owned(), occurrence: Vec::new() }),
+                claim: Some(BindingClaim { person: person.iss().to_owned(), occurrence: self.own_device_occurrence(person.iss()).await }),
                 challenge: Some(ct),
                 ..RoomSealed::default()
             };
@@ -6717,6 +6782,7 @@ impl RoomsHost {
             for st in &c.occurrence {
                 self.admit_carried(st, "a claimed occurrence").await;
             }
+            self.note_claimed_device(&room, &from, &c.occurrence);
             self.bindings.claim(&room, &from, &c.person);
             self.note(format!("binding claim heard: {from} in {room} claims {}", c.person));
         }

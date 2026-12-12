@@ -234,7 +234,7 @@ impl OpenedBindings {
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    fn noted_node(&self, room: &str, room_key: &str) -> Option<String> {
+    pub(crate) fn noted_node(&self, room: &str, room_key: &str) -> Option<String> {
         lock(&self.nodes).get(&(room.to_owned(), room_key.to_owned())).cloned()
     }
 
