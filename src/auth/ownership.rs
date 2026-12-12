@@ -1525,19 +1525,42 @@ pub async fn promote_owner_binding_to_federation(
     let owner = match node_owner(engine, node_key_id).await.map_err(OwnershipError::Persist)? {
         Some(o) => o,
         None => {
-            // Why the reading has no owner: what each statement of each
-            // owner binding of this node waits on (persist 62.8.0 reads only
-            // proven statements; agent 3.0.7 staged QA 12-12).
-            let dir = engine.federation_directory();
-            if let Ok(ids) = ciris_persist::ask::rows::rows_about(dir.as_ref(), &node_key_id.to_owned()).await {
-                for id in ids.into_iter().take(12) {
-                    let Ok(sts) = dir.edition2_voices(&id).await else { continue };
-                    let fam = sts.first().and_then(|st| ciris_persist::ask::rows::decode_statement(st).ok()).map(|r| r.family);
-                    if fam.as_deref().is_some_and(|f| f.starts_with("ownership")) {
-                        let why = engine.voice_readings(&id.0).await;
-                        tracing::warn!(node = %node_key_id, row = %id.hex(), why = ?why,
-                            "announce: the node reads as unowned; an owner binding of it, by statement");
-                    }
+            // Why the reading has no owner (persist's asks, 12-12): for each
+            // owner binding of the node, the row's load variant, each
+            // statement's proof (no memo), and persist's owner reading over
+            // them; then the same again 2 s later, after an unrelated write
+            // has had time to land (agent 3.0.7 staged QA: a split-home node
+            // read as unowned a second after a good claim, and stayed so).
+            for pass in 0..2u8 {
+                if pass == 1 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                let dir = engine.federation_directory();
+                let ids = ciris_persist::ask::rows::rows_about_in_family(
+                    dir.as_ref(),
+                    &ciris_verify_core::namespace_match::family_id(OWNERSHIP_FAMILY),
+                    &node_key_id.to_owned(),
+                )
+                .await
+                .unwrap_or_default();
+                for id in &ids {
+                    let variant = match ciris_persist::ask::rows::load_row(dir.as_ref(), id).await {
+                        Ok(ciris_persist::ask::rows::Loaded::Row(_)) => "Row".to_owned(),
+                        Ok(ciris_persist::ask::rows::Loaded::Unproven { .. }) => "Unproven".to_owned(),
+                        Ok(ciris_persist::ask::rows::Loaded::NotPresentable { error, .. }) => format!("NotPresentable({error:?})"),
+                        Ok(ciris_persist::ask::rows::Loaded::Absent) => "Absent".to_owned(),
+                        Ok(ciris_persist::ask::rows::Loaded::Object { .. }) => "Object".to_owned(),
+                        Err(e) => format!("error: {e}"),
+                    };
+                    let why = engine.voice_readings(&id.0).await;
+                    tracing::warn!(pass, node = %node_key_id, row = %id.hex(), load = %variant, voices = ?why,
+                        "announce: the node reads as unowned; one of its owner bindings");
+                }
+                let reading = ciris_persist::ask::seats::owner_reading(dir.as_ref(), &node_key_id.to_owned(), &ids).await;
+                match reading {
+                    Ok(r) => tracing::warn!(pass, node = %node_key_id, owner = ?r.owner, live = ?r.live.iter().map(|x| x.hex()).collect::<Vec<_>>(),
+                        nodes_of = ?r.nodes_of, "announce: persist's owner reading over those bindings"),
+                    Err(e) => tracing::warn!(pass, node = %node_key_id, error = %e, "announce: persist's owner reading did not answer"),
                 }
             }
             return Err(OwnershipError::Validation(
