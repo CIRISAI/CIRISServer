@@ -5313,11 +5313,9 @@ impl RoomsHost {
             tracing::warn!(what, row = %row_hex(&r.row_id), why, "rooms: a carried occurrence was not put");
             false
         };
-        // Every row it cites is a ROW held here: an unheld cite makes the
-        // readings about the identity wait for good, and a cite to a held
-        // object that is no row (a bundle) leaves them undecided. A later
-        // device's room-key placement is an occurrence too, and it cites
-        // rows the room already holds.
+        // Every row it cites is a ROW held here. A later device's room-key
+        // placement is an occurrence too, and it cites rows the room
+        // already holds.
         let dir = self.engine.federation_directory();
         for n in r.names.iter().filter(|n| n.role.contains("cites")) {
             if !matches!(
@@ -5398,9 +5396,6 @@ impl RoomsHost {
         // A carried `identity:occurrence` is put only when it could count
         // (CC 3.3.6: an occurrence is signed by a live roster key of the
         // identity it names, and carries the occurrence key's own statement).
-        // Carried statements come sealed from anyone who knows a binding
-        // key, and one occurrence a stranger signs about another person
-        // stalls every reading about that person (persist 62.3 to 62.7).
         if !self.carried_occurrence_ok(st, what).await {
             return None;
         }
