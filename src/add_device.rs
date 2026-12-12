@@ -1072,6 +1072,9 @@ impl AddDevice {
             }
         }
         done += self.take_held_invitations(&person).await;
+        // Room keys owed to keys seated since they were granted (persist
+        // 62.8.0 lists these in owed_by as EpochGrant; until then, the sweep).
+        self.rooms.catch_up_room_keys().await;
         if done > 0 {
             tracing::info!(person = %person, done, owed, waiting, "catch-up: owed duties done");
         }
@@ -1829,6 +1832,12 @@ impl AddDevice {
             let Some(kid) = ciris_verify_core::edition2::identity_ref_thumbprint(&node) else { continue };
             let Some(destination) = self.rooms.route_to(&node).await else { continue };
             let (seated, tried) = self.seat_in_rooms_at(destination, &kid, &person, &device, false).await;
+            if seated < tried {
+                // A room this node could not take its key in (the other
+                // node refused the placement, or did not answer): again
+                // soon, not at the five-minute timer.
+                self.follow_again.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             if tried > 0 {
                 tracing::info!(person = %person, node = %node, seated, tried,
                     "add-device: this node took its own key in rooms of its person it held none in");

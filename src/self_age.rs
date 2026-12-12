@@ -4,16 +4,18 @@
 //! - `POST {band}`: the owner's own `age_self_declared:band:{band}:v1` row,
 //!   drafted by persist's producer, signed by the owner's own key behind the
 //!   owner's session, placed at `self` (it stays on the person's own nodes).
-//!   A later statement replaces an earlier one.
+//!   A later statement never raises an earlier one: the lowest stands.
 //! - `GET`: the band as this node reads it for the session's own person
 //!   (`Engine::age_band_fine(caller, caller)`), and only on a node that
 //!   person owns. There is no read by another person's key id, here or on
 //!   any other route: a gate that needs to know gets yes or no.
 //!
-//! What the read answers is persist's, with one addition: persist reads a
-//! self-declared `adult` as `unknown` (it raises nothing for a gate), and the
-//! person's own read here answers `adult` for it (0.6.10; Eric 12-11). The
-//! coarse `minor` reads `under_13`; an expired statement reads `unknown`.
+//! What the read answers (0.6.10, Constitution rc24): the LOWEST band among
+//! the person's own statements, so `adult` for a person who only ever
+//! stated adult, and a minor band stays once stated, whatever is stated or
+//! withdrawn later. The coarse `minor` reads `under_13`; with no live statement the
+//! read is `unknown`. (Persist 62.7 reads the newest and an adult as
+//! `unknown`; its answer stands when the person has no own row.)
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -87,16 +89,13 @@ async fn read_band(State(st): State<ChatState>, headers: HeaderMap) -> Response 
     };
     match engine.age_band_fine(&owner.key_id, &owner.key_id).await {
         Ok(b) => {
-            // Persist reads a self-declared adult as `unknown` (it raises
-            // nothing for a gate). The person's own read says what they
-            // stated: `adult` when their newest live statement is one
-            // (Eric 12-11: "self declared adult needs to work"). Reached
-            // only after persist's owner check passed.
-            let band = if b.as_str() == "unknown" && stated_adult(&engine, &owner.key_id).await {
-                "adult"
-            } else {
-                b.as_str()
-            };
+            // The person's own read answers the LOWEST band among their own
+            // live statements (Constitution rc24: a self-declared adult is
+            // enough for community scope, and a minor band is never undone
+            // by a later own adult statement). Persist 62.7 reads the newest
+            // and reads an adult as `unknown`; with no own row its answer
+            // stands. Reached only after persist's owner check passed.
+            let band = lowest_own_band(&engine, &owner.key_id).await.unwrap_or(b.as_str());
             (StatusCode::OK, Json(json!({ "band": band, "of": owner.key_id, "source": "self_declared" }))).into_response()
         }
         Err(e) => {
@@ -112,17 +111,32 @@ async fn read_band(State(st): State<ChatState>, headers: HeaderMap) -> Response 
     }
 }
 
-/// Whether `subject`'s newest self-declared band, asserted by now, not
-/// withdrawn and not expired, is `adult`. The same selection persist's
-/// `self_declared_band_fine` makes (newest by `asserted_at`, a tie to the
-/// lowest row id), read for the one band persist does not answer. A read
-/// that cannot conclude says no.
-async fn stated_adult(engine: &ciris_persist::Engine, subject: &str) -> bool {
+/// The order of the bands, most protective first. The coarse `minor` reads
+/// as `under_13`, as persist reads it.
+fn band_rank(band: &str) -> Option<(u8, &'static str)> {
+    match band {
+        "minor" | "under_13" => Some((0, "under_13")),
+        "13_15" => Some((1, "13_15")),
+        "16_17" => Some((2, "16_17")),
+        "adult" => Some((3, "adult")),
+        _ => None,
+    }
+}
+
+/// **The lowest band among `subject`'s own self-declared rows** (Constitution
+/// rc24, provisional until its sentences land): the lowest of the person's
+/// own MINOR statements, live, withdrawn or expired; with none, their own
+/// live adult statement. A minor band is never undone by the person's own
+/// word (a later adult statement, a withdrawal); only a witness's adult row
+/// lifts it, which is persist's reading and not this one. `None` with no
+/// such row, or when a read cannot conclude (the caller then keeps persist's
+/// answer).
+async fn lowest_own_band(engine: &ciris_persist::Engine, subject: &str) -> Option<&'static str> {
     use ciris_persist::ask::rows::{self, Loaded};
     let dir = engine.federation_directory();
     let now = chrono::Utc::now().timestamp_millis();
-    let Ok(ids) = rows::rows_about(dir.as_ref(), subject).await else { return false };
-    let mut newest: Option<(i64, ciris_persist::federation::edition2::names::RowId, bool, Option<u64>)> = None;
+    let ids = rows::rows_about(dir.as_ref(), subject).await.ok()?;
+    let mut lowest: Option<(u8, &'static str)> = None;
     for id in ids {
         let Ok(Loaded::Row(r)) = rows::load_row(dir.as_ref(), &id).await else { continue };
         if r.sub != subject || r.signer != subject || r.row_type != "scores" {
@@ -130,25 +144,33 @@ async fn stated_adult(engine: &ciris_persist::Engine, subject: &str) -> bool {
         }
         let Some(payload) = r.payload.as_ref() else { continue };
         let Some(dim) = payload.get_text("dimension").and_then(|v| v.as_text()) else { continue };
-        let Some(band) = dim.strip_prefix("age_self_declared:band:").and_then(|b| b.strip_suffix(":v1")) else { continue };
+        let Some(band) = dim.strip_prefix("age_self_declared:band:").and_then(|b| b.strip_suffix(":v1")).and_then(band_rank) else {
+            continue;
+        };
         if r.asserted_at_ms > now {
             continue;
         }
-        match ciris_persist::ask::withdrawals::withdrawn_held(dir.as_ref(), &r).await {
-            Ok(Ok(None)) => {}
-            Ok(Ok(Some(_))) => continue,
-            _ => return false,
+        // A MINOR statement counts whether or not it was withdrawn or has
+        // expired (CC 3.2: "a retracted minor row still counts, and a
+        // self-declared adult lifts nothing"; the text gives a minor
+        // statement no age-out). An ADULT statement counts only while live.
+        if band.0 == 3 {
+            match ciris_persist::ask::withdrawals::withdrawn_held(dir.as_ref(), &r).await {
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some(_))) => continue,
+                _ => return None,
+            }
+            if let Some(ciris_verify_core::cde::Value::Uint(e)) = payload.get_text("expires_at") {
+                if !i64::try_from(*e).is_ok_and(|e| e > now) {
+                    continue;
+                }
+            }
         }
-        let expires = match payload.get_text("expires_at") {
-            Some(ciris_verify_core::cde::Value::Uint(u)) => Some(*u),
-            _ => None,
-        };
-        let newer = newest.as_ref().is_none_or(|(at, cur, _, _)| r.asserted_at_ms > *at || (r.asserted_at_ms == *at && r.id < *cur));
-        if newer {
-            newest = Some((r.asserted_at_ms, r.id, band == "adult", expires));
+        if lowest.is_none_or(|(rank, _)| band.0 < rank) {
+            lowest = Some(band);
         }
     }
-    matches!(newest, Some((_, _, true, expires)) if expires.is_none_or(|e| i64::try_from(e).is_ok_and(|e| e > now)))
+    lowest.map(|(_, name)| name)
 }
 
 pub(crate) fn routes() -> Router<ChatState> {

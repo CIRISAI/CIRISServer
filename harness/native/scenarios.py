@@ -1718,7 +1718,16 @@ def stage_later_chat(ctx: Ctx) -> None:
                       "device that had joined", [owner, new], r"add-device|rooms|room key", seen=dict(last))
         return
     words = f"from the later device {os.urandom(3).hex()}"
-    st, sent = new.api("POST", f"/v1/chat/{room}/messages", {"body": words})
+    # 409 community.seating with Retry-After is "ask again" (CIRISServer#960):
+    # a later device's key waits for its voice's room key from the person's
+    # first device, and a client holds the act and retries.
+    st, sent = 0, None
+    t_post = time.monotonic()
+    while time.monotonic() - t_post < wait:
+        st, sent = new.api("POST", f"/v1/chat/{room}/messages", {"body": words})
+        if not (st == 409 and isinstance(sent, dict) and sent.get("reason_id") == "community.seating"):
+            break
+        time.sleep(2)
     try:
         wait_for(f"{peer.name} to read the later device's message",
                  lambda: True if any(m.get("body") == words for m in peer.messages(room)) else None, wait, every=2)
@@ -1914,9 +1923,9 @@ def stage_pending_invite_reaches_later(ctx: Ctx) -> None:
 
 def stage_age_adult(ctx: Ctx) -> None:
     """A SELF-DECLARED ADULT READS BACK AS ONE (0.6.10; Eric 12-11: "self
-    declared adult needs to work"). With no statement the read is `unknown`;
-    after the owner states `adult` it is `adult`; a later `16_17` replaces
-    it."""
+    declared adult needs to work"), AND THE LOWEST OWN BAND WINS (Constitution
+    rc24). No statement reads `unknown`; after `adult` it is `adult`; a later
+    `16_17` becomes the read; `adult` stated again does not raise it."""
     a = _people(ctx, 1)[0]
 
     def band() -> Tuple[int, Any]:
@@ -1951,11 +1960,21 @@ def stage_age_adult(ctx: Ctx) -> None:
         ok = True
     except MeshError:
         ok = False
-    ctx.step("age:later_statement_replaces", ok=ok and st2 == 200, after=list(got.get("later") or []),
-             proves="a later statement replaces the earlier one: the read is never stuck at adult")
+    ctx.step("age:lower_band_stands", ok=ok and st2 == 200, after=list(got.get("later") or []),
+             proves="a lower band stated later is the read: the lowest own band wins")
     if not (ok and st2 == 200):
-        ctx.step.fail("age:later_statement_replaces_NOT", "a later band did not replace the stated adult",
+        ctx.step.fail("age:lower_band_stands_NOT", "a lower band stated after adult did not become the read",
                       [a], r"self age|age_", after=str(got.get("later")))
+        return
+    # ...and stating adult again never raises it (Constitution rc24).
+    st3, _ = a.api("POST", "/v1/self/age", {"band": "adult"})
+    time.sleep(3)
+    again = band()
+    ctx.step("age:adult_never_raises", ok=st3 == 200 and again == (200, "16_17"), after=list(again),
+             proves="a later own adult statement does not undo a minor band")
+    if not (st3 == 200 and again == (200, "16_17")):
+        ctx.step.fail("age:adult_never_raises_NOT", "a later adult statement raised a stated minor band",
+                      [a], r"self age|age_", after=str(again))
 
 
 def stage_later_invite(ctx: Ctx) -> None:

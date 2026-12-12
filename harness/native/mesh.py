@@ -419,8 +419,16 @@ class Node:
             return []
         return body.get("messages") or []
 
-    def say(self, room: str, text: str) -> Tuple[int, Any]:
-        return self.api("POST", f"/v1/chat/{room}/messages", {"body": text})
+    def say(self, room: str, text: str, seating_wait: float = 60.0) -> Tuple[int, Any]:
+        """Post a message. 409 `community.seating` (Retry-After) means "ask
+        again" (CIRISServer#960): held and retried, as a client does."""
+        deadline = time.monotonic() + seating_wait
+        while True:
+            st, body = self.api("POST", f"/v1/chat/{room}/messages", {"body": text})
+            seating = st == 409 and isinstance(body, dict) and body.get("reason_id") == "community.seating"
+            if not seating or time.monotonic() >= deadline:
+                return st, body
+            time.sleep(2)
 
 
 # ── a minimal WebSocket reader (stdlib), for a call's frames socket ─────────

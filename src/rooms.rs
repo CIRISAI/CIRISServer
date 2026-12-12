@@ -223,6 +223,15 @@ fn bytes_of(v: &Value, k: &str) -> Option<Vec<u8>> {
     v.get_text(k).and_then(Value::as_bytes).map(<[u8]>::to_vec)
 }
 
+/// An occurrence key's own voice that was carried before the identity's
+/// voice over the same row: kept by row id until that voice is put
+/// (`RoomsHost::carried_occurrence_ok`). Bounded and short-lived.
+fn deferred_voices() -> &'static std::sync::Mutex<std::collections::HashMap<[u8; 32], (Vec<u8>, std::time::Instant)>> {
+    static D: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<[u8; 32], (Vec<u8>, std::time::Instant)>>> =
+        std::sync::OnceLock::new();
+    D.get_or_init(Default::default)
+}
+
 /// A short mark of a binding key, for "already sealed to it".
 fn kem_mark(kem: &[u8]) -> String {
     use sha2::Digest as _;
@@ -2866,6 +2875,31 @@ impl RoomsHost {
             .into_iter()
             .filter(|t| t.key != own)
             .collect();
+        // ONE KEY OF A VOICE MINTS. An epoch is named (the minting voice,
+        // its number), and two keys of one voice (a person's two devices)
+        // that each mint "epoch 1" make two different keys under one name:
+        // the other members are granted one and cannot open what the other
+        // device seals (harness 12-12: the contact read neither device of
+        // the person). So a further key of a voice (a later device's own
+        // room key) waits for the voice's key from the voice's first key,
+        // which reaches it by `reach_mint`; with the first key gone, the
+        // lowest key of the voice mints.
+        if voice.of_voice.is_some() {
+            let siblings: Vec<&str> = wrap.iter().filter(|t| t.voice == minter).map(|t| t.key.as_str()).collect();
+            let first_live = siblings.iter().any(|k| *k == minter);
+            let lower_live = siblings.iter().any(|k| *k < own.as_str());
+            if first_live || lower_live {
+                return Err(said(
+                    409,
+                    "community.seating",
+                    "You're still being added to this room. Try again in a moment.",
+                    format!(
+                        "this device's key in {} waits for its voice's room key from the person's other device (it does not mint a second key under the voice's name)",
+                        room.group
+                    ),
+                ));
+            }
+        }
         let at = now_ms();
         let (name, handle) = {
             let g = self.keys().await?;
@@ -2977,6 +3011,33 @@ impl RoomsHost {
     async fn reach_room(&self, room: &RoomView, v: &Voice) -> Result<(), Refusal> {
         let w = v.writer().await.map_err(store)?;
         let rid = RoomId(room.group.clone());
+        // The voice's FIRST key mints as soon as the voice has a further key
+        // (a person's later device), not at this device's first write: the
+        // further key never mints under the voice's name (`ensure_mint`), so
+        // it would wait for a key that does not exist until this device
+        // happened to post (harness 12-12: the first device could not post
+        // in a room its person's other device had joined and not yet
+        // written in).
+        if v.of_voice.is_none() {
+            let has_key = {
+                let g = self.keys().await?;
+                g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
+                g.k().current_key(&rid, w.iss()).is_some()
+            };
+            if !has_key {
+                let own = identity_ref(&w.pen.kid);
+                let sibling = self
+                    .wrap_set(&room.group)
+                    .await
+                    .map(|ws| ws.iter().any(|t| t.voice == w.iss() && t.key != own))
+                    .unwrap_or(false);
+                if sibling {
+                    if let Err(e) = self.ensure_mint(room, &w, v).await {
+                        tracing::debug!(refusal = %e, room = %room.group, "rooms: the voice's first mint for its further key waits");
+                    }
+                }
+            }
+        }
         let mine: Vec<(KeyName, ciris_edge::rooms::keys::KeyHandle)> = {
             let g = self.keys().await?;
             g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
@@ -3616,7 +3677,23 @@ impl RoomsHost {
             .await
             .map_err(store)?;
         let bpub = voices.binding(person.iss()).await.map_err(store)?.public_key().as_bytes().to_vec();
-        let row = self.put_device_occurrence(person, &dw, &bpub, Some(contact), false).await?;
+        // The addressed binding just written is held in one voice for a
+        // moment, and this node's own owner reading waits while it is: the
+        // door then reads this node as no recipient of its own addressed
+        // occurrence (CC 6.1.9, "neither the signer's nor the contact's").
+        // Asked again for a few seconds; the catch-up pass writes it later
+        // if it still waits (persist `owed_by` AddressedOccurrence).
+        let mut tries = 0;
+        let row = loop {
+            match self.put_device_occurrence(person, &dw, &bpub, Some(contact), false).await {
+                Ok(row) => break row,
+                Err(r) if tries < 6 && r.to_string().contains("neither the signer's nor") => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                }
+                Err(r) => return Err(r),
+            }
+        };
         voices.mark_addressed_to(person.iss(), contact).await.map_err(store)?;
         self.note(format!("device occurrence {} of {} addressed to contact {contact}", row_hex(&row), person.iss()));
         self.wake().await;
@@ -3789,6 +3866,18 @@ impl RoomsHost {
         self.put(&nd.assemble(sig), "owner_binding node voice (addressed)").await?;
         self.wake().await;
         Ok(())
+    }
+
+    /// Every room key this node holds, to every key it has not reached
+    /// (`reach_all`), run from the catch-up pass: a grant written before the
+    /// recipient's seat concluded names heads that do not seat it and never
+    /// concludes, and nothing ran the sweep again once the seat did (harness
+    /// 12-12: the first device waited for its voice's room key from the
+    /// later device and never got it). Persist's `unreached` lists only what
+    /// no CONCLUDING grant reached, so a pass with nothing owed writes
+    /// nothing.
+    pub async fn catch_up_room_keys(&self) {
+        self.reach_all().await;
     }
 
     /// Every voice key this node signs with in rooms (the `voices` persist's
@@ -4919,11 +5008,120 @@ impl RoomsHost {
         self.hold_invitation(person, &v, pt, "the person's other device").await
     }
 
+    /// Whether a carried statement may go to the door: anything that is not
+    /// an `identity:occurrence`, and an occurrence only when
+    /// - every row it cites (a `refs` member whose path contains `cites`) is
+    ///   a row held here, and
+    /// - its author is the identity it names, and
+    /// - it is the identity's own voice signed by a live key of that
+    ///   identity (its own key, or a live device of it held here), or the
+    ///   occurrence key's own voice over a row this node already holds.
+    async fn carried_occurrence_ok(&self, st: &[u8], what: &str) -> bool {
+        let Ok(r) = rows::decode_statement(st) else { return true };
+        if r.family != ciris_persist::federation::edition2::occurrence::OCCURRENCE_FAMILY {
+            return true;
+        }
+        let refuse = |why: &str| {
+            tracing::warn!(what, row = %row_hex(&r.row_id), why, "rooms: a carried occurrence was not put");
+            false
+        };
+        // Every row it cites is a ROW held here: an unheld cite makes the
+        // readings about the identity wait for good, and a cite to a held
+        // object that is no row (a bundle) leaves them undecided. A later
+        // device's room-key placement is an occurrence too, and it cites
+        // rows the room already holds.
+        let dir = self.engine.federation_directory();
+        for n in r.names.iter().filter(|n| n.role.contains("cites")) {
+            if !matches!(
+                rows::load_row(dir.as_ref(), &n.row).await,
+                Ok(rows::Loaded::Row(_) | rows::Loaded::NotPresentable { .. })
+            ) {
+                return refuse("it cites a row not held here");
+            }
+        }
+        let Some(identity) = r.payload.get_text("identity_key_id").and_then(Value::as_text).map(str::to_owned) else {
+            return refuse("it names no identity");
+        };
+        if r.author.as_deref().is_some_and(|a| a != identity) {
+            return refuse("its author is not the identity it names");
+        }
+        let signer = identity_ref(&r.kid);
+        if r.iss == identity {
+            // The identity's own voice: its own key, or a live key of it.
+            if signer == identity {
+                return true;
+            }
+            let live = seats::devices_of(dir.as_ref(), &identity, false)
+                .await
+                .map(|ds| ds.iter().any(|d| d.key == signer))
+                .unwrap_or(false);
+            if live {
+                return true;
+            }
+            // The key being ADDED signing as the identity (a later device's
+            // room key cosigning its own placement under the voice): its
+            // proof of possession, admissible only over a row this node
+            // already holds, like the occurrence key's own voice below.
+            let added = r.payload.get_text("occurrence_key_id").and_then(Value::as_text) == Some(signer.as_str());
+            if added && !matches!(rows::load_row(dir.as_ref(), &r.row_id).await, Ok(rows::Loaded::Absent) | Err(_)) {
+                return true;
+            }
+            if added {
+                let mut g = deferred_voices().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let now = std::time::Instant::now();
+                g.retain(|_, (_, at)| now.duration_since(*at) < std::time::Duration::from_secs(600));
+                if g.len() < 256 {
+                    g.insert(r.row_id.0, (st.to_vec(), now));
+                }
+                tracing::debug!(what, row = %row_hex(&r.row_id), "rooms: the added key's voice came before the identity's; kept until it does");
+                return false;
+            }
+            return refuse("its signer is no live key of the identity it names");
+        }
+        // The occurrence key's own voice (its proof of possession): only
+        // over a row already held here, signed by the key it names.
+        let occurrence = r.payload.get_text("occurrence_key_id").and_then(Value::as_text);
+        if occurrence != Some(r.iss.as_str()) || signer != r.iss {
+            return refuse("it is neither the identity's voice nor the occurrence key's own");
+        }
+        // Held in any form: the identity's voice alone is not presentable
+        // as a row yet, and that is exactly the state this voice completes.
+        if matches!(rows::load_row(dir.as_ref(), &r.row_id).await, Ok(rows::Loaded::Absent) | Err(_)) {
+            // Carried rows arrive in no fixed order: kept (bounded, for ten
+            // minutes) and put when the identity's voice over the same row
+            // is, never before.
+            let mut g = deferred_voices().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = std::time::Instant::now();
+            g.retain(|_, (_, at)| now.duration_since(*at) < std::time::Duration::from_secs(600));
+            if g.len() < 256 {
+                g.insert(r.row_id.0, (st.to_vec(), now));
+            }
+            tracing::debug!(what, row = %row_hex(&r.row_id), "rooms: the occurrence key's voice came before the identity's; kept until it does");
+            return false;
+        }
+        true
+    }
+
     /// A carried row through the door; an answer that is not a row is noted.
     async fn admit_carried(&self, st: &[u8], what: &str) -> Option<RowId> {
         if st.is_empty() {
             return None;
         }
+        // A carried `identity:occurrence` is put only when it could count
+        // (CC 3.3.6: an occurrence is signed by a live roster key of the
+        // identity it names, and carries the occurrence key's own statement).
+        // Carried statements come sealed from anyone who knows a binding
+        // key, and one occurrence a stranger signs about another person
+        // stalls every reading about that person (persist 62.3 to 62.7).
+        if !self.carried_occurrence_ok(st, what).await {
+            return None;
+        }
+        // The occurrence key's own voice that came before the identity's
+        // was kept (`carried_occurrence_ok`): once the identity's voice is
+        // put, it follows.
+        let waiting = RowId::of_statement(st).and_then(|id| {
+            deferred_voices().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id.0)
+        });
         match self.engine.put_edition2_statement(st, None).await {
             Ok(out) => {
                 if !matches!(
@@ -4935,6 +5133,11 @@ impl RoomsHost {
                 }
             }
             Err(e) => self.note(format!("{what}: the door refused: {e}")),
+        }
+        if let Some((dv, _)) = waiting {
+            if let Err(e) = self.engine.put_edition2_statement(&dv, None).await {
+                self.note(format!("{what}: the occurrence key's kept voice: the door refused: {e}"));
+            }
         }
         self.wake().await;
         RowId::of_statement(st)
