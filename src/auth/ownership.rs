@@ -1522,15 +1522,29 @@ pub async fn promote_owner_binding_to_federation(
 ) -> Result<PromotedOwnerBinding, OwnershipError> {
     // The node MUST already be owned (you cannot announce an ownership you
     // do not hold).
-    let owner = node_owner(engine, node_key_id)
-        .await
-        .map_err(OwnershipError::Persist)?
-        .ok_or_else(|| {
-            OwnershipError::Validation(
-                "node is not owner-bound — claim ownership before announcing it to the federation"
-                    .into(),
-            )
-        })?;
+    let owner = match node_owner(engine, node_key_id).await.map_err(OwnershipError::Persist)? {
+        Some(o) => o,
+        None => {
+            // Why the reading has no owner: what each statement of each
+            // owner binding of this node waits on (persist 62.8.0 reads only
+            // proven statements; agent 3.0.7 staged QA 12-12).
+            let dir = engine.federation_directory();
+            if let Ok(ids) = ciris_persist::ask::rows::rows_about(dir.as_ref(), &node_key_id.to_owned()).await {
+                for id in ids.into_iter().take(12) {
+                    let Ok(sts) = dir.edition2_voices(&id).await else { continue };
+                    let fam = sts.first().and_then(|st| ciris_persist::ask::rows::decode_statement(st).ok()).map(|r| r.family);
+                    if fam.as_deref().is_some_and(|f| f.starts_with("ownership")) {
+                        let why = engine.voice_readings(&id.0).await;
+                        tracing::warn!(node = %node_key_id, row = %id.hex(), why = ?why,
+                            "announce: the node reads as unowned; an owner binding of it, by statement");
+                    }
+                }
+            }
+            return Err(OwnershipError::Validation(
+                "node is not owner-bound — claim ownership before announcing it to the federation".into(),
+            ));
+        }
+    };
 
     // Already federation-scoped ⇒ nothing to widen, and no signer is used.
     // Checked BEFORE the signer: a device that joined a person by the

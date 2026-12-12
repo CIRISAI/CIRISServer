@@ -2092,9 +2092,26 @@ def stage_roll_further_key(ctx: Ctx) -> None:
 
     def reads(n: Node, text: str) -> bool:
         return any(m.get("body") == text for m in n.messages(room))
-    for n in ctx.mesh.nodes.values():
-        if n is not new:
-            roll(n)
+    def mixed(label: str, writer: Node, readers: List[Node]) -> None:
+        text = f"{label} from {writer.name} {os.urandom(3).hex()}"
+        st, _ = writer.say(room, text, seating_wait=wait)
+        for r in readers:
+            try:
+                wait_for(f"{r.name} to read {writer.name} ({label})", lambda r=r: True if reads(r, text) else None, wait, every=2)
+                got = True
+            except MeshError:
+                got = False
+            ctx.step(f"roll_key:{label}:{r.name}<{writer.name}", ok=got and st in (200, 201), status=st,
+                     proves="a mixed-version mesh: an old node reads a new node's new messages and the reverse")
+            if not (got and st in (200, 201)):
+                ctx.step.fail(f"roll_key:{label}_NOT:{r.name}<{writer.name}", f"{r.name} never read {writer.name} "
+                              f"in the mixed mesh ({label})", [r, writer], r"grant|key_not_held|not opened|signer")
+    # Mixed versions (client ask 12-12): the person's FIRST device rolls
+    # alone. The later device and the other person stay OLD.
+    roll(owner)
+    mixed("a_new", owner, [new, peer])   # old reads new, including the new grant fields
+    mixed("c_old", peer, [owner])         # new reads an old person's first device
+    roll(peer)
     # With the holder still on OLD, its further key has shown no possession:
     # on the NEW nodes what it signed is expected NOT to read. Recorded, not
     # judged (a NEW node that reads it means the old reading is still there).
@@ -2102,6 +2119,7 @@ def stage_roll_further_key(ctx: Ctx) -> None:
     ctx.step("roll_key:before_holder", owner_reads=reads(owner, words), peer_reads=reads(peer, words),
              proves="while the holder runs OLD, its further key's message does not read on the NEW nodes")
     roll(new)
+    t_holder = time.monotonic()
     for n in (owner, peer, new):
         try:
             wait_for(f"{n.name} to read the later device's earlier message again", lambda n=n: True if reads(n, words) else None,
@@ -2109,7 +2127,7 @@ def stage_roll_further_key(ctx: Ctx) -> None:
             ok = True
         except MeshError:
             ok = False
-        ctx.step(f"roll_key:reads_again:{n.name}", ok=ok,
+        ctx.step(f"roll_key:reads_again:{n.name}", ok=ok, seconds_after_holder_roll=round(time.monotonic() - t_holder, 1),
                  proves="after the holder upgrades, what its further key signed reads on every node, with no other act")
         if not ok:
             ctx.step.fail(f"roll_key:reads_again_NOT:{n.name}", f"{n.name} does not read the later device's earlier "
@@ -2135,6 +2153,29 @@ def stage_roll_further_key(ctx: Ctx) -> None:
             if not got:
                 ctx.step.fail(f"roll_key:reads_NOT:{reader.name}<{writer}", f"{reader.name} never read {writer}'s "
                               "message after the roll", [reader], r"key_not_held|grant|not opened|possession")
+
+
+def stage_announce_now(ctx: Ctx) -> None:
+    """ANNOUNCE RIGHT AFTER THE CLAIM (agent 3.0.7 staged QA, 12-12): on a
+    split home the owner reading answered no owner one second after a good
+    claim, in 1 of 2 runs. Each person's node announces at once, then again
+    after 5 s and 30 s if it was refused."""
+    for n in ctx.mesh.people:
+        if not n.token:
+            continue
+        seen = []
+        for wait_s in (0, 5, 30):
+            time.sleep(wait_s)
+            st, body = n.api("POST", "/v1/federation/announce", {})
+            seen.append((wait_s, st, str((body or {}).get("error") if isinstance(body, dict) else body)[:120]))
+            if st in (200, 201):
+                break
+        ok = seen[0][1] in (200, 201)
+        ctx.step(f"announce_now:{n.name}", ok=ok, seen=seen,
+                 proves="a node announces at once after its claim")
+        if not ok:
+            ctx.step.fail(f"announce_now_NOT:{n.name}", f"{n.name} was refused its announce right after the claim",
+                          [n], r"owner-bound|announce|by statement|owner reading", seen=seen)
 
 
 def stage_later_invite(ctx: Ctx) -> None:
@@ -3519,7 +3560,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "direct_after_accept_by_id": stage_direct_after_accept_by_id,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
     "later_rooms": stage_later_rooms, "later_chat": stage_later_chat, "later_invite": stage_later_invite,
-    "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "roll_further_key": stage_roll_further_key, "leave_room": stage_leave_room, "age_adult": stage_age_adult, "later_invites": stage_later_device_invites, "pending_invite": stage_pending_invite, "pending_invite_later": stage_pending_invite_reaches_later, "later_contact": stage_later_device_contact, "fed_claim_link": stage_fed_claim_link,
+    "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "announce_now": stage_announce_now, "roll_further_key": stage_roll_further_key, "leave_room": stage_leave_room, "age_adult": stage_age_adult, "later_invites": stage_later_device_invites, "pending_invite": stage_pending_invite, "pending_invite_later": stage_pending_invite_reaches_later, "later_contact": stage_later_device_contact, "fed_claim_link": stage_fed_claim_link,
 }
 
 # scenario → (default topology, stages)
@@ -3553,6 +3594,7 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "call": ("pair", ["boot", "claim", "chat", "call"]),
     "traces": ("pair", ["boot", "claim", "traces"]),
     "fold": ("fold-pair", ["boot", "claim", "chat", "call"]),
+    "fold_announce": ("fold-pair", ["boot", "claim", "announce_now"]),
     "all": ("pair", ["boot", "claim", "contact", "chat", "room_file", "call", "traces"]),
     # Codes are the only link (no canonical, no bootstrap anywhere).
     "codes": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "codes_restart"]),
