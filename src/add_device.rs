@@ -94,6 +94,11 @@ const ANSWER_BUDGET: usize = 7_600;
 /// telling that was missed (a node that was away).
 pub const FOLLOW_FIRST: Duration = Duration::from_secs(20);
 pub const FOLLOW_EVERY: Duration = Duration::from_secs(300);
+/// A follow pass another node refused or did not answer is run again after
+/// this long, at most [`FOLLOW_QUICK_TRIES`] times in a row.
+pub const FOLLOW_QUICK: Duration = Duration::from_secs(10);
+/// See [`FOLLOW_QUICK`].
+pub const FOLLOW_QUICK_TRIES: u32 = 6;
 /// The first catch-up pass after start (persist `owed_by`, CIRISServer#985).
 pub const OWED_FIRST: Duration = Duration::from_secs(15);
 /// Catch-up passes after that: what a person owes is read from the rows and
@@ -361,6 +366,9 @@ pub struct AddDevice {
     /// One such pass at a time.
     following: tokio::sync::Mutex<()>,
     follow_task: Mutex<Option<tokio::task::AbortHandle>>,
+    /// A follow pass was refused or unanswered by another node of the
+    /// person: the loop tries again soon, not at its five-minute timer.
+    follow_again: std::sync::atomic::AtomicBool,
     /// The home's user seed directory: where this node opens its person's
     /// pen for an act another node of the person asks of it (set by the
     /// routes, which know it).
@@ -394,6 +402,7 @@ impl AddDevice {
             follow: tokio::sync::Notify::new(),
             following: tokio::sync::Mutex::new(()),
             follow_task: Mutex::new(None),
+            follow_again: std::sync::atomic::AtomicBool::new(false),
             seed_dir: std::sync::OnceLock::new(),
         });
         let _ = CURRENT.set(Arc::downgrade(&me));
@@ -1739,6 +1748,10 @@ impl AddDevice {
                 if at_join {
                     tracing::warn!(person = %person, answer = ?other, "add-device: the owner's node did not list the person's rooms");
                 } else {
+                    // The other node may not read this node as its person's
+                    // yet (an owner binding arriving statement by statement
+                    // reads as no owner for a moment): asked again soon.
+                    self.follow_again.store(true, std::sync::atomic::Ordering::Relaxed);
                     tracing::debug!(person = %person, answer = ?other, "add-device: another node of the person did not list the person's rooms");
                 }
                 return (0, 0);
@@ -1861,6 +1874,7 @@ impl AddDevice {
 
     async fn follow_loop(self: Arc<Self>) {
         let mut next = tokio::time::Instant::now() + FOLLOW_FIRST;
+        let mut quick = 0u32;
         loop {
             tokio::select! {
                 () = tokio::time::sleep_until(next) => {
@@ -1869,6 +1883,16 @@ impl AddDevice {
                 }
                 () = self.follow.notified() => self.follow_person_rooms().await,
                 () = self.rooms.rooms_changed() => self.tell_own_nodes().await,
+            }
+            // A pass another node refused or did not answer is run again
+            // soon, a bounded number of times (field of the harness: the
+            // first device waited five minutes for a room its person's
+            // later device had founded).
+            if self.follow_again.swap(false, std::sync::atomic::Ordering::Relaxed) && quick < FOLLOW_QUICK_TRIES {
+                quick += 1;
+                next = next.min(tokio::time::Instant::now() + FOLLOW_QUICK);
+            } else if quick >= FOLLOW_QUICK_TRIES || next > tokio::time::Instant::now() + FOLLOW_QUICK {
+                quick = 0;
             }
         }
     }

@@ -1912,6 +1912,52 @@ def stage_pending_invite_reaches_later(ctx: Ctx) -> None:
         ctx.step.fail("pending_later:accept_NOT", "the new device's accept was refused", [new], r"invit|accept|seat")
 
 
+def stage_age_adult(ctx: Ctx) -> None:
+    """A SELF-DECLARED ADULT READS BACK AS ONE (0.6.10; Eric 12-11: "self
+    declared adult needs to work"). With no statement the read is `unknown`;
+    after the owner states `adult` it is `adult`; a later `16_17` replaces
+    it."""
+    a = _people(ctx, 1)[0]
+
+    def band() -> Tuple[int, Any]:
+        st, body = a.api("GET", "/v1/self/age")
+        return st, (body or {}).get("band") if isinstance(body, dict) else body
+    st0, b0 = band()
+    st1, said = a.api("POST", "/v1/self/age", {"band": "adult"})
+    got: Dict[str, Any] = {}
+
+    def adult() -> Optional[bool]:
+        got["read"] = band()
+        return True if got["read"] == (200, "adult") else None
+    try:
+        wait_for("the owner's stated adult band to read back", adult, 30, every=1)
+        ok = True
+    except MeshError:
+        ok = False
+    ctx.step("age:adult_reads_back", ok=ok and (st0, b0) == (200, "unknown") and st1 == 200,
+             before=[st0, b0], stated=st1, after=list(got.get("read") or []),
+             proves="no statement reads unknown; a self-declared adult reads adult")
+    if not (ok and (st0, b0) == (200, "unknown") and st1 == 200):
+        ctx.step.fail("age:adult_reads_back_NOT", "the owner's own age read did not answer what they stated",
+                      [a], r"self age|age_", before=[st0, b0], stated=str(said)[:200], after=str(got.get("read")))
+        return
+    st2, _ = a.api("POST", "/v1/self/age", {"band": "16_17"})
+
+    def minor() -> Optional[bool]:
+        got["later"] = band()
+        return True if got["later"] == (200, "16_17") else None
+    try:
+        wait_for("a later statement to replace the adult one", minor, 30, every=1)
+        ok = True
+    except MeshError:
+        ok = False
+    ctx.step("age:later_statement_replaces", ok=ok and st2 == 200, after=list(got.get("later") or []),
+             proves="a later statement replaces the earlier one: the read is never stuck at adult")
+    if not (ok and st2 == 200):
+        ctx.step.fail("age:later_statement_replaces_NOT", "a later band did not replace the stated adult",
+                      [a], r"self age|age_", after=str(got.get("later")))
+
+
 def stage_later_invite(ctx: Ctx) -> None:
     """AN INVITATION ANSWERED ON THE LATER DEVICE (CIRISServer#976): another
     person opens a chat with the owner after the owner's second device
@@ -3294,7 +3340,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "direct_after_accept_by_id": stage_direct_after_accept_by_id,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
     "later_rooms": stage_later_rooms, "later_chat": stage_later_chat, "later_invite": stage_later_invite,
-    "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "later_invites": stage_later_device_invites, "pending_invite": stage_pending_invite, "pending_invite_later": stage_pending_invite_reaches_later, "later_contact": stage_later_device_contact, "fed_claim_link": stage_fed_claim_link,
+    "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "age_adult": stage_age_adult, "later_invites": stage_later_device_invites, "pending_invite": stage_pending_invite, "pending_invite_later": stage_pending_invite_reaches_later, "later_contact": stage_later_device_contact, "fed_claim_link": stage_fed_claim_link,
 }
 
 # scenario → (default topology, stages)
@@ -3359,6 +3405,7 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "add_device_away": ("pair-plus-device", ["boot", "claim", "codes", "codes_chat", "second_away", "add_device"]),
     # Field 12-11: a person added a second device, THEN a new contact added
     # them by code and opened a chat: refused 409 invitee_has_no_binding_key.
+    "age": ("pair", ["boot", "claim", "age_adult"]),
     "add_device_then_contact": ("pair-plus-device", ["boot", "claim", "add_device", "later_contact"]),
     # Client dial 12-11 on 0.6.9: the joined device opens the chat itself.
     "add_device_then_invite": ("pair-plus-device", ["boot", "claim", "add_device", "later_invites"]),

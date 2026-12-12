@@ -10,9 +10,10 @@
 //!   person owns. There is no read by another person's key id, here or on
 //!   any other route: a gate that needs to know gets yes or no.
 //!
-//! What the read answers is persist's: a self-declared `adult` raises
-//! nothing and reads `unknown`; the coarse `minor` reads `under_13`; an
-//! expired statement reads `unknown`.
+//! What the read answers is persist's, with one addition: persist reads a
+//! self-declared `adult` as `unknown` (it raises nothing for a gate), and the
+//! person's own read here answers `adult` for it (0.6.10; Eric 12-11). The
+//! coarse `minor` reads `under_13`; an expired statement reads `unknown`.
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -85,7 +86,19 @@ async fn read_band(State(st): State<ChatState>, headers: HeaderMap) -> Response 
         Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "self.age_unreadable", "Your age couldn't be read on this node right now.", e),
     };
     match engine.age_band_fine(&owner.key_id, &owner.key_id).await {
-        Ok(b) => (StatusCode::OK, Json(json!({ "band": b.as_str(), "of": owner.key_id, "source": "self_declared" }))).into_response(),
+        Ok(b) => {
+            // Persist reads a self-declared adult as `unknown` (it raises
+            // nothing for a gate). The person's own read says what they
+            // stated: `adult` when their newest live statement is one
+            // (Eric 12-11: "self declared adult needs to work"). Reached
+            // only after persist's owner check passed.
+            let band = if b.as_str() == "unknown" && stated_adult(&engine, &owner.key_id).await {
+                "adult"
+            } else {
+                b.as_str()
+            };
+            (StatusCode::OK, Json(json!({ "band": band, "of": owner.key_id, "source": "self_declared" }))).into_response()
+        }
         Err(e) => {
             let text = e.to_string();
             if text.contains("age_band_read_not_owner") || text.contains("age_band_read_not_subject") {
@@ -97,6 +110,45 @@ async fn read_band(State(st): State<ChatState>, headers: HeaderMap) -> Response 
             }
         }
     }
+}
+
+/// Whether `subject`'s newest self-declared band, asserted by now, not
+/// withdrawn and not expired, is `adult`. The same selection persist's
+/// `self_declared_band_fine` makes (newest by `asserted_at`, a tie to the
+/// lowest row id), read for the one band persist does not answer. A read
+/// that cannot conclude says no.
+async fn stated_adult(engine: &ciris_persist::Engine, subject: &str) -> bool {
+    use ciris_persist::ask::rows::{self, Loaded};
+    let dir = engine.federation_directory();
+    let now = chrono::Utc::now().timestamp_millis();
+    let Ok(ids) = rows::rows_about(dir.as_ref(), subject).await else { return false };
+    let mut newest: Option<(i64, ciris_persist::federation::edition2::names::RowId, bool, Option<u64>)> = None;
+    for id in ids {
+        let Ok(Loaded::Row(r)) = rows::load_row(dir.as_ref(), &id).await else { continue };
+        if r.sub != subject || r.signer != subject || r.row_type != "scores" {
+            continue;
+        }
+        let Some(payload) = r.payload.as_ref() else { continue };
+        let Some(dim) = payload.get_text("dimension").and_then(|v| v.as_text()) else { continue };
+        let Some(band) = dim.strip_prefix("age_self_declared:band:").and_then(|b| b.strip_suffix(":v1")) else { continue };
+        if r.asserted_at_ms > now {
+            continue;
+        }
+        match ciris_persist::ask::withdrawals::withdrawn_held(dir.as_ref(), &r).await {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(_))) => continue,
+            _ => return false,
+        }
+        let expires = match payload.get_text("expires_at") {
+            Some(ciris_verify_core::cde::Value::Uint(u)) => Some(*u),
+            _ => None,
+        };
+        let newer = newest.as_ref().is_none_or(|(at, cur, _, _)| r.asserted_at_ms > *at || (r.asserted_at_ms == *at && r.id < *cur));
+        if newer {
+            newest = Some((r.asserted_at_ms, r.id, band == "adult", expires));
+        }
+    }
+    matches!(newest, Some((_, _, true, expires)) if expires.is_none_or(|e| i64::try_from(e).is_ok_and(|e| e > now)))
 }
 
 pub(crate) fn routes() -> Router<ChatState> {
