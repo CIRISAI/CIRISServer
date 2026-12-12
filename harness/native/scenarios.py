@@ -1769,6 +1769,12 @@ def _later_device_contact(ctx: Ctx, new_opens: bool) -> None:
         return
     peer = next(p for p in ctx.mesh.people if p.token and p is not owner and p is not new)
     wait = max(ctx.args.arrive_wait, 90)
+    # The person states their name on their FIRST device (client dial 12-12:
+    # the joined device showed "No name yet").
+    person_name = f"Ada {os.urandom(2).hex()}"
+    st_name, _ = owner.api("PUT", "/v1/self/name", {"display_name": person_name})
+    ctx.step("later_contact:name_set", ok=st_name == 200, status=st_name,
+             proves="the person states their name on their first device")
     for n in (new, peer):
         n.node_code()
         st, body = n.api("POST", "/v1/federation/announce", {})
@@ -1866,6 +1872,45 @@ def _later_device_contact(ctx: Ctx, new_opens: bool) -> None:
             if not got:
                 ctx.step.fail(f"later_contact:reads_NOT:{reader.name}<{writer}", f"{reader.name} never read "
                               f"{writer}'s message", [reader], r"key_not_held|grant|not opened|room key")
+    # The later device shows its person's name (set on the first device).
+    seen_name: Dict[str, Any] = {}
+
+    def named() -> Optional[bool]:
+        stn, body = new.api("GET", "/v1/self/name")
+        seen_name.update(status=stn, name=(body or {}).get("display_name") if isinstance(body, dict) else None)
+        return True if seen_name["name"] == person_name else None
+    try:
+        wait_for("the later device to show its person's name", named, wait, every=3)
+        ok = True
+    except MeshError:
+        ok = False
+    ctx.step("later_contact:name_on_later_device", ok=ok and st_name == 200, seen=dict(seen_name),
+             proves="a device added later shows the name its person stated on their first device")
+    if not (ok and st_name == 200):
+        ctx.step.fail("later_contact:name_on_later_device_NOT", "the later device does not show its person's name",
+                      [new, owner], r"names:", seen=dict(seen_name))
+    # Both devices of the person read the room as their pair chat with the
+    # contact (the dial: is_pair_room false on the device that did not open it).
+    for d in (owner, new):
+        seen_pair: Dict[str, Any] = {}
+
+        def paired() -> Optional[bool]:
+            stc, body = d.api("GET", "/v1/contacts")
+            rows = (body or {}).get("contacts") or [] if isinstance(body, dict) else []
+            row = next((r for r in rows if r.get("fed_id") == peer.person), None)
+            seen_pair.update(status=stc, listed=row is not None,
+                             chat=(row or {}).get("chat_community_id"))
+            return True if seen_pair["chat"] == room else None
+        try:
+            wait_for(f"{d.name} to read the room as its pair chat with the contact", paired, wait, every=3)
+            ok = True
+        except MeshError:
+            ok = False
+        ctx.step(f"later_contact:pair_room:{d.name}", ok=ok, seen=dict(seen_pair),
+                 proves="each device of the person reads the room as the pair chat with that contact")
+        if not ok:
+            ctx.step.fail(f"later_contact:pair_room_NOT:{d.name}", f"{d.name} does not read the room as the pair "
+                          "chat with the contact", [d], r"pair|contacts", seen=dict(seen_pair))
 
 
 def stage_pending_invite(ctx: Ctx) -> None:
@@ -1975,6 +2020,45 @@ def stage_age_adult(ctx: Ctx) -> None:
     if not (st3 == 200 and again == (200, "16_17")):
         ctx.step.fail("age:adult_never_raises_NOT", "a later adult statement raised a stated minor band",
                       [a], r"self age|age_", after=str(again))
+
+
+def stage_leave_room(ctx: Ctx) -> None:
+    """A PERSON WHO LEFT IS TOLD SO (client dial 12-12). After a leave, a send
+    and a read answer 404 `community.left`, at once and for good: never 409
+    `community.seating` ("still being added"), which a client retries."""
+    a, b = _people(ctx, 2)
+    room = ctx.values.get("room")
+    if not room:
+        ctx.step.fail("leave:no_room_NOT", "this stage follows a chat both people are seated in", [])
+        return
+    try:
+        wait_for(f"{b.name} to be seated before leaving",
+                 lambda: True if b.api("GET", f"/v1/chat/{room}/messages")[0] == 200 else None, 90, every=2)
+    except MeshError:
+        ctx.step.fail("leave:seated_NOT", "the person was never seated in the room", [b], r"seat")
+        return
+    st, body = b.api("POST", f"/v1/communities/{room}/leave", {})
+    ctx.step("leave:left", ok=st == 200, status=st, proves="the person leaves the room")
+    if st != 200:
+        ctx.step.fail("leave:left_NOT", "the leave was refused", [b], r"resign|leave", answer=str(body)[:200])
+        return
+    seen: List[Tuple[int, Any]] = []
+    t0 = time.monotonic()
+    final = False
+    while time.monotonic() - t0 < 40:
+        stp, post = b.api("POST", f"/v1/chat/{room}/messages", {"body": "after leaving"})
+        reason = (post or {}).get("reason_id") if isinstance(post, dict) else None
+        seen.append((stp, reason))
+        if (stp, reason) == (404, "community.left"):
+            final = True
+            break
+        time.sleep(2)
+    seating = [x for x in seen if x[1] == "community.seating"]
+    ctx.step("leave:send_says_left", ok=final and not seating, seen=seen[-4:], seconds=round(time.monotonic() - t0, 1),
+             proves="a send after leaving answers 404 community.left, never community.seating")
+    if not (final and not seating):
+        ctx.step.fail("leave:send_says_left_NOT", "a send after leaving did not answer community.left",
+                      [b], r"seating|left|resign", seen=seen[-6:])
 
 
 def stage_later_invite(ctx: Ctx) -> None:
@@ -3359,7 +3443,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "direct_after_accept_by_id": stage_direct_after_accept_by_id,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
     "later_rooms": stage_later_rooms, "later_chat": stage_later_chat, "later_invite": stage_later_invite,
-    "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "age_adult": stage_age_adult, "later_invites": stage_later_device_invites, "pending_invite": stage_pending_invite, "pending_invite_later": stage_pending_invite_reaches_later, "later_contact": stage_later_device_contact, "fed_claim_link": stage_fed_claim_link,
+    "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "leave_room": stage_leave_room, "age_adult": stage_age_adult, "later_invites": stage_later_device_invites, "pending_invite": stage_pending_invite, "pending_invite_later": stage_pending_invite_reaches_later, "later_contact": stage_later_device_contact, "fed_claim_link": stage_fed_claim_link,
 }
 
 # scenario → (default topology, stages)
@@ -3425,6 +3509,7 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     # Field 12-11: a person added a second device, THEN a new contact added
     # them by code and opened a chat: refused 409 invitee_has_no_binding_key.
     "age": ("pair", ["boot", "claim", "age_adult"]),
+    "leave": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "leave_room"]),
     "add_device_then_contact": ("pair-plus-device", ["boot", "claim", "add_device", "later_contact"]),
     # Client dial 12-11 on 0.6.9: the joined device opens the chat itself.
     "add_device_then_invite": ("pair-plus-device", ["boot", "claim", "add_device", "later_invites"]),

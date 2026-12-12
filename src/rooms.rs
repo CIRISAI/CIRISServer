@@ -1733,9 +1733,14 @@ impl RoomsHost {
     /// tried again on a later pass.
     pub async fn publish_name(&self, person: &Writer) -> usize {
         let owner = person.iss().to_owned();
-        // Adopts the label typed at setup when no name was stated yet.
-        let _ = self.own_name(&owner).await;
-        let Some(raw) = self.names().own.get(&owner).cloned() else {
+        // Adopts the label typed at setup when no name was stated yet; on a
+        // device added later, the name its person published elsewhere, so a
+        // room only this device is in carries the person's name too.
+        let adopted = self.own_name(&owner).await;
+        // A name this node holds itself is written as it stands (an empty
+        // one clears it in the rooms); with none, the adopted one.
+        let stated = self.names().own.get(&owner).cloned();
+        let Some(raw) = stated.or(adopted.map(|(n, _)| n)) else {
             return 0;
         };
         let Ok(voices) = self.voices().await else { return 0 };
@@ -1802,10 +1807,19 @@ impl RoomsHost {
             return Ok(true);
         };
         let voices = self.voices().await?;
-        let mine: Option<String> = match voices.get(group).await.map_err(store)? {
-            Some(v) => v.writer().await.ok().map(|w| w.pen.iss),
+        // This node's own voice in the room, skipped only when this node
+        // holds its person's name itself: a later device signs as its
+        // person's voice, so the name row its person's other device wrote
+        // is "its own voice's" and is the one row it needs (client dial
+        // 12-12: "No name yet" on the joined device).
+        let own_voice: Option<(String, String)> = match voices.get(group).await.map_err(store)? {
+            Some(v) => v.writer().await.ok().map(|w| (w.pen.iss, v.person.clone())),
             None => None,
         };
+        let mine: Option<String> = own_voice
+            .as_ref()
+            .filter(|(_, person)| self.names().own.get(person).is_some_and(|n| !n.is_empty()))
+            .map(|(iss, _)| iss.clone());
         let held = self.held_in(group, NAME_DIMENSION).await?;
         let mut unresolved = false;
         let mut latest: BTreeMap<String, (u64, String)> = BTreeMap::new();
@@ -1836,7 +1850,12 @@ impl RoomsHost {
             }
         }
         for (author, (at, name)) in latest {
-            let person = if view.private { self.person_behind(group, &author) } else { Some(author.clone()) };
+            let person = match &own_voice {
+                // This node's own voice is its own person's.
+                Some((iss, person)) if *iss == author => Some(person.clone()),
+                _ if view.private => self.person_behind(group, &author),
+                _ => Some(author.clone()),
+            };
             let Some(person) = person else {
                 unresolved = true;
                 continue;
@@ -2434,6 +2453,16 @@ impl RoomsHost {
             }
         }
         let key = v.writer().await.map_err(store)?.pen.iss;
+        // A held removal or resignation of this key ends the matter: the
+        // person left or was removed, and is not "still being added".
+        if let Ok(ends) = self.held_ends().await {
+            if ends.iter().any(|(_, g, member)| g == group && *member == key) {
+                if let Err(e) = voices.drop_accepted(group).await {
+                    tracing::debug!(error = %e, room = %group, "rooms: the accepted invitation of an ended seat is not dropped");
+                }
+                return Ok(false);
+            }
+        }
         let seated = match self.view(group).await {
             Ok(Some(room)) => room.roster.contains(&key),
             // No room rows, or a member list persist cannot decide yet: the
@@ -2447,6 +2476,31 @@ impl RoomsHost {
             tracing::info!(room = %group, key = %key, "rooms: this node's room key is seated; the accepted invitation is settled");
         }
         Ok(!seated)
+    }
+
+    /// How `person`'s membership of `group` ended, by a row this node holds
+    /// about its own key in the room: `"left"` (their own resignation) or
+    /// `"removed"` (the room's removal). `None`: no such row is held (never a
+    /// member here, or still one).
+    pub async fn ended_how(&self, group: &str, person: &str) -> Option<&'static str> {
+        let voices = self.voices().await.ok()?;
+        let v = voices.get(group).await.ok()??;
+        if v.person != person {
+            return None;
+        }
+        let key = v.writer().await.ok()?.pen.iss;
+        let mut how = None;
+        for dimension in [RESIGNATION_DIMENSION, REMOVAL_DIMENSION] {
+            let Ok(held) = self.held_in(group, dimension).await else { continue };
+            for h in &held {
+                if text_of(&h.row.payload, "dimension").as_deref() == Some(dimension)
+                    && text_of(&h.row.payload, "member").as_deref() == Some(key.as_str())
+                {
+                    how = Some(if dimension == RESIGNATION_DIMENSION { "left" } else { "removed" });
+                }
+            }
+        }
+        how
     }
 
     /// The rooms `person` is seated in, by persist (public: the person;
@@ -4202,6 +4256,46 @@ impl RoomsHost {
     }
 
     /// Remember the two-person room `owner` opened with `other`.
+    /// The person's name as another device of theirs holds it: kept here as
+    /// the name the person gave, when this device holds no name of its own
+    /// for them (a device added later; a name stated here always wins).
+    pub async fn adopt_person_name(&self, person: &str, name: &str) {
+        self.names_ready().await;
+        let Ok(Some(name)) = clean_name(name) else { return };
+        if self.names().own.get(person).is_some_and(|n| !n.is_empty()) {
+            return;
+        }
+        if self.names().given.get(person).is_some_and(|(_, n)| *n == name) {
+            return;
+        }
+        let at = now_ms();
+        if let Ok(voices) = self.voices().await {
+            if let Err(e) = voices.name_put(&format!("name/given/{person}"), &format!("{at}\n{name}")).await {
+                tracing::debug!(error = %e, "names: the person's name from their other device was not kept");
+            }
+        }
+        self.names().given.insert(person.to_owned(), (at, name));
+        self.names_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(person = %person, "names: this device took its person's name from their other device");
+    }
+
+    /// Who the pair room `group` is with, by this device's record.
+    pub async fn pair_of_room(&self, group: &str) -> Option<String> {
+        self.voices().await.ok()?.pair_with(group).await.ok().flatten()
+    }
+
+    /// A pair room another device of `person` names: recorded here unless
+    /// this device already keeps a pair room with that person (a race
+    /// between two rooms is settled by `settle_pair_races`, not here).
+    pub async fn remember_pair_from_own_device(&self, person: &str, other: &str, group: &str) {
+        let Ok(voices) = self.voices().await else { return };
+        if matches!(voices.pair(person, other).await, Ok(None)) && matches!(voices.pair_with(group).await, Ok(None)) {
+            if let Err(e) = voices.put_pair(person, other, group).await {
+                tracing::debug!(error = %e, room = %group, "rooms: a pair room named by the person's other device was not recorded");
+            }
+        }
+    }
+
     pub async fn remember_pair(&self, owner: &str, other: &str, group: &str) -> Result<(), Refusal> {
         self.voices().await?.put_pair(owner, other, group).await.map_err(store)
     }
@@ -6588,7 +6682,19 @@ impl RoomsHost {
         };
         let d = pr::resign(&w.pen, GroupKind::Community, &room.group, &refs, None, now_ms())
             .map_err(|e| write_failed("resign", e))?;
-        Ok(self.sign_put(&w, &d, "resign").await?.0)
+        let row = self.sign_put(&w, &d, "resign").await?.0;
+        // The accepted invitation is settled: a person who left is not
+        // "still being added" (client dial 12-12: every send after a leave
+        // answered 409 community.seating until the invitation's life ended,
+        // because the record is otherwise dropped only when a route asks
+        // while the key is seated).
+        if let Ok(voices) = self.voices().await {
+            if let Err(e) = voices.drop_accepted(&room.group).await {
+                tracing::debug!(error = %e, room = %room.group, "rooms: the accepted invitation of a room this person left is not dropped");
+            }
+        }
+        tracing::info!(room = %room.group, row = %row_hex(&row), "rooms: this person left the room (resignation signed)");
+        Ok(row)
     }
 
     async fn note_removal(&self, group: &str) -> Result<(), Refusal> {

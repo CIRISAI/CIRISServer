@@ -867,14 +867,35 @@ impl AddDevice {
             "rooms" => match self.rooms.person_room_voices(person).await {
                 Ok(list) => (
                     Status::Ok,
-                    cde::encode(&crate::rooms::map(vec![(
+                    cde::encode(&crate::rooms::map(vec![
+                        ("name", s(&self.rooms.own_name(person).await.map(|(n, _)| n).unwrap_or_default())),
+                        (
                         "rooms",
                         Value::Array(
-                            list.iter()
-                                .map(|(g, v)| crate::rooms::map(vec![("group", s(g)), ("voice", s(v))]))
-                                .collect(),
+                            {
+                                // With who a pair room is with: that fact
+                                // is this device's own record, and the
+                                // person's other device titles the room
+                                // by it (client dial 12-12: a pair chat
+                                // started on one device read as a group
+                                // named "chat" on the other).
+                                let mut rows = Vec::with_capacity(list.len());
+                                // (The person's name rides the same answer,
+                                // below: a device added later has no room
+                                // in common to read it from until one of
+                                // the person's rooms seats it.)
+                                for (g, v) in &list {
+                                    let mut m = vec![("group", s(g)), ("voice", s(v))];
+                                    if let Some(other) = self.rooms.pair_of_room(g).await {
+                                        m.push(("pair_with", s(&other)));
+                                    }
+                                    rows.push(crate::rooms::map(m));
+                                }
+                                rows
+                            },
                         ),
-                    )])),
+                        ),
+                    ])),
                 ),
                 Err(r) => said(seat_reason(r.reason), r.detail),
             },
@@ -1026,15 +1047,23 @@ impl AddDevice {
     /// voices sent, sealed again to an invitee's device that came later.
     /// Answers (done, owed, waiting).
     pub async fn owed_pass(&self) -> (usize, usize, usize) {
+        // Room keys owed to keys seated since they were granted (persist
+        // 62.8.0 lists these in owed_by as EpochGrant; until then, the
+        // sweep). FIRST and whatever else this pass reads: the sweep sat
+        // behind `owed_by`, and a node whose owed reading did not answer
+        // never ran it (harness 12-12: a later device's key waited three
+        // minutes for its voice's room key).
+        self.rooms.catch_up_room_keys().await;
         let Some((_, person)) = self.own_person().await else { return (0, 0, 0) };
+        let passed = self.take_held_invitations(&person).await;
         let my_device = self.rooms.own_device_key(&person).await.ok().flatten();
         let voices = self.rooms.own_voice_keys().await.unwrap_or_default();
         let dir = self.rooms.engine.federation_directory();
         let reading = match ciris_persist::ask::owed::owed_by(dir.as_ref(), &person, &voices).await {
             Ok(r) => r,
             Err(e) => {
-                tracing::debug!(error = %e, "catch-up: owed_by unread");
-                return (0, 0, 0);
+                tracing::info!(error = %e, "catch-up: what this person owes could not be read this pass");
+                return (passed, 0, 0);
             }
         };
         let (owed, waiting) = (reading.owed.len(), reading.waiting.len());
@@ -1071,10 +1100,7 @@ impl AddDevice {
                 _ => {}
             }
         }
-        done += self.take_held_invitations(&person).await;
-        // Room keys owed to keys seated since they were granted (persist
-        // 62.8.0 lists these in owed_by as EpochGrant; until then, the sweep).
-        self.rooms.catch_up_room_keys().await;
+        done += passed;
         if done > 0 {
             tracing::info!(person = %person, done, owed, waiting, "catch-up: owed duties done");
         }
@@ -1739,12 +1765,27 @@ impl AddDevice {
                 }
             }
         };
+        let mut name_seen: Option<String> = None;
         let list = match ask(crate::rooms::map(vec![("op", s("rooms")), ("device", s(device))])).await {
-            Ok((Status::Ok, body)) => match cde::decode(&body).ok().and_then(|v| v.get_text("rooms").cloned()) {
-                Some(Value::Array(a)) => a
-                    .iter()
-                    .filter_map(|r| Some((text_of(r, "group")?, text_of(r, "voice")?)))
-                    .collect::<Vec<_>>(),
+            Ok((Status::Ok, body)) => match cde::decode(&body).ok().and_then(|v| {
+                // The person's name, as their other device holds it.
+                if let Some(name) = text_of(&v, "name").filter(|n| !n.is_empty()) {
+                    name_seen = Some(name);
+                }
+                v.get_text("rooms").cloned()
+            }) {
+                Some(Value::Array(a)) => {
+                    // A pair room the other device names is recorded here
+                    // as this person's pair room with that person.
+                    for r in &a {
+                        if let (Some(g), Some(other)) = (text_of(r, "group"), text_of(r, "pair_with")) {
+                            self.rooms.remember_pair_from_own_device(person, &other, &g).await;
+                        }
+                    }
+                    a.iter()
+                        .filter_map(|r| Some((text_of(r, "group")?, text_of(r, "voice")?)))
+                        .collect::<Vec<_>>()
+                }
                 _ => Vec::new(),
             },
             other => {
@@ -1760,6 +1801,9 @@ impl AddDevice {
                 return (0, 0);
             }
         };
+        if let Some(name) = name_seen {
+            self.rooms.adopt_person_name(person, &name).await;
+        }
         let (mut seated, mut tried) = (0, 0);
         for (group, voice) in &list {
             // A room this node already holds a standing key in is done.

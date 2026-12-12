@@ -193,7 +193,14 @@ pub(crate) async fn room_as_member(st: &ChatState, owner: &Owner, id: &str) -> R
     } else if st.rooms.seating(id, &owner.key_id).await.map_err(answer)? {
         Err(seating(id))
     } else {
-        Err(nf())
+        // A person who left, or was removed, is told so: the same 404, its
+        // own reason, and final (client dial 12-12: a bare not_found is what
+        // 0.6.6 answered while a seat was confirmed, so a client retried it).
+        Err(match st.rooms.ended_how(id, &owner.key_id).await {
+            Some("left") => refuse(StatusCode::NOT_FOUND, "community.left", format!("you left room {id:?}")),
+            Some(_) => refuse(StatusCode::NOT_FOUND, "community.removed", format!("you were removed from room {id:?}")),
+            None => nf(),
+        })
     }
 }
 
