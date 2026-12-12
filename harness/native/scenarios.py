@@ -1718,6 +1718,7 @@ def stage_later_chat(ctx: Ctx) -> None:
                       "device that had joined", [owner, new], r"add-device|rooms|room key", seen=dict(last))
         return
     words = f"from the later device {os.urandom(3).hex()}"
+    ctx.values["later_words"] = words
     # 409 community.seating with Retry-After is "ask again" (CIRISServer#960):
     # a later device's key waits for its voice's room key from the person's
     # first device, and a client holds the act and retries.
@@ -2059,6 +2060,81 @@ def stage_leave_room(ctx: Ctx) -> None:
     if not (final and not seating):
         ctx.step.fail("leave:send_says_left_NOT", "a send after leaving did not answer community.left",
                       [b], r"seating|left|resign", seen=seen[-6:])
+
+
+def stage_roll_further_key(ctx: Ctx) -> None:
+    """THE FIELD SHAPE, UPGRADED (persist 62.8.0, 12-12). A later device's
+    room key written by 0.6.8/0.6.9 cosigned its placement as the VOICE,
+    which is no proof of possession; on persist 62.8.0 nothing that key
+    signed reads until the device holding it adds its own voice to the
+    placement (`own_further_keys_prove_possession`). This stage rolls the
+    mesh from the OLD binary it was built on to CIRIS_HARNESS_ROLL_TO: the
+    other nodes first (the later device's message is then expected unread
+    on them), the later device last (its message reads again everywhere
+    with no further act, and every node posts and reads)."""
+    new_bin = os.environ.get("CIRIS_HARNESS_ROLL_TO", "").strip()
+    new, room, words = ctx.values.get("device_new"), ctx.values.get("room"), ctx.values.get("later_words")
+    if not new_bin or not Path(new_bin).is_file() or not new or not room or not words:
+        ctx.step.fail("roll_key:setup_NOT", "this stage follows later_chat and needs CIRIS_HARNESS_ROLL_TO", [])
+        return
+    owner = ctx.values["device_owner"]
+    peer = next(p for p in ctx.mesh.people if p.token and p is not owner and p is not new)
+    wait = max(ctx.args.arrive_wait, 120)
+
+    def roll(n: Node) -> None:
+        code = n.stop()
+        n.binary = Path(new_bin).resolve()
+        secs = n.start(health_timeout=ctx.args.ready_wait)
+        if n.token and n.api("GET", "/v1/auth/me")[0] != 200:
+            n.login()
+        ctx.step(f"roll_key:rolled:{n.name}", exit_code=code, health_secs=secs,
+                 proves="the node restarts on the NEW binary on the same home")
+
+    def reads(n: Node, text: str) -> bool:
+        return any(m.get("body") == text for m in n.messages(room))
+    for n in ctx.mesh.nodes.values():
+        if n is not new:
+            roll(n)
+    # With the holder still on OLD, its further key has shown no possession:
+    # on the NEW nodes what it signed is expected NOT to read. Recorded, not
+    # judged (a NEW node that reads it means the old reading is still there).
+    time.sleep(20)
+    ctx.step("roll_key:before_holder", owner_reads=reads(owner, words), peer_reads=reads(peer, words),
+             proves="while the holder runs OLD, its further key's message does not read on the NEW nodes")
+    roll(new)
+    for n in (owner, peer, new):
+        try:
+            wait_for(f"{n.name} to read the later device's earlier message again", lambda n=n: True if reads(n, words) else None,
+                     wait, every=3)
+            ok = True
+        except MeshError:
+            ok = False
+        ctx.step(f"roll_key:reads_again:{n.name}", ok=ok,
+                 proves="after the holder upgrades, what its further key signed reads on every node, with no other act")
+        if not ok:
+            ctx.step.fail(f"roll_key:reads_again_NOT:{n.name}", f"{n.name} does not read the later device's earlier "
+                          "message after the upgrade", [n, new], r"possession|placement|key_not_held|not opened|proof")
+    said: Dict[str, str] = {}
+    for n in (peer, owner, new):
+        text = f"after the roll from {n.name} {os.urandom(3).hex()}"
+        st, _ = n.say(room, text, seating_wait=wait)
+        if st in (200, 201):
+            said[n.name] = text
+        else:
+            ctx.step.fail(f"roll_key:post_NOT:{n.name}", f"{n.name} could not post after the roll", [n], r"room|seat|signer",
+                          status=st)
+    for reader in (peer, owner, new):
+        for writer, text in said.items():
+            try:
+                wait_for(f"{reader.name} to read {writer} after the roll", lambda: True if reads(reader, text) else None,
+                         wait, every=2)
+                got = True
+            except MeshError:
+                got = False
+            ctx.step(f"roll_key:reads:{reader.name}<{writer}", ok=got)
+            if not got:
+                ctx.step.fail(f"roll_key:reads_NOT:{reader.name}<{writer}", f"{reader.name} never read {writer}'s "
+                              "message after the roll", [reader], r"key_not_held|grant|not opened|possession")
 
 
 def stage_later_invite(ctx: Ctx) -> None:
@@ -3443,7 +3519,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "direct_after_accept_by_id": stage_direct_after_accept_by_id,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
     "later_rooms": stage_later_rooms, "later_chat": stage_later_chat, "later_invite": stage_later_invite,
-    "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "leave_room": stage_leave_room, "age_adult": stage_age_adult, "later_invites": stage_later_device_invites, "pending_invite": stage_pending_invite, "pending_invite_later": stage_pending_invite_reaches_later, "later_contact": stage_later_device_contact, "fed_claim_link": stage_fed_claim_link,
+    "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "roll_further_key": stage_roll_further_key, "leave_room": stage_leave_room, "age_adult": stage_age_adult, "later_invites": stage_later_device_invites, "pending_invite": stage_pending_invite, "pending_invite_later": stage_pending_invite_reaches_later, "later_contact": stage_later_device_contact, "fed_claim_link": stage_fed_claim_link,
 }
 
 # scenario → (default topology, stages)
@@ -3500,6 +3576,9 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     # CIRISServer#976: rooms the person founds AFTER the device joined.
     "add_device_later_rooms": ("new-device", ["boot", "claim", "add_device", "later_rooms"]),
     "add_device_later_chat": ("pair-plus-device", ["boot", "claim", "codes", "add_device", "codes_chat", "later_chat"]),
+    # The field shape upgraded: built on an OLD binary, rolled to CIRIS_HARNESS_ROLL_TO.
+    "roll_further_key": ("pair-plus-device", ["boot", "claim", "codes", "add_device", "codes_chat", "later_chat",
+                                              "roll_further_key"]),
     "add_device_later_invite": ("pair-plus-device", ["boot", "claim", "codes", "add_device", "later_invite"]),
     "add_device_hidden_owner": ("new-device-hidden-owner", ["boot", "claim", "add_device"]),
     "claim_portable": ("new-device", ["boot", "claim", "claim_portable"]),

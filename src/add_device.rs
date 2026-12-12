@@ -843,7 +843,7 @@ impl AddDevice {
             "rooms" | "room_key" | "room_key_done" => self.room_op(&op, &person, &device, &p).await,
             // The device a join is still awaited for is the person's node
             // too: its word that its rooms changed is taken the same way.
-            "rooms_changed" | "address_contact" | "occurrence_for" | "binding_for" | "invites" | "invite_part" | "invite_claim" => self.on_own_node(&op, &device, &p, &req.sender_key_id).await,
+            "rooms_changed" | "address_contact" | "occurrence_for" | "binding_for" | "invites" | "invite_part" | "invite_claim" | "voice_proof" => self.on_own_node(&op, &device, &p, &req.sender_key_id).await,
             // 0.6 rev 20: the owner binding of the new device's node.
             "owner_binding" => match owner_binding {
                 Ok(st) => (
@@ -899,6 +899,19 @@ impl AddDevice {
                 ),
                 Err(r) => said(seat_reason(r.reason), r.detail),
             },
+            // The rows that prove this node's room key in a room, one per
+            // answer (a composite-signed statement is several KB).
+            "voice_proof" => {
+                let (Some(group), Some(index)) = (text_of(p, "group"), p.get_text("index").and_then(Value::as_u64)) else {
+                    return said("add_device.malformed_body", String::from("voice_proof lacks group or index"));
+                };
+                let proofs = self.rooms.voice_proofs(&group).await;
+                let mut m = vec![("count", Value::Uint(proofs.len() as u64))];
+                if let Some(st) = proofs.get(index as usize) {
+                    m.push(("statement", b(st)));
+                }
+                (Status::Ok, cde::encode(&crate::rooms::map(m)))
+            }
             "room_key" => {
                 let (Some(group), Some(record)) = (text_of(p, "group"), bytes_of(p, "record")) else {
                     return said("add_device.malformed_body", String::from("room_key lacks group or record"));
@@ -1327,7 +1340,7 @@ impl AddDevice {
     /// word that the sender's rooms changed. Anything else is refused as a
     /// request no join waits for.
     async fn on_own_node(&self, op: &str, device: &str, p: &Value, sender: &str) -> (Status, Vec<u8>) {
-        if !matches!(op, "rooms" | "room_key" | "room_key_done" | "rooms_changed" | "address_contact" | "occurrence_for" | "binding_for" | "invites" | "invite_part" | "invite_claim") {
+        if !matches!(op, "rooms" | "room_key" | "room_key_done" | "rooms_changed" | "address_contact" | "occurrence_for" | "binding_for" | "invites" | "invite_part" | "invite_claim" | "voice_proof") {
             return said("add_device.not_awaiting", device);
         }
         let Some((person, nodes)) = self.own_other_nodes().await else {
@@ -1818,6 +1831,29 @@ impl AddDevice {
                     continue;
                 }
             };
+            // The rows that prove the placing key under the voice, first
+            // (persist 62.8.0; order does not matter once all are held).
+            let mut index = 0u64;
+            loop {
+                let got = match ask(crate::rooms::map(vec![
+                    ("op", s("voice_proof")),
+                    ("device", s(device)),
+                    ("group", s(group)),
+                    ("index", Value::Uint(index)),
+                ]))
+                .await
+                {
+                    Ok((Status::Ok, body)) => cde::decode(&body).ok(),
+                    _ => None,
+                };
+                let Some(v) = got else { break };
+                let Some(st) = bytes_of(&v, "statement") else { break };
+                self.rooms.take_voice_proof(&st).await;
+                index += 1;
+                if index >= v.get_text("count").and_then(Value::as_u64).unwrap_or(0) || index >= 16 {
+                    break;
+                }
+            }
             let placed = match ask(crate::rooms::map(vec![
                 ("op", s("room_key")),
                 ("device", s(device)),

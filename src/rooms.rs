@@ -2836,6 +2836,51 @@ impl RoomsHost {
         Ok(st)
     }
 
+    /// **The rows that prove this node's room key in `room`** (persist
+    /// 62.8.0: a statement reads only once its signer is proven a key of
+    /// its `iss`): the `key:record` of the voice's first key and, where this
+    /// node's key is a further key of the voice, its own record and the
+    /// occurrence that binds it. A device of the person that is taking its
+    /// own key in the room is not in the room's audience yet, so nothing
+    /// else brings it these; without them the placement this node signs is
+    /// no voice there, and the new key's binding never concludes (harness
+    /// 12-12 on the 62.8.0 candidate). Bounded.
+    pub async fn voice_proofs(&self, room: &str) -> Vec<Vec<u8>> {
+        let Ok(voices) = self.voices().await else { return Vec::new() };
+        let Ok(Some(v)) = voices.get(room).await else { return Vec::new() };
+        let Ok(w) = v.writer().await else { return Vec::new() };
+        let voice = w.iss().to_owned();
+        let own = identity_ref(&w.pen.kid);
+        let dir = self.engine.federation_directory();
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut subjects = vec![voice];
+        if !subjects.contains(&own) {
+            subjects.push(own);
+        }
+        for subject in subjects {
+            let Ok(ids) = rows::rows_about(dir.as_ref(), &subject).await else { continue };
+            for id in ids.into_iter().take(400) {
+                let Ok(sts) = dir.edition2_voices(&id).await else { continue };
+                for st in sts {
+                    let Ok(r) = rows::decode_statement(&st) else { continue };
+                    let proof = r.family == "key:record"
+                        || r.family == ciris_persist::federation::edition2::occurrence::OCCURRENCE_FAMILY;
+                    if proof && seen.insert(r.statement_id) && out.len() < 16 {
+                        out.push(st);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// A proof row handed over by another device of the person
+    /// ([`Self::voice_proofs`]): through the door like any carried row.
+    pub async fn take_voice_proof(&self, st: &[u8]) {
+        self.admit_carried(st, "a row proving the person's room key (from their other device)").await;
+    }
+
     /// The later device's side, step 3: admit the first device's placement,
     /// cosign it with this device's room key, and bind this node in the room
     /// by that key (the binding that puts this node in the room's audience).
@@ -2849,8 +2894,15 @@ impl RoomsHost {
             .ok_or_else(|| Refusal::new(404, "community.not_found", room.to_owned()))?;
         let w = v.writer().await.map_err(store)?;
         self.admit_carried(placement, "the first device's placement of this room key").await;
-        let d = pr::further_voice(placement, &w.pen).map_err(|e| write_failed("room key placement (cosign)", e))?;
-        let (_, cosign) = self.sign_put(&w, &d, "room key placement (cosign)").await?;
+        // The new key's OWN voice over its placement, its proof of possession
+        // (CC 3.3.6): signed AS ITSELF (`iss` = this key), as a person's
+        // device signs its own occurrence. Until 0.6.10 this cosign said
+        // `iss` = the voice, which a key cannot say before the placement
+        // binds it: persist 62.8.0 reads a statement only from a key proven
+        // to be its `iss`'s, and that shape proved itself by itself.
+        let own = Writer::of(v.signer().map_err(store)?).await.map_err(store)?;
+        let d = pr::further_voice(placement, &own.pen).map_err(|e| write_failed("room key placement (cosign)", e))?;
+        let (_, cosign) = self.sign_put(&own, &d, "room key placement (cosign)").await?;
         let binding = self.ensure_in_room_binding(&v).await?;
         self.wake().await;
         // Carried back to the first device: this node holds none of the
@@ -2977,6 +3029,33 @@ impl RoomsHost {
     ) -> Result<Vec<String>, Refusal> {
         let head = self.head(&room.group).await?;
         let vhead = voice.head().map_err(store)?;
+        // Persist 62.8.0: a grant concludes only where its SIGNING key is
+        // placed in the signer's voice in the row's own past, so the row
+        // names the heads of this voice's key roster that seat the signing
+        // key (empty for a voice's first key). And a grant of ANOTHER
+        // voice's mint, a holder's forward, concludes only where it cites
+        // the grant that entitles it: the concluding grant of that mint to
+        // this voice.
+        let own = identity_ref(&w.pen.kid);
+        let signer_roster: Vec<RowId> = self
+            .wrap_set(&room.group)
+            .await
+            .ok()
+            .and_then(|ws| ws.into_iter().find(|t| t.voice == w.iss() && t.key == own))
+            .map(|t| t.roster_heads)
+            .unwrap_or_default();
+        let entitling: Option<RowId> = if name.minter == w.iss() {
+            None
+        } else {
+            match self.entitling_grant(&room.group, w.iss(), name).await {
+                Some(row) => Some(row),
+                None => {
+                    tracing::debug!(room = %room.group, minter = %name.minter, epoch = name.epoch,
+                        "rooms: no concluding grant of this mint to this voice is held; nothing is forwarded yet");
+                    return Ok(Vec::new());
+                }
+            }
+        };
         let mut excluded = Vec::new();
         for r in recipients {
             let Some(kem) = self.kem_of(&r.key).await? else {
@@ -2994,28 +3073,44 @@ impl RoomsHost {
             // CC rc23 3.3.2 (persist v62.3, #1323): addressed to the VOICE,
             // `recipient_key` the one key the wrap is to, citing the heads of
             // the voice's key roster that seat it.
-            let d = pr::key_grant(
-                &w.pen,
-                &r.grant_to(),
-                &GrantAxis::Epoch {
-                    community: &room.group,
-                    minter: &name.minter,
-                    epoch: name.epoch,
-                },
-                &GrantAt::PrivateRoom {
-                    kind: GroupKind::Community,
-                    id: &room.group,
-                    head: &head,
-                    voice: &vhead,
-                },
-                g.algorithm,
-                &g.wrapped_dek,
-                now_ms(),
-            )
+            let axis = GrantAxis::Epoch {
+                community: &room.group,
+                minter: &name.minter,
+                epoch: name.epoch,
+            };
+            let placement = GrantAt::PrivateRoom {
+                kind: GroupKind::Community,
+                id: &room.group,
+                head: &head,
+                voice: &vhead,
+            };
+            let d = match &entitling {
+                None => pr::key_grant_signed(&w.pen, &signer_roster, &r.grant_to(), &axis, &placement, g.algorithm, &g.wrapped_dek, now_ms()),
+                Some(e) => pr::forward_grant(&w.pen, &signer_roster, &r.grant_to(), e, &axis, &placement, g.algorithm, &g.wrapped_dek, now_ms()),
+            }
             .map_err(|e| write_failed("key_grant", e))?;
             self.sign_put(w, &d, "key_grant").await?;
         }
         Ok(excluded)
+    }
+
+    /// The grant that entitles this voice to forward `name`'s key: a
+    /// concluding `key_grant:epoch` of that mint (room, minter, epoch) to a
+    /// key of `voice` (the minter's own, or an earlier forward).
+    async fn entitling_grant(&self, group: &str, voice: &str, name: &KeyName) -> Option<RowId> {
+        let dir = self.engine.federation_directory();
+        let held = ciris_persist::ask::key_grants::concluded_grants_to(dir.as_ref(), &voice.to_owned()).await.ok()?;
+        for (row, _) in held {
+            let Ok(rows::Loaded::Row(r)) = rows::load_row(dir.as_ref(), &row).await else { continue };
+            let Some(p) = r.payload.as_ref() else { continue };
+            let same = text_of(p, "community").as_deref() == Some(group)
+                && text_of(p, "minter").as_deref() == Some(name.minter.as_str())
+                && p.get_text("epoch").and_then(Value::as_u64) == Some(name.epoch);
+            if same {
+                return Some(row);
+            }
+        }
+        None
     }
 
     /// Grant one mint of this voice to every key of the room it has not
@@ -3931,7 +4026,106 @@ impl RoomsHost {
     /// no CONCLUDING grant reached, so a pass with nothing owed writes
     /// nothing.
     pub async fn catch_up_room_keys(&self) {
+        self.own_further_keys_prove_possession().await;
         self.reach_all().await;
+    }
+
+    /// **A further room key of this device proves possession as itself**
+    /// (CC 3.3.6.4; persist 62.8.0). From 0.6.8 to 0.6.9 a later device's
+    /// room key cosigned its placement with `iss` = the voice, which no
+    /// Verify has ever read as the key's own voice: the key was never
+    /// proven a key of the voice, and persist 62.8.0 reads nothing an
+    /// unproven key signed. So for each room where this device's key is a
+    /// further key, it adds ONE statement to its existing placement row:
+    /// the same payload, signed by the key as itself. Nothing else is
+    /// rewritten; every node that receives it then reads what the key
+    /// already signed. Done once per room (a flag), tried again each pass
+    /// until the placement is held here.
+    async fn own_further_keys_prove_possession(&self) {
+        let Ok(voices) = self.voices().await else { return };
+        let Ok(all) = voices.all().await else { return };
+        let dir = self.engine.federation_directory();
+        for v in all.iter().filter(|v| v.of_voice.is_some() && !v.group.is_empty()) {
+            let flag = format!("possession/{}", v.group);
+            if voices.flag(&flag).await.unwrap_or(true) {
+                continue;
+            }
+            let Some(voice) = v.of_voice.clone() else { continue };
+            let Ok(signer) = v.signer() else { continue };
+            let Ok(own) = Writer::of(signer).await else { continue };
+            let own_key = own.iss().to_owned();
+            // The placement: an occurrence of this key under the voice.
+            let mut ids: Vec<RowId> = rows::rows_about(dir.as_ref(), &own_key).await.unwrap_or_default();
+            if let Some(record_row) = hex::decode(&v.record_statement).ok().and_then(|st| RowId::of_statement(&st)) {
+                for role in ["cites", "also.cites"] {
+                    if let Ok(more) = rows::rows_naming_role(dir.as_ref(), &record_row, role).await {
+                        ids.extend(more);
+                    }
+                }
+            }
+            let mut done = false;
+            let mut found = false;
+            let mut placement_row: Option<RowId> = None;
+            for id in ids {
+                let Ok(sts) = dir.edition2_voices(&id).await else { continue };
+                let decoded: Vec<_> = sts.iter().filter_map(|st| rows::decode_statement(st).ok().map(|r| (st, r))).collect();
+                let Some((first, r0)) = decoded.first() else { continue };
+                let is_placement = r0.family == ciris_persist::federation::edition2::occurrence::OCCURRENCE_FAMILY
+                    && r0.payload.get_text("identity_key_id").and_then(Value::as_text) == Some(voice.as_str())
+                    && r0.payload.get_text("occurrence_key_id").and_then(Value::as_text) == Some(own_key.as_str());
+                if !is_placement {
+                    continue;
+                }
+                found = true;
+                placement_row = Some(id);
+                if decoded.iter().any(|(_, r)| r.iss == own_key) {
+                    done = true;
+                    break;
+                }
+                let d = match pr::further_voice(first, &own.pen) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::warn!(room = %v.group, error = %e, "rooms: this device's room key could not draft its own voice over its placement");
+                        continue;
+                    }
+                };
+                match self.sign_put(&own, &d, "room key placement (the key's own voice)").await {
+                    Ok(_) => {
+                        tracing::info!(room = %v.group, key = %own_key, row = %row_hex(&id),
+                            "rooms: this device's room key added its own voice to its placement (proof of possession)");
+                        done = true;
+                    }
+                    Err(r) => tracing::warn!(room = %v.group, refusal = %r, "rooms: this device's room key could not add its own voice to its placement"),
+                }
+                break;
+            }
+            if done {
+                let _ = voices.set_flag(&flag).await;
+                self.wake().await;
+                // What each statement of the placement, and of this node's
+                // in-room binding signed by the key, now reads as (persist
+                // 62.8.0 `voice_readings`): the upgrade's own evidence.
+                let label = |r: &Result<Vec<([u8; 32], ciris_persist::ask::admit::VoiceReading)>, _>| match r {
+                    Ok(v) => v.iter().map(|(_, x)| format!("{x:?}")).collect::<Vec<_>>().join(" | "),
+                    Err(_) => String::from("unread"),
+                };
+                if let Some(id) = placement_row {
+                    let why = self.engine.voice_readings(&id.0).await;
+                    tracing::info!(room = %v.group, row = %row_hex(&id), statements = %label(&why),
+                        "rooms: this device's room key placement, by statement");
+                }
+                if let Ok(Some(sts)) = voices.in_room(&v.group).await {
+                    if let Some(id) = sts.first().and_then(|st| RowId::of_statement(st)) {
+                        let why = self.engine.voice_readings(&id.0).await;
+                        let concluded = seats::row_concluded(dir.as_ref(), &id).await;
+                        tracing::info!(room = %v.group, row = %row_hex(&id), statements = %label(&why), concluded = ?concluded,
+                            "rooms: this node's in-room binding by that key, by statement");
+                    }
+                }
+            } else if !found {
+                tracing::debug!(room = %v.group, "rooms: this device's room key placement is not held here yet; its own voice waits");
+            }
+        }
     }
 
     /// Every voice key this node signs with in rooms (the `voices` persist's
@@ -6324,6 +6518,15 @@ impl RoomsHost {
         self.put(&nd.assemble(sig), "owner_binding node voice (in-room)").await?;
         let concluded = seats::row_concluded(dir.as_ref(), &row).await;
         let sts = dir.edition2_voices(&row).await.map_err(store)?;
+        // Persist 62.8.0: a row reads only from PROVEN statements. When the
+        // binding does not conclude, say what each of its statements waits
+        // on (`Engine::voice_readings`), and the same for the room key's
+        // placement, which is what proves a further key of a voice.
+        if !matches!(concluded, Ok(true)) {
+            let why = self.engine.voice_readings(&row.0).await;
+            tracing::warn!(row = %row_hex(&row), signer_kid = %identity_ref(&w.pen.kid), iss = %w.iss(), why = ?why,
+                "rooms: the in-room owner binding does not conclude; what each statement's proof waits on");
+        }
         self.note(format!(
             "in-room owner binding {} of node {node_id} by room key {} in {}: {} statement(s), row_concluded {concluded:?}",
             row_hex(&row),
