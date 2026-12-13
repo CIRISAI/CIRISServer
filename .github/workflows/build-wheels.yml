@@ -66,6 +66,7 @@ jobs:
   # the one the green conformance build-wheel job uses.
   linux:
     name: wheel ${{ matrix.plat.name }}
+    if: false   # PREVIEW branch only: the QA phone needs the Android wheels, nothing else
     runs-on: ${{ matrix.plat.runs-on }}
     strategy:
       fail-fast: false
@@ -440,6 +441,7 @@ jobs:
 
   macos:
     name: wheel macos-${{ matrix.target }}
+    if: false   # PREVIEW branch only: the QA phone needs the Android wheels, nothing else
     runs-on: macos-15
     # KNOWN LIMITATION (macos x86_64 leg): the macos-15 runner is Apple Silicon,
     # so `packageUberJarForCurrentOS` produces the arm64 macOS JAR for BOTH
@@ -785,6 +787,7 @@ jobs:
 
   windows:
     name: wheel windows-x64
+    if: false   # PREVIEW branch only: the QA phone needs the Android wheels, nothing else
     runs-on: windows-latest
     # The family's Windows wheel has historically failed on persist's Unix-only
     # paths (CIRISPersist#200 / CIRISEdge#90). Don't block the release on it;
@@ -1130,7 +1133,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { abi: armeabi-v7a, target: armv7-linux-androideabi, clang: armv7a-linux-androideabi24, legacy: arm-linux-androideabi,  pw: 32 }
           - { abi: arm64-v8a,   target: aarch64-linux-android,   clang: aarch64-linux-android24,    legacy: aarch64-linux-android, pw: 64 }
           # x86_64 (CIRISServer#264 ask 4) — Android EMULATORS are x86_64; without
           # this wheel every emulator QA run executes arm64 under ndk_translation
@@ -1280,6 +1282,7 @@ jobs:
 
   sdist:
     name: sdist
+    if: false   # PREVIEW branch only: the QA phone needs the Android wheels, nothing else
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
