@@ -176,15 +176,42 @@ impl crate::node_lifecycle::TransportSleep for MeshSleep {
         let (tx, rx) = std::sync::mpsc::channel();
         let mesh = Arc::clone(&self.mesh);
         self.runtime.spawn(async move {
+            let started = std::time::Instant::now();
             let g = mesh.handle().await;
-            let q = match g.as_ref() { Some(h) => h.suspend(deadline).await, None => false };
+            let q = match g.as_ref() {
+                Some(h) => {
+                    // Edge's own account of what was still running. Logged
+                    // when the suspend FINISHES, which may be after the
+                    // host's wait gave up: edge 47.4.x bounds its drain by
+                    // the deadline but not its link closes or the transport
+                    // stop, so it can overrun (edge's answer, 2026-12-13).
+                    // Either way it closes every link and stops the
+                    // transport before it returns.
+                    let r = h.suspend_report(deadline).await;
+                    tracing::info!(
+                        took_ms = started.elapsed().as_millis() as u64,
+                        deadline_ms = deadline.as_millis() as u64,
+                        quiescent = r.quiescent,
+                        already_suspended = r.already_suspended,
+                        links_open = r.links_open,
+                        sends_in_flight = r.sends_in_flight,
+                        dials_running = r.dials_running,
+                        sessions_running = r.sessions_running,
+                        link_tasks_running = r.link_tasks_running,
+                        "LIFECYCLE background — the mesh's suspend finished: links closed and the \
+                         transport stopped; the counts are what was still running at its deadline"
+                    );
+                    r.quiescent
+                }
+                None => false,
+            };
             let _ = tx.send(q);
         });
         match rx.recv_timeout(deadline + SUSPEND_GRACE) {
             Ok(true) => SuspendOutcome::Quiescent,
             Ok(false) => SuspendOutcome::NotQuiescent,
             // The suspend is still running on the node's runtime; it is not
-            // cancelled, and whether the mesh closes is not known here.
+            // cancelled, and it logs its own line when it finishes.
             Err(_) => SuspendOutcome::NoAnswer,
         }
     }

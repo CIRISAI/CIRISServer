@@ -108,7 +108,8 @@ pub enum SuspendOutcome {
     /// The transport answered inside the deadline that it had not gone quiet.
     NotQuiescent,
     /// The transport had not answered when the deadline (and its grace)
-    /// passed. Its suspend is still running; whether it closes is not known.
+    /// passed. Its suspend is still running and logs when it finishes (edge
+    /// closes every link and stops the transport before it returns).
     NoAnswer,
 }
 
