@@ -347,6 +347,8 @@ pub mod setup_options;
 pub mod node_lifecycle;
 /// Three clocks that say which part of the node stopped (process, runtime, store).
 pub mod stall_probe;
+/// The build registry every node serves (0.7.0): draft, register, blob, read-back.
+pub mod registry_builds;
 /// The node's tokio runtime, with a worker floor (CIRISServer#446 / #501).
 pub mod node_runtime;
 /// The NodeCode codec — a faithful Rust port of the agent's authoritative

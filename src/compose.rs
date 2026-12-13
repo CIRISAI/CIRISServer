@@ -1115,6 +1115,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // The wire vocabularies, so no picker hardcodes a member
                     // (CIRISPersist#625). Ungated: public value sets, not node state.
                     .merge(crate::vocabulary_surface::router())
+                    // The build registry (0.7.0): a pipeline registers build,
+                    // file-tree and approval rows; anyone reads them back with
+                    // Verify's verdict. Public: the row's signature and the
+                    // pipeline's grant are the authority.
+                    .merge(crate::registry_builds::router(engine.clone()))
                     // The graded-act ladder, so the UI renders tiers, scopes and
                     // reversals from one table instead of re-deriving them.
                     .merge(crate::operations_catalogue::router())
