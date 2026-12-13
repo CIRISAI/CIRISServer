@@ -129,8 +129,13 @@ requires-python = ">=3.10"
 # 0.6.1 (2026-12-06): 0.6.0 shipped still bounded <0.6, so ciris-server 0.6.0
 # and ciris-client 0.6.0 could not be installed together. The 0.6 line pairs
 # with the 0.6 client.
+# FLOOR 0.6.9 (2026-12-13, for 0.6.12): the first client carrying the sixteen
+# sign-in ids of 0.6.11 (auth.oauth.link_*, auth.owner_password.*,
+# auth.remember.*); 0.6.8 already carried accord.duty.*, auth.oauth.hold_*,
+# auth.oauth.intent_invalid, community.left, community.removed and
+# trust_root.withdraw_failed. All twenty-six leave KNOWN_UNLOCALIZED.
 dependencies = [
-    "ciris-client>=0.6.0,<0.7",
+    "ciris-client>=0.6.9,<0.7",
 ]
 
 [project.urls]

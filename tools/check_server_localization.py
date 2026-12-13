@@ -752,23 +752,8 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     "builds.store_unavailable",
     "builds.tree_blob_not_held",
     "builds.tree_blob_refused",
-    # QUEUED 0.6.11 (CIRISServer#992; client 0.6.9 / CIRISClient#437 words them):
-    "auth.oauth.link_bad_request",
-    "auth.oauth.link_missing_proof",
-    "auth.oauth.link_not_owner",
-    "auth.oauth.link_owner_has_one",
-    "auth.oauth.link_store_unavailable",
-    "auth.oauth.link_taken",
-    "auth.owner_password.bad_request",
-    "auth.owner_password.not_owner",
-    "auth.owner_password.too_short",
-    "auth.owner_password.username_taken",
-    "auth.remember.account_inactive",
-    "auth.remember.bad_request",
-    "auth.remember.delegated",
-    "auth.remember.session_invalid",
-    "auth.remember.store_unavailable",
-    "auth.remember.unknown",
+    # PAID AT CLIENT 0.6.9 (2026-12-13): the sixteen 0.6.11 sign-in ids
+    # (auth.oauth.link_*, auth.owner_password.*, auth.remember.*; CIRISServer#992).
     # PAID AT CLIENT 0.5.244 (2026-11-29): call.decline_reason_unknown and
     # call.alert_unknown (ringing, 0.5.255); the floor in pyproject.toml is 0.5.244.
     # PAID AT CLIENT 0.5.243 (2026-11-27, for 0.5.255): call.shaped_only (a
@@ -921,19 +906,10 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # 0.6.10 (CIRISServer#982): one device of a person answers an invitation.
     "membership.answered_on_another_device",
     # 0.6.10: a person who left a room, or was removed from it (final).
-    "community.left",
-    "community.removed",
     # HELD SIGN-IN (CIRISServer#980, 0.6.8): the three refusals of a hold value
     # at Apply, and a `/login` link that asks for what the node does not
     # offer. Queued for the client bundle with their English; they leave at
     # the floor that pins the client release carrying them.
-    "auth.oauth.hold_expired",
-    "auth.oauth.hold_unknown",
-    "auth.oauth.hold_wrong_provider",
-    "auth.oauth.intent_invalid",
-    "accord.duty.assemble",
-    "accord.duty.holder_identity_mismatch",
-    "accord.duty.no_duty",
     # The chat plane's refusals, added with the edge v20.0.0 E2EE port. They are
     # emitted but not yet in the client bundle, so they render the server's
     # English in all 29 languages until the next `ciris-client` release carries
@@ -957,7 +933,6 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # 0.6 rev 11: that dismissal id, the mesh_config / operator store /
     # trust_root install refusals and chat.community_shape_conflict left this
     # list with the emitters 0.6 deleted (15 entries).
-    "trust_root.withdraw_failed",
     # THE STAGED OWNER-BINDING (CIRISServer#811 / 0.5.234): the owner signs on
     # their own device (sign-owner-binding) and the operator applies it with
     # upgrade-owner, for a node their fed-ID was never on (legacy-admin managed
