@@ -88,6 +88,28 @@ pub trait TransportSleep: Send + Sync {
     fn suspend(&self, deadline: Duration) -> bool;
     /// Bring the transport back.
     fn resume(&self);
+    /// [`Self::suspend`], saying which way it failed. The default knows only
+    /// what `suspend` returns; a transport that asks another runtime and can
+    /// run out of time before the answer says so.
+    fn suspend_report(&self, deadline: Duration) -> SuspendOutcome {
+        if self.suspend(deadline) {
+            SuspendOutcome::Quiescent
+        } else {
+            SuspendOutcome::NotQuiescent
+        }
+    }
+}
+
+/// How a transport's sleep ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuspendOutcome {
+    /// Everything closed inside the deadline.
+    Quiescent,
+    /// The transport answered inside the deadline that it had not gone quiet.
+    NotQuiescent,
+    /// The transport had not answered when the deadline (and its grace)
+    /// passed. Its suspend is still running; whether it closes is not known.
+    NoAnswer,
 }
 
 static TRANSPORT: std::sync::RwLock<Option<std::sync::Arc<dyn TransportSleep>>> =
@@ -114,6 +136,9 @@ pub fn transport_registered() -> bool {
 pub const TRANSPORT_SUSPENDED: &str = "suspended";
 /// [`BackgroundReport::transport`]: the registered transport did not close in time.
 pub const TRANSPORT_NOT_QUIESCENT: &str = "not_quiescent";
+/// [`BackgroundReport::transport`]: the registered transport had not answered
+/// when the deadline passed; its suspend is still running.
+pub const TRANSPORT_NO_ANSWER: &str = "no_answer";
 /// [`BackgroundReport::transport`]: nothing is registered (edge 47: no sleep verb).
 pub const TRANSPORT_NONE_REGISTERED: &str = "none_registered";
 
@@ -171,8 +196,8 @@ pub struct BackgroundReport {
     /// The registered transport closed everything inside the deadline. `false`
     /// when none is registered, as on a node with no transport.
     pub transport_suspended: bool,
-    /// Why, in one word: [`TRANSPORT_SUSPENDED`], [`TRANSPORT_NOT_QUIESCENT`]
-    /// or [`TRANSPORT_NONE_REGISTERED`].
+    /// Why, in one word: [`TRANSPORT_SUSPENDED`], [`TRANSPORT_NOT_QUIESCENT`],
+    /// [`TRANSPORT_NO_ANSWER`] or [`TRANSPORT_NONE_REGISTERED`].
     pub transport: &'static str,
     /// Live calls this device left as `backgrounded` before the loops paused.
     pub calls_left: usize,
@@ -201,13 +226,11 @@ pub fn enter_background(deadline: Duration) -> BackgroundReport {
     // left of the host's deadline.
     let (transport_suspended, transport_word) = match transport() {
         None => (false, TRANSPORT_NONE_REGISTERED),
-        Some(t) => {
-            if t.suspend(deadline.saturating_sub(start.elapsed())) {
-                (true, TRANSPORT_SUSPENDED)
-            } else {
-                (false, TRANSPORT_NOT_QUIESCENT)
-            }
-        }
+        Some(t) => match t.suspend_report(deadline.saturating_sub(start.elapsed())) {
+            SuspendOutcome::Quiescent => (true, TRANSPORT_SUSPENDED),
+            SuspendOutcome::NotQuiescent => (false, TRANSPORT_NOT_QUIESCENT),
+            SuspendOutcome::NoAnswer => (false, TRANSPORT_NO_ANSWER),
+        },
     };
     let report = BackgroundReport {
         drained,

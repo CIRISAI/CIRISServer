@@ -171,6 +171,23 @@ impl crate::node_lifecycle::TransportSleep for MeshSleep {
         });
         rx.recv_timeout(deadline + SUSPEND_GRACE).unwrap_or(false)
     }
+    fn suspend_report(&self, deadline: std::time::Duration) -> crate::node_lifecycle::SuspendOutcome {
+        use crate::node_lifecycle::SuspendOutcome;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mesh = Arc::clone(&self.mesh);
+        self.runtime.spawn(async move {
+            let g = mesh.handle().await;
+            let q = match g.as_ref() { Some(h) => h.suspend(deadline).await, None => false };
+            let _ = tx.send(q);
+        });
+        match rx.recv_timeout(deadline + SUSPEND_GRACE) {
+            Ok(true) => SuspendOutcome::Quiescent,
+            Ok(false) => SuspendOutcome::NotQuiescent,
+            // The suspend is still running on the node's runtime; it is not
+            // cancelled, and whether the mesh closes is not known here.
+            Err(_) => SuspendOutcome::NoAnswer,
+        }
+    }
     fn resume(&self) {
         let (tx, rx) = std::sync::mpsc::channel();
         let mesh = Arc::clone(&self.mesh);

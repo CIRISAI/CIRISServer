@@ -174,7 +174,9 @@ fn verify_object(py: Python<'_>, path: String, signature_json: String) -> PyResu
 /// periodic loop starts a new pass, and the call waits up to `deadline_secs`
 /// for the passes already running. Returns `{"drained", "still_in_pass",
 /// "waited_ms", "transport_suspended", "transport", "calls_left"}`;
-/// `transport` is `none_registered` on edge 47 (no transport sleep verb).
+/// `transport` is one word: `suspended`, `not_quiescent` (the mesh answered
+/// that it had not gone quiet), `no_answer` (it had not answered when the
+/// deadline passed; its suspend is still running) or `none_registered`.
 /// Idempotent.
 #[pyfunction]
 #[pyo3(signature = (deadline_secs = 5.0))]
