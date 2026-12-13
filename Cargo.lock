@@ -892,7 +892,7 @@ dependencies = [
 [[package]]
 name = "ciris-edge"
 version = "47.4.2"
-source = "git+https://github.com/CIRISAI/CIRISEdge?rev=5c6f33be3307f74c9342ceb229b3eb2b778d2209#5c6f33be3307f74c9342ceb229b3eb2b778d2209"
+source = "git+https://github.com/CIRISAI/CIRISEdge?tag=v47.4.2#e7600aca40512288ede3e4df6ef365a19e385ac6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "ciris-server"
-version = "0.6.11"
+version = "0.6.12"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5928,9 +5928,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
