@@ -790,6 +790,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 // The owner's acceptance of each root in force, where a claim made
                 // before the persist 62 write existed left none.
                 crate::mesh_genesis::accept_roots_as_owner_here(&engine).await;
+                // From here on a late wake of the process, the runtime or the
+                // store leaves a line.
+                crate::stall_probe::start(&engine);
                 outcome
             }
             // A bad seed must not silently downgrade owner-claim to "open forever"; fail boot.

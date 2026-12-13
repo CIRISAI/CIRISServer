@@ -345,6 +345,8 @@ pub mod setup_options;
 
 /// Foreground / background: the node sleeps with its phone (steward 2026-11-01).
 pub mod node_lifecycle;
+/// Three clocks that say which part of the node stopped (process, runtime, store).
+pub mod stall_probe;
 /// The node's tokio runtime, with a worker floor (CIRISServer#446 / #501).
 pub mod node_runtime;
 /// The NodeCode codec — a faithful Rust port of the agent's authoritative
