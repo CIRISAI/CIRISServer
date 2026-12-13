@@ -2131,6 +2131,21 @@ async fn list_pending_coscrubs(State(st): State<ProvisionState>) -> Response {
 /// Backs the Trust Root card's "Canonical servers" list. Read-only; every row is
 /// (by the admission gate) anchor-scrub-conferred, never self-claimed.
 async fn list_canonical_servers(State(st): State<ProvisionState>) -> Response {
+    // Each seat's signed dial hints, from the genesis in force
+    // (`Engine::canonical_bootstrap_hints`), in the shape this route has
+    // always answered (`{kind, dest}`). The key row's `registration_envelope`
+    // is only a fallback for a row the bundle names no hint for: persist
+    // 62.12 shrinks that column to a reference for edition-2 keys.
+    let mut bundle_hints: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
+        std::collections::BTreeMap::new();
+    match st.engine.canonical_bootstrap_hints().await {
+        Ok(hints) => {
+            for (key_id, h) in hints {
+                bundle_hints.entry(key_id).or_default().push(hint_json(&h));
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "canonical servers: the genesis dial hints could not be read"),
+    }
     match st.engine.list_canonical_servers().await {
         Ok(rows) => {
             let servers: Vec<serde_json::Value> = rows
@@ -2147,8 +2162,11 @@ async fn list_canonical_servers(State(st): State<ProvisionState>) -> Response {
                         "valid_from": r.valid_from,
                         // The record's current signed transport hints (the IP, if any)
                         // — so the UI shows where it's reachable + seeds the edit form.
-                        "transport_hints": r.registration_envelope.get("transport_hints")
-                            .cloned().unwrap_or(serde_json::Value::Null),
+                        "transport_hints": match bundle_hints.get(&r.key_id) {
+                            Some(h) => serde_json::Value::Array(h.clone()),
+                            None => r.registration_envelope.get("transport_hints")
+                                .cloned().unwrap_or(serde_json::Value::Null),
+                        },
                     })
                 })
                 .collect();
@@ -2162,6 +2180,25 @@ async fn list_canonical_servers(State(st): State<ProvisionState>) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("list_canonical_servers: {e}"),
         ),
+    }
+}
+
+/// One edition-2 dial hint as the `{kind, dest}` object the canonical-servers
+/// list answers: a TCP listener is `ip` (the name the 0.5 hint used), a UDP
+/// interface `udp`; any other kind is named and carries no `dest`.
+fn hint_json(h: &crate::gone::verify::edition2::fedcode::Hint) -> serde_json::Value {
+    use crate::gone::verify::edition2::fedcode::Hint;
+    let at = |host: &str, port: u16| {
+        if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        }
+    };
+    match h {
+        Hint::Tcp { host, port } => serde_json::json!({ "kind": "ip", "dest": at(host, *port) }),
+        Hint::Udp { host, port } => serde_json::json!({ "kind": "udp", "dest": at(host, *port) }),
+        _ => serde_json::json!({ "kind": "other" }),
     }
 }
 
