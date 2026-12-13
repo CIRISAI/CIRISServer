@@ -3706,6 +3706,41 @@ def stage_owner_accepts_roots(ctx: Ctx) -> None:
         ctx.step.fail("root_accept:stays_untrusted_NOT", "a root the owner withdrew must stay withdrawn across a boot",
                       [a], r"owner root acceptance|trust root ACCEPTED")
 
+
+def stage_registry_refusals(ctx: Ctx) -> None:
+    """The build registry's routes answer on a node that holds no pipeline
+    grant: a draft for an ungranted pipeline is refused by name, a name read
+    lists nothing, and malformed or misdirected requests are refused. (A
+    registration that stands needs a granted pipeline; not this stage.)"""
+    a, _ = ctx.pair()
+    pipeline = a.identity().get("node_key_id") or ""
+    body = {"kind": "build_manifest", "project": "ciris-harness", "version": "0.0.1",
+            "target": "x86_64-unknown-linux-gnu", "manifest_hash": "ab" * 32, "manifest_size": 64,
+            "pipeline_key_id": pipeline, "cites": []}
+    seen: Dict[str, Any] = {}
+    st, got = a.api("POST", "/v1/builds/draft", body, token=None)
+    seen["draft_ungranted"] = (st, (got or {}).get("refusal") if isinstance(got, dict) else str(got)[:120])
+    st, got = a.api("POST", "/v1/builds/draft", dict(body, kind="wheel"), token=None)
+    seen["draft_kind_unknown"] = (st, (got or {}).get("refusal") if isinstance(got, dict) else str(got)[:120])
+    st, got = a.api("POST", "/v1/builds/draft", dict(body, manifest_hash="AB" * 32), token=None)
+    seen["draft_bad_digest"] = (st, (got or {}).get("refusal") if isinstance(got, dict) else str(got)[:120])
+    st, got = a.api("GET", "/v1/builds/ciris-harness/0.0.1?target=x86_64-unknown-linux-gnu", token=None)
+    seen["read_back_empty"] = (st, (got or {}).get("rows") if isinstance(got, dict) else str(got)[:120])
+    st, got = a.api("POST", "/v1/builds", {"statement": "00"}, token=None)
+    seen["statement_not_cose"] = (st, (got or {}).get("refusal") if isinstance(got, dict) else str(got)[:120])
+    ctx.step("registry:refusals", proves="the build registry routes are mounted and refuse by name on a node "
+             "with no pipeline grant", **{k: str(v) for k, v in seen.items()})
+    want = {
+        "draft_ungranted": (403, "pipeline_not_granted"),
+        "draft_kind_unknown": (400, "kind_unknown"),
+        "draft_bad_digest": (400, "malformed_body"),
+        "read_back_empty": (200, []),
+        "statement_not_cose": (400, "not_a_statement"),
+    }
+    for k, v in want.items():
+        if seen.get(k) != v:
+            ctx.step.fail(f"registry:{k}_NOT", f"expected {v}", [a], r"builds|registry", got=str(seen.get(k)))
+
 STAGES: Dict[str, Callable[[Ctx], None]] = {
     "contact_request_by_id": stage_contact_request_by_id,
     "churn": stage_churn, "arrive": stage_arrive, "seat_cost": stage_seat_cost,
@@ -3728,6 +3763,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "short_sessions": stage_short_sessions, "signin_before_owner": stage_signin_before_owner,
     "owner_after_a_day": stage_owner_after_a_day,
     "owner_accepts_roots": stage_owner_accepts_roots,
+    "registry_refusals": stage_registry_refusals,
     "later_rooms": stage_later_rooms, "later_chat": stage_later_chat, "later_invite": stage_later_invite,
     "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "announce_now": stage_announce_now, "roll_further_key": stage_roll_further_key, "leave_room": stage_leave_room, "age_adult": stage_age_adult, "later_invites": stage_later_device_invites, "pending_invite": stage_pending_invite, "pending_invite_later": stage_pending_invite_reaches_later, "later_contact": stage_later_device_contact, "fed_claim_link": stage_fed_claim_link,
 }
@@ -3736,6 +3772,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
 SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "claim": ("pair", ["boot", "claim"]),
     "owner_accepts_roots": ("pair", ["boot", "claim", "owner_accepts_roots"]),
+    "registry_refusals": ("pair", ["boot", "claim", "registry_refusals"]),
     "contact_request": ("pair-via-canonical", ["boot", "claim", "contact_request", "codes_chat"]),
     "contact_request_away": ("pair-via-canonical", ["boot", "claim", "contact_request_away"]),
     # The contact request, the pair room and a room file, each person linked
