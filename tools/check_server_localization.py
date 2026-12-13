@@ -733,6 +733,25 @@ def _server_message_texts_all(root: Path) -> Dict[str, List[str]]:
 # `src/operator_surface.rs`, on a surface that advertises `source_locale` and
 # could not honour it.
 KNOWN_UNLOCALIZED: Tuple[str, ...] = (
+    # QUEUED 0.7.0 (CIRISServer#867, the build registry; its routes are
+    # mounted only with CIRIS_REGISTRY_BUILDS=1 and its readers are CI
+    # pipelines and tools, which print the `refusal` token; no client words
+    # them yet):
+    "builds.chunked_not_served",
+    "builds.draft_refused",
+    "builds.kind_unknown",
+    "builds.malformed_body",
+    "builds.manifest_hash_mismatch",
+    "builds.no_row",
+    "builds.no_such_route",
+    "builds.not_a_build_row",
+    "builds.not_a_statement",
+    "builds.pipeline_not_granted",
+    "builds.rate_limited",
+    "builds.statement_refused",
+    "builds.store_unavailable",
+    "builds.tree_blob_not_held",
+    "builds.tree_blob_refused",
     # QUEUED 0.6.11 (CIRISServer#992; client 0.6.9 / CIRISClient#437 words them):
     "auth.oauth.link_bad_request",
     "auth.oauth.link_missing_proof",

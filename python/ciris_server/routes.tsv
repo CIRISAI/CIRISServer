@@ -41,6 +41,7 @@ POST	/v1/auth/native/apple
 POST	/v1/auth/native/google
 POST	/v1/auth/oauth/exchange
 GET	/v1/auth/oauth/handoff
+POST	/v1/auth/oauth/link
 GET	/v1/auth/oauth/providers
 POST	/v1/auth/oauth/providers
 GET	/v1/auth/oauth/{agent_id}/{provider}/callback
@@ -50,10 +51,15 @@ GET	/v1/auth/oauth/{provider}/login
 GET	/v1/auth/owner-hint
 POST	/v1/auth/owner/challenge
 POST	/v1/auth/owner/login
+POST	/v1/auth/owner/password
 POST	/v1/auth/refresh
+POST	/v1/auth/remember
+POST	/v1/auth/remember/forget
+POST	/v1/auth/remember/session
 POST	/v1/auth/service-token/revoke
 GET	/v1/auth/signin-state
 GET	/v1/calls/events
+GET	/v1/calls/joined
 GET	/v1/calls/ringing
 POST	/v1/chat
 GET	/v1/chat/{community_id}/files

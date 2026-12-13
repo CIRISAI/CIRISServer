@@ -32,6 +32,12 @@ NOT_ON_READ_API = {
     ("GET", "/v1/federation/test-blessed-self-record"),  # test-anchor builds only
     ("GET", "/v1/federation/test-genesis-bundle"),       # test-anchor builds only
     ("POST", "/v1/federation/test-admit-peer"),          # test-anchor builds only
+    # The build registry (0.7.0 work): mounted only where the host sets
+    # CIRIS_REGISTRY_BUILDS=1, so a node booted without it serves none of them.
+    ("POST", "/v1/builds/draft"),
+    ("POST", "/v1/builds"),
+    ("GET", "/v1/builds/{a}/{b}"),
+    ("PUT", "/v1/builds/{a}/{b}"),
 }
 
 

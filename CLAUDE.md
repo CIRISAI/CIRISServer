@@ -17,7 +17,10 @@ python3 -m harness.native topologies
 ```
 
 - Run a copy of the binary: `cargo test` and later builds replace
-  `target/debug/ciris-server` under a running mesh.
+  `target/debug/ciris-server` under a running mesh. An integration test run
+  rebuilds that binary too, so a copy made "after the build" can predate
+  your last edit. When a result depends on a change, check the copy has it
+  (`grep -a -c <a string the change added> <copy>`), not its timestamp.
 - Exit code 0 is PASS. The record is `DIR/report.json`; each node's log is
   `DIR/<node>/node.log`. A failed step carries the matching log lines.
 - A scenario is a topology plus stages (`SCENARIOS` in `scenarios.py`,
@@ -49,6 +52,31 @@ python3 -m harness.native topologies
 - `--bootstrap` is always passed. `none` means the node dials nobody; a
   harness canonical is just another node in the same run. Without the flag a
   node dials the release's own canonicals, which is the production mesh.
+
+### The production mesh, and what a harness node cannot do
+
+- Harness nodes boot on the baked PRODUCTION genesis. The isolated scenarios
+  pass every node `--bootstrap`, and that is the only thing keeping them off
+  the production mesh. `Node(production_mesh=True)` (`mesh.py`; used by
+  `peer.py` and `prod_churn.py`), or the binary run with no `--bootstrap`,
+  dials the production canonicals, which are the genesis's serve seats. So a
+  path that needs a real seat CAN be run. Do not report such a path as
+  untestable; say "not run" when that is the fact.
+- A node on the production mesh leaves its key record on the canonical and
+  starts pulling rows from it. Keep such a run to about a minute, use a
+  throwaway unclaimed home, stop it by its own PID, and say in the report
+  that it was done.
+- What is on the canonical can be read, read-only, from its store; the rules
+  for that host (remote `timeout`, no host writes, space the calls) are in
+  the session memory, not here.
+- Because the genesis is the production one, its holders are real people.
+  Nothing that needs a holder's voice can be made in the harness: a pipeline
+  grant, an accord change, a new seat. For those, write a Rust test on
+  persist's test genesis: `Engine::with_signer_test_genesis` under
+  `--features test-anchor`, holders `fixture_genesis::test_key(1..=3)`.
+  `tests/registry_builds.rs` stands up a granted pipeline that way and is the
+  recipe to copy (key records, the owner binding voiced by the bound key
+  too, the grant voiced by two holders, the owner's acceptance).
 
 ### Two facts the harness depends on
 
@@ -108,7 +136,17 @@ $P down   --work W                                # the home is kept; `up` start
 - Read the diff of the table before committing it: it should change by the
   routes you changed and nothing else.
 - A new refusal id needs an entry for the localization guard
-  (`tools/check_server_localization.py --strict`).
+  (`tools/check_server_localization.py --strict`). The guard fails on
+  existing debt, so compare its error count before and after your change;
+  yours must add none.
+- Both of these were missed for 0.6.11: its wheel shipped a `routes.tsv`
+  without the five `/v1/auth/remember*`, `/v1/auth/oauth/link` and
+  `/v1/auth/owner/password` routes (corrected in 0.6.12). Run the two tools
+  before every commit that touches a `.route(` or a `reason_id`.
+- A route mounted only under a switch (the build registry,
+  `CIRIS_REGISTRY_BUILDS=1`) is listed in `NOT_ON_READ_API` in
+  `tools/gen_routes.py`, because the table is checked against a node booted
+  without the switch.
 
 ## Rows a released client already decodes
 
@@ -129,3 +167,72 @@ $P down   --work W                                # the home is kept; `up` start
 person's own name is a `chat:name:v1` row in each room they are in; the
 owner's labels for other people and for rooms stay on the node. The harness
 scenario is `names`; with a device, use the field peer above.
+
+## Writing rows on persist 62
+
+- The 0.5 writes (`emit_attestation_self`, `put_attestation_authored`,
+  `crate::attest::emit`, `ownership::emit_signed_attestation`) answer
+  `Unsupported` or fail before they reach persist. Do not call them. A row
+  is: a draft from `ciris_persist::ask::produce::*`, signed
+  (`rooms::Writer::of(signer).sign(&draft)`, or `Engine::sign_draft` for the
+  engine's own key), put with `Engine::put_edition2_statement`, then READ
+  BACK through `ask::in_force` or `ask::accord_root`. A row the door kept
+  and the reader does not count is not written.
+- A row put through that door never reaches the 0.5 readers
+  (`session_claim::handler_for`, `delegations_to`, `reachable_under_scope`).
+  Read only through `ask::*`.
+- Tell a row's kind by its payload's `dimension`, not by the family id in its
+  header. A family id is a pattern (`provenance:build_manifest:.target`,
+  `agent_files:.kind:.platform_or_target`), so a prefix test on it matches
+  the wrong rows or none (the registry refused every approval this way).
+- Before writing a row "when it is missing", ask whether it was ever written
+  and withdrawn. The owner's root acceptance is written only for a root the
+  owner has NEVER signed an acceptance of, so a boot does not undo an
+  un-trust (`mesh_genesis::owner_ever_accepted_root`; a row that is held and
+  not presentable yet is no answer, and nothing is written).
+- Session claims, device grants and duty conferrals are not write swaps: all
+  three are off on 0.6 and each needs a server design and a client change.
+  The map is on CIRISServer#995.
+
+## The build registry (0.7.0, `src/registry_builds.rs`)
+
+- Routes: `POST /v1/builds/draft`, `POST /v1/builds`,
+  `PUT /v1/builds/{row_id}/manifest`, `GET /v1/builds/{project}/{version}`.
+  They are the wire `ciris-build-sign register-edition2` speaks since
+  CIRISVerify v23.16.1; the tool's `src/ciris-build-tool/src/edition2/routes.rs`
+  is the other half. Change one side only with the other.
+- Mounted only with `CIRIS_REGISTRY_BUILDS=1`. Public: the row's signature
+  and the pipeline's grant are the authority.
+- A name (project and version) is a search over held rows and starts no
+  fetch. A draft for a pipeline nothing is held about asks a seat for the
+  rows about that key, once, and answers 202.
+- Every denial by the limiter is 429 with the constant `Retry-After: 60` and
+  no header that shows the limiter's state.
+- `cargo test --features test-anchor --test registry_builds`; set
+  `CIRIS_BUILD_SIGN_BIN` to the released tool to run it as a process (without
+  it those tests print SKIPPED and prove nothing).
+
+## The node on a phone (hosts call these)
+
+- `ciris_server.enter_background(deadline_secs)` and `enter_foreground()` do
+  nothing unless the HOST calls them; no host did before 2026-12. A host that
+  calls background must call foreground on every return (nothing else
+  un-pauses the loops), from one single-thread executor, never the main
+  thread or an event loop.
+- `calls_joined()` (joined, plus joins in flight) and `calls_ringing()` are
+  what a host reads before it sleeps: a call keeps the session alive.
+- `src/stall_probe.rs` logs `STALL thread`, `STALL runtime` and `STALL store`
+  lines; read them before reasoning about a stall from gaps in a log. A gap
+  in a log is not a stall.
+- `http_log` records errors and successful non-GET requests only. A
+  successful GET leaves no line.
+- Every entry point called from Python releases the GIL and blocks its
+  caller with no timeout. A host must not call one on its event loop.
+
+## Reporting a check
+
+- `cmd | grep … | head` reports the exit code of `head`, and a `head` can cut
+  the errors off. Print `${PIPESTATUS[0]}` and filter for `^error`.
+- Say what was run and what was not. "Type-checked" is not "run"; a test that
+  plays the other side itself is not the real tool; an isolated mesh is not
+  the production mesh.
