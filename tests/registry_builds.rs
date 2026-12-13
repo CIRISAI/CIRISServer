@@ -318,3 +318,145 @@ async fn a_grant_for_one_project_does_not_draft_another() {
     let (st, got) = call(&w.app, post_json("/v1/builds/draft", &body)).await;
     assert_eq!((st, got["refusal"].as_str()), (StatusCode::FORBIDDEN, Some("pipeline_not_granted")), "{got}");
 }
+
+// ─── the real tool ──────────────────────────────────────────────────────────
+//
+// `ciris-build-sign` from the CIRISVerify release, as a process, against the
+// routes on a real socket. Set `CIRIS_BUILD_SIGN_BIN` to the binary (the
+// `build-tool/ciris-build-sign` of `ciris-verify-v23.16.1-build-tool-linux-
+// x86_64.tar.gz`); without it these two tests say so and pass without
+// running anything.
+
+fn tool() -> Option<std::path::PathBuf> {
+    match std::env::var_os("CIRIS_BUILD_SIGN_BIN") {
+        Some(p) if !p.is_empty() => Some(p.into()),
+        _ => {
+            eprintln!("SKIPPED: CIRIS_BUILD_SIGN_BIN is not set; the real ciris-build-sign was not run");
+            None
+        }
+    }
+}
+
+/// Serve the world's router on a loopback port; the base URL.
+async fn serve(w: &World) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
+    let addr = listener.local_addr().expect("the bound address");
+    let app = w.app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+/// A directory of this test's own under the system temp dir, removed on drop.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ciris-registry-builds-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The pipeline's two seed files, as the tool reads them (32 raw bytes each).
+fn seed_files(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let ed = dir.join("pipeline.ed25519.seed");
+    let ml = dir.join("pipeline.mldsa65.seed");
+    std::fs::write(&ed, [0x52u8; 32]).expect("write the Ed25519 seed");
+    std::fs::write(&ml, [0x51u8; 32]).expect("write the ML-DSA-65 seed");
+    (ed, ml)
+}
+
+async fn run_tool(bin: std::path::PathBuf, args: Vec<String>) -> (bool, String) {
+    tokio::task::spawn_blocking(move || {
+        let out = std::process::Command::new(&bin)
+            .args(&args)
+            .env_remove("REGISTRY_ADMIN_TOKEN")
+            .env_remove("REGISTRY_URL")
+            .output()
+            .expect("the tool runs");
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    })
+    .await
+    .expect("the tool's thread")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_real_tool_registers_a_build_manifest_and_it_stands() {
+    let Some(bin) = tool() else { return };
+    let w = world().await;
+    grant_pipeline(&w).await;
+    let base = serve(&w).await;
+    let dir = TempDir::new();
+    let (ed, ml) = seed_files(dir.path());
+    let (blob, hash) = manifest_blob();
+    let manifest = dir.path().join("build.ciris-binary-manifest");
+    std::fs::write(&manifest, &blob).expect("write the manifest blob");
+
+    let args = [
+        "register-edition2", "--server", &base, "--project", PROJECT, "--version", VERSION, "--target", TARGET,
+        "--manifest", manifest.to_str().unwrap(), "--ed25519-seed", ed.to_str().unwrap(),
+        "--mldsa-secret", ml.to_str().unwrap(), "--wait-secs", "30", "--poll-secs", "1",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let (ok, text) = run_tool(bin, args).await;
+    assert!(ok, "ciris-build-sign register-edition2 exits 0 against the node:\n{text}");
+
+    let (st, body) = call(
+        &w.app,
+        Request::get(format!("/v1/builds/{PROJECT}/{VERSION}?target={TARGET}")).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().cloned().unwrap_or_default();
+    let standing: Vec<&serde_json::Value> = rows
+        .iter()
+        .filter(|r| r["stands"].as_bool() == Some(true) && r["blob_held"].as_bool() == Some(true))
+        .collect();
+    assert_eq!(standing.len(), 1, "one build row stands with its blob after the tool's run: {body}");
+    assert_eq!(standing[0]["manifest_hash"].as_str(), Some(hex::encode(hash).as_str()));
+    assert_eq!(standing[0]["pipeline"].as_str(), Some(w.pipeline_pen.iss.as_str()), "the tool's key is the granted pipeline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_real_tool_is_refused_for_an_ungranted_pipeline() {
+    let Some(bin) = tool() else { return };
+    let w = world().await; // no grant
+    let base = serve(&w).await;
+    let dir = TempDir::new();
+    let (ed, ml) = seed_files(dir.path());
+    let (blob, _) = manifest_blob();
+    let manifest = dir.path().join("build.ciris-binary-manifest");
+    std::fs::write(&manifest, &blob).expect("write the manifest blob");
+    let args = [
+        "register-edition2", "--server", &base, "--project", PROJECT, "--version", VERSION, "--target", TARGET,
+        "--manifest", manifest.to_str().unwrap(), "--ed25519-seed", ed.to_str().unwrap(),
+        "--mldsa-secret", ml.to_str().unwrap(), "--wait-secs", "10", "--poll-secs", "1",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let (ok, text) = run_tool(bin, args).await;
+    assert!(!ok, "the tool fails when the node refuses the draft:\n{text}");
+    assert!(text.contains("pipeline_not_granted"), "the tool prints the node's refusal token:\n{text}");
+}
