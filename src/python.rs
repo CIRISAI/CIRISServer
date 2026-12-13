@@ -204,6 +204,14 @@ fn lifecycle_phase() -> &'static str {
     crate::node_lifecycle::phase().as_str()
 }
 
+/// `calls_joined() -> int` — how many calls this device has joined right now
+/// (0 when no node serves calls in this process). A host reads it before
+/// `enter_background`, which leaves live calls. Never waits on the node.
+#[pyfunction]
+fn calls_joined() -> usize {
+    crate::call_routes::calls_joined_now()
+}
+
 /// `public_keys(key_id) -> {"ed25519": bytes, "ml_dsa_65": bytes | None} |
 /// None` — the raw public halves of the key record persist holds for
 /// `key_id`; `None` when it holds none.
@@ -1222,6 +1230,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(enter_background, m)?)?;
     m.add_function(wrap_pyfunction!(enter_foreground, m)?)?;
     m.add_function(wrap_pyfunction!(lifecycle_phase, m)?)?;
+    m.add_function(wrap_pyfunction!(calls_joined, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_bearer, m)?)?;
     m.add_function(wrap_pyfunction!(egress_scrub, m)?)?;
     m.add_function(wrap_pyfunction!(consent_disclosure, m)?)?;

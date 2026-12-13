@@ -302,7 +302,7 @@ def main() -> int:
     _python_logging_smoke()
     _sign_object_smoke(home)
     _lifecycle_smoke()
-    for name in ("sign_object", "verify_object", "enter_background", "enter_foreground", "lifecycle_phase"):
+    for name in ("sign_object", "verify_object", "enter_background", "enter_foreground", "lifecycle_phase", "calls_joined"):
         assert name in ciris_server.__all__ and hasattr(ciris_server, name), name
 
     # 16. (rev 16) the node's command line through the wheel (cli.py ->
@@ -386,6 +386,7 @@ def _sign_object_smoke(home: str) -> None:
 
 def _lifecycle_smoke() -> None:
     assert ciris_server.lifecycle_phase() == "foreground"
+    assert ciris_server.calls_joined() == 0, "no call is joined on a node that made none"
     r = ciris_server.enter_background(1.0)
     print("enter_background ->", r)
     assert r["drained"] is True and r["calls_left"] == 0, r

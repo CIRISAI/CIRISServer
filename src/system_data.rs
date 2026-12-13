@@ -8,7 +8,9 @@
 //! - `POST /v1/system/data/wipe-signing-key` — **data + keys** wipe. Additionally
 //!   destroys the identity dir (Ed25519 / ML-DSA seeds, keyring, the user fed-ID
 //!   under `identity/user/`) AND verify's sealed `keys_dir()` — a fresh identity on
-//!   restart. Double-confirmed (`confirm` + `confirm_wallet_loss`).
+//!   restart. Double-confirmed (`confirm` + `confirm_key_loss`; the earlier
+//!   name `confirm_wallet_loss` is still accepted. The wallet feature is
+//!   removed, 2026-12-13).
 //! - `GET /v1/my-data/lens-identifier` — the Data page's refresh probe. The node
 //!   sends no CIRISLens traces, so it reports a node-appropriate identity record
 //!   (consent off, zero traces) instead of 404'ing the page.
@@ -235,6 +237,11 @@ fn exit_after_response(kind: &'static str) {
 struct WipeSigningKeyRequest {
     #[serde(default)]
     confirm: bool,
+    /// The second confirmation: the signing key is destroyed.
+    #[serde(default)]
+    confirm_key_loss: bool,
+    /// The second confirmation under its earlier name (clients before the
+    /// wallet removal send this one). Either is accepted.
     #[serde(default)]
     confirm_wallet_loss: bool,
     #[serde(default)]
@@ -259,6 +266,7 @@ async fn wipe_signing_key(
     let req: WipeSigningKeyRequest =
         serde_json::from_slice(&body).unwrap_or(WipeSigningKeyRequest {
             confirm: false,
+            confirm_key_loss: false,
             confirm_wallet_loss: false,
             reason: None,
         });
@@ -268,11 +276,11 @@ async fn wipe_signing_key(
             "confirmation required: set confirm=true",
         );
     }
-    if !req.confirm_wallet_loss {
+    if !(req.confirm_key_loss || req.confirm_wallet_loss) {
         return err(
             StatusCode::BAD_REQUEST,
-            "DANGER: set confirm_wallet_loss=true — this destroys the signing key; \
-             any wallet funds are lost forever",
+            "DANGER: set confirm_key_loss=true — this destroys the signing key; \
+             this identity cannot be recovered",
         );
     }
 
@@ -284,7 +292,7 @@ async fn wipe_signing_key(
         "IDENTITY WIPE — data + signing keys destroyed; fresh identity on restart"
     );
     let message = if errors.is_empty() {
-        "Signing key and all data wiped. Wallet access permanently destroyed. \
+        "Signing key and all data wiped. This identity is permanently destroyed. \
          Restart the app to set up a fresh identity."
             .to_string()
     } else {
@@ -302,6 +310,9 @@ async fn wipe_signing_key(
             "data": {
                 "success": true,
                 "message": message,
+                "signing_key_destroyed": true,
+                // Kept for one release: clients before the wallet removal
+                // read it (as optional).
                 "wallet_access_destroyed": true,
             }
         })),

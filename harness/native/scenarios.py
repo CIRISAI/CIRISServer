@@ -629,10 +629,20 @@ def stage_call(ctx: Ctx, label: str = "") -> None:
                      state=s["joined"].get("state"))
         except MeshError:
             ctx.step.fail(f"call:both_in_NOT{label}", "A's call never listed B", [a, b], r"call|leg|join")
+        jb = b.api("GET", "/v1/calls/joined")
+        ctx.step(f"call:joined_read{label}", proves="GET /v1/calls/joined lists the room while B's call is up "
+                 "(a host reads it before it sleeps)", status=jb[0], joined=str(jb[1])[:200])
+        if jb[0] != 200 or room not in ((jb[1] or {}).get("joined") or []):
+            ctx.step.fail(f"call:joined_read_NOT{label}", "a joined call must be listed on /v1/calls/joined",
+                          [b], r"call|join")
         media(ctx, a, b, room, label)
     for n in (b, a):
         n.api("DELETE", f"/v1/chat/{room}/call")
     time.sleep(2)
+    jb = b.api("GET", "/v1/calls/joined")
+    if jb[0] != 200 or ((jb[1] or {}).get("joined") or []):
+        ctx.step.fail(f"call:joined_after_leave_NOT{label}", "after leaving, /v1/calls/joined must be empty",
+                      [b], r"call|join", status=jb[0], joined=str(jb[1])[:200])
 
     # The decline: A rings again with its frames socket open, B declines busy.
     st, again = a.api("POST", f"/v1/chat/{room}/call", {"alert": "ring"})

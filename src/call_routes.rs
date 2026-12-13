@@ -386,6 +386,19 @@ static LIVE_CALLS: std::sync::RwLock<LiveCalls> = std::sync::RwLock::new(None);
 /// calls' own runtime; the caller waits on a channel, never with `block_on`.
 /// `0` when no call is live, no runtime is known, or the deadline passed.
 #[must_use]
+/// How many calls this device has joined right now, for a host deciding
+/// whether to sleep (`ciris_server.calls_joined()`). 0 when no node serves
+/// calls in this process. Reads a map; never waits on the runtime.
+#[must_use]
+pub fn calls_joined_now() -> usize {
+    let live = LIVE_CALLS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let Some((weak, _)) = live else { return 0 };
+    weak.upgrade().map_or(0, |calls| lock(&calls.joined).len())
+}
+
 pub fn leave_all_backgrounded_blocking(deadline: std::time::Duration) -> usize {
     let live = LIVE_CALLS
         .read()
@@ -496,6 +509,14 @@ impl Calls {
     #[must_use]
     pub fn current(&self, room: &str) -> Option<Arc<Joined>> {
         lock(&self.joined).get(room).cloned()
+    }
+
+    /// The rooms this device has a call joined in, sorted.
+    #[must_use]
+    pub fn joined_rooms(&self) -> Vec<String> {
+        let mut rooms: Vec<String> = lock(&self.joined).keys().cloned().collect();
+        rooms.sort();
+        rooms
     }
 
     fn forget(&self, room: &str) -> Option<Arc<Joined>> {
@@ -2285,6 +2306,15 @@ async fn decline(
     }
 }
 
+/// `GET /v1/calls/joined`: the rooms this device has a call joined in
+/// (`{"joined": [room…]}`), so a host can tell a live call before it sleeps.
+async fn joined_now(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
+        return r;
+    }
+    (StatusCode::OK, Json(json!({ "joined": st.rooms.calls().joined_rooms() }))).into_response()
+}
+
 async fn ringing_now(State(st): State<ChatState>, headers: HeaderMap) -> Response {
     if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
@@ -2403,6 +2433,7 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/v1/chat/{room}/call/share/frames", axum::routing::get(share_socket))
         .route("/v1/chat/{room}/call/decline", axum::routing::post(decline))
         .route("/v1/calls/ringing", axum::routing::get(ringing_now))
+        .route("/v1/calls/joined", axum::routing::get(joined_now))
         .route("/v1/calls/events", axum::routing::get(ring_events))
 }
 
