@@ -41,6 +41,12 @@ pub fn install(home: PathBuf) {
     let _ = HOME.set(home);
 }
 
+/// The node home compose installed, if any.
+#[must_use]
+pub fn home() -> Option<&'static PathBuf> {
+    HOME.get()
+}
+
 /// Has compose installed the predicate? Serving the halt status without it
 /// is not conformant; compose asserts this right after installing.
 #[must_use]

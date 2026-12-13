@@ -243,7 +243,7 @@ jobs:
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           # Match the SHAPE, never the value: a Google desktop client id ends in
@@ -313,7 +313,7 @@ jobs:
           else
             echo "wheel is cross-compiled for another arch (pip cannot install it here) — using a static symbol dump instead"
             TMP=$(mktemp -d)
-            unzip -q "$WHL" -d "$TMP"
+            python -m zipfile -e "$WHL" "$TMP"
             LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
             test -n "$LIB" || { echo "FATAL: no _native lib found inside the wheel"; exit 1; }
             echo "lib: $LIB"
@@ -353,13 +353,12 @@ jobs:
         env:
           MIN_VERIFY_SYMBOLS: 88
           NEED_PYINIT: >-
-            PyInit__native PyInit_ciris_edge PyInit_ciris_lens_core
-            PyInit_ciris_persist PyInit_pyo3_async_runtimes
+            PyInit__native PyInit_ciris_persist
         run: |
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           SYMFILE=$(mktemp)
@@ -591,7 +590,7 @@ jobs:
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           # Match the SHAPE, never the value: a Google desktop client id ends in
@@ -661,7 +660,7 @@ jobs:
           else
             echo "wheel is cross-compiled for another arch (pip cannot install it here) — using a static symbol dump instead"
             TMP=$(mktemp -d)
-            unzip -q "$WHL" -d "$TMP"
+            python -m zipfile -e "$WHL" "$TMP"
             LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
             test -n "$LIB" || { echo "FATAL: no _native lib found inside the wheel"; exit 1; }
             echo "lib: $LIB"
@@ -701,13 +700,12 @@ jobs:
         env:
           MIN_VERIFY_SYMBOLS: 88
           NEED_PYINIT: >-
-            PyInit__native PyInit_ciris_edge PyInit_ciris_lens_core
-            PyInit_ciris_persist PyInit_pyo3_async_runtimes
+            PyInit__native PyInit_ciris_persist
         run: |
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           SYMFILE=$(mktemp)
@@ -927,7 +925,7 @@ jobs:
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           # Match the SHAPE, never the value: a Google desktop client id ends in
@@ -997,7 +995,7 @@ jobs:
           else
             echo "wheel is cross-compiled for another arch (pip cannot install it here) — using a static symbol dump instead"
             TMP=$(mktemp -d)
-            unzip -q "$WHL" -d "$TMP"
+            python -m zipfile -e "$WHL" "$TMP"
             LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
             test -n "$LIB" || { echo "FATAL: no _native lib found inside the wheel"; exit 1; }
             echo "lib: $LIB"
@@ -1037,13 +1035,12 @@ jobs:
         env:
           MIN_VERIFY_SYMBOLS: 88
           NEED_PYINIT: >-
-            PyInit__native PyInit_ciris_edge PyInit_ciris_lens_core
-            PyInit_ciris_persist PyInit_pyo3_async_runtimes
+            PyInit__native PyInit_ciris_persist
         run: |
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           SYMFILE=$(mktemp)

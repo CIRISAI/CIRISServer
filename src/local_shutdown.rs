@@ -39,7 +39,7 @@ pub fn router() -> Router {
 }
 
 async fn local_shutdown() -> Response {
-    if crate::backend::host_device_class() == ciris_persist::federation::types::device_class::SERVER
+    if crate::backend::host_device_class() == crate::gone::persist::federation::types::device_class::SERVER
     {
         return (
             StatusCode::FORBIDDEN,

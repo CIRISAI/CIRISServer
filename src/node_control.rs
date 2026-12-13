@@ -46,6 +46,8 @@ pub fn arm(read_api_addr: SocketAddr) {
     // exactly the state before the stop-select is polled — a retained stale
     // request would then stop every subsequent serve at once (#556 review).
     latch().send_replace(false);
+    // A new serve (the embedded fold restarts in process, #276) is not stopping.
+    stopping_latch().send_replace(false);
     *BOUND_ADDR.lock().unwrap_or_else(|p| p.into_inner()) = Some(read_api_addr);
 }
 
@@ -398,7 +400,7 @@ mod tests {
 
     /// `arm`/`disarm`/`latch` are process-global; the tests that touch them
     /// run one at a time.
-    static LATCH_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static LATCH_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn node_control_contract() {
@@ -501,5 +503,57 @@ mod tests {
             "arm must clear it even with no receiver alive"
         );
         disarm();
+    }
+}
+
+/// The node has begun to stop (SIGTERM, SIGINT or `shutdown_node`), before the
+/// read API drains. Long-lived responses (the ring SSE, call sockets) end on
+/// it, so the drain has nothing that never finishes (client 2026-11-29: an
+/// open `/v1/calls/events` held the drain, and the port, until SIGKILL).
+fn stopping_latch() -> &'static watch::Sender<bool> {
+    static TX: OnceLock<watch::Sender<bool>> = OnceLock::new();
+    TX.get_or_init(|| watch::channel(false).0)
+}
+
+/// Say the node is stopping. Idempotent.
+pub fn begin_stopping() {
+    // `send_replace`: `send` stores nothing while no stream is subscribed.
+    stopping_latch().send_replace(true);
+}
+
+/// Resolves once the node has begun to stop (at once if it already has).
+pub async fn stopping() {
+    let mut rx = stopping_latch().subscribe();
+    let _ = rx.wait_for(|v| *v).await;
+}
+
+#[cfg(test)]
+mod stopping_tests {
+    /// Shares `tests::LATCH_TESTS`: `arm` clears the stopping flag, and the
+    /// other latch tests arm in parallel.
+    #[test]
+    fn stopping_is_raised_before_any_listener_and_cleared_by_the_next_serve() {
+        let _serial = super::tests::LATCH_TESTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            super::begin_stopping();
+            // Raised with nobody subscribed, still seen.
+            tokio::time::timeout(std::time::Duration::from_millis(200), super::stopping())
+                .await
+                .expect("stopping() resolves once begun");
+            super::arm("127.0.0.1:1".parse().unwrap());
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), super::stopping())
+                    .await
+                    .is_err(),
+                "a new serve is not stopping"
+            );
+            super::disarm();
+        });
     }
 }

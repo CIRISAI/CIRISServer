@@ -57,11 +57,12 @@ pub const EXPECTED_VERIFY_SYMBOL_COUNT: usize = 88;
 /// is what keeps the persist `Engine` handed to edge the same PyO3 type on both
 /// sides.
 pub const EXPECTED_PYINIT: &[&str] = &[
+    // 0.6: the wheel carries two Python modules, the server's own and
+    // persist's Engine. 0.5's `ciris_edge`, `ciris_lens_core` and
+    // `pyo3_async_runtimes` submodules went with the 0.6 rev 1 cut (edge 47
+    // has no Python module; lens-core is folded into the server).
     "PyInit__native",
-    "PyInit_ciris_edge",
-    "PyInit_ciris_lens_core",
     "PyInit_ciris_persist",
-    "PyInit_pyo3_async_runtimes",
 ];
 
 /// The release profile must actually carry the optimization this gate exists to

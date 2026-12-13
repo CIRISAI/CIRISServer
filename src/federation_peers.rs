@@ -86,8 +86,8 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use ciris_persist::federation::types::{identity_type, KeyRecord};
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::federation::types::{identity_type, KeyRecord};
+use crate::gone::persist::prelude::Engine;
 
 use crate::auth::roles::{Permission, UserRole};
 use crate::auth::session::{resolve_bearer, SessionCaller};
@@ -167,8 +167,8 @@ fn peer_not_found(key_id: &str) -> Response {
 
 /// Owner-authority session gate — requires the `SYSTEM_ADMIN` (owner) role AND
 /// [`Permission::FullAccess`]. Returns the verified caller, or a `401`/`403`/
-/// `503` response to short-circuit. `pub(crate)` so the sibling agent-compat
-/// surface ([`crate::federation_surface`]) shares ONE gate implementation.
+/// `503` response to short-circuit. `pub(crate)` so the operator gate
+/// ([`crate::auth::operator_gate`]) shares ONE gate implementation.
 pub(crate) async fn require_owner_session(
     engine: &Arc<Engine>,
     headers: &HeaderMap,
@@ -375,7 +375,7 @@ struct LocalPeerState {
 ///
 /// It takes the directory now because the answer is not in the row.
 async fn is_canonical(
-    dir: &dyn ciris_persist::federation::FederationDirectory,
+    dir: &dyn crate::gone::persist::federation::FederationDirectory,
     rec: &KeyRecord,
 ) -> bool {
     if !identity_type::set_contains(&rec.identity_type, identity_type::CANONICAL) {
@@ -398,7 +398,7 @@ async fn is_canonical(
 }
 
 async fn to_peer(
-    dir: &dyn ciris_persist::federation::FederationDirectory,
+    dir: &dyn crate::gone::persist::federation::FederationDirectory,
     rec: KeyRecord,
     sideband: Option<&PeerSideband>,
 ) -> LocalPeerState {
@@ -502,96 +502,7 @@ async fn collect_peers(st: &PeersState) -> Result<Vec<LocalPeerState>, Response>
     Ok(peers)
 }
 
-/// The `(total, canonical)` peer counts — the federation-identity projection's
-/// two counters (CIRISServer#261: `GET /v1/federation/identity` mirrors the
-/// agent's `peer_count_total` / `peer_count_canonical`, which the agent sourced
-/// from its `BootstrapPeerSeeder`; in server mode the federation directory IS
-/// the peer set). `pub(crate)` for [`crate::federation_surface`].
-///
-/// # These count ADMITTED keys only, and deliberately so (CIRISServer#289)
-///
-/// `GET /v1/federation/peers` now also lists announced-but-not-admitted
-/// bookmarks, so its array is LONGER than `peer_count_total`. That divergence is
-/// chosen, not overlooked.
-///
-/// A count is an authority statement — "this node has N peers" — and an announce
-/// is unverified hearsay: anyone can emit one, so counting them would let a
-/// stranger inflate a number the UI presents as standing. The list can afford to
-/// show them because every bookmark renders `canonical=false, trust="unknown"`
-/// beside its own liveness; a bare integer carries no such qualifier.
-pub(crate) async fn peer_counts(
-    engine: &Arc<Engine>,
-    self_key_id: &str,
-) -> Result<(usize, usize), String> {
-    let dir = engine.federation_directory();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut canonical = 0usize;
-    for ty in PEER_IDENTITY_TYPES {
-        let rows = dir
-            .list_keys_by_identity_type(ty)
-            .await
-            .map_err(|e| format!("store: {e}"))?;
-        for rec in rows {
-            if rec.key_id == self_key_id {
-                continue;
-            }
-            if !seen.insert(rec.key_id.clone()) {
-                continue;
-            }
-            if is_canonical(dir.as_ref(), &rec).await {
-                canonical += 1;
-            }
-        }
-    }
-    Ok((seen.len(), canonical))
-}
 
-/// **One key, projected as a `LocalPeerState`** — for the contacts surface
-/// ([`crate::contacts_chat`]).
-///
-/// Contacts render on the peer card the client already binds, so the contacts
-/// route must serve the SAME projection this module serves rather than a second
-/// one that starts identical and drifts. Returns the JSON rather than the
-/// private struct so the shape stays owned HERE: a caller may add contact-only
-/// members to the object, but cannot fork the peer half of it.
-///
-/// # Why per-key, and not [`collect_peers`]
-///
-/// [`PEER_IDENTITY_TYPES`] — the union `GET /v1/federation/peers` walks — does
-/// **not** include [`identity_type::USER`]. That is correct for the peers
-/// endpoint (a human is not a peer of this node, and `peer_counts` reads the
-/// same list, so a human on it would inflate `peer_count_total`), and it means a
-/// human contact is INVISIBLE to the bulk listing. A contact is a key this node
-/// has already consented to by `key_id`, so resolving it directly is both
-/// cheaper and the only way a `user` identity projects at all.
-///
-/// `Ok(None)` iff the key is not in the federation directory.
-pub(crate) async fn peer_projection(
-    engine: Arc<Engine>,
-    key_id: &str,
-) -> Result<Option<serde_json::Value>, String> {
-    let st = PeersState { engine };
-    let dir = st.engine.federation_directory();
-    let Some(rec) = dir
-        .lookup_public_key(key_id)
-        .await
-        .map_err(|e| format!("lookup_public_key({key_id}): {e}"))?
-    else {
-        return Ok(None);
-    };
-    // The owner's local annotations, overlaid by the same `to_peer` that serves
-    // the peers endpoint — so trust overrides and appearance follow a key onto
-    // its contact card without a second overlay implementation.
-    let sideband = load_sideband(&st, key_id)
-        .await
-        // The internal form is a ready `Response`; the contacts route re-types
-        // the failure under its own `reason_id`, so only the status crosses.
-        .map_err(|resp| format!("peer sideband refused ({})", resp.status()))?;
-    let peer = to_peer(dir.as_ref(), rec, sideband.as_ref()).await;
-    serde_json::to_value(&peer)
-        .map(Some)
-        .map_err(|e| format!("serialize LocalPeerState({key_id}): {e}"))
-}
 
 /// `GET /v1/federation/peers` → `{ "peers": [LocalPeerState…], "total": N }`.
 async fn list_peers(State(st): State<PeersState>) -> Response {
@@ -637,12 +548,21 @@ async fn allegiance(State(st): State<PeersState>) -> Response {
 async fn person_nodes(State(st): State<PeersState>, Path(fed_id): Path<String>) -> Response {
     match crate::auth::ownership::announced_nodes_of(&st.engine, &fed_id).await {
         Ok(nodes) => {
-            crate::announced_relay::someone_is_waiting_for(&nodes);
             (StatusCode::OK, Json(serde_json::json!({ "nodes": nodes }))).into_response()
         }
-        Err(e) => err(
+        // 0.6 rev 16: persist 62 has no `nodes_owned_by` (Unsupported,
+        // CIRISPersist#329); answered by a flat token, never a bare 503.
+        Err(e) if format!("{e}").contains("has no DirectoryOp") => crate::auth::refusal::refuse_detail(
+            StatusCode::NOT_IMPLEMENTED,
+            "federation.people_nodes_not_in_62",
+            "This node can't list a person's devices yet.",
+            e,
+        ),
+        Err(e) => crate::auth::refusal::refuse_detail(
             StatusCode::SERVICE_UNAVAILABLE,
-            &format!("announced nodes: {e}"),
+            "federation.people_nodes_unavailable",
+            "This node couldn't read that person's devices.",
+            e,
         ),
     }
 }
@@ -697,13 +617,6 @@ struct AppearanceUpdateRequest {
     appearance: PeerAppearance,
 }
 
-/// Body for `PUT /v1/federation/peers/{key_id}/sas` — server-native (#261);
-/// records the operator's out-of-band SAS word comparison outcome.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SasUpdateRequest {
-    verified: bool,
-}
 
 /// Shared prologue for the three sideband PUTs: gates (serve-only floor +
 /// owner session), then the peer-existence check. Returns the caller and the
@@ -802,165 +715,7 @@ async fn set_peer_appearance(
     (StatusCode::OK, Json(serde_json::json!({ "data": peer }))).into_response()
 }
 
-/// `PUT /v1/federation/peers/{key_id}/sas` (OWNER) — record the out-of-band
-/// SAS verification outcome → `{ "data": { "key_id", "verified",
-/// "verified_at" } }`. `verified_at` stamps a `true` write and clears on
-/// `false` (an un-verify resets the record, it doesn't preserve a stale
-/// timestamp).
-async fn set_peer_sas(
-    State(st): State<PeersState>,
-    Path(key_id): Path<String>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let (caller, _rec) = match sideband_put_prologue(&st, &headers, &key_id).await {
-        Ok(x) => x,
-        Err(resp) => return resp,
-    };
-    let req: SasUpdateRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
-    };
-    let mut sideband = match load_sideband(&st, &key_id).await {
-        Ok(sb) => sb.unwrap_or_default(),
-        Err(resp) => return resp,
-    };
-    sideband.sas_verified = Some(req.verified);
-    sideband.sas_verified_at = req.verified.then(|| chrono::Utc::now().to_rfc3339());
-    if let Err(resp) = store_sideband(&st, &key_id, &sideband, &caller.wa_id).await {
-        return resp;
-    }
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "data": {
-                "key_id": key_id,
-                "verified": sideband.sas_verified,
-                "verified_at": sideband.sas_verified_at,
-            }
-        })),
-    )
-        .into_response()
-}
 
-/// `GET /v1/federation/peers/{key_id}/sas` → `{ "data": { "key_id", "words",
-/// "digits", … } }` — the Signal-style Short Authentication String for
-/// verifying the peer key out-of-band (the deleted agent `sas.py` contract).
-///
-/// Derivation is EXACTLY the agent's: `ciris_edge::sas` over the sorted
-/// `(local_pub, peer_pub)` tuple + the `ciris-edge::peer-sas::v1` protocol
-/// constant — a pure function, so the agent-served and node-served words for
-/// the same key pair are IDENTICAL (both operators read the same 5 words / 6
-/// digits regardless of which surface they poll). The local pubkey is the
-/// node's federation Ed25519 (the engine's composed signer — the same key
-/// `Edge.signer()` wraps on the agent path).
-///
-/// Unauthenticated like the other peers reads (the agent gated OBSERVER+; the
-/// node's read surface has no observer tier — both pubkeys are public data
-/// and the SAS is a pure function of them).
-///
-/// Extra fields `verified`/`verified_at` surface the PUT-recorded sideband
-/// state; the client's kotlinx `ignoreUnknownKeys=true` tolerates them.
-async fn get_peer_sas(State(st): State<PeersState>, Path(key_id): Path<String>) -> Response {
-    use base64::engine::general_purpose::STANDARD as BASE64;
-    use base64::Engine as _;
-
-    // Peer pubkey — a directory miss is the agent's 404 `PEER_SAS_UNAVAILABLE`.
-    let rec =
-        match st
-            .engine
-            .federation_directory()
-            .lookup_public_key(&key_id)
-            .await
-        {
-            Ok(Some(rec)) => rec,
-            Ok(None) => return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({
-                    "error": "PEER_SAS_UNAVAILABLE",
-                    "key_id": key_id,
-                    "detail": format!("peer key_id not found in federation directory: {key_id:?}"),
-                })),
-            )
-                .into_response(),
-            Err(e) => return err(StatusCode::SERVICE_UNAVAILABLE, &format!("store: {e}")),
-        };
-    let peer_pub: [u8; 32] = match BASE64
-        .decode(&rec.pubkey_ed25519_base64)
-        .ok()
-        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-    {
-        Some(pk) => pk,
-        None => {
-            return err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "peer pubkey is not a 32-byte Ed25519 key",
-            )
-        }
-    };
-
-    // Local pubkey — THIS NODE's (the key peers registered and compare words
-    // against), never the engine's: on a split home the engine is the agent and
-    // the two sides would read different words (2026-10-28 audit).
-    let local_pub_bytes = match crate::node_key::held_node_signer() {
-        Some(node) => Ok(node.ed25519_public_key_bytes().to_vec()),
-        None => st.engine.signer().public_key().await,
-    };
-    let local_pub: [u8; 32] = match local_pub_bytes {
-        Ok(b) => match <[u8; 32]>::try_from(b.as_slice()) {
-            Ok(pk) => pk,
-            Err(_) => {
-                return err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "local pubkey must be 32 bytes for SAS derivation",
-                )
-            }
-        },
-        Err(e) => {
-            return err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &format!("local signer public_key: {e}"),
-            )
-        }
-    };
-
-    let words = match ciris_edge::sas::peer_sas_words(
-        &local_pub,
-        &peer_pub,
-        ciris_edge::sas::DEFAULT_SAS_WORDS,
-    ) {
-        Ok(w) => w,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("peer_sas: {e}")),
-    };
-    let digits = match ciris_edge::sas::peer_sas_digits(
-        &local_pub,
-        &peer_pub,
-        ciris_edge::sas::DEFAULT_SAS_DIGITS,
-    ) {
-        Ok(d) => d,
-        Err(e) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("peer_sas_digits: {e}"),
-            )
-        }
-    };
-
-    let sideband = load_sideband(&st, &key_id).await.ok().flatten();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "data": {
-                "key_id": key_id,
-                "words": words,
-                "digits": digits,
-                "verified": sideband.as_ref().and_then(|s| s.sas_verified),
-                "verified_at": sideband.as_ref().and_then(|s| s.sas_verified_at.clone()),
-            }
-        })),
-    )
-        .into_response()
-}
 
 /// TEST-ANCHOR-ONLY (CIRISServer#258) — serve THIS node's own **directory row**
 /// as a registrable `SignedKeyRecord` (`{"record": {...}}`), i.e. the
@@ -1022,160 +777,14 @@ async fn test_blessed_self_record(State(st): State<PeersState>) -> Response {
 /// served; a bundle this door cannot verify is not served.
 #[cfg(feature = "test-anchor")]
 async fn test_genesis_bundle(State(st): State<PeersState>) -> Response {
-    use ciris_verify_core::self_at_login::SelfSigner;
-    let root = match crate::test_bless::mint_test_root() {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::SERVICE_UNAVAILABLE, &format!("test root: {e}")),
-    };
-    let root_key_id = root.key_id().to_string();
-    let self_key_id = match self_key_id(&st).await {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
-    let serve_signed = match st
-        .engine
-        .federation_directory()
-        .lookup_public_key(&self_key_id)
-        .await
-    {
-        Ok(Some(rec)) => rec,
-        Ok(None) => return err(StatusCode::NOT_FOUND, "self record not in directory"),
-        Err(e) => return err(StatusCode::SERVICE_UNAVAILABLE, &format!("store: {e}")),
-    };
-    async fn sign_att(
-        signer: &(impl SelfSigner + ?Sized),
-        id: &str,
-        attested_key_id: &str,
-        envelope: serde_json::Value,
-        att_type: &str,
-    ) -> Result<ciris_persist::federation::types::SignedAttestation, String> {
-        let mut spec = crate::attest::Spec::new(
-            att_type,
-            ciris_persist::federation::types::cohort_scope::FEDERATION,
-            envelope,
-        )
-        .weighing(Some(1.0));
-        spec.attested_key_id = Some(attested_key_id.to_string());
-        let stamped = crate::attest::Emit::stamp(signer.key_id(), spec)
-            .and_then(|e| e.with_row_id(id))
-            .map_err(|e| format!("stamp {id}: {e}"))?;
-        let (ed, pqc) = signer
-            .sign_bound(stamped.canonical())
-            .await
-            .map_err(|e| format!("sign {id}: {e}"))?;
-        let row = stamped
-            .assemble_from_b64(&ed, &pqc)
-            .map_err(|e| format!("assemble {id}: {e}"))?;
-        Ok(ciris_persist::federation::types::SignedAttestation { attestation: row })
-    }
-    use ciris_persist::federation::types::attestation_type;
-    // A 1-of-1 roster has no other holder to name as successor; the commitment
-    // is to the root itself, which is well-formed and is what test_bless commits.
-    let successors = match crate::test_bless::test_root_committed_key() {
-        Ok(k) => vec![k],
-        Err(e) => return err(StatusCode::SERVICE_UNAVAILABLE, &format!("test root: {e}")),
-    };
-    let charter_env = match crate::mesh_genesis::charter_envelope(&successors) {
-        Ok(e) => e,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    };
-    let charter = match sign_att(
-        &root,
-        crate::mesh_genesis::CHARTER_ATTESTATION_ID,
-        &root_key_id,
-        charter_env,
-        attestation_type::DELEGATES_TO,
+    // 0.6 rev 12: this minted a 0.5 `GenesisBundle` (authorizations, holder
+    // partials) through persist's genesis module, which persist 62 deleted.
+    let _ = st;
+    crate::auth::refusal::refuse(
+        StatusCode::NOT_IMPLEMENTED,
+        "federation.test_genesis_bundle_not_in_06",
+        "The 0.5 genesis bundle substrate the test-anchor door minted with is gone in 0.6.",
     )
-    .await
-    {
-        Ok(a) => a,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e),
-    };
-    let grant_id = format!(
-        "{}:{self_key_id}",
-        crate::mesh_genesis::GRANT_ATTESTATION_ID_PREFIX
-    );
-    let grant = match sign_att(
-        &root,
-        &grant_id,
-        &self_key_id,
-        crate::mesh_genesis::grant_envelope(&self_key_id),
-        attestation_type::DELEGATES_TO,
-    )
-    .await
-    {
-        Ok(a) => a,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e),
-    };
-    let lifecycle = match sign_att(
-        &root,
-        &format!("genesis-lifecycle:{root_key_id}"),
-        &root_key_id,
-        crate::mesh_genesis::lifecycle_envelope(),
-        attestation_type::SCORES,
-    )
-    .await
-    {
-        Ok(a) => a,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e),
-    };
-    let now = chrono::Utc::now().to_rfc3339();
-    let mut bundle = match crate::mesh_genesis::produce_genesis(
-        &root_key_id,
-        "quorum:1/1",
-        vec![ciris_persist::federation::SignedKeyRecord {
-            record: serve_signed,
-        }],
-        vec![charter, grant, lifecycle],
-        Vec::new(),
-        &now,
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("produce_genesis: {e}"),
-            )
-        }
-    };
-    let digest = match crate::mesh_genesis::authorization_digest(&bundle) {
-        Ok(d) => d,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("digest: {e}")),
-    };
-    let (ed, pqc) = match root.sign_bound(&digest).await {
-        Ok(p) => p,
-        Err(e) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("authorize: {e}"),
-            )
-        }
-    };
-    bundle
-        .authorizations
-        .push(crate::mesh_genesis::GenesisAuthorization {
-            holder_key_id: root_key_id.clone(),
-            signature_classical: ed,
-            signature_pqc: pqc,
-        });
-    if let Err(e) = crate::mesh_genesis::verify_bundle(&bundle) {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("assembled bundle does not verify — not served: {e}"),
-        );
-    }
-    tracing::warn!(
-        root = %root_key_id,
-        serve = %self_key_id,
-        "TEST-ANCHOR: served a genesis bundle assembled the production way (charter + serve grant + \
-         lifecycle, 1-of-1 authorized by the SW test root) — the harness agent's trust root arrives \
-         by IMPORT, not by a local ceremony (history: CIRISServer#632)"
-    );
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "bundle": bundle })),
-    )
-        .into_response()
 }
 
 #[cfg(feature = "test-anchor")]
@@ -1183,9 +792,9 @@ async fn test_admit_peer(
     State(st): State<PeersState>,
     Json(signed): Json<serde_json::Value>,
 ) -> Response {
-    use ciris_verify_core::federation_self_record::{produce_scrubbed_key_record, ScrubTarget};
+    use crate::gone::verify::federation_self_record::{produce_scrubbed_key_record, ScrubTarget};
 
-    let rec: ciris_persist::federation::SignedKeyRecord = match serde_json::from_value(signed) {
+    let rec: crate::gone::persist::federation::SignedKeyRecord = match serde_json::from_value(signed) {
         Ok(r) => r,
         Err(e) => return err(StatusCode::BAD_REQUEST, &format!("SignedKeyRecord: {e}")),
     };
@@ -1245,7 +854,7 @@ async fn test_admit_peer(
                 }
             };
         match serde_json::to_value(&scrubbed).ok().and_then(|v| {
-            serde_json::from_value::<ciris_persist::federation::SignedKeyRecord>(v).ok()
+            serde_json::from_value::<crate::gone::persist::federation::SignedKeyRecord>(v).ok()
         }) {
             Some(p) => p,
             None => {
@@ -1273,7 +882,7 @@ async fn test_admit_peer(
                 );
                 false
             }
-            Err(ciris_persist::federation::Error::Conflict(_)) => true,
+            Err(crate::gone::persist::federation::Error::Conflict(_)) => true,
             Err(e) => return err(StatusCode::UNPROCESSABLE_ENTITY, &format!("admission: {e}")),
         };
 
@@ -1488,11 +1097,9 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route(
             "/v1/federation/peers/{key_id}/appearance",
             axum::routing::put(set_peer_appearance),
-        )
-        .route(
-            "/v1/federation/peers/{key_id}/sas",
-            axum::routing::get(get_peer_sas).put(set_peer_sas),
         );
+    // 0.6 rev 17: `GET|PUT /v1/federation/peers/{key_id}/sas` RETIRED (Eric):
+    // edge 47 has no peer-link SAS, so there are no words to show or confirm.
     #[cfg(feature = "test-anchor")]
     let router = router
         .route(

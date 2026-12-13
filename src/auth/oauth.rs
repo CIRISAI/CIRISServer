@@ -38,8 +38,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::prelude::Engine;
-use ciris_persist::wa_cert::{TokenType, WaCert, WaRole};
+use crate::gone::persist::prelude::Engine;
+use crate::gone::persist::wa_cert::{TokenType, WaCert, WaRole};
 use serde::{Deserialize, Serialize};
 
 use super::roles::UserRole;
@@ -67,6 +67,10 @@ struct Pending {
     /// hand-off page. Carried here — on the same one-use entry as the PKCE
     /// verifier — so the callback can 303 the browser where the flow asked.
     post_login_redirect: Option<String>,
+    /// The flow asked for a HELD sign-in (CIRISServer#980): the callback
+    /// verifies the provider's answer and stops. Decided at `/login`, kept on
+    /// the one-use entry, so a callback cannot be talked into the other mode.
+    hold: bool,
 }
 
 /// What consuming a one-use CSRF state yields — everything the callback needs
@@ -80,6 +84,8 @@ struct ConsumedState {
     app_nonce: Option<String>,
     /// The validated post-login browser destination, when the flow asked.
     post_login_redirect: Option<String>,
+    /// See [`Pending::hold`].
+    hold: bool,
 }
 
 /// In-memory CSRF + PKCE state store (issue #847 — one-use token, 600s TTL).
@@ -106,10 +112,21 @@ impl CsrfStore {
     /// Issue a one-use state token and its PKCE verifier.
     /// Returns `(state, code_challenge)` — the challenge goes in the authorize
     /// URL; the verifier stays here.
+    #[cfg(test)]
     fn issue(
         &mut self,
         app_nonce: Option<String>,
         post_login_redirect: Option<String>,
+    ) -> (String, String) {
+        self.issue_with(app_nonce, post_login_redirect, false)
+    }
+
+    /// [`Self::issue`], naming whether the flow is a held sign-in.
+    fn issue_with(
+        &mut self,
+        app_nonce: Option<String>,
+        post_login_redirect: Option<String>,
+        hold: bool,
     ) -> (String, String) {
         use base64::Engine as _;
         use sha2::{Digest, Sha256};
@@ -138,6 +155,7 @@ impl CsrfStore {
                 code_verifier,
                 app_nonce,
                 post_login_redirect,
+                hold,
             },
         );
         (token, code_challenge)
@@ -153,6 +171,7 @@ impl CsrfStore {
             code_verifier: p.code_verifier,
             app_nonce: p.app_nonce,
             post_login_redirect: p.post_login_redirect,
+            hold: p.hold,
         })
     }
 
@@ -237,6 +256,127 @@ impl WebExchangeStore {
     fn redeem(&mut self, code: &str) -> Option<HandoffOutcome> {
         self.prune();
         self.codes.remove(code).map(|(o, _)| o)
+    }
+}
+
+/// **Held sign-ins** (CIRISServer#980): a provider identity this node has
+/// VERIFIED and done nothing else with.
+///
+/// A first-run wizard on a desktop asks the person to sign in before it asks
+/// who they are. The ordinary browser flow answers a sign-in by creating the
+/// local user, minting a session and (on first run) claiming the node, all
+/// before the wizard's last page. A held sign-in stops after the provider's
+/// answer is verified: no user row, no session, no claim. The verified
+/// identity waits here under a random one-use value; the wizard's Apply
+/// presents that value to `POST /v1/auth/native/{provider}` and gets the
+/// ordinary answer then.
+///
+/// Memory only: a restart forgets every held sign-in, and the person signs in
+/// again. Bounded in count and in time.
+#[derive(Default)]
+struct HoldStore {
+    held: HashMap<String, (OAuthIdentity, Instant)>,
+    /// Values that ran out unredeemed, remembered for a while so "expired"
+    /// and "never issued, or already used" are different answers.
+    lapsed: HashMap<String, Instant>,
+}
+
+/// How long a held sign-in waits for the wizard's Apply.
+const HOLD_TTL: Duration = Duration::from_secs(1800);
+/// Held sign-ins at once. The login leg is loopback-only, so this bounds a
+/// misbehaving local client; past it the oldest is dropped.
+const HOLD_MAX: usize = 32;
+/// How long a lapsed value is remembered as lapsed.
+const HOLD_LAPSED_TTL: Duration = Duration::from_secs(3600);
+const HOLD_LAPSED_MAX: usize = 256;
+
+/// Why a hold value redeems nothing.
+#[derive(Debug, PartialEq, Eq)]
+enum HoldMiss {
+    /// It was issued here and ran out.
+    Expired,
+    /// Never issued here, already used, or forgotten by a restart.
+    Unknown,
+    /// It holds another provider's identity. Not consumed.
+    WrongProvider,
+}
+
+impl HoldStore {
+    fn prune(&mut self, now: Instant) {
+        let lapsed: Vec<String> = self
+            .held
+            .iter()
+            .filter(|(_, (_, deadline))| *deadline <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in lapsed {
+            self.held.remove(&k);
+            self.lapsed.insert(k, now + HOLD_LAPSED_TTL);
+        }
+        self.lapsed.retain(|_, until| *until > now);
+        while self.lapsed.len() > HOLD_LAPSED_MAX {
+            let Some(oldest) = self
+                .lapsed
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.lapsed.remove(&oldest);
+        }
+    }
+
+    /// Hold `ident` and return the one-use value that redeems it.
+    fn put(&mut self, ident: OAuthIdentity, now: Instant) -> String {
+        use base64::Engine as _;
+        self.prune(now);
+        while self.held.len() >= HOLD_MAX {
+            let Some(oldest) = self
+                .held
+                .iter()
+                .min_by_key(|(_, (_, deadline))| *deadline)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.held.remove(&oldest);
+        }
+        let mut raw = [0u8; 32];
+        ciris_crypto::random::fill(&mut raw).expect("CSPRNG for the held sign-in value");
+        let value = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        self.held.insert(value.clone(), (ident, now + HOLD_TTL));
+        value
+    }
+
+    /// Redeem ONCE, for the provider whose route was called.
+    fn take(&mut self, value: &str, provider: &str, now: Instant) -> Result<OAuthIdentity, HoldMiss> {
+        self.prune(now);
+        match self.held.get(value) {
+            Some((ident, _)) if ident.provider != provider => Err(HoldMiss::WrongProvider),
+            Some(_) => Ok(self.held.remove(value).expect("present above").0),
+            None if self.lapsed.contains_key(value) => Err(HoldMiss::Expired),
+            None => Err(HoldMiss::Unknown),
+        }
+    }
+}
+
+/// The providers a held sign-in is offered for (CIRISServer#980). Apple's
+/// browser flow is not served yet (CIRISServer#981).
+const HOLD_PROVIDERS: [&str; 1] = ["google"];
+
+/// Is THIS caller on the loopback interface? An extractor over the one
+/// predicate the loopback gate uses, for handlers that also take a body or a
+/// query.
+struct CallerLoopback(bool);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for CallerLoopback {
+    type Rejection = std::convert::Infallible;
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(super::loopback::caller_is_loopback(&parts.extensions)))
     }
 }
 
@@ -344,6 +484,32 @@ enum HandoffOutcome {
         message: String,
         provider: String,
     },
+    /// A held sign-in (CIRISServer#980): verified, nothing created.
+    Held(HeldPayload),
+}
+
+/// What a desktop app collects for a HELD sign-in: who the provider says the
+/// person is, the provider's ID token, and the one-use value that turns this
+/// into a session later. No session here: none exists.
+#[derive(Debug, Clone, Serialize)]
+struct HeldPayload {
+    /// Always true; a client that keys on `access_token` sees none and reads
+    /// this instead.
+    held: bool,
+    /// Present ONCE to `POST /v1/auth/native/{provider}` as `{"hold": …}`.
+    hold: String,
+    provider: String,
+    external_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// The provider's ID token (the hosted-AI credential a wizard needs
+    /// before Apply). Omitted when the flow produced none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id_token: Option<String>,
+    /// Seconds the hold value stays redeemable.
+    expires_in: u64,
 }
 
 /// What a desktop app collects: the session AND who it belongs to.
@@ -388,6 +554,14 @@ impl HandoffStore {
         }
         // Always claimable by a local app, even when no nonce came back.
         self.recent = Some((outcome, deadline));
+    }
+    /// Park for `nonce` ONLY. A held sign-in is never left in the recent
+    /// slot: an app that did not start it must not pick up its hold value.
+    fn park_bound(&mut self, nonce: String, outcome: HandoffOutcome) {
+        self.prune();
+        self.in_flight.remove(&nonce);
+        self.ready
+            .insert(nonce, (outcome, Instant::now() + Duration::from_secs(300)));
     }
     /// Collect ONCE. A second read gets nothing, so a leaked nonce cannot be
     /// replayed after the app has taken its session.
@@ -492,6 +666,8 @@ struct OAuthState {
     /// is reachable from anywhere and therefore hands out nothing until a
     /// single-use code is presented.
     web_exchange: Arc<Mutex<WebExchangeStore>>,
+    /// Verified identities waiting for a wizard's Apply (CIRISServer#980).
+    holds: Arc<Mutex<HoldStore>>,
     client: Arc<dyn ProviderClient>,
     /// Boot-resolved fallback for the callback base. **Read
     /// [`OAuthState::callback_base`] instead** — it consults the live config
@@ -896,6 +1072,22 @@ impl ProviderClient for HttpProviderClient {
         id_token: &str,
         allowed_audiences: &[String],
     ) -> Result<OAuthIdentity, String> {
+        // HARNESS ONLY (CIRISServer#992): a test-anchor build with
+        // CIRIS_TEST_NATIVE_SIGNIN=1 takes `harness-<provider>:<subject>` as that
+        // provider account, so a scenario can sign in with no provider on the
+        // network. A production build has no such path.
+        #[cfg(feature = "test-anchor")]
+        if std::env::var("CIRIS_TEST_NATIVE_SIGNIN").as_deref() == Ok("1") {
+            if let Some(sub) = id_token.strip_prefix(&format!("harness-{provider}:")) {
+                return Ok(OAuthIdentity {
+                    provider: provider.to_string(),
+                    external_id: sub.to_string(),
+                    email: Some(format!("{sub}@harness.invalid")),
+                    name: Some(sub.to_string()),
+                    id_token: Some(id_token.to_string()),
+                });
+            }
+        }
         match provider {
             "google" => self.verify_google_native(id_token, allowed_audiences).await,
             "apple" => self.verify_apple_native(id_token, allowed_audiences).await,
@@ -1197,14 +1389,9 @@ impl HttpProviderClient {
         if !VALID_GOOGLE_ISSUERS.contains(&iss) {
             return Err("Token was not issued by Google (issuer mismatch).".into());
         }
-        // exp (string seconds in tokeninfo)
-        if let Some(exp) = info.get("exp").and_then(|v| v.as_str()) {
-            if let Ok(exp_ts) = exp.parse::<i64>() {
-                if exp_ts < chrono::Utc::now().timestamp() {
-                    return Err("Google ID token has expired.".into());
-                }
-            }
-        }
+        // exp: REQUIRED, as on the Apple path (CC: the degraded path is no
+        // weaker). A missing or unreadable exp refuses.
+        google_exp_in_force(&info, chrono::Utc::now().timestamp())?;
         let sub = info
             .get("sub")
             .and_then(|v| v.as_str())
@@ -1482,6 +1669,10 @@ pub enum OAuthResolveError {
     /// certificate bound to that account. Actionable: claim the node with this
     /// account, or have the owner bind/grant it.
     NoLocalIdentity { provider: String },
+    /// CIRISServer#992: a sign-in on a personal node that has no owner yet.
+    /// No account is made; the sign-in is the owner's, kept until the node
+    /// gets its owner ([`super::pending_owner`]).
+    OwnerPending { provider: String },
     /// The substrate refused the read.
     Store(store::StoreError),
     /// **This build cannot start an OAuth flow with that provider at all** — no
@@ -1516,6 +1707,7 @@ impl OAuthResolveError {
     pub fn reason_id(&self) -> &'static str {
         match self {
             Self::NoLocalIdentity { .. } => "auth.oauth.no_local_identity",
+            Self::OwnerPending { .. } => "auth.oauth.owner_pending",
             Self::Store(_) => "auth.oauth.store_unavailable",
             Self::ProviderUnavailable { .. } => "auth.oauth.provider_unavailable",
         }
@@ -1527,6 +1719,10 @@ impl OAuthResolveError {
             Self::NoLocalIdentity { provider } => format!(
                 "Signed in with {provider}, but this node has no identity linked to that account. \
                  Claim this node with this account, or ask the node's owner to grant it access."
+            ),
+            Self::OwnerPending { provider } => format!(
+                "Signed in with {provider}. This node has no owner yet, so the sign-in is kept as the \
+                 owner's: it reaches the owner as soon as this node is claimed or joined to you."
             ),
             Self::Store(e) => format!("The node could not read its identity store: {e}"),
             Self::ProviderUnavailable { provider } => format!(
@@ -1790,12 +1986,24 @@ struct LoginQuery {
     /// is parked for collection instead of only being rendered to the browser.
     #[serde(default)]
     app_nonce: Option<String>,
+    /// `hold`: verify the sign-in and stop (CIRISServer#980). Absent: the
+    /// ordinary flow. Any other value is refused, so a client that asked for
+    /// something this node does not know never gets a sign-in that claims.
+    #[serde(default)]
+    intent: Option<String>,
 }
+
+/// One text for every way a `/login` link can ask for what this node does not
+/// offer: an unknown `intent`, or a held sign-in without the app's nonce or
+/// for a provider it is not offered for.
+const INTENT_INVALID: &str =
+    "This sign-in link asks for something this node does not offer. Start the sign-in again from the app.";
 
 async fn oauth_login(
     State(st): State<OAuthState>,
     Path(provider): Path<String>,
     headers: HeaderMap,
+    CallerLoopback(loopback): CallerLoopback,
     Query(q): Query<LoginQuery>,
 ) -> Response {
     // The provider segment is caller-controlled and flows into refusal text —
@@ -1870,6 +2078,46 @@ async fn oauth_login(
             }
         }
     };
+    // A held sign-in (CIRISServer#980): only for an app on this machine (its
+    // result is collected on the loopback hand-off and redeemed on loopback),
+    // only with the app's nonce (there is no page to land on), and only for
+    // the providers it is offered for.
+    let hold = match q.intent.as_deref() {
+        None | Some("") => false,
+        Some("hold") => true,
+        Some(_) => {
+            return browser_refusal(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "auth.oauth.intent_invalid",
+                INTENT_INVALID,
+                "This sign-in link is not valid",
+                None,
+            )
+        }
+    };
+    if hold {
+        if !loopback {
+            return browser_refusal(
+                &headers,
+                StatusCode::FORBIDDEN,
+                "auth.loopback_only",
+                "This can only be done on the device itself, not over the network.",
+                "This sign-in is for the device itself",
+                None,
+            );
+        }
+        if q.app_nonce.as_deref().is_none_or(str::is_empty) || !HOLD_PROVIDERS.contains(&provider.as_str()) {
+            return browser_refusal(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "auth.oauth.intent_invalid",
+                INTENT_INVALID,
+                "This sign-in link is not valid",
+                None,
+            );
+        }
+    }
     // Where the browser goes after sign-in — carrying the one-use `ciris_code`.
     // PARSED, never string-matched (CIRISServer#672): a same-origin path or an
     // exact loopback host, and nothing else.
@@ -1912,7 +2160,7 @@ async fn oauth_login(
     // The verifier stays in the store; only its S256 challenge goes to the browser.
     let (state, code_challenge) = {
         let mut csrf = st.csrf.lock().unwrap();
-        csrf.issue(q.app_nonce.clone(), post_login_redirect)
+        csrf.issue_with(q.app_nonce.clone(), post_login_redirect, hold)
     };
     // The flow now exists, so the hand-off poll can call its death by its name
     // (CIRISServer#868).
@@ -1996,6 +2244,23 @@ fn redirect_refusal(uri: &str) -> Option<&'static str> {
 }
 
 /// [`redirect_refusal`] as a predicate (the unit tests read it this way).
+
+/// Google tokeninfo's `exp` (seconds, a string or a number): required, and
+/// in the future. The Apple path requires it the same way (jsonwebtoken's
+/// `exp` spec claim).
+fn google_exp_in_force(info: &serde_json::Value, now: i64) -> Result<(), String> {
+    let exp = match info.get("exp") {
+        Some(serde_json::Value::String(s)) => s.trim().parse::<i64>().ok(),
+        Some(serde_json::Value::Number(n)) => n.as_i64(),
+        _ => None,
+    }
+    .ok_or_else(|| "Google ID token has no readable expiry (exp claim).".to_string())?;
+    if exp < now {
+        return Err("Google ID token has expired.".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn is_safe_redirect(uri: &str) -> bool {
     redirect_refusal(uri).is_none()
@@ -2007,6 +2272,30 @@ fn is_safe_redirect(uri: &str) -> bool {
 struct CallbackQuery {
     code: String,
     state: String,
+}
+
+/// 0.6 rev 16: the three-segment shape (`/{agent_id}/{provider}/…`) routed to
+/// handlers that extract ONE path segment, so every request on it answered
+/// axum's 500 "Wrong number of path arguments" (found by
+/// `tests/every_route_answers.rs`). The agent id is dropped, as nginx drops it.
+async fn oauth_login_with_agent(
+    st: State<OAuthState>,
+    Path((_agent_id, provider)): Path<(String, String)>,
+    headers: HeaderMap,
+    lb: CallerLoopback,
+    q: Query<LoginQuery>,
+) -> Response {
+    oauth_login(st, Path(provider), headers, lb, q).await
+}
+
+/// See [`oauth_login_with_agent`].
+async fn oauth_callback_with_agent(
+    st: State<OAuthState>,
+    Path((_agent_id, provider)): Path<(String, String)>,
+    headers: HeaderMap,
+    q: Query<CallbackQuery>,
+) -> Response {
+    oauth_callback(st, Path(provider), headers, q).await
 }
 
 async fn oauth_callback(
@@ -2056,6 +2345,7 @@ async fn oauth_callback(
         code_verifier,
         app_nonce,
         post_login_redirect,
+        hold,
     } = consumed;
     // ── THE RACE (CIRISServer#425): the one-use state is now GONE, and the
     // provider exchange below is a live network round trip. A hand-off poll in
@@ -2155,14 +2445,103 @@ async fn oauth_callback(
             );
         }
     };
+    if hold {
+        // CIRISServer#992: a held sign-in on a personal node with no owner yet
+        // is the owner's, whether or not the app ever Applies it.
+        if super::bootstrap::is_first_run(&st.engine).await && !crate::deployment::is_managed() {
+            super::pending_owner::record(&ident.provider, &ident.external_id).await;
+        }
+        return hold_finish(&st, ident, app_nonce, &headers);
+    }
     browser_finish(&st, ident, app_nonce, post_login_redirect, &headers).await
+}
+
+/// The callback's end for a HELD sign-in (CIRISServer#980): the provider's
+/// answer is verified, and that is all. No user row, no session, no claim.
+/// The identity is kept under a one-use value and parked for the app that
+/// started the flow; the browser gets the same page as any desktop sign-in.
+fn hold_finish(
+    st: &OAuthState,
+    ident: OAuthIdentity,
+    app_nonce: Option<String>,
+    headers: &HeaderMap,
+) -> Response {
+    // `/login` refused a held flow without a nonce; this is the same rule
+    // read from the one-use entry.
+    let Some(nonce) = app_nonce else {
+        return browser_refusal(
+            headers,
+            StatusCode::BAD_REQUEST,
+            "auth.oauth.intent_invalid",
+            INTENT_INVALID,
+            "This sign-in link is not valid",
+            None,
+        );
+    };
+    let (provider, external_id) = (ident.provider.clone(), ident.external_id.clone());
+    let (email, name, id_token) = (ident.email.clone(), ident.name.clone(), ident.id_token.clone());
+    let value = match st.holds.lock() {
+        Ok(mut h) => h.put(ident, Instant::now()),
+        Err(_) => {
+            let message = "the sign-in could not be kept on this node; try again".to_string();
+            if let Ok(mut h) = st.handoff.lock() {
+                h.park(
+                    Some(nonce),
+                    HandoffOutcome::Failed {
+                        reason_id: "auth.oauth.store_unavailable",
+                        message: message.clone(),
+                        provider,
+                    },
+                );
+            }
+            return browser_refusal(
+                headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth.oauth.store_unavailable",
+                &message,
+                "Sign-in didn't complete",
+                None,
+            );
+        }
+    };
+    tracing::info!(
+        provider = %provider,
+        subject = %redact_subject(&external_id),
+        "oauth sign-in verified and HELD: no user, session or claim was made; it waits for the app's Apply"
+    );
+    if let Ok(mut h) = st.handoff.lock() {
+        h.park_bound(
+            nonce,
+            HandoffOutcome::Held(HeldPayload {
+                held: true,
+                hold: value,
+                provider,
+                external_id,
+                email,
+                name,
+                id_token,
+                expires_in: HOLD_TTL.as_secs(),
+            }),
+        );
+    }
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        HANDOFF_PAGE,
+    )
+        .into_response()
 }
 
 // ─── POST /v1/auth/native/{google,apple} ────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 struct NativeTokenRequest {
-    id_token: String,
+    /// The provider's ID token (a native app's own sign-in).
+    #[serde(default)]
+    id_token: Option<String>,
+    /// A held sign-in's one-use value (CIRISServer#980). Loopback only.
+    #[serde(default)]
+    hold: Option<String>,
 }
 
 /// Gather the allowed native audiences for `provider` from its stored config —
@@ -2207,7 +2586,7 @@ fn native_audiences(store: &ProviderConfigStore, provider: &str) -> Vec<String> 
 /// Apple flow failed AFTER Apple had said yes. No Accept-negotiation here:
 /// every default HTTP client sends `Accept: */*`, and negotiating on that is
 /// precisely how the page reached the decoder.
-async fn native_login(st: &OAuthState, provider: &str, body: &[u8]) -> Response {
+async fn native_login(st: &OAuthState, provider: &str, loopback: bool, body: &[u8]) -> Response {
     let req: NativeTokenRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
@@ -2218,13 +2597,25 @@ async fn native_login(st: &OAuthState, provider: &str, body: &[u8]) -> Response 
             )
         }
     };
+    if let Some(value) = req.hold.as_deref() {
+        return hold_redeem(st, provider, loopback, value).await;
+    }
+    let Some(id_token) = req.id_token.as_deref() else {
+        // The answer a body without the field got when the field was required.
+        let e = <serde_json::Error as serde::de::Error>::missing_field("id_token");
+        return super::refusal::refuse(
+            StatusCode::BAD_REQUEST,
+            "auth.oauth.malformed_body",
+            format!("bad request: {e}"),
+        );
+    };
     let audiences = {
         let store = st.providers.lock().unwrap();
         native_audiences(&store, provider)
     };
     let ident = match st
         .client
-        .verify_native(provider, &req.id_token, &audiences)
+        .verify_native(provider, id_token, &audiences)
         .await
     {
         Ok(i) => i,
@@ -2248,7 +2639,205 @@ async fn native_login(st: &OAuthState, provider: &str, body: &[u8]) -> Response 
             }),
         )
             .into_response(),
+        // CIRISServer#992: no owner yet. On this machine the sign-in is kept
+        // as the owner's and answered as a HELD sign-in (no session: none
+        // exists until the node has its owner).
+        Err(OAuthResolveError::OwnerPending { .. }) if loopback => owner_pending_held(st, ident).await,
         Err(e) => resolve_refusal_json(&e, &ident.provider),
+    }
+}
+
+/// A native sign-in on a personal node with no owner (CIRISServer#992): kept
+/// as the pending owner sign-in, and held like a browser sign-in so the app
+/// gets the same answer either way.
+async fn owner_pending_held(st: &OAuthState, ident: OAuthIdentity) -> Response {
+    super::pending_owner::record(&ident.provider, &ident.external_id).await;
+    let (provider, external_id) = (ident.provider.clone(), ident.external_id.clone());
+    let (email, name, id_token) = (ident.email.clone(), ident.name.clone(), ident.id_token.clone());
+    let Ok(value) = st.holds.lock().map(|mut h| h.put(ident, Instant::now())) else {
+        return super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.store_unavailable",
+            "the sign-in could not be kept on this node; try again");
+    };
+    (
+        StatusCode::OK,
+        Json(HeldPayload { held: true, hold: value, provider, external_id, email, name, id_token, expires_in: HOLD_TTL.as_secs() }),
+    )
+        .into_response()
+}
+
+/// A held sign-in becomes a session (CIRISServer#980): the wizard's Apply.
+/// The identity was verified at the callback; what happens here is what a
+/// native sign-in does after ITS verification, and the answer has the same
+/// body. One use, loopback only.
+async fn hold_redeem(st: &OAuthState, provider: &str, loopback: bool, value: &str) -> Response {
+    if !loopback {
+        return super::refusal::refuse(
+            StatusCode::FORBIDDEN,
+            "auth.loopback_only",
+            "This can only be done on the device itself, not over the network.",
+        );
+    }
+    let taken = match st.holds.lock() {
+        Ok(mut h) => h.take(value, provider, Instant::now()),
+        Err(_) => Err(HoldMiss::Unknown),
+    };
+    let ident = match taken {
+        Ok(i) => i,
+        Err(HoldMiss::Expired) => {
+            return super::refusal::refuse(
+                StatusCode::GONE,
+                "auth.oauth.hold_expired",
+                "This sign-in waited too long and has expired. Sign in again.",
+            )
+        }
+        Err(HoldMiss::Unknown) => {
+            return super::refusal::refuse(
+                StatusCode::GONE,
+                "auth.oauth.hold_unknown",
+                "This sign-in is not held here: it was already used, or the node restarted. Sign in again.",
+            )
+        }
+        Err(HoldMiss::WrongProvider) => {
+            return super::refusal::refuse(
+                StatusCode::BAD_REQUEST,
+                "auth.oauth.hold_wrong_provider",
+                "This sign-in was made with a different provider than the one it was presented to.",
+            )
+        }
+    };
+    match resolve_login(st, &ident).await {
+        Ok(r) => (
+            StatusCode::OK,
+            Json(NativeTokenResponse {
+                session: r.session,
+                email: r.email,
+                name: r.name,
+            }),
+        )
+            .into_response(),
+        Err(e) => {
+            if matches!(e, OAuthResolveError::OwnerPending { .. }) {
+                super::pending_owner::record(&ident.provider, &ident.external_id).await;
+            }
+            resolve_refusal_json(&e, &ident.provider)
+        }
+    }
+}
+
+/// `POST /v1/auth/oauth/link {"provider", "hold" | "id_token"}` with an OWNER session
+/// (CIRISServer#992): the provider account of a held sign-in becomes the
+/// owner's sign-in. Afterwards a sign-in with that account resolves to the
+/// owner's root account, so a device whose owner session expired gets back in
+/// with the provider. Both halves are proven at once: the bearer is the
+/// owner's live session, and the hold is a sign-in the provider verified on
+/// this device moments ago. An earlier first-run account that carries the
+/// same pair (an Observer made by a sign-in before the link) gives it up and
+/// is deactivated. Loopback only, like every hold.
+///
+/// # Errors (reason ids)
+/// `auth.loopback_only`, `auth.owner_gate.missing_bearer` /
+/// `invalid_session` / `not_owner`, `auth.oauth.hold_*`,
+/// `auth.oauth.link_taken` (the pair belongs to another non-observer account),
+/// `auth.oauth.link_store_unavailable`.
+async fn link_held(
+    State(st): State<OAuthState>,
+    CallerLoopback(loopback): CallerLoopback,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    #[derive(serde::Deserialize)]
+    struct LinkBody {
+        provider: String,
+        /// A held browser sign-in (any provider the node offers).
+        #[serde(default)]
+        hold: Option<String>,
+        /// Or a native sign-in's ID token (Google, Apple), verified here.
+        #[serde(default)]
+        id_token: Option<String>,
+    }
+    if !loopback {
+        return super::refusal::refuse(StatusCode::FORBIDDEN, "auth.loopback_only",
+            "This can only be done on the device itself, not over the network.");
+    }
+    let Some(token) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+    else {
+        return super::refusal::refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.missing_bearer", "missing bearer session token");
+    };
+    let owner = match session::resolve_bearer(&st.engine, token).await {
+        Ok(Some(c)) if c.role == super::roles::UserRole::SystemAdmin && c.wa_id.starts_with("wa-root-") && c.actor.is_none() => c,
+        Ok(Some(_)) => return super::refusal::refuse(StatusCode::FORBIDDEN, "auth.oauth.link_not_owner",
+            "Only the owner can link a sign-in to the owner account."),
+        Ok(None) => return super::refusal::refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.invalid_session", "invalid or expired session"),
+        Err(_) => return super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable",
+            "This node couldn't use its accounts right now."),
+    };
+    let Ok(b) = serde_json::from_slice::<LinkBody>(&body) else {
+        return super::refusal::refuse(StatusCode::BAD_REQUEST, "auth.oauth.link_bad_request", "The link request couldn't be read.");
+    };
+    let taken = match (b.hold.as_deref(), b.id_token.as_deref()) {
+        (Some(v), _) => match st.holds.lock() {
+            Ok(mut h) => h.take(v, &b.provider, Instant::now()),
+            Err(_) => Err(HoldMiss::Unknown),
+        },
+        (None, Some(t)) => {
+            let audiences = {
+                let store = st.providers.lock().unwrap();
+                native_audiences(&store, &b.provider)
+            };
+            match st.client.verify_native(&b.provider, t, &audiences).await {
+                Ok(i) => Ok(i),
+                Err(e) => return super::refusal::refuse(StatusCode::UNAUTHORIZED, "auth.oauth.native_token_invalid", e),
+            }
+        }
+        (None, None) => return super::refusal::refuse(StatusCode::BAD_REQUEST, "auth.oauth.link_missing_proof",
+            "The link request needs a held sign-in or a provider ID token."),
+    };
+    let ident = match taken {
+        Ok(i) => i,
+        Err(HoldMiss::Expired) => return super::refusal::refuse(StatusCode::GONE, "auth.oauth.hold_expired",
+            "This sign-in waited too long and has expired. Sign in again."),
+        Err(HoldMiss::Unknown) => return super::refusal::refuse(StatusCode::GONE, "auth.oauth.hold_unknown",
+            "This sign-in is not held here: it was already used, or the node restarted. Sign in again."),
+        Err(HoldMiss::WrongProvider) => return super::refusal::refuse(StatusCode::BAD_REQUEST, "auth.oauth.hold_wrong_provider",
+            "This sign-in was made with a different provider than the one it was presented to."),
+    };
+    // An earlier account that already carries the pair: a first-run Observer
+    // gives it up (the owner proved the pair just now); any other role keeps
+    // it, and the link is refused.
+    match store::get_by_oauth(&st.engine, &ident.provider, &ident.external_id).await {
+        Ok(Some(prev)) if prev.wa_id == owner.wa_id => {}
+        Ok(Some(prev)) if prev.role == WaRole::Observer => {
+            if let Err(e) = store::release_oauth_identity(&st.engine, &prev.wa_id).await {
+                tracing::warn!(wa_id = %prev.wa_id, error = %e, "oauth link: the observer account's sign-in was not released");
+                return super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable",
+                    "This node couldn't use its accounts right now.");
+            }
+            let _ = store::set_active(&st.engine, &prev.wa_id, false).await;
+            tracing::info!(released = %prev.wa_id, owner = %owner.wa_id, provider = %ident.provider,
+                "oauth link: a first-run observer account gave up the sign-in the owner linked");
+        }
+        Ok(Some(prev)) => {
+            tracing::info!(holder = %prev.wa_id, "oauth link refused: the sign-in belongs to another account");
+            return super::refusal::refuse(StatusCode::CONFLICT, "auth.oauth.link_taken",
+                "That sign-in already belongs to another account on this node.");
+        }
+        Ok(None) => {}
+        Err(_) => return super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable",
+            "This node couldn't use its accounts right now."),
+    }
+    match store::bind_oauth_identity(&st.engine, &owner.wa_id, &ident.provider, &ident.external_id).await {
+        Ok(true) => {
+            tracing::info!(owner = %owner.wa_id, provider = %ident.provider, "oauth link: the owner's sign-in now includes this provider account");
+            (StatusCode::OK, Json(serde_json::json!({ "linked": true, "wa_id": owner.wa_id, "provider": ident.provider }))).into_response()
+        }
+        Ok(false) => super::refusal::refuse(StatusCode::CONFLICT, "auth.oauth.link_owner_has_one",
+            "The owner account already carries a different sign-in."),
+        Err(_) => super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable",
+            "This node couldn't use its accounts right now."),
     }
 }
 
@@ -2487,6 +3076,13 @@ async fn signin_state(State(st): State<OAuthState>, req: axum::extract::Request)
             .map(|(p, _)| p.clone())
             .collect()
     };
+    // A held sign-in is collected and redeemed on loopback, so it is offered
+    // only to a caller that is on this machine.
+    let web_hold: Vec<&str> = HOLD_PROVIDERS
+        .iter()
+        .copied()
+        .filter(|p| loopback && providers.iter().any(|c| c == p))
+        .collect();
 
     // The three arms of `resolve_oauth_user`, in its order, for an identity this
     // node has never seen.
@@ -2494,7 +3090,9 @@ async fn signin_state(State(st): State<OAuthState>, req: axum::extract::Request)
         (
             "claims_this_node",
             None,
-            "Signing in with any configured provider will CLAIM this node and              make that account its owner.",
+            // CIRISServer#992: no account is made; the sign-in is kept as the
+            // owner's and reaches the owner once the node is claimed or joined.
+            "Signing in here before this node has an owner makes no account: the              sign-in is kept as the owner's, and reaches the owner as soon as this              node is claimed or joined to you.",
         )
     } else if managed {
         (
@@ -2530,6 +3128,11 @@ async fn signin_state(State(st): State<OAuthState>, req: axum::extract::Request)
             "callback_base": callback_base,
             "exchange_query_key": WEB_EXCHANGE_QUERY_KEY,
             "providers": providers,
+            // Where a HELD sign-in is offered to this caller
+            // (CIRISServer#980): `GET /v1/auth/oauth/{provider}/login?
+            // app_nonce=…&intent=hold`. Empty for a caller that is not on this
+            // machine, and for a provider this node has no client for.
+            "web_hold": web_hold,
             // HOW A SESSION REACHES *YOU*. The hand-off is loopback-gated
             // because it hands over a bearer for the asking; the exchange code
             // may cross the network because the code IS the authorisation. A
@@ -2537,6 +3140,17 @@ async fn signin_state(State(st): State<OAuthState>, req: axum::extract::Request)
             // reach — the original defect, stated as a fact instead.
             "session_delivery": if loopback { "loopback_handoff" } else { "exchange_code" },
             "caller_is_loopback": loopback,
+            // CIRISServer#992: what an app on this machine may offer. All
+            // three routes are loopback only, so a remote caller reads false.
+            // `remember`: POST /v1/auth/remember + /remember/session +
+            // /remember/forget (stay signed in). `link`: POST
+            // /v1/auth/oauth/link (the sign-in used reaches the owner).
+            // `owner_password`: POST /v1/auth/owner/password.
+            "owner_signin": {
+                "remember": loopback,
+                "link": loopback,
+                "owner_password": loopback,
+            },
             "new_identity": {
                 "outcome": outcome,
                 "reason_id": reason_id,
@@ -2598,7 +3212,10 @@ async fn oauth_exchange(
             })),
         )
             .into_response(),
-        None => (
+        // A held sign-in is never minted a web code (it has no page to land
+        // on); were one ever here it is answered as any code that redeems
+        // nothing.
+        Some(HandoffOutcome::Held(_)) | None => (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({
                 "error": "This sign-in code is not valid. It may have already been \
@@ -2689,6 +3306,15 @@ async fn oauth_handoff(State(st): State<OAuthState>, Query(q): Query<HandoffQuer
             }
             (StatusCode::OK, Json(body)).into_response()
         }
+        // A held sign-in: who the provider says this is, and the value that
+        // turns it into a session at Apply. No `access_token`: none exists.
+        Some(HandoffOutcome::Held(p)) => {
+            let mut body = serde_json::to_value(&p).unwrap_or_default();
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("status".into(), serde_json::json!("held"));
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
         Some(HandoffOutcome::Failed {
             reason_id,
             message,
@@ -2769,11 +3395,19 @@ async fn oauth_handoff(State(st): State<OAuthState>, Query(q): Query<HandoffQuer
     }
 }
 
-async fn native_google(State(st): State<OAuthState>, body: axum::body::Bytes) -> Response {
-    native_login(&st, "google", &body).await
+async fn native_google(
+    State(st): State<OAuthState>,
+    CallerLoopback(loopback): CallerLoopback,
+    body: axum::body::Bytes,
+) -> Response {
+    native_login(&st, "google", loopback, &body).await
 }
-async fn native_apple(State(st): State<OAuthState>, body: axum::body::Bytes) -> Response {
-    native_login(&st, "apple", &body).await
+async fn native_apple(
+    State(st): State<OAuthState>,
+    CallerLoopback(loopback): CallerLoopback,
+    body: axum::body::Bytes,
+) -> Response {
+    native_login(&st, "apple", loopback, &body).await
 }
 
 /// Everything a completed provider authentication resolves to on THIS node:
@@ -2805,8 +3439,27 @@ async fn resolve_login(
     st: &OAuthState,
     ident: &OAuthIdentity,
 ) -> Result<ResolvedLogin, OAuthResolveError> {
+    // CIRISServer#992: on a personal node with no owner yet, a sign-in nobody
+    // holds is the OWNER's. It makes no account (it used to make an Observer
+    // that then kept the provider account from the owner); the caller keeps
+    // it as the pending owner sign-in.
+    if super::bootstrap::is_first_run(&st.engine).await
+        && !crate::deployment::is_managed()
+        && store::get_by_oauth(&st.engine, &ident.provider, &ident.external_id)
+            .await
+            .map_err(OAuthResolveError::Store)?
+            .is_none()
+    {
+        return Err(OAuthResolveError::OwnerPending { provider: ident.provider.clone() });
+    }
     let role = determine_role(&st.engine, ident.email.as_deref()).await;
     let user_id = resolve_oauth_user(&st.engine, ident, role).await?;
+    // The session's role is the ACCOUNT's (an owner signing in with a linked
+    // provider is SYSTEM_ADMIN), never the door's default.
+    let role = match store::get(&st.engine, &user_id).await {
+        Ok(Some(c)) => super::roles::UserRole::from_wa_role(c.role),
+        _ => role,
+    };
     // NO AUTO-MINT HERE (CIRISServer#391). This used to call
     // `auto_mint_root_if_needed(&user_id)` — passing the OAuth wa_id as if it
     // were a federation identity, which would mint
@@ -2838,6 +3491,7 @@ fn resolve_error_status(e: &OAuthResolveError) -> StatusCode {
         // The provider authenticated them; WE have no binding. That is a
         // 403 about authorization, not a 5xx about the node being broken.
         OAuthResolveError::NoLocalIdentity { .. } => StatusCode::FORBIDDEN,
+        OAuthResolveError::OwnerPending { .. } => StatusCode::CONFLICT,
         OAuthResolveError::Store(_) => StatusCode::SERVICE_UNAVAILABLE,
         // Unreachable from the exchange — the login handler refuses long
         // before a code exists. Matched explicitly rather than by `_` so
@@ -2970,6 +3624,13 @@ async fn browser_finish(
                 )
                     .into_response(),
             }
+        }
+        // CIRISServer#992: no owner yet. The app that opened this browser
+        // gets the sign-in HELD (no account, no session), and it is kept as
+        // the owner's for when the node gets its owner.
+        Err(OAuthResolveError::OwnerPending { .. }) if app_nonce.is_some() => {
+            super::pending_owner::record(&ident.provider, &ident.external_id).await;
+            hold_finish(st, ident, app_nonce, headers)
         }
         Err(e) => {
             // Terminal outcome FIRST (#425): the polling app must learn its
@@ -3108,6 +3769,7 @@ pub fn router_with_client(
         providers: Arc::new(Mutex::new(ProviderConfigStore::default())),
         handoff: Arc::new(Mutex::new(HandoffStore::default())),
         web_exchange: Arc::new(Mutex::new(WebExchangeStore::default())),
+        holds: Arc::new(Mutex::new(HoldStore::default())),
         client,
         boot_callback_base: callback_base,
     };
@@ -3138,12 +3800,13 @@ pub fn router_with_client(
         // URI should be made to match them would re-break every hosted login.
         .route(
             "/v1/auth/oauth/{agent_id}/{provider}/login",
-            axum::routing::get(oauth_login),
+            axum::routing::get(oauth_login_with_agent),
         )
         .route(
             "/v1/auth/oauth/{agent_id}/{provider}/callback",
-            axum::routing::get(oauth_callback),
+            axum::routing::get(oauth_callback_with_agent),
         )
+        .route("/v1/auth/oauth/link", axum::routing::post(link_held))
         .route("/v1/auth/native/google", axum::routing::post(native_google))
         .route("/v1/auth/native/apple", axum::routing::post(native_apple))
         // The web redemption route is NOT inside the loopback layer below —
@@ -3171,6 +3834,64 @@ pub fn router_with_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn held_ident(provider: &str, sub: &str) -> OAuthIdentity {
+        OAuthIdentity {
+            provider: provider.to_string(),
+            external_id: sub.to_string(),
+            email: None,
+            name: None,
+            id_token: None,
+        }
+    }
+
+    /// CIRISServer#980: a hold value is one-use, runs out, and "ran out" is a
+    /// different answer from "never issued" for as long as it is remembered.
+    #[test]
+    fn a_hold_value_is_one_use_expires_and_says_which() {
+        let t0 = Instant::now();
+        let mut h = HoldStore::default();
+        let v = h.put(held_ident("google", "a"), t0);
+        assert_eq!(h.take(&v, "apple", t0).unwrap_err(), HoldMiss::WrongProvider);
+        assert_eq!(h.take(&v, "google", t0).expect("first use").external_id, "a");
+        assert_eq!(h.take(&v, "google", t0).unwrap_err(), HoldMiss::Unknown);
+
+        let v2 = h.put(held_ident("google", "b"), t0);
+        let just_before = t0 + HOLD_TTL - Duration::from_secs(1);
+        let after = t0 + HOLD_TTL + Duration::from_secs(1);
+        let mut h2 = HoldStore::default();
+        let v3 = h2.put(held_ident("google", "c"), t0);
+        assert!(h2.take(&v3, "google", just_before).is_ok(), "redeemable for the whole TTL");
+        assert_eq!(h.take(&v2, "google", after).unwrap_err(), HoldMiss::Expired);
+        let forgotten = after + HOLD_LAPSED_TTL + Duration::from_secs(1);
+        assert_eq!(h.take(&v2, "google", forgotten).unwrap_err(), HoldMiss::Unknown);
+    }
+
+    /// The store is bounded: past the cap the oldest held sign-in is dropped.
+    #[test]
+    fn held_sign_ins_are_bounded() {
+        let t0 = Instant::now();
+        let mut h = HoldStore::default();
+        let first = h.put(held_ident("google", "first"), t0);
+        for k in 0..HOLD_MAX {
+            h.put(held_ident("google", &format!("s{k}")), t0 + Duration::from_secs(1 + k as u64));
+        }
+        assert_eq!(h.held.len(), HOLD_MAX);
+        assert_eq!(
+            h.take(&first, "google", t0 + Duration::from_secs(600)).unwrap_err(),
+            HoldMiss::Unknown
+        );
+    }
+
+    #[test]
+    fn google_exp_is_required_and_in_force() {
+        let now = 1_000;
+        assert!(super::google_exp_in_force(&serde_json::json!({"exp": "2000"}), now).is_ok());
+        assert!(super::google_exp_in_force(&serde_json::json!({"exp": 2000}), now).is_ok());
+        assert!(super::google_exp_in_force(&serde_json::json!({"exp": "999"}), now).is_err());
+        assert!(super::google_exp_in_force(&serde_json::json!({}), now).is_err());
+        assert!(super::google_exp_in_force(&serde_json::json!({"exp": "soon"}), now).is_err());
+    }
 
     #[test]
     fn csrf_is_one_use_and_expiring() {

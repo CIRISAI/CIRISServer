@@ -733,6 +733,23 @@ def _server_message_texts_all(root: Path) -> Dict[str, List[str]]:
 # `src/operator_surface.rs`, on a surface that advertises `source_locale` and
 # could not honour it.
 KNOWN_UNLOCALIZED: Tuple[str, ...] = (
+    # QUEUED 0.6.11 (CIRISServer#992; client 0.6.9 / CIRISClient#437 words them):
+    "auth.oauth.link_bad_request",
+    "auth.oauth.link_missing_proof",
+    "auth.oauth.link_not_owner",
+    "auth.oauth.link_owner_has_one",
+    "auth.oauth.link_store_unavailable",
+    "auth.oauth.link_taken",
+    "auth.owner_password.bad_request",
+    "auth.owner_password.not_owner",
+    "auth.owner_password.too_short",
+    "auth.owner_password.username_taken",
+    "auth.remember.account_inactive",
+    "auth.remember.bad_request",
+    "auth.remember.delegated",
+    "auth.remember.session_invalid",
+    "auth.remember.store_unavailable",
+    "auth.remember.unknown",
     # PAID AT CLIENT 0.5.244 (2026-11-29): call.decline_reason_unknown and
     # call.alert_unknown (ringing, 0.5.255); the floor in pyproject.toml is 0.5.244.
     # PAID AT CLIENT 0.5.243 (2026-11-27, for 0.5.255): call.shaped_only (a
@@ -879,10 +896,25 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # ALL FIFTEEN PAID AT CLIENT 0.5.230 (2026-10-22, for 0.5.233): the bundle
     # v4 plan, the amend, the transit row, the held approval and the self
     # roster's refusals; the floor in pyproject.toml is 0.5.230.
+    # 0.6.9 (CIRISServer#985): the person's node is asked for another
+    # device's addressed occurrence and that device is not live there.
+    "rooms.device_not_live",
+    # 0.6.10 (CIRISServer#982): one device of a person answers an invitation.
+    "membership.answered_on_another_device",
+    # 0.6.10: a person who left a room, or was removed from it (final).
+    "community.left",
+    "community.removed",
+    # HELD SIGN-IN (CIRISServer#980, 0.6.8): the three refusals of a hold value
+    # at Apply, and a `/login` link that asks for what the node does not
+    # offer. Queued for the client bundle with their English; they leave at
+    # the floor that pins the client release carrying them.
+    "auth.oauth.hold_expired",
+    "auth.oauth.hold_unknown",
+    "auth.oauth.hold_wrong_provider",
+    "auth.oauth.intent_invalid",
     "accord.duty.assemble",
     "accord.duty.holder_identity_mismatch",
     "accord.duty.no_duty",
-    "chat.community_shape_conflict",
     # The chat plane's refusals, added with the edge v20.0.0 E2EE port. They are
     # emitted but not yet in the client bundle, so they render the server's
     # English in all 29 languages until the next `ciris-client` release carries
@@ -903,20 +935,9 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # 28 languages saying it anyway; giving the dismissal its own id keeps the
     # ballot path's correct translations intact and makes the dismissal
     # English-but-RIGHT rather than translated-but-WRONG, pending #484.
-    "commons_surface.refusal.objection_absent_dismissal",
-    "mesh_config.refusal.bad_now",
-    "mesh_config.refusal.bad_request",
-    "mesh_config.refusal.canonicalize_failed",
-    "mesh_config.refusal.bad_ttl",
-    "mesh_config.refusal.baseline_unreadable",
-    "mesh_config.refusal.sign_failed",
-    "mesh_config.refusal.store_unavailable",
-    "operator.store.per_table_bytes_not_measured",
-    "operator.store.wal_bytes_not_measured",
-    "trust_root.bad_bundle",
-    "trust_root.bad_request",
-    "trust_root.bundle_refused",
-    "trust_root.install_failed",
+    # 0.6 rev 11: that dismissal id, the mesh_config / operator store /
+    # trust_root install refusals and chat.community_shape_conflict left this
+    # list with the emitters 0.6 deleted (15 entries).
     "trust_root.withdraw_failed",
     # THE STAGED OWNER-BINDING (CIRISServer#811 / 0.5.234): the owner signs on
     # their own device (sign-owner-binding) and the operator applies it with
@@ -936,6 +957,10 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # drive.{flagged,withheld}_by_moderation, moderation.{item_not_in_room,
     # not_flagged,reveal_failed,unknown_action}; the floor in pyproject.toml is
     # 0.5.238.
+    # 0.6 REV 8: a public room admits only by invitation (open self-join cut
+    # for 1.0). `membership.join_by_vouch_only` was queued here; PAID in the
+    # client bundle that carries the 0.6 rev 12 English (the server emits the
+    # bundle's text exactly), so the entry is gone.
     # OWNER REQUESTS: what a remotely claimed node needs its owner to sign, the
     # owner's device signing it, and the node applying it
     # (src/owner_requests.rs). Queued for the client bundle with their English.

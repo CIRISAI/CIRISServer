@@ -80,8 +80,14 @@ jobs:
       - id: extract
         run: python3 tools/substrate_pin_overrides.py --github >> "$GITHUB_OUTPUT" && grep '^json=' "$GITHUB_OUTPUT"
 
+  # 0.6.0 (Eric, 2026-12-06): OFF. CIRISConformance's cohabitation suite is
+  # shaped for 0.5 (it pip-installs ciris-edge and ciris-persist as separate
+  # Python packages; in 0.6 both are built into the server wheel), so it
+  # cannot install against a 0.6 wheel. Restore once the suite has a 0.6
+  # shape (CIRISServer issue: restore the conformance gate).
   conformance-gate:
     name: cohabitation gate (linux-x86_64 × ${{ matrix.backend }})
+    if: false
     needs: [build, substrate-pins]
     strategy:
       fail-fast: true
@@ -99,7 +105,7 @@ jobs:
   # ── Publish to PyPI via Trusted Publishing (OIDC) ──────────────────────────
   publish:
     name: publish to PyPI
-    needs: [build, conformance-gate]
+    needs: [build]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/') || inputs.publish
     environment: pypi
