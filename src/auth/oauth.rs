@@ -1072,6 +1072,22 @@ impl ProviderClient for HttpProviderClient {
         id_token: &str,
         allowed_audiences: &[String],
     ) -> Result<OAuthIdentity, String> {
+        // HARNESS ONLY (CIRISServer#992): a test-anchor build with
+        // CIRIS_TEST_NATIVE_SIGNIN=1 takes `harness-<provider>:<subject>` as that
+        // provider account, so a scenario can sign in with no provider on the
+        // network. A production build has no such path.
+        #[cfg(feature = "test-anchor")]
+        if std::env::var("CIRIS_TEST_NATIVE_SIGNIN").as_deref() == Ok("1") {
+            if let Some(sub) = id_token.strip_prefix(&format!("harness-{provider}:")) {
+                return Ok(OAuthIdentity {
+                    provider: provider.to_string(),
+                    external_id: sub.to_string(),
+                    email: Some(format!("{sub}@harness.invalid")),
+                    name: Some(sub.to_string()),
+                    id_token: Some(id_token.to_string()),
+                });
+            }
+        }
         match provider {
             "google" => self.verify_google_native(id_token, allowed_audiences).await,
             "apple" => self.verify_apple_native(id_token, allowed_audiences).await,
@@ -1653,6 +1669,10 @@ pub enum OAuthResolveError {
     /// certificate bound to that account. Actionable: claim the node with this
     /// account, or have the owner bind/grant it.
     NoLocalIdentity { provider: String },
+    /// CIRISServer#992: a sign-in on a personal node that has no owner yet.
+    /// No account is made; the sign-in is the owner's, kept until the node
+    /// gets its owner ([`super::pending_owner`]).
+    OwnerPending { provider: String },
     /// The substrate refused the read.
     Store(store::StoreError),
     /// **This build cannot start an OAuth flow with that provider at all** — no
@@ -1687,6 +1707,7 @@ impl OAuthResolveError {
     pub fn reason_id(&self) -> &'static str {
         match self {
             Self::NoLocalIdentity { .. } => "auth.oauth.no_local_identity",
+            Self::OwnerPending { .. } => "auth.oauth.owner_pending",
             Self::Store(_) => "auth.oauth.store_unavailable",
             Self::ProviderUnavailable { .. } => "auth.oauth.provider_unavailable",
         }
@@ -1698,6 +1719,10 @@ impl OAuthResolveError {
             Self::NoLocalIdentity { provider } => format!(
                 "Signed in with {provider}, but this node has no identity linked to that account. \
                  Claim this node with this account, or ask the node's owner to grant it access."
+            ),
+            Self::OwnerPending { provider } => format!(
+                "Signed in with {provider}. This node has no owner yet, so the sign-in is kept as the \
+                 owner's: it reaches the owner as soon as this node is claimed or joined to you."
             ),
             Self::Store(e) => format!("The node could not read its identity store: {e}"),
             Self::ProviderUnavailable { provider } => format!(
@@ -2421,6 +2446,11 @@ async fn oauth_callback(
         }
     };
     if hold {
+        // CIRISServer#992: a held sign-in on a personal node with no owner yet
+        // is the owner's, whether or not the app ever Applies it.
+        if super::bootstrap::is_first_run(&st.engine).await && !crate::deployment::is_managed() {
+            super::pending_owner::record(&ident.provider, &ident.external_id).await;
+        }
         return hold_finish(&st, ident, app_nonce, &headers);
     }
     browser_finish(&st, ident, app_nonce, post_login_redirect, &headers).await
@@ -2609,8 +2639,30 @@ async fn native_login(st: &OAuthState, provider: &str, loopback: bool, body: &[u
             }),
         )
             .into_response(),
+        // CIRISServer#992: no owner yet. On this machine the sign-in is kept
+        // as the owner's and answered as a HELD sign-in (no session: none
+        // exists until the node has its owner).
+        Err(OAuthResolveError::OwnerPending { .. }) if loopback => owner_pending_held(st, ident).await,
         Err(e) => resolve_refusal_json(&e, &ident.provider),
     }
+}
+
+/// A native sign-in on a personal node with no owner (CIRISServer#992): kept
+/// as the pending owner sign-in, and held like a browser sign-in so the app
+/// gets the same answer either way.
+async fn owner_pending_held(st: &OAuthState, ident: OAuthIdentity) -> Response {
+    super::pending_owner::record(&ident.provider, &ident.external_id).await;
+    let (provider, external_id) = (ident.provider.clone(), ident.external_id.clone());
+    let (email, name, id_token) = (ident.email.clone(), ident.name.clone(), ident.id_token.clone());
+    let Ok(value) = st.holds.lock().map(|mut h| h.put(ident, Instant::now())) else {
+        return super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.store_unavailable",
+            "the sign-in could not be kept on this node; try again");
+    };
+    (
+        StatusCode::OK,
+        Json(HeldPayload { held: true, hold: value, provider, external_id, email, name, id_token, expires_in: HOLD_TTL.as_secs() }),
+    )
+        .into_response()
 }
 
 /// A held sign-in becomes a session (CIRISServer#980): the wizard's Apply.
@@ -2663,7 +2715,129 @@ async fn hold_redeem(st: &OAuthState, provider: &str, loopback: bool, value: &st
             }),
         )
             .into_response(),
-        Err(e) => resolve_refusal_json(&e, &ident.provider),
+        Err(e) => {
+            if matches!(e, OAuthResolveError::OwnerPending { .. }) {
+                super::pending_owner::record(&ident.provider, &ident.external_id).await;
+            }
+            resolve_refusal_json(&e, &ident.provider)
+        }
+    }
+}
+
+/// `POST /v1/auth/oauth/link {"provider", "hold" | "id_token"}` with an OWNER session
+/// (CIRISServer#992): the provider account of a held sign-in becomes the
+/// owner's sign-in. Afterwards a sign-in with that account resolves to the
+/// owner's root account, so a device whose owner session expired gets back in
+/// with the provider. Both halves are proven at once: the bearer is the
+/// owner's live session, and the hold is a sign-in the provider verified on
+/// this device moments ago. An earlier first-run account that carries the
+/// same pair (an Observer made by a sign-in before the link) gives it up and
+/// is deactivated. Loopback only, like every hold.
+///
+/// # Errors (reason ids)
+/// `auth.loopback_only`, `auth.owner_gate.missing_bearer` /
+/// `invalid_session` / `not_owner`, `auth.oauth.hold_*`,
+/// `auth.oauth.link_taken` (the pair belongs to another non-observer account),
+/// `auth.oauth.link_store_unavailable`.
+async fn link_held(
+    State(st): State<OAuthState>,
+    CallerLoopback(loopback): CallerLoopback,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    #[derive(serde::Deserialize)]
+    struct LinkBody {
+        provider: String,
+        /// A held browser sign-in (any provider the node offers).
+        #[serde(default)]
+        hold: Option<String>,
+        /// Or a native sign-in's ID token (Google, Apple), verified here.
+        #[serde(default)]
+        id_token: Option<String>,
+    }
+    if !loopback {
+        return super::refusal::refuse(StatusCode::FORBIDDEN, "auth.loopback_only",
+            "This can only be done on the device itself, not over the network.");
+    }
+    let Some(token) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+    else {
+        return super::refusal::refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.missing_bearer", "missing bearer session token");
+    };
+    let owner = match session::resolve_bearer(&st.engine, token).await {
+        Ok(Some(c)) if c.role == super::roles::UserRole::SystemAdmin && c.wa_id.starts_with("wa-root-") && c.actor.is_none() => c,
+        Ok(Some(_)) => return super::refusal::refuse(StatusCode::FORBIDDEN, "auth.oauth.link_not_owner",
+            "Only the owner can link a sign-in to the owner account."),
+        Ok(None) => return super::refusal::refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.invalid_session", "invalid or expired session"),
+        Err(_) => return super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable",
+            "This node couldn't use its accounts right now."),
+    };
+    let Ok(b) = serde_json::from_slice::<LinkBody>(&body) else {
+        return super::refusal::refuse(StatusCode::BAD_REQUEST, "auth.oauth.link_bad_request", "The link request couldn't be read.");
+    };
+    let taken = match (b.hold.as_deref(), b.id_token.as_deref()) {
+        (Some(v), _) => match st.holds.lock() {
+            Ok(mut h) => h.take(v, &b.provider, Instant::now()),
+            Err(_) => Err(HoldMiss::Unknown),
+        },
+        (None, Some(t)) => {
+            let audiences = {
+                let store = st.providers.lock().unwrap();
+                native_audiences(&store, &b.provider)
+            };
+            match st.client.verify_native(&b.provider, t, &audiences).await {
+                Ok(i) => Ok(i),
+                Err(e) => return super::refusal::refuse(StatusCode::UNAUTHORIZED, "auth.oauth.native_token_invalid", e),
+            }
+        }
+        (None, None) => return super::refusal::refuse(StatusCode::BAD_REQUEST, "auth.oauth.link_missing_proof",
+            "The link request needs a held sign-in or a provider ID token."),
+    };
+    let ident = match taken {
+        Ok(i) => i,
+        Err(HoldMiss::Expired) => return super::refusal::refuse(StatusCode::GONE, "auth.oauth.hold_expired",
+            "This sign-in waited too long and has expired. Sign in again."),
+        Err(HoldMiss::Unknown) => return super::refusal::refuse(StatusCode::GONE, "auth.oauth.hold_unknown",
+            "This sign-in is not held here: it was already used, or the node restarted. Sign in again."),
+        Err(HoldMiss::WrongProvider) => return super::refusal::refuse(StatusCode::BAD_REQUEST, "auth.oauth.hold_wrong_provider",
+            "This sign-in was made with a different provider than the one it was presented to."),
+    };
+    // An earlier account that already carries the pair: a first-run Observer
+    // gives it up (the owner proved the pair just now); any other role keeps
+    // it, and the link is refused.
+    match store::get_by_oauth(&st.engine, &ident.provider, &ident.external_id).await {
+        Ok(Some(prev)) if prev.wa_id == owner.wa_id => {}
+        Ok(Some(prev)) if prev.role == WaRole::Observer => {
+            if let Err(e) = store::release_oauth_identity(&st.engine, &prev.wa_id).await {
+                tracing::warn!(wa_id = %prev.wa_id, error = %e, "oauth link: the observer account's sign-in was not released");
+                return super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable",
+                    "This node couldn't use its accounts right now.");
+            }
+            let _ = store::set_active(&st.engine, &prev.wa_id, false).await;
+            tracing::info!(released = %prev.wa_id, owner = %owner.wa_id, provider = %ident.provider,
+                "oauth link: a first-run observer account gave up the sign-in the owner linked");
+        }
+        Ok(Some(prev)) => {
+            tracing::info!(holder = %prev.wa_id, "oauth link refused: the sign-in belongs to another account");
+            return super::refusal::refuse(StatusCode::CONFLICT, "auth.oauth.link_taken",
+                "That sign-in already belongs to another account on this node.");
+        }
+        Ok(None) => {}
+        Err(_) => return super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable",
+            "This node couldn't use its accounts right now."),
+    }
+    match store::bind_oauth_identity(&st.engine, &owner.wa_id, &ident.provider, &ident.external_id).await {
+        Ok(true) => {
+            tracing::info!(owner = %owner.wa_id, provider = %ident.provider, "oauth link: the owner's sign-in now includes this provider account");
+            (StatusCode::OK, Json(serde_json::json!({ "linked": true, "wa_id": owner.wa_id, "provider": ident.provider }))).into_response()
+        }
+        Ok(false) => super::refusal::refuse(StatusCode::CONFLICT, "auth.oauth.link_owner_has_one",
+            "The owner account already carries a different sign-in."),
+        Err(_) => super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable",
+            "This node couldn't use its accounts right now."),
     }
 }
 
@@ -2916,7 +3090,9 @@ async fn signin_state(State(st): State<OAuthState>, req: axum::extract::Request)
         (
             "claims_this_node",
             None,
-            "Signing in with any configured provider will CLAIM this node and              make that account its owner.",
+            // CIRISServer#992: no account is made; the sign-in is kept as the
+            // owner's and reaches the owner once the node is claimed or joined.
+            "Signing in here before this node has an owner makes no account: the              sign-in is kept as the owner's, and reaches the owner as soon as this              node is claimed or joined to you.",
         )
     } else if managed {
         (
@@ -2964,6 +3140,17 @@ async fn signin_state(State(st): State<OAuthState>, req: axum::extract::Request)
             // reach — the original defect, stated as a fact instead.
             "session_delivery": if loopback { "loopback_handoff" } else { "exchange_code" },
             "caller_is_loopback": loopback,
+            // CIRISServer#992: what an app on this machine may offer. All
+            // three routes are loopback only, so a remote caller reads false.
+            // `remember`: POST /v1/auth/remember + /remember/session +
+            // /remember/forget (stay signed in). `link`: POST
+            // /v1/auth/oauth/link (the sign-in used reaches the owner).
+            // `owner_password`: POST /v1/auth/owner/password.
+            "owner_signin": {
+                "remember": loopback,
+                "link": loopback,
+                "owner_password": loopback,
+            },
             "new_identity": {
                 "outcome": outcome,
                 "reason_id": reason_id,
@@ -3252,8 +3439,27 @@ async fn resolve_login(
     st: &OAuthState,
     ident: &OAuthIdentity,
 ) -> Result<ResolvedLogin, OAuthResolveError> {
+    // CIRISServer#992: on a personal node with no owner yet, a sign-in nobody
+    // holds is the OWNER's. It makes no account (it used to make an Observer
+    // that then kept the provider account from the owner); the caller keeps
+    // it as the pending owner sign-in.
+    if super::bootstrap::is_first_run(&st.engine).await
+        && !crate::deployment::is_managed()
+        && store::get_by_oauth(&st.engine, &ident.provider, &ident.external_id)
+            .await
+            .map_err(OAuthResolveError::Store)?
+            .is_none()
+    {
+        return Err(OAuthResolveError::OwnerPending { provider: ident.provider.clone() });
+    }
     let role = determine_role(&st.engine, ident.email.as_deref()).await;
     let user_id = resolve_oauth_user(&st.engine, ident, role).await?;
+    // The session's role is the ACCOUNT's (an owner signing in with a linked
+    // provider is SYSTEM_ADMIN), never the door's default.
+    let role = match store::get(&st.engine, &user_id).await {
+        Ok(Some(c)) => super::roles::UserRole::from_wa_role(c.role),
+        _ => role,
+    };
     // NO AUTO-MINT HERE (CIRISServer#391). This used to call
     // `auto_mint_root_if_needed(&user_id)` — passing the OAuth wa_id as if it
     // were a federation identity, which would mint
@@ -3285,6 +3491,7 @@ fn resolve_error_status(e: &OAuthResolveError) -> StatusCode {
         // The provider authenticated them; WE have no binding. That is a
         // 403 about authorization, not a 5xx about the node being broken.
         OAuthResolveError::NoLocalIdentity { .. } => StatusCode::FORBIDDEN,
+        OAuthResolveError::OwnerPending { .. } => StatusCode::CONFLICT,
         OAuthResolveError::Store(_) => StatusCode::SERVICE_UNAVAILABLE,
         // Unreachable from the exchange — the login handler refuses long
         // before a code exists. Matched explicitly rather than by `_` so
@@ -3417,6 +3624,13 @@ async fn browser_finish(
                 )
                     .into_response(),
             }
+        }
+        // CIRISServer#992: no owner yet. The app that opened this browser
+        // gets the sign-in HELD (no account, no session), and it is kept as
+        // the owner's for when the node gets its owner.
+        Err(OAuthResolveError::OwnerPending { .. }) if app_nonce.is_some() => {
+            super::pending_owner::record(&ident.provider, &ident.external_id).await;
+            hold_finish(st, ident, app_nonce, headers)
         }
         Err(e) => {
             // Terminal outcome FIRST (#425): the polling app must learn its
@@ -3592,6 +3806,7 @@ pub fn router_with_client(
             "/v1/auth/oauth/{agent_id}/{provider}/callback",
             axum::routing::get(oauth_callback_with_agent),
         )
+        .route("/v1/auth/oauth/link", axum::routing::post(link_held))
         .route("/v1/auth/native/google", axum::routing::post(native_google))
         .route("/v1/auth/native/apple", axum::routing::post(native_apple))
         // The web redemption route is NOT inside the loopback layer below —

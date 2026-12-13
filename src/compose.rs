@@ -784,6 +784,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         match crate::auth::bootstrap::bootstrap_if_needed(&engine, &this_node).await {
             Ok(outcome) => {
                 tracing::info!(?outcome, "root-user bootstrap evaluated");
+                // CIRISServer#992: mend a node the old first-run sign-in left
+                // with an account of its own holding the owner's sign-in.
+                crate::auth::pending_owner::repair_preclaim_account(&engine).await;
                 outcome
             }
             // A bad seed must not silently downgrade owner-claim to "open forever"; fail boot.
@@ -1264,6 +1267,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // sessions/tokens: login / logout / me / refresh / owner-hint
                     .merge(crate::auth::session::router(Arc::clone(&engine)))
                     .merge(crate::auth::owner_login::router(Arc::clone(&engine)))
+                    .merge(crate::auth::remember::router(Arc::clone(&engine)))
                     // OAuth front-door + native google/apple. The callback base
                     // is the boot-resolved config:* auth.oauth_callback_base_url
                     // (Server 0.5). Its default is EMPTY, and the router treats

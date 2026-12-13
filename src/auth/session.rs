@@ -150,10 +150,22 @@ pub(crate) struct SessionGrant {
 /// door is a door with a different security posture nobody chose.
 pub(crate) const SESSION_TTL_SECS: u64 = 86_400;
 
+/// The lifetime [`SessionGrant::issue`] uses. HARNESS ONLY: a test-anchor
+/// build reads `CIRIS_TEST_SESSION_TTL_SECS` so a scenario can watch an owner
+/// session end in seconds, not a day (CIRISServer#992). A production build
+/// has no such knob.
+fn session_ttl_secs() -> u64 {
+    #[cfg(feature = "test-anchor")]
+    if let Some(t) = std::env::var("CIRIS_TEST_SESSION_TTL_SECS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return t.max(1);
+    }
+    SESSION_TTL_SECS
+}
+
 impl SessionGrant {
     /// Mint a session for `wa_id`. THE issuance point.
     pub(crate) fn issue(wa_id: &str, role: &UserRole) -> Self {
-        Self::issue_with_ttl(wa_id, role, SESSION_TTL_SECS)
+        Self::issue_with_ttl(wa_id, role, session_ttl_secs())
     }
 
     /// Mint with an explicit lifetime.
@@ -376,12 +388,18 @@ fn session_expired(token: &str) -> bool {
 // `issue_session_token_ttl`), so a kept token lives exactly as long as it was
 // issued for, across restarts, and no longer.
 
-const SESSION_KV_NS: &str = "server_sessions";
+pub(crate) const SESSION_KV_NS: &str = "server_sessions";
 const SESSION_KV_SECRET: &[u8] = b"secret";
 const SESSION_KV_REVOKED: &[u8] = b"revoked:";
 
 static SESSION_KV: std::sync::OnceLock<Arc<ciris_persist::encrypted_kv::XChaChaKvStore>> =
     std::sync::OnceLock::new();
+
+/// The sealed session store, once boot opened it (remember tokens live here
+/// too: `auth::remember`).
+pub(crate) fn session_kv() -> Option<Arc<ciris_persist::encrypted_kv::XChaChaKvStore>> {
+    SESSION_KV.get().cloned()
+}
 
 /// Open the sealed session store, adopt its secret (or keep this process's
 /// fresh one there), and reload the live logout set. Called once at boot

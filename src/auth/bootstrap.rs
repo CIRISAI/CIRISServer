@@ -1197,7 +1197,9 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
             );
             None
         }
-        (None, None) => None,
+        // CIRISServer#992: the claim names no provider sign-in, but one was
+        // made on this machine before the claim: it is the owner's.
+        (None, None) => super::pending_owner::peek().await,
     };
     let cert = WaCert {
         wa_id: wa_id.clone(),
@@ -1247,6 +1249,7 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
     };
     match store::upsert(&st.engine, cert).await {
         Ok(()) => {
+            super::pending_owner::clear().await;
             // Consume the one-time PIN (no replay; route is also 409-closed now):
             // clear it from memory AND delete its durable file so the secret does not
             // linger on disk after the node is claimed.

@@ -1697,6 +1697,9 @@ impl AddDevice {
             match crate::auth::bootstrap::auto_mint_root_if_needed(&self.rooms.engine, &target.person, true).await {
                 Ok(_) => {
                     let wa_id = crate::auth::bootstrap::root_wa_id_for_identity(&target.person);
+                    // CIRISServer#992: a sign-in made here before the join is
+                    // the owner's; it reaches the owner from now on.
+                    crate::auth::pending_owner::apply(&self.rooms.engine, &wa_id).await;
                     if let Some(o) = self.lock().outgoing.as_mut() {
                         o.session_for = Some((wa_id, Instant::now()));
                     }

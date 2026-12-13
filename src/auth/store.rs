@@ -692,6 +692,18 @@ pub async fn bind_oauth_identity(
     Ok(true)
 }
 
+/// Clear the provider pair from `wa_id` (the link path moves a pair from a
+/// first-run observer account to the owner's: CIRISServer#992).
+pub async fn release_oauth_identity(engine: &Engine, wa_id: &str) -> Result<bool, StoreError> {
+    let Some(mut cert) = get(engine, wa_id).await? else {
+        return Ok(false);
+    };
+    cert.oauth_provider = None;
+    cert.oauth_external_id = None;
+    upsert(engine, cert).await?;
+    Ok(true)
+}
+
 pub async fn touch_login(engine: &Engine, wa_id: &str) -> Result<bool, StoreError> {
     Ok(wa_cert_backend(engine)?
         .update_last_login(wa_id, chrono::Utc::now())

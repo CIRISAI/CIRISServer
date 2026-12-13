@@ -733,6 +733,23 @@ def _server_message_texts_all(root: Path) -> Dict[str, List[str]]:
 # `src/operator_surface.rs`, on a surface that advertises `source_locale` and
 # could not honour it.
 KNOWN_UNLOCALIZED: Tuple[str, ...] = (
+    # QUEUED 0.6.11 (CIRISServer#992; client 0.6.9 / CIRISClient#437 words them):
+    "auth.oauth.link_bad_request",
+    "auth.oauth.link_missing_proof",
+    "auth.oauth.link_not_owner",
+    "auth.oauth.link_owner_has_one",
+    "auth.oauth.link_store_unavailable",
+    "auth.oauth.link_taken",
+    "auth.owner_password.bad_request",
+    "auth.owner_password.not_owner",
+    "auth.owner_password.too_short",
+    "auth.owner_password.username_taken",
+    "auth.remember.account_inactive",
+    "auth.remember.bad_request",
+    "auth.remember.delegated",
+    "auth.remember.session_invalid",
+    "auth.remember.store_unavailable",
+    "auth.remember.unknown",
     # PAID AT CLIENT 0.5.244 (2026-11-29): call.decline_reason_unknown and
     # call.alert_unknown (ringing, 0.5.255); the floor in pyproject.toml is 0.5.244.
     # PAID AT CLIENT 0.5.243 (2026-11-27, for 0.5.255): call.shaped_only (a

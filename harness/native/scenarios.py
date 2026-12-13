@@ -3540,6 +3540,94 @@ def stage_contact_request_by_id(ctx: Ctx) -> None:
     stage_contact_request(ctx)
 
 
+
+# ─── CIRISServer#992: the owner after a day (the field case) ────────────────
+#
+# Eric's desktop, 12-09..12-12: the app signed in with Google on the node
+# BEFORE it had an owner, then joined the person by the add-device code; a
+# day later the owner session had expired, and Google sign-in reached an
+# Observer: every owner surface 403. The same happens to any owner session
+# older than a day on a joined device, whatever the sign-in. Test-anchor
+# knobs: CIRIS_TEST_NATIVE_SIGNIN=1 (an ID token `harness-google:<sub>` is
+# that Google account) and CIRIS_TEST_SESSION_TTL_SECS (sessions live that
+# long instead of a day).
+
+OWNER_SUB_992 = "harness-owner-992"
+SESSION_TTL_992 = int(os.environ.get("CIRIS_TEST_SESSION_TTL_SECS") or 150)
+
+
+def _phone(ctx: Ctx) -> Node:
+    """The device that joins (the topology's unclaimed node), before and after it has a token."""
+    return ctx.values.get("device_new") or next(n for n in ctx.mesh.nodes.values() if not n.token)
+
+
+def stage_short_sessions(ctx: Ctx) -> None:
+    """The run's nodes carry the two test-anchor knobs (the harness sets them
+    in its own environment, so every node starts with them; restarting one
+    device just before its join was itself a variable)."""
+    have = {k: os.environ.get(k) for k in ("CIRIS_TEST_NATIVE_SIGNIN", "CIRIS_TEST_SESSION_TTL_SECS")}
+    ctx.step("owner992:short_sessions", proves="every node runs with short sessions and the harness sign-in", **have)
+    if have["CIRIS_TEST_NATIVE_SIGNIN"] != "1" or not have["CIRIS_TEST_SESSION_TTL_SECS"]:
+        raise MeshError("run owner_after_a_day with CIRIS_TEST_NATIVE_SIGNIN=1 CIRIS_TEST_SESSION_TTL_SECS=150")
+
+
+def _google(n: Node) -> Tuple[int, Any]:
+    return n.api("POST", "/v1/auth/native/google", {"id_token": f"harness-google:{OWNER_SUB_992}"}, token=None)
+
+
+def stage_signin_before_owner(ctx: Ctx) -> None:
+    """The person signs in with Google on the new device before it has an owner."""
+    new = _phone(ctx)
+    st, cfg = new.api("POST", "/v1/auth/oauth/providers", {"provider": "google", "client_id": "harness-cid"}, token=None)
+    st2, got = _google(new)
+    body = got if isinstance(got, dict) else {}
+    ctx.values["owner992_first"] = body
+    ctx.step("owner992:signin_before_owner", proves="a sign-in before the node has an owner (fixed: held, no account)",
+             provider_cfg=st, status=st2, held=body.get("held"), role=body.get("role"), user_id=body.get("user_id"),
+             reason_id=body.get("reason_id"))
+
+
+def _contacts(n: Node, token: Optional[str]) -> Tuple[int, Any]:
+    return n.api("GET", "/v1/contacts", token=token)
+
+
+def stage_owner_after_a_day(ctx: Ctx) -> None:
+    """After the join: keep the sign-in (remember, password), let the owner
+    session expire, restart, then every way back to the owner."""
+    new = _phone(ctx)
+    join_token = new.token
+    st, _ = _contacts(new, join_token)
+    ctx.step("owner992:join_session", proves="the join's owner session reads contacts", status=st)
+    st_r, rem = new.api("POST", "/v1/auth/remember", {}, token=join_token)
+    remember = (rem or {}).get("remember_token") if isinstance(rem, dict) else None
+    st_p, _ = new.api("POST", "/v1/auth/owner/password",
+                      {"password": "harness-owner-password", "username": "harness-owner"}, token=join_token)
+    ctx.step("owner992:keep", proves="the app asks to stay signed in and sets a local password (fixed only)",
+             remember=st_r, password=st_p)
+    time.sleep(SESSION_TTL_992 + 5)
+    new.stop()
+    new.start()
+    st, _ = _contacts(new, join_token)
+    ctx.step("owner992:expired", proves="the owner session ended (a day passed, here seconds) across a restart", status=st)
+    ways: Dict[str, Any] = {}
+    if remember:
+        st, s = new.api("POST", "/v1/auth/remember/session", {"remember_token": remember}, token=None)
+        tok = (s or {}).get("access_token") if isinstance(s, dict) else None
+        ways["remember"] = (st, (s or {}).get("role") if isinstance(s, dict) else None, _contacts(new, tok)[0] if tok else None)
+    st, s = _google(new)
+    tok = (s or {}).get("access_token") if isinstance(s, dict) else None
+    ways["google"] = (st, (s or {}).get("role") if isinstance(s, dict) else None, _contacts(new, tok)[0] if tok else None,
+                      (s or {}).get("user_id") if isinstance(s, dict) else None)
+    st, s = new.api("POST", "/v1/auth/login", {"username": "harness-owner", "password": "harness-owner-password"}, token=None)
+    tok = (s or {}).get("access_token") if isinstance(s, dict) else None
+    ways["password"] = (st, (s or {}).get("role") if isinstance(s, dict) else None, _contacts(new, tok)[0] if tok else None)
+    ctx.step("owner992:ways_back", proves="each way back to the owner: (status, role, contacts status)", **{k: str(v) for k, v in ways.items()})
+    back = {k for k, v in ways.items() if v[2] == 200}
+    for k in ("google", "remember", "password"):
+        if k not in back:
+            ctx.step.fail(f"owner992:{k}_NOT", f"after the owner session ended, {k} did not lead back to the owner",
+                          [new], r"oauth|owner|session|remember|login", way=str(ways.get(k)))
+
 STAGES: Dict[str, Callable[[Ctx], None]] = {
     "contact_request_by_id": stage_contact_request_by_id,
     "churn": stage_churn, "arrive": stage_arrive, "seat_cost": stage_seat_cost,
@@ -3559,6 +3647,8 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "relay_cost": stage_relay_cost,
     "direct_after_accept_by_id": stage_direct_after_accept_by_id,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
+    "short_sessions": stage_short_sessions, "signin_before_owner": stage_signin_before_owner,
+    "owner_after_a_day": stage_owner_after_a_day,
     "later_rooms": stage_later_rooms, "later_chat": stage_later_chat, "later_invite": stage_later_invite,
     "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "announce_now": stage_announce_now, "roll_further_key": stage_roll_further_key, "leave_room": stage_leave_room, "age_adult": stage_age_adult, "later_invites": stage_later_device_invites, "pending_invite": stage_pending_invite, "pending_invite_later": stage_pending_invite_reaches_later, "later_contact": stage_later_device_contact, "fed_claim_link": stage_fed_claim_link,
 }
@@ -3633,6 +3723,10 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "leave": ("pair-codes-only", ["boot", "claim", "codes", "codes_chat", "leave_room"]),
     "add_device_then_contact": ("pair-plus-device", ["boot", "claim", "add_device", "later_contact"]),
     # Client dial 12-11 on 0.6.9: the joined device opens the chat itself.
+    # CIRISServer#992, the field case: Google before the owner, join by code,
+    # the owner session ends, every way back.
+    "owner_after_a_day": ("pair-plus-device", ["boot", "claim", "short_sessions", "signin_before_owner", "add_device",
+                                               "owner_after_a_day"]),
     "add_device_then_invite": ("pair-plus-device", ["boot", "claim", "add_device", "later_invites"]),
     # CIRISServer#982: an invitation pending when a device joins reaches it.
     "add_device_pending_invite": ("pair-plus-device", ["boot", "claim", "codes", "pending_invite", "add_device",

@@ -13,6 +13,9 @@
 //! - another person's key is refused (`auth.owner_login.not_the_owner`);
 //! - after `POST /v1/auth/logout` and a third start, the logged-out session is
 //!   still refused (the logout is kept too).
+//! - CIRISServer#992: a remember token and an owner password set before the
+//!   third start still sign the owner in after it (the token once, then its
+//!   replacement; a forgotten one opens nothing).
 //! No boot may log a panic.
 //!
 //! `cargo test --test claimed_node_restarts -- --nocapture`
@@ -198,6 +201,29 @@ async fn a_claimed_node_restarts_and_serves_health_and_rooms() {
     let alive = node.try_wait().unwrap().is_none();
     assert!(alive, "the restarted node died");
 
+    // 3b. CIRISServer#992: the app asks to stay signed in, and the owner sets
+    // a local password. Both are kept across the restart below.
+    let r = http.post(format!("{base}/v1/auth/remember")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "remember");
+    let kept: serde_json::Value = r.json().await.unwrap();
+    let remember = kept["remember_token"].as_str().expect("remember_token").to_owned();
+    let r = http
+        .post(format!("{base}/v1/auth/owner/password"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "password": "short" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400, "a short owner password is refused");
+    let r = http
+        .post(format!("{base}/v1/auth/owner/password"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "password": "a-long-enough-password", "username": "owner-992" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "owner password");
+
     // 4. A logout is kept across a restart too.
     let r = http.post(format!("{base}/v1/auth/logout")).bearer_auth(&claim_token).send().await.unwrap();
     println!("logout -> {}", r.status());
@@ -211,6 +237,31 @@ async fn a_claimed_node_restarts_and_serves_health_and_rooms() {
     assert_eq!(me.status().as_u16(), 401, "a logged-out session stays ended across a restart");
     let me = http.get(format!("{base}/v1/auth/me")).bearer_auth(&token).send().await.unwrap();
     assert_eq!(me.status().as_u16(), 200, "the login's session survives the third start");
+    // CIRISServer#992 after a restart: the kept sign-in opens a SYSTEM_ADMIN
+    // session and is replaced (the old one is spent); the local password signs
+    // the owner in; a forgotten token opens nothing.
+    let r = http.post(format!("{base}/v1/auth/remember/session")).json(&serde_json::json!({ "remember_token": remember })).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "a kept sign-in survives the restart");
+    let s1: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(s1["role"], serde_json::json!("SYSTEM_ADMIN"), "{s1}");
+    let me = http.get(format!("{base}/v1/auth/me")).bearer_auth(s1["access_token"].as_str().unwrap()).send().await.unwrap();
+    assert_eq!(me.status().as_u16(), 200, "the kept sign-in's session works");
+    let r = http.post(format!("{base}/v1/auth/remember/session")).json(&serde_json::json!({ "remember_token": remember })).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 401, "a remember token is good once");
+    let next = s1["remember_token"].as_str().expect("the replacement remember_token").to_owned();
+    let r = http.post(format!("{base}/v1/auth/remember/forget")).json(&serde_json::json!({ "remember_token": next })).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "forget");
+    let r = http.post(format!("{base}/v1/auth/remember/session")).json(&serde_json::json!({ "remember_token": next })).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 401, "a forgotten sign-in opens nothing");
+    let r = http
+        .post(format!("{base}/v1/auth/login"))
+        .json(&serde_json::json!({ "username": "owner-992", "password": "a-long-enough-password" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "the owner signs in with the local password");
+    let l: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(l["role"], serde_json::json!("SYSTEM_ADMIN"), "{l}");
     stop(&mut node);
     let p: Vec<String> = ["boot1.log", "boot2.log", "boot3.log"].iter().flat_map(|l| panics_in(&root.join(l))).collect();
     assert!(p.is_empty(), "panics logged: {p:?}");

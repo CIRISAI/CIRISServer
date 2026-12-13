@@ -1632,3 +1632,158 @@ async fn signin_state_lists_web_hold_for_a_loopback_caller_only() {
         );
     }
 }
+
+// ─── CIRISServer#992: a sign-in before the node has an owner is the owner's ──
+
+fn account(wa_id: &str, role: WaRole, sub: Option<&str>, created: chrono::DateTime<chrono::Utc>) -> WaCert {
+    WaCert {
+        wa_id: wa_id.to_string(),
+        name: format!("name:{wa_id}"),
+        role,
+        pubkey: format!("system-of:{wa_id}"),
+        jwt_kid: format!("kid-{wa_id}"),
+        password_hash: None,
+        api_key_hash: None,
+        oauth_provider: sub.map(|_| "google".to_string()),
+        oauth_external_id: sub.map(str::to_owned),
+        oauth_links: None,
+        veilid_id: None,
+        auto_minted: false,
+        adapter_id: None,
+        adapter_name: None,
+        adapter_metadata: None,
+        scopes: serde_json::json!([]),
+        custom_permissions: None,
+        token_type: TokenType::Standard,
+        parent_wa_id: None,
+        parent_signature: None,
+        created,
+        last_login: None,
+        active: true,
+    }
+}
+
+/// An app over `e` with the google provider configured; the node is in
+/// whatever state `e` is in.
+async fn app_over(e: Arc<Engine>) -> axum::Router {
+    let app = oauth::router_with_client(e, "http://127.0.0.1:4243".to_string(), Arc::new(StubProvider { gate: None }));
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/auth/oauth/providers")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "provider": "google", "client_id": "cid", "client_secret": "sec" }).to_string(),
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("configure provider");
+    assert_eq!(r.status(), StatusCode::OK);
+    app
+}
+
+fn native_req(id_token: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/auth/native/google")
+        .header("content-type", "application/json")
+        .extension(loopback())
+        .body(Body::from(serde_json::json!({ "id_token": id_token }).to_string()))
+        .expect("request")
+}
+
+/// The whole first-run story, the way Eric's desktop went: sign in with Google
+/// on a node that has no owner yet, then the node gets its owner (here the
+/// add-device join's step, `pending_owner::apply`), then sign in again. The
+/// first sign-in makes NO account; the second reaches the OWNER as
+/// SYSTEM_ADMIN.
+#[tokio::test]
+async fn a_sign_in_before_the_node_has_an_owner_makes_no_account_and_becomes_the_owners() {
+    let e = engine().await;
+    let dir = std::env::temp_dir().join(format!("oauth992-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    ciris_server::auth::session::load_persistent_sessions(&e, &dir).await;
+    let app = app_over(Arc::clone(&e)).await;
+
+    let r = app.clone().oneshot(native_req("good-owner")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["held"], serde_json::json!(true), "a sign-in before the owner is held: {v}");
+    assert!(v.get("access_token").is_none(), "no session exists before the owner: {v}");
+    for role in [WaRole::Observer, WaRole::Root, WaRole::Authority] {
+        assert!(store::list_by_role(&e, role, 8).await.unwrap().is_empty(), "no account of role {role:?} was made");
+    }
+
+    // The node gets its owner (the join writes wa-root-<person>, no provider).
+    let owner = "wa-root-person-992";
+    store::upsert(&e, account(owner, WaRole::Root, None, chrono::Utc::now())).await.unwrap();
+    ciris_server::auth::pending_owner::apply(&e, owner).await;
+    let c = store::get(&e, owner).await.unwrap().unwrap();
+    assert_eq!(c.oauth_external_id.as_deref(), Some(OWNER_SUB), "the first-run sign-in is the owner's");
+
+    let r = app.clone().oneshot(native_req("good-owner")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["user_id"], serde_json::json!(owner), "{v}");
+    assert_eq!(v["role"], serde_json::json!("SYSTEM_ADMIN"), "the owner's sign-in is the owner's role: {v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A node the old first-run sign-in left broken: an Observer made BEFORE the
+/// owner holds the owner's Google account. The boot repair moves it to the
+/// owner and turns the Observer off. With two such accounts it moves none.
+#[tokio::test]
+async fn the_boot_repair_gives_a_preclaim_accounts_sign_in_to_the_owner() {
+    let e = engine().await;
+    let t0 = chrono::Utc::now() - chrono::Duration::days(2);
+    store::upsert(&e, account("oauth-google-sub-owner", WaRole::Observer, Some(OWNER_SUB), t0)).await.unwrap();
+    store::upsert(&e, account("wa-root-person-992", WaRole::Root, None, chrono::Utc::now())).await.unwrap();
+    ciris_server::auth::pending_owner::repair_preclaim_account(&e).await;
+    let owner = store::get(&e, "wa-root-person-992").await.unwrap().unwrap();
+    assert_eq!(owner.oauth_external_id.as_deref(), Some(OWNER_SUB));
+    let old = store::get(&e, "oauth-google-sub-owner").await.unwrap().unwrap();
+    assert!(!old.active && old.oauth_external_id.is_none(), "the pre-claim account gave the sign-in up and is off");
+    assert_eq!(store::get_by_oauth(&e, "google", OWNER_SUB).await.unwrap().map(|c| c.wa_id).as_deref(), Some("wa-root-person-992"));
+
+    let e = engine().await;
+    store::upsert(&e, account("oauth-google-a", WaRole::Observer, Some("a"), t0)).await.unwrap();
+    store::upsert(&e, account("oauth-google-b", WaRole::Observer, Some("b"), t0)).await.unwrap();
+    store::upsert(&e, account("wa-root-person-992", WaRole::Root, None, chrono::Utc::now())).await.unwrap();
+    ciris_server::auth::pending_owner::repair_preclaim_account(&e).await;
+    assert!(store::get(&e, "wa-root-person-992").await.unwrap().unwrap().oauth_external_id.is_none(), "ambiguous: nothing moves");
+}
+
+/// The owner links a provider account later (`POST /v1/auth/oauth/link`, a
+/// native ID token): an Observer that held it gives it up, and signing in
+/// with it reaches the owner. A non-owner session is refused.
+#[tokio::test]
+async fn the_owner_links_a_sign_in_and_an_observer_gives_it_up() {
+    let e = engine().await;
+    let t0 = chrono::Utc::now() - chrono::Duration::days(2);
+    store::upsert(&e, account("wa-root-person-992", WaRole::Root, None, chrono::Utc::now())).await.unwrap();
+    store::upsert(&e, account("oauth-google-sub-owner", WaRole::Observer, Some(OWNER_SUB), t0)).await.unwrap();
+    let app = app_over(Arc::clone(&e)).await;
+    let link = |bearer: String| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/auth/oauth/link")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {bearer}"))
+            .extension(loopback())
+            .body(Body::from(serde_json::json!({ "provider": "google", "id_token": "good-owner" }).to_string()))
+            .expect("request")
+    };
+    let observer = ciris_server::auth::session::test_support_issue_session_token("oauth-google-sub-owner");
+    let r = app.clone().oneshot(link(observer)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "only the owner links");
+    let owner = ciris_server::auth::session::test_support_issue_session_token("wa-root-person-992");
+    let r = app.clone().oneshot(link(owner)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_text(r).await);
+    let r = app.clone().oneshot(native_req("good-owner")).await.unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["user_id"], serde_json::json!("wa-root-person-992"), "{v}");
+    assert_eq!(v["role"], serde_json::json!("SYSTEM_ADMIN"), "{v}");
+}
