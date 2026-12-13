@@ -206,12 +206,22 @@ fn lifecycle_phase() -> &'static str {
     crate::node_lifecycle::phase().as_str()
 }
 
-/// `calls_joined() -> int` — how many calls this device has joined right now
-/// (0 when no node serves calls in this process). A host reads it before
+/// `calls_joined() -> int` — how many calls this device has joined or is
+/// joining right now (0 when no node serves calls in this process). A join
+/// counts from the moment it is accepted for work. A host reads it before
 /// `enter_background`, which leaves live calls. Never waits on the node.
 #[pyfunction]
 fn calls_joined() -> usize {
     crate::call_routes::calls_joined_now()
+}
+
+/// `calls_ringing() -> int` — how many incoming rings are live on this
+/// device right now (heard, and not answered, declined or stale). A host
+/// that holds its sleep for an unanswered ring reads it beside
+/// `calls_joined()`. Never waits on the node.
+#[pyfunction]
+fn calls_ringing() -> usize {
+    crate::call_routes::calls_ringing_now()
 }
 
 /// `public_keys(key_id) -> {"ed25519": bytes, "ml_dsa_65": bytes | None} |
@@ -1233,6 +1243,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(enter_foreground, m)?)?;
     m.add_function(wrap_pyfunction!(lifecycle_phase, m)?)?;
     m.add_function(wrap_pyfunction!(calls_joined, m)?)?;
+    m.add_function(wrap_pyfunction!(calls_ringing, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_bearer, m)?)?;
     m.add_function(wrap_pyfunction!(egress_scrub, m)?)?;
     m.add_function(wrap_pyfunction!(consent_disclosure, m)?)?;

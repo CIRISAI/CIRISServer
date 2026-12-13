@@ -396,7 +396,26 @@ pub fn calls_joined_now() -> usize {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let Some((weak, _)) = live else { return 0 };
-    weak.upgrade().map_or(0, |calls| lock(&calls.joined).len())
+    // Joined, plus joins in flight: between the accept and the join landing
+    // the room is not in the map yet, and a host that slept then would drop
+    // the call it was asked to keep (Eric, 2026-12-13: calls keep the
+    // session alive).
+    weak.upgrade()
+        .map_or(0, |calls| lock(&calls.joined).len() + calls.joining.load(Ordering::SeqCst))
+}
+
+/// How many incoming rings are live on this device right now (heard and not
+/// answered, declined or gone stale), for a host deciding whether to sleep
+/// (`ciris_server.calls_ringing()`). 0 when no node serves calls in this
+/// process. Reads a map; never waits on the runtime.
+#[must_use]
+pub fn calls_ringing_now() -> usize {
+    let live = LIVE_CALLS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let Some((weak, _)) = live else { return 0 };
+    weak.upgrade().map_or(0, |calls| calls.ring.live_count())
 }
 
 pub fn leave_all_backgrounded_blocking(deadline: std::time::Duration) -> usize {
@@ -426,8 +445,27 @@ pub struct Calls {
     pub(crate) rooms: RoomsHost,
     pub(crate) node: String,
     joined: StdMutex<HashMap<String, Arc<Joined>>>,
+    /// Joins in flight: accepted for work and not yet in `joined` (or
+    /// failed). A host that sleeps in that window would drop the call.
+    joining: std::sync::atomic::AtomicUsize,
     pub(crate) ring: RingState,
     pump: AtomicBool,
+}
+
+/// Counts one join in flight for as long as it lives.
+struct Joining<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> Joining<'a> {
+    fn begin(n: &'a std::sync::atomic::AtomicUsize) -> Self {
+        n.fetch_add(1, Ordering::SeqCst);
+        Self(n)
+    }
+}
+
+impl Drop for Joining<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Calls {
@@ -445,6 +483,7 @@ impl Calls {
             rooms,
             node,
             joined: StdMutex::new(HashMap::new()),
+            joining: std::sync::atomic::AtomicUsize::new(0),
             ring: RingState::default(),
             pump: AtomicBool::new(false),
         });
@@ -682,6 +721,10 @@ impl Calls {
         if let Some(j) = self.current(room) {
             return Ok(self.join_view(&j, true).await);
         }
+        // From here until this returns the join is in flight: counted by
+        // `calls_joined_now`, so a host does not sleep between the accept
+        // and the call landing in `joined`.
+        let _joining = Joining::begin(&self.joining);
         let asked_alert = match body.alert.as_deref().map(str::trim) {
             None | Some("") => None,
             Some(w) => Some(Alert::parse(w).ok_or_else(|| {
@@ -2306,13 +2349,25 @@ async fn decline(
     }
 }
 
-/// `GET /v1/calls/joined`: the rooms this device has a call joined in
-/// (`{"joined": [room…]}`), so a host can tell a live call before it sleeps.
+/// `GET /v1/calls/joined`: the rooms this device has a call joined in, the
+/// joins in flight and the incoming rings that are live
+/// (`{"joined": [room…], "joining": n, "ringing": n}`), so a host can tell a
+/// call before it sleeps. `ciris_server.calls_joined()` is `joined` plus
+/// `joining`; `calls_ringing()` is `ringing`.
 async fn joined_now(State(st): State<ChatState>, headers: HeaderMap) -> Response {
     if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
-    (StatusCode::OK, Json(json!({ "joined": st.rooms.calls().joined_rooms() }))).into_response()
+    let calls = st.rooms.calls();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "joined": calls.joined_rooms(),
+            "joining": calls.joining.load(Ordering::SeqCst),
+            "ringing": calls.ring.live_count(),
+        })),
+    )
+        .into_response()
 }
 
 async fn ringing_now(State(st): State<ChatState>, headers: HeaderMap) -> Response {

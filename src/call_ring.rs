@@ -398,6 +398,14 @@ impl RingState {
     }
 
     /// The rings live on this node now, for a client that (re)connects.
+    /// How many incoming rings are live (the stale ones dropped first).
+    pub(crate) fn live_count(&self) -> usize {
+        let now = Instant::now();
+        let mut map = lock(&self.incoming);
+        map.retain(|_, i| now.duration_since(i.heard) < RING_STALE_AFTER);
+        map.len()
+    }
+
     pub(crate) fn live(&self) -> serde_json::Value {
         let now = Instant::now();
         let mut map = lock(&self.incoming);

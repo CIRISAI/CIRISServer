@@ -610,6 +610,14 @@ def stage_call(ctx: Ctx, label: str = "") -> None:
         if not by.get("person"):
             ctx.step.fail(f"call:ring_names_person_NOT{label}", "the ring must name the caller's person "
                           "(by.person, as calls_two_node_v62 step 3)", [a, b], r"ring|call", by=by)
+        rb = b.api("GET", "/v1/calls/joined")
+        ringing = (rb[1] or {}).get("ringing") if isinstance(rb[1], dict) else None
+        ctx.step(f"call:ringing_read{label}", proves="an unanswered ring is counted for a host deciding whether "
+                 "to sleep (ciris_server.calls_ringing)", status=rb[0], ringing=ringing,
+                 joined=str((rb[1] or {}).get("joined") if isinstance(rb[1], dict) else rb[1])[:120])
+        if rb[0] != 200 or not isinstance(ringing, int) or ringing < 1:
+            ctx.step.fail(f"call:ringing_read_NOT{label}", "a live incoming ring must be counted on /v1/calls/joined",
+                          [b], r"ring|call")
     except MeshError:
         ctx.step.fail(f"call:ringing_NOT{label}", "B never heard A's ring", [a, b], r"ring|call")
     st, bj = b.api("POST", f"/v1/chat/{room}/call", {"video": True})
