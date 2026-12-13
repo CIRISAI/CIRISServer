@@ -891,8 +891,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-edge"
-version = "47.4.1"
-source = "git+https://github.com/CIRISAI/CIRISEdge?tag=v47.4.1#4060272a57de3bf716ca9d91b1126fc6b0b6ce06"
+version = "47.4.2"
+source = "git+https://github.com/CIRISAI/CIRISEdge?rev=5300a7230bebcbc0f0e26071cbf5e23ce4f56d0b#5300a7230bebcbc0f0e26071cbf5e23ce4f56d0b"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -923,8 +923,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-kernel"
-version = "0.6.23"
-source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.6.23#cac46c52f51b79c910abcb30e07a99d388c003f0"
+version = "0.6.25"
+source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.6.25#dfb9bafdad489fb9afe1977d723f95f9cde6f626"
 
 [[package]]
 name = "ciris-keyring"
@@ -965,8 +965,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-persist"
-version = "62.9.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v62.9.0#0b1450b251d57d33832f7dcb034733ab3a2df516"
+version = "62.10.0"
+source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v62.10.0#065640f9febee8922422655cb50d38d79d62f7b5"
 dependencies = [
  "anyhow",
  "async-trait",
