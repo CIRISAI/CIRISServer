@@ -38,8 +38,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::prelude::Engine;
-use ciris_persist::wa_cert::{TokenType, WaCert, WaRole};
+use crate::gone::persist::prelude::Engine;
+use crate::gone::persist::wa_cert::{TokenType, WaCert, WaRole};
 use serde::{Deserialize, Serialize};
 
 use super::roles::UserRole;
@@ -1197,14 +1197,9 @@ impl HttpProviderClient {
         if !VALID_GOOGLE_ISSUERS.contains(&iss) {
             return Err("Token was not issued by Google (issuer mismatch).".into());
         }
-        // exp (string seconds in tokeninfo)
-        if let Some(exp) = info.get("exp").and_then(|v| v.as_str()) {
-            if let Ok(exp_ts) = exp.parse::<i64>() {
-                if exp_ts < chrono::Utc::now().timestamp() {
-                    return Err("Google ID token has expired.".into());
-                }
-            }
-        }
+        // exp: REQUIRED, as on the Apple path (CC: the degraded path is no
+        // weaker). A missing or unreadable exp refuses.
+        google_exp_in_force(&info, chrono::Utc::now().timestamp())?;
         let sub = info
             .get("sub")
             .and_then(|v| v.as_str())
@@ -1996,6 +1991,23 @@ fn redirect_refusal(uri: &str) -> Option<&'static str> {
 }
 
 /// [`redirect_refusal`] as a predicate (the unit tests read it this way).
+
+/// Google tokeninfo's `exp` (seconds, a string or a number): required, and
+/// in the future. The Apple path requires it the same way (jsonwebtoken's
+/// `exp` spec claim).
+fn google_exp_in_force(info: &serde_json::Value, now: i64) -> Result<(), String> {
+    let exp = match info.get("exp") {
+        Some(serde_json::Value::String(s)) => s.trim().parse::<i64>().ok(),
+        Some(serde_json::Value::Number(n)) => n.as_i64(),
+        _ => None,
+    }
+    .ok_or_else(|| "Google ID token has no readable expiry (exp claim).".to_string())?;
+    if exp < now {
+        return Err("Google ID token has expired.".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn is_safe_redirect(uri: &str) -> bool {
     redirect_refusal(uri).is_none()
@@ -2007,6 +2019,29 @@ fn is_safe_redirect(uri: &str) -> bool {
 struct CallbackQuery {
     code: String,
     state: String,
+}
+
+/// 0.6 rev 16: the three-segment shape (`/{agent_id}/{provider}/…`) routed to
+/// handlers that extract ONE path segment, so every request on it answered
+/// axum's 500 "Wrong number of path arguments" (found by
+/// `tests/every_route_answers.rs`). The agent id is dropped, as nginx drops it.
+async fn oauth_login_with_agent(
+    st: State<OAuthState>,
+    Path((_agent_id, provider)): Path<(String, String)>,
+    headers: HeaderMap,
+    q: Query<LoginQuery>,
+) -> Response {
+    oauth_login(st, Path(provider), headers, q).await
+}
+
+/// See [`oauth_login_with_agent`].
+async fn oauth_callback_with_agent(
+    st: State<OAuthState>,
+    Path((_agent_id, provider)): Path<(String, String)>,
+    headers: HeaderMap,
+    q: Query<CallbackQuery>,
+) -> Response {
+    oauth_callback(st, Path(provider), headers, q).await
 }
 
 async fn oauth_callback(
@@ -3138,11 +3173,11 @@ pub fn router_with_client(
         // URI should be made to match them would re-break every hosted login.
         .route(
             "/v1/auth/oauth/{agent_id}/{provider}/login",
-            axum::routing::get(oauth_login),
+            axum::routing::get(oauth_login_with_agent),
         )
         .route(
             "/v1/auth/oauth/{agent_id}/{provider}/callback",
-            axum::routing::get(oauth_callback),
+            axum::routing::get(oauth_callback_with_agent),
         )
         .route("/v1/auth/native/google", axum::routing::post(native_google))
         .route("/v1/auth/native/apple", axum::routing::post(native_apple))
@@ -3171,6 +3206,16 @@ pub fn router_with_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn google_exp_is_required_and_in_force() {
+        let now = 1_000;
+        assert!(super::google_exp_in_force(&serde_json::json!({"exp": "2000"}), now).is_ok());
+        assert!(super::google_exp_in_force(&serde_json::json!({"exp": 2000}), now).is_ok());
+        assert!(super::google_exp_in_force(&serde_json::json!({"exp": "999"}), now).is_err());
+        assert!(super::google_exp_in_force(&serde_json::json!({}), now).is_err());
+        assert!(super::google_exp_in_force(&serde_json::json!({"exp": "soon"}), now).is_err());
+    }
 
     #[test]
     fn csrf_is_one_use_and_expiring() {

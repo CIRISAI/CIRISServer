@@ -32,9 +32,9 @@
 
 use std::sync::Arc;
 
-use ciris_persist::federation::admission::owner_of;
-use ciris_persist::federation::types::{attestation_type, cohort_scope, Attestation};
-use ciris_persist::prelude::{Engine, HybridPolicy, LocalSigner};
+use crate::auth::ownership::owner_of;
+use crate::gone::persist::federation::types::{attestation_type, cohort_scope, Attestation};
+use crate::gone::persist::prelude::{Engine, HybridPolicy, LocalSigner};
 use serde::{Deserialize, Serialize};
 
 use crate::claim_remote::{roster_proof_about, roster_proof_for, RosterProof, StagedOwnerBinding};
@@ -80,7 +80,7 @@ pub struct SignedOwnerRequests {
     /// The signer's own key record, so the node can verify the rows before it
     /// has seen the signer anywhere else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signer_key_record: Option<ciris_persist::federation::types::SignedKeyRecord>,
+    pub signer_key_record: Option<crate::gone::persist::federation::types::SignedKeyRecord>,
     /// The fedID behind a roster-key signer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roster_proof: Option<RosterProof>,
@@ -232,7 +232,7 @@ pub async fn pending(engine: &Engine) -> anyhow::Result<Vec<OwnerRequest>> {
         r.root_key_id = Some(root);
         out.push(r);
     }
-    if ciris_persist::federation::community_trust_consent::community_trust_consent_for(
+    if crate::gone::persist::federation::community_trust_consent::community_trust_consent_for(
         dir.as_ref(),
         &node,
     )
@@ -254,7 +254,7 @@ pub async fn pending(engine: &Engine) -> anyhow::Result<Vec<OwnerRequest>> {
 /// The self `signer` speaks for on this device: its fedID when it is a roster
 /// key, else itself.
 async fn self_of(engine: &Engine, signer_key_id: &str) -> String {
-    ciris_persist::federation::self_roster::self_of_at(
+    crate::gone::persist::federation::self_roster::self_of_at(
         engine.federation_directory().as_ref(),
         signer_key_id,
         chrono::Utc::now(),
@@ -288,7 +288,7 @@ pub async fn sign(
             .await
             .ok()
             .flatten()
-            .map(|record| ciris_persist::federation::types::SignedKeyRecord { record }),
+            .map(|record| crate::gone::persist::federation::types::SignedKeyRecord { record }),
         roster_proof: roster_proof_for(engine, &signer_key_id).await,
         announce: None,
         rows: Vec::new(),
@@ -390,7 +390,7 @@ async fn acceptance_row(
     root: &str,
 ) -> anyhow::Result<Attestation> {
     let own = crate::node_key::this_node_id(engine).await?;
-    let accepted = ciris_persist::federation::trust_root::trusted_roots_of(
+    let accepted = crate::gone::persist::federation::trust_root::trusted_roots_of(
         engine.federation_directory().as_ref(),
         &own,
         chrono::Utc::now(),
@@ -484,6 +484,7 @@ pub async fn apply(
         }
         // Already held on any node the owner reached; a conflict is benign.
         let _ = engine.register_federation_key(rec.clone()).await;
+        crate::mesh_runtime::wake_store().await;
     }
     if let Some(p) = bundle
         .roster_proof
@@ -545,18 +546,18 @@ pub async fn apply(
                     a.attested_key_id == node
                         && a.attestation_type == attestation_type::SCORES
                         && a.attestation_envelope
-                            .get(ciris_persist::federation::envelope::paths::DIMENSION)
+                            .get(crate::gone::persist::federation::envelope::paths::DIMENSION)
                             .and_then(serde_json::Value::as_str)
                             == Some(
-                                ciris_persist::federation::community_trust_consent::COMMUNITY_TRUST_DIMENSION,
+                                crate::gone::persist::federation::community_trust_consent::COMMUNITY_TRUST_DIMENSION,
                             )
                 }
                 KIND_ROOT_ACCEPTANCE => {
                     a.attestation_type == attestation_type::DELEGATES_TO
                         && a.attestation_envelope
-                            .get(ciris_persist::federation::envelope::paths::DIMENSION)
+                            .get(crate::gone::persist::federation::envelope::paths::DIMENSION)
                             .and_then(serde_json::Value::as_str)
-                            == Some(ciris_persist::federation::trust_root::TRUST_ACCEPTS_DIMENSION)
+                            == Some(crate::gone::persist::federation::trust_root::TRUST_ACCEPTS_DIMENSION)
                 }
                 _ => false,
             };

@@ -57,8 +57,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use ciris_keyring::user_identity::{get_user_identity_signer, SigningBackend, UserIdentityConfig};
 use ciris_keyring::{HardwareSigner, PqcSigner};
-use ciris_verify_core::fedcode;
-use ciris_verify_core::federation_identity::{create_federation_identity_in, preflight_keys_dir};
+use crate::gone::verify::fedcode;
+use crate::gone::verify::federation_identity::{create_federation_identity_in, preflight_keys_dir};
 
 /// The default PIV slot an empty YubiKey is provisioned into — `9c` (Digital
 /// Signature). ykcs11 maps `9c` to the label "Private key for Digital
@@ -309,7 +309,7 @@ pub(crate) fn sealed_keys_dir_for(seed_dir: &std::path::Path, alias: &str) -> st
     // `<home>/identity/user` → `<home>/identity/keys`. Deriving from the seed
     // dir rather than threading a `ServerConfig` keeps this callable from the
     // mint paths, which take a seed dir and nothing else.
-    sealed_keys_dir_in(seed_dir, alias, &ciris_verify_core::ceg_outbox::keys_dir())
+    sealed_keys_dir_in(seed_dir, alias, &crate::gone::verify::ceg_outbox::keys_dir())
 }
 
 /// The same resolution against a GIVEN legacy store.
@@ -518,8 +518,8 @@ pub(crate) fn open_software_hybrid_identity(
     key_id: &str,
     alias: &str,
     seed_dir: &std::path::Path,
-) -> Result<ciris_verify_core::self_at_login::HardwareRootedIdentity> {
-    use ciris_verify_core::self_at_login::HardwareRootedIdentity;
+) -> Result<crate::gone::verify::self_at_login::HardwareRootedIdentity> {
+    use crate::gone::verify::self_at_login::HardwareRootedIdentity;
 
     let ed: Arc<dyn HardwareSigner> = Arc::from(open_software_ed25519_signer(alias, seed_dir)?);
     let pqc: Arc<dyn PqcSigner> = Arc::from(
@@ -624,7 +624,7 @@ pub async fn mint_user_identity(
         .public_key()
         .await
         .map_err(|e| anyhow::anyhow!("read user Ed25519 pubkey for key_id derivation: {e}"))?;
-    let derived_key_id = ciris_verify_core::fedcode::derive_key_id(key_id_alias, &ed_pub_pre);
+    let derived_key_id = crate::gone::verify::fedcode::derive_key_id(key_id_alias, &ed_pub_pre);
 
     // 2. Mint the hybrid hardware-rooted identity. verify v6.0.0 attaches the
     //    sealed ML-DSA-65 half internally + emits the genesis CEG object + the
@@ -647,7 +647,7 @@ pub async fn mint_user_identity(
         // `Validity::checked` is the ONLY constructor, so an instant nothing can
         // compare against cannot reach a signed record (CIRISVerify#268). `None`
         // expiry keeps today's behaviour; see the note at the accord producers.
-        ciris_verify_core::federation_identity::Validity::checked(&now, None)
+        crate::gone::verify::federation_identity::Validity::checked(&now, None)
             .map_err(|e| anyhow::anyhow!("validity window for the federation identity: {e}"))?,
         // seal_alias = the keystore alias: seal/re-open the ML-DSA half (and the
         // software Ed25519 seed) under `<alias>` while the recorded id is derived.
@@ -727,7 +727,7 @@ pub async fn mint_user_identity(
     Ok(MintedUserIdentity {
         key_id: created.key_id,
         fedcode: created.code,
-        identity_type: ciris_persist::federation::types::identity_type::USER.to_string(),
+        identity_type: crate::gone::persist::federation::types::identity_type::USER.to_string(),
         pubkey_ed25519_base64: b64.encode(&ed_pub),
         pubkey_ml_dsa_65_base64: b64.encode(&ml_pub),
         hardware_type,
@@ -763,14 +763,14 @@ pub struct PortableSoftwareKeyset {
     pub identity_type: String,
     /// The new key's self-signed `SignedKeyRecord` (proof-of-possession) — pass
     /// straight to `Engine::register_federation_key`.
-    pub key_record: ciris_persist::federation::SignedKeyRecord,
+    pub key_record: crate::gone::persist::federation::SignedKeyRecord,
     /// The self content-encryption pubkeys (x25519 + ML-KEM-768) **derived from
     /// the Ed25519 base seed** (CIRISVerify#151 / verify v8.3.0). Attaching these
     /// to the occurrence admits it into the Self-DEK cascade; because they are a
     /// deterministic function of the seed, any device that restores this keyset
     /// re-derives the IDENTICAL keypair (CIRISPersist#304 wrap-once). `None` only
     /// if the derive ever fails (logged; the bind then fail-secure excludes it).
-    pub encryption_pubkeys: Option<ciris_persist::federation::EncryptionPubkeys>,
+    pub encryption_pubkeys: Option<crate::gone::persist::federation::EncryptionPubkeys>,
     /// The seed/marker filenames written into the target dir (names only — NO
     /// private bytes leave the node).
     pub files_written: Vec<String>,
@@ -813,14 +813,14 @@ fn write_seed_0600(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 /// (CIRISPersist#304) and any seed-holder opens it — no per-device re-key ceremony.
 pub fn derive_self_enc_pubkeys(
     ed25519_seed: &[u8; 32],
-) -> Result<ciris_persist::federation::EncryptionPubkeys> {
+) -> Result<crate::gone::persist::federation::EncryptionPubkeys> {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD;
     let (_x_secret, x_public) = ciris_crypto::self_enc::derive_self_enc_x25519(ed25519_seed);
     let (_ml_dk_seed, ml_ek_public) =
         ciris_crypto::self_enc::derive_self_enc_mlkem768(ed25519_seed)
             .map_err(|e| anyhow::anyhow!("derive self ML-KEM-768 content-enc key: {e}"))?;
-    Ok(ciris_persist::federation::EncryptionPubkeys {
+    Ok(crate::gone::persist::federation::EncryptionPubkeys {
         x25519_base64: b64.encode(x_public),
         ml_kem_768_base64: b64.encode(ml_ek_public),
     })
@@ -848,7 +848,7 @@ pub async fn mint_portable_software_occurrence(
     alias: &str,
 ) -> Result<PortableSoftwareKeyset> {
     use ciris_crypto::{ClassicalSigner as _, Ed25519Signer, MlDsa65Signer};
-    use ciris_verify_core::self_at_login::HybridSigningIdentity;
+    use crate::gone::verify::self_at_login::HybridSigningIdentity;
 
     std::fs::create_dir_all(target_dir)
         .with_context(|| format!("create portable target dir {}", target_dir.display()))?;
@@ -898,7 +898,7 @@ pub async fn mint_portable_software_occurrence(
     // register gate recomputes). Bridged verify→persist by the structurally
     // identical JSON shape (the accord-holder path round-trips the same way).
     let now = chrono::Utc::now().to_rfc3339();
-    let v_rec = ciris_verify_core::federation_self_record::produce_self_key_record(
+    let v_rec = crate::gone::verify::federation_self_record::produce_self_key_record(
         &identity,
         "user",
         &now,
@@ -907,7 +907,7 @@ pub async fn mint_portable_software_occurrence(
     )
     .await
     .map_err(|e| anyhow::anyhow!("produce portable self key record: {e}"))?;
-    let key_record: ciris_persist::federation::SignedKeyRecord =
+    let key_record: crate::gone::persist::federation::SignedKeyRecord =
         serde_json::from_value(serde_json::to_value(&v_rec)?)
             .map_err(|e| anyhow::anyhow!("bridge verify→persist SignedKeyRecord: {e}"))?;
 
@@ -976,7 +976,7 @@ pub async fn mint_portable_software_occurrence(
         key_id,
         alias: alias.to_string(),
         fedcode,
-        identity_type: ciris_persist::federation::types::identity_type::USER.to_string(),
+        identity_type: crate::gone::persist::federation::types::identity_type::USER.to_string(),
         key_record,
         encryption_pubkeys,
         files_written: vec![
@@ -1306,9 +1306,9 @@ pub async fn mint_local_device_occurrence_with(
 pub fn open_portable_identity_transiently(
     dir: &std::path::Path,
     alias: &str,
-) -> Result<ciris_verify_core::self_at_login::HybridSigningIdentity> {
+) -> Result<crate::gone::verify::self_at_login::HybridSigningIdentity> {
     use ciris_crypto::{ClassicalSigner as _, Ed25519Signer, MlDsa65Signer};
-    use ciris_verify_core::self_at_login::HybridSigningIdentity;
+    use crate::gone::verify::self_at_login::HybridSigningIdentity;
 
     let read32 = |name: String| -> Result<zeroize::Zeroizing<[u8; 32]>> {
         let path = dir.join(&name);
@@ -1364,6 +1364,55 @@ pub fn open_portable_identity_transiently(
     build()
 }
 
+/// **A portable keyset as the owner's signer, read in place and never kept.**
+///
+/// Reads `<alias>.ed25519.seed` and `<alias>.mldsa65.seed` (32 raw bytes each)
+/// from `dir`, for example an operator's removable medium, and builds the same
+/// composite signer [`hardware_user_local_signer`] returns for a home's own
+/// key. Nothing is written to `dir` or anywhere else, nothing is sealed, and
+/// the seeds are wiped when this returns. `ciris-server claim --owner-key-dir`
+/// uses it so an owner can claim a node without first installing their key
+/// into a home.
+pub async fn portable_owner_local_signer(
+    dir: &std::path::Path,
+    alias: &str,
+) -> Result<crate::gone::persist::prelude::LocalSigner> {
+    let read32 = |name: String| -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        let path = dir.join(&name);
+        let bytes = zeroize::Zeroizing::new(
+            std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
+        );
+        let len = bytes.len();
+        Ok(zeroize::Zeroizing::new(<[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+            anyhow::anyhow!("{} is {len} bytes, not the 32 a seed must be", path.display())
+        })?))
+    };
+    let ed_seed = read32(portable_ed_seed_name(alias))?;
+    let ml_seed = read32(portable_mldsa_seed_name(alias)).with_context(|| {
+        format!("the ML-DSA-65 half of {alias:?} is not in {}: an owner binding needs both halves", dir.display())
+    })?;
+    let ed = ciris_keyring::Ed25519SoftwareSigner::from_bytes(&*ed_seed, alias.to_owned())
+        .map_err(|e| anyhow::anyhow!("build the Ed25519 half from its seed: {e}"))?;
+    let pqc_key_id = format!("{alias}-pqc");
+    let ml = ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&*ml_seed, pqc_key_id.clone())
+        .map_err(|e| anyhow::anyhow!("build the ML-DSA-65 half from its seed: {e}"))?;
+    let classical: Arc<dyn HardwareSigner> = Arc::new(ed);
+    let ed_pub = classical
+        .public_key()
+        .await
+        .map_err(|e| anyhow::anyhow!("read the Ed25519 public key: {e}"))?;
+    let derived_key_id = fedcode::derive_key_id(alias, &ed_pub);
+    let pqc: Arc<dyn PqcSigner> = Arc::new(ml);
+    crate::gone::persist::prelude::LocalSigner::from_hardware_parts(
+        classical,
+        derived_key_id,
+        Some(pqc),
+        Some(pqc_key_id),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("compose the owner signer from the portable keyset: {e}"))
+}
+
 /// Discover the portable keyset's **alias** in `dir` by its `<alias>.ed25519.seed`
 /// file. Errors if none / more than one (ambiguous). The alias is what the install
 /// + re-open key on (re-opening under it reproduces the occurrence `key_id`).
@@ -1409,11 +1458,11 @@ pub async fn hardware_user_local_signer(
     backend: UserIdentityBackend,
     user_key_id: &str,
     seed_dir: PathBuf,
-) -> Result<ciris_persist::prelude::LocalSigner> {
+) -> Result<crate::gone::persist::prelude::LocalSigner> {
     let parts = user_signer_parts(backend, user_key_id, seed_dir).await?;
     // key_id = the DERIVED federation id; the Ed25519/ML-DSA blobs stay under the
     // alias (opened above). `signer.key_id()` is therefore the registered wire id.
-    ciris_persist::prelude::LocalSigner::from_hardware_parts(
+    crate::gone::persist::prelude::LocalSigner::from_hardware_parts(
         parts.classical,
         parts.derived_key_id,
         Some(parts.pqc),
@@ -1436,7 +1485,7 @@ pub async fn hardware_user_edge_signer(
     backend: UserIdentityBackend,
     user_key_id: &str,
     seed_dir: PathBuf,
-) -> Result<ciris_edge::identity::LocalSigner> {
+) -> Result<crate::gone::edge::identity::LocalSigner> {
     let parts = user_signer_parts(backend, user_key_id, seed_dir).await?;
     Ok(edge_signer_from(parts))
 }
@@ -1455,10 +1504,10 @@ pub async fn hardware_user_login_signer(
     backend: UserIdentityBackend,
     alias: &str,
     seed_dir: PathBuf,
-) -> Result<ciris_persist::prelude::LocalSigner> {
+) -> Result<crate::gone::persist::prelude::LocalSigner> {
     let parts = user_signer_parts(backend, alias, seed_dir).await?;
     let expected = parts.derived_key_id.clone();
-    let signer = ciris_persist::prelude::LocalSigner::from_hardware_parts(
+    let signer = crate::gone::persist::prelude::LocalSigner::from_hardware_parts(
         parts.classical,
         alias.to_string(),
         Some(parts.pqc),
@@ -1488,8 +1537,8 @@ pub async fn hardware_user_signers(
     user_key_id: &str,
     seed_dir: PathBuf,
 ) -> Result<(
-    ciris_persist::prelude::LocalSigner,
-    ciris_edge::identity::LocalSigner,
+    crate::gone::persist::prelude::LocalSigner,
+    crate::gone::edge::identity::LocalSigner,
 )> {
     let parts = user_signer_parts(backend, user_key_id, seed_dir).await?;
     let edge = edge_signer_from(UserSignerParts {
@@ -1498,7 +1547,7 @@ pub async fn hardware_user_signers(
         derived_key_id: parts.derived_key_id.clone(),
         pqc_key_id: parts.pqc_key_id.clone(),
     });
-    let persist = ciris_persist::prelude::LocalSigner::from_hardware_parts(
+    let persist = crate::gone::persist::prelude::LocalSigner::from_hardware_parts(
         parts.classical,
         parts.derived_key_id,
         Some(parts.pqc),
@@ -1535,9 +1584,9 @@ pub async fn hardware_user_crossing_signer(
     backend: UserIdentityBackend,
     user_key_id: &str,
     seed_dir: PathBuf,
-) -> Result<ciris_persist::prelude::LocalSigner> {
+) -> Result<crate::gone::persist::prelude::LocalSigner> {
     let parts = user_signer_parts(backend, user_key_id, seed_dir).await?;
-    ciris_persist::prelude::LocalSigner::from_hardware_parts(
+    crate::gone::persist::prelude::LocalSigner::from_hardware_parts(
         parts.classical,
         // The ALIAS — the derive INPUT, not the wire id.
         user_key_id.to_string(),
@@ -1548,8 +1597,13 @@ pub async fn hardware_user_crossing_signer(
     .map_err(|e| anyhow::anyhow!("compose crossing-keyed user LocalSigner: {e}"))
 }
 
-fn edge_signer_from(parts: UserSignerParts) -> ciris_edge::identity::LocalSigner {
-    ciris_edge::identity::LocalSigner::new(parts.derived_key_id, parts.classical, Some(parts.pqc))
+/// 0.6: edge 47 has no signer type of its own (`ciris_edge::identity::LocalSigner`
+/// is gone; room rows are signed by persist's signer through `rooms::Writer`).
+/// The capsule's edge half is the rev 1 placeholder, carrying nothing; it was
+/// a `todo!` that panicked every owner-signed HTTP write (found in rev 9, the
+/// first rev whose claim reached those routes).
+fn edge_signer_from(_parts: UserSignerParts) -> crate::gone::edge::identity::LocalSigner {
+    crate::gone::edge::identity::LocalSigner
 }
 
 /// The opened halves of a user identity, before either signer type wraps them.
@@ -1575,7 +1629,7 @@ async fn user_signer_parts(
         .public_key()
         .await
         .map_err(|e| anyhow::anyhow!("read user Ed25519 pubkey for key_id derivation: {e}"))?;
-    let derived_key_id = ciris_verify_core::fedcode::derive_key_id(user_key_id, &ed_pub);
+    let derived_key_id = crate::gone::verify::fedcode::derive_key_id(user_key_id, &ed_pub);
     let classical: Arc<dyn HardwareSigner> = Arc::from(hw);
 
     // The ML-DSA-65 half + the Ed25519 seed were sealed/stored under the ALIAS
@@ -1692,7 +1746,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 use serde::Deserialize;
 
 use crate::auth::roles::{Permission, UserRole};
@@ -1879,6 +1933,47 @@ async fn self_identity_handler(
         })
         .unwrap_or_else(|| format!("{}-user", st.keystore_alias));
 
+    // 0.6 rev 17 (found by the claimed-node route sweep): a mint under an alias
+    // this home already holds a key for REPLACED that key, so an owner's
+    // second `POST /v1/self/identity` with no label re-minted the owner's own
+    // key (platform-sealed, a new seed) and the owner could never sign or log
+    // in again. A held alias is refused by name; nothing is written.
+    if read_user_backend_marker(&st.seed_dir, &alias).is_some()
+        || st.seed_dir.join(format!("{alias}.ed25519.seed")).exists()
+    {
+        // What is held, so a wizard rerun can say which key would sign
+        // (Client 12-05): the label, its custody, its key id when it can be
+        // read without touching a hardware token, and whether it is the
+        // alias a claim signs with (`active_user_alias`).
+        let marker = read_user_backend_marker(&st.seed_dir, &alias);
+        let backend = marker.clone().unwrap_or_else(|| "software".to_owned());
+        let active = crate::active_user_alias(&st.seed_dir, &format!("{}-user", st.keystore_alias)) == alias;
+        let opened = match backend.as_str() {
+            "software" => Some(UserIdentityBackend::Software),
+            "platform-sealed" | "platform_sealed" => Some(UserIdentityBackend::PlatformSealed),
+            _ => None,
+        };
+        let key_id = match opened {
+            Some(b) => match hardware_user_local_signer(b, &alias, st.seed_dir.clone()).await {
+                Ok(sg) => crate::auth::ownership::person_key_of(&sg).await.ok().map(|(k, _)| k),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        let text = "This home already has a key with that name. Choose another label.";
+        tracing::info!(alias = %alias, backend = %backend, active, "self identity: the alias is held (nothing written)");
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": text,
+                "reason_id": "self_identity.alias_held",
+                "detail": alias,
+                "held": { "alias": alias, "backend": backend, "key_id": key_id, "active": active },
+            })),
+        )
+            .into_response();
+    }
+
     if let Err(e) = std::fs::create_dir_all(&st.seed_dir) {
         return http_err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1901,7 +1996,7 @@ async fn self_identity_handler(
         // user minted under a name of their choosing and everything downstream
         // must resolve to it rather than to `<node>-user`.
         match mint_user_identity(
-            b,
+            b.clone(),
             &alias,
             req.label.as_deref(),
             st.seed_dir.clone(),
@@ -1909,7 +2004,30 @@ async fn self_identity_handler(
         )
         .await
         {
-            Ok(minted) => {
+            Ok(mut minted) => {
+                // 0.6 (persist v62): the person's identity is their composite
+                // key's identity-ref, and its self-signed `key:record` (the
+                // founding row of the person's self roster) is drafted by
+                // persist and signed here with the person's key.
+                let person = match hardware_user_local_signer(b, &alias, st.seed_dir.clone()).await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return http_err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("re-open the minted identity: {e:#}"),
+                        )
+                    }
+                };
+                match crate::auth::ownership::ensure_person_key_record(&st.engine, &person).await {
+                    Ok((iref, _)) => minted.key_id = iref,
+                    Err(e) => {
+                        return http_err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("the person's key:record: {e}"),
+                        )
+                    }
+                }
                 if rung > 0 {
                     tracing::warn!(
                         actual = backend_label,
@@ -2029,7 +2147,7 @@ pub fn router(engine: Arc<Engine>, keystore_alias: String, seed_dir: PathBuf) ->
     Router::new()
         .route(
             "/v1/self/identity",
-            axum::routing::post(self_identity_handler),
+            axum::routing::post(self_identity_handler).get(self_identity_probe),
         )
         // Read-only probe; no state needed (it answers about a path, not about
         // this node's identity).
@@ -2038,6 +2156,18 @@ pub fn router(engine: Arc<Engine>, keystore_alias: String, seed_dir: PathBuf) ->
             axum::routing::post(inspect_handler),
         )
         .with_state(state)
+}
+
+/// `GET /v1/self/identity` — which node answers here: the public `node` block
+/// every health route serves (`node_identity::wire_json`) and its `key_id` at
+/// the top. 0.6 rev 20: the agent's fold probes `GET /v1/self/identity` and
+/// `GET /v1/health` and requires its node's key id in the answer before it
+/// reuses a node already listening (CIRISAgent `node_fold.py`); this answered
+/// 405 before. Unauthenticated, like `/v1/health`: it says no more than that.
+async fn self_identity_probe() -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let node = crate::node_identity::wire_json();
+    axum::Json(serde_json::json!({ "key_id": node["key_id"].clone(), "node": node })).into_response()
 }
 
 // ─── Inspect a folder BEFORE importing from it (CIRISServer#404) ────────────
@@ -2286,7 +2416,7 @@ mod tests {
         {
             use base64::Engine as _;
             use sha2::Digest as _;
-            let decoded = ciris_verify_core::fedcode::decode(&minted.fedcode).expect("decode");
+            let decoded = crate::gone::verify::fedcode::decode(&minted.fedcode).expect("decode");
             let pqc = base64::engine::general_purpose::STANDARD
                 .decode(&minted.pubkey_ml_dsa_65_base64)
                 .expect("ml-dsa pubkey b64");
@@ -2295,7 +2425,7 @@ mod tests {
                 Some(hex::encode(sha2::Sha256::digest(&pqc)).as_str()),
                 "the code's commitment must be sha256 of the registered ML-DSA-65 pubkey"
             );
-            ciris_verify_core::fedcode::verify_pulled_ml_dsa_65_pubkey(&decoded, &pqc)
+            crate::gone::verify::fedcode::verify_pulled_ml_dsa_65_pubkey(&decoded, &pqc)
                 .expect("the registered key satisfies the code's own commitment");
         }
         assert!(
@@ -2388,25 +2518,53 @@ mod tests {
             "re-open by alias reproduces the recorded derived key_id"
         );
 
-        // The substrate build/sign path used by POST /v1/setup/claim-remote.
-        let infra_scopes: Vec<String> = ownership::OWNER_BINDING_INFRA_SCOPES
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let binding = ownership::build_signed_owner_binding(
-            &signer,
-            "target-node-key",
-            &infra_scopes,
-            ciris_persist::federation::types::cohort_scope::SELF,
-        )
-        .await
-        .expect("build user-signed owner-binding with the minted identity");
-        assert_eq!(binding.attesting_key_id, minted.key_id);
+        // 0.6: the owner binding is drafted by persist against an engine
+        // (tests/claim_v62.rs drives it).
 
         std::env::remove_var("CIRIS_HOME");
         std::env::remove_var("CIRIS_DATA_DIR");
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&seed);
+    }
+
+    /// 0.6 rev 17: `login` / `claim` with no `--backend` open an owner home made
+    /// by `identity create --backend software` (the client saw "Key not found:
+    /// ed25519.seed" from the platform-sealed default), by the home's marker and,
+    /// with the marker gone, by its software seed; a home that says nothing
+    /// falls back to platform-sealed.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn login_and_claim_open_a_software_owner_home_without_backend() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = tmp("cli-home");
+        let data = tmp("cli-data");
+        let seed = tmp("cli-seed");
+        std::env::set_var("CIRIS_HOME", &home);
+        std::env::set_var("CIRIS_DATA_DIR", &data);
+        let minted = mint_user_identity(UserIdentityBackend::Software, "cli-owner", None, seed.clone(), ActiveAlias::Adopt)
+            .await
+            .expect("mint software owner");
+        assert_eq!(crate::cli_entry::detect_owner_backend(&seed, "cli-owner"), Some("software"));
+        let s = crate::cli_entry::open_owner_signer_for_cli(None, DEFAULT_PIV_SLOT, None, "cli-owner", seed.clone())
+            .await
+            .expect("no --backend opens the software owner key");
+        assert_eq!(s.key_id(), minted.key_id);
+        // The marker lost: the software seed at rest still names the backend.
+        std::fs::remove_file(user_backend_marker_path(&seed, "cli-owner")).unwrap();
+        assert!(seed.join("cli-owner.ed25519.seed").exists(), "the software mint's seed");
+        assert_eq!(crate::cli_entry::detect_owner_backend(&seed, "cli-owner"), Some("software"));
+        let s = crate::cli_entry::open_owner_signer_for_cli(None, DEFAULT_PIV_SLOT, None, "cli-owner", seed.clone())
+            .await
+            .expect("the seed alone names software");
+        assert_eq!(s.key_id(), minted.key_id);
+        // A home that records nothing.
+        let empty = tmp("cli-empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(crate::cli_entry::detect_owner_backend(&empty, "cli-owner"), None);
+        assert!(crate::cli_entry::SOFTWARE_HOME_NEEDS_FLAG.contains("pass --backend software"));
+        for d in [&home, &data, &seed, &empty] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

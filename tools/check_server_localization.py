@@ -882,7 +882,6 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     "accord.duty.assemble",
     "accord.duty.holder_identity_mismatch",
     "accord.duty.no_duty",
-    "chat.community_shape_conflict",
     # The chat plane's refusals, added with the edge v20.0.0 E2EE port. They are
     # emitted but not yet in the client bundle, so they render the server's
     # English in all 29 languages until the next `ciris-client` release carries
@@ -903,20 +902,9 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # 28 languages saying it anyway; giving the dismissal its own id keeps the
     # ballot path's correct translations intact and makes the dismissal
     # English-but-RIGHT rather than translated-but-WRONG, pending #484.
-    "commons_surface.refusal.objection_absent_dismissal",
-    "mesh_config.refusal.bad_now",
-    "mesh_config.refusal.bad_request",
-    "mesh_config.refusal.canonicalize_failed",
-    "mesh_config.refusal.bad_ttl",
-    "mesh_config.refusal.baseline_unreadable",
-    "mesh_config.refusal.sign_failed",
-    "mesh_config.refusal.store_unavailable",
-    "operator.store.per_table_bytes_not_measured",
-    "operator.store.wal_bytes_not_measured",
-    "trust_root.bad_bundle",
-    "trust_root.bad_request",
-    "trust_root.bundle_refused",
-    "trust_root.install_failed",
+    # 0.6 rev 11: that dismissal id, the mesh_config / operator store /
+    # trust_root install refusals and chat.community_shape_conflict left this
+    # list with the emitters 0.6 deleted (15 entries).
     "trust_root.withdraw_failed",
     # THE STAGED OWNER-BINDING (CIRISServer#811 / 0.5.234): the owner signs on
     # their own device (sign-owner-binding) and the operator applies it with
@@ -936,6 +924,10 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # drive.{flagged,withheld}_by_moderation, moderation.{item_not_in_room,
     # not_flagged,reveal_failed,unknown_action}; the floor in pyproject.toml is
     # 0.5.238.
+    # 0.6 REV 8: a public room admits only by invitation (open self-join cut
+    # for 1.0). `membership.join_by_vouch_only` was queued here; PAID in the
+    # client bundle that carries the 0.6 rev 12 English (the server emits the
+    # bundle's text exactly), so the entry is gone.
     # OWNER REQUESTS: what a remotely claimed node needs its owner to sign, the
     # owner's device signing it, and the node applying it
     # (src/owner_requests.rs). Queued for the client bundle with their English.

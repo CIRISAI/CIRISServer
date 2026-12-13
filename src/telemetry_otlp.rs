@@ -1,77 +1,166 @@
-//! `GET /v1/telemetry/otlp/metrics`: the node's metrics as OTLP JSON
-//! (OpenTelemetry protocol 1.x, the JSON encoding), the way the agent serves
-//! its own. Eric 2026-11-19: a call's connection info comes over the same
-//! telemetry as everything else, and the client's "?" panel reads it here.
+//! `GET /v1/node/telemetry/otlp/metrics`: the node's metrics as OTLP JSON
+//! (OpenTelemetry protocol 1.x, the JSON encoding). Eric 2026-11-19: a call's
+//! connection info comes over the same telemetry as everything else, and the
+//! client's call "?" panel reads it here.
 //!
-//! **What it serves.** Edge's telemetry, rendered generically. Every field of
-//! edge's `EdgeMetricsBundle` has a row in `ciris_edge::telemetry::
-//! TELEMETRY_CATALOGUE` (its `ciris.edge.*` name, kind, unit and label key),
-//! and the bundle's `flatten()` projects each value as `field` (the total) or
-//! `field.<label>`. This module maps one onto the other, so a field edge adds
-//! appears here with no server change, and a value edge does not report is
-//! absent, never 0 (the catalogue's rule, and the client's: "not reported").
-//! The per-call series (edge 45.1.7 `call_legs`: path, RTT, bitrate, loss,
-//! jitter, reorder window, codec, each per leg) render the same way once that
-//! edge is pinned.
+//! **0.6 rev 20 (CIRISServer#912)**: restored over edge 47. 0.5 rendered the
+//! legacy `Edge`'s `EdgeMetricsBundle` through `TELEMETRY_CATALOGUE`; edge 47's
+//! mesh keeps no such bundle (that catalogue's registry is not fed by the
+//! mesh). What edge 47 reports, and what this serves under scope `ciris-edge`:
 //!
-//! **Who may read it.** The node's operator: its host or its owner
-//! (`auth::operator_gate`), exactly as `/v1/telemetry/logs`. Some series are
-//! keyed by a peer (the catalogue's `PeerKeyed`, and a call leg names its
-//! member), so the route is never public.
+//! - `ciris.edge.mesh.events` — every mesh counter
+//!   (`MeshHandle::metrics_snapshot`), by `ciris.edge.token` and the KIND of
+//!   its scope (`ciris.edge.scope`: node, link, peer, unknown_link), summed
+//!   over links and peers: no peer is named;
+//! - `ciris.edge.call.wire` — the call wire's own counters (`CallWire::counts`),
+//!   by `ciris.edge.token`;
+//! - `ciris.edge.call.live` — the running call's counters
+//!   (`CallWire::call_counters`: driver, core, pipelines), by `ciris.edge.token`;
+//!   absent when no call runs;
+//! - `ciris.edge.layer` — the Reticulum layer's counters, by `ciris.edge.token`.
 //!
-//! **Filtering.** `?attr=<key>:<value>`, repeatable, keeps only the data
-//! points carrying every named attribute (e.g. `attr=ciris.call.id:<id>`),
-//! so a client need not pull the whole export. A metric left with no points
-//! is dropped.
+//! A counter edge does not report is absent, never 0. The server's own
+//! `ciris.server.*` series (`crate::workload`) render as in 0.5. Edge 47 has no
+//! per-leg call series (`call_legs`: path, RTT, bitrate, loss, jitter) on the
+//! mesh; the FSD names it.
+//!
+//! **Who may read it.** The node's operator (`auth::operator_gate`), like
+//! `/v1/node/telemetry/logs`. **Filtering.** `?attr=<key>:<value>`, repeatable, keeps
+//! only points carrying every named attribute; a metric left with no point is
+//! dropped.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use axum::extract::{RawQuery, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use ciris_edge::observability::{EdgeMetrics, FlatMetrics};
-use ciris_edge::telemetry::{Kind, TelemetrySpec, Unit, TELEMETRY_CATALOGUE};
+use crate::mesh_runtime::MeshRuntime;
 
-#[derive(Clone)]
-struct OtlpState {
-    metrics: EdgeMetrics,
-    node_key_id: String,
-}
-
-/// The router. `metrics` is edge's live handle; `node_key_id` names this
-/// node in the resource attributes.
-pub fn router(
-    engine: std::sync::Arc<ciris_persist::prelude::Engine>,
-    metrics: EdgeMetrics,
-    node_key_id: String,
-) -> Router {
+/// The router: operator-gated, reading the process's running mesh.
+pub fn router(engine: Arc<ciris_persist::prelude::Engine>) -> Router {
     Router::new()
-        .route(
-            "/v1/telemetry/otlp/metrics",
-            axum::routing::get(get_metrics),
-        )
+        .route("/v1/node/telemetry/otlp/metrics", axum::routing::get(get_metrics))
         .route_layer(axum::middleware::from_fn_with_state(
-            engine,
+            Arc::clone(&engine),
             crate::auth::operator_gate::require_operator,
         ))
-        .with_state(OtlpState {
-            metrics,
-            node_key_id,
-        })
+        .with_state(engine)
 }
 
-async fn get_metrics(State(st): State<OtlpState>, RawQuery(q): RawQuery) -> Response {
+async fn get_metrics(State(engine): State<Arc<ciris_persist::prelude::Engine>>, RawQuery(q): RawQuery) -> Response {
     let filter = parse_filter(q.as_deref().unwrap_or(""));
-    let flat = st.metrics.snapshot().flatten();
+    let node = engine.local_derived_key_id().await.unwrap_or_default();
+    let mesh = crate::mesh_runtime::current();
+    Json(export(mesh.as_deref(), &node, &filter)).into_response()
+}
+
+/// The whole export for `mesh` (none: the server's series only).
+#[must_use]
+pub fn export(mesh: Option<&MeshRuntime>, node_key_id: &str, filter: &[(String, String)]) -> Value {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let server = crate::workload::snapshot();
-    Json(render(&flat, &server, &st.node_key_id, now, &filter)).into_response()
+    render(mesh.map(EdgeReadings::of).as_ref(), &crate::workload::snapshot(), node_key_id, now, filter)
 }
+
+/// What edge 47 reported, read once.
+#[derive(Debug, Clone, Default)]
+pub struct EdgeReadings {
+    /// `(token, scope kind) -> count`.
+    pub mesh: BTreeMap<(String, &'static str), u64>,
+    /// The call wire's counters.
+    pub call_wire: BTreeMap<String, u64>,
+    /// The running call's counters.
+    pub call_live: BTreeMap<String, u64>,
+    /// The Reticulum layer's counters.
+    pub layer: Vec<(&'static str, u64)>,
+}
+
+impl EdgeReadings {
+    /// Read `mesh` now.
+    #[must_use]
+    pub fn of(mesh: &MeshRuntime) -> Self {
+        let (call_wire, call_live) = mesh.call_counts();
+        Self {
+            mesh: mesh.metrics_by_scope_kind(),
+            call_wire,
+            call_live,
+            layer: mesh.layer_counts(),
+        }
+    }
+}
+
+/// The export: one resource (this node), two scopes.
+#[must_use]
+pub fn render(
+    edge: Option<&EdgeReadings>,
+    server: &crate::workload::Snapshot,
+    node_key_id: &str,
+    now: u128,
+    filter: &[(String, String)],
+) -> Value {
+    json!({
+        "resourceMetrics": [{
+            "resource": { "attributes": [
+                attr("service.name", "ciris-server"),
+                attr("service.version", env!("CARGO_PKG_VERSION")),
+                attr("ciris.node.key_id", node_key_id),
+            ]},
+            "scopeMetrics": [
+                { "scope": { "name": "ciris-edge" }, "metrics": edge.map(|e| edge_metrics(e, now, filter)).unwrap_or_default() },
+                { "scope": { "name": "ciris-server" }, "metrics": server_metrics(server, now, filter) },
+            ],
+        }]
+    })
+}
+
+fn tokens<'a>(m: impl Iterator<Item = (&'a str, u64)>, now: u128, filter: &[(String, String)]) -> Vec<Value> {
+    m.filter_map(|(k, v)| {
+        let a = pairs(&[("ciris.edge.token", k)]);
+        keeps(&a, filter).then(|| point(&a, V::Int(v), now))
+    })
+    .collect()
+}
+
+fn edge_metrics(e: &EdgeReadings, now: u128, filter: &[(String, String)]) -> Vec<Value> {
+    let mesh: Vec<Value> = e
+        .mesh
+        .iter()
+        .filter_map(|((k, s), v)| {
+            let a = pairs(&[("ciris.edge.token", k), ("ciris.edge.scope", s)]);
+            keeps(&a, filter).then(|| point(&a, V::Int(*v), now))
+        })
+        .collect();
+    [
+        sum_of("ciris.edge.mesh.events", "1", "Mesh counters (edge 47 MeshHandle::metrics_snapshot) by token and scope kind", mesh),
+        sum_of(
+            "ciris.edge.call.wire",
+            "1",
+            "The call wire's own counters (edge 47 CallWire::counts)",
+            tokens(e.call_wire.iter().map(|(k, v)| (k.as_str(), *v)), now, filter),
+        ),
+        sum_of(
+            "ciris.edge.call.live",
+            "1",
+            "The running call's counters (edge 47 CallWire::call_counters: driver, core, pipelines)",
+            tokens(e.call_live.iter().map(|(k, v)| (k.as_str(), *v)), now, filter),
+        ),
+        sum_of(
+            "ciris.edge.layer",
+            "1",
+            "The Reticulum layer's counters (edge 47 RnsLink::counters)",
+            tokens(e.layer.iter().map(|(k, v)| (*k, *v)), now, filter),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 
 /// `attr=k:v` pairs, percent-decoded. A pair without `:` is ignored.
 fn parse_filter(query: &str) -> Vec<(String, String)> {
@@ -108,17 +197,6 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// OTLP's UCUM unit for an edge unit.
-fn ucum(u: Unit) -> &'static str {
-    match u {
-        Unit::Count | Unit::Ratio => "1",
-        Unit::Seconds => "s",
-        Unit::Milliseconds => "ms",
-        Unit::Nanoseconds => "ns",
-        Unit::Bytes => "By",
-        Unit::BitsPerSecond => "bit/s",
-    }
-}
 
 fn attr(key: &str, value: &str) -> Value {
     json!({ "key": key, "value": { "stringValue": value } })
@@ -129,29 +207,6 @@ fn attr(key: &str, value: &str) -> Value {
 enum V {
     Int(u64),
     Real(f64),
-}
-
-/// The flat entries of one catalogue field: `(label, value)`, where the
-/// label is `None` for the field's own key.
-fn entries_of(flat: &FlatMetrics, field: &str) -> Vec<(Option<String>, V)> {
-    let dotted = format!("{field}.");
-    let mut out = Vec::new();
-    for (k, v) in &flat.counters {
-        if k == field {
-            out.push((None, V::Int(*v)));
-        } else if let Some(rest) = k.strip_prefix(&dotted) {
-            out.push((Some(rest.to_owned()), V::Int(*v)));
-        }
-    }
-    for (k, v) in &flat.gauges {
-        if k == field {
-            out.push((None, V::Real(*v)));
-        } else if let Some(rest) = k.strip_prefix(&dotted) {
-            out.push((Some(rest.to_owned()), V::Real(*v)));
-        }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
 }
 
 fn keeps(points_attrs: &[(String, String)], filter: &[(String, String)]) -> bool {
@@ -170,176 +225,6 @@ fn point(attrs: &[(String, String)], v: V, now: u128) -> Value {
         V::Real(x) => p["asDouble"] = json!(x),
     }
     p
-}
-
-/// A counter or gauge metric from its catalogue row.
-fn scalar_metric(
-    spec: &TelemetrySpec,
-    flat: &FlatMetrics,
-    now: u128,
-    filter: &[(String, String)],
-) -> Option<Value> {
-    let label_key = spec.label.as_ref().map(|(k, _)| *k);
-    let mut points = Vec::new();
-    for (label, v) in entries_of(flat, spec.field) {
-        let attrs: Vec<(String, String)> = match (&label, label_key) {
-            // A labelled family's own key is the sum over its labels: the
-            // per-label points carry the information, so it is not repeated.
-            (None, Some(_)) => continue,
-            (None, None) => vec![],
-            (Some(l), Some(k)) => vec![(k.to_owned(), l.clone())],
-            (Some(l), None) => vec![("ciris.edge.key".to_owned(), l.clone())],
-        };
-        if keeps(&attrs, filter) {
-            points.push(point(&attrs, v, now));
-        }
-    }
-    if points.is_empty() {
-        return None;
-    }
-    let body = match spec.kind {
-        Kind::Counter => json!({ "sum": {
-            "aggregationTemporality": 2, "isMonotonic": true, "dataPoints": points } }),
-        _ => json!({ "gauge": { "dataPoints": points } }),
-    };
-    let mut m =
-        json!({ "name": spec.name, "unit": ucum(spec.unit), "description": spec.description });
-    if let (Some(o), Some(b)) = (m.as_object_mut(), body.as_object()) {
-        for (k, v) in b {
-            o.insert(k.clone(), v.clone());
-        }
-    }
-    Some(m)
-}
-
-/// A histogram from its flattened `bucket.<le>` / `count` / `sum` keys,
-/// optionally under one label: cumulative buckets become OTLP's per-bucket
-/// counts with explicit bounds.
-fn histogram_metric(
-    spec: &TelemetrySpec,
-    flat: &FlatMetrics,
-    now: u128,
-    filter: &[(String, String)],
-) -> Option<Value> {
-    #[derive(Default)]
-    struct H {
-        buckets: Vec<(f64, u64)>,
-        count: Option<u64>,
-        sum: Option<f64>,
-    }
-    let label_key = spec.label.as_ref().map(|(k, _)| *k);
-    let mut by_label: BTreeMap<Option<String>, H> = BTreeMap::new();
-    for (rest, v) in entries_of(flat, spec.field) {
-        let Some(rest) = rest else { continue };
-        let (label, tail) = if rest.starts_with("bucket.") || rest == "count" || rest == "sum" {
-            (None, rest.as_str())
-        } else {
-            match rest.split_once('.') {
-                Some((l, t)) => (Some(l.to_owned()), t),
-                None => continue,
-            }
-        };
-        let h = by_label.entry(label).or_default();
-        match (tail, v) {
-            ("count", V::Int(n)) => h.count = Some(n),
-            ("sum", V::Real(x)) => h.sum = Some(x),
-            (t, V::Int(n)) if t.starts_with("bucket.") => {
-                let le = &t["bucket.".len()..];
-                let bound = if le.eq_ignore_ascii_case("+inf") || le == "inf" {
-                    f64::INFINITY
-                } else {
-                    match le.parse::<f64>() {
-                        Ok(b) => b,
-                        Err(_) => continue,
-                    }
-                };
-                h.buckets.push((bound, n));
-            }
-            _ => {}
-        }
-    }
-    let mut points = Vec::new();
-    for (label, mut h) in by_label {
-        let attrs: Vec<(String, String)> = match (label, label_key) {
-            (Some(l), Some(k)) => vec![(k.to_owned(), l)],
-            (Some(l), None) => vec![("ciris.edge.key".to_owned(), l)],
-            (None, _) => vec![],
-        };
-        if !keeps(&attrs, filter) {
-            continue;
-        }
-        h.buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut bounds = Vec::new();
-        let mut counts = Vec::new();
-        let mut prev = 0u64;
-        for (b, cumulative) in &h.buckets {
-            if b.is_finite() {
-                bounds.push(*b);
-            }
-            counts.push(cumulative.saturating_sub(prev).to_string());
-            prev = *cumulative;
-        }
-        let total = h.count.unwrap_or(prev);
-        if h.buckets.last().is_none_or(|(b, _)| b.is_finite()) {
-            // No +Inf bucket in the flat form: the overflow is count - last.
-            counts.push(total.saturating_sub(prev).to_string());
-        }
-        let mut p = json!({
-            "attributes": attrs.iter().map(|(k, v)| attr(k, v)).collect::<Vec<_>>(),
-            "timeUnixNano": now.to_string(),
-            "count": total.to_string(),
-            "explicitBounds": bounds,
-            "bucketCounts": counts,
-        });
-        if let Some(s) = h.sum {
-            p["sum"] = json!(s);
-        }
-        points.push(p);
-    }
-    if points.is_empty() {
-        return None;
-    }
-    Some(json!({
-        "name": spec.name, "unit": ucum(spec.unit), "description": spec.description,
-        "histogram": { "aggregationTemporality": 2, "dataPoints": points },
-    }))
-}
-
-/// The whole export: one resource (this node), two scopes: edge's catalogue, and the
-/// server's own workload series (`crate::workload`, FSD/WORKLOAD_ATTRIBUTION.md A2).
-pub fn render(
-    flat: &FlatMetrics,
-    server: &crate::workload::Snapshot,
-    node_key_id: &str,
-    now: u128,
-    filter: &[(String, String)],
-) -> Value {
-    let metrics: Vec<Value> = TELEMETRY_CATALOGUE
-        .iter()
-        .filter_map(|spec| match spec.kind {
-            Kind::Histogram => histogram_metric(spec, flat, now, filter),
-            _ => scalar_metric(spec, flat, now, filter),
-        })
-        .collect();
-    json!({
-        "resourceMetrics": [{
-            "resource": { "attributes": [
-                attr("service.name", "ciris-server"),
-                attr("service.version", env!("CARGO_PKG_VERSION")),
-                attr("ciris.node.key_id", node_key_id),
-            ]},
-            "scopeMetrics": [
-                {
-                    "scope": { "name": "ciris-edge" },
-                    "metrics": metrics,
-                },
-                {
-                    "scope": { "name": "ciris-server" },
-                    "metrics": server_metrics(server, now, filter),
-                },
-            ],
-        }]
-    })
 }
 
 fn pairs(a: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -500,219 +385,39 @@ fn server_metrics(
     .collect()
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn flat(counters: &[(&str, u64)], gauges: &[(&str, f64)]) -> FlatMetrics {
-        let mut f = FlatMetrics::default();
-        for (k, v) in counters {
-            f.counters.insert((*k).to_owned(), *v);
-        }
-        for (k, v) in gauges {
-            f.gauges.insert((*k).to_owned(), *v);
-        }
-        f
-    }
-
-    fn metric<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
-        v["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+    fn metric<'a>(v: &'a Value, scope: usize, name: &str) -> Option<&'a Value> {
+        v["resourceMetrics"][0]["scopeMetrics"][scope]["metrics"]
             .as_array()?
             .iter()
             .find(|m| m["name"] == name)
     }
 
-    /// A real snapshot renders every catalogue name it carries, and nothing
-    /// the bundle did not report.
     #[test]
-    fn a_live_snapshot_renders_through_the_catalogue() {
-        let m = EdgeMetrics::new();
-        let f = m.snapshot().flatten();
-        let v = render(&f, &crate::workload::Snapshot::default(), "node-1", 1, &[]);
-        let names: Vec<&str> = v["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|m| m["name"].as_str())
-            .collect();
-        assert!(!names.is_empty(), "{v}");
-        for n in &names {
-            assert!(n.starts_with("ciris.edge."), "{n}");
-            assert!(
-                TELEMETRY_CATALOGUE.iter().any(|s| s.name == *n),
-                "{n} is in the catalogue"
-            );
-        }
-        assert_eq!(
-            v["resourceMetrics"][0]["resource"]["attributes"][2]["value"]["stringValue"],
-            "node-1"
-        );
+    fn a_calls_counters_render_and_the_filter_keeps_only_them() {
+        let mut e = EdgeReadings::default();
+        e.mesh.insert(("frames_in".into(), "link"), 7);
+        e.call_live.insert("media_frames_sent".into(), 12);
+        e.call_wire.insert("call_joined".into(), 1);
+        let v = render(Some(&e), &crate::workload::Snapshot::default(), "urn:n", 1, &[]);
+        let live = metric(&v, 0, "ciris.edge.call.live").expect("the call's counters");
+        assert_eq!(live["sum"]["dataPoints"][0]["asInt"], "12");
+        assert_eq!(live["sum"]["dataPoints"][0]["attributes"][0]["value"]["stringValue"], "media_frames_sent");
+        assert!(metric(&v, 0, "ciris.edge.mesh.events").is_some());
+        let f = vec![("ciris.edge.token".to_owned(), "media_frames_sent".to_owned())];
+        let v = render(Some(&e), &crate::workload::Snapshot::default(), "urn:n", 1, &f);
+        assert!(metric(&v, 0, "ciris.edge.call.live").is_some());
+        assert!(metric(&v, 0, "ciris.edge.call.wire").is_none(), "no point left: dropped");
+        assert!(metric(&v, 0, "ciris.edge.mesh.events").is_none());
     }
 
     #[test]
-    fn a_labelled_family_is_one_point_per_label_and_the_filter_keeps_matches() {
-        let spec = TELEMETRY_CATALOGUE
-            .iter()
-            .find(|s| s.label.is_some() && !matches!(s.kind, Kind::Histogram))
-            .expect("a labelled scalar in the catalogue");
-        let key = spec.label.as_ref().unwrap().0;
-        let f = flat(
-            &[
-                (spec.field, 7),
-                (&format!("{}.alpha", spec.field), 3),
-                (&format!("{}.beta", spec.field), 4),
-            ],
-            &[],
-        );
-        let all = render(&f, &crate::workload::Snapshot::default(), "n", 1, &[]);
-        let m = metric(&all, spec.name).expect("rendered");
-        let body = m.get("sum").or_else(|| m.get("gauge")).unwrap();
-        assert_eq!(body["dataPoints"].as_array().unwrap().len(), 2, "{m}");
-        let only = render(
-            &f,
-            &crate::workload::Snapshot::default(),
-            "n",
-            1,
-            &[(key.to_owned(), "beta".to_owned())],
-        );
-        let m = metric(&only, spec.name).expect("filtered");
-        let body = m.get("sum").or_else(|| m.get("gauge")).unwrap();
-        let pts = body["dataPoints"].as_array().unwrap();
-        assert_eq!(pts.len(), 1);
-        assert_eq!(pts[0]["asInt"], "4");
-        // A filter nothing matches drops the metric: absent, never zero.
-        let none = render(
-            &f,
-            &crate::workload::Snapshot::default(),
-            "n",
-            1,
-            &[(key.to_owned(), "gamma".to_owned())],
-        );
-        assert!(metric(&none, spec.name).is_none());
-    }
-
-    #[test]
-    fn a_histogram_becomes_per_bucket_counts() {
-        let spec = TELEMETRY_CATALOGUE
-            .iter()
-            .find(|s| matches!(s.kind, Kind::Histogram) && s.label.is_none())
-            .expect("an unlabelled histogram in the catalogue");
-        let f = flat(
-            &[
-                (&format!("{}.bucket.0.1", spec.field), 2),
-                (&format!("{}.bucket.1", spec.field), 5),
-                (&format!("{}.count", spec.field), 6),
-            ],
-            &[(&format!("{}.sum", spec.field), 2.5)],
-        );
-        let v = render(&f, &crate::workload::Snapshot::default(), "n", 1, &[]);
-        let p = &metric(&v, spec.name).expect("rendered")["histogram"]["dataPoints"][0];
-        assert_eq!(p["explicitBounds"], json!([0.1, 1.0]));
-        assert_eq!(p["bucketCounts"], json!(["2", "3", "1"]));
-        assert_eq!(p["count"], "6");
-        assert_eq!(p["sum"], 2.5);
-    }
-
-    #[test]
-    fn the_filter_reads_repeated_percent_encoded_pairs() {
-        assert_eq!(
-            parse_filter("attr=ciris.call.id%3Aabc&x=1&attr=ciris.media.kind:video"),
-            vec![
-                ("ciris.call.id".to_owned(), "abc".to_owned()),
-                ("ciris.media.kind".to_owned(), "video".to_owned())
-            ]
-        );
-    }
-
-    /// The server's own series render as `ciris.server.*`, labelled by template, method,
-    /// class, loop and site only, and the filter applies to them as to edge's.
-    #[test]
-    fn the_server_series_render_beside_edges() {
-        let mut counts = vec![0; crate::workload::DURATION_BOUNDS_SECS.len() + 1];
-        counts[6] = 3;
-        let h = crate::workload::Hist {
-            counts,
-            count: 3,
-            sum_secs: 0.3,
-        };
-        let route = crate::workload::RouteStats {
-            by_class: [0, 2, 0, 1, 0],
-            duration: h.clone(),
-        };
-        let lp = crate::workload::LoopStats {
-            interval_secs: 30.0,
-            ok: 5,
-            error: 1,
-            duration: h,
-        };
-        let server = crate::workload::Snapshot {
-            routes: vec![("/v1/chat/{room}/messages".to_owned(), "GET", route)],
-            loops: vec![("self_room", lp)],
-            suppressed: vec![("owner_pen", 47)],
-            fine_labels: false,
-            caller_label_cap: 32,
-        };
-        let v = render(&FlatMetrics::default(), &server, "n", 1, &[]);
-        let scope = &v["resourceMetrics"][0]["scopeMetrics"][1];
-        assert_eq!(scope["scope"]["name"], "ciris-server");
-        let find = |name: &str| {
-            scope["metrics"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|m| m["name"] == name)
-                .cloned()
-                .unwrap_or_else(|| panic!("{name} in {scope}"))
-        };
-        let req = find("ciris.server.http.requests");
-        let pts = req["sum"]["dataPoints"].as_array().unwrap();
-        assert_eq!(pts.len(), 2, "one point per non-zero status class");
-        let ok = pts
-            .iter()
-            .find(|p| p["attributes"].to_string().contains("2xx"))
-            .unwrap();
-        assert_eq!(ok["asInt"], "2");
-        assert!(ok["attributes"]
-            .to_string()
-            .contains("/v1/chat/{room}/messages"));
-        let dur = find("ciris.server.http.duration");
-        assert_eq!(dur["histogram"]["dataPoints"][0]["count"], "3");
-        let ticks = find("ciris.server.loop.ticks");
-        assert_eq!(ticks["sum"]["dataPoints"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            find("ciris.server.loop.interval_secs")["gauge"]["dataPoints"][0]["asDouble"],
-            30.0
-        );
-        assert_eq!(
-            find("ciris.server.log.suppressed_repeats")["sum"]["dataPoints"][0]["asInt"],
-            "47"
-        );
-        assert_eq!(
-            find("ciris.server.attribution.fine_labels")["gauge"]["dataPoints"][0]["asInt"],
-            "0"
-        );
-        // The filter: only the self_room loop's series survive.
-        let only = render(
-            &FlatMetrics::default(),
-            &server,
-            "n",
-            1,
-            &[("ciris.loop.name".to_owned(), "self_room".to_owned())],
-        );
-        let names: Vec<String> = only["resourceMetrics"][0]["scopeMetrics"][1]["metrics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|m| m["name"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "ciris.server.loop.ticks",
-                "ciris.server.loop.duration",
-                "ciris.server.loop.interval_secs"
-            ],
-            "{names:?}"
-        );
+    fn no_mesh_no_edge_series_and_never_a_zero() {
+        let v = render(None, &crate::workload::Snapshot::default(), "urn:n", 1, &[]);
+        assert_eq!(v["resourceMetrics"][0]["scopeMetrics"][0]["metrics"], json!([]));
     }
 }

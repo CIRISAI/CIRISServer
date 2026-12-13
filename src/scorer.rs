@@ -46,24 +46,22 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::sync::watch;
 
-use ciris_lens_core::capacity::CapacityAttestation;
-use ciris_lens_core::scoring;
-use ciris_persist::federation::envelope::paths;
+use anti_goodhart::CapacityAttestation;
+use assess as scoring;
 /// The four stances persist's ONE canonical scoped-consent fold can return.
 /// Named here rather than path-qualified at the match arm so the gate reads as
 /// the four-way question it is — and so a fifth stance CC might add would fail
 /// to compile at the arm rather than fold silently into "declined".
 use ciris_persist::federation::hard_case::ConsentState;
-use ciris_persist::federation::types::cohort_scope;
-use ciris_persist::federation::EmitAttestationInput;
 use ciris_persist::prelude::{CallerScope, Engine, TimeWindow, TraceFilter, TraceSummary};
 
 use crate::key_standing;
 
+pub mod anti_goodhart;
+pub mod assess;
 pub mod n_eff;
 
 /// CEG `scores` attestation type — the shared constant, not a local copy.
-use ciris_persist::federation::types::attestation_type::SCORES as ATTESTATION_TYPE_SCORES;
 
 /// The capacity leaf this scorer emits. **Versioned** (`:v1`) to satisfy
 /// persist's `DimensionAdmissionPolicy { require_version_segment: true }`. We
@@ -111,6 +109,10 @@ pub struct ScorerConfig {
     /// An agent with a trace admitted within this many days is ACTIVE and is
     /// scored this pass, on its own window (CIRISServer#758).
     pub active_lookback_days: i64,
+    /// The crc-v1e window's length (CIRISServer#931, spec rules 7 and 14).
+    /// `None` until RATCHET pre-registers one: no number is fixed, and without
+    /// one a schema-4 window is not computed.
+    pub crc_v1e_window: Option<Duration>,
 }
 
 /// The scoring knobs as one comparable value: when it changes, the next tick
@@ -159,6 +161,7 @@ impl Default for ScorerConfig {
             min_feature_dim: crate::config_reconcile::DEFAULT_SCORER_MIN_FEATURE_DIM,
             n_eff_floor: crate::config_reconcile::DEFAULT_SCORER_N_EFF_FLOOR,
             active_lookback_days: crate::config_reconcile::DEFAULT_SCORER_ACTIVE_LOOKBACK_DAYS,
+            crc_v1e_window: None,
         }
     }
 }
@@ -177,6 +180,7 @@ impl ScorerConfig {
             min_feature_dim: r.scorer_min_feature_dim,
             n_eff_floor: r.scorer_n_eff_floor,
             active_lookback_days: r.scorer_active_lookback_days,
+            crc_v1e_window: r.scorer_crc_v1e_window_secs.map(Duration::from_secs),
         };
         // TEST-ANCHOR-FENCED knob overrides (mesh-repro traceflow E2E,
         // CIRISServer#315 / CIRISAgent#924): a harness canonical has no owner
@@ -274,12 +278,10 @@ pub fn tick_decision(
 /// Read the watermark through the same aggregate the trace-plane watch and the
 /// operator surface read, so "did the corpus move" has one definition.
 async fn corpus_watermark(engine: &Engine) -> Option<CorpusWatermark> {
-    crate::operator_surface::corpus_of(engine.storage_summary().await)
-        .ok()
-        .map(|c| CorpusWatermark {
-            last_admitted_at: c.last_admitted_at,
-            rows: c.rows,
-        })
+    engine.storage_summary().await.ok().map(|s| CorpusWatermark {
+        last_admitted_at: s.trace_events.newest_admitted_at,
+        rows: s.trace_events.rows,
+    })
 }
 
 pub fn spawn(
@@ -569,7 +571,10 @@ pub async fn run_pass(engine: &Engine, node_key_id: &str, cfg: &ScorerConfig) ->
     let mut indeterminate_agents = 0usize;
     let mut below_sample_gate_agents = 0usize;
     let mut below_coverage_agents = 0usize;
+    // Rows authored this pass: crc-v1e evidence rows only. Nothing writes a
+    // scored row (CC ruling S5).
     let mut emitted = 0usize;
+    let mut not_stated_agents = 0usize;
     // #781 — the agent hosted IN this process. On an agent-hosted node the
     // engine signs as the actor, so the node's own agent's traces carry a key
     // this process wields; scoring it is self-attestation, which
@@ -577,10 +582,17 @@ pub async fn run_pass(engine: &Engine, node_key_id: &str, cfg: &ScorerConfig) ->
     // every pass on Eric's desktop end in an error. Excluded BY RULE, before
     // the work, and counted, not erred.
     let mut self_agents = 0usize;
-    let own_keys: Vec<&str> = [Some(node_key_id), crate::node_key::actor_identity()]
-        .into_iter()
-        .flatten()
-        .collect();
+    // 0.6: this node's own identity reference too (the `iss` it signs rows
+    // as), which is the form a subject is named in.
+    let own_iss = node_pen(engine).await.map(|p| p.iss).ok();
+    let own_keys: Vec<&str> = [
+        Some(node_key_id),
+        crate::node_key::actor_identity(),
+        own_iss.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     for (agent_id_hash, rows) in by_agent {
         let traces: Vec<&TraceSummary> = rows.iter().collect();
         // Attest ABOUT the agent's REGISTERED federation key_id (persist v20.1.0 /
@@ -593,7 +605,11 @@ pub async fn run_pass(engine: &Engine, node_key_id: &str, cfg: &ScorerConfig) ->
         // with no resolvable emitter identity) we CANNOT attest — skip LOUDLY
         // rather than silently (no-silent-caps): a swallowed skip is exactly how
         // the whole plane read as green while emitting nothing.
-        let Some(attested_key_id) = traces.iter().find_map(|t| t.agent_key_id.clone()) else {
+        // 0.6 (persist 62.0.5): the subject is `agent_identity_ref`, the
+        // verified `iss` of the statement the trace was admitted under. It
+        // stays across a rotation. A locally kept trace (this node's own
+        // agent) has none.
+        let Some(attested_key_id) = traces.iter().find_map(|t| t.agent_identity_ref.clone()) else {
             unregistered_agents += 1;
             tracing::warn!(
                 agent_id_hash = %agent_id_hash,
@@ -603,6 +619,24 @@ pub async fn run_pass(engine: &Engine, node_key_id: &str, cfg: &ScorerConfig) ->
             );
             continue;
         };
+
+        // 0.6: a capacity row's subject is an IDENTITY REFERENCE (the row's
+        // `sub`). Persist 62's `agent_key_id` is the agent's own label for its
+        // signing key ("ciris-agent-bootstrap-…"), not that reference, so it
+        // can neither be the subject nor be compared with this node's `iss`
+        // for the no-self-score rule. Until the summary carries the agent's
+        // identity reference, such an agent is not scored: counted with the
+        // unregistered, and said.
+        if !ciris_verify_core::edition2::is_identity_ref(&attested_key_id) {
+            unregistered_agents += 1;
+            tracing::warn!(
+                agent_key_id = %attested_key_id,
+                n_traces = traces.len(),
+                "capacity scorer: these traces name their agent by a key label, not an \
+                 identity reference — no subject to attest about; skipping"
+            );
+            continue;
+        }
 
         if own_keys.contains(&attested_key_id.as_str()) {
             self_agents += 1;
@@ -615,8 +649,62 @@ pub async fn run_pass(engine: &Engine, node_key_id: &str, cfg: &ScorerConfig) ->
             );
             continue;
         }
+        // crc-v1e (CIRISServer#931): an agent whose latest rows are schema 4
+        // is read by TIME, with the twelve columns, and states evidence and
+        // no score. crc-v1's row count, gates and band are never applied.
+        if traces.iter().any(|t| n_eff::V4Summary::of(t).is_some()) {
+            match evidence_window(engine, &agent_id_hash, now, cfg, None).await {
+                Ok(EvidenceWindow::NoLength) => {
+                    tracing::warn!(
+                        agent = %attested_key_id,
+                        projection = n_eff::Projection::CrcV1e.as_str(),
+                        "capacity scorer: schema-4 traces and no crc-v1e window length set — \
+                         the window is not computed"
+                    );
+                }
+                Ok(EvidenceWindow::Nothing { in_window, window_from }) => {
+                    tracing::debug!(
+                        agent = %attested_key_id,
+                        in_window,
+                        %window_from,
+                        window_to = %now,
+                        "capacity scorer: no selected schema-4 row in the window — nothing stated"
+                    );
+                }
+                Ok(EvidenceWindow::Computed { evidence, window_from }) => {
+                    match emit_evidence_row(
+                        engine, node_key_id, &attested_key_id, &agent_id_hash, evidence,
+                        window_from, now, cfg,
+                    )
+                    .await
+                    {
+                        Ok(EvidenceOutcome::Authored) => emitted += 1,
+                        Ok(EvidenceOutcome::Standing) => unchanged_agents += 1,
+                        Ok(EvidenceOutcome::NotConsented) => not_consented_agents += 1,
+                        Ok(EvidenceOutcome::NotStated { why }) => {
+                            not_stated_agents += 1;
+                            tracing::warn!(
+                                agent = %attested_key_id,
+                                projection = n_eff::Projection::CrcV1e.as_str(),
+                                why,
+                                "capacity scorer: schema-4 evidence computed and not stated"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(agent = %attested_key_id, error = %format!("{e:#}"),
+                                "capacity scorer: the crc-v1e evidence row was not authored");
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(agent = %attested_key_id, error = %e,
+                        "capacity scorer: the crc-v1e window read failed");
+                }
+            }
+            continue;
+        }
         match score_and_emit(engine, node_key_id, &attested_key_id, &traces, cfg).await {
-            Ok(ScoreOutcome::Emitted) => emitted += 1,
+            Ok(ScoreOutcome::NotStated) => not_stated_agents += 1,
             Ok(ScoreOutcome::Indeterminate { why }) => {
                 indeterminate_agents += 1;
                 match why {
@@ -816,7 +904,8 @@ pub async fn run_pass(engine: &Engine, node_key_id: &str, cfg: &ScorerConfig) ->
         // landed, the next pass counted it as `unchanged_agents`, which is the
         // first of the two `|| ` triggers here. A blind coalescer therefore
         // wrote a row a minute AND reported itself as the steady state.
-        let accounted = unchanged_agents
+        let accounted = not_stated_agents
+            + unchanged_agents
             + self_agents
             + not_consented_agents
             + empty_matrix_agents
@@ -1087,6 +1176,8 @@ fn coalesce_bucket(unchanged_for: chrono::Duration) -> chrono::Duration {
 
 /// Page size for the capacity-plane read. Bounds the scan; the working set for
 /// one subject's capacity history is far smaller.
+// Read only by the scored-row write, which CC ruling S5 removed.
+#[allow(dead_code)]
 const CAPACITY_READ_LIMIT: i64 = 512;
 
 /// This subject's live `capacity:*` rows, filtered IN THE QUERY.
@@ -1132,57 +1223,56 @@ async fn live_capacity_rows(
     attested_key_id: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<StandingRows, String> {
-    use ciris_persist::ceg::list::federation::AttestationFilter;
-
-    let mut filter = AttestationFilter::default();
-    filter.attested_key_id = Some(attested_key_id.to_owned());
-    filter.attestation_type = Some(ATTESTATION_TYPE_SCORES.to_owned());
-    // Prefix derived from the dimension constant, never a second literal.
-    filter.dimension_prefixes = vec![capacity_family_prefix()];
-
-    let page = match engine
-        .list_attestations(
-            filter,
-            None,
-            CAPACITY_READ_LIMIT,
-            ciris_persist::prelude::CallerScope::Unauthenticated,
-        )
+    // 0.6: persist 62's indexed read by subject (`ask::scoring`), in place of
+    // 0.5's `list_attestations` filter. Same three liveness filters: this
+    // dimension, not expired, and not retracted (a held `withdraws` or
+    // `recants` row by the row's own signer naming it).
+    let dir = engine.federation_directory();
+    let all = ciris_persist::ask::scoring::capacity_rows_about(dir.as_ref(), attested_key_id)
         .await
-    {
-        Ok(page) => page,
-        Err(e) => return Err(format!("list_attestations(capacity): {e}")),
-    };
-    // How many rows the corpus holds ABOUT this subject in this family, before
-    // any liveness filter. This is the number that separates "this subject has
-    // never been scored" from "rows exist and none of them stand".
-    let read = page.items.len();
-    let rows: Vec<ciris_persist::federation::Attestation> = page
-        .items
+        .map_err(|e| format!("capacity_rows_about: {e}"))?;
+    let read = all.len();
+    let now_ms = now.timestamp_millis();
+    let rows: Vec<StandingRow> = all
         .into_iter()
-        .filter(|a| {
-            ciris_persist::federation::admission::envelope_dimension(&a.attestation_envelope)
-                .is_some_and(|d| d == CAPACITY_DIMENSION)
+        .filter(|r| r.dimension == CAPACITY_DIMENSION)
+        .filter(|r| {
+            r.expires_at_ms
+                .is_none_or(|exp| i64::try_from(exp).unwrap_or(i64::MAX) > now_ms)
         })
-        .filter(|a| a.expires_at.is_none_or(|exp| exp > now))
+        .filter(|r| {
+            !r.named_by.iter().any(|n| {
+                n.signer == r.attester && (n.row_type == "withdraws" || n.row_type == "recants")
+            })
+        })
+        .filter_map(|r| {
+            Some(StandingRow {
+                attester: r.attester,
+                weight: r.score,
+                asserted_at: chrono::DateTime::from_timestamp_millis(r.asserted_at_ms)?,
+            })
+        })
         .collect();
 
-    // `revoked_after` — one `revocations_for` per DISTINCT attester in the
-    // page (in the steady state that is one key, this node's), never per row.
-    let held =
-        match key_standing::HeldRevocations::for_keys(engine, key_standing::attesting_keys(&rows))
-            .await
-        {
-            Ok(held) => held,
-            Err(e) => return Err(format!("revocations_for(attesters): {e}")),
-        };
-    let live: Vec<ciris_persist::federation::Attestation> = if held.is_empty() {
+    let attesters: Vec<String> = rows.iter().map(|r| r.attester.clone()).collect();
+    let held = match key_standing::HeldRevocations::for_keys(engine, attesters).await {
+        Ok(held) => held,
+        Err(e) => return Err(format!("revocations_for(attesters): {e}")),
+    };
+    let live: Vec<StandingRow> = if held.is_empty() {
         rows
     } else {
         rows.into_iter()
             .filter(|a| {
-                let fold = held.statement_standing(a, now);
+                let fold = held.fold(&a.attester, a.asserted_at, now);
                 if fold.standing.is_suspect() {
-                    key_standing::warn_suspect("scorer", a, &fold);
+                    tracing::warn!(
+                        path = "scorer",
+                        attester = %a.attester,
+                        asserted_at = %a.asserted_at,
+                        "capacity row not counted: its signer's key is revoked from an instant \
+                         covering it"
+                    );
                     return false;
                 }
                 true
@@ -1190,8 +1280,6 @@ async fn live_capacity_rows(
             .collect()
     };
 
-    // THREE ZEROES — every one of them a real answer, because the absence of an
-    // answer left through `Err` above and cannot arrive here.
     Ok(if !live.is_empty() {
         StandingRows::Standing(live)
     } else if read == 0 {
@@ -1199,6 +1287,17 @@ async fn live_capacity_rows(
     } else {
         StandingRows::NoneStanding { read }
     })
+}
+
+/// One live capacity row, as the suppression decisions read it.
+#[derive(Debug, Clone, PartialEq)]
+struct StandingRow {
+    /// The scorer that signed it (an identity reference).
+    attester: String,
+    /// The score it states; `None` on an evidence row.
+    weight: Option<f64>,
+    /// Its signed instant.
+    asserted_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// What the standing-rows read actually returned — **the three zeroes kept
@@ -1272,10 +1371,13 @@ async fn live_capacity_rows(
 #[derive(Debug)]
 enum StandingRows {
     /// Live `capacity:*` rows about this subject. Non-empty by construction.
-    Standing(Vec<ciris_persist::federation::Attestation>),
+    Standing(Vec<StandingRow>),
     /// Rows exist about this subject; none are live. `read` is how many were
     /// seen before the liveness filters, so the log can say how many stopped.
-    NoneStanding { read: usize },
+    NoneStanding {
+        #[allow(dead_code)]
+        read: usize,
+    },
     /// No `capacity:*` row about this subject exists at all.
     NeverScored,
 }
@@ -1287,13 +1389,14 @@ impl StandingRows {
     /// means "nothing stands" and never "we could not tell". That is a property
     /// of the type, not of the caller's discipline: see the note on the type
     /// about why the unreadable case is `Err` rather than a variant.
-    fn rows(&self) -> &[ciris_persist::federation::Attestation] {
+    fn rows(&self) -> &[StandingRow] {
         match self {
             Self::Standing(rows) => rows,
             _ => &[],
         }
     }
 
+    #[allow(dead_code)]
     /// For [`NoneStanding`](StandingRows::NoneStanding) only: how many rows
     /// existed about this subject and STOPPED counting (expired, or their
     /// attester's statements revoked over them).
@@ -1342,7 +1445,7 @@ impl StandingRows {
 /// and that skew, and it is what lets the ONE read failure be handled in ONE
 /// place instead of being swallowed identically in two.
 fn standing_assertion(
-    rows: &[ciris_persist::federation::Attestation],
+    rows: &[StandingRow],
     score: f64,
     bucket_start: chrono::DateTime<chrono::Utc>,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -1368,7 +1471,7 @@ fn standing_assertion(
 /// the history" and "the score just changed" produce the same number and
 /// opposite truths.
 fn unchanged_for(
-    rows: &[ciris_persist::federation::Attestation],
+    rows: &[StandingRow],
     score: f64,
     now: chrono::DateTime<chrono::Utc>,
 ) -> chrono::Duration {
@@ -1421,8 +1524,9 @@ fn coalesced_assertion(
 /// costs one enum.
 #[derive(Debug)]
 enum ScoreOutcome {
-    /// A new capacity row was authored.
-    Emitted,
+    /// The window was computed and nothing was authored: crc-v1 states no
+    /// score (CC ruling S5; CC 2.1 requires a confidence no source defines).
+    NotStated,
     /// The window carries no number (too few rows, too few features, or no
     /// band), so NOTHING was authored (CIRISServer#757, LC-AV-18). A legitimate
     /// steady state for a thin corpus, never an error.
@@ -1611,9 +1715,9 @@ async fn score_and_emit(
     // then such an agent scores only on a legacy machine-authored grant.
     let stance =
         resolve_analyze_stance_via_steward(engine, node_key_id, attested_key_id, now).await;
-    let consent_basis = match stance {
-        Ok((ConsentState::Granted, basis)) => basis,
-        Ok((declined, _)) => return Ok(ScoreOutcome::NotConsented { stance: declined }),
+    match stance.map(|c| c.stance) {
+        Ok(ConsentState::Granted) => {}
+        Ok(declined) => return Ok(ScoreOutcome::NotConsented { stance: declined }),
         Err(e) => {
             return Ok(ScoreOutcome::ConsentUnreadable {
                 error: e.to_string(),
@@ -1680,97 +1784,22 @@ async fn score_and_emit(
         });
     }
 
-    // The CEG `scores` envelope — the JCS canonical-signing payload (the same
-    // shape ciris-status / lens-core emit; dimension is the versioned leaf).
-    let envelope = serde_json::json!({
-        (paths::DIMENSION): CAPACITY_DIMENSION,
-        "attestation_type": ATTESTATION_TYPE_SCORES,
-        "attesting_key_id": anti_goodhart.attesting(),
-        "attested_key_id": anti_goodhart.attested(),
-        "score": score,
-        "n_eff_pr": n_eff_pr,
-        "n_eff_h": derivation.n_eff_h,
-        "sample_size": matrix.len(),
-        "feature_dim": derivation.feature_dim,
-        "sample_size_gate": cfg.sample_size_gate,
-        "target_n_eff": cfg.target_n_eff,
-        "min_feature_dim": cfg.min_feature_dim,
-        "n_eff_floor": cfg.n_eff_floor,
-        // CIRISPersist#1041 — the consent rows this score rests on: each
-        // deciding grant's attestation_id, its principal and how that
-        // principal stands behind the subject (subject / occurrence_of /
-        // delegates_to). A reader can verify the gate's basis without
-        // re-running the fold.
-        "consent_basis": consent_basis
-            .rows
-            .iter()
-            .map(|r| {
-                serde_json::json!({
-                    "principal": r.principal,
-                    "paths": r.paths,
-                    "attestation_id": r.attestation_id,
-                })
-            })
-            .collect::<Vec<_>>(),
-        // Recomputability (CC 3.4.5): the window is "this agent's latest
-        // `window` rows as of `asserted_at`"; a reader needs the width.
-        "window": cfg.window,
-        // This producer SETS the signed instant on purpose, and the emit stamp
-        // honours a producer-set value rather than overwriting it — which is the
-        // case that honouring exists for. `asserted_at` here is FLOORED to a
-        // coalescing bucket (see SCORE_COALESCE_BASE) so a re-measurement that
-        // has not moved produces byte-identical envelope bytes; letting the stamp
-        // write a fresh instant would restore the 0.5.151 growth defect, ~10,000
-        // simultaneously-live rows per agent per dimension all saying the same
-        // thing. Being on a bucket boundary, it is a whole number of seconds and
-        // therefore cannot carry the sub-microsecond precision CIRISPersist#598
-        // refuses — `the_scorers_floored_instant_is_storable` pins that.
-        "asserted_at": asserted_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        "valid_until": valid_until.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        "cohort_scope": cohort_scope::FEDERATION,
-    });
-
-    // ── Emit (CIRISPersist#252/#253 collapse) ────────────────────────────────
-    // The hand-rolled canonicalize→hash→hybrid-sign→assemble→put recipe is now
-    // `Engine::emit_attestation_self`: it signs with the engine's OWN composed
-    // (hardware-hybrid) signer and derives the attester/scrub as the node's #247
-    // DERIVED federation key_id (the ENGINE signer's id — NOT cfg.key_id, which
-    // `node_key_id` here — wire-preserving). `weight = Some(score)` (the v9.4.0
-    // #252 surface) keeps the capacity band on the row so the replication trust
-    // model reads the real score, not the `1.0` default.
-    let mut input = EmitAttestationInput::with_envelope(
-        ATTESTATION_TYPE_SCORES,
-        crate::attest::envelope_core(envelope)?,
-        // capacity:* is a REPUTATIONAL claim about an agent, federation-visible
-        // by design (the whole point is that peers read it).
-        cohort_scope::FEDERATION,
-    );
-    input.attested_key_id = Some(attested_key_id.to_owned());
-    input.subject_key_ids = vec![attested_key_id.to_owned()];
-    input.weight = Some(score);
-    input.expires_at = Some(valid_until);
-    engine
-        .emit_attestation_self(input)
-        .await
-        .map_err(|e| anyhow::anyhow!("emit_attestation_self(capacity): {e}"))?;
-
-    tracing::info!(
+    // CC ruling S5 (rc23, CC 2.1 and 3.1.8.1): the eleven-column method
+    // states NO score. `score` and `confidence` are both required on a scored
+    // row and no source defines a confidence for crc-v1, so no scored row is
+    // written under it. A trace that carries no `requester_kind` is not a
+    // scoring row under either projection, so nothing is stated here at all.
+    let _ = (valid_until, &anti_goodhart);
+    tracing::debug!(
         attested = %attested_key_id,
+        projection = n_eff::Projection::CrcV1.as_str(),
         n_eff_pr,
-        score,
         samples = matrix.len(),
         dim = derivation.feature_dim,
-        // WHICH zero preceded this write. `never_scored` is a cold subject's
-        // first row; `none_standing` means rows exist and stopped counting
-        // (expired, or CIRISServer#355 revoked-over); `standing` means live rows
-        // exist but none carries this score in this bucket — the score MOVED.
-        // Three different reasons to author, and the swallowed read used to make
-        // all three look like the first.
         standing = standing.kind(),
-        standing_stopped = ?standing.stopped(),
-        "emitted capacity:sustained_coherence:v1 attestation",
+        "capacity scorer: crc-v1 window computed and not stated (CC S5: crc-v1 states no score)"
     );
-    Ok(ScoreOutcome::Emitted)
+    Ok(ScoreOutcome::NotStated)
 }
 
 #[cfg(test)]
@@ -2189,23 +2218,290 @@ async fn resolve_analyze_stance_via_steward(
     attester_key_id: &str,
     subject_key_id: &str,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<
-    (
-        ciris_persist::federation::hard_case::ConsentState,
-        ciris_persist::federation::consent_by_humans::ConsentBasis,
-    ),
-    ciris_persist::federation::Error,
-> {
-    // persist v54.1.0 (CIRISPersist#1041): the SAME fold the emit gate decides
-    // on, and the rows it rests on — so the score can name its consent basis
-    // (RATCHET's ask: a scored subject's grant was invisible to a scan that
-    // did not know the identity-anchor path).
-    engine
-        .capacity_consent_stance_with_basis(
-            attester_key_id,
-            subject_key_id,
-            ciris_persist::federation::admission::ConsentGatedFamily::Capacity,
-            now,
+) -> Result<ciris_persist::ask::consent::CapacityConsent, String> {
+    // 0.6 (persist 62.0.5): `Engine::capacity_consent`, the fold the store's
+    // own door decides on. It answers whether the subject's consent covers
+    // `analyze:capacity` (the agent and its owner's identity, per party; any
+    // standing revoke wins; a bare `analyze` covers it), as of `now`, and on
+    // Granted the grants the capacity row names. The scorer is named only so
+    // the read can refuse a self-score: it is this node's `iss`, the form a
+    // subject is named in.
+    let _ = attester_key_id;
+    let scorer = node_pen(engine).await.map_err(|e| e.to_string())?.iss;
+    let consent = engine
+        .capacity_consent(&scorer, subject_key_id, None, Some(now.timestamp_millis()))
+        .await
+        .map_err(|e| e.to_string())?;
+    // A consent row whose past is not all held concludes nothing and was not
+    // counted: said, so a grant that is on its way is not read as a decline.
+    if !consent.waiting.is_empty() {
+        tracing::debug!(
+            subject = %subject_key_id,
+            waiting = consent.waiting.len(),
+            "capacity scorer: consent rows held whose past is not all held — not counted"
+        );
+    }
+    Ok(consent)
+}
+
+/// This node's pen: the key the engine signs with (the scorer's `iss`).
+async fn node_pen(engine: &Engine) -> Result<ciris_persist::ask::produce::Pen> {
+    let signer = engine
+        .composite_signer("ciris_server.scorer")
+        .map_err(|e| anyhow::anyhow!("this engine's key: {e}"))?;
+    let key = ciris_persist::federation::edition2::produce::composite_public_key(signer)
+        .await
+        .map_err(|e| anyhow::anyhow!("this engine's composite key: {e}"))?;
+    let kid = ciris_verify_core::edition2::thumbprint(&key);
+    Ok(ciris_persist::ask::produce::Pen {
+        kid,
+        iss: ciris_verify_core::edition2::identity_ref(&kid),
+    })
+}
+
+/// What one agent's crc-v1e window came to.
+enum EvidenceWindow {
+    /// No window length is set: nothing is computed.
+    NoLength,
+    /// The window holds no selected schema-4 row.
+    Nothing {
+        in_window: usize,
+        window_from: chrono::DateTime<chrono::Utc>,
+    },
+    /// The evidence of the window `(window_from, as_of]`.
+    Computed {
+        evidence: n_eff::EvidenceV4,
+        window_from: chrono::DateTime<chrono::Utc>,
+    },
+}
+
+/// One agent's crc-v1e window as of `as_of` (spec rule 7): every summary whose
+/// completion time is after `as_of - length` and not after `as_of`, by the
+/// trace's own signed instant (`completed_window`); no node clock decides
+/// membership. Paged to the end, so `rows_excluded` counts the whole window.
+async fn evidence_window(
+    engine: &Engine,
+    agent_id_hash: &str,
+    as_of: chrono::DateTime<chrono::Utc>,
+    cfg: &ScorerConfig,
+    from: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<EvidenceWindow> {
+    let Some(length) = cfg.crc_v1e_window else {
+        return Ok(EvidenceWindow::NoLength);
+    };
+    let by_length = as_of
+        - chrono::Duration::from_std(length).context("the crc-v1e window length")?;
+    // A window never spans an owner change (CC 3.1.8.1): `from` is the change,
+    // and only ever shortens the window.
+    let window_from = from.map_or(by_length, |f| f.max(by_length));
+    let window = ciris_persist::ceg::CompletedWindow::new(window_from, as_of)
+        .map_err(|e| anyhow::anyhow!("the crc-v1e window: {e}"))?;
+    let mut rows: Vec<TraceSummary> = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0usize;
+    loop {
+        let page = crate::backend::list_trace_summaries(
+            engine,
+            TraceFilter {
+                agent_id_hash: Some(agent_id_hash.to_owned()),
+                completed_window: Some(window),
+                ..TraceFilter::default()
+            },
+            cursor.take(),
+            cfg.window,
+            CallerScope::Unauthenticated,
         )
         .await
+        .map_err(|e| anyhow::anyhow!("list the window's summaries for {agent_id_hash}: {e}"))?;
+        pages += 1;
+        rows.extend(page.items);
+        match page.next_cursor {
+            Some(c) if pages < MAX_ENUMERATION_PAGES => cursor = Some(c),
+            Some(_) => anyhow::bail!(
+                "the window holds more than {MAX_ENUMERATION_PAGES} pages; a partial window \
+                 would misstate rows_excluded"
+            ),
+            None => break,
+        }
+    }
+    let refs: Vec<&TraceSummary> = rows.iter().collect();
+    Ok(match n_eff::evidence_v4(&refs) {
+        Some(evidence) => EvidenceWindow::Computed { evidence, window_from },
+        None => EvidenceWindow::Nothing { in_window: rows.len(), window_from },
+    })
+}
+
+
+/// What became of one agent's crc-v1e evidence.
+enum EvidenceOutcome {
+    /// An evidence row was signed and stored.
+    Authored,
+    /// This node's own row for the window still stands: the next is due one
+    /// window length after its `window_to`.
+    Standing,
+    /// The subject's consent does not cover `analyze:capacity`.
+    NotConsented,
+    /// Computed and not stated, for a reason this node cannot fix.
+    NotStated { why: String },
+}
+
+/// **Author one crc-v1e evidence row** (spec rule 12; CC 3.1.8.1 "the
+/// evidence row"): the indeterminate result, with the window's evidence, the
+/// people count and the grants it rests on, and no score, confidence, band or
+/// composite. A window that would span an owner change starts at the change.
+#[allow(clippy::too_many_arguments)]
+async fn emit_evidence_row(
+    engine: &Engine,
+    node_key_id: &str,
+    subject: &str,
+    agent_id_hash: &str,
+    mut evidence: n_eff::EvidenceV4,
+    mut window_from: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+    cfg: &ScorerConfig,
+) -> Result<EvidenceOutcome> {
+    use ciris_persist::ask::scoring::{
+        capacity_score, CapacityMeasure, CapacityScore, ConsentBasisEntry, PeopleCountError,
+    };
+    let ms = |t: chrono::DateTime<chrono::Utc>| u64::try_from(t.timestamp_millis()).unwrap_or(0);
+    let Some(length) = cfg.crc_v1e_window else {
+        return Ok(EvidenceOutcome::NotStated { why: "no window length is set".into() });
+    };
+    let pen = node_pen(engine).await?;
+    let projection = n_eff::Projection::CrcV1e.as_str();
+
+    // Already stated for this window? A row says nothing after its
+    // `window_to`, and the next pass is due one window length after it.
+    let length_ms = u64::try_from(length.as_millis()).unwrap_or(u64::MAX);
+    let dir = engine.federation_directory();
+    let held = ciris_persist::ask::scoring::capacity_rows_about(dir.as_ref(), subject)
+        .await
+        .map_err(|e| anyhow::anyhow!("capacity_rows_about: {e}"))?;
+    let standing = held.iter().any(|r| {
+        r.attester_iss == pen.iss
+            && r.dimension == CAPACITY_DIMENSION
+            && r.measure.projection.as_deref() == Some(projection)
+            && !r.named_by.iter().any(|n| {
+                n.signer == r.attester && (n.row_type == "withdraws" || n.row_type == "recants")
+            })
+            && r.measure.window_to.is_some_and(|to| to.saturating_add(length_ms) > ms(now))
+    });
+    if standing {
+        return Ok(EvidenceOutcome::Standing);
+    }
+
+    // The subject's consent, and the grants the row names.
+    let consent = resolve_analyze_stance_via_steward(engine, node_key_id, subject, now)
+        .await
+        .map_err(|e| anyhow::anyhow!("the consent read: {e}"))?;
+    if consent.stance != ConsentState::Granted {
+        return Ok(EvidenceOutcome::NotConsented);
+    }
+    let mut by_grant: std::collections::BTreeMap<(String, ciris_persist::federation::edition2::names::RowId), std::collections::BTreeSet<_>> =
+        std::collections::BTreeMap::new();
+    for b in &consent.basis {
+        by_grant.entry((b.principal.clone(), b.row_id)).or_default().insert(b.path);
+    }
+    let consent_basis: Vec<ConsentBasisEntry> = by_grant
+        .into_iter()
+        .map(|((principal, grant), paths)| ConsentBasisEntry {
+            principal,
+            paths: paths.into_iter().collect(),
+            grant,
+        })
+        .collect();
+    let cites: Vec<_> = consent_basis
+        .iter()
+        .map(|e| e.grant)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if cites.is_empty() {
+        return Ok(EvidenceOutcome::NotStated { why: "consent stands and names no grant".into() });
+    }
+
+    // The people count. A window never spans an owner change: where it would,
+    // it starts at the change and the evidence is read again over it.
+    let window = |from| {
+        ciris_persist::ceg::CompletedWindow::new(from, now)
+            .map_err(|e| anyhow::anyhow!("the crc-v1e window: {e}"))
+    };
+    let mut people = engine.distinct_requesters(subject, window(window_from)?).await;
+    if let Err(PeopleCountError::OwnerChangedInWindow { at_ms }) = people {
+        let Some(at) = i64::try_from(at_ms).ok().and_then(chrono::DateTime::from_timestamp_millis) else {
+            anyhow::bail!("the owner change instant {at_ms} is no time");
+        };
+        match evidence_window(engine, agent_id_hash, now, cfg, Some(at)).await? {
+            EvidenceWindow::Computed { evidence: e, window_from: f } => {
+                evidence = e;
+                window_from = f;
+            }
+            _ => {
+                return Ok(EvidenceOutcome::NotStated {
+                    why: format!("the owner changed at {at_ms} ms and no selected row follows it"),
+                })
+            }
+        }
+        people = engine.distinct_requesters(subject, window(window_from)?).await;
+    }
+    let people = match people {
+        Ok(n) => n,
+        Err(e) => return Ok(EvidenceOutcome::NotStated { why: format!("the people count: {e}") }),
+    };
+
+    let in_window = evidence.sample_size + evidence.rows_excluded;
+    let draft = capacity_score(
+        &pen,
+        &CapacityScore {
+            subject,
+            dimension: CAPACITY_DIMENSION,
+            score: None,
+            confidence: None,
+            consent_basis,
+            cites,
+            asserted_at_ms: ms(now),
+            expires_at_ms: None,
+            measure: CapacityMeasure {
+                sample_size: Some(evidence.sample_size as u64),
+                feature_dim: Some(evidence.n_eff.feature_dim as u64),
+                // The window's width in rows: every summary the window held.
+                window: Some(in_window as u64),
+                n_eff_pr: Some(evidence.n_eff.n_eff_pr),
+                n_eff_h: Some(evidence.n_eff.n_eff_h),
+                projection: Some(projection.to_owned()),
+                window_from: Some(ms(window_from)),
+                window_to: Some(ms(now)),
+                rows_excluded: Some(evidence.rows_excluded as u64),
+                distinct_requesters: Some(people),
+                // No gate and no people floor is set under crc-v1e yet (spec
+                // rule 14), so none is stated.
+                ..CapacityMeasure::default()
+            },
+            relay: None,
+            at: ciris_persist::ask::produce::BindingScope::Federation,
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("the evidence row draft: {e}"))?;
+    let statement = engine
+        .sign_draft(&draft)
+        .await
+        .map_err(|e| anyhow::anyhow!("sign the evidence row: {e}"))?;
+    engine
+        .put_edition2_statement(&statement, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("put the evidence row: {e}"))?;
+    crate::mesh_runtime::wake_store().await;
+    tracing::info!(
+        attested = %subject,
+        projection,
+        sample_size = evidence.sample_size,
+        rows_excluded = evidence.rows_excluded,
+        feature_dim = evidence.n_eff.feature_dim,
+        n_eff_pr = evidence.n_eff.n_eff_pr,
+        distinct_requesters = people,
+        %window_from,
+        window_to = %now,
+        "authored a crc-v1e evidence row (no score)"
+    );
+    Ok(EvidenceOutcome::Authored)
 }

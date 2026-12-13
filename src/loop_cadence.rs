@@ -78,42 +78,23 @@ use tokio::time::{sleep_until, Instant};
 ///
 /// Adding a loop here moves the others' slots. That is intended: the invariant
 /// is even spread, not a fixed offset for any one loop.
-pub const LOOPS: [&str; 14] = [
+pub const LOOPS: [&str; 4] = [
     "config_reconcile",
-    "replication_reconcile",
-    "scorer",
-    "retention",
-    "federation_delivery",
-    "mesh_config_effect",
-    // The two 15-minute readers. They de-phased themselves by hand against
-    // each other and edge's 300 s announce grid (CIRISServer#553) before this
-    // registry existed, on `interval_at` — which the gate's bare-`interval(`
-    // scrape could not see, so the allocation claimed to be complete and was
-    // short by two.
-    "trace_plane_watch",
-    "equivocation",
-    // CIRISEdge#499 — the scope-address seal pass (60 s): retires a rotated
-    // group epoch once its convergence window has passed. The third verb of
-    // the plane compose arms; install/advance ride the chat handshake.
-    "scope_seal",
+    // 0.6 rev 12: `replication_reconcile`, `scorer`, `retention`,
+    // `federation_delivery`, `mesh_config_effect`, `trace_plane_watch`,
+    // `equivocation` and `scope_seal` are gone: 0.6 deleted their loops
+    // (FSD/SERVER_0_6_REV1_PARKED.md), and a name with no loop holds a slot.
+    //
     // The self room's driver — edge decides, this host does the IO
-    // (CIRISEdge#646). Its own phase so it does not tick with scope_seal,
-    // which it calls into.
+    // (CIRISEdge#646).
     "self_room",
     // CC 3.1.3.1 / CIRISPersist#782 — renews the session claims this device
     // holds while its person is on it, and lets them lapse when they leave
     // (`crate::session_claims`). Its own slot so the renewal's handler reads
     // never land on the self room's tick, whose Add/Remove it gates.
     "session_claims",
-    // edge v38 / persist v52 (CIRISPersist#955) — the pair-room driver: a
-    // person asks for a chat ONCE and waits, so the two-step join (the
-    // joiner's acceptance, the creator's widening) and the MLS handshake (the
-    // joiner's KeyPackage, the creator's Welcome) are advanced here, not only
-    // on a read (`contacts_chat::PairRoomDriver`).
-    "pair_rooms",
-    // The released-device watch (`crate::device_release`, steward 2026-10-29):
-    // a minute's read of the node's own occurrences, on its own slot.
-    "device_release",
+    // 0.6 rev 16: `device_release` is gone (persist 62 has no 0.5 release row
+    // to watch; compose.rs).
     // Being found follows the live canonical roster (`peer::consent_to_be_found`).
     "announce_consent",
 ];
@@ -398,14 +379,14 @@ mod tests {
     /// The node's real default cadences. Every one is a multiple of 30 s,
     /// which is the premise the separation argument rests on — if a default
     /// changes to something coprime, this list changing is the reminder.
-    const DEFAULT_PERIODS: [(&str, u64); 7] = [
+    /// 0.6 rev 18: the loops 0.6 runs, at their periods (config_reconcile's
+    /// default, compose.rs's self_room and announce_consent, session_claims'
+    /// SESSION_CLAIM_RENEW_EVERY). The 0.5 loops left with rev 12 / rev 16.
+    const DEFAULT_PERIODS: [(&str, u64); 4] = [
         ("config_reconcile", 30),
-        ("replication_reconcile", 30),
-        ("scorer", 60),
-        ("retention", 3600),
-        ("federation_delivery", 30),
-        ("mesh_config_effect", 60),
+        ("self_room", 30),
         ("session_claims", 30),
+        ("announce_consent", 300),
     ];
 
     /// The test that would have caught the fraction-based allocation: walk a
@@ -487,13 +468,16 @@ mod tests {
     }
 
     #[test]
-    fn the_two_thirty_second_reconcilers_do_not_share_a_slot() {
+    fn the_thirty_second_loops_do_not_share_a_slot() {
+        // #575 was two 30 s reconcilers on one phase; 0.6's 30 s loops are
+        // config_reconcile, self_room and session_claims.
         let p = Duration::from_secs(30);
-        assert_ne!(
-            phase_for("config_reconcile", p),
-            phase_for("replication_reconcile", p),
-            "these two sharing a phase IS #575"
-        );
+        let live = ["config_reconcile", "self_room", "session_claims"];
+        for (i, a) in live.iter().enumerate() {
+            for b in live.iter().skip(i + 1) {
+                assert_ne!(phase_for(a, p), phase_for(b, p), "{a} and {b} share a phase (#575)");
+            }
+        }
     }
 
     #[test]

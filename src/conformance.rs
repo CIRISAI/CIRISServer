@@ -81,7 +81,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::gate::CapabilityVerb;
@@ -324,8 +324,15 @@ impl fmt::Display for WireVersion {
 /// build-time half of that gate is `tests/wire_vocabulary_gate.rs` (edge's exported
 /// hash vs the ratified constant); this is the RUNTIME half — the value we publish
 /// to peers and compare a peer's announcement against in [`negotiate`].
+///
+/// 0.6 rev 16: edge 47 exports no `WIRE_VOCABULARY_HASH` (its Tier-1 message
+/// set is gone with the 0.5 wire), so this is persist 62's pinned constant,
+/// `ciris_persist::wire_vocabulary::WIRE_VOCABULARY_HASH` (persist's doc: the
+/// SHA-256 of `WIRE_VOCABULARY.md` v1.0.1, `c6bd6aa4…`). It is NOT the v1.0.3
+/// value `tests/wire_vocabulary_gate.rs` pins for edge 45; no 0.6 substrate
+/// exports a v1.0.3 hash.
 pub fn wire_vocabulary_sha256() -> String {
-    hex::encode(ciris_edge::WIRE_VOCABULARY_HASH)
+    hex::encode(ciris_persist::wire_vocabulary::WIRE_VOCABULARY_HASH)
 }
 
 // ─── CC 2.6.4 — the persist-owned CEG contract-hash fingerprint (SRV-2) ──────
@@ -374,30 +381,30 @@ const CONTRACT_HASHES: &[ContractHash] = &[
     // v20.0.0 #495 — persist's doc asserts /v1/health serves this. `federation/envelope.rs`.
     ContractHash {
         key: "envelope_vocabulary_sha256",
-        pinned: ciris_persist::federation::envelope::ENVELOPE_VOCABULARY_SHA256,
-        recompute: ciris_persist::federation::envelope::envelope_vocabulary_sha256,
+        pinned: crate::gone::persist::federation::envelope::ENVELOPE_VOCABULARY_SHA256,
+        recompute: crate::gone::persist::federation::envelope::envelope_vocabulary_sha256,
     },
     // v20.0.0 #495 — persist's doc asserts /v1/health serves this; the Python
     // trace emitter binds the same manifest. `trace_summary_contract.rs`.
     ContractHash {
         key: "trace_summary_extraction_sha256",
-        pinned: ciris_persist::trace_summary_contract::TRACE_SUMMARY_EXTRACTION_SHA256,
-        recompute: ciris_persist::trace_summary_contract::extraction_manifest_sha256,
+        pinned: crate::gone::persist::trace_summary_contract::TRACE_SUMMARY_EXTRACTION_SHA256,
+        recompute: crate::gone::persist::trace_summary_contract::extraction_manifest_sha256,
     },
     // The consent grammar — how a `consent:*` envelope's directions/audiences/ops
     // are interpreted. A peer that reads it differently diverges on the SAME bytes.
     // `federation/consent_grammar.rs`.
     ContractHash {
         key: "consent_grammar_sha256",
-        pinned: ciris_persist::federation::consent_grammar::CONSENT_GRAMMAR_HASH,
-        recompute: ciris_persist::federation::consent_grammar::consent_grammar_sha256,
+        pinned: crate::gone::persist::federation::consent_grammar::CONSENT_GRAMMAR_HASH,
+        recompute: crate::gone::persist::federation::consent_grammar::consent_grammar_sha256,
     },
     // The transform algebra — the strictly-total opcode set disclosure transforms
     // compute in. Same-bytes-different-meaning risk as the grammar. `federation/transform.rs`.
     ContractHash {
         key: "transform_algebra_sha256",
-        pinned: ciris_persist::federation::transform::TRANSFORM_ALGEBRA_HASH,
-        recompute: ciris_persist::federation::transform::transform_algebra_sha256,
+        pinned: crate::gone::persist::federation::transform::TRANSFORM_ALGEBRA_HASH,
+        recompute: crate::gone::persist::federation::transform::transform_algebra_sha256,
     },
 ];
 
@@ -490,6 +497,10 @@ pub struct DeclaredConformance {
     /// apart from `capabilities` (authority conferred by a root). The client's
     /// Call action waits for `chat:call` here (CSD-134, CIRISServer#859).
     pub features: Vec<String>,
+    /// 0.6 rev 16: the row edition this node reads and writes — 2 (CC 2.6.1,
+    /// `ciris_verify_core::edition2::EDITION`). A client tells a persist 62
+    /// node from a 0.5 one by this member (0.5 served none).
+    pub edition: u64,
 }
 
 /// The conferred capability set, computed ONCE at boot.
@@ -552,7 +563,7 @@ pub async fn prime_capabilities(engine: &Arc<Engine>) {
 ///
 /// `None` on any read failure, so the caller can say "unknown" rather than "none".
 async fn node_conferred_capabilities(engine: &Arc<Engine>) -> Option<Vec<String>> {
-    use ciris_persist::federation::SignedKeyRecord;
+    use crate::gone::persist::federation::SignedKeyRecord;
 
     let key_id = match crate::node_key::wire_identity() {
         Some(k) => k.to_string(),
@@ -640,10 +651,12 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
         wire_vocabulary_sha256: wire_vocabulary_sha256(),
         declared_by_config,
         capabilities: capabilities.clone(),
+        // 0.6 rev 7: the member call routes and ringing are served again.
         features: vec![
             crate::call_routes::FEATURE.to_owned(),
             crate::call_routes::FEATURE_RING.to_owned(),
         ],
+        edition: ciris_verify_core::edition2::EDITION,
     };
     match crate::graph_config::get_config(engine, KEY_CONFORMANCE_PROFILES).await {
         Ok(None) => base(build.clone(), false),
@@ -1008,6 +1021,7 @@ mod tests {
             declared_by_config: true,
             capabilities: None,
             features: Vec::new(),
+            edition: ciris_verify_core::edition2::EDITION,
         }
     }
 

@@ -365,8 +365,8 @@ jobs:
         shell: bash
         run: |
           python3 -m pip install --quiet pyyaml pytest
-          python3 -m harness.native evaluate
-          python3 -m pytest -q harness/native/test_model.py
+          python3 -m harness.csd4 evaluate
+          python3 -m pytest -q harness/csd4/test_model.py
       # The NOISE FLOOR proof (CIRISServer#14, CEG §19.7 / §19.3 N5) — provable
       # individual-unrecoverability for erasure compliance, run explicitly so the
       # MEASURED residual-fidelity numbers land in the CI log (Linux only — one
@@ -432,35 +432,18 @@ jobs:
           --test trace_round_e2e --test trust_root_qa --test accord_duty_grant
           --test first_run_to_moderation_e2e --test final_genesis_dry_run
           --test contact_key_pull_e2e --test anchor_block_verifies --test seed_digest_probe
-      # Remote administration on a real mesh, every run (steward 2026-11-05: it
-      # has to work organically and stay part of standard testing). A device
-      # added by the real flow reads a node its person owns over the relay, and a
-      # stranger is refused. `cargo test` rebuilds the binary without the feature
-      # in some orders, so this builds what it runs.
-      - name: remote administration (native mesh, Linux)
+      # The 0.6 native harness on a production binary, every run
+      # (FSD/SERVER_0_6_HARNESS.md): a canonical and two people's nodes, the
+      # claim, a pair room with a message each way, and a call (ring, answer,
+      # a frame, a busy decline the caller hears). Known reds are reported by
+      # issue and do not fail it. The full set and the roll run in
+      # mesh-harness.yml.
+      - name: chat and calls (0.6 native mesh, Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          cargo build --features test-anchor --bin ciris-server --example test_ceremony_anchor
-          python3 -m pip install --quiet pyyaml
-          python3 -m harness.native remote_admin --binary target/debug/ciris-server --work "$RUNNER_TEMP/remote-admin"
-      # Calls and chat on a SPLIT home, every run: the topology every agent
-      # install has (an actor key, a minted node key). Calls failed on every
-      # agent install (`call.plumbing`, 2026-11-18) while every unsplit run
-      # passed, because edge acted "as the node" with the actor's key. Each run
-      # first proves the nodes really split and that edge holds the node key,
-      # then drives the production routes: a pair room and a body, then a
-      # member call with real frames both ways, then the same call with video,
-      # then a screen or window share beside the call (CSD-134).
-      - name: split-home chat and calls (native mesh, Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          python3 -m pip install --quiet pyyaml websocket-client
-          SPLIT_HOME=1 python3 -m harness.native chat --binary target/debug/ciris-server --work "$RUNNER_TEMP/split-chat"
-          SPLIT_HOME=1 AV_SECONDS=5 python3 -m harness.native av_member --binary target/debug/ciris-server --work "$RUNNER_TEMP/split-call"
-          SPLIT_HOME=1 AV_VIDEO=1 AV_SECONDS=3 python3 -m harness.native av_member --binary target/debug/ciris-server --work "$RUNNER_TEMP/split-video"
-          SPLIT_HOME=1 AV_SECONDS=3 python3 -m harness.native av_share --binary target/debug/ciris-server --work "$RUNNER_TEMP/split-share"
+          cargo build --bin ciris-server
+          python3 -m harness.native call --binary target/debug/ciris-server --work "$RUNNER_TEMP/h-call"
       # Evidence registry (CIRISServer#155 / CIRISConstitution#17): every impl:
       # pointer in evidence/cc_impl.tsv MUST resolve at the pinned crate version —
       # a moved/renamed symbol is a spec-regression failure. Runs here because the

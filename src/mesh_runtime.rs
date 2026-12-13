@@ -1,0 +1,1086 @@
+//! 0.6 rev 5: the node's mesh at boot, on edge 47's host contract.
+//!
+//! Edge's `Mesh::start` reads, it does not publish. Before it runs, this
+//! module puts the node's own rows in the store, each produced by persist and
+//! signed with the engine's composite signer:
+//!
+//! 1. the node's `key:record` (`Engine::register_self_federation_key`,
+//!    already done by `compose::register_self_key`);
+//! 2. the node's route row: the self-pair `identity:occurrence` bind with the
+//!    transport members (persist `publish_bind`, NOT `publish_self_occurrence`,
+//!    which carries no transport). Its `refs.head` is the node's own key
+//!    record on a first bind, else the route row in force.
+//!
+//! Then `PersistStore::new(engine)`, the sealed room-key store
+//! (`SealedKv::open`), the Reticulum layer, and `Mesh::start`. A start error
+//! is logged by its token and the node runs on without a mesh; nothing here
+//! panics.
+//!
+//! The running handle is kept process-wide ([`current`]) so the read API
+//! (`GET /v1/mesh/node`) and the Python module's mesh verbs read the same
+//! one. [`MeshRuntime::shutdown`] is bounded ([`SHUTDOWN_DEADLINE`]).
+//!
+//! 0.6 rev 19: the pairing events (`MeshHandle::pairing_events()`) are taken
+//! at start and kept for [`crate::add_device`] ([`MeshRuntime::take_pairing_events`]).
+//! Taking them tells edge a host listens, so a join is held for the owner;
+//! one nobody decides is refused by name when its code expires
+//! (`mesh_pairing_expired`). The add-device host denies at once any code shown
+//! while its owner has not opened "add a device".
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use ciris_edge::mesh::admit::AdmitConfig;
+use ciris_edge::mesh::dialer::DialerConfig;
+use ciris_edge::mesh::driver::{Clock, DriverConfig, SystemClock};
+use ciris_edge::mesh::keys::{NodeLinkKeys, OwnRoute, StaticKeySource};
+use ciris_edge::mesh::link::LinkLayer;
+use ciris_edge::mesh::node::{MeshError, RequestSigner, WireConfig};
+use ciris_edge::mesh::peer::{LinkState, SessionConfig};
+use ciris_edge::mesh::request::{ProofVerifier, RequestDoorConfig};
+use ciris_edge::mesh::rns::{RnsConfig, RnsIdentity, RnsLink};
+use ciris_edge::mesh::{Mesh, MeshConfig, MeshHandle};
+use ciris_edge::store_port::persist::{PersistStore, SealedKv};
+use ciris_edge::store_port::{PeerRef, RouteAnswer, StorePort};
+use ciris_persist::prelude::Engine;
+
+/// The Reticulum app name and aspects: the full name `ciris.federation.serve`,
+/// which is what the 11-21 genesis pinned for canonical-1 (seat-binding-0's
+/// transport_destination: app "ciris.federation", aspects ["serve"],
+/// destination_hash f57765610245730c77036f1322195343, which this name derives
+/// from the ceremony identity; `ciris.edge` would not, and the seat would
+/// refuse to start with own_route_pinned_mismatch). Reticulum refuses a dot
+/// in the app name, so the same full name is spelled app "ciris" with aspects
+/// ["federation", "serve"].
+pub const APP_NAME: &str = "ciris";
+/// See [`APP_NAME`].
+pub const ASPECTS: &[&str] = &["federation", "serve"];
+/// The SAME name in the spelling every route row writes (CC ruling 11-30:
+/// one name, one spelling, seats and non-seats alike, the ceremony's form so
+/// rows compare field for field with canonical-1's pinned binding).
+pub const ROW_APP_NAME: &str = "ciris.federation";
+/// See [`ROW_APP_NAME`].
+pub const ROW_ASPECTS: &[&str] = &["serve"];
+/// How long a stop waits for the mesh's tasks before aborting them.
+pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+
+/// One step of [`MeshRuntime::start`] took this long: logged at INFO, and
+/// at WARN past 2 s, so a slow mesh start names its step (an agent boot after
+/// a killed serve once spent 24.8 s in `mesh_start` with nothing logged).
+fn mesh_start_step(step: &'static str, t0: std::time::Instant) {
+    let ms = t0.elapsed().as_millis() as u64;
+    if ms > 2_000 {
+        tracing::warn!(step, ms, "mesh start: a slow step");
+    } else {
+        tracing::info!(step, ms, "mesh start: step done");
+    }
+}
+/// The transit X-Wing seed file, beside the node's other identity files.
+const TRANSIT_SEED_FILE: &str = "transit.xwing.seed";
+/// The sealed store edge keeps room keys in.
+const ROOM_STATE_FILE: &str = "edge-room-state.db";
+
+/// What the mesh is started with.
+#[derive(Clone)]
+pub struct MeshStart {
+    /// The node's identity directory (Reticulum identity, transit seed).
+    pub identity_dir: PathBuf,
+    /// The node's data directory (sealed room-key store).
+    pub data_dir: PathBuf,
+    /// The node's key id (identity-ref of its composite key).
+    pub key_id: String,
+    /// TCP listen address for the Reticulum server interface.
+    pub listen: Option<SocketAddr>,
+    /// TCP bootstrap peers.
+    pub bootstrap: Vec<SocketAddr>,
+    /// An announced node hands its hello set to any dialler.
+    pub announced: bool,
+    /// The host holds an owner binding for this node.
+    pub owned: bool,
+    /// The host's side of the mailbox (0.6 rev 6: sealed invitations and
+    /// their answers reach [`crate::rooms`] through it). `None`: edge counts
+    /// deliveries and nothing more.
+    pub mail_host: Option<Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>>,
+    /// The call wire's ports (0.6 rev 7). `None`: the production ports over
+    /// [`crate::call_wire::CallBook`] and the room-key store; a test may hand
+    /// its own.
+    pub call_ports: Option<crate::call_wire::CallPorts>,
+    /// The first-run choices kept in the home (`crate::setup_options`), and
+    /// the class they apply to. `None`: no shaping, relay by default, no
+    /// anonymous mode (the rev 5 behaviour).
+    pub choices: Option<(
+        crate::setup_options::SetupChoices,
+        crate::setup_options::NodeClass,
+    )>,
+    /// 0.6 rev 20: Reticulum interfaces beyond the TCP listen and bootstrap
+    /// ones (an RNode LoRa radio when `net.radio.*` asks, `crate::radio`).
+    pub interfaces: Vec<ciris_edge::mesh::rns::InterfaceConfig>,
+}
+
+/// A running mesh, its store and its layer.
+pub struct MeshRuntime {
+    handle: Arc<tokio::sync::RwLock<Option<MeshHandle>>>,
+    store: Arc<PersistStore>,
+    clock: Arc<SystemClock>,
+    layer: Arc<RnsLink>,
+    key_id: String,
+    destination: [u8; 16],
+    book: Arc<crate::call_wire::CallBook>,
+    /// 0.6 rev 16: the shaping policy this mesh started under (`None`: no
+    /// first-run choice, no shaper).
+    shaping: Option<ciris_edge::mesh::shape::book::ShapingPolicy>,
+    /// 0.6 rev 19: edge's pairing events, taken at start, handed once to the
+    /// add-device host ([`Self::take_pairing_events`]).
+    pairing: std::sync::Mutex<
+        Option<tokio::sync::mpsc::Receiver<ciris_edge::mesh::wire::pairing::PairingEvent>>,
+    >,
+    /// 0.6 rev 19: the TCP listen address (a contact code's dial hint).
+    listen: Option<SocketAddr>,
+    /// Whether this node started announced (its first-run choice; default
+    /// yes). Only an announced node rides a contact code (#655 / #673).
+    announced: bool,
+}
+
+static CURRENT: RwLock<Option<Arc<MeshRuntime>>> = RwLock::new(None);
+
+/// **The public keys this node's mesh is RUNNING on**, read from the keys in
+/// use (never from a stored or baked row): the transit X-Wing key and the
+/// onion hop key by SHA-256, the Reticulum keys and the destination in hex.
+/// A seat's operator compares these with the genesis bundle's binding before
+/// the node is opened to the mesh: every one of these keys is minted when
+/// its file is absent, so a node can boot cleanly and still not be the seat.
+/// `None` before the mesh has started.
+#[must_use]
+pub fn own_keys_in_use() -> Option<serde_json::Value> {
+    use sha2::{Digest, Sha256};
+    let g = OWN_ROUTE.read().ok()?;
+    let t = &g.as_ref()?.transport;
+    let sha = |b: &[u8]| hex::encode(Sha256::digest(b));
+    let destination = current().map(|m| hex::encode(m.destination()));
+    Some(serde_json::json!({
+        "transit_xwing_pubkey_sha256": t.transit_xwing_pubkey.as_deref().map(sha),
+        "onion_hop_xwing_pubkey_sha256": t.onion_hop_xwing_pubkey.as_deref().map(sha),
+        "reticulum_x25519_pubkey_hex": hex::encode(&t.reticulum_x25519_pubkey),
+        "reticulum_ed25519_pubkey_hex": hex::encode(&t.reticulum_ed25519_pubkey),
+        "destination_hash_hex": destination,
+    }))
+}
+
+/// The running mesh of this process, if one started.
+#[must_use]
+pub fn current() -> Option<Arc<MeshRuntime>> {
+    CURRENT.read().ok().and_then(|g| g.clone())
+}
+
+/// 0.6 rev 10: tell this process's running mesh that the local store
+/// changed (edge `MeshHandle::store_changed`), so its links read the feed
+/// again now instead of at the next repeating pass. Every row the server
+/// writes straight to the store is followed by this. A no-op with no mesh.
+pub async fn wake_store() {
+    if let Some(m) = current() {
+        m.store_changed().await;
+    }
+}
+
+fn set_current(rt: Option<Arc<MeshRuntime>>) {
+    if let Ok(mut g) = CURRENT.write() {
+        *g = rt;
+    }
+}
+
+fn wall_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Signs a request's proof with the engine's composite key.
+struct EngineSigner(Arc<Engine>);
+
+impl RequestSigner for EngineSigner {
+    fn sign(&self, preimage: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let engine = Arc::clone(&self.0);
+        let preimage = preimage.to_vec();
+        let run = move || {
+            tokio::runtime::Handle::current().block_on(async move {
+                let signer = engine
+                    .composite_signer("mesh_request")
+                    .map_err(|_| "signer_unavailable")?;
+                signer
+                    .sign_composite(&preimage)
+                    .await
+                    .map_err(|_| "signer_refused")
+            })
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(run)
+            }
+            _ => Err("signer_needs_multi_thread_runtime"),
+        }
+    }
+}
+
+/// Checks a request's proof: the key record is a self-signed, Valid
+/// `key:record` statement (Verify), and the proof is its key's composite
+/// signature over the preimage.
+struct RecordVerifier;
+
+impl ProofVerifier for RecordVerifier {
+    fn verify(
+        &self,
+        key_record: &[u8],
+        preimage: &[u8],
+        proof: &[u8],
+    ) -> Result<String, &'static str> {
+        use ciris_verify_core::edition2::{identity_ref, keys::check_key_record, Verdict};
+        let row = ciris_persist::ask::rows::decode_statement(key_record)
+            .map_err(|_| "key_record_undecodable")?;
+        let rec = check_key_record(&row.payload).map_err(|_| "key_record_invalid")?;
+        if rec.kid != row.kid {
+            return Err("key_record_not_self_signed");
+        }
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(rec.kid, rec.key.clone());
+        match ciris_verify_core::edition2::verify_row_statement(key_record, &keys) {
+            Verdict::Valid(_) => {}
+            _ => return Err("key_record_not_valid"),
+        }
+        rec.key.verify(preimage, proof).map_err(|_| "proof_invalid")?;
+        Ok(identity_ref(&rec.kid))
+    }
+}
+
+/// The terms the running mesh published its own route with, kept so an
+/// announce can republish it at the wider scope.
+struct OwnRouteTerms {
+    engine: Arc<Engine>,
+    store: Arc<PersistStore>,
+    key_id: String,
+    transport: ciris_persist::federation::edition2::occurrence::BindTransport,
+    listen: Option<SocketAddr>,
+}
+
+static OWN_ROUTE: RwLock<Option<OwnRouteTerms>> = RwLock::new(None);
+
+/// Republish this node's own route after an announce (persist 62.0.3).
+///
+/// A route published before the announce states `self` and does not
+/// replicate to another person's node; `NodeRoute` does not say its scope
+/// (next persist cut), so an announce republishes unconditionally. The newer
+/// row is the one in force. Call AFTER the federation owner binding is held:
+/// a binding whose reading waits counts as none and `own_route_scope`
+/// answers `self`. No mesh running (or another node's key): nothing to do,
+/// the next mesh start reads the scope itself.
+pub async fn republish_own_route_after_announce(node_key_id: &str) {
+    let terms = match OWN_ROUTE.read() {
+        Ok(g) => g.as_ref().filter(|t| t.key_id == node_key_id).map(|t| {
+            (
+                Arc::clone(&t.engine),
+                Arc::clone(&t.store),
+                t.key_id.clone(),
+                t.transport.clone(),
+                t.listen,
+            )
+        }),
+        Err(_) => None,
+    };
+    let Some((engine, store, key_id, transport, listen)) = terms else {
+        tracing::info!(node_key_id, "announce: no running mesh for this node; its next start states the route's scope");
+        return;
+    };
+    let me = PeerRef::new(&key_id);
+    if let Err(e) = ensure_own_route(&engine, &store, &me, &key_id, transport, listen, true).await {
+        tracing::warn!(node_key_id, error = %format!("{e:#}"), "announce: own route republish failed; the next mesh start retries");
+    }
+}
+
+/// Put the node's route row in the store when the one in force is not ours
+/// (first boot, or new transport / transit keys). Persist produces and
+/// admits it; the server only supplies the terms.
+async fn ensure_own_route(
+    engine: &Arc<Engine>,
+    store: &PersistStore,
+    me: &PeerRef,
+    key_id: &str,
+    transport: ciris_persist::federation::edition2::occurrence::BindTransport,
+    listen: Option<SocketAddr>,
+    force: bool,
+) -> Result<()> {
+    use ciris_persist::federation::edition2::names::RowId as EngineRow;
+    use ciris_persist::federation::edition2::occurrence::{publish_bind, BindTerms};
+    use ciris_verify_core::edition2::fedcode::Hint;
+
+    let now = wall_now_ms();
+    let prior = match store.node_route(me, now).await {
+        Ok(RouteAnswer::Usable { route, .. }) => {
+            let same = route.reticulum_x25519_pubkey[..] == transport.reticulum_x25519_pubkey[..]
+                && route.reticulum_ed25519_pubkey[..] == transport.reticulum_ed25519_pubkey[..]
+                && transport
+                    .transit_xwing_pubkey
+                    .as_deref()
+                    .is_some_and(|t| t == &route.transit_xwing_pubkey[..]);
+            if same && !force {
+                tracing::info!(row = %hex::encode(route.row_id.0), "mesh: own route in force, kept");
+                return Ok(());
+            }
+            Some(route.row_id.0)
+        }
+        Ok(other) => {
+            tracing::info!(answer = ?other, "mesh: no own route in force; publishing one");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "mesh: own route read failed; publishing one");
+            None
+        }
+    };
+    let dir = engine.federation_directory();
+    let head = match prior {
+        Some(id) => EngineRow(id),
+        None => {
+            let record = dir
+                .edition2_statements_about(
+                    ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY,
+                    key_id,
+                )
+                .await
+                .map_err(|e| anyhow!("read own key:record: {e}"))?
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("own key:record is not held (register_self_key first)"))?;
+            EngineRow::of_statement(&record).ok_or_else(|| anyhow!("own key:record is no row"))?
+        }
+    };
+    let dial_hints = match listen {
+        Some(a) if !a.ip().is_unspecified() => vec![Hint::Tcp {
+            host: a.ip().to_string(),
+            port: a.port(),
+        }],
+        _ => Vec::new(),
+    };
+    // v62.0.3: a route row STATES its cohort_scope (None is refused for
+    // every bind but a first-bundle seat). Federation where a live owner
+    // binding of this node sits at federation (announced), else self.
+    let cohort_scope = match ciris_persist::ask::occurrence_plan::own_route_scope(dir.as_ref(), &key_id.to_owned())
+        .await
+        .map_err(|e| anyhow!("own route scope: {e}"))?
+    {
+        ciris_persist::ask::produce::BindingScope::Federation => "federation",
+        _ => "self",
+    };
+    let terms = BindTerms {
+        author: key_id.to_owned(),
+        cohort_scope: Some(cohort_scope.into()),
+        identity_key_id: key_id.to_owned(),
+        occurrence_key_id: key_id.to_owned(),
+        device_class: "server".into(),
+        asserted_at_ms: u64::try_from(now).unwrap_or(0),
+        transport: Some(transport),
+        head: Some(head),
+        dial_hints,
+        ..Default::default()
+    };
+    let signer = engine
+        .composite_signer("mesh_own_route")
+        .map_err(|e| anyhow!("composite signer: {e}"))?;
+    let out = publish_bind(dir.as_ref(), Some(signer), Some(signer), &terms)
+        .await
+        .map_err(|e| anyhow!("publish_bind (own route): {} / {e}", e.kind()))?;
+    tracing::info!(row = %out.row_id, landed = out.landed, cohort_scope, "mesh: own route published (publish_bind)");
+    Ok(())
+}
+
+/// The token and a plain line for a start refusal.
+fn explain(e: &MeshError) -> &'static str {
+    match e {
+        MeshError::OwnRouteMissing => "the node's own route row is not in the store",
+        MeshError::OwnRouteWaiting(_) => {
+            "the node's own route waits on rows the store does not hold yet"
+        }
+        MeshError::OwnRouteContested(_) => "several rows contest the node's own route",
+        MeshError::OwnHelloSetOverBound => "the node's hello set is over the frame bounds",
+        MeshError::IdleTimeoutTooShort => {
+            "the layer's idle timeout is shorter than replication's quiet interval"
+        }
+        _ => "the mesh did not start",
+    }
+}
+
+impl MeshRuntime {
+    /// Start the mesh. `Ok(None)`: edge refused the start (logged by token);
+    /// the node runs on without a mesh. `Err`: a host-side step failed.
+    ///
+    /// # Errors
+    /// The Reticulum layer, the transit key or the own route could not be
+    /// set up.
+    pub async fn start(engine: Arc<Engine>, s: MeshStart) -> Result<Option<Arc<Self>>> {
+        std::fs::create_dir_all(&s.identity_dir).ok();
+        std::fs::create_dir_all(&s.data_dir).ok();
+        let me = PeerRef::new(&s.key_id);
+        let own_kid = ciris_verify_core::edition2::identity_ref_thumbprint(&s.key_id)
+            .ok_or_else(|| anyhow!("node key id {} is not an identity-ref", s.key_id))?;
+
+        // The Reticulum layer: its keys go into the route row.
+        let mut rns = RnsConfig::new(
+            RnsIdentity::File {
+                path: s.identity_dir.join("reticulum.identity"),
+            },
+            APP_NAME,
+            ASPECTS,
+        );
+        rns.listen = s.listen.into_iter().collect();
+        rns.bootstrap = s.bootstrap.clone();
+        rns.interfaces.extend(s.interfaces.iter().cloned());
+        let idle = rns.idle_timeout;
+        let step_t0 = std::time::Instant::now();
+        let layer = Arc::new(
+            RnsLink::new(rns)
+                .await
+                .map_err(|e| anyhow!("reticulum layer: {e}"))?,
+        );
+        mesh_start_step("reticulum_layer", step_t0);
+        let keys = layer.own_keys();
+
+        // The transit key (edge custody, a seed file beside the identity).
+        let transit = StaticKeySource::EdgeCustody {
+            path: s.identity_dir.join(TRANSIT_SEED_FILE),
+        }
+        .resolve()
+        .map_err(|e| anyhow!("transit key: {e}"))?;
+        let transit_pub = transit.public();
+
+        // The onion hop key (CC 3.3.6.2): its own seed in edge custody beside
+        // the transit seed. Every node relays by default, so every node writes
+        // it on its route row; a pinned seat is checked against it.
+        let hop_seed = ciris_edge::onion::hop_key::hop_seed_path(&s.identity_dir.join(TRANSIT_SEED_FILE));
+        let hop = ciris_edge::onion::hop_key::OwnHopKey::resolve(
+            StaticKeySource::EdgeCustody {
+                path: hop_seed.clone(),
+            },
+            &transit_pub,
+        )
+        .map_err(|e| anyhow!("onion hop key: {} ({e})", e.token()))?;
+        let hop_pub = hop.route_row_bytes();
+
+        let store = Arc::new(PersistStore::new(Arc::clone(&engine)));
+        let step_t0 = std::time::Instant::now();
+        let route_transport = ciris_persist::federation::edition2::occurrence::BindTransport {
+            reticulum_x25519_pubkey: keys.reticulum_x25519.to_vec(),
+            reticulum_ed25519_pubkey: keys.reticulum_ed25519.to_vec(),
+            app_name: ROW_APP_NAME.into(),
+            aspects: ROW_ASPECTS.iter().map(|a| (*a).to_owned()).collect(),
+            transit_xwing_pubkey: Some(transit_pub.to_vec()),
+            onion_hop_xwing_pubkey: Some(hop_pub.to_vec()),
+        };
+        ensure_own_route(&engine, &store, &me, &s.key_id, route_transport.clone(), s.listen, false)
+            .await
+            .context("mesh: the node's own route")?;
+        if let Ok(mut g) = OWN_ROUTE.write() {
+            *g = Some(OwnRouteTerms {
+                engine: Arc::clone(&engine),
+                store: Arc::clone(&store),
+                key_id: s.key_id.clone(),
+                transport: route_transport,
+                listen: s.listen,
+            });
+        }
+        mesh_start_step("own_route", step_t0);
+
+        // Room keys: the engine's sealed key-value store.
+        let mut wire = WireConfig::default();
+        wire.mail_host = s.mail_host.clone();
+        // The Files plane (0.6 rev 6). On persist at this pin every blob
+        // verb answers `Unavailable`; the file routes fall back to inline
+        // rows for small files and refuse larger ones by name.
+        wire.blob = Some(ciris_edge::mesh::wire::blob::BlobWireConfig::default());
+        // Calls (0.6 rev 7): edge 47's call wire. Calls ride the media plane
+        // (`wire.media_plane`, edge's default ON); a shaped-only node refuses
+        // every call by name (`call_refused_shaped_only`).
+        let book = crate::call_wire::CallBook::new();
+        let handle_cell: crate::call_wire::HandleCell = Arc::new(tokio::sync::RwLock::new(None));
+        let voice_keys = Arc::new(crate::call_wire::VoiceKeys {
+            book: Arc::clone(&book),
+            handle: std::sync::OnceLock::new(),
+        });
+        let _ = voice_keys.handle.set(Arc::clone(&handle_cell));
+        let ports = s.call_ports.clone().unwrap_or_else(|| crate::call_wire::CallPorts {
+            members: Arc::new(crate::call_wire::BookMembers {
+                engine: Arc::clone(&engine),
+                book: Arc::clone(&book),
+            }),
+            keys: Arc::clone(&voice_keys) as Arc<dyn ciris_edge::call::keys::CallKeys>,
+        });
+        wire.call = Some(ciris_edge::mesh::wire::call::CallWireConfig {
+            me: me.clone(),
+            keys: ports.keys,
+            members: ports.members,
+            signer: Arc::new(crate::call_wire::EngineBindingSigner(Arc::clone(&engine))),
+            clock: Arc::new(ciris_edge::call::api::SystemClock),
+        });
+        let step_t0 = std::time::Instant::now();
+        match SealedKv::open(&store, s.data_dir.join(ROOM_STATE_FILE)).await {
+            Ok(kv) => wire.room_state = Some(Arc::new(kv)),
+            Err(e) => tracing::warn!(error = %e, "mesh: sealed room-key store did not open; no rooms wire"),
+        }
+        mesh_start_step("sealed_room_state", step_t0);
+
+        let step_t0 = std::time::Instant::now();
+        let record = engine
+            .federation_directory()
+            .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, &s.key_id)
+            .await
+            .map_err(|e| anyhow!("read own key:record: {e}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("own key:record is not held"))?;
+        mesh_start_step("own_key_record", step_t0);
+        let clock = Arc::new(SystemClock::with_wall_base(wall_now_ms()));
+        let cfg = MeshConfig {
+            store: Arc::clone(&store) as Arc<dyn StorePort>,
+            layer: Arc::clone(&layer) as Arc<dyn LinkLayer>,
+            me: me.clone(),
+            own_kid,
+            link_keys: NodeLinkKeys {
+                transit: StaticKeySource::Custody(transit),
+                onion_hop: Some(StaticKeySource::EdgeCustody { path: hop_seed }),
+                own_route: OwnRoute::Publish,
+            },
+            prefer: Vec::new(),
+            dialer: DialerConfig::default(),
+            driver: DriverConfig::default(),
+            session: SessionConfig::default(),
+            // 0.6 rev 19: a device join is HELD by edge until the owner matches
+            // the two screens (up to the pairing code's ttl); the door must
+            // keep the request pending that long, or a confirmed join's answer
+            // finds no pending request and is never sent.
+            request_door: RequestDoorConfig {
+                pending_ttl_ms: ciris_edge::mesh::wire::pairing::PAIRING_TTL_MS + 30_000,
+                ..RequestDoorConfig::default()
+            },
+            admit: AdmitConfig::default(),
+            wire,
+            signer: Arc::new(EngineSigner(Arc::clone(&engine))),
+            verifier: Arc::new(RecordVerifier),
+            own_key_record: Arc::from(record),
+            clock: Arc::clone(&clock) as Arc<dyn Clock>,
+            layer_idle_timeout: Some(idle),
+            announced: s.announced,
+            owned: s.owned,
+            mail_opt_out: false,
+            // The person's shaping position from first run (edge's policy for
+            // the class, with relay opted out when they turned relay off).
+            // Without a choice: no shaper, as before.
+            shaping: s
+                .choices
+                .map(|(c, class)| crate::setup_options::shaping_policy(&c, class, s.owned)),
+            // Every node relays by default (its hop key is on its route row
+            // and in `link_keys.onion_hop`); it sends anonymously only in
+            // anonymous mode, which is turned on below when the person chose
+            // it. Relay off is the owner's opt-out (ignored by edge on a seat).
+            onion: Some(ciris_edge::mesh::wire::onion::OnionConfig {
+                relay: match s.choices {
+                    Some((c, _)) if !c.relay => {
+                        ciris_edge::mesh::wire::onion::RelaySetting::OptedOut
+                    }
+                    _ => ciris_edge::mesh::wire::onion::RelaySetting::Default,
+                },
+                device: match s.choices.map(|(_, class)| class) {
+                    Some(class) if class.is_phone() => {
+                        // TODO(0.6 setup): the host does not report Wi-Fi or
+                        // charging yet; edge's phone policy relays only on both.
+                        ciris_edge::mesh::wire::onion::DeviceRelay::Phone {
+                            wifi: class == crate::setup_options::NodeClass::PhoneWifi,
+                            charging: false,
+                        }
+                    }
+                    _ => ciris_edge::mesh::wire::onion::DeviceRelay::Fixed,
+                },
+                ..ciris_edge::mesh::wire::onion::OnionConfig::default()
+            }),
+        };
+        let want_anonymous = s.choices.is_some_and(|(c, _)| c.anonymous);
+        let applied_shaping = s
+            .choices
+            .map(|(c, class)| crate::setup_options::shaping_policy(&c, class, s.owned));
+        // 0.6 rev 16: the applied first-run choices, logged beside `announced`,
+        // so the next start's choices can be checked from the log.
+        let shaping_applied = match s.choices {
+            Some((c, class)) => format!("{:?} (class {class:?})", c.shaping),
+            None => "none (no first-run choice; no shaper)".to_owned(),
+        };
+        let relay_applied = match s.choices {
+            Some((c, _)) if !c.relay => "opted_out",
+            _ => "default",
+        };
+        let step_t0 = std::time::Instant::now();
+        let started = Mesh::start(cfg).await;
+        mesh_start_step("edge_mesh_start", step_t0);
+        match started {
+            Ok(handle) => {
+                if want_anonymous {
+                    match handle.onion_enable_anonymous() {
+                        Ok(t) => tracing::info!(token = t, "mesh: anonymous mode on (first-run choice)"),
+                        Err(r) => tracing::warn!(
+                            token = r.token,
+                            "mesh: anonymous mode was chosen but edge refused it at start"
+                        ),
+                    }
+                }
+                let destination = handle.own_destination();
+                tracing::info!(
+                    destination = %hex::encode(destination),
+                    listen = ?s.listen,
+                    bootstrap = s.bootstrap.len(),
+                    announced = s.announced,
+                    shaping = %shaping_applied,
+                    relay = relay_applied,
+                    anonymous = want_anonymous,
+                    "mesh started (edge 47)"
+                );
+                crate::field_log::build_line();
+                if let Some(rx) = handle.events() {
+                    crate::field_log::spawn_refusals(rx);
+                }
+                let pairing = handle.pairing_events();
+                // CIRISServer#921: serve the rows this node holds about a
+                // person to a linked contact that asks (edge PERSON_ROWS); the
+                // asker takes them through its own door.
+                handle.on_request(
+                    ciris_edge::mesh::person_rows::PERSON_ROWS_KIND,
+                    handle.person_rows_handler(),
+                );
+                *handle_cell.write().await = Some(handle);
+                let rt = Arc::new(Self {
+                    handle: handle_cell,
+                    store,
+                    clock,
+                    layer,
+                    key_id: s.key_id,
+                    destination,
+                    book,
+                    shaping: applied_shaping,
+                    pairing: std::sync::Mutex::new(pairing),
+                    listen: s.listen,
+                    announced: s.announced,
+                });
+                set_current(Some(Arc::clone(&rt)));
+                Ok(Some(rt))
+            }
+            Err(e) => {
+                tracing::error!(token = e.token(), error = %e, "{}; the node runs without a mesh", explain(&e));
+                layer.shutdown().await;
+                Ok(None)
+            }
+        }
+    }
+
+    /// The shaping policy this mesh started under (0.6 rev 16); `None`: no
+    /// first-run choice, no shaper.
+    pub fn shaping(&self) -> Option<&ciris_edge::mesh::shape::book::ShapingPolicy> {
+        self.shaping.as_ref()
+    }
+
+    /// Edge's file-size check under this mesh's shaping policy
+    /// (`ShapingPolicy::check_file_size`): a shaped_only node refuses a file
+    /// over 64 KiB with edge's `mesh_shape_file_too_large`; any other
+    /// position, or no policy, allows any size.
+    ///
+    /// # Errors
+    /// Edge's token.
+    pub fn check_file_size(&self, size_bytes: u64) -> Result<(), &'static str> {
+        self.shaping.as_ref().map_or(Ok(()), |p| p.check_file_size(size_bytes))
+    }
+
+    /// The running handle, without waiting (a `try_read`): `None` while the
+    /// handle is being written or the mesh stopped. Sync callers (the
+    /// EDGE-47.0.1 load-pressure binding) use it.
+    pub fn with_handle<T>(&self, f: impl FnOnce(&MeshHandle) -> T) -> Option<T> {
+        let g = self.handle.try_read().ok()?;
+        g.as_ref().map(f)
+    }
+
+    /// 0.6 rev 19: edge's pairing events, once (the add-device host takes
+    /// them; a second call answers `None`).
+    pub fn take_pairing_events(
+        &self,
+    ) -> Option<tokio::sync::mpsc::Receiver<ciris_edge::mesh::wire::pairing::PairingEvent>> {
+        self.pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// 0.6 rev 19: this node's Reticulum transport identity, X25519 (32) then
+    /// Ed25519 (32): what a contact code's endpoint carries.
+    #[must_use]
+    pub fn transport_identity(&self) -> [u8; 64] {
+        let k = self.layer.own_keys();
+        let mut out = [0u8; 64];
+        out[..32].copy_from_slice(&k.reticulum_x25519);
+        out[32..].copy_from_slice(&k.reticulum_ed25519);
+        out
+    }
+
+    /// 0.6 rev 19: the TCP listen address this mesh started with.
+    #[must_use]
+    pub fn listen(&self) -> Option<SocketAddr> {
+        self.listen
+    }
+
+    /// Whether this node started announced (CIRISServer#920).
+    #[must_use]
+    pub fn announced(&self) -> bool {
+        self.announced
+    }
+
+    /// This node's edition-2 endpoint: its Reticulum transport identity and,
+    /// when it listens on a specific address, that TCP listener as the one
+    /// dial hint. A wildcard listen (`0.0.0.0`) names no address a stranger
+    /// could dial, so it rides no hint; the node's signed route row is what
+    /// authenticates either way (CC 2.6.8).
+    #[must_use]
+    pub fn endpoint(&self) -> ciris_verify_core::edition2::fedcode::Endpoint {
+        use ciris_verify_core::edition2::fedcode::{Endpoint, Hint};
+        let hints = match self.listen {
+            Some(a) if !a.ip().is_unspecified() => vec![Hint::Tcp {
+                host: a.ip().to_string(),
+                port: a.port(),
+            }],
+            _ => Vec::new(),
+        };
+        Endpoint {
+            transport_identity: self.transport_identity(),
+            hints,
+        }
+    }
+
+    /// This node's CIRIS-V4 NODE code (CIRISServer#920): the code
+    /// `POST /v1/contacts` takes. `(code, qr_payload)`.
+    ///
+    /// # Errors
+    /// Verify's encoder's token, or `node_not_an_identity_ref`.
+    pub fn node_code_v4(&self) -> Result<(String, String), &'static str> {
+        use ciris_verify_core::edition2::fedcode::FedCodeE2;
+        let kid = ciris_verify_core::edition2::identity_ref_thumbprint(&self.key_id)
+            .ok_or("node_not_an_identity_ref")?;
+        let code = FedCodeE2::node(kid, self.endpoint());
+        match (code.encode(), code.encode_qr()) {
+            (Ok(c), Ok(q)) => Ok((c, q)),
+            (Err(e), _) | (_, Err(e)) => Err(e.token()),
+        }
+    }
+
+    /// The running handle, held for reading (the rooms wire, the mailbox,
+    /// the Files plane). `None` inside once the mesh stopped.
+    pub async fn handle(&self) -> tokio::sync::OwnedRwLockReadGuard<Option<MeshHandle>> {
+        Arc::clone(&self.handle).read_owned().await
+    }
+
+    /// Wake edge's links: the local store changed (a row this server put).
+    pub async fn store_changed(&self) {
+        let g = self.handle().await;
+        if let Some(h) = g.as_ref() {
+            h.store_changed();
+        }
+    }
+
+    /// The anonymous tier on this node's own deal now: per-layer relay
+    /// counts and whether liveness holds. `None` with no mesh or no tier.
+    pub async fn onion_tier(&self) -> Option<([usize; 3], bool)> {
+        let g = self.handle().await;
+        let t = g.as_ref()?.onion_tier()?;
+        Some((t.relays_per_layer, t.liveness_holds))
+    }
+
+    /// Whether a link is attributed to `peer` now (or a session is kept).
+    #[must_use]
+    pub fn knows_peer(&self, peer: &str) -> bool {
+        self.with_handle(|h| h.knows_peer(&PeerRef::new(peer)))
+            .unwrap_or(false)
+    }
+
+    /// Every keyed link, as JSON.
+    #[must_use]
+    pub fn peers_json(&self) -> Vec<serde_json::Value> {
+        self.with_handle(|h| {
+            h.peers()
+                .into_iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "peer": p.peer.as_ref().map(ToString::to_string),
+                        "destination": p.destination.map(hex::encode),
+                        "attributed": matches!(p.state, LinkState::Attributed { .. }),
+                        "state": format!("{:?}", p.state),
+                        "since_ms": p.since_ms,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The attributed peers' key ids.
+    #[must_use]
+    pub fn attributed_peers(&self) -> Vec<String> {
+        self.with_handle(|h| {
+            h.peers()
+                .into_iter()
+                .filter_map(|p| p.peer.map(|r| r.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Every counter summed over its scopes.
+    #[must_use]
+    /// (direct links, media links) now: edge's point gauges, (0, 0) with no mesh.
+    pub fn link_gauges(&self) -> (usize, usize) {
+        self.with_handle(|h| (h.direct_links(), h.media_links())).unwrap_or((0, 0))
+    }
+
+    pub fn metrics_totals(&self) -> std::collections::BTreeMap<String, u64> {
+        self.with_handle(|h| {
+            h.metrics_totals()
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// 0.6 rev 20 (`crate::telemetry_otlp`): every counter by token and the
+    /// KIND of its scope (`node`, `link`, `peer`, `unknown_link`), summed over
+    /// the links and peers of that kind: bounded labels, no peer named.
+    #[must_use]
+    pub fn metrics_by_scope_kind(&self) -> std::collections::BTreeMap<(String, &'static str), u64> {
+        use ciris_edge::mesh::Scope;
+        self.with_handle(|h| {
+            let mut out = std::collections::BTreeMap::new();
+            for ((k, s), v) in h.metrics_snapshot() {
+                let kind = match s {
+                    Scope::Node => "node",
+                    Scope::Link(_) => "link",
+                    Scope::Peer(_) => "peer",
+                    _ => "unknown_link",
+                };
+                *out.entry((k.to_owned(), kind)).or_insert(0) += v;
+            }
+            out
+        })
+        .unwrap_or_default()
+    }
+
+    /// 0.6 rev 20: edge's call-wire counters (`counts`) and the running
+    /// call's (`call_counters`); both empty when no mesh or no call wire.
+    #[must_use]
+    pub fn call_counts(
+        &self,
+    ) -> (std::collections::BTreeMap<String, u64>, std::collections::BTreeMap<String, u64>) {
+        self.with_handle(|h| match h.call() {
+            Some(w) => (
+                w.counts().into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+                w.call_counters().into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+            ),
+            None => Default::default(),
+        })
+        .unwrap_or_default()
+    }
+
+    /// 0.6 rev 20: the Reticulum layer's own counters, by name.
+    #[must_use]
+    pub fn layer_counts(&self) -> Vec<(&'static str, u64)> {
+        let c = self.layer.counters();
+        vec![
+            ("vanished", c.vanished),
+            ("control_overflow", c.control_overflow),
+            ("idle_reaped", c.idle_reaped),
+            ("stalled", c.stalled),
+            ("stall_held", c.stall_held),
+            ("stall_retired_direct", c.stall_retired_direct),
+            ("direct_unknown_link", c.direct_unknown_link),
+            ("direct_probed", c.direct_probed),
+        ]
+    }
+
+    /// Every counter by token and scope, for diagnostics: `(token, scope,
+    /// count)`. A link scope names its attributed peer when one is known.
+    #[must_use]
+    pub fn metrics_by_scope(&self) -> Vec<(String, String, u64)> {
+        use ciris_edge::mesh::Scope;
+        self.with_handle(|h| {
+            let peers: std::collections::HashMap<u64, String> = h
+                .peers()
+                .into_iter()
+                .filter_map(|p| p.peer.map(|r| (p.link.0, r.to_string())))
+                .collect();
+            h.metrics_snapshot()
+                .into_iter()
+                .map(|((k, s), v)| {
+                    let scope = match &s {
+                        Scope::Node => "node".to_owned(),
+                        Scope::Link(l) => match peers.get(&l.0) {
+                            Some(p) => format!("link {} peer {p}", l.0),
+                            None => format!("link {}", l.0),
+                        },
+                        Scope::Peer(p) => format!("peer {p}"),
+                        Scope::UnknownLink => "unknown_link".to_owned(),
+                    };
+                    (k.to_owned(), scope, v)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The store adapter's own counters (`store_port_*`: audience waits and
+    /// lacks, route reads), node-wide.
+    #[must_use]
+    pub fn store_counters(&self) -> ciris_edge::store_port::persist::PersistCounters {
+        self.store.counters()
+    }
+
+    /// CIRISServer#921: ask `node` (a contact's node) for the rows it holds
+    /// about `person` (edge `fetch_person`). The rows arrive through the
+    /// ordinary replication door; the answer only says what was offered.
+    ///
+    /// # Errors
+    /// No route in force to `node`, a node id that is not an identity
+    /// reference, or edge's refusal.
+    pub async fn fetch_person(&self, node: &str, person: &str) -> Result<String> {
+        let kid = ciris_verify_core::edition2::identity_ref_thumbprint(node)
+            .ok_or_else(|| anyhow!("{node} is not an identity reference"))?;
+        let destination = match self.route_of(node).await? {
+            RouteAnswer::Usable { route, .. } => route.destination_hash,
+            other => return Err(anyhow!("no route in force to {node}: {other:?}")),
+        };
+        let g = self.handle().await;
+        let h = g.as_ref().ok_or_else(|| anyhow!("the mesh is stopped"))?;
+        let got = h
+            .fetch_person(destination, &kid, person)
+            .await
+            .map_err(|e| anyhow!("fetch_person: {e}"))?;
+        Ok(format!("{got:?}"))
+    }
+
+    /// **Dial a contact code** (edge `MeshHandle::dial_contact_code`): open a
+    /// link to the node the code names, at the address the code carries. The
+    /// store must already hold the code's contact record (`put_dial_hints`).
+    /// A named wait is called again every half second, up to `wait`.
+    ///
+    /// # Errors
+    /// The mesh is stopped; edge refused the dial (its token); or the wait
+    /// ran out (the wait's name).
+    pub async fn dial_contact_code(&self, code: &str, wait: Duration) -> std::result::Result<(), String> {
+        use ciris_edge::mesh::wire::anchor::DialError;
+        let code = ciris_edge::store_port::ContactCode::new(code.as_bytes());
+        let t0 = std::time::Instant::now();
+        loop {
+            let waited = {
+                let g = self.handle().await;
+                let Some(h) = g.as_ref() else {
+                    return Err("the mesh is stopped".to_owned());
+                };
+                match h.dial_contact_code(&code).await {
+                    Ok(_) => return Ok(()),
+                    Err(DialError::Waiting(t)) => t.to_string(),
+                    Err(e) => return Err(format!("{e:?}")),
+                }
+            };
+            if t0.elapsed() >= wait {
+                return Err(format!("still waiting: {waited}"));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// The route in force for `peer`, read from the store now.
+    pub async fn route_of(&self, peer: &str) -> Result<RouteAnswer> {
+        self.store
+            .node_route(&PeerRef::new(peer), self.clock.wall_ms())
+            .await
+            .map_err(|e| anyhow!("node_route: {e}"))
+    }
+
+    /// The node's own destination hash.
+    #[must_use]
+    pub fn destination(&self) -> [u8; 16] {
+        self.destination
+    }
+
+    /// Who is who in each room's call, as this node knows it (0.6 rev 7).
+    #[must_use]
+    pub fn call_book(&self) -> Arc<crate::call_wire::CallBook> {
+        Arc::clone(&self.book)
+    }
+
+    /// The node's key id.
+    #[must_use]
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    /// Whether the handle is still running.
+    #[must_use]
+    pub fn running(&self) -> bool {
+        self.handle.try_read().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    /// The status the read API serves: own destination, links, and whether
+    /// each attributed peer's route reads in force.
+    pub async fn status_json(&self) -> serde_json::Value {
+        let mut routes = serde_json::Map::new();
+        for p in self.attributed_peers() {
+            let ans = self.route_of(&p).await;
+            let v = match ans {
+                Ok(RouteAnswer::Usable { route, pinned }) => serde_json::json!({
+                    "in_force": true,
+                    "pinned": pinned,
+                    "destination": hex::encode(route.destination_hash),
+                    "row_id": hex::encode(route.row_id.0),
+                }),
+                Ok(other) => serde_json::json!({"in_force": false, "answer": format!("{other:?}")}),
+                Err(e) => serde_json::json!({"in_force": false, "error": e.to_string()}),
+            };
+            routes.insert(p, v);
+        }
+        serde_json::json!({
+            "started": self.running(),
+            "key_id": self.key_id,
+            "destination": hex::encode(self.destination),
+            "peers": self.peers_json(),
+            "routes": routes,
+        })
+    }
+
+    /// Stop the mesh (bounded by `deadline`), then the Reticulum layer.
+    pub async fn shutdown(&self, deadline: Duration) {
+        let handle = self.handle.write().await.take();
+        if let Some(h) = handle {
+            h.shutdown(deadline).await;
+            let _ = tokio::time::timeout(deadline, self.layer.shutdown()).await;
+            tracing::info!("mesh stopped");
+        }
+        if let Ok(mut g) = CURRENT.write() {
+            if g.as_ref().is_some_and(|c| std::ptr::eq(Arc::as_ptr(c), self)) {
+                *g = None;
+            }
+        }
+    }
+}
+
+/// `GET /v1/mesh/node`: the running mesh, or `{"started": false}`.
+pub fn router() -> axum::Router {
+    axum::Router::new().route(
+        "/v1/mesh/node",
+        axum::routing::get(|| async {
+            match current() {
+                Some(rt) => axum::Json(rt.status_json().await),
+                None => axum::Json(serde_json::json!({"started": false})),
+            }
+        }),
+    )
+}
