@@ -35,16 +35,42 @@
 //! Every refusal body carries `refusal` (the token the tool prints) beside
 //! the server's `error` and `reason_id`.
 //!
-//! Not in this slice: read-through to a seat for a row asked by id, the tree
-//! blob fetch and cache budget (persist 62.11), and the per-requester limits
-//! (edge's `rate_limit`). Until those land this is a registry for rows put
-//! on this node.
+//! ## Limits (settled with edge and CC, 2026-12-13)
+//!
+//! Every request costs its requester one permit: 60 a minute and 2,000 a day
+//! for an unknown address, 600 a minute for this device's own loopback
+//! callers (edge's `rate_limit::RateLimiter`, at most 4,096 addresses
+//! tracked). A denial is `429` with the CONSTANT `Retry-After: 60`, the same
+//! for every requester and both windows; no remaining-count or reset header
+//! is sent, so a limited party learns nothing of the limiter's state.
+//!
+//! ## A pipeline this node holds nothing about
+//!
+//! A node that is not a seat holds a pipeline's grant, owner binding and
+//! acceptance only once it has asked for them (edge 47.4.2: a seat offers a
+//! non-seat only what it requires or asks for). So a draft for a pipeline
+//! with no grant held here asks a seat for the rows about that key
+//! ([`Upstream::rows_about`], edge's person-rows pull) and answers 202; the
+//! tool asks again and the grant is judged once the rows have landed. One
+//! pull per pipeline at a time, at most [`MAX_PULLS`] on the node, none
+//! started for a non-loopback requester while the host reports load, and a
+//! pipeline a seat had nothing about is remembered for [`MISS_TTL`] and
+//! refused locally.
+//!
+//! The routes are mounted only when `CIRIS_REGISTRY_BUILDS=1` ([`enabled`]).
+//!
+//! Not in this slice: a row asked for by id that is not held (edge has no
+//! by-row-id request yet), and the tree blob fetch and cache budget (persist
+//! 62.11).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -131,9 +157,194 @@ impl Kind {
     }
 }
 
+/// The most upstream pulls in flight on this node at once.
+pub const MAX_PULLS: usize = 8;
+/// How long a pipeline a seat had nothing about is refused locally.
+pub const MISS_TTL: Duration = Duration::from_secs(300);
+/// The most pipelines remembered (in flight or missed).
+const MAX_REMEMBERED: usize = 1024;
+/// What every limiter denial tells the requester to wait: a constant.
+pub const RETRY_AFTER_SECS: u64 = 60;
+
+/// Where a node asks for the rows it does not hold about a key.
+#[async_trait::async_trait]
+pub trait Upstream: Send + Sync {
+    /// Ask a seat for every row it holds about `key`. The rows arrive
+    /// through the ordinary replication door; `Ok` says a seat was asked.
+    async fn rows_about(&self, key: &str) -> Result<(), String>;
+}
+
+/// The mesh: the seats of the genesis in force, asked in order until one
+/// takes the request.
+pub struct SeatsUpstream {
+    engine: Arc<Engine>,
+}
+
+#[async_trait::async_trait]
+impl Upstream for SeatsUpstream {
+    async fn rows_about(&self, key: &str) -> Result<(), String> {
+        let Some(mesh) = crate::mesh_runtime::current() else {
+            return Err("this node's mesh is not running".into());
+        };
+        let own = crate::node_key::this_node_id(&self.engine).await.map_err(|e| e.to_string())?;
+        let seats: Vec<String> = self
+            .engine
+            .genesis_in_force()
+            .await
+            .map_err(|e| format!("read the seats: {e}"))?
+            .seats()
+            .iter()
+            .map(|s| s.identity_ref.clone())
+            .filter(|s| *s != own)
+            .collect();
+        if seats.is_empty() {
+            return Err("the genesis in force names no other seat".into());
+        }
+        let mut last = String::new();
+        for seat in seats {
+            match mesh.fetch_person(&seat, key).await {
+                Ok(_) => return Ok(()),
+                Err(e) => last = format!("{seat}: {e:#}"),
+            }
+        }
+        Err(last)
+    }
+}
+
+/// One pipeline's place in the pull book.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pull {
+    /// A pull is running since then.
+    InFlight(Instant),
+    /// A seat was asked and the rows it sent have had this long to land.
+    Asked(Instant),
+    /// No seat could be asked, or one was and nothing conferred: refused
+    /// locally until the entry ages out.
+    Missed(Instant),
+}
+
+/// What the draft does about a pipeline no grant is held for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullDecision {
+    /// Start a pull and answer "waiting".
+    Start,
+    /// A pull is running, or its rows are still landing: answer "waiting".
+    Wait,
+    /// Nothing more to ask: refuse.
+    Refuse,
+}
+
+/// How long after a seat was asked the rows are given to land before the
+/// answer is "not granted".
+const LANDING: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+struct PullBook {
+    by_key: HashMap<String, Pull>,
+}
+
+impl PullBook {
+    /// Decide for `key` at `now`. `may_start` is false for a requester the
+    /// node will not start an upstream pull for (load).
+    fn decide(&mut self, key: &str, now: Instant, may_start: bool) -> PullDecision {
+        self.by_key.retain(|_, p| match p {
+            Pull::Missed(at) => now.duration_since(*at) < MISS_TTL,
+            _ => true,
+        });
+        match self.by_key.get(key).copied() {
+            Some(Pull::InFlight(_)) => PullDecision::Wait,
+            Some(Pull::Asked(at)) if now.duration_since(at) < LANDING => PullDecision::Wait,
+            Some(Pull::Asked(_)) => {
+                // The rows had their time and nothing confers: a miss.
+                self.by_key.insert(key.to_owned(), Pull::Missed(now));
+                PullDecision::Refuse
+            }
+            Some(Pull::Missed(_)) => PullDecision::Refuse,
+            None => {
+                let in_flight = self.by_key.values().filter(|p| matches!(p, Pull::InFlight(_))).count();
+                if !may_start || in_flight >= MAX_PULLS || self.by_key.len() >= MAX_REMEMBERED {
+                    return PullDecision::Refuse;
+                }
+                self.by_key.insert(key.to_owned(), Pull::InFlight(now));
+                PullDecision::Start
+            }
+        }
+    }
+
+    fn finished(&mut self, key: &str, now: Instant, asked: bool) {
+        self.by_key.insert(key.to_owned(), if asked { Pull::Asked(now) } else { Pull::Missed(now) });
+    }
+
+    /// The pipeline's grant was found: it is no longer the book's business.
+    fn forget(&mut self, key: &str) {
+        self.by_key.remove(key);
+    }
+}
+
+/// The two windows every requester is held to.
+struct Limits {
+    minute: ciris_edge::rate_limit::RateLimiter<String>,
+    day: ciris_edge::rate_limit::RateLimiter<String>,
+}
+
+impl Limits {
+    fn new() -> Self {
+        use ciris_edge::rate_limit::{Policy, Quota, RateLimiter};
+        Self {
+            minute: RateLimiter::new(Policy::tiered(Quota::new(60, 60), Quota::new(600, 60), 4096)),
+            day: RateLimiter::new(Policy::quota(2000, 86_400, 4096)),
+        }
+    }
+
+    /// One permit for `key`; `own` is this device's own caller.
+    fn allow(&mut self, key: &String, own: bool, now_secs: u64) -> bool {
+        use ciris_edge::rate_limit::Class;
+        if own {
+            self.minute.promote(key);
+        }
+        if !self.minute.check_from(key, Some(key.as_str()), now_secs).is_allowed() {
+            return false;
+        }
+        // The day window is for unknown addresses only.
+        self.minute.class_of(key) != Class::Default
+            || self.day.check_from(key, Some(key.as_str()), now_secs).is_allowed()
+    }
+}
+
 #[derive(Clone)]
 struct BuildsState {
     engine: Arc<Engine>,
+    upstream: Arc<dyn Upstream>,
+    pulls: Arc<Mutex<PullBook>>,
+    limits: Arc<Mutex<Limits>>,
+}
+
+/// Who is asking, for the limiter: the socket address's IP, or `unknown`
+/// where the listener did not record one.
+fn requester(ext: &axum::http::Extensions) -> (String, bool) {
+    match ext.get::<ConnectInfo<SocketAddr>>() {
+        Some(ci) => (ci.0.ip().to_string(), ci.0.ip().is_loopback()),
+        None => ("unknown".to_owned(), false),
+    }
+}
+
+/// The limiter, in front of every registry route.
+async fn limit(State(st): State<BuildsState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let (key, own) = requester(req.extensions());
+    let now_secs = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let allowed = st.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).allow(&key, own, now_secs);
+    if !allowed {
+        let mut resp = refuse(
+            StatusCode::TOO_MANY_REQUESTS,
+            "builds.rate_limited",
+            "rate_limited",
+            "too many requests to the build registry from this address; wait and ask again",
+        );
+        // A constant, never derived from the limiter's state.
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECS));
+        return resp;
+    }
+    next.run(req).await
 }
 
 /// A refusal: the server's shape plus `refusal`, the token the tool prints.
@@ -193,7 +404,8 @@ struct DraftBody {
     cites: Vec<String>,
 }
 
-async fn draft(State(st): State<BuildsState>, body: Bytes) -> Response {
+async fn draft(State(st): State<BuildsState>, ext: axum::http::Extensions, body: Bytes) -> Response {
+    let (_, own_caller) = requester(&ext);
     let req: DraftBody = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -235,10 +447,22 @@ async fn draft(State(st): State<BuildsState>, body: Bytes) -> Response {
     // for this project, and did the pipeline's owner accept it? The answer
     // carries the acceptance row the draft stands on.
     let acceptance = match st.engine.key_confers(&pen.iss, kind.scope(), Some(&req.project)).await {
-        Ok(KeyConfers::Yes(_, acceptance)) => acceptance,
+        Ok(KeyConfers::Yes(_, acceptance)) => {
+            st.pulls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).forget(&pen.iss);
+            acceptance
+        }
         Ok(KeyConfers::No(grants)) => {
+            // Nothing is held about this pipeline: a node that is not a seat
+            // holds a pipeline's rows only once it has asked. Ask a seat,
+            // once, and answer "waiting"; the grant is judged when the rows
+            // have landed.
+            if grants.is_empty() {
+                if let Some(waiting_for) = pull_pipeline(&st, &pen.iss, own_caller) {
+                    return waiting(vec![waiting_for.to_owned()]);
+                }
+            }
             let why = if grants.is_empty() {
-                "no grant about this pipeline is held on this node".to_owned()
+                "no grant about this pipeline is held on this node, and a seat was asked or could not be".to_owned()
             } else {
                 grants
                     .iter()
@@ -323,6 +547,39 @@ async fn draft(State(st): State<BuildsState>, body: Bytes) -> Response {
     match drafted {
         Ok(d) => (StatusCode::OK, Json(d.to_json())).into_response(),
         Err(e) => refuse(StatusCode::BAD_REQUEST, "builds.draft_refused", "draft_refused", e.to_string()),
+    }
+}
+
+/// Decide and, where it is time, start the pull of `pipeline`'s rows from a
+/// seat. `Some(what)` when the draft should answer "waiting" on it.
+fn pull_pipeline(st: &BuildsState, pipeline: &str, own_caller: bool) -> Option<&'static str> {
+    // Under load, only this device's own callers start an upstream pull.
+    let may_start = own_caller || crate::edge_hooks::current() == crate::edge_hooks::LoadPressure::Normal;
+    let decision = st
+        .pulls
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .decide(pipeline, Instant::now(), may_start);
+    match decision {
+        PullDecision::Refuse => None,
+        PullDecision::Wait => Some("pipeline_rows"),
+        PullDecision::Start => {
+            let (upstream, pulls, key) = (Arc::clone(&st.upstream), Arc::clone(&st.pulls), pipeline.to_owned());
+            tokio::spawn(async move {
+                let asked = match upstream.rows_about(&key).await {
+                    Ok(()) => {
+                        tracing::info!(pipeline = %key, "builds: asked a seat for the rows about a pipeline");
+                        true
+                    }
+                    Err(e) => {
+                        tracing::info!(pipeline = %key, error = %e, "builds: no seat could be asked about a pipeline");
+                        false
+                    }
+                };
+                pulls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).finished(&key, Instant::now(), asked);
+            });
+            Some("pipeline_rows")
+        }
     }
 }
 
@@ -584,15 +841,39 @@ async fn held_dimension(engine: &Engine, row: &RowId) -> Result<Option<String>, 
     }))
 }
 
+/// The environment variable that mounts the registry's routes (`1`). Unset,
+/// the node serves none of them: the registry is 0.7.0 work and is not part
+/// of a release until it is complete.
+pub const ENABLE_ENV: &str = "CIRIS_REGISTRY_BUILDS";
+
+/// Whether this process mounts the build registry.
+#[must_use]
+pub fn enabled() -> bool {
+    std::env::var(ENABLE_ENV).is_ok_and(|v| v.trim() == "1")
+}
+
 /// The build registry's routes. Public: a row's signature and the pipeline's
 /// grant are the authority, not the caller.
 pub fn router(engine: Arc<Engine>) -> Router {
+    let upstream = Arc::new(SeatsUpstream { engine: Arc::clone(&engine) });
+    router_with(engine, upstream)
+}
+
+/// [`router`] with the upstream named by the caller (tests).
+pub fn router_with(engine: Arc<Engine>, upstream: Arc<dyn Upstream>) -> Router {
+    let state = BuildsState {
+        engine,
+        upstream,
+        pulls: Arc::new(Mutex::new(PullBook::default())),
+        limits: Arc::new(Mutex::new(Limits::new())),
+    };
     Router::new()
         .route("/v1/builds/draft", post(draft))
         .route("/v1/builds", post(register))
         .route("/v1/builds/{a}/{b}", get(read_back).put(put_manifest))
         .layer(DefaultBodyLimit::max(MAX_BLOB_BYTES + 4096))
-        .with_state(BuildsState { engine })
+        .layer(axum::middleware::from_fn_with_state(state.clone(), limit))
+        .with_state(state)
 }
 
 #[cfg(test)]
@@ -619,6 +900,59 @@ mod tests {
         assert_eq!(Kind::of_dimension("provenance:build_manifest::v1"), None);
         assert_eq!(Kind::of_dimension("trust:accepts:v1"), None);
         assert_eq!(Kind::of_dimension("key:record"), None);
+    }
+
+    #[test]
+    fn a_pipeline_nothing_is_held_about_is_pulled_once_then_waited_on_then_missed() {
+        let mut book = PullBook::default();
+        let t0 = Instant::now();
+        assert_eq!(book.decide("p", t0, true), PullDecision::Start);
+        // While the pull runs, and while its rows land, the answer is "wait".
+        assert_eq!(book.decide("p", t0 + Duration::from_secs(1), true), PullDecision::Wait);
+        book.finished("p", t0 + Duration::from_secs(2), true);
+        assert_eq!(book.decide("p", t0 + Duration::from_secs(5), true), PullDecision::Wait);
+        // The rows had their time and nothing confers: refused, and not pulled again.
+        let late = t0 + Duration::from_secs(2) + LANDING;
+        assert_eq!(book.decide("p", late, true), PullDecision::Refuse);
+        assert_eq!(book.decide("p", late + Duration::from_secs(60), true), PullDecision::Refuse);
+        // The miss ages out and the pipeline may be asked about again.
+        assert_eq!(book.decide("p", late + MISS_TTL, true), PullDecision::Start);
+    }
+
+    #[test]
+    fn a_seat_that_could_not_be_asked_is_a_miss_at_once() {
+        let mut book = PullBook::default();
+        let t0 = Instant::now();
+        assert_eq!(book.decide("p", t0, true), PullDecision::Start);
+        book.finished("p", t0, false);
+        assert_eq!(book.decide("p", t0 + Duration::from_secs(1), true), PullDecision::Refuse);
+    }
+
+    #[test]
+    fn pulls_are_capped_on_the_node_and_not_started_under_load() {
+        let mut book = PullBook::default();
+        let t0 = Instant::now();
+        for i in 0..MAX_PULLS {
+            assert_eq!(book.decide(&format!("p{i}"), t0, true), PullDecision::Start);
+        }
+        // The ninth distinct pipeline starts nothing and is not remembered.
+        assert_eq!(book.decide("one-more", t0, true), PullDecision::Refuse);
+        book.finished("p0", t0, true);
+        assert_eq!(book.decide("one-more", t0, true), PullDecision::Start);
+        // A requester the node will not pull for starts nothing.
+        assert_eq!(PullBook::default().decide("p", t0, false), PullDecision::Refuse);
+    }
+
+    #[test]
+    fn an_unknown_address_gets_sixty_a_minute_and_this_device_six_hundred() {
+        let mut l = Limits::new();
+        let stranger = "203.0.113.7".to_owned();
+        let me = "127.0.0.1".to_owned();
+        let now = 1_000_000;
+        assert_eq!((0..61).filter(|_| l.allow(&stranger, false, now)).count(), 60);
+        assert_eq!((0..601).filter(|_| l.allow(&me, true, now)).count(), 600);
+        // Another unknown address is not charged for the first one.
+        assert!(l.allow(&"198.51.100.9".to_owned(), false, now));
     }
 
     #[test]

@@ -3720,13 +3720,27 @@ def stage_registry_refusals(ctx: Ctx) -> None:
     grant: a draft for an ungranted pipeline is refused by name, a name read
     lists nothing, and malformed or misdirected requests are refused. (A
     registration that stands needs a granted pipeline; not this stage.)"""
+    if os.environ.get("CIRIS_REGISTRY_BUILDS") != "1":
+        raise MeshError("run registry_refusals with CIRIS_REGISTRY_BUILDS=1 (the registry's routes are mounted "
+                        "only where the host turns them on)")
     a, _ = ctx.pair()
     pipeline = a.identity().get("node_key_id") or ""
     body = {"kind": "build_manifest", "project": "ciris-harness", "version": "0.0.1",
             "target": "x86_64-unknown-linux-gnu", "manifest_hash": "ab" * 32, "manifest_size": 64,
             "pipeline_key_id": pipeline, "cites": []}
     seen: Dict[str, Any] = {}
-    st, got = a.api("POST", "/v1/builds/draft", body, token=None)
+    # A node that holds nothing about the pipeline first tries a seat (202),
+    # then refuses by name. This scenario's mesh is isolated (every node is
+    # given an explicit --bootstrap), so no seat is dialled here; a node
+    # started on the production mesh (`production_mesh`) does reach one.
+    first = None
+    for _ in range(30):
+        st, got = a.api("POST", "/v1/builds/draft", body, token=None)
+        first = first if first is not None else st
+        if st != 202:
+            break
+        time.sleep(1)
+    seen["draft_first_status"] = first
     seen["draft_ungranted"] = (st, (got or {}).get("refusal") if isinstance(got, dict) else str(got)[:120])
     st, got = a.api("POST", "/v1/builds/draft", dict(body, kind="wheel"), token=None)
     seen["draft_kind_unknown"] = (st, (got or {}).get("refusal") if isinstance(got, dict) else str(got)[:120])
@@ -3748,6 +3762,9 @@ def stage_registry_refusals(ctx: Ctx) -> None:
     for k, v in want.items():
         if seen.get(k) != v:
             ctx.step.fail(f"registry:{k}_NOT", f"expected {v}", [a], r"builds|registry", got=str(seen.get(k)))
+    if seen.get("draft_first_status") != 202:
+        ctx.step.fail("registry:draft_first_NOT", "the first ask about an unheld pipeline answers 202 while a seat "
+                      "is tried", [a], r"builds|registry", got=str(seen.get("draft_first_status")))
 
 STAGES: Dict[str, Callable[[Ctx], None]] = {
     "contact_request_by_id": stage_contact_request_by_id,

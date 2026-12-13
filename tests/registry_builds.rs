@@ -93,9 +93,35 @@ struct World {
     pipeline_pen: Pen,
 }
 
+/// An upstream that counts what it was asked and answers as told. This test
+/// runs one engine with no mesh, so it dials no seat; the test plays the rows
+/// landing itself. (A node on the production mesh does reach a seat: run by
+/// hand on 2026-12-13, see the commit that added this.)
+struct FakeUpstream {
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+    reachable: bool,
+}
+
+#[async_trait::async_trait]
+impl ciris_server::registry_builds::Upstream for FakeUpstream {
+    async fn rows_about(&self, _key: &str) -> Result<(), String> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.reachable {
+            Ok(())
+        } else {
+            Err("no seat is reachable in this test".into())
+        }
+    }
+}
+
 /// A node on the test genesis and a pipeline whose key is two seeds; the
-/// pipeline is NOT granted yet.
+/// pipeline is NOT granted yet. The upstream answers "no seat could be asked".
 async fn world() -> World {
+    world_with(false).await.0
+}
+
+/// [`world`], with whether a seat can be asked, and the count of asks.
+async fn world_with(reachable: bool) -> (World, Arc<std::sync::atomic::AtomicUsize>) {
     std::env::set_var("CIRIS_TESTING_MODE", "true");
     ciris_persist::federation::edition2::genesis::add_test_attestation_root(
         ciris_persist::federation::edition2::fixture_genesis::mock_attestation_root_der(),
@@ -112,8 +138,24 @@ async fn world() -> World {
     let pipeline = CompositeSigningKey::from_seeds(&[0x51; 32], &[0x52; 32]);
     let kid = thumbprint(pipeline.public_key());
     let pipeline_pen = Pen { kid, iss: identity_ref(&kid) };
-    let app = ciris_server::registry_builds::router(Arc::clone(&node));
-    World { node, app, pipeline, pipeline_pen }
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream = Arc::new(FakeUpstream { asked: Arc::clone(&asked), reachable });
+    let app = ciris_server::registry_builds::router_with(Arc::clone(&node), upstream);
+    (World { node, app, pipeline, pipeline_pen }, asked)
+}
+
+/// Ask for the draft until the answer is not "waiting" (the node asks a seat
+/// about a pipeline it holds nothing for, and answers 202 meanwhile).
+async fn draft_until_settled(w: &World, body: &serde_json::Value) -> (StatusCode, serde_json::Value, usize) {
+    let mut waits = 0;
+    loop {
+        let (st, got) = call(&w.app, post_json("/v1/builds/draft", body)).await;
+        if st != StatusCode::ACCEPTED || waits >= 50 {
+            return (st, got, waits);
+        }
+        waits += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 /// Stand the pipeline up: key records, owner binding (owner + pipeline
@@ -227,9 +269,11 @@ async fn a_granted_pipeline_registers_a_build_and_reads_it_back_standing() {
     let w = world().await;
     let (blob, hash) = manifest_blob();
 
-    // Before the grant: the draft is refused by name, and nothing is listed.
-    let (st, body) = call(&w.app, post_json("/v1/builds/draft", &draft_body(&w, &hash, blob.len()))).await;
+    // Before the grant: the node holds nothing about the pipeline, so it
+    // tries a seat (none is reachable here) and then refuses by name.
+    let (st, body, waits) = draft_until_settled(&w, &draft_body(&w, &hash, blob.len())).await;
     assert_eq!((st, body["refusal"].as_str()), (StatusCode::FORBIDDEN, Some("pipeline_not_granted")), "{body}");
+    assert!(waits >= 1, "the first ask about an unheld pipeline answers 202 while a seat is tried");
 
     grant_pipeline(&w).await;
 
@@ -500,4 +544,71 @@ async fn the_real_tool_registers_a_file_tree_and_its_approval() {
     };
     assert!(stands("file_manifest"), "the file-tree row stands with its blob held: {body}");
     assert!(stands("build_approval"), "the approval stands: {body}");
+}
+
+
+// ─── slice 2: a pipeline this node holds nothing about, and the limits ──────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_for_an_unheld_pipeline_asks_a_seat_once_and_drafts_when_the_rows_land() {
+    let (w, asked) = world_with(true).await;
+    let (blob, hash) = manifest_blob();
+    let body = draft_body(&w, &hash, blob.len());
+
+    // Nothing is held about the pipeline: the node asks a seat and answers 202.
+    let (st, got) = call(&w.app, post_json("/v1/builds/draft", &body)).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{got}");
+    assert_eq!(got["lacks"][0].as_str(), Some("pipeline_rows"), "{got}");
+    // Asking again while the rows are landing starts no second pull.
+    for _ in 0..5 {
+        let (st, got) = call(&w.app, post_json("/v1/builds/draft", &body)).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{got}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "one pull per pipeline");
+
+    // The rows land (here: the test puts them, as the replication door would).
+    grant_pipeline(&w).await;
+    let (st, got) = call(&w.app, post_json("/v1/builds/draft", &body)).await;
+    assert_eq!(st, StatusCode::OK, "once the grant is held the draft is answered: {got}");
+    assert!(got["sig_structure"].is_string(), "{got}");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipeline_no_seat_knows_is_refused_and_not_asked_about_again() {
+    let (w, asked) = world_with(false).await;
+    let (blob, hash) = manifest_blob();
+    let body = draft_body(&w, &hash, blob.len());
+    let (st, got, _) = draft_until_settled(&w, &body).await;
+    assert_eq!((st, got["refusal"].as_str()), (StatusCode::FORBIDDEN, Some("pipeline_not_granted")), "{got}");
+    for _ in 0..10 {
+        let (st, _) = call(&w.app, post_json("/v1/builds/draft", &body)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "a remembered miss is refused locally");
+    }
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "a miss is not pulled again inside its lifetime");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sixty_first_request_in_a_minute_is_429_with_a_constant_retry_after() {
+    let w = world().await;
+    let read = format!("/v1/builds/{PROJECT}/{VERSION}?target={TARGET}");
+    let mut last = None;
+    for i in 0..61 {
+        let resp = w.app.clone().oneshot(Request::get(&read).body(Body::empty()).unwrap()).await.expect("answer");
+        if i < 60 {
+            assert_eq!(resp.status(), StatusCode::OK, "request {} of the minute is served", i + 1);
+        }
+        last = Some(resp);
+    }
+    let resp = last.unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp.headers().get("retry-after").and_then(|v| v.to_str().ok()), Some("60"));
+    for h in resp.headers().keys() {
+        assert!(!h.as_str().to_ascii_lowercase().starts_with("x-ratelimit"), "no limiter state is sent: {h}");
+    }
+    let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["refusal"].as_str(), Some("rate_limited"), "{body}");
+    assert_eq!(body["reason_id"].as_str(), Some("builds.rate_limited"), "{body}");
 }
