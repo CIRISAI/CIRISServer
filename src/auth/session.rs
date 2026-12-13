@@ -1232,8 +1232,11 @@ async fn refresh(State(st): State<SessionState>, headers: HeaderMap) -> Response
             let role = UserRole::from_wa_role(c.role);
             // SYSTEM_ADMIN gets the short (24h) window; others 30d — mirrors the
             // agent's refresh policy.
+            // The owner's window is THE session lifetime (one place: a test-anchor
+            // build's CIRIS_TEST_SESSION_TTL_SECS shortens a refreshed session
+            // too, so a harness can watch it end; CIRISServer#992 follow-up).
             let expires_in = if role == UserRole::SystemAdmin {
-                86_400
+                session_ttl_secs()
             } else {
                 2_592_000
             };
