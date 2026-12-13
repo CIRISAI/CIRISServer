@@ -299,7 +299,10 @@ impl Limits {
     /// One permit for `key`; `own` is this device's own caller.
     fn allow(&mut self, key: &String, own: bool, now_secs: u64) -> bool {
         use ciris_edge::rate_limit::Class;
-        if own {
+        // Promote ONCE: promotion clears what the key has spent, so promoting
+        // on every request would leave this device's callers with no limit
+        // at all (the unit test below caught exactly that).
+        if own && self.minute.class_of(key) != Class::Promoted {
             self.minute.promote(key);
         }
         if !self.minute.check_from(key, Some(key.as_str()), now_secs).is_allowed() {
