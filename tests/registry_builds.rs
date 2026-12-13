@@ -460,3 +460,44 @@ async fn the_real_tool_is_refused_for_an_ungranted_pipeline() {
     assert!(!ok, "the tool fails when the node refuses the draft:\n{text}");
     assert!(text.contains("pipeline_not_granted"), "the tool prints the node's refusal token:\n{text}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_real_tool_registers_a_file_tree_and_its_approval() {
+    let Some(bin) = tool() else { return };
+    const TREE_TARGET: &str = "python-source-tree";
+    let w = world().await;
+    grant_pipeline(&w).await;
+    let base = serve(&w).await;
+    let dir = TempDir::new();
+    let (ed, ml) = seed_files(dir.path());
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("pkg")).expect("the tree");
+    std::fs::write(tree.join("pkg/__init__.py"), b"VERSION = '0.7.0'\n").expect("a file");
+    std::fs::write(tree.join("pkg/main.py"), b"print('registry')\n").expect("a file");
+    std::fs::write(tree.join("README.txt"), b"a tree for the registry test\n").expect("a file");
+
+    let args = [
+        "register-edition2", "--server", &base, "--project", PROJECT, "--version", VERSION, "--target", TREE_TARGET,
+        "--tree", tree.to_str().unwrap(), "--approve", "--ed25519-seed", ed.to_str().unwrap(),
+        "--mldsa-secret", ml.to_str().unwrap(), "--wait-secs", "30", "--poll-secs", "1",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let (ok, text) = run_tool(bin, args).await;
+    let (st, body) = call(
+        &w.app,
+        Request::get(format!("/v1/builds/{PROJECT}/{VERSION}?target={TREE_TARGET}")).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert!(ok, "ciris-build-sign register-edition2 --tree --approve exits 0:\n{text}\nread-back: {st} {body}");
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().cloned().unwrap_or_default();
+    let stands = |kind: &str| {
+        rows.iter().any(|r| {
+            r["kind"].as_str() == Some(kind) && r["stands"].as_bool() == Some(true) && r["blob_held"].as_bool() == Some(true)
+        })
+    };
+    assert!(stands("file_manifest"), "the file-tree row stands with its blob held: {body}");
+    assert!(stands("build_approval"), "the approval stands: {body}");
+}

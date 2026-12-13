@@ -97,14 +97,23 @@ impl Kind {
         }
     }
 
-    /// The kind a row of `family` is, where the family is one of the three.
+    /// The kind a row of `dimension` is, where it is one of the three. The
+    /// dimension, not the family id: an approval's family is the wider
+    /// `agent_files:.kind:.platform_or_target`, and only its `build` kind is
+    /// taken here.
     #[must_use]
-    pub fn of_family(family: &str) -> Option<Self> {
-        if family.starts_with("provenance:build_manifest:") {
+    pub fn of_dimension(dimension: &str) -> Option<Self> {
+        let named = |prefix: &str| {
+            dimension
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(":v1"))
+                .is_some_and(|target| !target.is_empty())
+        };
+        if named("provenance:build_manifest:") {
             Some(Self::Build)
-        } else if family.starts_with("provenance:file_manifest:") {
+        } else if named("provenance:file_manifest:") {
             Some(Self::Tree)
-        } else if family.starts_with("agent_files:build:") {
+        } else if named("agent_files:build:") {
             Some(Self::Approval)
         } else {
             None
@@ -340,12 +349,12 @@ async fn register(State(st): State<BuildsState>, body: Bytes) -> Response {
             return refuse(StatusCode::BAD_REQUEST, "builds.not_a_statement", "not_a_statement", format!("the statement does not decode: {why}"))
         }
     };
-    let Some(kind) = Kind::of_family(&row.family) else {
+    let Some(kind) = kind_of(&row) else {
         return refuse(
             StatusCode::FORBIDDEN,
             "builds.not_a_build_row",
             "not_a_build_row",
-            format!("family {:?} is not a build manifest, a file-tree manifest or an approval", row.family),
+            format!("a row of family {:?} is not a build manifest, a file-tree manifest or an approval", row.family),
         );
     };
     if let Err(e) = st.engine.put_edition2_statement(&statement, None).await {
@@ -370,9 +379,15 @@ async fn held_kind(engine: &Engine, row: &RowId) -> Result<Option<Kind>, Respons
     let Some(statement) = voices.first() else {
         return Ok(None);
     };
-    Ok(ciris_persist::ask::rows::decode_statement(statement)
-        .ok()
-        .and_then(|r| Kind::of_family(&r.family)))
+    Ok(ciris_persist::ask::rows::decode_statement(statement).ok().and_then(|r| kind_of(&r)))
+}
+
+/// The kind of a decoded row, by its payload's `dimension`.
+fn kind_of(row: &ciris_persist::federation::edition2::door::AdmittedRow) -> Option<Kind> {
+    row.payload
+        .get_text("dimension")
+        .and_then(ciris_verify_core::cde::Value::as_text)
+        .and_then(Kind::of_dimension)
 }
 
 fn blob_plane_error(e: &BlobPlaneError) -> Response {
@@ -533,6 +548,12 @@ async fn approvals_of(engine: &Engine, target: &str, tree_hashes: &[Digest32]) -
     })?;
     let mut out = Vec::new();
     for id in ids {
+        // The family holds every `agent_files:*` row; only this target's
+        // approvals are read.
+        match held_dimension(engine, &id).await? {
+            Some(d) if d == dim => {}
+            _ => continue,
+        }
         match engine.approval_standing(&id).await {
             Ok(a) => {
                 if a.standing.manifest_hash.is_some_and(|h| tree_hashes.contains(&h)) {
@@ -546,6 +567,21 @@ async fn approvals_of(engine: &Engine, target: &str, tree_hashes: &[Digest32]) -
         }
     }
     Ok(out)
+}
+
+/// The `dimension` of the held row `row`, where it is held and decodes.
+async fn held_dimension(engine: &Engine, row: &RowId) -> Result<Option<String>, Response> {
+    let voices = engine.federation_directory().edition2_voices(row).await.map_err(|e| {
+        refuse(StatusCode::SERVICE_UNAVAILABLE, "builds.store_unavailable", "store_unavailable", format!("read the row: {e}"))
+    })?;
+    Ok(voices.first().and_then(|st| {
+        ciris_persist::ask::rows::decode_statement(st).ok().and_then(|r| {
+            r.payload
+                .get_text("dimension")
+                .and_then(ciris_verify_core::cde::Value::as_text)
+                .map(str::to_owned)
+        })
+    }))
 }
 
 /// The build registry's routes. Public: a row's signature and the pipeline's
@@ -572,12 +608,17 @@ mod tests {
     }
 
     #[test]
-    fn a_family_names_its_kind_and_no_other_family_does() {
-        assert_eq!(Kind::of_family("provenance:build_manifest:x86_64-unknown-linux-gnu"), Some(Kind::Build));
-        assert_eq!(Kind::of_family("provenance:file_manifest:python-source-tree"), Some(Kind::Tree));
-        assert_eq!(Kind::of_family("agent_files:build:python-source-tree"), Some(Kind::Approval));
-        assert_eq!(Kind::of_family("trust:accepts"), None);
-        assert_eq!(Kind::of_family("key:record"), None);
+    fn a_dimension_names_its_kind_and_no_other_dimension_does() {
+        assert_eq!(Kind::of_dimension("provenance:build_manifest:x86_64-unknown-linux-gnu:v1"), Some(Kind::Build));
+        assert_eq!(Kind::of_dimension("provenance:file_manifest:python-source-tree:v1"), Some(Kind::Tree));
+        assert_eq!(Kind::of_dimension("agent_files:build:python-source-tree:v1"), Some(Kind::Approval));
+        // Another kind of the approval's family is not a build approval.
+        assert_eq!(Kind::of_dimension("agent_files:runtime:python-source-tree:v1"), None);
+        // A family id is not a dimension, and a dimension needs its target.
+        assert_eq!(Kind::of_dimension("agent_files:.kind:.platform_or_target"), None);
+        assert_eq!(Kind::of_dimension("provenance:build_manifest::v1"), None);
+        assert_eq!(Kind::of_dimension("trust:accepts:v1"), None);
+        assert_eq!(Kind::of_dimension("key:record"), None);
     }
 
     #[test]
