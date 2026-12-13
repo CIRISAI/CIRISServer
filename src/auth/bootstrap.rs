@@ -1250,6 +1250,14 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
     match store::upsert(&st.engine, cert).await {
         Ok(()) => {
             super::pending_owner::clear().await;
+            // The owner's acceptance of the roots in force, where the owner's
+            // pen opens on this node. Off the claim's own path: never fatal.
+            {
+                let engine = st.engine.clone();
+                tokio::spawn(async move {
+                    crate::mesh_genesis::accept_roots_as_owner_here(&engine).await;
+                });
+            }
             // Consume the one-time PIN (no replay; route is also 409-closed now):
             // clear it from memory AND delete its durable file so the secret does not
             // linger on disk after the node is claimed.

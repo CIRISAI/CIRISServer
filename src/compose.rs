@@ -787,6 +787,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 // CIRISServer#992: mend a node the old first-run sign-in left
                 // with an account of its own holding the owner's sign-in.
                 crate::auth::pending_owner::repair_preclaim_account(&engine).await;
+                // The owner's acceptance of each root in force, where a claim made
+                // before the persist 62 write existed left none.
+                crate::mesh_genesis::accept_roots_as_owner_here(&engine).await;
                 outcome
             }
             // A bad seed must not silently downgrade owner-claim to "open forever"; fail boot.

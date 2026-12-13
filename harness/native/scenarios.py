@@ -3628,6 +3628,74 @@ def stage_owner_after_a_day(ctx: Ctx) -> None:
             ctx.step.fail(f"owner992:{k}_NOT", f"after the owner session ended, {k} did not lead back to the owner",
                           [new], r"oauth|owner|session|remember|login", way=str(ways.get(k)))
 
+
+def _trust(n: Node) -> Tuple[int, Any]:
+    return n.api("GET", "/v1/trust-root")
+
+
+def _owner_accepts(n: Node) -> Optional[List[Any]]:
+    """The roots in force, when the owner accepts every one of them."""
+    st, body = _trust(n)
+    roots = body.get("roots") if isinstance(body, dict) else None
+    if st == 200 and roots and all(r.get("owner_accepts") is True for r in roots):
+        return roots
+    return None
+
+
+def stage_owner_accepts_roots(ctx: Ctx) -> None:
+    """The owner's acceptance of each root in force (persist 62
+    `produce::accept_root`): written after the claim, kept and not written
+    again across a restart, withdrawn by the un-trust, and not written back
+    at the next boot."""
+    a, _ = ctx.pair()
+    st, body = _trust(a)
+    ctx.step("root_accept:read", proves="GET /v1/trust-root lists each root in force and the owner's acceptance",
+             status=st, owner=(body or {}).get("owner") if isinstance(body, dict) else None,
+             roots=str((body or {}).get("roots") if isinstance(body, dict) else body)[:300])
+    try:
+        roots = wait_for(f"{a.name}: the owner accepts every root in force", lambda: _owner_accepts(a), 60)
+    except MeshError as e:
+        ctx.step.fail("root_accept:claim_NOT", "after the claim the owner must hold a live acceptance of every "
+                      "root in force (mesh_genesis::accept_roots_as_owner_here)", [a],
+                      r"owner root acceptance|trust root ACCEPTED|accept", why=str(e)[:300])
+        return
+    names = [r["root"] for r in roots]
+    ctx.step("root_accept:claim", proves="the claim wrote the owner's acceptance of each root in force",
+             roots=names, bundles=[r.get("bundle", "")[:16] for r in roots])
+    wrote_before = len(a.grep(r"trust root ACCEPTED BY THE OWNER"))
+    a.stop()
+    a.start()
+    kept = _owner_accepts(a)
+    wrote_after = len(a.grep(r"trust root ACCEPTED BY THE OWNER", since_start=True))
+    ctx.step("root_accept:restart", proves="a restart keeps the acceptance and writes no second one",
+             kept=bool(kept), written_before=wrote_before, written_this_boot=wrote_after)
+    if not kept or wrote_after != 0:
+        ctx.step.fail("root_accept:restart_NOT", "the acceptance must be held after a restart and not written twice",
+                      [a], r"owner root acceptance|trust root ACCEPTED")
+        return
+    gone: Dict[str, Any] = {}
+    for root in names:
+        st, body = a.api("DELETE", f"/v1/trust-root/{root}")
+        gone[root] = (st, (body or {}).get("withdrawn") if isinstance(body, dict) else str(body)[:200])
+    st, body = _trust(a)
+    after = {r["root"]: r.get("owner_accepts") for r in (body.get("roots") or [])} if isinstance(body, dict) else {}
+    ctx.step("root_accept:untrust", proves="the un-trust withdraws the owner's acceptance (produce::accept_root_withdraw)",
+             answers=str(gone), owner_accepts_after=str(after))
+    if any(v[0] != 200 or v[1] is not True for v in gone.values()) or any(v is not False for v in after.values()) or not after:
+        ctx.step.fail("root_accept:untrust_NOT", "DELETE /v1/trust-root/{root} must withdraw the owner's live acceptance",
+                      [a], r"UN-TRUSTED|withdraw|trust_root")
+        return
+    a.stop()
+    a.start()
+    st, body = _trust(a)
+    again = {r["root"]: r.get("owner_accepts") for r in (body.get("roots") or [])} if isinstance(body, dict) else {}
+    rewrote = len(a.grep(r"trust root ACCEPTED BY THE OWNER", since_start=True))
+    ctx.step("root_accept:stays_untrusted", proves="a boot after the un-trust does not accept the root again",
+             owner_accepts=str(again), written_this_boot=rewrote)
+    if rewrote != 0 or any(v is not False for v in again.values()) or not again:
+        ctx.step.fail("root_accept:stays_untrusted_NOT", "a root the owner withdrew must stay withdrawn across a boot",
+                      [a], r"owner root acceptance|trust root ACCEPTED")
+
 STAGES: Dict[str, Callable[[Ctx], None]] = {
     "contact_request_by_id": stage_contact_request_by_id,
     "churn": stage_churn, "arrive": stage_arrive, "seat_cost": stage_seat_cost,
@@ -3649,6 +3717,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
     "short_sessions": stage_short_sessions, "signin_before_owner": stage_signin_before_owner,
     "owner_after_a_day": stage_owner_after_a_day,
+    "owner_accepts_roots": stage_owner_accepts_roots,
     "later_rooms": stage_later_rooms, "later_chat": stage_later_chat, "later_invite": stage_later_invite,
     "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "announce_now": stage_announce_now, "roll_further_key": stage_roll_further_key, "leave_room": stage_leave_room, "age_adult": stage_age_adult, "later_invites": stage_later_device_invites, "pending_invite": stage_pending_invite, "pending_invite_later": stage_pending_invite_reaches_later, "later_contact": stage_later_device_contact, "fed_claim_link": stage_fed_claim_link,
 }
@@ -3656,6 +3725,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
 # scenario → (default topology, stages)
 SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "claim": ("pair", ["boot", "claim"]),
+    "owner_accepts_roots": ("pair", ["boot", "claim", "owner_accepts_roots"]),
     "contact_request": ("pair-via-canonical", ["boot", "claim", "contact_request", "codes_chat"]),
     "contact_request_away": ("pair-via-canonical", ["boot", "claim", "contact_request_away"]),
     # The contact request, the pair room and a room file, each person linked

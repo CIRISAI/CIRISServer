@@ -655,26 +655,15 @@ async fn accept_trust_root_as_node_key(
 ///
 /// Returns `false` when there was nothing to withdraw (no live acceptance) —
 /// distinct from an error, because "already un-trusted" is a success.
-/// **The OWNER's acceptance** — `delegates_to(owner → R, infra:attest, infra:serve)`
-/// at federation, signed with the owner's pen, for every root this node
-/// accepted (CIRISServer#632 step 2; Eric's ruling 2026-09-23: trust lives on
-/// the owner, the node inherits through the owner-binding — CC 4.4.3.8).
+/// **The OWNER's acceptance** of every root in force on this node: one
+/// `trust:accepts:v1` edge per root lineage (`sub` = the lineage's
+/// `family_key_id`), naming the newest bundle in force as its attached head,
+/// placed at `self` and signed with the owner's own key (CC 3.2: a node's
+/// reader counts its owner's acceptance edges; the node's own are read only
+/// while the owner has signed none).
 ///
-/// Edge's `Rooted(P)` at node N (CIRISEdge#659, `FSD/CIRIS_EDGE_TRANSPORT.md`
-/// §5.3) is `∃R ∈ roots_of(owner_of(N)) ∩ roots_of(owner_of(P)) ∧ valid ∧
-/// pinned`, with `roots_of(k)` = persist's `trusted_roots_of(k)`: the live
-/// `delegates_to(k → R, infra:*)` at federation tier. [`accept_trust_root`]
-/// writes that edge for the NODE key — bootstrap default trust, the row an
-/// operator deletes to un-trust. This writes the owner's, which is the one the
-/// walk reads. Same envelope shape as the node's (the id `trust-edge:{who}:{R}`
-/// under `references_attestation_id`, the two `infra:*` scopes), so persist's
-/// `trust_root_valid` leg 1 reads both through one predicate.
-///
-/// Roots = every root any key this node IS has accepted
-/// (`peer::own_keys_of_this_node`, so a split install's actor AND node key both
-/// count) ∪ the baked charter root. Never the owner's own key. Idempotent: a
-/// root the owner already accepts is skipped, and the row is
-/// [`crate::attest::emit`]-minted (one author for row and envelope, #402).
+/// Idempotent: a root the owner already holds a live edge for is skipped.
+/// Each write is read back by the reader's own read before it is reported.
 ///
 /// Returns the roots newly accepted this call.
 pub async fn accept_trust_roots_as_owner(
@@ -682,60 +671,275 @@ pub async fn accept_trust_roots_as_owner(
     owner_signer: &crate::gone::persist::prelude::LocalSigner,
     owner_key_id: &str,
 ) -> Result<Vec<String>, GenesisError> {
-    use crate::gone::persist::federation::types::cohort_scope;
+    use ciris_persist::ask::accord_root::live_acceptances;
+    use ciris_persist::ask::produce::{accept_root, BindingScope};
 
-    let mut newly = Vec::new();
-    for root in roots_this_node_accepts(engine).await? {
-        if root == owner_key_id {
-            continue;
-        }
-        if holds_labelled_acceptance(engine, owner_key_id, &root).await? {
-            tracing::debug!(owner = %owner_key_id, root = %root, "owner already accepts this root");
-            continue;
-        }
-        let envelope = acceptance_envelope(engine, owner_key_id, &root).await?;
-        let attestation_id = match crate::attest::emit(
-            engine,
-            crate::attest::KeySigner::Local(owner_signer),
-            crate::attest::Spec::new(
-                attestation_type::DELEGATES_TO,
-                cohort_scope::FEDERATION,
-                envelope,
-            )
-            .attested_to(&root),
-        )
+    // Persist 62: the 0.5 attestation write is retired. The acceptance is an
+    // edition-2 `trust:accepts:v1` edge, drafted by `produce::accept_root`,
+    // signed by the owner's own key and put through the statement door.
+    let pen = pen_of(owner_signer).await?;
+    let dir = engine.federation_directory();
+    let held = live_acceptances(dir.as_ref(), &pen.iss)
         .await
-        {
-            Ok(id) => id,
-            Err(e) if is_head_not_yet_held(&format!("{e:#}")) => continue,
-            Err(e) => {
-                return Err(GenesisError::Directory(format!(
-                    "write the owner's trust:accepts: {e:#}"
-                )))
-            }
-        };
+        .map_err(|e| GenesisError::Directory(format!("read the owner's acceptances: {e}")))?;
+    let mut newly = Vec::new();
+    for (root, tip) in roots_in_force(engine).await? {
+        // One live edge per lineage: a later bundle of the lineage (an amend,
+        // a re-seat, a recovery) needs no new edge.
+        if held.iter().any(|a| a.root == root) {
+            tracing::debug!(owner = %pen.iss, root = %root, "owner already accepts this root");
+            continue;
+        }
+        let draft = accept_root(&pen, &root, Some(&tip), &[], now_ms(), &BindingScope::SelfScope)
+            .map_err(|e| {
+                GenesisError::Directory(format!("draft the owner's acceptance of {root}: {e}"))
+            })?;
+        let statement = sign_with(owner_signer, &draft).await?;
+        engine
+            .put_edition2_statement(&statement, None)
+            .await
+            .map_err(|e| {
+                GenesisError::Directory(format!(
+                    "the owner's acceptance of {root} was refused at this node's door: {e}"
+                ))
+            })?;
+        // Read it back by the reader's own read: a row the door kept and the
+        // reader does not count is not an acceptance.
+        let landed = live_acceptances(dir.as_ref(), &pen.iss)
+            .await
+            .map_err(|e| {
+                GenesisError::Directory(format!("read back the owner's acceptance of {root}: {e}"))
+            })?
+            .iter()
+            .any(|a| a.root == root);
+        if !landed {
+            return Err(GenesisError::Directory(format!(
+                "the owner's acceptance of {root} was put and is not held live"
+            )));
+        }
         tracing::info!(
-            owner = %owner_key_id,
+            owner = %pen.iss,
+            owner_key_id = %owner_key_id,
             trust_root = %root,
-            attestation_id = %attestation_id,
-            "trust root ACCEPTED BY THE OWNER — delegates_to(owner → root, infra:*) at \
-             federation; this is the edge peers walk for Rooted (CIRISEdge#659). Withdraw \
-             it to un-trust."
+            bundle = %hex::encode(tip),
+            "trust root ACCEPTED BY THE OWNER — a trust:accepts:v1 edge naming the bundle in \
+             force, signed by the owner's key. Withdraw it to un-trust."
         );
         newly.push(root);
+    }
+    if !newly.is_empty() {
+        crate::mesh_runtime::wake_store().await;
     }
     Ok(newly)
 }
 
-/// **The roots this node accepts**: every root a key this node IS holds a live
-/// acceptance of, plus the baked charter root it trusts. Read once, for the
-/// owner's acceptance written with the pen in hand
+/// **The roots this node accepts**: the lineage name (`family_key_id`) of each
+/// genesis bundle in force here. Persist imports the baked genesis at open and
+/// a node reads at it; an imported root is in force once its bundle is held
+/// Valid. Read for the owner's acceptance written with the pen in hand
 /// ([`accept_trust_roots_as_owner`]) and for the request a node files when the
 /// pen is not here (`crate::owner_requests`).
 pub(crate) async fn roots_this_node_accepts(
     engine: &crate::gone::persist::prelude::Engine,
 ) -> Result<Vec<String>, GenesisError> {
-    Err(GenesisError::Directory("mesh_genesis.accepted_roots_awaits_persist: the 0.5 trust:accepts read is not in persist 62".into()))
+    Ok(roots_in_force(engine).await?.into_iter().map(|(root, _)| root).collect())
+}
+
+/// Each root in force with the object id of its newest tip (what an
+/// acceptance names as `attached_head_digest`, as persist's own
+/// `Engine::accept_root` picks it).
+pub(crate) async fn roots_in_force(
+    engine: &crate::gone::persist::prelude::Engine,
+) -> Result<Vec<(String, ciris_verify_core::edition2::Digest32)>, GenesisError> {
+    let tips = ciris_persist::federation::edition2::genesis::bundles_in_force(
+        engine.federation_directory().as_ref(),
+    )
+    .await
+    .map_err(|e| GenesisError::Directory(format!("read the genesis in force: {e}")))?;
+    let mut newest: std::collections::BTreeMap<String, (u64, ciris_verify_core::edition2::Digest32)> =
+        std::collections::BTreeMap::new();
+    for t in tips {
+        match newest.get(&t.family_key_id) {
+            Some((at, _)) if *at >= t.asserted_at => {}
+            _ => {
+                newest.insert(t.family_key_id.clone(), (t.asserted_at, t.object_id));
+            }
+        }
+    }
+    Ok(newest.into_iter().map(|(root, (_, tip))| (root, tip)).collect())
+}
+
+/// Does `owner` hold a live acceptance of `root`, by the read persist's node
+/// reader counts?
+pub(crate) async fn owner_accepts_root(
+    engine: &crate::gone::persist::prelude::Engine,
+    owner: &str,
+    root: &str,
+) -> Result<bool, GenesisError> {
+    Ok(ciris_persist::ask::accord_root::live_acceptances(
+        engine.federation_directory().as_ref(),
+        owner,
+    )
+    .await
+    .map_err(|e| GenesisError::Directory(format!("read {owner}'s acceptances: {e}")))?
+    .iter()
+    .any(|a| a.root == root))
+}
+
+/// Has `owner` EVER signed an acceptance of `root`, live or since withdrawn?
+/// Read over the trust family's held rows. Persist's own scan
+/// (`ask::accord_root::edges_scan`) computes the same fact and does not
+/// export it. Persist 62.11 adds `accord_root::ever_accepted`; this is
+/// replaced by that read at the 62.11 adopt. Keyed on the author key, as
+/// persist's is: an edge signed under an earlier key of the owner does not
+/// show under a rotated one.
+pub(crate) async fn owner_ever_accepted_root(
+    engine: &crate::gone::persist::prelude::Engine,
+    owner: &str,
+    root: &str,
+) -> Result<bool, GenesisError> {
+    use ciris_persist::ask::rows::{self, Loaded};
+    const ACCEPTS: &str = "trust:accepts:v1";
+    let dir = engine.federation_directory();
+    let family = ciris_persist::federation::edition2::emit::family_of_dimension(ACCEPTS)
+        .ok_or_else(|| GenesisError::Directory(format!("no family for {ACCEPTS}")))?;
+    let ids = rows::rows_by_family(dir.as_ref(), &family)
+        .await
+        .map_err(|e| GenesisError::Directory(format!("read the trust family's rows: {e}")))?;
+    let mut found = false;
+    let mut waiting = 0usize;
+    for id in ids {
+        let loaded = rows::load_row(dir.as_ref(), &id)
+            .await
+            .map_err(|e| GenesisError::Directory(format!("load a trust row: {e}")))?;
+        match loaded {
+            Loaded::Row(row) => {
+                let is_edge = row
+                    .payload
+                    .as_ref()
+                    .and_then(|p| p.get_text("dimension"))
+                    .and_then(ciris_verify_core::cde::Value::as_text)
+                    == Some(ACCEPTS);
+                if is_edge && row.sub == root && row.author.as_deref() == Some(owner) {
+                    found = true;
+                }
+            }
+            // A held row that cannot be presented yet may be the owner's
+            // edge. Reading it as "never" would write a second edge and
+            // re-trust a root the owner un-trusted, so this is no answer
+            // (persist's scan waits the same way: `RootError::Waiting`).
+            Loaded::Absent | Loaded::NotPresentable { .. } => waiting += 1,
+            // An unproven statement is no one's edge; a signed object is no row.
+            _ => {}
+        }
+    }
+    if found {
+        return Ok(true);
+    }
+    if waiting > 0 {
+        return Err(GenesisError::Directory(format!(
+            "{waiting} row(s) of the trust family are held and not presentable yet; \
+             whether {owner} ever accepted {root} is not known until they are"
+        )));
+    }
+    Ok(false)
+}
+
+/// **At boot and after a local claim**: the owner's acceptance of each root
+/// in force, when one is missing and the owner's pen opens on this node. A
+/// node claimed before this write existed has none; this writes it once.
+/// Logged, never fatal. The pen is opened only when an acceptance is missing.
+pub async fn accept_roots_as_owner_here(
+    engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>,
+) {
+    let node = match crate::node_key::this_node_id(engine).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(error = %e, "owner root acceptance: this node's id could not be read — skipped");
+            return;
+        }
+    };
+    let dir = engine.federation_directory();
+    let owner = match crate::auth::ownership::owner_of(dir.as_ref(), &node).await {
+        Ok(Some(o)) => o,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(error = %e, "owner root acceptance: the owner reading failed — skipped");
+            return;
+        }
+    };
+    let roots = match roots_in_force(engine).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "owner root acceptance: the genesis in force could not be read — skipped");
+            return;
+        }
+    };
+    // Only a root the owner has NEVER signed an acceptance of. An owner who
+    // withdrew theirs un-trusted the root; a boot must not write it back.
+    let mut missing = Vec::new();
+    for (root, _) in &roots {
+        match owner_ever_accepted_root(engine, &owner, root).await {
+            Ok(true) => {}
+            Ok(false) => missing.push(root.clone()),
+            Err(e) => {
+                tracing::warn!(error = %e, root = %root, "owner root acceptance: the owner's edges could not be read — skipped");
+                return;
+            }
+        }
+    }
+    if missing.is_empty() {
+        tracing::debug!(owner = %owner, "owner root acceptance: the owner has signed one (live or withdrawn) for every root in force");
+        return;
+    }
+    let capsule = match crate::owner_signer_capsule::for_owned_node(engine, &node).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::info!(
+                owner = %owner, roots = ?missing, refusal = ?e,
+                "owner root acceptance: missing, and the owner's pen does not open on this node — \
+                 it is written on a node of the owner's that holds the pen"
+            );
+            return;
+        }
+    };
+    match accept_trust_roots_as_owner(engine, capsule.local_signer(), capsule.key_id()).await {
+        Ok(newly) => tracing::info!(owner = %owner, roots = ?newly, "owner root acceptance: written with the owner's pen on this node"),
+        Err(e) => tracing::warn!(
+            owner = %owner, roots = ?missing, error = %e,
+            "owner root acceptance FAILED (non-fatal; the next boot retries)"
+        ),
+    }
+}
+
+/// The pen of a composite signer: its key's thumbprint and identity reference.
+async fn pen_of(
+    signer: &crate::gone::persist::prelude::LocalSigner,
+) -> Result<ciris_persist::ask::produce::Pen, GenesisError> {
+    let key = ciris_persist::federation::edition2::produce::composite_public_key(signer)
+        .await
+        .map_err(|e| GenesisError::Directory(format!("the signer's composite key: {e}")))?;
+    let kid = ciris_verify_core::edition2::thumbprint(&key);
+    Ok(ciris_persist::ask::produce::Pen {
+        kid,
+        iss: ciris_verify_core::edition2::identity_ref(&kid),
+    })
+}
+
+/// Sign a draft into a statement with `signer`.
+async fn sign_with(
+    signer: &crate::gone::persist::prelude::LocalSigner,
+    draft: &ciris_persist::federation::edition2::emit::Draft,
+) -> Result<Vec<u8>, GenesisError> {
+    let sig = signer
+        .sign_composite(&draft.sig_structure)
+        .await
+        .map_err(|e| GenesisError::Directory(format!("sign: {e}")))?;
+    Ok(draft.assemble(sig))
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
 }
 
 /// **A node's allegiance facts** — the signed rows a peer's Rooted walk reads
@@ -1015,59 +1219,85 @@ pub async fn withdraw_trust_acceptance(
     engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>,
     root: &str,
 ) -> Result<bool, GenesisError> {
-    use crate::gone::persist::federation::types::{attestation_type, cohort_scope};
-    use crate::gone::persist::federation::EmitAttestationInput;
+    use ciris_persist::ask::accord_root::live_acceptances;
+    use ciris_persist::ask::produce::accept_root_withdraw;
 
-    // EVERY key that accepted the root, each withdrawing its OWN acceptance
-    // with its own pen. On a split home `accept_trust_root` writes one as the
-    // engine (the agent) AND one as the NODE (`accept_trust_root_as_node_key`
-    // — the edge serve gate's `local_key_id`); withdrawing only the engine's
-    // left the node trusting the root (2026-10-28 audit). A standalone node
-    // has one key and this is one pass, as before.
-    let agent_engine = (**engine).clone();
-    let mut signers: Vec<crate::gone::persist::prelude::Engine> = vec![agent_engine];
-    if crate::node_key::held_node_signer().is_some() {
-        match crate::node_key::node_engine(engine) {
-            Ok(e) => signers.push(e),
-            Err(e) => tracing::warn!(error = %e, "trust acceptance: the node-signed half is not withdrawn"),
-        }
+    // Persist 62: each live `trust:accepts:v1` edge is retired by a `withdraws`
+    // its own author signs (`produce::accept_root_withdraw`). Every key held
+    // on this node withdraws its own: the owner's (the edge the node's reader
+    // counts), the node key's on a split home, and the engine's.
+    let dir = engine.federation_directory();
+    let node = crate::node_key::this_node_id(engine)
+        .await
+        .map_err(|e| GenesisError::Directory(format!("resolve node identity: {e}")))?;
+    let capsule = crate::owner_signer_capsule::for_owned_node(engine, &node).await.ok();
+    let node_signer = crate::node_key::held_node_signer();
+    let mut hands: Vec<(&str, &crate::gone::persist::prelude::LocalSigner)> = Vec::new();
+    if let Some(c) = capsule.as_ref() {
+        hands.push(("owner", c.local_signer()));
     }
-    let mut withdrawn: Vec<(String, Vec<String>)> = Vec::new();
-    for signer in &signers {
-        let key_id = signer
-            .local_derived_key_id()
+    if let Some(n) = node_signer.as_deref() {
+        hands.push(("node", n));
+    }
+    match engine.composite_signer("trust_root_withdraw") {
+        Ok(s) => hands.push(("engine", s)),
+        Err(e) => tracing::warn!(error = %e, "trust acceptance: the engine's own key cannot sign here"),
+    }
+
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut withdrawn: Vec<(String, String)> = Vec::new();
+    for (who, signer) in hands {
+        let pen = pen_of(signer).await?;
+        if !seen.insert(pen.iss.clone()) {
+            continue;
+        }
+        let live = live_acceptances(dir.as_ref(), &pen.iss)
             .await
-            .map_err(|e| GenesisError::Directory(format!("resolve node identity: {e}")))?;
-        // EVERY live acceptance: an upgraded node holds the legacy unlabelled
-        // edge AND the labelled one written beside it, and persist counts
-        // either, so withdrawing one left the root trusted (Codex on #725).
-        let accepted = live_acceptance_ids(engine, &key_id, root).await?;
-        for accepted_id in &accepted {
-            let envelope = crate::gone::persist::federation::withdraws_attestation_envelope(
-                accepted_id,
-                attestation_type::DELEGATES_TO,
-            );
-            // A `withdraws` row: persist retires a row only for a structural
-            // retraction (`withdraws` / `recants`, precedence::retired_ids). The
-            // withdrawal used to be written as a `delegates_to` carrying a
-            // `withdraws` envelope, which no fold reads as a retraction — so
-            // un-trusting a root never un-trusted it.
-            let mut input = EmitAttestationInput::with_envelope(
-                attestation_type::WITHDRAWS,
-                crate::attest::envelope_core(envelope)
-                    .map_err(|e| GenesisError::CharterInvalid(e.to_string()))?,
-                cohort_scope::FEDERATION,
-            );
-            input.attested_key_id = Some(root.to_string());
-            signer
-                .emit_attestation_self(input)
+            .map_err(|e| GenesisError::Directory(format!("read the {who} key's acceptances: {e}")))?;
+        let mut any = false;
+        for a in live.iter().filter(|a| a.root == root) {
+            let draft = accept_root_withdraw(&pen, &a.statement, now_ms()).map_err(|e| {
+                GenesisError::Directory(format!("draft the {who} key's withdrawal: {e}"))
+            })?;
+            let statement = sign_with(signer, &draft).await?;
+            engine
+                .put_edition2_statement(&statement, None)
                 .await
-                .map_err(|e| GenesisError::Directory(format!("withdraw trust:accepts: {e}")))?;
+                .map_err(|e| {
+                    GenesisError::Directory(format!(
+                        "the {who} key's withdrawal was refused at this node's door: {e}"
+                    ))
+                })?;
+            withdrawn.push((who.to_owned(), a.row_id.hex()));
+            any = true;
         }
-        if !accepted.is_empty() {
-            withdrawn.push((key_id, accepted));
+        // Read it back: the edge must no longer be live.
+        if any
+            && live_acceptances(dir.as_ref(), &pen.iss)
+                .await
+                .map_err(|e| {
+                    GenesisError::Directory(format!("read back the {who} key's acceptances: {e}"))
+                })?
+                .iter()
+                .any(|a| a.root == root)
+        {
+            return Err(GenesisError::Directory(format!(
+                "the {who} key's withdrawal of {root} was put and its acceptance is still live"
+            )));
         }
     }
+
+    // The node's reader counts its OWNER's edges. An owner's live acceptance
+    // that no pen here can withdraw leaves the root trusted: say so.
+    if let Ok(Some(owner)) = crate::auth::ownership::owner_of(dir.as_ref(), &node).await {
+        if !seen.contains(&owner) && owner_accepts_root(engine, &owner, root).await? {
+            return Err(GenesisError::Directory(format!(
+                "the owner's acceptance of {root} is live and the owner's pen does not open on \
+                 this node; withdraw it on a node of the owner's that holds the pen"
+            )));
+        }
+    }
+
     if withdrawn.is_empty() {
         tracing::info!(
             root = %root,
@@ -1075,45 +1305,12 @@ pub async fn withdraw_trust_acceptance(
         );
         return Ok(false);
     }
+    crate::mesh_runtime::wake_store().await;
     tracing::warn!(
         trust_root = %root, withdrawn = ?withdrawn,
-        "TRUST ROOT UN-TRUSTED — acceptance withdrawn by every key that held one. The \
-         capability cascade now fails closed on its own: serve gate withholds, agent \
-         capabilities gate off."
+        "TRUST ROOT UN-TRUSTED — acceptance withdrawn by every key held here that signed one."
     );
     Ok(true)
-}
-
-/// The `attestation_id`s of this node's LIVE acceptances of `root`: its
-/// `delegates_to` rows naming the root that are not themselves withdrawals and
-/// that no withdrawal of its own references.
-async fn live_acceptance_ids(
-    engine: &crate::gone::persist::prelude::Engine,
-    node_key_id: &str,
-    root: &str,
-) -> Result<Vec<String>, GenesisError> {
-    let rows = engine
-        .federation_directory()
-        .attestations_by_all(node_key_id)
-        .await
-        .map_err(|e| GenesisError::Directory(format!("read acceptances: {e}")))?;
-    // persist's ONE retraction fold, so "live" here is what `trusted_roots_of`
-    // means by it.
-    let refs: Vec<&crate::gone::persist::federation::types::Attestation> = rows.iter().collect();
-    let dead = crate::gone::persist::federation::precedence::retired_ids(&refs);
-    Ok(rows
-        .iter()
-        .filter(|a| {
-            a.attested_key_id == root
-                && a.attestation_type
-                    == crate::gone::persist::federation::types::attestation_type::DELEGATES_TO
-                // A pre-fix withdrawal (a `delegates_to` with a `withdraws`
-                // envelope) is not an acceptance.
-                && a.attestation_envelope.get("kind") != Some(&serde_json::json!("withdraws"))
-                && !dead.contains(&a.attestation_id)
-        })
-        .map(|a| a.attestation_id.clone())
-        .collect())
 }
 
 /// Has this node already accepted `root`? Idempotency for [`accept_trust_root`].

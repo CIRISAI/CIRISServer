@@ -62,8 +62,31 @@ fn err(code: StatusCode, reason: &str, msg: impl Into<String>) -> Response {
 /// bundles, the head, any fork, and the first bundles of another root.
 async fn list_roots(State(st): State<TrustRootState>) -> Response {
     let posture = st.engine.genesis_posture().await;
+    // Each root in force and whether this node's owner holds a live acceptance
+    // of it (`null` on an unowned node or when the read fails).
+    let owner = match crate::node_key::this_node_id(&st.engine).await {
+        Ok(node) => crate::auth::ownership::owner_of(st.engine.federation_directory().as_ref(), &node)
+            .await
+            .ok()
+            .flatten(),
+        Err(_) => None,
+    };
+    let mut roots = Vec::new();
+    for (root, tip) in crate::mesh_genesis::roots_in_force(&st.engine).await.unwrap_or_default() {
+        let owner_accepts = match owner.as_deref() {
+            Some(o) => crate::mesh_genesis::owner_accepts_root(&st.engine, o, &root).await.ok(),
+            None => None,
+        };
+        roots.push(serde_json::json!({
+            "root": root,
+            "bundle": hex::encode(tip),
+            "owner_accepts": owner_accepts,
+        }));
+    }
     match st.engine.genesis_in_force().await {
         Ok(g) => Json(serde_json::json!({
+            "owner": owner,
+            "roots": roots,
             "entrenched": posture.entrenched(),
             "banner": posture.banner(),
             "held": g.held,

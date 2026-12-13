@@ -217,7 +217,7 @@ pub async fn pending(engine: &Engine) -> anyhow::Result<Vec<OwnerRequest>> {
         if root == owner {
             continue;
         }
-        if crate::mesh_genesis::holds_labelled_acceptance(engine, &owner, &root)
+        if crate::mesh_genesis::owner_accepts_root(engine, &owner, &root)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?
         {
