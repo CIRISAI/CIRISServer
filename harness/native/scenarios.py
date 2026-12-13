@@ -3628,6 +3628,44 @@ def stage_owner_after_a_day(ctx: Ctx) -> None:
             ctx.step.fail(f"owner992:{k}_NOT", f"after the owner session ended, {k} did not lead back to the owner",
                           [new], r"oauth|owner|session|remember|login", way=str(ways.get(k)))
 
+
+def stage_upgrade_device(ctx: Ctx) -> None:
+    """The field upgrade: the joined device runs the OLD binary into Eric's
+    state (owner session ended, Google reaches the Observer), then the NEW
+    binary (`--roll-to`) starts on the same home; its boot repair must give
+    the Google sign-in to the owner."""
+    new = _phone(ctx)
+    if not getattr(ctx.args, "roll_to", None):
+        raise MeshError("owner_upgrade needs --roll-to <new ciris-server>")
+    join_token = new.token
+    time.sleep(SESSION_TTL_992 + 5)
+    st, _ = _contacts(new, join_token)
+    gst, g = _google(new)
+    tok = (g or {}).get("access_token") if isinstance(g, dict) else None
+    old = (gst, (g or {}).get("role") if isinstance(g, dict) else None, _contacts(new, tok)[0] if tok else None,
+           (g or {}).get("user_id") if isinstance(g, dict) else None)
+    ctx.step("owner992:old_state", proves="on the old binary, after the owner session ended: the field state",
+             session=st, google=str(old))
+    new.stop()
+    mark = new.log_path.stat().st_size
+    new.binary = Path(ctx.args.roll_to)
+    secs = new.start()
+    with open(new.log_path, "rb") as f:
+        f.seek(mark)
+        boot = f.read().decode("utf-8", "replace")
+    repaired = "owner sign-in repair" in boot
+    gave = "the provider sign-in now reaches the owner" in boot
+    ctx.step("owner992:upgraded", proves="the same home starts on the new binary; the boot repair moves the sign-in",
+             secs=secs, binary=str(new.binary), repair_logged=repaired, owner_got_it=gave)
+    gst, g = _google(new)
+    tok = (g or {}).get("access_token") if isinstance(g, dict) else None
+    after = (gst, (g or {}).get("role") if isinstance(g, dict) else None, _contacts(new, tok)[0] if tok else None,
+             (g or {}).get("user_id") if isinstance(g, dict) else None)
+    ctx.step("owner992:after_upgrade", proves="Google now reaches the owner: (status, role, contacts, user_id)", google=str(after))
+    if not (after[1] == "SYSTEM_ADMIN" and after[2] == 200 and str(after[3]).startswith("wa-root-")):
+        ctx.step.fail("owner992:upgrade_NOT", "after the upgrade, Google did not reach the owner", [new],
+                      r"owner sign-in|oauth|repair", google=str(after), repair_logged=repaired)
+
 STAGES: Dict[str, Callable[[Ctx], None]] = {
     "contact_request_by_id": stage_contact_request_by_id,
     "churn": stage_churn, "arrive": stage_arrive, "seat_cost": stage_seat_cost,
@@ -3648,7 +3686,7 @@ STAGES: Dict[str, Callable[[Ctx], None]] = {
     "direct_after_accept_by_id": stage_direct_after_accept_by_id,
     "call3": stage_call3, "call_pair": stage_call_pair, "add_device": stage_add_device,
     "short_sessions": stage_short_sessions, "signin_before_owner": stage_signin_before_owner,
-    "owner_after_a_day": stage_owner_after_a_day,
+    "owner_after_a_day": stage_owner_after_a_day, "upgrade_device": stage_upgrade_device,
     "later_rooms": stage_later_rooms, "later_chat": stage_later_chat, "later_invite": stage_later_invite,
     "claim_portable": stage_claim_portable, "call_again": stage_call_again, "second_away": stage_second_away, "announce_now": stage_announce_now, "roll_further_key": stage_roll_further_key, "leave_room": stage_leave_room, "age_adult": stage_age_adult, "later_invites": stage_later_device_invites, "pending_invite": stage_pending_invite, "pending_invite_later": stage_pending_invite_reaches_later, "later_contact": stage_later_device_contact, "fed_claim_link": stage_fed_claim_link,
 }
@@ -3727,6 +3765,10 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     # the owner session ends, every way back.
     "owner_after_a_day": ("pair-plus-device", ["boot", "claim", "short_sessions", "signin_before_owner", "add_device",
                                                "owner_after_a_day"]),
+    # CIRISServer#992 on an UPGRADE: the device reaches Eric's state on
+    # --binary (0.6.10), then --roll-to (0.6.11) starts on the same home.
+    "owner_upgrade": ("pair-plus-device", ["boot", "claim", "short_sessions", "signin_before_owner", "add_device",
+                                           "upgrade_device"]),
     "add_device_then_invite": ("pair-plus-device", ["boot", "claim", "add_device", "later_invites"]),
     # CIRISServer#982: an invitation pending when a device joins reaches it.
     "add_device_pending_invite": ("pair-plus-device", ["boot", "claim", "codes", "pending_invite", "add_device",
