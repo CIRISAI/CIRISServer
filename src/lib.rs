@@ -46,6 +46,8 @@ pub mod names;
 pub mod self_age;
 /// `/v1/self/network/port-mapping`: the owner's router port-mapping answer (0.6.14).
 pub mod self_network;
+/// The registry's old read paths, answered from edition-2 rows (0.7.0).
+pub mod registry_legacy;
 pub mod accord_provision;
 /// HUMANITY_ACCORD reactivation (CIRISServer#41, CC 4.2.1 §69) — the offline
 /// `accord reactivate` op: a verified 2/3 `accord:lifecycle:active` clears the halt

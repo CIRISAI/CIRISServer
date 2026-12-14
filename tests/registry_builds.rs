@@ -337,6 +337,27 @@ async fn a_granted_pipeline_registers_a_build_and_reads_it_back_standing() {
     assert_eq!(after["pipeline"].as_str(), Some(w.pipeline_pen.iss.as_str()));
     assert!(after.get("lacks").is_none() && after.get("refusal").is_none(), "{after}");
 
+    // 5. the registry's old paths answer the same standing row in the old
+    // shapes (crate::registry_legacy; Verify registry.rs at v23.16.1).
+    let get = |p: String| Request::get(p).body(Body::empty()).unwrap();
+    let (st, body) = call(&w.app, get(format!("/v1/verify/binary-manifest/{VERSION}?project={PROJECT}"))).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["version"].as_str(), Some(VERSION));
+    assert_eq!(body["binaries"][TARGET].as_str(), Some(format!("sha256:{}", hex::encode([9u8; 32])).as_str()), "{body}");
+    let (st, body) = call(&w.app, get(format!("/v1/verify/function-manifest/{VERSION}/{TARGET}?project={PROJECT}"))).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["functions"]["main"]["hash"].as_str(), Some(hex::encode([7u8; 32]).as_str()), "{body}");
+    assert_eq!(body["functions"]["main"]["size"].as_u64(), Some(16));
+    for k in ["binary_hash", "binary_version", "generated_at", "manifest_hash", "signature", "target"] {
+        assert!(body.get(k).is_some(), "function-manifest carries {k}: {body}");
+    }
+    let (st, body) = call(&w.app, get(format!("/v1/verify/function-manifests/{VERSION}?project={PROJECT}"))).await;
+    assert_eq!((st, body["targets"][0].as_str()), (StatusCode::OK, Some(TARGET)), "{body}");
+    let (st, _) = call(&w.app, get(format!("/v1/verify/binary-manifest/9.9.9?project={PROJECT}"))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "a version never registered on this mesh is 404, never an empty 200");
+    let (st, body) = call(&w.app, get("/v1/revocation/deploy-fa7a731d1b27ae4a".into())).await;
+    assert_eq!((st, body["revoked"].as_bool()), (StatusCode::OK, Some(false)), "{body}");
+
     // Another version of the project lists nothing; a blob for no row is 404.
     let (st, body) = call(&w.app, Request::get(format!("/v1/builds/{PROJECT}/9.9.9?target={TARGET}")).body(Body::empty()).unwrap()).await;
     assert_eq!((st, body["rows"].as_array().map(Vec::len)), (StatusCode::OK, Some(0)), "{body}");
@@ -544,6 +565,15 @@ async fn the_real_tool_registers_a_file_tree_and_its_approval() {
     };
     assert!(stands("file_manifest"), "the file-tree row stands with its blob held: {body}");
     assert!(stands("build_approval"), "the approval stands: {body}");
+
+    // The old path: the newest standing tree, as Verify's BuildRecord.
+    let (st, rec) = call(&w.app, Request::get(format!("/v1/builds/{VERSION}?project={PROJECT}")).body(Body::empty()).unwrap()).await;
+    assert_eq!(st, StatusCode::OK, "{rec}");
+    assert_eq!(rec["file_manifest_count"].as_u64(), Some(3), "{rec}");
+    assert!(rec["file_manifest_json"]["files"]["pkg/main.py"].is_string(), "{rec}");
+    let h = rec["file_manifest_hash"].as_str().expect("the tree's digest").to_owned();
+    let (st, by_hash) = call(&w.app, Request::get(format!("/v1/builds/hash/{h}")).body(Body::empty()).unwrap()).await;
+    assert_eq!((st, by_hash["build_id"].clone()), (StatusCode::OK, rec["build_id"].clone()), "{by_hash}");
 }
 
 

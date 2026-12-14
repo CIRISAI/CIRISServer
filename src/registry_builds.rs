@@ -870,13 +870,28 @@ pub fn router_with(engine: Arc<Engine>, upstream: Arc<dyn Upstream>) -> Router {
         pulls: Arc::new(Mutex::new(PullBook::default())),
         limits: Arc::new(Mutex::new(Limits::new())),
     };
+    // The registry's old read paths, answered from the same rows
+    // (crate::registry_legacy), behind the same limiter.
+    let legacy = {
+        use crate::registry_legacy as l;
+        let e = |st: &BuildsState| Arc::clone(&st.engine);
+        let (e1, e2, e3, e4, e5) = (e(&state), e(&state), e(&state), e(&state), e(&state));
+        Router::new()
+            .route("/v1/builds/{version}", get(move |p, q| l::build_by_version(e1, p, q)))
+            .route("/v1/builds/hash/{hash}", get(move |p| l::build_by_hash(e2, p)))
+            .route("/v1/verify/binary-manifest/{version}", get(move |p, q| l::binary_manifest(e3, p, q)))
+            .route("/v1/verify/function-manifest/{version}/{target}", get(move |p, q| l::function_manifest(e4, p, q)))
+            .route("/v1/verify/function-manifests/{version}", get(move |p, q| l::function_manifest_targets(e5, p, q)))
+            .route("/v1/revocation/{id}", get(l::revocation))
+    };
     Router::new()
         .route("/v1/builds/draft", post(draft))
         .route("/v1/builds", post(register))
         .route("/v1/builds/{a}/{b}", get(read_back).put(put_manifest))
         .layer(DefaultBodyLimit::max(MAX_BLOB_BYTES + 4096))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), limit))
-        .with_state(state)
+        .with_state(state.clone())
+        .merge(legacy)
+        .layer(axum::middleware::from_fn_with_state(state, limit))
 }
 
 #[cfg(test)]
