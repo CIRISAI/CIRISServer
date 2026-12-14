@@ -683,6 +683,15 @@ pub fn parse_serve_flags(
                     .map_err(|e| anyhow::anyhow!("--listen {v}: not a host:port ({e})"))?;
                 crate::compose::set_listen_override(addr);
             }
+            // `--api-listen <ip>`: the host the read API binds (its port is
+            // still the listen port + 1). Default: the listen address's IP.
+            "--api-listen" => {
+                let v = take_value("--api-listen", eq_value, &mut it)?;
+                let ip: std::net::IpAddr = v
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("--api-listen {v}: not an IP address ({e})"))?;
+                crate::config::set_api_host(ip);
+            }
             // 0.6 rev 5: `--bootstrap <host:port>[,<host:port>...]|none` IS the
             // mesh dial set for this process (no baked canonical hints).
             "--bootstrap" => {
@@ -699,7 +708,7 @@ pub fn parse_serve_flags(
             }
             other => {
                 return Err(anyhow::anyhow!(
-                    "unknown serve arg: {other} (usage: ciris-server [--home <path>] [--key-id <name>] [--diagnostics] [--listen <host:port>] [--bootstrap <host:port,...|none>])"
+                    "unknown serve arg: {other} (usage: ciris-server [--home <path>] [--key-id <name>] [--diagnostics] [--listen <host:port>] [--api-listen <ip>] [--bootstrap <host:port,...|none>])"
                 ))
             }
         }

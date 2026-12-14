@@ -9,7 +9,7 @@ use anyhow::Result;
 /// What `ciris-server --help` prints.
 pub const USAGE: &str = "\
 usage: ciris-server [--home <path>] [--key-id <name>] [--listen <host:port>]
-                    [--bootstrap <host:port>[,...]|none] [--diagnostics]
+                    [--api-listen <ip>] [--bootstrap <host:port>[,...]|none] [--diagnostics]
        ciris-server --version
        ciris-server identity-paths [--home <path>] [--key-id <name>]
        ciris-server identity create [--backend pkcs11|platform-sealed|software] [--label <name>]

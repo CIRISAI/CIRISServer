@@ -1079,10 +1079,11 @@ fn keyring_is_stranded(own: &std::path::Path, data: &std::path::Path) -> bool {
 }
 
 /// `serve_with_python_adapter(adapter, home=None, key_id=None, worker_threads=None,
-/// *, listen=None, bootstrap=None)` — boot the node with agent 3.0's brain
+/// *, listen=None, bootstrap=None, api_listen=None)` — boot the node with agent 3.0's brain
 /// folded in (CIRISServer#917; 0.5's entry, restored). Blocks until the node
 /// stops (`shutdown_node()`, SIGTERM, SIGINT); the agent calls it on a daemon
-/// thread.
+/// thread. The node's HTTP API binds loopback unless `api_listen` names
+/// another IP (an embedding app is its only client); the mesh keeps `listen`.
 ///
 /// `adapter` is duck-typed (`crate::py_adapter`): `adapter_type`, `enabled`,
 /// `proxy_routes() -> [{prefix, upstream}]` (a catch-all reverse proxy per
@@ -1100,8 +1101,9 @@ fn keyring_is_stranded(own: &std::path::Path, data: &std::path::Path) -> bool {
 #[pyfunction]
 #[pyo3(
     name = "serve_with_python_adapter",
-    signature = (adapter, home=None, key_id=None, worker_threads=None, *, listen=None, bootstrap=None)
+    signature = (adapter, home=None, key_id=None, worker_threads=None, *, listen=None, bootstrap=None, api_listen=None)
 )]
+#[allow(clippy::too_many_arguments)]
 fn py_serve_with_python_adapter(
     py: Python<'_>,
     adapter: Py<PyAny>,
@@ -1110,10 +1112,22 @@ fn py_serve_with_python_adapter(
     worker_threads: Option<usize>,
     listen: Option<String>,
     bootstrap: Option<Vec<String>>,
+    api_listen: Option<String>,
 ) -> PyResult<()> {
     if worker_threads.is_some() {
         crate::node_runtime::set_worker_override(worker_threads);
     }
+    // An app that embeds the node (the agent on a phone or a desktop, the
+    // desktop app) is its API's only client, on the same device: the API binds
+    // loopback unless the host asks otherwise (`api_listen="0.0.0.0"`). The
+    // mesh listener keeps its own address. (Eric, 2026-12-14.)
+    let api_ip: std::net::IpAddr = match api_listen.as_deref().map(str::trim) {
+        None | Some("") => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        Some(v) => v
+            .parse()
+            .map_err(|e| PyValueError::new_err(format!("api_listen {v}: not an IP address ({e})")))?,
+    };
+    crate::config::set_api_host(api_ip);
     if let Some(l) = listen {
         let addr: std::net::SocketAddr =
             l.parse().map_err(|e| PyValueError::new_err(format!("listen {l}: not a host:port ({e})")))?;
