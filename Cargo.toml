@@ -253,6 +253,18 @@ tower      = { version = "0.5", features = ["util"] }
 # as axum's own dependency — promoting it adds no new resolution.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 flate2     = "1"     # read the gz'd legacy-trace dump (import-traces subcommand)
+# Device integrity, ported from CIRISRegistry (src/registry_integrity.rs, 0.7.0):
+# Play Integrity + App Attest for field CIRISVerify. All four are already in the
+# lock at these versions (ring via rustls, x509-parser via rcgen and the verify
+# family, ciborium via the verify family, rusqlite via persist): no new
+# resolution. ring: P-256 assertion signatures and nonce randomness;
+# x509-parser: the App Attest x5c chain; ciborium: attestation and assertion
+# CBOR; rusqlite: the node-local attested-key store
+# (<data_dir>/app_attest_keys.sqlite).
+ring        = "0.17"
+x509-parser = "0.16"
+ciborium    = "0.2"
+rusqlite    = "0.41"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # Non-blocking rolling file sink for the node log (so a headless node launched by

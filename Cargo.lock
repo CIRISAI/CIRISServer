@@ -1021,6 +1021,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "ciborium",
  "ciris-crypto",
  "ciris-edge",
  "ciris-keyring",
@@ -1045,6 +1046,7 @@ dependencies = [
  "pyo3",
  "rcgen",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1060,6 +1062,7 @@ dependencies = [
  "tracing-subscriber",
  "urlencoding",
  "uuid",
+ "x509-parser",
  "zeroize",
 ]
 

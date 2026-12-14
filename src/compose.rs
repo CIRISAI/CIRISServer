@@ -1124,8 +1124,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // pipeline's grant are the authority.
                     // Mounted only where the host turns it on (0.7.0 work;
                     // off in 0.6.12, which is the phone fix).
+                    // Device integrity (Play Integrity, App Attest) the registry
+                    // served to field CIRISVerify, under the same gate.
                     .merge(if crate::registry_builds::enabled() {
                         crate::registry_builds::router(engine.clone())
+                            .merge(crate::registry_integrity::router(&cfg.data_dir))
                     } else {
                         axum::Router::new()
                     })

@@ -357,6 +357,9 @@ pub mod node_lifecycle;
 pub mod stall_probe;
 /// The build registry every node serves (0.7.0): draft, register, blob, read-back.
 pub mod registry_builds;
+/// Device integrity the registry served (Play Integrity, App Attest), for field
+/// CIRISVerify; mounted beside the build registry.
+pub mod registry_integrity;
 /// The node's tokio runtime, with a worker floor (CIRISServer#446 / #501).
 pub mod node_runtime;
 /// The NodeCode codec — a faithful Rust port of the agent's authoritative
