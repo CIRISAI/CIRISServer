@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use crate::config::ServerConfig;
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 
 /// The shared-core handle an [`Adapter`] receives — the Rust mirror of the
 /// agent adapter's `runtime` argument. Carries the ONE persist [`Engine`] (the
@@ -100,6 +100,15 @@ pub trait Adapter: Send + Sync {
     /// `None` (the default) means a bare node: no brain, and health says so.
     fn brain_upstream(&self) -> Option<String> {
         None
+    }
+
+    /// **The path prefixes this adapter reverse-proxies** (0.6 rev 21,
+    /// CIRISServer#917). Checked at boot, before anything is opened, against
+    /// every route the node mounts itself ([`crate::brain_fold::check_prefixes`]):
+    /// a node route under a proxied prefix would answer instead of the brain.
+    /// Defaults to none.
+    fn proxy_prefixes(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// Mirror of the agent adapter's **`start()`** — one-shot setup run once

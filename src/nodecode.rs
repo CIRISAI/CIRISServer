@@ -652,7 +652,7 @@ mod agent_cross_fidelity {
 #[cfg(test)]
 mod fedcode_cross_fidelity {
     use super::*;
-    use ciris_verify_core::fedcode;
+    use crate::gone::verify::fedcode;
 
     #[test]
     fn nodecode_v1_decodes_identically_through_fedcode() {

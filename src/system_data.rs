@@ -8,7 +8,9 @@
 //! - `POST /v1/system/data/wipe-signing-key` — **data + keys** wipe. Additionally
 //!   destroys the identity dir (Ed25519 / ML-DSA seeds, keyring, the user fed-ID
 //!   under `identity/user/`) AND verify's sealed `keys_dir()` — a fresh identity on
-//!   restart. Double-confirmed (`confirm` + `confirm_wallet_loss`).
+//!   restart. Double-confirmed (`confirm` + `confirm_key_loss`; the earlier
+//!   name `confirm_wallet_loss` is still accepted. The wallet feature is
+//!   removed, 2026-12-13).
 //! - `GET /v1/my-data/lens-identifier` — the Data page's refresh probe. The node
 //!   sends no CIRISLens traces, so it reports a node-appropriate identity record
 //!   (consent off, zero traces) instead of 404'ing the page.
@@ -24,7 +26,7 @@ use axum::{
     extract::State, http::HeaderMap, http::StatusCode, response::IntoResponse, response::Response,
     Json,
 };
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -128,7 +130,7 @@ fn key_paths(cfg: &ServerConfig) -> Vec<std::path::PathBuf> {
         // because an identity sealed before the home-scoping still lives there
         // and a data export that misses it exports an identity that cannot sign.
         cfg.identity_dir.join("keys"),
-        ciris_verify_core::ceg_outbox::keys_dir(),
+        crate::gone::verify::ceg_outbox::keys_dir(),
     ]
 }
 
@@ -235,6 +237,11 @@ fn exit_after_response(kind: &'static str) {
 struct WipeSigningKeyRequest {
     #[serde(default)]
     confirm: bool,
+    /// The second confirmation: the signing key is destroyed.
+    #[serde(default)]
+    confirm_key_loss: bool,
+    /// The second confirmation under its earlier name (clients before the
+    /// wallet removal send this one). Either is accepted.
     #[serde(default)]
     confirm_wallet_loss: bool,
     #[serde(default)]
@@ -259,6 +266,7 @@ async fn wipe_signing_key(
     let req: WipeSigningKeyRequest =
         serde_json::from_slice(&body).unwrap_or(WipeSigningKeyRequest {
             confirm: false,
+            confirm_key_loss: false,
             confirm_wallet_loss: false,
             reason: None,
         });
@@ -268,11 +276,11 @@ async fn wipe_signing_key(
             "confirmation required: set confirm=true",
         );
     }
-    if !req.confirm_wallet_loss {
+    if !(req.confirm_key_loss || req.confirm_wallet_loss) {
         return err(
             StatusCode::BAD_REQUEST,
-            "DANGER: set confirm_wallet_loss=true — this destroys the signing key; \
-             any wallet funds are lost forever",
+            "DANGER: set confirm_key_loss=true — this destroys the signing key; \
+             this identity cannot be recovered",
         );
     }
 
@@ -284,7 +292,7 @@ async fn wipe_signing_key(
         "IDENTITY WIPE — data + signing keys destroyed; fresh identity on restart"
     );
     let message = if errors.is_empty() {
-        "Signing key and all data wiped. Wallet access permanently destroyed. \
+        "Signing key and all data wiped. This identity is permanently destroyed. \
          Restart the app to set up a fresh identity."
             .to_string()
     } else {
@@ -302,6 +310,9 @@ async fn wipe_signing_key(
             "data": {
                 "success": true,
                 "message": message,
+                "signing_key_destroyed": true,
+                // Kept for one release: clients before the wallet removal
+                // read it (as optional).
                 "wallet_access_destroyed": true,
             }
         })),
@@ -310,43 +321,6 @@ async fn wipe_signing_key(
 }
 
 // ─── GET /v1/my-data/lens-identifier ──────────────────────────────────────────
-
-/// `GET /v1/my-data/capacity` — every `capacity:*` attestation about a key this
-/// operator is responsible for, whoever attested it.
-///
-/// The scorer wrote these and nothing served them back, so a client card built
-/// on capacity rendered a permanent "warming up" placeholder against a build
-/// where the answer would never arrive (CIRISServer#580). Mounted on the shared
-/// read-API router, so it answers in node mode and agent mode alike.
-///
-/// See [`crate::capacity_read`] for what counts as responsible and why the
-/// query is by subject rather than by attester.
-async fn capacity(State(st): State<SystemDataState>) -> Response {
-    // THIS NODE (the held node key on a split home), never the agent.
-    let node_key_id = match crate::node_key::this_node_id(&st.engine).await {
-        Ok(k) => k,
-        Err(e) => {
-            // Not a 500: a node that cannot resolve its own registered key has
-            // not federated yet, which is a state the Data page should render
-            // rather than an error it should raise.
-            return Json(json!({
-                "data": {
-                    "node_key_id": serde_json::Value::Null,
-                    "responsible_user_key_id": serde_json::Value::Null,
-                    "subjects": [],
-                    "unscored": [],
-                    "truncated": false,
-                    "unavailable": format!("this node has no registered federation key yet: {e}"),
-                }
-            }))
-            .into_response();
-        }
-    };
-    match crate::capacity_read::report(&st.engine, &node_key_id).await {
-        Ok(report) => Json(crate::capacity_read::to_json(&report)).into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
-}
 
 async fn lens_identifier(State(st): State<SystemDataState>) -> Response {
     use sha2::{Digest, Sha256};
@@ -388,6 +362,5 @@ pub fn router(engine: Arc<Engine>, cfg: ServerConfig) -> axum::Router {
             "/v1/my-data/lens-identifier",
             axum::routing::get(lens_identifier),
         )
-        .route("/v1/my-data/capacity", axum::routing::get(capacity))
         .with_state(SystemDataState { engine, cfg })
 }
