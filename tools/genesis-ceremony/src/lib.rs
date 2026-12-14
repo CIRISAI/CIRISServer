@@ -8,6 +8,7 @@
 pub mod ceremony;
 pub mod check;
 pub mod cose;
+pub mod draft;
 #[cfg(feature = "dry-run")]
 pub mod dry_run;
 pub mod amend;
