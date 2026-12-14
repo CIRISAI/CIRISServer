@@ -554,6 +554,8 @@ fn start_mesh(
         // A node with a listener that is not a phone forwards for the nodes
         // linked to it (#944/#926).
         let transport = listen.is_some() && !crate::setup_options::NodeClass::of_host().is_phone();
+        // The owner's router port-mapping answer, as at the server's boot.
+        let port_mapping = crate::config_reconcile::resolve(&engine).await.port_mapping == Some(true);
         let start = crate::mesh_runtime::MeshStart {
             identity_dir: home.join("identity"),
             data_dir: home.join("data"),
@@ -568,6 +570,7 @@ fn start_mesh(
                 .map(|c| (c, crate::setup_options::NodeClass::of_host())),
             interfaces: Vec::new(),
             transport,
+            port_mapping,
         };
         match crate::mesh_runtime::MeshRuntime::start(engine, start).await {
             Ok(Some(m)) => Ok(hex::encode(m.destination())),
