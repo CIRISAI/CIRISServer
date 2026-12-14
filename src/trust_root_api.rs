@@ -112,15 +112,26 @@ async fn list_roots(State(st): State<TrustRootState>) -> Response {
 /// put through persist 62's genesis door (`Engine::put_genesis_bundle`); the
 /// door's refusal is passed through by name.
 async fn import_root(State(st): State<TrustRootState>, body: axum::body::Bytes) -> Response {
+    // Either form the bundle route serves: `statements` (lowercase hex, the
+    // one shape from 0.7.0) or `statements_base64` (0.6).
     #[derive(Deserialize)]
     struct Statements {
+        #[serde(default)]
+        statements: Vec<String>,
+        #[serde(default)]
         statements_base64: Vec<String>,
     }
     let req: Statements = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::BAD_REQUEST, "trust_root.malformed_body", "The request must list the genesis statements, each in base64.", e),
     };
-    let mut stmts = Vec::with_capacity(req.statements_base64.len());
+    let mut stmts = Vec::with_capacity(req.statements.len() + req.statements_base64.len());
+    for h in &req.statements {
+        match hex::decode(h) {
+            Ok(v) => stmts.push(v),
+            Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::BAD_REQUEST, "trust_root.malformed_body", "The request must list the genesis statements, each in base64.", e),
+        }
+    }
     for b in &req.statements_base64 {
         match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b) {
             Ok(v) => stmts.push(v),
@@ -216,6 +227,10 @@ async fn serve_bundle(State(st): State<TrustRootState>) -> Response {
     match ciris_persist::federation::edition2::genesis::genesis_statements(dir.as_ref()).await {
         Ok(v) if v.is_empty() => err(StatusCode::CONFLICT, "trust_root.bundle_not_in_force", "This node isn't running on the bundle it carries yet, so it serves none."),
         Ok(v) => Json(serde_json::json!({
+            // The one shape persist's route and Verify 24's Level 3 read
+            // (agreed 2026-12-14): lowercase hex. `statements_base64` is the
+            // 0.6 form, kept for one release.
+            "statements": v.iter().map(hex::encode).collect::<Vec<_>>(),
             "statements_base64": v.iter().map(|b| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b)).collect::<Vec<_>>(),
             "served_by": st.node_key_id,
         }))
