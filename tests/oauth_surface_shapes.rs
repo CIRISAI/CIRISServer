@@ -1787,3 +1787,30 @@ async fn the_owner_links_a_sign_in_and_an_observer_gives_it_up() {
     assert_eq!(v["user_id"], serde_json::json!("wa-root-person-992"), "{v}");
     assert_eq!(v["role"], serde_json::json!("SYSTEM_ADMIN"), "{v}");
 }
+
+/// Linking the sign-in the owner's account ALREADY carries is a success, not
+/// a conflict (agent 3.0.10, 2026-12-14: the first-run claim wrote the held
+/// sign-in onto the owner, then the app linked it and got 409 "a different
+/// sign-in"). A different sign-in on top of it is still refused.
+#[tokio::test]
+async fn linking_the_owners_own_sign_in_again_is_already_linked() {
+    let e = engine().await;
+    store::upsert(&e, account("wa-root-person-dup", WaRole::Root, Some(OWNER_SUB), chrono::Utc::now())).await.unwrap();
+    let app = app_over(Arc::clone(&e)).await;
+    let owner = ciris_server::auth::session::test_support_issue_session_token("wa-root-person-dup");
+    let link = |token: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/auth/oauth/link")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {owner}"))
+            .extension(loopback())
+            .body(Body::from(serde_json::json!({ "provider": "google", "id_token": token }).to_string()))
+            .expect("request")
+    };
+    let r = app.clone().oneshot(link("good-owner")).await.unwrap();
+    let st = r.status();
+    let v = body_json(r).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["already"], serde_json::json!(true), "{v}");
+}
