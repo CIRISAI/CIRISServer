@@ -177,6 +177,8 @@ POST	/v1/self/invites/{proposal_id}/decline
 POST	/v1/self/login
 GET	/v1/self/name
 PUT	/v1/self/name
+GET	/v1/self/network/port-mapping
+PUT	/v1/self/network/port-mapping
 POST	/v1/self/nodes/{node_key_id}/announce
 POST	/v1/self/nodes/{node_key_id}/release
 POST	/v1/self/occurrence
