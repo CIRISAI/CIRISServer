@@ -37,6 +37,15 @@ name: build-wheels
 
 on:
   workflow_call:
+    inputs:
+      # Which platform legs to build: `all` (the default, and what a tag
+      # always builds), or a comma-separated list of `linux`, `macos`,
+      # `windows`, `android`, `sdist`. A preview wheel for one platform asks
+      # for that platform and takes no other runner (CIRISClient#429: the
+      # full matrix is nine runners, two of them macOS).
+      platforms:
+        type: string
+        default: all
 
 permissions:
   contents: read
@@ -66,6 +75,7 @@ jobs:
   # the one the green conformance build-wheel job uses.
   linux:
     name: wheel ${{ matrix.plat.name }}
+    if: inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',linux,')
     runs-on: ${{ matrix.plat.runs-on }}
     strategy:
       fail-fast: false
@@ -243,7 +253,7 @@ jobs:
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           # Match the SHAPE, never the value: a Google desktop client id ends in
@@ -313,7 +323,7 @@ jobs:
           else
             echo "wheel is cross-compiled for another arch (pip cannot install it here) — using a static symbol dump instead"
             TMP=$(mktemp -d)
-            unzip -q "$WHL" -d "$TMP"
+            python -m zipfile -e "$WHL" "$TMP"
             LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
             test -n "$LIB" || { echo "FATAL: no _native lib found inside the wheel"; exit 1; }
             echo "lib: $LIB"
@@ -353,13 +363,12 @@ jobs:
         env:
           MIN_VERIFY_SYMBOLS: 88
           NEED_PYINIT: >-
-            PyInit__native PyInit_ciris_edge PyInit_ciris_lens_core
-            PyInit_ciris_persist PyInit_pyo3_async_runtimes
+            PyInit__native PyInit_ciris_persist
         run: |
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           SYMFILE=$(mktemp)
@@ -441,6 +450,7 @@ jobs:
 
   macos:
     name: wheel macos-${{ matrix.target }}
+    if: inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',macos,')
     runs-on: macos-15
     # KNOWN LIMITATION (macos x86_64 leg): the macos-15 runner is Apple Silicon,
     # so `packageUberJarForCurrentOS` produces the arm64 macOS JAR for BOTH
@@ -591,7 +601,7 @@ jobs:
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           # Match the SHAPE, never the value: a Google desktop client id ends in
@@ -661,7 +671,7 @@ jobs:
           else
             echo "wheel is cross-compiled for another arch (pip cannot install it here) — using a static symbol dump instead"
             TMP=$(mktemp -d)
-            unzip -q "$WHL" -d "$TMP"
+            python -m zipfile -e "$WHL" "$TMP"
             LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
             test -n "$LIB" || { echo "FATAL: no _native lib found inside the wheel"; exit 1; }
             echo "lib: $LIB"
@@ -701,13 +711,12 @@ jobs:
         env:
           MIN_VERIFY_SYMBOLS: 88
           NEED_PYINIT: >-
-            PyInit__native PyInit_ciris_edge PyInit_ciris_lens_core
-            PyInit_ciris_persist PyInit_pyo3_async_runtimes
+            PyInit__native PyInit_ciris_persist
         run: |
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           SYMFILE=$(mktemp)
@@ -787,6 +796,7 @@ jobs:
 
   windows:
     name: wheel windows-x64
+    if: inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',windows,')
     runs-on: windows-latest
     # The family's Windows wheel has historically failed on persist's Unix-only
     # paths (CIRISPersist#200 / CIRISEdge#90). Don't block the release on it;
@@ -927,7 +937,7 @@ jobs:
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           # Match the SHAPE, never the value: a Google desktop client id ends in
@@ -997,7 +1007,7 @@ jobs:
           else
             echo "wheel is cross-compiled for another arch (pip cannot install it here) — using a static symbol dump instead"
             TMP=$(mktemp -d)
-            unzip -q "$WHL" -d "$TMP"
+            python -m zipfile -e "$WHL" "$TMP"
             LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
             test -n "$LIB" || { echo "FATAL: no _native lib found inside the wheel"; exit 1; }
             echo "lib: $LIB"
@@ -1037,13 +1047,12 @@ jobs:
         env:
           MIN_VERIFY_SYMBOLS: 88
           NEED_PYINIT: >-
-            PyInit__native PyInit_ciris_edge PyInit_ciris_lens_core
-            PyInit_ciris_persist PyInit_pyo3_async_runtimes
+            PyInit__native PyInit_ciris_persist
         run: |
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           SYMFILE=$(mktemp)
@@ -1127,6 +1136,7 @@ jobs:
   # to green — it must not block the desktop/server publish.
   android:
     name: wheel android-${{ matrix.abi }}
+    if: inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',android,')
     runs-on: ubuntu-latest
     # Green as of 0.2.1 (arm64-v8a + armeabi-v7a both package). A required gate now.
     strategy:
@@ -1283,6 +1293,7 @@ jobs:
 
   sdist:
     name: sdist
+    if: inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',sdist,')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

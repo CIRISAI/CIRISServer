@@ -21,7 +21,7 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 
 /// The node's **CC 2.2 / CC 2.6.4 wire identity** as health reports it
 /// (CIRISServer#159, extended by CIRISServer#323): the profiles this BUILD
@@ -51,7 +51,10 @@ fn build_conformance() -> serde_json::Value {
             .map(|p| p.as_str())
             .collect::<Vec<_>>(),
         "ceg_wire_version": crate::conformance::CEG_WIRE_VERSION,
-        "wire_vocabulary_sha256": crate::conformance::wire_vocabulary_sha256(),
+        // 0.6: edge 47 exports no wire-vocabulary hash (it was
+        // `ciris_edge::WIRE_VOCABULARY_HASH`); the key stays, null, until the
+        // port names its edge-47 source. Negotiation still `todo!`s on it.
+        "wire_vocabulary_sha256": serde_json::Value::Null,
         "contract_hashes": crate::conformance::contract_hashes(),
         "declared_at": "/v1/federation/conformance",
     })
@@ -67,6 +70,9 @@ async fn plain_health() -> Json<serde_json::Value> {
         // up: a bind-collision probe needs the holder's name to classify the
         // collision (see `crate::node_identity::port_holder_verdict`).
         "node": crate::node_identity::wire_json(),
+        // Whether this node's mesh is running: the read API answers 200 with
+        // or without it (a bind that failed leaves a node serving alone).
+        "mesh": if crate::mesh_runtime::current().is_some() { "up" } else { "down" },
     }))
 }
 
@@ -146,11 +152,12 @@ fn node_health() -> serde_json::Value {
             // Deliberately the CHEAP readings only: three small file reads that
             // cost the same on a Raspberry Pi as on the canonical. The store
             // footprint (bytes, rows, per-plane counts) is NOT here and must
-            // not be added — it is six `count(*)`s plus two PRAGMAs, `count(*)`
-            // is a full scan on Postgres, and this route is polled by every
-            // watcher in the mesh on a timer. It lives on `GET /v1/node/state`,
-            // which is documented as not-for-seconds-cadence polling, and
-            // `operator_surface::corpus_and_store` says so at the reader.
+            // not be added — `count(*)` is a full scan on Postgres, and this
+            // route is polled by every watcher in the mesh on a timer. The
+            // operator's heavier read is `GET /v1/node/state`
+            // (`operator_surface`, 0.6 rev 20: owner, mesh, rooms, disk,
+            // lifecycle; no store row counts yet), not for seconds-cadence
+            // polling.
             "resources": { "memory": memory, "cpu": cpu, "io": io },
             "role": "fabric-node",
             "version": env!("CARGO_PKG_VERSION"),

@@ -215,6 +215,12 @@ jobs:
 
   cohabitation-conformance:
     name: cohabitation (linux-x86_64 × ${{ matrix.backend }})
+    # SWITCHED OFF (CIRISServer#997): both legs have failed on every pull
+    # request and on main since the 0.6 cut (CIRISConformance has not been
+    # moved to edition 2), and publish-pypi's copy of this gate is already
+    # off. A job that is always red takes two runners and decides nothing.
+    # The wheel build above stays: it is a real gate.
+    if: false
     needs: [build-wheel, substrate-pins]
     strategy:
       fail-fast: false

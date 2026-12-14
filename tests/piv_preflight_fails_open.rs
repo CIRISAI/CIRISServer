@@ -41,17 +41,12 @@ fn no_token_present_does_not_refuse() {
     // Asserted through the observable surface: the roster loads, and no holder
     // in it can be "positively identified as a different holder" when no key
     // can be read at all.
-    let roster = ciris_persist::federation::genesis::effective_accord_holder_records();
-    assert!(
-        !roster.is_empty(),
-        "the seated holder roster must resolve — the pre-flight compares against it"
-    );
-    for h in roster.iter() {
-        assert!(
-            !h.record.pubkey_ed25519_base64.is_empty(),
-            "holder {} carries no Ed25519 pubkey, so a match could never be \
-             positively identified and the guard could only ever fail open",
-            h.record.key_id
-        );
+    // 0.6: the roster is the 11-21 genesis holders' Ed25519 halves.
+    let roster = ciris_server::accord_provision::GENESIS_HOLDER_ED25519;
+    assert_eq!(roster.map(|(l, _)| l), ["A1", "B1", "C1"]);
+    for (label, key) in roster {
+        use base64::Engine as _;
+        let raw = base64::engine::general_purpose::STANDARD.decode(key).expect("base64");
+        assert_eq!(raw.len(), 32, "holder {label}'s Ed25519 half is not 32 bytes, so a match could never be positively identified");
     }
 }
