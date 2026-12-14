@@ -228,15 +228,24 @@ async fn serve_bundle(State(st): State<TrustRootState>) -> Response {
         Ok(v) if v.is_empty() => err(StatusCode::CONFLICT, "trust_root.bundle_not_in_force", "This node isn't running on the bundle it carries yet, so it serves none."),
         Ok(v) => Json(serde_json::json!({
             // The one shape persist's route and Verify 24's Level 3 read
-            // (agreed 2026-12-14): lowercase hex. `statements_base64` is the
-            // 0.6 form, kept for one release.
+            // (agreed 2026-12-14): lowercase hex.
             "statements": v.iter().map(hex::encode).collect::<Vec<_>>(),
-            "statements_base64": v.iter().map(|b| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b)).collect::<Vec<_>>(),
             "served_by": st.node_key_id,
         }))
         .into_response(),
         Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This node couldn't read its genesis records.", e),
     }
+}
+
+/// The v4 trust-root body the registry hosts served at `/v1/trust-root/bundle`
+/// and `/v1/steward-key` (CIRISRegistry 4.1.0, persist's baked
+/// `canonical_genesis_bundle()`), captured 2026-12-14: identical on api.,
+/// us. and eu. (sha256 8d9d3e27…). Verify 20.x reads it at steward-key,
+/// 22.x and 23.x at bundle; Verify 24 reads `/v1/trust-root/statements`.
+pub const V4_TRUST_ROOT_BODY: &[u8] = include_bytes!("../assets/registry/trust_root_v4.json");
+
+async fn serve_v4_body() -> Response {
+    ([(axum::http::header::CONTENT_TYPE, "application/json")], V4_TRUST_ROOT_BODY).into_response()
 }
 
 /// `GET /v1/trust-root/transit-row` — THIS node's signed `transport_destination`
@@ -270,7 +279,14 @@ async fn serve_transit_row(State(st): State<TrustRootState>) -> Response {
 /// canonical, its transit row for the amend.
 pub fn public_router(engine: Arc<Engine>, node_key_id: String) -> Router {
     Router::new()
-        .route("/v1/trust-root/bundle", axum::routing::get(serve_bundle))
+        // Edition 2 (0.7.0): the genesis in force, as persist 63 and Verify
+        // 24 read it.
+        .route("/v1/trust-root/statements", axum::routing::get(serve_bundle))
+        // The registry's two old paths, for Verify 20.x to 23.x: the frozen v4
+        // body, byte for byte (their clients read a second, different
+        // verified bundle as equivocation).
+        .route("/v1/trust-root/bundle", axum::routing::get(serve_v4_body))
+        .route("/v1/steward-key", axum::routing::get(serve_v4_body))
         .route(
             "/v1/trust-root/transit-row",
             axum::routing::get(serve_transit_row),

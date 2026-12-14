@@ -210,6 +210,7 @@ POST	/v1/setup/reset-device-auth
 POST	/v1/setup/root
 POST	/v1/setup/sign-owner-binding
 GET	/v1/setup/status
+GET	/v1/steward-key
 POST	/v1/system/data/reset-account
 POST	/v1/system/data/wipe-signing-key
 GET	/v1/system/health
@@ -219,5 +220,6 @@ GET	/v1/traces/{trace_id}
 GET	/v1/trust-root
 GET	/v1/trust-root/bundle
 POST	/v1/trust-root/import
+GET	/v1/trust-root/statements
 GET	/v1/trust-root/transit-row
 DELETE	/v1/trust-root/{root_key_id}

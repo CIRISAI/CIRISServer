@@ -248,8 +248,8 @@ async fn the_897_routes_are_retired_or_answer() {
     println!("GET /v1/trust-root -> {st} {v}");
     assert_eq!(st, 200, "{v}");
     assert!(v["held"].is_number());
-    let (st, why, _) = reason(get("/v1/trust-root/bundle", false).send().await.unwrap()).await;
-    println!("GET /v1/trust-root/bundle -> {st} {why}");
+    let (st, why, _) = reason(get("/v1/trust-root/statements", false).send().await.unwrap()).await;
+    println!("GET /v1/trust-root/statements -> {st} {why}");
     assert!(st == 200 || (st, why.as_str()) == (409, "trust_root.bundle_not_in_force"), "{st} {why}");
     let (st, why, _) = reason(get("/v1/trust-root/transit-row", false).send().await.unwrap()).await;
     println!("GET /v1/trust-root/transit-row -> {st} {why}");
