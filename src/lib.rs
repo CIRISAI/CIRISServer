@@ -48,6 +48,10 @@ pub mod self_age;
 pub mod self_network;
 /// The registry's old read paths, answered from edition-2 rows (0.7.0).
 pub mod registry_legacy;
+/// `/v1/ceremony/pipeline/*`: the owner's half of granting a CI pipeline (0.7.0).
+pub mod ceremony_pipeline;
+/// `ciris-server ceremony sign-draft`: the owner or a pipeline key signs a draft (0.7.0).
+mod ceremony_sign;
 pub mod accord_provision;
 /// HUMANITY_ACCORD reactivation (CIRISServer#41, CC 4.2.1 §69) — the offline
 /// `accord reactivate` op: a verified 2/3 `accord:lifecycle:active` clears the halt

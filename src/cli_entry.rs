@@ -145,6 +145,8 @@ pub async fn run_cli(argv: Vec<String>, worker_threads: usize) -> Result<()> {
         // works against a remote node's public read-API). The "local client" that
         // claims a node with just its NodeCode + PIN.
         Some("claim") => run_claim(args).await,
+        // 0.7.0: `ciris-server ceremony sign-draft|whoami` (src/ceremony_sign.rs).
+        Some("ceremony") => crate::ceremony_sign::run_cli(args).await,
         // 0.6 rev 16: `ciris-server login --home <owner home> --target-url <url>`
         // — the owner's key signs the node's challenge; prints the session.
         Some("login") => run_login(args).await,

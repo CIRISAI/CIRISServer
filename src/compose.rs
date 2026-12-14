@@ -1129,6 +1129,13 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     } else {
                         axum::Router::new()
                     })
+                    // The pipeline-grant ceremony's drafting (0.7.0):
+                    // loopback only, with the build registry's gate.
+                    .merge(if crate::registry_builds::enabled() {
+                        crate::ceremony_pipeline::router(engine.clone())
+                    } else {
+                        axum::Router::new()
+                    })
                     // The graded-act ladder, so the UI renders tiers, scopes and
                     // reversals from one table instead of re-deriving them.
                     .merge(crate::operations_catalogue::router())
