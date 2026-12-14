@@ -2809,7 +2809,16 @@ async fn link_held(
     // gives it up (the owner proved the pair just now); any other role keeps
     // it, and the link is refused.
     match store::get_by_oauth(&st.engine, &ident.provider, &ident.external_id).await {
-        Ok(Some(prev)) if prev.wa_id == owner.wa_id => {}
+        // The owner's account already carries THIS sign-in (a first-run claim
+        // writes the held sign-in onto the owner, CIRISServer#992, and the
+        // app then links it): already linked, not a conflict. Agent 3.0.10 on
+        // Eric's phone, 2026-12-14: 409 "a different sign-in" 240 ms after
+        // the claim.
+        Ok(Some(prev)) if prev.wa_id == owner.wa_id => {
+            tracing::info!(owner = %owner.wa_id, provider = %ident.provider, "oauth link: the owner already carries this sign-in");
+            return (StatusCode::OK, Json(serde_json::json!({ "linked": true, "already": true, "wa_id": owner.wa_id, "provider": ident.provider })))
+                .into_response();
+        }
         Ok(Some(prev)) if prev.role == WaRole::Observer => {
             if let Err(e) = store::release_oauth_identity(&st.engine, &prev.wa_id).await {
                 tracing::warn!(wa_id = %prev.wa_id, error = %e, "oauth link: the observer account's sign-in was not released");

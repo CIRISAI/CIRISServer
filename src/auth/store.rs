@@ -679,6 +679,10 @@ pub async fn bind_oauth_identity(
     let Some(mut cert) = get(engine, wa_id).await? else {
         return Ok(false);
     };
+    if cert.oauth_provider.as_deref() == Some(provider) && cert.oauth_external_id.as_deref() == Some(external_id) {
+        // The same pair again: nothing to change.
+        return Ok(true);
+    }
     if cert.oauth_external_id.is_some() {
         tracing::warn!(
             wa_id = %wa_id,
