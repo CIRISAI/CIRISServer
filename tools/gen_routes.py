@@ -38,6 +38,13 @@ NOT_ON_READ_API = {
     ("POST", "/v1/builds"),
     ("GET", "/v1/builds/{a}/{b}"),
     ("PUT", "/v1/builds/{a}/{b}"),
+    # The registry's old read paths (crate::registry_legacy), same gate.
+    ("GET", "/v1/builds/{version}"),
+    ("GET", "/v1/builds/hash/{hash}"),
+    ("GET", "/v1/verify/binary-manifest/{version}"),
+    ("GET", "/v1/verify/function-manifest/{version}/{target}"),
+    ("GET", "/v1/verify/function-manifests/{version}"),
+    ("GET", "/v1/revocation/{id}"),
 }
 
 
