@@ -33,15 +33,16 @@ fed_claim_link claim_portable room_file share leave age traces chat contact_requ
 contact registry_refusals claim"
 
 run_one() {  # scenario lo hi
-  local sc="$1" lo="$2" hi="$3" t0 rc verdict fails extra=()
+  local sc="$1" lo="$2" hi="$3" t0 rc verdict fails
   t0=$(date +%s)
-  # A roll scenario needs the binary it rolls to; here, the same one.
-  case "$sc" in roll*) extra=(--roll-to "$BIN");; esac
-  ( cd "$REPO" && HARNESS_PORT_LO="$lo" HARNESS_PORT_HI="$hi" CIRIS_REGISTRY_BUILDS=1 \
+  # A roll scenario reads the binary it rolls to from CIRIS_HARNESS_ROLL_TO
+  # (scenarios.py); here, the same one (ROLL_TO overrides).
+  ( cd "$REPO" && CIRIS_HARNESS_ROLL_TO="${ROLL_TO:-$BIN}" \
+      HARNESS_PORT_LO="$lo" HARNESS_PORT_HI="$hi" CIRIS_REGISTRY_BUILDS=1 \
       GRACE_SCHED_OWNER=server GRACE_SCHED_PRIORITY=critical GRACE_SCHED_PEAK_GB=3 \
       GRACE_SCHED_KIND="server harness lane" \
       timeout 1500 "$HOME/CIRISGrace/bin/cargo_guard.sh" python3 -m harness.native "$sc" \
-        --binary "$BIN" "${extra[@]}" --work "$OUT/w-$sc" ) > "$OUT/$sc.out" 2>&1
+        --binary "$BIN" --work "$OUT/w-$sc" ) > "$OUT/$sc.out" 2>&1
   rc=$?
   verdict=$(grep -o '"verdict": "[A-Z_]*"' "$OUT/$sc.out" | tail -1 | cut -d'"' -f4)
   fails=$(grep -o '"step": "[^"]*_NOT[^"]*"' "$OUT/$sc.out" | cut -d'"' -f4 | sort -u | tr '\n' ' ')

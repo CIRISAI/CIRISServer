@@ -2093,7 +2093,7 @@ def stage_roll_further_key(ctx: Ctx) -> None:
     new_bin = os.environ.get("CIRIS_HARNESS_ROLL_TO", "").strip()
     new, room, words = ctx.values.get("device_new"), ctx.values.get("room"), ctx.values.get("later_words")
     if not new_bin or not Path(new_bin).is_file() or not new or not room or not words:
-        ctx.step.fail("roll_key:setup_NOT", "this stage follows later_chat and needs CIRIS_HARNESS_ROLL_TO", [])
+        ctx.step.fail("roll_key:setup_NOT", "this stage follows later_chat and needs CIRIS_HARNESS_ROLL_TO", [], "")
         return
     owner = ctx.values["device_owner"]
     peer = next(p for p in ctx.mesh.people if p.token and p is not owner and p is not new)
