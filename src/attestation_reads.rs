@@ -12,8 +12,8 @@
 //! [`AttestationQuery`]: ciris_persist::federation::attestation_query::AttestationQuery
 //! [`FOLD_PAGE`]: ciris_persist::federation::attestation_query::FOLD_PAGE
 
-use ciris_persist::federation::attestation_query::{AttestationQuery, FOLD_PAGE};
-use ciris_persist::federation::{Attestation, Error, FederationDirectory};
+use crate::gone::persist::federation::attestation_query::{AttestationQuery, FOLD_PAGE};
+use crate::gone::persist::federation::{Attestation, Error, FederationDirectory};
 
 /// The whole-key reads, on any federation directory (`dir.attestations_by_all(k)`).
 /// Per call site: `(calls, rows, wall µs)` since boot. Whole-key reads are the
@@ -130,8 +130,8 @@ mod tests {
     /// Each call names its own call site, not this module.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_whole_key_read_is_attributed_to_its_caller() {
-        let engine = ciris_persist::prelude::Engine::with_signer(
-            std::sync::Arc::new(ciris_persist::prelude::LocalSigner::from_parts(
+        let engine = crate::gone::persist::prelude::Engine::with_signer(
+            std::sync::Arc::new(crate::gone::persist::prelude::LocalSigner::from_parts(
                 ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]),
                 "site-probe".into(),
                 None,

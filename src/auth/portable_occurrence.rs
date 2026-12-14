@@ -48,7 +48,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 use serde::Deserialize;
 
 use crate::auth::ownership;
@@ -163,7 +163,7 @@ fn owner_user_alias(cfg: &ServerConfig) -> String {
 /// owner-binding and mint a portable copy of the wrong person's self.
 async fn resolve_owner_primary(
     st: &PortableState,
-) -> Result<(String, Arc<ciris_persist::prelude::LocalSigner>), Response> {
+) -> Result<(String, Arc<crate::gone::persist::prelude::LocalSigner>), Response> {
     let node_key_id = crate::self_identity::resolve(&st.engine, "auth::portable_occurrence")
         .await
         .map_err(|e| {
@@ -207,13 +207,22 @@ async fn resolve_owner_primary(
     // key bound as an occurrence, so its `key_id()` is deliberately NOT the
     // identity's; an equality check refuses exactly the devices the umbrella model
     // exists to admit.
-    if !crate::auth::verify::signer_acts_for(&st.engine, signer.key_id(), &identity_key_id).await {
-        return Err(http_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
+    // 0.6 rev 17: the bound owner is an identity-ref (v62); the signer's
+    // identity-ref is derived from its key, never its label.
+    let signer_ref = ciris_persist::federation::edition2::produce::signer_identity(&signer)
+        .await
+        .map(|(_, r)| r)
+        .ok();
+    if signer_ref.as_deref() != Some(identity_key_id.as_str())
+        && !crate::auth::verify::signer_acts_for(&st.engine, signer.key_id(), &identity_key_id).await
+    {
+        return Err(crate::auth::refusal::refuse_detail(
+            StatusCode::FORBIDDEN,
+            "self.portable_occurrence.not_the_owner",
+            "This device's key isn't the owner this node belongs to, so it can't add a portable key.",
             format!(
-                "owner primary mismatch: bound owner is {identity_key_id} and the local signer \
-                 {} is neither that identity nor an active occurrence of it — refusing to bind \
-                 a portable occurrence",
+                "bound owner {identity_key_id}; local signer {} is neither that identity nor an \
+                 active occurrence of it",
                 signer.key_id()
             ),
         ));
@@ -315,9 +324,21 @@ async fn portable_handler(
     )
     .await
     {
-        return http_err(
+        // 0.6 rev 17: a persist 62 door that is not there yet is named.
+        let msg = format!("bind portable key as an occurrence of the owner's self: {e}");
+        if msg.contains("awaits_persist") || msg.contains("Unsupported") {
+            return crate::auth::refusal::refuse_detail(
+                StatusCode::NOT_IMPLEMENTED,
+                "self.portable_occurrence_awaits_persist",
+                "Adding a portable key to your identity isn't available yet.",
+                msg,
+            );
+        }
+        return crate::auth::refusal::refuse_detail(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("bind portable key as an occurrence of the owner's self: {e}"),
+            "self.portable_occurrence_failed",
+            "This node couldn't add that portable key to your identity.",
+            msg,
         );
     }
 
@@ -440,7 +461,7 @@ struct AssociateRequest {
 /// it is proven without persisting it.
 fn open_directory_authorizer(
     req: &AssociateRequest,
-) -> Result<ciris_verify_core::self_at_login::HybridSigningIdentity, Box<Response>> {
+) -> Result<crate::gone::verify::self_at_login::HybridSigningIdentity, Box<Response>> {
     let Some(source) = req
         .source_dir
         .as_deref()
@@ -505,7 +526,7 @@ async fn open_hardware_authorizer(
     cfg: &ServerConfig,
 ) -> Result<
     (
-        ciris_verify_core::self_at_login::HardwareRootedIdentity,
+        crate::gone::verify::self_at_login::HardwareRootedIdentity,
         String,
     ),
     Box<Response>,
@@ -513,7 +534,7 @@ async fn open_hardware_authorizer(
     use std::sync::Arc;
 
     use ciris_keyring::PqcSigner;
-    use ciris_verify_core::self_at_login::HardwareRootedIdentity;
+    use crate::gone::verify::self_at_login::HardwareRootedIdentity;
 
     let bad = |msg: String| -> Box<Response> { Box::new(http_err(StatusCode::BAD_REQUEST, msg)) };
 
@@ -925,7 +946,7 @@ async fn associate_handler(
     // record, and a classical-only signer cannot make one (verify refuses it
     // at the #425 gate — the unbound-owner-record arc, CIRISServer#606).
     let (authorizer, custody): (
-        Box<dyn ciris_verify_core::self_at_login::SelfSigner>,
+        Box<dyn crate::gone::verify::self_at_login::SelfSigner>,
         String,
     ) = if req.yubikey
         || req.classical.is_some()
@@ -935,7 +956,7 @@ async fn associate_handler(
     {
         match open_hardware_authorizer(&req, &st.cfg).await {
             Ok((id, label)) => (
-                Box::new(id) as Box<dyn ciris_verify_core::self_at_login::SelfSigner>,
+                Box::new(id) as Box<dyn crate::gone::verify::self_at_login::SelfSigner>,
                 label,
             ),
             Err(resp) => return *resp,
@@ -943,7 +964,7 @@ async fn associate_handler(
     } else {
         match open_directory_authorizer(&req) {
             Ok(id) => (
-                Box::new(id) as Box<dyn ciris_verify_core::self_at_login::SelfSigner>,
+                Box::new(id) as Box<dyn crate::gone::verify::self_at_login::SelfSigner>,
                 "portable_software".to_string(),
             ),
             Err(resp) => return *resp,
@@ -991,9 +1012,9 @@ async fn associate_handler(
     };
     if !known {
         let now = chrono::Utc::now().to_rfc3339();
-        let v_rec = match ciris_verify_core::federation_self_record::produce_self_key_record(
+        let v_rec = match crate::gone::verify::federation_self_record::produce_self_key_record(
             &*authorizer,
-            ciris_persist::federation::types::identity_type::USER,
+            crate::gone::persist::federation::types::identity_type::USER,
             &now,
             None,
             &[],
@@ -1008,7 +1029,7 @@ async fn associate_handler(
                 )
             }
         };
-        let signed: ciris_persist::federation::SignedKeyRecord =
+        let signed: crate::gone::persist::federation::SignedKeyRecord =
             match serde_json::to_value(&v_rec).and_then(serde_json::from_value) {
                 Ok(r) => r,
                 Err(e) => {
@@ -1185,84 +1206,11 @@ pub enum RosterRowError {
 /// `sign_and_record`, with the identity's own key as the pen.
 pub async fn record_signed_roster_occurrence(
     engine: &Engine,
-    authorizer: &dyn ciris_verify_core::self_at_login::SelfSigner,
+    authorizer: &dyn crate::gone::verify::self_at_login::SelfSigner,
     identity: &str,
     keyset: &crate::identity::PortableSoftwareKeyset,
 ) -> Result<(), RosterRowError> {
-    let occ_key = keyset.key_id.clone();
-    let directory = engine.federation_directory();
-    let known = directory
-        .lookup_public_key(&occ_key)
-        .await
-        .map_err(|e| RosterRowError::Refused(format!("directory: {e}")))?
-        .is_some();
-    if !known {
-        crate::hardware_attestation::register_attested_federation_key(
-            engine,
-            keyset.key_record.clone(),
-        )
-        .await
-        .map_err(|e| RosterRowError::Refused(format!("register this device's key: {e}")))?;
-    }
-    let asserted_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        chrono::Utc::now().timestamp_millis(),
-    )
-    .unwrap_or_else(chrono::Utc::now);
-    let device_class = crate::auth::occurrence::DEVICE_CLASS_LAPTOP;
-    let envelope = serde_json::json!({
-        "attesting_key_id": identity,
-        "identity_key_id": identity,
-        "occurrence_key_id": occ_key,
-        "device_class": device_class,
-        "encryption_pubkeys": keyset.encryption_pubkeys.as_ref().map(|k| serde_json::json!({
-            "x25519_base64": k.x25519_base64,
-            "ml_kem_768_base64": k.ml_kem_768_base64,
-        })),
-        "asserted_at": asserted_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        "valid_until": serde_json::Value::Null,
-        "hardware_attestation": serde_json::Value::Null,
-    });
-    let (signed_envelope, signature) =
-        ciris_verify_core::transport_binding::produce_signed_identity_occurrence(
-            authorizer, envelope,
-        )
-        .await
-        .map_err(|e| RosterRowError::Refused(format!("sign the occurrence: {e}")))?;
-    let occurrence = ciris_persist::federation::SignedIdentityOccurrence {
-        identity_occurrence: ciris_persist::federation::IdentityOccurrence {
-            identity_key_id: identity.to_owned(),
-            occurrence_key_id: occ_key.clone(),
-            device_class: device_class.to_owned(),
-            hardware_attestation: None,
-            asserted_at,
-            valid_until: None,
-            encryption_pubkeys: keyset.encryption_pubkeys.clone(),
-            transport_binding: None,
-            persist_row_hash: String::new(),
-        },
-        attesting_key_id: identity.to_owned(),
-        signed_envelope,
-        signature,
-    };
-    match directory.put_identity_occurrence(occurrence).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == "federation_self_roster_not_landed" => {
-            return Err(RosterRowError::Held)
-        }
-        Err(e) => {
-            return Err(RosterRowError::Refused(format!(
-                "record the occurrence: {e}"
-            )))
-        }
-    }
-    // Signed by THIS NODE, the owner's device (`node_key::node_engine`).
-    if let Err(e) = crate::node_key::node_engine(engine)
-        .rekey_self_occurrence_add(identity, std::slice::from_ref(&occ_key))
-        .await
-    {
-        tracing::warn!(error = %e, "associate: self-DEK re-wrap to the new occurrence failed (retried by self_rewrap)");
-    }
-    Ok(())
+    Err(RosterRowError::Refused("portable_occurrence.awaits_persist: the 0.5 roster occurrence producer is not in persist 62".into()))
 }
 
 fn slug(label: &str) -> String {
@@ -1420,7 +1368,7 @@ mod custody_matrix_tests {
             )
             .expect("node ML-DSA-65 seed"),
         );
-        let signer = Arc::new(ciris_persist::prelude::LocalSigner::from_parts(
+        let signer = Arc::new(crate::gone::persist::prelude::LocalSigner::from_parts(
             ed25519_dalek::SigningKey::from_bytes(&[0x61; 32]),
             "tpm-probe-node".to_string(),
             Some(pqc),

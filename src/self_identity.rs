@@ -51,7 +51,7 @@
 //! reading a surface can tell a node that has nothing to say from a node that
 //! does not know who it is.
 
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 
 /// The refusal token every surface renders when [`resolve`] fails. Distinct
 /// from `store_unavailable` (the substrate could not be read) and from any

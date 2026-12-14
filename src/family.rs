@@ -19,11 +19,11 @@
 //! the CALLER's concern (the family's `consensus_protocol`), not this module's —
 //! these are the mechanism, the policy lives in the specialization.
 
-use ciris_persist::federation::cohort::{AdmitSpec, Cohort, RevokeSpec, RosterMember};
-use ciris_persist::federation::types::Family;
-use ciris_persist::federation::Error as FedError;
-use ciris_persist::prelude::Engine;
-use ciris_verify_core::threshold::ThresholdMember;
+use crate::gone::persist::federation::cohort::{AdmitSpec, Cohort, RevokeSpec, RosterMember};
+use crate::gone::persist::federation::types::Family;
+use crate::gone::persist::federation::Error as FedError;
+use crate::gone::persist::prelude::Engine;
+use crate::gone::verify::threshold::ThresholdMember;
 
 /// Resolving a family roster to its pinned pubkeys can fail two ways.
 #[derive(Debug)]

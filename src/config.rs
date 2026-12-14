@@ -146,7 +146,7 @@ pub struct PeerB {
     /// The peer's self-signed `SignedKeyRecord` (proof-of-possession). Passed
     /// verbatim to `Engine::register_federation_key`, which verifies the peer's
     /// signature (fail-secure) before admitting the key.
-    pub key_record: ciris_persist::federation::types::SignedKeyRecord,
+    pub key_record: crate::gone::persist::federation::types::SignedKeyRecord,
 }
 
 /// The fully-resolved node configuration.
