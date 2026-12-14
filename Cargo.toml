@@ -12,7 +12,7 @@ version = "0.6.14" # 0.6.14 (2026-12-14; persist v62.10.0, edge v47.4.4, verify 
 edition = "2021"
 # MSRV floor is set by the substrate: ciris-verify v5.2.0 requires 1.86
 # (persist v6.0.1 is 1.83). Build with the higher of the two.
-rust-version = "1.86"
+rust-version = "1.87"
 authors = ["Eric Moore <eric@ciris.ai>"]
 description = "The fabric node — the federation's headless cohabitation runtime (registry + lens [+ node] over one shared substrate). agent = fabric node + brain. Shipped as both the ciris-server binary and a PyO3 abi3 wheel CIRISAgent consumes. See MISSION.md."
 license = "AGPL-3.0-or-later"
