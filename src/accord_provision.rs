@@ -2126,61 +2126,46 @@ async fn list_pending_coscrubs(State(st): State<ProvisionState>) -> Response {
         .into_response()
 }
 
-/// `GET /v1/accord/canonical/servers` — the canonical / founding bootstrap servers
-/// (the `federation_keys` rows carrying the accord-conferred `canonical` role).
-/// Backs the Trust Root card's "Canonical servers" list. Read-only; every row is
-/// (by the admission gate) anchor-scrub-conferred, never self-claimed.
+/// `GET /v1/accord/canonical/servers` — the canonical servers: the serve
+/// seats of the genesis bundle in force (`genesis_in_force().seats()`), each
+/// with its key record's public halves and the dial hints the bundle signs
+/// for it. Backs the Trust Root card's "Canonical servers" list. Read-only.
+///
+/// The bundle in force decides what a canonical server is, so it is the
+/// source here. This used to call persist's `list_canonical_servers`, which
+/// walks every node key record held; on canonical-1 (several thousand) the
+/// route did not answer within 20 s (2026-12-14).
 async fn list_canonical_servers(State(st): State<ProvisionState>) -> Response {
-    // Each seat's signed dial hints, from the genesis in force
-    // (`Engine::canonical_bootstrap_hints`), in the shape this route has
-    // always answered (`{kind, dest}`). The key row's `registration_envelope`
-    // is only a fallback for a row the bundle names no hint for: persist
-    // 62.12 shrinks that column to a reference for edition-2 keys.
-    let mut bundle_hints: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
-        std::collections::BTreeMap::new();
-    match st.engine.canonical_bootstrap_hints().await {
-        Ok(hints) => {
-            for (key_id, h) in hints {
-                bundle_hints.entry(key_id).or_default().push(hint_json(&h));
-            }
-        }
-        Err(e) => tracing::warn!(error = %e, "canonical servers: the genesis dial hints could not be read"),
-    }
-    match st.engine.list_canonical_servers().await {
-        Ok(rows) => {
-            let servers: Vec<serde_json::Value> = rows
-                .into_iter()
-                .map(|r| {
-                    serde_json::json!({
-                        "key_id": r.key_id,
-                        "identity_type": r.identity_type,
-                        // Both hybrid pubkeys so the client can PRE-FILL a re-mint /
-                        // replace of this record without re-deriving them.
-                        "pubkey_ed25519_base64": r.pubkey_ed25519_base64,
-                        "pubkey_ml_dsa_65_base64": r.pubkey_ml_dsa_65_base64,
-                        "scrub_key_id": r.scrub_key_id,
-                        "valid_from": r.valid_from,
-                        // The record's current signed transport hints (the IP, if any)
-                        // — so the UI shows where it's reachable + seeds the edit form.
-                        "transport_hints": match bundle_hints.get(&r.key_id) {
-                            Some(h) => serde_json::Value::Array(h.clone()),
-                            None => r.registration_envelope.get("transport_hints")
-                                .cloned().unwrap_or(serde_json::Value::Null),
-                        },
-                    })
-                })
-                .collect();
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({ "servers": servers })),
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    let g = match st.engine.genesis_in_force().await {
+        Ok(g) => g,
+        Err(e) => {
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &format!("read the genesis in force: {e}"),
             )
-                .into_response()
         }
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("list_canonical_servers: {e}"),
-        ),
+    };
+    let mut hints: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
+        std::collections::BTreeMap::new();
+    for (key_id, h) in ciris_persist::federation::edition2::genesis::bootstrap_hints(&g) {
+        hints.entry(key_id).or_default().push(hint_json(&h));
     }
+    let dir = st.engine.federation_directory();
+    let mut servers = Vec::new();
+    for seat in g.seats() {
+        let held = crate::held_key::held(dir.as_ref(), &seat.identity_ref).await.ok().flatten();
+        servers.push(serde_json::json!({
+            "key_id": seat.identity_ref,
+            "identity_type": held.as_ref().map(|h| h.identity_type.join(",")),
+            "pubkey_ed25519_base64": held.as_ref().map(|h| B64.encode(&h.ed25519)),
+            "pubkey_ml_dsa_65_base64": held.as_ref().map(|h| B64.encode(&h.ml_dsa_65)),
+            "valid_until": seat.valid_until,
+            "transport_hints": hints.get(&seat.identity_ref).cloned().map_or(serde_json::Value::Null, serde_json::Value::Array),
+        }));
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "servers": servers }))).into_response()
 }
 
 /// One edition-2 dial hint as the `{kind, dest}` object the canonical-servers
