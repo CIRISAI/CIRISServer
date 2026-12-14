@@ -1,7 +1,7 @@
-//! CIRISVerify v23.8.0's own acceptance vectors for the genesis reader the
-//! tool's output must satisfy: `genesis_join_v1.json` and its four pool
+//! CIRISVerify v23.16.0's own acceptance vectors for the genesis reader the
+//! tool's output must satisfy: `genesis_join_v2.json` and its four pool
 //! files, vendored byte for byte from
-//! `src/ciris-verify-core/tests/vectors/edition2/genesis/` at tag v23.8.0
+//! `src/ciris-verify-core/tests/vectors/edition2/genesis/` at tag v23.16.0
 //! and pinned by SHA-256 (the same pins Verify's `join_cases` test carries).
 //! Each case is replayed through `read_genesis_bundles`, and each must give
 //! the verdict it declares: valid (with its placement), invalid (with its
@@ -20,24 +20,24 @@ use serde_json::Value as J;
 
 const FILES: [(&str, &str); 5] = [
     (
-        include_str!("vectors/genesis_join_v1.json"),
-        "a39d354da9c4efb5585b031a31c56ee9d8d04f731b91775cdb2ffd64ae8da37c",
+        include_str!("vectors/genesis_join_v2.json"),
+        "677bf0a50256332654f21a2d12f322224212bc33f58ce36499bb426207d55d49",
     ),
     (
-        include_str!("vectors/pool_join_v1_0.json"),
-        "97495b419f35e443d6c9b720ca1fc451300ef9c2c6c968cdd44bd4a4b59d6596",
+        include_str!("vectors/pool_join_v2_0.json"),
+        "90a644a65f31c218c3bbb217efc775fc5cf966959f334b485c9ab254fb0d6665",
     ),
     (
-        include_str!("vectors/pool_join_v1_1.json"),
-        "eb344367d1416cc4b4e878ef3df100e7bff87f988d308134ee8c915aa9671ab5",
+        include_str!("vectors/pool_join_v2_1.json"),
+        "b221483352a1c8182bf624ce8b631ebd0245110b14017f0c18d52857eb02719d",
     ),
     (
-        include_str!("vectors/pool_join_v1_2.json"),
-        "5413753c946b06c4b759f7837fcdeff88f310e4772013f343758737308ea1c11",
+        include_str!("vectors/pool_join_v2_2.json"),
+        "a890c6e6b257c267056df6fb9985a3afe9e88244e8d739bc1aad7be6d195a721",
     ),
     (
-        include_str!("vectors/pool_join_v1_3.json"),
-        "cbb0436406b2c10acb26a2e7fc3e08a2be6fd9d25fd38b02412391f17fa49473",
+        include_str!("vectors/pool_join_v2_3.json"),
+        "b1f67c5c25c4132e93bfd87b07dfe7f17baa6ad0992d0893fdf956ce7585b629",
     ),
 ];
 
@@ -153,7 +153,7 @@ fn want_refused(v: &J) -> Vec<(usize, String)> {
 }
 
 #[test]
-fn genesis_join_v1_vectors_give_their_declared_verdicts() {
+fn genesis_join_v2_vectors_give_their_declared_verdicts() {
     for (text, sha) in FILES {
         assert_eq!(sha_hex(text.as_bytes()), sha, "a vendored vector file moved");
     }
@@ -169,7 +169,7 @@ fn genesis_join_v1_vectors_give_their_declared_verdicts() {
     let mut valid: BTreeMap<String, Vec<GenesisPlacement>> = BTreeMap::new();
     let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
     let cases = f["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 46, "genesis_join_v1 carries 46 cases");
+    assert_eq!(cases.len(), 47, "genesis_join_v2 carries 47 cases");
     for c in cases {
         let id = c["id"].as_str().unwrap();
         let statements: Vec<Vec<u8>> = c["statements"].as_array().unwrap().iter().map(|k| pool(&f, k)).collect();
@@ -244,6 +244,6 @@ fn genesis_join_v1_vectors_give_their_declared_verdicts() {
         }
         valid.insert(id.to_owned(), here);
     }
-    eprintln!("genesis_join_v1: {} cases, verdicts {tally:?}", cases.len());
-    assert_eq!(tally.values().sum::<usize>(), 46);
+    eprintln!("genesis_join_v2: {} cases, verdicts {tally:?}", cases.len());
+    assert_eq!(tally.values().sum::<usize>(), 47);
 }

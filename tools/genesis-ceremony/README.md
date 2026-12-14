@@ -2,12 +2,12 @@
 
 Mints the genesis bundle of a CIRIS federation trust root and every object it cites, as edition-2 CBOR/COSE
 statements (`ceg-row/2`, content type `application/vnd.ciris.row+cbor`, and `ceg-genesis-bundle/2`), which
-CIRISVerify v23.8.0's readers accept. It follows `CIRISConstitution/formal/ceremony/CEREMONY.md` and writes the
+CIRISVerify v23.16.0's readers accept. It follows `CIRISConstitution/formal/ceremony/CEREMONY.md` and writes the
 same package layout as the record of the 21-Nov ceremony (`CIRISConstitution/genesis/humanity-accord-v1/package/`).
 
 This crate rebuilds the ceremony tool whose only copy was lost. It is a standalone crate with its own `[workspace]`
-table: it is not a member of the server's workspace and does not pull the server's edge / persist v61 graph. Its one
-CIRIS dependency is `ciris-verify-core` (with `ciris-crypto`) at git tag `v23.8.0`; it does not need ciris-persist.
+table: it is not a member of the server's workspace and does not pull the server's edge graph. Its CIRIS
+dependencies are `ciris-verify-core`, `ciris-crypto` and `ciris-keyring` at git tag `v23.16.0`, and ciris-persist `v62.10.0` (core only, no store) for `sign-draft` / `voice-draft`.
 
 ## Build and run
 
@@ -33,6 +33,27 @@ Output:
     <out>/DRY-RUN-mock-attestation-root.der   the mock Yubico root the dry run's custody chains end at
 
 No private key or seed is ever written or printed. The dry run's keys exist only in memory for the run.
+
+## sign-draft and voice-draft (a holder signs a row, one holder at a time)
+
+    # holder 1, YubiKey in, stick mounted
+    genesis-ceremony sign-draft --draft grant.json --out grant-A1.statement \
+      --key-id A1 --mldsa-seed /media/USB/GENESIS-2026-11-21/A1-mldsa65.seed [--identity-ref REF] \
+      [--module /usr/lib/x86_64-linux-gnu/libykcs11.so] [--piv-slot 9c] [--pin-stdin] [--yes]
+    # the next holder's draft of the same row
+    genesis-ceremony voice-draft --statement grant-A1.statement --voicer <B1's identity ref> --out grant-B1.json
+    # rehearsal: two raw (or 64-hex) seed files in place of the token
+    genesis-ceremony sign-draft --draft d.json --out d.statement --ed25519-seed ed25519.seed --mldsa-secret mldsa65.secret
+
+The draft is persist's `Draft::to_json` (`protected`, `payload`, `sig_structure`, hex). The tool recomputes the
+Sig_structure from the header and payload and refuses a draft whose stated one differs, then prints (stderr) the
+signer and row it names and every payload member (row type, family, sub, row id, dimension, scope, projects,
+cohort_scope, refs, asserted_at in UTC, the rest), and waits for `yes` on stdin (`--yes` skips it). Before the PIN,
+the slot's public key is read with `ykman` (no PIN); with the ML-DSA seed it must make the key the draft names, or
+nothing is asked (a token holding another genesis holder's key is named). After the PIN the opened key is checked
+again. The statement is assembled by persist's `Draft::assemble`, read back by Verify's `verify_row_statement`
+under the signer's key (Valid, same row, same signer) and only then written; an existing `--out` is never
+overwritten. With `--pin-stdin` and no `--yes`, stdin gives `yes` then the PIN. No seed or PIN is printed.
 
 ## The amend (a later bundle over a predecessor)
 
@@ -98,7 +119,7 @@ All statements of steps 1 to 4 carry the one agreed instant `t0` as `asserted_at
 
 ## What checks the output
 
-- The tool's own check (`check.rs`), run before anything is written: `read_genesis_bundles` (Verify v23.8.0) under a
+- The tool's own check (`check.rs`), run before anything is written: `read_genesis_bundles` (Verify v23.16.0) under a
   thumbprint anchor must answer Valid with every holder counted; every halt must verify under the bundle's roster;
   each holder's custody chain must verify, and no two leaves may name one device.
 - `cargo test`:
@@ -115,7 +136,7 @@ All statements of steps 1 to 4 carry the one agreed instant `t0` as `asserted_at
   - `tests/real_package.rs`: the REAL 21-Nov package, read only, `SHA256SUMS` checked against the timestamped hash,
     through `read_genesis_bundles` under the baked production roots and the holders' thumbprints (Valid), and the
     successor payload built over it in memory (never signed).
-  - `tests/join_vectors.rs`: Verify v23.8.0's `genesis_join_v1.json` (46 cases) and its four pool files, vendored
+  - `tests/join_vectors.rs`: Verify v23.16.0's `genesis_join_v2.json` (47 cases) and its four pool files, vendored
     byte for byte from the tag and pinned by the same SHA-256 Verify's own test pins, each giving its declared
     verdict.
 
@@ -128,10 +149,10 @@ All statements of steps 1 to 4 carry the one agreed instant `t0` as `asserted_at
 
 - Done: `SoftwareSigner`, a software composite key (dry-run test keys only), and the dry run's custody evidence from
   CIRISVerify's `test_support::MockYubicoCa` (inert against the baked Yubico roots).
-- **Not done (out of scope for this run): the hardware signer.** A holder's Ed25519 half on a YubiKey 5 FIPS (PIV
-  slot 9c, via PKCS#11) and its ML-DSA-65 half on removable offline media, signing through
-  `ciris_crypto::composite::SplitCompositeSigner`, with the attestation chain exported fresh from that holder's own
-  token. The marked comment at the top of `signer.rs` states exactly what it must implement. Until it exists there
-  is no subcommand that signs a real ceremony.
+- Done (2026-12-14): `TokenSigner` (`pkcs11` feature, on by default). A holder's Ed25519 half on its YubiKey (PIV
+  slot 9c, through ciris-keyring's PKCS#11 signer, the one ciris-server's `accord sign-bytes` uses) and its ML-DSA-65
+  half from a seed on removable media, signing through `ciris_crypto::composite::SplitCompositeSigner`. It signs
+  `sign-draft` only: it states no custody evidence (no attestation chain is exported), so it mints no genesis.
+  Not exercised by any test (no token on CI); the rehearsal test runs the same path with software seeds.
 - Not done: a seat operator's offline signer for step 2 (the seat key is a software key in the dry run); a
   multi-session flow (each holder signing on its own machine and the voices gathered); the steps 5 to 11 above.

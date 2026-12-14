@@ -1,10 +1,10 @@
 {
  "_meta": {
-  "generator": "gen_genesis_join_v1.py over gen_genesis_bundles_v6.py (independent of verify)",
-  "keys": "As genesis_bundles_v6.json: Key n = ML-DSA-65 seed [n]*32, Ed25519 seed [n+100]*32. Holders A,B,C,D = 1,2,3,4; seats 11,12; A's other key 31; recovery key of holder n = n+50; A's signing key after its rotation or recovery 41; A's next recovery key 61; a key no commitment names 71.",
+  "generator": "gen_genesis_join_v2.py over gen_genesis_bundles_v7.py (independent of verify)",
+  "keys": "As genesis_bundles_v7.json: Key n = ML-DSA-65 seed [n]*32, Ed25519 seed [n+100]*32. Holders A,B,C,D = 1,2,3,4; seats 11,12; A's other key 31; recovery key of holder n = n+50; A's signing key after its rotation or recovery 41; A's next recovery key 61; a key no commitment names 71.",
   "placement": "as v6, with further_prev, past (every bundle in the lineage past) and recovery_retired_keys (the signing keys a counted recovery replaced, by holder)",
   "predecessors": "each names an earlier case of this file (every Valid bundle it read is held) or {not_valid: object id}",
-  "spec": "CC 2.6.1.11 (A bundle that joins tips; a recovery behind its holder's head), CIRISConstitution rc23 lane d103e60",
+  "spec": "CC 2.6.1.11 (A bundle that joins tips; a recovery behind its holder's head), CIRISConstitution rc23 lane d103e60; every row's placement (CC 2.1, v1.0-rc23-pre12 8bf8e0d)",
   "verdicts": "valid | invalid (token genesis_bundle_malformed, detail = reason) | waiting {rows, prev, further_prev, kids} | nothing (token; detail)"
  },
  "attestation_root_der": "3082011e3081d1a003020102020101300506032b657030383136303406035504030c2d59756269636f20504956204174746573746174696f6e20284d4f434b20726f6f742c2074657374206f6e6c79293020170d3236303130313030303030305a180f32303939313233313030303030305a30383136303406035504030c2d59756269636f20504956204174746573746174696f6e20284d4f434b20726f6f742c2074657374206f6e6c7929302a300506032b657003210075d30efc3a67206c22963620729f9cd6d759e545a8d81a9333c9341fa865fc99300506032b657003410059d6889352c484847563bc225243c7df44be8036aaef963bf2bf3299ef8d7514e45bc35ff661c358c5db5a3294b76b37d9f498b1ccc521db5b7932c7b0894503",
@@ -172,7 +172,7 @@
    "description": "C swapped for D; A, B and D sign.",
    "expect": [
     {
-     "object_id": "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f",
+     "object_id": "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
      "placement": {
       "asserted_at": 1769904000123,
       "counted": [
@@ -205,7 +205,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:pZKC_KRNxSjCcOPua_yf4RpVp8mPbXyydhTtpt9dSPQ",
         "kid": "a59282fca44dc528c270e3ee6bfc9fe11a55a7c98f6d7cb27614eda6df5d48f4",
         "pq_custody": "removable_offline",
-        "record": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
+        "record": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
         "recovery_commitment": "228c0e5100c0c797b9fb04466cc999373d53cb151bc62a66cc95892b1c2d7192"
        }
       ],
@@ -215,7 +215,7 @@
        "4ca3fb7b3cf7bb71d6eb9ce99f7f2825f2e4dfc2b15bb965dd4b7cea56fa2e5a",
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941"
       ],
-      "object_id": "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f",
+      "object_id": "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
       "past": [
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
@@ -299,8 +299,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -320,9 +320,9 @@
     }
    ],
    "statements": [
-    "71102705e9c3ea2f",
-    "0551a3838340be5f",
-    "767c7b8751090298"
+    "bd55ee1a1ed623e8",
+    "a38f030179a004c9",
+    "a420c4b4db434d8e"
    ],
    "top_refused": []
   },
@@ -331,7 +331,7 @@
    "description": "The same change a second later: a second successor of the first bundle.",
    "expect": [
     {
-     "object_id": "74e7e0ed78a449bcb2a9faacf5a39ec7d93acf4e27c0108b90d59dcee3efad70",
+     "object_id": "68297f3a0b774649e394f55050f42b7c3b1fadfb42fdcc491f282e51f27207f8",
      "placement": {
       "asserted_at": 1769904001123,
       "counted": [
@@ -364,7 +364,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:pZKC_KRNxSjCcOPua_yf4RpVp8mPbXyydhTtpt9dSPQ",
         "kid": "a59282fca44dc528c270e3ee6bfc9fe11a55a7c98f6d7cb27614eda6df5d48f4",
         "pq_custody": "removable_offline",
-        "record": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
+        "record": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
         "recovery_commitment": "228c0e5100c0c797b9fb04466cc999373d53cb151bc62a66cc95892b1c2d7192"
        }
       ],
@@ -374,7 +374,7 @@
        "4ca3fb7b3cf7bb71d6eb9ce99f7f2825f2e4dfc2b15bb965dd4b7cea56fa2e5a",
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941"
       ],
-      "object_id": "74e7e0ed78a449bcb2a9faacf5a39ec7d93acf4e27c0108b90d59dcee3efad70",
+      "object_id": "68297f3a0b774649e394f55050f42b7c3b1fadfb42fdcc491f282e51f27207f8",
       "past": [
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
@@ -458,8 +458,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -479,9 +479,9 @@
     }
    ],
    "statements": [
-    "d168038530a2d7d8",
-    "1fcfa4728f048514",
-    "2a55b6a0a88d08c7"
+    "0088f3eba9170cba",
+    "81b9a64cdecdc146",
+    "eb3f40604bbc399f"
    ],
    "top_refused": []
   },
@@ -490,7 +490,7 @@
    "description": "A rotates to a new key by a roster bundle every holder signs, A under its current key.",
    "expect": [
     {
-     "object_id": "55dd2041c57fa6defee4fccc6bdd9755d2acccebb3109017dad9b97959e8700b",
+     "object_id": "c46370e692837d6835ec4e3144965ac132cec63e04e88e9fe55a69e819f483e4",
      "placement": {
       "asserted_at": 1769904002123,
       "counted": [
@@ -507,7 +507,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:1vCVtzih4Y-2L6kkeANhicuJQgOUbUxxpS2bJ7QRdGM",
         "kid": "113a376ef59b87581f0f38ef3ffc35388c4690fee6f830387e79982eb19d37c2",
         "pq_custody": "removable_offline",
-        "record": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
+        "record": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
         "recovery_commitment": "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941"
        },
        {
@@ -532,7 +532,7 @@
        "4ca3fb7b3cf7bb71d6eb9ce99f7f2825f2e4dfc2b15bb965dd4b7cea56fa2e5a",
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941"
       ],
-      "object_id": "55dd2041c57fa6defee4fccc6bdd9755d2acccebb3109017dad9b97959e8700b",
+      "object_id": "c46370e692837d6835ec4e3144965ac132cec63e04e88e9fe55a69e819f483e4",
       "past": [
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
@@ -612,8 +612,8 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
@@ -641,9 +641,9 @@
     }
    ],
    "statements": [
-    "c8668e1c8d6765c9",
-    "6737140a5df68eea",
-    "cc6cd9e53e6c572b"
+    "ad76b3d149e0fee8",
+    "6e00dcb7b42612ef",
+    "e0e2294653ef9b61"
    ],
    "top_refused": []
   },
@@ -652,7 +652,7 @@
    "description": "A recovers under its recovery key: its genesis signing key is replaced.",
    "expect": [
     {
-     "object_id": "48e43e62622fc2b01a59bfea31bb72204ad5edaa7a15e34904a9b3c0cd3295ec",
+     "object_id": "5e837c872e9e148de21dbb8130d6e461e84125bd4de7bb0b24eddebc616f3327",
      "placement": {
       "asserted_at": 1769904000123,
       "counted": [
@@ -667,7 +667,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:1vCVtzih4Y-2L6kkeANhicuJQgOUbUxxpS2bJ7QRdGM",
         "kid": "113a376ef59b87581f0f38ef3ffc35388c4690fee6f830387e79982eb19d37c2",
         "pq_custody": "removable_offline",
-        "record": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
+        "record": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
         "recovery_commitment": "e7765b9cbc67e4136330348c1238de3880e7342897dfdb93213f0a074b051d04"
        },
        {
@@ -693,7 +693,7 @@
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941",
        "e7765b9cbc67e4136330348c1238de3880e7342897dfdb93213f0a074b051d04"
       ],
-      "object_id": "48e43e62622fc2b01a59bfea31bb72204ad5edaa7a15e34904a9b3c0cd3295ec",
+      "object_id": "5e837c872e9e148de21dbb8130d6e461e84125bd4de7bb0b24eddebc616f3327",
       "past": [
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
@@ -780,12 +780,12 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
-     "id": "9548069b82033b591548ea26de1935f8eac1062a78da1a8a6d7ff9273505a227",
-     "statement": "e252930fff5d3df7"
+     "id": "3bfb007e74df0fd20339aec6435aeb569f89d39501db01a37637d74fcc9fc256",
+     "statement": "44dc0ef46e2e0847"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
@@ -813,7 +813,7 @@
     }
    ],
    "statements": [
-    "3806035adf326068"
+    "1ab84de78376d5fc"
    ],
    "top_refused": []
   },
@@ -822,7 +822,7 @@
    "description": "A third bundle on swap_1 re-committing B; A and B sign.",
    "expect": [
     {
-     "object_id": "ed6313602184979876a1ec787a31b8e68e04d74c9527e6f2a150a0d42addd090",
+     "object_id": "d87bea604bdb3002abf5127cc532f9c2802fcf0df10fe6f2b1a049042c6eba99",
      "placement": {
       "asserted_at": 1769904005123,
       "counted": [
@@ -854,7 +854,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:pZKC_KRNxSjCcOPua_yf4RpVp8mPbXyydhTtpt9dSPQ",
         "kid": "a59282fca44dc528c270e3ee6bfc9fe11a55a7c98f6d7cb27614eda6df5d48f4",
         "pq_custody": "removable_offline",
-        "record": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
+        "record": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
         "recovery_commitment": "228c0e5100c0c797b9fb04466cc999373d53cb151bc62a66cc95892b1c2d7192"
        }
       ],
@@ -865,12 +865,12 @@
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941",
        "84638798ec4159ec069148e620511078553b534523128128ca179f297bf76933"
       ],
-      "object_id": "ed6313602184979876a1ec787a31b8e68e04d74c9527e6f2a150a0d42addd090",
+      "object_id": "d87bea604bdb3002abf5127cc532f9c2802fcf0df10fe6f2b1a049042c6eba99",
       "past": [
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f",
+       "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
-      "prev": "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f",
+      "prev": "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
       "recovered": null,
       "recovery_retired_keys": {},
       "retired_holder_keys": {},
@@ -950,8 +950,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -971,8 +971,8 @@
     }
    ],
    "statements": [
-    "b486c9941589e2f5",
-    "19aea2abc82a6afa"
+    "6330f19212d33c2b",
+    "8127211eb78c3ca3"
    ],
    "top_refused": []
   },
@@ -981,7 +981,7 @@
    "description": "The same bundle held with B's and D's statements only.",
    "expect": [
     {
-     "object_id": "ed6313602184979876a1ec787a31b8e68e04d74c9527e6f2a150a0d42addd090",
+     "object_id": "d87bea604bdb3002abf5127cc532f9c2802fcf0df10fe6f2b1a049042c6eba99",
      "placement": {
       "asserted_at": 1769904005123,
       "counted": [
@@ -1013,7 +1013,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:pZKC_KRNxSjCcOPua_yf4RpVp8mPbXyydhTtpt9dSPQ",
         "kid": "a59282fca44dc528c270e3ee6bfc9fe11a55a7c98f6d7cb27614eda6df5d48f4",
         "pq_custody": "removable_offline",
-        "record": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
+        "record": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
         "recovery_commitment": "228c0e5100c0c797b9fb04466cc999373d53cb151bc62a66cc95892b1c2d7192"
        }
       ],
@@ -1024,12 +1024,12 @@
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941",
        "84638798ec4159ec069148e620511078553b534523128128ca179f297bf76933"
       ],
-      "object_id": "ed6313602184979876a1ec787a31b8e68e04d74c9527e6f2a150a0d42addd090",
+      "object_id": "d87bea604bdb3002abf5127cc532f9c2802fcf0df10fe6f2b1a049042c6eba99",
       "past": [
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f",
+       "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
-      "prev": "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f",
+      "prev": "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
       "recovered": null,
       "recovery_retired_keys": {},
       "retired_holder_keys": {},
@@ -1109,8 +1109,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -1130,8 +1130,8 @@
     }
    ],
    "statements": [
-    "19aea2abc82a6afa",
-    "8bd046888eba406a"
+    "8127211eb78c3ca3",
+    "3a8e8e139326f163"
    ],
    "top_refused": []
   },
@@ -1140,7 +1140,7 @@
    "description": "A join of the two swaps: version 3, prev the lesser object id, the other in further_prev; A and B sign, a strict majority of each predecessor's holders.",
    "expect": [
     {
-     "object_id": "d82cfee207bd0142bb9624548a2c3ff3c1e450327252d2994f2a41ccbd7b6e17",
+     "object_id": "87022cfbca7b2e98be579af83262cd88bb3e216fe82095a599b9f12e8547130f",
      "placement": {
       "asserted_at": 1769904009123,
       "counted": [
@@ -1149,7 +1149,7 @@
       ],
       "family_key_id": "humanity-accord",
       "further_prev": [
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f"
+       "68297f3a0b774649e394f55050f42b7c3b1fadfb42fdcc491f282e51f27207f8"
       ],
       "halt_fuse": 86400,
       "holders": [
@@ -1174,7 +1174,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:pZKC_KRNxSjCcOPua_yf4RpVp8mPbXyydhTtpt9dSPQ",
         "kid": "a59282fca44dc528c270e3ee6bfc9fe11a55a7c98f6d7cb27614eda6df5d48f4",
         "pq_custody": "removable_offline",
-        "record": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
+        "record": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
         "recovery_commitment": "228c0e5100c0c797b9fb04466cc999373d53cb151bc62a66cc95892b1c2d7192"
        }
       ],
@@ -1184,13 +1184,13 @@
        "4ca3fb7b3cf7bb71d6eb9ce99f7f2825f2e4dfc2b15bb965dd4b7cea56fa2e5a",
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941"
       ],
-      "object_id": "d82cfee207bd0142bb9624548a2c3ff3c1e450327252d2994f2a41ccbd7b6e17",
+      "object_id": "87022cfbca7b2e98be579af83262cd88bb3e216fe82095a599b9f12e8547130f",
       "past": [
-       "74e7e0ed78a449bcb2a9faacf5a39ec7d93acf4e27c0108b90d59dcee3efad70",
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f",
+       "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
+       "68297f3a0b774649e394f55050f42b7c3b1fadfb42fdcc491f282e51f27207f8",
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
-      "prev": "74e7e0ed78a449bcb2a9faacf5a39ec7d93acf4e27c0108b90d59dcee3efad70",
+      "prev": "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
       "recovered": null,
       "recovery_retired_keys": {},
       "retired_holder_keys": {},
@@ -1273,6 +1273,63 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
+    },
+    {
+     "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
+     "statement": "cf4931e3c5ae0252"
+    },
+    {
+     "id": "9819977107aaad9a06ced7e02473cd7660e67f2cd192132f5ac92e54ea74851f",
+     "statement": "62d7def028805e23"
+    },
+    {
+     "id": "7a05d335113e0923efbd772653c068b53051f09cf04b32beeb6bef5fe6a09dce",
+     "statement": "1409da6bd964fbd3"
+    },
+    {
+     "id": "c0ed160d2e20b9bdb082d46fe3b89dfe69c4783fdf2788e815c795bdc77fb23c",
+     "statement": "fc0a699525b6c963"
+    }
+   ],
+   "statements": [
+    "1e35eaafd181f024",
+    "f1843e4f498ebb80"
+   ],
+   "top_refused": []
+  },
+  {
+   "anchor": null,
+   "description": "join_valid naming a record of D that states no cohort_scope: only the rows the lineage's first bundle named are placed by a bundle, so the join concludes nothing.",
+   "expect": [
+    {
+     "detail": "row_invalid",
+     "object_id": "e01aef7e58befd0b8ae6582012e82933885499c0741ef047475116384df2e897",
+     "refused": [],
+     "token": "genesis_bundle_row_invalid",
+     "verdict": "nothing"
+    }
+   ],
+   "id": "join_new_row_unplaced",
+   "predecessors": [
+    {
+     "case": "swap_1"
+    },
+    {
+     "case": "swap_2"
+    }
+   ],
+   "rows": [
+    {
+     "id": "26c4f4273e0bc9a97322b8c8868215da9333b657c8f5e7fca02ca6e21622d738",
+     "statement": "98ca8869f876805a"
+    },
+    {
+     "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
+     "statement": "82aef7fcc97f3d72"
+    },
+    {
      "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
      "statement": "92e53a326e2c6522"
     },
@@ -1294,8 +1351,8 @@
     }
    ],
    "statements": [
-    "9d61aa72af816533",
-    "768e31ef9ba9ba27"
+    "9ede5a2e2079587f",
+    "4d319ddd677f16d5"
    ],
    "top_refused": []
   },
@@ -1305,7 +1362,7 @@
    "expect": [
     {
      "detail": "version_prev_mismatch",
-     "object_id": "9825666ff4efcbb60057a310800f329db4c94a63914d09056feb1a68f2336cf6",
+     "object_id": "70100b1836e7023bd5fe4e97b3f68527e597ea9ad12883e1b1c7753ab1be6704",
      "refused": [],
      "token": "genesis_bundle_malformed",
      "verdict": "invalid"
@@ -1330,8 +1387,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -1351,8 +1408,8 @@
     }
    ],
    "statements": [
-    "96242f8c082a270f",
-    "2c038df308464ef3"
+    "eceedb68dcee74c4",
+    "e29e0071216523c7"
    ],
    "top_refused": []
   },
@@ -1362,7 +1419,7 @@
    "expect": [
     {
      "detail": "version_prev_mismatch",
-     "object_id": "dd11030753be24c86e3d77337f8c86ec6045a9a4a079eeb8d0848cd2ab4e7b67",
+     "object_id": "7c61c529c1879cbed1b0ceef4386bd5d2e7280dfd4890cde0df961c85acb710f",
      "refused": [],
      "token": "genesis_bundle_malformed",
      "verdict": "invalid"
@@ -1387,8 +1444,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -1408,8 +1465,8 @@
     }
    ],
    "statements": [
-    "66e18005daf37885",
-    "59796cbb76abc578"
+    "959dbfe76069d289",
+    "b1a6db6d841323cf"
    ],
    "top_refused": []
   },
@@ -1418,7 +1475,7 @@
    "description": "A join of a version-3 and a version-2 bundle: version 4, prev the version-3 one. B's commitment differs from the version-2 predecessor's, so B signs; A and B do.",
    "expect": [
     {
-     "object_id": "205d34d1f4e2d8d9ebb71bb46f63d4055075a655d2defdd280b9a6c17ba9b1a5",
+     "object_id": "92621269b90bd9d90f82fcfd66b6411024f1ef90ea61ff1242b92681d3bfed62",
      "placement": {
       "asserted_at": 1769904009123,
       "counted": [
@@ -1427,7 +1484,7 @@
       ],
       "family_key_id": "humanity-accord",
       "further_prev": [
-       "74e7e0ed78a449bcb2a9faacf5a39ec7d93acf4e27c0108b90d59dcee3efad70"
+       "68297f3a0b774649e394f55050f42b7c3b1fadfb42fdcc491f282e51f27207f8"
       ],
       "halt_fuse": 86400,
       "holders": [
@@ -1452,7 +1509,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:pZKC_KRNxSjCcOPua_yf4RpVp8mPbXyydhTtpt9dSPQ",
         "kid": "a59282fca44dc528c270e3ee6bfc9fe11a55a7c98f6d7cb27614eda6df5d48f4",
         "pq_custody": "removable_offline",
-        "record": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
+        "record": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
         "recovery_commitment": "228c0e5100c0c797b9fb04466cc999373d53cb151bc62a66cc95892b1c2d7192"
        }
       ],
@@ -1463,14 +1520,14 @@
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941",
        "84638798ec4159ec069148e620511078553b534523128128ca179f297bf76933"
       ],
-      "object_id": "205d34d1f4e2d8d9ebb71bb46f63d4055075a655d2defdd280b9a6c17ba9b1a5",
+      "object_id": "92621269b90bd9d90f82fcfd66b6411024f1ef90ea61ff1242b92681d3bfed62",
       "past": [
-       "74e7e0ed78a449bcb2a9faacf5a39ec7d93acf4e27c0108b90d59dcee3efad70",
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f",
-       "ed6313602184979876a1ec787a31b8e68e04d74c9527e6f2a150a0d42addd090",
+       "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
+       "68297f3a0b774649e394f55050f42b7c3b1fadfb42fdcc491f282e51f27207f8",
+       "d87bea604bdb3002abf5127cc532f9c2802fcf0df10fe6f2b1a049042c6eba99",
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
-      "prev": "ed6313602184979876a1ec787a31b8e68e04d74c9527e6f2a150a0d42addd090",
+      "prev": "d87bea604bdb3002abf5127cc532f9c2802fcf0df10fe6f2b1a049042c6eba99",
       "recovered": null,
       "recovery_retired_keys": {},
       "retired_holder_keys": {},
@@ -1553,8 +1610,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -1574,8 +1631,8 @@
     }
    ],
    "statements": [
-    "bbedfbfb64946944",
-    "9df389a11013aac1"
+    "d36e916a442c6414",
+    "913d06b6e3717c60"
    ],
    "top_refused": []
   },
@@ -1585,7 +1642,7 @@
    "expect": [
     {
      "detail": "version_prev_mismatch",
-     "object_id": "6b28298d2895d549f500cf9a43150ac24dcc2b1da4571055ad6495d9c8faccb1",
+     "object_id": "93aba5a48b737ec2f78ce36eb8f4b7321ae5f3afaef3c04a6e532e16583a3ded",
      "refused": [],
      "token": "genesis_bundle_malformed",
      "verdict": "invalid"
@@ -1610,8 +1667,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -1631,8 +1688,8 @@
     }
    ],
    "statements": [
-    "b0c3702ae96ccaed",
-    "59e0d213a7fd26cc"
+    "284b8378abdabb15",
+    "11cc94e3dfd64a86"
    ],
    "top_refused": []
   },
@@ -1642,7 +1699,7 @@
    "expect": [
     {
      "detail": "further_prev_not_newest",
-     "object_id": "d82e9ee2cbd3b2ae6e996e7fdee79f929b273a5224f3665faf8711cd11367a0a",
+     "object_id": "3eb724dbe5b10edd2e16be576f523963979b06bf8c20b454a90ff667efa621d2",
      "refused": [],
      "token": "genesis_bundle_malformed",
      "verdict": "invalid"
@@ -1667,8 +1724,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -1688,9 +1745,9 @@
     }
    ],
    "statements": [
-    "efdafb4cd3dd1f06",
-    "3e532441033cc09b",
-    "0c35a9f6fa360d0a"
+    "703cba75e0291da1",
+    "30d07944f3de9fff",
+    "20b418e4fe5c6f76"
    ],
    "top_refused": []
   },
@@ -1700,7 +1757,7 @@
    "expect": [
     {
      "detail": "genesis_bundle_schema",
-     "object_id": "37ea3d67228e08d32c2d759caaaa9f314da0cfd5325ffe7512322576943a693a",
+     "object_id": "c60b00deaba8ba3b3c37ff0a52c92c4c7505dd26ddf01c4a48cbba09140ce76a",
      "refused": [],
      "token": "genesis_bundle_malformed",
      "verdict": "invalid"
@@ -1722,8 +1779,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -1743,8 +1800,8 @@
     }
    ],
    "statements": [
-    "b821e1ae21cc247f",
-    "1ab42bbae7fb4f0d"
+    "0f41b740cbf5d94e",
+    "673edec620bee6a9"
    ],
    "top_refused": []
   },
@@ -1754,7 +1811,7 @@
    "expect": [
     {
      "detail": "genesis_bundle_schema",
-     "object_id": "0db8705165551571403302578fde45cf2cfca13855ea37db20cd42c0daa38285",
+     "object_id": "232efd1e335c7e7a52375dca2895c9462dd4317efa6627de38daaaca40a6f7c5",
      "refused": [],
      "token": "genesis_bundle_malformed",
      "verdict": "invalid"
@@ -1776,8 +1833,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -1797,8 +1854,8 @@
     }
    ],
    "statements": [
-    "b26a5501d76f7aa4",
-    "5961b27c4e106af2"
+    "7766c26ea49a85de",
+    "8863fb09feb9ba11"
    ],
    "top_refused": []
   },
@@ -1808,7 +1865,7 @@
    "expect": [
     {
      "detail": "genesis_bundle_schema",
-     "object_id": "7b198a5e98fee54a841df80dd2b8ca317ad647210dfe592be16e14671d4b66e6",
+     "object_id": "b776c8ffeae75274e43cc112302b9919213fbeaa60c55d5f8192b39c9a198f9b",
      "refused": [],
      "token": "genesis_bundle_malformed",
      "verdict": "invalid"
@@ -1830,8 +1887,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -1851,8 +1908,8 @@
     }
    ],
    "statements": [
-    "b3b9181b01fb8b09",
-    "abc03b14ba66efb8"
+    "ee9f84fbb16afc18",
+    "38c548e73937e09b"
    ],
    "top_refused": []
   },
@@ -1862,7 +1919,7 @@
    "expect": [
     {
      "detail": "federation_set_semantics_unsorted",
-     "object_id": "9dee09bec91416cfd720af008be0ea42deca08b66814cc683637184236447b67",
+     "object_id": "1319936576706a499594c95bc79324a31759007fa72bd4a84bc5b9586d90871c",
      "refused": [],
      "token": "genesis_bundle_malformed",
      "verdict": "invalid"
@@ -1884,8 +1941,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -1905,8 +1962,8 @@
     }
    ],
    "statements": [
-    "4fe29304fd6fa493",
-    "51501591e15d7b67"
+    "47f7b93a76d1673f",
+    "4e5ecb6b40ba383f"
    ],
    "top_refused": []
   },
@@ -1916,7 +1973,7 @@
    "expect": [
     {
      "detail": "genesis_bundle_schema",
-     "object_id": "cd2e80b45970b3d521d565bc1ea5ce963617980e96f004ee9e30718563acd0af",
+     "object_id": "57e08686e9627e1f7eba1d7c6ac5a208fe9f040587e148bec3281050a7f861e9",
      "refused": [],
      "token": "genesis_bundle_malformed",
      "verdict": "invalid"
@@ -1938,8 +1995,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -1959,8 +2016,8 @@
     }
    ],
    "statements": [
-    "46c22e84a8cc55f9",
-    "baffb50d26906ea3"
+    "f7e9b1f3ef74716b",
+    "0376efd75fad12fc"
    ],
    "top_refused": []
   },
@@ -1969,12 +2026,12 @@
    "description": "The join with only its prev held: Waiting on the further predecessor.",
    "expect": [
     {
-     "object_id": "d82cfee207bd0142bb9624548a2c3ff3c1e450327252d2994f2a41ccbd7b6e17",
+     "object_id": "87022cfbca7b2e98be579af83262cd88bb3e216fe82095a599b9f12e8547130f",
      "refused": [],
      "verdict": "waiting",
      "waiting": {
       "further_prev": [
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f"
+       "68297f3a0b774649e394f55050f42b7c3b1fadfb42fdcc491f282e51f27207f8"
       ],
       "kids": [],
       "prev": null,
@@ -1983,64 +2040,6 @@
     }
    ],
    "id": "join_further_predecessor_not_held",
-   "predecessors": [
-    {
-     "case": "swap_2"
-    }
-   ],
-   "rows": [
-    {
-     "id": "26c4f4273e0bc9a97322b8c8868215da9333b657c8f5e7fca02ca6e21622d738",
-     "statement": "98ca8869f876805a"
-    },
-    {
-     "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
-     "statement": "82aef7fcc97f3d72"
-    },
-    {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
-    },
-    {
-     "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
-     "statement": "cf4931e3c5ae0252"
-    },
-    {
-     "id": "9819977107aaad9a06ced7e02473cd7660e67f2cd192132f5ac92e54ea74851f",
-     "statement": "62d7def028805e23"
-    },
-    {
-     "id": "7a05d335113e0923efbd772653c068b53051f09cf04b32beeb6bef5fe6a09dce",
-     "statement": "1409da6bd964fbd3"
-    },
-    {
-     "id": "c0ed160d2e20b9bdb082d46fe3b89dfe69c4783fdf2788e815c795bdc77fb23c",
-     "statement": "fc0a699525b6c963"
-    }
-   ],
-   "statements": [
-    "9d61aa72af816533",
-    "768e31ef9ba9ba27"
-   ],
-   "top_refused": []
-  },
-  {
-   "anchor": null,
-   "description": "The join with only its further predecessor held: Waiting on prev.",
-   "expect": [
-    {
-     "object_id": "d82cfee207bd0142bb9624548a2c3ff3c1e450327252d2994f2a41ccbd7b6e17",
-     "refused": [],
-     "verdict": "waiting",
-     "waiting": {
-      "further_prev": [],
-      "kids": [],
-      "prev": "74e7e0ed78a449bcb2a9faacf5a39ec7d93acf4e27c0108b90d59dcee3efad70",
-      "rows": []
-     }
-    }
-   ],
-   "id": "join_prev_not_held",
    "predecessors": [
     {
      "case": "swap_1"
@@ -2056,8 +2055,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -2077,8 +2076,66 @@
     }
    ],
    "statements": [
-    "9d61aa72af816533",
-    "768e31ef9ba9ba27"
+    "1e35eaafd181f024",
+    "f1843e4f498ebb80"
+   ],
+   "top_refused": []
+  },
+  {
+   "anchor": null,
+   "description": "The join with only its further predecessor held: Waiting on prev.",
+   "expect": [
+    {
+     "object_id": "87022cfbca7b2e98be579af83262cd88bb3e216fe82095a599b9f12e8547130f",
+     "refused": [],
+     "verdict": "waiting",
+     "waiting": {
+      "further_prev": [],
+      "kids": [],
+      "prev": "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
+      "rows": []
+     }
+    }
+   ],
+   "id": "join_prev_not_held",
+   "predecessors": [
+    {
+     "case": "swap_2"
+    }
+   ],
+   "rows": [
+    {
+     "id": "26c4f4273e0bc9a97322b8c8868215da9333b657c8f5e7fca02ca6e21622d738",
+     "statement": "98ca8869f876805a"
+    },
+    {
+     "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
+     "statement": "82aef7fcc97f3d72"
+    },
+    {
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
+    },
+    {
+     "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
+     "statement": "cf4931e3c5ae0252"
+    },
+    {
+     "id": "9819977107aaad9a06ced7e02473cd7660e67f2cd192132f5ac92e54ea74851f",
+     "statement": "62d7def028805e23"
+    },
+    {
+     "id": "7a05d335113e0923efbd772653c068b53051f09cf04b32beeb6bef5fe6a09dce",
+     "statement": "1409da6bd964fbd3"
+    },
+    {
+     "id": "c0ed160d2e20b9bdb082d46fe3b89dfe69c4783fdf2788e815c795bdc77fb23c",
+     "statement": "fc0a699525b6c963"
+    }
+   ],
+   "statements": [
+    "1e35eaafd181f024",
+    "f1843e4f498ebb80"
    ],
    "top_refused": []
   },
@@ -2087,15 +2144,15 @@
    "description": "The join with neither held: Waiting on both.",
    "expect": [
     {
-     "object_id": "d82cfee207bd0142bb9624548a2c3ff3c1e450327252d2994f2a41ccbd7b6e17",
+     "object_id": "87022cfbca7b2e98be579af83262cd88bb3e216fe82095a599b9f12e8547130f",
      "refused": [],
      "verdict": "waiting",
      "waiting": {
       "further_prev": [
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f"
+       "68297f3a0b774649e394f55050f42b7c3b1fadfb42fdcc491f282e51f27207f8"
       ],
       "kids": [],
-      "prev": "74e7e0ed78a449bcb2a9faacf5a39ec7d93acf4e27c0108b90d59dcee3efad70",
+      "prev": "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
       "rows": []
      }
     }
@@ -2112,8 +2169,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -2133,8 +2190,8 @@
     }
    ],
    "statements": [
-    "9d61aa72af816533",
-    "768e31ef9ba9ba27"
+    "1e35eaafd181f024",
+    "f1843e4f498ebb80"
    ],
    "top_refused": []
   },
@@ -2143,7 +2200,7 @@
    "description": "The join where the further predecessor is held and not Valid.",
    "expect": [
     {
-     "object_id": "d82cfee207bd0142bb9624548a2c3ff3c1e450327252d2994f2a41ccbd7b6e17",
+     "object_id": "87022cfbca7b2e98be579af83262cd88bb3e216fe82095a599b9f12e8547130f",
      "refused": [],
      "token": "genesis_bundle_prev_not_valid",
      "verdict": "nothing"
@@ -2152,10 +2209,10 @@
    "id": "join_predecessor_not_valid",
    "predecessors": [
     {
-     "case": "swap_2"
+     "case": "swap_1"
     },
     {
-     "not_valid": "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f"
+     "not_valid": "68297f3a0b774649e394f55050f42b7c3b1fadfb42fdcc491f282e51f27207f8"
     }
    ],
    "rows": [
@@ -2168,8 +2225,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -2189,8 +2246,8 @@
     }
    ],
    "statements": [
-    "9d61aa72af816533",
-    "768e31ef9ba9ba27"
+    "1e35eaafd181f024",
+    "f1843e4f498ebb80"
    ],
    "top_refused": []
   },
@@ -2358,7 +2415,7 @@
    "expect": [
     {
      "detail": "family_key_id_changed",
-     "object_id": "2a2faf536974cda20291c628d206eff5054351e496d1fbef372b270106203627",
+     "object_id": "f8355fc2693522555f6aa0d8f590989276f079b117152fe0d62b0db16275b0fe",
      "refused": [],
      "token": "genesis_bundle_malformed",
      "verdict": "invalid"
@@ -2383,8 +2440,8 @@
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -2404,9 +2461,9 @@
     }
    ],
    "statements": [
-    "076faba29dc438fb",
-    "5fd4bcfd9f6441c1",
-    "3ca9cb0e47aacb72"
+    "46cef6c7d07afdef",
+    "c94c6ef0a868699b",
+    "dde2fceaa66b957b"
    ],
    "top_refused": []
   },
@@ -2415,7 +2472,7 @@
    "description": "A join of swap_1 (A at its genesis key, B, D) and the rotation (A at its new key, B, C), seating A, B, C and D. A signs under each of its keys and B signs: A and B of swap_1's three, A and B of the rotation's three.",
    "expect": [
     {
-     "object_id": "80ccf481abaf928a6e9ea7e80c93d44c86276656fd714c5873b4aeecc1641077",
+     "object_id": "9aaa88e286593566839fe1d3cc448bec8cf4e539edec96494966cd3b9529deea",
      "placement": {
       "asserted_at": 1769904009123,
       "counted": [
@@ -2424,7 +2481,7 @@
       ],
       "family_key_id": "humanity-accord",
       "further_prev": [
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f"
+       "c46370e692837d6835ec4e3144965ac132cec63e04e88e9fe55a69e819f483e4"
       ],
       "halt_fuse": 86400,
       "holders": [
@@ -2433,7 +2490,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:1vCVtzih4Y-2L6kkeANhicuJQgOUbUxxpS2bJ7QRdGM",
         "kid": "113a376ef59b87581f0f38ef3ffc35388c4690fee6f830387e79982eb19d37c2",
         "pq_custody": "removable_offline",
-        "record": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
+        "record": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
         "recovery_commitment": "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941"
        },
        {
@@ -2449,7 +2506,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:pZKC_KRNxSjCcOPua_yf4RpVp8mPbXyydhTtpt9dSPQ",
         "kid": "a59282fca44dc528c270e3ee6bfc9fe11a55a7c98f6d7cb27614eda6df5d48f4",
         "pq_custody": "removable_offline",
-        "record": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
+        "record": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
         "recovery_commitment": "228c0e5100c0c797b9fb04466cc999373d53cb151bc62a66cc95892b1c2d7192"
        },
        {
@@ -2467,13 +2524,13 @@
        "4ca3fb7b3cf7bb71d6eb9ce99f7f2825f2e4dfc2b15bb965dd4b7cea56fa2e5a",
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941"
       ],
-      "object_id": "80ccf481abaf928a6e9ea7e80c93d44c86276656fd714c5873b4aeecc1641077",
+      "object_id": "9aaa88e286593566839fe1d3cc448bec8cf4e539edec96494966cd3b9529deea",
       "past": [
-       "55dd2041c57fa6defee4fccc6bdd9755d2acccebb3109017dad9b97959e8700b",
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f",
+       "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
+       "c46370e692837d6835ec4e3144965ac132cec63e04e88e9fe55a69e819f483e4",
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
-      "prev": "55dd2041c57fa6defee4fccc6bdd9755d2acccebb3109017dad9b97959e8700b",
+      "prev": "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
       "recovered": null,
       "recovery_retired_keys": {},
       "retired_holder_keys": {
@@ -2552,8 +2609,8 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
@@ -2564,8 +2621,8 @@
      "statement": "9e5dceb8dff3f8c3"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -2585,9 +2642,9 @@
     }
    ],
    "statements": [
-    "97de4c0ba08033c2",
-    "b07ac1d994bbc4c3",
-    "2659f9f67b6bb4bb"
+    "580fd9b4dba9d13f",
+    "d4700fdba2f8a85f",
+    "92882963097d92ad"
    ],
    "top_refused": []
   },
@@ -2596,7 +2653,7 @@
    "description": "The same join signed by B, C and D: B and D of swap_1's three, B and C of the rotation's three.",
    "expect": [
     {
-     "object_id": "80ccf481abaf928a6e9ea7e80c93d44c86276656fd714c5873b4aeecc1641077",
+     "object_id": "9aaa88e286593566839fe1d3cc448bec8cf4e539edec96494966cd3b9529deea",
      "placement": {
       "asserted_at": 1769904009123,
       "counted": [
@@ -2606,7 +2663,7 @@
       ],
       "family_key_id": "humanity-accord",
       "further_prev": [
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f"
+       "c46370e692837d6835ec4e3144965ac132cec63e04e88e9fe55a69e819f483e4"
       ],
       "halt_fuse": 86400,
       "holders": [
@@ -2615,7 +2672,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:1vCVtzih4Y-2L6kkeANhicuJQgOUbUxxpS2bJ7QRdGM",
         "kid": "113a376ef59b87581f0f38ef3ffc35388c4690fee6f830387e79982eb19d37c2",
         "pq_custody": "removable_offline",
-        "record": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
+        "record": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
         "recovery_commitment": "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941"
        },
        {
@@ -2631,7 +2688,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:pZKC_KRNxSjCcOPua_yf4RpVp8mPbXyydhTtpt9dSPQ",
         "kid": "a59282fca44dc528c270e3ee6bfc9fe11a55a7c98f6d7cb27614eda6df5d48f4",
         "pq_custody": "removable_offline",
-        "record": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
+        "record": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
         "recovery_commitment": "228c0e5100c0c797b9fb04466cc999373d53cb151bc62a66cc95892b1c2d7192"
        },
        {
@@ -2649,13 +2706,13 @@
        "4ca3fb7b3cf7bb71d6eb9ce99f7f2825f2e4dfc2b15bb965dd4b7cea56fa2e5a",
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941"
       ],
-      "object_id": "80ccf481abaf928a6e9ea7e80c93d44c86276656fd714c5873b4aeecc1641077",
+      "object_id": "9aaa88e286593566839fe1d3cc448bec8cf4e539edec96494966cd3b9529deea",
       "past": [
-       "55dd2041c57fa6defee4fccc6bdd9755d2acccebb3109017dad9b97959e8700b",
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f",
+       "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
+       "c46370e692837d6835ec4e3144965ac132cec63e04e88e9fe55a69e819f483e4",
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
-      "prev": "55dd2041c57fa6defee4fccc6bdd9755d2acccebb3109017dad9b97959e8700b",
+      "prev": "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
       "recovered": null,
       "recovery_retired_keys": {},
       "retired_holder_keys": {
@@ -2734,8 +2791,8 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
@@ -2746,8 +2803,8 @@
      "statement": "9e5dceb8dff3f8c3"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -2767,9 +2824,9 @@
     }
    ],
    "statements": [
-    "2659f9f67b6bb4bb",
-    "c9468cfc815e2c85",
-    "ba65eefa41b29b48"
+    "92882963097d92ad",
+    "532f67c49b9960ed",
+    "a174f8bb5c818e21"
    ],
    "top_refused": []
   },
@@ -2778,7 +2835,7 @@
    "description": "The same join signed by A under its genesis key, B and D: all of swap_1's holders, and of the rotation's three only B. A majority of the holders taken together is no count.",
    "expect": [
     {
-     "object_id": "80ccf481abaf928a6e9ea7e80c93d44c86276656fd714c5873b4aeecc1641077",
+     "object_id": "9aaa88e286593566839fe1d3cc448bec8cf4e539edec96494966cd3b9529deea",
      "refused": [],
      "token": "genesis_bundle_count_unmet",
      "verdict": "nothing"
@@ -2795,8 +2852,8 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
@@ -2807,8 +2864,8 @@
      "statement": "9e5dceb8dff3f8c3"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -2828,9 +2885,9 @@
     }
    ],
    "statements": [
-    "97de4c0ba08033c2",
-    "2659f9f67b6bb4bb",
-    "ba65eefa41b29b48"
+    "580fd9b4dba9d13f",
+    "92882963097d92ad",
+    "a174f8bb5c818e21"
    ],
    "top_refused": []
   },
@@ -2839,7 +2896,7 @@
    "description": "The same join with A's statement under a key neither predecessor seats for it, beside B's: the statement is refused alone, and B alone is no majority of either.",
    "expect": [
     {
-     "object_id": "80ccf481abaf928a6e9ea7e80c93d44c86276656fd714c5873b4aeecc1641077",
+     "object_id": "9aaa88e286593566839fe1d3cc448bec8cf4e539edec96494966cd3b9529deea",
      "refused": [
       {
        "fault": "statement_kid_not_iss",
@@ -2861,8 +2918,8 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
@@ -2873,8 +2930,8 @@
      "statement": "9e5dceb8dff3f8c3"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -2894,8 +2951,8 @@
     }
    ],
    "statements": [
-    "d5308a7a022f0fc4",
-    "2659f9f67b6bb4bb"
+    "2c1e41ee89ef3c44",
+    "92882963097d92ad"
    ],
    "top_refused": []
   },
@@ -2905,7 +2962,7 @@
    "expect": [
     {
      "detail": "holder_key_retired",
-     "object_id": "a15a3979ed0566e6dfe28369574d0a97a40c17e13cf5b0cc819de3d02447357b",
+     "object_id": "69bdd99c3f06053044542315006bd276b60f498a3dc0d4727dc2844eeb84887c",
      "refused": [],
      "token": "genesis_bundle_malformed",
      "verdict": "invalid"
@@ -2934,8 +2991,8 @@
      "statement": "9e5dceb8dff3f8c3"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -2955,9 +3012,9 @@
     }
    ],
    "statements": [
-    "165289aceea9bf7c",
-    "a68d1dfb9b0335b7",
-    "81112209f55af72f"
+    "5f05bd85b6e296ea",
+    "feefe308faeebe66",
+    "648b7aa240e3c79a"
    ],
    "top_refused": []
   },
@@ -2966,7 +3023,7 @@
    "description": "A join of the two swaps that seats C again; A, B and D sign and C does not.",
    "expect": [
     {
-     "object_id": "919e056b21b8460fbb2be18db5372b3b4490ca22c3b5e5517de1971f88778eeb",
+     "object_id": "ae50ba5a144e9946f6fe4bf218872874cd4c156cb36a081c6a972b3f80536516",
      "refused": [],
      "token": "genesis_bundle_count_unmet",
      "verdict": "nothing"
@@ -2995,8 +3052,8 @@
      "statement": "9e5dceb8dff3f8c3"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -3016,9 +3073,9 @@
     }
    ],
    "statements": [
-    "1e8b05db2546bee2",
-    "ee792ce120bcb459",
-    "f6dc862b4b910424"
+    "1ab9734f3c8c4539",
+    "3b198b6397d4abb4",
+    "f2fed7af3cd76649"
    ],
    "top_refused": []
   },
@@ -3027,7 +3084,7 @@
    "description": "The same join with C's statement under its record's key.",
    "expect": [
     {
-     "object_id": "919e056b21b8460fbb2be18db5372b3b4490ca22c3b5e5517de1971f88778eeb",
+     "object_id": "ae50ba5a144e9946f6fe4bf218872874cd4c156cb36a081c6a972b3f80536516",
      "placement": {
       "asserted_at": 1769904009123,
       "counted": [
@@ -3037,7 +3094,7 @@
       ],
       "family_key_id": "humanity-accord",
       "further_prev": [
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f"
+       "68297f3a0b774649e394f55050f42b7c3b1fadfb42fdcc491f282e51f27207f8"
       ],
       "halt_fuse": 86400,
       "holders": [
@@ -3062,7 +3119,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:pZKC_KRNxSjCcOPua_yf4RpVp8mPbXyydhTtpt9dSPQ",
         "kid": "a59282fca44dc528c270e3ee6bfc9fe11a55a7c98f6d7cb27614eda6df5d48f4",
         "pq_custody": "removable_offline",
-        "record": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
+        "record": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
         "recovery_commitment": "228c0e5100c0c797b9fb04466cc999373d53cb151bc62a66cc95892b1c2d7192"
        },
        {
@@ -3080,13 +3137,13 @@
        "4ca3fb7b3cf7bb71d6eb9ce99f7f2825f2e4dfc2b15bb965dd4b7cea56fa2e5a",
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941"
       ],
-      "object_id": "919e056b21b8460fbb2be18db5372b3b4490ca22c3b5e5517de1971f88778eeb",
+      "object_id": "ae50ba5a144e9946f6fe4bf218872874cd4c156cb36a081c6a972b3f80536516",
       "past": [
-       "74e7e0ed78a449bcb2a9faacf5a39ec7d93acf4e27c0108b90d59dcee3efad70",
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f",
+       "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
+       "68297f3a0b774649e394f55050f42b7c3b1fadfb42fdcc491f282e51f27207f8",
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
-      "prev": "74e7e0ed78a449bcb2a9faacf5a39ec7d93acf4e27c0108b90d59dcee3efad70",
+      "prev": "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
       "recovered": null,
       "recovery_retired_keys": {},
       "retired_holder_keys": {},
@@ -3173,8 +3230,8 @@
      "statement": "9e5dceb8dff3f8c3"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -3194,9 +3251,9 @@
     }
    ],
    "statements": [
-    "1e8b05db2546bee2",
-    "ee792ce120bcb459",
-    "72456e69aef39a1b"
+    "1ab9734f3c8c4539",
+    "3b198b6397d4abb4",
+    "f30b1d6740168695"
    ],
    "top_refused": []
   },
@@ -3205,7 +3262,7 @@
    "description": "A join of swap_1 and A's recovery. A's genesis key, which swap_1 still seats, is no voice and A is no live holder of swap_1: its live holders are B and D. A under its recovered key, B and D sign: B and D of swap_1's two, A and B of the recovery's three.",
    "expect": [
     {
-     "object_id": "2b1ec3d22dd5dbe3af26780d9c1d772cba2b36fc494a5fc04ad7471bc3626f38",
+     "object_id": "0ecfcf087689f58c2e988e7fc119c3926ae4cb5004c6baea0430fe80f2fbc401",
      "placement": {
       "asserted_at": 1769904009123,
       "counted": [
@@ -3215,7 +3272,7 @@
       ],
       "family_key_id": "humanity-accord",
       "further_prev": [
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f"
+       "5e837c872e9e148de21dbb8130d6e461e84125bd4de7bb0b24eddebc616f3327"
       ],
       "halt_fuse": 86400,
       "holders": [
@@ -3224,7 +3281,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:1vCVtzih4Y-2L6kkeANhicuJQgOUbUxxpS2bJ7QRdGM",
         "kid": "113a376ef59b87581f0f38ef3ffc35388c4690fee6f830387e79982eb19d37c2",
         "pq_custody": "removable_offline",
-        "record": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
+        "record": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
         "recovery_commitment": "e7765b9cbc67e4136330348c1238de3880e7342897dfdb93213f0a074b051d04"
        },
        {
@@ -3240,7 +3297,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:pZKC_KRNxSjCcOPua_yf4RpVp8mPbXyydhTtpt9dSPQ",
         "kid": "a59282fca44dc528c270e3ee6bfc9fe11a55a7c98f6d7cb27614eda6df5d48f4",
         "pq_custody": "removable_offline",
-        "record": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
+        "record": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
         "recovery_commitment": "228c0e5100c0c797b9fb04466cc999373d53cb151bc62a66cc95892b1c2d7192"
        },
        {
@@ -3259,13 +3316,13 @@
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941",
        "e7765b9cbc67e4136330348c1238de3880e7342897dfdb93213f0a074b051d04"
       ],
-      "object_id": "2b1ec3d22dd5dbe3af26780d9c1d772cba2b36fc494a5fc04ad7471bc3626f38",
+      "object_id": "0ecfcf087689f58c2e988e7fc119c3926ae4cb5004c6baea0430fe80f2fbc401",
       "past": [
-       "48e43e62622fc2b01a59bfea31bb72204ad5edaa7a15e34904a9b3c0cd3295ec",
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f",
+       "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
+       "5e837c872e9e148de21dbb8130d6e461e84125bd4de7bb0b24eddebc616f3327",
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
-      "prev": "48e43e62622fc2b01a59bfea31bb72204ad5edaa7a15e34904a9b3c0cd3295ec",
+      "prev": "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
       "recovered": null,
       "recovery_retired_keys": {
        "urn:ietf:params:oauth:ckt:sha-256:1vCVtzih4Y-2L6kkeANhicuJQgOUbUxxpS2bJ7QRdGM": [
@@ -3351,8 +3408,8 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
@@ -3363,8 +3420,8 @@
      "statement": "9e5dceb8dff3f8c3"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -3384,9 +3441,9 @@
     }
    ],
    "statements": [
-    "7d3df4aaa4868645",
-    "968be12cbc637a97",
-    "dc9c124489d74288"
+    "6eea3d33a84c7380",
+    "909885ce88981391",
+    "7c71a575f463ec87"
    ],
    "top_refused": []
   },
@@ -3395,7 +3452,7 @@
    "description": "The same join signed by A under its genesis key and its recovered key, B and C. A's statement under the replaced key is refused alone; of swap_1's live holders, B and D, only B signs.",
    "expect": [
     {
-     "object_id": "2b1ec3d22dd5dbe3af26780d9c1d772cba2b36fc494a5fc04ad7471bc3626f38",
+     "object_id": "0ecfcf087689f58c2e988e7fc119c3926ae4cb5004c6baea0430fe80f2fbc401",
      "refused": [
       {
        "fault": "statement_kid_not_iss",
@@ -3417,8 +3474,8 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
@@ -3429,8 +3486,8 @@
      "statement": "9e5dceb8dff3f8c3"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -3450,10 +3507,10 @@
     }
    ],
    "statements": [
-    "73c5609d7d33262f",
-    "7d3df4aaa4868645",
-    "968be12cbc637a97",
-    "32f6b396cc0dd1a8"
+    "580f84248f45b6c6",
+    "6eea3d33a84c7380",
+    "909885ce88981391",
+    "c565fdb7e306b41e"
    ],
    "top_refused": []
   },
@@ -3462,7 +3519,7 @@
    "description": "The same join signed by B, C and D: both counts are met, but A's commitment differs from the one swap_1 carries for it, and A has not signed.",
    "expect": [
     {
-     "object_id": "2b1ec3d22dd5dbe3af26780d9c1d772cba2b36fc494a5fc04ad7471bc3626f38",
+     "object_id": "0ecfcf087689f58c2e988e7fc119c3926ae4cb5004c6baea0430fe80f2fbc401",
      "refused": [],
      "token": "genesis_bundle_count_unmet",
      "verdict": "nothing"
@@ -3479,8 +3536,8 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
@@ -3491,8 +3548,8 @@
      "statement": "9e5dceb8dff3f8c3"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -3512,9 +3569,9 @@
     }
    ],
    "statements": [
-    "968be12cbc637a97",
-    "32f6b396cc0dd1a8",
-    "dc9c124489d74288"
+    "909885ce88981391",
+    "c565fdb7e306b41e",
+    "7c71a575f463ec87"
    ],
    "top_refused": []
   },
@@ -3524,7 +3581,7 @@
    "expect": [
     {
      "detail": "recovery_commitment_spent",
-     "object_id": "dabdc513ee3931586eeb9a818e40c719efcf83456ac08b74a4bd20dfe92c3872",
+     "object_id": "f6bc3dfea84571f11b15c175940ad8779f9cbbd100200364a2d2426c7bc83dee",
      "refused": [],
      "token": "genesis_bundle_count_unmet",
      "verdict": "nothing"
@@ -3541,8 +3598,8 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
@@ -3553,8 +3610,8 @@
      "statement": "9e5dceb8dff3f8c3"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -3574,9 +3631,9 @@
     }
    ],
    "statements": [
-    "7c3baa17f04e2b17",
-    "8eb207c2abaa5981",
-    "8a3b8af51b8e5f45"
+    "20e5fef2adbbd17f",
+    "48117aa98712d19f",
+    "8564c0f2c74893f9"
    ],
    "top_refused": []
   },
@@ -3586,7 +3643,7 @@
    "expect": [
     {
      "detail": "holder_key_retired",
-     "object_id": "85496f419defbc07323c8b390f2f1e29ce73a32a8b1ed6f368cb971c822f3b57",
+     "object_id": "ee2e8a44c0cc6c9d7aa36149fa1d88a239bd7acbccf39a0a8ca609353f158a27",
      "refused": [],
      "token": "genesis_bundle_malformed",
      "verdict": "invalid"
@@ -3615,8 +3672,8 @@
      "statement": "9e5dceb8dff3f8c3"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -3636,9 +3693,9 @@
     }
    ],
    "statements": [
-    "daa8b5208bc8471d",
-    "2b08b025c7435a4b",
-    "970c48b21417b803"
+    "97d8ae754a68faa6",
+    "02d1bcc9306affcf",
+    "63fdb7fd5dcd7d5c"
    ],
    "top_refused": []
   },
@@ -3648,7 +3705,7 @@
    "expect": [
     {
      "detail": "recovery_changes_other_seat",
-     "object_id": "aa9d5829e9fdc96ee1efbfa75958bdc50ea717961587fa9ba9fb2d93c36065de",
+     "object_id": "f482485b2f1e905ffcf60ce0ec39a4dcd90b5a46b6c3f2be114b429a587b3b3b",
      "refused": [],
      "token": "genesis_bundle_malformed",
      "verdict": "invalid"
@@ -3665,20 +3722,20 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
-     "id": "9548069b82033b591548ea26de1935f8eac1062a78da1a8a6d7ff9273505a227",
-     "statement": "e252930fff5d3df7"
+     "id": "3bfb007e74df0fd20339aec6435aeb569f89d39501db01a37637d74fcc9fc256",
+     "statement": "44dc0ef46e2e0847"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
      "statement": "82aef7fcc97f3d72"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -3698,7 +3755,7 @@
     }
    ],
    "statements": [
-    "67f98708f2ecccb0"
+    "9273e74a1602fcbf"
    ],
    "top_refused": []
   },
@@ -3833,7 +3890,7 @@
    "description": "A recovers.",
    "expect": [
     {
-     "object_id": "88e7eee1cf0e0360f3e45f0a9fe334c9af66c549da030392713d19c188f141c1",
+     "object_id": "9ee02acec3baebc5a2a649fe37ef6e37b70e411a68e07cbb0a955a6564de9f6c",
      "placement": {
       "asserted_at": 1769904000123,
       "counted": [
@@ -3848,7 +3905,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:1vCVtzih4Y-2L6kkeANhicuJQgOUbUxxpS2bJ7QRdGM",
         "kid": "113a376ef59b87581f0f38ef3ffc35388c4690fee6f830387e79982eb19d37c2",
         "pq_custody": "removable_offline",
-        "record": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
+        "record": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
         "recovery_commitment": "e7765b9cbc67e4136330348c1238de3880e7342897dfdb93213f0a074b051d04"
        }
       ],
@@ -3856,7 +3913,7 @@
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941",
        "e7765b9cbc67e4136330348c1238de3880e7342897dfdb93213f0a074b051d04"
       ],
-      "object_id": "88e7eee1cf0e0360f3e45f0a9fe334c9af66c549da030392713d19c188f141c1",
+      "object_id": "9ee02acec3baebc5a2a649fe37ef6e37b70e411a68e07cbb0a955a6564de9f6c",
       "past": [
        "9d98a91aa3eb1ca2b248a8359fd0b4afe539944ddb32de89c62ffeb29fe63da3"
       ],
@@ -3943,12 +4000,12 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
-     "id": "9548069b82033b591548ea26de1935f8eac1062a78da1a8a6d7ff9273505a227",
-     "statement": "e252930fff5d3df7"
+     "id": "3bfb007e74df0fd20339aec6435aeb569f89d39501db01a37637d74fcc9fc256",
+     "statement": "44dc0ef46e2e0847"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -3968,7 +4025,7 @@
     }
    ],
    "statements": [
-    "9b4753280ae6d41d"
+    "94402a4cb4b74770"
    ],
    "top_refused": []
   },
@@ -4105,7 +4162,7 @@
    "description": "A join of the two, signed by A under its recovered key. The fuse bundle seats A at the key the recovery replaced, so it has no live holder, and nothing is a majority of none.",
    "expect": [
     {
-     "object_id": "a1beefe241ae799f38388e151513c3f3519f0ad23c0aab764491f4604e6901cf",
+     "object_id": "b6898f1a1abe2c045cd3dbc35c776313f06ece69b4bce3cb2e46f085794db9af",
      "refused": [],
      "token": "genesis_bundle_count_unmet",
      "verdict": "nothing"
@@ -4122,8 +4179,8 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -4143,7 +4200,7 @@
     }
    ],
    "statements": [
-    "721d70ccf061dfee"
+    "101a52f050087486"
    ],
    "top_refused": []
   },
@@ -4152,7 +4209,7 @@
    "description": "A's recovery read while the reader holds swap_1, a sibling A signed: the two name one prev, a fork, and the recovery counts.",
    "expect": [
     {
-     "object_id": "48e43e62622fc2b01a59bfea31bb72204ad5edaa7a15e34904a9b3c0cd3295ec",
+     "object_id": "5e837c872e9e148de21dbb8130d6e461e84125bd4de7bb0b24eddebc616f3327",
      "placement": {
       "asserted_at": 1769904000123,
       "counted": [
@@ -4167,7 +4224,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:1vCVtzih4Y-2L6kkeANhicuJQgOUbUxxpS2bJ7QRdGM",
         "kid": "113a376ef59b87581f0f38ef3ffc35388c4690fee6f830387e79982eb19d37c2",
         "pq_custody": "removable_offline",
-        "record": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
+        "record": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
         "recovery_commitment": "e7765b9cbc67e4136330348c1238de3880e7342897dfdb93213f0a074b051d04"
        },
        {
@@ -4193,7 +4250,7 @@
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941",
        "e7765b9cbc67e4136330348c1238de3880e7342897dfdb93213f0a074b051d04"
       ],
-      "object_id": "48e43e62622fc2b01a59bfea31bb72204ad5edaa7a15e34904a9b3c0cd3295ec",
+      "object_id": "5e837c872e9e148de21dbb8130d6e461e84125bd4de7bb0b24eddebc616f3327",
       "past": [
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
@@ -4283,12 +4340,12 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
-     "id": "9548069b82033b591548ea26de1935f8eac1062a78da1a8a6d7ff9273505a227",
-     "statement": "e252930fff5d3df7"
+     "id": "3bfb007e74df0fd20339aec6435aeb569f89d39501db01a37637d74fcc9fc256",
+     "statement": "44dc0ef46e2e0847"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
@@ -4316,7 +4373,7 @@
     }
    ],
    "statements": [
-    "3806035adf326068"
+    "1ab84de78376d5fc"
    ],
    "top_refused": []
   },
@@ -4325,7 +4382,7 @@
    "description": "A's recovery of the first bundle's seat read while the reader holds the third bundle, which A signed and which extends swap_1: the recovery's prev is behind A's own head.",
    "expect": [
     {
-     "object_id": "48e43e62622fc2b01a59bfea31bb72204ad5edaa7a15e34904a9b3c0cd3295ec",
+     "object_id": "5e837c872e9e148de21dbb8130d6e461e84125bd4de7bb0b24eddebc616f3327",
      "refused": [],
      "token": "recovery_behind_head",
      "verdict": "nothing"
@@ -4345,12 +4402,12 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
-     "id": "9548069b82033b591548ea26de1935f8eac1062a78da1a8a6d7ff9273505a227",
-     "statement": "e252930fff5d3df7"
+     "id": "3bfb007e74df0fd20339aec6435aeb569f89d39501db01a37637d74fcc9fc256",
+     "statement": "44dc0ef46e2e0847"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
@@ -4378,7 +4435,7 @@
     }
    ],
    "statements": [
-    "3806035adf326068"
+    "1ab84de78376d5fc"
    ],
    "top_refused": []
   },
@@ -4387,7 +4444,7 @@
    "description": "The same with the third bundle counted on B and D: A signed nothing past the recovery's prev but its sibling, and the recovery counts.",
    "expect": [
     {
-     "object_id": "48e43e62622fc2b01a59bfea31bb72204ad5edaa7a15e34904a9b3c0cd3295ec",
+     "object_id": "5e837c872e9e148de21dbb8130d6e461e84125bd4de7bb0b24eddebc616f3327",
      "placement": {
       "asserted_at": 1769904000123,
       "counted": [
@@ -4402,7 +4459,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:1vCVtzih4Y-2L6kkeANhicuJQgOUbUxxpS2bJ7QRdGM",
         "kid": "113a376ef59b87581f0f38ef3ffc35388c4690fee6f830387e79982eb19d37c2",
         "pq_custody": "removable_offline",
-        "record": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
+        "record": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
         "recovery_commitment": "e7765b9cbc67e4136330348c1238de3880e7342897dfdb93213f0a074b051d04"
        },
        {
@@ -4428,7 +4485,7 @@
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941",
        "e7765b9cbc67e4136330348c1238de3880e7342897dfdb93213f0a074b051d04"
       ],
-      "object_id": "48e43e62622fc2b01a59bfea31bb72204ad5edaa7a15e34904a9b3c0cd3295ec",
+      "object_id": "5e837c872e9e148de21dbb8130d6e461e84125bd4de7bb0b24eddebc616f3327",
       "past": [
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
@@ -4521,12 +4578,12 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
-     "id": "9548069b82033b591548ea26de1935f8eac1062a78da1a8a6d7ff9273505a227",
-     "statement": "e252930fff5d3df7"
+     "id": "3bfb007e74df0fd20339aec6435aeb569f89d39501db01a37637d74fcc9fc256",
+     "statement": "44dc0ef46e2e0847"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
@@ -4554,7 +4611,7 @@
     }
    ],
    "statements": [
-    "3806035adf326068"
+    "1ab84de78376d5fc"
    ],
    "top_refused": []
   },
@@ -4563,7 +4620,7 @@
    "description": "A join of the third bundle (B and D counted) and A's recovery, signed by A under its recovered key, B and D.",
    "expect": [
     {
-     "object_id": "f11bdab36f6e1f16985aa5149fc284dfd9118be815600be243a94a208e89e88e",
+     "object_id": "2361f4544af21085b1eebf16590f382ca0bd6c2255c8bcc288012d45a4e04d0e",
      "placement": {
       "asserted_at": 1769904020123,
       "counted": [
@@ -4573,7 +4630,7 @@
       ],
       "family_key_id": "humanity-accord",
       "further_prev": [
-       "48e43e62622fc2b01a59bfea31bb72204ad5edaa7a15e34904a9b3c0cd3295ec"
+       "5e837c872e9e148de21dbb8130d6e461e84125bd4de7bb0b24eddebc616f3327"
       ],
       "halt_fuse": 86400,
       "holders": [
@@ -4582,7 +4639,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:1vCVtzih4Y-2L6kkeANhicuJQgOUbUxxpS2bJ7QRdGM",
         "kid": "113a376ef59b87581f0f38ef3ffc35388c4690fee6f830387e79982eb19d37c2",
         "pq_custody": "removable_offline",
-        "record": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
+        "record": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
         "recovery_commitment": "e7765b9cbc67e4136330348c1238de3880e7342897dfdb93213f0a074b051d04"
        },
        {
@@ -4598,7 +4655,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:pZKC_KRNxSjCcOPua_yf4RpVp8mPbXyydhTtpt9dSPQ",
         "kid": "a59282fca44dc528c270e3ee6bfc9fe11a55a7c98f6d7cb27614eda6df5d48f4",
         "pq_custody": "removable_offline",
-        "record": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
+        "record": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
         "recovery_commitment": "228c0e5100c0c797b9fb04466cc999373d53cb151bc62a66cc95892b1c2d7192"
        },
        {
@@ -4618,14 +4675,14 @@
        "84638798ec4159ec069148e620511078553b534523128128ca179f297bf76933",
        "e7765b9cbc67e4136330348c1238de3880e7342897dfdb93213f0a074b051d04"
       ],
-      "object_id": "f11bdab36f6e1f16985aa5149fc284dfd9118be815600be243a94a208e89e88e",
+      "object_id": "2361f4544af21085b1eebf16590f382ca0bd6c2255c8bcc288012d45a4e04d0e",
       "past": [
-       "48e43e62622fc2b01a59bfea31bb72204ad5edaa7a15e34904a9b3c0cd3295ec",
-       "a39d718c891dff1f30128060dc421f18e2b1a614fceeef1e7a7c6828c07b109f",
-       "ed6313602184979876a1ec787a31b8e68e04d74c9527e6f2a150a0d42addd090",
+       "078a690a3ac1d5f367503cef1b95fc072e1e85fbcca3efa94e4b0f612c1abac5",
+       "5e837c872e9e148de21dbb8130d6e461e84125bd4de7bb0b24eddebc616f3327",
+       "d87bea604bdb3002abf5127cc532f9c2802fcf0df10fe6f2b1a049042c6eba99",
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
-      "prev": "ed6313602184979876a1ec787a31b8e68e04d74c9527e6f2a150a0d42addd090",
+      "prev": "d87bea604bdb3002abf5127cc532f9c2802fcf0df10fe6f2b1a049042c6eba99",
       "recovered": null,
       "recovery_retired_keys": {
        "urn:ietf:params:oauth:ckt:sha-256:1vCVtzih4Y-2L6kkeANhicuJQgOUbUxxpS2bJ7QRdGM": [
@@ -4711,8 +4768,8 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
@@ -4723,8 +4780,8 @@
      "statement": "9e5dceb8dff3f8c3"
     },
     {
-     "id": "353858233f8f02ac6942a8992e9c65cca9f7319e0c5eb599b77ef520aa1a9b7b",
-     "statement": "92e53a326e2c6522"
+     "id": "726eb0b4ff1582e98c536a045869acd077a334b080b37aeece58b6510ff1c9b0",
+     "statement": "5a3b8f4ecd1be8ab"
     },
     {
      "id": "c399a236ab9bdf590df3dae7becbab187eee1057d0d36087fbdbb285fa0462e8",
@@ -4744,9 +4801,9 @@
     }
    ],
    "statements": [
-    "43d026b517525710",
-    "973d0fbdca3423ba",
-    "594cfe451aa1b14a"
+    "6923b78dab1456f6",
+    "29cdd9834c33b7d6",
+    "9af9a6ec11d89337"
    ],
    "top_refused": []
   },
@@ -4755,7 +4812,7 @@
    "description": "A's recovery read while the reader holds a join built on it (with the third bundle): a bundle with the recovery in its past never puts it behind.",
    "expect": [
     {
-     "object_id": "48e43e62622fc2b01a59bfea31bb72204ad5edaa7a15e34904a9b3c0cd3295ec",
+     "object_id": "5e837c872e9e148de21dbb8130d6e461e84125bd4de7bb0b24eddebc616f3327",
      "placement": {
       "asserted_at": 1769904000123,
       "counted": [
@@ -4770,7 +4827,7 @@
         "identity_ref": "urn:ietf:params:oauth:ckt:sha-256:1vCVtzih4Y-2L6kkeANhicuJQgOUbUxxpS2bJ7QRdGM",
         "kid": "113a376ef59b87581f0f38ef3ffc35388c4690fee6f830387e79982eb19d37c2",
         "pq_custody": "removable_offline",
-        "record": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
+        "record": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
         "recovery_commitment": "e7765b9cbc67e4136330348c1238de3880e7342897dfdb93213f0a074b051d04"
        },
        {
@@ -4796,7 +4853,7 @@
        "81005d487ff736c836d6c550b219246f46cabbb5c92dda73bf3be43faf811941",
        "e7765b9cbc67e4136330348c1238de3880e7342897dfdb93213f0a074b051d04"
       ],
-      "object_id": "48e43e62622fc2b01a59bfea31bb72204ad5edaa7a15e34904a9b3c0cd3295ec",
+      "object_id": "5e837c872e9e148de21dbb8130d6e461e84125bd4de7bb0b24eddebc616f3327",
       "past": [
        "fe8374465a18490d54f0f2a66a4d7bc4c6510b9a20d3c8a0f52bebdbcb0ba3bc"
       ],
@@ -4889,12 +4946,12 @@
    ],
    "rows": [
     {
-     "id": "71956bc66fb557b3b3941d1199cdd2955069ebd62b65a1b4fb483c7c2c3f1c6d",
-     "statement": "b2f101936313fb7a"
+     "id": "c09df7e78a3a8ea13433755259366acbe54ed11e86dbbb29dda40b7d11ea9bc4",
+     "statement": "29ea268609ebf904"
     },
     {
-     "id": "9548069b82033b591548ea26de1935f8eac1062a78da1a8a6d7ff9273505a227",
-     "statement": "e252930fff5d3df7"
+     "id": "3bfb007e74df0fd20339aec6435aeb569f89d39501db01a37637d74fcc9fc256",
+     "statement": "44dc0ef46e2e0847"
     },
     {
      "id": "5dec43dd33d1a6d8a87113fe6f472b1ed13e3e42cb220ee9cb08869fb440e8a4",
@@ -4922,7 +4979,7 @@
     }
    ],
    "statements": [
-    "3806035adf326068"
+    "1ab84de78376d5fc"
    ],
    "top_refused": []
   }

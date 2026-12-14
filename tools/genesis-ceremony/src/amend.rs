@@ -327,6 +327,10 @@ pub fn mint(
             (text("key"), cose_key(a.signer.public_key())),
             (text("author"), text(&ir)),
             (text("asserted_at"), Value::Uint(t1_ms)),
+            // Only a lineage's FIRST bundle places the rows it names; a row a
+            // later bundle adds states its own placement (CC 2.1, Verify
+            // v23.16.0: `cohort_scope` refused when absent).
+            (text("cohort_scope"), text("federation")),
             (text("identity_type"), Value::Array(vec![text("accord_holder")])),
             (
                 text("attestation_evidence"),
