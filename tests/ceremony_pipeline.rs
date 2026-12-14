@@ -1,0 +1,153 @@
+//! The pipeline-grant ceremony, rehearsed end to end (0.7.0; Eric's ceremony
+//! of 2026-12-14): every row drafted by `/v1/ceremony/pipeline/*`, signed by
+//! the same code `ciris-server ceremony sign-draft` runs, and kept through the
+//! same routes, on the test genesis, with software keys standing in for two
+//! accord holders and the owner. At the end the build registry drafts a
+//! build for the pipeline (it is granted), and not for another project.
+#![cfg(feature = "test-anchor")]
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use ciris_persist::federation::edition2::fixture_genesis::identity_ref_of;
+use ciris_persist::federation::edition2::names::RowId;
+use ciris_persist::signing::LocalSigner;
+use ciris_persist::Engine;
+use ciris_server::ceremony_sign::{draft_of, seed_signer, sign};
+use ed25519_dalek::SigningKey;
+use tower::ServiceExt;
+
+const PROJECT: &str = "ciris-verify";
+
+async fn call(app: &axum::Router, method: &str, path: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        // The ceremony routes are loopback only.
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 9))))
+        .body(if method == "GET" { Body::empty() } else { Body::from(body.to_string()) })
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let st = resp.status();
+    let b = axum::body::to_bytes(resp.into_body(), 32 << 20).await.unwrap();
+    (st, serde_json::from_slice(&b).unwrap_or(serde_json::Value::Null))
+}
+
+/// POST a draft route, sign its draft as `who`, return the statement (hex).
+async fn draft_and_sign(app: &axum::Router, path: &str, body: serde_json::Value, who: &Arc<LocalSigner>) -> String {
+    let (st, v) = call(app, "POST", path, body).await;
+    assert_eq!(st, StatusCode::OK, "{path}: {v}");
+    let d = draft_of(&v).expect("a draft");
+    hex::encode(sign(Arc::clone(who), &d).await.expect("signed"))
+}
+
+async fn keep(app: &axum::Router, statement: &str, door: &str) -> serde_json::Value {
+    let (st, v) = call(app, "POST", "/v1/ceremony/pipeline/statements", serde_json::json!({ "statements": [statement], "door": door })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let r = &v["results"][0];
+    assert!(r.get("refused").is_none(), "door {door} refused: {r}");
+    r.clone()
+}
+
+async fn iss(s: &Arc<LocalSigner>) -> String {
+    ciris_server::rooms::Writer::of(Arc::clone(s)).await.expect("writer").iss().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ceremony_grants_a_pipeline_and_the_registry_drafts_its_build() {
+    std::env::set_var("CIRIS_TESTING_MODE", "true");
+    ciris_persist::federation::edition2::genesis::add_test_attestation_root(
+        ciris_persist::federation::edition2::fixture_genesis::mock_attestation_root_der(),
+    );
+    let node_signer = Arc::new(LocalSigner::from_parts(
+        SigningKey::from_bytes(&[0xC1; 32]),
+        "ceremony-node".into(),
+        Some(Arc::new(ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&[0xC1; 32], "ceremony-node".to_string()).unwrap())),
+        Some("ceremony-node".into()),
+    ));
+    let node = Arc::new(Engine::with_signer_test_genesis(node_signer, "sqlite::memory:").await.expect("node"));
+    node.register_self_federation_key("node", None, None).await.expect("the node's key record");
+    let app = ciris_server::ceremony_pipeline::router(Arc::clone(&node))
+        .merge(ciris_server::registry_builds::router(Arc::clone(&node)));
+
+    // The test genesis's holders: test_key(n) = ML-DSA seed [n;32], Ed25519 [n+100;32].
+    let h1 = seed_signer(&[101; 32], &[1; 32]).await.unwrap();
+    let h2 = seed_signer(&[102; 32], &[2; 32]).await.unwrap();
+    assert_eq!(iss(&h1).await, identity_ref_of(1), "the CLI's seed signer is the fixture's holder 1");
+    let (st, hv) = call(&app, "GET", "/v1/ceremony/pipeline/holders", serde_json::Value::Null).await;
+    assert_eq!(st, StatusCode::OK, "{hv}");
+    assert!(hv["holders"].as_array().unwrap().iter().any(|h| h.as_str() == Some(identity_ref_of(2).as_str())), "{hv}");
+
+    let owner = seed_signer(&[0xB2; 32], &[0xB3; 32]).await.unwrap();
+    let pipeline = seed_signer(&[0x52; 32], &[0x51; 32]).await.unwrap();
+    let (owner_iss, pipe_iss) = (iss(&owner).await, iss(&pipeline).await);
+    let pubs = |s: &Arc<LocalSigner>| {
+        let s = Arc::clone(s);
+        async move {
+            let k = ciris_persist::federation::edition2::produce::composite_public_key(&s).await.unwrap();
+            let b = k.as_bytes().to_vec();
+            let (ml, ed) = b.split_at(1952);
+            (hex::encode(ed), hex::encode(ml))
+        }
+    };
+
+    // 0. The owner's own key record (in production it is already held).
+    let (ed, ml) = pubs(&owner).await;
+    let rec = draft_and_sign(&app, "/v1/ceremony/pipeline/key-record-draft",
+        serde_json::json!({ "ed25519_pub_hex": ed, "mldsa65_pub_hex": ml, "identity_type": "user" }), &owner).await;
+    keep(&app, &rec, "put").await;
+
+    // 1. The pipeline key's own record.
+    let (ed, ml) = pubs(&pipeline).await;
+    let rec = draft_and_sign(&app, "/v1/ceremony/pipeline/key-record-draft",
+        serde_json::json!({ "ed25519_pub_hex": ed, "mldsa65_pub_hex": ml }), &pipeline).await;
+    keep(&app, &rec, "put").await;
+
+    // 2. The owner's binding at federation, then the pipeline key's voice.
+    let binding = draft_and_sign(&app, "/v1/ceremony/pipeline/binding-draft",
+        serde_json::json!({ "pipeline": pipe_iss, "owner": owner_iss }), &owner).await;
+    keep(&app, &binding, "owner_binding").await;
+    let voice = draft_and_sign(&app, "/v1/ceremony/pipeline/voice-draft",
+        serde_json::json!({ "statement": binding, "voicer": pipe_iss }), &pipeline).await;
+    let r = keep(&app, &voice, "voice").await;
+    assert!(r["outcome"].as_str().unwrap_or("").contains("Seated"), "the binding seats with the key's voice: {r}");
+
+    // Not granted yet: the registry refuses the pipeline's draft.
+    let build = serde_json::json!({
+        "kind": "build_manifest", "project": PROJECT, "version": "24.0.0", "target": "x86_64-unknown-linux-gnu",
+        "manifest_hash": "ab".repeat(32), "manifest_size": 100, "pipeline_key_id": pipe_iss, "cites": [],
+    });
+    let (st, v) = call(&app, "POST", "/v1/builds/draft", build.clone()).await;
+    assert_ne!(st, StatusCode::OK, "no grant yet: {v}");
+
+    // 3. The grant, holder 1 then holder 2's voice.
+    let g1 = draft_and_sign(&app, "/v1/ceremony/pipeline/grant-draft",
+        serde_json::json!({ "pipeline": pipe_iss, "project": PROJECT, "holder": identity_ref_of(1) }), &h1).await;
+    keep(&app, &g1, "put").await;
+    let g2 = draft_and_sign(&app, "/v1/ceremony/pipeline/voice-draft",
+        serde_json::json!({ "statement": g1, "voicer": identity_ref_of(2) }), &h2).await;
+    keep(&app, &g2, "put").await;
+    let grant_row = RowId::of_statement(&hex::decode(&g1).unwrap()).unwrap().hex();
+
+    // 4. The owner's acceptance.
+    let acc = draft_and_sign(&app, "/v1/ceremony/pipeline/acceptance-draft",
+        serde_json::json!({ "owner": owner_iss, "grant_row": grant_row }), &owner).await;
+    keep(&app, &acc, "voice").await;
+
+    // Granted: the registry drafts the pipeline's build for its project …
+    let (st, v) = call(&app, "POST", "/v1/builds/draft", build.clone()).await;
+    assert_eq!(st, StatusCode::OK, "the granted pipeline's build is drafted: {v}");
+    // … and not for another project.
+    let mut other = build;
+    other["project"] = serde_json::json!("ciris-agent");
+    let (st, v) = call(&app, "POST", "/v1/builds/draft", other).await;
+    assert_ne!(st, StatusCode::OK, "a grant for one project drafts no other: {v}");
+
+    // A caller off the box is refused every ceremony route.
+    let req = Request::builder().method("GET").uri("/v1/ceremony/pipeline/holders")
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([203, 0, 113, 9], 9))))
+        .body(Body::empty()).unwrap();
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+}

@@ -82,32 +82,47 @@ async fn signer(a: &Args) -> Result<Arc<ciris_persist::prelude::LocalSigner>> {
         (None, Some(ed), Some(ml)) => {
             let ed = read32(ed)?;
             let ml = read32(ml)?;
-            let classical = ciris_keyring::Ed25519SoftwareSigner::from_bytes(&*ed, "ceremony-pipeline".to_owned())
-                .map_err(|e| anyhow!("the Ed25519 half: {e}"))?;
-            let pqc = ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&*ml, "ceremony-pipeline-pqc".to_owned())
-                .map_err(|e| anyhow!("the ML-DSA-65 half: {e}"))?;
-            let s = ciris_persist::prelude::LocalSigner::from_hardware_parts(
-                Arc::new(classical),
-                "ceremony-pipeline".to_owned(),
-                Some(Arc::new(pqc)),
-                Some("ceremony-pipeline-pqc".to_owned()),
-            )
-            .await
-            .map_err(|e| anyhow!("compose the signer: {e}"))?;
-            Ok(Arc::new(s))
+            seed_signer(&ed, &ml).await
         }
         _ => Err(anyhow!("give --owner-home, or --ed25519-seed with --mldsa-secret")),
     }
 }
 
-fn read_draft(p: &PathBuf) -> Result<Draft> {
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).with_context(|| format!("read {}", p.display()))?)?;
-    // Accept the draft itself or a route's answer `{ "draft": … }`.
-    let d = if v.get("draft").is_some() { &v["draft"] } else { &v };
+/// A pipeline key's signer from its two raw seeds (what `--ed25519-seed` /
+/// `--mldsa-secret` open). Public for the ceremony's rehearsal test.
+pub async fn seed_signer(ed: &[u8; 32], ml: &[u8; 32]) -> Result<Arc<ciris_persist::prelude::LocalSigner>> {
+    let classical = ciris_keyring::Ed25519SoftwareSigner::from_bytes(ed, "ceremony-pipeline".to_owned())
+        .map_err(|e| anyhow!("the Ed25519 half: {e}"))?;
+    let pqc = ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(ml, "ceremony-pipeline-pqc".to_owned())
+        .map_err(|e| anyhow!("the ML-DSA-65 half: {e}"))?;
+    let s = ciris_persist::prelude::LocalSigner::from_hardware_parts(
+        Arc::new(classical),
+        "ceremony-pipeline".to_owned(),
+        Some(Arc::new(pqc)),
+        Some("ceremony-pipeline-pqc".to_owned()),
+    )
+    .await
+    .map_err(|e| anyhow!("compose the signer: {e}"))?;
+    Ok(Arc::new(s))
+}
+
+/// Sign a draft as `signer` (what `sign-draft` does after the prompt).
+pub async fn sign(signer: Arc<ciris_persist::prelude::LocalSigner>, d: &Draft) -> Result<Vec<u8>> {
+    crate::rooms::Writer::of(signer).await?.sign(d).await
+}
+
+/// A draft from a route's answer (`{"draft": …}`) or the draft itself.
+pub fn draft_of(v: &serde_json::Value) -> Result<Draft> {
+    let d = if v.get("draft").is_some() { &v["draft"] } else { v };
     let h = |k: &str| -> Result<Vec<u8>> {
         hex::decode(d[k].as_str().ok_or_else(|| anyhow!("the draft has no {k}"))?).map_err(|e| anyhow!("{k}: {e}"))
     };
     Ok(Draft { protected: h("protected")?, payload: h("payload")?, sig_structure: h("sig_structure")? })
+}
+
+fn read_draft(p: &PathBuf) -> Result<Draft> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).with_context(|| format!("read {}", p.display()))?)?;
+    draft_of(&v)
 }
 
 /// What the row says, for the signer to read before signing.
