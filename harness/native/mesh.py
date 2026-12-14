@@ -47,7 +47,11 @@ REPO = HARNESS.parent.parent
 
 # Ports this harness may use (other sessions on the box hold 4243, 4350s,
 # 4450s, 4550s). A node takes a pair: P (mesh) and P+1 (read API).
-PORT_LO, PORT_HI = 4600, 4799
+# HARNESS_PORT_LO / HARNESS_PORT_HI give a run its own band, so scenarios can
+# run side by side (tools/harness_lanes.sh): a port is checked free before the
+# node binds it, so two runs in one band can pick the same pair.
+PORT_LO = int(os.environ.get("HARNESS_PORT_LO", "4600"))
+PORT_HI = int(os.environ.get("HARNESS_PORT_HI", "4799"))
 
 
 class MeshError(RuntimeError):
