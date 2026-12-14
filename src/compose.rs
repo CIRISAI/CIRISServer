@@ -976,6 +976,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
             // in 0.5; a phone never is.
             transport: initial_config.transport_node
                 && !crate::setup_options::NodeClass::of_host().is_phone(),
+            // The owner's answer to "open a port on my router" (unset: never
+            // asked, off). Read at start: edge 47.x has no runtime switch.
+            port_mapping: initial_config.port_mapping == Some(true),
         };
         match crate::mesh_runtime::MeshRuntime::start(Arc::clone(&mesh_engine), start).await {
             Ok(m) => {

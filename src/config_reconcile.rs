@@ -201,6 +201,10 @@ const CONFIG_RECONCILE_SECS: u64 = 30;
 pub const KEY_TRANSPORT_NODE: &str = "transport.node";
 /// `transport.store_and_forward` — store-and-forward propagation toggle.
 pub const KEY_STORE_AND_FORWARD: &str = "transport.store_and_forward";
+/// `transport.port_mapping` — the owner's answer to "open a port on my
+/// router" (PCP, NAT-PMP or UPnP-IGD, edge/leviculum). Unset: never asked,
+/// and off. Read at mesh start (edge 47.x has no runtime switch).
+pub const KEY_PORT_MAPPING: &str = "transport.port_mapping";
 /// `scorer.cadence_secs` — how often the capacity scorer runs.
 pub const KEY_SCORER_CADENCE_SECS: &str = "scorer.cadence_secs";
 /// `scorer.window` — max trace summaries pulled per agent per pass.
@@ -284,6 +288,9 @@ pub struct ResolvedConfig {
     pub transport_node: bool,
     /// `transport.store_and_forward` (boot-structural). Mail held for asleep edges.
     pub store_and_forward: bool,
+    /// `transport.port_mapping` (read at mesh start). `None`: the owner was
+    /// never asked; the mesh maps nothing.
+    pub port_mapping: Option<bool>,
     /// `scorer.cadence_secs` (HOT). How often the capacity scorer runs.
     pub scorer_cadence_secs: u64,
     /// `scorer.window` (HOT). Max trace summaries per agent per pass.
@@ -367,6 +374,7 @@ impl Default for ResolvedConfig {
         ResolvedConfig {
             transport_node: DEFAULT_TRANSPORT_NODE,
             store_and_forward: DEFAULT_STORE_AND_FORWARD,
+            port_mapping: None,
             scorer_cadence_secs: DEFAULT_SCORER_CADENCE_SECS,
             scorer_window: DEFAULT_SCORER_WINDOW,
             scorer_sample_gate: DEFAULT_SCORER_SAMPLE_GATE,
@@ -470,6 +478,7 @@ pub async fn resolve(engine: &Arc<Engine>) -> ResolvedConfig {
     let store_and_forward = snap
         .and_then(|s| s.bool(KEY_STORE_AND_FORWARD))
         .unwrap_or(d.store_and_forward);
+    let port_mapping = snap.and_then(|s| s.bool(KEY_PORT_MAPPING)).or(d.port_mapping);
     let scorer_cadence_secs = snap
         .and_then(|s| s.i64(KEY_SCORER_CADENCE_SECS))
         .filter(|s| *s > 0)
@@ -613,6 +622,7 @@ pub async fn resolve(engine: &Arc<Engine>) -> ResolvedConfig {
     ResolvedConfig {
         transport_node,
         store_and_forward,
+        port_mapping,
         scorer_cadence_secs,
         scorer_window,
         scorer_sample_gate,

@@ -1780,6 +1780,7 @@ pub fn router(
         .merge(crate::emergency_compose::routes())
         .merge(crate::capacity_consent::routes())
         .merge(crate::self_age::routes())
+        .merge(crate::self_network::routes())
         .merge(crate::names::routes())
         .with_state(state)
 }

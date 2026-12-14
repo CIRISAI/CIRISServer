@@ -291,6 +291,7 @@ async fn node_inner(
                 choices,
                 interfaces: Vec::new(),
                 transport: false,
+                port_mapping: false,
             };
             Some(
                 ciris_server::mesh_runtime::MeshRuntime::start(Arc::clone(&engine), start)

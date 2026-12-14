@@ -124,6 +124,12 @@ pub struct MeshStart {
     /// reaches another NAT'd node only through one (CIRISServer#944, #926).
     /// Never on a phone.
     pub transport: bool,
+    /// The owner said yes to opening a port on the router
+    /// (`transport.port_mapping`). Edge then asks the router (PCP, NAT-PMP,
+    /// UPnP-IGD) to forward the Reticulum TCP listener and, on a transport
+    /// node, the facilitator's UDP port; never the HTTP API. The same answer
+    /// is the local-network consent edge requires for it.
+    pub port_mapping: bool,
 }
 
 /// A running mesh, its store and its layer.
@@ -610,6 +616,13 @@ fn lan_bootstrap(bootstrap: &[std::net::SocketAddr]) -> Vec<std::net::SocketAddr
 }
 
 impl MeshRuntime {
+    /// Router port mapping as edge reports it: states and counts, never an
+    /// address or a port.
+    #[must_use]
+    pub fn port_mapping(&self) -> ciris_edge::mesh::rns::PortMappingGauges {
+        self.layer.port_mapping()
+    }
+
     /// Start the mesh. `Ok(None)`: edge refused the start (logged by token);
     /// the node runs on without a mesh. `Err`: a host-side step failed.
     ///
@@ -649,6 +662,15 @@ impl MeshRuntime {
                  consent for it (edge refuses a LAN peer without it)"
             );
             rns = rns.with_local_network_consent(ciris_edge::mesh::rns::ConsentReason::UserStartedDiscovery);
+        }
+        if s.port_mapping {
+            tracing::info!(
+                "mesh: the owner opted in to router port mapping; edge asks the router for the \
+                 mesh listener's TCP port and the facilitator's UDP port (never the HTTP API)"
+            );
+            rns = rns
+                .with_local_network_consent(ciris_edge::mesh::rns::ConsentReason::PortMappingOptIn)
+                .with_port_mapping(true);
         }
         rns.interfaces.extend(s.interfaces.iter().cloned());
         rns.enable_transport = s.transport;
