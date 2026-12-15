@@ -15,6 +15,7 @@
 //! | `GET /v1/verify/binary-manifest/{version}?project=` | `{version, binaries{target: "sha256:<hex>"}, generated_at}` |
 //! | `GET /v1/verify/function-manifest/{version}/{target}?project=` | `FunctionManifest` |
 //! | `GET /v1/verify/function-manifests/{version}?project=` | `{version, targets}` |
+//! | `GET /v1/verify/key/{fingerprint}` | `KeyVerificationResponse` (200 `found: false` when not held) |
 //! | `GET /v1/revocation/{id}` | `{license_id, revoked: false, …}`: none held on this mesh |
 //!
 //! Only rows that STAND are answered (Verify's verdict, read by persist), and
@@ -266,6 +267,110 @@ pub(crate) async fn build_by_hash(engine: Arc<Engine>, Path(hash): Path<String>)
     }
 }
 
+/// The identity types a key record can carry here; `/v1/verify/key` looks in each.
+const KEY_IDENTITY_TYPES: [&str; 4] = ["node", "user", "agent", "steward"];
+
+/// How long the fingerprint index is kept before it is rebuilt.
+const KEY_INDEX_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// One entry of the fingerprint index: what `/v1/verify/key` answers.
+#[derive(Clone)]
+struct IndexedKey {
+    key_id: String,
+    ed25519_b64: String,
+    mldsa_b64: Option<String>,
+    valid_from: i64,
+    valid_until: Option<i64>,
+}
+
+type KeyIndex = (std::time::Instant, Arc<BTreeMap<String, IndexedKey>>);
+
+static KEY_INDEX: std::sync::Mutex<Option<KeyIndex>> = std::sync::Mutex::new(None);
+
+/// The index from lowercase hex SHA-256 of the raw Ed25519 public key (Verify's
+/// `compute_ed25519_fingerprint`) to the stored key record, rebuilt at most
+/// every [`KEY_INDEX_TTL`].
+async fn key_index(engine: &Engine) -> Result<Arc<BTreeMap<String, IndexedKey>>, String> {
+    if let Some((at, idx)) = KEY_INDEX.lock().map_err(|e| e.to_string())?.as_ref() {
+        if at.elapsed() < KEY_INDEX_TTL {
+            return Ok(Arc::clone(idx));
+        }
+    }
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let dir = engine.federation_directory();
+    let mut map = BTreeMap::new();
+    for t in KEY_IDENTITY_TYPES {
+        let rows = dir.list_keys_by_identity_type(t).await.map_err(|e| e.to_string())?;
+        for r in rows {
+            let Ok(pk) = base64::engine::general_purpose::STANDARD.decode(r.pubkey_ed25519_base64.trim()) else {
+                continue;
+            };
+            let fp = hex::encode(sha2::Sha256::digest(&pk));
+            map.entry(fp).or_insert(IndexedKey {
+                key_id: r.key_id.clone(),
+                ed25519_b64: r.pubkey_ed25519_base64.clone(),
+                mldsa_b64: r.pubkey_ml_dsa_65_base64.clone(),
+                valid_from: r.valid_from.timestamp(),
+                valid_until: r.valid_until.map(|t| t.timestamp()),
+            });
+        }
+    }
+    let idx = Arc::new(map);
+    *KEY_INDEX.lock().map_err(|e| e.to_string())? = Some((std::time::Instant::now(), Arc::clone(&idx)));
+    Ok(idx)
+}
+
+/// `GET /v1/verify/key/{fingerprint}`: Verify's `KeyVerificationResponse`
+/// for a key record this node holds, found by the lowercase hex SHA-256 of
+/// its raw Ed25519 public key. Not held: 200 `found: false`, `NOT_FOUND`
+/// (status 0). A record past its `valid_until` reads `KEY_REVOKED` (3), so
+/// Verify does not take it for signing. Fresh start: the old registry's keys
+/// were never imported, so they read not found.
+pub(crate) async fn verify_key(engine: Arc<Engine>, Path(fp): Path<String>) -> Response {
+    let fp = fp.trim().to_ascii_lowercase();
+    if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "bad_fingerprint", "detail": "the fingerprint is the 64-character hex SHA-256 of the Ed25519 public key" }))).into_response();
+    }
+    let idx = match key_index(&engine).await {
+        Ok(i) => i,
+        Err(e) => return unavailable(format!("could not read the key records: {e}")),
+    };
+    Json(key_answer(&fp, idx.get(&fp), chrono::Utc::now().timestamp())).into_response()
+}
+
+fn key_answer(fp: &str, k: Option<&IndexedKey>, now: i64) -> serde_json::Value {
+    match k {
+        None => json!({
+            "found": false, "key_id": null, "org_id": null,
+            "status": "NOT_FOUND", "status_code": 0,
+            "ed25519_fingerprint": fp,
+        }),
+        Some(k) => {
+            let lapsed = k.valid_until.is_some_and(|u| u <= now);
+            let mldsa_fp = k.mldsa_b64.as_deref().and_then(|b| {
+                use base64::Engine as _;
+                use sha2::Digest as _;
+                base64::engine::general_purpose::STANDARD.decode(b.trim()).ok().map(|pk| hex::encode(sha2::Sha256::digest(pk)))
+            });
+            json!({
+                "found": true,
+                "key_id": k.key_id,
+                "org_id": null,
+                "status": if lapsed { "KEY_REVOKED" } else { "KEY_ACTIVE" },
+                "status_code": if lapsed { 3 } else { 1 },
+                "ed25519_fingerprint": fp,
+                "ml_dsa_65_fingerprint": mldsa_fp,
+                "ed25519_public_key": k.ed25519_b64,
+                "ml_dsa_65_public_key": k.mldsa_b64,
+                "activated_at": k.valid_from,
+                "revoked_at": if lapsed { k.valid_until } else { None },
+                "revocation_reason": if lapsed { Some("expired") } else { None },
+            })
+        }
+    }
+}
+
 /// `GET /v1/revocation/{id}`: Verify before 21 asks it for its deployment.
 /// The new mesh holds no entity revocations (no signer rule for them yet), so
 /// the answer is "not revoked", and never an error or a 404: old Verify
@@ -300,6 +405,19 @@ mod tests {
         }
         assert_eq!(v["file_manifest_json"]["files"]["a.py"], hex::encode([7u8; 32]));
         assert_eq!(v["registered_at"], 1_700_000_000);
+    }
+
+    #[test]
+    fn a_key_answer_reads_as_verify_parses_it() {
+        let fp = "ab".repeat(32);
+        let none = key_answer(&fp, None, 100);
+        assert_eq!(none["found"], false);
+        assert_eq!(none["status"], "NOT_FOUND");
+        let k = IndexedKey { key_id: "k".into(), ed25519_b64: "AAAA".into(), mldsa_b64: None, valid_from: 1, valid_until: Some(200) };
+        let live = key_answer(&fp, Some(&k), 100);
+        assert_eq!((live["found"].as_bool(), live["status_code"].as_i64()), (Some(true), Some(1)));
+        let lapsed = key_answer(&fp, Some(&k), 300);
+        assert_eq!((lapsed["status"].as_str(), lapsed["status_code"].as_i64()), (Some("KEY_REVOKED"), Some(3)));
     }
 
     #[test]

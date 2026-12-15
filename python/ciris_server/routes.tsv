@@ -220,6 +220,7 @@ GET	/v1/traces/{trace_id}
 GET	/v1/trust-root
 GET	/v1/trust-root/bundle
 POST	/v1/trust-root/import
+GET	/v1/trust-root/lineage-head
 GET	/v1/trust-root/statements
 GET	/v1/trust-root/transit-row
 DELETE	/v1/trust-root/{root_key_id}

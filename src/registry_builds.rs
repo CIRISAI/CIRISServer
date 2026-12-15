@@ -875,13 +875,14 @@ pub fn router_with(engine: Arc<Engine>, upstream: Arc<dyn Upstream>) -> Router {
     let legacy = {
         use crate::registry_legacy as l;
         let e = |st: &BuildsState| Arc::clone(&st.engine);
-        let (e1, e2, e3, e4, e5) = (e(&state), e(&state), e(&state), e(&state), e(&state));
+        let (e1, e2, e3, e4, e5, e6) = (e(&state), e(&state), e(&state), e(&state), e(&state), e(&state));
         Router::new()
             .route("/v1/builds/{version}", get(move |p, q| l::build_by_version(e1, p, q)))
             .route("/v1/builds/hash/{hash}", get(move |p| l::build_by_hash(e2, p)))
             .route("/v1/verify/binary-manifest/{version}", get(move |p, q| l::binary_manifest(e3, p, q)))
             .route("/v1/verify/function-manifest/{version}/{target}", get(move |p, q| l::function_manifest(e4, p, q)))
             .route("/v1/verify/function-manifests/{version}", get(move |p, q| l::function_manifest_targets(e5, p, q)))
+            .route("/v1/verify/key/{fingerprint}", get(move |p| l::verify_key(e6, p)))
             .route("/v1/revocation/{id}", get(l::revocation))
     };
     Router::new()

@@ -237,6 +237,82 @@ async fn serve_bundle(State(st): State<TrustRootState>) -> Response {
     }
 }
 
+/// `?since=<digest>` on `GET /v1/trust-root/lineage-head`.
+#[derive(serde::Deserialize, Default)]
+struct LineageHeadQuery {
+    since: Option<String>,
+}
+
+/// `GET /v1/trust-root/lineage-head` (CC 5.3.1, CC 5.3.4): the head chain
+/// since genesis of the lineage this node holds, each bundle in order by
+/// `prev` with the Receipts held for it. Unsigned convenience: a consumer
+/// walks `prev` from the genesis it holds and counts each head on its
+/// predecessor's holders. This node holds no Receipts (no charter of ours
+/// names transparency services yet), so `receipts` is empty on every head.
+/// `?since=<digest>` (lowercase hex object id) answers only the heads after
+/// that one; an unknown digest answers 404 `trust_root.head_unknown`. A node
+/// with no genesis in force answers 409 `trust_root.bundle_not_in_force`;
+/// a held fork answers the chain with `head: null` and the forks' tips.
+async fn serve_lineage_head(
+    State(st): State<TrustRootState>,
+    axum::extract::Query(q): axum::extract::Query<LineageHeadQuery>,
+) -> Response {
+    let dir = st.engine.federation_directory();
+    let f = match ciris_persist::federation::edition2::genesis::genesis_in_force(dir.as_ref()).await {
+        Ok(f) => f,
+        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This node couldn't read its genesis records.", e),
+    };
+    if f.valid.is_empty() {
+        return err(StatusCode::CONFLICT, "trust_root.bundle_not_in_force", "This node holds no genesis in force, so it has no head to serve.");
+    }
+    lineage_head_body(&f.valid, f.head.as_ref().map(|h| h.object_id), q.since.as_deref(), &st.node_key_id)
+}
+
+/// The body of [`serve_lineage_head`], from the Valid lineage (in lineage
+/// order) and its head.
+fn lineage_head_body(
+    valid: &[ciris_verify_core::edition2::genesis::GenesisPlacement],
+    head: Option<[u8; 32]>,
+    since: Option<&str>,
+    served_by: &str,
+) -> Response {
+    let start = match since {
+        None => 0,
+        Some(s) => {
+            let want = s.trim().to_ascii_lowercase();
+            match valid.iter().position(|p| hex::encode(p.object_id) == want) {
+                Some(i) => i + 1,
+                None => return err(StatusCode::NOT_FOUND, "trust_root.head_unknown", "This node holds no bundle with that digest in its lineage."),
+            }
+        }
+    };
+    let heads: Vec<serde_json::Value> = valid[start..]
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "object_id": hex::encode(p.object_id),
+                "version": p.version,
+                "prev": p.prev.map(hex::encode),
+                "further_prev": p.further_prev.iter().map(hex::encode).collect::<Vec<_>>(),
+                "asserted_at": p.asserted_at,
+                "family_key_id": p.family_key_id,
+                "holders": p.holders.iter().map(|h| h.identity_ref.clone()).collect::<Vec<_>>(),
+                "serve_nodes": p.seats.iter().map(|s| s.identity_ref.clone()).collect::<Vec<_>>(),
+                "transparency_services": p.transparency_services.iter().map(|t| t.identity_ref.clone()).collect::<Vec<_>>(),
+                "counted": p.counted,
+                "receipts": [],
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "genesis": hex::encode(valid[0].object_id),
+        "head": head.map(hex::encode),
+        "heads": heads,
+        "served_by": served_by,
+    }))
+    .into_response()
+}
+
 /// The v4 trust-root body the registry hosts served at `/v1/trust-root/bundle`
 /// and `/v1/steward-key` (CIRISRegistry 4.1.0, persist's baked
 /// `canonical_genesis_bundle()`), captured 2026-12-14: identical on api.,
@@ -282,6 +358,8 @@ pub fn public_router(engine: Arc<Engine>, node_key_id: String) -> Router {
         // Edition 2 (0.7.0): the genesis in force, as persist 63 and Verify
         // 24 read it.
         .route("/v1/trust-root/statements", axum::routing::get(serve_bundle))
+        // CC 5.3.1: the head chain since genesis, each with its Receipts.
+        .route("/v1/trust-root/lineage-head", axum::routing::get(serve_lineage_head))
         // The registry's two old paths, for Verify 20.x to 23.x: the frozen v4
         // body, byte for byte (their clients read a second, different
         // verified bundle as equivocation).

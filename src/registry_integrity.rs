@@ -41,15 +41,16 @@
 //!   accepted and not checked (the registry had no use for it either).
 //! - 429 carries `Retry-After`.
 //!
-//! ## What is NOT verified (as in the registry)
+//! ## The App Attest chain (#1008)
 //!
-//! The App Attest certificate chain is checked for STRUCTURE only: each
-//! certificate must parse, the chain must hold at least two. No signature in
-//! the chain is checked against the Apple App Attestation Root CA, and the
-//! nonce extension (OID 1.2.840.113635.100.8.2) is not compared with
-//! SHA256(authData || SHA256(nonce)). A chain made under any root passes.
-//! The registry did the same; the port keeps its verdicts so no field device
-//! changes level on the move. Tightening it is follow-up work.
+//! Each certificate in `x5c` must be inside its validity window and signed by
+//! the next, and the last by the Apple App Attestation Root CA
+//! ([`APPLE_APP_ATTESTATION_ROOT_CA_DER`], pinned). The registry checked
+//! structure only; a chain under any other root is now refused. The nonce
+//! extension (OID 1.2.840.113635.100.8.2) is still not compared with
+//! SHA256(authData || SHA256(nonce)), as in the registry: the app's
+//! clientDataHash convention is not confirmed, and a wrong guess would drop
+//! every iOS device a level.
 //!
 //! `POST /v1/integrity/tpm/verify` (Verify's advisory desktop call) is not
 //! served: the registry never served it either.
@@ -131,6 +132,9 @@ pub struct IntegrityConfig {
     pub google_token_url: String,
     /// The Play Integrity API base (a test points it elsewhere).
     pub play_integrity_api_base: String,
+    /// The root an App Attest chain must end at (DER): Apple's
+    /// ([`APPLE_APP_ATTESTATION_ROOT_CA_DER`]); a test names its own.
+    pub app_attest_root_der: Vec<u8>,
 }
 
 impl std::fmt::Debug for IntegrityConfig {
@@ -158,6 +162,7 @@ impl IntegrityConfig {
             ios_environment: std::env::var("IOS_ATTEST_ENVIRONMENT").unwrap_or_else(|_| "production".to_string()),
             google_token_url: "https://oauth2.googleapis.com/token".to_string(),
             play_integrity_api_base: "https://playintegrity.googleapis.com".to_string(),
+            app_attest_root_der: APPLE_APP_ATTESTATION_ROOT_CA_DER.to_vec(),
         }
     }
 
@@ -172,6 +177,7 @@ impl IntegrityConfig {
             ios_environment: "production".to_string(),
             google_token_url: "https://oauth2.googleapis.com/token".to_string(),
             play_integrity_api_base: "https://playintegrity.googleapis.com".to_string(),
+            app_attest_root_der: APPLE_APP_ATTESTATION_ROOT_CA_DER.to_vec(),
         }
     }
 
@@ -745,8 +751,8 @@ pub fn parse_authenticator_data(data: &[u8]) -> Result<AuthenticatorData, String
     })
 }
 
-/// The registry's chain check: STRUCTURE only (see the module docs).
-fn check_certificate_chain(chain: &[Vec<u8>]) -> Result<(), String> {
+/// The chain check: structure, then signatures up to the pinned Apple root (see the module docs).
+fn check_certificate_chain(chain: &[Vec<u8>], root_der: &[u8]) -> Result<(), String> {
     if chain.is_empty() {
         return Err("Empty certificate chain".to_string());
     }
@@ -762,8 +768,62 @@ fn check_certificate_chain(chain: &[Vec<u8>]) -> Result<(), String> {
     if chain.len() < 2 {
         return Err("Certificate chain too short (need at least leaf + intermediate)".to_string());
     }
+    check_chain_to_root(chain, root_der)?;
     tracing::info!(chain_length = chain.len(), "certificate_chain_validated");
     Ok(())
+}
+
+/// Apple App Attestation Root CA (DER), from
+/// <https://www.apple.com/certificateauthority/Apple_App_Attestation_Root_CA.pem>,
+/// sha256 1cb9823b…6242c932, valid 2020-03-18 to 2045-03-15. Every genuine App
+/// Attest chain (development and production) ends at it (#1008).
+pub const APPLE_APP_ATTESTATION_ROOT_CA_DER: &[u8] = include_bytes!("../assets/registry/apple_app_attestation_root_ca.der");
+
+/// Each certificate of `chain` (leaf first) is signed by the next, and the
+/// last by `root_der`; each is inside its validity window now.
+fn check_chain_to_root(chain: &[Vec<u8>], root_der: &[u8]) -> Result<(), String> {
+    let (_, root) = x509_parser::parse_x509_certificate(root_der).map_err(|e| format!("root parse failed: {e}"))?;
+    let mut parsed = Vec::with_capacity(chain.len());
+    for (i, der) in chain.iter().enumerate() {
+        let (_, c) = x509_parser::parse_x509_certificate(der).map_err(|e| format!("Certificate {i} parse failed: {e}"))?;
+        if !c.validity().is_valid() {
+            return Err(format!("Certificate {i} is outside its validity window"));
+        }
+        parsed.push(c);
+    }
+    for i in 0..parsed.len() {
+        let issuer = if i + 1 < parsed.len() { &parsed[i + 1] } else { &root };
+        if parsed[i].issuer() != issuer.subject() {
+            return Err(format!("Certificate {i} is not issued by the next certificate in the chain"));
+        }
+        verify_cert_signature(&parsed[i], issuer).map_err(|e| format!("Certificate {i}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// `cert`'s signature under `issuer`'s EC public key (P-256 or P-384;
+/// ecdsa-with-SHA256 or -SHA384, the only forms in an App Attest chain).
+fn verify_cert_signature(
+    cert: &x509_parser::certificate::X509Certificate<'_>,
+    issuer: &x509_parser::certificate::X509Certificate<'_>,
+) -> Result<(), String> {
+    use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA384_ASN1, ECDSA_P384_SHA256_ASN1, ECDSA_P384_SHA384_ASN1};
+    let key = &issuer.tbs_certificate.subject_pki.subject_public_key.data;
+    let sha384 = match cert.signature_algorithm.algorithm.to_id_string().as_str() {
+        "1.2.840.10045.4.3.2" => false,
+        "1.2.840.10045.4.3.3" => true,
+        other => return Err(format!("unsupported signature algorithm {other}")),
+    };
+    let alg = match (key.len(), sha384) {
+        (65, false) => &ECDSA_P256_SHA256_ASN1,
+        (65, true) => &ECDSA_P256_SHA384_ASN1,
+        (97, false) => &ECDSA_P384_SHA256_ASN1,
+        (97, true) => &ECDSA_P384_SHA384_ASN1,
+        (n, _) => return Err(format!("unsupported issuer key ({n} bytes)")),
+    };
+    UnparsedPublicKey::new(alg, key.as_ref())
+        .verify(cert.tbs_certificate.as_ref(), cert.signature_value.data.as_ref())
+        .map_err(|_| "signature does not verify under its issuer".to_string())
 }
 
 /// The leaf's P-256 public key (SEC1 uncompressed, 65 bytes).
@@ -804,7 +864,7 @@ fn verify_attestation(st: &IntegrityState, attestation_b64: &str, key_id: &str, 
         Ok(o) => o,
         Err(e) => return AppAttestVerifyResponse::error(&format!("CBOR parse failed: {e}")),
     };
-    if let Err(e) = check_certificate_chain(&obj.x5c) {
+    if let Err(e) = check_certificate_chain(&obj.x5c, &st.cfg.app_attest_root_der) {
         return AppAttestVerifyResponse::error(&format!("Certificate verification failed: {e}"));
     }
     let public_key = match leaf_public_key(&obj.x5c[0]) {

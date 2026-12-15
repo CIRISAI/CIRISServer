@@ -52,6 +52,8 @@ pub mod registry_legacy;
 pub mod ceremony_pipeline;
 /// `ciris-server ceremony sign-draft`: the owner or a pipeline key signs a draft (0.7.0).
 pub mod ceremony_sign;
+/// Seating new serve nodes in a later genesis bundle (0.7.0).
+pub mod ceremony_seat;
 pub mod accord_provision;
 /// HUMANITY_ACCORD reactivation (CIRISServer#41, CC 4.2.1 §69) — the offline
 /// `accord reactivate` op: a verified 2/3 `accord:lifecycle:active` clears the halt

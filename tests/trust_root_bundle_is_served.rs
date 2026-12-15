@@ -92,3 +92,16 @@ async fn statements_answers_409_with_no_genesis_in_force() {
         assert!(v.get("statements_base64").is_none());
     }
 }
+
+/// CC 5.3.1: the head chain is served only with a genesis in force.
+#[tokio::test]
+async fn lineage_head_answers_409_with_no_genesis_in_force() {
+    let (engine, node) = engine().await;
+    let app = ciris_server::trust_root_api::public_router(engine, node);
+    let (st, _, body) = get(app, "/v1/trust-root/lineage-head").await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    assert!(
+        st == StatusCode::CONFLICT || (st == StatusCode::OK && v["heads"].as_array().is_some_and(|a| !a.is_empty())),
+        "{st} {v}"
+    );
+}

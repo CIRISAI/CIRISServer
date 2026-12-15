@@ -278,6 +278,14 @@ struct OwnRouteTerms {
 
 static OWN_ROUTE: RwLock<Option<OwnRouteTerms>> = RwLock::new(None);
 
+/// The transport this node's mesh is RUNNING on (its Reticulum keys, app
+/// name and aspects, both X-Wing keys), as its own route row states it. A
+/// seat's binding carries the same terms. `None` before the mesh has started.
+#[must_use]
+pub fn own_bind_transport() -> Option<ciris_persist::federation::edition2::occurrence::BindTransport> {
+    OWN_ROUTE.read().ok()?.as_ref().map(|t| t.transport.clone())
+}
+
 /// Republish this node's own route after an announce (persist 62.0.3).
 ///
 /// A route published before the announce states `self` and does not

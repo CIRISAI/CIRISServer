@@ -19,6 +19,7 @@
 //! | `POST acceptance-draft {owner, grant_row}` | the owner's acceptance draft of a held grant |
 //! | `POST statements {statements, door}` | keeps signed rows (`door`: put, voice or owner_binding) |
 //! | `GET holders` | the accord holders of the genesis in force |
+//! | `POST seat-drafts {dial_hints, valid_until_ms?}` | THIS node's seat `key:record` and seat binding, signed by this node, for a later bundle that seats it |
 //!
 //! `pipeline`, `owner`, `holder`, `voicer`: identity references.
 use std::sync::Arc;
@@ -262,6 +263,127 @@ async fn holders(State(e): State<St>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct DialHint {
+    /// `tcp` or `udp`.
+    kind: String,
+    host: String,
+    port: u16,
+}
+
+#[derive(Deserialize)]
+struct SeatDraftsBody {
+    /// Most preferred first; at least one `tcp`; at most eight.
+    dial_hints: Vec<DialHint>,
+    /// The record's end (at most one year on, the default).
+    #[serde(default)]
+    valid_until_ms: Option<u64>,
+}
+
+/// `POST seat-drafts`: the two rows a LATER genesis bundle needs to seat this
+/// node (CC 2.6.1.11), signed here by this node's own key, which never leaves
+/// the host: its `key:record` (`node`, at most one year) and its seat binding
+/// (`identity:occurrence`, `device_class` server, the transport its mesh runs
+/// on, both X-Wing keys, the signed dial hints). Both state `cohort_scope`
+/// federation: only a lineage's FIRST bundle places the rows it names, a row
+/// a later bundle adds states its own placement (Persist, 2026-12-14). The
+/// rows are answered, not kept: the bundle's import puts them. Refused on a
+/// node whose engine key is not the node key (a split home), and before the
+/// mesh has started (no transport to bind).
+async fn seat_drafts(State(e): State<St>, b: axum::body::Bytes) -> Response {
+    use ciris_persist::ceremony::Hint;
+    let req: SeatDraftsBody = match body(&b) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    if req.dial_hints.is_empty() || req.dial_hints.len() > 8 {
+        return bad("dial_hints: one to eight, most preferred first");
+    }
+    let mut hints = Vec::with_capacity(req.dial_hints.len());
+    for (i, h) in req.dial_hints.iter().enumerate() {
+        if h.port == 0 || h.host.trim().is_empty() {
+            return bad(format!("dial_hints[{i}]: a host and a port that is not 0"));
+        }
+        hints.push(match h.kind.as_str() {
+            "tcp" => Hint::Tcp { host: h.host.trim().to_owned(), port: h.port },
+            "udp" => Hint::Udp { host: h.host.trim().to_owned(), port: h.port },
+            other => return bad(format!("dial_hints[{i}]: kind {other:?} is not tcp or udp")),
+        });
+        if let Err(err) = ciris_verify_core::edition2::fedcode::hint_parts(&hints[i]) {
+            return bad(format!("dial_hints[{i}]: {}", err.token()));
+        }
+    }
+    if !hints.iter().any(|h| matches!(h, Hint::Tcp { .. })) {
+        return bad("dial_hints: a seat needs at least one tcp hint");
+    }
+    let Some(transport) = crate::mesh_runtime::own_bind_transport() else {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "ceremony.mesh_not_running", "the mesh has not started, so this node has no transport to bind");
+    };
+    let signer = match e.composite_signer("ceremony_seat") {
+        Ok(s) => s,
+        Err(err) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "ceremony.refused", format!("this node's key: {err}")),
+    };
+    let key = match ciris_persist::federation::edition2::produce::composite_public_key(signer).await {
+        Ok(k) => k,
+        Err(err) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "ceremony.refused", format!("this node's composite key: {err}")),
+    };
+    let iref = ciris_persist::ceremony::identity_ref_of(&key);
+    match crate::node_key::this_node_id(&e).await {
+        Ok(node) if node == iref => {},
+        Ok(node) => return refused(format!("this engine signs as {iref}, not as the node {node}: run seat-drafts on a bare node")),
+        Err(err) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "ceremony.refused", format!("this node's id: {err}")),
+    }
+    let now = now_ms();
+    let until = req.valid_until_ms.unwrap_or(now + ONE_YEAR_MS);
+    if until <= now || until > now + ONE_YEAR_MS {
+        return bad("valid_until_ms: after now and at most one year on (CC 2.4.1.1)");
+    }
+    match seat_rows(&e, &key, transport, hints, now, until).await {
+        Ok(v) => Json(v).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// The seat's two rows under `key` (this engine's), signed here: the
+/// answer of [`seat_drafts`] once its inputs are checked.
+///
+/// # Errors
+/// A draft the producers refuse (400) or a signing failure (503).
+pub async fn seat_rows(
+    e: &Engine,
+    key: &ciris_persist::ceremony::CompositePublicKey,
+    transport: ciris_persist::ceremony::BindTransport,
+    hints: Vec<ciris_persist::ceremony::Hint>,
+    now: u64,
+    until: u64,
+) -> Result<serde_json::Value, Response> {
+    use ciris_persist::ceremony::{check_seat_binding, row_id_of, seat_binding_terms};
+    let iref = ciris_persist::ceremony::identity_ref_of(key);
+    let rec_draft = ciris_persist::ceremony::key_record_draft(key, &["node"], now, Some(until), None).map_err(|err| bad(format!("seat record: {err}")))?;
+    let rec_id = row_id_of(&rec_draft).ok_or_else(|| bad("seat record: no row id"))?;
+    let mut terms = seat_binding_terms(key, &rec_id, now, transport, hints);
+    terms.cohort_scope = Some("federation".to_owned());
+    let bind_draft = ciris_persist::federation::edition2::occurrence::bind_draft(&terms, &terms.occurrence_key_id).map_err(|err| bad(format!("seat binding: {err}")))?;
+    let bind_id = row_id_of(&bind_draft).ok_or_else(|| bad("seat binding: no row id"))?;
+    let sign_err = |err: ciris_persist::engine::SignError| refuse(StatusCode::SERVICE_UNAVAILABLE, "ceremony.refused", format!("sign: {err}"));
+    let rec = e.sign_draft(&rec_draft).await.map_err(sign_err)?;
+    let bind = e.sign_draft(&bind_draft).await.map_err(sign_err)?;
+    // The binding's own reading (both X-Wing keys, their separation, the
+    // self pair, server class, the record cited); reported, not a gate: the
+    // bundle's import is the judge of a later bundle's rows.
+    let binding_check = match check_seat_binding(&bind, key, &rec_id) {
+        Ok(_) => json!("ok"),
+        Err(err) => json!(err.to_string()),
+    };
+    Ok(json!({
+        "seat": iref,
+        "record": { "row_id": hex::encode(rec_id), "statement": hex::encode(&rec), "valid_until_ms": until },
+        "binding": { "row_id": hex::encode(bind_id), "statement": hex::encode(&bind) },
+        "binding_check": binding_check,
+        "asserted_at_ms": now,
+    }))
+}
+
 /// The ceremony routes, loopback only.
 pub fn router(engine: Arc<Engine>) -> Router {
     use axum::routing::post;
@@ -273,6 +395,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/ceremony/pipeline/acceptance-draft", post(acceptance))
         .route("/v1/ceremony/pipeline/statements", post(statements))
         .route("/v1/ceremony/pipeline/holders", axum::routing::get(holders))
+        .route("/v1/ceremony/pipeline/seat-drafts", post(seat_drafts))
         .layer(axum::middleware::from_fn(crate::auth::loopback::require_loopback))
         .with_state(engine)
 }

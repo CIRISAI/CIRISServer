@@ -123,7 +123,27 @@ fn ios_config() -> IntegrityConfig {
     let mut c = IntegrityConfig::unconfigured();
     c.ios_app_id = APP_ID.to_string();
     c.ios_team_id = "ABCDE12345".to_string();
+    c.app_attest_root_der = test_root().der.clone();
     c
+}
+
+/// One test root for the run, standing in for Apple's App Attestation Root CA.
+struct TestRoot {
+    der: Vec<u8>,
+    cert: rcgen::Certificate,
+    kp: rcgen::KeyPair,
+}
+
+fn test_root() -> &'static TestRoot {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
+    static ROOT: std::sync::OnceLock<TestRoot> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut rp = CertificateParams::new(vec![]).unwrap();
+        rp.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let cert = rp.self_signed(&kp).unwrap();
+        TestRoot { der: cert.der().to_vec(), cert, kp }
+    })
 }
 
 async fn call(app: &axum::Router, method: &str, uri: &str, body: Option<serde_json::Value>) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
@@ -157,14 +177,11 @@ struct DeviceKey {
 
 fn device_key() -> DeviceKey {
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
-    let root_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut rp = CertificateParams::new(vec![]).unwrap();
-    rp.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let root = rp.self_signed(&root_kp).unwrap();
+    let (root, root_kp) = (&test_root().cert, &test_root().kp);
     let inter_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let mut ip = CertificateParams::new(vec![]).unwrap();
     ip.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let inter = ip.signed_by(&inter_kp, &root, &root_kp).unwrap();
+    let inter = ip.signed_by(&inter_kp, root, root_kp).unwrap();
     let leaf_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf = CertificateParams::new(vec!["device".into()]).unwrap().signed_by(&leaf_kp, &inter, &inter_kp).unwrap();
     DeviceKey {
@@ -460,6 +477,26 @@ async fn attestation_refusals() {
     let (_, _, b) = call(&app, "POST", "/v1/integrity/ios/assert", Some(body)).await;
     let a: AppAttestAssertionResponse = serde_json::from_slice(&b).unwrap();
     assert_eq!(a.error.as_deref(), Some("Key ID not found - device not attested"));
+}
+
+/// #1008: a chain that does not end at the configured root is refused; with
+/// no root named, the root is Apple's.
+#[tokio::test]
+async fn a_chain_under_another_root_is_refused() {
+    let mut cfg = ios_config();
+    cfg.app_attest_root_der = ri::APPLE_APP_ATTESTATION_ROOT_CA_DER.to_vec();
+    assert_eq!(IntegrityConfig::unconfigured().app_attest_root_der, ri::APPLE_APP_ATTESTATION_ROOT_CA_DER);
+    let app = ri::router_with(cfg, None);
+    let dev = device_key();
+    let key_id = ri::compute_key_id(&dev.public_key);
+    let (_, _, b) = call(&app, "GET", "/v1/integrity/ios/nonce", None).await;
+    let nonce: IntegrityNonce = serde_json::from_slice(&b).unwrap();
+    let req = serde_json::json!({"attestation": attestation(&dev), "key_id": key_id, "nonce": nonce.nonce});
+    let (_, _, b) = call(&app, "POST", "/v1/integrity/ios/verify", Some(req)).await;
+    let v: AppAttestVerifyResponse = serde_json::from_slice(&b).unwrap();
+    assert!(!v.verified);
+    let e = v.error.unwrap();
+    assert!(e.starts_with("Certificate verification failed: Certificate 1"), "{e}");
 }
 
 #[test]

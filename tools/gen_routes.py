@@ -45,6 +45,23 @@ NOT_ON_READ_API = {
     ("GET", "/v1/verify/function-manifest/{version}/{target}"),
     ("GET", "/v1/verify/function-manifests/{version}"),
     ("GET", "/v1/revocation/{id}"),
+    ("GET", "/v1/verify/key/{fingerprint}"),
+    # Device integrity (crate::registry_integrity), same gate.
+    ("GET", "/v1/integrity/nonce"),
+    ("POST", "/v1/integrity/verify"),
+    ("POST", "/v1/integrity/auth"),
+    ("GET", "/v1/integrity/ios/nonce"),
+    ("POST", "/v1/integrity/ios/verify"),
+    ("POST", "/v1/integrity/ios/assert"),
+    # The ceremony routes (crate::ceremony_pipeline): same gate, loopback only.
+    ("POST", "/v1/ceremony/pipeline/key-record-draft"),
+    ("POST", "/v1/ceremony/pipeline/binding-draft"),
+    ("POST", "/v1/ceremony/pipeline/grant-draft"),
+    ("POST", "/v1/ceremony/pipeline/voice-draft"),
+    ("POST", "/v1/ceremony/pipeline/acceptance-draft"),
+    ("POST", "/v1/ceremony/pipeline/statements"),
+    ("GET", "/v1/ceremony/pipeline/holders"),
+    ("POST", "/v1/ceremony/pipeline/seat-drafts"),
 }
 
 
