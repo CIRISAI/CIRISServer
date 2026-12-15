@@ -746,7 +746,24 @@ def stage_stream_restart(ctx: Ctx) -> None:
                  same_call=(jb or {}).get("call_id") == call.call_id if isinstance(jb, dict) else None,
                  opened=(jb or {}).get("opened") if isinstance(jb, dict) else None)
         bm = call.stream(b, ms.Shape(), name=f"{b.name}~2")
+        # A restarted node holds no call: B's join OPENS a new call, and A's
+        # node gives way to it (`call_replaced`), which ends A's frames
+        # socket. A client opens its socket again on that; so does this.
+        t_wait = time.monotonic()
+        while a.name in call.members and not call.members[a.name].ended and time.monotonic() - t_wait < 15:
+            time.sleep(0.2)
+        a_ended = call.members[a.name].ended if a.name in call.members else None
+        if a_ended and f"{a.name}~2" not in call.members:
+            try:
+                call.stream(a, ms.Shape(), name=f"{a.name}~2")
+            except MeshError:
+                call.join(a, True)
+                call.stream(a, ms.Shape(), name=f"{a.name}~2")
         a_now = f"{a.name}~2" if f"{a.name}~2" in call.members else a.name
+        ctx.step("stream_restart:a_socket", proves="whether A's frames socket ended when B joined again (the call "
+                 "B opened replaced A's), and A's socket opened again", a_socket_ended=a_ended,
+                 ended_after_up_s=round((call.members[a.name].ended_ns - call.trace.marks["up"]) / 1e9, 1)
+                 if a_ended else None, reopened=a_now != a.name)
         took = call.wait_hearing([(a_now, bm.name), (bm.name, a_now)], RESTART_BACK_CEILING_S)
         stream_for(10)
         tr = call.trace
