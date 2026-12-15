@@ -314,11 +314,33 @@ def _member_count(n: Node, room: str) -> Optional[int]:
     return row.get("member_count")
 
 
-def _persons(n: Node, room: str) -> Optional[List[str]]:
+def _roster(n: Node, room: str) -> Optional[Dict[str, str]]:
+    """key_id -> person ("" when this node has not resolved it)."""
     st, row = n.api("GET", f"/v1/communities/{room}")
     if st != 200 or not isinstance(row, dict):
         return None
-    return sorted(m.get("person") or "" for m in row.get("members") or [])
+    return {m.get("key_id") or "": m.get("person") or "" for m in row.get("members") or []}
+
+
+def persons_step(ctx: Ctx, tag: str, room: str, nodes: List[Node], wait: float) -> None:
+    """Every node names every member's person (a member whose person a node
+    has not resolved is listed with person null: its binding did not open
+    there). Waits up to `wait`."""
+    t0 = time.monotonic()
+    seen: Dict[str, Any] = {}
+    while True:
+        seen = {n.name: _roster(n, room) or {} for n in nodes}
+        unresolved = {k: [key[-8:] for key, p in v.items() if not p] for k, v in seen.items()}
+        if not any(unresolved.values()) or time.monotonic() - t0 > wait:
+            break
+        time.sleep(1)
+    ok = not any(unresolved.values())
+    ctx.step(f"{tag}:persons", proves="every node names the person of every member it lists", ok=ok,
+             secs=round(time.monotonic() - t0, 1), unresolved=unresolved)
+    if not ok:
+        ctx.step.fail(f"{tag}:persons_NOT", "a node lists a member whose person it never resolved (the member's "
+                      "binding never opened there)", nodes, r"binding|carried row|did not open",
+                      unresolved=unresolved)
 
 
 def _key_of(n: Node, room: str, person: str) -> Optional[str]:
@@ -624,6 +646,7 @@ def stage_stream_invite(ctx: Ctx) -> None:
         stream_for(AFTER_S)
         event_report(ctx, call, "stream_invite", "invite", [a, b, c], before, [a.name, b.name],
                      after_s=AFTER_S + secs)
+        persons_step(ctx, "stream_invite", room, [a, b, c], 30)
         ctx.step("stream_invite:seated_at", proves="seconds from the invitation to every node reading three members",
                  secs=secs, events={n: call.trace.events_of(n) for n in call.members})
     finally:
@@ -835,25 +858,26 @@ def stage_stream_both(ctx: Ctx) -> None:
             ctx.step("stream_both:accept", status=st, body=str(body)[:120])
         except MeshError:
             ctx.step.fail("stream_both:invited_NOT", "D never held the invitation", [a, d], r"invit|deliver")
-        want = sorted([a.person, b.person, d.person])
         converged = None
         seen: Dict[str, Any] = {}
+        c_key = _key_of(a, room, c.person)
         while time.monotonic() - t0 < ctx.args.arrive_wait:
             voice_pending(ctx, "stream_both", room, [a, b])
-            seen = {n.name: _persons(n, room) for n in (a, b, d)}
-            if all(v == want for v in seen.values()):
+            seen = {n.name: sorted((_roster(n, room) or {}).keys()) for n in (a, b, d)}
+            keys = {json.dumps(v) for v in seen.values()}
+            if len(keys) == 1 and len(seen[a.name]) == 3 and c_key not in seen[a.name]:
                 converged = round(time.monotonic() - t0, 1)
                 break
             time.sleep(1)
         call.trace.mark("converged")
-        ctx.step("stream_both:converged", proves="every remaining member's node lists the same members: A, B and D "
-                 "(C left)", secs=converged, ok=converged is not None,
-                 lists_match=len({json.dumps(v) for v in seen.values()}) == 1,
-                 counts={n.name: len(v or []) for n, v in zip((a, b, d), seen.values())})
+        ctx.step("stream_both:converged", proves="every remaining member's node lists the same three member keys: "
+                 "A, B and D (C left)", secs=converged, ok=converged is not None,
+                 counts={k: len(v) for k, v in seen.items()})
         if converged is None:
             ctx.step.fail("stream_both:converged_NOT", "the members' nodes do not list the same members", [a, b, c, d],
                           r"room|resign|leave|widening|accept|proposal|pending",
-                          members={k: [p[-8:] for p in (v or [])] for k, v in seen.items()})
+                          members={k: [p[-8:] for p in v] for k, v in seen.items()})
+        persons_step(ctx, "stream_both", room, [a, b, d], 30)
         stream_for(max(0.0, AFTER_S - (time.monotonic() - t0)))
         event_report(ctx, call, "stream_both", "both", [a, b, c, d], before, [a.name, b.name],
                      after_s=max(AFTER_S, (converged or 0) + 5))
