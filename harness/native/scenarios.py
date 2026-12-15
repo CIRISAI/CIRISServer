@@ -152,7 +152,7 @@ def stage_boot(ctx: Ctx) -> None:
             continue
         n = ctx.mesh.add(spec["id"], canonical=spec["canonical"], dial=spec.get("dial"),
                          fold=spec.get("fold", False), start=False, hidden=spec.get("hidden", False),
-                         droppable=spec.get("droppable", False))
+                         droppable=spec.get("droppable", False), wired=spec.get("wired", False))
         if spec["canonical"]:
             for kv in getattr(ctx.args, "seat_env", None) or []:
                 k, _, v = kv.partition("=")

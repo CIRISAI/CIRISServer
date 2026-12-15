@@ -11,6 +11,10 @@ A topology is a list of nodes. Each node:
                booted before it: listed earlier, or a canonical)
     fold       boot it the way agent 3.0 does (`fold_node.py` under a 0.6
                wheel) instead of the binary
+    hidden     listen on the unspecified address and publish no dial hint
+    droppable  every address it dials runs through a proxy the harness can cut
+    wired      every address it dials runs through a wire (harness/native/wire.py)
+               that logs the link to <work>/wire.jsonl and can impair it
 
 The file form is JSON or YAML (`nodes: [...]`); the built-ins below are the
 same shape. Boot order is: canonicals in the order given, then the rest in
@@ -163,7 +167,7 @@ def check(t: Decl) -> None:
     if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
         raise Unrealizable(f"node ids must be unique non-empty strings: {ids}")
     for n in nodes:
-        unknown = set(n) - {"id", "canonical", "claim", "dial", "fold", "late", "hidden", "droppable"}
+        unknown = set(n) - {"id", "canonical", "claim", "dial", "fold", "late", "hidden", "droppable", "wired"}
         if unknown:
             raise Unrealizable(f"{n['id']}: unknown keys {sorted(unknown)}")
     order = [n["id"] for n in boot_order(t)]

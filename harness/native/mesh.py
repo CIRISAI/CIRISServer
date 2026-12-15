@@ -534,6 +534,11 @@ class Mesh:
         self.fold_python = fold_python
         self.nodes: Dict[str, Node] = {}
         self.proxies: Dict[str, List[Any]] = {}
+        # `wired` nodes: every link they dial runs through a wire.WireLink
+        # (`wires[<dialer>]`), all logged to one `wire_log` (<work>/wire.jsonl).
+        self.wires: Dict[str, List[Any]] = {}
+        self.wire_log: Any = None
+        self.wire_switch: Any = None
         self._next_port = PORT_LO
 
     def _port(self) -> int:
@@ -547,13 +552,40 @@ class Mesh:
 
     def _proxy_port(self) -> int:
         """A free port for a link proxy, taken from the top of the range."""
-        taken = {px.port for ps in self.proxies.values() for px in ps}
+        taken = {px.port for ps in self.proxies.values() for px in ps} | self._wire_ports()
         p = PORT_HI
         while p > PORT_LO:
             if p not in taken and port_pair_free(p - 1):
                 return p
             p -= 2
         raise MeshError("no free port for a link proxy")
+
+    def _wire_ports(self) -> set:
+        return {q for ws in self.wires.values() for w in ws for q in (w.port, w.port + 1)}
+
+    def _wire_port(self) -> int:
+        """A free port pair (q, q + 1) for a wire, from the top of the range:
+        TCP on q, and UDP on q and q + 1 (a facilitator's two ports)."""
+        taken = {px.port for ps in self.proxies.values() for px in ps} | self._wire_ports()
+        q = PORT_HI - 1
+        while q > PORT_LO:
+            if q not in taken and q + 1 not in taken and port_pair_free(q):
+                return q
+            q -= 2
+        raise MeshError("no free port pair for a wire")
+
+    def wire(self, name: str, dst: str, addr: str) -> Any:
+        """A WireLink from node `name` to `addr` (node `dst`), logged to the
+        mesh's wire.jsonl."""
+        from .wire import UdpSwitch, WireLink, WireLog
+        if self.wire_log is None:
+            self.wire_log = WireLog(self.work / "wire.jsonl")
+            self.wire_switch = UdpSwitch()
+        host, _, port = addr.rpartition(":")
+        w = WireLink(f"{name}>{dst}", name, dst, (host, int(port)), self._wire_port(), log=self.wire_log,
+                     udp=True, switch=self.wire_switch)
+        self.wires.setdefault(name, []).append(w)
+        return w
 
     @property
     def canonicals(self) -> List[Node]:
@@ -564,14 +596,22 @@ class Mesh:
         return [n for n in self.nodes.values() if not n.canonical]
 
     def add(self, name: str, canonical: bool = False, dial: Optional[List[str]] = None,
-            fold: bool = False, start: bool = True, hidden: bool = False, droppable: bool = False) -> Node:
+            fold: bool = False, start: bool = True, hidden: bool = False, droppable: bool = False,
+            wired: bool = False) -> Node:
         """A node. A canonical dials only `dial` (other canonicals); every
         other node dials every canonical, then `dial`. `droppable`: every
         address it dials is reached through a `LinkProxy` the harness can cut
-        (`self.proxies[name]`)."""
+        (`self.proxies[name]`). `wired`: every address it dials is reached
+        through a `wire.WireLink` that logs and can impair the link
+        (`self.wires[name]`); a wire can also cut it (`drop`)."""
         upstream = [] if canonical else [c.transport for c in self.canonicals]
         extra = [self.nodes[d].transport for d in (dial or [])]
-        if droppable:
+        if wired:
+            by_addr = {x.transport: x.name for x in self.nodes.values()}
+            via = [self.wire(name, by_addr.get(addr, addr), addr).address
+                   for addr in dict.fromkeys(upstream + extra)]
+            upstream, extra = via, []
+        elif droppable:
             from .flap import LinkProxy
             via = []
             for addr in dict.fromkeys(upstream + extra):
@@ -596,6 +636,11 @@ class Mesh:
         for ps in self.proxies.values():
             for px in ps:
                 px.close()
+        for ws in self.wires.values():
+            for w in ws:
+                w.close()
+        if self.wire_log is not None:
+            self.wire_log.close()
 
     @staticmethod
     def down(work: Path) -> List[str]:
