@@ -756,9 +756,14 @@ impl Calls {
     /// to ring beyond the room's roster (with their keys).
     ///
     /// A join of the room's live call through its call row (no ring heard)
-    /// waits up to [`ROW_JOIN_PROBE`] for a leg to another member. With one,
-    /// it tells the call's opener it joined (an `end {answered}`, as an
-    /// answer to its ring). With none, nobody is in that call any more (they
+    /// asks the room who is in it (a `ring {alert: notify}` for that call id;
+    /// a member in it answers `end {answered}`) and waits up to
+    /// [`ROW_JOIN_PROBE`] for that answer or a leg to another member. A leg
+    /// alone is slow here: edge 47.4.4 does not bring a media link held from
+    /// this node's previous call into the next one, and the link only comes
+    /// back when it closes, about 16 s after the leave. With an answer, it
+    /// tells the call's opener it joined (an `end {answered}`, as an answer
+    /// to its ring). With none, nobody is in that call any more (they
     /// all left, or this node restarted and lost its marks): it leaves it,
     /// marks it over, and opens a new call that rings the room (an older
     /// call row is not tried: a room has one call at a time).
@@ -774,12 +779,15 @@ impl Calls {
     ) -> Result<serde_json::Value, CallRefusal> {
         let (v, by_row) = self.join_once(room, person, body, extra_ring.clone(), true).await?;
         let Some(opener) = by_row else { return Ok(v) };
+        if let Some(j) = self.current(room) {
+            self.ask_who_is_in(room, &j).await;
+        }
         let deadline = tokio::time::Instant::now() + ROW_JOIN_PROBE;
         let present = loop {
             match self.current(room) {
                 // Left while the join was answering: nothing more to do.
                 None => return Ok(v),
-                Some(j) if !j.others_linked().is_empty() => break Some(j),
+                Some(j) if j.was_answered() || !j.others_linked().is_empty() => break Some(j),
                 Some(_) if tokio::time::Instant::now() >= deadline => break None,
                 Some(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
             }
@@ -793,6 +801,25 @@ impl Calls {
         tracing::info!(room, "call: nobody is in the room's last call; leaving it and opening a new one");
         let _ = self.leave_room(room, "empty").await;
         Ok(self.join_once(room, person, body, extra_ring, false).await?.0)
+    }
+
+    /// Ask the room's other members whether they are in `j`'s call: a
+    /// `ring {alert: notify}` for its call id. A member in it answers
+    /// `end {answered}` ([`crate::call_ring`]); a member in no call sees a
+    /// notice; an older node in the call says nothing.
+    async fn ask_who_is_in(&self, room: &str, j: &Joined) {
+        let ask = crate::call_ring::Wire::Ring {
+            room: room.to_owned(),
+            call_id: j.call_id,
+            video: j.video,
+            since_ms: chrono::Utc::now().timestamp_millis(),
+            alert: crate::call_ring::Alert::Notify.token().to_owned(),
+        };
+        for (voice, kem) in self.ring_targets(room, &j.me.voice).await {
+            if let Err(e) = self.send_ring(&voice, &kem, &ask, &j.me).await {
+                tracing::info!(room, error = %e, "call: could not ask a member whether it is in the call");
+            }
+        }
     }
 
     /// This node joined `j` through its call row, with no ring heard: tell
@@ -2278,7 +2305,12 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
     watch_task.abort();
     drop(out_tx);
     let _ = writer.await;
-    let _ = calls.leave_room(&room, why).await;
+    // Only the call this socket was opened for: after this node gave way to
+    // another call (`Calls::give_way`) the old socket ends, and must not
+    // leave the call that replaced it.
+    if calls.current(&room).is_some_and(|c| Arc::ptr_eq(&c, &j)) {
+        let _ = calls.leave_room(&room, why).await;
+    }
 }
 
 fn share_ticket_room(room: &str) -> String {

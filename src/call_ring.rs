@@ -552,7 +552,24 @@ impl Calls {
                         // (field 2026-12-14: the caller had left this call and
                         // pressed call again; the ring was dropped, and the two
                         // people sat in two calls of one room).
-                        if call_id != j.call_id() {
+                        if call_id == j.call_id() {
+                            // A member that rejoined this call through its
+                            // row asks who is in it (`Calls::join`): this node
+                            // is. A ring for the call a node is in is
+                            // otherwise nothing to it.
+                            let here = Wire::End {
+                                room: room.clone(),
+                                call_id,
+                                why: "answered".into(),
+                                joined_by: Some(j.me().voice.clone()),
+                            };
+                            if let Err(e) = self.send_ring(&from.voice, &from.kem, &here, j.me()).await {
+                                tracing::info!(room = %room, error = %e, "call: could not tell a member this node is in the call");
+                            }
+                            if let Some(n) = &node {
+                                self.member_joined(&room, n).await;
+                            }
+                        } else {
                             let busy = Wire::Decline {
                                 room: room.clone(),
                                 call_id,
