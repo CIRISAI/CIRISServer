@@ -271,7 +271,39 @@ def stage_wire_shaped(ctx: Ctx) -> None:
              "(a shaped link writes one 1400-byte cell per write)", links=report, shaping_tokens=tokens)
 
 
+def stage_wire_mark(ctx: Ctx) -> None:
+    """Mark the wire log: `wire_since` reports what crossed after this."""
+    ctx.values["wire_mark"] = time.monotonic()
+    ctx.step("wire:mark")
+
+
+def stage_wire_since(ctx: Ctx) -> None:
+    """Bytes per link and path since `wire_mark` (TCP, and punched UDP), and
+    the datagram sizes on each punched path."""
+    m0 = float(ctx.values.get("wire_mark", 0.0))
+    rs = [r for r in _records(ctx) if r["m"] >= m0]
+    links: Dict[str, Dict[str, Any]] = {}
+    for r in rs:
+        if r.get("ev") != "data" or r.get("side") != "in":
+            continue
+        key = f"{r['link']} {r['proto']}{' punched' if r.get('path') == 'punched' else ''}"
+        d = links.setdefault(key, {"fwd": 0, "rev": 0, "records": 0, "sizes": {}})
+        d[r["dir"]] += r.get("n", 0)
+        d["records"] += 1
+        if r["proto"] == "udp":
+            d["sizes"][r["n"]] = d["sizes"].get(r["n"], 0) + 1
+    for d in links.values():
+        d["sizes"] = sorted(d["sizes"].items(), key=lambda kv: -kv[1])[:6]
+    lost = sum(1 for r in rs if r.get("ev") == "lost")
+    ctx.step("wire:since_mark", proves="which wire, and which path on it, carried the bytes since the mark",
+             secs=round(time.monotonic() - m0, 1), links=links, lost=lost,
+             media_links={n.name: _host(n)["media_links"] for n in ctx.mesh.nodes.values()},
+             direct_links={n.name: _host(n)["direct_links"] for n in ctx.mesh.nodes.values()})
+
+
 STAGES = {
+    "wire_mark": stage_wire_mark,
+    "wire_since": stage_wire_since,
     "wire_interposition": stage_wire_interposition,
     "wire_burst": stage_wire_burst,
     "wire_impair": stage_wire_impair,
@@ -283,11 +315,17 @@ SCENARIOS = {
                                         "wire_burst", "wire_interposition"]),
     "wire_impair": ("wired-pair-hidden", ["boot", "claim", "contact_request", "codes_chat", "wire_impair",
                                           "wire_interposition"]),
+    # A call of two (relay_cost: 15 s of video, then of voice, A -> B) on the
+    # wired mesh: which wire and which path carried the media.
+    "wire_call": ("wired-pair-hidden", ["boot", "claim", "contact_request", "codes_chat", "wire_mark", "relay_cost",
+                                        "wire_since", "wire_interposition"]),
     "wire_shaped": ("wired-pair-hidden", ["boot", "claim", "contact_request", "codes_chat", "wire_shaped",
                                           "wire_interposition"]),
 }
 
 PLANS = {
+    "wire_mark": "mark the wire log",
+    "wire_since": "bytes per wire and path (TCP or punched UDP) since the mark",
     "wire_shaped": "shaping on every node (setup_options.json, restart on the same wires); a message each way, "
                    "then idle; how the wire's records are sized per link",
     "wire_interposition": "every node-to-node TCP socket is one end of a wire connection and the kernel's "
