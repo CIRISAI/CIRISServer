@@ -891,7 +891,42 @@ def stage_stream_both(ctx: Ctx) -> None:
 MATRIX_RATES = [None, 300, 250]
 MATRIX_LOSS = [(0.0, 1.0), (0.01, 1.0), (0.03, 3.0)]
 MATRIX_DELAY = [0.0, 150.0]
-MATRIX_SECS = float(os.environ.get("HARNESS_MATRIX_SECS", "20"))
+MATRIX_SECS = float(os.environ.get("HARNESS_MATRIX_SECS", "15"))
+# The wire's direction from alice's node toward the canonical: alice's uplink
+# (harness/native/wire.py: "fwd" is dialer -> listener; a punched direct
+# path is impaired by the sender's link, fwd, as well).
+UPLINK = "fwd"
+
+
+def contacts_all(ctx: Ctx, people: List[Node]) -> None:
+    """Every pair becomes mutual contacts by a contact request through the
+    canonical (the hidden people cannot dial each other's codes): x adds y
+    by y's code, y accepts the request from its inbox."""
+    wait = ctx.args.arrive_wait
+    for n in people:
+        n.node_code()
+        n.api("POST", "/v1/federation/announce", {})
+    for i, x in enumerate(people):
+        for y in people[i + 1:]:
+            st, body = y.api("GET", "/v1/self/contact-code")
+            st, added = x.api("POST", "/v1/contacts", {"key_id": (body or {}).get("code")})
+            if st not in (200, 201):
+                ctx.step.fail(f"contacts:add_NOT:{x.name}+{y.name}", "the add by code was refused", [x],
+                              r"contact|code", seen=str(added)[:300])
+                raise MeshError("add refused")
+
+            def request(y: Node = y, x: Node = x) -> Optional[Dict[str, Any]]:
+                st, inv = y.api("GET", "/v1/self/invites")
+                reqs = (inv or {}).get("contact_requests") if isinstance(inv, dict) else None
+                return next((r for r in (reqs or []) if r.get("requester_key_id") == x.person), None)
+
+            entry = wait_for(f"{y.name} to see {x.name}'s request", request, wait, every=1)
+            acc = entry.get("accept") or {}
+            st, back = y.api(acc.get("method", "POST"), acc.get("path", "/v1/contacts"), acc.get("body"))
+            ctx.step(f"contacts:{x.name}+{y.name}", proves="a contact request crosses the canonical and is accepted",
+                     status=st)
+            if st not in (200, 201):
+                raise MeshError(f"accept {st}: {back}")
 
 
 def _wire_links(ctx: Ctx, name: str) -> Optional[List[Any]]:
@@ -917,8 +952,8 @@ def stage_stream_matrix(ctx: Ctx) -> None:
         ctx.step.skip("stream_matrix:wire_absent", "wire layer absent: mesh.wires has no links for alice "
                       "(is the topology's alice `wired: true`?)")
         return
-    stage_codes(ctx)
     a, b, c = _people(ctx, 3)
+    contacts_all(ctx, [a, b, c])
     room = found_room(ctx, "matrix", [a, b, c])
     rows = []
     for rate in MATRIX_RATES:
@@ -926,7 +961,7 @@ def stage_stream_matrix(ctx: Ctx) -> None:
             for delay in MATRIX_DELAY:
                 cell = {"rate_kbit": rate, "loss": loss, "burst": burst, "delay_ms": delay}
                 for lk in links:
-                    lk.impair(rate_kbit=rate, delay_ms=delay, loss=loss, loss_burst=burst, direction="up")
+                    lk.impair(rate_kbit=rate, delay_ms=delay, loss=loss, loss_burst=burst, direction=UPLINK)
                 row: Dict[str, Any] = dict(cell)
                 try:
                     # stream_pair's shape: a call of two, audio and video.
@@ -956,12 +991,12 @@ def stage_stream_matrix(ctx: Ctx) -> None:
                         if call.wait_hearing(pairs_of([a.name, b.name]), 60) is None:
                             row["join_flowing"] = False
                         else:
-                            stream_for(10)
+                            stream_for(8)
                             call.trace.mark("join")
                             call.join(c, video=False)
                             call.stream(c, ms.AUDIO_ONLY)
-                            stream_for(15)
-                            ar = call.trace.around("join", 10, 15, among([a.name, b.name, c.name]), call.starts())
+                            stream_for(12)
+                            ar = call.trace.around("join", 8, 12, among([a.name, b.name, c.name]), call.starts())
                             gaps = [ar["gap_ms"].get(f"{x}<-{y}:audio") for x, y in pairs_of([a.name, b.name])]
                             row.update(gap_at_join_ms=max([g for g in gaps if g is not None], default=None),
                                        joiner_first_ms={k: v for k, v in ar["first_frame_ms"].items() if c.name in k})
@@ -979,6 +1014,15 @@ def stage_stream_matrix(ctx: Ctx) -> None:
                          "then two stream audio and the room's third member joins (gap at the join, the "
                          "joiner's first frames)", **row)
     ctx.values["matrix"] = rows
+    head = "rate_kbit loss burst delay_ms | delivery% on_time% p95_ms freezes | gap_at_join_ms joiner_first_ms(max)"
+    lines = [head]
+    for r in rows:
+        ff = [v for v in (r.get("joiner_first_ms") or {}).values() if v is not None]
+        lines.append(f"{r['rate_kbit'] or '-'} {r['loss']:g} {r['burst']:g} {r['delay_ms']:g} | "
+                     f"{r.get('delivery_pct')} {r.get('on_time_pct')} {r.get('p95_ms')} {r.get('freezes')} | "
+                     f"{r.get('gap_at_join_ms')} {max(ff) if ff else None}{'  ' + r['error'] if r.get('error') else ''}")
+    print("\n".join(lines), flush=True)
+    ctx.step("stream_matrix:table", proves="one row per cell (alice's uplink impaired)", rows=lines)
 
 
 # ── registration ────────────────────────────────────────────────────────────
@@ -992,7 +1036,14 @@ except (ImportError, ValueError):
 TOPOLOGIES = {
     "quad-codes-only": {"nodes": [{"id": "alice"}, {"id": "bob"}, {"id": "carol"}, {"id": "dave"}]},
     # The matrix: alice's links run through the wire layer (harness/native/wire.py).
-    "trio-wired": {"nodes": [{"id": "alice", "wired": True}, {"id": "bob"}, {"id": "carol"}]},
+    # Every node hidden and wired (wire.py: full interposition), so every
+    # byte of alice's crosses her wire to the canonical, the one impaired.
+    "wired-trio-hidden": {"nodes": [
+        {"id": "canonical", "canonical": True, "claim": True, "hidden": True, "wired": True},
+        {"id": "alice", "hidden": True, "wired": True},
+        {"id": "bob", "hidden": True, "wired": True},
+        {"id": "carol", "hidden": True, "wired": True},
+    ]},
 }
 
 STAGES = {
@@ -1018,7 +1069,7 @@ SCENARIOS = {
     "stream_both": ("quad-codes-only", ["boot", "claim", "codes", "room3of4", "stream_both"]),
     # Boots its own mesh inside the stage, so it skips before booting anything
     # while the wire layer is absent.
-    "stream_matrix": ("trio-wired" if _HAS_WIRE else "trio-codes-only", ["stream_matrix"]),
+    "stream_matrix": ("wired-trio-hidden" if _HAS_WIRE else "trio-codes-only", ["stream_matrix"]),
 }
 
 PLANS = {
