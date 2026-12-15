@@ -813,6 +813,43 @@ def stage_stream_restart(ctx: Ctx) -> None:
         call.close()
 
 
+AGAIN_GAPS = [3.0, 8.0, 15.0]
+AGAIN_FLOW_CEILING_S = 15.0
+
+
+def stage_stream_again(ctx: Ctx) -> None:
+    """The same two call again soon after a call ended: a call of two
+    streams audio for 10 s, both hang up, and the next call starts
+    AGAIN_GAPS seconds later. Each call must carry media both ways within
+    AGAIN_FLOW_CEILING_S of the answer."""
+    a, b = _people(ctx, 2)
+    room = ctx.values.get("room")
+    if not room:
+        raise MeshError("stream_again follows a chat stage")
+    gaps = [None] + AGAIN_GAPS
+    for i, gap in enumerate(gaps):
+        if gap is not None:
+            time.sleep(gap)
+        call = Call(ctx, room)
+        try:
+            ring_and_answer(ctx, call, [a, b], False, f"stream_again{i}")
+            for n in (a, b):
+                call.stream(n, ms.AUDIO_ONLY)
+            took = call.wait_hearing(pairs_of([a.name, b.name]), AGAIN_FLOW_CEILING_S + 15)
+            if took is not None:
+                stream_for(10)
+            ok = took is not None and took <= AGAIN_FLOW_CEILING_S
+            ctx.step(f"stream_again{i}:flowing", proves=f"a call started {gap if gap is not None else '(first)'} s "
+                     f"after the last one ended carries media both ways within {AGAIN_FLOW_CEILING_S:g} s",
+                     gap_s=gap, secs=took, ok=ok, events={n: call.trace.events_of(n) for n in call.members})
+            if not ok:
+                ctx.step.fail(f"stream_again{i}:flowing_NOT", f"the call started {gap} s after the previous one "
+                              "ended carried no media", [a, b], r"call summary|alm_offer_refused|LegUp|unbound",
+                              gap_s=gap, secs=took)
+        finally:
+            call.close()
+
+
 def stage_room3of4(ctx: Ctx) -> None:
     """A private room of the first three people (the fourth stays out)."""
     a, b, c, _ = _people(ctx, 4)
@@ -892,6 +929,9 @@ MATRIX_RATES = [None, 300, 250]
 MATRIX_LOSS = [(0.0, 1.0), (0.01, 1.0), (0.03, 3.0)]
 MATRIX_DELAY = [0.0, 150.0]
 MATRIX_SECS = float(os.environ.get("HARNESS_MATRIX_SECS", "15"))
+# On 0.7.0 a call that starts within ~12 s of the room's previous call ending
+# carries no media (stream_again); the matrix waits this long between calls.
+CALL_SETTLE_S = float(os.environ.get("HARNESS_CALL_SETTLE_S", "16"))
 # The wire's direction from alice's node toward the canonical: alice's uplink
 # (harness/native/wire.py: "fwd" is dialer -> listener; a punched direct
 # path is impaired by the sender's link, fwd, as well).
@@ -973,6 +1013,7 @@ def stage_stream_matrix(ctx: Ctx) -> None:
                     call.stream(n, ms.Shape())
                 if call.wait_hearing(pairs_of([a.name, b.name]), 60) is None:
                     row["pair_flowing"] = False
+                    row["pair_events"] = {n: call.trace.events_of(n) for n in call.members}
                 else:
                     t0 = call.trace.mark("m0")
                     stream_for(MATRIX_SECS)
@@ -982,7 +1023,7 @@ def stage_stream_matrix(ctx: Ctx) -> None:
                                p95_ms=tot.get("p95_ms"), freezes=tot.get("freezes"))
             finally:
                 call.close()
-                time.sleep(2)
+                time.sleep(CALL_SETTLE_S)
             # stream_join's shape: two stream audio, the third joins.
             call = Call(ctx, room)
             try:
@@ -991,6 +1032,7 @@ def stage_stream_matrix(ctx: Ctx) -> None:
                     call.stream(n, ms.AUDIO_ONLY)
                 if call.wait_hearing(pairs_of([a.name, b.name]), 60) is None:
                     row["join_flowing"] = False
+                    row["join_events"] = {n: call.trace.events_of(n) for n in call.members}
                 else:
                     stream_for(8)
                     call.trace.mark("join")
@@ -1008,7 +1050,7 @@ def stage_stream_matrix(ctx: Ctx) -> None:
         finally:
             for lk in links:
                 lk.clear()
-            time.sleep(3)
+            time.sleep(CALL_SETTLE_S)
         rows.append(row)
         ctx.step("stream_matrix:cell", proves="one cell, alice's links impaired toward the peer: a call "
                  f"of two streams audio and video for {MATRIX_SECS:g} s (delivery, on-time, p95, freezes); "
@@ -1052,7 +1094,7 @@ STAGES = {
     "stream_leave": stage_stream_leave, "stream_remove": stage_stream_remove, "room2": stage_room2,
     "stream_invite": stage_stream_invite, "stream_device": stage_stream_device,
     "stream_restart": stage_stream_restart, "room3of4": stage_room3of4, "stream_both": stage_stream_both,
-    "stream_matrix": stage_stream_matrix,
+    "stream_matrix": stage_stream_matrix, "stream_again": stage_stream_again,
 }
 
 _PAIR = ["boot", "claim", "codes", "codes_chat"]
@@ -1067,6 +1109,7 @@ SCENARIOS = {
     "stream_invite": ("trio-codes-only", ["boot", "claim", "codes", "room2", "stream_invite"]),
     "stream_device": ("pair-plus-device", _PAIR + ["stream_device"]),
     "stream_restart": ("pair-codes-only", _PAIR + ["stream_restart"]),
+    "stream_again": ("pair-codes-only", _PAIR + ["stream_again"]),
     "stream_both": ("quad-codes-only", ["boot", "claim", "codes", "room3of4", "stream_both"]),
     # Boots its own mesh inside the stage, so it skips before booting anything
     # while the wire layer is absent.
@@ -1087,6 +1130,7 @@ PLANS = {
     "stream_invite": "two stream while a third person is invited and accepts: the callers' gap",
     "stream_device": "two stream while one adds a second device: the callers' gap",
     "stream_restart": "two stream; B's node stops and starts and B joins again: time until media returns each way",
+    "stream_again": "a call of two, both hang up, the next call starts 3, 8 and 15 s later: media within 15 s each time",
     "room3of4": "a private room of three (the fourth person stays out)",
     "stream_both": "two stream while C leaves and A invites D at the same instant: gaps, and the room converges",
     "stream_matrix": "stream_pair/stream_join across uplink caps x loss x delay (skips without the wire layer)",
