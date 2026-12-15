@@ -36,8 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..mesh import MeshError, Node, wait_for
 from .. import mediastream as ms
-from ..scenarios import (Ctx, _invited, _people, _ringing, _tcp_bytes, stage_boot, stage_claim, stage_codes,
-                         stage_codes_chat)
+from ..scenarios import (Ctx, _invited, _people, _reads, _ringing, _tcp_bytes, stage_boot, stage_claim)
 
 # ── bars ────────────────────────────────────────────────────────────────────
 
@@ -978,7 +977,9 @@ def _wire_links(ctx: Ctx, name: str) -> Optional[List[Any]]:
 
 def stage_stream_matrix(ctx: Ctx) -> None:
     """stream_pair and stream_join across uplink caps x loss x delay on the
-    wired member's links: one row per cell. Skips while the wire layer
+    wired member's links: one row per cell. Each of the two calls of a cell
+    starts on a link that was cleared and carried a message, so a backlog
+    one call left does not land in the next. Skips while the wire layer
     (harness/native/wire.py, `mesh.wires`) is absent."""
     try:
         from .. import wire  # noqa: F401
@@ -999,12 +1000,32 @@ def stage_stream_matrix(ctx: Ctx) -> None:
     cells = [(r, lo, bu, de) for r in MATRIX_RATES for lo, bu in MATRIX_LOSS for de in MATRIX_DELAY]
     # HARNESS_MATRIX_CELLS=n runs the first n cells only (a smoke run).
     cells = cells[:int(os.environ.get("HARNESS_MATRIX_CELLS", len(cells)))]
-    for rate, loss, burst, delay in cells:
-        cell = {"rate_kbit": rate, "loss": loss, "burst": burst, "delay_ms": delay}
+    def link_ok(tag: str) -> Optional[float]:
+        """With alice's links clear: a message from alice opens on bob (s),
+        or None within 60 s. Says whether the cell before left the link
+        backed up."""
+        for lk in links:
+            lk.clear()
+        text = f"matrix {tag} {os.urandom(3).hex()}"
+        t0 = time.monotonic()
+        if a.say(room, text)[0] >= 300:
+            return None
+        try:
+            wait_for(f"{b.name} to read alice's message", lambda: _reads(b, room, text), 60, every=0.5)
+            return round(time.monotonic() - t0, 1)
+        except MeshError:
+            return None
+
+    def impair() -> None:
         for lk in links:
             lk.impair(rate_kbit=rate, delay_ms=delay, loss=loss, loss_burst=burst, direction=UPLINK)
+
+    for rate, loss, burst, delay in cells:
+        cell = {"rate_kbit": rate, "loss": loss, "burst": burst, "delay_ms": delay}
         row: Dict[str, Any] = dict(cell)
         try:
+            row["link_ok_s"] = link_ok("pair")
+            impair()
             # stream_pair's shape: a call of two, audio and video.
             call = Call(ctx, room)
             try:
@@ -1023,8 +1044,12 @@ def stage_stream_matrix(ctx: Ctx) -> None:
                                p95_ms=tot.get("p95_ms"), freezes=tot.get("freezes"))
             finally:
                 call.close()
+                for lk in links:
+                    lk.clear()
                 time.sleep(CALL_SETTLE_S)
             # stream_join's shape: two stream audio, the third joins.
+            row["link_ok_join_s"] = link_ok("join")
+            impair()
             call = Call(ctx, room)
             try:
                 ring_and_answer(ctx, call, [a, b], False, "matrix")
@@ -1055,13 +1080,16 @@ def stage_stream_matrix(ctx: Ctx) -> None:
         ctx.step("stream_matrix:cell", proves="one cell, alice's links impaired toward the peer: a call "
                  f"of two streams audio and video for {MATRIX_SECS:g} s (delivery, on-time, p95, freezes); "
                  "then two stream audio and the room's third member joins (gap at the join, the "
-                 "joiner's first frames)", **row)
+                 "joiner's first frames). Before each call alice's link is cleared, a message must cross "
+                 f"(link_ok_*: seconds, None = not in 60 s), it rests {CALL_SETTLE_S:g} s, and is impaired again",
+                 **row)
     ctx.values["matrix"] = rows
-    head = "rate_kbit loss burst delay_ms | delivery% on_time% p95_ms freezes | gap_at_join_ms joiner_first_ms(max)"
+    head = "rate_kbit loss burst delay_ms (clear link: message s before each call) | delivery% on_time% p95_ms freezes | gap_at_join_ms joiner_first_ms(max)"
     lines = [head]
     for r in rows:
         ff = [v for v in (r.get("joiner_first_ms") or {}).values() if v is not None]
-        lines.append(f"{r['rate_kbit'] or '-'} {r['loss']:g} {r['burst']:g} {r['delay_ms']:g} | "
+        lines.append(f"{r['rate_kbit'] or '-'} {r['loss']:g} {r['burst']:g} {r['delay_ms']:g} "
+                     f"(link {r.get('link_ok_s')}/{r.get('link_ok_join_s')} s) | "
                      f"{r.get('delivery_pct')} {r.get('on_time_pct')} {r.get('p95_ms')} {r.get('freezes')} | "
                      f"{r.get('gap_at_join_ms')} {max(ff) if ff else None}{'  ' + r['error'] if r.get('error') else ''}")
     print("\n".join(lines), flush=True)
