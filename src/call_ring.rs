@@ -16,7 +16,8 @@
 //! 2. inside the seal, one CDE map [`Wire`]: `v`, `op` (`ring|end|decline`),
 //!    `room`, `call_id`, `from_voice`, `from_kem`; a ring adds `video`,
 //!    `since_ms`, `alert`; an end adds `why` and `joined_by?` (the answering
-//!    ROOM KEY); a decline adds `reason`. No node is named in it;
+//!    ROOM KEY); a decline adds `reason` and `live_call?`. No node is
+//!    named in it;
 //! 2a. A RING AUTHENTICATES NOTHING. It is never trusted for identity and
 //!    never read for a node: the node a room key reaches is only the one a
 //!    binding this node opened names ([`crate::room_binding`]). A room key
@@ -27,6 +28,13 @@
 //!    (a ring never tells a non-member a room or a call exists);
 //! 4. a receiver rate bounds how often one voice can ring this node;
 //! 5. a decline's reason is the closed pair `declined | busy`.
+//!
+//! A member already in a call in the room that hears a ring for ANOTHER call
+//! id of the room (the caller left the call and opened a new one, or the
+//! caller had declined it) answers `decline {reason: busy, live_call}`, naming
+//! the call it is in. A caller that opened the rung call and nobody answered
+//! leaves it, withdraws its row and joins the live call. An older node reads
+//! the same message as a plain busy (the decoder reads known keys only).
 //!
 //! The call ROW (`chat:call:v1`, see [`crate::call_routes`]) is what makes a
 //! call visible in the room; the ring is only the alert.
@@ -46,7 +54,7 @@
 //! `POST /v1/chat/{room}/call/decline {reason}` declines. The caller's frames
 //! socket gets `ringing {members}`, `declined`, `no_answer`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -68,6 +76,11 @@ pub const ALERT_SETTLE: Duration = Duration::from_millis(2500);
 pub const RING_TIMEOUT: Duration = Duration::from_secs(45);
 /// A receiver drops a ring it heard no end for after this long.
 pub const RING_STALE_AFTER: Duration = Duration::from_secs(60);
+/// How long a media leg to a rung member's node must be up before the leg
+/// alone reads as that member's answer. A member in ANOTHER call of the room
+/// also brings a leg up (edge's call is per room; no leg event names a call
+/// id), and says so with `decline {busy, live_call}` within this time.
+pub const LEG_ANSWER_GRACE: Duration = Duration::from_secs(3);
 /// At most this many rings from one voice per [`RATE_WINDOW`].
 pub const RATE_MAX: usize = 6;
 /// The receiver rate's window.
@@ -158,11 +171,14 @@ pub enum Wire {
         why: String,
         joined_by: Option<String>,
     },
-    /// Callee → the caller's voice.
+    /// Callee → the caller's voice. `live_call`: the callee is in another
+    /// call of the room, this one (an older node never sends it and never
+    /// reads it).
     Decline {
         room: String,
         call_id: [u8; 32],
         reason: String,
+        live_call: Option<[u8; 32]>,
     },
 }
 
@@ -238,12 +254,18 @@ impl Wire {
                 room,
                 call_id,
                 reason,
-            } => m.extend([
-                ("op", t("decline")),
-                ("room", t(room)),
-                ("call_id", Value::Bytes(call_id.to_vec())),
-                ("reason", t(reason)),
-            ]),
+                live_call,
+            } => {
+                m.extend([
+                    ("op", t("decline")),
+                    ("room", t(room)),
+                    ("call_id", Value::Bytes(call_id.to_vec())),
+                    ("reason", t(reason)),
+                ]);
+                if let Some(l) = live_call {
+                    m.push(("live_call", Value::Bytes(l.to_vec())));
+                }
+            }
         }
         cde::encode(&crate::rooms::map(m))
     }
@@ -287,6 +309,10 @@ impl Wire {
                 room,
                 call_id,
                 reason: text_of(&v, "reason").unwrap_or_else(|| "declined".into()),
+                live_call: v
+                    .get_text("live_call")
+                    .and_then(Value::as_bytes)
+                    .and_then(|b| b.try_into().ok()),
             },
             _ => return None,
         };
@@ -316,6 +342,9 @@ pub(crate) struct Outgoing {
     targets: HashMap<String, (&'static str, [u8; 16])>,
     over: bool,
     answered_by: Option<String>,
+    /// Rung voices that said they are in another call of the room: a leg to
+    /// their node is not an answer.
+    elsewhere: HashSet<String>,
 }
 
 /// This node's ringing state (one per [`Calls`]).
@@ -503,8 +532,10 @@ impl Calls {
                     // call before the other's ring arrived, and each would sit
                     // alone in its own until the ring ran out. The opener of
                     // the HIGHER call id leaves its call and answers this one.
+                    // A member alone in a call it did not open (the others
+                    // left it) answers the ring too.
                     let alone = j.others_linked().is_empty() && j.attendees().len() <= 1;
-                    if !yields_to_other_call(j.opened(), alone, &j.call_id(), &call_id)
+                    if !answers_other_ring(j.opened(), alone, &j.call_id(), &call_id)
                         || Alert::parse(&alert) == Some(Alert::Notify)
                     {
                         // This node's call stays. In a room of two the other
@@ -516,45 +547,32 @@ impl Calls {
                         if pair && j.opened() && j.call_id() < call_id {
                             crate::call_routes::mark_call_over(call_id);
                         }
+                        // Tell the caller which call is live here: a caller
+                        // that opened a call nobody answered joins this one
+                        // (field 2026-12-14: the caller had left this call and
+                        // pressed call again; the ring was dropped, and the two
+                        // people sat in two calls of one room).
+                        if call_id != j.call_id() {
+                            let busy = Wire::Decline {
+                                room: room.clone(),
+                                call_id,
+                                reason: "busy".into(),
+                                live_call: Some(j.call_id()),
+                            };
+                            match self.send_ring(&from.voice, &from.kem, &busy, j.me()).await {
+                                Ok(_) => tracing::info!(room = %room, "call: rung for another call while in a live call; told the caller the live call"),
+                                Err(e) => tracing::info!(room = %room, error = %e, "call: could not tell the caller the live call"),
+                            }
+                        }
                         return;
                     }
+                    let why = if j.opened() { "both_called" } else { "rung" };
                     tracing::info!(
                         room = %room,
-                        "call: both members opened a call at once; this node's call gives way and it answers the other's"
+                        why,
+                        "call: this node's call gives way and it answers the other's"
                     );
-                    lock(&self.ring.incoming).insert(
-                        room.clone(),
-                        Incoming {
-                            call_id,
-                            caller: from,
-                            node,
-                            video,
-                            since_ms,
-                            heard: Instant::now(),
-                        },
-                    );
-                    // This node's own ring is over without a word: the other
-                    // side dropped it (it was in its own call).
-                    lock(&self.ring.outgoing).remove(&room);
-                    j.replaced_by(&call_id);
-                    let (pen, body) = j.rejoin_terms();
-                    let own_row = j.call_row();
-                    drop(j);
-                    let _ = self.leave_room(&room, "replaced").await;
-                    // The call that gave way is over and its row says so, as
-                    // when an opener leaves an empty call: a withdrawn call
-                    // row is never joined. Left standing, the other member's
-                    // next "call" joined this dead call id and rang nobody.
-                    if let Some(row) = own_row {
-                        self.withdraw_call_row(&room, &pen, &row).await;
-                    }
-                    match self.join(&room, &pen, &body, Vec::new()).await {
-                        Ok(_) => tracing::info!(room = %room, "call: joined the other member's call"),
-                        Err(e) => {
-                            tracing::warn!(room = %room, refusal = %e, "call: could not join the other member's call");
-                            let _ = self.ring.end_incoming(&room, Some(&call_id), "timeout");
-                        }
-                    }
+                    self.give_way(&room, &j, call_id, from, node, video, since_ms, why).await;
                     return;
                 }
                 if Alert::parse(&alert) == Some(Alert::Notify) {
@@ -614,6 +632,9 @@ impl Calls {
                     }
                 }
                 if why == "answered" {
+                    if let Some(j) = self.current(&room).filter(|j| j.call_id() == call_id) {
+                        j.mark_answered();
+                    }
                     if let Some(n) = &node {
                         self.member_joined(&room, n).await;
                     }
@@ -638,6 +659,7 @@ impl Calls {
                 room,
                 call_id,
                 reason,
+                live_call,
             } => {
                 let reason = if DECLINE_REASONS.contains(&reason.as_str()) {
                     reason
@@ -652,11 +674,28 @@ impl Calls {
                             if let Some(e) = o.targets.get_mut(&from.voice) {
                                 e.0 = s;
                             }
+                            if live_call.is_some() {
+                                o.elsewhere.insert(from.voice.clone());
+                            }
                             true
                         }
                         _ => false,
                     }
                 };
+                // The member is in another call of the room. This node opened
+                // the rung call and nobody answered it: it leaves it and joins
+                // the live one (whether or not its ring is still running).
+                let switch = live_call.and_then(|live| {
+                    self.current(&room)
+                        .filter(|j| switches_to_live_call(j.opened(), j.was_answered(), &j.call_id(), &call_id, &live))
+                        .map(|j| (j, live))
+                });
+                if let Some((j, live)) = switch {
+                    tracing::info!(room = %room, "call: a member is in the room's live call; this node's call gives way and it joins that one");
+                    let (video, since_ms) = (j.video(), chrono::Utc::now().timestamp_millis());
+                    self.give_way(&room, &j, live, from, node, video, since_ms, "live_call").await;
+                    return;
+                }
                 if hit {
                     self.notify_caller(
                         &room,
@@ -685,13 +724,17 @@ impl Calls {
         }
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            // Was the call live already? Another member linked within
-            // ALERT_SETTLE says so; then this join alerts nobody.
+            // Was the call live already? Another member that joined it within
+            // ALERT_SETTLE (its `end {answered}`) says so; then this join
+            // alerts nobody. A leg alone does not: edge links the members of
+            // the ROOM, and a member in another call of the room must hear
+            // this ring to say which call is live (`decline {busy,
+            // live_call}`).
             let settle = Instant::now();
             while settle.elapsed() < ALERT_SETTLE {
                 match me.current(&room) {
                     None => return,
-                    Some(j) if !j.others_linked().is_empty() => {
+                    Some(j) if j.was_answered() => {
                         me.notify_caller(&room, json!({ "type": "not_alerted", "why": "call_live" }));
                         return;
                     }
@@ -735,6 +778,7 @@ impl Calls {
                     targets,
                     over: false,
                     answered_by: None,
+                    elsewhere: HashSet::new(),
                 },
             );
             // The envelope outcomes: `no_route` is unreachable.
@@ -787,24 +831,50 @@ impl Calls {
     /// declined, or timed out.
     async fn watch_ring(self: &Arc<Self>, room: String, call_id: [u8; 32], from: From, to: Vec<(String, Vec<u8>)>) {
         let started = Instant::now();
+        // When each linked member's leg was first seen up during this ring.
+        let mut leg_since: HashMap<String, Instant> = HashMap::new();
         let (why, joined_by) = loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let (over, answered) = lock(&self.ring.outgoing)
-                .get(&room)
-                .map_or((true, None), |o| (o.call_id != call_id || o.over, o.answered_by.clone()));
+            let (over, answered, elsewhere) = lock(&self.ring.outgoing).get(&room).map_or(
+                (true, None, HashSet::new()),
+                |o| (o.call_id != call_id || o.over, o.answered_by.clone(), o.elsewhere.clone()),
+            );
             if over {
                 return;
             }
             let Some(j) = self.current(&room) else {
                 break ("cancelled", None);
             };
+            // This node left the rung call for the room's live one.
+            if j.call_id() != call_id {
+                break ("cancelled", None);
+            }
             if let Some(a) = answered {
+                j.mark_answered();
                 break ("answered", Some(a));
             }
-            if let Some(n) = j.others_linked().into_iter().next() {
+            // A member that joined without hearing the ring (it pressed call
+            // and joined through the call row) sends no answer when it runs
+            // an older build: a leg to its node, up for LEG_ANSWER_GRACE and
+            // from a member that did not say it is in another call, is its
+            // answer. A leg alone is not: edge links the members of the ROOM,
+            // in any of its calls.
+            let linked = j.others_linked();
+            let now = Instant::now();
+            leg_since.retain(|n, _| linked.contains(n));
+            for n in &linked {
+                leg_since.entry(n.clone()).or_insert(now);
+            }
+            let leg = linked.iter().find_map(|n| {
+                let voice = self.voice_of(&room, n);
+                let up = now.duration_since(leg_since.get(n).copied().unwrap_or(now));
+                leg_answers(voice.as_deref(), &elsewhere, up).then_some(voice)
+            });
+            if let Some(voice) = leg {
                 // `joined_by` is a room key: the voice the book holds for the
                 // linked node (seated only through an opened binding).
-                break ("answered", self.voice_of(&room, &n));
+                j.mark_answered();
+                break ("answered", voice);
             }
             self.read_outcomes(&room);
             let (still, any_declined) = lock(&self.ring.outgoing).get(&room).map_or((false, false), |o| {
@@ -854,6 +924,58 @@ impl Calls {
         tracing::info!(room = %room, why, "call: ringing over");
     }
 
+    /// Leave this node's call `j` in `room` and join call `to` as an answer to
+    /// `caller` (its node only through a binding this node opened). `why`:
+    /// `both_called` (#955), `rung` (alone in a call it did not open), or
+    /// `live_call` (a rung member named the room's live call). The call that
+    /// gave way is over and its row says so, as when an opener leaves an
+    /// empty call: a withdrawn call row is never joined. Left standing, the
+    /// other member's next "call" joined this dead call id and rang nobody.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn give_way(
+        &self,
+        room: &str,
+        j: &Arc<crate::call_routes::Joined>,
+        to: [u8; 32],
+        caller: From,
+        node: Option<String>,
+        video: bool,
+        since_ms: i64,
+        why: &'static str,
+    ) {
+        lock(&self.ring.incoming).insert(
+            room.to_owned(),
+            Incoming {
+                call_id: to,
+                caller,
+                node,
+                video,
+                since_ms,
+                heard: Instant::now(),
+            },
+        );
+        // #955: this node's own ring is over without a word: the other side
+        // dropped it (it was in its own call). Otherwise the ring's watcher
+        // sees the call change and tells the members still ringing it ended.
+        if why == "both_called" {
+            lock(&self.ring.outgoing).remove(room);
+        }
+        j.replaced_by(&to, why);
+        let (pen, body) = j.rejoin_terms();
+        let own_row = j.call_row();
+        let _ = self.leave_room(room, "replaced").await;
+        if let Some(row) = own_row {
+            self.withdraw_call_row(room, &pen, &row).await;
+        }
+        match self.join(room, &pen, &body, Vec::new()).await {
+            Ok(_) => tracing::info!(room = %room, why, "call: joined the other call"),
+            Err(e) => {
+                tracing::warn!(room = %room, refusal = %e, "call: could not join the other call");
+                let _ = self.ring.end_incoming(room, Some(&to), "timeout");
+            }
+        }
+    }
+
     /// Decline the ring this node is hearing in `room`: tell the caller, and
     /// stop ringing here. `None` when nothing is ringing in that room.
     pub(crate) async fn decline_ring(&self, room: &str, reason: &str, from: Option<From>) -> Option<serde_json::Value> {
@@ -867,6 +989,7 @@ impl Calls {
                     room: room.to_owned(),
                     call_id: i.call_id,
                     reason: reason.to_owned(),
+                    live_call: None,
                 };
                 self.send_ring(&i.caller.voice, &i.caller.kem, &msg, &from).await.is_ok()
             }
@@ -907,6 +1030,32 @@ pub(crate) fn yields_to_other_call(opened: bool, alone: bool, own: &[u8; 32], ot
     opened && alone && other < own
 }
 
+/// A ring for `other` reaches a node in call `own` of the same room: whether
+/// it leaves its call and answers. The #955 rule for a call this node opened;
+/// a call it did NOT open and is alone in (everyone else left it) is a dead
+/// call, and it answers the ring.
+#[must_use]
+pub(crate) fn answers_other_ring(opened: bool, alone: bool, own: &[u8; 32], other: &[u8; 32]) -> bool {
+    own != other && (yields_to_other_call(opened, alone, own, other) || (!opened && alone))
+}
+
+/// A rung member answered `busy` naming `live`, the call it is in: whether
+/// this node, in call `own`, leaves it and joins `live`. Only when the busy
+/// is about this node's call `own` (`rung`), this node opened it, and nobody
+/// answered it.
+#[must_use]
+pub(crate) fn switches_to_live_call(opened: bool, answered: bool, own: &[u8; 32], rung: &[u8; 32], live: &[u8; 32]) -> bool {
+    opened && !answered && own == rung && live != own
+}
+
+/// Whether a media leg to a rung member's node reads as that member's answer:
+/// up for [`LEG_ANSWER_GRACE`], and the member did not say it is in another
+/// call of the room.
+#[must_use]
+pub(crate) fn leg_answers(voice: Option<&str>, elsewhere: &HashSet<String>, up_for: Duration) -> bool {
+    up_for >= LEG_ANSWER_GRACE && voice.is_none_or(|v| !elsewhere.contains(v))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -919,6 +1068,66 @@ mod tests {
         assert!(!yields_to_other_call(false, true, &hi, &lo), "a member who joined a call is not its opener");
         assert!(!yields_to_other_call(true, false, &hi, &lo), "a call somebody already joined stays");
         assert!(!yields_to_other_call(true, true, &lo, &lo), "the same call is no second call");
+    }
+
+    #[test]
+    fn a_member_alone_in_a_call_it_did_not_open_answers_a_ring_for_another() {
+        let (lo, hi) = ([1u8; 32], [2u8; 32]);
+        assert!(answers_other_ring(false, true, &lo, &hi), "joined, everyone else left: a dead call");
+        assert!(answers_other_ring(false, true, &hi, &lo));
+        assert!(!answers_other_ring(false, false, &lo, &hi), "joined, with others in it: stays");
+        assert!(!answers_other_ring(false, true, &lo, &lo), "the same call is no other call");
+        // The #955 rule is unchanged for a call this node opened.
+        assert!(answers_other_ring(true, true, &hi, &lo));
+        assert!(!answers_other_ring(true, true, &lo, &hi));
+        assert!(!answers_other_ring(true, false, &hi, &lo));
+    }
+
+    #[test]
+    fn a_caller_joins_the_live_call_only_for_its_own_unanswered_call() {
+        let (own, live, other) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        assert!(switches_to_live_call(true, false, &own, &own, &live));
+        assert!(!switches_to_live_call(true, true, &own, &own, &live), "somebody answered: the call stays");
+        assert!(!switches_to_live_call(false, false, &own, &own, &live), "a member who joined rings nobody");
+        assert!(!switches_to_live_call(true, false, &own, &other, &live), "a busy about another call");
+        assert!(!switches_to_live_call(true, false, &own, &own, &own), "already in the live call");
+    }
+
+    #[test]
+    fn a_leg_is_an_answer_only_after_the_grace_and_not_from_a_member_in_another_call() {
+        let mut elsewhere = HashSet::new();
+        let up = LEG_ANSWER_GRACE + Duration::from_millis(1);
+        assert!(leg_answers(Some("b"), &elsewhere, up), "an older member that joined by the call row");
+        assert!(!leg_answers(Some("b"), &elsewhere, Duration::from_secs(1)), "a fresh leg is not yet an answer");
+        elsewhere.insert("b".to_owned());
+        assert!(!leg_answers(Some("b"), &elsewhere, up), "b said it is in another call");
+        assert!(leg_answers(Some("c"), &elsewhere, up));
+    }
+
+    #[test]
+    fn a_decline_names_the_live_call_and_a_decoder_ignores_keys_it_does_not_know() {
+        let from = From { voice: "v".into(), kem: vec![1, 2] };
+        let busy = Wire::Decline { room: "r".into(), call_id: [7; 32], reason: "busy".into(), live_call: Some([9; 32]) };
+        let (back, _) = Wire::decode(&busy.encode(&from)).unwrap();
+        assert_eq!(back, busy);
+        let plain = Wire::Decline { room: "r".into(), call_id: [7; 32], reason: "busy".into(), live_call: None };
+        let v = cde::decode(&plain.encode(&from)).unwrap();
+        assert!(v.get_text("live_call").is_none(), "no live call, no key");
+        // The decoder reads known keys and ignores the rest: a released node
+        // (the same decoder without `live_call`) reads the busy as a busy. A
+        // key no build knows is ignored the same way.
+        let mut m: Vec<(&str, Value)> = vec![
+            ("v", Value::Uint(1)),
+            ("op", Value::Text("decline".into())),
+            ("room", Value::Text("r".into())),
+            ("call_id", Value::Bytes(vec![7; 32])),
+            ("reason", Value::Text("busy".into())),
+            ("from_voice", Value::Text("v".into())),
+            ("from_kem", Value::Bytes(vec![1, 2])),
+        ];
+        m.push(("zz_unknown", Value::Bytes(vec![1; 32])));
+        let (w, _) = Wire::decode(&cde::encode(&crate::rooms::map(m))).unwrap();
+        assert_eq!(w, plain);
     }
 
     #[test]

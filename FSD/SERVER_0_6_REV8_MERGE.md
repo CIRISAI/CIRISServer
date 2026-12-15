@@ -43,8 +43,11 @@ key's `kem_xwing_pubkey`, info `CEG-room-wrap/2` (Verify's `ROOM_WRAP_INFO`), em
 room wrap, with a map that carries no `dek` (a map with `dek` never reads as a ring).
 `CEG-call-ring/1` is deleted. Members: `v`, `op` (`ring|end|decline`), `room`, `call_id`,
 `from_voice`, `from_kem`; a ring adds `video`, `since_ms`, `alert`; an end adds `why`,
-`joined_by?`; a decline adds `reason`. A ring authenticates nothing and is never trusted for
-identity.
+`joined_by?`; a decline adds `reason`, and `live_call?` (fix/call-split, 2026-12-15: a member
+already in another call of the room answers a ring `decline {reason: busy, live_call}` naming
+that call; a caller that opened the rung call and nobody answered it joins the live call; an
+older node reads only the keys it knows and sees a plain busy). A ring authenticates nothing
+and is never trusted for identity.
 
 **Public-room calls.** Refused 409 `call_room_has_no_key` (the one token shared with edge):
 public-room calls wait on moderation, CIRISConstitution#245.

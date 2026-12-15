@@ -64,8 +64,13 @@ def _ids(nodes: List[Node], room: str) -> Dict[str, Optional[str]]:
     return {n.name: _short(_cid(n, room)) for n in nodes}
 
 
+# Video is for a call of two (`video_two_people_only`); a stage with three
+# members sets this False and its frames are audio.
+VIDEO = {"on": True}
+
+
 def _press(n: Node, room: str, alert: Optional[str] = "ring") -> Tuple[int, Dict[str, Any]]:
-    body: Dict[str, Any] = {"video": True}
+    body: Dict[str, Any] = {"video": VIDEO["on"]}
     if alert:
         body["alert"] = alert
     st, j = n.api("POST", f"/v1/chat/{room}/call", body)
@@ -170,8 +175,9 @@ class Sock:
 
     def send(self) -> None:
         try:
-            # call_frames VERSION 1, codec 0x01 (video), base layer.
-            self.ws.send(0x2, bytes([1, 0x01, 0, 0, 0]) + self.tag + b"-" + os.urandom(400))
+            # call_frames VERSION 1, codec 0x01 (video) or 0xFF (opaque: audio), base layer.
+            codec = 0x01 if VIDEO["on"] else 0xFF
+            self.ws.send(0x2, bytes([1, codec, 0, 0, 0]) + self.tag + b"-" + os.urandom(400 if VIDEO["on"] else 64))
         except Exception:  # noqa: BLE001
             self.alive = False
 
@@ -406,6 +412,7 @@ def stage_call_rejoin3(ctx: Ctx) -> None:
     if not room:
         raise MeshError("call_rejoin3 follows codes_room3")
     a, b, c = _people(ctx, 3)
+    VIDEO["on"] = False
     cid = _ring_answer(ctx, "rejoin3", a, [b, c], room)
     if not cid or not _same_call(ctx, "rejoin3:first", [a, b, c], room, 30):
         raise MeshError("the first call never formed")
@@ -436,6 +443,7 @@ def stage_call_split_ring(ctx: Ctx) -> None:
     if not room:
         raise MeshError("call_split_ring follows codes_room3")
     a, b, c = _people(ctx, 3)
+    VIDEO["on"] = False
     wait = min(ctx.args.arrive_wait, 60)
     st, j = _join(ctx, a, room)
     cid = j.get("call_id")

@@ -214,6 +214,10 @@ pub struct Joined {
     media_refused_at_join: u64,
     /// This call's field log (`ciris_field` lines, src/field_log.rs).
     field: StdMutex<crate::field_log::CallLog>,
+    /// A member answered this call (its `end {answered}`, or its leg read as
+    /// the answer). A call somebody answered does not give way to the
+    /// room's other live call.
+    answered: AtomicBool,
 }
 
 impl Joined {
@@ -251,6 +255,37 @@ impl Joined {
         self.opened
     }
 
+    /// Whether the call was joined with video.
+    #[must_use]
+    pub fn video(&self) -> bool {
+        self.video
+    }
+
+    /// This node's voice in the room's call, and its key.
+    pub(crate) fn me(&self) -> &From {
+        &self.me
+    }
+
+    /// A member answered this call.
+    pub(crate) fn mark_answered(&self) {
+        self.answered.store(true, Ordering::Release);
+    }
+
+    /// Whether a member answered this call.
+    #[must_use]
+    pub fn was_answered(&self) -> bool {
+        self.answered.load(Ordering::Acquire)
+    }
+
+    /// The other members in this call now, as far as this node can tell: a
+    /// leg to their node is up (edge `Reach`) AND they are attendees (an
+    /// attendee's signed leave takes it off before its leg drops).
+    #[must_use]
+    pub fn others_present(&self) -> Vec<String> {
+        let att = lock(&self.attendees);
+        self.others_linked().into_iter().filter(|n| att.contains(n)).collect()
+    }
+
     /// The pen and the join body this node joined with.
     pub(crate) fn rejoin_terms(&self) -> (Writer, JoinBody) {
         (
@@ -263,11 +298,13 @@ impl Joined {
         )
     }
 
-    /// Tell the call's socket that this call gave way to another in the room.
-    pub(crate) fn replaced_by(&self, other: &[u8; 32]) {
+    /// Tell the call's socket that this call gave way to another in the room
+    /// (`why`: `both_called`, `rung` or `live_call`, see
+    /// [`Calls::give_way`]).
+    pub(crate) fn replaced_by(&self, other: &[u8; 32], why: &str) {
         self.events.put(
             None,
-            json!({ "type": "call_replaced", "call_id": hex::encode(other), "why": "both_called" }),
+            json!({ "type": "call_replaced", "call_id": hex::encode(other), "why": why }),
         );
     }
 
@@ -558,10 +595,19 @@ impl Calls {
         rooms
     }
 
-    fn forget(&self, room: &str) -> Option<Arc<Joined>> {
+    /// Take this node's call in `room` off the joined list. The call is over
+    /// for this node ([`mark_call_over`]: pressing call later starts a new
+    /// one) unless it left others in it ([`left_call_is_over`]): then a later
+    /// "call" in the room rejoins it through its call row.
+    fn forget(&self, room: &str, why: &str) -> Option<Arc<Joined>> {
         let j = lock(&self.joined).remove(room);
         if let Some(j) = &j {
-            mark_call_over(j.call_id);
+            let others = j.others_present();
+            if left_call_is_over(why, !others.is_empty()) {
+                mark_call_over(j.call_id);
+            } else {
+                tracing::info!(room, why, others = others.len(), "call: left a call others are still in; pressing call rejoins it");
+            }
         }
         j
     }
@@ -709,6 +755,14 @@ impl Calls {
     /// the routes call this with the owner's pen). `extra_ring` names voices
     /// to ring beyond the room's roster (with their keys).
     ///
+    /// A join of the room's live call through its call row (no ring heard)
+    /// waits up to [`ROW_JOIN_PROBE`] for a leg to another member. With one,
+    /// it tells the call's opener it joined (an `end {answered}`, as an
+    /// answer to its ring). With none, nobody is in that call any more (they
+    /// all left, or this node restarted and lost its marks): it leaves it,
+    /// marks it over, and opens a new call that rings the room (an older
+    /// call row is not tried: a room has one call at a time).
+    ///
     /// # Errors
     /// [`CallRefusal`].
     pub async fn join(
@@ -718,8 +772,59 @@ impl Calls {
         body: &JoinBody,
         extra_ring: Vec<(String, Vec<u8>)>,
     ) -> Result<serde_json::Value, CallRefusal> {
+        let (v, by_row) = self.join_once(room, person, body, extra_ring.clone(), true).await?;
+        let Some(opener) = by_row else { return Ok(v) };
+        let deadline = tokio::time::Instant::now() + ROW_JOIN_PROBE;
+        let present = loop {
+            match self.current(room) {
+                // Left while the join was answering: nothing more to do.
+                None => return Ok(v),
+                Some(j) if !j.others_linked().is_empty() => break Some(j),
+                Some(_) if tokio::time::Instant::now() >= deadline => break None,
+                Some(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+            }
+        };
+        if let Some(j) = present {
+            if opener != j.me().voice {
+                self.tell_opener_joined(room, &j, &opener).await;
+            }
+            return Ok(v);
+        }
+        tracing::info!(room, "call: nobody is in the room's last call; leaving it and opening a new one");
+        let _ = self.leave_room(room, "empty").await;
+        Ok(self.join_once(room, person, body, extra_ring, false).await?.0)
+    }
+
+    /// This node joined `j` through its call row, with no ring heard: tell
+    /// the call's opener (an `end {answered}` to its voice, as the answer to
+    /// a ring is), so its ring ends answered by this member.
+    async fn tell_opener_joined(&self, room: &str, j: &Joined, opener: &str) {
+        let Some(kem) = self.rooms.voice_kem_of(opener).await else { return };
+        let msg = crate::call_ring::Wire::End {
+            room: room.to_owned(),
+            call_id: j.call_id,
+            why: "answered".into(),
+            joined_by: Some(j.me.voice.clone()),
+        };
+        if let Err(e) = self.send_ring(opener, &kem, &msg, &j.me).await {
+            tracing::info!(room, error = %e, "call: could not tell the opener this node joined");
+        }
+    }
+
+    /// [`Self::join`] once. With the call joined through the room's call row
+    /// (no ring heard), also the call row's author. `by_row`: whether the
+    /// room's call row may be joined (else, with no ring heard, a new call
+    /// opens).
+    async fn join_once(
+        &self,
+        room: &str,
+        person: &Writer,
+        body: &JoinBody,
+        extra_ring: Vec<(String, Vec<u8>)>,
+        may_join_row: bool,
+    ) -> Result<(serde_json::Value, Option<String>), CallRefusal> {
         if let Some(j) = self.current(room) {
-            return Ok(self.join_view(&j, true).await);
+            return Ok((self.join_view(&j, true).await, None));
         }
         // From here until this returns the join is in flight: counted by
         // `calls_joined_now`, so a host does not sleep between the accept
@@ -765,6 +870,7 @@ impl Calls {
         let answering = self.ring.incoming_in(room);
         let mut attendees: BTreeSet<String> = BTreeSet::new();
         attendees.insert(self.node.clone());
+        let mut by_row = None;
         let (call_id, opened) = match &answering {
             Some(i) => {
                 // The caller's node only through a binding this node opened
@@ -786,14 +892,14 @@ impl Calls {
             // who presses call in the window meets on the same id.
             None => {
                 let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
-                let live = self
-                    .rooms
-                    .call_rows(&view)
-                    .await
+                let rows = if may_join_row { self.rooms.call_rows(&view).await } else { Vec::new() };
+                let live = rows
                     .into_iter()
                     .filter(|r| !r.withdrawn && now.saturating_sub(r.at_ms) <= JOIN_EXISTING_WINDOW_MS)
-                    // A call this node was in and left is not rejoined: the
-                    // person pressing call again is starting one.
+                    // A call this node left empty, declined or gave up on is
+                    // not rejoined: the person pressing call again is
+                    // starting one. A call it left while others were in it is
+                    // not marked over, and is rejoined here.
                     .filter(|r| r.call_id.is_some_and(|id| !call_is_over(&id)))
                     .max_by_key(|r| r.at_ms);
                 match live.and_then(|r| r.call_id.map(|id| (id, r.author))) {
@@ -805,6 +911,7 @@ impl Calls {
                             }
                         }
                         tracing::info!(room, "call: joining the room's live call (no ring was heard)");
+                        by_row = Some(opener);
                         (id, false)
                     }
                     None => {
@@ -887,6 +994,7 @@ impl Calls {
             bitrate: StdMutex::new(None),
             media_refused_at_join,
             field: StdMutex::new(crate::field_log::CallLog::joined(room, &call_id, body.video, opened)),
+            answered: AtomicBool::new(false),
         });
         if let JoinOutcome::Waiting { cause } = outcome {
             *lock(&j.waiting) = Some(cause);
@@ -912,7 +1020,7 @@ impl Calls {
         tracing::info!(room, relay, video = body.video, opened, "call: joined as the member");
         let mut v = self.join_view(&j, false).await;
         v["alert"] = json!(alert.token());
-        Ok(v)
+        Ok((v, by_row))
     }
 
     /// Publish this device's camera/microphone stream (or mark it pending
@@ -1302,7 +1410,7 @@ impl Calls {
 
     /// Leave this node's call in `room`, if any.
     pub async fn leave_room(&self, room: &str, why: &str) -> Option<serde_json::Value> {
-        let j = self.forget(room)?;
+        let j = self.forget(room, why)?;
         if let Some(w) = self.wire().await {
             // `end_call` delivers the signed end before the links are
             // released (edge 323e7598).
@@ -1334,7 +1442,7 @@ impl Calls {
         let rooms: Vec<String> = lock(&self.joined).keys().cloned().collect();
         let mut n = 0;
         for room in rooms {
-            let Some(j) = self.forget(&room) else { continue };
+            let Some(j) = self.forget(&room, "backgrounded") else { continue };
             if let Some(w) = self.wire().await {
                 if let Err(e) = w.leave_call(true) {
                     tracing::info!(room, error = %e, "call: leave_call(backgrounded)");
@@ -1544,10 +1652,23 @@ pub const LIVE_WINDOW_MS: u64 = 60_000;
 /// most this old (and opens a new call otherwise).
 pub const JOIN_EXISTING_WINDOW_MS: u64 = 10 * 60 * 1000;
 
-/// The calls that are over as far as this process knows: the ones it was in
-/// and left, the rings it declined, and the rings whose caller gave up (ids
-/// are random, so one set). A call in here is never the room's "live call"
-/// that pressing call joins.
+/// How long a join through the room's call row waits for a leg to another
+/// member before it reads the call as empty (see [`Calls::join`]).
+pub const ROW_JOIN_PROBE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Whether a call this node leaves is over for it (`why`: the leave's reason).
+/// Left with others still in it (`others_present`), it is not: the person
+/// pressing call again rejoins it. `replaced` (it gave way to another call)
+/// and `empty` (a join found nobody in it) are always over.
+#[must_use]
+pub fn left_call_is_over(why: &str, others_present: bool) -> bool {
+    matches!(why, "replaced" | "empty") || !others_present
+}
+
+/// The calls that are over as far as this process knows: the ones it left
+/// empty, the rings it declined, and the rings whose caller gave up (ids are
+/// random, so one set). A call in here is never the room's "live call" that
+/// pressing call joins.
 static LEFT_CALLS: StdMutex<Option<std::collections::VecDeque<[u8; 32]>>> = StdMutex::new(None);
 
 /// How many ended calls are remembered (far more than ten minutes of calls).
@@ -1807,11 +1928,16 @@ async fn leave(
     // row says so (a withdrawn call row is not rung and is never joined). A
     // member who was never in it (declined, or away) and presses call a
     // moment later must ring, not sit alone in the ended call (Client 12-06).
-    // In a room of two the opener leaving ends the call whoever is linked.
-    let pair = matches!(st.rooms.view(&room).await, Ok(Some(v)) if v.roster.len() <= 2);
+    // Nobody else is in it when no other member is both linked and an
+    // attendee (`others_present`). Until 2026-12-15 the opener in a room of
+    // two withdrew the row whoever was linked; that stranded the other member
+    // in a call whose row was gone, and the opener's next "call" opened a
+    // second call beside it (field 2026-12-14). A row left standing over a
+    // call everyone has left is caught when it is joined: the join finds no
+    // one in it and opens a new call (`Calls::join`).
     let ended_row = calls
         .current(&room)
-        .filter(|j| j.opened && (pair || j.others_linked().is_empty()))
+        .filter(|j| j.opened && j.others_present().is_empty())
         .and_then(|j| j.call_row());
     let out = calls.leave_room(&room, why).await;
     if let (Some(row), Some(_)) = (ended_row, &out) {
@@ -2588,12 +2714,23 @@ mod tests {
     }
 
     #[test]
+    fn a_call_left_with_others_in_it_is_not_over() {
+        assert!(!left_call_is_over("left", true), "the person pressing call again rejoins it");
+        assert!(!left_call_is_over("backgrounded", true));
+        assert!(left_call_is_over("left", false), "left empty: the next press opens a new call");
+        assert!(left_call_is_over("replaced", true), "gave way to another call");
+        assert!(left_call_is_over("empty", false));
+        assert!(left_call_is_over("empty", true));
+    }
+
+    #[test]
     fn a_ring_message_round_trips_through_its_seal_plaintext() {
         let from = From { voice: "v".into(), kem: vec![1, 2] };
         for w in [
             crate::call_ring::Wire::Ring { room: "r".into(), call_id: [7; 32], video: true, since_ms: 5, alert: "ring".into() },
             crate::call_ring::Wire::End { room: "r".into(), call_id: [7; 32], why: "answered".into(), joined_by: Some("b".into()) },
-            crate::call_ring::Wire::Decline { room: "r".into(), call_id: [7; 32], reason: "busy".into() },
+            crate::call_ring::Wire::Decline { room: "r".into(), call_id: [7; 32], reason: "busy".into(), live_call: None },
+            crate::call_ring::Wire::Decline { room: "r".into(), call_id: [7; 32], reason: "busy".into(), live_call: Some([8; 32]) },
         ] {
             let (back, f) = crate::call_ring::Wire::decode(&w.encode(&from)).unwrap();
             assert_eq!(back, w);
