@@ -758,10 +758,13 @@ impl Calls {
     /// A join of the room's live call through its call row (no ring heard)
     /// asks the room who is in it (a `ring {alert: notify}` for that call id;
     /// a member in it answers `end {answered}`) and waits up to
-    /// [`ROW_JOIN_PROBE`] for that answer or a leg to another member. A leg
-    /// alone is slow here: edge 47.4.4 does not bring a media link held from
-    /// this node's previous call into the next one, and the link only comes
-    /// back when it closes, about 16 s after the leave. With an answer, it
+    /// [`ROW_JOIN_PROBE`] for that answer. A leg is no answer here, either
+    /// way: edge 47.4.4 does not bring a media link held from this node's
+    /// previous call into the next one (no leg until the link closes, about
+    /// 16 s after the leave), and a link still held from a call just left
+    /// shows as a leg to a member who has left too. An older member in the
+    /// call does not answer: the node then opens a new call, as a released
+    /// node does. With an answer, it
     /// tells the call's opener it joined (an `end {answered}`, as an answer
     /// to its ring). With none, nobody is in that call any more (they
     /// all left, or this node restarted and lost its marks): it leaves it,
@@ -787,7 +790,7 @@ impl Calls {
             match self.current(room) {
                 // Left while the join was answering: nothing more to do.
                 None => return Ok(v),
-                Some(j) if j.was_answered() || !j.others_linked().is_empty() => break Some(j),
+                Some(j) if j.was_answered() => break Some(j),
                 Some(_) if tokio::time::Instant::now() >= deadline => break None,
                 Some(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
             }

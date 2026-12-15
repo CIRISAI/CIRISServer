@@ -316,12 +316,16 @@ def _rejoin(ctx: Ctx, tag: str, leaver: Node, stayers: List[Node], room: str, ci
     got = j.get("call_id")
     ctx.step(f"{tag}:pressed_again", proves=f"{leaver.name} presses call {REJOIN_AFTER_S:.0f} s after leaving",
              status=st, call_id=_short(got), opened=j.get("opened"), stayers_in=stay_ids)
-    if st != 200 or got != cid or j.get("opened") is not False:
-        ctx.step.fail(f"{tag}:rejoined_NOT", "pressing call again did not answer opened=false with the call the "
+    # The join's answer has no `opened` field; the node logs it ("call joined
+    # ... opened=false"), read here.
+    opened_log = [ln[ln.index("opened="):][:12] for ln in leaver.grep(r"ciris_field: call joined")[-1:]]
+    if st != 200 or got != cid or opened_log != ["opened=false"]:
+        ctx.step.fail(f"{tag}:rejoined_NOT", "pressing call again did not join (opened=false) the call the "
                       "others are still in", nodes, r"call: (joined|joining|left)|opened|live call",
-                      got=_short(got), opened=j.get("opened"), live=_short(cid), stayers_in=stay_ids)
+                      got=_short(got), opened=opened_log, live=_short(cid), stayers_in=stay_ids)
     else:
-        ctx.step(f"{tag}:rejoined", proves="the join answered opened=false with the others' call id")
+        ctx.step(f"{tag}:rejoined", proves="the join answered the others' call id, joined with opened=false",
+                 opened=opened_log)
     if _same_call(ctx, tag, nodes, room, SAME_CALL_WITHIN_S):
         _talk(ctx, tag, nodes, room, hold=LEG_HOLD_S)
     else:
