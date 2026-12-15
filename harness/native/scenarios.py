@@ -3912,6 +3912,22 @@ PLANS: Dict[str, str] = {
 }
 
 
+def _load_extensions() -> None:
+    """Merge what the feature modules under `ext/` register (ext/__init__.py)."""
+    import importlib
+    import pkgutil
+    from . import ext
+    for m in sorted(pkgutil.iter_modules(ext.__path__), key=lambda m: m.name):
+        mod = importlib.import_module(f"{ext.__name__}.{m.name}")
+        STAGES.update(getattr(mod, "STAGES", {}))
+        SCENARIOS.update(getattr(mod, "SCENARIOS", {}))
+        PLANS.update(getattr(mod, "PLANS", {}))
+        topo.BUILTIN.update(getattr(mod, "TOPOLOGIES", {}))
+
+
+_load_extensions()
+
+
 def run_stages(mesh: Mesh, args: Any, t: Dict[str, Any], stages: List[str]) -> Record:
     steps = Steps("\n".join(f"{i + 1}. {s}: {PLANS.get(s, s)}" for i, s in enumerate(stages)))
     ctx = Ctx(mesh, args, steps)
