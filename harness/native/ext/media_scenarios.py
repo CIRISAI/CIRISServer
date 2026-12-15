@@ -955,64 +955,65 @@ def stage_stream_matrix(ctx: Ctx) -> None:
     a, b, c = _people(ctx, 3)
     contacts_all(ctx, [a, b, c])
     room = found_room(ctx, "matrix", [a, b, c])
-    rows = []
-    for rate in MATRIX_RATES:
-        for loss, burst in MATRIX_LOSS:
-            for delay in MATRIX_DELAY:
-                cell = {"rate_kbit": rate, "loss": loss, "burst": burst, "delay_ms": delay}
-                for lk in links:
-                    lk.impair(rate_kbit=rate, delay_ms=delay, loss=loss, loss_burst=burst, direction=UPLINK)
-                row: Dict[str, Any] = dict(cell)
-                try:
-                    # stream_pair's shape: a call of two, audio and video.
-                    call = Call(ctx, room)
-                    try:
-                        ring_and_answer(ctx, call, [a, b], True, "matrix")
-                        for n in (a, b):
-                            call.stream(n, ms.Shape())
-                        if call.wait_hearing(pairs_of([a.name, b.name]), 60) is None:
-                            row["pair_flowing"] = False
-                        else:
-                            t0 = call.trace.mark("m0")
-                            stream_for(MATRIX_SECS)
-                            per = call.trace.window(t0, call.trace.mark("m1"), among([a.name, b.name]), call.starts())
-                            tot = ms.Trace.total({k: v for k, v in per.items() if v.get("sent")})
-                            row.update(delivery_pct=tot.get("delivery_pct"), on_time_pct=tot.get("on_time_pct"),
-                                       p95_ms=tot.get("p95_ms"), freezes=tot.get("freezes"))
-                    finally:
-                        call.close()
-                        time.sleep(2)
-                    # stream_join's shape: two stream audio, the third joins.
-                    call = Call(ctx, room)
-                    try:
-                        ring_and_answer(ctx, call, [a, b], False, "matrix")
-                        for n in (a, b):
-                            call.stream(n, ms.AUDIO_ONLY)
-                        if call.wait_hearing(pairs_of([a.name, b.name]), 60) is None:
-                            row["join_flowing"] = False
-                        else:
-                            stream_for(8)
-                            call.trace.mark("join")
-                            call.join(c, video=False)
-                            call.stream(c, ms.AUDIO_ONLY)
-                            stream_for(12)
-                            ar = call.trace.around("join", 8, 12, among([a.name, b.name, c.name]), call.starts())
-                            gaps = [ar["gap_ms"].get(f"{x}<-{y}:audio") for x, y in pairs_of([a.name, b.name])]
-                            row.update(gap_at_join_ms=max([g for g in gaps if g is not None], default=None),
-                                       joiner_first_ms={k: v for k, v in ar["first_frame_ms"].items() if c.name in k})
-                    finally:
-                        call.close()
-                except MeshError as e:
-                    row["error"] = str(e)[:200]
-                finally:
-                    for lk in links:
-                        lk.clear()
-                    time.sleep(3)
-                rows.append(row)
-                ctx.step("stream_matrix:cell", proves="one cell, alice's links impaired toward the peer: a call "
-                         f"of two streams audio and video for {MATRIX_SECS:g} s (delivery, on-time, p95, freezes); "
-                         "then two stream audio and the room's third member joins (gap at the join, the "
-                         "joiner's first frames)", **row)
+    rows: List[Dict[str, Any]] = []
+    cells = [(r, lo, bu, de) for r in MATRIX_RATES for lo, bu in MATRIX_LOSS for de in MATRIX_DELAY]
+    # HARNESS_MATRIX_CELLS=n runs the first n cells only (a smoke run).
+    cells = cells[:int(os.environ.get("HARNESS_MATRIX_CELLS", len(cells)))]
+    for rate, loss, burst, delay in cells:
+        cell = {"rate_kbit": rate, "loss": loss, "burst": burst, "delay_ms": delay}
+        for lk in links:
+            lk.impair(rate_kbit=rate, delay_ms=delay, loss=loss, loss_burst=burst, direction=UPLINK)
+        row: Dict[str, Any] = dict(cell)
+        try:
+            # stream_pair's shape: a call of two, audio and video.
+            call = Call(ctx, room)
+            try:
+                ring_and_answer(ctx, call, [a, b], True, "matrix")
+                for n in (a, b):
+                    call.stream(n, ms.Shape())
+                if call.wait_hearing(pairs_of([a.name, b.name]), 60) is None:
+                    row["pair_flowing"] = False
+                else:
+                    t0 = call.trace.mark("m0")
+                    stream_for(MATRIX_SECS)
+                    per = call.trace.window(t0, call.trace.mark("m1"), among([a.name, b.name]), call.starts())
+                    tot = ms.Trace.total({k: v for k, v in per.items() if v.get("sent")})
+                    row.update(delivery_pct=tot.get("delivery_pct"), on_time_pct=tot.get("on_time_pct"),
+                               p95_ms=tot.get("p95_ms"), freezes=tot.get("freezes"))
+            finally:
+                call.close()
+                time.sleep(2)
+            # stream_join's shape: two stream audio, the third joins.
+            call = Call(ctx, room)
+            try:
+                ring_and_answer(ctx, call, [a, b], False, "matrix")
+                for n in (a, b):
+                    call.stream(n, ms.AUDIO_ONLY)
+                if call.wait_hearing(pairs_of([a.name, b.name]), 60) is None:
+                    row["join_flowing"] = False
+                else:
+                    stream_for(8)
+                    call.trace.mark("join")
+                    call.join(c, video=False)
+                    call.stream(c, ms.AUDIO_ONLY)
+                    stream_for(12)
+                    ar = call.trace.around("join", 8, 12, among([a.name, b.name, c.name]), call.starts())
+                    gaps = [ar["gap_ms"].get(f"{x}<-{y}:audio") for x, y in pairs_of([a.name, b.name])]
+                    row.update(gap_at_join_ms=max([g for g in gaps if g is not None], default=None),
+                               joiner_first_ms={k: v for k, v in ar["first_frame_ms"].items() if c.name in k})
+            finally:
+                call.close()
+        except MeshError as e:
+            row["error"] = str(e)[:200]
+        finally:
+            for lk in links:
+                lk.clear()
+            time.sleep(3)
+        rows.append(row)
+        ctx.step("stream_matrix:cell", proves="one cell, alice's links impaired toward the peer: a call "
+                 f"of two streams audio and video for {MATRIX_SECS:g} s (delivery, on-time, p95, freezes); "
+                 "then two stream audio and the room's third member joins (gap at the join, the "
+                 "joiner's first frames)", **row)
     ctx.values["matrix"] = rows
     head = "rate_kbit loss burst delay_ms | delivery% on_time% p95_ms freezes | gap_at_join_ms joiner_first_ms(max)"
     lines = [head]
