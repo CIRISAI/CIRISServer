@@ -74,6 +74,17 @@ pub const ALERT_SETTLE: Duration = Duration::from_millis(2500);
 /// How long a call rings before the caller is told `no_answer` and the call
 /// is left.
 pub const RING_TIMEOUT: Duration = Duration::from_secs(45);
+/// A rung member whose ring envelope was not delivered (`no_route`,
+/// `expired`) is rung again this often while the ring lasts, a new envelope
+/// each time. A ring is a `RoomBody` envelope, which the mail layer never
+/// holds for an absent recipient, so the caller retries it here. Spaced so
+/// that the first ring and every retry within [`RING_TIMEOUT`] stay within
+/// the receiver's [`RATE_MAX`] per [`RATE_WINDOW`].
+pub const RING_RETRY_EVERY: Duration = Duration::from_secs(9);
+/// Why a ring ended with nobody in the call, as the caller's socket's
+/// `no_answer {why}` says it: every member declined, the ring ran out, or
+/// the ring ran out with a member it never reached.
+pub const NO_ANSWER_WHYS: [&str; 3] = ["declined", "timeout", "unreachable"];
 /// A receiver drops a ring it heard no end for after this long.
 pub const RING_STALE_AFTER: Duration = Duration::from_secs(60);
 /// How long a media leg to a rung member's node must be up before the leg
@@ -808,7 +819,7 @@ impl Calls {
                 return;
             }
             me.notify_caller(&room, json!({ "type": "ringing", "members": view }));
-            me.watch_ring(room, call_id, from, to).await;
+            me.watch_ring(room, call_id, from, to, ring).await;
         });
     }
 
@@ -846,8 +857,19 @@ impl Calls {
 
     /// Every second until the ring is over: answered, cancelled, all
     /// declined, or timed out.
-    async fn watch_ring(self: &Arc<Self>, room: String, call_id: [u8; 32], from: From, to: Vec<(String, Vec<u8>)>) {
+    async fn watch_ring(
+        self: &Arc<Self>,
+        room: String,
+        call_id: [u8; 32],
+        from: From,
+        to: Vec<(String, Vec<u8>)>,
+        ring: Wire,
+    ) {
         let started = Instant::now();
+        // When each target's latest ring envelope was sent, and the targets
+        // whose ring was delivered at least once.
+        let mut sent_at: HashMap<String, Instant> = to.iter().map(|(v, _)| (v.clone(), started)).collect();
+        let mut reached: HashSet<String> = HashSet::new();
         // When each linked member's leg was first seen up during this ring.
         let mut leg_since: HashMap<String, Instant> = HashMap::new();
         let (why, joined_by) = loop {
@@ -894,20 +916,60 @@ impl Calls {
                 break ("answered", voice);
             }
             self.read_outcomes(&room);
-            let (still, any_declined) = lock(&self.ring.outgoing).get(&room).map_or((false, false), |o| {
+            // Delivered rings, and the targets to ring again: a ring that
+            // found no route is not the member's answer (field 2026-12-14:
+            // the ring ended "cancelled" 7 s in, the caller still in the call,
+            // and the callee reached the same call over the relay 13 s later).
+            let again: Vec<String> = {
+                let map = lock(&self.ring.outgoing);
+                let Some(o) = map.get(&room) else { return };
+                for (v, (_, id)) in &o.targets {
+                    if self.rooms.envelope_outcome(id).as_deref() == Some("delivered") {
+                        reached.insert(v.clone());
+                    }
+                }
+                o.targets
+                    .iter()
+                    .filter(|(v, (s, _))| {
+                        let since = sent_at.get(*v).map_or(RING_RETRY_EVERY, |t| t.elapsed());
+                        ring_again(s, since, started.elapsed())
+                    })
+                    .map(|(v, _)| v.clone())
+                    .collect()
+            };
+            for v in again {
+                let Some((_, kem)) = to.iter().find(|(x, _)| *x == v) else { continue };
+                sent_at.insert(v.clone(), Instant::now());
+                match self.send_ring(&v, kem, &ring, &from).await {
+                    Ok(id) => {
+                        tracing::info!(room = %room, "call: a ring that was not delivered is sent again");
+                        if let Some(o) = lock(&self.ring.outgoing).get_mut(&room) {
+                            if let Some(e) = o.targets.get_mut(&v) {
+                                *e = ("ringing", id);
+                            }
+                        }
+                    }
+                    Err(e) => tracing::info!(room = %room, error = %e, "call: a ring could not be sent again"),
+                }
+            }
+            let (still, any_declined, unreached) = lock(&self.ring.outgoing).get(&room).map_or((false, false, false), |o| {
                 (
-                    o.targets.values().any(|(s, _)| *s == "ringing"),
+                    o.targets.values().any(|(s, _)| *s == "ringing" || *s == "unreachable"),
                     o.targets.values().any(|(s, _)| *s == "declined" || *s == "busy"),
+                    o.targets.iter().any(|(v, (s, _))| *s == "unreachable" || !reached.contains(v)),
                 )
             });
             if !still {
+                // Every member declined or is busy.
                 if any_declined {
                     self.notify_caller(&room, json!({ "type": "no_answer", "why": "declined" }));
                 }
-                break ("cancelled", None);
+                break ("declined", None);
             }
             if started.elapsed() >= RING_TIMEOUT {
-                self.notify_caller(&room, json!({ "type": "no_answer", "why": "timeout" }));
+                let why = no_answer_why(unreached);
+                tracing::info!(room = %room, why, "call: nobody answered the ring");
+                self.notify_caller(&room, json!({ "type": "no_answer", "why": why }));
                 self.notify_caller(&room, crate::call_routes::no_answer_ended_json());
                 tokio::time::sleep(Duration::from_millis(600)).await;
                 let _ = self.leave_room(&room, "left").await;
@@ -1065,6 +1127,21 @@ pub(crate) fn switches_to_live_call(opened: bool, answered: bool, own: &[u8; 32]
     opened && !answered && own == rung && live != own
 }
 
+/// Whether a rung member is rung again now: its ring was not delivered
+/// (`unreachable`), the last ring went out at least [`RING_RETRY_EVERY`] ago,
+/// and a retry still has time to be answered before [`RING_TIMEOUT`].
+#[must_use]
+pub(crate) fn ring_again(state: &str, since_sent: Duration, elapsed: Duration) -> bool {
+    state == "unreachable" && since_sent >= RING_RETRY_EVERY && elapsed + Duration::from_secs(3) < RING_TIMEOUT
+}
+
+/// The caller's `no_answer {why}` when the ring ran out: `unreachable` if a
+/// member was never reached, else `timeout`.
+#[must_use]
+pub(crate) fn no_answer_why(unreached: bool) -> &'static str {
+    if unreached { "unreachable" } else { "timeout" }
+}
+
 /// Whether a media leg to a rung member's node reads as that member's answer:
 /// up for [`LEG_ANSWER_GRACE`], and the member did not say it is in another
 /// call of the room.
@@ -1085,6 +1162,29 @@ mod tests {
         assert!(!yields_to_other_call(false, true, &hi, &lo), "a member who joined a call is not its opener");
         assert!(!yields_to_other_call(true, false, &hi, &lo), "a call somebody already joined stays");
         assert!(!yields_to_other_call(true, true, &lo, &lo), "the same call is no second call");
+    }
+
+    #[test]
+    fn an_undelivered_ring_is_sent_again_spaced_within_the_receivers_rate() {
+        let s = Duration::from_secs;
+        assert!(ring_again("unreachable", RING_RETRY_EVERY, s(10)));
+        assert!(!ring_again("unreachable", s(2), s(10)), "too soon after the last ring");
+        assert!(!ring_again("ringing", RING_RETRY_EVERY, s(10)), "delivered or pending: no second ring");
+        assert!(!ring_again("declined", RING_RETRY_EVERY, s(10)));
+        assert!(!ring_again("unreachable", RING_RETRY_EVERY, RING_TIMEOUT - s(1)), "no time left to answer");
+        // The first ring and every retry in one ring fit the receiver's limit.
+        let rings = 1 + RING_TIMEOUT.as_secs() / RING_RETRY_EVERY.as_secs();
+        assert!(usize::try_from(rings).unwrap() <= RATE_MAX, "{rings} rings in one ring > RATE_MAX");
+        assert!(RING_TIMEOUT <= RATE_WINDOW);
+    }
+
+    #[test]
+    fn a_ring_that_ran_out_says_whether_a_member_was_never_reached() {
+        assert_eq!(no_answer_why(true), "unreachable");
+        assert_eq!(no_answer_why(false), "timeout");
+        for w in ["declined", "timeout", "unreachable"] {
+            assert!(NO_ANSWER_WHYS.contains(&w));
+        }
     }
 
     #[test]

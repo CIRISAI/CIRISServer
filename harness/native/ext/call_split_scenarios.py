@@ -519,7 +519,53 @@ def stage_call_mix_second(ctx: Ctx) -> None:
     time.sleep(8)
 
 
+def stage_call_ring_no_route(ctx: Ctx) -> None:
+    """A rings while B's one link to the mesh is cut; the link returns about
+    8 s later, while the ring lasts. B must hear the ring and answer it, and
+    A's ring must end "answered" (field 2026-12-14: the ring's envelope
+    found no route, the ring ended "cancelled" 7 s in, and the callee never
+    heard it)."""
+    a, b = _people(ctx, 2)
+    room = ctx.values["room"]
+    proxies = ctx.mesh.proxies.get(b.name) or []
+    if not proxies:
+        raise MeshError(f"{b.name} has no droppable link (use pair-hidden-droppable)")
+    hold = 8.0
+    cut = sum(px.drop(hold) for px in proxies)
+    t0 = time.monotonic()
+    st, j = _join(ctx, a, room)
+    cid = j.get("call_id")
+    ctx.step("ring_no_route:rang", proves="A rings while B's link is cut", status=st, call_id=_short(cid),
+             connections_cut=cut, hold_s=hold)
+    try:
+        wait_for(f"{b.name} to hear the ring", lambda: _ringing(b, room), 44, every=0.5)
+        heard = round(time.monotonic() - t0, 1)
+        ctx.step("ring_no_route:heard", proves="B hears the ring after its link returns", secs=heard)
+    except MeshError:
+        ctx.step.fail("ring_no_route:heard_NOT", "B never heard the ring after its link returned", [a, b],
+                      r"ring|envelope outcome|ringing over|sent again",
+                      ring_ends=_ring_ends(a)[-2:], outcomes=[l[-160:] for l in a.grep(r"sealed envelope outcome")[-4:]])
+        return
+    st, jb = _join(ctx, b, room, alert=None)
+    ctx.step("ring_no_route:answered", status=st, same_call=jb.get("call_id") == cid)
+    if jb.get("call_id") != cid:
+        ctx.step.fail("ring_no_route:answer_NOT", "B's answer did not land in A's call", [a, b], r"call")
+    try:
+        wait_for("A's ring to end", lambda: _ring_ends(a) or None, 20, every=0.5)
+    except MeshError:
+        pass
+    ends = _ring_ends(a)
+    ok = bool(ends) and 'why="answered"' in ends[-1]
+    ctx.step("ring_no_route:ring_end", proves="A's ring ended answered", end=ends[-1:] if ends else None)
+    if not ok:
+        ctx.step.fail("ring_no_route:ring_end_NOT", "A's ring did not end answered", [a], r"ringing over", ends=ends[-2:])
+    if _same_call(ctx, "ring_no_route", [a, b], room, 15):
+        _talk(ctx, "ring_no_route", [a, b], room)
+    _all_leave(ctx, [a, b], room)
+
+
 STAGES = {
+    "call_ring_no_route": stage_call_ring_no_route,
     "call_rejoin": stage_call_rejoin,
     "call_rejoin_other": stage_call_rejoin_other,
     "call_rejoin_joined": stage_call_rejoin_joined,
@@ -533,6 +579,8 @@ _PAIR = ["boot", "claim", "codes", "codes_chat"]
 _TRIO = ["boot", "claim", "codes", "codes_room3"]
 
 SCENARIOS = {
+    "call_ring_no_route": ("pair-hidden-droppable", ["boot", "claim", "contact_request", "codes_chat",
+                                                     "call_ring_no_route"]),
     "call_rejoin": ("pair-codes-only", _PAIR + ["call_rejoin"]),
     "call_rejoin_joined": ("pair-codes-only", _PAIR + ["call_rejoin_joined"]),
     "call_rejoin_other": ("pair-codes-only", _PAIR + ["call_rejoin_other"]),
@@ -544,6 +592,8 @@ SCENARIOS = {
 }
 
 PLANS = {
+    "call_ring_no_route": "A rings while B's link is cut for 8 s: B hears the ring once its link returns, answers, "
+                          "and A's ring ends answered",
     "call_rejoin": "A opens and rings, B answers; A leaves and presses call 9 s later: one call id on both within "
                    "15 s, A's join opened=false with B's id, frames both ways, no leg_down for 40 s",
     "call_rejoin_joined": "B presses call with no ring heard and joins A's call; then A leaves and rejoins",

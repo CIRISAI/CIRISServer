@@ -1242,25 +1242,30 @@ impl Calls {
                 j.events.put(Some("own_media".into()), json!({ "type": "own_media_resumed", "withheld_ms": withheld_ms }));
             }
             // Per-member legs: the path each one travels (direct / forwarded).
+            // `member` is the node's room key (as on attendee events); the
+            // socket adds `person` when this node can name it.
             CallEvent::LegUp { peer, path, opened_ms, .. } => {
                 let p = peer.0.to_string();
+                let voice = self.voice_of(room, &p);
                 j.events.put(
                     Some(format!("leg:{p}")),
-                    json!({ "type": "leg_up", "node": p, "path": path.as_str(), "opened_ms": opened_ms }),
+                    json!({ "type": "leg_up", "member": voice, "node": p, "path": path.as_str(), "opened_ms": opened_ms }),
                 );
             }
             CallEvent::LegDown { peer, cause, up_for_ms, .. } => {
                 let p = peer.0.to_string();
+                let voice = self.voice_of(room, &p);
                 j.events.put(
                     Some(format!("leg:{p}")),
-                    json!({ "type": "leg_down", "node": p, "cause": cause, "up_for_ms": up_for_ms }),
+                    json!({ "type": "leg_down", "member": voice, "node": p, "cause": cause, "up_for_ms": up_for_ms }),
                 );
             }
             CallEvent::LegPathChanged { peer, from, to, .. } => {
                 let p = peer.0.to_string();
+                let voice = self.voice_of(room, &p);
                 j.events.put(
                     Some(format!("leg:{p}")),
-                    json!({ "type": "leg_path_changed", "node": p, "from": from.as_str(), "to": to.as_str() }),
+                    json!({ "type": "leg_path_changed", "member": voice, "node": p, "from": from.as_str(), "to": to.as_str() }),
                 );
             }
         }
