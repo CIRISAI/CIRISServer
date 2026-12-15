@@ -219,8 +219,8 @@ def counters_delta(a: Dict[str, Dict[str, int]], b: Dict[str, Dict[str, int]]) -
 
 def tcp_excess(call: Call, before: Dict[str, Dict[str, int]], after: Dict[str, Dict[str, int]],
                secs: float) -> Dict[str, Dict[str, int]]:
-    """Per node: TCP bytes in the after-window less `secs` at the rate of the
-    window before (Call.base to `before`). Media that stopped (a member who
+    """Per node: TCP bytes since `before` less `secs` (the time since
+    `before`) at the rate of the window before (Call.base to `before`). Media that stopped (a member who
     left) shows as a negative excess."""
     if call.base is None:
         return {}
@@ -259,7 +259,8 @@ def media_bytes(call: Call, t0: int, t1: int) -> Dict[str, int]:
 
 HANDSHAKE_NOTE = ("non-media bytes: mesh_row_*_bytes are edge's replication row bytes; no 0.7.0 counter "
                   "separates sealed mail envelopes (invitation, answer, removal notices) or media from "
-                  "other link bytes; tcp_* are the node's whole TCP bytes (stream included, payload in media_payload)")
+                  "other link bytes; tcp_* are the node's whole TCP bytes: its mesh links AND the harness's frames sockets "
+                  "(the stream both ways, payload in media_payload*)")
 
 
 def event_report(ctx: Ctx, call: Call, tag: str, mark: str, nodes: List[Node], before: Dict[str, Dict[str, int]],
@@ -290,7 +291,7 @@ def event_report(ctx: Ctx, call: Call, tag: str, mark: str, nodes: List[Node], b
                       "stream never came back", nodes, r"call|leg|media|epoch|key|roster|binding",
                       worst_gap_ms=worst_gap, worst_recovery_s=worst_rec)
     delta = counters_delta(before, after_c)
-    excess = tcp_excess(call, before, after_c, after_s)
+    excess = tcp_excess(call, before, after_c, time.monotonic() - (call.base_end or time.monotonic()))
     ctx.step(f"{tag}:bytes", proves="what the event cost each node beyond the stream: counters from just before "
              "the event to the end of the after-window; tcp_excess is that window's TCP bytes less the same "
              "length at the rate measured over the window before the event", delta=delta, tcp_excess=excess,
@@ -526,6 +527,9 @@ def after_out(call: Call, who: str, mark: str) -> Dict[str, Any]:
     out["frames_received_after"] = len(rx)
     out["last_received_after_ms"] = round((max(g.t for g in rx) - t) / 1e6, 1) if rx else None
     out["its_frames_heard_after"] = tx
+    with tr.lock:
+        out["epochs_received"] = sorted({g.epoch for (r, s, m), xs in tr.got.items() if r == who for g in xs})
+    out["would_fail_mls_bar"] = out["frames_received_after"] > 0 or any(tx.values())
     return out
 
 
@@ -591,7 +595,6 @@ def stage_stream_remove(ctx: Ctx) -> None:
         ctx.step("stream_remove:after", proves="the removed member: frames it still received after the removal "
                  "concluded, the last of them (ms after), and its own frames the others still heard. Recorded, "
                  "not judged: under MLS the bar will be zero after the commit", **out,
-                 would_fail_mls_bar=out["frames_received_after"] > 0 or any(out["its_frames_heard_after"].values()),
                  socket_ended=call.members[c.name].ended,
                  events={n: call.trace.events_of(n) for n in call.members})
     finally:
@@ -930,8 +933,10 @@ def stage_stream_matrix(ctx: Ctx) -> None:
                         lk.clear()
                     time.sleep(3)
                 rows.append(row)
-                ctx.step("stream_matrix:cell", proves="one cell: alice's uplink impaired; a call of two streams "
-                         f"audio for {MATRIX_SECS:g} s, then the room's third member joins", **row)
+                ctx.step("stream_matrix:cell", proves="one cell, alice's links impaired toward the peer: a call "
+                         f"of two streams audio and video for {MATRIX_SECS:g} s (delivery, on-time, p95, freezes); "
+                         "then two stream audio and the room's third member joins (gap at the join, the "
+                         "joiner's first frames)", **row)
     ctx.values["matrix"] = rows
 
 
