@@ -84,10 +84,47 @@ nothing of the node's writes. Under TCP backpressure (`rate_kbit`), `in`
 is when the forwarder read the bytes; the bytes may have waited before that
 in the kernel's socket buffers, so `in` can trail the node's write.
 
+UDP. A node binds UDP on its listen port P and on P + 1: the direct-link
+facilitator a transport node serves (a STUN-like echo of the address a probe
+came from). A node that proposes a direct link probes its facilitator, which
+is its first bootstrap peer's address and that port + 1, from a session
+socket on a random port; the peers then swap candidates over their existing
+link and punch. A wired node's first bootstrap address is a wire, so the wire
+forwards UDP on its port and port + 1 as well: each client socket gets a
+mapping socket of its own (full cone: anyone may send to it), the facilitator
+sees and reports the mapping, and a datagram a peer punches to that mapping
+is re-sent from the peer's own mapping (`UdpSwitch`), so each side sees the
+address it learned for the other, as behind two NATs. A punched datagram is
+logged as link "<sender>><receiver>" with "path": "punched", and is impaired
+by the sender's link (fwd) and then the receiver's link (rev). Edge's other
+candidates are host candidates: the address its route toward the
+facilitator leaves from (loopback here, which edge leaves out) and a global
+IPv6 address (this host has none). So in a wired mesh on one host the only
+address a peer can punch is a mapping, and the direct path crosses the
+wires. On a host WITH a global IPv6 address that candidate would be punched
+directly and bypass the wires: run the wired nodes there with
+CIRIS_DIRECT_LINK_FACILITATOR=off (no direct links), or edge would need a
+setting that leaves host candidates out. A mapping belongs to one link: a
+node with several wires shows a different mapping through each (only the
+first bootstrap peer is a facilitator, so this does not arise in the
+harness topologies).
+
+FULL INTERPOSITION. Every node `hidden` (it publishes no dial hint, so no
+node dials it by a hint from a code or a route row) and every node `wired`
+(each address it dials is a wire). A canonical dials no one and needs no
+wire of its own: the people's wires reach it. A node that is wired but not
+hidden is dialled directly by its contacts at its hint and the link bypasses
+the wires (measured: `wire_view` on such a topology reports the socket).
+
 `interposition(mesh)` checks that no node-to-node TCP byte bypasses the
 wires: every established socket a node process holds is matched to a wire
 connection, and the kernel's byte counters for that socket (`ss -tinp`) are
-compared with the wire's own counters for it.
+compared with the wire's own counters for it. UDP sockets carry no
+per-socket byte counters in the kernel, so for UDP it checks that every
+node UDP socket other than its facilitator ports is one the wires map.
+
+A wired mesh cannot be kept (`--keep`): its wires live in the harness
+process and end with it.
 """
 from __future__ import annotations
 

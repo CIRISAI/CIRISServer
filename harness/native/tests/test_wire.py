@@ -188,6 +188,10 @@ class WireTest(unittest.TestCase):
         c = socket.create_connection(("127.0.0.1", w.port))
         c.sendall(os.urandom(50_000))
         recv_exact(c, 50_000)
+        # The wire counts a piece after its send returns: give it a moment.
+        deadline = time.monotonic() + 2
+        while w.connections()[0]["bytes"]["rev_out"] < 50_000 and time.monotonic() < deadline:
+            time.sleep(0.01)
         conns = w.connections()
         self.assertEqual(len(conns), 1)
         self.assertEqual(conns[0]["bytes"], {"fwd_in": 50_000, "fwd_out": 50_000, "rev_in": 50_000, "rev_out": 50_000})

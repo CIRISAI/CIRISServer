@@ -14,18 +14,29 @@ A writes a 200 KB room file and B pulls it, and a burst of messages crosses.
 The wire's measured rate on that link stays under the cap, and the mesh
 still delivers.
 
+In this topology the two people's nodes punch a direct UDP path after the
+contact is accepted (each probes the canonical's facilitator through its
+wire), and the pair room's traffic moves onto it; the wires map that path
+(wire.UdpSwitch), so it is logged ("path": "punched") and impaired with the
+sender's uplink. The checks count a node's uplink and downlink over every
+wire, TCP and punched UDP.
+
+`wire_shaped` turns shaping on in every home (the first-run choice) and
+reports how the records are sized per link.
+
 A wired mesh cannot be `--keep`: its wires live in the harness process.
 """
 from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import time
 from typing import Any, Dict, List
 
 from ..mesh import MeshError, Node, wait_for
-from ..scenarios import Ctx, _people, _reads
+from ..scenarios import Ctx, _linked_to, _people, _reads, deliver
 from .. import wire as wl
 
 TOPOLOGIES: Dict[str, Any] = {
@@ -204,10 +215,67 @@ def stage_wire_impair(ctx: Ctx) -> None:
     ctx.step("wire:burst_cleared", proves="after clear() messages cross", messages=10, secs=w["secs"])
 
 
+def stage_wire_shaped(ctx: Ctx) -> None:
+    """Turn shaping on (the first-run choice, kept in <home>/setup_options.json
+    and read at mesh start) on every node, restart the mesh on the same
+    homes and wires, send a burst each way, sit idle, and report how the
+    wire's records are sized: whether a shaped link's cells show as one
+    record per cell."""
+    a, b = _people(ctx, 2)
+    room = ctx.values.get("room")
+    if not room:
+        raise MeshError("wire_shaped follows a chat stage (no room)")
+    position = str(ctx.values.get("wire_shaping", os.environ.get("HARNESS_WIRE_SHAPING", "offering")))
+    order = list(ctx.mesh.nodes.values())
+    for n in reversed(order):
+        n.stop()
+    for n in order:
+        (n.home / "setup_options.json").write_text(json.dumps(
+            {"announce": not n.canonical, "shaping": position, "relay": True, "anonymous": False}))
+    mark = time.monotonic()
+    for n in order:
+        n.start(health_timeout=ctx.args.ready_wait)
+        n.login()
+    shaped_lines = {n.name: [line[-220:] for line in n.grep(r"(?i)shap")[-3:]] for n in order}
+    ctx.step("wire:shaped_restart", proves="every node restarted with the shaping choice kept",
+             position=position, log=shaped_lines)
+    for x, y in ((a, b), (b, a)):
+        wait_for(f"{x.name} linked to {y.name} again", lambda x=x, y=y: _linked_to(x, y), ctx.args.arrive_wait)
+    for src, dst in ((a, b), (b, a)):
+        deliver(ctx, src, dst, room, f"{src.name} to {dst.name} shaped {os.urandom(3).hex()}",
+                ctx.args.arrive_wait, label=":shaped")
+    idle = float(ctx.values.get("wire_shaped_idle", 20))
+    i0 = time.monotonic()
+    time.sleep(idle)
+    i1 = time.monotonic()
+    rs = [r for r in _records(ctx) if r["m"] >= mark]
+    links = sorted({r["link"] for r in rs if r.get("ev") == "data"})
+    report = {}
+    for lk in links:
+        mine = [r for r in rs if r["link"] == lk]
+        tcp = wl.chunk_report(mine, size=0)
+        udp: Dict[int, int] = {}
+        for r in mine:
+            if r.get("proto") == "udp" and r.get("ev") == "data" and r.get("side") == "in":
+                udp[r["n"]] = udp.get(r["n"], 0) + 1
+        idle_bytes = wl.per_link(mine, i0, i1).get(lk, {})
+        report[lk] = {"tcp_in_records": tcp["records"], "tcp_top_sizes": tcp["top"],
+                      "udp_top_sizes": sorted(udp.items(), key=lambda kv: -kv[1])[:6],
+                      "idle_bytes": idle_bytes, "idle_secs": round(i1 - i0, 1)}
+    tokens = {}
+    for n in order:
+        st, m = n.api("GET", "/v1/federation/metrics", token=None)
+        tot = ((m or {}).get("data") or {}).get("metrics_totals") or {}
+        tokens[n.name] = {k: v for k, v in tot.items() if "shap" in k or "cell" in k or "cover" in k}
+    ctx.step("wire:shaped_sizes", proves="how the wire's records are sized on each link after shaping is on "
+             "(a shaped link writes one 1400-byte cell per write)", links=report, shaping_tokens=tokens)
+
+
 STAGES = {
     "wire_interposition": stage_wire_interposition,
     "wire_burst": stage_wire_burst,
     "wire_impair": stage_wire_impair,
+    "wire_shaped": stage_wire_shaped,
 }
 
 SCENARIOS = {
@@ -215,9 +283,13 @@ SCENARIOS = {
                                         "wire_burst", "wire_interposition"]),
     "wire_impair": ("wired-pair-hidden", ["boot", "claim", "contact_request", "codes_chat", "wire_impair",
                                           "wire_interposition"]),
+    "wire_shaped": ("wired-pair-hidden", ["boot", "claim", "contact_request", "codes_chat", "wire_shaped",
+                                          "wire_interposition"]),
 }
 
 PLANS = {
+    "wire_shaped": "shaping on every node (setup_options.json, restart on the same wires); a message each way, "
+                   "then idle; how the wire's records are sized per link",
     "wire_interposition": "every node-to-node TCP socket is one end of a wire connection and the kernel's "
                           "byte counters for it equal the wire's; no direct UDP path",
     "wire_burst": "20 messages A -> B: the burst shows on A's uplink and B's downlink in wire.jsonl, above an "
