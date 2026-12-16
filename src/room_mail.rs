@@ -125,6 +125,8 @@ pub fn poke() {
 const RECEIPTS_EVERY: Duration = Duration::from_secs(86_400);
 /// The same, after one could not be signed.
 const RECEIPTS_RETRY: Duration = Duration::from_secs(300);
+/// The same, after a file was withdrawn: its bytes are cut by then.
+const RECEIPTS_AFTER_CUT: Duration = Duration::from_secs(2);
 
 /// Start the loop. It ends when `stop` turns `true` (or its sender drops).
 pub fn spawn(host: RoomsHost, pens: PenSource, stop: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
@@ -161,10 +163,16 @@ async fn file_receipts(host: RoomsHost, mut asked: tokio::sync::mpsc::Receiver<c
                 };
                 owed_at = tokio::time::Instant::now() + next;
             }
+            () = host.file_withdrawn() => owed_at = owed_at.min(tokio::time::Instant::now() + RECEIPTS_AFTER_CUT),
             e = asked.recv() => {
                 let Some(BlobEvent::ReceiptToSign { row, sha, state }) = e else { break };
                 let row = crate::rooms::row_id(row.0);
-                if let Err(e) = host.sign_blob_receipt(&row, sha.0, matches!(state, ReceiptState::Here)).await {
+                let here = matches!(state, ReceiptState::Here);
+                if !here {
+                    // The other objects of that file are gone too.
+                    owed_at = owed_at.min(tokio::time::Instant::now() + RECEIPTS_AFTER_CUT);
+                }
+                if let Err(e) = host.sign_blob_receipt(&row, sha.0, here).await {
                     tracing::warn!(row = %hex::encode(row.0), error = %e, "rooms: a private room file's receipt was not signed");
                     owed_at = owed_at.min(tokio::time::Instant::now() + RECEIPTS_RETRY);
                 }

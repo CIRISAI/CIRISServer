@@ -268,6 +268,10 @@ async fn a_split_home_is_claimed_and_owned_on_v62() {
     // `federation`; the owner reading is unchanged; a re-announce is a no-op.
     use ciris_server::auth::ownership as own;
     assert!(!own::owner_binding_is_announced(&engine, &node, &person).await.expect("announced?"));
+    // A key that is not the owner's (here the node's own) may not announce.
+    // Once announced, it is a no-op whoever asks (0.6.9).
+    let refused = own::promote_owner_binding_to_federation(&engine, &node_signer, &node).await;
+    assert!(matches!(refused, Err(own::OwnershipError::Validation(_))), "a key that is not the owner's is refused");
     let promoted = own::promote_owner_binding_to_federation(&engine, &person_signer, &node)
         .await
         .expect("the owner announces their node");
@@ -279,9 +283,6 @@ async fn a_split_home_is_claimed_and_owned_on_v62() {
         .await
         .expect("a re-announce");
     assert!(again.attestation_id.is_none(), "already announced: nothing new is signed");
-    // A key that is not the owner's (here the node's own) may not announce.
-    let refused = own::promote_owner_binding_to_federation(&engine, &node_signer, &node).await;
-    assert!(matches!(refused, Err(own::OwnershipError::Validation(_))), "a key that is not the owner's is refused");
 
     // A restart of the claimed split home (agent 12-05: the second boot
     // raised node_key.split_awaits_persist): the binding is on the node key,

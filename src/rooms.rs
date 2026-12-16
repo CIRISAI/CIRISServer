@@ -1191,6 +1191,8 @@ pub struct RoomsHost {
     /// Objects this node said it holds and did not find, and since when
     /// ([`RoomsHost::sign_owed_receipts`]).
     receipts_missing: Arc<std::sync::Mutex<BTreeMap<[u8; 32], std::time::Instant>>>,
+    /// A file was withdrawn: what this node said about it is due again.
+    file_withdrawn: Arc<tokio::sync::Notify>,
 }
 
 /// What [`RoomsHost::sign_owed_receipts`] did.
@@ -1207,12 +1209,21 @@ pub struct OwedReceipts {
 /// How long an object this node said it holds may be missing before it says
 /// `none`. Persist reads a node's own `none` for a file as dropped on purpose
 /// and edge then never fetches it again by itself, so edge gets this long to
-/// bring back what was lost and not cut (a cut tells edge, which asks for the
-/// `none` at once).
+/// bring back what was lost and not withdrawn.
 pub const RECEIPT_MISSING_FOR: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// [`RoomsHost::receipts_said`].
-type ReceiptsSaid = Arc<std::sync::Mutex<BTreeMap<(Digest32, [u8; 32]), bool>>>;
+type ReceiptsSaid = Arc<std::sync::Mutex<BTreeMap<(Digest32, [u8; 32]), Said>>>;
+
+/// One entry of [`ReceiptsSaid`].
+#[derive(Clone, Copy)]
+struct Said {
+    /// Whether this node last said it holds the object.
+    here: bool,
+    /// The file the object belongs to, once known (a receipt does not name it,
+    /// and a cut takes the manifest that does).
+    file: Option<RowId>,
+}
 
 /// The stored object a receipt names (`evidence_refs`: one `hash-digest`,
 /// `[alg, 32 bytes]`).
@@ -1511,8 +1522,8 @@ impl RoomsHost {
 
     /// [`Self::sign_blob_receipt`] for a file row of room `group` this node
     /// already knows the room of (its own new file). `only` names the one
-    /// stored object of a chunked file to receipt; `None` receipts its
-    /// manifest and every chunk. An object this node already said the same
+    /// stored object of a chunked file to receipt (its manifest also by the
+    /// stream's address); `None` receipts its manifest and every chunk. An object this node already said the same
     /// about is not receipted again, and a withdrawn file gets no `here`.
     /// Returns how many receipts were signed.
     pub async fn sign_blob_receipt_in(
@@ -1541,7 +1552,7 @@ impl RoomsHost {
         let state = if here { CustodyState::Here } else { CustodyState::None };
         let said = |sha: &[u8; 32]| {
             let g = self.receipts_said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            g.get(&(w.pen.kid, *sha)) == Some(&here)
+            g.get(&(w.pen.kid, *sha)).is_some_and(|s| s.here == here)
         };
         // A chunked file is received per stored object (persist refuses a
         // whole-row receipt for one): the manifest and each chunk, each its
@@ -1551,6 +1562,10 @@ impl RoomsHost {
             .map_err(|e| format!("file_row_of: {e}"))?
             .ok_or_else(|| String::from("the file row is not held"))?;
         let mut drafts = Vec::new();
+        let stream = match file.address {
+            ciris_persist::ask::blobs::FileAddress::Digest(_) => None,
+            ciris_persist::ask::blobs::FileAddress::Stream(ref sid) => Some(sid.clone()),
+        };
         if let ciris_persist::ask::blobs::FileAddress::Digest(sha) = file.address {
             if !said(&sha) {
                 drafts.push((
@@ -1561,17 +1576,23 @@ impl RoomsHost {
                 ));
             }
         } else {
+            // Edge asks for the manifest's receipt by the stream's address
+            // (`file-` and 64 hex digits), not by the manifest's digest.
+            let by_stream = only.is_some_and(|sha| stream.as_deref() == Some(format!("file-{}", hex::encode(sha)).as_str()));
             let shas = match only {
-                Some(sha) => vec![sha],
-                None => {
-                    let plan = self
-                        .engine
-                        .file_plan(row)
-                        .await
-                        .map_err(|e| format!("file_plan: {e}"))?
-                        .ok_or_else(|| String::from("the chunked file's manifest is not held"))?;
+                Some(sha) if !by_stream => vec![sha],
+                _ => {
+                    let plan = match self.engine.file_plan(row).await.map_err(|e| format!("file_plan: {e}"))? {
+                        Some(plan) => plan,
+                        // Cut with the file: `sign_owed_receipts` says it,
+                        // from what this node said before.
+                        None if by_stream && !here => return Ok(0),
+                        None => return Err(String::from("the chunked file's manifest is not held")),
+                    };
                     let mut shas = vec![plan.manifest];
-                    if let Some(list) = self.engine.file_chunks(row, 0, 1 << 20).await.map_err(|e| format!("file_chunks: {e}"))? {
+                    if by_stream {
+                        // The manifest alone was asked for.
+                    } else if let Some(list) = self.engine.file_chunks(row, 0, 1 << 20).await.map_err(|e| format!("file_chunks: {e}"))? {
                         shas.extend(list.into_iter().map(|c| c.sha256));
                     }
                     shas
@@ -1603,7 +1624,7 @@ impl RoomsHost {
             self.receipts_said
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert((w.pen.kid, sha), here);
+                .insert((w.pen.kid, sha), Said { here, file: here.then_some(*row) });
         }
         tracing::info!(room = %group, row = %row_hex(row), here, receipts = n, outcome = ?last, "rooms: this node's receipt for a private room's file is signed");
         self.wake().await;
@@ -1617,8 +1638,9 @@ impl RoomsHost {
     /// then (and every one lost to the misread room, see [`file_row_room`])
     /// is signed here. What is owed a `none` is read from the receipts, not
     /// the files: a cut takes a chunked file's manifest along, and with it the
-    /// list of its chunks. An object missing for less than
-    /// [`RECEIPT_MISSING_FOR`] is only counted.
+    /// list of its chunks. An object of a withdrawn file gets its `none` at
+    /// once; another one missing for less than [`RECEIPT_MISSING_FOR`] is only
+    /// counted.
     ///
     /// # Errors
     /// A store that could not be read, in words.
@@ -1660,7 +1682,7 @@ impl RoomsHost {
         {
             let mut g = self.receipts_said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             for (k, (_, here, _)) in &last {
-                g.insert(*k, *here);
+                g.entry(*k).or_insert(Said { here: *here, file: None }).here = *here;
             }
         }
         let backend = self.engine.sqlite_backend().ok_or_else(|| String::from("the blob plane reads a sqlite store"))?;
@@ -1703,6 +1725,14 @@ impl RoomsHost {
                     std::iter::once(plan.manifest).chain(chunks.into_iter().map(|c| c.sha256)).collect()
                 }
             };
+            {
+                let mut g = self.receipts_said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for sha in &objects {
+                    if let Some(s) = g.get_mut(&(pens[&group], *sha)) {
+                        s.file = Some(id);
+                    }
+                }
+            }
             for sha in objects {
                 if !held(sha).await? {
                     continue;
@@ -1717,7 +1747,7 @@ impl RoomsHost {
                 }
             }
         }
-        for ((_, sha), (_, _, group)) in last.iter().filter(|(_, (_, here, _))| *here) {
+        for ((kid, sha), (_, _, group)) in last.iter().filter(|(_, (_, here, _))| *here) {
             if held(*sha).await? {
                 self.receipts_missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(sha);
                 continue;
@@ -1726,12 +1756,22 @@ impl RoomsHost {
                 let mut g = self.receipts_missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 g.entry(*sha).or_insert_with(std::time::Instant::now).elapsed()
             };
-            if since < RECEIPT_MISSING_FOR {
+            let file = {
+                let g = self.receipts_said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.get(&(*kid, *sha)).and_then(|s| s.file)
+            };
+            let withdrawn = match &file {
+                Some(f) => author_withdrew(dir.as_ref(), f).await.map_err(words)?,
+                None => false,
+            };
+            if !withdrawn && since < RECEIPT_MISSING_FOR {
                 out.missing += 1;
                 continue;
             }
-            let Some(row) = row_of.get(sha).or_else(|| chunked_in.get(group)) else { continue };
-            match self.sign_blob_receipt_in(group, row, Some(*sha), false).await {
+            let Some(row) = file.or_else(|| row_of.get(sha).copied()).or_else(|| chunked_in.get(group).copied()) else {
+                continue;
+            };
+            match self.sign_blob_receipt_in(group, &row, Some(*sha), false).await {
                 Ok(n) => out.signed += n,
                 Err(e) => {
                     out.failed += 1;
@@ -1740,6 +1780,11 @@ impl RoomsHost {
             }
         }
         Ok(out)
+    }
+
+    /// Resolves when a file's withdrawal was admitted here.
+    pub async fn file_withdrawn(&self) {
+        self.file_withdrawn.notified().await;
     }
 
     /// Edge's file events, taken once the mesh is up (`None` until then, and
@@ -2277,6 +2322,7 @@ impl RoomsHost {
             grants_waiting: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             receipts_said: ReceiptsSaid::default(),
             receipts_missing: Arc::default(),
+            file_withdrawn: Arc::default(),
         }
     }
 
@@ -6328,6 +6374,9 @@ impl RoomsHost {
     ///   resignation concluded on another node closes keys here too (rev 14
     ///   S1).
     ///
+    /// - a file's withdrawal wakes the file receipts
+    ///   ([`Self::sign_owed_receipts`]).
+    ///
     /// Every other item is ignored. The family alone does not tell a removal
     /// from another stage (every stage is `membership:.stage`), so the row's
     /// dimension is read from its held statement.
@@ -6339,15 +6388,23 @@ impl RoomsHost {
         );
         let mut ends: Vec<(RowId, String, String)> = Vec::new();
         let chat_family = family_of_dimension(CHAT_DIMENSION);
+        let file_family = family_of_dimension(FILE_DIMENSION);
         for it in items {
             let grant = grant_family.as_deref() == Some(it.family.as_str());
             let stage = stage_family.as_deref() == Some(it.family.as_str());
             let chat = chat_family.as_deref() == Some(it.family.as_str());
-            if !grant && !stage && !chat {
+            let file = file_family.as_deref() == Some(it.family.as_str());
+            if !grant && !stage && !chat && !file {
                 continue;
             }
             let Some(st) = first_statement(&self.engine, &it.row).await? else { continue };
             let Ok(r) = rows::decode_statement(&st) else { continue };
+            if file {
+                if matches!(r.row_type.as_str(), "withdraws" | "recants") {
+                    self.file_withdrawn.notify_one();
+                }
+                continue;
+            }
             if chat {
                 // One line per content row admitted here (CIRISServer#961),
                 // this node's own included: `lag_ms` is the time from the

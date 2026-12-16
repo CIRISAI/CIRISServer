@@ -222,17 +222,24 @@ async fn shaped_only_uploads_and_pulls_end_by_name() {
         }
         assert!(t0.elapsed().as_secs() < 5, "{len} B upload took {:?}", t0.elapsed());
     }
-    // Pulls on B of A's files (A offering keeps them).
-    for (len, want) in [(200 * 1024, format!("{too_large} (413)")), (3000, format!("{frames} (409)"))] {
+    // Pulls on B of A's files (A offering keeps them). A file of 16 KiB or
+    // less rides in its row, which the shaped tier carries; a larger one ends
+    // by name.
+    for (len, rides_in_the_row) in [(200 * 1024, false), (3000, true)] {
+        let bytes = data(len, 7);
         let row = a
             .rooms
-            .put_file(&room, &a.pen, "f.bin", "application/octet-stream", &data(len, 7))
+            .put_file(&room, &a.pen, "f.bin", "application/octet-stream", &bytes)
             .await
             .expect("A (offering) keeps the file");
         let got = pull(&b, &room, &row, 30).await;
-        println!("B's pull of A's {len} B file: {got:?}");
-        let e = got.expect_err("a shaped_only node receives no file bytes in 0.6.0");
-        assert!(e.starts_with(&want), "{len} B pull: {e}");
+        println!("B's pull of A's {len} B file: {:?}", got.as_ref().map(Vec::len));
+        if rides_in_the_row {
+            assert_eq!(got.expect("in the row"), bytes);
+        } else {
+            let e = got.expect_err("a shaped_only node receives no file bytes");
+            assert!(e.starts_with(&format!("{too_large} (413)")), "{len} B pull: {e}");
+        }
     }
     println!("B counters {:?}", counters(&b));
 }
