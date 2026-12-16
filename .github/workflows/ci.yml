@@ -26,6 +26,11 @@ on:
   # commit) has no CI run and therefore no artifact, and the release job says so
   # by name. Re-running CI on that SHA from here fixes it without a re-tag.
   workflow_dispatch:
+    inputs:
+      ios:
+        description: "Build the iOS asset (false skips the ios job on this manual start only)"
+        type: boolean
+        default: true
 
 # Cancel a superseded run on the same ref (PR re-push / newer main commit). A tag
 # ref is distinct, so this never cancels a release pipeline.
@@ -636,7 +641,11 @@ jobs:
     # runs in three places for one cut (PR, main, and the tag via release.yml),
     # and only the tag's build is load-bearing — that one produces the shipped
     # asset. Keep it off the PR lane; main still proves it before any tag.
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    # A manual start with ios=false skips it. Compared explicitly: on a push
+    # `inputs.ios` is empty and would otherwise read as false.
+    if: >-
+      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+      && !(github.event_name == 'workflow_dispatch' && !inputs.ios)
     uses: ./.github/workflows/ios-asset.yml
   # ── Genesis validation on POSTGRES (CIRISServer#382) ──────────────────────
   #
