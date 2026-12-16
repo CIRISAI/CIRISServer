@@ -330,13 +330,8 @@ libsqlite3-sys = { version = "0.39", features = ["bundled"] }
 [dev-dependencies]
 # An animated PNG (APNG) fixture for src/media_render.rs; same version `image` pulls in.
 png = "0.18"
-# Generate the mock YubiKey PIV attestation chain (root → f9 → 9c, Ed25519, with
-# the Yubico firmware/touch/FIPS extension OIDs) the CC 4.2.2.1 hardware-class
-# gate test drives (tests/hardware_class_admission.rs, CIRISServer#159). Nobody
-# can mint a cert under the REAL pinned Yubico Attestation Root 1, so proving
-# "a valid attestation admits at the claimed class" requires generating a chain
-# under a test root — the same way CIRISVerify tests `verify_yubikey_piv_attestation`.
-# Already in the locked graph at 0.13.2; dev/test only, no substrate pin touched.
+# Certificates for the mock hardware attestation chains in tests (a Yubico PIV or
+# Apple App Attest chain under a test root: nobody can mint under the real one).
 rcgen         = "0.13"
 ed25519-dalek = "2"
 base64        = "0.22"
@@ -368,7 +363,7 @@ ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v24.1.0
 # not a reference stand-in.
 ciris-edge    = { git = "https://github.com/CIRISAI/CIRISEdge", rev = "372c6ed5" }
 # Enable persist's TEST-ONLY genesis-seam (`test-genesis-seam`, CIRISPersist#387) for the
-# accord ceremony tests (tests/accord.rs): `Engine::with_signer_pre_genesis` yields a clean
+# tests that start without a trust root: `Engine::with_signer_pre_genesis` yields a clean
 # engine with the HUMANITY_ACCORD genesis seed SKIPPED, so those tests can stand up their OWN
 # custom-holder family via the assemble ceremony.
 #
@@ -379,19 +374,6 @@ ciris-edge    = { git = "https://github.com/CIRISAI/CIRISEdge", rev = "372c6ed5"
 # that way reports `GenesisPosture::PreGenesis` while every ROOT_REQUIRING_GATES gate refuses
 # with `NoConstitutionalRootYet`. A node that trusts nothing is not a node that checks nothing.
 ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v63.0.0" }
-
-# The QA runner exercises the family/accord ceremony surfaces against a
-# CONTROLLABLE roster — holders it can sign as. persist v31.0.0 made roster growth
-# require an `AdmitSpec`: hybrid signatures over the GROWN record, by a registered
-# authority. Producing one needs persist's `cohort::test_support` signing helpers,
-# which live behind `test-anchor`.
-#
-# So the example is gated rather than softened. The alternative — an unsigned or
-# stubbed spec — would make the QA runner exercise a path production cannot take,
-# which is worse than not building it by default.
-[[example]]
-name = "qa_runner"
-required-features = ["test-anchor"]
 
 # The final-genesis dry run's three-holder test anchor, for the native harness.
 [[example]]
