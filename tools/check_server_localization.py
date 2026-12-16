@@ -749,6 +749,9 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # device list cannot leave a public room.
     "chat.device_list_unreadable",
     "chat.no_device_list",
+    # QUEUED 0.7.2 (Eric 12-16): public rooms are off on every node; founding,
+    # inviting into and accepting one answer this.
+    "community.public_rooms_off",
     # QUEUED 0.7.2 for the client bundle: what a person can meet.
     "emergency.compose.bad_expires_at",
     "emergency.compose.reason_required",

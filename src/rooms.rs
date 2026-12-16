@@ -2989,7 +2989,7 @@ impl RoomsHost {
         if private || self.public_rooms.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
-        Err(said(403, PUBLIC_ROOMS_OFF, "Public rooms aren't available yet. You can use a private room instead.", act))
+        Err(said(403, "community.public_rooms_off", "Public rooms aren't available yet. You can use a private room instead.", act))
     }
 
     /// Found a room. `person` is the caller's pen. A private room's founder is
