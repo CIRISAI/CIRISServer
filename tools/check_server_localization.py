@@ -457,7 +457,7 @@ _SERVER_MSG_ID_FORMATTED = re.compile(
 # "any dotted literal followed by a comma", sweeps in hostnames
 # (`accounts.google.com`), filenames (`libykcs11.dll`) and machine-only
 # degradation CODES, which are a different contract entirely.
-_SERVER_EMITTERS = re.compile(r"\b(?:m|err|msg|refuse|refuse_with|refusal|browser_refusal)\s*\(")
+_SERVER_EMITTERS = re.compile(r"\b(?:m|err|msg|refuse|refuse_with|refusal|browser_refusal|said)\s*\(")
 _DOTTED_ID = re.compile(r'"([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)"')
 
 
@@ -739,6 +739,11 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # English; they leave at the client floor that carries them.
     "accord.provision_holder_retired",
     "trust_root.later_bundle_unconfirmed",
+    # QUEUED 0.7.2: a public room a person's later device would found (the
+    # app never asks for one today), and the add-device refusal the scan did
+    # not see until `said(` (rooms.rs, add_device.rs) became an emitter.
+    "add_device.invite_being_answered",
+    "community.founder_needs_first_key",
     # QUEUED 0.7.2 for the client bundle: what a person can meet.
     "emergency.compose.bad_expires_at",
     "emergency.compose.reason_required",

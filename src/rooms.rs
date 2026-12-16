@@ -2991,7 +2991,7 @@ impl RoomsHost {
             if identity_ref(&person.pen.kid) != person.pen.iss {
                 return Err(said(
                     403,
-                    FOUNDER_NEEDS_FIRST_KEY,
+                    "community.founder_needs_first_key",
                     "A public room is started from your first device. Start it there, or ask someone to start it and invite you.",
                     format!("found_room (public): {} signs with the later key {}", person.pen.iss, identity_ref(&person.pen.kid)),
                 ));
