@@ -744,6 +744,11 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # not see until `said(` (rooms.rs, add_device.rs) became an emitter.
     "add_device.invite_being_answered",
     "community.founder_needs_first_key",
+    # QUEUED 0.7.2: a row a person signs names their device list's head; when
+    # it can't be read the row is not written, and a key in no person's
+    # device list cannot leave a public room.
+    "chat.device_list_unreadable",
+    "chat.no_device_list",
     # QUEUED 0.7.2 for the client bundle: what a person can meet.
     "emergency.compose.bad_expires_at",
     "emergency.compose.reason_required",
