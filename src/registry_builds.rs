@@ -386,7 +386,15 @@ fn now_ms() -> u64 {
 
 fn root_error(what: &str, e: &RootError) -> Response {
     match e {
-        RootError::Waiting { lacks } => waiting(lacks.iter().map(RowId::hex).collect()),
+        RootError::Waiting { lacks, not_presentable } => {
+            // Persist 63.1: held rows that can't be presented yet are waited
+            // on like rows not held (as persist's own callers do), with the
+            // reason each does not present logged.
+            for (id, why) in not_presentable {
+                tracing::info!(row = %id.hex(), reason = %why, "{what}: a held row is not presentable yet; waiting on it");
+            }
+            waiting(lacks.iter().chain(not_presentable.iter().map(|(id, _)| id)).map(RowId::hex).collect())
+        }
         other => refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "builds.store_unavailable",

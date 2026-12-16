@@ -1116,7 +1116,8 @@ impl AddDevice {
         let my_device = self.rooms.own_device_key(&person).await.ok().flatten();
         let voices = self.rooms.own_voice_keys().await.unwrap_or_default();
         let dir = self.rooms.engine.federation_directory();
-        let reading = match ciris_persist::ask::owed::owed_by(dir.as_ref(), &person, &voices).await {
+        let contacts = self.accepted_contacts(&person).await;
+        let reading = match ciris_persist::ask::owed::owed_by(dir.as_ref(), &person, &voices, &contacts).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::info!(error = %e, "catch-up: what this person owes could not be read this pass");
@@ -1154,6 +1155,12 @@ impl AddDevice {
                         Err(r) => tracing::info!(invitee = %invitee, refusal = %r, "catch-up: an invitation for a later device waits"),
                     }
                 }
+                ciris_persist::ask::owed::OwedAct::AddressedBinding { node, contact, .. } => {
+                    // Done by `address_owed_contacts` above, in this same
+                    // pass and with its own back-off, for this node; another
+                    // node of the person does its own. Not signed twice.
+                    tracing::debug!(node = %node, contact = %contact, "catch-up: an owner binding to a contact is owed (addressed by the contact pass)");
+                }
                 other => {
                     // A duty this catch-up does not do (persist adds new
                     // ones): named, so a duty left undone is seen.
@@ -1166,6 +1173,44 @@ impl AddDevice {
             tracing::info!(person = %person, done, owed, waiting, "catch-up: owed duties done");
         }
         (done, owed, waiting)
+    }
+
+    /// **The contacts the person accepted, with the instant each was
+    /// accepted**, as persist's `owed_by` takes them (persist 63.1, CC
+    /// 5.4.6, CIRISServer#1020): an acceptance is no signed row, so the
+    /// caller states it. A contact is accepted here when its dial hints are
+    /// recorded (the contact add, by code or fed ID) and the person has not
+    /// removed it; the instant is the EARLIEST record of it, so an end the
+    /// owner stated after the contact first came is honoured and never
+    /// re-signed. Hints that can't be read give an empty list, which per
+    /// persist owes no binding this pass (the other duties are still read).
+    async fn accepted_contacts(&self, person: &str) -> Vec<(String, u64)> {
+        use ciris_persist::federation::edition2::contact::list_dial_hints;
+        let dir = self.rooms.engine.federation_directory();
+        let hints = match list_dial_hints(dir.as_ref()).await {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::debug!(error = %e, "catch-up: the contacts' dial hints are not read yet; no owner binding is owed this pass");
+                return Vec::new();
+            }
+        };
+        let mut first: BTreeMap<String, u64> = BTreeMap::new();
+        for h in &hints {
+            let Some(contact) = h.identity.as_deref() else { continue };
+            if contact == person {
+                continue;
+            }
+            let at = u64::try_from(h.recorded_at_ms).unwrap_or(0);
+            first.entry(contact.to_owned()).and_modify(|t| *t = (*t).min(at)).or_insert(at);
+        }
+        let mut out = Vec::with_capacity(first.len());
+        for (contact, at) in first {
+            if self.rooms.contact_removed(person, &contact).await.unwrap_or(true) {
+                continue;
+            }
+            out.push((contact, at));
+        }
+        out
     }
 
     /// **Every contact learns that this device is the person's**
