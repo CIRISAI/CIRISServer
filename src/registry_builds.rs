@@ -678,6 +678,9 @@ async fn put_manifest(State(st): State<BuildsState>, Path((row_hex, leaf)): Path
     if body.is_empty() {
         return refuse(StatusCode::BAD_REQUEST, "builds.malformed_body", "malformed_body", "the blob is empty");
     }
+    if !crate::disk_watch::room_for(body.len() as u64) {
+        return refuse(StatusCode::INSUFFICIENT_STORAGE, "builds.disk_full", "disk_full", "this node's disk has no room for the blob");
+    }
     let kind = match held_kind(&st.engine, &row).await {
         Ok(Some(k)) => k,
         Ok(None) => {

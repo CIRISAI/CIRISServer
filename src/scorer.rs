@@ -355,6 +355,10 @@ pub fn spawn(
             // noticed).
             tokio::select! {
                 _ = schedule.tick() => {
+                    if crate::disk_watch::level() >= crate::disk_watch::Level::Low {
+                        tracing::info!("capacity scorer pass SKIPPED — storage space is low");
+                        continue;
+                    }
                     // Every tick is AUDIBLE (#315: never a silent zero) — this
                     // line firing at the configured cadence is the proof the
                     // timer path works end-to-end on this deployment.
