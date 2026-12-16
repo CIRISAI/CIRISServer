@@ -5,7 +5,7 @@
     python3 -m harness.csd4 trace                      # every entry's states, step by step (release asset)
 
 The catalogue's builder drove 0.5's routes and is not on the 0.6 line; 0.6's
-own harness is `python3 -m harness.native` (FSD/SERVER_0_6_HARNESS.md).
+own harness is `ciris-harness server`, in CIRISHarness (FSD/SERVER_0_6_HARNESS.md).
 """
 from __future__ import annotations
 

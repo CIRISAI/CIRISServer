@@ -642,3 +642,40 @@ async fn the_sixty_first_request_in_a_minute_is_429_with_a_constant_retry_after(
     assert_eq!(body["refusal"].as_str(), Some("rate_limited"), "{body}");
     assert_eq!(body["reason_id"].as_str(), Some("builds.rate_limited"), "{body}");
 }
+
+/// Behind this node's own proxy every request has one peer address. Each
+/// caller still has its own allowance, and a caller cannot get a fresh one by
+/// naming another address (CIRISServer#1012).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn callers_behind_the_nodes_proxy_are_limited_one_by_one() {
+    let w = world().await;
+    let read = format!("/v1/builds/{PROJECT}/{VERSION}?target={TARGET}");
+    let ask = |peer: &str, headers: Vec<(&'static str, String)>| {
+        let mut req = Request::get(&read);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let peer: std::net::SocketAddr = format!("{peer}:40000").parse().unwrap();
+        let req = req.extension(axum::extract::ConnectInfo(peer)).body(Body::empty()).unwrap();
+        let app = w.app.clone();
+        async move { app.oneshot(req).await.expect("answer").status() }
+    };
+    let gateway = "172.18.0.1";
+    // One caller spends its minute, claiming a new address each time.
+    for i in 0..60 {
+        let h = vec![("x-forwarded-for", format!("198.51.100.{i}, 203.0.113.7")), ("cf-connecting-ip", format!("198.51.100.{i}"))];
+        assert_eq!(ask(gateway, h).await, StatusCode::OK, "request {}", i + 1);
+    }
+    let spent = vec![("x-forwarded-for", "203.0.113.7".to_owned())];
+    assert_eq!(ask(gateway, spent).await, StatusCode::TOO_MANY_REQUESTS);
+    // Another caller through the same proxy has its own minute.
+    let other = vec![("x-forwarded-for", "203.0.113.8".to_owned())];
+    assert_eq!(ask(gateway, other).await, StatusCode::OK);
+    // A caller that reaches the node directly is its socket address, whatever it claims.
+    for i in 0..60 {
+        let h = vec![("x-forwarded-for", format!("198.51.100.{i}"))];
+        assert_eq!(ask("203.0.113.9", h).await, StatusCode::OK, "direct request {}", i + 1);
+    }
+    let claim = vec![("x-forwarded-for", "198.51.100.200".to_owned())];
+    assert_eq!(ask("203.0.113.9", claim).await, StatusCode::TOO_MANY_REQUESTS);
+}

@@ -14,7 +14,7 @@ on:
             ".github/workflows/upgrade-longjump.yml"]
 jobs:
   longjump:
-    uses: CIRISAI/CIRISHarness/.github/workflows/harness.yml@v0.2.1
+    uses: CIRISAI/CIRISHarness/.github/workflows/harness.yml@v0.11.0
     permissions: {contents: read, actions: read}
     with:
       spec: harness/runs/longjump.yaml

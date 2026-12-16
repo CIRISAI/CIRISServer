@@ -154,7 +154,7 @@ if [ "$FAST" = "0" ]; then
   # The 0.6 native mesh on a PRODUCTION binary (FSD/SERVER_0_6_HARNESS.md):
   # canonical + two people, claim, a pair room both ways, a call, as ci.yml runs it.
   L3+=( "native-mesh" \
-        "cargo build --bin ciris-server && python3 -m harness.native call --binary target/debug/ciris-server --work \"\${TMPDIR:-/tmp}/ciris06-call\"" )
+        "cargo build --bin ciris-server && ciris-harness server call --binary target/debug/ciris-server --work \"\${TMPDIR:-/tmp}/ciris06-call\"" )
 fi
 
 # Lane 4 builds nothing, so it needs no target dir and always runs alongside.

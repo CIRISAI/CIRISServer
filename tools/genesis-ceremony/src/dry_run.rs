@@ -89,11 +89,44 @@ pub struct DryRunOutput {
     pub mock_root_der: Vec<u8>,
     /// The amend and Verify's placement of it, where one was asked for.
     pub amend: Option<(crate::amend::Amend, ciris_verify_core::edition2::genesis::GenesisPlacement)>,
-    /// The holders' software TEST keys, in memory only (never written), so a
-    /// test can drive further amends over this genesis.
+    /// The holders' software TEST keys, in memory only unless the caller
+    /// writes them (`write_rehearsal_key`), so a test can drive further amends over this genesis.
     pub holder_signers: Vec<SoftwareSigner>,
+    /// The same keys' seeds, `(ml-dsa-65, ed25519)` in holder order, so a
+    /// rehearsal can sign each holder's part in its own process.
+    pub holder_seeds: Vec<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>)>,
     /// The mock CA, so a test can attest an added holder under the same root.
     pub ca: MockYubicoCa,
+}
+
+/// Write one rehearsal key as `<name>.mldsa65.seed`, `<name>.ed25519.seed`
+/// and `<name>.public.json` (the public halves and the identity reference).
+/// THROWAWAY keys only: nothing this tool mints for production reaches here.
+///
+/// # Errors
+/// I/O.
+pub fn write_rehearsal_key(dir: &Path, name: &str, mldsa: &[u8; 32], ed: &[u8; 32]) -> Result<(), String> {
+    let io = |e: std::io::Error| format!("{}: {e}", dir.display());
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let signer = SoftwareSigner::from_seeds(mldsa, ed, None);
+    let pk = signer.public_key().as_bytes().to_vec();
+    let (ml_pk, ed_pk) = pk.split_at(pk.len() - 32);
+    let public = serde_json::json!({
+        "identity_ref": signer.identity_ref(),
+        "mldsa65_pub_hex": hex::encode(ml_pk),
+        "ed25519_pub_hex": hex::encode(ed_pk),
+    });
+    std::fs::write(dir.join(format!("{name}.mldsa65.seed")), mldsa).map_err(io)?;
+    std::fs::write(dir.join(format!("{name}.ed25519.seed")), ed).map_err(io)?;
+    std::fs::write(dir.join(format!("{name}.public.json")), public.to_string()).map_err(io)
+}
+
+/// Fresh throwaway keys for a rehearsal's owner and pipeline.
+///
+/// # Errors
+/// I/O.
+pub fn write_fresh_rehearsal_keys(dir: &Path, names: &[&str]) -> Result<(), String> {
+    names.iter().try_for_each(|n| write_rehearsal_key(dir, n, &seed(), &seed()))
 }
 
 fn seed() -> Zeroizing<[u8; 32]> {
@@ -135,18 +168,18 @@ pub fn run(p: &DryRun, out: Option<&Path>) -> Result<DryRunOutput, String> {
 
     // The holders' genesis keys: Ed25519 attested by the mock CA (its 9c leaf
     // attests exactly this Ed25519 key), ML-DSA-65 apart.
+    let holder_seeds: Vec<_> = p.holders.iter().map(|_| (seed(), seed())).collect();
     let holder_signers: Vec<SoftwareSigner> = p
         .holders
         .iter()
-        .map(|name| {
-            let ed = seed();
-            let ml = seed();
-            let m = ca.attest_member(*ed, name);
+        .zip(&holder_seeds)
+        .map(|(name, (ml, ed))| {
+            let m = ca.attest_member(**ed, name);
             let mut chain = vec![m.attest_9c_der.clone()];
             chain.extend(m.chain_ders.iter().cloned());
             SoftwareSigner::from_seeds(
-                &ml,
-                &ed,
+                ml,
+                ed,
                 Some(Custody {
                     hardware_class: "YubiKey_5_FIPS".into(),
                     pq_custody: "removable_offline".into(),
@@ -251,6 +284,7 @@ pub fn run(p: &DryRun, out: Option<&Path>) -> Result<DryRunOutput, String> {
         mock_root_der: ca.root_der().to_vec(),
         amend,
         holder_signers,
+        holder_seeds,
         ca,
     })
 }

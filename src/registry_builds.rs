@@ -40,7 +40,8 @@
 //! Every request costs its requester one permit: 60 a minute and 2,000 a day
 //! for an unknown address, 600 a minute for this device's own loopback
 //! callers (edge's `rate_limit::RateLimiter`, at most 4,096 addresses
-//! tracked). A denial is `429` with the CONSTANT `Retry-After: 60`, the same
+//! tracked). Behind this node's own proxy the address is the one the proxy
+//! wrote ([`crate::caller_address`]), and no caller through it is loopback. A denial is `429` with the CONSTANT `Retry-After: 60`, the same
 //! for every requester and both windows; no remaining-count or reset header
 //! is sent, so a limited party learns nothing of the limiter's state.
 //!
@@ -322,18 +323,22 @@ struct BuildsState {
     limits: Arc<Mutex<Limits>>,
 }
 
-/// Who is asking, for the limiter: the socket address's IP, or `unknown`
-/// where the listener did not record one.
-fn requester(ext: &axum::http::Extensions) -> (String, bool) {
-    match ext.get::<ConnectInfo<SocketAddr>>() {
-        Some(ci) => (ci.0.ip().to_string(), ci.0.ip().is_loopback()),
-        None => ("unknown".to_owned(), false),
-    }
+/// Who is asking, for the limiter: the caller's address
+/// ([`crate::caller_address`], which reads through this node's own proxy), or
+/// `unknown` where the listener did not record a peer; and whether it is this
+/// device itself.
+fn requester(headers: &axum::http::HeaderMap, ext: &axum::http::Extensions) -> (String, bool) {
+    let peer = ext.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip());
+    let key = match peer {
+        Some(_) => crate::caller_address::caller_address(headers, peer).to_string(),
+        None => "unknown".to_owned(),
+    };
+    (key, crate::caller_address::is_own_device(headers, peer))
 }
 
 /// The limiter, in front of every registry route.
 async fn limit(State(st): State<BuildsState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let (key, own) = requester(req.extensions());
+    let (key, own) = requester(req.headers(), req.extensions());
     let now_secs = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
     let allowed = st.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).allow(&key, own, now_secs);
     if !allowed {
@@ -407,8 +412,13 @@ struct DraftBody {
     cites: Vec<String>,
 }
 
-async fn draft(State(st): State<BuildsState>, ext: axum::http::Extensions, body: Bytes) -> Response {
-    let (_, own_caller) = requester(&ext);
+async fn draft(
+    State(st): State<BuildsState>,
+    headers: axum::http::HeaderMap,
+    ext: axum::http::Extensions,
+    body: Bytes,
+) -> Response {
+    let (_, own_caller) = requester(&headers, &ext);
     let req: DraftBody = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {

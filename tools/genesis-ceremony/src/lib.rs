@@ -14,3 +14,4 @@ pub mod dry_run;
 pub mod amend;
 pub mod package;
 pub mod signer;
+pub mod successor;

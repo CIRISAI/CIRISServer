@@ -352,7 +352,7 @@ behind the feature gate was invisible to CI.
    --nocapture`** — validates a real ceremony bundle: every scope on both planes,
    `root_kind` and conferral plane per scope, the 2-of-3 co-scrubs, and the drill
    target. Skips loudly without the environment variable.
-5. **`python3 -m harness.native all --binary target/debug/ciris-server`** — a
+5. **`ciris-harness server all --binary target/debug/ciris-server`** — a
    canonical and two people's nodes on loopback, running the binary built from
    the **current working tree**, so a tree-local fix is verdict-testable before
    any cut: claim, contacts, a pair room both ways, a room file, a call, the
