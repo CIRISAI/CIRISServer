@@ -179,7 +179,7 @@ pub struct ServerConfig {
     pub keystore_alias: String,
     /// The **federation-directory / wire** identity. From boot this is the
     /// FSD-003 fingerprinted form
-    /// `ciris_verify_core::fedcode::derive_key_id(keystore_alias, ed25519_pubkey)`
+    /// `ciris_persist::federation::key_id::derive_key_id(keystore_alias, ed25519_pubkey)`
     /// = `"<label>-<10char-b32(sha256(pubkey))>"` — collision-free + verifiable
     /// from the pubkey. `from_home` seeds it with the raw label; it is REPLACED
     /// with the derived value in [`crate::compose::serve_with_adapter`] once the

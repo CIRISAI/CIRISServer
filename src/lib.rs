@@ -392,17 +392,6 @@ pub mod canonical_reads;
 /// The wire vocabularies, served to the operator UI so no picker ever
 /// hardcodes a member (CIRISPersist#625).
 pub mod vocabulary_surface;
-// TEST-ANCHOR-ONLY QA — mint a portable trust root (accord + canonical) in
-// substrate test mode and USE it: the acceptance gate for the next persist
-// repin (CIRISPersist#486/#488). It lives in `tests/trust_root_qa.rs`, NOT here,
-// and that is load-bearing: the fixture arms the process-global
-// `CIRIS_TEST_TRUST_ROOT*` vars that persist re-reads on EVERY
-// `Engine::with_signer`, so as a `#[cfg(test)]` module of this crate it raced
-// every other test in the `--lib` binary that builds an engine — silently
-// booting them against the QA roster instead of the baked genesis
-// (CIRISServer#362). An integration test is its own process, which is the only
-// scope in which those vars stop being shared. Do not move it back.
-
 /// **CIRISServer#362 tripwire.** Assert the test anchor is NOT armed in this
 /// process, so a test whose premise is "a fresh node ships the baked genesis"
 /// says *that* when the premise is violated.
@@ -417,26 +406,6 @@ pub mod vocabulary_surface;
 ///
 /// Inert without the feature (verify's `test_anchor_active` is a `false`
 /// constant there), so it costs nothing on the default surface.
-/// Is a TEST trust anchor live in this process — the `test-anchor` feature
-/// compiled in AND `CIRIS_TEST_TRUST_ROOT` set? Under exactly that condition
-/// persist admits the honest software-custody marker
-/// `{"tier":"SoftwareOnly_TEST","test_anchor":true}` (CIRISPersist#545) and
-/// refuses it, typed and loud, anywhere else. persist v47.3.0 (CIRISPersist#901)
-/// made a root only as valid as its holders' attested custody, so a harness
-/// node that is a root's charter holder must carry the marker or every peer
-/// reads its root INVALID and nobody Roots. A production build has no feature
-/// and never attaches it; never a fabricated hardware claim (the AV-77 class).
-pub(crate) fn test_anchor_marker_active() -> bool {
-    cfg!(feature = "test-anchor")
-        && std::env::var("CIRIS_TEST_TRUST_ROOT").is_ok_and(|v| !v.trim().is_empty())
-}
-
-/// The marker itself — exactly persist's shape (`SoftwareOnlyTestMarker`,
-/// `deny_unknown_fields`).
-pub(crate) fn software_only_test_marker() -> serde_json::Value {
-    serde_json::json!({ "tier": "SoftwareOnly_TEST", "test_anchor": true })
-}
-
 #[cfg(test)]
 pub(crate) fn assert_test_anchor_disarmed(context: &str) {
     assert!(
@@ -447,8 +416,7 @@ pub(crate) fn assert_test_anchor_disarmed(context: &str) {
          defect — do not go looking in canonical_seed.json. Some test in this binary \
          is setting CIRIS_TESTING_MODE / CIRIS_TEST_TRUST_ROOT*; those vars are \
          process-global and persist re-reads them on every Engine::with_signer, so \
-         they belong in a dedicated integration-test binary (see \
-         tests/trust_root_qa.rs). CIRISServer#362."
+         they belong in a dedicated integration-test binary. CIRISServer#362."
     );
 }
 /// Workload attribution (`FSD/WORKLOAD_ATTRIBUTION.md`): the persist caller scope for every
@@ -460,7 +428,7 @@ pub use config::{Mode, PeerB, ServerConfig, Slices};
 /// The **`derive_key_id` namespace, made a type** (CIRISServer#371).
 ///
 /// `signing_key_id` was one `String` carrying identities minted by two different
-/// derivations — verify's `fedcode::derive_key_id` (what `federation_keys`
+/// derivations — persist's `key_id::derive_key_id` (what `federation_keys`
 /// registers) and CIRISAgent's agent-credits `agent-{hash[:12]}`. Every layer
 /// accepted the wrong one because at every layer it is a string that looks like
 /// a key id; it failed at a directory lookup, 8,631 times a day for 71 hours,

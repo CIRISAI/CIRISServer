@@ -67,7 +67,7 @@
 //!
 //! ## I1 — The alias is part of the identity
 //!
-//! `fedcode::derive_key_id(alias, ed_pub)` takes the alias as an INPUT. The name
+//! `derive_key_id(alias, ed_pub)` takes the alias as an INPUT. The name
 //! is not a lookup convenience each component may choose for itself: the same key
 //! material under two aliases is two `key_id`s, which is two identities. Renaming
 //! a key re-identifies it.

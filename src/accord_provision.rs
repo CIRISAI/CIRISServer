@@ -312,6 +312,7 @@ fn piv_slot_pubkey_b64(slot: &str) -> Option<String> {
 /// USB-wrapped ML-DSA-65 key it unwraps — before they are composed into an
 /// identity. The final genesis reads a spare key's PUBLIC halves through this
 /// (its recovery key, CC 4.2.6) without signing anything.
+#[cfg(feature = "pkcs11")]
 pub(crate) async fn open_holder_signers(
     key_id: &str,
     usb_path: &str,
@@ -431,9 +432,9 @@ pub(crate) fn open_holder_ed25519(
 /// for it. Backs the Trust Root card's "Canonical servers" list. Read-only.
 ///
 /// The bundle in force decides what a canonical server is, so it is the
-/// source here. This used to call persist's `list_canonical_servers`, which
-/// walks every node key record held; on canonical-1 (several thousand) the
-/// route did not answer within 20 s (2026-12-14).
+/// source here, read once for the seats, their end dates and their hints.
+/// Persist 63's `Engine::list_canonical_servers` reads the same seats (before
+/// 63 it walked every node key record held: over 20 s on canonical-1).
 async fn list_canonical_servers(State(st): State<ProvisionState>) -> Response {
     use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine as _;
@@ -540,17 +541,17 @@ async fn list_pending() -> Response {
 /// custody attestation that no node admits; holders are seated by the genesis
 /// ceremony (`tools/genesis-ceremony`).
 async fn provision_holder_retired() -> Response {
-    err(
-        StatusCode::NOT_IMPLEMENTED,
-        "provisioning an accord holder from a node is retired: holders are seated by the genesis \
-         ceremony",
+    crate::auth::refusal::refuse(
+        StatusCode::GONE,
+        "accord.provision_holder_retired",
+        "Provisioning an accord holder from a node is retired; holders are seated by the genesis ceremony.",
     )
 }
 
 /// The accord's holder-device and canonical-list routes. Mount behind the
 /// loopback guard.
 pub fn router(engine: Arc<Engine>) -> Router {
-    use crate::not_in_0_6::router as gone;
+    use crate::not_in_0_6;
     use axum::routing::{get, post};
     Router::new()
         .route("/v1/accord/canonical/servers", get(list_canonical_servers))
@@ -561,12 +562,12 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/accord/genesis/propose", post(remint_superseded))
         .route("/v1/accord/genesis/cosign", post(remint_superseded))
         .with_state(ProvisionState { engine })
-        .merge(gone(
+        .merge(not_in_0_6::router(
             &[("/v1/accord/family/cosign", "post")],
             "accord.family_cosign_awaits_persist",
             "Co-signing for a household isn't available on this node yet.",
         ))
-        .merge(gone(
+        .merge(not_in_0_6::router(
             &[
                 ("/v1/accord/admit-node", "post"),
                 ("/v1/accord/canonical/add", "post"),
@@ -578,12 +579,12 @@ pub fn router(engine: Arc<Engine>) -> Router {
             "accord.coscrub_awaits_persist",
             "Co-signing a key upgrade isn't available on this node yet.",
         ))
-        .merge(gone(
+        .merge(not_in_0_6::router(
             &[("/v1/accord/canonical/withdraw", "post")],
             "accord.canonical_withdraw_awaits_persist",
             "Leaving a seat isn't available on this node yet. A seat leaves through the genesis ceremony's amendment.",
         ))
-        .merge(gone(
+        .merge(not_in_0_6::router(
             &[("/v1/accord/canonical/supersede", "post")],
             "accord.canonical_supersede_awaits_persist",
             "Changing a seat isn't available on this node yet. A seat changes through the genesis ceremony's amendment.",
@@ -600,6 +601,10 @@ mod tests {
     use tower::ServiceExt;
 
     async fn app() -> Router {
+        engine_and_app().await.1
+    }
+
+    async fn engine_and_app() -> (Arc<Engine>, Router) {
         crate::assert_test_anchor_disarmed("accord_provision::app");
         let signer = Arc::new(LocalSigner::from_parts(
             SigningKey::from_bytes(&[0x7E; 32]),
@@ -610,7 +615,8 @@ mod tests {
         let engine = Engine::with_signer(signer, "sqlite::memory:")
             .await
             .expect("Engine::with_signer (sqlite::memory:)");
-        super::router(Arc::new(engine))
+        let engine = Arc::new(engine);
+        (engine.clone(), super::router(engine))
     }
 
     async fn call(app: &Router, method: &str, uri: &str) -> (StatusCode, serde_json::Value) {
@@ -632,15 +638,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_canonical_servers_is_empty_on_a_fresh_v62_node() {
-        // 0.6 rev 18: persist 62 (CIRISPersist#1274) holds a server canonical only
-        // by the accord's verified co-scrub conferral, and bakes no 0.5 canonical
-        // server row; the v62 genesis is served at /v1/trust-root. A fresh node
-        // answers 200 with no servers (was: the baked 0.5 ciris-canonical-1 row).
-        let (status, v) = call(&app().await, "GET", "/v1/accord/canonical/servers").await;
+    async fn list_canonical_servers_lists_the_seats_of_the_genesis_in_force() {
+        // The genesis in force decides what a canonical server is, so a fresh
+        // node lists exactly its serve seats (before 0.7 the list was read from
+        // conferrals held, and a fresh node answered none).
+        let (engine, app) = engine_and_app().await;
+        let (status, v) = call(&app, "GET", "/v1/accord/canonical/servers").await;
         assert_eq!(status, StatusCode::OK);
-        let servers = v["servers"].as_array().expect("servers array");
-        assert!(servers.is_empty(), "no conferral held on a fresh node: {v}");
+        let listed: Vec<&str> = v["servers"]
+            .as_array()
+            .expect("servers array")
+            .iter()
+            .map(|s| s["key_id"].as_str().expect("key_id"))
+            .collect();
+        let genesis = engine.genesis_in_force().await.expect("genesis in force");
+        let seats: Vec<&str> = genesis.seats().iter().map(|s| s.identity_ref.as_str()).collect();
+        assert_eq!(listed, seats, "{v}");
+        // Persist's `Engine::list_canonical_servers` reads the same seats but
+        // lists only a seat whose key record is stored in `federation_keys`;
+        // a fresh node stores none, so it answers empty here.
+        assert!(engine.list_canonical_servers().await.expect("persist's list").is_empty());
     }
 
     #[tokio::test]
@@ -674,8 +691,9 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}: {v}");
             assert!(v.to_string().contains("_awaits_persist"), "{path} names its reason: {v}");
         }
-        let (status, _) = call(&app, "POST", "/v1/accord/provision-holder").await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        let (status, v) = call(&app, "POST", "/v1/accord/provision-holder").await;
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(v["reason_id"], "accord.provision_holder_retired", "{v}");
         let (status, _) = call(&app, "POST", "/v1/accord/genesis/propose").await;
         assert_eq!(status, StatusCode::GONE);
     }
