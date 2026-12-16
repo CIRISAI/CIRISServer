@@ -59,6 +59,8 @@ pub struct Changes<'a> {
     pub recommit: Vec<(String, CompositePublicKey)>,
     /// Holders to add.
     pub add_holders: Vec<AddedHolder<'a>>,
+    /// Serve nodes to seat, each by its own two signed rows.
+    pub add_seats: Vec<NewSeat>,
 }
 
 fn text(s: &str) -> Value {
@@ -79,6 +81,59 @@ pub fn count_needed(pred: &GenesisPlacement) -> usize {
     strict_majority(pred.holders.len())
 }
 
+/// A serve node a successor adds: the two rows the node signed on its own host
+/// (`POST /v1/ceremony/pipeline/seat-drafts`), read by [`NewSeat::read`].
+#[derive(Clone)]
+pub struct NewSeat {
+    /// The node's identity reference.
+    pub identity_ref: String,
+    /// Its composite public key.
+    pub key: CompositePublicKey,
+    /// Its `key:record`: row id, statement, and end (POSIX ms).
+    pub record: (Digest32, Vec<u8>, u64),
+    /// Its seat binding: row id and statement.
+    pub binding: (Digest32, Vec<u8>),
+    /// The binding's payload, for a person to read.
+    pub binding_payload: Value,
+}
+
+impl NewSeat {
+    /// Read a seat's two statements with no trust in who handed them over:
+    /// the record is the node key's own and Valid under that key, the binding
+    /// is one the bundle reader places (both X-Wing keys, at least one tcp
+    /// hint, the record cited), and both state `cohort_scope` `federation`
+    /// (only a lineage's first bundle places the rows it names, CC 2.1).
+    ///
+    /// # Errors
+    /// The first of these that does not hold.
+    pub fn read(record: &[u8], binding: &[u8]) -> Result<Self, String> {
+        let of = |b: &[u8], what: &str| -> Result<(Digest32, Value), String> {
+            let Ok(Value::Tag(18, inner)) = cde::decode(b) else { return Err(format!("the seat's {what} is not a COSE_Sign1")) };
+            let p = inner.as_array().and_then(|a| a.get(2)).and_then(Value::as_bytes).ok_or(format!("the seat's {what} has no payload"))?;
+            let v = cde::decode(p).map_err(|e| format!("the seat's {what}: {e:?}"))?;
+            if v.get_text("cohort_scope").and_then(Value::as_text) != Some("federation") {
+                return Err(format!("the seat's {what} does not state cohort_scope federation: a later bundle cannot seat it"));
+            }
+            Ok((crate::package::row_id_of(b)?, v))
+        };
+        let (record_id, record_payload) = of(record, "key record")?;
+        let (binding_id, binding_payload) = of(binding, "binding")?;
+        let kr = ciris_persist::ceremony::check_key_record(record).map_err(|e| format!("the seat's key record: {e}"))?;
+        let until = record_payload
+            .get_text("valid_until")
+            .and_then(Value::as_u64)
+            .ok_or("the seat's key record has no valid_until")?;
+        ciris_persist::ceremony::check_seat_binding(binding, &kr.key, &record_id).map_err(|e| format!("the seat's binding: {e}"))?;
+        Ok(Self {
+            identity_ref: ciris_persist::ceremony::identity_ref_of(&kr.key),
+            key: kr.key,
+            record: (record_id, record.to_vec(), until),
+            binding: (binding_id, binding.to_vec()),
+            binding_payload,
+        })
+    }
+}
+
 /// An added holder as the payload names it.
 struct Added {
     identity_ref: String,
@@ -91,6 +146,7 @@ fn payload(
     add_scope: &[String],
     recommit: &BTreeMap<String, Digest32>,
     added: &[Added],
+    seats: &[NewSeat],
     t1_ms: u64,
 ) -> Result<Value, String> {
     if t1_ms <= pred.asserted_at {
@@ -105,7 +161,7 @@ fn payload(
             scope.push(s.clone());
         }
     }
-    if scope == pred.charter.scope && recommit.is_empty() && added.is_empty() {
+    if scope == pred.charter.scope && recommit.is_empty() && added.is_empty() && seats.is_empty() {
         return Err("the amend changes nothing".into());
     }
     for s in &pred.seats {
@@ -113,11 +169,28 @@ fn payload(
             return Err(format!("seat {}'s record ends before the successor's instant: re-seat it first", s.identity_ref));
         }
     }
+    let mut serve: Vec<String> = pred.seats.iter().map(|s| s.identity_ref.clone()).collect();
+    for s in seats {
+        if serve.contains(&s.identity_ref) {
+            return Err(format!("{} is already a seat", s.identity_ref));
+        }
+        if pred.holders.iter().any(|h| h.identity_ref == s.identity_ref) || added.iter().any(|a| a.identity_ref == s.identity_ref) {
+            return Err(format!("{} is a holder; a holder is not a seat", s.identity_ref));
+        }
+        if s.record.2 <= t1_ms {
+            return Err(format!("added seat {}'s record ends before the successor's instant", s.identity_ref));
+        }
+        serve.push(s.identity_ref.clone());
+    }
     let mut cites: Vec<Value> = pred.holders.iter().map(|h| row_ref(&h.record)).collect();
     cites.extend(added.iter().map(|a| row_ref(&a.record)));
     for s in &pred.seats {
         cites.push(row_ref(&s.record));
         cites.push(row_ref(&s.binding));
+    }
+    for s in seats {
+        cites.push(row_ref(&s.record.0));
+        cites.push(row_ref(&s.binding.0));
     }
     for w in &pred.transparency_services {
         cites.push(row_ref(&w.record));
@@ -164,7 +237,7 @@ fn payload(
         (text("holders"), Value::Array(set(holders))),
         (text("version"), Value::Uint(u64::from(pred.version) + 1)),
         (text("asserted_at"), Value::Uint(t1_ms)),
-        (text("serve_nodes"), Value::Array(set(pred.seats.iter().map(|s| text(&s.identity_ref)).collect()))),
+        (text("serve_nodes"), Value::Array(set(serve.iter().map(|s| text(s)).collect()))),
         (text("family_key_id"), text(&pred.family_key_id)),
     ]))
 }
@@ -174,7 +247,15 @@ fn payload(
 /// # Errors
 /// As [`mint`]'s payload rules.
 pub fn successor_payload(pred: &GenesisPlacement, add_scope: &[String], t1_ms: u64) -> Result<Value, String> {
-    payload(pred, add_scope, &BTreeMap::new(), &[], t1_ms)
+    successor_payload_seating(pred, add_scope, &[], t1_ms)
+}
+
+/// [`successor_payload`], also seating `seats`.
+///
+/// # Errors
+/// As [`mint`]'s payload rules.
+pub fn successor_payload_seating(pred: &GenesisPlacement, add_scope: &[String], seats: &[NewSeat], t1_ms: u64) -> Result<Value, String> {
+    payload(pred, add_scope, &BTreeMap::new(), &[], seats, t1_ms)
 }
 
 /// A signed amend.
@@ -359,7 +440,11 @@ pub fn mint(
         added.push(Added { identity_ref: ir, record: id, commitment: d });
     }
 
-    let p = payload(pred, &changes.add_scope, &recommit, &added, t1_ms)?;
+    let p = payload(pred, &changes.add_scope, &recommit, &added, &changes.add_seats, t1_ms)?;
+    for s in &changes.add_seats {
+        rows.insert(s.record.0, s.record.1.clone());
+        rows.insert(s.binding.0, s.binding.1.clone());
+    }
     let mut all: Vec<&dyn CeremonySigner> = counting.clone();
     all.extend(changes.add_holders.iter().map(|a| a.signer));
     let voices = sign_payload(&pred.family_key_id, &p, &all)?;

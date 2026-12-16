@@ -22,7 +22,9 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: genesis-ceremony dry-run --out DIR [--family ID] [--holders A1,B1,C1] \
          [--seat NAME=HOST:PORT[,HOST:PORT...]]... [--t0-ms MS] [--prior-key-material FILE]... [--amend-add-scope S]...\n       \
-         genesis-ceremony amend --predecessor PACKAGE_DIR --out DIR --add-scope S [--root DER] [--t1-ms MS] [--known-successor DIR]...\n\
+         genesis-ceremony amend --predecessor PACKAGE_DIR --out DIR [--add-scope S]... [--add-seat SEAT_DRAFTS.json]... [--root DER] [--t1-ms MS] [--known-successor DIR]...\n\
+         {SIGN_AMEND_USAGE}\n       \
+         genesis-ceremony check-amend --predecessor PACKAGE_DIR --amend DIR [--root DER] [--import-out FILE]\n\
          {SIGN_USAGE}\n       \
          genesis-ceremony voice-draft --statement FILE --voicer IDENTITY_REF --out DRAFT.json"
     );
@@ -107,12 +109,14 @@ fn dry_run(args: &[String]) -> Result<(), String> {
 /// `amend`: read a predecessor package (read only) through Verify, and write the
 /// successor's unsigned payload for its holders to sign. Signing a real amend
 /// needs the hardware signer, which this build does not have.
+/// `amend`: write the UNSIGNED successor of a predecessor package, adding
+/// scopes and/or seats.
 fn amend(args: &[String]) -> Result<(), String> {
-    use ciris_genesis_ceremony::amend::{count_needed, successor_payload};
-    use ciris_genesis_ceremony::check::store_of;
-    use ciris_verify_core::edition2::genesis::{read_genesis_bundles, Anchor, GenesisInput, GenesisVerdict};
+    use ciris_genesis_ceremony::amend::count_needed;
+    use ciris_genesis_ceremony::successor;
     let (mut pred_dir, mut out, mut root, mut t1) = (None, None, None, None);
     let mut add_scope: Vec<String> = Vec::new();
+    let mut seats = Vec::new();
     let mut known: Vec<(String, String)> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -122,6 +126,7 @@ fn amend(args: &[String]) -> Result<(), String> {
             "--out" => out = Some(PathBuf::from(val()?)),
             "--root" => root = Some(PathBuf::from(val()?)),
             "--add-scope" => add_scope.push(val()?),
+            "--add-seat" => seats.push(successor::read_seat_answer(&PathBuf::from(val()?))?),
             "--known-successor" => {
                 let f = PathBuf::from(val()?);
                 let f = if f.is_dir() { f.join("terms.json") } else { f };
@@ -137,69 +142,155 @@ fn amend(args: &[String]) -> Result<(), String> {
     }
     let pred_dir = pred_dir.ok_or("--predecessor DIR is required")?;
     let out = out.ok_or("--out DIR is required")?;
-    let loaded = ciris_genesis_ceremony::package::load(&pred_dir)?;
-    let roots = match &root {
-        Some(r) => store_of(&std::fs::read(r).map_err(|e| format!("{}: {e}", r.display()))?),
-        None => ciris_verify_core::trust_anchor_store::baked::default_store(),
-    };
-    let kids = loaded.terms["holders"]
-        .as_array()
-        .ok_or("terms.json: no holders")?
-        .iter()
-        .map(|h| {
-            h["identity_ref"]
-                .as_str()
-                .and_then(ciris_verify_core::edition2::identity_ref_thumbprint)
-                .ok_or("terms.json: a holder's identity_ref")
-        })
-        .collect::<Result<_, _>>()?;
-    let anchor = Anchor::Thumbprints(kids);
-    let r = read_genesis_bundles(&GenesisInput {
-        statements: &loaded.voices,
-        rows: &loaded.rows,
-        anchor: Some(&anchor),
-        predecessors: &[],
-        attestation_roots: &roots,
-    });
-    let pred = match r.bundles.as_slice() {
-        [b] => match &b.verdict {
-            GenesisVerdict::Valid(p) => (**p).clone(),
-            other => return Err(format!("the predecessor is not Valid: {other:?}")),
-        },
-        _ => return Err(format!("{} bundles in the predecessor package", r.bundles.len())),
-    };
+    let pred = successor::read_predecessor(&pred_dir, &roots_of(root.as_deref())?)?.placement;
     // Rule 4: one successor per predecessor.
     if let Some((_, other)) = known.iter().find(|(prev, _)| *prev == hex::encode(pred.object_id)) {
         return Err(format!("a successor of this predecessor already exists ({other}); a second would fork the lineage"));
     }
-    if out.join("successor-terms.json").exists() {
-        return Err(format!("{} already holds a successor; it is not overwritten", out.display()));
-    }
     let t1 = t1.unwrap_or_else(|| {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("time").as_millis() as u64
     });
-    let payload = successor_payload(&pred, &add_scope, t1)?;
-    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-    let bytes = ciris_verify_core::cde::encode(&payload);
-    std::fs::write(out.join("successor-payload.cbor"), &bytes).map_err(|e| e.to_string())?;
-    let oid = ciris_verify_core::edition2::object_id("ceg-genesis-bundle/2", None, &bytes);
-    let terms = serde_json::json!({
-        "prev": hex::encode(pred.object_id),
-        "version": pred.version + 1,
-        "family_key_id": pred.family_key_id,
-        "asserted_at_ms": t1,
-        "bundle_object_id": hex::encode(oid),
-        "count": {"holders": pred.holders.len(), "needed": count_needed(&pred)},
-        "payload": ciris_genesis_ceremony::package::json_of(&payload),
-        "signed": false,
-    });
-    std::fs::write(out.join("successor-terms.json"), serde_json::to_string_pretty(&terms).expect("json") + "\n")
-        .map_err(|e| e.to_string())?;
+    let oid = successor::write(&out, &pred, &add_scope, &seats, t1)?;
     println!(
         "predecessor {} reads Valid; successor version {} object id {} needs {} of {} holders under the keys it seats",
         hex::encode(pred.object_id), pred.version + 1, hex::encode(oid), count_needed(&pred), pred.holders.len()
     );
-    println!("UNSIGNED: signing needs the hardware signer (not built). Payload: {}", out.join("successor-payload.cbor").display());
+    print!("{}", successor::summary(&successor::open(&out, &pred)?, &pred));
+    println!("UNSIGNED. Each holder signs with: genesis-ceremony sign-amend --predecessor {} --amend {}", pred_dir.display(), out.display());
+    Ok(())
+}
+
+/// The attestation roots: one DER file, or the production baked roots.
+fn roots_of(root: Option<&std::path::Path>) -> Result<ciris_verify_core::trust_anchor_store::TrustAnchorStore, String> {
+    match root {
+        Some(r) => Ok(ciris_genesis_ceremony::check::store_of(&std::fs::read(r).map_err(|e| format!("{}: {e}", r.display()))?)),
+        None => Ok(ciris_verify_core::trust_anchor_store::baked::default_store()),
+    }
+}
+
+const SIGN_AMEND_USAGE: &str = "usage: genesis-ceremony sign-amend --predecessor PACKAGE_DIR --amend DIR [--root DER] [--yes]\n  \
+     accord holder (YubiKey): --key-id A1|B1|C1 --mldsa-seed FILE [--module LIBYKCS11] [--piv-slot 9c] [--pin-stdin]\n  \
+     rehearsal (software seeds): --ed25519-seed FILE --mldsa-secret FILE";
+
+/// `sign-amend`: show what the successor changes, take "yes", sign it as one
+/// holder of the trust root in force, read it back through Verify, write it.
+fn sign_amend(args: &[String]) -> Result<(), String> {
+    use ciris_genesis_ceremony::draft::Header;
+    use ciris_genesis_ceremony::signer::{read_seed_file, CeremonySigner, SoftwareSigner};
+    use ciris_genesis_ceremony::successor;
+    let (mut pred_dir, mut dir, mut root, mut ed_seed, mut ml_seed, mut key_id) = (None, None, None, None, None, None);
+    let (mut module, mut slot, mut pin_stdin, mut yes) = (None, "9c".to_owned(), false, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().ok_or(format!("{a} needs a value\n{SIGN_AMEND_USAGE}"));
+        match a.as_str() {
+            "--predecessor" => pred_dir = Some(PathBuf::from(val()?)),
+            "--amend" => dir = Some(PathBuf::from(val()?)),
+            "--root" => root = Some(PathBuf::from(val()?)),
+            "--ed25519-seed" => ed_seed = Some(PathBuf::from(val()?)),
+            "--mldsa-seed" | "--mldsa-secret" => ml_seed = Some(PathBuf::from(val()?)),
+            "--key-id" => key_id = Some(val()?),
+            "--module" => module = Some(PathBuf::from(val()?)),
+            "--piv-slot" => slot = val()?,
+            "--pin-stdin" => pin_stdin = true,
+            "--yes" => yes = true,
+            other => return Err(format!("unknown argument {other}\n{SIGN_AMEND_USAGE}")),
+        }
+    }
+    let pred_dir = pred_dir.ok_or(format!("--predecessor is required\n{SIGN_AMEND_USAGE}"))?;
+    let dir = dir.ok_or(format!("--amend is required\n{SIGN_AMEND_USAGE}"))?;
+    let ml_seed = ml_seed.ok_or(format!("the ML-DSA-65 half (--mldsa-seed FILE) is required\n{SIGN_AMEND_USAGE}"))?;
+    let roots = roots_of(root.as_deref())?;
+    let pred = successor::read_predecessor(&pred_dir, &roots)?;
+    let s = successor::open(&dir, &pred.placement)?;
+    eprintln!("THE TRUST ROOT CHANGE ({}):\n{}", dir.display(), successor::summary(&s, &pred.placement));
+
+    let mldsa = read_seed_file(&ml_seed)?;
+    let confirm = |who: &str| -> Result<(), String> {
+        eprintln!("Signing as {who}.");
+        if yes {
+            return Ok(());
+        }
+        eprint!("Type yes to sign this trust root change: ");
+        if stdin_line()? != "yes" {
+            return Err("not confirmed: nothing signed".into());
+        }
+        Ok(())
+    };
+    let signer: Box<dyn CeremonySigner> = if let Some(ed) = &ed_seed {
+        let ed = read_seed_file(ed)?;
+        let x = SoftwareSigner::from_seeds(&mldsa, &ed, None);
+        confirm(&format!("{} (software seeds, rehearsal)", x.identity_ref()))?;
+        Box::new(x)
+    } else {
+        let label = key_id.as_deref().ok_or(format!("--key-id names the holder\n{SIGN_AMEND_USAGE}"))?;
+        let (_, want) = GENESIS_HOLDER_ED25519.iter().find(|(l, _)| *l == label).ok_or(format!("{label} is no genesis holder"))?;
+        let h = pred
+            .placement
+            .holders
+            .iter()
+            .find(|h| b64_encode(h.key.ed25519_half()) == *want)
+            .ok_or(format!("the trust root in force does not seat {label}'s key"))?;
+        // The token check reads only the key and the reference.
+        let header = Header {
+            kid: h.kid,
+            iss: h.identity_ref.clone(),
+            sub: pred.placement.family_key_id.clone(),
+            typ: ciris_verify_core::edition2::genesis::GENESIS_BUNDLE_TYP.into(),
+            row_type: String::new(),
+            family: String::new(),
+        };
+        token_signer(&mldsa, Some(label), &header, module, &slot, pin_stdin, &confirm)?
+    };
+    drop(mldsa);
+    let out = dir.join(format!("voice-{}.cose", &hex::encode(signer.kid())[..16]));
+    if out.exists() {
+        return Err(format!("{} exists: this holder has signed already", out.display()));
+    }
+    let st = successor::voice(&s, &pred, signer.as_ref(), &roots)?;
+    std::fs::write(&out, &st).map_err(|e| format!("{}: {e}", out.display()))?;
+    eprintln!("signed as {}: {}", signer.identity_ref(), out.display());
+    match successor::check(&dir, &pred, &roots) {
+        Ok(_) => eprintln!("the count is met: run check-amend"),
+        Err(e) => eprintln!("not complete yet: {e}"),
+    }
+    Ok(())
+}
+
+/// `check-amend`: read the signed successor through Verify and write the body
+/// a node's `POST /v1/trust-root/import` takes.
+fn check_amend(args: &[String]) -> Result<(), String> {
+    use ciris_genesis_ceremony::successor;
+    let (mut pred_dir, mut dir, mut root, mut out) = (None, None, None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().ok_or(format!("{a} needs a value"));
+        match a.as_str() {
+            "--predecessor" => pred_dir = Some(PathBuf::from(val()?)),
+            "--amend" => dir = Some(PathBuf::from(val()?)),
+            "--root" => root = Some(PathBuf::from(val()?)),
+            "--import-out" => out = Some(PathBuf::from(val()?)),
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let (Some(pred_dir), Some(dir)) = (pred_dir, dir) else {
+        return Err("usage: genesis-ceremony check-amend --predecessor PACKAGE_DIR --amend DIR [--root DER] [--import-out FILE]".into());
+    };
+    let roots = roots_of(root.as_deref())?;
+    let pred = successor::read_predecessor(&pred_dir, &roots)?;
+    let (p, statements) = successor::check(&dir, &pred, &roots)?;
+    println!("VALID: version {}, {}, signed by {}", p.version, hex::encode(p.object_id), p.counted.join(", "));
+    for s in &p.seats {
+        println!("  seat {}", s.identity_ref);
+    }
+    if let Some(out) = out {
+        if out.exists() {
+            return Err(format!("{} exists; not overwritten", out.display()));
+        }
+        let body = serde_json::json!({ "statements": statements.iter().map(hex::encode).collect::<Vec<_>>() });
+        std::fs::write(&out, body.to_string() + "\n").map_err(|e| format!("{}: {e}", out.display()))?;
+        println!("import body: {}", out.display());
+    }
     Ok(())
 }
 
@@ -516,6 +607,8 @@ fn main() -> ExitCode {
         "amend" => amend(&args[1..]),
         "sign-draft" => sign_draft(&args[1..]),
         "voice-draft" => voice_draft(&args[1..]),
+        "sign-amend" => sign_amend(&args[1..]),
+        "check-amend" => check_amend(&args[1..]),
         _ => return usage(),
     };
     match res {

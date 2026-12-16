@@ -77,8 +77,25 @@ Every new commitment is fresh (never one the lineage named or spent, never share
   checks it through Verify, and writes `<out>/amend/` (voices, `terms.json` with `prev` and the count, `SHA256SUMS`).
 - `amend --predecessor PACKAGE_DIR --out DIR --add-scope S [--root DER] [--t1-ms MS] [--known-successor DIR]...`
   reads a predecessor package read-only through Verify (the production baked roots unless `--root`), refuses one that
-  is not Valid, and writes the successor's UNSIGNED payload (`successor-payload.cbor`, `successor-terms.json`). Signing
-  it needs the hardware signer, which is not built.
+  is not Valid, and writes the successor's UNSIGNED payload (`successor-payload.cbor`, `successor-terms.json`).
+  `--add-seat FILE` (repeatable) seats a server. FILE is that server's own answer to
+  `POST /v1/ceremony/pipeline/seat-drafts`: its signed key record and seat binding. Both are read through Verify, and
+  either one not at `cohort_scope: federation` is refused.
+
+## Signing an amend (sign-amend, check-amend)
+
+    # each holder in turn, YubiKey in, stick mounted
+    genesis-ceremony sign-amend --predecessor PACKAGE_DIR --amend DIR --key-id A1 --mldsa-seed FILE \
+      [--root DER] [--module LIB] [--piv-slot 9c] [--pin-stdin] [--yes]
+    # anyone, at any time: how many holders have signed, and whether it is Valid
+    genesis-ceremony check-amend --predecessor PACKAGE_DIR --amend DIR [--root DER] [--import-out FILE]
+
+Both commands rebuild the payload from the predecessor and the added servers' own statements, and refuse the directory
+unless the payload in it is the same bytes. They print everything the successor changes: each added server's identity,
+key, key end, rows and the address it is dialled at. A holder compares those with the server before typing `yes`.
+`--import-out` writes the body for `POST /v1/trust-root/import`.
+
+Do not import a successor into a node that shares a mesh with others until the release notes say that mesh is ready.
 
 **`sub_delegation` is carried as a scope string.** Verify v23.8.0's charter is a closed map (`recovery_commitments`,
 `scope`, `halt_fuse_secs`, `attach_window_secs`, `receipt_cadence_secs`, `receipt_quorum`, `transparency_services`);
