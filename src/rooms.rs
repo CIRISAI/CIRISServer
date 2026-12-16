@@ -7276,6 +7276,7 @@ impl RoomsHost {
             return self.put_chunked_file(room, person, name, format, data).await;
         }
         shaped_link_allows(self.mesh.as_deref(), data.len() as u64)?;
+        disk_allows(data.len() as u64)?;
         let (w, voice) = self.writer_in(room, person).await?;
         // The blob: the bytes (public), or the bytes sealed under the
         // writer's own current key (private).
@@ -7387,6 +7388,7 @@ impl RoomsHost {
         use ciris_persist::ask::chunks::{plan_file, StreamKey, DEFAULT_CHUNK_BYTES};
         use ciris_persist::ask::produce::{FileAddress, FileBody};
         shaped_link_allows(self.mesh.as_deref(), data.len() as u64)?;
+        disk_allows(data.len() as u64)?;
         let (w, voice) = self.writer_in(room, person).await?;
         let sid_bytes = rand32().map_err(store)?;
         let stream_id = format!("file-{}", hex::encode(sid_bytes));
@@ -7559,6 +7561,7 @@ impl RoomsHost {
                 return Err(Refusal::new(404, "files.bytes_not_held", format!("file row {} is withdrawn; its bytes are cut", row_hex(row))));
             }
             shaped_link_allows(self.mesh.as_deref(), size)?;
+            disk_allows(size)?;
             let (end, parked) = self.pull_blob(room, row).await;
             tracing::info!(row = %row_hex(row), end = ?end, parked = ?parked, "rooms: a chunked file's pull");
             // A wait edge names is passed on; a pull that is still running
@@ -7655,6 +7658,7 @@ impl RoomsHost {
         };
         if !held_here {
             shaped_link_allows(self.mesh.as_deref(), f.size)?;
+            disk_allows(f.size)?;
         }
         let backend = self
             .engine
@@ -8117,6 +8121,20 @@ pub const SHAPED_BLOB_FRAME_REFUSED: &str = ciris_edge::mesh::wire::shaper::TOKE
 /// 47.0.1 uses it; edge 47.0.0's own `MAX_SHAPED_FILE_BYTES` says 64 KiB). A
 /// file over it never travels a shaped link: edge's `mesh_shape_file_too_large`.
 pub const SHAPED_TIER_FILE_BOUND: u64 = 16 * 1024;
+
+/// A file that would go into the reserve a full disk needs is refused before
+/// anything is written or pulled (CIRISServer#1025).
+fn disk_allows(size: u64) -> Result<(), Refusal> {
+    if crate::disk_watch::room_for(size) {
+        return Ok(());
+    }
+    tracing::warn!(size, "files: refused, the disk has no room for it");
+    Err(Refusal::new(
+        507,
+        "files.disk_full",
+        "This device is almost out of storage space, so it can't keep this file. Free up some space and try again.",
+    ))
+}
 
 /// 0.6 rev 16: a shaped_only node's file upload or pull (of bytes not held
 /// here) ends by name before anything is sent: over

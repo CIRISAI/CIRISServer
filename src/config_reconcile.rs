@@ -148,20 +148,14 @@ pub const DEFAULT_RETENTION_CADENCE_SECS: u64 = 3600;
 /// `retention.max_age_days = 0` (see [`ResolvedConfig::retention_max_age_days`]).
 pub const DEFAULT_RETENTION_MAX_AGE_DAYS: u32 = 90;
 
-/// Default for `retention.max_disk_gb` — **0, meaning no disk cap** (opt-in).
+/// Default for `retention.max_disk_gb` — **0, meaning no cap of the node's own**.
 ///
-/// Not a shrug: disk-pressure eviction is unsafe to bake on SQLite, which is what
-/// a node actually runs. The pressure signal is `PRAGMA page_count * page_size`,
-/// and SQLite does not return pages to the OS on DELETE — freed pages go on the
-/// freelist and `page_count` stays put. So the signal that TRIGGERED the eviction
-/// cannot be cleared BY the eviction: once over the cap, every pass would cut to
-/// the remaining trace window's midpoint, halving it again and again until the
-/// table is empty, and the operator's first symptom would be a node with no
-/// traces at all. Time-bound eviction has no such feedback path — it removes
-/// exactly what is older than the cutoff and then stops.
-///
-/// The knob stays live for Postgres deployments (where `pg_relation_size` does
-/// fall after a delete) and for operators who accept the SQLite behaviour.
+/// The cap counts everything the node keeps on disk: the database, its
+/// write-ahead log, logs, backups and temporary files
+/// ([`crate::disk_watch`], CIRISServer#1025). At the cap the node refuses
+/// files and says so; nothing stored is deleted to get under it. In 0.5 it
+/// counted the database's pages only and evicted traces, which could never
+/// clear it: SQLite keeps freed pages. With no cap, the free disk decides.
 pub const DEFAULT_RETENTION_MAX_DISK_GB: u64 = 0;
 
 /// Default for `retention.audit_log_max_age_days` — **0, meaning never** (opt-in).
