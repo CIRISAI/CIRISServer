@@ -157,11 +157,10 @@ async fn grant(State(e): State<St>, b: axum::body::Bytes) -> Response {
         Ok(p) => p,
         Err(r) => return r,
     };
-    let bundle = match e.genesis_in_force().await {
-        Ok(g) => match g.head {
-            Some(h) => h.object_id,
-            None => return refused("no genesis in force on this node"),
-        },
+    // The bundle in force for this node's reader, as the registry names it.
+    let bundle = match crate::registry_builds::bundle_in_force_for_node(&e).await {
+        Ok(Some(b)) => b,
+        Ok(None) => return refused("no genesis in force on this node"),
         Err(err) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "ceremony.refused", format!("{err:?}")),
     };
     match pipeline_grant(&holder, req.pipeline.trim(), &[SCOPE], &[req.project.trim()], &bundle, now_ms()) {
@@ -357,13 +356,31 @@ pub async fn seat_rows(
     now: u64,
     until: u64,
 ) -> Result<serde_json::Value, Response> {
-    use ciris_persist::ceremony::{check_seat_binding, row_id_of, seat_binding_terms};
+    use ciris_persist::ceremony::{
+        check_seat_binding, later_seat_binding_draft, later_seat_key_record_draft, row_id_of, seat_binding_draft,
+        seat_key_record_draft,
+    };
     let iref = ciris_persist::ceremony::identity_ref_of(key);
-    let rec_draft = ciris_persist::ceremony::key_record_draft(key, &["node"], now, Some(until), None).map_err(|err| bad(format!("seat record: {err}")))?;
+    // A seat a LATER bundle adds states its own placement (`cohort_scope`
+    // federation, persist 63.1's later-seat drafts); a seat of the first
+    // bundle states none. Later whenever this node already has a genesis.
+    let later = match e.genesis_in_force().await {
+        Ok(g) => g.head.is_some(),
+        Err(err) => return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "ceremony.refused", format!("read the genesis in force: {err}"))),
+    };
+    let rec_draft = if later {
+        later_seat_key_record_draft(key, now, Some(until))
+    } else {
+        seat_key_record_draft(key, now, Some(until))
+    }
+    .map_err(|err| bad(format!("seat record: {err}")))?;
     let rec_id = row_id_of(&rec_draft).ok_or_else(|| bad("seat record: no row id"))?;
-    let mut terms = seat_binding_terms(key, &rec_id, now, transport, hints);
-    terms.cohort_scope = Some("federation".to_owned());
-    let bind_draft = ciris_persist::federation::edition2::occurrence::bind_draft(&terms, &terms.occurrence_key_id).map_err(|err| bad(format!("seat binding: {err}")))?;
+    let bind_draft = if later {
+        later_seat_binding_draft(key, &rec_id, now, transport, hints)
+    } else {
+        seat_binding_draft(key, &rec_id, now, transport, hints)
+    }
+    .map_err(|err| bad(format!("seat binding: {err}")))?;
     let bind_id = row_id_of(&bind_draft).ok_or_else(|| bad("seat binding: no row id"))?;
     let sign_err = |err: ciris_persist::engine::SignError| refuse(StatusCode::SERVICE_UNAVAILABLE, "ceremony.refused", format!("sign: {err}"));
     let rec = e.sign_draft(&rec_draft).await.map_err(sign_err)?;
@@ -381,6 +398,7 @@ pub async fn seat_rows(
         "binding": { "row_id": hex::encode(bind_id), "statement": hex::encode(&bind) },
         "binding_check": binding_check,
         "asserted_at_ms": now,
+        "later_bundle": later,
     }))
 }
 

@@ -190,12 +190,11 @@ impl Upstream for SeatsUpstream {
         let own = crate::node_key::this_node_id(&self.engine).await.map_err(|e| e.to_string())?;
         let seats: Vec<String> = self
             .engine
-            .genesis_in_force()
+            .seats_in_force_for_node()
             .await
             .map_err(|e| format!("read the seats: {e}"))?
-            .seats()
-            .iter()
-            .map(|s| s.identity_ref.clone())
+            .into_iter()
+            .map(|s| s.identity_ref)
             .filter(|s| *s != own)
             .collect();
         if seats.is_empty() {
@@ -493,15 +492,12 @@ async fn draft(
         Ok(KeyConfers::Waiting { lacks }) => return waiting(lacks.iter().map(RowId::hex).collect()),
         Err(e) => return root_error("read the pipeline's grant", &e),
     };
-    // The bundle in force: the head the row names.
-    let head = match st.engine.genesis_in_force().await {
-        Ok(g) => match g.head {
-            Some(h) => h.object_id,
-            None => return waiting(vec!["bundle".to_owned()]),
-        },
-        Err(e) => {
-            return refuse(StatusCode::SERVICE_UNAVAILABLE, "builds.store_unavailable", "store_unavailable", format!("read the genesis in force: {e}"))
-        }
+    // The bundle in force FOR THIS NODE (its reader's acknowledgements, as
+    // persist 63.1 reads a manifest's `head`): the head the row names.
+    let head = match bundle_in_force_for_node(&st.engine).await {
+        Ok(Some(h)) => h,
+        Ok(None) => return waiting(vec!["bundle".to_owned()]),
+        Err(e) => return root_error("read the bundle in force for this node", &e),
     };
     let asserted_at_ms = now_ms();
     let drafted = match kind {
@@ -991,4 +987,18 @@ mod tests {
         assert!(hex32("x", "abcd").is_err());
         assert!(hex32("x", &"zz".repeat(32)).is_err());
     }
+}
+
+/// The bundle in force for this node's reader (`ask::root::in_force` with
+/// `Engine::node_root_reader`), its object id; `None` where none or several
+/// heads are in force. What a manifest or a pipeline grant this node drafts
+/// names as its `head` (persist 63.1).
+///
+/// # Errors
+/// The root lane's read.
+pub async fn bundle_in_force_for_node(engine: &Engine) -> Result<Option<[u8; 32]>, ciris_persist::ask::root::RootError> {
+    let reader = engine.node_root_reader().await?;
+    let dir = engine.federation_directory();
+    let r = ciris_persist::ask::root::in_force(dir.as_ref(), reader.as_ref(), None).await?;
+    Ok(r.bundle.map(|b| b.0))
 }

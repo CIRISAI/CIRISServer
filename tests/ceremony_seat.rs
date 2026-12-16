@@ -56,6 +56,7 @@ async fn a_later_bundle_seats_a_new_serve_node() {
         .await
         .unwrap_or_else(|_| panic!("seat rows"));
     assert_eq!(rows["binding_check"], "ok", "{rows}");
+    assert_eq!(rows["later_bundle"], true, "a node on a genesis drafts a later seat: {rows}");
     let h = |k: &str| hex::decode(rows[k]["statement"].as_str().unwrap()).unwrap();
     let id = |k: &str| <[u8; 32]>::try_from(hex::decode(rows[k]["row_id"].as_str().unwrap()).unwrap()).unwrap();
     let iref = rows["seat"].as_str().unwrap().to_owned();

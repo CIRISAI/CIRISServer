@@ -282,6 +282,16 @@ async fn a_granted_pipeline_registers_a_build_and_reads_it_back_standing() {
     assert_eq!(st, StatusCode::OK, "the draft for a granted pipeline: {body}");
     let hexed = |k: &str| hex::decode(body[k].as_str().expect("hex member")).expect("hex");
     let draft = Draft { protected: hexed("protected"), payload: hexed("payload"), sig_structure: hexed("sig_structure") };
+    // The draft names the bundle in force for this node (persist 63.1 reads
+    // a manifest's head against the grant's bundle).
+    let in_force = ciris_server::registry_builds::bundle_in_force_for_node(&w.node)
+        .await
+        .expect("the root lane")
+        .expect("one bundle in force for this node");
+    assert!(
+        draft.payload.windows(32).any(|win| win == in_force) || draft.sig_structure.windows(32).any(|win| win == in_force),
+        "the drafted manifest names the bundle in force for this node"
+    );
     // The pipeline signs the drafted bytes with its own key.
     let statement = sign_with(&w.pipeline, &draft);
     let row = RowId::of_statement(&statement).expect("the row id");

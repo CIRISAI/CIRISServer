@@ -427,7 +427,7 @@ pub(crate) fn open_holder_ed25519(
 // ─── the canonical servers ────────────────────────────────────────────────────
 
 /// `GET /v1/accord/canonical/servers` — the canonical servers: the serve
-/// seats of the genesis bundle in force (`genesis_in_force().seats()`), each
+/// seats in force for this node (`Engine::seats_in_force_for_node`), each
 /// with its key record's public halves and the dial hints the bundle signs
 /// for it. Backs the Trust Root card's "Canonical servers" list. Read-only.
 ///
@@ -438,31 +438,35 @@ pub(crate) fn open_holder_ed25519(
 async fn list_canonical_servers(State(st): State<ProvisionState>) -> Response {
     use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine as _;
-    let g = match st.engine.genesis_in_force().await {
-        Ok(g) => g,
+    // 0.7.2: the seats in force for THIS node's reader (persist 63.1
+    // `Engine::seats_in_force_for_node`: a seat a later bundle drops reads
+    // gone once this node acknowledges that bundle).
+    let seats = match st.engine.seats_in_force_for_node().await {
+        Ok(s) => s,
         Err(e) => {
             return err(
                 StatusCode::SERVICE_UNAVAILABLE,
-                &format!("read the genesis in force: {e}"),
+                &format!("read the seats in force: {e}"),
             )
         }
     };
-    let mut hints: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
-        std::collections::BTreeMap::new();
-    for (key_id, h) in ciris_persist::federation::edition2::genesis::bootstrap_hints(&g) {
-        hints.entry(key_id).or_default().push(hint_json(&h));
-    }
     let dir = st.engine.federation_directory();
     let mut servers = Vec::new();
-    for seat in g.seats() {
+    for seat in &seats {
         let held = crate::held_key::held(dir.as_ref(), &seat.identity_ref).await.ok().flatten();
+        let hints: Vec<serde_json::Value> = seat
+            .dial_hints
+            .iter()
+            .filter(|h| !matches!(h, ciris_verify_core::edition2::fedcode::Hint::Unknown { .. }))
+            .map(hint_json)
+            .collect();
         servers.push(serde_json::json!({
             "key_id": seat.identity_ref,
             "identity_type": held.as_ref().map(|h| h.identity_type.join(",")),
-            "pubkey_ed25519_base64": held.as_ref().map(|h| B64.encode(&h.ed25519)),
-            "pubkey_ml_dsa_65_base64": held.as_ref().map(|h| B64.encode(&h.ml_dsa_65)),
+            "pubkey_ed25519_base64": B64.encode(seat.key.ed25519_half()),
+            "pubkey_ml_dsa_65_base64": B64.encode(seat.key.mldsa65_half()),
             "valid_until": seat.valid_until,
-            "transport_hints": hints.get(&seat.identity_ref).cloned().map_or(serde_json::Value::Null, serde_json::Value::Array),
+            "transport_hints": if hints.is_empty() { serde_json::Value::Null } else { serde_json::Value::Array(hints) },
         }));
     }
     (StatusCode::OK, Json(serde_json::json!({ "servers": servers }))).into_response()
@@ -651,9 +655,11 @@ mod tests {
             .iter()
             .map(|s| s["key_id"].as_str().expect("key_id"))
             .collect();
-        let genesis = engine.genesis_in_force().await.expect("genesis in force");
-        let seats: Vec<&str> = genesis.seats().iter().map(|s| s.identity_ref.as_str()).collect();
+        let in_force = engine.seats_in_force_for_node().await.expect("seats in force");
+        let seats: Vec<&str> = in_force.iter().map(|s| s.identity_ref.as_str()).collect();
+        assert!(!seats.is_empty(), "the baked genesis seats servers");
         assert_eq!(listed, seats, "{v}");
+        assert!(v["servers"][0]["pubkey_ed25519_base64"].is_string(), "the seat's own key: {v}");
         // Persist's `Engine::list_canonical_servers` reads the same seats but
         // lists only a seat whose key record is stored in `federation_keys`;
         // a fresh node stores none, so it answers empty here.
