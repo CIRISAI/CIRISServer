@@ -197,6 +197,14 @@ pub async fn wake_store() {
     }
 }
 
+/// The class edge's Files plane is told when no shaping policy states one: a
+/// phone, or nothing. Which network a phone is on is not known here, and both
+/// phone classes have the same bound.
+fn fetch_class(device_class: &str) -> Option<ciris_edge::mesh::shape::BudgetClass> {
+    use crate::gone::persist::federation::types::device_class as class;
+    (device_class == class::PHONE).then_some(ciris_edge::mesh::shape::BudgetClass::PhoneCellular)
+}
+
 /// The shortest time between two tellings of [`spawn_arrivals`].
 const ARRIVALS_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -734,6 +742,13 @@ impl MeshRuntime {
             "direct links: NAT traversal settings handed to edge (a node proposes through its \
              facilitator; a transport node serves one on UDP beside its listener)"
         );
+        if direct.proposing && !direct.has_facilitator {
+            tracing::warn!(
+                transport = s.transport,
+                "direct links: no meeting point: this node knows no bootstrap peer, so it never asks for a direct link \
+                 and its calls and files stay on the relay. Name one with CIRIS_DIRECT_LINK_FACILITATOR=ip:port"
+            );
+        }
         rns.direct.clone_from(&direct.rns);
         let idle = rns.idle_timeout;
         let step_t0 = std::time::Instant::now();
@@ -805,7 +820,15 @@ impl MeshRuntime {
         // The Files plane (0.6 rev 6). On persist at this pin every blob
         // verb answers `Unavailable`; the file routes fall back to inline
         // rows for small files and refuse larger ones by name.
-        wire.blob = Some(ciris_edge::mesh::wire::blob::BlobWireConfig::default());
+        // Edge bounds what a phone fetches on its own (16 MiB a file) only
+        // when it knows it is one, and it learned that from the shaping
+        // policy alone: with no policy saved there was no bound on a phone
+        // either. Other classes have none here; `disk_watch` stops the
+        // fetching before the disk runs short.
+        wire.blob = Some(ciris_edge::mesh::wire::blob::BlobWireConfig {
+            device_class: fetch_class(crate::backend::host_device_class()),
+            ..Default::default()
+        });
         // Calls (0.6 rev 7): edge 47's call wire. Calls ride the media plane
         // (`wire.media_plane`, edge's default ON); a shaped-only node refuses
         // every call by name (`call_refused_shaped_only`).
@@ -1549,6 +1572,15 @@ mod direct_settings_tests {
 
     fn a(s: &str) -> std::net::SocketAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_phone_is_bounded_in_what_it_fetches_on_its_own_and_a_laptop_is_not() {
+        use ciris_edge::mesh::wire::blob::{OwedMax, PHONE_OWED_MAX};
+        let bound = |class| OwedMax::ByClass.resolve(fetch_class(class));
+        assert_eq!(bound("phone"), Some(PHONE_OWED_MAX));
+        assert_eq!(bound("laptop"), None);
+        assert_eq!(bound("server"), None);
     }
 
     #[test]
