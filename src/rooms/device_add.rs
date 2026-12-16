@@ -89,7 +89,7 @@ impl RoomsHost {
     /// The sealed store, or persist's producer.
     pub async fn device_join_offer(&self, person: &str) -> Result<JoinOffer, Refusal> {
         let voices = self.voices().await?;
-        let dw = Writer::of(voices.device(person).await.map_err(store)?)
+        let dw = Writer::of(self.device_key(person).await?)
             .await
             .map_err(store)?;
         let binding = voices
@@ -238,7 +238,7 @@ impl RoomsHost {
     /// # Errors
     /// The sealed store, or persist's producer.
     pub async fn device_voice(&self, person: &str, statement: &[u8]) -> Result<Vec<u8>, Refusal> {
-        let dw = Writer::of(self.voices().await?.device(person).await.map_err(store)?)
+        let dw = Writer::of(self.device_key(person).await?)
             .await
             .map_err(store)?;
         let d = pr::further_voice(statement, &dw.pen).map_err(|e| write_failed("further_voice (device)", e))?;
@@ -330,7 +330,7 @@ impl RoomsHost {
         if !voices.has_device(person).await.map_err(store)? {
             return Ok(None);
         }
-        let mut dw = Writer::of(voices.device(person).await.map_err(store)?)
+        let mut dw = Writer::of(self.device_key(person).await?)
             .await
             .map_err(store)?;
         if !self.device_seated(person, &dw.pen.iss).await? {
@@ -364,7 +364,7 @@ impl RoomsHost {
     /// # Errors
     /// The sealed store.
     pub async fn device_key_of(&self, person: &str) -> Result<String, Refusal> {
-        let dw = Writer::of(self.voices().await?.device(person).await.map_err(store)?)
+        let dw = Writer::of(self.device_key(person).await?)
             .await
             .map_err(store)?;
         Ok(dw.pen.iss.clone())

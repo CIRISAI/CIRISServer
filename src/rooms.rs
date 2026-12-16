@@ -533,6 +533,27 @@ impl Voices {
     }
 }
 
+/// Whom a row speaks as ([`RoomsHost::speaks_as`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpeaksAs {
+    /// A key in no roster (an agent): no voice head.
+    Public,
+    /// A room key in a private room: its voice roster's head.
+    Private(Digest32),
+    /// A key of a person's device list: that list's head.
+    Roster(Digest32),
+}
+
+impl SpeaksAs {
+    fn room_voice(&self) -> RoomVoice<'_> {
+        match self {
+            Self::Public => RoomVoice::Public,
+            Self::Private(h) => RoomVoice::Private(h),
+            Self::Roster(h) => RoomVoice::Roster(h),
+        }
+    }
+}
+
 /// Log what a withdrawal sweep did; warn while withdrawals wait for the
 /// device keys (persist was not told them on this engine).
 fn log_withdrawal_sweep(what: &'static str, keys: usize, w: &ciris_persist::engine::WithdrawalSweep) {
@@ -1239,10 +1260,6 @@ pub struct RoomsHost {
     receipts_missing: Arc<std::sync::Mutex<BTreeMap<[u8; 32], std::time::Instant>>>,
     /// A file was withdrawn: what this node said about it is due again.
     file_withdrawn: Arc<tokio::sync::Notify>,
-    /// Other engines over this node's store that must be told the device
-    /// keys it keeps (a split home's own engine beside the node-signed one:
-    /// persist keeps the reported set per engine).
-    device_keys_to: Arc<std::sync::Mutex<Vec<Arc<Engine>>>>,
 }
 
 /// What [`RoomsHost::sign_owed_receipts`] did.
@@ -1305,6 +1322,28 @@ pub enum DeviceRoomKey {
 }
 
 impl RoomsHost {
+    /// **Whom a row speaks as** (persist 63.1): a room key in a private room
+    /// names its voice roster's head (`vhead`); a key of a person's device
+    /// list names that list's head (`Engine::mls_signer_voice`); a key in no
+    /// roster (an agent) names none and speaks for no party. A list head that
+    /// cannot be read is refused by name, never written as `Public`.
+    async fn speaks_as(&self, w: &Writer, vhead: Option<&Digest32>) -> Result<SpeaksAs, Refusal> {
+        if let Some(h) = vhead {
+            return Ok(SpeaksAs::Private(*h));
+        }
+        let key = identity_ref(&w.pen.kid);
+        match self.engine.mls_signer_voice(&key).await {
+            Ok(Some(head)) => Ok(SpeaksAs::Roster(head.0)),
+            Ok(None) => Ok(SpeaksAs::Public),
+            Err(e) => Err(said(
+                503,
+                "chat.device_list_unreadable",
+                "This device can't read your device list right now. Try again in a moment.",
+                format!("mls_signer_voice({key}): {e}"),
+            )),
+        }
+    }
+
     /// The person's device key on this node, minted on first use. A key
     /// minted here is reported to persist at once, with every other device
     /// key kept ([`Self::report_device_keys`]).
@@ -1314,16 +1353,6 @@ impl RoomsHost {
             self.report_device_keys().await;
         }
         Ok(signer)
-    }
-
-    /// Also tell `engine` the device keys this node keeps: an engine over the
-    /// same store that is not this host's own (persist keeps the reported
-    /// set per engine). Told at the next [`Self::report_device_keys`].
-    pub fn tell_device_keys_to(&self, engine: Arc<Engine>) {
-        let mut to = self.device_keys_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !to.iter().any(|e| Arc::ptr_eq(e, &engine)) && !Arc::ptr_eq(&engine, &self.engine) {
-            to.push(engine);
-        }
     }
 
     /// **Tell persist every device key this node keeps**
@@ -1347,26 +1376,19 @@ impl RoomsHost {
                 return;
             }
         };
-        let mut engines = vec![Arc::clone(&self.engine)];
-        engines.extend(self.device_keys_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned());
-        for e in engines {
-            match e.set_local_device_keys(keys.clone()).await {
-                Ok(w) => log_withdrawal_sweep("device keys told", keys.len(), &w),
-                Err(err) => tracing::warn!(error = %err, keys = keys.len(), "device keys: told, but the withdrawal sweep failed"),
-            }
+        // One call covers every engine over this store: a split node engine
+        // shares the reported set with the engine it was split from.
+        match self.engine.set_local_device_keys(keys.clone()).await {
+            Ok(w) => log_withdrawal_sweep("device keys told", keys.len(), &w),
+            Err(err) => tracing::warn!(error = %err, keys = keys.len(), "device keys: told, but the withdrawal sweep failed"),
         }
     }
 
-    /// The daily withdrawal sweep (`Engine::withdrawal_sweep`; persist 63.1),
-    /// on this host's engine and every engine told the device keys.
+    /// The daily withdrawal sweep (`Engine::withdrawal_sweep`; persist 63.1).
     pub async fn withdrawal_sweep(&self) {
-        let mut engines = vec![Arc::clone(&self.engine)];
-        engines.extend(self.device_keys_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned());
-        for e in engines {
-            match e.withdrawal_sweep().await {
-                Ok(w) => log_withdrawal_sweep("daily withdrawal sweep", usize::MAX, &w),
-                Err(err) => tracing::warn!(error = %err, "daily withdrawal sweep failed"),
-            }
+        match self.engine.withdrawal_sweep().await {
+            Ok(w) => log_withdrawal_sweep("daily withdrawal sweep", usize::MAX, &w),
+            Err(err) => tracing::warn!(error = %err, "daily withdrawal sweep failed"),
         }
     }
 
@@ -2480,7 +2502,6 @@ impl RoomsHost {
             receipts_said: ReceiptsSaid::default(),
             receipts_missing: Arc::default(),
             file_withdrawn: Arc::default(),
-            device_keys_to: Arc::default(),
         }
     }
 
@@ -3694,6 +3715,7 @@ impl RoomsHost {
         let head = self.head(&room.group).await?;
         let at = now_ms();
         let (body, vhead, excluded) = self.body_for(room, &w, voice.as_ref(), dimension, inner).await?;
+        let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
         let facts = ContentFacts {
             kind: GroupKind::Community,
             group: &room.group,
@@ -3701,7 +3723,7 @@ impl RoomsHost {
             prev: None,
             further_prev: &[],
             answers: answers.as_ref().map(|r| &r.0),
-            voice: vhead.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
+            voice: speaks.room_voice(),
             asserted_at_ms: at,
         };
         let d = pr::content_row(&w.pen, dimension, &body, &facts)
@@ -3774,6 +3796,7 @@ impl RoomsHost {
         let dimension = text_of(&tr.payload, ciris_persist::federation::envelope::paths::DIMENSION).unwrap_or_else(|| CHAT_DIMENSION.into());
         let head = self.head(&room.group).await?;
         let (body, vhead, _) = self.body_for(room, &w, voice.as_ref(), &dimension, inner).await?;
+        let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
         let facts = ContentFacts {
             kind: GroupKind::Community,
             group: &room.group,
@@ -3781,7 +3804,7 @@ impl RoomsHost {
             prev: None,
             further_prev: &[],
             answers: None,
-            voice: vhead.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
+            voice: speaks.room_voice(),
             asserted_at_ms: now_ms(),
         };
         let d = pr::content_edit(&w.pen, &dimension, &tst, &body, &facts)
@@ -3797,10 +3820,11 @@ impl RoomsHost {
             .ok_or_else(|| Refusal::new(404, "chat.message_not_found", row_hex(target)))?;
         let head = self.head(&room.group).await?;
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
+        let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
         let r = Retraction {
             target_statement: &tst,
             head: &head,
-            voice: vhead.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
+            voice: speaks.room_voice(),
             asserted_at_ms: now_ms(),
         };
         let d = if recant {
@@ -5292,6 +5316,7 @@ impl RoomsHost {
         let expires_at_ms = now + PROPOSAL_TTL_MS;
         let head = self.head(&room.group).await?;
         let vhead = voice.map(Voice::head).transpose().map_err(store)?;
+        let speaks = self.speaks_as(w, vhead.as_ref()).await?;
         let d = pr::propose_member(
             &w.pen,
             invitee,
@@ -5302,7 +5327,7 @@ impl RoomsHost {
                 role: None,
                 asserted_at_ms: now,
                 expires_at_ms,
-                voice: vhead.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
+                voice: speaks.room_voice(),
             },
         )
         .map_err(|e| write_failed("membership:proposal (propose_member)", e))?;
@@ -5995,13 +6020,14 @@ impl RoomsHost {
             } else {
                 (person.clone(), None)
             };
+            let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
             let d = pr::accept_invitation(
                 &w.pen,
                 GroupKind::Community,
                 room,
                 &proposal,
                 None,
-                &vhead.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
+                &speaks.room_voice(),
                 now_ms(),
             )
             .map_err(|e| write_failed("accept_invitation", e))?;
@@ -6039,12 +6065,13 @@ impl RoomsHost {
             // `refs.answers` = the proposal), signed by the person the
             // proposal names, and carried to the inviter.
             let proposal = h32(&inv.proposal_row).map_err(store)?;
+            let speaks = self.speaks_as(person, None).await?;
             let d = pr::decline_invitation(
                 &person.pen,
                 GroupKind::Community,
                 room,
                 &proposal,
-                &RoomVoice::Public,
+                &speaks.room_voice(),
                 now_ms(),
             )
             .map_err(|e| write_failed("decline_invitation", e))?;
@@ -6252,6 +6279,7 @@ impl RoomsHost {
             ));
         }
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
+        let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
         let change = Change {
             kind: GroupKind::Community,
             group: &room.group,
@@ -6259,7 +6287,7 @@ impl RoomsHost {
             head: &head,
             effective_at_ms: at,
             asserted_at_ms: at,
-            voice: vhead.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
+            voice: speaks.room_voice(),
         };
         let d = pr::counted_widening(&w.pen, &change, &acc.row_id.0, None, at)
             .map_err(|e| write_failed("counted_widening", e))?;
@@ -7309,6 +7337,7 @@ impl RoomsHost {
         let head = self.head(&room.group).await?;
         let at = now_ms();
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
+        let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
         let change = Change {
             kind: GroupKind::Community,
             group: &room.group,
@@ -7316,7 +7345,7 @@ impl RoomsHost {
             head: &head,
             effective_at_ms: at,
             asserted_at_ms: at,
-            voice: vhead.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
+            voice: speaks.room_voice(),
         };
         let d = pr::counted_removal(&w.pen, &change, at, &[], None)
             .map_err(|e| write_failed("counted_removal", e))?;
@@ -7375,9 +7404,21 @@ impl RoomsHost {
             Some(v) => Some(v.head().map_err(store)?),
             None => None,
         };
-        let refs = match &vh {
-            Some(vh) => ResignRefs::PrivateRoom { head: &head, voice: vh, trusted_through: &trusted },
-            None => ResignRefs::PublicRoom { head: &head, trusted_through: &trusted },
+        // A public room's resignation names the head of the signer's own
+        // device list (persist 63.1): a key in no roster (an agent) has none
+        // and cannot resign from a public room.
+        let speaks = self.speaks_as(&w, vh.as_ref()).await?;
+        let refs = match (&vh, &speaks) {
+            (Some(vh), _) => ResignRefs::PrivateRoom { head: &head, voice: vh, trusted_through: &trusted },
+            (None, SpeaksAs::Roster(own)) => ResignRefs::PublicRoom { head: &head, voice: own, trusted_through: &trusted },
+            (None, _) => {
+                return Err(said(
+                    403,
+                    "chat.no_device_list",
+                    "This key belongs to no person's devices, so it can't leave a public room.",
+                    format!("resign (public): {} speaks for no roster", w.pen.iss),
+                ))
+            }
         };
         let d = pr::resign(&w.pen, GroupKind::Community, &room.group, &refs, None, now_ms())
             .map_err(|e| write_failed("resign", e))?;
@@ -7465,6 +7506,7 @@ impl RoomsHost {
         let head = self.head(&room.group).await?;
         let digest = format!("sha256:{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&blob)));
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
+        let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
         let facts = ContentFacts {
             kind: GroupKind::Community,
             group: &room.group,
@@ -7472,7 +7514,7 @@ impl RoomsHost {
             prev: None,
             further_prev: &[],
             answers: None,
-            voice: vhead.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
+            voice: speaks.room_voice(),
             asserted_at_ms: now_ms(),
         };
         let d = if let Some(v) = &voice {
@@ -7564,6 +7606,7 @@ impl RoomsHost {
         let stream_id = format!("file-{}", hex::encode(sid_bytes));
         let head = self.head(&room.group).await?;
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
+        let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
         let facts = ContentFacts {
             kind: GroupKind::Community,
             group: &room.group,
@@ -7571,7 +7614,7 @@ impl RoomsHost {
             prev: None,
             further_prev: &[],
             answers: None,
-            voice: vhead.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
+            voice: speaks.room_voice(),
             asserted_at_ms: now_ms(),
         };
         let (key, sealed_parts) = match &voice {

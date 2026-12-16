@@ -1055,10 +1055,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // with or without an AI (this path serves both), before the room mail
     // loop handles a withdrawal. A node with no person's device tells the
     // empty set; untold, persist keeps every withdrawn copy of an author.
-    // A split home's own engine is told as well (persist keeps the set per
-    // engine). A withdrawal that arrived on the mesh before this waited, and
-    // the sweep this call runs carries it out.
-    rooms_host.tell_device_keys_to(Arc::clone(&engine));
+    // A split home's node engine shares the set with the home's own engine
+    // (persist 63.1). A withdrawal that arrived on the mesh before this
+    // waited, and the sweep this call runs carries it out.
     rooms_host.report_device_keys().await;
     // THE ROOM MAIL LOOP (0.6 rev 11): the binding flows, invitation answers
     // and carried rows advance from the mailbox with no route read. Only with
@@ -1738,7 +1737,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // mode are boot-structural. ONE Notify is shared by config_api + this loop.
     let (config_sd_tx, config_sd_rx) = watch::channel(false);
     // The node's own disk use against the space there is (CIRISServer#1025).
-    crate::disk_watch::spawn(cfg.home.clone(), cfg.db_path(), config_rx.clone(), config_sd_tx.subscribe());
+    crate::disk_watch::spawn(cfg.home.clone(), cfg.db_path(), Arc::clone(&engine), config_rx.clone(), config_sd_tx.subscribe());
     // The store's upkeep (persist 63.1 `maintain()`): every 15 minutes, once
     // when the disk reaches Low and hourly while it stays low.
     crate::store_maintenance::spawn(Arc::clone(&engine), config_sd_tx.subscribe());

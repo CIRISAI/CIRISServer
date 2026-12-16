@@ -3,7 +3,8 @@
 //! copy of an author; a node with no person's device tells the empty set.
 //! The server tells it at every start (`RoomsHost::report_device_keys`, from
 //! compose's one start path) and again when a device key is minted
-//! (`RoomsHost::device_key`, under `ensure_device_occurrence`).
+//! (`RoomsHost::device_key`, under `ensure_device_occurrence`). A split
+//! node engine shares the set with the engine it was split from.
 
 #![cfg(feature = "test-anchor")]
 
@@ -46,17 +47,19 @@ async fn a_node_with_no_device_tells_the_empty_set() {
 }
 
 #[tokio::test]
-async fn a_minted_device_key_is_told_at_once_and_to_every_engine() {
+async fn a_minted_device_key_is_told_at_once_and_a_split_engine_shares_it() {
     let (engine, host) = host("minted").await;
-    let other = Arc::new(Engine::with_signer_test_genesis(signer(0xD2, "other"), "sqlite::memory:").await.expect("other"));
-    host.tell_device_keys_to(Arc::clone(&other));
+    // A split home's node engine over the same store (what compose's mesh
+    // engine is): one report reaches it.
+    let node = engine.try_split_node_engine(signer(0xD2, "split-node")).expect("split node engine");
     host.report_device_keys().await;
+    assert_eq!(node.local_device_keys(), LocalDeviceKeys::Told(Default::default()), "the split engine shares the set");
     let person = Writer::of(signer(0xD3, "person")).await.expect("person");
     // The occurrence may wait for rows this bare node lacks; the key is
     // minted before it, and told.
     let _ = host.ensure_device_occurrence(&person).await;
-    for (who, e) in [("own", &engine), ("other", &other)] {
-        match e.local_device_keys() {
+    for (who, keys) in [("own", engine.local_device_keys()), ("split", node.local_device_keys())] {
+        match keys {
             LocalDeviceKeys::Told(keys) => assert_eq!(keys.len(), 1, "{who}: the one device key kept here: {keys:?}"),
             LocalDeviceKeys::NeverTold => panic!("{who}: not told"),
         }

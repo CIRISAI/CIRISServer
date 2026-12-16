@@ -13,7 +13,9 @@
 //!
 //! Each report is logged: the WAL before and after, whether a VACUUM ran or
 //! why it was skipped (`busy`, `wal_over_ceiling`, `free_space_low`, ...),
-//! and the store's footprint by file.
+//! and the store's footprint by file. A WAL truncation that did not go
+//! through (`blocked`, `failed`, `full`) warns; so does a due VACUUM skipped
+//! for a reason other than `busy` (persist shortens the WAL either way).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -62,7 +64,9 @@ fn log_report(r: &ciris_persist::maintenance::MaintenanceReport) {
     let v = &r.vacuum;
     let f = &r.footprint;
     let skipped = v.skipped_reason.as_deref().unwrap_or("");
-    let wal_stuck = matches!(v.wal_truncation.as_str(), "blocked" | "failed");
+    // persist 63.1 shortens the WAL even when it skips the VACUUM for lack
+    // of space; "full" is a truncation the full disk refused.
+    let wal_stuck = matches!(v.wal_truncation.as_str(), "blocked" | "failed" | "full");
     macro_rules! report {
         ($lvl:ident, $msg:literal) => {
             tracing::$lvl!(
@@ -83,12 +87,15 @@ fn log_report(r: &ciris_persist::maintenance::MaintenanceReport) {
                 shm_bytes = f.shm_bytes,
                 temp_bytes = f.temp_bytes,
                 total_bytes = f.total_bytes,
+                free_inside_bytes = f.free_inside_bytes,
                 $msg
             )
         };
     }
-    if wal_stuck || (!skipped.is_empty() && skipped != "busy") {
-        report!(warn, "store maintenance: the WAL was not bounded, or a VACUUM that was due did not run");
+    if wal_stuck {
+        report!(warn, "store maintenance: the WAL was not shortened");
+    } else if !skipped.is_empty() && skipped != "busy" {
+        report!(warn, "store maintenance: a VACUUM that was due did not run (the WAL was shortened as far as it could be)");
     } else {
         report!(info, "store maintenance");
     }

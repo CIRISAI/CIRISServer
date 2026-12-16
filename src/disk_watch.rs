@@ -23,13 +23,13 @@
 //! undone when space returns, without a restart. Nothing a person or a peer
 //! stored is deleted to make room.
 //!
-//! NOT YET: what is deleted frees pages inside the database file, which the
-//! disk and the footprint do not show, so a node that was cleaned up still
-//! reads as full until a VACUUM. persist 63.1.0 brings the read
-//! (`Engine::store_space`, `free_inside_bytes`); [`DiskWatch::set_free_inside`]
-//! and [`space_left`] take it now, and count those pages towards the cap
-//! only, never towards the free disk: a new file goes into the WAL first,
-//! and that needs real space. Nothing sets it until persist has the read. Never open the database file here to find out:
+//! What is deleted frees pages inside the database file, which the disk and
+//! the footprint do not show. persist 63.1.0 reads them
+//! (`Engine::store_space`, `free_inside_bytes`), once per walk of the files
+//! ([`DiskWatch::set_free_inside`]). [`space_left`] counts them towards the
+//! cap only, never towards the free disk: a new file goes into the WAL
+//! first, and that needs real space. Never open the database file here to
+//! find out:
 //! closing it drops the locks SQLite holds on it in this process.
 //!
 //! persist 62.10.0's `DiskPressureMonitor` only measures and logs, and free
@@ -290,8 +290,8 @@ impl DiskWatch {
     }
 
     /// The store's free pages inside its database file, in bytes, as persist
-    /// last read them (63.1 `Engine::store_space`, not built yet: until a
-    /// caller sets it, 0). Counted towards the cap only ([`space_left`]).
+    /// last read them (63.1 `Engine::store_space`; 0 until read, and on
+    /// Postgres). Counted towards the cap only ([`space_left`]).
     pub fn set_free_inside(&self, bytes: u64) {
         self.held.write().unwrap_or_else(std::sync::PoisonError::into_inner).free_inside = bytes;
     }
@@ -429,6 +429,7 @@ fn warning_of(r: &Reading) -> Option<crate::degradation::Warning> {
 pub fn spawn(
     home: PathBuf,
     db: PathBuf,
+    engine: Arc<crate::gone::persist::prelude::Engine>,
     mut config: watch::Receiver<ResolvedConfig>,
     mut stop: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -439,7 +440,19 @@ pub fn spawn(
     crate::workload::spawn_loop("disk_watch", async move {
         let mut was = Level::Normal;
         let mut trimmed: Option<Instant> = None;
+        let mut spaced: Option<Instant> = None;
         loop {
+            // With each walk of the files: the store's free pages inside its
+            // database file (persist 63.1 `Engine::store_space`). Busy or
+            // failed keeps the last value; Postgres (`None`) has none.
+            if spaced.is_none_or(|at| at.elapsed() >= WALK_EVERY) {
+                spaced = Some(Instant::now());
+                match engine.store_space().await {
+                    Ok(Some(f)) => w.set_free_inside(f.free_inside_bytes),
+                    Ok(None) => w.set_free_inside(0),
+                    Err(e) => tracing::debug!(error = %e, "disk: the store's free pages were not read; the last value is kept"),
+                }
+            }
             let seen = Arc::clone(&w);
             let r = tokio::task::spawn_blocking(move || seen.look()).await.ok().flatten();
             if let Some(r) = r {
