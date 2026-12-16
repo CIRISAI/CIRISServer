@@ -2100,7 +2100,7 @@ pub fn identity_paths_cli(mut args: impl Iterator<Item = String>) -> anyhow::Res
         serde_json::to_string_pretty(&serde_json::json!({
             "key_id_alias": cfg.keystore_alias,
             "local_key_path": cfg.seed_path(),
-            "local_pqc_key_path": cfg.identity_dir.join("ml_dsa_65.seed"),
+            "local_pqc_key_path": node_key::pqc_seed_path(&cfg.keystore_alias, &cfg.identity_dir),
             "identity_dir": cfg.identity_dir,
             "note": "ONE federation identity per node. Pass BOTH paths to Engine(...); \
                      signing is hybrid end to end. Do NOT mint a second pair under the \

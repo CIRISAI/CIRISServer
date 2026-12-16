@@ -669,109 +669,164 @@ mod tests {
     }
 }
 
-/// The node key's ML-DSA-65 half when this home already registered the node
-/// key under its Ed25519 half (see [`node_signer`]): copy the seed that matches
-/// the registered record to `node_ml_dsa_65.seed`. No record: nothing to adopt,
-/// a fresh seed is minted. A record whose PQC half no seed here matches is a
-/// refusal, never a fresh mint: signing on would be a key swap under a kept id.
-async fn adopt_registered_node_pqc(
+/// The engine's own ML-DSA-65 seed: the agent's on a home with an AI, the
+/// node's on a home that never had one.
+const ENGINE_PQC_SEED: &str = "ml_dsa_65.seed";
+/// The node key's ML-DSA-65 seed on a home that has or had an AI.
+const NODE_PQC_SEED: &str = "node_ml_dsa_65.seed";
+
+/// The ML-DSA-65 public key of a seed file, `None` when there is no file.
+async fn pqc_half(path: &std::path::Path, alias: &str) -> Result<Option<String>> {
+    use base64::Engine as _;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let signer = MlDsa65SoftwareSigner::from_seed_file(path, format!("{alias}-pqc"))
+        .map_err(|e| anyhow::anyhow!("read ML-DSA-65 seed {}: {e}", path.display()))?;
+    let public = signer
+        .public_key()
+        .await
+        .map_err(|e| anyhow::anyhow!("ML-DSA-65 public key of {}: {e}", path.display()))?;
+    Ok(Some(base64::engine::general_purpose::STANDARD.encode(public)))
+}
+
+/// **A home stays the same node when an AI is added to it or taken away.**
+///
+/// The node keeps one Ed25519 key, but two seed files can supply its ML-DSA-65
+/// half, and since 0.6 the key id covers both halves (RFC 9679): the other seed
+/// makes it another node, one with no owner. 0.6.0 to 0.7.1 did that each time
+/// a home started with an AI after running without one, or the reverse, and
+/// chat was refused (`auth.owner_gate.node_unowned`).
+///
+/// On return `node_ml_dsa_65.seed` holds the half of the node this home's owner
+/// owns, when either file does. It is absent only when this home has no node
+/// key record to keep, and then a new one may be minted. A seed that loses is
+/// moved aside, never deleted.
+///
+/// # Errors
+/// A read or a file move failed, or the owned node's half is in neither file
+/// and minting another would leave the owner's node behind.
+async fn settle_node_pqc(
     dir: &dyn crate::gone::persist::federation::FederationDirectory,
     ed: &Arc<dyn HardwareSigner>,
     alias: &str,
     identity_dir: &std::path::Path,
-    node_pqc_path: &std::path::Path,
 ) -> Result<()> {
     use base64::Engine as _;
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let engine_seed = identity_dir.join("ml_dsa_65.seed");
-    // The id the node key derives to depends on its Ed25519 half alone, so any
-    // PQC half composes the same id; the engine seed is the candidate.
-    let Ok(candidate) = MlDsa65SoftwareSigner::from_seed_file(&engine_seed, format!("{alias}-pqc"))
-    else {
+    let (engine_seed, node_seed) = (identity_dir.join(ENGINE_PQC_SEED), identity_dir.join(NODE_PQC_SEED));
+    let (engine_half, node_half) = (pqc_half(&engine_seed, alias).await?, pqc_half(&node_seed, alias).await?);
+    if node_half.is_some() && node_half == engine_half {
         return Ok(());
-    };
-    let candidate: Arc<dyn PqcSigner> = Arc::new(candidate);
-    let probe = crate::gone::persist::prelude::LocalSigner::from_hardware_parts(
-        ed.clone(),
-        alias.to_owned(),
-        Some(candidate.clone()),
-        Some(format!("{alias}-pqc")),
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("compose node probe signer: {e}"))?;
-    let key_id = probe.derived_key_id();
-    let Some(rec) = dir
-        .lookup_public_key(&key_id)
+    }
+    let ed_pub = base64::engine::general_purpose::STANDARD.encode(
+        ed.public_key()
+            .await
+            .map_err(|e| anyhow::anyhow!("node Ed25519 public key: {e}"))?,
+    );
+    // Every node this home has been: the records of its Ed25519 key. The
+    // owner is `None` while the reading waits on a row not held.
+    let mut been: Vec<(String, Option<String>, Option<bool>)> = Vec::new();
+    for rec in dir
+        .list_keys_by_identity_type(identity_type::NODE)
         .await
-        .map_err(|e| anyhow::anyhow!("lookup node key {key_id}: {e:#}"))?
-    else {
-        return Ok(());
-    };
-    let Some(registered) = rec.pubkey_ml_dsa_65_base64.as_deref() else {
-        return Ok(());
-    };
-    // The node's own seed already matches its record: nothing to do.
-    if node_pqc_path.exists() {
-        let held = MlDsa65SoftwareSigner::from_seed_file(node_pqc_path, format!("{alias}-pqc"))
-            .map_err(|e| anyhow::anyhow!("read node ML-DSA-65 seed: {e}"))?;
-        let held_pub = b64.encode(
-            held.public_key()
-                .await
-                .map_err(|e| anyhow::anyhow!("node ML-DSA-65 public key: {e}"))?,
-        );
-        if held_pub == registered {
+        .map_err(|e| anyhow::anyhow!("list the node keys held here: {e:#}"))?
+    {
+        if rec.pubkey_ed25519_base64 == ed_pub {
+            let owned = match crate::auth::ownership::owner_of(dir, &rec.key_id).await {
+                Ok(o) => Some(o.is_some()),
+                Err(e) => {
+                    tracing::warn!(node_key_id = %rec.key_id, error = %format!("{e:#}"), "node key: its owner could not be read");
+                    None
+                }
+            };
+            been.push((rec.key_id, rec.pubkey_ml_dsa_65_base64, owned));
+        }
+    }
+    let record = |half: &Option<String>| been.iter().find(|(_, p, _)| half.is_some() && p == half);
+    let owned = |half: &Option<String>| record(half).is_some_and(|(_, _, o)| *o == Some(true));
+    if node_half.is_some() {
+        let unowned = record(&node_half).is_none_or(|(_, _, o)| *o == Some(false));
+        if !unowned || !owned(&engine_half) {
+            return Ok(());
+        }
+    } else if !owned(&engine_half) {
+        if let Some((key_id, _, _)) = been.iter().find(|(_, _, o)| *o == Some(true)) {
+            anyhow::bail!(
+                "this home's owner owns the node {key_id}, and no ML-DSA-65 seed in {} is that node's. \
+                 A new one would start another node, without its owner, contacts and rooms. Restore \
+                 {NODE_PQC_SEED} from a backup of this home",
+                identity_dir.display()
+            );
+        }
+        if record(&engine_half).is_none() {
             return Ok(());
         }
     }
-    let candidate_pub = b64.encode(
-        candidate
-            .public_key()
-            .await
-            .map_err(|e| anyhow::anyhow!("engine ML-DSA-65 public key: {e}"))?,
-    );
-    if candidate_pub == registered {
-        // A mismatched node seed (minted by the broken split) is kept beside
-        // it, never deleted: it is key material.
-        if node_pqc_path.exists() {
-            let aside = node_pqc_path.with_extension("seed.pubkey_swap");
-            std::fs::rename(node_pqc_path, &aside)
-                .with_context(|| format!("set aside {}", node_pqc_path.display()))?;
-            tracing::warn!(
-                node_key_id = %key_id,
-                set_aside = %aside.display(),
-                "split home: this node's ML-DSA-65 seed disagreed with the record it registered \
-                 (a second PQC half under the same id, refused by peers as pubkey_swap); the \
-                 registered half is restored and the other seed is kept aside"
-            );
-        }
-        std::fs::copy(&engine_seed, node_pqc_path).with_context(|| {
-            format!(
-                "adopt {} as {}",
-                engine_seed.display(),
-                node_pqc_path.display()
-            )
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(node_pqc_path, std::fs::Permissions::from_mode(0o600));
-        }
-        tracing::warn!(
-            node_key_id = %key_id,
-            "split home: this node key was registered on an earlier bare boot with the engine's \
-             ML-DSA-65 seed; the node keeps that exact pair (adopted as node_ml_dsa_65.seed) \
-             rather than minting a second PQC half under the same id, which peers refuse as \
-             pubkey_swap"
-        );
-        return Ok(());
+    if node_seed.exists() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let aside = identity_dir.join(format!("{NODE_PQC_SEED}.unowned-{stamp}"));
+        std::fs::rename(&node_seed, &aside).with_context(|| format!("set aside {}", node_seed.display()))?;
+        tracing::warn!(set_aside = %aside.display(), "node key: this seed made the home a second node without an owner; it is kept aside");
     }
-    anyhow::bail!(
-        "node key {key_id} is registered with an ML-DSA-65 public key no seed in {} matches. \
-         Minting a new one would sign a second PQC half under the same id, which every peer \
-         refuses (pubkey_swap). Restore the node's original ML-DSA-65 seed as \
-         node_ml_dsa_65.seed, or re-key the node (a new Ed25519 key, a new id).",
-        identity_dir.display()
-    )
+    std::fs::copy(&engine_seed, &node_seed)
+        .with_context(|| format!("adopt {} as {}", engine_seed.display(), node_seed.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&node_seed, std::fs::Permissions::from_mode(0o600));
+    }
+    tracing::info!(
+        node_key_id = %record(&engine_half).map(|(k, _, _)| k.as_str()).unwrap_or_default(),
+        "node key: this home stays the node it was; its ML-DSA-65 seed is kept as {NODE_PQC_SEED}"
+    );
+    Ok(())
+}
+
+/// Is `alias` this home's NODE key, and not its agent's?
+fn is_node_alias(alias: &str, identity_dir: &std::path::Path) -> bool {
+    match recorded_node_alias(identity_dir) {
+        Some(recorded) => recorded == alias,
+        None => alias == NODE_ALIAS || alias.ends_with("-node"),
+    }
+}
+
+/// The seed file `alias` signs with beside its Ed25519 key.
+#[must_use]
+pub fn pqc_seed_path(alias: &str, identity_dir: &std::path::Path) -> std::path::PathBuf {
+    let node_seed = identity_dir.join(NODE_PQC_SEED);
+    if is_node_alias(alias, identity_dir) && node_seed.exists() {
+        node_seed
+    } else {
+        identity_dir.join(ENGINE_PQC_SEED)
+    }
+}
+
+/// For a home that starts as its node key alone after it had an AI: the
+/// ML-DSA-65 half that node is known by, when the engine's seed is not it (see
+/// [`settle_node_pqc`]). `None`: the engine's seed is the right one.
+///
+/// # Errors
+/// As [`settle_node_pqc`].
+pub async fn node_half_beside_the_engines(
+    dir: &dyn crate::gone::persist::federation::FederationDirectory,
+    ed: &Arc<dyn HardwareSigner>,
+    alias: &str,
+    identity_dir: &std::path::Path,
+) -> Result<Option<Arc<dyn PqcSigner>>> {
+    let node_seed = identity_dir.join(NODE_PQC_SEED);
+    if !is_node_alias(alias, identity_dir) || !node_seed.exists() {
+        return Ok(None);
+    }
+    settle_node_pqc(dir, ed, alias, identity_dir).await?;
+    if pqc_half(&node_seed, alias).await? == pqc_half(&identity_dir.join(ENGINE_PQC_SEED), alias).await? {
+        return Ok(None);
+    }
+    let signer = MlDsa65SoftwareSigner::from_seed_file(&node_seed, format!("{alias}-pqc"))
+        .map_err(|e| anyhow::anyhow!("read node ML-DSA-65 seed: {e}"))?;
+    Ok(Some(Arc::new(signer)))
 }
 
 /// Mint (or re-open) the node's OWN hybrid signer under `<alias>-node`.
@@ -800,20 +855,11 @@ pub async fn node_signer(
     );
 
     let pqc_alias = format!("{alias}-pqc");
-    let pqc_path = identity_dir.join("node_ml_dsa_65.seed");
-    // A node key this home already REGISTERED keeps the exact hybrid pair it
-    // registered with. A home that first booted bare registered its home-picked
-    // key with the engine's `ml_dsa_65.seed`; when a later agent boot splits
-    // and adopts that key as the node, minting a fresh node seed would put a
-    // second PQC half under the same id (the id fingerprints the Ed25519 half
-    // only), which every peer refuses as `pubkey_swap` (CIRISPersist register
-    // door; first record wins) and every row signed after it then fails its
-    // scrub check. CIRISAgent 2.22.0's five-platform run, linux and windows,
-    // 2026-11-14.
-    // A home that already ran the broken split (0.5.246–0.5.247) holds a node
-    // seed that disagrees with its registered record; the same check heals it.
+    let pqc_path = identity_dir.join(NODE_PQC_SEED);
+    // A home that ran without an AI signed as this node with the engine's
+    // seed; a fresh one here would make it another node.
     if let Some(dir) = directory {
-        adopt_registered_node_pqc(dir, &ed, &alias, identity_dir, &pqc_path).await?;
+        settle_node_pqc(dir, &ed, &alias, identity_dir).await?;
     }
     let pqc = if pqc_path.exists() {
         MlDsa65SoftwareSigner::from_seed_file(&pqc_path, pqc_alias.clone())
@@ -963,7 +1009,7 @@ pub fn set_aside_half_identity(
     alias: &str,
     identity_dir: &std::path::Path,
 ) -> Result<Vec<std::path::PathBuf>> {
-    if identity_dir.join("ml_dsa_65.seed").exists()
+    if pqc_seed_path(alias, identity_dir).exists()
         || identity_dir.join(crate::config::SEED_FILENAME).exists()
     {
         return Ok(Vec::new());

@@ -258,7 +258,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     //    HYBRID (Ed25519 + ML-DSA-65). Classical is hardware-sealed; PQC is a
     //    software seed (no sealed-ML-DSA backend exists). ───────────────────────
     crate::compose_status::phase("pqc_signer");
-    let pqc: Arc<dyn PqcSigner> = federation_pqc_signer(&cfg)?;
+    let mut pqc: Arc<dyn PqcSigner> = federation_pqc_signer(&cfg)?;
 
     crate::compose_status::phase("engine");
     // ── ONE shared persist Engine (hybrid hardware signer — hard cut) ─────────
@@ -293,7 +293,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
             );
             e
         }
-        None => build_engine(&cfg, Arc::clone(&signer), Arc::clone(&pqc)).await?,
+        None => {
+            let (e, half) = open_home_engine(&cfg, &signer, pqc).await?;
+            pqc = half;
+            e
+        }
     };
 
     crate::compose_status::phase("key_id_derivation");
@@ -2916,6 +2920,29 @@ async fn build_engine(
     Ok(Arc::new(engine))
 }
 
+/// [`build_engine`], signed with the ML-DSA-65 half this home's node is known
+/// by. Only a home that had an AI and now starts without it holds two; the
+/// store says which is the node's, so it is opened again with that one.
+async fn open_home_engine(
+    cfg: &ServerConfig,
+    signer: &Arc<dyn HardwareSigner>,
+    pqc: Arc<dyn PqcSigner>,
+) -> Result<(Arc<Engine>, Arc<dyn PqcSigner>)> {
+    let engine = build_engine(cfg, Arc::clone(signer), Arc::clone(&pqc)).await?;
+    let half = crate::node_key::node_half_beside_the_engines(
+        engine.federation_directory().as_ref(),
+        signer,
+        &cfg.keystore_alias,
+        &cfg.identity_dir,
+    )
+    .await?;
+    let Some(half) = half else {
+        return Ok((engine, pqc));
+    };
+    drop(engine);
+    let engine = build_engine(cfg, Arc::clone(signer), Arc::clone(&half)).await?;
+    Ok((engine, half))
+}
 
 pub(crate) async fn arm_peer_deadmission_gate(engine: &Arc<Engine>) -> Result<()> {
     // Both boot paths (compose, and the agent-embedded delivery controller)
@@ -3228,7 +3255,7 @@ async fn open_engine_for_cli(cfg: &ServerConfig) -> Result<(Arc<Engine>, ServerC
     cfg.ensure_dirs()?;
     let signer: Arc<dyn HardwareSigner> = Arc::from(federation_signer(cfg)?);
     let pqc: Arc<dyn PqcSigner> = federation_pqc_signer(cfg)?;
-    let engine = build_engine(cfg, Arc::clone(&signer), Arc::clone(&pqc)).await?;
+    let (engine, _) = open_home_engine(cfg, &signer, pqc).await?;
     let mut cfg = cfg.clone();
     // ONE derivation rule (#315): the node identity ALWAYS comes from the engine
     // signer — no second `derive_key_id(keystore_alias, …)` site that could drift
