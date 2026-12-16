@@ -1341,14 +1341,14 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                             ("/v1/auth/device/revoke", "post"),
                         ],
                         "auth.delegation_unavailable",
-                        "Acting on someone's behalf is not available on this node yet.",
+                        "Acting on someone's behalf is not available on this device yet.",
                     ))
                     // 0.6: the 0.5 local attestation and consent writes have no
                     // form on persist 62 (attestation_upsert_local is retired).
                     .merge(crate::not_in_0_6::router(
                         &[("/v1/auth/attestation", "post"), ("/v1/auth/consent", "post")],
                         "auth.attestation_unavailable",
-                        "This kind of statement can't be recorded on this node yet.",
+                        "This kind of statement can't be recorded on this device yet.",
                     ))
                     // 0.6: doors a 0.5 client still knows that are not in the 0.6.0
                     // cut. Each answers by name so the app hides the door.
@@ -1361,17 +1361,17 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                             ("/v1/families/{id}/invites", "post"),
                         ],
                         "families.not_in_0_6",
-                        "Households aren't available on this node yet.",
+                        "Households aren't available on this device yet.",
                     ))
                     .merge(crate::not_in_0_6::router(
                         &[("/v1/self/decisions", "get"), ("/v1/self/decisions/{id}/answer", "post")],
                         "self.decisions_not_in_0_6",
-                        "There is no single list of decisions on this node. Each room lists what waits on you.",
+                        "There is no single list of things waiting for you. Each room shows its own.",
                     ))
                     .merge(crate::not_in_0_6::router(
                         &[("/v1/communities/{id}/invites/{proposal_id}", "delete")],
                         "community.invite_withdraw_not_in_0_6",
-                        "A sent invitation can't be withdrawn on this node yet. It lapses on its own.",
+                        "A sent invitation can't be taken back on this device yet. It ends on its own.",
                     ))
                     .merge(crate::not_in_0_6::router(
                         &[
@@ -1379,7 +1379,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                             ("/v1/communities/{id}/changes/cosign", "post"),
                         ],
                         "community.changes_not_in_0_6",
-                        "Room changes of this kind aren't available on this node yet.",
+                        "Room changes of this kind aren't available on this device yet.",
                     ))
                     .merge(crate::auth::erasure::router(Arc::clone(&engine), strict))
                     // device-auth setup (scaffold). The session file lives under

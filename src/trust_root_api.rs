@@ -97,7 +97,7 @@ async fn list_roots(State(st): State<TrustRootState>) -> Response {
             "statements": g.statements.len(),
         }))
         .into_response(),
-        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This node couldn't read its genesis records.", e),
+        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This device couldn't read its genesis records.", e),
     }
 }
 
@@ -151,7 +151,7 @@ async fn import_root(State(st): State<TrustRootState>, body: axum::body::Bytes) 
             }))
             .into_response()
         }
-        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::CONFLICT, "trust_root.import_refused", "This node didn't accept those genesis statements.", e),
+        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::CONFLICT, "trust_root.import_refused", "This device didn't accept those genesis statements.", e),
     }
 }
 
@@ -196,7 +196,7 @@ async fn delete_root(State(st): State<TrustRootState>, Path(root): Path<String>)
         Err(e) => crate::auth::refusal::refuse_detail(
             StatusCode::UNPROCESSABLE_ENTITY,
             "trust_root.withdraw_failed",
-            "This node couldn't withdraw its acceptance of that trust root.",
+            "This device couldn't withdraw its acceptance of that trust root.",
             format!("could not withdraw acceptance of {root}: {e}"),
         ),
     }
@@ -225,7 +225,7 @@ async fn delete_root(State(st): State<TrustRootState>, Path(root): Path<String>)
 async fn serve_bundle(State(st): State<TrustRootState>) -> Response {
     let dir = st.engine.federation_directory();
     match ciris_persist::federation::edition2::genesis::genesis_statements(dir.as_ref()).await {
-        Ok(v) if v.is_empty() => err(StatusCode::CONFLICT, "trust_root.bundle_not_in_force", "This node isn't running on the bundle it carries yet, so it serves none."),
+        Ok(v) if v.is_empty() => err(StatusCode::CONFLICT, "trust_root.bundle_not_in_force", "This device isn't running on the bundle it carries yet, so it serves none."),
         Ok(v) => Json(serde_json::json!({
             // The one shape persist's route and Verify 24's Level 3 read
             // (agreed 2026-12-14): lowercase hex.
@@ -233,7 +233,7 @@ async fn serve_bundle(State(st): State<TrustRootState>) -> Response {
             "served_by": st.node_key_id,
         }))
         .into_response(),
-        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This node couldn't read its genesis records.", e),
+        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This device couldn't read its genesis records.", e),
     }
 }
 
@@ -260,10 +260,10 @@ async fn serve_lineage_head(
     let dir = st.engine.federation_directory();
     let f = match ciris_persist::federation::edition2::genesis::genesis_in_force(dir.as_ref()).await {
         Ok(f) => f,
-        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This node couldn't read its genesis records.", e),
+        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This device couldn't read its genesis records.", e),
     };
     if f.valid.is_empty() {
-        return err(StatusCode::CONFLICT, "trust_root.bundle_not_in_force", "This node holds no genesis in force, so it has no head to serve.");
+        return err(StatusCode::CONFLICT, "trust_root.bundle_not_in_force", "This device isn't running on the bundle it carries yet, so it serves none.");
     }
     lineage_head_body(&f.valid, f.head.as_ref().map(|h| h.object_id), q.since.as_deref(), &st.node_key_id)
 }
@@ -345,8 +345,8 @@ async fn serve_transit_row(State(st): State<TrustRootState>) -> Response {
             "head": crate::rooms::hex_of(&r.head),
         }))
         .into_response(),
-        Ok(None) => err(StatusCode::NOT_FOUND, "trust_root.not_a_seat", "This node isn't a counted seat in the current genesis."),
-        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This node couldn't read its genesis records.", e),
+        Ok(None) => err(StatusCode::NOT_FOUND, "trust_root.not_a_seat", "This device isn't a counted seat in the current genesis."),
+        Err(e) => crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "trust_root.genesis_unreadable", "This device couldn't read its genesis records.", e),
     }
 }
 

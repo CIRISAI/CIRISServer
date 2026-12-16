@@ -135,7 +135,7 @@ pub const TEXTS: &[(&str, &str)] = &[
     ("add_device.session_collected", "This device's sign-in was already collected, or its time ran out. Sign in with your key."),
     ("add_device.request_unknown", "no such pending request"),
     ("add_device.not_waiting", "That join request was already decided."),
-    ("add_device.owner_pen_unavailable", "This device can't sign for you right now, so it can't add the device."),
+    ("add_device.owner_pen_unavailable", "This device can't sign for you right now, so it can't add the device. Approve from the device that holds your key."),
     ("add_device.delegated_session", "Only you can add a device to your identity; a delegated session can't."),
     ("add_device.not_confirmed_here", "This device did not confirm that join."),
     ("add_device.not_this_person", "That device asked to join a different person."),
@@ -148,7 +148,7 @@ pub const TEXTS: &[(&str, &str)] = &[
     ("add_device.voice_malformed", "The new device's answer couldn't be read."),
     ("add_device.voice_not_the_devices", "The new device's answer is not its own."),
     ("add_device.seat_failed", "The new device could not be added."),
-    ("add_device.denied", "Your other device said no: the codes didn't match, or you declined."),
+    ("add_device.denied", "The other device didn't approve this: the codes didn't match, it was declined, or its window to add devices had closed. Start again from that device."),
     ("add_device.expired", "Nobody confirmed the code in time. Start again on both devices."),
     ("add_device.refused", "Your other device refused the request."),
     ("add_device.owner_busy", "Your other device is busy. Try again in a minute."),
@@ -2221,7 +2221,7 @@ async fn owner_pen(st: &AddDeviceRoutes, headers: &HeaderMap) -> Result<Writer, 
         refuse_detail(
             StatusCode::FORBIDDEN,
             "add_device.owner_pen_unavailable",
-            "This device can't sign for you right now, so it can't add the device.",
+            "This device can't sign for you right now, so it can't add the device. Approve from the device that holds your key.",
             format!("{e:?}"),
         )
     })?;
@@ -2229,7 +2229,7 @@ async fn owner_pen(st: &AddDeviceRoutes, headers: &HeaderMap) -> Result<Writer, 
         refuse_detail(
             StatusCode::FORBIDDEN,
             "add_device.owner_pen_unavailable",
-            "This device can't sign for you right now, so it can't add the device.",
+            "This device can't sign for you right now, so it can't add the device. Approve from the device that holds your key.",
             e,
         )
     })?;
@@ -2237,7 +2237,7 @@ async fn owner_pen(st: &AddDeviceRoutes, headers: &HeaderMap) -> Result<Writer, 
         return Err(refuse_detail(
             StatusCode::FORBIDDEN,
             "add_device.owner_pen_unavailable",
-            "This device can't sign for you right now, so it can't add the device.",
+            "This device can't sign for you right now, so it can't add the device. Approve from the device that holds your key.",
             format!("the pen speaks for {}, not the owner {}", w.iss(), owner.key_id),
         ));
     }

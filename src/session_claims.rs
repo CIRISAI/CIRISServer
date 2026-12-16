@@ -1000,14 +1000,14 @@ async fn list_sessions(State(engine): State<Arc<Engine>>, headers: HeaderMap) ->
             Err(crate::family_api::GateRefusal::Store(d)) => return refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "self.sessions_unavailable",
-                "The node could not read which of your devices is answering. Try again shortly.",
+                "Which of your devices is answering could not be read. Try again shortly.",
                 d,
             ),
             Err(crate::family_api::GateRefusal::NoSession) => {
                 return refuse(
                     StatusCode::UNAUTHORIZED,
                     "self.owner_session_required",
-                    "Your devices are the owner's own surface. Sign in as the owner of this node.",
+                    "Your devices are for the owner to manage. Sign in as the owner of this device.",
                     String::new(),
                 )
             }
@@ -1015,7 +1015,7 @@ async fn list_sessions(State(engine): State<Arc<Engine>>, headers: HeaderMap) ->
                 return refuse(
                     StatusCode::FORBIDDEN,
                     "self.owner_session_required",
-                    "Your devices are the owner's own surface. Sign in as the owner of this node.",
+                    "Your devices are for the owner to manage. Sign in as the owner of this device.",
                     String::new(),
                 )
             }
@@ -1036,7 +1036,7 @@ async fn list_sessions(State(engine): State<Arc<Engine>>, headers: HeaderMap) ->
         Err(d) => refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "self.sessions_unavailable",
-            "The node could not read which of your devices is answering. Try again shortly.",
+            "Which of your devices is answering could not be read. Try again shortly.",
             d,
         ),
     }

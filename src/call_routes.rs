@@ -2375,7 +2375,7 @@ async fn share(State(st): State<ChatState>, headers: HeaderMap, Path(room): Path
         return refusal(503, "call.plumbing", "Calls aren't available on this device right now.", "no call wire").response();
     };
     let Ok(codecs) = CodecMap::new([CodecToken::Av1, CodecToken::H264]) else {
-        return refusal(503, "call.share_unavailable", "Sharing your screen isn't available on this node yet.", "codec map").response();
+        return refusal(503, "call.share_unavailable", "Sharing your screen isn't available on this device yet.", "codec map").response();
     };
     let stream = match w.publish_track(codecs, Framing::Fragments, StreamKind::Share).await {
         Ok(s) => s,
@@ -2383,7 +2383,7 @@ async fn share(State(st): State<ChatState>, headers: HeaderMap, Path(room): Path
             return refuse_with(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "call.share_unavailable",
-                "Sharing your screen isn't available on this node yet.",
+                "Sharing your screen isn't available on this device yet.",
                 json!({ "detail": e.to_string() }),
             )
         }

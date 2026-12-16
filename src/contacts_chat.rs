@@ -362,8 +362,7 @@ pub(crate) async fn require_owner(st: &ChatState, headers: &HeaderMap) -> Result
             refuse(
                 StatusCode::FORBIDDEN,
                 "auth.owner_gate.node_unowned",
-                "this node has no responsible party (owner-binding) — contacts and chat \
-                 are refused (CC 3.2 / CC 1.13.5). Claim ownership first via POST /v1/setup/root.",
+                "This device has no owner yet, so contacts and chat are not available. Claim it first.",
             )
         })?;
     Ok(Owner {
@@ -1153,7 +1152,7 @@ async fn add_contact_for_owner(
             return crate::auth::refusal::refuse_detail(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "contacts.store_unavailable",
-                "The node could not read its contact records. Nothing was changed — try again once the node is healthy.",
+                "This device could not read its contact records. Nothing was changed. Try again shortly.",
                 e,
             );
         }
@@ -1521,7 +1520,7 @@ fn machine_authored_refusal(grants: Vec<String>) -> Response {
     crate::auth::refusal::refuse_with(
         StatusCode::CONFLICT,
         "consent.grant_not_owner_authored",
-        "This node wrote that consent before you signed it, so it isn't yours to withdraw here, and the node will not withdraw consent on your behalf. It is still active.",
+        "This device wrote that consent before you signed it, so it isn't yours to withdraw here, and this device will not withdraw consent on your behalf. It is still active.",
         serde_json::json!({ "grants": grants }),
     )
 }
@@ -1585,7 +1584,7 @@ async fn remove_contact(
             return crate::auth::refusal::refuse_detail(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "contacts.store_unavailable",
-                "The node could not read its contact records. Nothing was changed — try again once the node is healthy.",
+                "This device could not read its contact records. Nothing was changed. Try again shortly.",
                 e,
             )
         }
@@ -1609,7 +1608,7 @@ async fn remove_contact(
         return refuse(
             StatusCode::NOT_FOUND,
             "contacts.no_contact_record",
-            "They aren't one of your contacts on this node.",
+            "They aren't one of your contacts on this device.",
         );
     }
     let mut removed = Vec::with_capacity(nodes.len());
@@ -1621,7 +1620,7 @@ async fn remove_contact(
                 return crate::auth::refusal::refuse_detail(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "contacts.store_unavailable",
-                    "The node could not read its contact records. Nothing was changed — try again once the node is healthy.",
+                    "This device could not read its contact records. Nothing was changed. Try again shortly.",
                     e,
                 )
             }

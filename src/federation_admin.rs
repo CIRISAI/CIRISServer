@@ -940,7 +940,7 @@ async fn adopt_scrubbed(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "federation.adopt_scrubbed_awaits_persist", "Adopting a co-signed key upgrade isn't available on this node yet.")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "federation.adopt_scrubbed_awaits_persist", "Adopting a co-signed key upgrade isn't available on this device yet.")
 }
 
 pub fn router(
@@ -973,7 +973,7 @@ pub fn router(
                 crate::auth::refusal::refuse(
                     StatusCode::NOT_IMPLEMENTED,
                     "federation.peering_not_in_0_6",
-                    "Linking two nodes this way isn't available on this node. Add the person by their contact code instead.",
+                    "Linking two devices this way isn't available on this device. Add the person by their contact code instead.",
                 )
             }),
         )

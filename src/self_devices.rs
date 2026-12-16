@@ -116,7 +116,7 @@ fn session_required(code: StatusCode) -> Response {
     refuse(
         code,
         "self.owner_session_required",
-        "Your devices are the owner's own surface. Sign in as the owner of this node.",
+        "Your devices are for the owner to manage. Sign in as the owner of this device.",
     )
 }
 
@@ -132,7 +132,7 @@ fn store_unavailable(detail: String) -> Response {
     refuse_with(
         StatusCode::SERVICE_UNAVAILABLE,
         "self.store_unavailable",
-        "The node could not read or write its identity store. Nothing was changed.",
+        "This device could not read or write its identity store. Nothing was changed.",
         detail,
     )
 }
@@ -150,7 +150,7 @@ fn bad_request(detail: String) -> Response {
     refuse_with(
         StatusCode::BAD_REQUEST,
         "self.bad_request",
-        "The node could not read that device request.",
+        "That device request could not be read.",
         detail,
     )
 }
@@ -654,7 +654,7 @@ fn eviction_response(report: &EvictionReport, extra: serde_json::Value) -> Respo
     let (id, text): (&'static str, &'static str) = if only_binding_witness {
         (
             "self.release_incomplete",
-            "The release was signed, but the node still lists that node as yours: an ownership record it cannot see is still live. What it could withdraw stays withdrawn.",
+            "The release was signed, but this device still lists that device as yours: an ownership record it cannot see is still live. What it could withdraw stays withdrawn.",
         )
     } else {
         (
@@ -786,7 +786,7 @@ async fn release_node(
             return refuse_with(
                 StatusCode::FORBIDDEN,
                 "self.not_your_node",
-                "That node is not one you own, so it is not yours to release.",
+                "That device is not one you own, so it is not yours to release.",
                 node_key_id,
             )
         }
@@ -799,7 +799,7 @@ async fn release_node(
         return refuse(
             StatusCode::CONFLICT,
             "self.release_self_requires_force",
-            "That is the node you are talking to. Releasing it ends your ownership here, including this session.",
+            "That is the device this app is connected to. Releasing it ends your ownership here, including this session.",
         );
     }
     // The node's content occurrence(s) of the owner: the keys it may hold one
@@ -951,7 +951,7 @@ async fn revoke_occurrence(
         return refuse(
             StatusCode::CONFLICT,
             "self.release_self_requires_force",
-            "That is the node you are talking to. Releasing it ends your ownership here, including this session.",
+            "That is the device this app is connected to. Releasing it ends your ownership here, including this session.",
         );
     }
     let capsule = match pen(&st, &caller).await {
@@ -1022,7 +1022,7 @@ async fn announce_node(
             return refuse_with(
                 StatusCode::FORBIDDEN,
                 "self.announce_not_your_node",
-                "that node is not one you own, so it is not yours to announce",
+                "that device is not one you own, so it is not yours to announce",
                 node_key_id,
             )
         }
@@ -1044,7 +1044,7 @@ async fn announce_node(
             return refuse_with(
                 StatusCode::CONFLICT,
                 "self.announce_refused",
-                "the ownership of that node could not be announced from this device",
+                "the ownership of that device could not be announced from this device",
                 d,
             )
         }
@@ -1276,7 +1276,7 @@ async fn contact_code(
         return refuse_with(
             StatusCode::CONFLICT,
             "self.contact_code_unencodable",
-            "Your contact code could not be made from the keys this node holds.",
+            "Your contact code could not be made from the keys this device holds.",
             format!("the owner {owner} is not an edition-2 identity ref"),
         );
     };
@@ -1357,7 +1357,7 @@ async fn contact_code(
             return refuse_with(
                 StatusCode::CONFLICT,
                 "self.contact_code_unencodable",
-                "Your contact code could not be made from the keys this node holds.",
+                "Your contact code could not be made from the keys this device holds.",
                 e.token().to_owned(),
             )
         }

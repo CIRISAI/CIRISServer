@@ -113,7 +113,7 @@ async fn set(State(st): State<ChatState>, headers: HeaderMap, body: axum::body::
             return crate::auth::refusal::refuse_detail(
                 StatusCode::BAD_REQUEST,
                 "config.bad_request",
-                "That request didn't come through whole.",
+                "That setting was not understood.",
                 format!("expected {{\"enabled\": true|false}}: {e}"),
             )
         }
@@ -130,7 +130,7 @@ async fn set(State(st): State<ChatState>, headers: HeaderMap, body: axum::body::
         return crate::auth::refusal::refuse_detail(
             StatusCode::SERVICE_UNAVAILABLE,
             "config.write_failed",
-            "The setting couldn't be saved on this node.",
+            "This device couldn't save that setting.",
             crate::error_chain::render(&e),
         );
     }

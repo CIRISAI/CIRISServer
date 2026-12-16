@@ -618,7 +618,7 @@ async fn join_community(
         return refuse(
             StatusCode::FORBIDDEN,
             "community.private_room",
-            "A private room is joined by invitation only.",
+            "This is a private room. You join it when a member invites you and you accept.",
         );
     }
     match st.rooms.join_public(&room, &pen).await {
@@ -662,7 +662,7 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
     // Oneself, or this machine's own node key (a node is not a person to
     // chat with; the person's agent has its own key).
     if other == owner.key_id || crate::node_key::wire_identity() == Some(other) || st.rooms.mesh_runtime().is_some_and(|m| m.key_id() == other) {
-        return refuse(StatusCode::BAD_REQUEST, "chat.with_self", "a chat needs another person's key".to_owned());
+        return refuse(StatusCode::BAD_REQUEST, "chat.with_self", "You can't start a chat with yourself.".to_owned());
     }
     // The other person already asked: opening the chat accepts their
     // invitation (0.5's joiner side), so two people who both press "open
@@ -1333,7 +1333,7 @@ async fn download_file(
     let bytes = if in_message {
         match m.inner.as_ref().and_then(|v| v.get_text("data")).and_then(Value::as_bytes) {
             Some(b) => Ok(b.to_vec()),
-            None => return refuse(StatusCode::NOT_FOUND, "files.bytes_not_held", "the message carries no file bytes"),
+            None => return refuse(StatusCode::NOT_FOUND, "files.bytes_not_held", "This file's contents didn't come with it, so it can't be opened on this device."),
         }
     } else {
         st.rooms.file_bytes(&room, &m.id).await
@@ -1657,11 +1657,11 @@ async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Pa
             return crate::auth::refusal::refuse_detail(
                 StatusCode::NOT_IMPLEMENTED,
                 "files.custody_awaits_persist",
-                "This node can't show who keeps copies of a file yet.",
+                "This device can't show who keeps copies of a file yet.",
                 e,
             )
         }
-        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "files.custody_read_failed", "This node couldn't read who keeps copies of this file.", e),
+        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "files.custody_read_failed", "This device couldn't read who keeps copies of this file.", e),
     };
     let mut acks: std::collections::BTreeMap<String, Vec<ca::CustodyAck>> = Default::default();
     for row in &rows {
@@ -1680,7 +1680,7 @@ async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Pa
                 return crate::auth::refusal::refuse_detail(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "files.custody_read_failed",
-                    "This node couldn't read who keeps copies of this file.",
+                    "This device couldn't read who keeps copies of this file.",
                     e,
                 )
             }

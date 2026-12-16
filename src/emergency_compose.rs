@@ -203,7 +203,7 @@ async fn route(command_type: &'static str, State(st): State<ChatState>, headers:
         return crate::auth::refusal::refuse(
             StatusCode::FORBIDDEN,
             "emergency.compose.delegated_session",
-            "Only the owner can stop or resume their agent; a delegated session can't.",
+            "Only the owner can stop or resume their AI assistant; a delegated session can't.",
         );
     }
     let pen = match crate::communities::pen_of(&st, &headers, &owner).await {

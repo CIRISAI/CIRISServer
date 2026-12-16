@@ -402,7 +402,7 @@ async fn propose(State(st): State<DutyState>, body: axum::body::Bytes) -> Respon
             return crate::auth::refusal::refuse_detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "accord.duty.assemble",
-                "This node couldn't assemble the conferral.",
+                "This device couldn't assemble the conferral.",
                 format!("assemble conferral: {e}"),
             )
         }

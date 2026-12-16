@@ -509,7 +509,7 @@ async fn provision_holder_impl(req: ProvisionHolderRequest) -> Response {
 
 #[cfg(feature = "pkcs11")]
 async fn cosign_family_impl(req: CosignFamilyRequest) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.family_cosign_awaits_persist", "Co-signing for a household isn't available on this node yet.")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.family_cosign_awaits_persist", "Co-signing for a household isn't available on this device yet.")
 }
 
 /// Probe that `dir` is writable by creating + removing a temp file.
@@ -1262,7 +1262,7 @@ async fn admit_node_impl(
     // recipient, the role edge's #379 gate is fail-closed on (CIRISServer#300).
     roles: &[String],
 ) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.coscrub_awaits_persist", "Co-signing a key upgrade isn't available on this node yet.")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.coscrub_awaits_persist", "Co-signing a key upgrade isn't available on this device yet.")
 }
 
 // ─── POST /v1/accord/canonical/add — the mesh-SEED op (CIRISServer#164) ────────
@@ -1615,7 +1615,7 @@ async fn cosign_canonical_impl(_st: ProvisionState, _req: CosignCanonicalRequest
 
 #[cfg(feature = "pkcs11")]
 async fn cosign_canonical_impl(st: ProvisionState, req: CosignCanonicalRequest) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.coscrub_awaits_persist", "Co-signing a key upgrade isn't available on this node yet.")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.coscrub_awaits_persist", "Co-signing a key upgrade isn't available on this device yet.")
 }
 
 // ─── CI-key co-scrub (CIRISServer#290) ────────────────────────────────────────
@@ -1822,7 +1822,7 @@ async fn cosign_ci_key_impl(_st: ProvisionState, _req: CosignCiKeyRequest) -> Re
 
 #[cfg(feature = "pkcs11")]
 async fn cosign_ci_key_impl(st: ProvisionState, req: CosignCiKeyRequest) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.coscrub_awaits_persist", "Co-signing a key upgrade isn't available on this node yet.")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.coscrub_awaits_persist", "Co-signing a key upgrade isn't available on this device yet.")
 }
 
 
@@ -2202,7 +2202,7 @@ fn hint_json(h: &crate::gone::verify::edition2::fedcode::Hint) -> serde_json::Va
 /// `POST /v1/accord/canonical/withdraw` — remove a canonical server from the trust
 /// root (2-of-3). Durable tombstone: defeats anti-entropy re-add (revocation-wins).
 async fn withdraw_canonical(State(st): State<ProvisionState>, body: axum::body::Bytes) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.canonical_withdraw_awaits_persist", "Leaving a seat isn't available on this node yet. A seat leaves through the genesis ceremony's amendment.")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.canonical_withdraw_awaits_persist", "Leaving a seat isn't available on this device yet. A seat leaves through the genesis ceremony's amendment.")
 }
 
 
@@ -2213,7 +2213,7 @@ async fn supersede_canonical(
     State(st): State<ProvisionState>,
     body: axum::body::Bytes,
 ) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.canonical_supersede_awaits_persist", "Changing a seat isn't available on this node yet. A seat changes through the genesis ceremony's amendment.")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "accord.canonical_supersede_awaits_persist", "Changing a seat isn't available on this device yet. A seat changes through the genesis ceremony's amendment.")
 }
 
 /// `GET /v1/accord/canonical/withdrawals` — the canonical-role withdrawal tombstones

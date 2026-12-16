@@ -733,6 +733,17 @@ def _server_message_texts_all(root: Path) -> Dict[str, List[str]]:
 # `src/operator_surface.rs`, on a surface that advertises `source_locale` and
 # could not honour it.
 KNOWN_UNLOCALIZED: Tuple[str, ...] = (
+    # QUEUED 0.7.2 for the client bundle: what a person can meet.
+    "emergency.compose.bad_expires_at",
+    "emergency.compose.reason_required",
+    "trust_root.head_unknown",
+    # QUEUED 0.7.2, read by ceremony tools and test builds only (no client
+    # screen shows them):
+    "accord.test_holder_not_in_06",
+    "ceremony.bad_request",
+    "ceremony.mesh_not_running",
+    "ceremony.refused",
+    "federation.test_genesis_bundle_not_in_06",
     # QUEUED 0.7.0 (CIRISServer#867, the build registry; its routes are
     # mounted only with CIRIS_REGISTRY_BUILDS=1 and its readers are CI
     # pipelines and tools, which print the `refusal` token; no client words

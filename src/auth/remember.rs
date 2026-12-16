@@ -89,7 +89,7 @@ fn store_unavailable() -> Response {
     refuse(
         StatusCode::SERVICE_UNAVAILABLE,
         "auth.remember.store_unavailable",
-        "This node can't keep a sign-in right now (its sealed session store is not open).",
+        "This device can't keep a sign-in right now (its sealed session store is not open).",
     )
 }
 
@@ -240,7 +240,7 @@ async fn owner_password(
     }
     let mut cert = match store::get(&st.engine, &owner.wa_id).await {
         Ok(Some(c)) if c.active => c,
-        Ok(_) => return refuse(StatusCode::CONFLICT, "auth.owner_login.no_owner_account", "This node's owner account is missing or inactive."),
+        Ok(_) => return refuse(StatusCode::CONFLICT, "auth.owner_login.no_owner_account", "This device's owner account is missing or inactive."),
         Err(_) => return store_unavailable(),
     };
     if let Some(name) = b.username.as_deref().map(str::trim).filter(|n| !n.is_empty()) {

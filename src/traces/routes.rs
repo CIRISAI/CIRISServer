@@ -39,12 +39,12 @@ async fn gate(engine: &Engine, headers: &HeaderMap) -> Result<(), Response> {
         Err(OwnerRefusal::Delegated) => Err(refuse(
             StatusCode::FORBIDDEN,
             "traces.delegated_session",
-            "A delegated sign-in can't read the owner's agent traces.",
+            "A delegated sign-in can't read the traces of the owner's AI assistant.",
         )),
         Err(OwnerRefusal::NoOwnerSession) => Err(refuse(
             StatusCode::FORBIDDEN,
             "traces.owner_session_required",
-            "Only this node's owner, signed in, can read its agent's traces.",
+            "Only this device's owner, signed in, can read its AI assistant's traces.",
         )),
     }
 }

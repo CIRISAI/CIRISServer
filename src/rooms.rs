@@ -2309,7 +2309,7 @@ impl RoomsHost {
         let Some(m) = self.mesh() else {
             return Err(said(
                 503,
-                "chat.room_keys_unavailable", "This node has no room keys right now.",
+                "chat.room_keys_unavailable", "This device has no room keys right now.",
                 "no mesh runs here, or its sealed room-key store did not open",
             ));
         };
@@ -2317,7 +2317,7 @@ impl RoomsHost {
         if g.as_ref().and_then(|h| h.rooms()).is_none() {
             return Err(said(
                 503,
-                "chat.room_keys_unavailable", "This node has no room keys right now.",
+                "chat.room_keys_unavailable", "This device has no room keys right now.",
                 "no mesh runs here, or its sealed room-key store did not open",
             ));
         }
@@ -5132,12 +5132,12 @@ impl RoomsHost {
         let mut id = [0u8; 16];
         id.copy_from_slice(&rand32().map_err(store)?[..16]);
         let m = self.mesh().ok_or_else(|| {
-            Refusal::new(503, "membership.no_mesh", "The mesh isn't running on this node, so nothing can be sent.")
+            Refusal::new(503, "membership.no_mesh", "The mesh isn't running on this device, so nothing can be sent.")
         })?;
         let g = m.handle().await;
         let h = g
             .as_ref()
-            .ok_or_else(|| Refusal::new(503, "membership.no_mesh", "The mesh isn't running on this node, so nothing can be sent."))?;
+            .ok_or_else(|| Refusal::new(503, "membership.no_mesh", "The mesh isn't running on this device, so nothing can be sent."))?;
         let len = sealed.len();
         let kind = cde::decode(pt).ok().and_then(|v| text_of(&v, "t")).unwrap_or_default();
         // Kept before it is handed over: edge holds an outstanding envelope
@@ -5697,7 +5697,7 @@ impl RoomsHost {
         Err(Refusal::new(
             409,
             "membership.join_by_vouch_only",
-            "A member has to vouch for you before you can join this room.",
+            "You can't join this room on your own. A member has to vouch for you first.",
         ))
     }
 
@@ -6600,7 +6600,7 @@ impl RoomsHost {
         }
         let (w, voice) = self.writer_in(room, person).await?;
         let Some(voice) = voice else {
-            return Err(said(409, "community.private_room", "A private room is joined by invitation only.", "a private room's proposal is made by a room key"));
+            return Err(said(409, "community.private_room", "This is a private room. You join it when a member invites you and you accept.", "a private room's proposal is made by a room key"));
         };
         let kem = self
             .kem_of(joiner)
@@ -7304,7 +7304,7 @@ impl RoomsHost {
                 "files.bytes_not_kept",
                 format!("persist did not keep the bytes of file row {}: {other:?}", row_hex(&row)),
             )),
-            Err(e) => Err(said(503, "files.blob_plane_failed", "File storage isn't available on this node.", format!("put_file_bytes: {e}"))),
+            Err(e) => Err(said(503, "files.blob_plane_failed", "File storage isn't available on this device.", format!("put_file_bytes: {e}"))),
         }
     }
 
@@ -7399,7 +7399,7 @@ impl RoomsHost {
         // every chunk are kept through persist's doors.
         {
             use ciris_persist::ask::chunks::{ChunkOutcome, ManifestOutcome};
-            let fail = |what: String| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", what);
+            let fail = |what: String| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", what);
             let leaves = plan.leaves();
             let sth = ciris_persist::federation::stream_sth::produce_stream_sth(
                 w.signer(),
@@ -7467,7 +7467,7 @@ impl RoomsHost {
     /// Every chunk of the chunked file `row` held here, in position order,
     /// with its stored bytes; `None` while the manifest or any chunk is not.
     async fn held_chunks(&self, row: &RowId) -> Result<Option<Vec<(ciris_persist::ask::chunks::ChunkAt, Vec<u8>)>>, Refusal> {
-        let fail = |e: String| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e);
+        let fail = |e: String| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", e);
         let Some(list) = self.engine.file_chunks(row, 0, 1 << 20).await.map_err(|e| fail(format!("file_chunks: {e}")))? else {
             return Ok(None);
         };
@@ -7564,7 +7564,7 @@ impl RoomsHost {
         let dir = self.engine.federation_directory();
         let found = blobs::file_row_of(dir.as_ref(), row)
             .await
-            .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?;
+            .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", e))?;
         let Some(f) = found else {
             // persist 62.0.3: a withdrawn small file (bytes in the row) is
             // dropped whole (it loads Absent), so the row's signer can no
@@ -7602,18 +7602,18 @@ impl RoomsHost {
         let backend = self
             .engine
             .sqlite_backend()
-            .ok_or_else(|| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", "the blob plane reads a sqlite store"))?;
+            .ok_or_else(|| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", "the blob plane reads a sqlite store"))?;
         let mut held = match in_row {
             Some(b) => Some(b),
             None => blobs::get(backend.as_ref(), &sha)
                 .await
-                .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?,
+                .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", e))?,
         };
         let mut waits_on: Option<&'static str> = None;
         if held.is_none()
             && (blobs::cut_if_withdrawn(backend.as_ref(), row, &self.holder_key().await.unwrap_or_default())
                 .await
-                .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?
+                .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", e))?
                 || author_withdrew(dir.as_ref(), row).await?)
         {
             // Withdrawn or recanted by its author: no pull, the bytes are cut
@@ -7649,7 +7649,7 @@ impl RoomsHost {
             }
             held = blobs::get(backend.as_ref(), &sha)
                 .await
-                .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?;
+                .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", e))?;
         }
         let blob = held.ok_or_else(|| match waits_on {
             // Edge's waits, as the read's wait reason: a flat token the
@@ -7811,7 +7811,7 @@ fn keys_err(e: RoomsError) -> Refusal {
     match e {
         RoomsError::EpochClosed => Refusal::new(409, "chat.epoch_closed", e.to_string()),
         RoomsError::NoWrapTarget => Refusal::new(409, "write_author_has_no_wrap_target", e.to_string()),
-        other => said(503, "chat.room_keys_unavailable", "This node has no room keys right now.", other),
+        other => said(503, "chat.room_keys_unavailable", "This device has no room keys right now.", other),
     }
 }
 

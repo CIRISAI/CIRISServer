@@ -198,7 +198,7 @@ fn unknown_member_key(key_id: &str) -> Response {
     refuse_with(
         StatusCode::BAD_REQUEST,
         "family.unknown_member_key",
-        "This node doesn't know that person yet, so they can't join.",
+        "This device doesn't know that person yet, so they can't join.",
         key_id.to_owned(),
     )
 }
@@ -242,7 +242,7 @@ fn bad_request(detail: String) -> Response {
     refuse_with(
         StatusCode::BAD_REQUEST,
         "family.bad_request",
-        "The node couldn't read that request.",
+        "That request couldn't be read.",
         detail,
     )
 }
@@ -251,7 +251,7 @@ fn store_unavailable(detail: String) -> Response {
     refuse_with(
         StatusCode::SERVICE_UNAVAILABLE,
         "family.store_unavailable",
-        "The node couldn't read or write its household records.",
+        "This device couldn't read or write its household records.",
         detail,
     )
 }
@@ -269,7 +269,7 @@ fn session_required(code: StatusCode) -> Response {
     refuse(
         code,
         "family.owner_session_required",
-        "Households belong to this node's owner. Sign in as the owner.",
+        "Households belong to this device's owner. Sign in as the owner.",
     )
 }
 
@@ -980,7 +980,7 @@ async fn invite(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "Household invitations and membership changes aren't available on this node yet.")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "Household invitations and membership changes aren't available on this device yet.")
 }
 
 /// `GET /v1/families/{id}/invites` — every invitation into the household and
@@ -1039,7 +1039,7 @@ async fn withdraw_invite(
     headers: HeaderMap,
     Path((id, proposal_id)): Path<(String, String)>,
 ) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "Household invitations and membership changes aren't available on this node yet.")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "Household invitations and membership changes aren't available on this device yet.")
 }
 
 /// A target may join iff it is a registered identity and not already an
@@ -1149,7 +1149,7 @@ async fn leave_inner(
     loaded: Loaded,
     protocol: Protocol,
 ) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "Household invitations and membership changes aren't available on this node yet.")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "Household invitations and membership changes aren't available on this device yet.")
 }
 
 // ─── POST /v1/families/{id}/members/{key_id}/role ───────────────────────────
@@ -1514,7 +1514,7 @@ async fn cosign(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "Household invitations and membership changes aren't available on this node yet.")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "Household invitations and membership changes aren't available on this device yet.")
 }
 
 
@@ -1525,7 +1525,7 @@ async fn assemble(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "Household invitations and membership changes aren't available on this node yet.")
+    crate::auth::refusal::refuse(axum::http::StatusCode::from_u16(501).unwrap(), "families.awaits_persist_family_scope", "Household invitations and membership changes aren't available on this device yet.")
 }
 
 // ─── Router ─────────────────────────────────────────────────────────────────

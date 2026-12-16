@@ -68,7 +68,7 @@ async fn state_band(State(st): State<ChatState>, headers: HeaderMap, body: axum:
         Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "self.age_sign_failed", "Your age couldn't be recorded. Try again.", e),
     };
     if let Err(e) = st.engine.put_edition2_statement(&statement, None).await {
-        return refuse(StatusCode::CONFLICT, "self.age_put_refused", "Your age couldn't be recorded on this node.", format!("{e:?}"));
+        return refuse(StatusCode::CONFLICT, "self.age_put_refused", "Your age couldn't be recorded on this device.", format!("{e:?}"));
     }
     crate::mesh_runtime::wake_store().await;
     let row = ciris_persist::federation::edition2::names::RowId::of_statement(&statement).map(|r| r.hex());
@@ -85,7 +85,7 @@ async fn read_band(State(st): State<ChatState>, headers: HeaderMap) -> Response 
     // that is the node key's engine, not the agent's.
     let engine = match crate::node_key::node_engine(&st.engine) {
         Ok(e) => e,
-        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "self.age_unreadable", "Your age couldn't be read on this node right now.", e),
+        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "self.age_unreadable", "Your age couldn't be read on this device right now.", e),
     };
     match engine.age_band_fine(&owner.key_id, &owner.key_id).await {
         Ok(b) => {
@@ -105,7 +105,7 @@ async fn read_band(State(st): State<ChatState>, headers: HeaderMap) -> Response 
             } else {
                 // The owner reading has not concluded yet (the owner binding's
                 // rows are not all held), or the store did not answer.
-                refuse(StatusCode::SERVICE_UNAVAILABLE, "self.age_unreadable", "Your age couldn't be read on this node right now.", text)
+                refuse(StatusCode::SERVICE_UNAVAILABLE, "self.age_unreadable", "Your age couldn't be read on this device right now.", text)
             }
         }
     }
