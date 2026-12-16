@@ -301,6 +301,9 @@ pub mod call_wire;
 pub mod call_ring;
 /// The member call routes (0.5.246-0.5.255, restored at 0.6 rev 7).
 pub mod call_routes;
+/// Who is asking, for a per-address limiter: read through this node's own
+/// proxy, and never from a caller's claim.
+mod caller_address;
 pub mod capacity_consent;
 pub mod emergency_compose;
 /// The owner's own devices (`FSD/ROSTER_AND_DRIVE_CRUD.md` §2): release a node

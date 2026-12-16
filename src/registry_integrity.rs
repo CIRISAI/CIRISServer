@@ -986,58 +986,6 @@ impl RateLimitBook {
     }
 }
 
-const TRUSTED_PROXY_RANGES: &[(&str, u8)] =
-    &[("10.0.0.0", 8), ("172.16.0.0", 12), ("192.168.0.0", 16), ("127.0.0.0", 8), ("::1", 128), ("fc00::", 7)];
-
-fn is_trusted_proxy(ip: IpAddr) -> bool {
-    TRUSTED_PROXY_RANGES.iter().any(|(net, len)| {
-        let Ok(net) = net.parse::<IpAddr>() else { return false };
-        match (ip, net) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => {
-                let m = if *len == 0 { 0 } else { !0u32 << (32 - len) };
-                u32::from(a) & m == u32::from(b) & m
-            }
-            (IpAddr::V6(a), IpAddr::V6(b)) => {
-                let m = if *len == 0 { 0 } else { !0u128 << (128 - u32::from(*len)) };
-                u128::from(a) & m == u128::from(b) & m
-            }
-            _ => false,
-        }
-    })
-}
-
-/// The registry's client-address rule (its AV-8 mitigation):
-/// `cf-connecting-ip`; then, only from a trusted-proxy peer, the rightmost
-/// untrusted `X-Forwarded-For` hop or `X-Real-IP`; then the peer.
-fn client_ip(headers: &HeaderMap, peer: Option<IpAddr>) -> IpAddr {
-    let fallback = peer.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    let header_ip = |name: &str| headers.get(name).and_then(|h| h.to_str().ok()).and_then(|s| s.trim().parse::<IpAddr>().ok());
-    if let Some(ip) = header_ip("cf-connecting-ip") {
-        return ip;
-    }
-    let real_ip = header_ip("x-real-ip");
-    let trust = peer.map(is_trusted_proxy).or_else(|| real_ip.map(is_trusted_proxy)).unwrap_or(false);
-    if trust {
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|h| h.to_str().ok()) {
-            let ips: Vec<&str> = xff.split(',').map(str::trim).collect();
-            for s in ips.iter().rev() {
-                if let Ok(ip) = s.parse::<IpAddr>() {
-                    if !is_trusted_proxy(ip) {
-                        return ip;
-                    }
-                }
-            }
-            if let Some(Ok(ip)) = ips.first().map(|s| s.parse::<IpAddr>()) {
-                return ip;
-            }
-        }
-        if let Some(ip) = real_ip {
-            return ip;
-        }
-    }
-    fallback
-}
-
 /// The registry's error envelope (CEG §10.0.1), from a bare status.
 fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
     let code = match status {
@@ -1083,7 +1031,7 @@ struct IntegrityState {
 
 impl IntegrityState {
     fn limited(&self, nonce_tier: bool, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<Response> {
-        let ip = client_ip(headers, peer);
+        let ip = crate::caller_address::caller_address(headers, peer);
         let (book, per_min, per_hour) = if nonce_tier {
             (&self.nonce_limits, NONCE_RATE_LIMIT_PER_MINUTE, NONCE_RATE_LIMIT_PER_HOUR)
         } else {
@@ -1372,15 +1320,5 @@ mod tests {
             t += 13;
         }
         assert_eq!(b.check(ip, t + 61, 5, 50).unwrap().1, 3600);
-    }
-
-    #[test]
-    fn forwarded_for_only_from_a_trusted_proxy() {
-        let mut h = HeaderMap::new();
-        h.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.7, 10.0.0.2"));
-        let public: IpAddr = "203.0.113.1".parse().unwrap();
-        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
-        assert_eq!(client_ip(&h, Some(public)), public);
-        assert_eq!(client_ip(&h, Some(proxy)), "198.51.100.7".parse::<IpAddr>().unwrap());
     }
 }
