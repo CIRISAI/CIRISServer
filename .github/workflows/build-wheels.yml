@@ -342,6 +342,11 @@ jobs:
             for s in $NEED; do grep -q "$s" "$SYMFILE" || MISSING="$MISSING $s"; done
             if [ -n "$MISSING" ]; then echo "verify FFI symbols MISSING from _native (--gc-sections stripped the fold):$MISSING"; exit 1; fi
             echo "OK (nm) - verify FFI folded: all symbols present in the cross-built wheel"
+            # The agent calls ciris_server.persist.jcs_canonicalize on every
+            # platform and its old C symbol is gone: its error text must be in
+            # the library. grep the file (no pipe: see the EPIPE note above).
+            grep -a -q "jcs_canonicalize: input is not valid JSON" "$LIB" || { echo "jcs_canonicalize MISSING from _native (its error text is not in the library)"; exit 1; }
+            echo "OK (static) - jcs_canonicalize present in the cross-built wheel"
           fi
       # ── FFI symbol INVENTORY, not a spot-check (CIRISServer#378) ────────────
       #
@@ -689,6 +694,11 @@ jobs:
             for s in $NEED; do grep -q "$s" "$SYMFILE" || MISSING="$MISSING $s"; done
             if [ -n "$MISSING" ]; then echo "verify FFI symbols MISSING from _native (--gc-sections stripped the fold):$MISSING"; exit 1; fi
             echo "OK (nm) - verify FFI folded: all symbols present in the cross-built wheel"
+            # The agent calls ciris_server.persist.jcs_canonicalize on every
+            # platform and its old C symbol is gone: its error text must be in
+            # the library. grep the file (no pipe: see the EPIPE note above).
+            grep -a -q "jcs_canonicalize: input is not valid JSON" "$LIB" || { echo "jcs_canonicalize MISSING from _native (its error text is not in the library)"; exit 1; }
+            echo "OK (static) - jcs_canonicalize present in the cross-built wheel"
           fi
       # ── FFI symbol INVENTORY, not a spot-check (CIRISServer#378) ────────────
       #
@@ -1024,6 +1034,11 @@ jobs:
             for s in $NEED; do grep -q "$s" "$SYMFILE" || MISSING="$MISSING $s"; done
             if [ -n "$MISSING" ]; then echo "verify FFI symbols MISSING from _native (--gc-sections stripped the fold):$MISSING"; exit 1; fi
             echo "OK (nm) - verify FFI folded: all symbols present in the cross-built wheel"
+            # The agent calls ciris_server.persist.jcs_canonicalize on every
+            # platform and its old C symbol is gone: its error text must be in
+            # the library. grep the file (no pipe: see the EPIPE note above).
+            grep -a -q "jcs_canonicalize: input is not valid JSON" "$LIB" || { echo "jcs_canonicalize MISSING from _native (its error text is not in the library)"; exit 1; }
+            echo "OK (static) - jcs_canonicalize present in the cross-built wheel"
           fi
       # ── FFI symbol INVENTORY, not a spot-check (CIRISServer#378) ────────────
       #
@@ -1273,6 +1288,20 @@ jobs:
           pip install "maturin>=1.7,<2"
           maturin build --release --strip --out dist --target ${{ matrix.target }}
           sccache --show-stats
+      # A cross-built wheel cannot be installed here, so the check is static:
+      # the agent calls ciris_server.persist.jcs_canonicalize on Android too and
+      # its old C symbol is gone, so its error text must be in the library.
+      - name: jcs_canonicalize present (static)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WHL=$(ls dist/*.whl | head -1)
+          TMP=$(mktemp -d)
+          python -m zipfile -e "$WHL" "$TMP"
+          LIB=$(find "$TMP" -name '_native*.so' | head -1)
+          test -n "$LIB" || { echo "FATAL: no _native lib found inside $WHL"; exit 1; }
+          grep -a -q "jcs_canonicalize: input is not valid JSON" "$LIB" || { echo "jcs_canonicalize MISSING from $LIB"; exit 1; }
+          echo "OK (static) - jcs_canonicalize present in $WHL"
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-android-${{ matrix.abi }}
