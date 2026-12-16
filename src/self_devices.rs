@@ -530,8 +530,8 @@ pub(crate) async fn evict_device(
         held = report.occurrences_held.len(),
         failed = report.failed.len(),
         replication_kicked = report.replication_kicked,
-        "self: device EVICTED — owner-binding(s) withdrawn and occurrence(s) revoked as ONE \
-         signed act; already-shared history stays readable to the device (no DEK rotation)"
+        "self: a device eviction was tried; `withdrawn`, `revoked`, `held` and `failed` count what it \
+         did, and already-shared history stays readable to the device (no DEK rotation)"
     );
     report
 }
@@ -839,8 +839,8 @@ async fn release_node(
         owner = %caller.owner_key_id, node = %node_key_id,
         bindings = report.withdrawn.len(), occurrences = report.occurrences_revoked.len(),
         failed = report.failed.len(), released_self = is_this_node,
-        "self: node RELEASED — the owner withdrew every owner-binding on it and revoked its \
-         content occurrence"
+        "self: a node release was tried; `bindings` and `occurrences` count what was ended, and it \
+         is released only with `failed` at 0"
     );
     let held = !report.occurrences_held.is_empty();
     let released = report.failed.is_empty() && !held;

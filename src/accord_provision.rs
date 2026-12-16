@@ -2687,11 +2687,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_canonical_servers_is_empty_on_a_fresh_v62_node() {
-        // 0.6 rev 18: persist 62 (CIRISPersist#1274) holds a server canonical only
-        // by the accord's verified co-scrub conferral, and bakes no 0.5 canonical
-        // server row; the v62 genesis is served at /v1/trust-root. A fresh node
-        // answers 200 with no servers (was: the baked 0.5 ciris-canonical-1 row).
+    async fn list_canonical_servers_are_the_seats_of_the_genesis_in_force() {
+        // The list is the seats of the genesis in force, so a fresh node
+        // already names them, each with both public keys and its dial hints.
         let app = router_with_engine().await;
         let resp = app
             .oneshot(
@@ -2709,7 +2707,13 @@ mod tests {
             .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let servers = v["servers"].as_array().expect("servers array");
-        assert!(servers.is_empty(), "no conferral held on a fresh node: {v}");
+        assert!(!servers.is_empty(), "the baked genesis seats a canonical: {v}");
+        for x in servers {
+            assert!(x["key_id"].as_str().is_some_and(|k| !k.is_empty()), "{x}");
+            assert!(x["pubkey_ed25519_base64"].is_string(), "the seat's key record is held: {x}");
+            assert!(x["pubkey_ml_dsa_65_base64"].is_string(), "the seat's key record is held: {x}");
+            assert!(x["transport_hints"].as_array().is_some_and(|h| !h.is_empty()), "{x}");
+        }
     }
 
     #[tokio::test]
