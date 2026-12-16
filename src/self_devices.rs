@@ -42,7 +42,7 @@
 //!   promote `POST /v1/federation/announce` runs for the node it is served by.
 //!
 //! Refusals are `{error, reason_id, detail}` with stable ids, like the family
-//! surface ([`crate::family_api`]), whose owner gate this shares.
+//! surface; the owner gate is [`crate::owner_gate`].
 
 use crate::attestation_reads::AllAttestations as _;
 use std::collections::HashMap;
@@ -63,7 +63,7 @@ use crate::gone::persist::federation::envelope::paths;
 use crate::gone::persist::federation::types::{attestation_type, cohort_scope, Attestation};
 use crate::gone::persist::prelude::Engine;
 
-use crate::family_api::{owner_caller, GateRefusal, OwnerCaller};
+use crate::owner_gate::{owner_caller, GateRefusal, OwnerCaller};
 use crate::owner_signer_capsule::{self, OwnerSignerCapsule};
 
 /// The dimension a device label is written under (CC 3.1.1, registered in rc6;

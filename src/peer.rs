@@ -671,37 +671,12 @@ pub async fn register_peer_key(engine: &Engine, peer: &PeerB) -> Result<()> {
              must be admitted through the custody-gated POST /v1/accord/holder"
         ));
     }
-    // CC 4.2.2.1 (CIRISServer#159): the peering route is the classic unchecked-
-    // self-report surface — a peer hands us its own record, hardware_class and all.
-    // `register_attested_federation_key` proves any hardware-class claim (chain to a
-    // pinned root + bound to THIS record's key) before persist's PoP gate stores it.
-    match crate::hardware_attestation::register_attested_federation_key(
-        engine,
-        peer.key_record.clone(),
-    )
-    .await
-    {
-        Ok(()) => {
-            tracing::info!(
-                peer_key_id = %peer.key_id,
-                identity_type = %peer.key_record.record.identity_type,
-                "registered Node B's self-signed key via register_federation_key \
-                 (fail-secure admission gate; directed-consent replication admission)"
-            );
-            Ok(())
-        }
-        Err(FederationError::Conflict(msg)) => {
-            tracing::debug!(
-                peer_key_id = %peer.key_id,
-                conflict = %msg,
-                "peer-key registration is a benign conflict (key already present) — continuing"
-            );
-            Ok(())
-        }
-        Err(e) => Err(anyhow::anyhow!(
-            "register Node B federation key (fail-secure verify): {e}"
-        )),
-    }
+    let _ = engine;
+    Err(anyhow::anyhow!(
+        "peer.key_record_retired: {} offered a 0.5 key record, which no 0.6 door admits; a peer's \
+         key:record statement arrives by replication",
+        peer.key_id
+    ))
 }
 
 /// Boot / default / test entry (backward-compatible 4-arg form): author the

@@ -25,17 +25,6 @@
 //! slices are scaffolded in `compose.rs` and fold in as their co-bumps land.
 
 pub mod accord;
-/// HUMANITY_ACCORD holder-device **portable high-secure** provisioning
-/// (CIRISServer#41) — the caller-run library tool that mints a holder's
-/// self-signed `accord_holder` record + its `portable_2fa` custody attestation
-/// (FIPS YubiKey Ed25519 + USB-wrapped ML-DSA-65; both-keys + PIN + touch).
-pub mod accord_custody;
-/// `POST /v1/accord/provision-holder` — the loopback-only server endpoint behind
-/// the guided desktop "Provision Accord Holder" flow. Drives
-/// [`accord_custody::provision_portable_holder`] from the holder's already-FIPS-
-/// approved YubiKey + the chosen ML-DSA USB path. `pkcs11`-feature-gated for the
-/// real-token path (returns NotSupported without it).
-pub mod accord_duty;
 /// HUMANITY_ACCORD operational halt (CIRISServer#41) — the disk-latched full halt
 /// + the startup gate that makes the 2-of-3 kill-switch enforceable (CC 4.2.3).
 pub mod accord_halt;
@@ -55,16 +44,6 @@ pub mod ceremony_sign;
 /// Seating new serve nodes in a later genesis bundle (0.7.0).
 pub mod ceremony_seat;
 pub mod accord_provision;
-/// HUMANITY_ACCORD reactivation (CIRISServer#41, CC 4.2.1 §69) — the offline
-/// `accord reactivate` op: a verified 2/3 `accord:lifecycle:active` clears the halt
-/// latch (the quorum brings the node back, never an operator restart).
-pub mod accord_reactivate;
-/// **Offline-verifiable halt release** (CIRISServer#347) — an accord-cosigned
-/// token, bound to one node and one latch instance, that a dark node verifies at
-/// boot against the BAKED accord genesis: no network, no peer, no live quorum, no
-/// database. Removes the O(nodes) physical recovery from a mistaken tier-5 halt
-/// without softening the halt (the same accord quorum authorizes both).
-pub mod accord_release;
 pub mod accord_sign_bytes;
 /// The public **adapter seam** — a Rust mirror of CIRISAgent's
 /// `BaseAdapterProtocol`. A downstream crate (e.g. CIRISStatus) implements
@@ -121,7 +100,6 @@ pub mod contacts_chat;
 pub mod contact_trace;
 pub mod owner_requests;
 pub mod owner_signer_capsule;
-mod roster_rows;
 
 /// **The self-occurrence envelope builder, exposed for tests** (CIRISServer#454).
 ///
@@ -201,16 +179,7 @@ pub mod device_release;
 pub mod diag;
 pub mod drive;
 pub mod drive_auth;
-/// Generic CEWP **family operations** over persist's family CEG DX
-/// (`federation_families` + membership revocations) — create / add / live-roster /
-/// swap, NOT accord-aware. The HUMANITY_ACCORD kill-switch is one specialization.
-pub mod family;
-/// The HOUSEHOLD routes (CIRISServer#627, `FSD/ROSTER_AND_DRIVE_CRUD.md` §3):
-/// create / list / read / add / remove / leave / role / dissolve, and the
-/// envelope → cosign → assemble flow for a `quorum:M/N` family. Every row is
-/// signed with the caller's fed-ID and admitted through persist's REPLICATED
-/// `put_family` door; membership is read through the revocation fold.
-pub mod family_api;
+pub mod owner_gate;
 /// Owner-directed federation operations (the keystone for on-demand
 /// `consent:replication` peering): `GET /v1/federation/self-key-record` +
 /// `POST /v1/federation/peering`. Each node authors its OWN consent grant
@@ -245,17 +214,6 @@ pub mod federation_surface;
 /// (`tests/graph_config.rs`) can drive the store directly.
 pub mod graph_config;
 pub mod halt_gate;
-/// **CC 4.2.2.1** (CIRISServer#159, closes CC 8.3.1 R5) — the hardware-class
-/// admission gate. `federation_keys.hardware_class` (which rides inside
-/// `attestation_evidence`) was an UNCHECKED SELF-REPORT on every admission path
-/// but the accord one: persist enforces its `HardwareAttestationPolicy` only for
-/// `identity_type = 'accord_holder'`. This module applies that same substrate
-/// policy to EVERY key the server admits, and adds the cryptographic chain +
-/// key-binding check persist explicitly defers to the consumer. An unverifiable
-/// hardware claim is REFUSED (fail-closed); a key that claims nothing is admitted
-/// as software-class. `register_attested_federation_key` is the chokepoint every
-/// `register_federation_key` call site in this crate goes through.
-pub mod hardware_attestation;
 pub mod health;
 pub mod host_kind;
 /// HTTP error-response logging middleware (the "never guess" layer).
@@ -422,8 +380,6 @@ pub mod system_data;
 pub mod telemetry_logs;
 /// 0.6 rev 20: `GET /v1/node/telemetry/otlp/metrics` over edge 47's mesh and call counters.
 pub mod telemetry_otlp;
-#[cfg(feature = "test-anchor")]
-mod test_bless;
 /// 0.6 rev 12: the TEST-ONLY in-process claim for an agent probe home
 /// (`ciris_server._test_claim`). Never in a release build.
 #[cfg(feature = "test-anchor")]
@@ -484,7 +440,7 @@ pub(crate) fn software_only_test_marker() -> serde_json::Value {
 #[cfg(test)]
 pub(crate) fn assert_test_anchor_disarmed(context: &str) {
     assert!(
-        !crate::gone::verify::test_anchor::test_anchor_active(),
+        !ciris_verify_core::test_anchor::test_anchor_active(),
         "{context}: the test-anchor override is ARMED in this process, so persist \
          will boot this engine against the synthesized QA roster and SKIP the baked \
          canonical genesis seed. This is a test-harness env race, NOT a genesis \

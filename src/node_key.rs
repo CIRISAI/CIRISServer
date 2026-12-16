@@ -788,10 +788,7 @@ pub async fn node_signer(
     keystore_alias: &str,
     identity_dir: &std::path::Path,
     directory: Option<&dyn crate::gone::persist::federation::FederationDirectory>,
-) -> Result<(
-    Arc<crate::gone::persist::prelude::LocalSigner>,
-    crate::gone::verify::self_at_login::HardwareRootedIdentity,
-)> {
+) -> Result<Arc<crate::gone::persist::prelude::LocalSigner>> {
     let alias = resolve_node_alias(keystore_alias, identity_dir);
 
     let ed: Arc<dyn HardwareSigner> = Arc::from(
@@ -835,21 +832,15 @@ pub async fn node_signer(
 
     let signer = Arc::new(
         crate::gone::persist::prelude::LocalSigner::from_hardware_parts(
-            ed.clone(),
+            ed,
             alias.clone(),
-            Some(pqc.clone()),
+            Some(pqc),
             Some(pqc_alias),
         )
         .await
         .map_err(|e| anyhow::anyhow!("compose node LocalSigner: {e}"))?,
     );
-    let identity = crate::gone::verify::self_at_login::HardwareRootedIdentity::new(
-        signer.derived_key_id(),
-        ed,
-        pqc,
-    )
-    .map_err(|e| anyhow::anyhow!("build node self-signer identity: {e}"))?;
-    Ok((signer, identity))
+    Ok(signer)
 }
 
 /// Register the node's own key as `identity_type = node`.
@@ -1059,7 +1050,7 @@ pub async fn resolve_node_identity(
         IdentityVerdict::Actor { roles }
         | IdentityVerdict::Fused { roles }
         | IdentityVerdict::OtherInfrastructure { roles } => {
-            let (signer, identity) = node_signer(
+            let signer = node_signer(
                 keystore_alias,
                 identity_dir,
                 Some(engine.federation_directory().as_ref()),
@@ -1871,8 +1862,6 @@ pub async fn register_actor_occurrence(
     actor_key_id: &str,
     root_identity_key_id: Option<&str>,
 ) -> Result<()> {
-    use crate::gone::persist::federation::types::{device_class, identity_type};
-
     let signer = crate::attest::KeySigner::Engine(engine);
     let derived = signer
         .key_id()
@@ -1889,34 +1878,22 @@ pub async fn register_actor_occurrence(
         );
     }
 
-    crate::attest::register_key(
-        engine,
-        crate::attest::KeySigner::Engine(engine),
-        actor_key_id,
-        identity_type::AGENT,
-        serde_json::Value::Null,
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("register actor key {actor_key_id}: {e}"))?;
-
     let identity_key_id = root_identity_key_id.unwrap_or(actor_key_id);
-    crate::auth::occurrence::bind_occurrence_core(
-        engine,
-        identity_key_id,
-        actor_key_id,
-        device_class::AGENT,
-        None,
-        None,
-        None,
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("bind actor occurrence {actor_key_id}: {e}"))?;
+    anyhow::ensure!(
+        identity_key_id == actor_key_id,
+        "node_key.occurrence_awaits_persist: binding {actor_key_id} under {identity_key_id} wrote a \
+         0.5 occurrence row, which persist 63 has no door for"
+    );
+    engine
+        .register_self_federation_key(identity_type::AGENT, crate::identity_ttl::valid_until(), None)
+        .await
+        .map_err(|e| anyhow::anyhow!("register actor key {actor_key_id} (key:record): {e}"))?;
 
     tracing::info!(
         actor_key_id = %actor_key_id,
         identity_key_id = %identity_key_id,
         independent = root_identity_key_id.is_none(),
-        "actor key registered and bound as an agent occurrence"
+        "actor key registered (identity_type=agent)"
     );
     Ok(())
 }
@@ -1938,7 +1915,7 @@ pub async fn provision_node_identity(
     if let Some(home) = identity_dir.parent() {
         crate::key_tier::pin_process_tier(home);
     }
-    let (signer, identity) = node_signer(
+    let signer = node_signer(
         keystore_alias,
         identity_dir,
         Some(engine.federation_directory().as_ref()),

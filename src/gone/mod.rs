@@ -1,6 +1,6 @@
-//! 0.6 rev1 placeholder shim. `crate::gone::{edge,persist,verify}` glob
+//! 0.6 rev1 placeholder shim. `crate::gone::{edge,persist}` glob
 //! re-export the real substrate crates; every item DEFINED here is a name the
-//! substrate no longer exports (edge 47 rev 1, persist v62, verify v23.8.0),
+//! substrate no longer exports (edge 47 rev 1, persist v62 and v63),
 //! kept as an empty placeholder so day-one signatures still type. Bodies that
 //! used one are `todo!` stubs. Each placeholder is a port item; see
 //! FSD/SERVER_0_6_REV1_PARKED.md. `lens` is the deleted in-tree lens-core.
@@ -393,7 +393,6 @@ pub mod persist {
         pub fn verify_hybrid() { todo!("0.6 rev1: verify::verify_hybrid is gone") }
         #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
         pub mod hybrid {
-            pub use ciris_persist::verify::hybrid::*;
             pub fn verify_hybrid() { todo!("0.6 rev1: verify::hybrid::verify_hybrid is gone") }
         }
     }
@@ -422,82 +421,5 @@ pub mod lens {
         #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
         pub mod classify {
         }
-    }
-}
-#[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-pub mod verify {
-    pub use ciris_verify_core::*;
-    #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-    pub mod accord_custody_attestation {
-        pub use ciris_verify_core::accord_custody_attestation::*;
-        pub fn verify_accord_custody_attestation() { todo!("0.6 rev1: accord_custody_attestation::verify_accord_custody_attestation is gone") }
-        pub const CUSTODY_TIER_PORTABLE_2FA: () = ();
-        #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-        pub mod custody_attestation_to_platform_attestation {
-        }
-        #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-        pub mod produce_accord_custody_attestation {
-        }
-        #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-        pub mod verify_accord_custody_attestation {
-        }
-    }
-    #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-    pub mod accord_genesis {
-        pub use ciris_verify_core::accord_genesis::*;
-        pub fn accord_roster_from_family() { todo!("0.6 rev1: accord_genesis::accord_roster_from_family is gone") }
-        pub const IDENTITY_TYPE_ACCORD_HOLDER: () = ();
-        pub const ACCORD_CONSENSUS_PROTOCOL: () = ();
-        pub const ACCORD_FAMILY_GENESIS_KIND: () = ();
-        #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-        pub mod accord_invocation_status {
-        }
-        #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-        pub mod accord_quorum_from_family {
-        }
-        #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-        pub mod assemble_accord_family_genesis {
-        }
-        #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-        pub mod build_accord_family_envelope {
-        }
-        #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-        pub mod build_accord_invocation_object {
-        }
-        #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-        pub mod co_sign_accord_family {
-        }
-        #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-        pub mod founder_member {
-        }
-        #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-        pub mod parse_accord_invocation {
-        }
-        #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-        pub mod produce_accord_holder_record {
-        }
-    }
-    #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-    pub mod humanity_accord {
-        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)] pub struct Invocation;
-        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)] pub struct InvocationKind;
-        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)] pub struct InvocationDedup;
-    }
-    #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-    pub mod substrate {
-        pub use ciris_verify_core::substrate::*;
-        #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-        pub mod preimage {
-            pub use ciris_verify_core::substrate::preimage::*;
-            #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)] pub struct BoundHybridSig;
-            #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-            pub mod verify_bound_hybrid {
-            }
-        }
-    }
-    #[allow(dead_code, unused_imports, non_camel_case_types, non_upper_case_globals, clippy::all)]
-    pub mod transport_binding {
-        pub use ciris_verify_core::transport_binding::*;
-        pub fn produce_signed_identity_occurrence() { todo!("0.6 rev1: transport_binding::produce_signed_identity_occurrence is gone") }
     }
 }

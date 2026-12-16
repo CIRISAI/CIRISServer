@@ -1653,7 +1653,7 @@ async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Pa
     // by the blob's digest (`evidence_refs[0]`, V190).
     let rows = match dir.list_attestations_citing_by_dimension(ca::CUSTODY_ACK_DIMENSION, &sha).await {
         Ok(r) => r,
-        Err(e) if e.to_string().contains("Unsupported") || e.to_string().contains("has no DirectoryOp") => {
+        Err(e) if crate::auth::erasure::is_unsupported(&e) => {
             return crate::auth::refusal::refuse_detail(
                 StatusCode::NOT_IMPLEMENTED,
                 "files.custody_awaits_persist",

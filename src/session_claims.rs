@@ -995,15 +995,15 @@ pub async fn sessions_view(
 /// rule: reads admit a delegate, writes do not).
 async fn list_sessions(State(engine): State<Arc<Engine>>, headers: HeaderMap) -> Response {
     let caller =
-        match crate::family_api::owner_caller(&engine, &headers, true).await {
+        match crate::owner_gate::owner_caller(&engine, &headers, true).await {
             Ok(c) => c,
-            Err(crate::family_api::GateRefusal::Store(d)) => return refuse(
+            Err(crate::owner_gate::GateRefusal::Store(d)) => return refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "self.sessions_unavailable",
                 "The node could not read which of your devices is answering. Try again shortly.",
                 d,
             ),
-            Err(crate::family_api::GateRefusal::NoSession) => {
+            Err(crate::owner_gate::GateRefusal::NoSession) => {
                 return refuse(
                     StatusCode::UNAUTHORIZED,
                     "self.owner_session_required",

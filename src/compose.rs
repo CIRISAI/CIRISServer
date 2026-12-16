@@ -670,12 +670,6 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // Called from BOTH composition entry points through one helper — see
     // `arm_peer_deadmission_gate`.
     arm_peer_deadmission_gate(&engine).await?;
-    // TEST-ANCHOR-ONLY (CIRISServer#258): in a `test-anchor` build with
-    // CIRIS_TESTING_MODE=true, self-bless with the SW test trust root so the
-    // local harness canonical roots with no operator YubiKeys. No-op in prod.
-    #[cfg(feature = "test-anchor")]
-    crate::test_bless::maybe_test_bless_self(&engine, &cfg).await?;
-
     crate::compose_status::phase("substrate_identity");
     // ── The node-scoped `substrate_persist` producer identity (CIRISServer#181) ─
     // A SEPARATE hybrid key (identity_type = substrate_persist) the node uses to
@@ -1091,21 +1085,14 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 // closure (the seam: fold the adapter's routers in below).
                 let adapter = Arc::clone(&adapter);
                 let adapter_ctx = adapter_ctx.clone();
-                // The accord peer base URLs (self excluded) — the shared gossip set for
-                // BOTH the kill-switch (accord::router_with_halt) and the co-scrub partial
-                // fan-out (accord_provision::build). Same discipline as the halt: never
-                // gossip back to self.
+                // The accord peer base URLs the halt replicates to. Never back to
+                // self.
                 let accord_peers: Vec<String> = cfg
                     .bootstrap_peers
                     .iter()
                     .filter(|a| **a != cfg.listen_addr)
                     .map(|a| format!("http://{a}"))
                     .collect();
-                let provision = crate::accord_provision::build(
-                    Arc::clone(&engine),
-                    accord_peers.clone(),
-                    cfg.home.clone(),
-                );
                 crate::compose_status::mark("provision_built");
                 let r = identity_router(identity_json)
                     // The mesh's status (0.6 rev 5): links, and each peer's route
@@ -1277,23 +1264,16 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                             crate::auth::loopback::require_loopback,
                         )),
                     )
-                    // PORTABLE software identity occurrence (bootstrap): POST
-                    // /v1/self/occurrence/portable mints a fresh *software* hybrid
-                    // keyset into a chosen USB dir + binds it as a primary-authorized
-                    // occurrence of the owner's self; POST /v1/self/associate installs
-                    // a portable keyset as THIS device's user fed-ID. Owner-gated
-                    // per-handler + loopback-only (the node does all the file I/O; no
-                    // key material crosses the wire). The owner accepts that a software
-                    // keyset is inherently insecure — the labeled trade-off.
-                    .merge(
-                        crate::auth::portable_occurrence::router(
-                            Arc::clone(&engine),
-                            Arc::new(cfg.clone()),
-                        )
-                        .layer(axum::middleware::from_fn(
-                            crate::auth::loopback::require_loopback,
-                        )),
-                    )
+                    // The portable software keyset of 0.5 was bound as a 0.5
+                    // occurrence row persist refuses; its code left Verify 24.
+                    .merge(crate::not_in_0_6::router(
+                        &[
+                            ("/v1/self/occurrence/portable", "post"),
+                            ("/v1/self/associate", "post"),
+                        ],
+                        "self.portable_occurrence_awaits_persist",
+                        "Adding a portable key to your identity isn't available yet.",
+                    ))
                     // sessions/tokens: login / logout / me / refresh / owner-hint
                     .merge(crate::auth::session::router(Arc::clone(&engine)))
                     .merge(crate::auth::owner_login::router(Arc::clone(&engine)))
@@ -1499,42 +1479,13 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                             node_id: Some(this_node.clone()),
                         },
                     ))
-                    // ACCORD-HOLDER PROVISIONING (CIRISServer#41, the safe-mesh
-                    // floor): POST /v1/accord/provision-holder — the loopback-only
-                    // setup route behind the guided desktop "Provision Accord
-                    // Holder" flow. Drives accord_custody::provision_portable_holder
-                    // from the holder's already-FIPS-approved YubiKey + the chosen
-                    // ML-DSA USB path. LOOPBACK-only (a holder-device op run on the
-                    // node's own host; the OWNER gate is downstream at POST
-                    // /v1/accord/holder). pkcs11-feature-gated (NotSupported
-                    // without it). Mirrors the other setup routers' loopback guard.
-                    .merge(provision.loopback.layer(axum::middleware::from_fn(
-                        crate::auth::loopback::require_loopback,
-                    )))
-                    // DUTY CONFERRAL (CIRISServer#392): POST /v1/accord/duty/propose
-                    // + /cosign — the accord grants `slash` / `moderate` / `review` to
-                    // a subject, adopted at the family's own 2-of-3. This is the row
-                    // every tier-2/3/4 enforcement act walks for, and nothing could
-                    // write it before: the trust-root card confers CEREMONY-plane roles
-                    // (canonical / infra:serve), while the moderation gate reads the
-                    // DELEGATION plane (`trust:confers:v1`). Loopback-only, like every
-                    // other holder-custody act — the holder's YubiKey is on this host.
-                    // 0.6: the 0.5 duty routes (propose/cosign) write rows persist 62
-                    // has no form for (put_attestation_authored); not mounted. The
-                    // halt and drill are POST /v1/accord/halt, /drill (accord_invoke).
-                    // Co-scrub gossip receive — the OPEN counterpart. A remote accord
-                    // peer POSTs a gossiped co-scrub partial here (A1's box → B1's box),
-                    // so this ONE endpoint must NOT be loopback-gated. Shares the pending
-                    // store with the loopback `GET /pending` the client reads. Structural
-                    // validation + bounded; the security gate stays at persist's m-of-n.
-                    // 0.6: NOT mounted. The partial fed a display list whose only
-                    // consumers (canonical cosign / withdraw / supersede) answer 501
-                    // on persist 62, so the one open accord write took peer input for
-                    // nothing (found by the client's review, 12-04).
-                    .merge({
-                        drop(provision.gossip);
-                        axum::Router::new()
-                    })
+                    // The accord's holder-device probe and the canonical-server
+                    // lists. LOOPBACK-only, like the other setup routers.
+                    .merge(
+                        crate::accord_provision::router(Arc::clone(&engine)).layer(
+                            axum::middleware::from_fn(crate::auth::loopback::require_loopback),
+                        ),
+                    )
                     // FEDERATION PEERS (agent-compat Network card): GET
                     // /v1/federation/peers + GET /v1/federation/peers/{key_id}
                     // — projects the federation_directory `federation_keys`
@@ -3277,7 +3228,7 @@ pub(crate) fn without_own_hints<H>(hints: Vec<(String, H)>, this_node: &str) -> 
 /// unit-testable without an engine. Skips non-`ip` kinds (a `reticulum` hint is a
 /// pubkey-derived overlay address, not a TCP bootstrap target) + un-parseable dests.
 pub(crate) fn ip_addrs_from_hints(
-    hints: &[(String, crate::gone::verify::edition2::fedcode::Hint)],
+    hints: &[(String, ciris_verify_core::edition2::fedcode::Hint)],
 ) -> Vec<std::net::SocketAddr> {
     split_hints(hints).0
 }
@@ -3285,9 +3236,9 @@ pub(crate) fn ip_addrs_from_hints(
 /// The TCP hints split into IP literals (v4, or v6 with or without brackets)
 /// and hostnames `(key_id, host, port)` to look up.
 pub(crate) fn split_hints(
-    hints: &[(String, crate::gone::verify::edition2::fedcode::Hint)],
+    hints: &[(String, ciris_verify_core::edition2::fedcode::Hint)],
 ) -> (Vec<std::net::SocketAddr>, Vec<(String, String, u16)>) {
-    use crate::gone::verify::edition2::fedcode::Hint;
+    use ciris_verify_core::edition2::fedcode::Hint;
     let mut ips = Vec::new();
     let mut names = Vec::new();
     for (key_id, h) in hints {
@@ -3313,7 +3264,7 @@ pub(crate) fn split_hints(
 #[cfg(test)]
 mod canonical_hint_tests {
     use super::split_hints;
-    use crate::gone::verify::edition2::fedcode::Hint;
+    use ciris_verify_core::edition2::fedcode::Hint;
 
     #[test]
     fn a_canonical_is_not_its_own_bootstrap_peer() {

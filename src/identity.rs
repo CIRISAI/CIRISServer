@@ -18,12 +18,13 @@
 //! - [`ciris_keyring::user_identity::get_user_identity_signer`] opens the
 //!   Ed25519 *signing* half for the chosen [`SigningBackend`]
 //!   (`PlatformSealed` / `Pkcs11` / `Software`) → a `Box<dyn HardwareSigner>`.
-//! - [`ciris_verify_core::federation_identity::create_federation_identity`] does
-//!   the backend-independent rest: derives the federation `key_id`, attaches the
-//!   sealed ML-DSA-65 half **internally** (`get_platform_sealed_mldsa65_signer`),
-//!   emits the self-signed genesis [`SignedCegObject`] to the CEG outbox, and
-//!   returns the shareable **fedcode** (`CIRIS-V3-…` — it carries the ML-DSA-65 commitment, [`ciris_verify_core::fedcode`],
-//!   [`FedKind::User`](ciris_verify_core::fedcode::FedKind::User)).
+//! - [`mint_user_identity`] does the rest: it derives the federation `key_id`,
+//!   opens or creates the sealed ML-DSA-65 half
+//!   ([`crate::key_tier::mldsa65_open_or_create`]) in this home's key store, and
+//!   returns the shareable **fedcode** (`CIRIS-V3-…`: it carries the ML-DSA-65
+//!   commitment, [`ciris_verify_core::fedcode`]). Verify did this until 24.0;
+//!   the files it wrote are opened unchanged
+//!   (`tests/owner_key_store_23_16.rs`).
 //!
 //! ## The YubiKey (PKCS#11) backend — gated + flagged
 //!
@@ -57,8 +58,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use ciris_keyring::user_identity::{get_user_identity_signer, SigningBackend, UserIdentityConfig};
 use ciris_keyring::{HardwareSigner, PqcSigner};
-use crate::gone::verify::fedcode;
-use crate::gone::verify::federation_identity::{create_federation_identity_in, preflight_keys_dir};
+use ciris_verify_core::fedcode;
+use ciris_persist::federation::key_id::derive_key_id;
 
 /// The default PIV slot an empty YubiKey is provisioned into — `9c` (Digital
 /// Signature). ykcs11 maps `9c` to the label "Private key for Digital
@@ -214,6 +215,63 @@ pub struct MintedUserIdentity {
     pub hardware_type: String,
 }
 
+/// `<home>/identity/user` → `<home>/identity/keys`, unconditionally.
+///
+/// The RAW path, with no fallback logic — [`sealed_keys_dir_for`] answers "where
+/// is this alias's sealed half actually kept", which may still be the legacy
+/// global store. This answers "where does this home keep keys", which is what a
+/// relocation needs to know.
+fn home_keys_dir(seed_dir: &std::path::Path) -> std::path::PathBuf {
+    seed_dir
+        .parent()
+        .map_or_else(|| seed_dir.join("keys"), |p| p.join("keys"))
+}
+
+/// The machine-global key store homes shared before CIRISServer#621:
+/// `$CIRIS_HOME/keys`, else `~/ciris/keys` (`<Documents>/ciris/keys` on a
+/// phone). Read as a fallback for an identity sealed there, and cleared by the
+/// key wipe; nothing new is written to it. The rule is Verify 23.16's
+/// `ceg_outbox::keys_dir`, which Verify 24 deleted.
+#[must_use]
+pub fn legacy_keys_dir() -> std::path::PathBuf {
+    if let Some(root) = std::env::var_os("CIRIS_HOME").filter(|v| !v.is_empty()) {
+        return std::path::PathBuf::from(root).join("keys");
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
+    let root = if cfg!(any(target_os = "android", target_os = "ios")) {
+        home.join("Documents").join("ciris")
+    } else {
+        home.join("ciris")
+    };
+    root.join("keys")
+}
+
+/// Prove a key store usable before a mint does anything that cannot be undone
+/// (a provisioning mint programs a YubiKey slot): create it, and write and
+/// remove a probe file in it.
+fn preflight_keys_dir(dir: &std::path::Path) -> Result<()> {
+    if dir.exists() && !dir.is_dir() {
+        anyhow::bail!("keys_dir {} exists but is not a directory", dir.display());
+    }
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("keys_dir {} cannot be created", dir.display()))?;
+    let probe = dir.join(format!(".ciris-keys-dir-probe-{}", std::process::id()));
+    std::fs::write(&probe, b"")
+        .with_context(|| format!("keys_dir {} is not writable", dir.display()))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Is a sealed ML-DSA-65 half for `alias` present in `dir`? One question, one
+/// spelling — the software seal, its master key, and the TPM plugin's marker.
+fn sealed_half_present(dir: &std::path::Path, alias: &str) -> bool {
+    dir.join(format!("{alias}.mldsa65.seed.blob")).exists()
+        || dir.join(format!("{alias}.master.key")).exists()
+        || dir.join(format!("{alias}.tpmplugin_seal")).exists()
+}
+
 /// **The sealed-key store for an identity whose seeds live in `seed_dir`** —
 /// `<home>/identity/keys`, resolved from the seed dir's own parent
 /// (CIRISServer#621).
@@ -238,26 +296,6 @@ pub struct MintedUserIdentity {
 /// rather than re-minting, CIRISVerify#134). A dedicated home is supposed to be
 /// a dedicated identity; now it is.
 ///
-/// # What this does NOT reach: a NEWLY MINTED user identity
-///
-/// `create_federation_identity` seals the ML-DSA half itself, into the global
-/// `keys_dir()`, with no parameter for where (CIRISVerify#285). That happens
-/// before any code here runs, so a fresh mint writes globally and the resolver
-/// below then finds that marker and keeps using it — correctly, because the
-/// alternative is minting a second PQC half for a live identity. So today:
-///
-/// - a DEVICE occurrence (`mint_local_device_occurrence_with`) is fully
-///   home-scoped — it does not go through `create_federation_identity`, and
-///   both halves land in this home;
-/// - a newly minted USER identity seals its ML-DSA half into THIS home too,
-///   through verify v16.1.0's `create_federation_identity_in(keys_dir, …)`
-///   (CIRISVerify#285), after `preflight_keys_dir` has proved the directory
-///   usable. So `--home` now isolates the database, config, logs, the Ed25519
-///   seed AND the post-quantum half, and two homes minting the same alias no
-///   longer share one file. (A relocation that copied a globally-sealed half
-///   into the home used to stand in for this parameter; it is gone, because it
-///   had to guess whose half it was moving.)
-///
 /// # The fallback is deliberate, and it never re-mints
 ///
 /// An identity sealed before this change lives in the legacy directory. When
@@ -266,50 +304,11 @@ pub struct MintedUserIdentity {
 /// node that finds no sealed half and mints a fresh one, silently replacing a
 /// live identity's post-quantum key (the #134 footgun that corrupted the prior
 /// fedID). New material always lands in the home.
-/// `<home>/identity/user` → `<home>/identity/keys`, unconditionally.
-///
-/// The RAW path, with no fallback logic — [`sealed_keys_dir_for`] answers "where
-/// is this alias's sealed half actually kept", which may still be the legacy
-/// global store. This answers "where does this home keep keys", which is what a
-/// relocation needs to know.
-fn home_keys_dir(seed_dir: &std::path::Path) -> std::path::PathBuf {
-    seed_dir
-        .parent()
-        .map_or_else(|| seed_dir.join("keys"), |p| p.join("keys"))
-}
-
-/// Is a sealed ML-DSA-65 half for `alias` present in `dir`? One question, one
-/// spelling — the software seal, its master key, and the TPM plugin's marker.
-fn sealed_half_present(dir: &std::path::Path, alias: &str) -> bool {
-    dir.join(format!("{alias}.mldsa65.seed.blob")).exists()
-        || dir.join(format!("{alias}.master.key")).exists()
-        || dir.join(format!("{alias}.tpmplugin_seal")).exists()
-}
-
-/// **Move a freshly minted identity's sealed PQC half into THIS home.**
-///
-/// `create_federation_identity` seals the ML-DSA half itself, into the global
-/// `keys_dir()`, with no parameter for where (CIRISVerify#285). So a fresh mint
-/// always writes globally, and `sealed_keys_dir_for` then finds that marker and
-/// keeps using it — correctly, since the alternative is minting a SECOND PQC
-/// half for a live identity. The consequence was that `--home` isolated the
-/// database, config, logs and Ed25519 seed while the post-quantum half stayed
-/// shared with every other home on the machine, keyed by alias: two homes using
-/// the same alias would collide on one file, and "a dedicated home for this
-/// identity" was not true of the half that makes it a hybrid identity.
-///
-/// Relocating is what the server can do without that parameter. RELOCATE, never
-/// re-mint: the seed is the identity, so this copies, PROVES the copy opens to
-/// the same public key, and only then removes the original.
-///
-/// Returns the directory the half now lives in. Never fatal — on any doubt the
-/// legacy copy is left exactly as it was and the identity keeps working from
-/// there; the caller resolves through `sealed_keys_dir_for` either way.
 pub(crate) fn sealed_keys_dir_for(seed_dir: &std::path::Path, alias: &str) -> std::path::PathBuf {
     // `<home>/identity/user` → `<home>/identity/keys`. Deriving from the seed
     // dir rather than threading a `ServerConfig` keeps this callable from the
     // mint paths, which take a seed dir and nothing else.
-    sealed_keys_dir_in(seed_dir, alias, &crate::gone::verify::ceg_outbox::keys_dir())
+    sealed_keys_dir_in(seed_dir, alias, &legacy_keys_dir())
 }
 
 /// The same resolution against a GIVEN legacy store.
@@ -504,37 +503,11 @@ fn open_software_ed25519_signer(
     Ok(Box::new(signer))
 }
 
-/// Re-open a **software-minted** identity's own hybrid halves (the persisted
-/// Ed25519 seed + the platform-sealed ML-DSA-65 seed, both keyed by `alias`) and
-/// wrap them as a verify [`HardwareRootedIdentity`] (a `SelfSigner`) bound to
-/// `key_id` (the DERIVED federation id the record is registered under). The
-/// caller then produces a self-signed record via
-/// [`produce_self_key_record`](ciris_verify_core::federation_self_record::produce_self_key_record)
-/// — the single-source producer whose JCS canonicalization + bound-hybrid PoP are
-/// byte-exact to what persist's `register_federation_key` verifies. Used to admit
-/// a freshly-minted delegate agent as a GENUINELY self-signed row instead of an
-/// unsigned directory bypass.
-pub(crate) fn open_software_hybrid_identity(
-    key_id: &str,
-    alias: &str,
-    seed_dir: &std::path::Path,
-) -> Result<crate::gone::verify::self_at_login::HardwareRootedIdentity> {
-    use crate::gone::verify::self_at_login::HardwareRootedIdentity;
-
-    let ed: Arc<dyn HardwareSigner> = Arc::from(open_software_ed25519_signer(alias, seed_dir)?);
-    let pqc: Arc<dyn PqcSigner> = Arc::from(
-        crate::key_tier::mldsa65_open_existing(alias, &sealed_keys_dir_for(seed_dir, alias))
-            .map_err(|e| anyhow::anyhow!("re-open sealed ML-DSA-65 half for '{alias}': {e}"))?,
-    );
-    HardwareRootedIdentity::new(key_id.to_owned(), ed, pqc)
-        .map_err(|e| anyhow::anyhow!("build software-rooted self identity: {e}"))
-}
-
 /// **Mint a hardware-rooted USER federation identity.** Opens the Ed25519
-/// signing half for `backend`, then calls verify v6.0.0
-/// `create_federation_identity(FedKind::User)` which attaches the sealed
-/// ML-DSA-65 half, writes the self-signed genesis CEG object to the outbox, and
-/// returns the user `key_id` + the `CIRIS-V3-` usercode + the pubkeys.
+/// signing half for `backend`, opens or creates the sealed ML-DSA-65 half, and
+/// returns the user `key_id` + the `CIRIS-V3-` usercode + the pubkeys. Nothing
+/// is signed here: the owner's `key:record` statement is signed when the
+/// identity claims a node.
 ///
 /// `seed_dir` is where the sealed/software Ed25519 seed lives for the
 /// `PlatformSealed` / `Software` backends — DISTINCT from the node steward's
@@ -616,71 +589,47 @@ pub async fn mint_user_identity(
     // form `derive_key_id(<alias>, <ed_pub>)` (= `<alias>-<fp>`) — the same scheme
     // the NODE uses (compose.rs `cfg.key_id`), so a peer can re-derive + verify it
     // from the pubkey. The keystore ALIAS stays the seed/seal storage key. We read
-    // the pubkey BEFORE the mint to derive the id, then pass `seal_alias = <alias>`
-    // so create_federation_identity seals the ML-DSA half under the alias while
-    // recording the derived id — re-open by the alias reproduces it (no custody
-    // migration / no lockout).
-    let ed_pub_pre = hw_signer
-        .public_key()
-        .await
-        .map_err(|e| anyhow::anyhow!("read user Ed25519 pubkey for key_id derivation: {e}"))?;
-    let derived_key_id = crate::gone::verify::fedcode::derive_key_id(key_id_alias, &ed_pub_pre);
-
-    // 2. Mint the hybrid hardware-rooted identity. verify v6.0.0 attaches the
-    //    sealed ML-DSA-65 half internally + emits the genesis CEG object + the
-    //    fedcode. A touch-required YubiKey blocks on the signature until tapped.
-    // The seal lands in the directory chosen at step 0 — this home for a new
-    // identity, the legacy global store for one that predates home scoping
-    // (opened, never replaced). Migration of live material stays a deliberate
-    // operator act, as verify's own doc says.
-    let now = chrono::Utc::now().to_rfc3339();
-    let created = create_federation_identity_in(
-        &keys_dir,
-        Arc::clone(&hw_signer),
-        // identity_type "user" → FedKind::User (the accountable human).
-        "user",
-        // Record under the DERIVED key_id (#247). `label` flows into the fedcode's
-        // alias_hint.
-        Some(derived_key_id.clone()),
-        label,
-        // v14.0.0: the window is a checked type, not two loose strings —
-        // `Validity::checked` is the ONLY constructor, so an instant nothing can
-        // compare against cannot reach a signed record (CIRISVerify#268). `None`
-        // expiry keeps today's behaviour; see the note at the accord producers.
-        crate::gone::verify::federation_identity::Validity::checked(&now, None)
-            .map_err(|e| anyhow::anyhow!("validity window for the federation identity: {e}"))?,
-        // seal_alias = the keystore alias: seal/re-open the ML-DSA half (and the
-        // software Ed25519 seed) under `<alias>` while the recorded id is derived.
-        Some(key_id_alias),
-        // No transport hint on a self-minted user fed-ID (#172).
-        &[],
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("create_federation_identity (user): {e}"))?;
-
-    // Persist the genesis object to the CEG outbox so the local node drains +
-    // admits the new user key into federation_keys (same as the CLI).
-    created
-        .object
-        .write_to_outbox(&created.key_id)
-        .map_err(|e| anyhow::anyhow!("write genesis CEG object to outbox: {e}"))?;
-
-    // The pubkeys for the response: Ed25519 off the signer, ML-DSA-65 off the
-    // sealed PQC half (re-opened from keys_dir, sealed under the keystore ALIAS
-    // via `seal_alias` — NOT `created.key_id`, which is now the derived form).
+    // The ML-DSA half is sealed under the alias while the recorded id is derived:
+    // re-opening by the alias reproduces it (no custody migration / no lockout).
     let ed_pub = hw_signer
         .public_key()
         .await
-        .map_err(|e| anyhow::anyhow!("read user Ed25519 public key: {e}"))?;
-    // Re-open from the SAME directory the mint sealed into — resolving again
-    // would be a second answer to a question already settled at step 0.
-    let pqc_dir = keys_dir.clone();
-    let pqc = crate::key_tier::mldsa65_open_existing(key_id_alias, &pqc_dir)
-        .map_err(|e| anyhow::anyhow!("re-open sealed ML-DSA-65 half: {e}"))?;
-    let ml_pub = pqc
+        .map_err(|e| anyhow::anyhow!("read user Ed25519 pubkey for key_id derivation: {e}"))?;
+    let key_id = derive_key_id(key_id_alias, &ed_pub);
+
+    // 2. The post-quantum half: opened when this alias already holds one, minted
+    //    and sealed when it holds none, in the directory chosen at step 0. It is
+    //    sealed under the keystore ALIAS, not the derived id. Then re-opened the
+    //    way every later use opens it: a mint whose key does not come back the
+    //    same is refused here, before anything names it.
+    let ml_pub = crate::key_tier::mldsa65_open_or_create(key_id_alias, &keys_dir)
+        .map_err(|e| anyhow::anyhow!("open or create the sealed ML-DSA-65 half: {e}"))?
         .public_key()
         .await
         .map_err(|e| anyhow::anyhow!("read user ML-DSA-65 public key: {e}"))?;
+    let reopened = crate::key_tier::mldsa65_open_existing(key_id_alias, &keys_dir)
+        .map_err(|e| anyhow::anyhow!("re-open sealed ML-DSA-65 half: {e}"))?
+        .public_key()
+        .await
+        .map_err(|e| anyhow::anyhow!("read user ML-DSA-65 public key: {e}"))?;
+    anyhow::ensure!(
+        reopened == ml_pub,
+        "the sealed ML-DSA-65 half of {key_id_alias} re-opens as a different key; nothing was minted"
+    );
+
+    // 3. The shareable code. It commits to the ML-DSA-65 half (CIRISVerify#272):
+    //    a host that admits the code fetches that key and checks it against this
+    //    digest. No nodes and no transport hint: a first-run mint has none to
+    //    state yet (#172, CIRISVerify#269).
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut code = fedcode::FedCode::new(fedcode::FedKind::User, key_id.clone(), b64.encode(&ed_pub))
+        .with_ml_dsa_65_pubkey_sha256(hex::encode(sha2::Sha256::digest(&ml_pub)));
+    if let Some(l) = label {
+        code = code.with_alias_hint(l);
+    }
+    let code = fedcode::encode(&code).map_err(|e| anyhow::anyhow!("encode the fedcode: {e}"))?;
 
     // ── THE TWO SIDECARS, WRITTEN BY THE MINT ────────────────────────────────
     //
@@ -727,11 +676,9 @@ pub async fn mint_user_identity(
         }
     }
 
-    use base64::Engine as _;
-    let b64 = base64::engine::general_purpose::STANDARD;
     Ok(MintedUserIdentity {
-        key_id: created.key_id,
-        fedcode: created.code,
+        key_id,
+        fedcode: code,
         identity_type: crate::gone::persist::federation::types::identity_type::USER.to_string(),
         pubkey_ed25519_base64: b64.encode(&ed_pub),
         pubkey_ml_dsa_65_base64: b64.encode(&ml_pub),
@@ -740,46 +687,6 @@ pub async fn mint_user_identity(
 }
 
 // ─── Portable software identity occurrence (CIRISServer — bootstrap) ──────────
-
-/// A freshly-minted **portable software** hybrid keyset: both halves as plaintext
-/// seeds in a chosen directory (a USB key) + the self-signed proof-of-possession
-/// record needed to register it. Unlike [`mint_user_identity`] (which seals the
-/// ML-DSA-65 half under the platform secure store at `keys_dir()`), this writes
-/// BOTH halves to the target directory so the keyset is genuinely portable to
-/// another device — the explicitly-accepted INSECURE software trade-off.
-pub struct PortableSoftwareKeyset {
-    /// CIRISServer#621 — what the DEVICE key's classical half actually is, when
-    /// this keyset was minted with [`DeviceCustody::PlatformSealed`]. `None` for
-    /// a software keyset (nothing was sealed) — and never the REQUESTED custody:
-    /// `SealedEd25519Signer::open_or_create` falls back to encrypted software
-    /// where there is no TPM/SE, so this carries the seal's own answer.
-    pub device_hardware_type: Option<ciris_keyring::HardwareType>,
-    /// The derived federation `key_id` (`derive_key_id(alias, ed_pub)`).
-    pub key_id: String,
-    /// The keystore **alias** the seeds are named/keyed under (`derive_key_id`'s
-    /// label INPUT). Carried so the associate step can re-open under the SAME alias
-    /// and reproduce the SAME `key_id` (re-opening under a different alias would
-    /// re-derive a DIFFERENT id — the occurrence identity would not survive the
-    /// move). The mint records it in the manifest + the `.backend` filename stem.
-    pub alias: String,
-    /// The shareable `CIRIS-V3-…` usercode (FedKind::User; carries the ML-DSA-65 commitment).
-    pub fedcode: String,
-    /// Always `"user"`.
-    pub identity_type: String,
-    /// The new key's self-signed `SignedKeyRecord` (proof-of-possession) — pass
-    /// straight to `Engine::register_federation_key`.
-    pub key_record: crate::gone::persist::federation::SignedKeyRecord,
-    /// The self content-encryption pubkeys (x25519 + ML-KEM-768) **derived from
-    /// the Ed25519 base seed** (CIRISVerify#151 / verify v8.3.0). Attaching these
-    /// to the occurrence admits it into the Self-DEK cascade; because they are a
-    /// deterministic function of the seed, any device that restores this keyset
-    /// re-derives the IDENTICAL keypair (CIRISPersist#304 wrap-once). `None` only
-    /// if the derive ever fails (logged; the bind then fail-secure excludes it).
-    pub encryption_pubkeys: Option<crate::gone::persist::federation::EncryptionPubkeys>,
-    /// The seed/marker filenames written into the target dir (names only — NO
-    /// private bytes leave the node).
-    pub files_written: Vec<String>,
-}
 
 /// The conventional portable-keyset seed filenames for an `alias`. Named by the
 /// ALIAS (not the derived key_id) so re-opening under the alias reproduces the id.
@@ -791,18 +698,6 @@ fn portable_mldsa_seed_name(alias: &str) -> String {
 }
 fn portable_backend_marker_name(alias: &str) -> String {
     format!("{alias}.backend")
-}
-
-#[cfg(unix)]
-fn write_seed_0600(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, bytes).with_context(|| format!("write {}", path.display()))?;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    Ok(())
-}
-#[cfg(not(unix))]
-fn write_seed_0600(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    std::fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
 }
 
 /// **Derive the self content-encryption pubkeys from an Ed25519 base seed.**
@@ -829,544 +724,6 @@ pub fn derive_self_enc_pubkeys(
         x25519_base64: b64.encode(x_public),
         ml_kem_768_base64: b64.encode(ml_ek_public),
     })
-}
-
-/// **Mint a fresh portable SOFTWARE identity occurrence keyset** into `target_dir`.
-///
-/// Generates two 32-byte seeds (Ed25519 + ML-DSA-65), writes them as `0600` seed
-/// files keyed by `alias` (`<alias>.ed25519.seed`, `<alias>.mldsa65.seed`) plus an
-/// `<alias>.backend` marker into `target_dir`, derives the federation `key_id` from
-/// `derive_key_id(alias, ed_pub)`, and produces the self-signed PoP
-/// `SignedKeyRecord` via the verify-native `produce_self_key_record` so it
-/// registers through the canonical fail-secure admission gate.
-///
-/// The seeds are named by `alias` (NOT the derived id) on purpose: re-opening them
-/// under the SAME alias on another device reproduces the SAME `key_id`
-/// (`hardware_user_local_signer` re-derives `derive_key_id(alias, ed_pub)`), so the
-/// occurrence identity survives the move. `alias` is also the fedcode's alias hint.
-///
-/// The whole keyset is software — there is NO hardware seal. That is the labeled,
-/// deliberate trade-off (a copy that can MOVE to another device). The seeds never
-/// cross the wire; only the public record + filenames are returned.
-pub async fn mint_portable_software_occurrence(
-    target_dir: &std::path::Path,
-    alias: &str,
-) -> Result<PortableSoftwareKeyset> {
-    use ciris_crypto::{ClassicalSigner as _, Ed25519Signer, MlDsa65Signer};
-    use crate::gone::verify::self_at_login::HybridSigningIdentity;
-
-    std::fs::create_dir_all(target_dir)
-        .with_context(|| format!("create portable target dir {}", target_dir.display()))?;
-
-    // Generate both 32-byte seeds. Zeroizing so they leave no copy behind on the
-    // several `?` paths between here and the write.
-    let mut ed_seed = zeroize::Zeroizing::new([0u8; 32]);
-    let mut ml_seed = zeroize::Zeroizing::new([0u8; 32]);
-    ciris_crypto::random::fill(&mut *ed_seed)
-        .map_err(|e| anyhow::anyhow!("mint ed25519 seed: {e}"))?;
-    ciris_crypto::random::fill(&mut *ml_seed)
-        .map_err(|e| anyhow::anyhow!("mint ml-dsa-65 seed: {e}"))?;
-
-    let ed = Ed25519Signer::from_seed(&*ed_seed)
-        .map_err(|e| anyhow::anyhow!("build ed25519 signer from seed: {e}"))?;
-    let mldsa = MlDsa65Signer::from_seed(&*ml_seed)
-        .map_err(|e| anyhow::anyhow!("build ml-dsa-65 signer from seed: {e}"))?;
-
-    // Self content-encryption pubkeys, DERIVED from the Ed25519 seed (verify v8.3.0
-    // #151). The seed is the portable secret this keyset carries, so deriving here
-    // means a restore re-derives the IDENTICAL keypair → the occurrence enters the
-    // Self-DEK cascade and the wrap is shared across every seed-holder (#304).
-    let encryption_pubkeys = match derive_self_enc_pubkeys(&ed_seed) {
-        Ok(pk) => Some(pk),
-        Err(e) => {
-            tracing::warn!(error = %e, "portable mint: self content-enc derive failed — \
-                this occurrence will be fail-secure EXCLUDED from the self-DEK cascade");
-            None
-        }
-    };
-
-    let ed_pub = ed
-        .public_key()
-        .map_err(|e| anyhow::anyhow!("read ed25519 pubkey: {e}"))?;
-    // key_id derived from the ALIAS (the re-open input) so a device re-opening the
-    // seeds under `alias` reproduces this exact id.
-    let key_id = fedcode::derive_key_id(alias, &ed_pub);
-
-    // The ML-DSA-65 public key, taken before the signer moves into the identity:
-    // the fedcode below commits to it (CIRISVerify#272).
-    let mldsa_pub_for_commitment = ciris_crypto::PqcSigner::public_key(&mldsa)
-        .map_err(|e| anyhow::anyhow!("ml-dsa-65 public key for the fedcode commitment: {e}"))?;
-    // The hybrid identity (a verify SelfSigner) over the two software halves.
-    let identity = HybridSigningIdentity::new(key_id.clone(), ed, mldsa);
-
-    // Self-signed genesis proof-of-possession (the exact bytes the persist
-    // register gate recomputes). Bridged verify→persist by the structurally
-    // identical JSON shape (the accord-holder path round-trips the same way).
-    let now = chrono::Utc::now().to_rfc3339();
-    let v_rec = crate::gone::verify::federation_self_record::produce_self_key_record(
-        &identity,
-        "user",
-        &now,
-        crate::identity_ttl::valid_until_str().as_deref(),
-        &[],
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("produce portable self key record: {e}"))?;
-    let key_record: crate::gone::persist::federation::SignedKeyRecord =
-        serde_json::from_value(serde_json::to_value(&v_rec)?)
-            .map_err(|e| anyhow::anyhow!("bridge verify→persist SignedKeyRecord: {e}"))?;
-
-    // The shareable usercode.
-    use base64::Engine as _;
-    let b64 = base64::engine::general_purpose::STANDARD;
-    // EMPTY, and deliberately so — verify v14.1.0 / CIRISVerify#269.
-    //
-    // A v3 code MAY embed the owner's nodes so a stranger can reach them
-    // without holding the federation directory (the phone-class case CC
-    // 5.4.6 names, where a peer "cannot hold the full directory"). This
-    // mint happens during first run, BEFORE any node is owner-bound, so
-    // there is nothing truthful to embed and a guess would be worse than
-    // silence.
-    //
-    // An empty list adds nothing to the code. (The code is v3 all the same
-    // since verify v14.2.0, because the PQC commitment below rides the v3
-    // tail; a v3 code with no nodes still resolves through the directory
-    // exactly as a v2 one did — see `resolve_contact`.)
-    //
-    // A populated one belongs where the owner's node set is known and
-    // current — the announce/promote path, not identity minting — and each
-    // entry must carry the NODE's transport Ed25519, never this user key.
-    // `encode` refuses the latter outright, which is CIRISServer#335 made
-    // unencodable rather than merely documented.
-    // THE COMMITMENT to this identity's post-quantum half (verify v14.2.0,
-    // CIRISVerify#272 — ours). A code names an Ed25519 key, and persist
-    // takes `federation_keys` writes at `algorithm: "hybrid"` only, so a
-    // code with no way to bind the ML-DSA half could never produce a
-    // conformant registration: `ReadyFromCode` was unreachable in
-    // practice. The key itself (1952 bytes) cannot ride a scannable code;
-    // its SHA-256 can. A host that admits this code fetches the ML-DSA body
-    // through the Key Pull and calls `verify_pulled_ml_dsa_65_pubkey`
-    // against this digest before writing the hybrid row — and that check
-    // fails CLOSED when the commitment is absent, so a code minted without
-    // it is not a hybrid registration path at all. Same bytes as the
-    // record above: the commitment is over the pubkey the self-record
-    // registers, so first use proves joint control of both halves.
-    //
-    // verify v15.0.0: `FedCode` is `#[non_exhaustive]` (CIRISVerify#274), so the
-    // code is built through its constructor — `new` + the hints it carries. The
-    // owned-node list stays EMPTY here (see above) and is simply not set.
-    let fedcode = fedcode::encode(
-        &fedcode::FedCode::new(fedcode::FedKind::User, key_id.clone(), b64.encode(&ed_pub))
-            .with_alias_hint(alias.to_string())
-            .with_ml_dsa_65_pubkey_sha256({
-                use sha2::Digest as _;
-                hex::encode(sha2::Sha256::digest(mldsa_pub_for_commitment.as_slice()))
-            }),
-    )
-    .map_err(|e| anyhow::anyhow!("encode portable fedcode: {e}"))?;
-
-    // Persist BOTH seeds + the custody marker to the target dir (0600), keyed by the
-    // alias. Only AFTER the record is built, so a crypto failure leaves no partial
-    // keyset behind.
-    let ed_path = target_dir.join(portable_ed_seed_name(alias));
-    let ml_path = target_dir.join(portable_mldsa_seed_name(alias));
-    let marker_path = target_dir.join(portable_backend_marker_name(alias));
-    write_seed_0600(&ed_path, &*ed_seed)?;
-    write_seed_0600(&ml_path, &*ml_seed)?;
-    std::fs::write(&marker_path, "software")
-        .with_context(|| format!("write {}", marker_path.display()))?;
-
-    Ok(PortableSoftwareKeyset {
-        device_hardware_type: None,
-        key_id,
-        alias: alias.to_string(),
-        fedcode,
-        identity_type: crate::gone::persist::federation::types::identity_type::USER.to_string(),
-        key_record,
-        encryption_pubkeys,
-        files_written: vec![
-            portable_ed_seed_name(alias),
-            portable_mldsa_seed_name(alias),
-            portable_backend_marker_name(alias),
-        ],
-    })
-}
-
-/// **Mint THIS device's own occurrence keyset**, ready for the local signer to
-/// re-open (CIRISServer#391).
-///
-/// [`mint_portable_software_occurrence`] writes both halves as raw seed files,
-/// which is right for the PORTABLE case — the point there is that the keyset
-/// travels. It is wrong for a key this device mints for itself:
-/// `hardware_user_local_signer` opens the Ed25519 half from a seed file but the
-/// ML-DSA-65 half from the PLATFORM-SEALED store, so a raw `<alias>.mldsa65.seed`
-/// sitting in the seed dir is a private half that is both unusable and at rest in
-/// the clear.
-///
-/// So this mints, SEALS the post-quantum half under `alias`, and removes the raw
-/// file. Afterwards the device's own private material exists once, sealed.
-///
-/// # This is not the copier coming back
-///
-/// The deleted `reseal_portable_mldsa` sealed a half COPIED from another device,
-/// which is what put one key on two machines. This seals a half THIS DEVICE JUST
-/// GENERATED and has never shared. Same mechanism, opposite direction —
-/// `tests/no_key_material_is_copied.rs` holds the line by forbidding the copy,
-/// not the seal.
-pub async fn mint_local_device_occurrence(
-    seed_dir: &std::path::Path,
-    alias: &str,
-) -> Result<PortableSoftwareKeyset> {
-    mint_local_device_occurrence_with(seed_dir, alias, DeviceCustody::default()).await
-}
-
-/// The custody of a DEVICE key this node is about to mint (CIRISServer#621).
-///
-/// Distinct from the custody of whoever AUTHORIZES the enrolment (the
-/// `/v1/self/associate` matrix): this is the key the device will hold and sign
-/// as for the rest of its life. This minted a plain software Ed25519 seed, so a
-/// manager-client enrolled from a hardware-held identity still acted with a
-/// FILE — the private half of the key that configures agents on the owner's
-/// behalf, sitting at rest in the clear.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DeviceCustody {
-    /// TPM/SE-sealed Ed25519: the material exists once, sealed to THIS host,
-    /// and cannot be lifted to another machine. **Opt-in, not the default —
-    /// yet.** It should be the default (a device key is a per-device key,
-    /// which is the whole reason enrolment mints one instead of copying the
-    /// identity's), and making it so is a MIGRATION, not a flag flip: every
-    /// re-open that names a custody explicitly — rather than reading the
-    /// `.backend` marker through `resolve_user_signer` — would find no seed and
-    /// mint a fresh key under the same alias, silently changing the
-    /// occurrence's `key_id`. `tests/portable_occurrence.rs` caught exactly
-    /// that within a minute of trying it. Tracked on CIRISServer#621: audit the
-    /// explicit-custody re-opens, then flip, with existing device keys left on
-    /// their current custody.
-    PlatformSealed,
-    /// A raw Ed25519 seed file — today's behaviour, and the default so this
-    /// change adds a capability without moving anyone's key.
-    #[default]
-    Software,
-}
-
-/// **Can this host seal a device key in HARDWARE right now?** (CIRISServer#639)
-///
-/// `Ok(diagnostics)` when the platform storage the keyring would hand a
-/// [`DeviceCustody::PlatformSealed`] mint is hardware-backed; `Err(why)` when it
-/// is not — no TPM plugin loaded (a clean `pip install ciris-server` ships none;
-/// the plugin rides the `ciris-verify` package), no device, or a Secure Enclave
-/// the process is not entitled to.
-///
-/// It exists because the mint cannot say so itself: `SealedEd25519Signer::
-/// open_or_create` degrades to ENCRYPTED SOFTWARE storage where there is no
-/// hardware, and a request that asked for `tpm` answered 200 with a software
-/// key at rest beside its unwrap key. The associate route asks this FIRST, and
-/// refuses before anything is opened, minted or bound.
-///
-/// The probe opens the same `create_platform_storage` the seal would, in a
-/// throwaway directory it removes afterwards. On a TPM that seals one random
-/// master under a throwaway alias; no identity key is minted, stored or bound.
-/// `is_hardware_available()` is NOT the answer: on Linux it reports a TPM
-/// device node, which is exactly the host #639 was filed from — device present,
-/// plugin absent, storage software.
-///
-/// # Errors
-/// A sentence naming why sealed storage is unavailable.
-pub fn hardware_sealed_storage_probe() -> std::result::Result<String, String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NTH: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "ciris-seal-probe-{}-{}",
-        std::process::id(),
-        NTH.fetch_add(1, Ordering::Relaxed)
-    ));
-    let out = match ciris_keyring::create_platform_storage("ciris-seal-probe", &dir) {
-        Ok(storage) if storage.is_hardware_backed() => Ok(storage.diagnostics()),
-        Ok(storage) => Err(format!(
-            "the platform storage available to this process is not hardware-backed ({}). \
-             On Linux, TPM custody needs the ciris-tpm-plugin library (set CIRIS_TPM_PLUGIN, \
-             or install the ciris-verify package, which ships it)",
-            storage.diagnostics()
-        )),
-        Err(e) => Err(format!("platform storage could not be opened: {e}")),
-    };
-    if let Err(e) = std::fs::remove_dir_all(&dir) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(dir = %dir.display(), error = %e, "sealed-storage probe: could not remove its throwaway directory");
-        }
-    }
-    out
-}
-
-/// Does `alias` already hold device key material under `seed_dir` (either
-/// half)? The mint below refuses such an alias; callers ask first to refuse by
-/// name.
-pub fn device_alias_holds_keys(seed_dir: &std::path::Path, alias: &str) -> bool {
-    seed_dir.join(portable_ed_seed_name(alias)).exists()
-        || sealed_half_present(&home_keys_dir(seed_dir), alias)
-}
-
-/// [`mint_local_device_occurrence`] with an explicit custody for the classical
-/// half.
-///
-/// The PQC half is sealed either way: no hardware SIGNS ML-DSA-65 yet, so
-/// "sealed at rest" is the whole of that choice. Both halves land in THIS
-/// home's key store — see [`sealed_keys_dir_for`].
-pub async fn mint_local_device_occurrence_with(
-    seed_dir: &std::path::Path,
-    alias: &str,
-    custody: DeviceCustody,
-) -> Result<PortableSoftwareKeyset> {
-    use ciris_keyring::sealed_mldsa65::SealedMlDsa65Signer;
-
-    // NEVER OVER A LIVE ALIAS. `SealedMlDsa65Signer::open_or_create` OPENS a
-    // sealed half already kept under `alias` and ignores the seed it is handed,
-    // while the raw Ed25519 seed below is simply overwritten — so a second mint
-    // under one alias returned a key record whose ML-DSA-65 half is not the one
-    // the signer re-opens, and every hybrid row that key signed was refused at
-    // the ingest gate (an add-device retried after its 503 did exactly this,
-    // CIRISServer#793). The caller retires the old keys first, or picks another
-    // alias.
-    if device_alias_holds_keys(seed_dir, alias) {
-        anyhow::bail!(
-            "{alias} already holds key material in {} — a device key is minted once per \
-             alias; retire the old keys before minting again",
-            seed_dir.display()
-        );
-    }
-
-    let mut keyset = mint_portable_software_occurrence(seed_dir, alias).await?;
-    let mut sealed_hardware_type: Option<ciris_keyring::HardwareType> = None;
-
-    let raw_pqc = seed_dir.join(portable_mldsa_seed_name(alias));
-    let seed_bytes = zeroize::Zeroizing::new(
-        std::fs::read(&raw_pqc)
-            .with_context(|| format!("read freshly-minted pqc seed {}", raw_pqc.display()))?,
-    );
-    let seed32 =
-        zeroize::Zeroizing::new(<[u8; 32]>::try_from(seed_bytes.as_slice()).map_err(|_| {
-            anyhow::anyhow!("freshly-minted ML-DSA-65 seed is not 32 bytes — refusing to seal")
-        })?);
-
-    // THIS HOME's store, never the legacy global fallback `sealed_keys_dir_for`
-    // can answer: a fresh key has no legacy half to honour, and a stale one kept
-    // there under the same alias (another home, an earlier run) is what
-    // `open_or_create` would open in place of this seed. Re-opens resolve
-    // home-first, so they find it here.
-    let keys_dir = home_keys_dir(seed_dir);
-    std::fs::create_dir_all(&keys_dir)
-        .with_context(|| format!("create keys_dir {}", keys_dir.display()))?;
-    SealedMlDsa65Signer::open_or_create(alias, &keys_dir, Some(&*seed32))
-        .map_err(|e| anyhow::anyhow!("seal this device's own ML-DSA-65 half under {alias}: {e}"))?;
-
-    // THE CLASSICAL HALF, under the custody the caller asked for. Same shape as
-    // the PQC half above: adopt the freshly-minted seed into the sealed store,
-    // then remove the raw file once the seal round-trips. The key_id does not
-    // move — it was derived from this pubkey at mint and the seal adopts the
-    // same seed — so the occurrence's identity is unchanged by its custody.
-    if custody == DeviceCustody::PlatformSealed {
-        use ciris_keyring::sealed_ed25519::SealedEd25519Signer;
-        let raw_ed = seed_dir.join(portable_ed_seed_name(alias));
-        let ed_bytes =
-            zeroize::Zeroizing::new(std::fs::read(&raw_ed).with_context(|| {
-                format!("read freshly-minted ed25519 seed {}", raw_ed.display())
-            })?);
-        let ed32 =
-            zeroize::Zeroizing::new(<[u8; 32]>::try_from(ed_bytes.as_slice()).map_err(|_| {
-                anyhow::anyhow!("freshly-minted Ed25519 seed is not 32 bytes — refusing to seal")
-            })?);
-        // INTO `seed_dir`, NOT `keys_dir`. The two halves have two resolvers and
-        // they look in different places: `open_user_signer(PlatformSealed)` opens
-        // the Ed25519 seal from `UserIdentityConfig.seed_dir`
-        // (`<home>/identity/user`), while the PQC half is re-opened from
-        // `sealed_keys_dir_for` (`<home>/identity/keys`). Sealing the classical
-        // half into the PQC store would leave the resolver with nothing to open —
-        // an enrolment that reports success and hands back an occurrence that
-        // cannot sign, after the raw seed has already been deleted (Codex review
-        // on PR #620). Both are home-scoped; each goes where its own re-open
-        // looks.
-        let sealed = match SealedEd25519Signer::open_or_create(alias, seed_dir, Some(&*ed32)) {
-            Ok(sealed) => sealed,
-            Err(e) => {
-                // A FAILED ENROLMENT MUST NOT LEAVE PLAINTEXT AT REST. We got
-                // here through `mint_portable_software_occurrence`, which has
-                // already written both raw seeds and a `software` marker; the
-                // caller is about to see an error, the alias is never returned,
-                // and nothing is registered. Leaving the seeds behind would mean
-                // a request that failed still put an unreferenced private key on
-                // disk — under a random alias nobody will ever come back to
-                // clean up. Best-effort by necessity (we are already on the
-                // error path and the original failure is what the caller needs),
-                // but each miss is named.
-                for orphan in [&raw_ed, &raw_pqc] {
-                    if let Err(rm) = std::fs::remove_file(orphan) {
-                        if rm.kind() != std::io::ErrorKind::NotFound {
-                            tracing::warn!(
-                                path = %orphan.display(),
-                                error = %rm,
-                                "sealed-device mint failed AND its raw seed could not be \
-                                 removed — a private key is at rest for an enrolment that \
-                                 did not happen; delete it by hand"
-                            );
-                        }
-                    }
-                }
-                let marker = user_backend_marker_path(seed_dir, alias);
-                if let Err(rm) = std::fs::remove_file(&marker) {
-                    if rm.kind() != std::io::ErrorKind::NotFound {
-                        tracing::warn!(marker = %marker.display(), error = %rm, "…and its backend marker remains");
-                    }
-                }
-                return Err(anyhow::anyhow!(
-                    "seal this device's own Ed25519 half under {alias}: {e}"
-                ));
-            }
-        };
-        // What the seal ACTUALLY is: `open_or_create` falls back to encrypted
-        // software where there is no TPM/SE, and a response that reported `tpm`
-        // regardless would let an audit log call a software-custodied occurrence
-        // hardware-backed.
-        sealed_hardware_type = Some(ciris_keyring::HardwareSigner::hardware_type(&sealed));
-        // THE MARKER BEFORE THE DELETION, and as a failure. The order is the
-        // whole safety property: between removing the raw seed and recording the
-        // custody there is a window in which the key exists ONLY in the sealed
-        // store and nothing on disk says so. A best-effort write that lost that
-        // race left a registered occurrence whose next re-open asks for
-        // `Software`, finds no seed, and mints a fresh key — active, bound, and
-        // unable to sign. Write first: a marker naming a seal that does not
-        // exist yet is recoverable (the raw seed is still there), a deletion
-        // with no marker is not.
-        write_user_backend_marker_strict(
-            seed_dir,
-            alias,
-            UserIdentityBackend::PlatformSealed.label(),
-        )?;
-        std::fs::remove_file(&raw_ed).with_context(|| {
-            format!(
-                "remove the raw Ed25519 seed {} after sealing",
-                raw_ed.display()
-            )
-        })?;
-        // The response describes the FINAL artifacts. The raw seed is gone, so
-        // listing it would have an operator looking for a plaintext device key
-        // that does not exist — and treating it as the installed one. Same
-        // shape as the PQC half's swap below.
-        keyset
-            .files_written
-            .retain(|f| f != &portable_ed_seed_name(alias));
-        keyset
-            .files_written
-            .push(format!("{alias} (Ed25519 sealed)"));
-        // THE MARKER IS THE BRIDGE. `resolve_user_signer` re-opens a user
-        // identity under the custody this file names; without it every re-open
-        // would ask for `Software`, find no seed (we just removed it), and MINT
-        // A FRESH KEY under the same alias — a different key_id, an occurrence
-        // that no longer resolves to itself. Caught by
-        // `tests/portable_occurrence.rs` the first time the seal was made the
-        // default: the test re-opened device 2 as Software and got a new id.
-        // One custody, written where the resolver already looks — above, before
-        // the raw seed was removed.
-        tracing::info!(
-            alias,
-            keys_dir = %keys_dir.display(),
-            "device key SEALED — this occurrence's classical half exists once, sealed to this \
-             host, no raw seed remains at rest, and the `.backend` marker records the custody \
-             so every re-open resolves the SAME key (CIRISServer#621)"
-        );
-    }
-    // Remove the raw half ONLY after the seal round-trips — a failed seal must not
-    // leave the device with neither copy.
-    keyset.device_hardware_type = sealed_hardware_type;
-    std::fs::remove_file(&raw_pqc)
-        .with_context(|| format!("remove the raw pqc seed {}", raw_pqc.display()))?;
-    keyset
-        .files_written
-        .retain(|f| f != &portable_mldsa_seed_name(alias));
-    keyset
-        .files_written
-        .push(format!("{alias} (ML-DSA-65 sealed)"));
-
-    Ok(keyset)
-}
-
-/// **Open a portable keyset TRANSIENTLY, to authorize with — never to keep.**
-///
-/// Reads `<alias>.{ed25519,mldsa65}.seed` out of `dir` into memory and builds the
-/// hybrid signing identity they represent. Nothing is written, nothing is sealed,
-/// and the seeds are zeroized before this returns.
-///
-/// # Why this exists instead of installing the keyset
-///
-/// A self is a roster of `identity_occurrence` rows over one root identity, and
-/// `signer_acts_for` treats any ACTIVE occurrence as a full stand-in. So adding a
-/// device means minting a FRESH key on it and binding that as an occurrence — the
-/// existing key only ever AUTHORIZES the binding. Copying the private half onto
-/// the new device instead makes one key exist in two places, which is what makes
-/// `/v1/self/occurrence/revoke` meaningless: revoking a shared key kills every
-/// device that holds it (CIRISServer#391).
-///
-/// Possession of the identity's private key IS the authorization to enrol a
-/// device under it — the same standard the mint path applies to the locally-held
-/// primary. This function is how that possession is proven without persisting it.
-pub fn open_portable_identity_transiently(
-    dir: &std::path::Path,
-    alias: &str,
-) -> Result<crate::gone::verify::self_at_login::HybridSigningIdentity> {
-    use ciris_crypto::{ClassicalSigner as _, Ed25519Signer, MlDsa65Signer};
-    use crate::gone::verify::self_at_login::HybridSigningIdentity;
-
-    let read32 = |name: String| -> Result<zeroize::Zeroizing<[u8; 32]>> {
-        let path = dir.join(&name);
-        // BOTH the heap buffer and the array. `fs::read` lands the key in a Vec
-        // first, so wiping only the copy leaves the original in freed allocator
-        // memory. `Zeroizing` wipes on DROP rather than at a call someone has to
-        // remember, which is what makes the `?` below safe.
-        let bytes = zeroize::Zeroizing::new(
-            std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
-        );
-        let len = bytes.len();
-        Ok(zeroize::Zeroizing::new(
-            <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
-                anyhow::anyhow!(
-                    "{} is {len} bytes, not the 32 a seed must be",
-                    path.display()
-                )
-            })?,
-        ))
-    };
-
-    let ed_seed = read32(portable_ed_seed_name(alias))?;
-    // The PQC half is REQUIRED here, not best-effort. An authorizer that can only
-    // sign classically cannot produce the hybrid signature a federation-tier row
-    // needs, so accepting one would enrol a device under an identity that cannot
-    // actually act — the "optional half" shape this substrate has paid for
-    // repeatedly.
-    let ml_seed = read32(portable_mldsa_seed_name(alias)).with_context(|| {
-        format!(
-            "the post-quantum half of {alias:?} is not in this folder — an identity missing it \
-             cannot sign a federation row, so it cannot authorize enrolling a device either. \
-             Copy the WHOLE keyset folder from the source device"
-        )
-    })?;
-
-    let build = || -> Result<HybridSigningIdentity> {
-        let ed = Ed25519Signer::from_seed(&*ed_seed)
-            .map_err(|e| anyhow::anyhow!("build ed25519 signer from seed: {e}"))?;
-        let mldsa = MlDsa65Signer::from_seed(&*ml_seed)
-            .map_err(|e| anyhow::anyhow!("build ml-dsa-65 signer from seed: {e}"))?;
-        let ed_pub = ed
-            .public_key()
-            .map_err(|e| anyhow::anyhow!("read ed25519 pubkey: {e}"))?;
-        // The key_id is derived from the ALIAS + pubkey, exactly as the mint did,
-        // so this resolves the SAME identity the keyset was minted as.
-        let key_id = fedcode::derive_key_id(alias, &ed_pub);
-        Ok(HybridSigningIdentity::new(key_id, ed, mldsa))
-    };
-    // Both seeds are `Zeroizing`, so they wipe when this function returns —
-    // whichever way it returns. This used to call `.zeroize()` on both AFTER
-    // `build()`, which covers only the paths that reach that line: the `?` on the
-    // ml_seed read above already skipped the ed_seed wipe.
-    build()
 }
 
 /// **A portable keyset as the owner's signer, read in place and never kept.**
@@ -1406,7 +763,7 @@ pub async fn portable_owner_local_signer(
         .public_key()
         .await
         .map_err(|e| anyhow::anyhow!("read the Ed25519 public key: {e}"))?;
-    let derived_key_id = fedcode::derive_key_id(alias, &ed_pub);
+    let derived_key_id = derive_key_id(alias, &ed_pub);
     let pqc: Arc<dyn PqcSigner> = Arc::new(ml);
     crate::gone::persist::prelude::LocalSigner::from_hardware_parts(
         classical,
@@ -1634,7 +991,7 @@ async fn user_signer_parts(
         .public_key()
         .await
         .map_err(|e| anyhow::anyhow!("read user Ed25519 pubkey for key_id derivation: {e}"))?;
-    let derived_key_id = crate::gone::verify::fedcode::derive_key_id(user_key_id, &ed_pub);
+    let derived_key_id = derive_key_id(user_key_id, &ed_pub);
     let classical: Arc<dyn HardwareSigner> = Arc::from(hw);
 
     // The ML-DSA-65 half + the Ed25519 seed were sealed/stored under the ALIAS
@@ -2421,7 +1778,7 @@ mod tests {
         {
             use base64::Engine as _;
             use sha2::Digest as _;
-            let decoded = crate::gone::verify::fedcode::decode(&minted.fedcode).expect("decode");
+            let decoded = ciris_verify_core::fedcode::decode(&minted.fedcode).expect("decode");
             let pqc = base64::engine::general_purpose::STANDARD
                 .decode(&minted.pubkey_ml_dsa_65_base64)
                 .expect("ml-dsa pubkey b64");
@@ -2430,7 +1787,7 @@ mod tests {
                 Some(hex::encode(sha2::Sha256::digest(&pqc)).as_str()),
                 "the code's commitment must be sha256 of the registered ML-DSA-65 pubkey"
             );
-            crate::gone::verify::fedcode::verify_pulled_ml_dsa_65_pubkey(&decoded, &pqc)
+            ciris_verify_core::fedcode::verify_pulled_ml_dsa_65_pubkey(&decoded, &pqc)
                 .expect("the registered key satisfies the code's own commitment");
         }
         assert!(

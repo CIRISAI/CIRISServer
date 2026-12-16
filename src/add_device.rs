@@ -2481,7 +2481,7 @@ pub fn roster_key_named_under(fed_id: &str, record: &SignedKeyRecord) -> Result<
     let ed = base64::engine::general_purpose::STANDARD
         .decode(&record.record.pubkey_ed25519_base64)
         .map_err(|e| format!("the roster key's Ed25519 key is not base64: {e}"))?;
-    let want = crate::gone::verify::fedcode::derive_key_id(fed_id, &ed);
+    let want = ciris_persist::federation::key_id::derive_key_id(fed_id, &ed);
     if record.record.key_id != want {
         return Err(format!(
             "a roster key of {fed_id} must be named {want:?} (the fedID, then its own Ed25519 \

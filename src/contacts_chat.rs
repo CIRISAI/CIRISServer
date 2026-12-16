@@ -751,25 +751,8 @@ async fn insert_local(
     attestation_type: &str,
     envelope: serde_json::Value,
 ) -> Result<String, String> {
-    let input = crate::gone::persist::federation::types::LocalAttestationInput {
-        attestation_id: None,
-        attesting_key_id: owner_key_id.to_owned(),
-        attested_key_id: Some(owner_key_id.to_owned()),
-        attestation_type: attestation_type.to_owned(),
-        weight: None,
-        expires_at: None,
-        attestation_envelope: crate::attest::envelope_core(envelope)
-            .map_err(|e| format!("envelope: {e}"))?,
-        subject_key_ids: Vec::new(),
-        cohort_scope: cohort_scope::SELF.to_owned(),
-        scrub_signature_classical: None,
-        scrub_signature_pqc: None,
-    };
-    engine
-        .federation_directory()
-        .attestation_insert_local(input)
-        .await
-        .map_err(|e| format!("insert {attestation_type} ({CONTACT_IGNORED_DIMENSION}): {e:#}"))
+    let _ = (engine, owner_key_id, attestation_type, envelope);
+    Err("contacts.awaits_persist: persist 63 has no 0.5 local-tier row to keep an ignored request in".into())
 }
 
 /// `GET /v1/contacts` (0.6 rev 17, #897): the contact rows persist 62 holds,

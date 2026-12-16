@@ -39,7 +39,7 @@ use crate::accord_halt::{halt_latch_path, read_halt_latch, HaltStanding};
 
 /// The accord a 0.6 node's halt rows name (persist's halt door keys the
 /// active halt by the accord's `family_key_id`).
-pub const ACCORD_FAMILY_KEY_ID: &str = ciris_verify_core::accord_genesis::HUMANITY_ACCORD_FAMILY_KEY_ID;
+pub const ACCORD_FAMILY_KEY_ID: &str = "humanity-accord";
 
 #[derive(Clone)]
 struct HaltStatusState {
@@ -252,13 +252,10 @@ async fn halt_status(State(st): State<HaltStatusState>) -> Response {
         _ => Value::Null,
     };
     let lapsed = held.is_none() && disk_lapsed;
-    let (releases, release_token_path) = match st.home.as_deref() {
-        Some(home) => (
-            json!(crate::accord_release::read_release_journal(home)),
-            json!(crate::accord_release::release_token_path(home).display().to_string()),
-        ),
-        None => (json!([]), Value::Null),
-    };
+    let releases = st
+        .home
+        .as_deref()
+        .map_or_else(|| json!([]), |home| json!(crate::accord_halt::read_release_journal(home)));
     (
         StatusCode::OK,
         Json(json!({
@@ -268,7 +265,9 @@ async fn halt_status(State(st): State<HaltStatusState>) -> Response {
             "latch_path": latch_path.map(|p| p.display().to_string()),
             "record": record,
             "releases": releases,
-            "release_token_path": release_token_path,
+            // 0.5's offline release token is gone: a halt ends by a majority
+            // lifecycle row, or lapses. The key stays for readers of the shape.
+            "release_token_path": Value::Null,
             "error": if errors.is_empty() { Value::Null } else { json!(errors.join("; ")) },
         })),
     )

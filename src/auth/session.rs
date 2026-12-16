@@ -658,7 +658,8 @@ impl DelegationConstraints {
 // ─── Delegated device-grant token registry (CIRISServer device-grant) ─────────
 //
 // A delegated token is an opaque random bearer registered HERE when the owner
-// approves a device-authorization grant (see `super::device_grant`). It is NOT a
+// approves a device-authorization grant. No 0.6 route issues one (the
+// `/v1/auth/device/*` doors answer a named 501). It is NOT a
 // `wa_cert` session row — it is an in-process grant of the owner's authority to a
 // distinct actor (the `client_id`). Kept in-process (MVP, matching the manager's
 // in-memory device-code store); a node restart drops outstanding delegations.
@@ -668,7 +669,7 @@ impl DelegationConstraints {
 /// The bearer token + this registry entry are an **ephemeral session credential**
 /// (like any login session — dropped on restart, TTL-bounded). The DURABLE,
 /// revocable authority behind it is a signed `delegates_to(owner → actor)` CEG
-/// attestation (`super::device_grant` emits it on approve); `owner_key_id` /
+/// attestation the approval signed; `owner_key_id` /
 /// `client_id` / `scope` are the edge coordinates so [`resolve_bearer`] can
 /// re-check the GRAPH (`reachable_under_scope`) on every use — an owner who
 /// `withdraws` the edge kills the bearer immediately, not just at TTL.
@@ -782,11 +783,6 @@ pub fn characteristics_for_token(token: &str) -> Option<GrantCharacteristics> {
     lookup_delegated_grant(token).map(|g| g.characteristics())
 }
 
-/// Max delegation-chain depth the bearer graph re-check walks. An act-on-behalf
-/// grant is a DIRECT owner→actor edge (depth 1); a small cap leaves room for a
-/// future deputization hop without an unbounded walk on every request.
-const DELEGATION_REACHABILITY_DEPTH: usize = 4;
-
 /// The opaque-delegated-token prefix. A delegated token is `dgrant:<rand>` — a
 /// random opaque handle into [`DELEGATED_GRANTS`] (the owner_wa_id / client_id
 /// live in the registry, NOT in the token string, so the token leaks nothing).
@@ -804,7 +800,7 @@ pub(crate) fn now_unix() -> u64 {
 }
 
 /// Register a delegated grant and return its opaque bearer token (`dgrant:<rand>`).
-/// Called by `super::device_grant` when the owner approves + the client polls.
+/// No 0.6 route calls it; the tests do, to prove such a bearer is refused.
 pub fn register_delegated_grant(grant: DelegatedGrant) -> String {
     use base64::Engine as _;
     let mut raw = [0u8; 24];
@@ -866,68 +862,18 @@ pub async fn resolve_bearer(
     engine: &Engine,
     bearer_token: &str,
 ) -> Result<Option<SessionCaller>, store::StoreError> {
-    // (0) A DELEGATED device-grant token (`dgrant:<rand>`) resolves to a caller
-    // wielding the OWNER's authority but ATTRIBUTED to the actor (`client_id`).
-    // This is the "auth an agent to act on my behalf" path: principal = owner,
-    // actor = client. Checked first because it is a distinct, self-contained
-    // token namespace that never touches the wa_cert store.
+    // (0) A DELEGATED device-grant token (`dgrant:<rand>`) acts on the owner's
+    // authority only while a signed `delegates_to(owner → actor)` row says so,
+    // re-read on every use. Persist 63 reads no such row (`reachable_under_scope`
+    // is gone with the 0.5 delegation plane), so there is no authority to find:
+    // refused, and by name in the log (CIRISServer#389).
     if bearer_token.starts_with(DELEGATED_TOKEN_PREFIX) {
-        let Some(grant) = lookup_delegated_grant(bearer_token) else {
-            // EVERY miss says which branch missed (CIRISServer#389) — four
-            // silent `Ok(None)`s made "401" a guess among four causes with
-            // four different fixes.
-            tracing::info!(
-                branch = "token_unrecognized",
-                "bearer refused: a dgrant-prefixed token that no live delegated grant matches — \
-                 expired, revoked, or minted before this process started"
-            );
-            return Ok(None); // unknown or expired delegated token — fail closed.
-        };
-        // GRAPH RE-CHECK (CEG-native authority): the bearer is only a session
-        // credential — the AUTHORITY is the signed `delegates_to(owner → actor)`
-        // edge. Re-verify it is still LIVE (`reachable_under_scope`, which is
-        // withdraws/recants-aware) on EVERY use, so an owner who revokes the
-        // delegation (emits a `withdraws`) kills the bearer immediately — not
-        // only when the in-memory TTL lapses. Fail closed on a dead/unreachable
-        // edge or a substrate error.
-        match engine
-            .reachable_under_scope(
-                &grant.owner_key_id,
-                &grant.client_id,
-                &grant.scope,
-                DELEGATION_REACHABILITY_DEPTH,
-            )
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::info!(
-                    actor = %grant.client_id,
-                    on_behalf_of = %grant.owner_wa_id,
-                    "delegated device-grant edge no longer reachable (revoked/expired) — rejecting bearer"
-                );
-                return Ok(None);
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "delegation reachability re-check failed — rejecting bearer (fail-closed)");
-                return Ok(None);
-            }
-        }
-        // Attribution: every authorized action under this token is logged with the
-        // distinct actor and the owner it acts on behalf of.
         tracing::info!(
-            actor = %grant.client_id,
-            on_behalf_of = %grant.owner_wa_id,
-            "delegated device-grant caller"
+            branch = "delegation_unsupported",
+            known = lookup_delegated_grant(bearer_token).is_some(),
+            "bearer refused: a delegated device grant, whose authority this node can't check"
         );
-        return Ok(Some(SessionCaller {
-            wa_id: grant.owner_wa_id,      // PRINCIPAL: the owner's identity.
-            name: grant.client_id.clone(), // display = the acting client.
-            role: grant.owner_role,        // AUTHORITY: the owner's role.
-            permissions: permissions_for(grant.owner_role),
-            constraints: Some(grant.constraints), // enforced by `gate::authorize_delegated`.
-            actor: Some(grant.client_id),         // ATTRIBUTION: the distinct actor.
-        }));
+        return Ok(None);
     }
 
     let Some(wa_id) = wa_id_from_token(bearer_token) else {

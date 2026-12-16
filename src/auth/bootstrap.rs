@@ -831,7 +831,7 @@ fn verify_node_code_pin(st: &SetupState, req: &SetupRootRequest) -> Option<Respo
         // so the auth-bootstrap NodeCode pin can never silently diverge from the
         // wire spec. `fedcode::decode` round-trips legacy `CIRIS-V1-` codes; the
         // nodecode↔fedcode cross-fidelity test pins them byte-for-byte.
-        match crate::gone::verify::fedcode::decode(code) {
+        match ciris_verify_core::fedcode::decode(code) {
             Ok(fc) => (fc.key_id, fc.pubkey_ed25519_base64),
             Err(e) => {
                 return Some(super::refusal::refuse(

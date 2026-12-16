@@ -130,7 +130,7 @@ fn key_paths(cfg: &ServerConfig) -> Vec<std::path::PathBuf> {
         // because an identity sealed before the home-scoping still lives there
         // and a data export that misses it exports an identity that cannot sign.
         cfg.identity_dir.join("keys"),
-        crate::gone::verify::ceg_outbox::keys_dir(),
+        crate::identity::legacy_keys_dir(),
     ]
 }
 

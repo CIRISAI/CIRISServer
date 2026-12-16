@@ -122,9 +122,9 @@ pub async fn canonical_reads(engine: &Arc<Engine>) -> Result<CanonicalRoster, St
 /// advertises a stale endpoint beside a current one must not be able to fail
 /// its own verdict by disagreeing with itself.
 pub fn roster_from_hints(
-    hints: Vec<(String, crate::gone::verify::edition2::fedcode::Hint)>,
+    hints: Vec<(String, ciris_verify_core::edition2::fedcode::Hint)>,
 ) -> Vec<CanonicalRead> {
-    use crate::gone::verify::edition2::fedcode::Hint;
+    use ciris_verify_core::edition2::fedcode::Hint;
     let mut out: Vec<CanonicalRead> = Vec::new();
     for (key_id, hint) in hints {
         let read = match hint {

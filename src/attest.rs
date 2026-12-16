@@ -69,7 +69,7 @@
 //! the record rather than a hole in a grep.
 
 use crate::gone::persist::federation::envelope::EnvelopeCore;
-use crate::gone::persist::federation::types::{Attestation, SignedAttestation};
+use crate::gone::persist::federation::types::Attestation;
 use crate::gone::persist::federation::{attestation_emit, EmitAttestationInput};
 use crate::gone::persist::prelude::{Engine, LocalSigner};
 
@@ -524,45 +524,19 @@ impl Emit {
     }
 }
 
-/// Store an assembled row through the AUTHORED door.
+/// Store a 0.5 row. Refused by name: persist 63 deleted the 0.5 attestation
+/// doors, and what they carried is written as edition-2 statements now. The
+/// callers left are the 0.5 producers no 0.6 route reaches with effect.
 ///
-/// This process built and signed the row, so it is metered against the node's
-/// own ceiling and never opens a peer bucket (persist v41, CIRISPersist#804 —
-/// ours). Before v41 the one door metered the owner's own writes as a stranger's:
-/// 652 of 900 chat sends refused at `peer_burst`, and `tracked_peers > 0` from a
-/// node talking to itself. Origin is a property of the CALL, not of the row —
-/// the quota runs at tier 0, before any signature check, so `attesting_key_id`
-/// is only a claim there; a door that trusted it would hand the bigger budget
-/// to anyone claiming the owner's key.
+/// # Errors
+/// Always ([`Error::Persist`]).
 pub async fn put(engine: &Engine, row: Attestation) -> Result<String, Error> {
-    let id = row.attestation_id.clone();
-    let kind = row.attestation_type.clone();
-    let touches_config = crate::graph_config::is_config_dimension(
-        row.attestation_envelope
-            .get(crate::gone::persist::federation::envelope::paths::DIMENSION)
-            .and_then(|d| d.as_str()),
-    );
-    engine
-        .federation_directory()
-        .put_attestation_authored(SignedAttestation { attestation: row })
-        .await
-        .map_err(|e| {
-            if e.kind() == "federation_self_roster_not_landed" {
-                Error::SelfRosterHeld(e.to_string())
-            } else {
-                Error::Persist(e.to_string())
-            }
-        })?;
-    // A config row written through this door, or a withdraw / recant that may
-    // retire one: the config snapshot folds all of that at scan time, so the
-    // next read must scan (CIRISServer#557).
-    if touches_config
-        || kind == crate::gone::persist::federation::types::attestation_type::WITHDRAWS
-        || kind == crate::gone::persist::federation::types::attestation_type::RECANTS
-    {
-        crate::graph_config::invalidate_engine(engine);
-    }
-    Ok(id)
+    let _ = engine;
+    Err(Error::Persist(format!(
+        "attest.put_awaits_persist: the 0.5 {} row has no door in persist 63; a row is an edition-2 \
+         statement, put with `put_edition2_statement`",
+        row.attestation_type
+    )))
 }
 
 /// **The whole recipe** — stamp, sign with `signer`, assemble, store. Returns the
@@ -705,63 +679,9 @@ pub async fn register_key(
     identity_type: &str,
     extra: serde_json::Value,
 ) -> Result<(), Error> {
-    use base64::engine::general_purpose::STANDARD as B64;
-    use base64::Engine as _;
-    use crate::gone::persist::federation::types::{algorithm, KeyRecord, SignedKeyRecord};
-    use sha2::{Digest, Sha256};
-
-    let probe = signer
-        .sign_hybrid(b"ciris:registration:pubkey-probe:v1")
-        .await?;
-    let ed_pub = B64.encode(&probe.classical.public_key);
-    let pqc_pub = B64.encode(&probe.pqc.public_key);
-
-    let mut envelope = serde_json::json!({ "key_id": key_id });
-    if let (Some(dst), Some(src)) = (envelope.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
-    crate::gone::persist::federation::admission::bind_subject_into_envelope(
-        &mut envelope,
-        key_id,
-        identity_type,
-        &ed_pub,
-        Some(&pqc_pub),
-        crate::identity_ttl::valid_until_str().as_deref(),
-    )
-    .map_err(Error::Envelope)?;
-
-    let canonical = crate::gone::persist::verify::canonical::ceg_produce_canonicalize(&envelope)
-        .map_err(|e| Error::Substrate(e.to_string()))?;
-    let sig = signer.sign_hybrid(&canonical).await?;
-    let now = chrono::Utc::now();
-
-    engine
-        .register_federation_key(SignedKeyRecord {
-            record: KeyRecord {
-                key_id: key_id.to_owned(),
-                pubkey_ed25519_base64: ed_pub,
-                pubkey_ml_dsa_65_base64: Some(pqc_pub),
-                algorithm: algorithm::HYBRID.into(),
-                identity_type: identity_type.to_owned(),
-                identity_ref: key_id.to_owned(),
-                valid_from: now,
-                valid_until: crate::identity_ttl::valid_until(),
-                registration_envelope: envelope,
-                original_content_hash: hex::encode(Sha256::digest(&canonical)),
-                scrub_signature_classical: B64.encode(&sig.classical.signature),
-                scrub_signature_pqc: Some(B64.encode(&sig.pqc.signature)),
-                scrub_key_id: key_id.to_owned(),
-                scrub_timestamp: now,
-                pqc_completed_at: Some(now),
-                persist_row_hash: String::new(),
-                capability_roles: Vec::new(),
-                attestation_evidence: None,
-                consent_role: None,
-                additional_scrubs: Vec::new(),
-            },
-        })
-        .await
-        .map_err(|e| Error::Persist(e.to_string()))
+    let _ = (engine, signer, extra);
+    Err(Error::Persist(format!(
+        "attest.register_key_awaits_persist: the 0.5 {identity_type} key record of {key_id} has no \
+         door in persist 63; a key is registered by its `key:record` statement"
+    )))
 }

@@ -872,7 +872,6 @@ async fn register_target_key(
     base_url: Option<&str>,
 ) -> Result<(), String> {
     use crate::gone::persist::federation::types::identity_type;
-    use crate::gone::persist::federation::SignedKeyRecord;
 
     // Idempotent: already-known target ⇒ nothing to do (never clobber a richer,
     // hybrid-complete row a prior peering may have admitted).
@@ -960,47 +959,10 @@ async fn register_target_key(
         return Ok(());
     }
 
-    // A 0.5 node: its `SignedKeyRecord`.
-    let signed: SignedKeyRecord =
-        serde_json::from_value(body).map_err(|e| format!("parse self-key-record from {url}: {e}"))?;
-
-    // SECURITY — the fetched record MUST be the SAME identity that offered the
-    // NodeCode: same key_id, and the operator-scanned Ed25519 must match the
-    // fetched one. Otherwise a substituted/MITM target could get ITS OWN key
-    // admitted under our claim. The Ed25519 is the anchor the operator scanned.
-    if signed.record.key_id != nc.key_id {
-        return Err(format!(
-            "self-key-record key_id {} != claimed NodeCode key_id {} (identity substitution?)",
-            signed.record.key_id, nc.key_id
-        ));
-    }
-    if signed.record.pubkey_ed25519_base64 != nc.pubkey_ed25519_base64 {
-        return Err(
-            "self-key-record Ed25519 does not match the offered NodeCode Ed25519 \
-             (identity substitution?)"
-                .to_string(),
-        );
-    }
-    // Safe-mesh floor (mirrors `peer::register_peer_key`): an `accord_holder`
-    // (kill-switch SEAT) may be admitted ONLY through the custody-gated
-    // `POST /v1/accord/holder` — never via a claim side door.
-    if signed.record.identity_type == identity_type::ACCORD_HOLDER {
-        return Err(
-            "refusing to admit an accord_holder key via claim — accord holders must go through \
-             the custody-gated POST /v1/accord/holder"
-                .to_string(),
-        );
-    }
-
-    // STRICT hybrid PoP gate — re-verifies the target's self-signature over BOTH
-    // halves; a forged or incomplete record is rejected here, not stored. Fronted by
-    // the CC 4.2.2.1 hardware-class gate (CIRISServer#159): a claimed hardware class
-    // on a claimed node's record is proven (chain to a pinned root, bound to this
-    // key) or the whole admission is refused — a PoP signature proves key custody,
-    // NOT that the key lives in the hardware it says it does.
-    crate::hardware_attestation::register_attested_federation_key(engine, signed)
-        .await
-        .map_err(|e| format!("register target hybrid key (strict gate): {e}"))
+    // A 0.5 node answers its `SignedKeyRecord`, which no 0.6 door admits.
+    Err(format!(
+        "{url} answered a 0.5 key record; that node must run 0.6 or newer before it can be claimed"
+    ))
 }
 
 /// Append `addr` to the LOCAL node's `net.bootstrap_peers` config:* list (deduped),
@@ -1434,26 +1396,19 @@ pub async fn apply_staged_owner_binding(
             "staged owner-binding rejected for node key {node_key_id}: {e}"
         ))
     })?;
-    // The roster proof, through persist's own gates, before the binding: the
-    // owner then resolves to the fedID, not the roster key that signed.
-    if let Some(p) = staged
+    // A roster proof is 0.5 occurrence rows, which persist 63 has no door for:
+    // refused by name rather than bound to the roster key that signed.
+    if staged
         .owner_roster_proof
         .as_ref()
         .and_then(|p| roster_proof_about(p, &binding.attesting_key_id))
+        .is_some()
     {
-        // Already held on any node the owner reached; a Conflict is benign.
-        let _ = engine
-            .register_federation_key(p.identity_key_record.clone())
-            .await;
-        for occ in &p.occurrences {
-            dir.put_identity_occurrence(occ.clone())
-                .await
-                .map_err(|e| {
-                    StagedRefusal::RosterProofRefused(format!(
-                        "the roster proof's occurrence row was refused: {e:#}"
-                    ))
-                })?;
-        }
+        return Err(StagedRefusal::RosterProofRefused(
+            "the binding is signed by a roster key with a 0.5 roster proof, which this node \
+             can't check; sign it with the owner's own key"
+                .to_owned(),
+        ));
     }
     let applied =
         ownership::apply_signed_owner_binding(engine, node_key_id, &cohort, policy, binding)

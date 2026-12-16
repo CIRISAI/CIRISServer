@@ -37,7 +37,7 @@ use crate::gone::persist::federation::types::{attestation_type, cohort_scope, At
 use crate::gone::persist::prelude::{Engine, HybridPolicy, LocalSigner};
 use serde::{Deserialize, Serialize};
 
-use crate::claim_remote::{roster_proof_about, roster_proof_for, RosterProof, StagedOwnerBinding};
+use crate::claim_remote::{roster_proof_for, RosterProof, StagedOwnerBinding};
 
 /// The owner re-signs this node's owner-binding at `federation`, alongside the
 /// `self` row (CC 3.2, CC 5.4.6). Without it no peer, the canonical included,
@@ -130,8 +130,6 @@ pub enum ApplyRefusal {
     Unowned,
     /// The signer is not this node's owner, nor a roster key of it.
     NotTheOwner(String),
-    /// The roster proof or the signer's key record was refused.
-    ProofRefused(String),
     Directory(String),
 }
 
@@ -149,9 +147,6 @@ impl ApplyRefusal {
             ),
             Self::NotTheOwner(m) => {
                 refuse(StatusCode::FORBIDDEN, "owner_requests.not_the_owner", m)
-            }
-            Self::ProofRefused(m) => {
-                refuse(StatusCode::BAD_REQUEST, "owner_requests.proof_refused", m)
             }
             Self::Directory(m) => refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -329,25 +324,16 @@ pub async fn sign(
                         .push(RequestOutcome::new(&r.id, "sign_failed", e.to_string()))
                 }
             },
-            KIND_ROOT_ACCEPTANCE => {
-                let Some(root) = r.root_key_id.as_deref() else {
-                    out.refused
-                        .push(RequestOutcome::new(&r.id, "malformed", "no root_key_id"));
-                    continue;
-                };
-                match acceptance_row(engine, signer, root).await {
-                    Ok(row) => out.rows.push(SignedRequestRow {
-                        request_id: r.id.clone(),
-                        kind: r.kind.clone(),
-                        attestation: row,
-                    }),
-                    Err(e) => out.refused.push(RequestOutcome::new(
-                        &r.id,
-                        "sign_failed",
-                        format!("{e:#}"),
-                    )),
-                }
-            }
+            // The acceptance a node holds is an edition-2 `trust:accepts` edge,
+            // written where the owner's pen opens
+            // (`mesh_genesis::accept_trust_roots_as_owner`); this bundle's row
+            // shape is 0.5's and no 0.6 door takes it.
+            KIND_ROOT_ACCEPTANCE => out.refused.push(RequestOutcome::new(
+                &r.id,
+                "sign_failed",
+                "a root acceptance can't be signed from a request yet; the owner accepts it on a \
+                 node that holds their key",
+            )),
             KIND_COMMUNITY_TRUST => {
                 match community_trust_row(
                     signer,
@@ -377,49 +363,6 @@ pub async fn sign(
         }
     }
     Ok(out)
-}
-
-/// The owner's acceptance of `root`, built the way
-/// [`crate::mesh_genesis::accept_trust_roots_as_owner`] builds it on a node
-/// that holds the pen, and signed here. Refused unless this device itself
-/// accepts the root: the owner does not accept, from a node's request, a root
-/// their own device does not.
-async fn acceptance_row(
-    engine: &Engine,
-    signer: &LocalSigner,
-    root: &str,
-) -> anyhow::Result<Attestation> {
-    let own = crate::node_key::this_node_id(engine).await?;
-    let accepted = crate::gone::persist::federation::trust_root::trusted_roots_of(
-        engine.federation_directory().as_ref(),
-        &own,
-        chrono::Utc::now(),
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("trusted_roots_of({own}): {e}"))?;
-    let baked = crate::mesh_genesis::roots_this_node_accepts(engine)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    anyhow::ensure!(
-        accepted.iter().any(|r| r == root) || baked.iter().any(|r| r == root),
-        "this device does not accept the root {root:?}; accept it here first"
-    );
-    let envelope = crate::mesh_genesis::acceptance_envelope(engine, signer.key_id(), root)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    crate::attest::Emit::stamp(
-        signer.key_id(),
-        crate::attest::Spec::new(
-            attestation_type::DELEGATES_TO,
-            cohort_scope::FEDERATION,
-            envelope,
-        )
-        .attested_to(root),
-    )
-    .map_err(|e| anyhow::anyhow!("stamp the acceptance: {e}"))?
-    .sign_and_assemble(crate::attest::KeySigner::Local(signer))
-    .await
-    .map_err(|e| anyhow::anyhow!("sign the acceptance: {e}"))
 }
 
 /// The capture grant, in [`crate::federation_delivery::author_community_trust`]'s
@@ -472,36 +415,8 @@ pub async fn apply(
         .ok_or(ApplyRefusal::Unowned)?;
     let signer = bundle.signer_key_id.as_str();
 
-    // Who signed, before what they signed: the signer's key record, then the
-    // roster proof through persist's own gates, so the signer resolves to the
-    // fedID that owns this node.
-    if let Some(rec) = &bundle.signer_key_record {
-        if rec.record.key_id != signer {
-            return Err(ApplyRefusal::ProofRefused(format!(
-                "the key record is for {}, not the signer {signer}",
-                rec.record.key_id
-            )));
-        }
-        // Already held on any node the owner reached; a conflict is benign.
-        let _ = engine.register_federation_key(rec.clone()).await;
-        crate::mesh_runtime::wake_store().await;
-    }
-    if let Some(p) = bundle
-        .roster_proof
-        .as_ref()
-        .and_then(|p| roster_proof_about(p, signer))
-    {
-        let _ = engine
-            .register_federation_key(p.identity_key_record.clone())
-            .await;
-        for occ in &p.occurrences {
-            dir.put_identity_occurrence(occ.clone())
-                .await
-                .map_err(|e| {
-                    ApplyRefusal::ProofRefused(format!("the roster proof was refused: {e:#}"))
-                })?;
-        }
-    }
+    // The bundle's 0.5 key record and roster proof are read by no 0.6 door; the
+    // signer counts as the owner by what this node already holds.
     if signer != owner && !crate::auth::verify::signer_acts_for(engine, signer, &owner).await {
         return Err(ApplyRefusal::NotTheOwner(format!(
             "signed by {signer}, which is neither this node's owner {owner} nor a live roster \
