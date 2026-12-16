@@ -59,7 +59,7 @@
 //! build registry ([`crate::registry_builds::enabled`]).
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1309,7 +1309,7 @@ mod tests {
     #[test]
     fn rate_limit_minute_then_hour() {
         let mut b = RateLimitBook::default();
-        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 9));
         for _ in 0..5 {
             assert!(b.check(ip, 10_000, 5, 50).is_none());
         }
