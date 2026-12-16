@@ -1443,6 +1443,12 @@ impl RoomsHost {
         self.voices().await?.contact_removed(person, contact).await.map_err(store)
     }
 
+    /// The code a contact's node was added by, when one is kept (a contact
+    /// added by their fed ID has none).
+    pub async fn contact_code_of(&self, node: &str) -> Option<String> {
+        self.voices().await.ok()?.contact_code(node).await.ok().flatten()
+    }
+
     pub async fn remember_contact_code(&self, nodes: &[String], code: &str) -> Result<(), Refusal> {
         let voices = self.voices().await?;
         for n in nodes {

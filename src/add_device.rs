@@ -104,6 +104,17 @@ pub const OWED_FIRST: Duration = Duration::from_secs(15);
 /// Catch-up passes after that: what a person owes is read from the rows and
 /// the duties this node can sign or seal are done.
 pub const OWED_EVERY: Duration = Duration::from_secs(20);
+/// A contact recorded this recently is left to the request that added it: it
+/// addresses the rows itself, and a second ask would sign them twice.
+pub const CONTACT_SETTLES: Duration = Duration::from_secs(120);
+/// Before a contact's rows are asked of the person's other device again. Each
+/// ask that reaches it signs new rows there, so the wait doubles, up to
+/// [`CONTACT_ASK_MAX`].
+pub const CONTACT_ASK_AGAIN: Duration = Duration::from_secs(600);
+/// See [`CONTACT_ASK_AGAIN`].
+pub const CONTACT_ASK_MAX: Duration = Duration::from_secs(6 * 3600);
+/// Contacts asked about in one catch-up pass: each ask may wait on the mesh.
+pub const CONTACTS_A_PASS: usize = 3;
 /// Bytes of a held invitation's text carried in one seat answer (edge
 /// refuses an answer over its opaque payload bound).
 const INVITE_PART: usize = 6_000;
@@ -373,6 +384,36 @@ pub struct AddDevice {
     /// pen for an act another node of the person asks of it (set by the
     /// routes, which know it).
     seed_dir: std::sync::OnceLock<std::path::PathBuf>,
+    /// When a contact's rows may be asked for again, and how often they were
+    /// ([`Self::address_owed_contacts`]). In memory: a restart asks once more.
+    contact_asks: Mutex<HashMap<String, (Instant, u32)>>,
+}
+
+/// The contacts (person, node) this node's own owner binding is not addressed
+/// to yet. `stated`: the contacts it is addressed to, as the rows say. One
+/// entry a person; a bare node, the person themselves and a contact added
+/// moments ago are left out.
+fn contacts_unaddressed(
+    hints: &[ciris_persist::federation::edition2::contact::DialHints],
+    stated: &std::collections::BTreeSet<String>,
+    person: &str,
+    now_ms: i64,
+) -> Vec<(String, String)> {
+    let settled = now_ms.saturating_sub(CONTACT_SETTLES.as_millis() as i64);
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for h in hints {
+        let Some(contact) = h.identity.as_deref() else { continue };
+        if contact == person || stated.contains(contact) || h.recorded_at_ms > settled {
+            continue;
+        }
+        out.entry(contact.to_owned()).or_insert_with(|| h.node.clone());
+    }
+    out.into_iter().collect()
+}
+
+/// How long after ask number `asked` (from 1) a contact's rows wait.
+fn contact_ask_wait(asked: u32) -> Duration {
+    CONTACT_ASK_AGAIN.saturating_mul(1u32 << asked.saturating_sub(1).min(16)).min(CONTACT_ASK_MAX)
 }
 
 /// The host this process installed, for a route outside the add-device
@@ -404,6 +445,7 @@ impl AddDevice {
             follow_task: Mutex::new(None),
             follow_again: std::sync::atomic::AtomicBool::new(false),
             seed_dir: std::sync::OnceLock::new(),
+            contact_asks: Mutex::new(HashMap::new()),
         });
         let _ = CURRENT.set(Arc::downgrade(&me));
         {
@@ -1068,7 +1110,9 @@ impl AddDevice {
         // minutes for its voice's room key).
         self.rooms.catch_up_room_keys().await;
         let Some((_, person)) = self.own_person().await else { return (0, 0, 0) };
-        let passed = self.take_held_invitations(&person).await;
+        // Before what is owed is read: the binding this writes is what makes
+        // this device's occurrence for that contact a duty.
+        let passed = self.take_held_invitations(&person).await + self.address_owed_contacts(&person).await;
         let my_device = self.rooms.own_device_key(&person).await.ok().flatten();
         let voices = self.rooms.own_voice_keys().await.unwrap_or_default();
         let dir = self.rooms.engine.federation_directory();
@@ -1122,6 +1166,79 @@ impl AddDevice {
             tracing::info!(person = %person, done, owed, waiting, "catch-up: owed duties done");
         }
         (done, owed, waiting)
+    }
+
+    /// **Every contact learns that this device is the person's**
+    /// (CIRISEdge#1149). The contact's node shows its address to, and serves,
+    /// only nodes it reads as the person's, and it reads this one so by its
+    /// owner binding addressed to that contact. Adding a contact asked the
+    /// person's other device for that binding once: with the other device
+    /// away nothing asked again, and a contact added before this device
+    /// joined was never asked about, so the pair stayed on the relay for
+    /// good. `owed_by` cannot name it: no row states the contact for this
+    /// node. Answers how many were addressed now.
+    async fn address_owed_contacts(&self, person: &str) -> usize {
+        use ciris_persist::federation::edition2::contact::list_dial_hints;
+        let Some(me) = crate::node_key::wire_identity().map(str::to_owned) else { return 0 };
+        let dir = self.rooms.engine.federation_directory();
+        let Ok(hints) = list_dial_hints(dir.as_ref()).await else { return 0 };
+        // The rows decide. Unread, nothing is asked: an ask signs new rows.
+        let stated = match ciris_persist::ask::person::contacts_of(dir.as_ref(), &person.to_owned()).await {
+            Ok(c) => c.into_iter().filter(|c| c.node == me).map(|c| c.contact).collect(),
+            Err(e) => {
+                tracing::debug!(error = %e, "catch-up: the person's contacts are not read yet");
+                return 0;
+            }
+        };
+        let mut owed = contacts_unaddressed(&hints, &stated, person, chrono::Utc::now().timestamp_millis());
+        {
+            let mut asks = self.contact_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            asks.retain(|c, _| owed.iter().any(|(o, _)| o == c));
+            let now = Instant::now();
+            owed.retain(|(c, _)| asks.get(c).is_none_or(|(next, _)| *next <= now));
+        }
+        if owed.is_empty() {
+            return 0;
+        }
+        let pen = self.person_pen_here(person).await;
+        if pen.is_none() {
+            // Nobody to ask: not counted as an ask, so it is tried as soon as
+            // the other device is back.
+            let mut reachable = false;
+            for n in self.own_other_nodes().await.map(|(_, n)| n).unwrap_or_default() {
+                reachable = reachable || self.rooms.route_to(&n).await.is_some();
+            }
+            if !reachable {
+                return 0;
+            }
+        }
+        let mut done = 0;
+        for (contact, node) in owed.into_iter().take(CONTACTS_A_PASS) {
+            if self.rooms.contact_removed(person, &contact).await.unwrap_or(true) {
+                continue;
+            }
+            let asked = {
+                let mut asks = self.contact_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let e = asks.entry(contact.clone()).or_insert((Instant::now(), 0));
+                e.1 = e.1.saturating_add(1);
+                e.0 = Instant::now() + contact_ask_wait(e.1);
+                e.1
+            };
+            let code = self.rooms.contact_code_of(&node).await;
+            let r = match &pen {
+                Some(w) => self.rooms.address_to_contact(w, &contact, code.as_deref()).await.map_err(|e| e.to_string()),
+                None => self.address_via_own_node(&contact, code.as_deref()).await.map(|()| true),
+            };
+            match r {
+                Ok(true) => {
+                    done += 1;
+                    tracing::info!(contact = %contact, asked, "catch-up: this device is addressed to a contact now, so the two can link directly");
+                }
+                Ok(false) => tracing::debug!(contact = %contact, "catch-up: this device was addressed to a contact before"),
+                Err(e) => tracing::info!(contact = %contact, asked, error = %e, "catch-up: this device is not addressed to a contact yet"),
+            }
+        }
+        done
     }
 
     /// **One device of a person answers an invitation** (CC 3.1.3.1: two
@@ -2512,6 +2629,44 @@ mod tests {
         assert_eq!(edge_reason("mesh_pairing_expired"), "add_device.expired");
         assert_eq!(edge_reason("add_device.join_pending"), "add_device.join_pending");
         assert_eq!(edge_reason("mesh_request_rate_key"), "add_device.refused");
+    }
+
+    #[test]
+    fn a_contact_is_owed_this_devices_binding_until_a_row_states_it() {
+        use ciris_persist::federation::edition2::contact::DialHints;
+        let now = 10_000_000;
+        let hint = |node: &str, identity: Option<&str>, at: i64| DialHints {
+            node: node.into(),
+            transport_identity: vec![0; 64],
+            hints: Vec::new(),
+            identity: identity.map(str::to_owned),
+            kind: None,
+            recorded_at_ms: at,
+        };
+        let hints = [
+            hint("n1", Some("bob"), 0),
+            hint("n2", Some("bob"), 0),
+            hint("n3", Some("carol"), 0),
+            hint("n4", None, 0),
+            hint("n5", Some("me"), 0),
+            hint("n6", Some("dave"), now - 1_000),
+        ];
+        let stated = std::collections::BTreeSet::from(["carol".to_owned()]);
+        assert_eq!(
+            contacts_unaddressed(&hints, &stated, "me", now),
+            vec![("bob".to_owned(), "n1".to_owned())],
+            "one ask a person; not the one a row states, a bare node, myself, or one added a second ago"
+        );
+        let later = now + CONTACT_SETTLES.as_millis() as i64;
+        assert_eq!(contacts_unaddressed(&hints, &stated, "me", later).len(), 2, "dave, once his own request had its time");
+    }
+
+    #[test]
+    fn a_contact_is_asked_about_less_and_less_often() {
+        assert_eq!(contact_ask_wait(1), CONTACT_ASK_AGAIN);
+        assert_eq!(contact_ask_wait(2), CONTACT_ASK_AGAIN * 2);
+        assert_eq!(contact_ask_wait(7), CONTACT_ASK_MAX);
+        assert_eq!(contact_ask_wait(u32::MAX), CONTACT_ASK_MAX);
     }
 
     #[test]
