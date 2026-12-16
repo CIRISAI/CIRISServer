@@ -127,7 +127,7 @@ pub async fn compose(
         (r, _) => r,
     };
     if reason.is_empty() {
-        return Err(("emergency.compose.reason_required", "a shutdown command states its reason".into()));
+        return Err(("emergency.compose.reason_required", "Say why you are stopping your AI assistant.".into()));
     }
     // CC 7.5.5: a command is accepted only if issued later than the last one
     // accepted. Two commands composed here never carry the same second.
@@ -136,10 +136,13 @@ pub async fn compose(
         None => None,
         Some(s) => {
             let t = chrono::DateTime::parse_from_rfc3339(s)
-                .map_err(|e| ("emergency.compose.bad_expires_at", format!("expires_at is not an RFC 3339 instant: {e}")))?
+                .map_err(|e| {
+                    tracing::info!(error = %e, "emergency compose: expires_at is not an RFC 3339 instant");
+                    ("emergency.compose.bad_expires_at", "Choose an end time later than now.".into())
+                })?
                 .with_timezone(&chrono::Utc);
             if t <= now {
-                return Err(("emergency.compose.bad_expires_at", "expires_at is not after now".into()));
+                return Err(("emergency.compose.bad_expires_at", "Choose an end time later than now.".into()));
             }
             Some(whole_seconds(t))
         }

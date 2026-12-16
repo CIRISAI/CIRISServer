@@ -282,7 +282,7 @@ fn lineage_head_body(
             let want = s.trim().to_ascii_lowercase();
             match valid.iter().position(|p| hex::encode(p.object_id) == want) {
                 Some(i) => i + 1,
-                None => return err(StatusCode::NOT_FOUND, "trust_root.head_unknown", "This node holds no bundle with that digest in its lineage."),
+                None => return err(StatusCode::NOT_FOUND, "trust_root.head_unknown", "This device has no trust bundle with that fingerprint in its history."),
             }
         }
     };
