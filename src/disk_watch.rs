@@ -26,9 +26,10 @@
 //! NOT YET: what is deleted frees pages inside the database file, which the
 //! disk and the footprint do not show, so a node that was cleaned up still
 //! reads as full until a VACUUM. persist 63.1.0 brings the read
-//! (`Engine::store_space`, `free_inside_bytes`). Count those pages towards the
-//! cap only, never towards the free disk: a new file goes into the WAL first,
-//! and that needs real space. Never open the database file here to find out:
+//! (`Engine::store_space`, `free_inside_bytes`); [`DiskWatch::set_free_inside`]
+//! and [`space_left`] take it now, and count those pages towards the cap
+//! only, never towards the free disk: a new file goes into the WAL first,
+//! and that needs real space. Nothing sets it until persist has the read. Never open the database file here to find out:
 //! closing it drops the locks SQLite holds on it in this process.
 //!
 //! persist 62.10.0's `DiskPressureMonitor` only measures and logs, and free
@@ -197,11 +198,15 @@ fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
 }
 
 /// The space left for the node to write into: see the module's words.
+/// `free_inside` is the store's free pages inside its database file (persist
+/// 63.1 `Engine::store_space().free_inside_bytes`; 0 until read). It counts
+/// towards the room under the cap only, never towards the free disk: a new
+/// file goes into the WAL first, and that needs real space.
 #[must_use]
-pub fn space_left(free: u64, f: &Footprint, cap: Option<u64>) -> u64 {
+pub fn space_left(free: u64, f: &Footprint, cap: Option<u64>, free_inside: u64) -> u64 {
     let left = free.saturating_sub(f.wal.min(f.database));
     match cap {
-        Some(cap) => left.min(cap.saturating_sub(f.total())),
+        Some(cap) => left.min(cap.saturating_sub(f.total().saturating_sub(free_inside.min(f.database)))),
         None => left,
     }
 }
@@ -257,6 +262,8 @@ pub struct DiskWatch {
 
 struct Held {
     cap: Option<u64>,
+    /// Free pages inside the database file ([`space_left`]).
+    free_inside: u64,
     footprint: Footprint,
     walked: Option<Instant>,
     level: Level,
@@ -269,6 +276,7 @@ impl DiskWatch {
             disk,
             held: RwLock::new(Held {
                 cap: None,
+                free_inside: 0,
                 footprint: Footprint::default(),
                 walked: None,
                 level: Level::Normal,
@@ -279,6 +287,13 @@ impl DiskWatch {
     /// The node's own cap, in bytes; `None` for none.
     pub fn set_cap(&self, cap: Option<u64>) {
         self.held.write().unwrap_or_else(std::sync::PoisonError::into_inner).cap = cap;
+    }
+
+    /// The store's free pages inside its database file, in bytes, as persist
+    /// last read them (63.1 `Engine::store_space`, not built yet: until a
+    /// caller sets it, 0). Counted towards the cap only ([`space_left`]).
+    pub fn set_free_inside(&self, bytes: u64) {
+        self.held.write().unwrap_or_else(std::sync::PoisonError::into_inner).free_inside = bytes;
     }
 
     /// Look now: the free disk and the WAL every time, the other files once a
@@ -315,7 +330,7 @@ impl DiskWatch {
         }
         h.footprint.wal = wal;
         let limits = Limits::for_disk(h.cap.map_or(total, |c| c.min(total)));
-        let left = space_left(free, &h.footprint, h.cap);
+        let left = space_left(free, &h.footprint, h.cap, h.free_inside);
         h.level = limits.level(left, h.level);
         Some(Reading { level: h.level, left, free, limits, footprint: h.footprint, cap: h.cap })
     }
@@ -516,14 +531,29 @@ mod tests {
         let cap = Some(10 * GIB);
         let at = |wal: u64| Footprint { database: 700 * MIB, wal, ..Footprint::default() };
         let l = Limits::for_disk(100 * GIB);
-        assert_eq!(l.level(space_left(32 * GIB, &at(64 * MIB), cap), Level::Normal), Level::Normal);
-        assert_eq!(l.level(space_left(32 * GIB, &at(9 * GIB), cap), Level::Normal), Level::Full);
+        assert_eq!(l.level(space_left(32 * GIB, &at(64 * MIB), cap, 0), Level::Normal), Level::Normal);
+        assert_eq!(l.level(space_left(32 * GIB, &at(9 * GIB), cap, 0), Level::Normal), Level::Full);
         // A cap of 1 GB is usable: the limits shrink with it.
         let l = Limits::for_disk(GIB);
-        assert_eq!(l.level(space_left(32 * GIB, &Footprint::default(), Some(GIB)), Level::Normal), Level::Normal);
+        assert_eq!(l.level(space_left(32 * GIB, &Footprint::default(), Some(GIB), 0), Level::Normal), Level::Normal);
         // Without a cap the free disk decides.
         let l = Limits::for_disk(100 * GIB);
-        assert_eq!(l.level(space_left(GIB, &at(14 * GIB), None), Level::Normal), Level::Full);
+        assert_eq!(l.level(space_left(GIB, &at(14 * GIB), None, 0), Level::Normal), Level::Full);
+    }
+
+    #[test]
+    fn free_pages_inside_the_store_count_towards_the_cap_only() {
+        let f = Footprint { database: 8 * GIB, wal: 0, logs: 0, other: 0 };
+        // Under a 10 GB cap with 8 GB used: 2 GB left; 3 GB of it free
+        // inside the database file leaves 5 GB under the cap.
+        assert_eq!(space_left(100 * GIB, &f, Some(10 * GIB), 0), 2 * GIB);
+        assert_eq!(space_left(100 * GIB, &f, Some(10 * GIB), 3 * GIB), 5 * GIB);
+        // Never towards the free disk: with no cap, or a disk shorter than
+        // the cap, the free disk decides as before.
+        assert_eq!(space_left(GIB, &f, None, 3 * GIB), GIB);
+        assert_eq!(space_left(GIB, &f, Some(10 * GIB), 3 * GIB), GIB);
+        // Free pages never count for more than the database holds.
+        assert_eq!(space_left(100 * GIB, &f, Some(10 * GIB), 50 * GIB), 10 * GIB);
     }
 
     #[test]
