@@ -543,7 +543,7 @@ fn start_mesh(
         let key_id = match crate::node_key::identity_type_of(&engine, &own).await {
             Some(_) => own,
             None => engine
-                .register_self_federation_key("node", None, None)
+                .register_self_federation_key("node", crate::identity_ttl::valid_until(), None)
                 .await
                 .map_err(|e| fed_err("register_self_federation_key", e))?,
         };
