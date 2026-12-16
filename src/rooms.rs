@@ -187,6 +187,16 @@ fn said(status: u16, reason: &'static str, text: &'static str, diag: impl std::f
     Refusal::new(status, reason, text)
 }
 
+/// [`RoomsHost::counted_cites`]'s answer as a row states it: none named is
+/// `NoneCited`, never an empty `Cite`.
+fn voice_entries(cites: &[Digest32]) -> pr::VoiceEntries<'_> {
+    if cites.is_empty() {
+        pr::VoiceEntries::NoneCited
+    } else {
+        pr::VoiceEntries::Cite(cites)
+    }
+}
+
 fn store(e: impl std::fmt::Display) -> Refusal {
     Refusal::new(503, "chat.store_unavailable", e.to_string())
 }
@@ -1348,6 +1358,44 @@ impl RoomsHost {
                 format!("mls_signer_voice({key}): {e}"),
             )),
         }
+    }
+
+    /// **The voices' key list entries a counted row names** (persist 63.1,
+    /// `refs.also.cites`): in a private room, what
+    /// `ask::seats::counted_cites` answers over the SAME head the row names
+    /// in `head`, so a second device's vote counts; a public room names none.
+    /// A read that fails is refused by name, never written as none (the
+    /// vote would then silently not count). Rows of a member's key list
+    /// that can't be read yet are left out and noted; the row may still be
+    /// written.
+    async fn counted_cites(&self, room: &RoomView, head: &Digest32) -> Result<Vec<Digest32>, Refusal> {
+        if !room.private {
+            return Ok(Vec::new());
+        }
+        let unreadable = |diag: String| {
+            said(
+                503,
+                "community.member_keys_unreadable",
+                "This device can't read the other members' keys for this room right now, so nothing was changed. Try again in a moment.",
+                diag,
+            )
+        };
+        let Some(g) = seats::group_id32(&room.group) else {
+            return Err(unreadable(format!("counted_cites: {} is no group id", room.group)));
+        };
+        let dir = self.engine.federation_directory();
+        let c = seats::counted_cites(dir.as_ref(), &g, &[RowId(*head)])
+            .await
+            .map_err(|e| unreadable(format!("counted_cites({}): {e}", room.group)))?;
+        if !c.left_out.is_empty() {
+            self.note(format!(
+                "counted row in {}: {} key list row(s) can't be read yet and are not cited: {}",
+                room.group,
+                c.left_out.len(),
+                c.left_out.iter().map(|r| row_hex(r)).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        Ok(c.cites.into_iter().map(|r| r.0).collect())
     }
 
     /// The person's device key on this node, minted on first use. A key
@@ -5344,6 +5392,7 @@ impl RoomsHost {
         let head = self.head(&room.group).await?;
         let vhead = voice.map(Voice::head).transpose().map_err(store)?;
         let speaks = self.speaks_as(w, vhead.as_ref()).await?;
+        let cites = self.counted_cites(room, &head).await?;
         let d = pr::propose_member(
             &w.pen,
             invitee,
@@ -5355,6 +5404,7 @@ impl RoomsHost {
                 asserted_at_ms: now,
                 expires_at_ms,
                 voice: speaks.room_voice(),
+                voice_entries: voice_entries(&cites),
             },
         )
         .map_err(|e| write_failed("membership:proposal (propose_member)", e))?;
@@ -6310,6 +6360,7 @@ impl RoomsHost {
         }
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
         let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
+        let cites = self.counted_cites(&room, &head).await?;
         let change = Change {
             kind: GroupKind::Community,
             group: &room.group,
@@ -6318,6 +6369,7 @@ impl RoomsHost {
             effective_at_ms: at,
             asserted_at_ms: at,
             voice: speaks.room_voice(),
+            voice_entries: voice_entries(&cites),
         };
         let d = pr::counted_widening(&w.pen, &change, &acc.row_id.0, None, at)
             .map_err(|e| write_failed("counted_widening", e))?;
@@ -7368,6 +7420,7 @@ impl RoomsHost {
         let at = now_ms();
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
         let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
+        let cites = self.counted_cites(&room, &head).await?;
         let change = Change {
             kind: GroupKind::Community,
             group: &room.group,
@@ -7376,6 +7429,7 @@ impl RoomsHost {
             effective_at_ms: at,
             asserted_at_ms: at,
             voice: speaks.room_voice(),
+            voice_entries: voice_entries(&cites),
         };
         let d = pr::counted_removal(&w.pen, &change, at, &[], None)
             .map_err(|e| write_failed("counted_removal", e))?;

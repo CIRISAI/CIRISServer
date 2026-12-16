@@ -752,6 +752,9 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # QUEUED 0.7.2 (Eric 12-16): public rooms are off on every node; founding,
     # inviting into and accepting one answer this.
     "community.public_rooms_off",
+    # QUEUED 0.7.2: a counted row of a private room names the members' key
+    # list entries; when they can't be read the row is not written.
+    "community.member_keys_unreadable",
     # QUEUED 0.7.2 for the client bundle: what a person can meet.
     "emergency.compose.bad_expires_at",
     "emergency.compose.reason_required",
