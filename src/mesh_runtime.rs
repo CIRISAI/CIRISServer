@@ -216,6 +216,11 @@ fn spawn_arrivals(
             // Seen before it is told: a row that arrives from here on is told
             // in the next round.
             arrived.borrow_and_update();
+            // No room for files nobody opened; `disk_watch` wakes edge once
+            // there is.
+            if crate::disk_watch::level() >= crate::disk_watch::Level::VeryLow {
+                continue;
+            }
             let Some(cell) = cell.upgrade() else { break };
             let g = cell.read().await;
             let Some(h) = g.as_ref() else { break };

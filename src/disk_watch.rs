@@ -23,6 +23,14 @@
 //! undone when space returns, without a restart. Nothing a person or a peer
 //! stored is deleted to make room.
 //!
+//! NOT YET: what is deleted frees pages inside the database file, which the
+//! disk and the footprint do not show, so a node that was cleaned up still
+//! reads as full until a VACUUM. persist 63.1.0 brings the read
+//! (`Engine::store_space`, `free_inside_bytes`). Count those pages towards the
+//! cap only, never towards the free disk: a new file goes into the WAL first,
+//! and that needs real space. Never open the database file here to find out:
+//! closing it drops the locks SQLite holds on it in this process.
+//!
 //! persist 62.10.0's `DiskPressureMonitor` only measures and logs, and free
 //! disk alone does not see a cap, so the server does not use it.
 
@@ -85,8 +93,8 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The limits for a disk of `total` bytes: 2 GiB, 1 GiB and 500 MiB, less
-    /// on a disk under 10 GiB, where those would be most of it.
+    /// The limits for a disk (or a cap) of `total` bytes: 2 GiB, 1 GiB and
+    /// 500 MiB, less under 10 GiB, where those would be most of it.
     #[must_use]
     pub fn for_disk(total: u64) -> Self {
         let full = (total / 20).clamp(128 * MIB, 500 * MIB);
@@ -300,13 +308,13 @@ impl DiskWatch {
         // Not under the lock: a walk can take a moment.
         let walked = walk.then(|| self.disk.footprint());
         let wal = self.disk.wal();
-        let limits = Limits::for_disk(total);
         let mut h = self.held.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(f) = walked {
             h.footprint = f;
             h.walked = Some(Instant::now());
         }
         h.footprint.wal = wal;
+        let limits = Limits::for_disk(h.cap.map_or(total, |c| c.min(total)));
         let left = space_left(free, &h.footprint, h.cap);
         h.level = limits.level(left, h.level);
         Some(Reading { level: h.level, left, free, limits, footprint: h.footprint, cap: h.cap })
@@ -510,7 +518,11 @@ mod tests {
         let l = Limits::for_disk(100 * GIB);
         assert_eq!(l.level(space_left(32 * GIB, &at(64 * MIB), cap), Level::Normal), Level::Normal);
         assert_eq!(l.level(space_left(32 * GIB, &at(9 * GIB), cap), Level::Normal), Level::Full);
+        // A cap of 1 GB is usable: the limits shrink with it.
+        let l = Limits::for_disk(GIB);
+        assert_eq!(l.level(space_left(32 * GIB, &Footprint::default(), Some(GIB)), Level::Normal), Level::Normal);
         // Without a cap the free disk decides.
+        let l = Limits::for_disk(100 * GIB);
         assert_eq!(l.level(space_left(GIB, &at(14 * GIB), None), Level::Normal), Level::Full);
     }
 
