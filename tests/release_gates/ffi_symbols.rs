@@ -49,7 +49,7 @@
 ///
 /// Adding an FFI function means adding it here. That is the point: an inventory
 /// which auto-derives itself from the same source it checks proves nothing.
-pub const EXPECTED_VERIFY_SYMBOL_COUNT: usize = 88;
+pub const EXPECTED_VERIFY_SYMBOL_COUNT: usize = 78;
 
 /// The module entry points CPython's loader resolves by name. `_native` is this
 /// wheel's own; the other four are the substrate crates' `#[pymodule]` surfaces

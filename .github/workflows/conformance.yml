@@ -172,12 +172,10 @@ jobs:
           print("verify_ffi_path ->", p)
           lib = ctypes.CDLL(p)
           need = [
-              "ciris_verify_ffi_link_anchor", "ciris_verify_jcs_canonicalize",
+              "ciris_verify_ffi_link_anchor", "ciris_verify_run_attestation",
               "ciris_verify_self_enc_pubkeys", "ciris_verify_self_enc_respond",
               "ciris_verify_wrap_dek_for_recipient", "ciris_verify_unwrap_dek",
               "ciris_verify_kex_respond_hybrid_with_public",
-              "ciris_verify_create_federation_identity",
-              "ciris_verify_locale_merkle_root", "ciris_verify_admit_attestation",
           ]
           missing = [s for s in need if not hasattr(lib, s)]
           assert not missing, "verify FFI symbols MISSING from _native (linker --gc-sections stripped the fold): %s" % missing

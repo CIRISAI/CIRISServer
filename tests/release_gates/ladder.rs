@@ -105,7 +105,7 @@ pub const TRACE_FLOW_REPLICATION: Invariant = Invariant {
     // Behind `--features test-anchor` — conferring `infra:serve` is an ACCORD act
     // and the signing helpers that can perform a genuine 2-of-3 co-scrub live
     // behind that feature. Anchorable ONLY because ci.yml runs
-    // `cargo test --features test-anchor --test trace_round_e2e --test trust_root_qa`;
+    // `cargo test --features test-anchor --test trace_round_e2e`;
     // `assert_proven` re-derives that from `.github/workflows/` rather than
     // trusting this comment, and refuses the anchor if the step ever goes away.
     // Without the feature this file compiles to ZERO tests and prints
@@ -181,12 +181,15 @@ pub const TRUST_ROOT: Invariant = Invariant {
                      the first-run claim arms, an unclaimed node on the network is a trust root \
                      anyone can take.",
     proofs: &[
+        // 0.7.2: these three run here. The 0.5 proofs (the stage-one installer
+        // and the QA ceremony mint) went with the 0.5 genesis bundle: persist
+        // imports the baked genesis itself when the engine opens.
         Proof {
-            file: "tests/genesis_bundle_validate.rs",
+            file: "tests/release_gates/trust_root.rs",
             tests: &[
-                "the_baked_seed_makes_every_fresh_node_serve",
-                "the_baked_canonical_holds_every_scope_on_both_planes",
-                "stage_one_is_idempotent_across_reboots",
+                "gate_canonical_seed_is_a_ceremony_bundle",
+                "gate_kill_switch_roster_is_2_of_3",
+                "gate_every_kill_switch_seat_is_held_in_hardware",
             ],
         },
         Proof {
@@ -197,23 +200,6 @@ pub const TRUST_ROOT: Invariant = Invariant {
                 "first_run_setup_root_rejects_wrong_node_pin",
                 "unarmed_node_rejects_claims",
                 "claim_pin_is_consumed_after_successful_claim",
-            ],
-        },
-        // The CEREMONY side, as opposed to the baked-artifact side above: mint a
-        // portable accord+canonical root in substrate test mode and then USE it.
-        // Behind `--features test-anchor`, which is only anchorable because
-        // ci.yml now RUNS that target with the feature — until it did, these
-        // seven reported as passing without ever executing.
-        Proof {
-            file: "tests/trust_root_qa.rs",
-            tests: &[
-                "qa_mints_and_produces_a_portable_genesis",
-                "qa_envelope_carries_the_conferral",
-                "qa_leg_a_serve_resolves",
-                "qa_root_minimum_is_serve_and_attest",
-                "qa_end_to_end_two_leg_gate",
-                "qa_expired_trust_edge_is_dead",
-                "qa_reblesses_an_unblessed_canonical_in_ceremony",
             ],
         },
     ],
@@ -449,7 +435,8 @@ pub const UNPROVEN: &[(&str, &str, &str, &str)] = &[
 /// RCA commit is named after.
 ///
 /// `ci.yml` now runs `cargo test --features test-anchor --test trace_round_e2e
-/// --test trust_root_qa`, so both are live and both are anchored by rungs below.
+/// --test trust_root_qa`, so both were live and anchored by rungs below (the
+/// second went with the 0.5 genesis ceremony it mints, 0.7.2).
 /// The list stays, empty, because
 /// [`gate0_the_dark_test_files_are_exactly_the_ones_we_know_about`] is what stops
 /// a third instance appearing quietly — twice now the gap has been in CI's
@@ -1097,9 +1084,9 @@ fn gate0_the_dark_test_files_are_exactly_the_ones_we_know_about() {
 
 /// **An anchored proof must actually run.**
 ///
-/// `tests/trace_round_e2e.rs` and `tests/trust_root_qa.rs` open with
-/// `#![cfg(feature = "test-anchor")]`. Under a plain `cargo test` they contain
-/// zero tests and print `test result: ok. 0 passed` — a green line for an empty
+/// `tests/trace_round_e2e.rs` opens with
+/// `#![cfg(feature = "test-anchor")]`. Under a plain `cargo test` it contains
+/// zero tests and prints `test result: ok. 0 passed` — a green line for an empty
 /// instrument. Anchoring a rung to such a file would anchor it to a proof that
 /// never executes, so [`assert_proven`] refuses them and this gate states the
 /// rule up front rather than leaving it to be rediscovered.

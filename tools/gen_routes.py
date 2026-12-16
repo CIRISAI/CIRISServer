@@ -22,16 +22,12 @@ VERBS = ("get", "post", "put", "delete", "patch")
 # Routers declared in the tree that the 0.6 node does not mount (the booted-
 # node test fails if a file is missing here, or listed here while mounted).
 UNMOUNTED = {
-    "src/family_api.rs",   # households: not in the 0.6.0 cut (named 501s stand in)
-    "src/accord_duty.rs",  # the 0.5 accord duty: not mounted on 0.6
 }
 
 # Declared routes that are not on the read API of a release build.
 NOT_ON_READ_API = {
     ("POST", "/v1/accord/canonical/gossip-partial"),   # the open peer listener
     ("GET", "/v1/federation/test-blessed-self-record"),  # test-anchor builds only
-    ("GET", "/v1/federation/test-genesis-bundle"),       # test-anchor builds only
-    ("POST", "/v1/federation/test-admit-peer"),          # test-anchor builds only
     # The build registry (0.7.0 work): mounted only where the host sets
     # CIRIS_REGISTRY_BUILDS=1, so a node booted without it serves none of them.
     ("POST", "/v1/builds/draft"),

@@ -138,7 +138,7 @@ L1=( "clippy"              "cargo clippy --all-targets -- -D warnings"
 # REFUSES if it cannot — a skip that prints ok is how CIRISServer#381 shipped.
 if [ "$FAST" = "0" ]; then
   L1+=( "genesis-postgres" \
-        "scripts/with_test_postgres.sh cargo test --test genesis_bundle_validate -- --test-threads=1" )
+        "scripts/with_test_postgres.sh cargo test --test release_gates trust_root -- --test-threads=1" )
 fi
 
 L2=( "clippy-python"       "cargo clippy --lib --features python -- -D warnings" )
@@ -149,8 +149,8 @@ if [ "$FAST" = "0" ]; then
   # unit tests and the named suites that pass against persist 62.
   L3+=( "named-suites" \
         "cargo test --features test-anchor --lib --test oauth_surface_shapes --test claimed_node_restarts --test owner_is_the_identity --test registry_builds" )
-  L3+=( "trace-round+trust-root" \
-        "cargo test --features test-anchor --test trace_round_e2e --test trust_root_qa --test accord_duty_grant --test first_run_to_moderation_e2e --test final_genesis_dry_run --test contact_key_pull_e2e --test anchor_block_verifies --test seed_digest_probe" )
+  L3+=( "trace-round" \
+        "cargo test --features test-anchor --test trace_round_e2e --test final_genesis_dry_run --test contact_key_pull_e2e --test anchor_block_verifies" )
   # The 0.6 native mesh on a PRODUCTION binary (FSD/SERVER_0_6_HARNESS.md):
   # canonical + two people, claim, a pair room both ways, a call, as ci.yml runs it.
   L3+=( "native-mesh" \

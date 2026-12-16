@@ -491,7 +491,7 @@ jobs:
       # agent team hit it building their harness wheel and flagged it before we
       # tagged. Build, not clippy: compilation is the failure mode.
       # --all-targets, NOT --lib: the break that motivated this lives in a
-      # test-only initializer (tests/trust_root_qa.rs — a `src/` module until
+      # test-only initializer (a `src/` module until
       # CIRISServer#362 moved it out of the --lib binary), which a --lib build
       # cannot see. Shipped past the --lib version of this very step once — the
       # gate has to compile the same targets the QA wheel and the test suite do,
@@ -501,15 +501,14 @@ jobs:
         if: false
         run: cargo clippy --all-targets --features test-anchor -- -D warnings
       # ...and RUN them. The step above compiles the test-anchor surface; it does
-      # not execute it, and two whole test files live behind this feature gate:
+      # not execute it, and whole test files live behind this feature gate:
       #
       #   tests/trace_round_e2e.rs   4 tests — an agent-shaped node's sealed
       #                              `trace:*` crossing to a canonical over a real
       #                              anti-entropy round. THE acceptance proof that
       #                              traces flow.
-      #   tests/trust_root_qa.rs     7 tests — the trust-root QA roster.
       #
-      # Both begin `#![cfg(feature = "test-anchor")]`, so without the feature the
+      # It begins `#![cfg(feature = "test-anchor")]`, so without the feature the
       # binary contains ZERO tests and cargo prints `test result: ok. 0 passed`.
       # A green line, an empty instrument. Eleven tests — including the one that
       # proves the thing this whole release is for — were never run by CI, and a
@@ -520,15 +519,14 @@ jobs:
       # been in CI's SELECTION — which targets, which features — rather than in
       # any assertion. Compilation coverage is not execution coverage.
       - name: test (test-anchor surface, Linux)
-        # SWITCHED OFF (CIRISServer#997): these eight suites are 0.5 suites
-        # (accord duty, the 0.5 genesis and trace rounds); the test-anchor
+        # SWITCHED OFF (CIRISServer#997): these four suites are 0.5 suites
+        # (the 0.5 genesis and trace rounds); the test-anchor
         # suites that pass are in the named list above.
         if: false
         run: >-
           cargo test --features test-anchor
-          --test trace_round_e2e --test trust_root_qa --test accord_duty_grant
-          --test first_run_to_moderation_e2e --test final_genesis_dry_run
-          --test contact_key_pull_e2e --test anchor_block_verifies --test seed_digest_probe
+          --test trace_round_e2e --test final_genesis_dry_run
+          --test contact_key_pull_e2e --test anchor_block_verifies
       # The 0.6 native harness on a production binary, every run
       # (FSD/SERVER_0_6_HARNESS.md): a canonical and two people's nodes, the
       # claim, a pair room with a message each way, and a call (ring, answer,
@@ -642,7 +640,7 @@ jobs:
     uses: ./.github/workflows/ios-asset.yml
   # ── Genesis validation on POSTGRES (CIRISServer#382) ──────────────────────
   #
-  # The genesis checks in `tests/genesis_bundle_validate.rs` ran on
+  # The genesis checks (now the trust-root release gates) ran on
   # `sqlite::memory:` only — and SQLite is the backend structurally unable to
   # see the defect they exist to catch. CIRISServer#381 is the proof: the baked
   # bundle signs SYMBOLIC attestation ids (`genesis-charter`, `genesis-grant:…`,
@@ -654,17 +652,14 @@ jobs:
   #
   # The fixture now takes `CIRIS_TEST_DSN`; this is the leg that passes it. The
   # ubuntu lane, so it costs nothing from the scarce macOS/Windows pool and can
-  # stay on PRs where it belongs. `ci_runs_the_genesis_validation_on_postgres`
-  # fails the build if this job is ever deleted — a parametric fixture with
-  # nobody passing the parameter is sqlite-only with extra steps.
+  # stay on PRs where it belongs. A parametric fixture with nobody passing the
+  # parameter is sqlite-only with extra steps, so keep this job.
   genesis-postgres:
     name: genesis validation (postgres)
-    # SWITCHED OFF (CIRISServer#997): tests/genesis_bundle_validate.rs drives
-    # the 0.5 genesis installer, which persist 62 replaced (the engine imports
-    # the baked genesis itself at open), so this leg has failed on main and on
-    # every pull request since the 0.6 cut. The job stays in the file so the
-    # gate that looks for it still finds it; it comes back when the suite is
-    # rewritten for edition 2.
+    # SWITCHED OFF (CIRISServer#997): it ran the 0.5 genesis installer's suite,
+    # which went with that installer (persist 63: the engine imports the baked
+    # genesis itself at open). It now names the trust-root release gates, which
+    # honour CIRIS_TEST_DSN; switch it on once they have passed here once.
     if: false
     runs-on: ubuntu-latest
     services:
@@ -749,5 +744,5 @@ jobs:
             ${{ steps.cachekey.outputs.key-verify }}
       # `--test-threads=1`: these share ONE database (unlike sqlite::memory:,
       # which hands every test a private one), so they must not interleave.
-      - name: genesis_bundle_validate against postgres
-        run: cargo test --test genesis_bundle_validate -- --test-threads=1
+      - name: trust-root release gates against postgres
+        run: cargo test --test release_gates trust_root -- --test-threads=1

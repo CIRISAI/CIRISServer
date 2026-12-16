@@ -7,7 +7,7 @@
 //! sits alongside — never instead.
 
 use ciris_persist::federation::consent::consent_dimension;
-use ciris_verify_core::fedcode::derive_key_id;
+use ciris_persist::federation::key_id::derive_key_id;
 
 use crate::ladder::{
     assert_proven, repo, BOTH_CONSENTS, ERASURE_NOISE_FLOOR, IDENTITY_DERIVED, KEX,
