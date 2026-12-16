@@ -1,5 +1,5 @@
 # The server's scenarios through CIRISHarness (CIRISServer#987): the manifest's build.server builds this
-# commit once, the mesh job runs harness/runs/native.yaml on it (every scenario, then the roll rehearsal).
+# commit once, the mesh job runs harness/runs/full.yaml on it (the roll rehearsal, then the full scenario list).
 # It replaced mesh-harness.yml (same two runs) after its first real run on PR #989, and ci.yml's
 # harness call step; the nightly is here. Copied from CIRISHarness
 # examples/server/harness-caller.yml (its line-by-line coverage note is there). The scenarios themselves are
@@ -15,17 +15,18 @@ on:
   pull_request:
     paths: ["Cargo.toml", "Cargo.lock", "src/compose.rs", "src/contacts_chat.rs", "src/communities.rs", "src/rooms.rs",
             "src/room_*.rs", "src/call*.rs", "src/traces/**", "src/auth/**", "src/federation_nodecode.rs",
-            "src/self_devices.rs", "harness/runs/**", "ciris-harness.json",
+            "src/self_devices.rs", "src/add_device.rs", "src/rooms/**", "src/mesh_runtime.rs", "harness/runs/**", "ciris-harness.json",
             ".github/actions/harness-build-setup/**", ".github/workflows/cirisharness.yml"]
 jobs:
   native:
     uses: CIRISAI/CIRISHarness/.github/workflows/harness.yml@v0.11.0
     permissions: {contents: read, actions: read}
     with:
-      spec: harness/runs/native.yaml
+      # the full list, or the one scenario a person names
+      spec: ${{ (inputs.target && inputs.target != 'all') && 'harness/runs/native.yaml' || 'harness/runs/full.yaml' }}
       mode: suite
       target: ${{ inputs.target || 'all' }}
       # a pull request (and the nightly) tests its OWN build: the manifest's build.server at this commit
       server: ${{ inputs.server || 'build' }}
       include_known_red: ${{ inputs.include_known_red == true }}
-      duration_minutes: 45
+      duration_minutes: 60

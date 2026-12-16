@@ -21,6 +21,7 @@ No Docker, no test build: every node is the production binary.
 cargo build --bin ciris-server
 cp target/debug/ciris-server ~/.cache/ciris-server-under-test     # run a COPY
 ciris-harness server <scenario> --binary ~/.cache/ciris-server-under-test --work DIR [--keep]
+ciris-harness server list --binary ~/.cache/ciris-server-under-test --work DIR --lanes 4   # the full list
 ciris-harness server down --work DIR                               # stop a --keep mesh
 ciris-harness server topologies
 ```
