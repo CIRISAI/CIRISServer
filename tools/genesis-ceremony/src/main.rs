@@ -1,7 +1,7 @@
 //! `genesis-ceremony`: the ceremony's command line.
 //!
 //! ```text
-//! genesis-ceremony dry-run --out DIR [--family ID] [--holders A1,B1,C1]
+//! genesis-ceremony dry-run --out DIR [--rehearsal-keys] [--family ID] [--holders A1,B1,C1]
 //!                          [--seat NAME=HOST:PORT[,HOST:PORT...]]... [--t0-ms MS]
 //!                          [--prior-key-material key_material.json]...
 //! ```
@@ -53,10 +53,12 @@ fn dry_run(args: &[String]) -> Result<(), String> {
     let mut p = DryRun::default();
     let mut out: Option<PathBuf> = None;
     let mut seats = Vec::new();
+    let mut rehearsal_keys = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or(format!("{a} needs a value"));
         match a.as_str() {
+            "--rehearsal-keys" => rehearsal_keys = true,
             "--out" => out = Some(PathBuf::from(val()?)),
             "--family" => p.family_key_id = val()?,
             "--holders" => p.holders = val()?.split(',').map(str::to_owned).collect(),
@@ -88,6 +90,15 @@ fn dry_run(args: &[String]) -> Result<(), String> {
         return Err(format!("{} already holds a package; choose an empty directory", out.display()));
     }
     let r = run(&p, Some(&out))?;
+    if rehearsal_keys {
+        use ciris_genesis_ceremony::dry_run::{write_fresh_rehearsal_keys, write_rehearsal_key};
+        let dir = out.join("rehearsal-keys");
+        for (name, (ml, ed)) in p.holders.iter().zip(&r.holder_seeds) {
+            write_rehearsal_key(&dir, name, ml, ed)?;
+        }
+        write_fresh_rehearsal_keys(&dir, &["owner", "pipeline"])?;
+        println!("rehearsal keys (THROWAWAY, never for a real root): {}", dir.display());
+    }
     let oid = hex::encode(r.ceremony.bundle_object_id().expect("minted"));
     println!("dry run: {} statements; bundle object id {oid}", r.ceremony.statements().len());
     println!("CIRISVerify v23.8.0 reads the bundle Valid ({} holders counted, {} seats canonical); every halt verifies under its roster",
@@ -488,7 +499,9 @@ fn sign_draft(args: &[String]) -> Result<(), String> {
     drop(mldsa);
 
     let (statement, v) = draft::sign(&d, signer.as_ref())?;
-    std::fs::write(&out, &statement).map_err(|e| format!("{}: {e}", out.display()))?;
+    // Hex, as `ciris-server ceremony sign-draft` writes it: the ceremony
+    // script posts either tool's file to the node as it stands.
+    std::fs::write(&out, hex::encode(&statement)).map_err(|e| format!("{}: {e}", out.display()))?;
     eprintln!(
         "signed: Verify v23.16.0 reads the statement Valid as {} over row {} ({} bytes)\nwritten: {}",
         v.iss,

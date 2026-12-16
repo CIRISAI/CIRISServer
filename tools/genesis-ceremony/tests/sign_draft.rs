@@ -211,8 +211,8 @@ async fn two_holders_sign_a_pipeline_grant_through_the_binary_and_the_node_seats
     assert!(ok, "holder 2: {err}");
 
     // The node admits both voices, one row.
-    let g1 = std::fs::read(p("g1.statement")).unwrap();
-    let g2 = std::fs::read(p("g2.statement")).unwrap();
+    let g1 = hex::decode(std::fs::read_to_string(p("g1.statement")).unwrap()).expect("the statement file is hex");
+    let g2 = hex::decode(std::fs::read_to_string(p("g2.statement")).unwrap()).expect("the statement file is hex");
     assert_eq!(RowId::of_statement(&g1).unwrap(), RowId::of_statement(&g2).unwrap(), "two voices of one row");
     for st in [&g1, &g2] {
         node.put_edition2_statement(st, None).await.expect("a holder's voice is admitted");

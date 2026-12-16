@@ -2801,46 +2801,79 @@ pub(crate) fn federation_signer(cfg: &ServerConfig) -> Result<Box<dyn HardwareSi
 
 
 
-/// TEST-ANCHOR ONLY (`FSD/FINAL_GENESIS.md` §3 "Dry run") — boot on a bundle
-/// the ceremony routes minted, as if it were the baked genesis.
-/// `CIRIS_TEST_GENESIS_BUNDLE=<path to canonical_seed.json>` under
-/// `CIRIS_TESTING_MODE=true` hands it to persist's
-/// `install_test_ceremony_outputs_json` BEFORE the Engine exists, so the boot
-/// seed runs every production leg against it (persist honours it only while
-/// the test anchor is live). Compiled out of production builds.
-///
-/// Called from TWO places, because the embedded node has two births: the
-/// server's own [`build_engine`] (the binary, `serve`), and the PyO3 module's
-/// init (`ciris_server._native`), which runs at `import ciris_server` — BEFORE
-/// an embedding agent constructs its persist `Engine` in Python and hands it
-/// to `serve_with_python_adapter` as `current_rust_engine()`. On that path
-/// `build_engine` never runs, so without the import-time install the agent's
-/// node seeded NOTHING past the family under a test anchor and
-/// `canonical_bootstrap_hints()` came back empty (`canonical_targets=[]`, CSD-129
-/// agent step, 2026-10-15). A second call re-installs the same file (persist
-/// replaces); harmless.
+/// TEST-ANCHOR ONLY: a throwaway trust root this node boots on in place of
+/// the baked one, from the file `CIRIS_TEST_GENESIS_BUNDLE` names.
 #[cfg(feature = "test-anchor")]
-pub(crate) fn install_test_genesis_bundle() -> Result<()> {
-    // EMPTY is unset: the Docker mesh passes `${CIRIS_TEST_GENESIS_BUNDLE:-}`
-    // to every node, so its ceremony host boots before any bundle exists.
+struct TestGenesis {
+    /// The bundle's voices and the rows it cites.
+    statements: Vec<Vec<u8>>,
+    /// The mock attestation root its holders' custody chains end at (DER).
+    attestation_root: Vec<u8>,
+    /// The bundle's object id: what a first bundle is anchored by.
+    object_id: [u8; 32],
+}
+
+/// Read [`TestGenesis`]. The file is `{"statements": [hex], "attestation_root":
+/// hex, "object_id": hex}`, made from a `genesis-ceremony dry-run` package. `None` when the variable is unset or empty (the baked
+/// genesis). Refused unless `CIRIS_TESTING_MODE=true`.
+#[cfg(feature = "test-anchor")]
+fn test_genesis() -> Result<Option<TestGenesis>> {
+    #[derive(serde::Deserialize)]
+    struct File {
+        statements: Vec<String>,
+        attestation_root: String,
+        object_id: String,
+    }
     let path = match std::env::var("CIRIS_TEST_GENESIS_BUNDLE") {
         Ok(p) if !p.trim().is_empty() => p,
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
     if std::env::var("CIRIS_TESTING_MODE").ok().as_deref() != Some("true") {
         anyhow::bail!("CIRIS_TEST_GENESIS_BUNDLE is set but CIRIS_TESTING_MODE is not true");
     }
-    let json = std::fs::read_to_string(&path)
-        .with_context(|| format!("read CIRIS_TEST_GENESIS_BUNDLE {path}"))?;
-    // 0.6 rev 12: persist 62 deleted `genesis::install_test_ceremony_outputs_json`.
-    let _ = json;
-    anyhow::bail!("install the test genesis bundle {path}: the 0.5 ceremony-outputs installer is gone in 0.6");
-    #[allow(unreachable_code)]
-    tracing::warn!(
-        path,
-        "TEST-ANCHOR: booting on a ceremony-minted genesis bundle in place of the baked one"
-    );
-    Ok(())
+    let f: File = serde_json::from_slice(
+        &std::fs::read(&path).with_context(|| format!("read CIRIS_TEST_GENESIS_BUNDLE {path}"))?,
+    )
+    .with_context(|| format!("CIRIS_TEST_GENESIS_BUNDLE {path}"))?;
+    let statements = f
+        .statements
+        .iter()
+        .map(hex::decode)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("CIRIS_TEST_GENESIS_BUNDLE: a statement is not hex")?;
+    let attestation_root =
+        hex::decode(&f.attestation_root).context("CIRIS_TEST_GENESIS_BUNDLE: attestation_root is not hex")?;
+    let object_id = hex::decode(&f.object_id)
+        .ok()
+        .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        .context("CIRIS_TEST_GENESIS_BUNDLE: object_id is not 32 bytes of hex")?;
+    Ok(Some(TestGenesis { statements, attestation_root, object_id }))
+}
+
+/// Open the engine on a [`TestGenesis`]: the baked genesis is never imported,
+/// so the node holds one lineage, as a production node does. A store that
+/// already holds a bundle is left as it is (a restart).
+#[cfg(feature = "test-anchor")]
+async fn open_on_test_genesis(
+    local: Arc<crate::gone::persist::prelude::LocalSigner>,
+    dsn: &str,
+    g: TestGenesis,
+) -> Result<Engine> {
+    ciris_persist::federation::edition2::genesis::add_test_attestation_root(g.attestation_root);
+    let engine = Engine::with_signer_pre_genesis(local, dsn)
+        .await
+        .context("build shared persist Engine (composite signer, test genesis)")?;
+    let held = engine.genesis_in_force().await.context("read the genesis held")?;
+    if held.valid.is_empty() {
+        let anchor = ciris_persist::federation::edition2::genesis::Anchor::ObjectId(g.object_id);
+        let a = engine
+            .put_genesis_bundle(&g.statements, Some(&anchor))
+            .await
+            .context("import the test genesis")?;
+        anyhow::ensure!(a.placed.len() == 1, "the test genesis placed {} bundles, not one", a.placed.len());
+    }
+    tracing::warn!("TEST-ANCHOR: this node runs on a throwaway trust root, not the baked one");
+    Ok(engine)
 }
 
 /// The one shared persist `Engine` (SQLite-backed; builds + migrates), keyed by
@@ -2860,8 +2893,6 @@ async fn build_engine(
     // The PQC signer's KEYSTORE alias — must match `federation_pqc_signer`'s
     // `{keystore_alias}-pqc`, so it is the RAW label, NOT the derived key_id.
     let pqc_key_id = format!("{}-pqc", cfg.keystore_alias);
-    #[cfg(feature = "test-anchor")]
-    install_test_genesis_bundle()?;
     // 0.6: the engine opens with the node's composite signer (sealed Ed25519
     // half + ML-DSA-65 half) through `Engine::with_signer`, which imports the
     // baked 11-21 genesis at open. Its `composite_signer` is what persist's
@@ -2875,6 +2906,10 @@ async fn build_engine(
     )
     .await
     .context("compose the node's composite signer (sealed Ed25519 + ML-DSA-65)")?;
+    #[cfg(feature = "test-anchor")]
+    if let Some(g) = test_genesis()? {
+        return Ok(Arc::new(open_on_test_genesis(Arc::new(local), &cfg.dsn(), g).await?));
+    }
     let engine = Engine::with_signer(Arc::new(local), &cfg.dsn())
         .await
         .context("build shared persist Engine (composite signer)")?;
