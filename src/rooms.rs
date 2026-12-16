@@ -191,6 +191,9 @@ fn store(e: impl std::fmt::Display) -> Refusal {
     Refusal::new(503, "chat.store_unavailable", e.to_string())
 }
 
+/// Public rooms are off (Eric, 2026-12-16: "keep public rooms turned off").
+pub const PUBLIC_ROOMS_OFF: &str = "community.public_rooms_off";
+
 fn write_failed(what: &str, e: impl std::fmt::Display) -> Refusal {
     Refusal::new(502, "chat.write_failed", format!("{what}: {e}"))
 }
@@ -1234,6 +1237,9 @@ pub struct RoomsHost {
     names_pending: Arc<Mutex<BTreeMap<String, u8>>>,
     /// The owner's own name is to be written into rooms that lack it.
     names_dirty: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether a public room may be founded, invited into or joined here:
+    /// `false` on every node ([`Self::public_rooms_for_tests`]).
+    public_rooms: Arc<std::sync::atomic::AtomicBool>,
     /// Told when this node's key in a room is read as seated (a room
     /// founded, an invitation concluded, a further key placed): the
     /// person's other nodes are then told to take their own key in it
@@ -2494,6 +2500,7 @@ impl RoomsHost {
             names_loaded: Arc::new(tokio::sync::OnceCell::new()),
             names_pending: Arc::new(Mutex::new(BTreeMap::new())),
             names_dirty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            public_rooms: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             rooms_changed: Arc::new(tokio::sync::Notify::new()),
             parked_on: Arc::new(Mutex::new(BTreeMap::new())),
             mail_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -2967,9 +2974,28 @@ impl RoomsHost {
 
     // ─── Found ──────────────────────────────────────────────────────────────
 
+    /// Open public rooms on this host. FOR TESTS: the code of public rooms
+    /// stays built and tested while nobody can use one. No setting, no route
+    /// and nothing in `src/` calls this.
+    pub fn public_rooms_for_tests(&self) {
+        self.public_rooms.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// `Err` when the act is about a public room and those are off. Asked
+    /// where a public room begins for somebody: founding one, inviting into
+    /// one, accepting an invitation to one. Reading, leaving and declining
+    /// are never refused by it.
+    fn public_rooms_gate(&self, private: bool, act: &'static str) -> Result<(), Refusal> {
+        if private || self.public_rooms.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        Err(said(403, PUBLIC_ROOMS_OFF, "Public rooms aren't available yet. You can use a private room instead.", act))
+    }
+
     /// Found a room. `person` is the caller's pen. A private room's founder is
     /// a fresh room key of the person's.
     pub async fn found(&self, person: &Writer, name: &str, private: bool) -> Result<RoomView, Refusal> {
+        self.public_rooms_gate(private, "found a public room")?;
         let at = now_ms();
         let nonce = rand32().map_err(store)?;
         let group = if private {
@@ -5163,6 +5189,7 @@ impl RoomsHost {
         introduction: &[Vec<u8>],
         pair: bool,
     ) -> Result<String, Refusal> {
+        self.public_rooms_gate(room.private, "invite into a public room")?;
         let (w, voice) = self.writer_in(room, person).await?;
         let rcpt = identity_ref_thumbprint(invitee).ok_or_else(|| {
             said(400, "membership.invitee_malformed", "That person's identity couldn't be read.", "the invitee is not an identity reference")
@@ -5961,6 +5988,9 @@ impl RoomsHost {
             .into_iter()
             .find(|i| i.room == room)
             .ok_or_else(|| Refusal::new(404, "membership.invite_not_found", room.to_owned()))?;
+        if accept {
+            self.public_rooms_gate(inv.private, "accept an invitation to a public room")?;
+        }
         let rcpt = identity_ref_thumbprint(&inv.inviter)
             .ok_or_else(|| store("the inviter is not an identity reference"))?;
         let kem = hex::decode(&inv.inviter_kem).map_err(store)?;
