@@ -1727,6 +1727,8 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // replication reconciler) read the receiver: scorer knobs are hot; transport /
     // mode are boot-structural. ONE Notify is shared by config_api + this loop.
     let (config_sd_tx, config_sd_rx) = watch::channel(false);
+    // The node's own disk use against the space there is (CIRISServer#1025).
+    crate::disk_watch::spawn(cfg.home.clone(), cfg.db_path(), config_rx.clone(), config_sd_tx.subscribe());
     let config_reconcile_join = crate::config_reconcile::spawn(
         Arc::clone(&engine),
         config_tx,

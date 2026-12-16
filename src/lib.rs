@@ -181,6 +181,7 @@ pub mod device_release;
 /// read is always mounted (direct loopback only); the switch gates the trim
 /// door and the boot marks.
 pub mod diag;
+pub mod disk_watch;
 pub mod drive;
 pub mod drive_auth;
 pub mod owner_gate;
@@ -957,7 +958,42 @@ pub(crate) mod log_retention {
     }
 
     fn day_cap() -> u64 {
-        env_or("CIRIS_LOG_DAY_CAP_MB", DAY_CAP_BYTES / (1024 * 1024)) * 1024 * 1024
+        let cap = env_or("CIRIS_LOG_DAY_CAP_MB", DAY_CAP_BYTES / (1024 * 1024)) * 1024 * 1024;
+        match FULL_DISK_CAP.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => cap,
+            held => cap.min(held),
+        }
+    }
+
+    /// The day's cap while the disk is full; 0 for none.
+    static FULL_DISK_CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// What today's file may still grow by once the disk is full.
+    const FULL_DISK_GROWTH: u64 = 32 * 1024 * 1024;
+
+    /// The disk is full (`true`), or is no longer: logs must not eat the
+    /// reserve deletes and withdrawals need (`disk_watch`).
+    pub(crate) fn hold_for_full_disk(dir: &Path, full: bool) {
+        let cap = if full {
+            let today = chrono::Utc::now().format("%Y-%m-%d");
+            let len = std::fs::metadata(dir.join(format!("{PREFIX}{today}"))).map_or(0, |m| m.len());
+            len + FULL_DISK_GROWTH
+        } else {
+            0
+        };
+        FULL_DISK_CAP.store(cap, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Compress every past day's file now (space is short), in its own
+    /// thread. Archives are kept, as in [`prune`].
+    pub(crate) fn trim_now(dir: &Path) {
+        let dir = dir.to_owned();
+        let _ = std::thread::Builder::new().name("log-retention".into()).spawn(move || {
+            let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+            let archived = prune_pass(&dir, &today, 1, 0).archived;
+            if !archived.is_empty() {
+                tracing::info!(days = archived.len(), "disk: old logs compressed to free space");
+            }
+        });
     }
 
     /// Open today's file for append, or `None` once it is past the day's cap.

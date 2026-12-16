@@ -13,7 +13,8 @@
 //! - `mesh`: running, destination, links, attributed peers, the mesh's own
 //!   counter totals; `{"started": false}` without a mesh;
 //! - `rooms`: the rooms the owner holds on this node (`RoomsHost::rooms_of`);
-//! - `disk`: the home's free and total bytes (`fs2`);
+//! - `disk`: free space, what the node keeps there, and how short it is
+//!   ([`crate::disk_watch`]);
 //! - `lifecycle`: the phase, loops in a pass, whether a transport sleep is
 //!   bound (EDGE-47.0.1), the held load verdict.
 //!
@@ -100,10 +101,7 @@ pub async fn state(
             Err(e) => unreadable(format!("{}: {}", e.reason, e.detail)),
         },
     };
-    let disk = match (fs2::available_space(home), fs2::total_space(home)) {
-        (Ok(free), Ok(total)) => json!({ "path": "home", "free_bytes": free, "total_bytes": total }),
-        (Err(e), _) | (_, Err(e)) => unreadable(e),
-    };
+    let disk = crate::disk_watch::json(home);
     json!({
         "node": {
             "key_id": node_key.as_ref().map_or(Value::Null, |k| json!(k)),

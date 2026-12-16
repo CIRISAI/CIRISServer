@@ -742,6 +742,7 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # QUEUED 0.7.2 for the client bundle: what a person can meet.
     "emergency.compose.bad_expires_at",
     "emergency.compose.reason_required",
+    "files.disk_full",
     "trust_root.head_unknown",
     # QUEUED 0.7.2, read by ceremony tools and test builds only (no client
     # screen shows them):
@@ -753,6 +754,7 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # pipelines and tools, which print the `refusal` token; no client words
     # them yet):
     "builds.chunked_not_served",
+    "builds.disk_full",
     "builds.draft_refused",
     "builds.kind_unknown",
     "builds.malformed_body",
