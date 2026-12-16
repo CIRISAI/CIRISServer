@@ -120,6 +120,10 @@ async fn import_root(State(st): State<TrustRootState>, body: axum::body::Bytes) 
         statements: Vec<String>,
         #[serde(default)]
         statements_base64: Vec<String>,
+        /// A node that already runs on a genesis takes a later bundle only
+        /// when the caller says so (0.7.2).
+        #[serde(default)]
+        confirm_later_bundle: bool,
     }
     let req: Statements = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -141,6 +145,20 @@ async fn import_root(State(st): State<TrustRootState>, body: axum::body::Bytes) 
     if stmts.is_empty() {
         return err(StatusCode::BAD_REQUEST, "trust_root.malformed_body", "The request must list the genesis statements, each in base64.");
     }
+    // A node already on a genesis takes another bundle only when asked to
+    // in so many words: a later bundle re-seats the canonical servers this
+    // node trusts. Statements it already holds (the same bundle again) are
+    // not a second bundle.
+    if !req.confirm_later_bundle {
+        if let Some(new) = adds_to_a_genesis_in_force(&st.engine, &stmts).await {
+            tracing::info!(new, "trust-root import: a later bundle, not confirmed; refused");
+            return err(
+                StatusCode::CONFLICT,
+                "trust_root.later_bundle_unconfirmed",
+                "This node already runs on a genesis. To take a later bundle, confirm it.",
+            );
+        }
+    }
     match st.engine.put_genesis_bundle(&stmts, None).await {
         Ok(a) => {
             let posture = st.engine.genesis_posture().await;
@@ -153,6 +171,39 @@ async fn import_root(State(st): State<TrustRootState>, body: axum::body::Bytes) 
         }
         Err(e) => crate::auth::refusal::refuse_detail(StatusCode::CONFLICT, "trust_root.import_refused", "This node didn't accept those genesis statements.", e),
     }
+}
+
+/// The reason an import that would add a later bundle without
+/// `"confirm_later_bundle": true` is refused.
+pub const LATER_BUNDLE_UNCONFIRMED: &str = "trust_root.later_bundle_unconfirmed";
+
+/// How many of `stmts` this node does not hold, when it already has a genesis
+/// head (`None`: no genesis yet, or nothing new). A statement that does not
+/// name a row counts as new: the door judges it.
+async fn adds_to_a_genesis_in_force(engine: &Engine, stmts: &[Vec<u8>]) -> Option<usize> {
+    // A store that cannot say whether a genesis is in force asks for the
+    // confirmation rather than waving the bundle through.
+    let Ok(g) = engine.genesis_in_force().await else {
+        return Some(stmts.len());
+    };
+    g.head.as_ref()?;
+    let dir = engine.federation_directory();
+    // The statements of the genesis in force (what `GET statements` serves)
+    // are not new; neither is any edition-2 row this node holds.
+    let genesis: std::collections::HashSet<Vec<u8>> =
+        g.statements.iter().cloned().collect();
+    let mut new = 0;
+    for st in stmts {
+        let held = genesis.contains(st)
+            || match ciris_persist::federation::edition2::names::RowId::of_statement(st) {
+                Some(id) => dir.edition2_statement(&id.0).await.ok().flatten().is_some(),
+                None => false,
+            };
+        if !held {
+            new += 1;
+        }
+    }
+    (new > 0).then_some(new)
 }
 
 /// `DELETE /v1/trust-root/{root_key_id}` — UN-TRUST a root.
@@ -392,4 +443,79 @@ pub fn router(engine: Arc<Engine>, node_key_id: String) -> Router {
         .layer(axum::middleware::from_fn(
             crate::auth::loopback::require_loopback,
         ))
+}
+
+#[cfg(test)]
+mod later_bundle_tests {
+    use super::*;
+    use crate::gone::persist::prelude::LocalSigner;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    async fn app() -> Router {
+        crate::assert_test_anchor_disarmed("trust_root_api::later_bundle_tests");
+        let signer = Arc::new(LocalSigner::from_parts(
+            ed25519_dalek::SigningKey::from_bytes(&[0x6C; 32]),
+            "trust-root-import-test".to_string(),
+            None,
+            None,
+        ));
+        let engine = Arc::new(Engine::with_signer(signer, "sqlite::memory:").await.expect("engine"));
+        Router::new()
+            .route("/import", axum::routing::post(import_root))
+            .route("/statements", axum::routing::get(serve_bundle))
+            .with_state(TrustRootState { engine, node_key_id: "node".into() })
+    }
+
+    async fn call(app: &Router, method: &str, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(if method == "POST" { Body::from(body.to_string()) } else { Body::empty() })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 24).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    /// A node on the baked genesis refuses a statement it does not hold
+    /// unless the body confirms a later bundle; with the confirmation the
+    /// genesis door judges it (here: not a statement, refused by the door).
+    #[tokio::test]
+    async fn a_later_bundle_needs_the_callers_confirmation() {
+        let app = app().await;
+        let garbage = hex::encode(b"not held here");
+        let unknown = serde_json::json!({ "statements": [garbage.clone()] });
+        let (status, v) = call(&app, "POST", "/import", unknown).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["reason_id"], LATER_BUNDLE_UNCONFIRMED, "{v}");
+
+        let confirmed = serde_json::json!({
+            "statements": [garbage],
+            "confirm_later_bundle": true,
+        });
+        let (status, v) = call(&app, "POST", "/import", confirmed).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["reason_id"], "trust_root.import_refused", "past the confirmation, the door judges: {v}");
+    }
+
+    /// The bundle this node already runs on is not a second bundle.
+    #[tokio::test]
+    async fn the_bundle_in_force_imports_again_without_confirmation() {
+        let app = app().await;
+        let (status, served) = call(&app, "GET", "/statements", serde_json::Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{served}");
+        let again = serde_json::json!({ "statements": served["statements"] });
+        let (status, v) = call(&app, "POST", "/import", again).await;
+        assert_ne!(v["reason_id"], LATER_BUNDLE_UNCONFIRMED, "{v}");
+        assert_eq!(status, StatusCode::OK, "{v}");
+    }
 }

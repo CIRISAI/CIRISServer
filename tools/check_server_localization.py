@@ -733,6 +733,12 @@ def _server_message_texts_all(root: Path) -> Dict[str, List[str]]:
 # `src/operator_surface.rs`, on a surface that advertises `source_locale` and
 # could not honour it.
 KNOWN_UNLOCALIZED: Tuple[str, ...] = (
+    # QUEUED 0.7.2 (persist 63.1): a trust-root import that would add a later
+    # bundle without `"confirm_later_bundle": true`, and the retired
+    # provision-holder route (410). Queued for the client bundle with their
+    # English; they leave at the client floor that carries them.
+    "accord.provision_holder_retired",
+    "trust_root.later_bundle_unconfirmed",
     # QUEUED 0.7.0 (CIRISServer#867, the build registry; its routes are
     # mounted only with CIRIS_REGISTRY_BUILDS=1 and its readers are CI
     # pipelines and tools, which print the `refusal` token; no client words
