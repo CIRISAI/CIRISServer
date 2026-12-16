@@ -63,14 +63,14 @@ fn write_failed(what: &str, e: &anyhow::Error) -> Response {
         return crate::auth::refusal::refuse_detail(
             StatusCode::NOT_IMPLEMENTED,
             "config.set_awaits_persist",
-            "This node can't change its settings yet.",
+            "This device can't change its settings yet.",
             msg,
         );
     }
     crate::auth::refusal::refuse_detail(
         StatusCode::INTERNAL_SERVER_ERROR,
         "config.write_failed",
-        "This node couldn't save that setting.",
+        "This device couldn't save that setting.",
         msg,
     )
 }

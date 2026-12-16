@@ -569,7 +569,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .merge(not_in_0_6::router(
             &[("/v1/accord/family/cosign", "post")],
             "accord.family_cosign_awaits_persist",
-            "Co-signing for a household isn't available on this node yet.",
+            "Co-signing for a household isn't available on this device yet.",
         ))
         .merge(not_in_0_6::router(
             &[
@@ -581,17 +581,17 @@ pub fn router(engine: Arc<Engine>) -> Router {
                 ("/v1/accord/ci-key/cosign", "post"),
             ],
             "accord.coscrub_awaits_persist",
-            "Co-signing a key upgrade isn't available on this node yet.",
+            "Co-signing a key upgrade isn't available on this device yet.",
         ))
         .merge(not_in_0_6::router(
             &[("/v1/accord/canonical/withdraw", "post")],
             "accord.canonical_withdraw_awaits_persist",
-            "Leaving a seat isn't available on this node yet. A seat leaves through the genesis ceremony's amendment.",
+            "Leaving a seat isn't available on this device yet. A seat leaves through the genesis ceremony's amendment.",
         ))
         .merge(not_in_0_6::router(
             &[("/v1/accord/canonical/supersede", "post")],
             "accord.canonical_supersede_awaits_persist",
-            "Changing a seat isn't available on this node yet. A seat changes through the genesis ceremony's amendment.",
+            "Changing a seat isn't available on this device yet. A seat changes through the genesis ceremony's amendment.",
         ))
 }
 

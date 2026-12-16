@@ -143,7 +143,7 @@ impl ApplyRefusal {
             Self::Unowned => refuse(
                 StatusCode::CONFLICT,
                 "owner_requests.unowned",
-                "this node has no owner yet; claim it before applying what its owner signed",
+                "this device has no owner yet; claim it before applying what its owner signed",
             ),
             Self::NotTheOwner(m) => {
                 refuse(StatusCode::FORBIDDEN, "owner_requests.not_the_owner", m)

@@ -109,7 +109,7 @@ async fn invoke(kind: InvokeKind, name: &'static str, State(engine): State<Arc<E
         return refused(
             StatusCode::BAD_REQUEST,
             "accord.invoke.bad_request",
-            "key_id and exactly one of usb / mldsa_seed are needed",
+            "A holder key and exactly one key location (a USB key or a seed) are needed.",
         );
     }
     let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
@@ -136,7 +136,7 @@ async fn invoke(kind: InvokeKind, name: &'static str, State(engine): State<Arc<E
         Err(e) => return refused(StatusCode::BAD_GATEWAY, "accord.invoke.sign_failed", e),
     };
     let Some(d) = drafted else {
-        return refused(StatusCode::BAD_GATEWAY, "accord.invoke.sign_failed", "nothing was drafted");
+        return refused(StatusCode::BAD_GATEWAY, "accord.invoke.sign_failed", "The token did not sign. Nothing was drafted.");
     };
     // The signature is checked under the token's own key before anything is put.
     let ok = ciris_crypto::composite::CompositePublicKey::from_bytes(&public_key)

@@ -143,7 +143,7 @@ async fn self_login(State(st): State<SelfLoginState>, headers: HeaderMap, body: 
     refuse(
         StatusCode::NOT_IMPLEMENTED,
         "auth.self_login_awaits_persist",
-        "Signing in this way isn't available on this node yet.",
+        "Signing in this way isn't available on this device yet.",
     )
 }
 

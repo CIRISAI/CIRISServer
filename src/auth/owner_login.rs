@@ -103,7 +103,7 @@ struct ChallengeResponse {
 
 async fn challenge(State(st): State<OwnerLoginState>) -> Response {
     let Some(node) = node_key_id(&st.engine).await else {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.node_unresolved", "This node can't identify itself right now.");
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.node_unresolved", "This device can't identify itself right now.");
     };
     (
         StatusCode::OK,
@@ -137,24 +137,24 @@ async fn login(State(st): State<OwnerLoginState>, body: axum::body::Bytes) -> Re
         );
     }
     let Some(node) = node_key_id(&st.engine).await else {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.node_unresolved", "This node can't identify itself right now.");
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.node_unresolved", "This device can't identify itself right now.");
     };
     let owner = match crate::auth::ownership::node_owner(&st.engine, &node).await {
         Ok(Some(o)) => o,
-        Ok(None) => return refuse(StatusCode::FORBIDDEN, "auth.owner_login.unowned", "This node has no owner yet."),
-        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.owner_unreadable", "This node couldn't read who owns it.", e),
+        Ok(None) => return refuse(StatusCode::FORBIDDEN, "auth.owner_login.unowned", "This device has no owner yet."),
+        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.owner_unreadable", "This device couldn't read who owns it.", e),
     };
     if owner != req.key_id {
         tracing::info!(presented = %req.key_id, "owner login refused: not this node's owner");
-        return refuse(StatusCode::FORBIDDEN, "auth.owner_login.not_the_owner", "That key isn't this node's owner.");
+        return refuse(StatusCode::FORBIDDEN, "auth.owner_login.not_the_owner", "That key isn't this device's owner.");
     }
     let held = match crate::held_key::held(st.engine.federation_directory().as_ref(), &owner).await {
         Ok(Some(h)) => h,
-        Ok(None) => return refuse(StatusCode::CONFLICT, "auth.owner_login.no_key_record", "This node doesn't hold its owner's key yet."),
-        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.owner_unreadable", "This node couldn't read who owns it.", e),
+        Ok(None) => return refuse(StatusCode::CONFLICT, "auth.owner_login.no_key_record", "This device doesn't hold its owner's key yet."),
+        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.owner_unreadable", "This device couldn't read who owns it.", e),
     };
     let Ok(pk) = ciris_crypto::composite::CompositePublicKey::from_halves(&held.ml_dsa_65, &held.ed25519) else {
-        return refuse(StatusCode::CONFLICT, "auth.owner_login.no_key_record", "This node doesn't hold its owner's key yet.");
+        return refuse(StatusCode::CONFLICT, "auth.owner_login.no_key_record", "This device doesn't hold its owner's key yet.");
     };
     let Ok(sig) = base64::engine::general_purpose::STANDARD
         .decode(req.signature_base64.trim())
@@ -172,10 +172,10 @@ async fn login(State(st): State<OwnerLoginState>, body: axum::body::Bytes) -> Re
             return refuse(
                 StatusCode::CONFLICT,
                 "auth.owner_login.no_owner_account",
-                "This node's owner account is missing or inactive.",
+                "This device's owner account is missing or inactive.",
             )
         }
-        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.store_unavailable", "This node couldn't read its owner's account.", e),
+        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.store_unavailable", "This device couldn't read its owner's account.", e),
     }
     tracing::info!(%wa_id, "owner login ok (key-signed challenge)");
     (

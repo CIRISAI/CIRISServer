@@ -739,6 +739,15 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # English; they leave at the client floor that carries them.
     "accord.provision_holder_retired",
     "trust_root.later_bundle_unconfirmed",
+    # QUEUED 0.7.2 for the client bundle: what a person can meet.
+    "emergency.compose.bad_expires_at",
+    "emergency.compose.reason_required",
+    "trust_root.head_unknown",
+    # QUEUED 0.7.2, read by ceremony tools and test builds only (no client
+    # screen shows them):
+    "ceremony.bad_request",
+    "ceremony.mesh_not_running",
+    "ceremony.refused",
     # QUEUED 0.7.0 (CIRISServer#867, the build registry; its routes are
     # mounted only with CIRIS_REGISTRY_BUILDS=1 and its readers are CI
     # pipelines and tools, which print the `refusal` token; no client words

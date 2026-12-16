@@ -129,7 +129,7 @@ async fn require_owner(engine: &Engine, headers: &HeaderMap) -> Result<(), Respo
         return Err(refuse(
             StatusCode::UNAUTHORIZED,
             "auth.not_signed_in",
-            "You are not signed in. Sign in as this node's owner, then try again.",
+            "You are not signed in. Sign in as this device's owner, then try again.",
         ));
     };
     match resolve_bearer(engine, token).await {
@@ -280,8 +280,7 @@ async fn link_handler(
                     return refuse(
                         StatusCode::CONFLICT,
                         "auth.oauth_link.node_unowned",
-                        "This node has no owner yet, so there is no identity to link an account \
-                     to. Claim the node first.",
+                        "This device has no owner yet, so there is no identity to link an account to. Claim it first.",
                     )
                 }
                 Err(e) => {

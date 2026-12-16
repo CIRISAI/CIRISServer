@@ -1184,24 +1184,62 @@ pub struct RoomsHost {
     /// Rooms a key grant was admitted for whose seat lane could not present
     /// the room yet: retried on the next pass.
     grants_waiting: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// This node's last word on each stored object of a private room's file
+    /// (room key, object) → holds it ([`RoomsHost::sign_owed_receipts`]
+    /// reads it from the store, every receipt signed here notes it).
+    receipts_said: ReceiptsSaid,
+    /// Objects this node said it holds and did not find, and since when
+    /// ([`RoomsHost::sign_owed_receipts`]).
+    receipts_missing: Arc<std::sync::Mutex<BTreeMap<[u8; 32], std::time::Instant>>>,
+    /// A file was withdrawn: what this node said about it is due again.
+    file_withdrawn: Arc<tokio::sync::Notify>,
 }
 
-/// The room each file row was read in on this node (a private room's file
-/// row does not name its room in clear; the holder's receipt needs it).
-static FILE_ROOMS: std::sync::Mutex<Option<std::collections::HashMap<[u8; 32], String>>> =
-    std::sync::Mutex::new(None);
-
-fn note_file_room(row: &RowId, group: &str) {
-    let mut g = FILE_ROOMS.lock().unwrap_or_else(|p| p.into_inner());
-    let m = g.get_or_insert_with(std::collections::HashMap::new);
-    if m.len() > 4096 {
-        m.clear();
-    }
-    m.insert(row.0, group.to_owned());
+/// What [`RoomsHost::sign_owed_receipts`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwedReceipts {
+    /// Receipts signed.
+    pub signed: usize,
+    /// Files (`here`) and objects (`none`) whose receipt could not be signed.
+    pub failed: usize,
+    /// Objects said to be held and not found, not yet given up.
+    pub missing: usize,
 }
 
-fn file_room_noted(row: &RowId) -> Option<String> {
-    FILE_ROOMS.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|m| m.get(&row.0).cloned())
+/// How long an object this node said it holds may be missing before it says
+/// `none`. Persist reads a node's own `none` for a file as dropped on purpose
+/// and edge then never fetches it again by itself, so edge gets this long to
+/// bring back what was lost and not withdrawn.
+pub const RECEIPT_MISSING_FOR: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// [`RoomsHost::receipts_said`].
+type ReceiptsSaid = Arc<std::sync::Mutex<BTreeMap<(Digest32, [u8; 32]), Said>>>;
+
+/// One entry of [`ReceiptsSaid`].
+#[derive(Clone, Copy)]
+struct Said {
+    /// Whether this node last said it holds the object.
+    here: bool,
+    /// The file the object belongs to, once known (a receipt does not name it,
+    /// and a cut takes the manifest that does).
+    file: Option<RowId>,
+}
+
+/// The stored object a receipt names (`evidence_refs`: one `hash-digest`,
+/// `[alg, 32 bytes]`).
+fn receipted_object(payload: &Value) -> Option<[u8; 32]> {
+    let Some(Value::Array(refs)) = payload.get_text("evidence_refs") else { return None };
+    let Some(Value::Array(digest)) = refs.first() else { return None };
+    digest.get(1).and_then(Value::as_bytes)?.try_into().ok()
+}
+
+/// The room a file row names, in clear also in a private room (persist's
+/// `content_row` members; [`RoomsHost::held_in`] reads the same one). Read as
+/// `group` until 12-16, which no file row carries: a file edge fetched before
+/// the app opened it was never receipted, so its sender saw no delivery and
+/// nobody could fetch it from this node.
+fn file_row_room(payload: &Value) -> Option<String> {
+    text_of(payload, "community_id").or_else(|| text_of(payload, "family_id"))
 }
 
 /// What a node holds in a room, for a person's device following the
@@ -1466,27 +1504,35 @@ impl RoomsHost {
     /// nobody answering the event, the holder never offered a private room's
     /// file and no other member's node could open it (Client 12-06).
     ///
+    /// Edge names one stored object per event (`sha`): of a chunked file only
+    /// that one is receipted. Signing the whole row for each event wrote 42
+    /// receipts for a file of six chunks (harness 12-16).
+    ///
     /// # Errors
     /// What stopped it, in words (logged by the caller).
-    pub async fn sign_blob_receipt(&self, row: &RowId, here: bool) -> Result<(), String> {
-        use ciris_persist::federation::custody_ack::CustodyState;
+    pub async fn sign_blob_receipt(&self, row: &RowId, sha: [u8; 32], here: bool) -> Result<usize, String> {
         let st = first_statement(&self.engine, row)
             .await
             .map_err(|r| r.to_string())?
             .ok_or_else(|| String::from("the file row is not held"))?;
         let r = rows::decode_statement(&st).map_err(str::to_owned)?;
-        // A private room's file row does not carry its room in clear: the
-        // room is the one this node pulled it in (`file_bytes` notes it).
-        let group = text_of(&r.payload, "group")
-            .or_else(|| file_room_noted(row))
-            .ok_or_else(|| String::from("the file row names no room, and no pull in a room noted it"))?;
-        self.sign_blob_receipt_in(&group, row, here).await
+        let group = file_row_room(&r.payload).ok_or_else(|| String::from("the file row names no room"))?;
+        self.sign_blob_receipt_in(&group, row, Some(sha), here).await
     }
 
     /// [`Self::sign_blob_receipt`] for a file row of room `group` this node
-    /// already knows the room of (its own new file: a private room's row does
-    /// not carry the room in clear).
-    pub async fn sign_blob_receipt_in(&self, group: &str, row: &RowId, here: bool) -> Result<(), String> {
+    /// already knows the room of (its own new file). `only` names the one
+    /// stored object of a chunked file to receipt (its manifest also by the
+    /// stream's address); `None` receipts its manifest and every chunk. An object this node already said the same
+    /// about is not receipted again, and a withdrawn file gets no `here`.
+    /// Returns how many receipts were signed.
+    pub async fn sign_blob_receipt_in(
+        &self,
+        group: &str,
+        row: &RowId,
+        only: Option<[u8; 32]>,
+        here: bool,
+    ) -> Result<usize, String> {
         use ciris_persist::federation::custody_ack::CustodyState;
         let group = group.to_owned();
         let voice = self
@@ -1500,40 +1546,70 @@ impl RoomsHost {
         let w = voice.writer().await.map_err(|e| e.to_string())?;
         let head = voice.head().map_err(|e| e.to_string())?;
         let dir = self.engine.federation_directory();
+        if here && author_withdrew(dir.as_ref(), row).await.map_err(|r| r.to_string())? {
+            return Ok(0);
+        }
         let state = if here { CustodyState::Here } else { CustodyState::None };
+        let said = |sha: &[u8; 32]| {
+            let g = self.receipts_said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.get(&(w.pen.kid, *sha)).is_some_and(|s| s.here == here)
+        };
         // A chunked file is received per stored object (persist refuses a
         // whole-row receipt for one): the manifest and each chunk, each its
         // own `custody:ack:v1`.
-        let chunked = matches!(
-            ciris_persist::ask::blobs::file_row_of(dir.as_ref(), row).await.map_err(|e| format!("file_row_of: {e}"))?,
-            Some(ciris_persist::ask::blobs::FileRow { address: ciris_persist::ask::blobs::FileAddress::Stream(_), .. })
-        );
+        let file = ciris_persist::ask::blobs::file_row_of(dir.as_ref(), row)
+            .await
+            .map_err(|e| format!("file_row_of: {e}"))?
+            .ok_or_else(|| String::from("the file row is not held"))?;
         let mut drafts = Vec::new();
-        if chunked {
-            let plan = self
-                .engine
-                .file_plan(row)
-                .await
-                .map_err(|e| format!("file_plan: {e}"))?
-                .ok_or_else(|| String::from("the chunked file's manifest is not held"))?;
-            let mut shas = vec![plan.manifest];
-            if let Some(list) = self.engine.file_chunks(row, 0, 1 << 20).await.map_err(|e| format!("file_chunks: {e}"))? {
-                shas.extend(list.into_iter().map(|c| c.sha256));
+        let stream = match file.address {
+            ciris_persist::ask::blobs::FileAddress::Digest(_) => None,
+            ciris_persist::ask::blobs::FileAddress::Stream(ref sid) => Some(sid.clone()),
+        };
+        if let ciris_persist::ask::blobs::FileAddress::Digest(sha) = file.address {
+            if !said(&sha) {
+                drafts.push((
+                    sha,
+                    ciris_persist::ask::blobs::own_receipt(dir.as_ref(), &w.pen, row, state, RoomVoice::Private(&head), now_ms())
+                        .await
+                        .map_err(|e| format!("own_receipt: {e}"))?,
+                ));
             }
-            for sha in shas {
-                drafts.push(
+        } else {
+            // Edge asks for the manifest's receipt by the stream's address
+            // (`file-` and 64 hex digits), not by the manifest's digest.
+            let by_stream = only.is_some_and(|sha| stream.as_deref() == Some(format!("file-{}", hex::encode(sha)).as_str()));
+            let shas = match only {
+                Some(sha) if !by_stream => vec![sha],
+                _ => {
+                    let plan = match self.engine.file_plan(row).await.map_err(|e| format!("file_plan: {e}"))? {
+                        Some(plan) => plan,
+                        // Cut with the file: `sign_owed_receipts` says it,
+                        // from what this node said before.
+                        None if by_stream && !here => return Ok(0),
+                        None => return Err(String::from("the chunked file's manifest is not held")),
+                    };
+                    let mut shas = vec![plan.manifest];
+                    if by_stream {
+                        // The manifest alone was asked for.
+                    } else if let Some(list) = self.engine.file_chunks(row, 0, 1 << 20).await.map_err(|e| format!("file_chunks: {e}"))? {
+                        shas.extend(list.into_iter().map(|c| c.sha256));
+                    }
+                    shas
+                }
+            };
+            for sha in shas.into_iter().filter(|s| !said(s)) {
+                drafts.push((
+                    sha,
                     self.engine
                         .own_file_blob_receipt(&w.pen, row, &sha, state, RoomVoice::Private(&head), now_ms())
                         .await
                         .map_err(|e| format!("own_file_blob_receipt: {e}"))?,
-                );
+                ));
             }
-        } else {
-            drafts.push(
-                ciris_persist::ask::blobs::own_receipt(dir.as_ref(), &w.pen, row, state, RoomVoice::Private(&head), now_ms())
-                    .await
-                    .map_err(|e| format!("own_receipt: {e}"))?,
-            );
+        }
+        if drafts.is_empty() {
+            return Ok(0);
         }
         let m = self.mesh().ok_or_else(|| String::from("no mesh"))?;
         let blobs = {
@@ -1542,13 +1618,173 @@ impl RoomsHost {
         };
         let n = drafts.len();
         let mut last = None;
-        for draft in drafts {
+        for (sha, draft) in drafts {
             let signed = w.sign(&draft).await.map_err(|e| format!("sign: {e}"))?;
             last = Some(blobs.put_receipt(signed.into()).await.map_err(|e| format!("put_receipt: {e:?}"))?);
+            self.receipts_said
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((w.pen.kid, sha), Said { here, file: here.then_some(*row) });
         }
         tracing::info!(room = %group, row = %row_hex(row), here, receipts = n, outcome = ?last, "rooms: this node's receipt for a private room's file is signed");
         self.wake().await;
-        Ok(())
+        Ok(n)
+    }
+
+    /// **Sign the file receipts this node owes** in its private rooms: a
+    /// `here` for each stored object it holds and never receipted, a `none`
+    /// for each it said it holds and no longer does. Edge asks for a receipt
+    /// once, when it keeps or cuts the bytes; one that could not be signed
+    /// then (and every one lost to the misread room, see [`file_row_room`])
+    /// is signed here. What is owed a `none` is read from the receipts, not
+    /// the files: a cut takes a chunked file's manifest along, and with it the
+    /// list of its chunks. An object of a withdrawn file gets its `none` at
+    /// once; another one missing for less than [`RECEIPT_MISSING_FOR`] is only
+    /// counted.
+    ///
+    /// # Errors
+    /// A store that could not be read, in words.
+    pub async fn sign_owed_receipts(&self) -> Result<OwedReceipts, String> {
+        use ciris_persist::ask::blobs::{self, FileAddress};
+        use ciris_persist::federation::BlobStorage;
+        let words = |r: Refusal| r.to_string();
+        let mut pens: BTreeMap<String, Digest32> = BTreeMap::new();
+        for v in self.voices().await.map_err(words)?.all().await.map_err(|e| e.to_string())? {
+            let kid = v.writer().await.map_err(|e| e.to_string())?.pen.kid;
+            pens.insert(v.group, kid);
+        }
+        if pens.is_empty() {
+            return Ok(OwedReceipts::default());
+        }
+        let own: BTreeSet<Digest32> = pens.values().copied().collect();
+        let dir = self.engine.federation_directory();
+        let in_family = |dimension: &'static str| {
+            let dir = Arc::clone(&dir);
+            async move {
+                let Some(fam) = family_of_dimension(dimension) else { return Ok(Vec::new()) };
+                rows::rows_by_family(dir.as_ref(), &fam).await.map_err(|e| format!("{dimension} rows: {e}"))
+            }
+        };
+        // What this node last said about each object.
+        let mut last: BTreeMap<(Digest32, [u8; 32]), (u64, bool, String)> = BTreeMap::new();
+        for id in in_family(ciris_persist::federation::custody_ack::CUSTODY_ACK_DIMENSION).await? {
+            let Some(st) = first_statement(&self.engine, &id).await.map_err(words)? else { continue };
+            let Ok(r) = rows::decode_statement(&st) else { continue };
+            if r.row_type != "scores" || !own.contains(&r.kid) {
+                continue;
+            }
+            let (Some(object), Some(group)) = (receipted_object(&r.payload), file_row_room(&r.payload)) else { continue };
+            let here = text_of(&r.payload, "custody_state").as_deref() == Some("here");
+            if last.get(&(r.kid, object)).is_none_or(|(at, ..)| r.asserted_at_ms >= *at) {
+                last.insert((r.kid, object), (r.asserted_at_ms, here, group));
+            }
+        }
+        {
+            let mut g = self.receipts_said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (k, (_, here, _)) in &last {
+                g.entry(*k).or_insert(Said { here: *here, file: None }).here = *here;
+            }
+        }
+        let backend = self.engine.sqlite_backend().ok_or_else(|| String::from("the blob plane reads a sqlite store"))?;
+        // `blobs::has` and `get` mark a blob as used, which this is not: what
+        // was used least is dropped first. This read marks nothing.
+        let held = |sha: [u8; 32]| {
+            let backend = backend.clone();
+            async move {
+                BlobStorage::blob_cohort_scope(backend.as_ref(), &sha)
+                    .await
+                    .map(|s| s.is_some())
+                    .map_err(|e| format!("blob: {e}"))
+            }
+        };
+        let mut out = OwedReceipts::default();
+        // The file row a receipt for an object is built from: the row naming
+        // it, else any chunked file of the room (a receipt carries the row's
+        // placement and no name of the row).
+        let mut row_of: BTreeMap<[u8; 32], RowId> = BTreeMap::new();
+        let mut chunked_in: BTreeMap<String, RowId> = BTreeMap::new();
+        for id in in_family(FILE_DIMENSION).await? {
+            let Some(st) = first_statement(&self.engine, &id).await.map_err(words)? else { continue };
+            let Ok(r) = rows::decode_statement(&st) else { continue };
+            let Some(group) = file_row_room(&r.payload).filter(|g| r.row_type == "scores" && pens.contains_key(g)) else {
+                continue;
+            };
+            let Ok(Some(file)) = blobs::file_row_of(dir.as_ref(), &id).await else { continue };
+            if file.bytes.is_some() {
+                continue;
+            }
+            let objects: Vec<[u8; 32]> = match file.address {
+                FileAddress::Digest(sha) => {
+                    row_of.insert(sha, id);
+                    vec![sha]
+                }
+                FileAddress::Stream(_) => {
+                    chunked_in.entry(group.clone()).or_insert(id);
+                    let Ok(Some(plan)) = self.engine.file_plan(&id).await else { continue };
+                    let Ok(Some(chunks)) = self.engine.file_chunks(&id, 0, 1 << 20).await else { continue };
+                    std::iter::once(plan.manifest).chain(chunks.into_iter().map(|c| c.sha256)).collect()
+                }
+            };
+            {
+                let mut g = self.receipts_said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for sha in &objects {
+                    if let Some(s) = g.get_mut(&(pens[&group], *sha)) {
+                        s.file = Some(id);
+                    }
+                }
+            }
+            for sha in objects {
+                if !held(sha).await? {
+                    continue;
+                }
+                match self.sign_blob_receipt_in(&group, &id, Some(sha), true).await {
+                    Ok(n) => out.signed += n,
+                    Err(e) => {
+                        out.failed += 1;
+                        tracing::warn!(row = %row_hex(&id), error = %e, "rooms: a file receipt this node owes was not signed");
+                        break;
+                    }
+                }
+            }
+        }
+        for ((kid, sha), (_, _, group)) in last.iter().filter(|(_, (_, here, _))| *here) {
+            if held(*sha).await? {
+                self.receipts_missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(sha);
+                continue;
+            }
+            let since = {
+                let mut g = self.receipts_missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.entry(*sha).or_insert_with(std::time::Instant::now).elapsed()
+            };
+            let file = {
+                let g = self.receipts_said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.get(&(*kid, *sha)).and_then(|s| s.file)
+            };
+            let withdrawn = match &file {
+                Some(f) => author_withdrew(dir.as_ref(), f).await.map_err(words)?,
+                None => false,
+            };
+            if !withdrawn && since < RECEIPT_MISSING_FOR {
+                out.missing += 1;
+                continue;
+            }
+            let Some(row) = file.or_else(|| row_of.get(sha).copied()).or_else(|| chunked_in.get(group).copied()) else {
+                continue;
+            };
+            match self.sign_blob_receipt_in(group, &row, Some(*sha), false).await {
+                Ok(n) => out.signed += n,
+                Err(e) => {
+                    out.failed += 1;
+                    tracing::warn!(room = %group, error = %e, "rooms: this node no longer holds a file object and could not say so");
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolves when a file's withdrawal was admitted here.
+    pub async fn file_withdrawn(&self) {
+        self.file_withdrawn.notified().await;
     }
 
     /// Edge's file events, taken once the mesh is up (`None` until then, and
@@ -2084,6 +2320,9 @@ impl RoomsHost {
             mail_lock: Arc::new(tokio::sync::Mutex::new(())),
             admitted_primed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             grants_waiting: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            receipts_said: ReceiptsSaid::default(),
+            receipts_missing: Arc::default(),
+            file_withdrawn: Arc::default(),
         }
     }
 
@@ -2116,7 +2355,7 @@ impl RoomsHost {
         let Some(m) = self.mesh() else {
             return Err(said(
                 503,
-                "chat.room_keys_unavailable", "This node has no room keys right now.",
+                "chat.room_keys_unavailable", "This device has no room keys right now.",
                 "no mesh runs here, or its sealed room-key store did not open",
             ));
         };
@@ -2124,7 +2363,7 @@ impl RoomsHost {
         if g.as_ref().and_then(|h| h.rooms()).is_none() {
             return Err(said(
                 503,
-                "chat.room_keys_unavailable", "This node has no room keys right now.",
+                "chat.room_keys_unavailable", "This device has no room keys right now.",
                 "no mesh runs here, or its sealed room-key store did not open",
             ));
         }
@@ -2990,10 +3229,11 @@ impl RoomsHost {
         if current.is_some() {
             return Ok(Vec::new());
         }
-        // The voice's key may be held as a grant that is not installed yet: a
-        // grant admitted before this device's own placement concluded installs
-        // nothing in that pass (`on_admitted`), and only a read of the
-        // messages or a further grant tried again (harness 12-16,
+        // The voice's key may be held as a grant that is not installed yet. A
+        // grant concludes only once the rows that seat this voice and this key
+        // are held; a pass that runs before the last of them (`on_admitted`)
+        // installs nothing and does not come back to it. Only a read of the
+        // messages or a further grant did (harness 12-16,
         // add_device_then_contact: a device that only posted was refused for
         // three minutes over a grant it held).
         self.install_grants(room, voice).await?;
@@ -4938,12 +5178,12 @@ impl RoomsHost {
         let mut id = [0u8; 16];
         id.copy_from_slice(&rand32().map_err(store)?[..16]);
         let m = self.mesh().ok_or_else(|| {
-            Refusal::new(503, "membership.no_mesh", "The mesh isn't running on this node, so nothing can be sent.")
+            Refusal::new(503, "membership.no_mesh", "The mesh isn't running on this device, so nothing can be sent.")
         })?;
         let g = m.handle().await;
         let h = g
             .as_ref()
-            .ok_or_else(|| Refusal::new(503, "membership.no_mesh", "The mesh isn't running on this node, so nothing can be sent."))?;
+            .ok_or_else(|| Refusal::new(503, "membership.no_mesh", "The mesh isn't running on this device, so nothing can be sent."))?;
         let len = sealed.len();
         let kind = cde::decode(pt).ok().and_then(|v| text_of(&v, "t")).unwrap_or_default();
         // Kept before it is handed over: edge holds an outstanding envelope
@@ -5503,7 +5743,7 @@ impl RoomsHost {
         Err(Refusal::new(
             409,
             "membership.join_by_vouch_only",
-            "A member has to vouch for you before you can join this room.",
+            "You can't join this room on your own. A member has to vouch for you first.",
         ))
     }
 
@@ -6134,6 +6374,9 @@ impl RoomsHost {
     ///   resignation concluded on another node closes keys here too (rev 14
     ///   S1).
     ///
+    /// - a file's withdrawal wakes the file receipts
+    ///   ([`Self::sign_owed_receipts`]).
+    ///
     /// Every other item is ignored. The family alone does not tell a removal
     /// from another stage (every stage is `membership:.stage`), so the row's
     /// dimension is read from its held statement.
@@ -6145,15 +6388,23 @@ impl RoomsHost {
         );
         let mut ends: Vec<(RowId, String, String)> = Vec::new();
         let chat_family = family_of_dimension(CHAT_DIMENSION);
+        let file_family = family_of_dimension(FILE_DIMENSION);
         for it in items {
             let grant = grant_family.as_deref() == Some(it.family.as_str());
             let stage = stage_family.as_deref() == Some(it.family.as_str());
             let chat = chat_family.as_deref() == Some(it.family.as_str());
-            if !grant && !stage && !chat {
+            let file = file_family.as_deref() == Some(it.family.as_str());
+            if !grant && !stage && !chat && !file {
                 continue;
             }
             let Some(st) = first_statement(&self.engine, &it.row).await? else { continue };
             let Ok(r) = rows::decode_statement(&st) else { continue };
+            if file {
+                if matches!(r.row_type.as_str(), "withdraws" | "recants") {
+                    self.file_withdrawn.notify_one();
+                }
+                continue;
+            }
             if chat {
                 // One line per content row admitted here (CIRISServer#961),
                 // this node's own included: `lag_ms` is the time from the
@@ -6406,7 +6657,7 @@ impl RoomsHost {
         }
         let (w, voice) = self.writer_in(room, person).await?;
         let Some(voice) = voice else {
-            return Err(said(409, "community.private_room", "A private room is joined by invitation only.", "a private room's proposal is made by a room key"));
+            return Err(said(409, "community.private_room", "This is a private room. You join it when a member invites you and you accept.", "a private room's proposal is made by a room key"));
         };
         let kem = self
             .kem_of(joiner)
@@ -7097,7 +7348,7 @@ impl RoomsHost {
                 // node that kept the bytes, a pull ends
                 // `blob_no_candidate_holder` (CIRISServer#934, persist #1312).
                 if room.private && blob.len() as u64 > ciris_persist::ask::produce::FILE_BYTES_IN_ROW_MAX {
-                    if let Err(e) = self.sign_blob_receipt_in(&room.group, &row, true).await {
+                    if let Err(e) = self.sign_blob_receipt_in(&room.group, &row, None, true).await {
                         tracing::warn!(room = %room.group, row = %row_hex(&row), error = %e,
                             "rooms: the holder's receipt for a kept file was not signed; other devices cannot find it yet");
                     }
@@ -7110,7 +7361,7 @@ impl RoomsHost {
                 "files.bytes_not_kept",
                 format!("persist did not keep the bytes of file row {}: {other:?}", row_hex(&row)),
             )),
-            Err(e) => Err(said(503, "files.blob_plane_failed", "File storage isn't available on this node.", format!("put_file_bytes: {e}"))),
+            Err(e) => Err(said(503, "files.blob_plane_failed", "File storage isn't available on this device.", format!("put_file_bytes: {e}"))),
         }
     }
 
@@ -7205,7 +7456,7 @@ impl RoomsHost {
         // every chunk are kept through persist's doors.
         {
             use ciris_persist::ask::chunks::{ChunkOutcome, ManifestOutcome};
-            let fail = |what: String| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", what);
+            let fail = |what: String| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", what);
             let leaves = plan.leaves();
             let sth = ciris_persist::federation::stream_sth::produce_stream_sth(
                 w.signer(),
@@ -7233,7 +7484,7 @@ impl RoomsHost {
         tracing::info!(room = %room.group, row = %row_hex(&row), chunks = plan.chunks.len(), stored = plan.size, plain = data.len(),
             "rooms: a chunked file's manifest and chunks are kept");
         if room.private {
-            if let Err(e) = self.sign_blob_receipt_in(&room.group, &row, true).await {
+            if let Err(e) = self.sign_blob_receipt_in(&room.group, &row, None, true).await {
                 tracing::warn!(room = %room.group, row = %row_hex(&row), error = %e,
                     "rooms: the holder's receipt for a chunked file was not signed; other devices cannot find it yet");
             }
@@ -7273,7 +7524,7 @@ impl RoomsHost {
     /// Every chunk of the chunked file `row` held here, in position order,
     /// with its stored bytes; `None` while the manifest or any chunk is not.
     async fn held_chunks(&self, row: &RowId) -> Result<Option<Vec<(ciris_persist::ask::chunks::ChunkAt, Vec<u8>)>>, Refusal> {
-        let fail = |e: String| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e);
+        let fail = |e: String| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", e);
         let Some(list) = self.engine.file_chunks(row, 0, 1 << 20).await.map_err(|e| fail(format!("file_chunks: {e}")))? else {
             return Ok(None);
         };
@@ -7310,7 +7561,9 @@ impl RoomsHost {
             shaped_link_allows(self.mesh.as_deref(), size)?;
             let (end, parked) = self.pull_blob(room, row).await;
             tracing::info!(row = %row_hex(row), end = ?end, parked = ?parked, "rooms: a chunked file's pull");
-            waits_on = parked.or(if end.is_none() { Some(ciris_edge::mesh::wire::blob::NO_CANDIDATE) } else { None });
+            // A wait edge names is passed on; a pull that is still running
+            // names none, and the read answers `files.chunks_pending`.
+            waits_on = parked;
             got = self.held_chunks(row).await?;
         }
         let chunks = got.ok_or_else(|| match waits_on {
@@ -7365,11 +7618,10 @@ impl RoomsHost {
 
     pub async fn file_bytes(&self, room: &RoomView, row: &RowId) -> Result<Vec<u8>, Refusal> {
         use ciris_persist::ask::blobs::{self, FileAddress};
-        note_file_room(row, &room.group);
         let dir = self.engine.federation_directory();
         let found = blobs::file_row_of(dir.as_ref(), row)
             .await
-            .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?;
+            .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", e))?;
         let Some(f) = found else {
             // persist 62.0.3: a withdrawn small file (bytes in the row) is
             // dropped whole (it loads Absent), so the row's signer can no
@@ -7407,18 +7659,18 @@ impl RoomsHost {
         let backend = self
             .engine
             .sqlite_backend()
-            .ok_or_else(|| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", "the blob plane reads a sqlite store"))?;
+            .ok_or_else(|| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", "the blob plane reads a sqlite store"))?;
         let mut held = match in_row {
             Some(b) => Some(b),
             None => blobs::get(backend.as_ref(), &sha)
                 .await
-                .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?,
+                .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", e))?,
         };
         let mut waits_on: Option<&'static str> = None;
         if held.is_none()
             && (blobs::cut_if_withdrawn(backend.as_ref(), row, &self.holder_key().await.unwrap_or_default())
                 .await
-                .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?
+                .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", e))?
                 || author_withdrew(dir.as_ref(), row).await?)
         {
             // Withdrawn or recanted by its author: no pull, the bytes are cut
@@ -7434,8 +7686,9 @@ impl RoomsHost {
             let (end, parked) = self.pull_blob(room, row).await;
             tracing::info!(row = %row_hex(row), end = ?end, parked = ?parked, "rooms: a file's blob pull");
             // A pull still parked when the read stops waiting is a wait: its
-            // cause when edge named one, else edge's no-holder wait (a repeat
-            // pull of a parked row joins it and is told nothing new).
+            // cause when edge named one (a repeat pull of a parked row joins it
+            // and is told nothing new, so the cause is remembered), else only
+            // that the bytes are still on their way.
             if parked.is_some() {
                 self.parked_on.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(*row, parked);
             }
@@ -7445,7 +7698,7 @@ impl RoomsHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(row)
                 .unwrap_or(&None);
-            waits_on = parked.or(if end.is_none() { remembered.or(Some(ciris_edge::mesh::wire::blob::NO_CANDIDATE)) } else { None });
+            waits_on = parked.or(if end.is_none() { remembered.or(Some("files.chunks_pending")) } else { None });
             if end.is_none() {
                 self.note(format!("file {}: the pull did not end in {PULL_WAIT:?} (parked: {parked:?})", row_hex(row)));
             } else {
@@ -7453,7 +7706,7 @@ impl RoomsHost {
             }
             held = blobs::get(backend.as_ref(), &sha)
                 .await
-                .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this node.", e))?;
+                .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", e))?;
         }
         let blob = held.ok_or_else(|| match waits_on {
             // Edge's waits, as the read's wait reason: a flat token the
@@ -7615,7 +7868,7 @@ fn keys_err(e: RoomsError) -> Refusal {
     match e {
         RoomsError::EpochClosed => Refusal::new(409, "chat.epoch_closed", e.to_string()),
         RoomsError::NoWrapTarget => Refusal::new(409, "write_author_has_no_wrap_target", e.to_string()),
-        other => said(503, "chat.room_keys_unavailable", "This node has no room keys right now.", other),
+        other => said(503, "chat.room_keys_unavailable", "This device has no room keys right now.", other),
     }
 }
 

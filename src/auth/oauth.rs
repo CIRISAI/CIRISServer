@@ -2483,7 +2483,7 @@ fn hold_finish(
     let value = match st.holds.lock() {
         Ok(mut h) => h.put(ident, Instant::now()),
         Err(_) => {
-            let message = "the sign-in could not be kept on this node; try again".to_string();
+            let message = "This device could not read its identity store, so sign-in could not be completed. This is a problem with this device, not with your account.".to_string();
             if let Ok(mut h) = st.handoff.lock() {
                 h.park(
                     Some(nonce),
@@ -2656,7 +2656,7 @@ async fn owner_pending_held(st: &OAuthState, ident: OAuthIdentity) -> Response {
     let (email, name, id_token) = (ident.email.clone(), ident.name.clone(), ident.id_token.clone());
     let Ok(value) = st.holds.lock().map(|mut h| h.put(ident, Instant::now())) else {
         return super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.store_unavailable",
-            "the sign-in could not be kept on this node; try again");
+            "This device could not read its identity store, so sign-in could not be completed. This is a problem with this device, not with your account.");
     };
     (
         StatusCode::OK,
@@ -2694,7 +2694,7 @@ async fn hold_redeem(st: &OAuthState, provider: &str, loopback: bool, value: &st
             return super::refusal::refuse(
                 StatusCode::GONE,
                 "auth.oauth.hold_unknown",
-                "This sign-in is not held here: it was already used, or the node restarted. Sign in again.",
+                "This sign-in is not held here: it was already used, or CIRIS restarted. Sign in again.",
             )
         }
         Err(HoldMiss::WrongProvider) => {
@@ -2773,7 +2773,7 @@ async fn link_held(
             "Only the owner can link a sign-in to the owner account."),
         Ok(None) => return super::refusal::refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.invalid_session", "invalid or expired session"),
         Err(_) => return super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable",
-            "This node couldn't use its accounts right now."),
+            "This device couldn't use its accounts right now."),
     };
     let Ok(b) = serde_json::from_slice::<LinkBody>(&body) else {
         return super::refusal::refuse(StatusCode::BAD_REQUEST, "auth.oauth.link_bad_request", "The link request couldn't be read.");
@@ -2801,7 +2801,7 @@ async fn link_held(
         Err(HoldMiss::Expired) => return super::refusal::refuse(StatusCode::GONE, "auth.oauth.hold_expired",
             "This sign-in waited too long and has expired. Sign in again."),
         Err(HoldMiss::Unknown) => return super::refusal::refuse(StatusCode::GONE, "auth.oauth.hold_unknown",
-            "This sign-in is not held here: it was already used, or the node restarted. Sign in again."),
+            "This sign-in is not held here: it was already used, or CIRIS restarted. Sign in again."),
         Err(HoldMiss::WrongProvider) => return super::refusal::refuse(StatusCode::BAD_REQUEST, "auth.oauth.hold_wrong_provider",
             "This sign-in was made with a different provider than the one it was presented to."),
     };
@@ -2823,7 +2823,7 @@ async fn link_held(
             if let Err(e) = store::release_oauth_identity(&st.engine, &prev.wa_id).await {
                 tracing::warn!(wa_id = %prev.wa_id, error = %e, "oauth link: the observer account's sign-in was not released");
                 return super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable",
-                    "This node couldn't use its accounts right now.");
+                    "This device couldn't use its accounts right now.");
             }
             let _ = store::set_active(&st.engine, &prev.wa_id, false).await;
             tracing::info!(released = %prev.wa_id, owner = %owner.wa_id, provider = %ident.provider,
@@ -2832,11 +2832,11 @@ async fn link_held(
         Ok(Some(prev)) => {
             tracing::info!(holder = %prev.wa_id, "oauth link refused: the sign-in belongs to another account");
             return super::refusal::refuse(StatusCode::CONFLICT, "auth.oauth.link_taken",
-                "That sign-in already belongs to another account on this node.");
+                "That sign-in already belongs to another account on this device.");
         }
         Ok(None) => {}
         Err(_) => return super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable",
-            "This node couldn't use its accounts right now."),
+            "This device couldn't use its accounts right now."),
     }
     match store::bind_oauth_identity(&st.engine, &owner.wa_id, &ident.provider, &ident.external_id).await {
         Ok(true) => {
@@ -2846,7 +2846,7 @@ async fn link_held(
         Ok(false) => super::refusal::refuse(StatusCode::CONFLICT, "auth.oauth.link_owner_has_one",
             "The owner account already carries a different sign-in."),
         Err(_) => super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable",
-            "This node couldn't use its accounts right now."),
+            "This device couldn't use its accounts right now."),
     }
 }
 

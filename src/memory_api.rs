@@ -256,7 +256,7 @@ fn ok(v: impl Serialize) -> Response {
 fn graph(st: &MemState) -> Result<&Graph, Response> {
     st.graph
         .as_ref()
-        .ok_or_else(|| refuse(StatusCode::NOT_IMPLEMENTED, "memory.no_graph_backend", "This node's store has no memory graph to read.", ""))
+        .ok_or_else(|| refuse(StatusCode::NOT_IMPLEMENTED, "memory.no_graph_backend", "This device's store has no memory graph to read.", ""))
 }
 
 fn unreadable(e: impl std::fmt::Display) -> Response {
@@ -422,7 +422,7 @@ async fn node_by_id(st: &MemState, id: &str) -> Response {
             Err(e) => return unreadable(e),
         }
     }
-    refuse(StatusCode::NOT_FOUND, "memory.node_not_found", "No memory with this id is on this node.", "")
+    refuse(StatusCode::NOT_FOUND, "memory.node_not_found", "No memory with this id is on this device.", "")
 }
 
 /// Every edge of `id`, both directions, every scope.
@@ -467,7 +467,7 @@ async fn get_node_rest(
                     Err(e) => match e {},
                 }
             }
-            None => refuse(StatusCode::NOT_IMPLEMENTED, "memory.visualize_not_on_node", "The memory graph picture is drawn by the agent, and no agent is running on this node.", ""),
+            None => refuse(StatusCode::NOT_IMPLEMENTED, "memory.visualize_not_on_node", "The memory graph picture is drawn by the AI assistant, and no AI assistant is running on this device.", ""),
         };
     }
     if a == "recall" {
@@ -575,7 +575,7 @@ async fn write_without_brain(
         };
         return query_memory(&st, parsed).await;
     }
-    refuse(StatusCode::NOT_IMPLEMENTED, "memory.write_not_on_node", "Memories are written by the agent, and no agent is running on this node.", "")
+    refuse(StatusCode::NOT_IMPLEMENTED, "memory.write_not_on_node", "Memories are written by the AI assistant, and no AI assistant is running on this device.", "")
 }
 
 // ── Router ───────────────────────────────────────────────────────────────────

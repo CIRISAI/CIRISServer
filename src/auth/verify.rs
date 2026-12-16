@@ -53,7 +53,7 @@ pub fn awaits_persist() -> axum::response::Response {
     crate::auth::refusal::refuse(
         axum::http::StatusCode::NOT_IMPLEMENTED,
         "auth.signed_request_awaits_persist",
-        "This node can't check signed requests yet.",
+        "This device can't check signed requests yet.",
     )
 }
 
