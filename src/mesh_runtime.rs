@@ -1046,6 +1046,7 @@ impl MeshRuntime {
                 // A canonical holds no files and sees every row: not there.
                 if !engine.is_canonical(&s.key_id).await.unwrap_or(false) {
                     spawn_arrivals(arrived, Arc::downgrade(&handle_cell));
+                    crate::network_watch::spawn(Arc::downgrade(&handle_cell));
                 }
                 let rt = Arc::new(Self {
                     handle: handle_cell,
