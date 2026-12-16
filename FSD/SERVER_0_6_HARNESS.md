@@ -4,6 +4,11 @@ Branch `feat/0.6-harness` (from `feat/0.6-v62-47` at `070ac99e`). The harness th
 0.6's own routes on real `ciris-server` processes, the roll rehearsal, and what was removed
 because it only served 0.5. §8 is the record of the runs this write-up rests on.
 
+> **Moved (2026-12-16):** the harness is `ciris-harness server` in CIRISHarness
+> (`src/ciris_harness/server/`, `docs/server.md`), and `harness/native` is gone from this
+> repository. Read `python3 -m harness.native` below as `ciris-harness server`, and
+> `harness/native/` as that directory. `test_anchor_env.yml` is now in `tests/fixtures/`.
+
 ## 1. What it is
 
 `python3 -m harness.native` (stdlib Python; YAML only for a `.yaml` topology file). Each node
