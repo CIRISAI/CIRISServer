@@ -1110,7 +1110,11 @@ impl AddDevice {
                         Err(r) => tracing::info!(invitee = %invitee, refusal = %r, "catch-up: an invitation for a later device waits"),
                     }
                 }
-                _ => {}
+                other => {
+                    // A duty this catch-up does not do (persist adds new
+                    // ones): named, so a duty left undone is seen.
+                    tracing::warn!(duty = owed_act_name(other), "catch-up: an owed duty this node does not know");
+                }
             }
         }
         done += passed;
@@ -2524,5 +2528,24 @@ mod tests {
     #[test]
     fn a_code_that_is_not_a_person_code_is_refused_by_name() {
         assert_eq!(target_of("not a code").unwrap_err().0, "add_device.malformed_code");
+    }
+}
+
+/// The variant name of an owed duty (`OwedAct`), without its fields.
+fn owed_act_name(act: &ciris_persist::ask::owed::OwedAct) -> String {
+    let d = format!("{act:?}");
+    d.split(|c: char| c == ' ' || c == '{' || c == '(').next().unwrap_or_default().to_owned()
+}
+
+#[cfg(test)]
+mod owed_act_name_tests {
+    #[test]
+    fn an_owed_duty_is_named_without_its_fields() {
+        let act = ciris_persist::ask::owed::OwedAct::InvitationSeal {
+            proposal: ciris_persist::federation::edition2::names::RowId([7; 32]),
+            invitee: "urn:x".into(),
+            device: "urn:y".into(),
+        };
+        assert_eq!(super::owed_act_name(&act), "InvitationSeal");
     }
 }
