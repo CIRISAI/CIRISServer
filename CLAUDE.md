@@ -3,7 +3,16 @@
 This file records what is not obvious from the code. Design lives in `FSD/`;
 the harness design is `FSD/SERVER_0_6_HARNESS.md`.
 
-## The native harness (`harness/native`)
+## The harness (`ciris-harness server`, in CIRISHarness)
+
+The scenarios live in https://github.com/CIRISAI/CIRISHarness
+(`src/ciris_harness/server/`, `docs/server.md`). This repository keeps no
+copy: it holds the run specs (`harness/runs/`) and `ciris-harness.json`. Fix
+or add a scenario there. Use the version the workflows pin:
+
+```
+pip install "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@v0.11.0"
+```
 
 Real `ciris-server` nodes on one machine, driven over their own HTTP API.
 No Docker, no test build: every node is the production binary.
@@ -11,9 +20,9 @@ No Docker, no test build: every node is the production binary.
 ```
 cargo build --bin ciris-server
 cp target/debug/ciris-server ~/.cache/ciris-server-under-test     # run a COPY
-python3 -m harness.native <scenario> --binary ~/.cache/ciris-server-under-test --work DIR [--keep]
-python3 -m harness.native down --work DIR                          # stop a --keep mesh
-python3 -m harness.native topologies
+ciris-harness server <scenario> --binary ~/.cache/ciris-server-under-test --work DIR [--keep]
+ciris-harness server down --work DIR                               # stop a --keep mesh
+ciris-harness server topologies
 ```
 
 - Run a copy of the binary: `cargo test` and later builds replace
@@ -25,7 +34,8 @@ python3 -m harness.native topologies
   `DIR/<node>/node.log`. A failed step carries the matching log lines.
 - A scenario is a topology plus stages (`SCENARIOS` in `scenarios.py`,
   topologies in `topology.py`). To add one: write `stage_<name>(ctx)`, add it
-  to `STAGES`, add a `SCENARIOS` entry.
+  to `STAGES`, add a `SCENARIOS` entry. One that cannot be public yet goes in a
+  local folder, run with `--scenarios DIR`.
 - `fold` boots a node the way the agent does and needs `--fold-python`, a
   Python whose `ciris_server` is the wheel under test.
 - Known-red steps name their issue and do not fail a run;
@@ -97,7 +107,7 @@ When a check needs a second person on a given build and the first person is
 a phone or a desktop app (a contact's name, a chat, a call ring):
 
 ```
-P="python3 -m harness.native peer"
+P="ciris-harness server peer"
 $P up     --binary B --work W --name "Ada Test"   # isolated home, LAN address, claimed, named
 $P code   --work W                                # this person's contact code -> give to the device
 $P add    --work W --code <the device's contact code>

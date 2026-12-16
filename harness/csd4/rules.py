@@ -7,7 +7,7 @@ The BUILDER that stood these declarations up drove 0.5's routes (the accord
 ceremony, peering, consent, families, evictions) and is not on the 0.6 line
 (FSD/SERVER_0_6_HARNESS.md §6). What it built is frozen here as
 `BUILT_RELATIONS`, so the model's buildable prefixes and the release's
-`csd4-traces.json` stay what they were; 0.6's own harness is harness/native.
+`csd4-traces.json` stay what they were; 0.6's own harness is `ciris-harness server`, in CIRISHarness.
 """
 from __future__ import annotations
 

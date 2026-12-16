@@ -1,6 +1,6 @@
-# CIRISServer harness/runs/native.yaml: the server's own scenarios (harness/native, unchanged) through the suite port.
+# CIRISServer harness/runs/native.yaml: the server's own scenarios (`ciris-harness server`, in CIRISHarness docs/server.md) through the suite port.
 #
-# `mode: suite`: the harness starts no node of its own; harness/native boots each scenario's topology itself on
+# `mode: suite`: the harness starts no node of its own; `ciris-harness server` boots each scenario's topology itself on
 # 4600-4799 (suite.NATIVE_PORTS), which the native provider's range (5100-5299) never meets. The harness installs the
 # server `resolve` decided, puts its console script in {server_bin}, runs each suite inside the capped window with
 # CIRIS_NODE_IDENTITY_TTL_S set, and ingests report.json: PASS pass, SKIPPED unimplemented, FAIL fail, BROKEN or
@@ -15,12 +15,12 @@ says: "the server's scenarios and its roll rehearsal, on the server resolve pinn
 components: {server: "build:.", client: none, agent: none}
 suites:
   native:
-    cmd: "python3 -m harness.native {target} --binary {server_bin} --work {work} {known_red_flag}"
+    cmd: "python3 -m ciris_harness server {target} --binary {server_bin} --work {work} {known_red_flag}"
     report: "{work}/report.json"
     format: native
     redact: [token]
   roll_rehearsal:
-    cmd: "python3 -m harness.native roll --binary {server_bin} --roll-to {server_bin} --work {work}"
+    cmd: "python3 -m ciris_harness server roll --binary {server_bin} --roll-to {server_bin} --work {work}"
     report: "{work}/report.json"
     format: native
     redact: [token]

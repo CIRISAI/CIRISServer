@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Run the native harness scenarios in parallel lanes, each lane in its own port
-# band (HARNESS_PORT_LO/HI, harness/native/mesh.py), then the scenarios that
+# band (HARNESS_PORT_LO/HI, ciris_harness/server/mesh.py in CIRISHarness), then the scenarios that
 # measure time, memory or CPU one at a time with the box otherwise quiet.
 #
 # usage: tools/harness_lanes.sh BINARY OUTDIR [LANES]
 #   BINARY  the ciris-server to run
 #   OUTDIR  one <scenario>.out and w-<scenario>/ per scenario, summary.txt
 #   LANES   parallel lanes (default 4, at most 4)
+# Needs `ciris-harness` (CLAUDE.md says how to install it); CIRIS_HARNESS names another one.
 #
 # Bands: 4600-4799, 4900-5099, 5300-5499, 5500-5699 (prod_churn keeps
 # 4800-4899; the CIRISHarness native provider keeps 5100-5299).
@@ -41,7 +42,7 @@ run_one() {  # scenario lo hi
       HARNESS_PORT_LO="$lo" HARNESS_PORT_HI="$hi" CIRIS_REGISTRY_BUILDS=1 \
       GRACE_SCHED_OWNER=server GRACE_SCHED_PRIORITY=critical GRACE_SCHED_PEAK_GB=3 \
       GRACE_SCHED_KIND="server harness lane" \
-      timeout 1500 "$HOME/CIRISGrace/bin/cargo_guard.sh" python3 -m harness.native "$sc" \
+      timeout 1500 "$HOME/CIRISGrace/bin/cargo_guard.sh" "${CIRIS_HARNESS:-ciris-harness}" server "$sc" \
         --binary "$BIN" --work "$OUT/w-$sc" ) > "$OUT/$sc.out" 2>&1
   rc=$?
   verdict=$(grep -o '"verdict": "[A-Z_]*"' "$OUT/$sc.out" | tail -1 | cut -d'"' -f4)
