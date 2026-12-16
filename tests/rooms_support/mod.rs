@@ -307,6 +307,8 @@ async fn node_inner(
         mesh.clone(),
         Arc::clone(&inbox),
     );
+    // Off on every real node; the suites keep the code of public rooms tested.
+    rooms.public_rooms_for_tests();
     let chat_rooms = rooms.clone();
     let chat = ciris_server::contacts_chat::router(
         Arc::clone(&engine),

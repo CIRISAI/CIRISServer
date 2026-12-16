@@ -173,10 +173,22 @@ async fn a_claimed_node_restarts_and_serves_health_and_rooms() {
     let r = get("/v1/communities").await.unwrap();
     println!("GET /v1/communities -> {}", r.status());
     assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap_or_default());
+    // The server as it ships: public rooms are off.
     let r = http
         .post(format!("{base}/v1/communities"))
         .bearer_auth(&token)
-        .json(&serde_json::json!({"name": "after restart", "private": false}))
+        .json(&serde_json::json!({"name": "town square", "private": false}))
+        .send()
+        .await
+        .unwrap();
+    let rs = r.status().as_u16();
+    let no: serde_json::Value = r.json().await.unwrap_or_default();
+    println!("POST /v1/communities (public) -> {rs}");
+    assert_eq!((rs, no["reason_id"].as_str()), (403, Some(ciris_server::rooms::PUBLIC_ROOMS_OFF)), "{no}");
+    let r = http
+        .post(format!("{base}/v1/communities"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({"name": "after restart", "private": true}))
         .send()
         .await
         .unwrap();
