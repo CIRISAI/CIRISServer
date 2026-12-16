@@ -503,16 +503,6 @@ fn open_software_ed25519_signer(
     Ok(Box::new(signer))
 }
 
-/// **Mint a hardware-rooted USER federation identity.** Opens the Ed25519
-/// signing half for `backend`, opens or creates the sealed ML-DSA-65 half, and
-/// returns the user `key_id` + the `CIRIS-V3-` usercode + the pubkeys. Nothing
-/// is signed here: the owner's `key:record` statement is signed when the
-/// identity claims a node.
-///
-/// `seed_dir` is where the sealed/software Ed25519 seed lives for the
-/// `PlatformSealed` / `Software` backends — DISTINCT from the node steward's
-/// `identity_dir`. `label` (the human's display name) yields the FSD-002
-/// `label-fingerprint` `key_id` when no explicit `fed_key_id` is given.
 /// Does this mint become the seed dir's ACTIVE identity?
 ///
 /// `active_user_alias` is a per-seed-dir singleton meaning "the alias whose key
@@ -528,6 +518,16 @@ pub enum ActiveAlias {
     Leave,
 }
 
+/// **Mint a hardware-rooted USER federation identity.** Opens the Ed25519
+/// signing half for `backend`, opens or creates the sealed ML-DSA-65 half, and
+/// returns the user `key_id` + the `CIRIS-V3-` usercode + the pubkeys. Nothing
+/// is signed here: the owner's `key:record` statement is signed when the
+/// identity claims a node.
+///
+/// `seed_dir` is where the sealed/software Ed25519 seed lives for the
+/// `PlatformSealed` / `Software` backends — DISTINCT from the node steward's
+/// `identity_dir`. `label` (the human's display name) yields the FSD-002
+/// `label-fingerprint` `key_id` when no explicit `fed_key_id` is given.
 pub async fn mint_user_identity(
     backend: UserIdentityBackend,
     key_id_alias: &str,
