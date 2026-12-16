@@ -409,17 +409,18 @@ fn owner_standing(py: Python<'_>) -> PyResult<Py<PyDict>> {
     standing_dict(py, owner.as_deref(), reason)
 }
 
-/// `canonical_servers() -> [str]` — the identity-refs of the serve seats of
-/// the genesis bundle in force; empty before genesis.
+/// `canonical_servers() -> [str]` — the identity-refs of the serve seats in
+/// force for this node; empty before genesis.
 #[pyfunction]
 fn canonical_servers(py: Python<'_>) -> PyResult<Vec<String>> {
     let engine = engine()?;
     block(py, async move {
-        let g = engine
-            .genesis_in_force()
+        // The seats in force for this node's reader (persist 63.1).
+        let seats = engine
+            .seats_in_force_for_node()
             .await
-            .map_err(|e| fed_err("genesis_in_force", e))?;
-        Ok(g.seats().iter().map(|s| s.identity_ref.clone()).collect())
+            .map_err(|e| PyRuntimeError::new_err(format!("canonical_servers: the seats in force: {e}")))?;
+        Ok(seats.into_iter().map(|s| s.identity_ref).collect())
     })
 }
 
@@ -533,20 +534,12 @@ fn start_mesh(
         .collect::<PyResult<Vec<_>>>()?;
     let home = std::path::PathBuf::from(home);
     block(py, async move {
-        // A key that already holds a record keeps it (an agent registers its
-        // own engine key as "agent" before anything else runs): this entry
-        // never re-types a key.
-        let own = engine
-            .local_derived_key_id()
+        // The mesh is the NODE on the wire, as compose starts it: on a split
+        // home the node-signed engine and the node key; an engine whose own
+        // key is typed `agent` with no node key held here is refused by name.
+        let (engine, key_id) = crate::node_key::mesh_identity(&engine)
             .await
-            .map_err(|e| PyRuntimeError::new_err(format!("start_mesh: this engine's key: {e}")))?;
-        let key_id = match crate::node_key::identity_type_of(&engine, &own).await {
-            Some(_) => own,
-            None => engine
-                .register_self_federation_key("node", None, None)
-                .await
-                .map_err(|e| fed_err("register_self_federation_key", e))?,
-        };
+            .map_err(|e| PyRuntimeError::new_err(format!("start_mesh: {e}")))?;
         let owned = crate::auth::ownership::node_owner(&engine, &key_id)
             .await
             .map(|o| o.is_some())

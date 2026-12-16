@@ -2122,6 +2122,57 @@ pub fn held_node_signer() -> Option<std::sync::Arc<crate::gone::persist::prelude
 }
 
 
+/// The reason the mesh is not started on a key that is not this home's node
+/// key (persist 63.1 refuses a route an agent's key writes,
+/// `occurrence_transport_not_node`).
+pub const MESH_NEEDS_THE_NODE_KEY: &str = "node_key.mesh_needs_the_node_key";
+
+/// **The engine and key the mesh runs as** — the node, never the agent. On a
+/// split home (a node signer held, as the server's boot holds it) that is the
+/// node-signed engine (`node_engine`) and its key, as compose starts the mesh.
+/// Otherwise this engine's own key: kept when its record is typed `node`,
+/// registered as `node` when it has no record yet, and refused by name
+/// ([`MESH_NEEDS_THE_NODE_KEY`]) when its record is another type (an agent's
+/// key, registered as `agent`, whose home has no node key held here).
+///
+/// # Errors
+/// The refusal above, or a key the engine cannot derive or register.
+pub async fn mesh_identity(
+    engine: &Arc<crate::gone::persist::prelude::Engine>,
+) -> Result<(Arc<crate::gone::persist::prelude::Engine>, String), String> {
+    if held_node_signer().is_some() {
+        let node = Arc::new(node_engine(engine)?);
+        let key_id = node
+            .local_derived_key_id()
+            .await
+            .map_err(|e| format!("the node engine's key: {e}"))?;
+        return Ok((node, key_id));
+    }
+    let own = engine
+        .local_derived_key_id()
+        .await
+        .map_err(|e| format!("this engine's key: {e}"))?;
+    let held = crate::held_key::held(engine.federation_directory().as_ref(), &own)
+        .await
+        .map_err(|e| format!("read the key record of {own}: {e}"))?;
+    match held {
+        Some(k) if k.identity_type.iter().any(|t| t == identity_type::NODE) => Ok((Arc::clone(engine), own)),
+        Some(k) => Err(format!(
+            "{MESH_NEEDS_THE_NODE_KEY}: this engine's key {own} is registered as {:?}, not as a node, \
+             and no node key is held in this process; the mesh runs as the node (start the node \
+             with its home, which mints and holds the node key)",
+            k.identity_type
+        )),
+        None => {
+            let key_id = engine
+                .register_self_federation_key(identity_type::NODE, None, None)
+                .await
+                .map_err(|e| format!("register this engine's key as a node: {e}"))?;
+            Ok((Arc::clone(engine), key_id))
+        }
+    }
+}
+
 /// **THIS node's key id** — the NODE row of the table in the module docs. The
 /// held node key on a split home, else the engine's own key (a standalone node
 /// IS its engine). Every "is this node owned / a member / in the audience"
