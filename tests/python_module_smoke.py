@@ -56,6 +56,9 @@ OK`` is a pass. What it checks:
     to ``is_owner`` in the test-anchor block); ``egress_scrub`` runs persist's
     scrub (detailed redacts an e-mail, keeps a digest; full_traces without
     NER declares detailed); ``consent_disclosure`` carries the setup shape.
+22. (0.7.2) ``from ciris_server.persist import jcs_canonicalize`` works with no
+    engine open, answers the bytes verify 23.16's ``ciris_verify_jcs_canonicalize``
+    answered (``tests/vectors/jcs_verify_23_16.json``), and that C symbol is gone.
 16. (rev 16) the node's command line through the wheel: ``python -m
     ciris_server --help`` and ``--version`` exit 0; ``python -m ciris_server
     --home <fresh>`` answers ``GET /health`` and on SIGTERM stops cleanly (the
@@ -163,6 +166,19 @@ def main() -> int:
     verify_syms = sorted({ln.split()[-1] for ln in out.splitlines() if ln.split() and ln.split()[-1].startswith("ciris_verify_")})
     print("verify_ffi_path() =", ffi, "; defined ciris_verify_* symbols:", len(verify_syms))
     assert verify_syms, "no ciris_verify_* symbol is defined in the native library"
+
+    # 22. JCS moved from the Verify FFI to persist's Python surface.
+    assert "ciris_verify_jcs_canonicalize" not in verify_syms
+    vectors = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vectors", "jcs_verify_23_16.json")
+    child = (
+        "import json, sys; from ciris_server.persist import jcs_canonicalize as j; "
+        "v = json.load(open(sys.argv[1], encoding='utf-8')); "
+        "bad = [c['in'] for c in v if j(c['in']) != c['out'].encode() or j(c['in'].encode()) != c['out'].encode()]; "
+        "assert v and not bad, bad; print(len(v))"
+    )
+    r = subprocess.run([sys.executable, "-I", "-c", child, vectors], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    print("jcs_canonicalize with no engine:", r.stdout.strip(), "vectors as verify 23.16")
 
     # 8. init_tracing.
     assert callable(ciris_server.init_tracing)
