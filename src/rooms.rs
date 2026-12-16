@@ -2990,10 +2990,11 @@ impl RoomsHost {
         if current.is_some() {
             return Ok(Vec::new());
         }
-        // The voice's key may be held as a grant that is not installed yet: a
-        // grant admitted before this device's own placement concluded installs
-        // nothing in that pass (`on_admitted`), and only a read of the
-        // messages or a further grant tried again (harness 12-16,
+        // The voice's key may be held as a grant that is not installed yet. A
+        // grant concludes only once the rows that seat this voice and this key
+        // are held; a pass that runs before the last of them (`on_admitted`)
+        // installs nothing and does not come back to it. Only a read of the
+        // messages or a further grant did (harness 12-16,
         // add_device_then_contact: a device that only posted was refused for
         // three minutes over a grant it held).
         self.install_grants(room, voice).await?;
