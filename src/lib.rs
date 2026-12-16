@@ -24,6 +24,10 @@
 //! shared SQLite persist Engine, zero-setup. The registry (0.5) and node (1.0)
 //! slices are scaffolded in `compose.rs` and fold in as their co-bumps land.
 
+// The async bodies of the room and add-device writers are deep enough that
+// computing their layout passes the default depth of 128 (persist 63.1).
+#![recursion_limit = "256"]
+
 pub mod accord;
 /// HUMANITY_ACCORD operational halt (CIRISServer#41) — the disk-latched full halt
 /// + the startup gate that makes the 2-of-3 kill-switch enforceable (CC 4.2.3).
