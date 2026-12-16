@@ -1577,7 +1577,7 @@ mod direct_settings_tests {
     #[test]
     fn a_phone_is_bounded_in_what_it_fetches_on_its_own_and_a_laptop_is_not() {
         use ciris_edge::mesh::wire::blob::{OwedMax, PHONE_OWED_MAX};
-        let bound = |class| OwedMax::ByClass.resolve(fetch_class(class));
+        let bound = |class| OwedMax::ByClass.resolve(super::fetch_class(class));
         assert_eq!(bound("phone"), Some(PHONE_OWED_MAX));
         assert_eq!(bound("laptop"), None);
         assert_eq!(bound("server"), None);
