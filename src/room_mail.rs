@@ -120,9 +120,57 @@ pub fn poke() {
     POKE.notify_one();
 }
 
+/// Between two looks for file receipts this node owes (each reads every file
+/// row and receipt held).
+const RECEIPTS_EVERY: Duration = Duration::from_secs(86_400);
+/// The same, after one could not be signed.
+const RECEIPTS_RETRY: Duration = Duration::from_secs(300);
+
 /// Start the loop. It ends when `stop` turns `true` (or its sender drops).
 pub fn spawn(host: RoomsHost, pens: PenSource, stop: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
     crate::workload::spawn_loop("room_mail", run(host, pens, stop))
+}
+
+/// Sign the private rooms' file receipts: each one edge asks for, and, at
+/// start and from time to time, those this node still owes
+/// ([`RoomsHost::sign_owed_receipts`]; edge asks once and never again).
+async fn file_receipts(host: RoomsHost, mut asked: tokio::sync::mpsc::Receiver<ciris_edge::mesh::wire::blob::BlobEvent>) {
+    use ciris_edge::mesh::wire::blob::BlobEvent;
+    use ciris_edge::store_port::ReceiptState;
+    let mut owed_at = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            // First what the store already says, then what edge asks.
+            biased;
+            () = tokio::time::sleep_until(owed_at) => {
+                let next = match host.sign_owed_receipts().await {
+                    Ok(o) => {
+                        if o != Default::default() {
+                            tracing::info!(signed = o.signed, failed = o.failed, missing = o.missing, "rooms: the file receipts this node owed");
+                        }
+                        match o {
+                            o if o.failed > 0 => RECEIPTS_RETRY,
+                            o if o.missing > 0 => crate::rooms::RECEIPT_MISSING_FOR,
+                            _ => RECEIPTS_EVERY,
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "rooms: the file receipts this node owes could not be read");
+                        RECEIPTS_RETRY
+                    }
+                };
+                owed_at = tokio::time::Instant::now() + next;
+            }
+            e = asked.recv() => {
+                let Some(BlobEvent::ReceiptToSign { row, sha, state }) = e else { break };
+                let row = crate::rooms::row_id(row.0);
+                if let Err(e) = host.sign_blob_receipt(&row, sha.0, matches!(state, ReceiptState::Here)).await {
+                    tracing::warn!(row = %hex::encode(row.0), error = %e, "rooms: a private room file's receipt was not signed");
+                    owed_at = owed_at.min(tokio::time::Instant::now() + RECEIPTS_RETRY);
+                }
+            }
+        }
+    }
 }
 
 async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) {
@@ -145,19 +193,9 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
         host.sync_bindings().await;
         // Private rooms' file receipts: edge asks, the room key signs.
         if !receipts_taken {
-            if let Some(mut ev) = host.blob_events().await {
+            if let Some(ev) = host.blob_events().await {
                 receipts_taken = true;
-                let h = host.clone();
-                tokio::spawn(async move {
-                    use ciris_edge::mesh::wire::blob::BlobEvent;
-                    use ciris_edge::store_port::ReceiptState;
-                    while let Some(BlobEvent::ReceiptToSign { row, state, .. }) = ev.recv().await {
-                        let row = crate::rooms::row_id(row.0);
-                        if let Err(e) = h.sign_blob_receipt(&row, matches!(state, ReceiptState::Here)).await {
-                            tracing::warn!(row = %hex::encode(row.0), error = %e, "rooms: a private room file's receipt was not signed");
-                        }
-                    }
-                });
+                tokio::spawn(file_receipts(host.clone(), ev));
             }
         }
         if redialled.is_none_or(|at| at.elapsed() >= CONTACT_REDIAL_EVERY)
