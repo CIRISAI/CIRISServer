@@ -2990,6 +2990,20 @@ impl RoomsHost {
         if current.is_some() {
             return Ok(Vec::new());
         }
+        // The voice's key may be held as a grant that is not installed yet: a
+        // grant admitted before this device's own placement concluded installs
+        // nothing in that pass (`on_admitted`), and only a read of the
+        // messages or a further grant tried again (harness 12-16,
+        // add_device_then_contact: a device that only posted was refused for
+        // three minutes over a grant it held).
+        self.install_grants(room, voice).await?;
+        {
+            let g = self.keys().await?;
+            if g.k().current_key(&rid, &minter).is_some() {
+                tracing::info!(room = %room.group, "rooms: the voice's room key was held as a grant; installed for this write");
+                return Ok(Vec::new());
+            }
+        }
         // Every key of every seated voice but the one writing (this voice's
         // other keys, a person's later devices, are recipients too).
         let own = identity_ref(&w.pen.kid);
