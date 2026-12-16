@@ -1051,6 +1051,15 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         mesh.clone(),
         Arc::clone(&rooms_inbox),
     );
+    // THE DEVICE KEYS THIS NODE KEEPS (persist 63.1): told at every start,
+    // with or without an AI (this path serves both), before the room mail
+    // loop handles a withdrawal. A node with no person's device tells the
+    // empty set; untold, persist keeps every withdrawn copy of an author.
+    // A split home's own engine is told as well (persist keeps the set per
+    // engine). A withdrawal that arrived on the mesh before this waited, and
+    // the sweep this call runs carries it out.
+    rooms_host.tell_device_keys_to(Arc::clone(&engine));
+    rooms_host.report_device_keys().await;
     // THE ROOM MAIL LOOP (0.6 rev 11): the binding flows, invitation answers
     // and carried rows advance from the mailbox with no route read. Only with
     // a mesh (no mesh, no mail); stopped after the read API drains.
@@ -1068,6 +1077,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // ADD A DEVICE (0.6 rev 19): the join and seat handlers and the pairing
     // events, on the running mesh (none without one).
     let add_device_rooms = rooms_host.clone();
+    let withdrawal_sweep_rooms = rooms_host.clone();
     let add_device_host = match mesh.as_ref() {
         Some(m) => crate::add_device::AddDevice::install(rooms_host.clone(), Arc::clone(m)).await,
         None => None,
@@ -1729,6 +1739,23 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     let (config_sd_tx, config_sd_rx) = watch::channel(false);
     // The node's own disk use against the space there is (CIRISServer#1025).
     crate::disk_watch::spawn(cfg.home.clone(), cfg.db_path(), config_rx.clone(), config_sd_tx.subscribe());
+    // The store's upkeep (persist 63.1 `maintain()`): every 15 minutes, once
+    // when the disk reaches Low and hourly while it stays low.
+    crate::store_maintenance::spawn(Arc::clone(&engine), config_sd_tx.subscribe());
+    // The daily withdrawal sweep (persist 63.1), on every engine told the
+    // device keys; it warns while withdrawals wait for them.
+    {
+        let rooms = withdrawal_sweep_rooms;
+        let mut stop = config_sd_tx.subscribe();
+        crate::workload::spawn_loop("withdrawal_sweep", async move {
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)) => rooms.withdrawal_sweep().await,
+                    s = stop.changed() => if s.is_err() || *stop.borrow() { break },
+                }
+            }
+        });
+    }
     let config_reconcile_join = crate::config_reconcile::spawn(
         Arc::clone(&engine),
         config_tx,

@@ -1,0 +1,145 @@
+//! **The store's upkeep** (persist 63.1): `maintain()` on a schedule, on every
+//! host.
+//!
+//! The server never called persist's maintenance, so nothing bounded the
+//! store's write-ahead log or refreshed its statistics while a node ran
+//! (CIRISServer#1025: three long-running nodes filled their disk with a WAL
+//! twenty times the database). Here the node runs it:
+//!
+//! - every [`EVERY`] while the disk is fine;
+//! - once at once when [`crate::disk_watch`] reaches [`Level::Low`], then at
+//!   most every [`EVERY_WHILE_LOW`] while it stays low (a VACUUM needs room
+//!   for its copy; persist skips one that would not fit and says why).
+//!
+//! Each report is logged: the WAL before and after, whether a VACUUM ran or
+//! why it was skipped (`busy`, `wal_over_ceiling`, `free_space_low`, ...),
+//! and the store's footprint by file.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+
+use crate::disk_watch::Level;
+use crate::gone::persist::prelude::Engine;
+
+/// Between two runs while the disk is fine.
+pub const EVERY: Duration = Duration::from_secs(15 * 60);
+/// Between two runs while the disk stays low.
+pub const EVERY_WHILE_LOW: Duration = Duration::from_secs(3600);
+/// Between two looks at the disk's level (as often as the disk watch).
+const LOOK_EVERY: Duration = Duration::from_secs(15);
+
+/// Whether a run is due now: `last` is the last run (`None`: none yet), `was`
+/// the level at the last look, `level` the level now.
+#[must_use]
+pub fn due(last: Option<Instant>, now: Instant, was: Level, level: Level) -> bool {
+    let low = level >= Level::Low;
+    if low && was < Level::Low {
+        // Reached Low: once at once.
+        return true;
+    }
+    let every = if low { EVERY_WHILE_LOW } else { EVERY };
+    last.is_none_or(|at| now.saturating_duration_since(at) >= every)
+}
+
+/// One run: `maintain()` on the engine's backend, its report logged.
+pub async fn run_once(engine: &Engine) {
+    use ciris_persist::engine::EngineMaintenance;
+    use ciris_persist::maintenance::MaintenanceService;
+    let report = match engine.maintenance() {
+        EngineMaintenance::Sqlite(m) => m.maintain().await,
+        #[cfg(target_os = "linux")]
+        EngineMaintenance::Postgres(m) => m.maintain().await,
+    };
+    match report {
+        Ok(r) => log_report(&r),
+        Err(e) => tracing::warn!(error = %e, "store maintenance failed; tried again at the next run"),
+    }
+}
+
+fn log_report(r: &ciris_persist::maintenance::MaintenanceReport) {
+    let v = &r.vacuum;
+    let f = &r.footprint;
+    let skipped = v.skipped_reason.as_deref().unwrap_or("");
+    let wal_stuck = matches!(v.wal_truncation.as_str(), "blocked" | "failed");
+    macro_rules! report {
+        ($lvl:ident, $msg:literal) => {
+            tracing::$lvl!(
+                elapsed_ms = r.elapsed_ms,
+                dialect = %v.dialect,
+                vacuumed = v.vacuumed,
+                optimized = v.optimized,
+                statistics = %v.statistics,
+                skipped,
+                wal_truncation = %v.wal_truncation,
+                wal_bytes_before = v.wal_bytes_before,
+                wal_bytes_after = v.wal_bytes_after,
+                space_needed_bytes = v.space_needed_bytes,
+                space_free_bytes = ?v.space_free_bytes,
+                archived = r.archive.total_removed,
+                database_bytes = f.database_bytes,
+                wal_bytes = f.wal_bytes,
+                shm_bytes = f.shm_bytes,
+                temp_bytes = f.temp_bytes,
+                total_bytes = f.total_bytes,
+                $msg
+            )
+        };
+    }
+    if wal_stuck || (!skipped.is_empty() && skipped != "busy") {
+        report!(warn, "store maintenance: the WAL was not bounded, or a VACUUM that was due did not run");
+    } else {
+        report!(info, "store maintenance");
+    }
+}
+
+/// Run the store's upkeep until `stop` turns true (or its sender drops).
+pub fn spawn(engine: Arc<Engine>, mut stop: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+    crate::workload::spawn_loop("store_maintenance", async move {
+        let mut last: Option<Instant> = None;
+        let mut was = Level::Normal;
+        loop {
+            let level = crate::disk_watch::level();
+            let now = Instant::now();
+            if due(last, now, was, level) {
+                last = Some(now);
+                run_once(&engine).await;
+            }
+            was = level;
+            tokio::select! {
+                () = tokio::time::sleep(LOOK_EVERY) => {}
+                s = stop.changed() => if s.is_err() || *stop.borrow() { break },
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_look_runs_and_then_every_fifteen_minutes() {
+        let t0 = Instant::now();
+        assert!(due(None, t0, Level::Normal, Level::Normal));
+        assert!(!due(Some(t0), t0 + Duration::from_secs(14 * 60), Level::Normal, Level::Normal));
+        assert!(due(Some(t0), t0 + EVERY, Level::Normal, Level::Normal));
+    }
+
+    #[test]
+    fn reaching_low_runs_at_once_then_hourly_while_low() {
+        let t0 = Instant::now();
+        let soon = t0 + Duration::from_secs(60);
+        assert!(due(Some(t0), soon, Level::Normal, Level::Low), "reaching Low runs at once");
+        assert!(!due(Some(soon), soon + EVERY, Level::Low, Level::Low), "not every fifteen minutes while low");
+        assert!(due(Some(soon), soon + EVERY_WHILE_LOW, Level::Low, Level::VeryLow), "hourly while low");
+        assert!(!due(Some(soon), soon + Duration::from_secs(60), Level::Low, Level::Full), "a deeper level is not a new arrival");
+    }
+
+    #[test]
+    fn space_back_returns_to_fifteen_minutes() {
+        let t0 = Instant::now();
+        assert!(due(Some(t0), t0 + EVERY, Level::Low, Level::Normal));
+    }
+}

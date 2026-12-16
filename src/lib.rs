@@ -182,6 +182,7 @@ pub mod device_release;
 /// door and the boot marks.
 pub mod diag;
 pub mod disk_watch;
+pub mod store_maintenance;
 pub mod drive;
 pub mod drive_auth;
 pub mod owner_gate;

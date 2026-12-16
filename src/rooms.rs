@@ -179,6 +179,9 @@ impl std::fmt::Display for Refusal {
 /// A refusal whose words are the client's English for `reason` (`text`, the
 /// literal the localization guard compares with en.json), with the
 /// diagnostic logged here instead of shown.
+/// A person's later device cannot found a public room (persist 63.1).
+pub const FOUNDER_NEEDS_FIRST_KEY: &str = "community.founder_needs_first_key";
+
 fn said(status: u16, reason: &'static str, text: &'static str, diag: impl std::fmt::Display) -> Refusal {
     tracing::info!(reason, status, detail = %diag, "rooms: refused");
     Refusal::new(status, reason, text)
@@ -499,31 +502,74 @@ impl Voices {
     }
 
     async fn device(&self, person: &str) -> Result<Arc<LocalSigner>> {
+        Ok(self.device_minting(person).await?.0)
+    }
+
+    /// [`Self::device`], and whether the key was minted by this call.
+    async fn device_minting(&self, person: &str) -> Result<(Arc<LocalSigner>, bool)> {
         let k = format!("device/{person}");
-        let seeds = match self.kv.get(k.as_bytes()).await.map_err(|e| anyhow!("{e}"))? {
-            Some(s) => s,
+        let (seeds, minted) = match self.kv.get(k.as_bytes()).await.map_err(|e| anyhow!("{e}"))? {
+            Some(s) => (s, false),
             None => {
                 let mut s = rand32()?.to_vec();
                 s.extend(rand32()?);
                 self.kv.put(k.as_bytes(), &s).await.map_err(|e| anyhow!("{e}"))?;
-                s
+                (s, true)
             }
         };
-        if seeds.len() != 64 {
-            return Err(anyhow!("device seeds"));
-        }
-        let ed: [u8; 32] = seeds[..32].try_into().map_err(|_| anyhow!("device seed"))?;
-        let pq: [u8; 32] = seeds[32..].try_into().map_err(|_| anyhow!("device seed"))?;
-        let alias = "person-device".to_owned();
-        let pqc = ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&pq, format!("{alias}-pqc"))
-            .map_err(|e| anyhow!("device key pqc: {e}"))?;
-        Ok(Arc::new(LocalSigner::from_parts(
-            ed25519_dalek::SigningKey::from_bytes(&ed),
-            alias.clone(),
-            Some(Arc::new(pqc)),
-            Some(format!("{alias}-pqc")),
-        )))
+        Ok((device_signer_of(&seeds)?, minted))
     }
+
+    /// The identity references of every device key kept here (one per
+    /// person who has a device on this node): what persist is told
+    /// (`Engine::set_local_device_keys`).
+    async fn device_keys(&self) -> Result<BTreeSet<String>> {
+        let rows = self.kv.list(b"device/").await.map_err(|e| anyhow!("{e}"))?;
+        let mut out = BTreeSet::new();
+        for (_, seeds) in rows {
+            out.insert(Writer::of(device_signer_of(&seeds)?).await?.pen.iss);
+        }
+        Ok(out)
+    }
+}
+
+/// Log what a withdrawal sweep did; warn while withdrawals wait for the
+/// device keys (persist was not told them on this engine).
+fn log_withdrawal_sweep(what: &'static str, keys: usize, w: &ciris_persist::engine::WithdrawalSweep) {
+    let keys = (keys != usize::MAX).then_some(keys);
+    if w.waiting_for_device_keys > 0 {
+        tracing::warn!(
+            keys, read = w.read, settled = w.settled, waiting = w.waiting, failed = w.failed, skipped = w.skipped,
+            waiting_for_device_keys = w.waiting_for_device_keys,
+            "{what}: withdrawals wait for this node's device keys"
+        );
+    } else {
+        tracing::info!(
+            keys, read = w.read, settled = w.settled, waiting = w.waiting, failed = w.failed, skipped = w.skipped,
+            "{what}"
+        );
+    }
+}
+
+/// A device key from its sealed seeds (Ed25519 ‖ ML-DSA-65).
+fn device_signer_of(seeds: &[u8]) -> Result<Arc<LocalSigner>> {
+    if seeds.len() != 64 {
+        return Err(anyhow!("device seeds"));
+    }
+    let ed: [u8; 32] = seeds[..32].try_into().map_err(|_| anyhow!("device seed"))?;
+    let pq: [u8; 32] = seeds[32..].try_into().map_err(|_| anyhow!("device seed"))?;
+    let alias = "person-device".to_owned();
+    let pqc = ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&pq, format!("{alias}-pqc"))
+        .map_err(|e| anyhow!("device key pqc: {e}"))?;
+    Ok(Arc::new(LocalSigner::from_parts(
+        ed25519_dalek::SigningKey::from_bytes(&ed),
+        alias.clone(),
+        Some(Arc::new(pqc)),
+        Some(format!("{alias}-pqc")),
+    )))
+}
+
+impl Voices {
 
     /// The person's room-binding X-Wing key: the key an invitation to them
     /// is sealed to. Minted here once, sealed at rest.
@@ -1193,6 +1239,10 @@ pub struct RoomsHost {
     receipts_missing: Arc<std::sync::Mutex<BTreeMap<[u8; 32], std::time::Instant>>>,
     /// A file was withdrawn: what this node said about it is due again.
     file_withdrawn: Arc<tokio::sync::Notify>,
+    /// Other engines over this node's store that must be told the device
+    /// keys it keeps (a split home's own engine beside the node-signed one:
+    /// persist keeps the reported set per engine).
+    device_keys_to: Arc<std::sync::Mutex<Vec<Arc<Engine>>>>,
 }
 
 /// What [`RoomsHost::sign_owed_receipts`] did.
@@ -1255,6 +1305,107 @@ pub enum DeviceRoomKey {
 }
 
 impl RoomsHost {
+    /// The person's device key on this node, minted on first use. A key
+    /// minted here is reported to persist at once, with every other device
+    /// key kept ([`Self::report_device_keys`]).
+    async fn device_key(&self, person: &str) -> Result<Arc<LocalSigner>, Refusal> {
+        let (signer, minted) = self.voices().await?.device_minting(person).await.map_err(store)?;
+        if minted {
+            self.report_device_keys().await;
+        }
+        Ok(signer)
+    }
+
+    /// Also tell `engine` the device keys this node keeps: an engine over the
+    /// same store that is not this host's own (persist keeps the reported
+    /// set per engine). Told at the next [`Self::report_device_keys`].
+    pub fn tell_device_keys_to(&self, engine: Arc<Engine>) {
+        let mut to = self.device_keys_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !to.iter().any(|e| Arc::ptr_eq(e, &engine)) && !Arc::ptr_eq(&engine, &self.engine) {
+            to.push(engine);
+        }
+    }
+
+    /// **Tell persist every device key this node keeps**
+    /// (`Engine::set_local_device_keys`; persist 63.1). Called at every start
+    /// before the first withdrawal is handled, and after a device key is
+    /// minted. A node with no person's device (a canonical, a relay, a home
+    /// server nobody signed in on) tells the EMPTY set: until it is told,
+    /// persist keeps every withdrawn copy of an author. The call runs the
+    /// withdrawal sweep; what it settled is logged.
+    pub async fn report_device_keys(&self) {
+        let keys = match self.voices().await {
+            Ok(v) => match v.device_keys().await {
+                Ok(k) => k,
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "device keys: the kept keys could not be read; persist is not told");
+                    return;
+                }
+            },
+            Err(r) => {
+                tracing::warn!(refusal = ?r, "device keys: the voices store did not open; persist is not told");
+                return;
+            }
+        };
+        let mut engines = vec![Arc::clone(&self.engine)];
+        engines.extend(self.device_keys_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned());
+        for e in engines {
+            match e.set_local_device_keys(keys.clone()).await {
+                Ok(w) => log_withdrawal_sweep("device keys told", keys.len(), &w),
+                Err(err) => tracing::warn!(error = %err, keys = keys.len(), "device keys: told, but the withdrawal sweep failed"),
+            }
+        }
+    }
+
+    /// The daily withdrawal sweep (`Engine::withdrawal_sweep`; persist 63.1),
+    /// on this host's engine and every engine told the device keys.
+    pub async fn withdrawal_sweep(&self) {
+        let mut engines = vec![Arc::clone(&self.engine)];
+        engines.extend(self.device_keys_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned());
+        for e in engines {
+            match e.withdrawal_sweep().await {
+                Ok(w) => log_withdrawal_sweep("daily withdrawal sweep", usize::MAX, &w),
+                Err(err) => tracing::warn!(error = %err, "daily withdrawal sweep failed"),
+            }
+        }
+    }
+
+    /// Withdrawn rows whose copy here waits for the person's answer
+    /// (`Engine::own_copies_waiting`). No route yet: the app's words wait.
+    ///
+    /// # Errors
+    /// A store read failure.
+    pub async fn own_copies_waiting(&self) -> Result<Vec<ciris_persist::engine::OwnCopyWaiting>, Refusal> {
+        self.engine.own_copies_waiting().await.map_err(store)
+    }
+
+    /// The person's answer for exactly the `rows` they saw
+    /// (`Engine::own_copy_answer`): keep or delete this device's copy.
+    ///
+    /// # Errors
+    /// A store failure.
+    pub async fn own_copy_answer(
+        &self,
+        rows: &[RowId],
+        keep: bool,
+    ) -> Result<ciris_persist::engine::OwnCopyAnswered, Refusal> {
+        use ciris_persist::ask::own_copy::Answer;
+        let answer = if keep { Answer::Keep } else { Answer::Delete };
+        self.engine.own_copy_answer(rows, answer).await.map_err(store)
+    }
+
+    /// Would this device's copy of each row stay if its author withdrew it
+    /// now (`Engine::own_copy_after_withdrawal_many`)? Read-only.
+    ///
+    /// # Errors
+    /// A store read failure.
+    pub async fn own_copy_after_withdrawal(
+        &self,
+        rows: &[RowId],
+    ) -> Result<Vec<(RowId, ciris_persist::engine::OwnCopyReading)>, Refusal> {
+        self.engine.own_copy_after_withdrawal_many(rows).await.map_err(store)
+    }
+
     /// This node's calls (0.6 rev 7), made on first use.
     #[must_use]
     /// When the membership proposal `proposal_row` (hex) closes, read from
@@ -2323,6 +2474,7 @@ impl RoomsHost {
             receipts_said: ReceiptsSaid::default(),
             receipts_missing: Arc::default(),
             file_withdrawn: Arc::default(),
+            device_keys_to: Arc::default(),
         }
     }
 
@@ -2832,6 +2984,18 @@ impl RoomsHost {
             }
             f.group
         } else {
+            // A public room lists its founder by the founder's own key's
+            // signature (persist 63.1 `found_room`): a person's later device
+            // signs as the person with another key, and is refused here by
+            // name rather than by the producer's InvalidArgument.
+            if identity_ref(&person.pen.kid) != person.pen.iss {
+                return Err(said(
+                    403,
+                    FOUNDER_NEEDS_FIRST_KEY,
+                    "A public room is started from your first device. Start it there, or ask someone to start it and invite you.",
+                    format!("found_room (public): {} signs with the later key {}", person.pen.iss, identity_ref(&person.pen.kid)),
+                ));
+            }
             let founders = [Founder {
                 key: person.iss().to_owned(),
                 role: Some("founder".into()),
@@ -3990,7 +4154,7 @@ impl RoomsHost {
     pub async fn ensure_device_occurrence(&self, person: &Writer) -> Result<String, Refusal> {
         use ciris_persist::ask::produce::{Occurrence, OccurrenceKind};
         let voices = self.voices().await?;
-        let dw = Writer::of(voices.device(person.iss()).await.map_err(store)?)
+        let dw = Writer::of(self.device_key(person.iss()).await?)
             .await
             .map_err(store)?;
         let bkey = voices.binding(person.iss()).await.map_err(store)?;
@@ -4094,7 +4258,7 @@ impl RoomsHost {
             .map_err(|e| write_failed("addressed owner_binding node voice", e))?;
         self.put(&nd.assemble(sig), "owner_binding node voice (addressed)").await?;
         // The addressed device occurrence.
-        let dw = Writer::of(voices.device(person.iss()).await.map_err(store)?)
+        let dw = Writer::of(self.device_key(person.iss()).await?)
             .await
             .map_err(store)?;
         let bpub = voices.binding(person.iss()).await.map_err(store)?.public_key().as_bytes().to_vec();
@@ -4486,7 +4650,7 @@ impl RoomsHost {
     /// The sealed store; the signing door's.
     pub async fn address_own_occurrence(&self, person: &Writer, contact: &str) -> Result<(), Refusal> {
         let voices = self.voices().await?;
-        let dw = Writer::of(voices.device(person.iss()).await.map_err(store)?)
+        let dw = Writer::of(self.device_key(person.iss()).await?)
             .await
             .map_err(store)?;
         let bpub = voices.binding(person.iss()).await.map_err(store)?.public_key().as_bytes().to_vec();
@@ -4556,7 +4720,7 @@ impl RoomsHost {
     /// # Errors
     /// The door's; the sealed store.
     pub async fn add_own_occurrence_voice(&self, person: &str, pst: &[u8]) -> Result<(), Refusal> {
-        let dw = Writer::of(self.voices().await?.device(person).await.map_err(store)?)
+        let dw = Writer::of(self.device_key(person).await?)
             .await
             .map_err(store)?;
         self.put(pst, "identity:occurrence (person's voice, from the person's node)").await?;
@@ -4588,7 +4752,7 @@ impl RoomsHost {
                 return Ok(false);
             }
         }
-        let dw = Writer::of(voices.device(person.iss()).await.map_err(store)?)
+        let dw = Writer::of(self.device_key(person.iss()).await?)
             .await
             .map_err(store)?;
         let bpub = voices.binding(person.iss()).await.map_err(store)?.public_key().as_bytes().to_vec();
