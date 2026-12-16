@@ -30,6 +30,14 @@ const EVERY: Duration = Duration::from_secs(5);
 /// Time that passed only on the wall clock before it is taken for a sleep.
 const SLEPT_AFTER: Duration = Duration::from_secs(30);
 
+/// Edge is told a second time this long after the first. Its links over the old
+/// network still count as alive at first (the TCP connection about 24 s, the
+/// link on it about 65 s), and `resume` dials only peers without a link.
+///
+/// UNTIL edge has `MeshHandle::network_changed()` (announced 12-16), which
+/// tests every link at once: then call that here, and drop the second telling.
+const AGAIN_AFTER: Duration = Duration::from_secs(70);
+
 /// Why edge is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
@@ -39,6 +47,8 @@ pub enum Why {
     Back,
     /// The machine slept.
     Slept,
+    /// The second telling ([`AGAIN_AFTER`]).
+    Again,
 }
 
 impl Why {
@@ -47,6 +57,7 @@ impl Why {
             Self::Moved => "another network",
             Self::Back => "the network is back",
             Self::Slept => "the machine slept",
+            Self::Again => "again, now that links over the old network count as dead",
         }
     }
 }
@@ -92,6 +103,10 @@ impl Way {
     }
 }
 
+/// [`AGAIN_AFTER`] in looks.
+#[allow(clippy::cast_possible_truncation)]
+const AGAIN_LOOKS: u32 = (AGAIN_AFTER.as_secs() / EVERY.as_secs()) as u32;
+
 /// What was seen, and what edge was told last.
 struct Watch {
     /// The way edge knows about.
@@ -102,6 +117,8 @@ struct Watch {
     lost: bool,
     /// The machine slept since edge was told.
     slept: bool,
+    /// Looks left until edge is told a second time.
+    again_in: Option<u32>,
 }
 
 impl Watch {
@@ -111,6 +128,7 @@ impl Watch {
             seen: way,
             lost: !way.any(),
             slept: false,
+            again_in: None,
         }
     }
 
@@ -132,9 +150,21 @@ impl Watch {
         } else if self.slept {
             Why::Slept
         } else {
-            return None;
+            // Counted in looks, so it does not run while the node is paused.
+            return match self.again_in {
+                Some(0 | 1) => {
+                    self.again_in = None;
+                    Some(Why::Again)
+                }
+                Some(n) => {
+                    self.again_in = Some(n - 1);
+                    None
+                }
+                None => None,
+            };
         };
         *self = Self::new(way);
+        self.again_in = Some(AGAIN_LOOKS);
         Some(why)
     }
 }
@@ -219,6 +249,7 @@ mod tests {
         assert_eq!(w.look(way(PHONE), false), None, "seen once");
         assert_eq!(w.look(way(PHONE), false), Some(Why::Moved));
         assert_eq!(w.look(way(PHONE), false), None, "told already");
+        w.again_in = None;
         // Wi-Fi that comes and goes: each address is seen once, none is told.
         for _ in 0..3 {
             assert_eq!(w.look(way(HOME), false), None);
@@ -226,6 +257,40 @@ mod tests {
         }
         // Back on the one edge knows: nothing to tell.
         assert_eq!(w.look(way(PHONE), false), None);
+    }
+
+    #[test]
+    fn edge_is_told_a_second_time_once_the_old_links_count_as_dead() {
+        let mut w = Watch::new(way(HOME));
+        w.look(way(PHONE), false);
+        assert_eq!(w.look(way(PHONE), false), Some(Why::Moved));
+        for _ in 1..AGAIN_LOOKS {
+            assert_eq!(w.look(way(PHONE), false), None);
+        }
+        assert_eq!(
+            w.look(way(PHONE), false),
+            Some(Why::Again),
+            "{AGAIN_AFTER:?} after the first"
+        );
+        for _ in 0..3 * AGAIN_LOOKS {
+            assert_eq!(w.look(way(PHONE), false), None, "twice, and no more");
+        }
+    }
+
+    #[test]
+    fn a_further_change_starts_the_second_telling_anew() {
+        let mut w = Watch::new(way(HOME));
+        w.look(way(PHONE), false);
+        assert_eq!(w.look(way(PHONE), false), Some(Why::Moved));
+        for _ in 0..AGAIN_LOOKS - 2 {
+            assert_eq!(w.look(way(PHONE), false), None);
+        }
+        w.look(way(HOME), false);
+        assert_eq!(w.look(way(HOME), false), Some(Why::Moved));
+        for _ in 1..AGAIN_LOOKS {
+            assert_eq!(w.look(way(HOME), false), None);
+        }
+        assert_eq!(w.look(way(HOME), false), Some(Why::Again));
     }
 
     #[test]
