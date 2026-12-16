@@ -202,6 +202,9 @@ pub struct Joined {
     linked: StdMutex<Vec<String>>,
     /// Who has joined, as this node knows it (nodes).
     attendees: StdMutex<BTreeSet<String>>,
+    /// Nodes whose last track ended with a leave. A media link to one can
+    /// outlive or follow the leave, so a link alone does not bring it back.
+    left: StdMutex<BTreeSet<String>>,
     video_ok: AtomicBool,
     full: AtomicUsize,
     ring_notices: StdMutex<Vec<serde_json::Value>>,
@@ -725,6 +728,7 @@ impl Calls {
 
     pub(crate) async fn member_joined(&self, room: &str, node: &str) {
         let Some(j) = self.current(room) else { return };
+        lock(&j.left).remove(node);
         let fresh = lock(&j.attendees).insert(node.to_owned());
         let Some(book) = self.book() else { return };
         if let Ok(Some(view)) = self.rooms.view(room).await {
@@ -737,6 +741,7 @@ impl Calls {
         }
         if fresh {
             let att: Vec<PeerRef> = j.attendees().iter().map(|n| PeerRef::new(n)).collect();
+            tracing::info!(room, attendees = ?j.attendees(), "call: attendees set");
             if let Err(e) = wire.set_call_attendees(att) {
                 tracing::info!(room, error = %e, "call: attendees not taken");
             }
@@ -810,7 +815,7 @@ impl Calls {
     /// `ring {alert: notify}` for its call id. A member in it answers
     /// `end {answered}` ([`crate::call_ring`]); a member in no call sees a
     /// notice; an older node in the call says nothing.
-    async fn ask_who_is_in(&self, room: &str, j: &Joined) {
+    pub(crate) async fn ask_who_is_in(&self, room: &str, j: &Joined) {
         let ask = crate::call_ring::Wire::Ring {
             room: room.to_owned(),
             call_id: j.call_id,
@@ -955,6 +960,7 @@ impl Calls {
         };
         let roster = crate::call_wire::roster(&self.engine, &book, room).await;
         let relay = body.relay.unwrap_or_else(|| relay_default(PHONE));
+        tracing::info!(room, node = %self.node, attendees = ?attendees, "call: join attendees");
         let spec = JoinSpec {
             room: Arc::from(room),
             call_id: CallId(call_id),
@@ -1016,6 +1022,7 @@ impl Calls {
             streams: StdMutex::new(HashMap::new()),
             linked: StdMutex::new(Vec::new()),
             attendees: StdMutex::new(attendees),
+            left: StdMutex::new(BTreeSet::new()),
             video_ok: AtomicBool::new(true),
             full: AtomicUsize::new(0),
             ring_notices: StdMutex::new(Vec::new()),
@@ -1152,7 +1159,10 @@ impl Calls {
                         let _ = w.subscribe_track(stream, Some(cap));
                     }
                 }
-                if lock(&j.attendees).insert(p.clone()) {
+                // `member_joined` adds them and tells the wire; adding them here
+                // first made it see nobody new, so the wire was never told.
+                let new = !lock(&j.attendees).contains(&p);
+                if new {
                     self.member_joined(room, &p).await;
                 }
                 let voice = self.voice_of(room, &p);
@@ -1187,7 +1197,17 @@ impl Calls {
                                                "stream_id": hex::encode(stream.0) }));
                 }
                 if leave && !p.is_empty() {
-                    lock(&j.attendees).remove(&p);
+                    lock(&j.left).insert(p.clone());
+                    let was_in = lock(&j.attendees).remove(&p);
+                    tracing::info!(room, left = %p, attendees = ?j.attendees(), "call: attendee left");
+                    if was_in {
+                        if let Some(w) = self.wire().await {
+                            let att: Vec<PeerRef> = j.attendees().iter().map(|n| PeerRef::new(n)).collect();
+                            if let Err(e) = w.set_call_attendees(att) {
+                                tracing::info!(room, error = %e, "call: attendees not taken");
+                            }
+                        }
+                    }
                     j.events.put(
                         Some(format!("att:{p}")),
                         json!({ "type": "attendee_left", "member": voice, "node": p,
@@ -1214,7 +1234,9 @@ impl Calls {
                     new
                 };
                 for n in new {
-                    if n != self.node {
+                    // Edge links the members of the room, so a link to a node
+                    // that left this call says nothing about the call.
+                    if n != self.node && !lock(&j.left).contains(&n) {
                         self.member_joined(room, &n).await;
                     }
                 }

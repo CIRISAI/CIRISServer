@@ -1047,7 +1047,18 @@ impl Calls {
             self.withdraw_call_row(room, &pen, &row).await;
         }
         match self.join(room, &pen, &body, Vec::new()).await {
-            Ok(_) => tracing::info!(room = %room, why, "call: joined the other call"),
+            Ok(_) => {
+                tracing::info!(room = %room, why, "call: joined the other call");
+                // The member who named the live call may be one this node has
+                // no binding for, and then nobody is on its attendee list and
+                // no link is asked for. Every member of the call answers for
+                // itself, so whoever this node can name is listed.
+                if why == "live_call" {
+                    if let Some(now) = self.current(room).filter(|n| n.call_id() == to) {
+                        self.ask_who_is_in(room, &now).await;
+                    }
+                }
+            }
             Err(e) => {
                 tracing::warn!(room = %room, refusal = %e, "call: could not join the other call");
                 let _ = self.ring.end_incoming(room, Some(&to), "timeout");
