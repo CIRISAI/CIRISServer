@@ -1,42 +1,27 @@
-//! 0.6 rev 7: a call across two nodes on loopback, in process, on real
-//! persist stores, edge 47's call wire, shaping OFF.
+//! A call across two nodes on loopback, in process, on real persist stores
+//! and edge's call wire, shaping OFF.
 //!
-//! 1. `a_call_across_two_nodes_below_the_owner_gate`: the server's call code
-//!    end to end (`ciris_server::call_routes::Calls` with each person's own
-//!    pen, below the HTTP owner gate). A founds a private room and seats B as
-//!    the rooms code allows (invitation, accepted answer, A's widening); A
-//!    opens a call (edge `CallWire::join`, the `chat:call:v1` call row, the
-//!    ring as a sealed RoomBody envelope to B's room key); B hears
-//!    `call_ringing`; B joins; A publishes video and B receives it; A ends.
-//!    Rev 10: the room-binding flows run both ways first (step 1b); each
-//!    side reaches the other's node only through the binding it opened and
-//!    the room key's in-room owner binding (CC 2.6.1.11); no ring stand-in.
-//!    Each step that waits on persist or edge names the read it waits on.
-//! 2. `media_across_two_nodes_on_the_call_wire`: A <-> B media through
-//!    edge's call wire on the real link, with both nodes' membership
-//!    satisfied by the test's ports (`MeshStart.call_ports`: a membership
-//!    answer naming both nodes, and fixed stream keys). This isolates the
-//!    wire from the persist gaps that stop (1).
+//! `a_call_across_two_nodes_below_the_owner_gate`: the server's call code end
+//! to end (`ciris_server::call_routes::Calls` with each person's own pen,
+//! below the HTTP owner gate). A founds a private room and seats B as the
+//! rooms code allows (invitation, accepted answer, A's widening); A opens a
+//! call (edge `CallWire::join`, which founds the call's own MLS group, the
+//! `chat:call:v1` call row, the ring as a sealed RoomBody envelope to B's
+//! room key); B hears `call_ringing`; B joins and is let into the group; A
+//! publishes video and B opens it, so B holds the group's key; A ends.
+//!
+//! The media keys come from the call's group only (0.7.2): no test port can
+//! stand in for them, so a wire-only run with fixed keys is edge's own test.
 //!
 //! `timeout 1500 cargo test --test calls_two_node_v62 -- --nocapture --test-threads=1`
 
 mod rooms_support;
 
-use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
-use ciris_edge::call::auth::{CodecMap, CodecToken, Framing, StreamKind};
-use ciris_edge::call::core::{CallEvent, Roster, RosterMember};
-use ciris_edge::call::keys::{CallKeys, StreamDek};
-use ciris_edge::call::send::MediaFrame;
-use ciris_edge::call::types::{CallId, CodecClass, KeyName, Layer, LayerPolicy, RoomRef, StreamId};
-use ciris_edge::mesh::wire::call::{JoinOutcome, JoinSpec, MemberVerdict, RoomMembers, WireEvent};
-use ciris_edge::store_port::{PeerRef, PortError};
 use ciris_persist::federation::FederationDirectory as _;
-use sha2::Digest as _;
 
 fn free_port() -> u16 {
     for _ in 0..200 {
@@ -247,12 +232,11 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
     })
     .await;
     pusher.abort();
-    if got.is_err() || std::env::var_os("CALLS_WITNESS").is_some() {
-        witness_f2(&a, &b, &room.group, &a_voice, &b_on_roster, &seated).await;
-    }
     let f = got.unwrap_or_else(|_| {
         panic!(
-            "step 5: B received no frame within 60 s; A's links {:?}, B's links {:?}; A counts {:?}; B counts {:?}; A call wire {:?}; B call wire {:?}",
+            "step 5: B received no frame within 60 s (let into the call's group? A seats {:?}, B seats {:?}); A's links {:?}, B's links {:?}; A counts {:?}; B counts {:?}; A call wire {:?}; B call wire {:?}",
+            futures_block(a.rooms.seated_keys(&room.group)),
+            futures_block(b.rooms.seated_keys(&room.group)),
             ja.others_linked(),
             cb.current(&room.group).map(|j| j.others_linked()),
             watched(&a),
@@ -350,184 +334,6 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
 }
 
-// ─── (2) the wire alone ──────────────────────────────────────────────────────
-
-/// Both nodes are members (the test's word), with the keys their own
-/// records hold.
-#[derive(Default)]
-struct BothMembers {
-    keys: Mutex<BTreeMap<String, Vec<u8>>>,
-}
-
-#[async_trait]
-impl RoomMembers for BothMembers {
-    async fn room_member(&self, _room: &RoomRef, peer: &PeerRef) -> Result<MemberVerdict, PortError> {
-        match self.keys.lock().unwrap().get(&*peer.0) {
-            Some(k) => Ok(MemberVerdict::Member {
-                key: k.clone(),
-                roster_version: 1,
-            }),
-            None => Ok(MemberVerdict::Waiting),
-        }
-    }
-}
-
-/// Fixed stream keys: SHA-256 over a shared seed, the room, the minter, the
-/// epoch and the stream. A test double, not the room store's derivation.
-struct SeedKeys;
-
-impl CallKeys for SeedKeys {
-    fn stream_dek(&self, key: &KeyName, stream: &StreamId) -> Option<StreamDek> {
-        let mut h = sha2::Sha256::new();
-        h.update(b"calls-two-node-test");
-        h.update(key.room.as_bytes());
-        h.update(key.minter.0.as_bytes());
-        h.update(key.epoch.to_be_bytes());
-        h.update(stream.0);
-        Some(StreamDek::new(h.finalize().into()))
-    }
-    fn holds(&self, _key: &KeyName) -> bool {
-        true
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn media_across_two_nodes_on_the_call_wire() {
-    let members = Arc::new(BothMembers::default());
-    let ports = ciris_server::call_wire::CallPorts {
-        members: Arc::clone(&members) as Arc<dyn RoomMembers>,
-        keys: Arc::new(SeedKeys),
-    };
-    let (al, bl) = two_addrs();
-    let a = rooms_support::node_with("wa", 0x81, Some((al, Vec::new())), Some(ports.clone())).await;
-    let b = rooms_support::node_with("wb", 0x82, Some((bl, vec![al])), Some(ports)).await;
-    assert!(linked(&a, &b).await, "step 0: no attributed link between A and B within 120 s");
-    println!("step 0: linked");
-
-    let mut roster = Roster {
-        version: 1,
-        members: Vec::new(),
-    };
-    for n in [&a, &b] {
-        let k = ciris_server::call_wire::node_key(&n.engine, &n.node_key)
-            .await
-            .expect("the node's own key:record");
-        members.keys.lock().unwrap().insert(n.node_key.clone(), k.as_bytes().to_vec());
-        roster.members.push(RosterMember {
-            peer: PeerRef::new(&n.node_key),
-            thumbprint: ciris_verify_core::edition2::identity_ref_thumbprint(&n.node_key).unwrap(),
-            key: Box::new(k),
-        });
-    }
-    let room: RoomRef = Arc::from("calls-two-node-room");
-    let call_id = CallId([9; 32]);
-    let attendees = vec![PeerRef::new(&a.node_key), PeerRef::new(&b.node_key)];
-    let wa = a.mesh.as_ref().unwrap().handle().await.as_ref().unwrap().call().cloned().expect("A's call wire");
-    let wb = b.mesh.as_ref().unwrap().handle().await.as_ref().unwrap().call().cloned().expect("B's call wire");
-    for (w, n) in [(&wa, &a), (&wb, &b)] {
-        let spec = JoinSpec {
-            room: Arc::clone(&room),
-            call_id,
-            key: KeyName {
-                room: Arc::clone(&room),
-                minter: PeerRef::new(&n.node_key),
-                epoch: 1,
-            },
-            roster: roster.clone(),
-            attendees: attendees.clone(),
-            relay: false,
-            layers: LayerPolicy::UNCAPPED,
-        };
-        let out = w.join(spec).await.unwrap_or_else(|e| panic!("step 1: {} join: {e} ({})", n.name, e.token()));
-        assert_eq!(out, JoinOutcome::Started, "step 1: {} join", n.name);
-    }
-    println!("step 1: both joined");
-
-    let codecs = CodecMap::new([CodecToken::Av1, CodecToken::H264, CodecToken::Opus]).unwrap();
-    let stream = wa
-        .publish_track(codecs, Framing::Fragments, StreamKind::Media)
-        .await
-        .expect("step 2: A publishes a video track");
-    println!("step 2: A published {stream}");
-
-    let pusher = {
-        let wa = wa.clone();
-        tokio::spawn(async move {
-            for i in 0..1200u32 {
-                let mut bytes = vec![0x5Au8; 6000];
-                bytes[..4].copy_from_slice(&i.to_be_bytes());
-                let _ = wa.push_media(
-                    stream,
-                    MediaFrame {
-                        codec: CodecClass::Svc,
-                        layer: Layer::BASE,
-                        bytes,
-                        capture_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap(),
-                    },
-                );
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-    };
-    let mut frames = 0usize;
-    let got = tokio::time::timeout(Duration::from_secs(90), async {
-        while let Some(f) = wb.next_call_frame().await {
-            assert_eq!(f.publisher.0.as_ref(), a.node_key.as_str());
-            assert_eq!(f.stream, stream);
-            assert_eq!(f.bytes.len(), 6000, "the frame is reassembled whole");
-            frames += 1;
-            if frames >= 20 {
-                return;
-            }
-        }
-    })
-    .await;
-    pusher.abort();
-    let counts = |n: &rooms_support::Node| -> Vec<(String, u64)> {
-        n.mesh
-            .as_ref()
-            .unwrap()
-            .metrics_totals()
-            .into_iter()
-            .filter(|(k, _)| k.contains("call") || k.contains("media"))
-            .collect()
-    };
-    assert!(
-        got.is_ok(),
-        "step 3: B received {frames} frames in 90 s; A counts {:?}; B counts {:?}; A wire {:?}",
-        counts(&a),
-        counts(&b),
-        wa.counts()
-    );
-    println!("step 3: B received {frames} whole 6000-byte video frames from A");
-
-    // Drain what B heard during the media, so the end is not behind it.
-    while let Some(e) = wb.try_call_event().await {
-        println!("step 3: B event {e:?}");
-    }
-    // As the server's leave does: end_call alone (edge 323e7598 delivers
-    // the signed end before releasing the links).
-    wa.end_call().expect("step 4: A ends");
-    let ended = tokio::time::timeout(Duration::from_secs(30), async {
-        while let Some(e) = wb.next_call_event().await {
-            println!("step 4: B event {e:?}");
-            match e {
-                WireEvent::Call { event: CallEvent::TrackEnded { stream: s, leave, .. }, .. } if s == stream => return Some(leave),
-                WireEvent::Call { event: CallEvent::AttendeeLost { .. }, .. } => return Some(false),
-                _ => {}
-            }
-        }
-        None
-    })
-    .await
-    .ok()
-    .flatten();
-    println!("step 4: A ended; B saw A's stream end (leave = {ended:?})");
-    assert!(ended.is_some(), "step 4: B never saw A's stream end");
-    let _ = wb.end_call();
-    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
-}
-
 /// The edge counters a call failure is read by: media and call counters, the
 /// re-ask, blob candidate and unsolicited-row counters (rev 12).
 fn watched(n: &rooms_support::Node) -> Vec<(String, u64)> {
@@ -548,125 +354,4 @@ fn watched(n: &rooms_support::Node) -> Vec<(String, u64)> {
 
 fn futures_block<F: std::future::Future>(f: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
-}
-
-/// Rev 13 (F2): what each layer holds when B decodes no frame of A's (on
-/// failure, or with `CALLS_WITNESS` set). Store reads, not edge's answers.
-async fn witness_f2(
-    a: &rooms_support::Node,
-    b: &rooms_support::Node,
-    group: &str,
-    a_voice: &str,
-    b_voice: &str,
-    seated: &ciris_server::rooms::RoomView,
-) {
-    use ciris_persist::ask::{audience, rows, seats};
-    use ciris_persist::federation::edition2::emit::family_of_dimension;
-    let fam = family_of_dimension("key_grant:epoch:v1").expect("the key_grant family");
-    let a_epoch = a.rooms.ensure_key(seated, &a.pen).await;
-    println!("WITNESS A's current epoch (A's voice {a_voice}): {a_epoch:?}");
-    // The grants about B's voice, on each store.
-    let grants = |n: &rooms_support::Node| {
-        let fam = fam.clone();
-        let dir = n.engine.federation_directory();
-        let b_voice = b_voice.to_owned();
-        async move {
-            let ids = rows::rows_about_in_family(dir.as_ref(), &fam, &b_voice).await;
-            let mut out = Vec::new();
-            for id in ids.as_deref().unwrap_or(&[]) {
-                let st = dir.edition2_voices(id).await.ok().and_then(|v| v.into_iter().next());
-                let said = st.as_deref().and_then(|s| rows::decode_statement(s).ok()).map(|r| {
-                    let p = &r.payload;
-                    (
-                        r.iss.clone(),
-                        p.get_text("community").and_then(|v| v.as_text()).map(str::to_owned),
-                        p.get_text("minter").and_then(|v| v.as_text()).map(str::to_owned),
-                        p.get_text("epoch").and_then(|v| v.as_u64()),
-                    )
-                });
-                out.push((*id, said));
-            }
-            (ids.map(|v| v.len()), out)
-        }
-    };
-    let (na, on_a) = grants(a).await;
-    let (nb, on_b) = grants(b).await;
-    println!("WITNESS (a) grants about B's voice held on A: {na:?}");
-    for (id, said) in &on_a {
-        println!("WITNESS (a)   on A {} (iss, community, minter, epoch) {said:?}", ciris_server::rooms::hex_of(id));
-    }
-    println!("WITNESS (a) grants about B's voice held on B: {nb:?}");
-    for (id, said) in &on_b {
-        println!("WITNESS (a)   on B {} (iss, community, minter, epoch) {said:?}", ciris_server::rooms::hex_of(id));
-    }
-    // Edge's room-key store on B (what `VoiceKeys::holds` reads).
-    if let Ok(e) = &a_epoch {
-        let name = ciris_edge::rooms::keys::KeyName {
-            room: ciris_edge::rooms::keys::RoomId(group.to_owned()),
-            minter: a_voice.to_owned(),
-            epoch: *e,
-        };
-        let held = {
-            let g = b.mesh.as_ref().unwrap().handle().await;
-            g.as_ref().and_then(|h| h.rooms()).map(|r| r.store().holds(&name))
-        };
-        println!("WITNESS (a) B's edge room-key store holds A's epoch {e} key: {held:?}");
-    }
-    // (b) A's audience answer for each grant row, to B's node.
-    for (id, _) in &on_a {
-        println!(
-            "WITNESS (b) may_receive on A ({}, B's node {}): {:?}",
-            ciris_server::rooms::hex_of(id),
-            b.node_key,
-            audience::may_receive(a.engine.federation_directory().as_ref(), id, &b.node_key.clone()).await
-        );
-    }
-    // (c) edge's replication counters.
-    let repl = |n: &rooms_support::Node| -> Vec<(String, u64)> {
-        n.mesh
-            .as_ref()
-            .unwrap()
-            .metrics_totals()
-            .into_iter()
-            .filter(|(k, _)| k.starts_with("mesh_repl_withheld") || k.starts_with("mesh_repl_reask") || k.starts_with("mesh_advertise_reask_"))
-            .collect()
-    };
-    println!("WITNESS (c) A {:?}", repl(a));
-    println!("WITNESS (c) B {:?}", repl(b));
-    // (d) each node's roster view.
-    let gid = seats::group_id32(group).unwrap();
-    for (n, who) in [(a, "A"), (b, "B")] {
-        let dir = n.engine.federation_directory();
-        println!("WITNESS (d) group_view on {who}: {:?}", seats::group_view(dir.as_ref(), &gid).await);
-        println!("WITNESS (d) wrap_set on {who}: {:?}", seats::wrap_set(dir.as_ref(), &gid).await);
-    }
-    // (e) on B: the widening that seated B and the acceptance it cites.
-    let notes = a.rooms.notes();
-    for n in notes.iter().filter(|n| n.starts_with("widening ")) {
-        let mut w = n.split_whitespace();
-        let wid = w.nth(1).and_then(ciris_server::rooms::row_of_hex);
-        let acc = n
-            .split("cites acceptance ")
-            .nth(1)
-            .and_then(|r| r.split_whitespace().next())
-            .and_then(ciris_server::rooms::row_of_hex);
-        for (what, id) in [("widening", wid), ("acceptance", acc)] {
-            let Some(id) = id else { continue };
-            for (node, who) in [(a, "A"), (b, "B")] {
-                let dir = node.engine.federation_directory();
-                println!(
-                    "WITNESS (e) {what} {} on {who}: held {:?} statement(s), row_concluded {:?}, lacks {:?}",
-                    ciris_server::rooms::hex_of(&id),
-                    dir.edition2_voices(&id).await.map(|v| v.len()),
-                    seats::row_concluded(dir.as_ref(), &id).await,
-                    ciris_persist::ask::admit::lacks(dir.as_ref(), &id).await
-                );
-            }
-            println!(
-                "WITNESS (e) may_receive on A ({what}, B's node): {:?}",
-                audience::may_receive(a.engine.federation_directory().as_ref(), &id, &b.node_key.clone()).await
-            );
-        }
-    }
-    println!("WITNESS A's notes {:?}", a.rooms.notes());
 }

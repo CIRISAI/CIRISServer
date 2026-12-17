@@ -1063,6 +1063,10 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // and carried rows advance from the mailbox with no route read. Only with
     // a mesh (no mesh, no mail); stopped after the read API drains.
     let (room_mail_sd_tx, room_mail_sd_rx) = watch::channel(false);
+    // 0.7.2: this device's seats in the rooms' MLS groups, told to edge at
+    // once and on every roster change: without them nobody can let this
+    // device into a call.
+    let group_seats_join = mesh.as_ref().map(|_| rooms_host.spawn_group_seats(room_mail_sd_rx.clone()));
     let room_mail_join = mesh.as_ref().map(|_| {
         crate::room_mail::spawn(
             rooms_host.clone(),
@@ -2022,6 +2026,10 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     let _ = room_mail_sd_tx.send(true);
     if let Some(j) = room_mail_join {
         stop_step("room mail loop", j).await;
+    }
+    // Stops on the same signal; it tells edge's groups who a room seats.
+    if let Some(j) = group_seats_join {
+        stop_step("group seats loop", j).await;
     }
     // A device join in flight holds the mesh handle: it stops first.
     if let Some(a) = &add_device_host {

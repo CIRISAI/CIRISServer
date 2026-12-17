@@ -166,6 +166,12 @@ impl CallLog {
             WireEvent::Ended(summary) => {
                 tracing::info!(target: "ciris_field", room = %room, call = %call, t_ms, summary = ?summary, "call ended by the wire");
             }
+            WireEvent::FirstSound { steps, .. } => {
+                tracing::info!(target: "ciris_field", room = %room, call = %call, t_ms, steps = ?steps, "call first sound");
+            }
+            WireEvent::GroupWentOn { .. } => {
+                tracing::warn!(target: "ciris_field", room = %room, call = %call, t_ms, "call group went on without this device");
+            }
             WireEvent::Call { event, .. } => self.event(event),
         }
     }

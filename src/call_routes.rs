@@ -45,7 +45,7 @@ use serde_json::json;
 use ciris_edge::call::auth::{CodecMap, CodecToken, Framing, StreamKind};
 use ciris_edge::call::core::CallEvent;
 use ciris_edge::call::send::MediaFrame;
-use ciris_edge::call::types::{CallId, CodecClass, KeyName, Layer, LayerPolicy, StreamId};
+use ciris_edge::call::types::{CallId, CodecClass, Layer, LayerPolicy, StreamId};
 use ciris_edge::mesh::wire::call::{CallWire, CallWireError, JoinOutcome, JoinSpec, WireEvent};
 use ciris_edge::store_port::PeerRef;
 use ciris_persist::prelude::Engine;
@@ -375,12 +375,18 @@ fn refuse_wire(e: &CallWireError) -> CallRefusal {
             "Calls aren't available while this device is set to \"Always hide when I talk\".",
             d,
         ),
-        // Edge 323e7598 refuses a call start with no epoch key held, before
-        // any link: the same flat token as the server's public-room refusal.
+        // This device has no seat in the room's groups at edge (yet): its
+        // room key is not told, or the room does not seat it.
         CallWireError::Refused(t) if *t == ciris_edge::mesh::wire::call::token::ROOM_HAS_NO_KEY => refusal(
-            409,
-            "call_room_has_no_key",
-            "Calls in public rooms wait on moderation.",
+            503,
+            "call.no_room_key",
+            "This device doesn't have the room's key yet, so it can't start the call.",
+            d,
+        ),
+        CallWireError::Refused(t) if *t == ciris_edge::mesh::wire::call::token::NO_GROUPS => refusal(
+            503,
+            "call.plumbing",
+            "Calls aren't available on this device right now.",
             d,
         ),
         CallWireError::Refused(_) => refusal(
@@ -688,66 +694,119 @@ impl Calls {
                 ),
             ));
         }
+        let key = self.rooms.call_seat(room, person.iss()).await.map(|s| s.key);
         Ok((
             view,
-            From { voice, kem },
+            From { voice, key, kem },
         ))
     }
 
-    /// A node joined this node's call in `room` (an answer to its ring, or
-    /// the call's own reach): put it on the roster and the attendees.
-    /// Seat, in the call book, the node of every voice of `roster` this node
-    /// can name (a binding it opened for that room key). Answers how many
-    /// besides its own.
-    async fn seat_room(&self, book: &crate::call_wire::CallBook, room: &str, roster: &[String], me: &str) -> usize {
-        // By the room's own in-room owner bindings (room key ↔ node, held by
-        // every member), for the voices on the roster.
-        let mut n = 0;
-        for (voice, node) in crate::room_binding::nodes_in_room(&self.engine, room).await {
-            if voice != me && node != self.node && roster.contains(&voice) {
-                book.seat(room, &node, &voice);
-                n += 1;
+    /// Bring the call book in line with `room`: every device whose room key
+    /// the room seats now and whose node its in-room owner binding names
+    /// (held by every member) is on it, the person's own other devices too;
+    /// whoever the room seats no more is taken off. This node's own entry is
+    /// [`Self::join_once`]'s to make. Answers the nodes taken off.
+    async fn seat_room(&self, book: &crate::call_wire::CallBook, room: &str) -> Vec<String> {
+        // Not read is not empty: nobody is taken off then.
+        let keys = match self.rooms.seated_keys(room).await {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::info!(room, refusal = %e, "call: who the room seats does not read now; the roster stays as it was");
+                return Vec::new();
+            }
+        };
+        for at in crate::room_binding::nodes_in_room(&self.engine, room).await {
+            if at.node != self.node && keys.contains(&(at.voice.clone(), at.key.clone())) {
+                book.seat(room, &at.node, &at.voice, &at.key);
             }
         }
-        n
+        book.retain(room, |s| keys.contains(&(s.voice.clone(), s.key.clone())))
     }
 
-    /// The room's members were bound or seated since the call was joined
-    /// (a binding opened mid-call): seat them and tell edge the roster.
+    /// The node of the device that sent a ring message, by the room's own
+    /// rows: the message names a room key, and only that key's in-room owner
+    /// binding names its node. A sender that names no key (an app before
+    /// 0.7.2) is read as its person's first device known here.
+    pub(crate) async fn node_of(&self, room: &str, from: &From) -> Option<String> {
+        let book = self.book()?;
+        self.seat_room(&book, room).await;
+        match &from.key {
+            Some(k) => book.node_of_key(room, &from.voice, k),
+            None => book.nodes_of(room, &from.voice).into_iter().next(),
+        }
+    }
+
+    /// The room's members, or the keys of one of them, changed since the call
+    /// was joined: read who is seated now and tell edge the roster. Whoever
+    /// was taken off the room leaves the call here.
     pub(crate) async fn roster_may_have_changed(&self, room: &str) {
         let Some(j) = self.current(room) else { return };
         let Some(book) = self.book() else { return };
-        let Ok(Some(view)) = self.rooms.view(room).await else { return };
-        self.seat_room(&book, room, &view.roster, &j.me.voice).await;
+        let voices: HashMap<String, String> = book.seats(room).0.into_iter().map(|(n, s)| (n, s.voice)).collect();
+        let gone = self.seat_room(&book, room).await;
         let Some(wire) = self.wire().await else { return };
         let roster = crate::call_wire::roster(&self.engine, &book, room).await;
         if let Err(e) = wire.call_roster_changed(roster) {
             tracing::info!(room, error = %e, "call: roster change not taken");
         }
+        let was_in: Vec<String> = {
+            let mut att = lock(&j.attendees);
+            gone.into_iter().filter(|n| att.remove(n)).collect()
+        };
+        if was_in.is_empty() {
+            return;
+        }
+        self.tell_attendees(room, &j, &wire);
+        for n in was_in {
+            let voice = voices.get(&n).cloned();
+            tracing::info!(room, left = %n, "call: an attendee is no member of the room any more");
+            j.events.put(
+                Some(format!("att:{n}")),
+                json!({ "type": self.left_type(room, &j, &n, voice.as_deref()), "member": voice, "node": n, "left": "removed" }),
+            );
+        }
     }
 
+    fn tell_attendees(&self, room: &str, j: &Joined, wire: &CallWire) {
+        let att: Vec<PeerRef> = j.attendees().iter().map(|n| PeerRef::new(n)).collect();
+        if let Err(e) = wire.set_call_attendees(att) {
+            tracing::info!(room, error = %e, "call: attendees not taken");
+        }
+    }
+
+    /// A person has left only when none of their devices is in the call:
+    /// `attendee_left` for the last one, `attendee_device_left` while another
+    /// is still in it.
+    fn left_type(&self, room: &str, j: &Joined, node: &str, voice: Option<&str>) -> &'static str {
+        let other = voice.is_some_and(|v| {
+            j.attendees().iter().any(|n| n != node && self.voice_of(room, n).as_deref() == Some(v))
+        });
+        if other { "attendee_device_left" } else { "attendee_left" }
+    }
+
+    /// A node joined this node's call in `room` (an answer to its ring, or
+    /// the call's own reach): put it on the roster and the attendees.
     pub(crate) async fn member_joined(&self, room: &str, node: &str) {
         let Some(j) = self.current(room) else { return };
         lock(&j.left).remove(node);
-        let fresh = lock(&j.attendees).insert(node.to_owned());
         let Some(book) = self.book() else { return };
-        if let Ok(Some(view)) = self.rooms.view(room).await {
-            self.seat_room(&book, room, &view.roster, &j.me.voice).await;
-        }
+        self.seat_room(&book, room).await;
+        let voice = self.voice_of(room, node);
+        let already = voice.is_some()
+            && j.attendees().iter().any(|n| n != node && self.voice_of(room, n) == voice);
+        let fresh = lock(&j.attendees).insert(node.to_owned());
         let Some(wire) = self.wire().await else { return };
         let roster = crate::call_wire::roster(&self.engine, &book, room).await;
         if let Err(e) = wire.call_roster_changed(roster) {
             tracing::info!(room, error = %e, "call: roster change not taken");
         }
         if fresh {
-            let att: Vec<PeerRef> = j.attendees().iter().map(|n| PeerRef::new(n)).collect();
             tracing::info!(room, attendees = ?j.attendees(), "call: attendees set");
-            if let Err(e) = wire.set_call_attendees(att) {
-                tracing::info!(room, error = %e, "call: attendees not taken");
-            }
+            self.tell_attendees(room, &j, &wire);
             j.events.put(
                 Some(format!("att:{node}")),
-                json!({ "type": "attendee_joined", "member": self.voice_of(room, node), "node": node }),
+                json!({ "type": if already { "attendee_device_joined" } else { "attendee_joined" },
+                        "member": voice, "node": node }),
             );
         }
     }
@@ -801,7 +860,7 @@ impl Calls {
             }
         };
         if let Some(j) = present {
-            if opener != j.me().voice {
+            if j.me().key.as_deref() != Some(opener.as_str()) {
                 self.tell_opener_joined(room, &j, &opener).await;
             }
             return Ok(v);
@@ -823,16 +882,17 @@ impl Calls {
             since_ms: chrono::Utc::now().timestamp_millis(),
             alert: crate::call_ring::Alert::Notify.token().to_owned(),
         };
-        for (voice, kem) in self.ring_targets(room, &j.me.voice).await {
-            if let Err(e) = self.send_ring(&voice, &kem, &ask, &j.me).await {
+        // The person's own other devices too: one of them may be the one in it.
+        for d in self.ring_targets(room, &j.me, true).await {
+            if let Err(e) = self.send_ring(&d.key, &d.kem, &ask, &j.me).await {
                 tracing::info!(room, error = %e, "call: could not ask a member whether it is in the call");
             }
         }
     }
 
     /// This node joined `j` through its call row, with no ring heard: tell
-    /// the call's opener (an `end {answered}` to its voice, as the answer to
-    /// a ring is), so its ring ends answered by this member.
+    /// the opener's device (an `end {answered}` to its room key, as the answer
+    /// to a ring is), so its ring ends answered by this member.
     async fn tell_opener_joined(&self, room: &str, j: &Joined, opener: &str) {
         let Some(kem) = self.rooms.voice_kem_of(opener).await else { return };
         let msg = crate::call_ring::Wire::End {
@@ -840,6 +900,7 @@ impl Calls {
             call_id: j.call_id,
             why: "answered".into(),
             joined_by: Some(j.me.voice.clone()),
+            joined_key: j.me.key.clone(),
         };
         if let Err(e) = self.send_ring(opener, &kem, &msg, &j.me).await {
             tracing::info!(room, error = %e, "call: could not tell the opener this node joined");
@@ -847,9 +908,9 @@ impl Calls {
     }
 
     /// [`Self::join`] once. With the call joined through the room's call row
-    /// (no ring heard), also the call row's author. `by_row`: whether the
-    /// room's call row may be joined (else, with no ring heard, a new call
-    /// opens).
+    /// (no ring heard), also the room key that signed the row (the opener's
+    /// device). `may_join_row`: whether the room's call row may be joined
+    /// (else, with no ring heard, a new call opens).
     async fn join_once(
         &self,
         room: &str,
@@ -883,35 +944,38 @@ impl Calls {
         let wire = self.wire().await.ok_or_else(|| {
             refusal(503, "call.plumbing", "Calls aren't available on this device right now.", "the mesh has no call wire")
         })?;
-        // This voice's own epoch key: a stream key derives from it.
-        let epoch = self
-            .rooms
-            .ensure_key(&view, person)
-            .await
-            .map_err(|e| refusal(503, "call.no_room_key", "This device doesn't have the room's key yet, so it can't start the call.", e.to_string()))?;
-        // The other voices' epoch keys: grants held in the store are
-        // installed into the room-key store edge's call wire reads (a grant
-        // only held in the store opens no chunk: rev 13, F2).
+        // This device's room key signs its streams; the call's keys come from
+        // the call's own group.
+        let seat = self.rooms.call_seat(room, person.iss()).await.ok_or_else(|| {
+            refusal(
+                503,
+                "call.no_room_key",
+                "This device doesn't have the room's key yet, so it can't start the call.",
+                "this device's room key does not open here",
+            )
+        })?;
+        // The call's row is read with the room's keys: grants held in the
+        // store are installed first.
         if let Err(e) = self.rooms.install_held_grants(&view, person.iss()).await {
             tracing::info!(room, error = %e, "call: held grants not installed at join");
         }
-        book.seat(room, &self.node, &me.voice);
-        // EVERY member's node this node can name goes on the call's roster,
-        // not only the caller's (Client 12-06: in a call of three, B never
-        // named C, so B refused A's relay of C's stream as naming an
-        // ancestor off its roster, and held no leg to C).
+        // EVERY device of the room this node can name goes on the call's
+        // roster, not only the caller's (Client 12-06: in a call of three, B
+        // never named C, so B refused A's relay of C's stream as naming an
+        // ancestor off its roster, and held no leg to C). The person's own
+        // other devices are among them.
         self.rooms.sync_bindings().await;
-        self.seat_room(&book, &view.group, &view.roster, &me.voice).await;
+        book.seat(room, &self.node, &seat.voice, &seat.key);
+        self.seat_room(&book, room).await;
         let answering = self.ring.incoming_in(room);
         let mut attendees: BTreeSet<String> = BTreeSet::new();
         attendees.insert(self.node.clone());
         let mut by_row = None;
         let (call_id, opened) = match &answering {
             Some(i) => {
-                // The caller's node only through a binding this node opened
-                // for the caller's room key; none, no direct media link.
+                // The caller's device, by the room's own rows; not known, the
+                // call's reach names it later.
                 if let Some(n) = &i.node {
-                    book.seat(room, n, &i.caller.voice);
                     attendees.insert(n.clone());
                 }
                 (i.call_id, false)
@@ -937,13 +1001,12 @@ impl Calls {
                     // not marked over, and is rejoined here.
                     .filter(|r| r.call_id.is_some_and(|id| !call_is_over(&id)))
                     .max_by_key(|r| r.at_ms);
-                match live.and_then(|r| r.call_id.map(|id| (id, r.author))) {
-                    Some((id, opener)) => {
-                        if opener != me.voice {
-                            if let Some(n) = self.rooms.node_of_room_key(room, &opener).await {
-                                book.seat(room, &n, &opener);
-                                attendees.insert(n);
-                            }
+                match live.and_then(|r| r.call_id.map(|id| (id, r.author, r.key))) {
+                    Some((id, voice, opener)) => {
+                        // The device that opened it, also when it is this
+                        // person's own other one.
+                        if let Some(n) = book.node_of_key(room, &voice, &opener) {
+                            attendees.insert(n);
                         }
                         tracing::info!(room, "call: joining the room's live call (no ring was heard)");
                         by_row = Some(opener);
@@ -964,11 +1027,11 @@ impl Calls {
         let spec = JoinSpec {
             room: Arc::from(room),
             call_id: CallId(call_id),
-            key: KeyName {
-                room: Arc::from(room),
-                minter: PeerRef::new(&self.node),
-                epoch,
-            },
+            // Only the device that drew the id founds the call's group. A
+            // rejoin, also after this node restarted, never does: two groups
+            // would stand under one id.
+            opened,
+            signer: Some(Arc::clone(&seat.signer)),
             roster,
             attendees: attendees.iter().map(|n| PeerRef::new(n)).collect(),
             relay,
@@ -1033,13 +1096,19 @@ impl Calls {
             field: StdMutex::new(crate::field_log::CallLog::joined(room, &call_id, body.video, opened)),
             answered: AtomicBool::new(false),
         });
+        // No key to publish under before this device is in the call's group:
+        // the stream waits for `Started` (`on_wire_event`).
+        let waits = matches!(outcome, JoinOutcome::Waiting { .. });
         if let JoinOutcome::Waiting { cause } = outcome {
             *lock(&j.waiting) = Some(cause);
+            j.publish_pending.store(true, Ordering::Release);
             j.events.put(Some("waiting".into()), json!({ "type": "call_waiting", "cause": cause }));
         }
         lock(&self.joined).insert(room.to_owned(), Arc::clone(&j));
         self.ensure_pump(wire.clone());
-        self.publish_own(&wire, &j).await;
+        if !waits {
+            self.publish_own(&wire, &j).await;
+        }
         if opened {
             if let Some(me_arc) = self.self_arc() {
                 me_arc.start_ring(room.to_owned(), call_id, body.video, alert, me, extra_ring);
@@ -1050,9 +1119,6 @@ impl Calls {
         }
         if let Some(me_arc) = self.self_arc() {
             tokio::spawn(sample_field(me_arc, room.to_owned(), Arc::clone(&j)));
-        }
-        if let Some(me_arc) = self.self_arc() {
-            tokio::spawn(install_keys_while_live(me_arc, room.to_owned(), person.iss().to_owned(), Arc::clone(&j)));
         }
         tracing::info!(room, relay, video = body.video, opened, "call: joined as the member");
         let mut v = self.join_view(&j, false).await;
@@ -1078,6 +1144,8 @@ impl Calls {
                 j.publish_pending.store(false, Ordering::Release);
             }
             Err(CallWireError::NoCall) => j.publish_pending.store(true, Ordering::Release),
+            // Not in the call's group yet: published at `Started`.
+            Err(e) if e.token() == "call_key_not_held" => j.publish_pending.store(true, Ordering::Release),
             Err(e) => {
                 tracing::info!(room = %j.room, error = %e, "call: own track not published");
                 j.events.put(None, json!({ "type": "publish_refused", "reason": e.token() }));
@@ -1108,6 +1176,13 @@ impl Calls {
     }
 
     async fn on_wire_event(&self, wire: &CallWire, ev: WireEvent) {
+        // A join in flight has started the call at edge and is still telling
+        // the caller, or writing the call's row: what edge says meanwhile is
+        // about that call. Dropped, a `Started` here would leave this
+        // device's stream unpublished for the whole call.
+        while lock(&self.joined).is_empty() && self.joining.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         let Some(j) = lock(&self.joined).values().next().cloned() else {
             return;
         };
@@ -1125,14 +1200,46 @@ impl Calls {
                     self.publish_own(wire, &j).await;
                 }
             }
-            WireEvent::Ended(_) => {
-                let mut e = lock(&j.ended);
-                if e.is_none() {
-                    *e = Some(("hung_up", "call.end.hung_up"));
-                }
+            WireEvent::Ended(summary) => self.ended_by_the_wire(&room, &j, &summary),
+            WireEvent::FirstSound { steps, .. } => {
+                j.events.put(
+                    None,
+                    json!({ "type": "first_sound", "asked_ms": steps.knocked_ms, "let_in_ms": steps.member_ms,
+                            "heard_ms": steps.heard_ms }),
+                );
+            }
+            // The call is not over: rows any member can write say it, so it
+            // is a word to the person, not an end.
+            WireEvent::GroupWentOn { .. } => {
+                j.events.put(Some("group_went_on".into()), json!({ "type": "start_a_new_call", "why": "group_went_on" }));
             }
             WireEvent::Call { event, .. } => self.on_call_event(&room, &j, event).await,
         }
+    }
+
+    /// Edge ended this call by itself (an end this node asked for took the
+    /// call off the joined list first). It is over here: pressing call opens
+    /// a new one.
+    fn ended_by_the_wire(&self, room: &str, j: &Arc<Joined>, summary: &ciris_edge::call::core::CallSummary) {
+        if summary.call_id.0 != j.call_id {
+            return;
+        }
+        let (token, id) = end_of(summary.cause);
+        *lock(&j.ended) = Some((token, id));
+        mark_call_over(j.call_id);
+        {
+            let mut map = lock(&self.joined);
+            if map.get(room).is_some_and(|now| Arc::ptr_eq(now, j)) {
+                map.remove(room);
+            }
+        }
+        tracing::info!(room, cause = summary.cause, "call: ended by the wire");
+        j.events.put(
+            None,
+            json!({ "type": "call_ended", "call_id": hex::encode(j.call_id), "ended": token, "reason_id": id,
+                    "cause": summary.cause }),
+        );
+        j.events.close();
     }
 
     async fn on_call_event(&self, room: &str, j: &Arc<Joined>, e: CallEvent) {
@@ -1202,15 +1309,12 @@ impl Calls {
                     tracing::info!(room, left = %p, attendees = ?j.attendees(), "call: attendee left");
                     if was_in {
                         if let Some(w) = self.wire().await {
-                            let att: Vec<PeerRef> = j.attendees().iter().map(|n| PeerRef::new(n)).collect();
-                            if let Err(e) = w.set_call_attendees(att) {
-                                tracing::info!(room, error = %e, "call: attendees not taken");
-                            }
+                            self.tell_attendees(room, j, &w);
                         }
                     }
                     j.events.put(
                         Some(format!("att:{p}")),
-                        json!({ "type": "attendee_left", "member": voice, "node": p,
+                        json!({ "type": self.left_type(room, j, &p, voice.as_deref()), "member": voice, "node": p,
                                 "stream_id": hex::encode(stream.0), "left": "left", "truncated": truncated }),
                     );
                 }
@@ -1246,7 +1350,7 @@ impl Calls {
                 let voice = self.voice_of(room, &p);
                 j.events.put(
                     Some(format!("att:{p}")),
-                    json!({ "type": "attendee_left", "member": voice, "node": p, "left": "lost" }),
+                    json!({ "type": self.left_type(room, j, &p, voice.as_deref()), "member": voice, "node": p, "left": "lost" }),
                 );
             }
             CallEvent::KeyRolled { epoch } => {
@@ -1282,6 +1386,23 @@ impl Calls {
                     json!({ "type": "leg_down", "member": voice, "node": p, "cause": cause, "up_for_ms": up_for_ms }),
                 );
             }
+            // Once per member and attendee list; they can still join later.
+            CallEvent::PeerMustUpdate { peer } => {
+                let p = peer.0.to_string();
+                j.events.put(
+                    Some(format!("upd:{p}")),
+                    json!({ "type": "member_must_update", "member": self.voice_of(room, &p), "node": p }),
+                );
+            }
+            CallEvent::PeerInOtherCall { peer } => {
+                let p = peer.0.to_string();
+                j.events.put(
+                    Some(format!("other:{p}")),
+                    json!({ "type": "member_in_other_call", "member": self.voice_of(room, &p), "node": p }),
+                );
+            }
+            // `first_sound` says it, with the steps before it.
+            CallEvent::FirstFrame { .. } => {}
             CallEvent::LegPathChanged { peer, from, to, .. } => {
                 let p = peer.0.to_string();
                 let voice = self.voice_of(room, &p);
@@ -1398,12 +1519,17 @@ impl Calls {
     fn in_call_view(&self, j: &Joined) -> serde_json::Value {
         let linked = j.others_linked();
         let mut people: Vec<(String, Vec<String>, bool)> = Vec::new();
+        // This person's other devices in the call.
+        let mut mine: Vec<String> = Vec::new();
         for n in j.attendees().into_iter().chain(linked.iter().cloned()) {
             if n == self.node {
                 continue;
             }
             let person = self.voice_of(&j.room, &n).unwrap_or_else(|| n.clone());
             if person == j.me.voice {
+                if !mine.contains(&n) {
+                    mine.push(n);
+                }
                 continue;
             }
             let up = linked.contains(&n);
@@ -1418,7 +1544,7 @@ impl Calls {
             }
         }
         json!({
-            "me": { "node": self.node, "person": j.me.voice },
+            "me": { "node": self.node, "person": j.me.voice, "other_devices": mine },
             "people": people.into_iter().map(|(p, n, c)| json!({ "person": p, "nodes": n, "connected": c })).collect::<Vec<_>>(),
         })
     }
@@ -1437,8 +1563,7 @@ impl Calls {
             if Some(&v) == me_voice.as_ref() {
                 continue;
             }
-            let node = self.book().and_then(|b| b.node_of(room, &v));
-            let nodes: Vec<String> = node.into_iter().collect();
+            let nodes: Vec<String> = self.book().map(|b| b.nodes_of(room, &v)).unwrap_or_default();
             let live = nodes.iter().any(|n| mesh.as_ref().is_some_and(|m| m.knows_peer(n)));
             let in_call = nodes.iter().any(|n| attendees.contains(n));
             out.push(json!({
@@ -1590,7 +1715,8 @@ impl Calls {
     pub async fn from_for(&self, room: &str, person: &Writer) -> Option<From> {
         let view = self.rooms.view(room).await.ok()??;
         let (voice, kem) = self.rooms.voice_kem(&view, person.iss()).await?;
-        Some(From { voice, kem })
+        let key = self.rooms.call_seat(room, person.iss()).await.map(|s| s.key);
+        Some(From { voice, key, kem })
     }
 
     /// Decline the ring this device is hearing in `room`.
@@ -1783,6 +1909,19 @@ pub(crate) fn mark_call_over(id: [u8; 32]) {
     }
 }
 
+/// How an end by edge's call wire reads here: the state's token and the id of
+/// its words.
+fn end_of(cause: &str) -> (&'static str, &'static str) {
+    match cause {
+        "call_not_let_in" => ("not_let_in", "call.end.not_let_in"),
+        "call_group_left" | "call_not_a_member" => ("removed", "call.end.removed"),
+        "call_group_stranded" => ("lost", "call.end.start_a_new_call"),
+        "call_start_failed" => ("not_started", "call.end.not_started"),
+        "call_end_backgrounded" => ("backgrounded", "call.end.backgrounded"),
+        _ => ("hung_up", "call.end.hung_up"),
+    }
+}
+
 fn frame_budget(video: bool) -> serde_json::Value {
     if video {
         json!(ciris_edge::call::fragment::MAX_FRAME_BYTES)
@@ -1793,35 +1932,6 @@ fn frame_budget(video: bool) -> serde_json::Value {
 
 /// Watch a call this node just joined for [`CALL_FULL_WINDOW`]: if it holds
 /// more than [`CALL_MAX_PEOPLE`] people, say so and leave.
-/// While this call is live: when edge's call wire dropped a chunk for a key
-/// it does not hold (`call_key_not_held` grew), install the grants the store
-/// holds now (a publisher's grant can land after the join, or a publisher can
-/// roll its epoch). Rev 13, F2.
-async fn install_keys_while_live(calls: Arc<Calls>, room: String, person: String, mine: Arc<Joined>) {
-    let mut seen = 0u64;
-    loop {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        match calls.current(&room) {
-            Some(j) if Arc::ptr_eq(&j, &mine) => {}
-            _ => return,
-        }
-        let Some(w) = calls.wire().await else { continue };
-        let now = w
-            .call_counters()
-            .into_iter()
-            .find(|(k, _)| *k == "call_key_not_held")
-            .map_or(0, |(_, v)| v);
-        if now <= seen {
-            continue;
-        }
-        seen = now;
-        let Ok(Some(view)) = calls.rooms.view(&room).await else { continue };
-        if let Err(e) = calls.rooms.install_held_grants(&view, &person).await {
-            tracing::info!(room, error = %e, "call: held grants not installed while live");
-        }
-    }
-}
-
 async fn hold_to_call_size(calls: Arc<Calls>, room: String, mine: Arc<Joined>) {
     let until = tokio::time::Instant::now() + CALL_FULL_WINDOW;
     while tokio::time::Instant::now() < until {
@@ -2087,15 +2197,18 @@ async fn layers(
             json!({ "expected": "{max_spatial,max_temporal,max_quality} or \"audio_only\"" }),
         );
     };
-    // `member` is a voice (or a node): every stream of that member's node.
-    let node = calls
-        .book()
-        .and_then(|bk| bk.node_of(&room, &b.member))
-        .unwrap_or_else(|| b.member.clone());
-    lock(&j.caps).insert(node.clone(), policy);
+    // `member` is a voice (or a node): every stream of each of that member's
+    // devices.
+    let mut nodes = calls.book().map(|bk| bk.nodes_of(&room, &b.member)).unwrap_or_default();
+    if nodes.is_empty() {
+        nodes.push(b.member.clone());
+    }
+    for n in &nodes {
+        lock(&j.caps).insert(n.clone(), policy);
+    }
     let streams: Vec<StreamId> = lock(&j.streams)
         .iter()
-        .filter(|(_, (p, _))| *p == node)
+        .filter(|(_, (p, _))| nodes.contains(p))
         .map(|(s, _)| StreamId(*s))
         .collect();
     if let Some(w) = calls.wire().await {
@@ -2719,6 +2832,14 @@ fn name_people_with(v: &mut serde_json::Value, person_of: &dyn Fn(&str) -> Optio
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_end_by_the_wire_is_told_by_name() {
+        assert_eq!(super::end_of("call_not_let_in").0, "not_let_in");
+        assert_eq!(super::end_of("call_group_left").0, "removed");
+        assert_eq!(super::end_of("call_group_stranded").1, "call.end.start_a_new_call");
+        assert_eq!(super::end_of("call_end_host").0, "hung_up");
+    }
+
+    #[test]
     fn people_are_named_only_when_known() {
         let who = |k: &str| (k == "rk-alice").then(|| "alice".to_owned());
         let mut v = json!({
@@ -2787,10 +2908,10 @@ mod tests {
 
     #[test]
     fn a_ring_message_round_trips_through_its_seal_plaintext() {
-        let from = From { voice: "v".into(), kem: vec![1, 2] };
+        let from = From { voice: "v".into(), key: Some("k".into()), kem: vec![1, 2] };
         for w in [
             crate::call_ring::Wire::Ring { room: "r".into(), call_id: [7; 32], video: true, since_ms: 5, alert: "ring".into() },
-            crate::call_ring::Wire::End { room: "r".into(), call_id: [7; 32], why: "answered".into(), joined_by: Some("b".into()) },
+            crate::call_ring::Wire::End { room: "r".into(), call_id: [7; 32], why: "answered".into(), joined_by: Some("b".into()), joined_key: Some("b2".into()) },
             crate::call_ring::Wire::Decline { room: "r".into(), call_id: [7; 32], reason: "busy".into(), live_call: None },
             crate::call_ring::Wire::Decline { room: "r".into(), call_id: [7; 32], reason: "busy".into(), live_call: Some([8; 32]) },
         ] {

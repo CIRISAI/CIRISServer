@@ -296,15 +296,31 @@ pub async fn owned_in_room(engine: &Engine, room: &str, room_key: &str, node: &s
     false
 }
 
-/// **Every (room key, node) pair of `room` by its in-room owner bindings**:
-/// the concluded ownership rows placed in the room, each authored by a room
-/// key and naming the node that key runs on (signed by the room key AND the
-/// node). This is what a CALL needs to name a member's node: the pair is in
-/// the room's own rows, held by every member, whether or not this node has
-/// opened that room key's person binding (which only says WHO the member
-/// is, and is opened pairwise). Without it, in a room of three the two
-/// invitees could not name each other's nodes, and no call of three worked.
-pub async fn nodes_in_room(engine: &Engine, room: &str) -> Vec<(String, String)> {
+/// A node of a room and the room key that says so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InRoom {
+    /// The voice the room key signs as (the binding's author).
+    pub voice: String,
+    /// The room key that signed the binding: the voice's first key, or the
+    /// key of a later device of the person.
+    pub key: String,
+    /// The node it runs on.
+    pub node: String,
+}
+
+/// **Every node of `room` by its in-room owner bindings**: the concluded
+/// ownership rows placed in the room, each signed by a room key AND by the
+/// node that key runs on. This is what a CALL needs to name a member's
+/// node: the pair is in the room's own rows, held by every member, whether
+/// or not this node has opened that room key's person binding (which only
+/// says WHO the member is, and is opened pairwise). Without it, in a room of
+/// three the two invitees could not name each other's nodes, and no call of
+/// three worked.
+///
+/// `key` is what a held statement says: a caller checks it against the keys
+/// the room seats (`seats::wrap_set_to`), since a row can also hold a
+/// statement that proves nothing.
+pub async fn nodes_in_room(engine: &Engine, room: &str) -> Vec<InRoom> {
     let dir = engine.federation_directory();
     let family = ciris_verify_core::namespace_match::family_id(crate::auth::ownership::OWNERSHIP_FAMILY);
     let Ok(ids) = ciris_persist::ask::rows::rows_by_family(dir.as_ref(), &family).await else {
@@ -316,8 +332,18 @@ pub async fn nodes_in_room(engine: &Engine, room: &str) -> Vec<(String, String)>
         let Some((author, node, r)) = voices.iter().find_map(|st| in_room_binding_of(st)) else {
             continue;
         };
-        if r == room && seats::row_concluded(dir.as_ref(), &id).await.unwrap_or(false) {
-            out.push((author, node));
+        if r != room || !seats::row_concluded(dir.as_ref(), &id).await.unwrap_or(false) {
+            continue;
+        }
+        for st in &voices {
+            let Ok(said) = ciris_persist::ask::rows::decode_statement(st) else { continue };
+            if said.iss == author {
+                out.push(InRoom {
+                    voice: author.clone(),
+                    key: ciris_verify_core::edition2::identity_ref(&said.kid),
+                    node: node.clone(),
+                });
+            }
         }
     }
     out

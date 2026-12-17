@@ -147,6 +147,10 @@ const VOICES_FILE: &str = "server-room-voices.db";
 mod device_add;
 pub use device_add::{JoinOffer, Seated};
 
+// 0.7.2: this device's seat in the rooms' MLS groups.
+mod group_seats;
+pub use group_seats::CallSeat;
+
 // ─── Refusals ───────────────────────────────────────────────────────────────
 
 /// A refusal of a room verb, by stable token.
@@ -1276,6 +1280,8 @@ pub struct RoomsHost {
     receipts_missing: Arc<std::sync::Mutex<BTreeMap<[u8; 32], std::time::Instant>>>,
     /// A file was withdrawn: what this node said about it is due again.
     file_withdrawn: Arc<tokio::sync::Notify>,
+    /// What edge was told of this device's seats ([`group_seats`]).
+    group_seats: Arc<group_seats::GroupSeats>,
 }
 
 /// What [`RoomsHost::sign_owed_receipts`] did.
@@ -1596,8 +1602,8 @@ impl RoomsHost {
                     people.insert(v.person.clone());
                 }
                 if !v.group.is_empty() {
-                    for (_, node) in crate::room_binding::nodes_in_room(&self.engine, &v.group).await {
-                        nodes.insert(node);
+                    for at in crate::room_binding::nodes_in_room(&self.engine, &v.group).await {
+                        nodes.insert(at.node);
                     }
                 }
             }
@@ -2464,6 +2470,27 @@ impl RoomsHost {
         self.kem_of(voice).await.ok().flatten()
     }
 
+    /// Every live key `room` seats, with the voice it speaks for and its
+    /// `kem_xwing_pubkey`: each device of each member. A key whose record is
+    /// not held is left out (logged).
+    pub(crate) async fn seated_devices(&self, room: &str) -> Vec<SeatedDevice> {
+        let keys = match self.seated_keys(room).await {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::info!(room, refusal = %e, "rooms: the room's keys do not read");
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for (voice, key) in keys {
+            match self.voice_kem_of(&key).await {
+                Some(kem) => out.push(SeatedDevice { voice, key, kem }),
+                None => tracing::info!(room, %voice, %key, "rooms: no kem_xwing_pubkey held for a device's room key"),
+            }
+        }
+        out
+    }
+
     /// The room's call rows (`chat:call:v1`) held here, each opened when
     /// this node holds its key.
     pub async fn call_rows(&self, room: &RoomView) -> Vec<CallRow> {
@@ -2489,6 +2516,7 @@ impl RoomsHost {
             out.push(CallRow {
                 row: row_hex(&h.row.row_id),
                 author: h.row.author.clone().unwrap_or_default(),
+                key: identity_ref(&h.row.kid),
                 at_ms: h.row.asserted_at_ms,
                 call_id: inner
                     .as_ref()
@@ -2557,6 +2585,7 @@ impl RoomsHost {
             receipts_said: ReceiptsSaid::default(),
             receipts_missing: Arc::default(),
             file_withdrawn: Arc::default(),
+            group_seats: Arc::default(),
         }
     }
 
@@ -2782,6 +2811,7 @@ impl RoomsHost {
     /// (rev 10: every local write is followed by this, so a link re-reads
     /// the feed now, not at its next repeating pass).
     pub(crate) async fn wake(&self) {
+        self.group_seats.changed.notify_one();
         if let Some(m) = self.mesh() {
             m.store_changed().await;
         }
@@ -8276,6 +8306,17 @@ struct Held {
     row: ciris_persist::federation::edition2::door::AdmittedRow,
 }
 
+/// One device's room key in a private room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeatedDevice {
+    /// The voice it speaks for.
+    pub(crate) voice: String,
+    /// The key.
+    pub(crate) key: String,
+    /// Its X-Wing public key.
+    pub(crate) kem: Vec<u8>,
+}
+
 /// One `chat:call:v1` row as this node reads it.
 #[derive(Debug, Clone)]
 pub struct CallRow {
@@ -8283,6 +8324,8 @@ pub struct CallRow {
     pub row: String,
     /// The opener's key (a voice in a private room).
     pub author: String,
+    /// The key that signed the row: the opener's device in the room.
+    pub key: String,
     /// When it was asserted, ms.
     pub at_ms: u64,
     /// The sealed map's `call_id`, when this node opened it.

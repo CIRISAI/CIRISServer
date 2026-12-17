@@ -828,29 +828,31 @@ impl MeshRuntime {
         // every call by name (`call_refused_shaped_only`).
         let book = crate::call_wire::CallBook::new();
         let handle_cell: crate::call_wire::HandleCell = Arc::new(tokio::sync::RwLock::new(None));
-        let voice_keys = Arc::new(crate::call_wire::VoiceKeys {
-            book: Arc::clone(&book),
-            handle: std::sync::OnceLock::new(),
-        });
-        let _ = voice_keys.handle.set(Arc::clone(&handle_cell));
         let ports = s.call_ports.clone().unwrap_or_else(|| crate::call_wire::CallPorts {
             members: Arc::new(crate::call_wire::BookMembers {
                 engine: Arc::clone(&engine),
                 book: Arc::clone(&book),
             }),
-            keys: Arc::clone(&voice_keys) as Arc<dyn ciris_edge::call::keys::CallKeys>,
         });
         wire.call = Some(ciris_edge::mesh::wire::call::CallWireConfig {
             me: me.clone(),
-            keys: ports.keys,
             members: ports.members,
             signer: Arc::new(crate::call_wire::EngineBindingSigner(Arc::clone(&engine))),
             clock: Arc::new(ciris_edge::call::api::SystemClock),
         });
+        // A call's keys come from an MLS group of its own (0.7.2). The door
+        // reads who may be in it from this node's store; the groups are kept
+        // in the sealed state below (without it edge runs no MLS, and every
+        // call is refused by name: `call_no_groups`).
+        wire.mls = Some(ciris_edge::mesh::wire::mls::MlsWireConfig::with_store_door(
+            Arc::clone(&store) as Arc<dyn StorePort>,
+            Arc::new(|| u64::try_from(wall_now_ms()).unwrap_or(0)),
+            Arc::new(|token| tracing::debug!(token, "mls: the leaf door")),
+        ));
         let step_t0 = std::time::Instant::now();
         match SealedKv::open(&store, s.data_dir.join(ROOM_STATE_FILE)).await {
             Ok(kv) => wire.room_state = Some(Arc::new(kv)),
-            Err(e) => tracing::warn!(error = %e, "mesh: sealed room-key store did not open; no rooms wire"),
+            Err(e) => tracing::warn!(error = %e, "mesh: sealed room-key store did not open; no rooms wire and no calls"),
         }
         mesh_start_step("sealed_room_state", step_t0);
 
