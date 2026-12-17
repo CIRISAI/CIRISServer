@@ -94,6 +94,10 @@ pub const RING_STALE_AFTER: Duration = Duration::from_secs(60);
 /// also brings a leg up (edge's call is per room; no leg event names a call
 /// id), and says so with `decline {busy, live_call}` within this time.
 pub const LEG_ANSWER_GRACE: Duration = Duration::from_secs(3);
+/// An answer, a decline or an end the mesh had no route for is sent again
+/// this often, for this long (a ring lasts no longer).
+const WORD_RETRY_EVERY: Duration = Duration::from_secs(2);
+const WORD_RETRY_FOR: Duration = RING_TIMEOUT;
 /// At most this many rings from one voice per [`RATE_WINDOW`].
 pub const RATE_MAX: usize = 6;
 /// The receiver rate's window.
@@ -548,6 +552,64 @@ impl Calls {
         Ok(id)
     }
 
+    /// Send a word of a call that has to arrive (an answer, a decline, an
+    /// end) and say what became of it within `wait` (`pending` when nothing
+    /// did yet). The mesh sends a room message once and holds none: in a new
+    /// room, before the rows that name a device's node have arrived, it is
+    /// `no_route` at once, and the caller rang on until the ring ran out. It
+    /// is sent again until it is delivered ([`Self::repeat_word`]).
+    pub(crate) async fn send_word(&self, key: &str, kem: &[u8], msg: Wire, from: &From, wait: Duration) -> Result<String, String> {
+        let id = self.send_ring(key, kem, &msg, from).await?;
+        let until = Instant::now() + wait;
+        let out = loop {
+            if let Some(o) = self.rooms.envelope_outcome(&id) {
+                break o;
+            }
+            if Instant::now() >= until {
+                break "pending".to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        if word_again(Some(&out)) != Again::No {
+            if let Some(me) = self.self_arc() {
+                let (key, kem, from) = (key.to_owned(), kem.to_vec(), from.clone());
+                tokio::spawn(async move { me.repeat_word(&key, &kem, &msg, &from, id).await });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn repeat_word(&self, key: &str, kem: &[u8], msg: &Wire, from: &From, mut id: [u8; 16]) {
+        let until = Instant::now() + WORD_RETRY_FOR;
+        let mut again = 0u32;
+        while Instant::now() < until {
+            tokio::select! {
+                () = tokio::time::sleep(WORD_RETRY_EVERY) => {}
+                () = crate::node_control::stopping() => return,
+            }
+            match word_again(self.rooms.envelope_outcome(&id).as_deref()) {
+                Again::No => {
+                    if again > 0 {
+                        tracing::info!(room = %msg.room(), again, "call: an answer, decline or end arrived after it was sent again");
+                    }
+                    return;
+                }
+                Again::Wait => {}
+                Again::Send => match self.send_ring(key, kem, msg, from).await {
+                    Ok(next) => {
+                        id = next;
+                        again += 1;
+                    }
+                    Err(e) => {
+                        tracing::info!(room = %msg.room(), error = %e, "call: an answer, decline or end could not be sent again");
+                        return;
+                    }
+                },
+            }
+        }
+        tracing::info!(room = %msg.room(), again, "call: an answer, decline or end never reached the other device");
+    }
+
     /// One delivered envelope: open it as a ring under a voice held here, or
     /// leave it (an invitation is the rooms code's).
     pub(crate) async fn on_envelope(&self, rcpt: [u8; 32], bytes: &[u8]) {
@@ -635,7 +697,7 @@ impl Calls {
                                 joined_by: Some(j.me().voice.clone()),
                                 joined_key: j.me().key.clone(),
                             };
-                            if let Err(e) = self.send_ring(from.address(), &from.kem, &here, j.me()).await {
+                            if let Err(e) = self.send_word(from.address(), &from.kem, here, j.me(), Duration::ZERO).await {
                                 tracing::info!(room = %room, error = %e, "call: could not tell a member this node is in the call");
                             }
                             if let Some(n) = &node {
@@ -648,7 +710,7 @@ impl Calls {
                                 reason: "busy".into(),
                                 live_call: Some(j.call_id()),
                             };
-                            match self.send_ring(from.address(), &from.kem, &busy, j.me()).await {
+                            match self.send_word(from.address(), &from.kem, busy, j.me(), Duration::ZERO).await {
                                 Ok(_) => tracing::info!(room = %room, "call: rung for another call while in a live call; told the caller the live call"),
                                 Err(e) => tracing::info!(room = %room, error = %e, "call: could not tell the caller the live call"),
                             }
@@ -793,7 +855,7 @@ impl Calls {
                     };
                     for k in quiet {
                         let Some(kem) = self.rooms.voice_kem_of(&k).await else { continue };
-                        let _ = self.send_ring(&k, &kem, &end, j.me()).await;
+                        let _ = self.send_word(&k, &kem, end.clone(), j.me(), Duration::ZERO).await;
                     }
                 }
                 // The member is in another call of the room. This node opened
@@ -1075,7 +1137,7 @@ impl Calls {
             joined_key: joined.and_then(|(_, k)| k),
         };
         for d in to.iter().filter(|d| rung.contains(&d.key)) {
-            let _ = self.send_ring(&d.key, &d.kem, &end, &from).await;
+            let _ = self.send_word(&d.key, &d.kem, end.clone(), &from, Duration::ZERO).await;
         }
         tracing::info!(room = %room, why, "call: ringing over");
     }
@@ -1158,7 +1220,10 @@ impl Calls {
                     reason: reason.to_owned(),
                     live_call: None,
                 };
-                self.send_ring(i.caller.address(), &i.caller.kem, &msg, &from).await.is_ok()
+                // Told means delivered: handed to the mesh is not told.
+                self.send_word(i.caller.address(), &i.caller.kem, msg, &from, Duration::from_secs(1))
+                    .await
+                    .is_ok_and(|o| o == "delivered")
             }
             None => false,
         };
@@ -1178,14 +1243,26 @@ impl Calls {
             joined_by: Some(from.voice.clone()),
             joined_key: from.key.clone(),
         };
-        let id = self.send_ring(i.caller.address(), &i.caller.kem, &msg, from).await.ok()?;
-        for _ in 0..30 {
-            if let Some(o) = self.rooms.envelope_outcome(&id) {
-                return Some(o);
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Some("pending".into())
+        self.send_word(i.caller.address(), &i.caller.kem, msg, from, Duration::from_secs(3)).await.ok()
+    }
+}
+
+/// What to do about a sent word of a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Again {
+    /// It arrived.
+    No,
+    /// Still under way.
+    Wait,
+    /// It did not arrive: send it again.
+    Send,
+}
+
+fn word_again(outcome: Option<&str>) -> Again {
+    match outcome {
+        Some("delivered" | "held") => Again::No,
+        None | Some("pending") => Again::Wait,
+        Some(_) => Again::Send,
     }
 }
 
@@ -1275,6 +1352,16 @@ mod tests {
         let rings = 1 + RING_TIMEOUT.as_secs() / RING_RETRY_EVERY.as_secs();
         assert!(usize::try_from(rings).unwrap() <= RATE_MAX, "{rings} rings in one ring > RATE_MAX");
         assert!(RING_TIMEOUT <= RATE_WINDOW);
+    }
+
+    #[test]
+    fn an_answer_with_no_route_is_sent_again_and_a_delivered_one_is_not() {
+        assert_eq!(word_again(Some("no_route")), Again::Send, "a new room: the route is named by rows still under way");
+        assert_eq!(word_again(Some("expired")), Again::Send);
+        assert_eq!(word_again(None), Again::Wait, "no second copy of one still under way");
+        assert_eq!(word_again(Some("delivered")), Again::No);
+        // A refused claim to a room key is asked again after 30 s at edge.
+        assert!(WORD_RETRY_FOR > Duration::from_secs(30));
     }
 
     #[test]

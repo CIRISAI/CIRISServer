@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ciris_crypto::composite::CompositeSigningKey;
-use ciris_edge::mesh::wire::mls::{MlsOut, MlsSeat, RosterNote};
+use ciris_edge::mesh::wire::mls::{CommitWaitCause, MlsOut, MlsSeat, RosterNote};
 use ciris_edge::rooms::mls::rows::MlsRowSigner;
 use ciris_edge::store_port::mls::{MlsPen, MlsRoomKind, MlsVoice};
 use ciris_edge::store_port::RowId as EdgeRow;
@@ -345,7 +345,7 @@ async fn run(host: RoomsHost, mut stop: tokio::sync::watch::Receiver<bool>) {
         (h.admitted(), h.mls_events())
     };
     if let Some(rx) = events {
-        tokio::spawn(log_events(rx));
+        tokio::spawn(take_events(host.clone(), rx));
     }
     let mut cursor = StatementCursor { admitted_us: now_us(), statement_id: [0; 32] };
     let mut due = true;
@@ -376,9 +376,19 @@ async fn run(host: RoomsHost, mut stop: tokio::sync::watch::Receiver<bool>) {
 }
 
 /// What edge's MLS runtime tells the host. Nothing here is the host's to
-/// answer: a device that lost its place asks for it again by itself.
-async fn log_events(mut rx: tokio::sync::mpsc::Receiver<MlsOut>) {
+/// answer: a device that lost its place asks for it again by itself. Who is
+/// not let into the running call yet is said in the call.
+async fn take_events(host: RoomsHost, mut rx: tokio::sync::mpsc::Receiver<MlsOut>) {
     while let Some(ev) = rx.recv().await {
+        if let MlsOut::CommitWaits { group, cause } = &ev {
+            if let Some(call) = group.call_id() {
+                let member = match cause {
+                    CommitWaitCause::DeviceNotSeated { member, .. } => Some(member.as_str()),
+                    _ => None,
+                };
+                host.calls().group_waits(group.room(), &call, member, cause.token());
+            }
+        }
         match &ev {
             MlsOut::Epoch { .. } => tracing::debug!(event = ?ev, "mls: a group moved on"),
             MlsOut::CommitRefused { .. } | MlsOut::StartsForked { .. } => {

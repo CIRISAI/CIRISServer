@@ -784,6 +784,24 @@ impl Calls {
         if other { "attendee_device_left" } else { "attendee_left" }
     }
 
+    /// Whether another device of `node`'s person holds a leg of this call.
+    fn other_device_linked(&self, room: &str, j: &Joined, node: &str, voice: Option<&str>) -> bool {
+        let linked = lock(&j.linked).clone();
+        voice.is_some_and(|v| linked.iter().any(|n| n != node && self.voice_of(room, n).as_deref() == Some(v)))
+    }
+
+    /// Edge's MLS runtime: two changes of the room's roster were made at once,
+    /// and somebody, or everybody new, is not let into the room's groups until
+    /// a later change names both. The running call goes on; the app says so.
+    pub(crate) fn group_waits(&self, room: &str, call_id: &[u8; 32], member: Option<&str>, cause: &str) {
+        let Some(j) = self.current(room).filter(|j| j.call_id == *call_id) else { return };
+        tracing::info!(room, member, cause, "call: somebody is not let into the call yet");
+        j.events.put(
+            Some(format!("waits:{}", member.unwrap_or("all"))),
+            json!({ "type": "member_waits", "member": member, "cause": cause }),
+        );
+    }
+
     /// A node joined this node's call in `room` (an answer to its ring, or
     /// the call's own reach): put it on the roster and the attendees.
     pub(crate) async fn member_joined(&self, room: &str, node: &str) {
@@ -902,7 +920,7 @@ impl Calls {
             joined_by: Some(j.me.voice.clone()),
             joined_key: j.me.key.clone(),
         };
-        if let Err(e) = self.send_ring(opener, &kem, &msg, &j.me).await {
+        if let Err(e) = self.send_word(opener, &kem, msg, &j.me, std::time::Duration::ZERO).await {
             tracing::info!(room, error = %e, "call: could not tell the opener this node joined");
         }
     }
@@ -1383,7 +1401,8 @@ impl Calls {
                 let voice = self.voice_of(room, &p);
                 j.events.put(
                     Some(format!("leg:{p}")),
-                    json!({ "type": "leg_down", "member": voice, "node": p, "cause": cause, "up_for_ms": up_for_ms }),
+                    json!({ "type": "leg_down", "member": voice, "node": p, "cause": cause, "up_for_ms": up_for_ms,
+                            "member_linked": self.other_device_linked(room, j, &p, voice.as_deref()) }),
                 );
             }
             // Once per member and attendee list; they can still join later.
