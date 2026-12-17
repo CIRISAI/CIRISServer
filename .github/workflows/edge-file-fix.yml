@@ -142,12 +142,13 @@ jobs:
       max-parallel: 8
       matrix:
         run: [files_unopened.1, files_unopened.2, files_unopened.3, file_to_both_devices.1, file_to_both_devices.2,
+              file_to_both_devices.4, file_to_both_devices.5, file_to_both_devices.6,
               file_to_both_devices.3, call_rejoin.1, call_rejoin3.1, call_rejoin_other.1, call_rejoin_joined.1,
               call_split_ring.1, call_split_ring_bob_first.1, call_leave_stays_gone.1, call_introducer_leaves.1,
               disk_full.1, withdraw_devices.1, home_gains_ai.1, home_loses_ai.1, home_set_up_without_ai.1]
     steps:
       - uses: actions/checkout@v4
-        with: {repository: CIRISAI/CIRISHarness, ref: docs/server-scenarios, persist-credentials: false}
+        with: {repository: CIRISAI/CIRISHarness, ref: feat/file-hang-evidence, persist-credentials: false}
       - uses: actions/setup-python@v6
         with: {python-version: '3.12'}
       - uses: actions/download-artifact@v4
@@ -197,6 +198,25 @@ jobs:
           for d in pathlib.Path("w").glob("*/node*.log"):
               with gzip.open(out / f"{d.parent.name}-{d.name}.gz", "wt") as f:
                   f.write(clean(d.read_text(errors="replace")))
+      - name: Keep the stores of a file scenario, only the tables about rows and files
+        if: ${{ always() && startsWith(matrix.run, 'file') }}
+        shell: python
+        run: |
+          import pathlib, sqlite3
+          KEEP = {"ceg_changes", "ceg_generation", "ceg_row_names", "ceg_statements", "federation_blobs",
+                  "federation_blob_associations", "federation_dag_chunks", "federation_keys", "refinery_schema_history"}
+          out = pathlib.Path("logs"); out.mkdir(exist_ok=True)
+          for db in pathlib.Path("w").rglob("ciris_engine.db"):
+              to = out / f"{db.relative_to('w').parts[0]}-store.db"
+              src, dst = sqlite3.connect(db), sqlite3.connect(to)
+              src.backup(dst); src.close()
+              for kind, name in dst.execute("select type, name from sqlite_master where type in ('trigger', 'view')").fetchall():
+                  dst.execute(f'drop {kind} "{name}"')
+              for (name,) in dst.execute("select name from sqlite_master where type = 'table' and name not like 'sqlite_%'").fetchall():
+                  if name not in KEEP:
+                      dst.execute(f'drop table if exists "{name}"')
+              dst.commit(); dst.execute("vacuum"); dst.close()
+              print(to, to.stat().st_size // 1024, "KB")
       - if: always()
         uses: actions/upload-artifact@v4
         with: {name: "logs-${{ matrix.run }}", path: logs, retention-days: 7}
