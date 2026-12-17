@@ -313,7 +313,6 @@ struct OwnRouteTerms {
     store: Arc<PersistStore>,
     key_id: String,
     transport: ciris_persist::federation::edition2::occurrence::BindTransport,
-    listen: Option<SocketAddr>,
 }
 
 static OWN_ROUTE: RwLock<Option<OwnRouteTerms>> = RwLock::new(None);
@@ -343,17 +342,16 @@ pub async fn republish_own_route_after_announce(node_key_id: &str) {
                 Arc::clone(&t.store),
                 t.key_id.clone(),
                 t.transport.clone(),
-                t.listen,
             )
         }),
         Err(_) => None,
     };
-    let Some((engine, store, key_id, transport, listen)) = terms else {
+    let Some((engine, store, key_id, transport)) = terms else {
         tracing::info!(node_key_id, "announce: no running mesh for this node; its next start states the route's scope");
         return;
     };
     let me = PeerRef::new(&key_id);
-    if let Err(e) = ensure_own_route(&engine, &store, &me, &key_id, transport, listen, true).await {
+    if let Err(e) = ensure_own_route(&engine, &store, &me, &key_id, transport, true).await {
         tracing::warn!(node_key_id, error = %format!("{e:#}"), "announce: own route republish failed; the next mesh start retries");
     }
 }
@@ -361,18 +359,22 @@ pub async fn republish_own_route_after_announce(node_key_id: &str) {
 /// Put the node's route row in the store when the one in force is not ours
 /// (first boot, or new transport / transit keys). Persist produces and
 /// admits it; the server only supplies the terms.
+///
+/// The row carries NO `dial_hints`: an announced node's route sits at
+/// `federation`, where anybody reads it, so a hint there would publish the
+/// address the node listens on. A contact gets the address from the contact
+/// code the person hands over; a serve seat's addresses are in the genesis
+/// bundle's seat binding.
 async fn ensure_own_route(
     engine: &Arc<Engine>,
     store: &PersistStore,
     me: &PeerRef,
     key_id: &str,
     transport: ciris_persist::federation::edition2::occurrence::BindTransport,
-    listen: Option<SocketAddr>,
     force: bool,
 ) -> Result<()> {
     use ciris_persist::federation::edition2::names::RowId as EngineRow;
     use ciris_persist::federation::edition2::occurrence::{publish_bind, BindTerms};
-    use ciris_verify_core::edition2::fedcode::Hint;
 
     let now = wall_now_ms();
     let prior = match store.node_route(me, now).await {
@@ -415,13 +417,6 @@ async fn ensure_own_route(
             EngineRow::of_statement(&record).ok_or_else(|| anyhow!("own key:record is no row"))?
         }
     };
-    let dial_hints = match listen {
-        Some(a) if !a.ip().is_unspecified() => vec![Hint::Tcp {
-            host: a.ip().to_string(),
-            port: a.port(),
-        }],
-        _ => Vec::new(),
-    };
     // v62.0.3: a route row STATES its cohort_scope (None is refused for
     // every bind but a first-bundle seat). Federation where a live owner
     // binding of this node sits at federation (announced), else self.
@@ -441,7 +436,7 @@ async fn ensure_own_route(
         asserted_at_ms: u64::try_from(now).unwrap_or(0),
         transport: Some(transport),
         head: Some(head),
-        dial_hints,
+        dial_hints: Vec::new(),
         ..Default::default()
     };
     let signer = engine
@@ -791,7 +786,7 @@ impl MeshRuntime {
             transit_xwing_pubkey: Some(transit_pub.to_vec()),
             onion_hop_xwing_pubkey: Some(hop_pub.to_vec()),
         };
-        ensure_own_route(&engine, &store, &me, &s.key_id, route_transport.clone(), s.listen, false)
+        ensure_own_route(&engine, &store, &me, &s.key_id, route_transport.clone(), false)
             .await
             .context("mesh: the node's own route")?;
         if let Ok(mut g) = OWN_ROUTE.write() {
@@ -800,7 +795,6 @@ impl MeshRuntime {
                 store: Arc::clone(&store),
                 key_id: s.key_id.clone(),
                 transport: route_transport,
-                listen: s.listen,
             });
         }
         mesh_start_step("own_route", step_t0);
@@ -1046,6 +1040,7 @@ impl MeshRuntime {
                 // A canonical holds no files and sees every row: not there.
                 if !engine.is_canonical(&s.key_id).await.unwrap_or(false) {
                     spawn_arrivals(arrived, Arc::downgrade(&handle_cell));
+                    crate::network_watch::spawn(Arc::downgrade(&handle_cell));
                 }
                 let rt = Arc::new(Self {
                     handle: handle_cell,

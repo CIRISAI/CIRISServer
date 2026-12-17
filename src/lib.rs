@@ -322,6 +322,7 @@ pub mod setup_options;
 
 /// Foreground / background: the node sleeps with its phone (steward 2026-11-01).
 pub mod node_lifecycle;
+pub mod network_watch;
 /// Three clocks that say which part of the node stopped (process, runtime, store).
 pub mod stall_probe;
 /// The build registry every node serves (0.7.0): draft, register, blob, read-back.
