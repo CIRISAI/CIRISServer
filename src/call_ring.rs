@@ -570,7 +570,7 @@ impl Calls {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        if word_again(Some(&out)) != Again::No {
+        if matches!(word_again(Some(&out)), Again::Wait | Again::Send) {
             if let Some(me) = self.self_arc() {
                 let (key, kem, from) = (key.to_owned(), kem.to_vec(), from.clone());
                 tokio::spawn(async move { me.repeat_word(&key, &kem, &msg, &from, id).await });
@@ -588,12 +588,13 @@ impl Calls {
                 () = crate::node_control::stopping() => return,
             }
             match word_again(self.rooms.envelope_outcome(&id).as_deref()) {
-                Again::No => {
+                Again::Arrived => {
                     if again > 0 {
                         tracing::info!(room = %msg.room(), again, "call: an answer, decline or end arrived after it was sent again");
                     }
                     return;
                 }
+                Again::Never => return,
                 Again::Wait => {}
                 Again::Send => match self.send_ring(key, kem, msg, from).await {
                     Ok(next) => {
@@ -1220,10 +1221,10 @@ impl Calls {
                     reason: reason.to_owned(),
                     live_call: None,
                 };
-                // Told means delivered: handed to the mesh is not told.
+                // Told means it arrived: handed to the mesh is not told.
                 self.send_word(i.caller.address(), &i.caller.kem, msg, &from, Duration::from_secs(1))
                     .await
-                    .is_ok_and(|o| o == "delivered")
+                    .is_ok_and(|o| word_again(Some(&o)) == Again::Arrived)
             }
             None => false,
         };
@@ -1250,19 +1251,23 @@ impl Calls {
 /// What to do about a sent word of a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Again {
-    /// It arrived.
-    No,
+    /// The device's node took it, or a node linked to it passed it on (a room
+    /// message is never kept for later).
+    Arrived,
     /// Still under way.
     Wait,
     /// It did not arrive: send it again.
     Send,
+    /// The mesh refuses it as it is: the same again gets the same answer.
+    Never,
 }
 
 fn word_again(outcome: Option<&str>) -> Again {
     match outcome {
-        Some("delivered" | "held") => Again::No,
+        Some("delivered" | "held") => Again::Arrived,
         None | Some("pending") => Again::Wait,
-        Some(_) => Again::Send,
+        Some("no_route" | "expired") => Again::Send,
+        Some(_) => Again::Never,
     }
 }
 
@@ -1359,7 +1364,9 @@ mod tests {
         assert_eq!(word_again(Some("no_route")), Again::Send, "a new room: the route is named by rows still under way");
         assert_eq!(word_again(Some("expired")), Again::Send);
         assert_eq!(word_again(None), Again::Wait, "no second copy of one still under way");
-        assert_eq!(word_again(Some("delivered")), Again::No);
+        assert_eq!(word_again(Some("delivered")), Again::Arrived);
+        assert_eq!(word_again(Some("held")), Again::Arrived, "passed on by a node between the two");
+        assert_eq!(word_again(Some("invalid")), Again::Never);
         // A refused claim to a room key is asked again after 30 s at edge.
         assert!(WORD_RETRY_FOR > Duration::from_secs(30));
     }
