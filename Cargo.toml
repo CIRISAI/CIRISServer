@@ -131,7 +131,7 @@ h3o = "0.7"
 # substrate the fabric absorbs (CIRISServer#9, src/auth): the agent's `wa_cert`
 # table (users/WA/OAuth/api-keys) + the `revoked_service_tokens` table.
 ciris-persist     = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "3a31025d21efeec87f1a1bd905d0509f6e23d7e2", features = ["sqlite", "scrub", "cirisgraph", "cirislens_wa_cert", "cirislens_service_token_revocation", "cirisaudit", "cirislens_tasks", "cirislens_thoughts", "cirislens_tickets", "cirislens_correlations", "cirislens_deferral_reports", "cirislens_maintenance_locks", "cirislens_creation_ceremonies", "cirislens_legacy_migration", "cirisincident", "telemetry", "secrets"] }
-ciris-edge        = { git = "https://github.com/CIRISAI/CIRISEdge", rev = "14588a3a76efe7ab20dc0bf921e6326c26839eda", features = ["transport-reticulum", "rooms-mls"] }
+ciris-edge        = { git = "https://github.com/CIRISAI/CIRISEdge", rev = "217a9fd3f9ecac840656c990f08075e6e6c7b878", features = ["transport-reticulum", "rooms-mls"] }
 # Founder-quorum verification + key-id fingerprint at the composition root
 # (threshold:: module path — NOT re-exported at the crate root).
 # LOCKSTEP: persist v9.4.0 transitively pins verify-core v6.6.x — the whole
@@ -361,7 +361,7 @@ ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v24.1.0
 # and never encodes/decodes). This lets tests/chaos_mesh.rs exercise the SUBSTRATE
 # codec (`fountain_encode`/`fountain_decode`) directly — a real MEASURED proof,
 # not a reference stand-in.
-ciris-edge    = { git = "https://github.com/CIRISAI/CIRISEdge", rev = "14588a3a76efe7ab20dc0bf921e6326c26839eda" }
+ciris-edge    = { git = "https://github.com/CIRISAI/CIRISEdge", rev = "217a9fd3f9ecac840656c990f08075e6e6c7b878" }
 # Enable persist's TEST-ONLY genesis-seam (`test-genesis-seam`, CIRISPersist#387) for the
 # tests that start without a trust root: `Engine::with_signer_pre_genesis` yields a clean
 # engine with the HUMANITY_ACCORD genesis seed SKIPPED, so those tests can stand up their OWN
