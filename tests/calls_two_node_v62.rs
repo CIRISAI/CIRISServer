@@ -57,6 +57,11 @@ async fn linked(a: &rooms_support::Node, b: &rooms_support::Node) -> bool {
 /// (1) The server's call code end to end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_call_across_two_nodes_below_the_owner_gate() {
+    // `RUST_LOG=...` shows what edge's call and MLS runtimes say.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
     use ciris_server::call_routes::JoinBody;
     let (al, bl) = two_addrs();
     let a = rooms_support::node("ca", 0x71, Some((al, Vec::new()))).await;
@@ -344,6 +349,7 @@ fn watched(n: &rooms_support::Node) -> Vec<(String, u64)> {
         .into_iter()
         .filter(|(k, _)| {
             k.starts_with("call")
+                || k.contains("mls")
                 || k.contains("media")
                 || k.starts_with("mesh_advertise_reask")
                 || k.starts_with("blob_wire_candidate")

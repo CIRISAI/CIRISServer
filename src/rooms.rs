@@ -7833,7 +7833,7 @@ impl RoomsHost {
             for id in ids {
                 let signed = match pstore.own_blob_receipt(&erow, &id, ReceiptState::Here).await {
                     Ok(OwnReceipt::Draft(d)) => pstore.sign_blob_receipt(&d).await,
-                    Ok(OwnReceipt::ToHost) => continue,
+                    Ok(OwnReceipt::ToHost(_)) => continue,
                     Err(e) => Err(e),
                 };
                 match signed {

@@ -972,6 +972,13 @@ impl Calls {
                 "this device's room key does not open here",
             )
         })?;
+        // Edge founds or joins the call's group only in a room whose seat it
+        // was told: a call pressed before the seats loop's first pass (or
+        // right after this device was seated) tells it here. Nothing is sent
+        // again where nothing changed.
+        if !self.rooms.tell_group_seats().await {
+            tracing::info!(room, "call: edge was not told every room's seat before the join");
+        }
         // The call's row is read with the room's keys: grants held in the
         // store are installed first.
         if let Err(e) = self.rooms.install_held_grants(&view, person.iss()).await {
