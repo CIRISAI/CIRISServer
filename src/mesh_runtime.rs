@@ -205,38 +205,6 @@ fn fetch_class(device_class: &str) -> Option<ciris_edge::mesh::shape::BudgetClas
     (device_class == class::PHONE).then_some(ciris_edge::mesh::shape::BudgetClass::PhoneCellular)
 }
 
-/// The shortest time between two tellings of [`spawn_arrivals`].
-const ARRIVALS_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// Tell edge that the store changed when rows ARRIVE by replication. Edge
-/// v47.4.4 tells its Files plane only about the rows this node wrote
-/// (`MeshHandle::store_changed`), so a file's row or a receipt that arrived
-/// started no download until something else did (edge's finding, 12-16).
-/// Rows that arrive close together are told once, and the last one always.
-/// Remove this when edge does it itself.
-fn spawn_arrivals(
-    mut arrived: tokio::sync::watch::Receiver<u64>,
-    cell: std::sync::Weak<tokio::sync::RwLock<Option<MeshHandle>>>,
-) {
-    crate::workload::spawn_loop("mesh_arrivals", async move {
-        while arrived.changed().await.is_ok() {
-            tokio::time::sleep(ARRIVALS_EVERY).await;
-            // Seen before it is told: a row that arrives from here on is told
-            // in the next round.
-            arrived.borrow_and_update();
-            // No room for files nobody opened; `disk_watch` wakes edge once
-            // there is.
-            if crate::disk_watch::level() >= crate::disk_watch::Level::VeryLow {
-                continue;
-            }
-            let Some(cell) = cell.upgrade() else { break };
-            let g = cell.read().await;
-            let Some(h) = g.as_ref() else { break };
-            h.store_changed();
-        }
-    });
-}
-
 fn set_current(rt: Option<Arc<MeshRuntime>>) {
     if let Ok(mut g) = CURRENT.write() {
         *g = rt;
@@ -1041,11 +1009,9 @@ impl MeshRuntime {
                     ciris_edge::mesh::person_rows::PERSON_ROWS_KIND,
                     handle.person_rows_handler(),
                 );
-                let arrived = handle.admitted();
                 *handle_cell.write().await = Some(handle);
                 // A canonical holds no files and sees every row: not there.
                 if !engine.is_canonical(&s.key_id).await.unwrap_or(false) {
-                    spawn_arrivals(arrived, Arc::downgrade(&handle_cell));
                     crate::network_watch::spawn(Arc::downgrade(&handle_cell));
                 }
                 let rt = Arc::new(Self {

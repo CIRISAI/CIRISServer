@@ -1,0 +1,202 @@
+name: edge file fix (a test branch, never merged)
+# ciris-server 0.7.2 on CIRISEdge fix/1148-on-47.4.4, without the server's own workaround (`spawn_arrivals`).
+on:
+  push:
+    branches: [wip/edge-file-fix]
+permissions: {contents: read}
+env:
+  CARGO_NET_RETRY: "10"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [binary, wheel]
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - name: Free runner disk (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h / | tail -1
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: Set up sccache (compiler cache over GHA)
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Install build deps (Linux)
+        if: runner.os == 'Linux'
+        # libtss2-dev: the Linux-only keyring/tpm backend (cfg(target_os=linux)).
+        # libsqlite3-dev: persist's sqlite. macOS/Windows pull NEITHER tss-esapi
+        # nor openssl (postgres+tpm are Linux-only per Cargo.toml [target.linux]).
+        run: |
+          # Drop the preinstalled Microsoft/azure-cli apt repo: it intermittently
+          # 403s and tanks apt-get update (its packages are not needed here).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/azure-cli.list /etc/apt/sources.list.d/azure-cli.sources
+          # AND drop the AZURE UBUNTU MIRROR itself (CIRISServer#449). Removing
+          # the Microsoft repos above was not enough: the runner image makes
+          # `azure.archive.ubuntu.com` the PRIMARY Ubuntu mirror via
+          # /etc/apt/apt-mirrors.txt, and when it stops answering, apt retries it
+          # for the InRelease of every suite before falling back. Observed three
+          # times on one PR: `clippy + test` wedged 68 min, `traceflow ladder`
+          # 75 min to a timeout-failure, and the retry of the first wedged again
+          # at the identical `Ign:` lines. A job that hangs for an hour reads as
+          # a slow test suite, which is why it cost a day before anyone looked.
+          sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' \
+            /etc/apt/apt-mirrors.txt /etc/apt/sources.list 2>/dev/null || true
+          sudo find /etc/apt/sources.list.d -type f -exec \
+            sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' {} + 2>/dev/null || true
+          # Bounded: retry a few times, cap each connection, and cap the whole
+          # step. Without the outer `timeout` a stalled mirror consumes the job's
+          # entire budget and the failure names the job, never the cause.
+          sudo timeout 300 apt-get update \
+            -o Acquire::Retries=3 \
+            -o Acquire::http::Timeout=20 \
+            -o Acquire::https::Timeout=20
+          sudo apt-get install -y libtss2-dev libsqlite3-dev libudev-dev
+      # CIRISCache (CIRISServer#99) — 4-layer centipede over the Swatinem GHA L1.
+      # PLAT from the NATIVE target of each runner (macos-latest = arm64). Restore
+      # verify→persist→edge→server; SAVE under the server-specific -s key on main.
+      - name: Compute CIRISCache keys (4-layer centipede, CIRISServer#99)
+        id: cachekey
+        shell: bash
+        run: |
+          case "ubuntu-latest" in
+            ubuntu-latest)  PLAT=linux-x86_64 ;;
+            macos-latest)   PLAT=macos-aarch64 ;;
+            windows-latest) PLAT=windows-x64 ;;
+            *)              PLAT=unknown ;;
+          esac
+          RUSTC=$(rustc -V | awk '{print $2}')
+          S=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/^version = "([^"]+)".*/\1/')
+          # Tag- or rev-pinned, like edge: a grep matching nothing must not fail the step.
+          P=$(grep -m1 'CIRISPersist.*tag = "v' Cargo.toml | sed -E 's/.*tag = "v([0-9.]+)".*/\1/' || true)
+          if [ -z "$P" ]; then
+            P=$(grep -m1 'CIRISPersist.*rev = "' Cargo.toml | sed -E 's/.*rev = "([0-9a-f]+)".*/r\1/' || true)
+          fi
+          V=$(grep -m1 'CIRISVerify.*tag = "v'  Cargo.toml | sed -E 's/.*tag = "v([0-9.]+)".*/\1/')
+          # tag-pin OR rev-pin (an adoption branch rides a rev until upstream tags —
+          # a grep matching nothing must not kill the step: the 0.5.181 lesson).
+          EDGE=$(grep -m1 'CIRISEdge.*tag = "v' Cargo.toml | sed -E 's/.*tag = "v([0-9.]+)".*/\1/' || true)
+          if [ -z "$EDGE" ]; then
+            EDGE=$(grep -m1 'CIRISEdge.*rev = "' Cargo.toml | sed -E 's/.*rev = "([0-9a-f]+)".*/r\1/' || true)
+          fi
+          BASE="ciris-substrate-v1-${PLAT}-release-rustc${RUSTC}"
+          KEY_VERIFY="${BASE}-pnone-enone-v${V:-none}"
+          KEY_PERSIST="${BASE}-p${P:-none}-enone-v${V:-none}"
+          KEY_EDGE="${BASE}-p${P:-none}-e${EDGE:-none}-v${V:-none}"
+          KEY_SERVER="${BASE}-p${P:-none}-e${EDGE:-none}-v${V:-none}-s${S:-none}"
+          {
+            echo "key-verify=${KEY_VERIFY}"
+            echo "key-persist=${KEY_PERSIST}"
+            echo "key-edge=${KEY_EDGE}"
+            echo "key=${KEY_SERVER}"
+            echo "key-server-prefix=${BASE}-p${P:-none}-e${EDGE:-none}-v${V:-none}-s"
+          } >> "$GITHUB_OUTPUT"
+          echo "::notice::CIRISCache (${PLAT}): S=${S:-NONE} P=${P:-NONE} V=${V:-NONE} EDGE=${EDGE:-NONE} RUSTC=${RUSTC}"
+          echo "::notice::${KEY_VERIFY}"
+          echo "::notice::${KEY_PERSIST}"
+          echo "::notice::${KEY_EDGE}"
+          echo "::notice::${KEY_SERVER}"
+      # Deepest-first, first-hit-wins (CIRISCache restore@v2): the layers are
+      # cumulative supersets, so one restore of the deepest available blob beats
+      # extracting verify→persist→edge→server in sequence (the edge layer alone
+      # measured 452s/7.5min on v1 — redundant overwrite I/O).
+      - name: CIRISCache restore (server→edge→persist→verify, first hit)
+        uses: CIRISAI/CIRISCache/restore@v2
+        continue-on-error: true
+        with:
+          keys: |
+            ${{ steps.cachekey.outputs.key }}
+            ${{ steps.cachekey.outputs.key-server-prefix }}*
+            ${{ steps.cachekey.outputs.key-edge }}
+            ${{ steps.cachekey.outputs.key-persist }}
+            ${{ steps.cachekey.outputs.key-verify }}
+      - name: Build the binary
+        if: matrix.what == 'binary'
+        run: |
+          mkdir -p out && cargo build --bin ciris-server && cp target/debug/ciris-server out/ && strip --strip-debug out/ciris-server
+      - name: Build the Python module
+        if: matrix.what == 'wheel'
+        run: |
+          mkdir -p out && cargo build --lib --features extension-module
+          cp -r python/ciris_server out/ && cp target/debug/libciris_server.so out/ciris_server/_native.abi3.so
+          strip --strip-debug out/ciris_server/_native.abi3.so
+      - run: cd out && tar czf ../${{ matrix.what }}.tgz . && ls -la ../*.tgz
+      - uses: actions/upload-artifact@v4
+        with: {name: "${{ matrix.what }}", path: "${{ matrix.what }}.tgz", retention-days: 3}
+  scenario:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        run: [files_unopened.1, files_unopened.2, files_unopened.3, file_to_both_devices.1, file_to_both_devices.2,
+              file_to_both_devices.3, call_rejoin.1, call_rejoin3.1, call_rejoin_other.1, call_rejoin_joined.1,
+              call_split_ring.1, call_split_ring_bob_first.1, call_leave_stays_gone.1, call_introducer_leaves.1,
+              disk_full.1, withdraw_devices.1, home_gains_ai.1, home_loses_ai.1, home_set_up_without_ai.1]
+    steps:
+      - uses: actions/checkout@v4
+        with: {repository: CIRISAI/CIRISHarness, ref: docs/server-scenarios, persist-credentials: false}
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.12'}
+      - uses: actions/download-artifact@v4
+        with: {path: got}
+      - name: Run ${{ matrix.run }}
+        run: |
+          sudo timeout 300 apt-get update -o Acquire::Retries=3 >/dev/null; sudo apt-get install -y libtss2-dev libsqlite3-0 >/dev/null
+          pip install -q . && mkdir -p bin && tar xzf got/binary/binary.tgz -C bin
+          name="${{ matrix.run }}"; name="${name%.*}"; fold=()
+          if [ -f got/wheel/wheel.tgz ]; then
+            python -m venv v && tar xzf got/wheel/wheel.tgz -C "$(v/bin/python -c 'import site;print(site.getsitepackages()[0])')"
+            v/bin/python -I -c 'import ciris_server as c; print("wheel ok", hasattr(c, "serve_with_python_adapter"))'
+            fold=(--fold-python "$PWD/v/bin/python")
+          fi
+          ciris-harness server "$name" --binary "$PWD/bin/ciris-server" --work "$PWD/w" "${fold[@]}" \
+            --rust-log "info,ciris_edge=debug,ciris_server::rooms=debug,ciris_server::room_mail=debug" > out.txt 2>&1; rc=$?
+          sed -n '/═══ VERDICT/,$p' out.txt | head -60; exit $rc
+        shell: bash --noprofile --norc {0}
+      - name: Collect the logs without any token
+        if: always()
+        shell: python
+        run: |
+          import gzip, json, pathlib, re
+          found = set()
+          def walk(v, key=""):
+              if isinstance(v, dict):
+                  return {k: walk(x, k) for k, x in v.items()}
+              if isinstance(v, list):
+                  return [walk(x, key) for x in v]
+              if isinstance(v, str) and re.search("token|secret|password|bearer", key, re.I) and len(v) > 7:
+                  found.add(v)
+                  return "REDACTED"
+              return v
+          out = pathlib.Path("logs"); out.mkdir(exist_ok=True)
+          rep = pathlib.Path("w/report.json")
+          doc = walk(json.loads(rep.read_text())) if rep.exists() else {}
+          for t in pathlib.Path("w").rglob("token*"):
+              if t.is_file() and t.stat().st_size < 4096:
+                  found.update(x for x in re.findall(r"[A-Za-z0-9._~+/=:-]{16,}", t.read_text(errors="replace")))
+          def clean(s):
+              for f in found:
+                  s = s.replace(f, "REDACTED")
+              return re.sub(r"(?i)(bearer )[A-Za-z0-9._~+/=:-]{8,}", r"\1REDACTED", s)
+          (out / "report.json").write_text(clean(json.dumps(doc, indent=1)))
+          if pathlib.Path("out.txt").exists():
+              (out / "out.txt").write_text(clean(pathlib.Path("out.txt").read_text(errors="replace")))
+          for d in pathlib.Path("w").glob("*/node*.log"):
+              with gzip.open(out / f"{d.parent.name}-{d.name}.gz", "wt") as f:
+                  f.write(clean(d.read_text(errors="replace")))
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "logs-${{ matrix.run }}", path: logs, retention-days: 7}
