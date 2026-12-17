@@ -311,8 +311,11 @@ jobs:
           cargo test --features test-anchor --lib
           --test oauth_surface_shapes --test claimed_node_restarts
           --test owner_is_the_identity --test registry_builds
+      # The gate on a part pinned by commit is the job's last step: while a
+      # branch adopts an unreleased part it is red by design, and here it would
+      # stop every step below.
       - name: test (release gates)
-        run: cargo test --test release_gates
+        run: cargo test --test release_gates -- --skip gate_no_substrate_rev_pin_at_release
       - name: routes table is current (tools/gen_routes.py --check)
         if: runner.os == 'Linux'
         run: python3 tools/gen_routes.py --check
@@ -559,6 +562,8 @@ jobs:
       - name: "iOS wheel tag checker self-test"
         if: runner.os == 'Linux'
         run: python3 tools/check_ios_wheel.py --self-test
+      - name: no part is pinned by commit (blocks a tag)
+        run: cargo test --test release_gates gate_no_substrate_rev_pin_at_release
       - name: sccache stats
         if: always()
         run: sccache --show-stats
