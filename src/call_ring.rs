@@ -417,11 +417,14 @@ fn by_person<'a>(targets: impl Iterator<Item = &'a Target>) -> BTreeMap<String, 
     out
 }
 
+/// One voice's rings in the window: when each call was first rung, and its id.
+type RingLog = VecDeque<(Instant, [u8; 32])>;
+
 /// This node's ringing state (one per [`Calls`]).
 pub(crate) struct RingState {
     incoming: StdMutex<HashMap<String, Incoming>>,
     outgoing: StdMutex<HashMap<String, Outgoing>>,
-    rate: StdMutex<HashMap<String, VecDeque<Instant>>>,
+    rate: StdMutex<HashMap<String, RingLog>>,
     bus: tokio::sync::broadcast::Sender<serde_json::Value>,
 }
 
@@ -465,19 +468,29 @@ impl RingState {
         let _ = self.bus.send(v);
     }
 
-    fn rate_ok(&self, sender: &str, now: Instant) -> bool {
+    /// Counts CALLS, not envelopes: a ring is sent again while it lasts
+    /// ([`RING_RETRY_EVERY`]) and a rejoin asks who is in a call
+    /// (`Calls::ask_who_is_in`), so counting envelopes used up the allowance
+    /// after two calls in a row, and every ask and both-pressed ring after
+    /// that was dropped (Client 12-18: calling again took 4 s from the third
+    /// call on, and once left two people in two calls). A ring for a call id
+    /// already counted in the window passes.
+    fn rate_ok(&self, sender: &str, call_id: &[u8; 32], now: Instant) -> bool {
         let mut r = lock(&self.rate);
         let q = r.entry(sender.to_owned()).or_default();
         while q
             .front()
-            .is_some_and(|t| now.duration_since(*t) >= RATE_WINDOW)
+            .is_some_and(|(t, _)| now.duration_since(*t) >= RATE_WINDOW)
         {
             q.pop_front();
+        }
+        if q.iter().any(|(_, c)| c == call_id) {
+            return true;
         }
         if q.len() >= RATE_MAX {
             return false;
         }
-        q.push_back(now);
+        q.push_back((now, *call_id));
         true
     }
 
@@ -650,7 +663,10 @@ impl Calls {
                 since_ms,
                 alert,
             } => {
-                if !self.ring.rate_ok(&from.voice, Instant::now()) {
+                // An ask about the call this node is in rings nobody here:
+                // it is answered, never limited.
+                let in_it = self.current(&room).is_some_and(|j| j.call_id() == call_id);
+                if !in_it && !self.ring.rate_ok(&from.voice, &call_id, Instant::now()) {
                     tracing::info!(room = %room, "call: rung too often by one voice; dropped");
                     return;
                 }
@@ -1339,6 +1355,23 @@ pub(crate) fn leg_answers(voice: Option<&str>, elsewhere: &HashSet<String>, up_f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ring_limit_counts_calls_not_envelopes() {
+        let r = RingState::default();
+        let now = Instant::now();
+        // Ten calls in a row, each ring sent five times: every envelope of
+        // the first RATE_MAX calls passes.
+        for c in 0..RATE_MAX {
+            let id = [u8::try_from(c).unwrap(); 32];
+            for _ in 0..5 {
+                assert!(r.rate_ok("v", &id, now), "call {c}: a repeat of a counted ring passes");
+            }
+        }
+        assert!(!r.rate_ok("v", &[200; 32], now), "one call more than RATE_MAX in the window is dropped");
+        assert!(r.rate_ok("w", &[200; 32], now), "another voice has its own allowance");
+        assert!(r.rate_ok("v", &[200; 32], now + RATE_WINDOW), "the window moves on");
+    }
 
     #[test]
     fn of_two_calls_opened_at_once_exactly_one_gives_way() {
