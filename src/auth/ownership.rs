@@ -958,7 +958,7 @@ where
     if ids.is_empty() {
         return Ok(None);
     }
-    let reading = ciris_persist::ask::seats::owner_reading(dir, &node.to_owned(), &ids)
+    let reading = ciris_persist::ask::seats::owner_reading(dir, &node.to_owned(), &ids, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref()))
         .await
         .map_err(|e| format!("owner_reading: {e}"))?;
     Ok(reading.owner)
@@ -1556,7 +1556,7 @@ pub async fn promote_owner_binding_to_federation(
                     tracing::warn!(pass, node = %node_key_id, row = %id.hex(), load = %variant, voices = ?why,
                         "announce: the node reads as unowned; one of its owner bindings");
                 }
-                let reading = ciris_persist::ask::seats::owner_reading(dir.as_ref(), &node_key_id.to_owned(), &ids).await;
+                let reading = ciris_persist::ask::seats::owner_reading(dir.as_ref(), &node_key_id.to_owned(), &ids, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref())).await;
                 match reading {
                     Ok(r) => tracing::warn!(pass, node = %node_key_id, owner = ?r.owner, live = ?r.live.iter().map(|x| x.hex()).collect::<Vec<_>>(),
                         nodes_of = ?r.nodes_of, "announce: persist's owner reading over those bindings"),

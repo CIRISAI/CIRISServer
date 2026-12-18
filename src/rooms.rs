@@ -551,14 +551,15 @@ impl Voices {
 }
 
 /// Whom a row speaks as ([`RoomsHost::speaks_as`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SpeaksAs {
     /// A key in no roster (an agent): no voice head.
     Public,
     /// A room key in a private room: its voice roster's head.
     Private(Digest32),
-    /// A key of a person's device list: that list's head.
-    Roster(Digest32),
+    /// A key of a person's device list: that list's head, and the answers
+    /// its place landed through.
+    Roster(ciris_persist::ask::produce::SignerVoice),
 }
 
 impl SpeaksAs {
@@ -566,7 +567,7 @@ impl SpeaksAs {
         match self {
             Self::Public => RoomVoice::Public,
             Self::Private(h) => RoomVoice::Private(h),
-            Self::Roster(h) => RoomVoice::Roster(h),
+            Self::Roster(v) => v.room_voice(),
         }
     }
 }
@@ -590,6 +591,18 @@ fn log_withdrawal_sweep(what: &'static str, keys: usize, w: &ciris_persist::engi
 }
 
 /// A device key from its sealed seeds (Ed25519 ‖ ML-DSA-65).
+fn own_keys_cell() -> &'static std::sync::Mutex<Option<BTreeSet<String>>> {
+    static K: std::sync::OnceLock<std::sync::Mutex<Option<BTreeSet<String>>>> = std::sync::OnceLock::new();
+    K.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// The keys this node reported as its device's (`report_device_keys`), for a
+/// reading of this device's own (persist 63.1 `Reader::of_keys`, as edge
+/// reads): one key reads as this device, several or none as everyone's.
+pub(crate) fn own_keys() -> Option<BTreeSet<String>> {
+    own_keys_cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
 fn device_signer_of(seeds: &[u8]) -> Result<Arc<LocalSigner>> {
     if seeds.len() != 64 {
         return Err(anyhow!("device seeds"));
@@ -1355,7 +1368,7 @@ impl RoomsHost {
         }
         let key = identity_ref(&w.pen.kid);
         match self.engine.mls_signer_voice(&key).await {
-            Ok(Some(head)) => Ok(SpeaksAs::Roster(head.0)),
+            Ok(Some(v)) => Ok(SpeaksAs::Roster(v)),
             Ok(None) => Ok(SpeaksAs::Public),
             Err(e) => Err(said(
                 503,
@@ -1438,6 +1451,7 @@ impl RoomsHost {
         };
         // One call covers every engine over this store: a split node engine
         // shares the reported set with the engine it was split from.
+        *own_keys_cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(keys.iter().cloned().collect());
         match self.engine.set_local_device_keys(keys.clone()).await {
             Ok(w) => log_withdrawal_sweep("device keys told", keys.len(), &w),
             Err(err) => tracing::warn!(error = %err, keys = keys.len(), "device keys: told, but the withdrawal sweep failed"),
@@ -1756,7 +1770,40 @@ impl RoomsHost {
             .ok_or_else(|| String::from("the file row is not held"))?;
         let r = rows::decode_statement(&st).map_err(str::to_owned)?;
         let group = file_row_room(&r.payload).ok_or_else(|| String::from("the file row names no room"))?;
+        if let Some(why) = self.silent_in(&group).await {
+            return Err(why);
+        }
         self.sign_blob_receipt_in(&group, row, Some(sha), here).await
+    }
+
+    /// **Whether this device must not sign by itself in `group` now** (CC:
+    /// a device with an open request to remove it signs nothing nobody asked
+    /// for in that moment; every such row would start the request's day
+    /// again). Asked with the room key it would sign with
+    /// (`Engine::may_sign_by_itself`); `Some(why)` while silent, waiting, or
+    /// when the answer cannot be read. What the person does is never asked.
+    pub(crate) async fn silent_in(&self, group: &str) -> Option<String> {
+        let voice = match self.voices().await {
+            Ok(v) => match v.get(group).await {
+                Ok(Some(v)) => v,
+                _ => return None,
+            },
+            Err(_) => return None,
+        };
+        let key = match voice.writer().await {
+            Ok(w) => identity_ref(&w.pen.kid),
+            Err(e) => return Some(format!("this device's room key does not open: {e}")),
+        };
+        match self.engine.may_sign_by_itself(&key).await {
+            Ok(ciris_persist::Silence::Free) => None,
+            Ok(ciris_persist::Silence::Silent { request, asked_by, .. }) => {
+                let why = format!("a request to remove this device is open ({}), asked by {asked_by}", row_hex(&request));
+                tracing::info!(room = %group, %why, "rooms: this device signs nothing by itself");
+                Some(why)
+            }
+            Ok(ciris_persist::Silence::Waiting(rows)) => Some(format!("a removal request waits on {} rows", rows.len())),
+            Err(e) => Some(format!("may_sign_by_itself: {e}")),
+        }
     }
 
     /// [`Self::sign_blob_receipt`] for a file row of room `group` this node
@@ -1976,6 +2023,10 @@ impl RoomsHost {
                 if !held(sha).await? {
                     continue;
                 }
+                if self.silent_in(&group).await.is_some() {
+                    out.missing += 1;
+                    break;
+                }
                 match self.sign_blob_receipt_in(&group, &id, Some(sha), true).await {
                     Ok(n) => out.signed += n,
                     Err(e) => {
@@ -2010,6 +2061,10 @@ impl RoomsHost {
             let Some(row) = file.or_else(|| row_of.get(sha).copied()).or_else(|| chunked_in.get(group).copied()) else {
                 continue;
             };
+            if self.silent_in(group).await.is_some() {
+                out.missing += 1;
+                continue;
+            }
             match self.sign_blob_receipt_in(group, &row, Some(*sha), false).await {
                 Ok(n) => out.signed += n,
                 Err(e) => {
@@ -3299,6 +3354,21 @@ impl RoomsHost {
         })
     }
 
+    /// **Sign `draft` with this device's own key and keep it** (a device
+    /// removal's request, waiting row or landing: CC 3.3.6.4 has the asking
+    /// DEVICE sign, never the person's key). Answers the row's id.
+    pub(crate) async fn sign_put_as_device(&self, person: &str, draft: &Draft, what: &str) -> Result<RowId, Refusal> {
+        let w = self.device_writer(person).await?;
+        Ok(self.sign_put(&w, draft, what).await?.0)
+    }
+
+    /// This device's own key as a writer: its pen's `iss` is the key's own
+    /// identity reference.
+    pub(crate) async fn device_writer(&self, person: &str) -> Result<Writer, Refusal> {
+        let signer = self.device_key(person).await?;
+        Writer::of(signer).await.map_err(store)
+    }
+
     /// The device key `person` has on this node when one was minted (a node
     /// that joined as a later device). Never mints one.
     pub async fn own_device_key(&self, person: &str) -> Result<Option<String>, Refusal> {
@@ -4294,7 +4364,7 @@ impl RoomsHost {
         let bkey = voices.binding(person.iss()).await.map_err(store)?;
         let bpub = bkey.public_key().as_bytes().to_vec();
         let dir = self.engine.federation_directory();
-        let held = seats::devices_of(dir.as_ref(), &person.iss().to_owned(), false)
+        let held = seats::devices_of(dir.as_ref(), &person.iss().to_owned(), false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref()))
             .await
             .map(|ds| {
                 ds.into_iter().any(|d| {
@@ -4306,7 +4376,7 @@ impl RoomsHost {
             return Ok(dw.pen.iss.clone());
         }
         let row = self.put_device_occurrence(person, &dw, &bpub, None, false).await?;
-        let live = seats::devices_of(dir.as_ref(), &person.iss().to_owned(), false).await;
+        let live = seats::devices_of(dir.as_ref(), &person.iss().to_owned(), false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref())).await;
         if !live.as_ref().is_ok_and(|d| d.iter().any(|d| d.key == dw.pen.iss)) {
             let lacks = ciris_persist::ask::admit::lacks(dir.as_ref(), &row).await;
             let concluded = seats::row_concluded(dir.as_ref(), &row).await;
@@ -4705,7 +4775,7 @@ impl RoomsHost {
     async fn own_device_occurrence(&self, person: &str) -> Vec<Vec<u8>> {
         let Ok(Some(device)) = self.own_device_key(person).await else { return Vec::new() };
         let dir = self.engine.federation_directory();
-        let Ok(ds) = seats::devices_of(dir.as_ref(), &person.to_owned(), false).await else { return Vec::new() };
+        let Ok(ds) = seats::devices_of(dir.as_ref(), &person.to_owned(), false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref())).await else { return Vec::new() };
         let Some(row) = ds.iter().find(|d| d.key == device).and_then(|d| d.occurrence_row) else { return Vec::new() };
         dir.edition2_voices(&row).await.unwrap_or_default().into_iter().take(2).collect()
     }
@@ -4756,7 +4826,7 @@ impl RoomsHost {
             return Ok(false);
         };
         let dir = self.engine.federation_directory();
-        let Some(kem) = seats::devices_of(dir.as_ref(), &invitee.to_owned(), false)
+        let Some(kem) = seats::devices_of(dir.as_ref(), &invitee.to_owned(), false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref()))
             .await
             .map_err(|e| store(format!("devices_of: {e}")))?
             .into_iter()
@@ -4809,7 +4879,7 @@ impl RoomsHost {
     pub async fn addressed_occurrence_for(&self, person: &Writer, device: &str, contact: &str) -> Result<Vec<u8>, Refusal> {
         use ciris_persist::ask::produce::{Occurrence, OccurrenceKind};
         let dir = self.engine.federation_directory();
-        let bpub = seats::devices_of(dir.as_ref(), &person.iss().to_owned(), false)
+        let bpub = seats::devices_of(dir.as_ref(), &person.iss().to_owned(), false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref()))
             .await
             .map_err(|e| store(format!("devices_of: {e}")))?
             .into_iter()
@@ -4990,7 +5060,7 @@ impl RoomsHost {
             said(400, "contacts.malformed_body", "key_id must be a non-empty federation key id", "the contact is not an identity reference")
         })?;
         let dir = self.engine.federation_directory();
-        let mut kems: Vec<Vec<u8>> = match seats::devices_of(dir.as_ref(), &contact.to_owned(), false).await {
+        let mut kems: Vec<Vec<u8>> = match seats::devices_of(dir.as_ref(), &contact.to_owned(), false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref())).await {
             Ok(devs) => devs.into_iter().filter_map(|d| d.room_binding_xwing_pubkey).collect(),
             Err(e) => {
                 tracing::debug!(error = %e, "contacts: devices_of(contact) undecided");
@@ -5285,7 +5355,7 @@ impl RoomsHost {
                 }
             }
         };
-        let mut read = seats::devices_of(dir.as_ref(), &invitee.to_owned(), false).await;
+        let mut read = seats::devices_of(dir.as_ref(), &invitee.to_owned(), false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref())).await;
         let mut kems: Vec<Vec<u8>> = kems_of(&read);
         // CIRISServer#921: none held here, so ask the contact's node for the
         // person's rows (edge `fetch_person`) and wait for them to land
@@ -5298,7 +5368,7 @@ impl RoomsHost {
                 self.note(format!("invite: fetched the rows of {invitee}: {fetched}"));
                 let until = std::time::Instant::now() + INVITEE_ROWS_WAIT;
                 while std::time::Instant::now() < until {
-                    read = seats::devices_of(dir.as_ref(), &invitee.to_owned(), false).await;
+                    read = seats::devices_of(dir.as_ref(), &invitee.to_owned(), false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref())).await;
                     kems = kems_of(&read);
                     if !kems.is_empty() {
                         break;
@@ -5944,7 +6014,7 @@ impl RoomsHost {
             if signer == identity {
                 return true;
             }
-            let live = seats::devices_of(dir.as_ref(), &identity, false)
+            let live = seats::devices_of(dir.as_ref(), &identity, false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref()))
                 .await
                 .map(|ds| ds.iter().any(|d| d.key == signer))
                 .unwrap_or(false);
@@ -7263,7 +7333,7 @@ impl RoomsHost {
                 Err(_) => continue,
             };
             let dir = self.engine.federation_directory();
-            let devices = seats::devices_of(dir.as_ref(), &claimed, false).await;
+            let devices = seats::devices_of(dir.as_ref(), &claimed, false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref())).await;
             // The device the claiming key speaks from, when its claim named
             // it: a person with several devices answers a challenge only
             // with the binding key of the device that holds the claiming
@@ -7524,7 +7594,7 @@ impl RoomsHost {
         let speaks = self.speaks_as(&w, vh.as_ref()).await?;
         let refs = match (&vh, &speaks) {
             (Some(vh), _) => ResignRefs::PrivateRoom { head: &head, voice: vh, trusted_through: &trusted },
-            (None, SpeaksAs::Roster(own)) => ResignRefs::PublicRoom { head: &head, voice: own, trusted_through: &trusted },
+            (None, SpeaksAs::Roster(own)) => ResignRefs::PublicRoom { head: &head, voice: &own.head, voice_cites: &own.cites, trusted_through: &trusted },
             (None, _) => {
                 return Err(said(
                     403,

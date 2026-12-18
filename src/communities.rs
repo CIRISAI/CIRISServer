@@ -1695,7 +1695,7 @@ async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Pa
     // Only the asker's own devices: a report is found by the blob's digest,
     // and the same bytes can stand in other people's rooms.
     let mine: std::collections::BTreeSet<String> =
-        match ciris_persist::ask::seats::devices_of(dir.as_ref(), &owner.key_id, false).await {
+        match ciris_persist::ask::seats::devices_of(dir.as_ref(), &owner.key_id, false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref())).await {
             Ok(d) => d.into_iter().map(|d| d.key).collect(),
             Err(e) => {
                 return crate::auth::refusal::refuse_detail(
@@ -1799,6 +1799,15 @@ pub(crate) fn routes() -> Router<ChatState> {
         )
         // 0.6 rev 17 (#897): the drive, notes and files by row.
         .route("/v1/drive", get(read_drive))
+        // 0.7.2: a device off the person's list, and this device's answer.
+        .route("/v1/self/devices/{key}/remove", post(crate::device_removal::remove))
+        .route("/v1/self/devices/{key}/removal", get(crate::device_removal::removal))
+        .route("/v1/self/removal-requests", get(crate::device_removal::requests))
+        .route(
+            "/v1/self/removal-requests/{request}/acknowledge",
+            post(crate::device_removal::acknowledge),
+        )
+        .route("/v1/self/removal-requests/{request}/object", post(crate::device_removal::object))
         .route("/v1/notes", get(read_notes).post(write_note))
         .route("/v1/notes/{attestation_id}", axum::routing::put(update_note).delete(withdraw_row))
         .route("/v1/files", post(write_file))

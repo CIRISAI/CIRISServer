@@ -356,7 +356,7 @@ pub async fn nodes_in_room(engine: &Engine, room: &str) -> Vec<InRoom> {
 pub async fn node_of_room_key(engine: &Engine, bindings: &OpenedBindings, room: &str, room_key: &str) -> Option<String> {
     let b = bindings.get(room, room_key)?;
     let dir = engine.federation_directory();
-    let devices = match seats::devices_of(dir.as_ref(), &b.person, false).await {
+    let devices = match seats::devices_of(dir.as_ref(), &b.person, false, seats::Reader::of_keys(crate::rooms::own_keys().as_ref())).await {
         Ok(d) => d,
         Err(e) => {
             tracing::debug!(room, error = %e, "binding: devices_of(person) undecided");

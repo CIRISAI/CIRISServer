@@ -106,9 +106,11 @@ pub async fn signer_is_owner(engine: &Engine, signer: &str, owner: &str) -> bool
     // "not one person", never itself: no match.
     let directory = engine.federation_directory();
     let (sk, ok) = (signer.to_owned(), owner.to_owned());
+    let own = crate::rooms::own_keys();
+    let reader = ciris_persist::ask::seats::Reader::of_keys(own.as_ref());
     let (a, b) = tokio::join!(
-        ciris_persist::ask::seats::person_of_key(directory.as_ref(), &sk),
-        ciris_persist::ask::seats::person_of_key(directory.as_ref(), &ok),
+        ciris_persist::ask::seats::person_of_key(directory.as_ref(), &sk, reader),
+        ciris_persist::ask::seats::person_of_key(directory.as_ref(), &ok, reader),
     );
     matches!((a, b), (Ok(Some(a)), Ok(Some(b))) if a == b)
 }

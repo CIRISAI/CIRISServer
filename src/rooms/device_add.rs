@@ -291,7 +291,7 @@ impl RoomsHost {
     /// The seat lane's.
     pub async fn device_seated(&self, person: &str, device: &str) -> Result<bool, Refusal> {
         let dir = self.engine.federation_directory();
-        let ds = seats::devices_of(dir.as_ref(), &person.to_owned(), false)
+        let ds = seats::devices_of(dir.as_ref(), &person.to_owned(), false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref()))
             .await
             .map_err(store)?;
         Ok(ds.iter().any(|d| d.key == device && d.live))

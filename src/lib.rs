@@ -91,6 +91,7 @@ pub mod panic_refusal;
 /// quorum flow, all owner-signed and all read through persist v48's roster
 /// fold. Routes merge into [`contacts_chat::router`].
 pub mod communities;
+pub(crate) mod device_removal;
 mod compose;
 /// **Contacts + user chat** — the owner-facing surface over CEG objects that
 /// already existed: a contact is a `consent:replication:v1` grant, a chat is a
