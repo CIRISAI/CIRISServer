@@ -733,47 +733,25 @@ def _server_message_texts_all(root: Path) -> Dict[str, List[str]]:
 # `src/operator_surface.rs`, on a surface that advertises `source_locale` and
 # could not honour it.
 KNOWN_UNLOCALIZED: Tuple[str, ...] = (
-    # QUEUED 0.7.2: notes and room-less files go only to the room founded for
-    # them; nobody names a room `self` or invites into one. Queued for the
-    # client bundle with their English.
-    # QUEUED 0.7.2: taking a device off the person's list; no screen yet.
-    "device.removal_delegated",
-    "device.removal_objection_refused",
-    "device.removal_request_unknown",
-    "device.removal_unavailable",
-    "community.name_reserved",
-    "community.self_room_private",
-    # QUEUED 0.7.2 (persist 63.1): a trust-root import that would add a later
-    # bundle without `"confirm_later_bundle": true`, and the retired
-    # provision-holder route (410). Queued for the client bundle with their
-    # English; they leave at the client floor that carries them.
+    # PAID AT CLIENT 0.6.15 (2026-12-18, for 0.7.2): seventeen ids, and the
+    # floor in pyproject.toml is 0.6.15. The four device.removal_* ids;
+    # community.name_reserved and community.self_room_private (the self room);
+    # trust_root.later_bundle_unconfirmed and trust_root.head_unknown;
+    # community.founder_needs_first_key, community.public_rooms_off and
+    # community.member_keys_unreadable; chat.device_list_unreadable; the two
+    # emergency.compose.* ids; files.disk_full; ceremony.mesh_not_running; and
+    # membership.answered_on_another_device (0.6.10).
+    # QUEUED 0.7.2 (persist 63.1): the retired provision-holder route (410).
     "accord.provision_holder_retired",
-    "trust_root.later_bundle_unconfirmed",
-    # QUEUED 0.7.2: a public room a person's later device would found (the
-    # app never asks for one today), and the add-device refusal the scan did
-    # not see until `said(` (rooms.rs, add_device.rs) became an emitter.
+    # QUEUED 0.7.2: the add-device refusal the scan did not see until `said(`
+    # (rooms.rs, add_device.rs) became an emitter.
     "add_device.invite_being_answered",
-    "community.founder_needs_first_key",
-    # QUEUED 0.7.2: a row a person signs names their device list's head; when
-    # it can't be read the row is not written, and a key in no person's
-    # device list cannot leave a public room.
-    "chat.device_list_unreadable",
+    # QUEUED 0.7.2: a key in no person's device list cannot leave a public
+    # room.
     "chat.no_device_list",
-    # QUEUED 0.7.2 (Eric 12-16): public rooms are off on every node; founding,
-    # inviting into and accepting one answer this.
-    "community.public_rooms_off",
-    # QUEUED 0.7.2: a counted row of a private room names the members' key
-    # list entries; when they can't be read the row is not written.
-    "community.member_keys_unreadable",
-    # QUEUED 0.7.2 for the client bundle: what a person can meet.
-    "emergency.compose.bad_expires_at",
-    "emergency.compose.reason_required",
-    "files.disk_full",
-    "trust_root.head_unknown",
     # QUEUED 0.7.2, read by ceremony tools and test builds only (no client
     # screen shows them):
     "ceremony.bad_request",
-    "ceremony.mesh_not_running",
     "ceremony.refused",
     # QUEUED 0.7.0 (CIRISServer#867, the build registry; its routes are
     # mounted only with CIRIS_REGISTRY_BUILDS=1 and its readers are CI
@@ -946,8 +924,8 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # 0.6.9 (CIRISServer#985): the person's node is asked for another
     # device's addressed occurrence and that device is not live there.
     "rooms.device_not_live",
-    # 0.6.10 (CIRISServer#982): one device of a person answers an invitation.
-    "membership.answered_on_another_device",
+    # 0.6.10 (CIRISServer#982): one device of a person answers an invitation
+    # (membership.answered_on_another_device): PAID AT CLIENT 0.6.15.
     # 0.6.10: a person who left a room, or was removed from it (final).
     # HELD SIGN-IN (CIRISServer#980, 0.6.8): the three refusals of a hold value
     # at Apply, and a `/login` link that asks for what the node does not

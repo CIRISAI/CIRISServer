@@ -316,7 +316,8 @@ async fn seat_drafts(State(e): State<St>, b: axum::body::Bytes) -> Response {
         return bad("dial_hints: a seat needs at least one tcp hint");
     }
     let Some(transport) = crate::mesh_runtime::own_bind_transport() else {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, "ceremony.mesh_not_running", "the mesh has not started, so this node has no transport to bind");
+        tracing::info!("ceremony: the mesh has not started, so this node has no transport to bind");
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "ceremony.mesh_not_running", "This device isn't connected to the network yet. Try again in a moment.");
     };
     let signer = match e.composite_signer("ceremony_seat") {
         Ok(s) => s,

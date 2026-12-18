@@ -134,8 +134,12 @@ requires-python = ">=3.10"
 # auth.remember.*); 0.6.8 already carried accord.duty.*, auth.oauth.hold_*,
 # auth.oauth.intent_invalid, community.left, community.removed and
 # trust_root.withdraw_failed. All twenty-six leave KNOWN_UNLOCALIZED.
+# FLOOR 0.6.15 (2026-12-18, for 0.7.2): the first client carrying the 0.7.2
+# call protocol (`chat:call:devices`) and seventeen server ids of 0.7.2, among
+# them the four device.removal_* ids, the two self-room ids and
+# community.public_rooms_off. All seventeen leave KNOWN_UNLOCALIZED.
 dependencies = [
-    "ciris-client>=0.6.9,<0.7",
+    "ciris-client>=0.6.15,<0.7",
 ]
 
 [project.urls]

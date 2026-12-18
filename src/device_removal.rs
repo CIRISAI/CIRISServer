@@ -229,7 +229,7 @@ pub(crate) async fn acknowledge(State(st): State<ChatState>, headers: HeaderMap,
         return r;
     }
     let Some(id) = row_of(&request) else {
-        return refuse(StatusCode::BAD_REQUEST, "device.removal_request_unknown", "That isn't a removal request.");
+        return refuse(StatusCode::BAD_REQUEST, "device.removal_request_unknown", "This device can't find that removal request. It may have ended already.");
     };
     match st.engine.acknowledge_removal_request(&id).await {
         Ok(()) => {

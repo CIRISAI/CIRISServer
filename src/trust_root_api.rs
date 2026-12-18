@@ -155,7 +155,7 @@ async fn import_root(State(st): State<TrustRootState>, body: axum::body::Bytes) 
             return err(
                 StatusCode::CONFLICT,
                 "trust_root.later_bundle_unconfirmed",
-                "This node already runs on a genesis. To take a later bundle, confirm it.",
+                "This device already has a trust bundle. To take a later one, confirm it.",
             );
         }
     }
