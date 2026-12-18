@@ -676,6 +676,27 @@ pub async fn mint_user_identity(
         }
     }
 
+    // THE PERSON'S FIRST key:record, signed now and kept beside the key
+    // (`<alias>.key_record`): identity creation is the one place it is made
+    // (GenesisMint). Every later act reuses this record: the claim from a
+    // portable keyset or a home, the node's own owner heal. A record already
+    // carried here (a re-run over the same key) is kept.
+    match read_carried_key_record(&cfg.seed_dir, key_id_alias) {
+        Ok(Some(_)) => {}
+        Ok(None) => match hardware_user_local_signer(backend.clone(), key_id_alias, cfg.seed_dir.clone()).await {
+            Ok(person) => match crate::auth::ownership::sign_genesis_key_record(&person, genesis_mint()).await {
+                Ok((_, statement)) => {
+                    if let Err(e) = write_carried_key_record(&cfg.seed_dir, key_id_alias, &statement) {
+                        tracing::warn!(error = %format!("{e:#}"), alias = %key_id_alias, "the person's first key:record was not written beside the key");
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, alias = %key_id_alias, "the person's first key:record was not signed"),
+            },
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), alias = %key_id_alias, "the minted key did not re-open to sign its first key:record"),
+        },
+        Err(e) => tracing::warn!(error = %format!("{e:#}"), alias = %key_id_alias, "the carried key:record could not be read"),
+    }
+
     Ok(MintedUserIdentity {
         key_id,
         fedcode: code,
@@ -687,6 +708,62 @@ pub async fn mint_user_identity(
 }
 
 // ─── Portable software identity occurrence (CIRISServer — bootstrap) ──────────
+
+/// **The right to mint a person's FIRST `key:record`**, held only by identity
+/// creation in this module (its one field is private, and [`genesis_mint`] is
+/// not public). [`crate::auth::ownership::mint_genesis_key_record`] takes one,
+/// so no other path (a claim, a rebind, a CLI drafting in a scratch store) can
+/// make a second first record of a key (2026-12-18: two first records of one
+/// key left the person's self roster undecided on every node holding both).
+pub struct GenesisMint {
+    _private: (),
+}
+
+fn genesis_mint() -> GenesisMint {
+    GenesisMint { _private: () }
+}
+
+/// The file beside a key's seeds that carries the key's own first
+/// `key:record` statement (hex): `<alias>.key_record`. Written when the
+/// identity is created; read by every act that needs the record where no
+/// store holds it (a claim from a portable keyset drafts in an empty store).
+#[must_use]
+pub fn key_record_file_name(alias: &str) -> String {
+    format!("{alias}.key_record")
+}
+
+/// The key record carried beside `alias`'s seeds in `dir`, if there is one.
+///
+/// # Errors
+/// A file that cannot be read or is not hex.
+pub fn read_carried_key_record(dir: &std::path::Path, alias: &str) -> Result<Option<Vec<u8>>> {
+    let path = dir.join(key_record_file_name(alias));
+    match std::fs::read_to_string(&path) {
+        Ok(s) => Ok(Some(hex::decode(s.trim()).with_context(|| format!("{} is not hex", path.display()))?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// Write `statement` as the key record carried beside `alias`'s seeds in
+/// `dir` (mode 0600; a public row, kept tight like its neighbours). An
+/// existing file is left as it is.
+///
+/// # Errors
+/// The write.
+pub fn write_carried_key_record(dir: &std::path::Path, alias: &str, statement: &[u8]) -> Result<()> {
+    let path = dir.join(key_record_file_name(alias));
+    if path.exists() {
+        return Ok(());
+    }
+    std::fs::write(&path, hex::encode(statement)).with_context(|| format!("write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
 
 /// The conventional portable-keyset seed filenames for an `alias`. Named by the
 /// ALIAS (not the derived key_id) so re-opening under the alias reproduces the id.
@@ -1381,7 +1458,10 @@ async fn self_identity_handler(
                         )
                     }
                 };
-                match crate::auth::ownership::ensure_person_key_record(&st.engine, &person).await {
+                // The person's first record was signed by `mint_user_identity`
+                // and kept beside the key; it goes into this node's store now.
+                let carried = read_carried_key_record(&st.seed_dir, &alias).ok().flatten();
+                match crate::auth::ownership::person_key_record(&st.engine, &person, carried.as_deref()).await {
                     Ok((iref, _)) => minted.key_id = iref,
                     Err(e) => {
                         return http_err(

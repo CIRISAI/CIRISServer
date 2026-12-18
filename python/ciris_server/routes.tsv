@@ -119,6 +119,7 @@ GET	/v1/federation/conformance
 POST	/v1/federation/consent
 POST	/v1/federation/erase-agent-traces
 GET	/v1/federation/identity
+GET	/v1/federation/key-record/{key_id}
 GET	/v1/federation/metrics
 GET	/v1/federation/node-code
 POST	/v1/federation/peering

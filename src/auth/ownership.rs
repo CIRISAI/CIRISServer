@@ -529,47 +529,106 @@ pub async fn person_key_of(
     Ok((ciris_verify_core::edition2::identity_ref(&kid), hex::encode(kid)))
 }
 
-/// **The person's key record, held on this node** (claim: key record + person
-/// roster founding, `FSD/PERSIST_V62_PRODUCERS_AUDIT.md`). A held
-/// self-signed `key:record` of the person's key is returned as it stands;
-/// otherwise persist drafts it (`ceremony::key_record_draft`, identity set
-/// `user`, no end), the person's key signs the draft and the statement goes
-/// through persist's statement door. Returns `(identity_ref, statement)`.
+/// Whether `st` is `iref`'s OWN record: a `key:record` the key issued for
+/// itself (`sub` = `author` = `iss` = `iref`).
+fn is_own_key_record(st: &[u8], iref: &str) -> bool {
+    match ciris_persist::ask::rows::decode_statement(st) {
+        Ok(r) => r.family == "key:record" && r.sub == iref && r.iss == iref && r.author.as_deref() == Some(iref),
+        Err(_) => false,
+    }
+}
+
+/// The record `iref` issued for itself, when this store holds one.
+pub async fn held_own_key_record(engine: &Engine, iref: &str) -> Option<Vec<u8>> {
+    let held = engine
+        .federation_directory()
+        .edition2_statements_about("key:record", iref)
+        .await
+        .ok()?;
+    held.into_iter().find(|st| is_own_key_record(st, iref))
+}
+
+/// The person's identity reference from their signer.
 ///
 /// # Errors
-/// The draft, the signature, or the door's refusal.
-pub async fn ensure_person_key_record(
+/// The signer's composite key cannot be read.
+pub async fn person_iref(signer: &LocalSigner) -> Result<String, OwnershipError> {
+    let key = ciris_persist::federation::edition2::produce::composite_public_key(signer)
+        .await
+        .map_err(|e| OwnershipError::Sign(format!("the person's composite key: {e}")))?;
+    Ok(ciris_verify_core::edition2::identity_ref(&ciris_verify_core::edition2::thumbprint(&key)))
+}
+
+/// **The person's own `key:record`, never minted here.** A person's first
+/// record is made once, when their identity is created
+/// ([`mint_genesis_key_record`], which only identity creation can call). Every
+/// other act reuses it: the one this store holds, else the one carried beside
+/// the key (`<alias>.key_record`, [`crate::identity::read_carried_key_record`])
+/// or fetched from the node being claimed (`carried`), which is checked to be
+/// this key's own record and put through the door.
+///
+/// Minting here is what made two first records of one key on 2026-12-18: the
+/// claim CLI drafts in an empty in-memory store, found no record, and signed a
+/// new one beside the person's existing record, and persist then read the
+/// person's self roster as undecided on every node that held both.
+///
+/// # Errors
+/// [`OwnershipError::NoKeyRecord`] when no record is held or carried; a
+/// carried record that is not this key's own; the door's refusal.
+pub async fn person_key_record(
     engine: &Engine,
     signer: &LocalSigner,
+    carried: Option<&[u8]>,
+) -> Result<(String, Vec<u8>), OwnershipError> {
+    let iref = person_iref(signer).await?;
+    if let Some(st) = held_own_key_record(engine, &iref).await {
+        return Ok((iref, st));
+    }
+    let Some(st) = carried else {
+        return Err(OwnershipError::NoKeyRecord(format!(
+            "no key:record of {iref} is held here or carried with the key; a person's first record is \
+             made only when their identity is created. Put it beside the key as <alias>.key_record \
+             (`ciris-server identity key-record`), or claim a node that already holds it"
+        )));
+    };
+    if !is_own_key_record(st, &iref) {
+        return Err(OwnershipError::Validation(format!(
+            "the carried key:record is not {iref}'s own record (sub, author and signer must all be the key)"
+        )));
+    }
+    engine
+        .put_edition2_statement(st, None)
+        .await
+        .map_err(|e| OwnershipError::Persist(format!("the person's key:record: {e}")))?;
+    crate::mesh_runtime::wake_store().await;
+    Ok((iref, st.to_vec()))
+}
+
+/// **Sign a person's FIRST `key:record`** (the founding row of their self
+/// roster): persist drafts it (`ceremony::key_record_draft`, identity set
+/// `user`, no end) and the person's key signs it. Nothing is stored here.
+/// Only identity creation holds a [`crate::identity::GenesisMint`]
+/// (`identity::mint_user_identity`, which writes the result beside the key as
+/// `<alias>.key_record`), so no other path can make a second first record of
+/// a key.
+///
+/// # Errors
+/// The draft or the signature.
+pub async fn sign_genesis_key_record(
+    signer: &LocalSigner,
+    _genesis: crate::identity::GenesisMint,
 ) -> Result<(String, Vec<u8>), OwnershipError> {
     let key = ciris_persist::federation::edition2::produce::composite_public_key(signer)
         .await
         .map_err(|e| OwnershipError::Sign(format!("the person's composite key: {e}")))?;
-    let kid = ciris_verify_core::edition2::thumbprint(&key);
-    let iref = ciris_verify_core::edition2::identity_ref(&kid);
-    if let Ok(held) = engine
-        .federation_directory()
-        .edition2_statements_about("key:record", &iref)
-        .await
-    {
-        if let Some(st) = held.into_iter().next() {
-            return Ok((iref, st));
-        }
-    }
+    let iref = ciris_verify_core::edition2::identity_ref(&ciris_verify_core::edition2::thumbprint(&key));
     let draft = ciris_persist::ceremony::key_record_draft(&key, &["user"], now_ms(), None, None)
         .map_err(|e| OwnershipError::Validation(format!("the person's key:record draft: {e}")))?;
     let sig = signer
         .sign_composite(&draft.sig_structure)
         .await
         .map_err(|e| OwnershipError::Sign(e.to_string()))?;
-    let statement = draft.assemble(sig);
-    engine
-        .put_edition2_statement(&statement, None)
-        .await
-        .map_err(|e| OwnershipError::Persist(format!("the person's key:record: {e}")))?;
-    crate::mesh_runtime::wake_store().await;
-    tracing::info!(person = %iref, "the person's key:record is held (self roster founded)");
-    Ok((iref, statement))
+    Ok((iref, draft.assemble(sig)))
 }
 
 /// The `cohort_scope` word a caller states → persist's [`BindingScope`]
@@ -592,8 +651,10 @@ fn binding_scope_of(
     })
 }
 
-/// **Claiming side.** The person's key record (held on `engine`, made if
-/// absent) and the owner's statement of the binding of `node_key_id`:
+/// **Claiming side.** The person's key record (held on `engine`, never
+/// minted: [`person_key_record`]; a caller drafting in a scratch store puts
+/// the record carried beside the key there first) and the owner's statement
+/// of the binding of `node_key_id`:
 /// persist drafts it (`Engine::owner_binding_draft`), the person's key signs
 /// it. persist 62.0.3 places the binding where the caller says
 /// (`cohort_scope`, REQUIRED: Verify refuses a binding that states none).
@@ -613,7 +674,7 @@ pub async fn build_signed_owner_binding(
         return Err(OwnershipError::AgencyScopeRefused);
     }
     let at = binding_scope_of(cohort_scope)?;
-    let (iref, key_record) = ensure_person_key_record(engine, user_signer).await?;
+    let (iref, key_record) = person_key_record(engine, user_signer, None).await?;
     let (_, kid_hex) = person_key_of(user_signer).await?;
     let mut scopes = infra_scopes.to_vec();
     scopes.sort();
@@ -692,10 +753,24 @@ pub async fn apply_signed_owner_binding(
     // engine handed in is the agent's; submit through the node-signed one.
     let node_engine = crate::node_key::node_engine(engine).map_err(OwnershipError::Persist)?;
     let engine = &node_engine;
-    engine
-        .put_edition2_statement(&key_record, None)
-        .await
-        .map_err(|e| OwnershipError::Verify(format!("the owner's key:record: {e}")))?;
+    // The owner's record this node already holds stands; a second first
+    // record of the same key is not admitted beside it (2026-12-18: a claim
+    // that brought a freshly minted record left the owner's self roster
+    // undecided on every node that held both). Only a record that is the
+    // key's own is put, and only when none is held.
+    if held_own_key_record(engine, &binding.attesting_key_id).await.is_some() {
+        tracing::info!(owner = %binding.attesting_key_id, "claim: the owner's key:record is already held; the claim's copy is not admitted");
+    } else if !is_own_key_record(&key_record, &binding.attesting_key_id) {
+        return Err(OwnershipError::Validation(format!(
+            "the claim's key:record is not {}'s own record",
+            binding.attesting_key_id
+        )));
+    } else {
+        engine
+            .put_edition2_statement(&key_record, None)
+            .await
+            .map_err(|e| OwnershipError::Verify(format!("the owner's key:record: {e}")))?;
+    }
     let out = engine
         .submit_owner_binding(&statement)
         .await
@@ -983,8 +1058,9 @@ pub enum OwnerKeyRecordState {
 
 /// 0.6: the owner's `key:record` on this node. The v39 "unbound registration"
 /// heal is gone with the v39 record; what is left is the record being held.
-/// Held ⇒ `Bound`; not held and `owner_signer` is `owner_key_id`'s key ⇒ made
-/// ([`ensure_person_key_record`]) ⇒ `Rebound`; another key ⇒ `Absent`.
+/// Held ⇒ `Bound`; not held ⇒ `Unbound` (the record arrives by replication,
+/// or is put from the file carried beside the key; a first record is never
+/// minted here: [`person_key_record`]); another key ⇒ `Absent`.
 ///
 /// # Errors
 /// The pen's key cannot be read.
@@ -1006,7 +1082,7 @@ pub async fn rebind_owner_key_record(
     if iref != owner_key_id {
         return Ok(OwnerKeyRecordState::Absent);
     }
-    match ensure_person_key_record(engine, owner_signer).await {
+    match person_key_record(engine, owner_signer, None).await {
         Ok(_) => Ok(OwnerKeyRecordState::Rebound),
         Err(e) => Ok(OwnerKeyRecordState::Unbound {
             refusal: e.to_string(),
@@ -1713,6 +1789,9 @@ pub enum OwnershipError {
     /// The user's hybrid signature over the owner-binding canonical bytes did
     /// not verify against the supplied pubkeys.
     Verify(String),
+    /// No `key:record` of the person is held here or carried with their key,
+    /// and only identity creation mints one ([`person_key_record`]).
+    NoKeyRecord(String),
     /// Persist holds the binding and waits (`VoiceOutcome::Waiting`): a
     /// wait, not a fault. `token` is the flat reason a client shows
     /// ([`held_token`]).
@@ -1772,6 +1851,7 @@ impl std::fmt::Display for OwnershipError {
             OwnershipError::Persist(e) => write!(f, "persist owner-binding: {e}"),
             OwnershipError::Validation(e) => write!(f, "owner-binding validation: {e}"),
             OwnershipError::Verify(e) => write!(f, "owner-binding signature verify: {e}"),
+            OwnershipError::NoKeyRecord(e) => write!(f, "the person's key:record: {e}"),
         }
     }
 }

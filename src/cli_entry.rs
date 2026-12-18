@@ -22,6 +22,19 @@ usage: ciris-server [--home <path>] [--key-id <name>] [--listen <host:port>]
 With no verb the node serves: --home is the data root, --key-id the federation
 key label (default: the key the home already holds).";
 
+/// The key:record `iref` issued for itself, as the node at `target_url` holds
+/// it (`GET /v1/federation/key-record/{iref}`). `None` when it holds none or
+/// cannot be asked.
+async fn fetch_key_record(http: &reqwest::Client, target_url: &str, iref: &str) -> Option<Vec<u8>> {
+    let url = format!("{}/v1/federation/key-record/{iref}", target_url.trim_end_matches('/'));
+    let resp = http.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = resp.json().await.ok()?;
+    hex::decode(v.get("statement_hex")?.as_str()?).ok()
+}
+
 /// What `ciris-server claim --help` prints.
 pub const CLAIM_USAGE: &str = "\
 usage: ciris-server claim --node-code <CIRIS-V1-...> (--claim-pin-file <path>|- | --claim-pin <pin>)
@@ -101,9 +114,12 @@ pub async fn run_cli(argv: Vec<String>, worker_threads: usize) -> Result<()> {
         // to mint their YubiKey-backed federation ID. Prints the fedcode + key_id.
         Some("identity") => match args.next().as_deref() {
             Some("create") => run_identity_create(args).await,
+            Some("key-record") => run_identity_key_record(args).await,
             other => Err(anyhow::anyhow!(
                 "usage: ciris-server identity create [--backend pkcs11|platform-sealed|software] \
-                 [--label <name>] [--piv-slot 9c] [--seed-dir <dir>] (got {:?})",
+                 [--label <name>] [--piv-slot 9c] [--seed-dir <dir>]\n       \
+                 ciris-server identity key-record --owner-key-dir <dir> [--owner-key-alias <alias>] \
+                 --from-url <node read-API URL> (got {:?})",
                 other
             )),
         },
@@ -280,6 +296,59 @@ async fn run_identity_create(mut args: impl Iterator<Item = String>) -> Result<(
     Ok(())
 }
 
+/// `ciris-server identity key-record --owner-key-dir DIR --from-url URL` — put
+/// the key's OWN first `key:record` beside a portable keyset that predates
+/// `<alias>.key_record` (keysets made before 0.7.3). The record is read from a
+/// node that holds it (`GET /v1/federation/key-record/{key}`), checked to be
+/// this key's own record (sub, author and signer all the key), and written to
+/// `DIR/<alias>.key_record` (0600). This is the one command that writes into
+/// a keyset folder, and only that file; an existing file is left as it is.
+/// Nothing is minted: a key whose record no node holds is refused.
+async fn run_identity_key_record(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let mut dir: Option<String> = None;
+    let mut alias: Option<String> = None;
+    let mut from_url: Option<String> = None;
+    while let Some(arg) = args.next() {
+        let mut need = |what: &str| args.next().ok_or_else(|| anyhow::anyhow!("{what} needs a value"));
+        match arg.as_str() {
+            "--owner-key-dir" => dir = Some(need("--owner-key-dir")?),
+            "--owner-key-alias" => alias = Some(need("--owner-key-alias")?),
+            "--from-url" => from_url = Some(need("--from-url")?),
+            other => return Err(anyhow::anyhow!("unknown identity key-record arg: {other}")),
+        }
+    }
+    let dir = std::path::PathBuf::from(dir.ok_or_else(|| anyhow::anyhow!("--owner-key-dir required"))?);
+    let from_url = from_url.ok_or_else(|| anyhow::anyhow!("--from-url required (a node's read API that holds the record)"))?;
+    let alias = match alias {
+        Some(a) => a,
+        None => crate::identity::find_portable_alias(&dir)?,
+    };
+    if let Some(_held) = crate::identity::read_carried_key_record(&dir, &alias)? {
+        println!("{} already carries {}; nothing written", dir.display(), crate::identity::key_record_file_name(&alias));
+        return Ok(());
+    }
+    let signer = std::sync::Arc::new(crate::identity::portable_owner_local_signer(&dir, &alias).await?);
+    let iref = crate::auth::ownership::person_iref(&signer).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?;
+    let record = fetch_key_record(&http, &from_url, &iref)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("{from_url} holds no key:record that {iref} issued for itself; nothing written"))?;
+    // Checked as the claim checks it: this key's own record, through a store.
+    let scratch = ciris_persist::prelude::Engine::with_signer_pre_genesis(std::sync::Arc::clone(&signer), "sqlite::memory:")
+        .await
+        .map_err(|e| anyhow::anyhow!("open the checking engine: {e}"))?;
+    crate::auth::ownership::person_key_record(&scratch, &signer, Some(&record))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    crate::identity::write_carried_key_record(&dir, &alias, &record)?;
+    println!(
+        "wrote {} beside the keyset {alias} in {} ({iref})",
+        crate::identity::key_record_file_name(&alias),
+        dir.display()
+    );
+    Ok(())
+}
+
 /// `ciris-server claim ...` — claim ROOT ownership of a REMOTE node FOR your local
 /// user fed-ID. Opens your fed-ID signer (the SAME alias/path the node resolves:
 /// `<keystore_alias>-user` at the conventional user-seed dir), builds + hybrid-signs
@@ -350,6 +419,9 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
         anyhow::anyhow!("--target-url required (the target read-API URL, e.g. http://1.2.3.4:4243)")
     })?;
 
+    // Where the person's key lives: its own first key:record is carried beside
+    // it (`<alias>.key_record`), so the claim reuses it and never mints another.
+    let mut record_dir: Option<(std::path::PathBuf, String)> = None;
     let signer = if let Some(dir) = owner_key_dir {
         // A portable keyset read in place: no owner home is opened or made.
         if home.is_some() || key_id.is_some() || backend_name.is_some() {
@@ -363,7 +435,9 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
             None => crate::identity::find_portable_alias(&dir)?,
         };
         eprintln!("signing with the portable keyset {alias} in {} (read in place, nothing kept)", dir.display());
-        crate::identity::portable_owner_local_signer(&dir, &alias).await?
+        let s = crate::identity::portable_owner_local_signer(&dir, &alias).await?;
+        record_dir = Some((dir, alias));
+        s
     } else {
         if owner_key_alias.is_some() {
             return Err(anyhow::anyhow!("--owner-key-alias goes with --owner-key-dir"));
@@ -380,6 +454,7 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
         // used before (`active_user_alias` is read-only).
         let user_key_id =
             crate::active_user_alias(&seed_dir, &format!("{}-user", cfg.keystore_alias));
+        record_dir = Some((seed_dir.clone(), user_key_id.clone()));
         open_owner_signer_for_cli(
             backend_name.as_deref(),
             &piv_slot,
@@ -403,6 +478,27 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
     )
     .await
     .map_err(|e| anyhow::anyhow!("open the drafting engine: {e}"))?;
+    // The person's OWN key:record goes into the drafting store first, so the
+    // claim reuses it: the one carried beside the key, else the target's copy.
+    // A claim never mints a first record (2026-12-18: a claim drafting in this
+    // empty store minted a second first record of the owner's key, and the
+    // owner's self roster read as undecided on every node that held both).
+    let carried = match &record_dir {
+        Some((dir, alias)) => crate::identity::read_carried_key_record(dir, alias)?,
+        None => None,
+    };
+    let carried = match carried {
+        Some(c) => Some(c),
+        None => {
+            let iref = crate::auth::ownership::person_iref(&signer)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            fetch_key_record(&http, &target_url, &iref).await
+        }
+    };
+    crate::auth::ownership::person_key_record(&scratch, &signer, carried.as_deref())
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let result = crate::claim_remote::claim_remote(
         &scratch,
         &http,

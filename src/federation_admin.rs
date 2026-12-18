@@ -119,6 +119,33 @@ async fn require_owner(
     }
 }
 
+// ─── GET /v1/federation/key-record/{key_id} (unauthenticated) ───────────────
+
+/// The `key:record` a key issued for itself, as this node holds it: a public
+/// row, read at federation. `ciris-server claim` asks the node it claims for
+/// the owner's record when none is carried beside the owner's key, so the claim
+/// reuses the person's record instead of minting a second first record of the
+/// key (2026-12-18).
+async fn key_record_of(State(st): State<FederationAdminState>, axum::extract::Path(key_id): axum::extract::Path<String>) -> Response {
+    let key_id = key_id.trim().to_owned();
+    match crate::auth::ownership::held_own_key_record(&st.engine, &key_id).await {
+        Some(statement) => Json(serde_json::json!({
+            "key_id": key_id,
+            "format": "edition2:key:record",
+            "statement_hex": hex::encode(statement),
+        }))
+        .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("no key:record {key_id} issued for itself is held on this node"),
+                "reason_id": "federation.key_record_not_held",
+            })),
+        )
+            .into_response(),
+    }
+}
+
 // ─── GET /v1/federation/self-key-record (unauthenticated; see module docs) ───
 
 async fn self_key_record(State(st): State<FederationAdminState>) -> Response {
@@ -959,6 +986,10 @@ pub fn router(
         .route(
             "/v1/federation/self-key-record",
             axum::routing::get(self_key_record),
+        )
+        .route(
+            "/v1/federation/key-record/{key_id}",
+            axum::routing::get(key_record_of),
         )
         .route(
             "/v1/federation/self-transport-destination",

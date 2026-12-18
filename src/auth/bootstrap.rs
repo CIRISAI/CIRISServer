@@ -1144,7 +1144,8 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
                 return super::refusal::refuse(StatusCode::CONFLICT, *token, detail.clone());
             }
             let code = match e {
-                super::ownership::OwnershipError::Held { .. } => StatusCode::CONFLICT,
+                super::ownership::OwnershipError::Held { .. }
+                | super::ownership::OwnershipError::NoKeyRecord(_) => StatusCode::CONFLICT,
                 super::ownership::OwnershipError::AgencyScopeRefused
                 | super::ownership::OwnershipError::Validation(_)
                 | super::ownership::OwnershipError::Canonicalize(_) => StatusCode::BAD_REQUEST,
