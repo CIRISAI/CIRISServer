@@ -63,6 +63,13 @@ pub const FEATURE: &str = "chat:call";
 pub const FEATURE_RING: &str = "chat:call:ring";
 /// The call row's dimension (persist: a call row is a plain `chat:*`
 /// content row).
+/// The capability word for 0.7.2's calls: each device rings and joins by
+/// itself (a person's second device can be in the call), the media keys come
+/// from the call's own group, and the call socket carries `member_waits`,
+/// `member_must_update`, `member_in_other_call`, `start_a_new_call`,
+/// `first_sound`, `attendee_device_joined|left` and `call_ended` with
+/// `not_let_in | removed | lost | not_started | backgrounded`.
+pub const FEATURE_DEVICES: &str = "chat:call:devices";
 pub const CALL_DIMENSION: &str = "chat:call:v1";
 
 /// **A call holds at most four people** (Eric 2026-11-25; edge 45.2.0's

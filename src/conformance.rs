@@ -661,6 +661,7 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
         features: vec![
             crate::call_routes::FEATURE.to_owned(),
             crate::call_routes::FEATURE_RING.to_owned(),
+            crate::call_routes::FEATURE_DEVICES.to_owned(),
         ],
         edition: ciris_verify_core::edition2::EDITION,
     };
