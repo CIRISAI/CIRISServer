@@ -1,0 +1,98 @@
+//! A later genesis bundle that seats a new serve node, end to end on the test
+//! genesis (0.7.0; the one ceremony after the deploy adds canonical-2 and
+//! canonical-3 this way): the seat signs its own record and binding
+//! (`ceremony_pipeline::seat_rows`, the seat-drafts route's builder), the
+//! successor's terms are built over the head (`ceremony_seat`), two of the
+//! three holders voice it, and the import seats the node.
+
+#![cfg(feature = "test-anchor")]
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use ciris_persist::ceremony::{bundle_object_id, bundle_voice_draft, BindTransport, Hint};
+use ciris_persist::federation::edition2::genesis;
+use ciris_persist::signing::LocalSigner;
+use ciris_persist::Engine;
+use ciris_server::ceremony_seat::{seat_bundle_terms, NewSeat};
+use ciris_server::ceremony_sign::{seed_signer, sign};
+use ed25519_dalek::SigningKey;
+use tower::ServiceExt;
+
+fn signer(seed: u8, name: &str) -> Arc<LocalSigner> {
+    Arc::new(LocalSigner::from_parts(
+        SigningKey::from_bytes(&[seed; 32]),
+        name.into(),
+        Some(Arc::new(ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&[seed; 32], name.to_string()).unwrap())),
+        Some(name.into()),
+    ))
+}
+
+fn transport(seed: u8) -> BindTransport {
+    let bytes = |n: usize, k: u8| (0..n).map(|i| (i as u8).wrapping_mul(31).wrapping_add(k)).collect::<Vec<u8>>();
+    BindTransport {
+        reticulum_x25519_pubkey: bytes(32, seed),
+        reticulum_ed25519_pubkey: bytes(32, seed.wrapping_add(1)),
+        app_name: "ciris".into(),
+        aspects: vec!["node".into()],
+        transit_xwing_pubkey: Some(bytes(1216, seed.wrapping_add(2))),
+        onion_hop_xwing_pubkey: Some(bytes(1216, seed.wrapping_add(3))),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_bundle_seats_a_new_serve_node() {
+    std::env::set_var("CIRIS_TESTING_MODE", "true");
+    genesis::add_test_attestation_root(ciris_persist::federation::edition2::fixture_genesis::mock_attestation_root_der());
+    let node = Arc::new(Engine::with_signer_test_genesis(signer(0xC1, "canonical"), "sqlite::memory:").await.expect("node"));
+    let seat = Arc::new(Engine::with_signer_test_genesis(signer(0xC2, "new-seat"), "sqlite::memory:").await.expect("seat"));
+
+    // The new seat signs its own two rows.
+    let seat_key = ciris_persist::federation::edition2::produce::composite_public_key(seat.composite_signer("t").unwrap()).await.unwrap();
+    let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+    let hints = vec![Hint::Tcp { host: "us.example.org".into(), port: 4242 }];
+    let rows = ciris_server::ceremony_pipeline::seat_rows(&seat, &seat_key, transport(9), hints, now, now + 300 * 24 * 3600 * 1000)
+        .await
+        .unwrap_or_else(|_| panic!("seat rows"));
+    assert_eq!(rows["binding_check"], "ok", "{rows}");
+    assert_eq!(rows["later_bundle"], true, "a node on a genesis drafts a later seat: {rows}");
+    let h = |k: &str| hex::decode(rows[k]["statement"].as_str().unwrap()).unwrap();
+    let id = |k: &str| <[u8; 32]>::try_from(hex::decode(rows[k]["row_id"].as_str().unwrap()).unwrap()).unwrap();
+    let iref = rows["seat"].as_str().unwrap().to_owned();
+
+    // The successor over the head in force.
+    let dir = node.federation_directory();
+    let head = genesis::genesis_in_force(dir.as_ref()).await.unwrap().head.expect("a head");
+    let terms = seat_bundle_terms(&head, &[NewSeat { identity_ref: iref.clone(), record: id("record"), binding: id("binding") }], now + 1).unwrap();
+    assert_eq!(terms.version, u64::from(head.version) + 1);
+
+    // Two of the test genesis's three holders voice it.
+    let mut statements = vec![h("record"), h("binding")];
+    for n in [1u8, 2] {
+        let holder = seed_signer(&[100 + n; 32], &[n; 32]).await.unwrap();
+        let k = ciris_persist::federation::edition2::produce::composite_public_key(&holder).await.unwrap();
+        statements.push(sign(holder, &bundle_voice_draft(&k, &terms)).await.unwrap());
+    }
+    genesis::put_genesis_bundle(dir.as_ref(), &statements, None).await.expect("the successor is admitted");
+
+    let f = genesis::genesis_in_force(dir.as_ref()).await.unwrap();
+    let new_head = f.head.expect("one head");
+    assert_eq!(new_head.object_id, bundle_object_id(&terms));
+    assert!(new_head.seats.iter().any(|s| s.identity_ref == iref), "the new seat is in the head's serve_nodes");
+    // NOT asserted on persist 62.10: `is_canonical_by_bundle` (the kernel's
+    // `ask::root::in_force` with no reader) answers "undecided: several
+    // bundles held and no reader supplied" once v1 and v2 are both held.
+    // Reported to Persist 2026-12-15; it blocks the seat ceremony, not 0.7.0.
+
+    // The head chain shows both bundles.
+    let app = ciris_server::trust_root_api::public_router(Arc::clone(&node), "canonical".into());
+    let resp = app.oneshot(Request::get("/v1/trust-root/lineage-head").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let b = http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    let heads = v["heads"].as_array().unwrap();
+    assert_eq!(heads.len(), f.valid.len());
+    assert_eq!(v["head"], hex::encode(new_head.object_id));
+    assert!(heads.last().unwrap()["serve_nodes"].as_array().unwrap().iter().any(|s| s == &serde_json::json!(iref)));
+}

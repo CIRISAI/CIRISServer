@@ -253,6 +253,13 @@ jobs:
             exit 1
           fi
           echo "✓ exports PyInit__native"
+          # The agent calls ciris_server.persist.jcs_canonicalize on iOS too
+          # and its old C symbol is gone: its error text must be in the slice.
+          if ! grep -a -q "jcs_canonicalize: input is not valid JSON" "$DST"; then
+            echo "::error::${DST} does not contain jcs_canonicalize"
+            exit 1
+          fi
+          echo "✓ contains jcs_canonicalize"
       - uses: actions/upload-artifact@v4
         with:
           name: ciris-server-ios-${{ matrix.dir }}

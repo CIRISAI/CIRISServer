@@ -49,6 +49,21 @@ pub fn refuse_with(
     (code, Json(body)).into_response()
 }
 
+/// 0.6 rev 18: [`refuse`] whose `error` is the fixed English the client's
+/// en.json carries for `reason_id` (`text`, a literal beside the id so the
+/// localization guard reads the pair), with the run-time cause in `detail`
+/// and the log line. A computed `error` cannot be localized or compared.
+pub fn refuse_detail(
+    code: StatusCode,
+    reason_id: &'static str,
+    text: &'static str,
+    detail: impl std::fmt::Display,
+) -> Response {
+    let detail = detail.to_string();
+    log_answer(code, reason_id, &format!("{text} ({detail})"));
+    (code, Json(json!({ "error": text, "reason_id": reason_id, "detail": detail }))).into_response()
+}
+
 pub fn refuse(code: StatusCode, reason_id: &'static str, msg: impl Into<String>) -> Response {
     let msg = msg.into();
     log_answer(code, reason_id, &msg);

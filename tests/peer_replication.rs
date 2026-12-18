@@ -50,7 +50,7 @@ const NODE_A_KEY_ID: &str = "ciris-server";
 /// `ciris-status`'s federation key id: `<label>-<fingerprint>` of its own Ed25519 key
 /// (persist v59 #1103, CC 2.6.8 refuses a hand-written id).
 fn node_b_key_id() -> String {
-    ciris_verify_core::fedcode::derive_key_id(
+    ciris_persist::federation::key_id::derive_key_id(
         "ciris-status",
         SigningKey::from_bytes(&[0xB0; 32])
             .verifying_key()
@@ -116,19 +116,12 @@ impl NodeB {
         // and both pubkeys. A `{"key_id": …}` envelope names one of the four and
         // vouches for none of the rest, so the signature over it stands for any
         // record it is pasted onto, and persist v31 refuses it (CIRISPersist#659).
-        // Bound by persist's OWN binder — the one `attest::register_key` calls —
-        // because this record is a WIRE artifact A receives from B, not something
-        // this node mints.
-        let mut envelope = serde_json::json!({ "key_id": node_b_key_id() });
-        ciris_persist::federation::admission::bind_subject_into_envelope(
-            &mut envelope,
-            &node_b_key_id(),
-            identity_type::WITNESS,
-            &ed_pub,
-            Some(&pqc_pub),
-            None,
-        )
-        .expect("bind the subject into B's registration envelope (#659)");
+        let envelope = serde_json::json!({
+            "key_id": node_b_key_id(),
+            "identity_type": identity_type::WITNESS,
+            "pubkey_ed25519_base64": ed_pub,
+            "pubkey_ml_dsa_65_base64": pqc_pub,
+        });
         let canonical = ceg_produce_canonicalize(&envelope).expect("canonicalize B registration");
         let original_content_hash = hex::encode(Sha256::digest(&canonical));
 

@@ -52,7 +52,7 @@ const PEER_ALIAS: &str = "ciris-status";
 /// registration refuses an id that is not `<label>-<fingerprint>`).
 fn peer_key_id() -> String {
     let ed = SigningKey::from_bytes(&[0xB0; 32]);
-    ciris_verify_core::fedcode::derive_key_id(PEER_ALIAS, ed.verifying_key().as_bytes())
+    ciris_persist::federation::key_id::derive_key_id(PEER_ALIAS, ed.verifying_key().as_bytes())
 }
 const OWNER_USER_KEY_ID: &str = "ciris-owner-user";
 const OWNER_ED_SEED: [u8; 32] = [0xF1; 32];
