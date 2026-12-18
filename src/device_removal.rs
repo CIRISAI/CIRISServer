@@ -112,8 +112,13 @@ async fn advance(st: &ChatState, person: &str, target: &str, by_person: bool) ->
             .device_removal_next(&person.to_owned(), &target.to_owned(), &pen, None)
             .await
             .map_err(|e| (503, format!("device_removal_next: {e}")))?;
+        // The first request is only ever asked by a person's press. A pass of
+        // the loop works only on a removal a press began (`open()`), and a
+        // request that restarted (persist 63.2: past its cap of cited rows)
+        // is that same removal going on, signed as `Wait` and `Land` are.
+        let begun = open().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&(person.to_owned(), target.to_owned()));
         let draft = match &step {
-            RemovalStep::Ask(d) if by_person => d,
+            RemovalStep::Ask(d) if by_person || begun => d,
             RemovalStep::Wait { draft, .. } | RemovalStep::Land { draft, .. } => draft,
             _ => return Ok(step_json(&step, &signed)),
         };
@@ -130,6 +135,7 @@ async fn advance(st: &ChatState, person: &str, target: &str, by_person: bool) ->
             }
         }
         let what = match &step {
+            RemovalStep::Ask(_) if !by_person => "device removal: the request, again",
             RemovalStep::Ask(_) => "device removal: the request",
             RemovalStep::Wait { restarted_by: Some(_), .. } => "device removal: a new day (the device signed something)",
             RemovalStep::Wait { .. } => "device removal: the waiting row",
