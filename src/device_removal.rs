@@ -267,6 +267,28 @@ pub(crate) async fn object(State(st): State<ChatState>, headers: HeaderMap, Path
     }
 }
 
+/// A removal of one of THIS device's keys landed (another device of the
+/// person asked for it): persist is told the device keys again, once per
+/// request, so what the key held is read and swept as the person's list
+/// now stands (`Engine::set_local_device_keys`).
+async fn own_removal_landed(st: &ChatState) {
+    static TOLD: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> = std::sync::OnceLock::new();
+    let Some(keys) = crate::rooms::own_keys() else { return };
+    let mut again = false;
+    for key in keys {
+        if let Ok(ciris_persist::RemovalAsk::Asked { request, landed: true, .. }) = st.engine.removal_asked_of(&key).await {
+            let told = TOLD.get_or_init(Default::default);
+            if told.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(hex_of(&request)) {
+                tracing::info!(key = %key, request = %hex_of(&request), "device removal: this device's key was removed; persist is told the keys again");
+                again = true;
+            }
+        }
+    }
+    if again {
+        st.rooms.report_device_keys().await;
+    }
+}
+
 /// Renew and land this device's open requests by themselves: after every
 /// store change and every [`EVERY`]. A request whose day a row of the device
 /// restarted gets its new waiting row here (CC: the asking device does this,
@@ -288,6 +310,7 @@ pub(crate) fn spawn_removals(st: ChatState) -> tokio::task::JoinHandle<()> {
                     Err((_, e)) => tracing::info!(target, error = %e, "device removal: no step now"),
                 }
             }
+            own_removal_landed(&st).await;
             tokio::select! {
                 () = crate::node_control::stopping() => break,
                 () = tokio::time::sleep(EVERY) => {}
