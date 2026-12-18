@@ -206,8 +206,11 @@ pub(crate) async fn roots_in_force(
     Ok(newest.into_iter().map(|(root, (_, tip))| (root, tip)).collect())
 }
 
-/// Each root in force with its ANCHORED head: the lineage's first bundle (no
-/// `prev`), what an owner's acceptance names as `attached_head_digest`.
+/// Each root in force with its ANCHORED head, what an owner's acceptance
+/// names as `attached_head_digest`: the bundle this build pins out of band,
+/// persist's baked genesis (`BAKED_GENESIS_OBJECT_ID`). A node on a test
+/// genesis (test-anchor builds) pins that genesis instead, which is its
+/// lineage's first bundle (no `prev`).
 /// CC 3.2 T4a: with no transparency services in the charter, "the head the
 /// edge MUST name is the anchored one", and an edge naming any other head
 /// concludes nothing. Naming the newest tip would break as soon as a later
@@ -222,8 +225,15 @@ pub(crate) async fn roots_with_anchored_head(
         .await
         .map_err(|e| GenesisError::Directory(format!("read the held genesis bundles: {e}")))?;
     let mut out = roots_in_force(engine).await?;
+    let baked = ciris_persist::federation::edition2::genesis::BAKED_GENESIS_OBJECT_ID;
     for (root, head) in &mut out {
-        if let Some(first) = held.valid.iter().find(|b| &b.family_key_id == root && b.prev.is_none()) {
+        let lineage = || held.valid.iter().filter(|b| &b.family_key_id == root);
+        // The pinned anchor, never a walk to the lineage's root: a build that
+        // ships with a later bundle pinned names that one (Constitution
+        // 2026-12-18).
+        if let Some(pinned) = lineage().find(|b| hex::encode(b.object_id) == baked) {
+            *head = pinned.object_id;
+        } else if let Some(first) = lineage().find(|b| b.prev.is_none()) {
             *head = first.object_id;
         }
     }
