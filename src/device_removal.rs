@@ -271,7 +271,7 @@ pub(crate) async fn object(State(st): State<ChatState>, headers: HeaderMap, Path
 /// store change and every [`EVERY`]. A request whose day a row of the device
 /// restarted gets its new waiting row here (CC: the asking device does this,
 /// or the removal stays stuck while the person believes it runs).
-pub(crate) fn spawn_removals(st: ChatState, mut stop: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+pub(crate) fn spawn_removals(st: ChatState) -> tokio::task::JoinHandle<()> {
     crate::workload::spawn_loop("device_removals", async move {
         loop {
             let pending: Vec<(String, String)> =
@@ -289,7 +289,7 @@ pub(crate) fn spawn_removals(st: ChatState, mut stop: tokio::sync::watch::Receiv
                 }
             }
             tokio::select! {
-                r = stop.changed() => if r.is_err() || *stop.borrow() { break },
+                () = crate::node_control::stopping() => break,
                 () = tokio::time::sleep(EVERY) => {}
             }
         }

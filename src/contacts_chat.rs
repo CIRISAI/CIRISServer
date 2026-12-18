@@ -1735,6 +1735,10 @@ pub fn router(
         node_signer,
         rooms,
     };
+    // 0.7.2: this device's open removal requests renew and land by themselves.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        crate::device_removal::spawn_removals(state.clone());
+    }
     Router::new()
         .route(
             "/v1/contacts",
