@@ -135,6 +135,13 @@ pub const INVITEE_ROWS_WAIT: std::time::Duration = std::time::Duration::from_sec
 /// The flat token of a sealed envelope edge will not carry
 /// (`SendOutcome::Invalid`, or past `frame::MAX_SEALED_LEN`).
 pub const ENVELOPE_INVALID: &str = "mailbox.envelope_invalid";
+/// The outcome of a sealed envelope the receiving node refused for its rate
+/// (edge 47.5: its own outcome, no longer `no_route`). Edge names no end
+/// time; its window is 60 s.
+pub const ENVELOPE_RATE_LIMITED: &str = "rate_limited";
+/// How long an outbox envelope refused for the rate waits before it is
+/// handed over again: one window of edge's mail budget.
+const RATE_LIMITED_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long a `membership:proposal:v1` stays open (`expires_at`; persist
 /// allows at most 30 days).
 pub const PROPOSAL_TTL_MS: u64 = 7 * 24 * 3600 * 1000;
@@ -1162,6 +1169,9 @@ impl MailHost for Inbox {
             SendOutcome::Held => "held",
             SendOutcome::Expired => "expired",
             SendOutcome::NoRoute => "no_route",
+            // The receiving node's budget for this link is spent (edge 47.5;
+            // an older peer still reads as `no_route`).
+            SendOutcome::RateLimited => ENVELOPE_RATE_LIMITED,
             // Edge refused the send itself (empty, over `MAX_SEALED_LEN`, or a
             // lifetime out of range): sending it again unchanged gets the same.
             SendOutcome::Invalid => ENVELOPE_INVALID,
@@ -1252,6 +1262,9 @@ pub struct RoomsHost {
     /// Envelope ids this PROCESS handed to edge. An outbox entry not in it
     /// was sent by an earlier process: edge no longer knows it.
     handed: Arc<Mutex<BTreeSet<[u8; 16]>>>,
+    /// Outbox envelopes a node refused for its rate, and when that was first
+    /// read: each waits [`RATE_LIMITED_WAIT`] before it is handed over again.
+    rate_waits: Arc<Mutex<BTreeMap<[u8; 16], std::time::Instant>>>,
     /// Room-key ids this node claimed at the mailbox while the key was not
     /// seated yet. When the key is seated the claim is made again
     /// ([`Self::answer_for`]).
@@ -2626,6 +2639,7 @@ impl RoomsHost {
             calls: Arc::new(std::sync::OnceLock::new()),
             bindings: Arc::new(crate::room_binding::OpenedBindings::default()),
             handed: Arc::new(Mutex::new(BTreeSet::new())),
+            rate_waits: Arc::new(Mutex::new(BTreeMap::new())),
             claimed_unseated: Arc::new(Mutex::new(BTreeSet::new())),
             names: Arc::new(Mutex::new(Names::default())),
             names_loaded: Arc::new(tokio::sync::OnceCell::new()),
@@ -5627,11 +5641,24 @@ impl RoomsHost {
                 }
                 let _ = voices.drop_outbox(&e.id).await;
                 self.handed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
+                self.rate_waits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
                 continue;
             }
             let handed = self.handed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&id);
             let again = match outcome.as_deref() {
                 Some("no_route" | "expired") => true,
+                // The receiving node's budget for this link is spent: the
+                // same envelope a pass later is refused again. It waits one
+                // window from when the refusal was first read.
+                Some(ENVELOPE_RATE_LIMITED) => {
+                    let mut w = self.rate_waits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let since = *w.entry(id).or_insert_with(std::time::Instant::now);
+                    let due = since.elapsed() >= RATE_LIMITED_WAIT;
+                    if due {
+                        w.remove(&id);
+                    }
+                    due
+                }
                 // Edge still has it, unless an earlier process handed it over.
                 None => !handed,
                 Some(_) => false,

@@ -97,6 +97,10 @@ pub const LEG_ANSWER_GRACE: Duration = Duration::from_secs(3);
 /// An answer, a decline or an end the mesh had no route for is sent again
 /// this often, for this long (a ring lasts no longer).
 const WORD_RETRY_EVERY: Duration = Duration::from_secs(2);
+/// A word the other node refused for its rate is sent again this much later:
+/// edge names no end of its window (60 s), and a word sent every 2 s into a
+/// spent budget is refused each time.
+const WORD_RATE_WAIT: Duration = Duration::from_secs(10);
 const WORD_RETRY_FOR: Duration = RING_TIMEOUT;
 /// At most this many rings from one voice per [`RATE_WINDOW`].
 pub const RATE_MAX: usize = 6;
@@ -583,7 +587,7 @@ impl Calls {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        if matches!(word_again(Some(&out)), Again::Wait | Again::Send) {
+        if matches!(word_again(Some(&out)), Again::Wait | Again::Send | Again::Later) {
             if let Some(me) = self.self_arc() {
                 let (key, kem, from) = (key.to_owned(), kem.to_vec(), from.clone());
                 tokio::spawn(async move { me.repeat_word(&key, &kem, &msg, &from, id).await });
@@ -609,16 +613,24 @@ impl Calls {
                 }
                 Again::Never => return,
                 Again::Wait => {}
-                Again::Send => match self.send_ring(key, kem, msg, from).await {
-                    Ok(next) => {
-                        id = next;
-                        again += 1;
+                a @ (Again::Send | Again::Later) => {
+                    if a == Again::Later {
+                        tokio::select! {
+                            () = tokio::time::sleep(WORD_RATE_WAIT.saturating_sub(WORD_RETRY_EVERY)) => {}
+                            () = crate::node_control::stopping() => return,
+                        }
                     }
-                    Err(e) => {
-                        tracing::info!(room = %msg.room(), error = %e, "call: an answer, decline or end could not be sent again");
-                        return;
+                    match self.send_ring(key, kem, msg, from).await {
+                        Ok(next) => {
+                            id = next;
+                            again += 1;
+                        }
+                        Err(e) => {
+                            tracing::info!(room = %msg.room(), error = %e, "call: an answer, decline or end could not be sent again");
+                            return;
+                        }
                     }
-                },
+                }
             }
         }
         tracing::info!(room = %msg.room(), again, "call: an answer, decline or end never reached the other device");
@@ -1004,7 +1016,9 @@ impl Calls {
         if let Some(o) = map.get_mut(room) {
             for t in o.targets.values_mut().filter(|t| t.state == "ringing") {
                 if let Some(out) = self.rooms.envelope_outcome(&t.id) {
-                    if out == "no_route" || out == "expired" {
+                    // Refused for the rate is not delivered either: the ring
+                    // is sent again at its own pace ([`RING_RETRY_EVERY`]).
+                    if out == "no_route" || out == "expired" || out == crate::rooms::ENVELOPE_RATE_LIMITED {
                         t.state = "unreachable";
                     }
                 }
@@ -1276,6 +1290,9 @@ enum Again {
     Wait,
     /// It did not arrive: send it again.
     Send,
+    /// The other node refused it for its rate: send it again, later
+    /// ([`WORD_RATE_WAIT`]).
+    Later,
     /// The mesh refuses it as it is: the same again gets the same answer.
     Never,
 }
@@ -1285,6 +1302,7 @@ fn word_again(outcome: Option<&str>) -> Again {
         Some("delivered" | "held") => Again::Arrived,
         None | Some("pending") => Again::Wait,
         Some("no_route" | "expired") => Again::Send,
+        Some(crate::rooms::ENVELOPE_RATE_LIMITED) => Again::Later,
         Some(_) => Again::Never,
     }
 }
@@ -1401,6 +1419,8 @@ mod tests {
     fn an_answer_with_no_route_is_sent_again_and_a_delivered_one_is_not() {
         assert_eq!(word_again(Some("no_route")), Again::Send, "a new room: the route is named by rows still under way");
         assert_eq!(word_again(Some("expired")), Again::Send);
+        assert_eq!(word_again(Some("rate_limited")), Again::Later, "the other node's budget is spent: again, but later");
+        assert!(WORD_RATE_WAIT > WORD_RETRY_EVERY && WORD_RATE_WAIT < WORD_RETRY_FOR);
         assert_eq!(word_again(None), Again::Wait, "no second copy of one still under way");
         assert_eq!(word_again(Some("delivered")), Again::Arrived);
         assert_eq!(word_again(Some("held")), Again::Arrived, "passed on by a node between the two");
