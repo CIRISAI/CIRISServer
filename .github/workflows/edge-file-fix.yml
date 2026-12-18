@@ -141,12 +141,7 @@ jobs:
       fail-fast: false
       max-parallel: 10
       matrix:
-        run: [files_unopened.1, files_unopened.2, files_unopened.3, files_unopened.4, files_unopened.5, files_unopened.6,
-              file_to_both_devices.1, file_to_both_devices.2, file_to_both_devices.3,
-              file_to_both_devices.4, file_to_both_devices.5, file_to_both_devices.6,
-              roll_rehearsal.1, roll_rehearsal.2, roll_rehearsal.3, roll_rehearsal.4, call_rejoin.1, call_rejoin3.1, call_rejoin_other.1, call_rejoin_joined.1,
-              call_split_ring.1, call_split_ring_bob_first.1, call_leave_stays_gone.1, call_introducer_leaves.1,
-              disk_full.1, withdraw_devices.1, home_gains_ai.1, home_loses_ai.1, home_set_up_without_ai.1]
+        run: [call_again_talks.1, call_again_talks.2, call_again_talks.3, call_again_talks.4, call_again.1, call_rejoin.1]
     steps:
       - uses: actions/checkout@v4
         with: {repository: CIRISAI/CIRISHarness, ref: feat/file-hang-evidence, persist-credentials: false}
