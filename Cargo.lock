@@ -503,7 +503,7 @@ dependencies = [
  "bitflags 2.13.1",
  "cexpr",
  "clang-sys",
- "itertools 0.10.5",
+ "itertools 0.12.1",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -976,7 +976,7 @@ dependencies = [
 [[package]]
 name = "ciris-edge"
 version = "47.4.4"
-source = "git+https://github.com/CIRISAI/CIRISEdge?rev=c98d6d268bb7e55ba12d9e1dc44bd65d86456a85#c98d6d268bb7e55ba12d9e1dc44bd65d86456a85"
+source = "git+https://github.com/CIRISAI/CIRISEdge?rev=86c93376ce5b1d1843a4e57343ed5961a64df3a1#86c93376ce5b1d1843a4e57343ed5961a64df3a1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

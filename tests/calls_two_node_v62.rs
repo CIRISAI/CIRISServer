@@ -264,7 +264,7 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
             .as_array()
             .and_then(|m| m.iter().find(|x| x["name"] == n).cloned())
     };
-    let live = named("ciris.edge.call.live").unwrap_or_else(|| panic!("step 5b: no live-call counters in {otlp}"));
+    let live = named("ciris.edge.call.live").unwrap_or_else(|| panic!("step 5b: no live-call counters; A call_counters {:?}; A wire {:?}; A in call {:?}", futures_block(ca.call_counters()), a.mesh.as_ref().map(|m| m.call_counts()), ca.current(&room.group).map(|j| j.call_row())));
     let points = live["sum"]["dataPoints"].as_array().cloned().unwrap_or_default();
     assert!(
         points.iter().any(|p| p["asInt"].as_str().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) > 0),
