@@ -365,7 +365,12 @@ jobs:
       - name: FFI symbol inventory (LTO must not drop what only ctypes calls)
         shell: bash
         env:
-          MIN_VERIFY_SYMBOLS: 88
+          # Verify v24.1.0 and v25.0.0 define 79 `ciris_verify_*` FFI
+          # functions (v23.16.0 defined 89, hence the old floor of 88): count
+          # the `pub extern "C" fn ciris_verify_*` in Verify's source at the
+          # pinned tag when Verify moves. The floor is the full count, so a
+          # single symbol LTO drops still fails the wheel.
+          MIN_VERIFY_SYMBOLS: 79
           NEED_PYINIT: >-
             PyInit__native PyInit_ciris_persist
         run: |
@@ -717,7 +722,12 @@ jobs:
       - name: FFI symbol inventory (LTO must not drop what only ctypes calls)
         shell: bash
         env:
-          MIN_VERIFY_SYMBOLS: 88
+          # Verify v24.1.0 and v25.0.0 define 79 `ciris_verify_*` FFI
+          # functions (v23.16.0 defined 89, hence the old floor of 88): count
+          # the `pub extern "C" fn ciris_verify_*` in Verify's source at the
+          # pinned tag when Verify moves. The floor is the full count, so a
+          # single symbol LTO drops still fails the wheel.
+          MIN_VERIFY_SYMBOLS: 79
           NEED_PYINIT: >-
             PyInit__native PyInit_ciris_persist
         run: |
@@ -1057,7 +1067,12 @@ jobs:
       - name: FFI symbol inventory (LTO must not drop what only ctypes calls)
         shell: bash
         env:
-          MIN_VERIFY_SYMBOLS: 88
+          # Verify v24.1.0 and v25.0.0 define 79 `ciris_verify_*` FFI
+          # functions (v23.16.0 defined 89, hence the old floor of 88): count
+          # the `pub extern "C" fn ciris_verify_*` in Verify's source at the
+          # pinned tag when Verify moves. The floor is the full count, so a
+          # single symbol LTO drops still fails the wheel.
+          MIN_VERIFY_SYMBOLS: 79
           NEED_PYINIT: >-
             PyInit__native PyInit_ciris_persist
         run: |
