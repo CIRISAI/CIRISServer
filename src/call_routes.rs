@@ -1405,6 +1405,16 @@ impl Calls {
             CallEvent::LegUp { peer, path, opened_ms, .. } => {
                 let p = peer.0.to_string();
                 let voice = self.voice_of(room, &p);
+                // A keyframe sent before this leg was up never reached that
+                // member, who would wait for the next scheduled one (Client
+                // 12-18: about 2 s): the app sends one now.
+                let own: Vec<StreamId> = [lock(&j.own_stream).clone(), lock(&j.share).clone()].into_iter().flatten().collect();
+                for s in own {
+                    j.events.put(
+                        Some(format!("kf:{}", hex::encode(s.0))),
+                        json!({ "type": "keyframe_wanted", "stream_id": hex::encode(s.0), "why": "leg_up" }),
+                    );
+                }
                 j.events.put(
                     Some(format!("leg:{p}")),
                     json!({ "type": "leg_up", "member": voice, "node": p, "path": path.as_str(), "opened_ms": opened_ms }),
