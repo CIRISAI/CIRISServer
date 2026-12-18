@@ -736,6 +736,11 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # QUEUED 0.7.2: notes and room-less files go only to the room founded for
     # them; nobody names a room `self` or invites into one. Queued for the
     # client bundle with their English.
+    # QUEUED 0.7.2: taking a device off the person's list; no screen yet.
+    "device.removal_delegated",
+    "device.removal_objection_refused",
+    "device.removal_request_unknown",
+    "device.removal_unavailable",
     "community.name_reserved",
     "community.self_room_private",
     # QUEUED 0.7.2 (persist 63.1): a trust-root import that would add a later
