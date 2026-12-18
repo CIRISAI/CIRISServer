@@ -109,6 +109,9 @@ pub const RATE_WINDOW: Duration = Duration::from_secs(60);
 
 /// The decline reasons a client may give.
 pub const DECLINE_REASONS: [&str; 2] = ["declined", "busy"];
+/// The word a member in no call answers an ask who is in a call with
+/// (`Calls::ask_who_is_in`), in a room of two: nobody else is in that call.
+pub const NOT_IN: &str = "not_in";
 /// Why a ring ended, as the callee's events say it.
 pub const END_WHYS: [&str; 5] = [
     "answered",
@@ -766,6 +769,32 @@ impl Calls {
                         "video": video,
                         "since_ms": since_ms,
                     }));
+                    // In a room of two, a member that rejoined a call through
+                    // its row asks who is in it (`Calls::join`). This node is
+                    // in no call: say so, and the asker opens a new call at
+                    // once instead of waiting out its probe (Client 12-18: a
+                    // leave answered just before the next press left the
+                    // presser 4 s in the old call, every call from the third).
+                    let pair = matches!(self.rooms.view(&room).await, Ok(Some(v)) if v.roster.len() <= 2);
+                    if pair && from.voice != my_voice {
+                        let not_in = Wire::End {
+                            room: room.clone(),
+                            call_id,
+                            why: NOT_IN.into(),
+                            joined_by: None,
+                            joined_key: None,
+                        };
+                        // Signed off as the room key the ask was sealed to; the asker
+                        // only reads the word, it answers nothing back.
+                        let me = From {
+                            voice: my_voice.clone(),
+                            key: Some(my_key.clone()),
+                            kem: self.rooms.voice_kem_of(&my_voice).await.unwrap_or_default(),
+                        };
+                        if let Err(e) = self.send_ring(from.address(), &from.kem, &not_in, &me).await {
+                            tracing::info!(room = %room, error = %e, "call: could not tell the asker this node is in no call");
+                        }
+                    }
                     return;
                 }
                 let i = Incoming {

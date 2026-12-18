@@ -898,6 +898,9 @@ impl Calls {
                 // two people in two calls).
                 Some(j) if j.call_id != probed => return Ok(self.join_view(&j, true).await),
                 Some(j) if j.was_answered() => break Some(j),
+                // The room's other member said it is in no call
+                // (`call_ring::NOT_IN`): nobody is in this one.
+                Some(_) if call_is_over(&probed) => break None,
                 Some(_) if tokio::time::Instant::now() >= deadline => break None,
                 Some(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
             }
@@ -980,7 +983,7 @@ impl Calls {
                 )
             })?),
         };
-        let (view, me) = self.me_in(room, person).await?;
+        let (view, me) = slow_step(room, "me_in", self.me_in(room, person)).await?;
         let book = self
             .book()
             .ok_or_else(|| refusal(503, "call.plumbing", "Calls aren't available on this device right now.", "no mesh"))?;
@@ -989,7 +992,7 @@ impl Calls {
         })?;
         // This device's room key signs its streams; the call's keys come from
         // the call's own group.
-        let seat = self.rooms.call_seat(room, person.iss()).await.ok_or_else(|| {
+        let seat = slow_step(room, "call_seat", self.rooms.call_seat(room, person.iss())).await.ok_or_else(|| {
             refusal(
                 503,
                 "call.no_room_key",
@@ -1001,12 +1004,12 @@ impl Calls {
         // was told: a call pressed before the seats loop's first pass (or
         // right after this device was seated) tells it here. Nothing is sent
         // again where nothing changed.
-        if !self.rooms.tell_group_seats().await {
+        if !slow_step(room, "tell_group_seats", self.rooms.tell_group_seats()).await {
             tracing::info!(room, "call: edge was not told every room's seat before the join");
         }
         // The call's row is read with the room's keys: grants held in the
         // store are installed first.
-        if let Err(e) = self.rooms.install_held_grants(&view, person.iss()).await {
+        if let Err(e) = slow_step(room, "install_held_grants", self.rooms.install_held_grants(&view, person.iss())).await {
             tracing::info!(room, error = %e, "call: held grants not installed at join");
         }
         // EVERY device of the room this node can name goes on the call's
@@ -1014,9 +1017,9 @@ impl Calls {
         // never named C, so B refused A's relay of C's stream as naming an
         // ancestor off its roster, and held no leg to C). The person's own
         // other devices are among them.
-        self.rooms.sync_bindings().await;
+        slow_step(room, "sync_bindings", self.rooms.sync_bindings()).await;
         book.seat(room, &self.node, &seat.voice, &seat.key);
-        self.seat_room(&book, room).await;
+        slow_step(room, "seat_room", self.seat_room(&book, room)).await;
         let answering = self.ring.incoming_in(room);
         let mut attendees: BTreeSet<String> = BTreeSet::new();
         attendees.insert(self.node.clone());
@@ -1041,7 +1044,7 @@ impl Calls {
             // who presses call in the window meets on the same id.
             None => {
                 let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
-                let rows = if may_join_row { self.rooms.call_rows(&view).await } else { Vec::new() };
+                let rows = if may_join_row { slow_step(room, "call_rows", self.rooms.call_rows(&view)).await } else { Vec::new() };
                 let live = rows
                     .into_iter()
                     .filter(|r| !r.withdrawn && now.saturating_sub(r.at_ms) <= JOIN_EXISTING_WINDOW_MS)
@@ -1071,7 +1074,7 @@ impl Calls {
                 }
             }
         };
-        let roster = crate::call_wire::roster(&self.engine, &book, room).await;
+        let roster = slow_step(room, "roster", crate::call_wire::roster(&self.engine, &book, room)).await;
         let relay = body.relay.unwrap_or_else(|| relay_default(PHONE));
         tracing::info!(room, node = %self.node, attendees = ?attendees, "call: join attendees");
         let spec = JoinSpec {
@@ -1087,7 +1090,7 @@ impl Calls {
             relay,
             layers: LayerPolicy::UNCAPPED,
         };
-        let outcome = wire.join(spec).await.map_err(|e| refuse_wire(&e))?;
+        let outcome = slow_step(room, "wire_join", wire.join(spec)).await.map_err(|e| refuse_wire(&e))?;
         // Answering a ring: the caller hears the answer after this node
         // joined (edge's `call_roster_changed` takes in a link already held to
         // a peer now on the roster, in either order).
@@ -1910,6 +1913,22 @@ pub const LIVE_WINDOW_MS: u64 = 60_000;
 /// A member pressing "call" joins the room's newest call row when it is at
 /// most this old (and opens a new call otherwise).
 pub const JOIN_EXISTING_WINDOW_MS: u64 = 10 * 60 * 1000;
+
+/// A step of a join that takes this long is logged with its name.
+const SLOW_STEP: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Await one step of a join and log it when it was slow: a join that takes
+/// seconds then says where they went (field 2026-12-18: a `POST /call` took
+/// 12 s before it named its attendees, and nothing said which wait it was).
+async fn slow_step<T>(room: &str, step: &'static str, f: impl std::future::Future<Output = T>) -> T {
+    let t = std::time::Instant::now();
+    let out = f.await;
+    let took = t.elapsed();
+    if took >= SLOW_STEP {
+        tracing::info!(room, step, took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX), "call: a step of the join was slow");
+    }
+    out
+}
 
 /// How long a join through the room's call row waits for a leg to another
 /// member before it reads the call as empty (see [`Calls::join`]).
