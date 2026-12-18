@@ -733,6 +733,11 @@ def _server_message_texts_all(root: Path) -> Dict[str, List[str]]:
 # `src/operator_surface.rs`, on a surface that advertises `source_locale` and
 # could not honour it.
 KNOWN_UNLOCALIZED: Tuple[str, ...] = (
+    # QUEUED 0.7.2: notes and room-less files go only to the room founded for
+    # them; nobody names a room `self` or invites into one. Queued for the
+    # client bundle with their English.
+    "community.name_reserved",
+    "community.self_room_private",
     # QUEUED 0.7.2 (persist 63.1): a trust-root import that would add a later
     # bundle without `"confirm_later_bundle": true`, and the retired
     # provision-holder route (410). Queued for the client bundle with their
