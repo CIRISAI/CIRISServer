@@ -274,9 +274,10 @@ pub(crate) async fn object(State(st): State<ChatState>, headers: HeaderMap, Path
 }
 
 /// A removal of one of THIS device's keys landed (another device of the
-/// person asked for it): persist is told the device keys again, once per
-/// request, so what the key held is read and swept as the person's list
-/// now stands (`Engine::set_local_device_keys`).
+/// person asked for it): the key is retired here, so the person's next
+/// add-device on this node mints a new key (CC 3.3.6.4), and persist is
+/// told the device keys again, once per request
+/// (`Engine::set_local_device_keys`).
 async fn own_removal_landed(st: &ChatState) {
     static TOLD: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> = std::sync::OnceLock::new();
     let Some(keys) = crate::rooms::own_keys() else { return };
@@ -285,8 +286,17 @@ async fn own_removal_landed(st: &ChatState) {
         if let Ok(ciris_persist::RemovalAsk::Asked { request, landed: true, .. }) = st.engine.removal_asked_of(&key).await {
             let told = TOLD.get_or_init(Default::default);
             if told.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(hex_of(&request)) {
-                tracing::info!(key = %key, request = %hex_of(&request), "device removal: this device's key was removed; persist is told the keys again");
-                again = true;
+                tracing::info!(key = %key, request = %hex_of(&request), "device removal: this device's key was removed");
+                // Retired here, so a re-add mints a new key (CC 3.3.6.4);
+                // retiring tells persist the keys again.
+                match st.rooms.retire_device_key(&key).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => again = true,
+                    Err(r) => {
+                        tracing::warn!(key = %key, refusal = ?r, "device removal: the removed key was not retired here");
+                        again = true;
+                    }
+                }
             }
         }
     }

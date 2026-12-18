@@ -544,6 +544,25 @@ impl Voices {
         Ok((device_signer_of(&seeds)?, minted))
     }
 
+    /// Retire the device key `key` if it is the one kept here: its seeds move
+    /// out of `device/` to `retired-device/{person}/{key}` (kept, never used
+    /// again, and no longer reported to persist), so the person's next use
+    /// on this node mints a fresh device key. The person whose key it was.
+    async fn retire_device(&self, key: &str) -> Result<Option<String>> {
+        let rows = self.kv.list(b"device/").await.map_err(|e| anyhow!("{e}"))?;
+        for (k, seeds) in rows {
+            if Writer::of(device_signer_of(&seeds)?).await?.pen.iss != key {
+                continue;
+            }
+            let person = String::from_utf8_lossy(&k).trim_start_matches("device/").to_owned();
+            let kept = format!("retired-device/{person}/{key}");
+            self.kv.put(kept.as_bytes(), &seeds).await.map_err(|e| anyhow!("{e}"))?;
+            self.kv.delete(&k).await.map_err(|e| anyhow!("{e}"))?;
+            return Ok(Some(person));
+        }
+        Ok(None)
+    }
+
     /// The identity references of every device key kept here (one per
     /// person who has a device on this node): what persist is told
     /// (`Engine::set_local_device_keys`).
@@ -3385,6 +3404,20 @@ impl RoomsHost {
 
     /// The device key `person` has on this node when one was minted (a node
     /// that joined as a later device). Never mints one.
+    /// **A removal of this device's key landed** (CC 3.3.6.4: a device
+    /// taken off a person's list comes back with a new key). The kept key is
+    /// retired, persist is told the device keys again, and the person's next
+    /// use here (an add-device join) mints a fresh key. The person whose key
+    /// it was, when it was kept here.
+    pub async fn retire_device_key(&self, key: &str) -> Result<Option<String>, Refusal> {
+        let person = self.voices().await?.retire_device(key).await.map_err(store)?;
+        if let Some(p) = &person {
+            tracing::warn!(person = %p, key, "device keys: this device's key was removed from the person's list; it is retired here, and the next add-device mints a new one");
+            self.report_device_keys().await;
+        }
+        Ok(person)
+    }
+
     pub async fn own_device_key(&self, person: &str) -> Result<Option<String>, Refusal> {
         if !self.voices().await?.has_device(person).await.map_err(store)? {
             return Ok(None);
