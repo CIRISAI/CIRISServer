@@ -19,7 +19,7 @@ on:
             ".github/actions/harness-build-setup/**", ".github/workflows/cirisharness.yml"]
 jobs:
   native:
-    uses: CIRISAI/CIRISHarness/.github/workflows/harness.yml@v0.11.0
+    uses: CIRISAI/CIRISHarness/.github/workflows/harness.yml@v0.12.0
     permissions: {contents: read, actions: read}
     with:
       # the full list, or the one scenario a person names
