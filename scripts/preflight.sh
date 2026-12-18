@@ -182,7 +182,9 @@ L4=( "rustfmt"             "cargo fmt --all --check"
      "csd4-deps"           "python3 -m pip install --quiet pyyaml pytest"
      "csd4-evaluate"       "python3 -m harness.csd4 evaluate"
      "csd4-model"          "python3 -m pytest -q harness/csd4/test_model.py"
-     "release-gates"       "CARGO_TARGET_DIR=target/pf-default cargo test --test release_gates"
+     "release-gates"       "CARGO_TARGET_DIR=target/pf-default cargo test --test release_gates -- --skip gate_no_substrate_rev_pin_at_release"
+     # Red by design while a pin is a commit, not a tag: run on its own, as CI does.
+     "release-no-rev-pin"  "CARGO_TARGET_DIR=target/pf-default cargo test --test release_gates gate_no_substrate_rev_pin_at_release"
      # The boundary gates are `#[ignore]`d — correctly, since they reach the
      # network — so `cargo test` skips them and nothing ran them until CI grew a
      # step. A gate nothing runs is a gate that cannot fail, which is the defect

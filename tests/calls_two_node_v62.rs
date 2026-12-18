@@ -255,8 +255,10 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
     println!("step 5: B received a {}-byte video frame from A", f.payload.len());
 
     // 5b (0.6 rev 20). The call's counters reach the OTLP export the client's
-    // call "?" panel reads (`GET /v1/node/telemetry/otlp/metrics`).
-    let otlp = ciris_server::telemetry_otlp::export(a.mesh.as_deref(), &a.node_key, &[]);
+    // call "?" panel reads (`GET /v1/node/telemetry/otlp/metrics`). Read on
+    // B, the receiver: a healthy sender counts almost nothing in the call's
+    // own counts (edge 47.5); the receiver counts the frames it delivered.
+    let otlp = ciris_server::telemetry_otlp::export(b.mesh.as_deref(), &b.node_key, &[]);
     let edge = &otlp["resourceMetrics"][0]["scopeMetrics"][0];
     assert_eq!(edge["scope"]["name"], "ciris-edge");
     let named = |n: &str| {
@@ -264,7 +266,7 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
             .as_array()
             .and_then(|m| m.iter().find(|x| x["name"] == n).cloned())
     };
-    let live = named("ciris.edge.call.live").unwrap_or_else(|| panic!("step 5b: no live-call counters; A call_counters {:?}; A wire {:?}; A in call {:?}", futures_block(ca.call_counters()), a.mesh.as_ref().map(|m| m.call_counts()), ca.current(&room.group).map(|j| j.call_row())));
+    let live = named("ciris.edge.call.live").unwrap_or_else(|| panic!("step 5b: no live-call counters on the receiver; B call_counters {:?}; B wire {:?}", futures_block(cb.call_counters()), b.mesh.as_ref().map(|m| m.call_counts())));
     let points = live["sum"]["dataPoints"].as_array().cloned().unwrap_or_default();
     assert!(
         points.iter().any(|p| p["asInt"].as_str().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) > 0),
