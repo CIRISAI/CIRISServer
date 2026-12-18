@@ -212,6 +212,9 @@ pub struct Joined {
     /// Nodes whose last track ended with a leave. A media link to one can
     /// outlive or follow the leave, so a link alone does not bring it back.
     left: StdMutex<BTreeSet<String>>,
+    /// Nodes whose link was lost while they were in the call: still
+    /// attendees; told `attendee_joined {back: true}` when a leg returns.
+    lost: StdMutex<BTreeSet<String>>,
     video_ok: AtomicBool,
     full: AtomicUsize,
     ring_notices: StdMutex<Vec<serde_json::Value>>,
@@ -1118,6 +1121,7 @@ impl Calls {
             linked: StdMutex::new(Vec::new()),
             attendees: StdMutex::new(attendees),
             left: StdMutex::new(BTreeSet::new()),
+            lost: StdMutex::new(BTreeSet::new()),
             video_ok: AtomicBool::new(true),
             full: AtomicUsize::new(0),
             ring_notices: StdMutex::new(Vec::new()),
@@ -1379,6 +1383,9 @@ impl Calls {
             }
             CallEvent::AttendeeLost { peer } => {
                 let p = peer.0.to_string();
+                // Not final: the node stays an attendee until it leaves or
+                // the call ends, and a leg that returns says so.
+                lock(&j.lost).insert(p.clone());
                 let voice = self.voice_of(room, &p);
                 j.events.put(
                     Some(format!("att:{p}")),
@@ -1405,6 +1412,14 @@ impl Calls {
             CallEvent::LegUp { peer, path, opened_ms, .. } => {
                 let p = peer.0.to_string();
                 let voice = self.voice_of(room, &p);
+                if lock(&j.lost).remove(&p) && j.attendees().contains(&p) {
+                    let ty = if self.left_type(room, j, &p, voice.as_deref()) == "attendee_left" {
+                        "attendee_joined"
+                    } else {
+                        "attendee_device_joined"
+                    };
+                    j.events.put(Some(format!("att:{p}")), json!({ "type": ty, "member": voice, "node": p, "back": true }));
+                }
                 // A keyframe sent before this leg was up never reached that
                 // member, who would wait for the next scheduled one (Client
                 // 12-18: about 2 s): the app sends one now.
@@ -1646,7 +1661,9 @@ impl Calls {
         {
             let mut e = lock(&j.ended);
             if e.is_none() {
-                *e = Some(("hung_up", "call.end.hung_up"));
+                // A call that gave way to another in the room is not over for
+                // the person: `call_replaced` named the call this node joins.
+                *e = Some(if why == "replaced" { ("replaced", "call.end.replaced") } else { ("hung_up", "call.end.hung_up") });
             }
         }
         j.events.close();
