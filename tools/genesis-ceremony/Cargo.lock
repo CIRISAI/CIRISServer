@@ -482,8 +482,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-crypto"
-version = "23.16.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.16.0#00b686b9c527b39db09b02b222df41a02dfe46f3"
+version = "25.0.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v25.0.0#3bc350f90b508286ad7b4be6fdc6c49e42103919"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -527,13 +527,13 @@ dependencies = [
 
 [[package]]
 name = "ciris-kernel"
-version = "0.6.25"
-source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.6.25#dfb9bafdad489fb9afe1977d723f95f9cde6f626"
+version = "0.7.14"
+source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.7.14#d9463bd3ca4035a957c05f5f1d22fb5aff30bb81"
 
 [[package]]
 name = "ciris-keyring"
-version = "23.16.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.16.0#00b686b9c527b39db09b02b222df41a02dfe46f3"
+version = "25.0.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v25.0.0#3bc350f90b508286ad7b4be6fdc6c49e42103919"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -550,6 +550,7 @@ dependencies = [
  "hkdf",
  "jni",
  "keyring",
+ "libc",
  "libloading",
  "objc2",
  "objc2-foundation",
@@ -569,8 +570,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-persist"
-version = "62.10.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v62.10.0#065640f9febee8922422655cb50d38d79d62f7b5"
+version = "63.2.0"
+source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v63.2.0#d66dca457b87f25181a49890a8683d8f61dc6633"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -604,10 +605,9 @@ dependencies = [
 
 [[package]]
 name = "ciris-verify-core"
-version = "23.16.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.16.0#00b686b9c527b39db09b02b222df41a02dfe46f3"
+version = "25.0.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v25.0.0#3bc350f90b508286ad7b4be6fdc6c49e42103919"
 dependencies = [
- "async-trait",
  "base64 0.21.7",
  "ciborium",
  "ciris-crypto",
@@ -620,7 +620,6 @@ dependencies = [
  "rand_core 0.6.4",
  "rcgen",
  "regex",
- "ryu-js",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -629,7 +628,6 @@ dependencies = [
  "tracing",
  "x509-parser",
  "zeroize",
- "zmij",
 ]
 
 [[package]]
@@ -3531,7 +3529,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
