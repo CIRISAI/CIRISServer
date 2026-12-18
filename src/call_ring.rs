@@ -681,7 +681,12 @@ impl Calls {
                 // An ask about the call this node is in rings nobody here:
                 // it is answered, never limited.
                 let in_it = self.current(&room).is_some_and(|j| j.call_id() == call_id);
-                if !in_it && !self.ring.rate_ok(&from.voice, &call_id, Instant::now()) {
+                // A `notify` ask rings nobody: past the limit only its notice
+                // is dropped, and it is still answered (`not_in`), so a caller
+                // above the limit does not wait out its probe (Client 12-18).
+                let notify = Alert::parse(&alert) == Some(Alert::Notify);
+                let over = !in_it && !self.ring.rate_ok(&from.voice, &call_id, Instant::now());
+                if over && !notify {
                     tracing::info!(room = %room, "call: rung too often by one voice; dropped");
                     return;
                 }
@@ -761,14 +766,16 @@ impl Calls {
                     return;
                 }
                 if Alert::parse(&alert) == Some(Alert::Notify) {
-                    self.ring.publish(json!({
-                        "type": "call_notice",
-                        "room": room,
-                        "call_id": hex::encode(call_id),
-                        "by": { "member": from.voice, "node": node, "person": from.voice },
-                        "video": video,
-                        "since_ms": since_ms,
-                    }));
+                    if !over {
+                        self.ring.publish(json!({
+                            "type": "call_notice",
+                            "room": room,
+                            "call_id": hex::encode(call_id),
+                            "by": { "member": from.voice, "node": node, "person": from.voice },
+                            "video": video,
+                            "since_ms": since_ms,
+                        }));
+                    }
                     // In a room of two, a member that rejoined a call through
                     // its row asks who is in it (`Calls::join`). This node is
                     // in no call: say so, and the asker opens a new call at
