@@ -121,7 +121,7 @@ pub async fn accept_trust_roots_as_owner(
         .await
         .map_err(|e| GenesisError::Directory(format!("read the owner's acceptances: {e}")))?;
     let mut newly = Vec::new();
-    for (root, tip) in roots_in_force(engine).await? {
+    for (root, tip) in roots_with_anchored_head(engine).await? {
         // One live edge per lineage: a later bundle of the lineage (an amend,
         // a re-seat, a recovery) needs no new edge.
         if held.iter().any(|a| a.root == root) {
@@ -183,9 +183,8 @@ pub(crate) async fn roots_this_node_accepts(
     Ok(roots_in_force(engine).await?.into_iter().map(|(root, _)| root).collect())
 }
 
-/// Each root in force with the object id of its newest tip (what an
-/// acceptance names as `attached_head_digest`, as persist's own
-/// `Engine::accept_root` picks it).
+/// Each root in force with the object id of its newest tip (the head a
+/// status read shows).
 pub(crate) async fn roots_in_force(
     engine: &crate::gone::persist::prelude::Engine,
 ) -> Result<Vec<(String, ciris_verify_core::edition2::Digest32)>, GenesisError> {
@@ -205,6 +204,30 @@ pub(crate) async fn roots_in_force(
         }
     }
     Ok(newest.into_iter().map(|(root, (_, tip))| (root, tip)).collect())
+}
+
+/// Each root in force with its ANCHORED head: the lineage's first bundle (no
+/// `prev`), what an owner's acceptance names as `attached_head_digest`.
+/// CC 3.2 T4a: with no transparency services in the charter, "the head the
+/// edge MUST name is the anchored one", and an edge naming any other head
+/// concludes nothing. Naming the newest tip would break as soon as a later
+/// bundle (v2) is in force while the node's anchor is still the pinned v1
+/// (Constitution 2026-12-18). A lineage whose first bundle is not held here
+/// falls back to its newest tip.
+pub(crate) async fn roots_with_anchored_head(
+    engine: &crate::gone::persist::prelude::Engine,
+) -> Result<Vec<(String, ciris_verify_core::edition2::Digest32)>, GenesisError> {
+    let held = engine
+        .genesis_in_force()
+        .await
+        .map_err(|e| GenesisError::Directory(format!("read the held genesis bundles: {e}")))?;
+    let mut out = roots_in_force(engine).await?;
+    for (root, head) in &mut out {
+        if let Some(first) = held.valid.iter().find(|b| &b.family_key_id == root && b.prev.is_none()) {
+            *head = first.object_id;
+        }
+    }
+    Ok(out)
 }
 
 /// Does `owner` hold a live acceptance of `root`, by the read persist's node
