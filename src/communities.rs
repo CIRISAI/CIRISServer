@@ -410,6 +410,9 @@ async fn create_community(State(st): State<ChatState>, headers: HeaderMap, body:
             "nobody joins a room without their own acceptance: found it, then invite".into(),
         );
     }
+    if name_is_reserved(&name) {
+        return refuse(StatusCode::BAD_REQUEST, "community.name_reserved", "That name is kept for your own notes. Choose another name.");
+    }
     match st.rooms.found(&pen, &name, req.private.unwrap_or(true)).await {
         Ok(room) => (StatusCode::CREATED, Json(room_json(&st, &room, &owner).await)).into_response(),
         Err(r) => answer(r),
@@ -499,6 +502,10 @@ async fn invite(
                 room.group
             ),
         );
+    }
+    // A self room holds the person's notes and files: nobody is invited in.
+    if room.name.as_deref() == Some(SELF_ROOM_NAME) {
+        return refuse(StatusCode::CONFLICT, "community.self_room_private", "Your notes and files stay yours: nobody can be invited to them.");
     }
     let intro = match introduction_of(&req.introduction) {
         Ok(k) => k,
@@ -1363,8 +1370,11 @@ async fn download_file(
 // A file is a `file:v1` row in one of the person's rooms; its bytes are one
 // blob on persist's blob plane at the row's digest. 0.6 has no separate drive
 // object, so:
-// - a person's SELF ROOMS are the rooms they hold a seat in whose roster is
-//   one seat (a room of one);
+// - a person's SELF ROOMS are the private rooms they hold a seat in that the
+//   node founded for that (named `self`, which nobody else may name a room)
+//   and whose roster is one seat. A roster of one alone is not enough: a chat
+//   waiting for its invitee, or a room founded alone, has one seat too, and a
+//   note written there was read by whoever joined later;
 // - `GET /v1/drive` lists the live file rows of the self rooms;
 // - `GET /v1/notes` lists the live text rows of the self rooms (0.5's notes
 //   were self-chat: the same row in the same room); `POST /v1/notes` writes
@@ -1375,7 +1385,7 @@ async fn download_file(
 //   `POST /v1/files` takes the room in the body (`community_id`) and is the
 //   room upload.
 
-/// The person's self rooms: rooms they are in whose roster is one seat.
+/// The person's self rooms: private rooms of one seat, founded as one.
 async fn self_rooms(st: &ChatState, owner: &Owner) -> Result<Vec<RoomView>, Response> {
     // A drive is one person's view of their own reach: not a delegate's
     // (`drive_auth`'s rule 2).
@@ -1388,8 +1398,19 @@ async fn self_rooms(st: &ChatState, owner: &Owner) -> Result<Vec<RoomView>, Resp
         // `rooms_of` returns the rooms the person holds a seat in, so a roster
         // of one is theirs alone (a private room's roster names room keys,
         // not persons, so the count is the test, not a name).
-        .filter(|r| r.roster.len() == 1)
+        .filter(is_self_room)
         .collect())
+}
+
+/// A room the node founded as a self room and nobody else was seated in.
+fn is_self_room(r: &RoomView) -> bool {
+    r.private && r.roster.len() == 1 && r.name.as_deref() == Some(SELF_ROOM_NAME)
+}
+
+/// Whether a person may name a room `name`: `self` is the node's mark of a
+/// self room.
+fn name_is_reserved(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(SELF_ROOM_NAME)
 }
 
 /// The name a self room is founded under when the node founds it.
@@ -1805,5 +1826,20 @@ mod removal_threshold_tests {
         assert_eq!(removal_voices_needed(4), Some(2));
         assert_eq!(removal_voices_needed(5), Some(3));
         assert_eq!(removal_voices_needed(6), Some(3));
+    }
+}
+
+#[cfg(test)]
+mod self_room_tests {
+    use super::name_is_reserved;
+
+    #[test]
+    fn nobody_names_a_room_self() {
+        for n in ["self", "Self", " SELF "] {
+            assert!(name_is_reserved(n), "{n:?}");
+        }
+        for n in ["selfie", "my notes", "chat"] {
+            assert!(!name_is_reserved(n), "{n:?}");
+        }
     }
 }
