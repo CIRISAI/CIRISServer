@@ -231,6 +231,9 @@ pub struct Joined {
     /// the answer). A call somebody answered does not give way to the
     /// room's other live call.
     answered: AtomicBool,
+    /// Joined from the room's call row and still asking who is in it
+    /// ([`Calls::join`]): until a member answers, nobody is known to be in it.
+    probing: AtomicBool,
 }
 
 impl Joined {
@@ -288,6 +291,11 @@ impl Joined {
     #[must_use]
     pub fn was_answered(&self) -> bool {
         self.answered.load(Ordering::Acquire)
+    }
+
+    /// Joined from the room's row, and nobody said yet that they are in it.
+    pub(crate) fn unconfirmed(&self) -> bool {
+        self.probing.load(Ordering::Acquire) && !self.was_answered()
     }
 
     /// The other members in this call now, as far as this node can tell: a
@@ -874,7 +882,9 @@ impl Calls {
     ) -> Result<serde_json::Value, CallRefusal> {
         let (v, by_row) = self.join_once(room, person, body, extra_ring.clone(), true).await?;
         let Some(opener) = by_row else { return Ok(v) };
+        let Some(probed) = self.current(room).map(|j| j.call_id) else { return Ok(v) };
         if let Some(j) = self.current(room) {
+            j.probing.store(true, Ordering::Release);
             self.ask_who_is_in(room, &j).await;
         }
         let deadline = tokio::time::Instant::now() + ROW_JOIN_PROBE;
@@ -882,6 +892,11 @@ impl Calls {
             match self.current(room) {
                 // Left while the join was answering: nothing more to do.
                 None => return Ok(v),
+                // Moved to another call meanwhile (a ring for it was heard
+                // and this node gave way to it): that call is not this
+                // probe's to judge (Client 12-18: both pressing call left
+                // two people in two calls).
+                Some(j) if j.call_id != probed => return Ok(self.join_view(&j, true).await),
                 Some(j) if j.was_answered() => break Some(j),
                 Some(_) if tokio::time::Instant::now() >= deadline => break None,
                 Some(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
@@ -1131,6 +1146,7 @@ impl Calls {
             media_refused_at_join,
             field: StdMutex::new(crate::field_log::CallLog::joined(room, &call_id, body.video, opened)),
             answered: AtomicBool::new(false),
+            probing: AtomicBool::new(false),
         });
         // No key to publish under before this device is in the call's group:
         // the stream waits for `Started` (`on_wire_event`).

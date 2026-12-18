@@ -668,7 +668,9 @@ impl Calls {
                     // the HIGHER call id leaves its call and answers this one.
                     // A member alone in a call it did not open (the others
                     // left it) answers the ring too.
-                    let alone = j.others_linked().is_empty() && j.attendees().len() <= 1;
+                    // Joined from the room's row and nobody said they are in
+                    // it: nobody is known to be in it (Client 12-18).
+                    let alone = (j.others_linked().is_empty() && j.attendees().len() <= 1) || j.unconfirmed();
                     if !answers_other_ring(j.opened(), alone, &j.call_id(), &call_id)
                         || Alert::parse(&alert) == Some(Alert::Notify)
                     {
@@ -1301,11 +1303,14 @@ pub(crate) fn answers_other_ring(opened: bool, alone: bool, own: &[u8; 32], othe
 
 /// A rung member answered `busy` naming `live`, the call it is in: whether
 /// this node, in call `own`, leaves it and joins `live`. Only when the busy
-/// is about this node's call `own` (`rung`), this node opened it, and nobody
-/// answered it.
+/// is about this node's call `own` (`rung`) and nobody answered it. A busy
+/// comes only as the answer to this node's own ring or to its question who
+/// is in the call it joined from the room's row (`Calls::ask_who_is_in`): in
+/// both, a member in another call means that call is the room's live one
+/// (Client 12-18: a member who joined the row's call stayed alone in it).
 #[must_use]
-pub(crate) fn switches_to_live_call(opened: bool, answered: bool, own: &[u8; 32], rung: &[u8; 32], live: &[u8; 32]) -> bool {
-    opened && !answered && own == rung && live != own
+pub(crate) fn switches_to_live_call(_opened: bool, answered: bool, own: &[u8; 32], rung: &[u8; 32], live: &[u8; 32]) -> bool {
+    !answered && own == rung && live != own
 }
 
 /// Whether a rung member is rung again now: its ring was not delivered
@@ -1398,7 +1403,7 @@ mod tests {
         let (own, live, other) = ([1u8; 32], [2u8; 32], [3u8; 32]);
         assert!(switches_to_live_call(true, false, &own, &own, &live));
         assert!(!switches_to_live_call(true, true, &own, &own, &live), "somebody answered: the call stays");
-        assert!(!switches_to_live_call(false, false, &own, &own, &live), "a member who joined rings nobody");
+        assert!(switches_to_live_call(false, false, &own, &own, &live), "a member alone in the row's call asked who is in it");
         assert!(!switches_to_live_call(true, false, &own, &other, &live), "a busy about another call");
         assert!(!switches_to_live_call(true, false, &own, &own, &own), "already in the live call");
     }

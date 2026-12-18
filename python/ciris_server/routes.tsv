@@ -166,6 +166,8 @@ GET	/v1/self/contact-code
 GET	/v1/self/decisions
 POST	/v1/self/decisions/{id}/answer
 GET	/v1/self/device-rows
+GET	/v1/self/devices/{key}/removal
+POST	/v1/self/devices/{key}/remove
 POST	/v1/self/emergency-shutdown/compose
 POST	/v1/self/emergency-shutdown/resume/compose
 GET	/v1/self/identity
@@ -189,6 +191,9 @@ GET	/v1/self/occurrences
 GET	/v1/self/owner-requests
 POST	/v1/self/owner-requests/apply
 POST	/v1/self/owner-requests/sign
+GET	/v1/self/removal-requests
+POST	/v1/self/removal-requests/{request}/acknowledge
+POST	/v1/self/removal-requests/{request}/object
 GET	/v1/self/roster/proposals
 POST	/v1/self/roster/proposals/{proposal_id}/assent
 POST	/v1/self/roster/proposals/{proposal_id}/object
