@@ -84,6 +84,11 @@ pub const VIDEO_MAX_PEOPLE: usize = 2;
 pub const CALL_FULL_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long after the socket opens, with no `ready`, `connecting` is sent again.
 pub const CONNECTING_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long a frames socket stays after the node has said its last word on
+/// it (`call_ended` or `call_full`, then a Close frame), for the client to
+/// answer the Close. After it the node ends the socket itself.
+pub const SOCKET_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// The most one-off notices kept for a client that is not reading.
 const MAX_WAITING: usize = 256;
 /// Whether a member node relays others' call streams when its client did not say.
@@ -1745,6 +1750,34 @@ impl Calls {
         self.push_on(&j, stream, codec_id, layer, payload).await
     }
 
+    /// Whether `j` is still the call this node is in, in its room. False once
+    /// it was left, and once it gave way to another call ([`Calls::give_way`]
+    /// leaves it and joins the other): the room's call is then another
+    /// `Joined`, or none for the moment between the two.
+    pub(crate) fn serves(&self, j: &Arc<Joined>) -> bool {
+        self.current(&j.room).is_some_and(|c| Arc::ptr_eq(&c, j))
+    }
+
+    /// Push one frame from the frames socket opened for `j`, and only into
+    /// `j`: a socket serves the call it was opened for and no other.
+    ///
+    /// [`Calls::push_frame`] pushes into whatever call the room has now. A
+    /// socket outlives its call by the time its client takes to close it, and
+    /// through that door a socket whose call gave way went on publishing into
+    /// the call that replaced it while it received nothing: one-sided media
+    /// for a client that held the old socket (CIRISEdge#1180, which was this).
+    ///
+    /// # Errors
+    /// `call.not_joined` when `j` is no longer the room's call, else as
+    /// [`Calls::push_frame`].
+    pub(crate) async fn push_frame_of(&self, j: &Arc<Joined>, codec_id: u8, layer: (u8, u8, u8), payload: Vec<u8>) -> Result<(), String> {
+        if !self.serves(j) {
+            return Err("call.not_joined".into());
+        }
+        let stream = j.own_stream().ok_or("not_published")?;
+        self.push_on(j, stream, codec_id, layer, payload).await
+    }
+
     async fn push_on(&self, j: &Joined, stream: StreamId, codec_id: u8, layer: (u8, u8, u8), payload: Vec<u8>) -> Result<(), String> {
         let codec = CodecClass::from_byte(codec_id).ok_or("codec_unknown")?;
         if codec != CodecClass::Opaque && !j.video_ok.load(Ordering::Relaxed) {
@@ -2377,11 +2410,15 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
             }
         }
     });
-    // Node → client: frames (binary).
+    // Node → client: frames (binary), while this socket's call is the room's
+    // call. It used to stop only when the room had NO call. After a give-way
+    // the room has another call, so the old socket's task went on and took
+    // that call's frames, or stopped for good if it looked during the moment
+    // between the leave and the join: which of the two was timing.
     let (cf, jf, out_f) = (Arc::clone(&calls), Arc::clone(&j), out_tx.clone());
     let frame_task = tokio::spawn(async move {
         loop {
-            if cf.current(&jf.room).is_none() {
+            if !cf.serves(&jf) {
                 break;
             }
             let Some(f) = cf.next_frame().await else {
@@ -2417,7 +2454,7 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
     // Connecting, ready, in_call, video_allowed, full and ended, from the
     // call's own state.
     let (cw, jw, out_w, room_w) = (Arc::clone(&calls), Arc::clone(&j), out_tx.clone(), room.clone());
-    let watch_task = tokio::spawn(async move {
+    let mut watch_task = tokio::spawn(async move {
         let since_ms = chrono::Utc::now().timestamp_millis();
         let opened = std::time::Instant::now();
         let mut connecting_sent: u8 = 0;
@@ -2506,10 +2543,20 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
 
     // Client → node: publish each frame, refusing in a text event.
     let mut why = "lost";
+    // The watcher ends when it has said the socket's last word (`call_ended`
+    // or `call_full`, then a Close frame). The client is given
+    // SOCKET_CLOSE_GRACE to answer the Close, and then the socket ends here:
+    // a client that ignores the Close does not keep a socket of a call that
+    // is over.
+    let mut over = Box::pin(async {
+        let _ = (&mut watch_task).await;
+        tokio::time::sleep(SOCKET_CLOSE_GRACE).await;
+    });
     loop {
         let msg = tokio::select! {
             m = rx.next() => m,
             () = crate::node_control::stopping() => { why = "left"; break; }
+            () = &mut over => { why = "left"; break; }
         };
         let Some(msg) = msg else { break };
         let bytes = match msg {
@@ -2523,8 +2570,12 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
         };
         let refusal = match call_frames::decode_outgoing(&bytes) {
             Err(e) => Some(json!({ "type": "publish_refused", "reason": e.token() })),
-            Ok(f) => match calls.push_frame(&room, f.codec_id, f.layer, f.payload).await {
+            Ok(f) => match calls.push_frame_of(&j, f.codec_id, f.layer, f.payload).await {
                 Ok(()) => None,
+                // This socket's call is over or gave way: its frames go
+                // nowhere, and the client is told which refusal it is.
+                Err(r) if r == "call.not_joined" => Some(json!({
+                    "type": "publish_refused", "reason": "call_over", "reason_id": "call.not_joined" })),
                 Err(r) if r == "video_two_people_only" => Some(json!({
                     "type": "publish_refused", "reason": "video_two_people_only",
                     "reason_id": "call.video_two_people_only", "max_people": VIDEO_MAX_PEOPLE })),
@@ -2538,6 +2589,7 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
             let _ = out_tx.send(Message::Text(r.to_string().into())).await;
         }
     }
+    drop(over);
     frame_task.abort();
     event_task.abort();
     watch_task.abort();
