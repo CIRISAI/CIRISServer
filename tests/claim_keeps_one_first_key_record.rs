@@ -214,9 +214,31 @@ fn only_identity_creation_signs_a_first_key_record() {
             }
         }
     }
-    assert_eq!(mint_calls.len(), 1, "genesis_mint() must be called only by identity creation: {mint_calls:?}");
-    assert_eq!(sign_calls.len(), 1, "sign_genesis_key_record has one caller, identity creation: {sign_calls:?}");
-    assert!(mint_calls[0].contains("identity.rs") && sign_calls[0].contains("identity.rs"), "{mint_calls:?} {sign_calls:?}");
+    // Two creations, both in identity.rs, each of a key that did not exist
+    // before the call: a home's identity (`mint_user_identity`) and a
+    // portable keyset (`mint_portable_identity`, 0.7.4). A third call site is
+    // a new way to make a first record and must be argued for here.
+    assert_eq!(mint_calls.len(), 2, "genesis_mint() is called only by the two identity creations: {mint_calls:?}");
+    assert_eq!(sign_calls.len(), 2, "sign_genesis_key_record has two callers, the identity creations: {sign_calls:?}");
+    assert!(
+        mint_calls.iter().chain(&sign_calls).all(|c| c.contains("identity.rs")),
+        "a first record is signed only in identity.rs: {mint_calls:?} {sign_calls:?}"
+    );
+    // And each sits inside one of the two creation functions.
+    let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/identity.rs")).expect("identity.rs");
+    let lines: Vec<&str> = src.lines().collect();
+    for call in &mint_calls {
+        let n: usize = call.rsplit(':').next().and_then(|n| n.parse().ok()).expect("line number");
+        let owner = lines[..n]
+            .iter()
+            .rev()
+            .find_map(|l| l.trim_start().strip_prefix("pub async fn ").map(|r| r.split('(').next().unwrap_or("").to_owned()))
+            .unwrap_or_default();
+        assert!(
+            owner == "mint_user_identity" || owner == "mint_portable_identity",
+            "{call} signs a first record inside `{owner}`, which is not an identity creation"
+        );
+    }
 }
 
 /// A store holding two alike first records of the key answers with the
@@ -293,4 +315,72 @@ async fn rows_about(engine: &Engine, key: &str) -> Vec<Vec<u8>> {
     }
     out.sort();
     out
+}
+
+/// **A portable keyset is created with its first record, and claims a node**
+/// (CIRISServer#1037). From 0.7.3 a claim never mints a record, so a keyset
+/// that was only two seed files could not claim at all. `identity create
+/// --portable` draws the seeds and signs the key's first record together;
+/// the claim then reads the folder in place and writes nothing to it.
+#[tokio::test]
+async fn a_portable_keyset_is_created_with_its_first_record_and_claims_a_node() {
+    use ciris_server::identity::{mint_portable_identity, portable_owner_local_signer};
+    let dir = TempDir::new();
+    let keys = dir.path().join("medium");
+    let iref = mint_portable_identity(&keys, "k").await.expect("the keyset is created");
+    let listing = |d: &std::path::Path| -> Vec<(String, u64)> {
+        let mut v: Vec<(String, u64)> = std::fs::read_dir(d)
+            .expect("read the folder")
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().map(|m| m.len()).unwrap_or(0)))
+            .collect();
+        v.sort();
+        v
+    };
+    let made = listing(&keys);
+    assert_eq!(
+        made.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        ["k.ed25519.seed", "k.key_record", "k.mldsa65.seed"],
+        "two seeds and the record, nothing else"
+    );
+    assert_eq!((made[0].1, made[2].1), (32, 32), "each seed is 32 raw bytes");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, _) in &made {
+            let mode = std::fs::metadata(keys.join(name)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{name} is readable by its owner only");
+        }
+    }
+    // Never overwritten: the same alias in the same folder is refused, and the files stand.
+    let again = mint_portable_identity(&keys, "k").await;
+    assert!(again.is_err(), "a second creation under the same alias must refuse");
+    assert_eq!(listing(&keys), made);
+    // A bad alias is refused before anything is written.
+    assert!(mint_portable_identity(&keys, "../x").await.is_err());
+
+    // The record is the key's own first record, and names the identity returned.
+    let record = read_carried_key_record(&keys, "k").expect("read").expect("the record is beside the seeds");
+    let person = portable_owner_local_signer(&keys, "k").await.expect("open the keyset");
+    assert_eq!(ciris_server::auth::ownership::person_iref(&person).await.expect("iref"), iref);
+
+    // The claim, as `ciris-server claim --owner-key-dir` does it: an empty
+    // drafting store, the record carried beside the key.
+    let drafting = Engine::with_signer_pre_genesis(
+        Arc::new(portable_owner_local_signer(&keys, "k").await.expect("open the keyset")),
+        "sqlite::memory:",
+    )
+    .await
+    .expect("scratch engine");
+    person_key_record(&drafting, &person, Some(&record)).await.expect("the carried record is the key's own");
+    let (t, node) = node().await;
+    let binding = build_signed_owner_binding(&drafting, &person, &node, &scopes(), "federation")
+        .await
+        .expect("the binding builds on the carried record");
+    apply_signed_owner_binding(&t, &node, "federation", Default::default(), &binding)
+        .await
+        .expect("the claim is applied");
+    assert_eq!(node_owner(&t, &node).await.expect("owner reading"), Some(iref.clone()));
+    assert_eq!(own_records_held(&t, &iref).await, 1);
+    assert_eq!(listing(&keys), made, "the claim wrote nothing to the keyset's folder");
 }

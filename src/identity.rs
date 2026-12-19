@@ -852,6 +852,94 @@ pub async fn portable_owner_local_signer(
     .map_err(|e| anyhow::anyhow!("compose the owner signer from the portable keyset: {e}"))
 }
 
+/// **Create a portable keyset: two fresh seeds and the key's first record,
+/// written together** (CIRISServer#1037).
+///
+/// A portable keyset is `<alias>.ed25519.seed` and `<alias>.mldsa65.seed`
+/// (32 raw bytes each) in a folder the person keeps, for example a removable
+/// medium, read in place by `ciris-server claim --owner-key-dir`
+/// ([`portable_owner_local_signer`]). Until 0.7.3 the first claim with such
+/// a keyset minted the key's first `key:record`. A claim no longer mints
+/// (it made a second first record for an owner who already had one), so a
+/// keyset that is only two seed files could not claim at all. This is the
+/// creation such a keyset was missing: the seeds are drawn here, the key's
+/// own first record is signed by them, and it is kept beside them as
+/// `<alias>.key_record`. The key is new by construction, so no record of it
+/// exists anywhere to collide with.
+///
+/// Nothing is overwritten: a folder that already holds a seed or a record
+/// under `alias` is refused. Files are 0600, a folder made here 0700. If the
+/// record cannot be signed, the seeds written are removed, so the folder
+/// never holds a keyset without its record.
+///
+/// Returns the person's identity reference.
+///
+/// # Errors
+/// A bad alias; an existing file; the write; the signature.
+pub async fn mint_portable_identity(dir: &std::path::Path, alias: &str) -> Result<String> {
+    if alias.is_empty()
+        || alias.len() > 64
+        || !alias.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        || alias.starts_with('.')
+    {
+        anyhow::bail!("the alias {alias:?} must be 1 to 64 letters, digits, '-', '_' or '.', and not start with '.'");
+    }
+    if !dir.exists() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let names = [portable_ed_seed_name(alias), portable_mldsa_seed_name(alias), key_record_file_name(alias)];
+    for name in &names {
+        if dir.join(name).exists() {
+            anyhow::bail!(
+                "{} already exists: a keyset is never overwritten. Choose another --alias or folder",
+                dir.join(name).display()
+            );
+        }
+    }
+    let write_new = |name: &str, bytes: &[u8]| -> Result<()> {
+        use std::io::Write as _;
+        let path = dir.join(name);
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let mut f = o.open(&path).with_context(|| format!("create {}", path.display()))?;
+        f.write_all(bytes).with_context(|| format!("write {}", path.display()))?;
+        f.sync_all().with_context(|| format!("sync {}", path.display()))
+    };
+    let undo = || {
+        for name in &names {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+    };
+    let made = async {
+        for name in &names[..2] {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            ciris_crypto::random::fill(&mut *seed).map_err(|e| anyhow::anyhow!("draw a seed: {e}"))?;
+            write_new(name, &*seed)?;
+        }
+        let person = portable_owner_local_signer(dir, alias).await?;
+        let (iref, record) = crate::auth::ownership::sign_genesis_key_record(&person, genesis_mint())
+            .await
+            .map_err(|e| anyhow::anyhow!("sign the key's first record: {e}"))?;
+        write_new(&names[2], hex::encode(&record).as_bytes())?;
+        Ok::<String, anyhow::Error>(iref)
+    }
+    .await;
+    if made.is_err() {
+        undo();
+    }
+    made
+}
+
 /// Discover the portable keyset's **alias** in `dir` by its `<alias>.ed25519.seed`
 /// file. Errors if none / more than one (ambiguous). The alias is what the install
 /// + re-open key on (re-opening under it reproduces the occurrence `key_id`).

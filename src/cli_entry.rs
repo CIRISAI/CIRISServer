@@ -14,6 +14,7 @@ usage: ciris-server [--home <path>] [--key-id <name>] [--listen <host:port>]
        ciris-server identity-paths [--home <path>] [--key-id <name>]
        ciris-server identity create [--backend pkcs11|platform-sealed|software] [--label <name>]
                                     [--piv-slot 9c] [--seed-dir <dir>]
+       ciris-server identity create --portable <folder> [--alias <name>]
        ciris-server claim ...
        ciris-server config set <key> <json-value> [--home <path>] [--key-id <name>] [--reason <text>]
        ciris-server config get <key> [--home <path>] [--key-id <name>]
@@ -118,6 +119,7 @@ pub async fn run_cli(argv: Vec<String>, worker_threads: usize) -> Result<()> {
             other => Err(anyhow::anyhow!(
                 "usage: ciris-server identity create [--backend pkcs11|platform-sealed|software] \
                  [--label <name>] [--piv-slot 9c] [--seed-dir <dir>]\n       \
+                 ciris-server identity create --portable <folder> [--alias <name>]\n       \
                  ciris-server identity key-record --owner-key-dir <dir> [--owner-key-alias <alias>] \
                  --from-url <node read-API URL> (got {:?})",
                 other
@@ -200,9 +202,23 @@ async fn run_identity_create(mut args: impl Iterator<Item = String>) -> Result<(
     let mut provision = false;
     let mut home: Option<String> = None;
     let mut key_id: Option<String> = None;
+    let mut portable: Option<String> = None;
+    let mut alias: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--portable" => {
+                portable = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--portable needs a folder"))?,
+                );
+            }
+            "--alias" => {
+                alias = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--alias needs a value"))?,
+                );
+            }
             "--home" => {
                 home = Some(
                     args.next()
@@ -248,6 +264,27 @@ async fn run_identity_create(mut args: impl Iterator<Item = String>) -> Result<(
         }
     }
 
+    // `--portable DIR [--alias NAME]`: a keyset on a medium the person keeps,
+    // made with its first record (CIRISServer#1037). No home is read or made.
+    if let Some(dir) = portable {
+        if backend_name != "software" || seed_dir.is_some() || pkcs11_module.is_some() || provision || label.is_some() {
+            anyhow::bail!("--portable takes only --alias: it makes a software keyset of two seed files in that folder");
+        }
+        let alias = alias.unwrap_or_else(|| "owner".to_owned());
+        let dir = std::path::PathBuf::from(dir);
+        let iref = crate::identity::mint_portable_identity(&dir, &alias).await?;
+        println!("A portable keyset was created in {}", dir.display());
+        println!();
+        println!("  identity : {iref}");
+        println!("  files    : {alias}.ed25519.seed, {alias}.mldsa65.seed (the key; keep them offline)");
+        println!("             {alias}.key_record (the key's first record; public, and it must stay beside the seeds)");
+        println!();
+        println!("  Claim a node with it:  ciris-server claim --owner-key-dir {} --owner-key-alias {alias} ...", dir.display());
+        return Ok(());
+    }
+    if alias.is_some() {
+        anyhow::bail!("--alias goes with --portable");
+    }
     let backend = match backend_name.as_str() {
         "software" => UserIdentityBackend::Software,
         "platform-sealed" | "platform_sealed" => UserIdentityBackend::PlatformSealed,
