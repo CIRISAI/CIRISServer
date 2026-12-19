@@ -43,6 +43,11 @@ def _point_at_bundled_tpm_plugin():
         path = _os.path.join(here, name)
         if _os.path.isfile(path):
             _os.environ["CIRIS_TPM_PLUGIN"] = path
+            # Windows: the plugin's own DLLs (tpm2-tss, and the TBS TCTI it
+            # loads by name at run time) are found through PATH, not beside
+            # the plugin (CIRISVerify, 2026-12-19), so this folder goes first.
+            if _sys.platform == "win32":
+                _os.environ["PATH"] = here + _os.pathsep + _os.environ.get("PATH", "")
             return
 
 
