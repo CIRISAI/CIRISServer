@@ -132,6 +132,12 @@ pub const INVITE_TTL_S: u32 = 7200;
 /// How long an invite waits for a contact's device rows it asked for
 /// (CIRISServer#921) before refusing as it did without them.
 pub const INVITEE_ROWS_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// The longest an invitation waits for the invitee's rows in all (the nodes'
+/// answers and the rows landing): well inside the 60 s a client waits for an
+/// answer, so the person gets a named refusal they can retry, never silence.
+pub const INVITE_FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// A wait for a person's rows worth a log line of its own.
+const SLOW_FETCH: std::time::Duration = std::time::Duration::from_secs(5);
 /// The flat token of a sealed envelope edge will not carry
 /// (`SendOutcome::Invalid`, or past `frame::MAX_SEALED_LEN`).
 pub const ENVELOPE_INVALID: &str = "mailbox.envelope_invalid";
@@ -5343,34 +5349,52 @@ impl RoomsHost {
         linked.dedup();
         linked.extend(nodes);
         let nodes = linked;
-        let mut said = Vec::new();
-        for node in nodes {
-            // A contact's code may be the only link to its node (no mesh in
-            // common): with no route in force, dial the code first, then ask
-            // until the new link answers.
-            let dialled = self.dial_contact(&node, std::time::Duration::from_secs(20)).await;
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(if dialled.is_some() { 15 } else { 0 });
-            loop {
-                match mesh.fetch_person(&node, person).await {
-                    Ok(a) => {
-                        said.push(format!("{node}: {a}"));
-                        break;
+        // EVERY NODE IS ASKED AT ONCE, never one after another. Edge's fetch
+        // can wait a whole minute on one node: a responder that already has a
+        // lookup pending for this node's key refuses the second
+        // (`mesh_request_person_rows_key_pending`), and edge asks again after
+        // its 60 s window. Asked in turn, a node that holds none of the rows
+        // (another member of a room of three) made the caller wait that
+        // minute before the person's own node was asked at all, and an
+        // invitation into a room of three answered nothing for over 60 s
+        // (CIRISServer#1030). The wait is now the slowest single node's.
+        let ask = |node: String| {
+            let mesh = &mesh;
+            async move {
+                let began = std::time::Instant::now();
+                // A contact's code may be the only link to its node (no mesh
+                // in common): with no route in force, dial the code first,
+                // then ask until the new link answers.
+                let dialled = self.dial_contact(&node, std::time::Duration::from_secs(20)).await;
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(if dialled.is_some() { 15 } else { 0 });
+                let line = loop {
+                    match mesh.fetch_person(&node, person).await {
+                        Ok(a) => break format!("{node}: {a}"),
+                        Err(_) if std::time::Instant::now() < until => {
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        }
+                        Err(e) => {
+                            let dial = match &dialled {
+                                Some(Err(d)) => format!(" (dial by code: {d})"),
+                                Some(Ok(())) => " (dialled by code)".to_owned(),
+                                None => String::new(),
+                            };
+                            break format!("{node}: {e:#}{dial}");
+                        }
                     }
-                    Err(_) if std::time::Instant::now() < until => {
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
-                    Err(e) => {
-                        let dial = match &dialled {
-                            Some(Err(d)) => format!(" (dial by code: {d})"),
-                            Some(Ok(())) => " (dialled by code)".to_owned(),
-                            None => String::new(),
-                        };
-                        said.push(format!("{node}: {e:#}{dial}"));
-                        break;
-                    }
+                };
+                let took = began.elapsed();
+                if took >= SLOW_FETCH {
+                    tracing::info!(
+                        node = %node, person = %person, took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+                        answer = %line.chars().take(160).collect::<String>(),
+                        "rooms: a node was slow to answer for a person's rows"
+                    );
                 }
+                line
             }
-        }
+        };
+        let said: Vec<String> = futures_util::future::join_all(nodes.into_iter().map(ask)).await;
         (!said.is_empty()).then(|| said.join("; "))
     }
 
@@ -5409,19 +5433,57 @@ impl RoomsHost {
         // through the door, instead of a by-hand introduction.
         let mut asked = "no fetch: an introduction was given or a key is held".to_owned();
         if kems.is_empty() && introduction.is_empty() {
-            let fetched = self.fetch_invitee_rows(invitee).await;
-            asked = fetched.clone().unwrap_or_else(|| "no node to ask (no contact, owned node or linked peer), or no mesh runs".into());
-            if let Some(fetched) = fetched {
-                self.note(format!("invite: fetched the rows of {invitee}: {fetched}"));
-                let until = std::time::Instant::now() + INVITEE_ROWS_WAIT;
-                while std::time::Instant::now() < until {
-                    read = seats::devices_of(dir.as_ref(), &invitee.to_owned(), false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref())).await;
-                    kems = kems_of(&read);
-                    if !kems.is_empty() {
+            // The nodes are asked in the background and the invitation goes
+            // on the moment the invitee's binding key reads here, whichever
+            // node gave it. It used to wait for EVERY node's answer first, and
+            // one node can take a minute to give none (see
+            // `fetch_invitee_rows`); the person asking waited that out, and
+            // past a client's own timeout (CIRISServer#1030). The fetch is
+            // left to finish by itself: edge keeps a mark per fetch in flight
+            // that only its end clears.
+            let began = std::time::Instant::now();
+            let (host, who) = (self.clone(), invitee.to_owned());
+            let mut fetch = Some(tokio::spawn(async move { host.fetch_invitee_rows(&who).await }));
+            let mut fetched: Option<Option<String>> = None;
+            let mut landed_by = began + INVITE_FETCH_WAIT;
+            loop {
+                if fetch.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
+                    let got = match fetch.take() {
+                        Some(h) => h.await.ok().flatten(),
+                        None => None,
+                    };
+                    if got.is_none() {
+                        // Nobody to ask: nothing will land, so nothing is waited for.
+                        fetched = Some(None);
                         break;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    // Every node has answered: the rows have INVITEE_ROWS_WAIT
+                    // to come through the door, within the whole wait.
+                    landed_by = landed_by.min(std::time::Instant::now() + INVITEE_ROWS_WAIT);
+                    fetched = Some(got);
                 }
+                read = seats::devices_of(dir.as_ref(), &invitee.to_owned(), false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref())).await;
+                kems = kems_of(&read);
+                if !kems.is_empty() || std::time::Instant::now() >= landed_by {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            asked = match &fetched {
+                Some(Some(f)) => f.clone(),
+                Some(None) => "no node to ask (no contact, owned node or linked peer), or no mesh runs".into(),
+                None => format!("the nodes asked had not all answered after {} s", began.elapsed().as_secs()),
+            };
+            if let Some(Some(f)) = &fetched {
+                self.note(format!("invite: fetched the rows of {invitee}: {f}"));
+            }
+            let took = began.elapsed();
+            if took >= SLOW_FETCH {
+                tracing::info!(
+                    invitee = %invitee, took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+                    key_read = !kems.is_empty(), nodes_answered = fetched.is_some(),
+                    "rooms: an invitation waited for the invitee's rows"
+                );
             }
         }
         kems.sort();
