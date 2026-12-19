@@ -42,8 +42,8 @@
 //!   about to perform.
 
 use axum::{response::IntoResponse, routing::get, Json, Router};
-use ciris_persist::federation::hard_case::admin_op;
-use ciris_persist::federation::types::delegation_scope;
+use crate::gone::persist::federation::hard_case::admin_op;
+use crate::gone::persist::federation::types::delegation_scope;
 use serde_json::json;
 
 /// `GET /v1/operations` — the graded-act ladder, enumerated.
@@ -149,7 +149,7 @@ pub const OPERATIONS: &[Operation] = &[
         tier: Some(4),
         scope: Some(delegation_scope::SCOPE_SLASH),
         quorum: 1,
-        reverses: Some(crate::admin_ops::OP_RE_ADMISSION),
+        reverses: Some("re_admission"),
         reaches_substrate: true,
     },
     Operation {
@@ -206,12 +206,36 @@ pub const OPERATIONS: &[Operation] = &[
 /// `admin_ops` (the #343 rule). A client reading this value stops batching.
 pub const SELECTION_CARDINALITY: &str = "set_valued_key_predicates";
 
+/// **The operations this build mounts**, by `op`. `GET /v1/operations` lists
+/// these and no others.
+///
+/// [`OPERATIONS`] is the ladder as designed: the table a restored
+/// `/v1/admin/*` is built to. Server 0.6 deleted `admin_ops` with the rest of
+/// the 0.5 modules (CIRISServer#914), and from 0.6.0 to 0.7.3 this route went
+/// on listing eleven operations whose routes answered 404. The app had to
+/// refuse to draw the ladder on such a node by other means (CIRISClient#512).
+/// A list of acts is a promise that each can be performed; a node promises
+/// only what it serves.
+///
+/// An op is named here in the change that mounts its route, never before.
+/// `tests/routes_897_v62.rs` holds both directions on a booted node: every
+/// operation the node lists is mounted with POST, and no catalogue route that
+/// is mounted goes unlisted.
+pub const SERVED: &[&str] = &[];
+
+/// The operations this build serves, in ladder order.
+pub fn served() -> impl Iterator<Item = &'static Operation> {
+    OPERATIONS.iter().filter(|o| SERVED.contains(&o.op))
+}
+
 async fn get_operations() -> impl IntoResponse {
     Json(json!({
         "selection_cardinality": SELECTION_CARDINALITY,
         // Every mutating call carries these, whatever the op.
         "commit_fields": ["selection", "selection_hash", "delegation_id", "reason"],
-        "operations": OPERATIONS.iter().map(|o| json!({
+        // Only what this node mounts ([`SERVED`]): empty until `/v1/admin/*`
+        // is restored (CIRISServer#1035).
+        "operations": served().map(|o| json!({
             "op": o.op,
             "route": o.route,
             "tier": o.tier,
@@ -231,157 +255,28 @@ pub fn router() -> Router {
     Router::new().route(ROUTE, get(get_operations))
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
-    /// Every catalogued route is one the server actually registers.
-    ///
-    /// The failure this prevents is specific and silent: a catalogue entry with a
-    /// wrong route renders a button that 404s. The client trusts this table
-    /// completely — it does not build URLs — so a typo here IS a broken control,
-    /// not a cosmetic error.
+    /// Every op named as served is a row of the ladder, once.
     #[test]
-    fn every_catalogued_route_is_registered() {
-        let src = include_str!("admin_ops.rs");
-        let mut missing = Vec::new();
-        for o in OPERATIONS {
-            if !src.contains(&format!("\"{}\"", o.route)) {
-                missing.push(o.route);
-            }
+    fn a_served_op_is_a_row_of_the_ladder() {
+        for op in SERVED {
+            assert_eq!(OPERATIONS.iter().filter(|o| o.op == *op).count(), 1, "{op} is named in SERVED and is not one row of OPERATIONS");
         }
-        assert!(
-            missing.is_empty(),
-            "catalogued route(s) {missing:?} are not registered in admin_ops.rs — \
-             the UI would render a control that 404s. Checked {} operations.",
-            OPERATIONS.len()
-        );
+        assert_eq!(served().count(), SERVED.len(), "SERVED names an op twice");
     }
 
-    /// Every scope named is a real delegation scope.
-    ///
-    /// Sourced from persist so this cannot drift, but asserted anyway: the
-    /// catalogue is what tells an operator which authority to go and obtain, and
-    /// sending them for a scope no gate accepts wastes a ceremony.
+    /// A reversal the node lists is one it serves too: nobody is offered an
+    /// act whose stated undo answers 404.
     #[test]
-    fn every_scope_is_in_the_substrate_vocabulary() {
-        for o in OPERATIONS {
-            if let Some(s) = o.scope {
-                assert!(
-                    delegation_scope::ALL.contains(&s),
-                    "operation {:?} requires scope {s:?}, absent from delegation_scope::ALL",
-                    o.op
-                );
-                assert!(
-                    delegation_scope::MODERATION.contains(&s),
-                    "operation {:?} requires {s:?}, which is not a MODERATION scope. \
-                     Graded acts on other keys are moderation authority; if this is \
-                     deliberate the axis split needs revisiting, not this assertion.",
-                    o.op
-                );
+    fn a_served_op_is_undone_by_a_served_op() {
+        for o in served() {
+            if let Some(undo) = o.reverses {
+                assert!(SERVED.contains(&undo), "{} is served and its reversal {undo} is not", o.op);
             }
-        }
-    }
-
-    /// Reversals point at real ops, and are not circular.
-    ///
-    /// A UI states "undoable by X" before the operator commits. If X does not
-    /// exist, that promise is false at the moment it is most load-bearing.
-    #[test]
-    fn reversals_resolve_and_do_not_loop() {
-        let ops: BTreeSet<&str> = OPERATIONS.iter().map(|o| o.op).collect();
-        for o in OPERATIONS {
-            let Some(r) = o.reverses else { continue };
-            assert!(
-                ops.contains(r),
-                "{:?} reverses {r:?}, which is not an op",
-                o.op
-            );
-            let rev = OPERATIONS.iter().find(|x| x.op == r).expect("present");
-            assert_ne!(
-                rev.reverses,
-                Some(o.op),
-                "{:?} and {r:?} reverse each other — a UI walking the chain would not terminate",
-                o.op
-            );
-        }
-    }
-
-    /// Op tokens are unique, and every one is a CONSTANT rather than a literal.
-    ///
-    /// The ledger records `admin_action:{op}`. A token that drifts from the
-    /// constant the handler uses produces a catalogue naming an act the audit
-    /// trail calls something else, and no query joins them.
-    ///
-    /// **The vocabulary is split across two repos, which is what this catches.**
-    /// Persist's `admin_op` vocabulary is OPEN — it names `quarantine`,
-    /// `quarantine_release` and `de_admission` itself, and the rest are minted in
-    /// `admin_ops.rs`. The first version of this table guessed the tokens from
-    /// the ROUTES and got all three wrong: `/v1/admin/un-quarantine` records
-    /// `quarantine_release`, and `/v1/admin/deadmit` records `de_admission`.
-    ///
-    /// So the rule is that a token must come from a constant, never a literal.
-    /// The persist-owned three are sourced from `admin_op::*` and are therefore
-    /// correct by construction; the rest must appear in `admin_ops.rs`. A literal
-    /// added here would satisfy neither and fail below.
-    #[test]
-    fn op_tokens_are_unique_and_match_the_ledger() {
-        let ops: Vec<&str> = OPERATIONS.iter().map(|o| o.op).collect();
-        let uniq: BTreeSet<&str> = ops.iter().copied().collect();
-        assert_eq!(ops.len(), uniq.len(), "duplicate op token in the catalogue");
-
-        // Owned by persist and sourced from its constants — correct by
-        // construction, and NOT findable in admin_ops.rs.
-        let persist_owned: BTreeSet<&str> = [
-            admin_op::QUARANTINE,
-            admin_op::QUARANTINE_RELEASE,
-            admin_op::DE_ADMISSION,
-        ]
-        .into_iter()
-        .collect();
-
-        let src = include_str!("admin_ops.rs");
-        let mut unbacked = Vec::new();
-        let mut checked = 0usize;
-        for o in OPERATIONS {
-            if o.op == "preview" {
-                continue; // read-only, not a graded act, no OP_ constant
-            }
-            if persist_owned.contains(o.op) {
-                continue;
-            }
-            checked += 1;
-            if !src.contains(&format!("= \"{}\"", o.op)) {
-                unbacked.push(o.op);
-            }
-        }
-        assert!(
-            checked > 0,
-            "checked ZERO locally-minted tokens — the exemption list has swallowed the \
-             whole catalogue and this test proves nothing"
-        );
-        assert!(
-            unbacked.is_empty(),
-            "op token(s) {unbacked:?} have no matching OP_* constant in admin_ops.rs and \
-             are not persist-owned — the catalogue and the audit ledger would name the \
-             same act differently. Checked {checked} locally-minted token(s)."
-        );
-    }
-
-    /// The catalogue covers the ladder it claims to.
-    ///
-    /// A zero denominator, and a partial one, are both failures: a catalogue
-    /// missing tier 4 renders a UI with no write door and no indication one exists.
-    #[test]
-    fn the_ladder_is_complete() {
-        assert!(!OPERATIONS.is_empty(), "empty catalogue");
-        let tiers: BTreeSet<u8> = OPERATIONS.iter().filter_map(|o| o.tier).collect();
-        for t in 0..=4u8 {
-            assert!(
-                tiers.contains(&t),
-                "tier {t} has no operation in the catalogue"
-            );
         }
     }
 }

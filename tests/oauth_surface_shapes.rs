@@ -1359,3 +1359,458 @@ async fn a_desktop_flow_still_lands_on_the_handoff_page() {
         "a desktop flow must not be redirected"
     );
 }
+
+// ─── A held sign-in (CIRISServer#980) ───────────────────────────────────────
+
+fn loopback() -> ConnectInfo<SocketAddr> {
+    ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 51423)))
+}
+
+/// `GET /login` as the app on this machine asks for a held sign-in. `None`
+/// for `from` is a caller with no socket address: not loopback.
+fn login_req(query: &str, from: Option<ConnectInfo<SocketAddr>>) -> Request<Body> {
+    let mut b = Request::builder()
+        .method("GET")
+        .uri(format!("/v1/auth/oauth/google/login{query}"))
+        .header("accept", "application/json");
+    if let Some(ci) = from {
+        b = b.extension(ci);
+    }
+    b.body(Body::empty()).expect("request")
+}
+
+/// Start a held flow; return the one-use `state`.
+async fn start_hold_flow(app: &axum::Router, nonce: &str) -> String {
+    let r = app
+        .clone()
+        .oneshot(login_req(
+            &format!("?app_nonce={nonce}&intent=hold"),
+            Some(loopback()),
+        ))
+        .await
+        .expect("login call");
+    assert_eq!(
+        r.status(),
+        StatusCode::TEMPORARY_REDIRECT,
+        "a held sign-in starts like any other: a redirect to the provider"
+    );
+    let loc = r
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .expect("authorize redirect");
+    loc.split("state=")
+        .nth(1)
+        .expect("state")
+        .split('&')
+        .next()
+        .expect("state value")
+        .to_string()
+}
+
+fn native_hold_req(
+    provider: &str,
+    hold: &str,
+    from: Option<ConnectInfo<SocketAddr>>,
+) -> Request<Body> {
+    let mut b = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/auth/native/{provider}"))
+        .header("content-type", "application/json");
+    if let Some(ci) = from {
+        b = b.extension(ci);
+    }
+    b.body(Body::from(serde_json::json!({ "hold": hold }).to_string()))
+        .expect("request")
+}
+
+/// Run a held flow to its parked outcome and return the hand-off body.
+async fn held(app: &axum::Router, nonce: &str, code: &str) -> serde_json::Value {
+    let state = start_hold_flow(app, nonce).await;
+    let r = app
+        .clone()
+        .oneshot(callback_req(code, &state, None))
+        .await
+        .expect("callback");
+    assert_eq!(r.status(), StatusCode::OK, "the held callback is a page");
+    assert!(body_text(r).await.contains("You're signed in"));
+    let h = app
+        .clone()
+        .oneshot(handoff_req(nonce))
+        .await
+        .expect("handoff poll");
+    assert_eq!(h.status(), StatusCode::OK);
+    body_json(h).await
+}
+
+/// **The whole held flow**: the callback verifies and stops, the hand-off
+/// answers `held` with the identity, the ID token and a one-use value and NO
+/// session, and Apply turns the value into the ordinary native answer, once.
+#[tokio::test]
+async fn a_held_sign_in_stops_after_verification_and_apply_redeems_it_once() {
+    let app = app_with(None).await;
+    let v = held(&app, "n-hold", "ok-owner").await;
+    assert_eq!(v.get("status").and_then(|x| x.as_str()), Some("held"));
+    assert_eq!(v.get("held").and_then(serde_json::Value::as_bool), Some(true));
+    assert_eq!(v.get("provider").and_then(|x| x.as_str()), Some("google"));
+    assert_eq!(v.get("external_id").and_then(|x| x.as_str()), Some(OWNER_SUB));
+    assert_eq!(
+        v.get("id_token").and_then(|x| x.as_str()),
+        Some(format!("stub-id-token-for-{OWNER_SUB}").as_str()),
+        "the wizard needs the provider's ID token before Apply"
+    );
+    assert_eq!(v.get("expires_in").and_then(serde_json::Value::as_u64), Some(1800));
+    assert!(
+        v.get("access_token").is_none(),
+        "a held sign-in has no session to hand over: {v:?}"
+    );
+    let hold = v
+        .get("hold")
+        .and_then(|x| x.as_str())
+        .expect("the one-use value")
+        .to_string();
+
+    // The parked outcome is collected once, like any hand-off.
+    let again = app
+        .clone()
+        .oneshot(handoff_req("n-hold"))
+        .await
+        .expect("second poll");
+    assert_eq!(again.status(), StatusCode::GONE);
+
+    let r = app
+        .clone()
+        .oneshot(native_hold_req("google", &hold, Some(loopback())))
+        .await
+        .expect("apply");
+    assert_eq!(r.status(), StatusCode::OK);
+    let s = body_json(r).await;
+    for field in ["access_token", "expires_in", "user_id", "role", "token_type"] {
+        assert!(s.get(field).is_some(), "Apply answers the native body; missing {field}: {s:?}");
+    }
+
+    let r2 = app
+        .clone()
+        .oneshot(native_hold_req("google", &hold, Some(loopback())))
+        .await
+        .expect("second apply");
+    assert_eq!(r2.status(), StatusCode::GONE, "one use");
+    assert_eq!(
+        body_json(r2).await.get("reason_id").and_then(|x| x.as_str()),
+        Some("auth.oauth.hold_unknown")
+    );
+}
+
+/// **Nothing is resolved until Apply.** A stranger on a claimed node is refused
+/// by the ordinary flow AT THE CALLBACK. Held, the callback only verifies: the
+/// refusal arrives when the value is redeemed, which is where the local
+/// identity is first looked for.
+#[tokio::test]
+async fn a_held_sign_in_resolves_no_local_identity_before_apply() {
+    let app = app_with(None).await;
+
+    let state = start_flow(&app, "?app_nonce=n-plain").await;
+    let plain = app
+        .clone()
+        .oneshot(callback_req("ok-unknown", &state, None))
+        .await
+        .expect("callback");
+    assert_ne!(
+        plain.status(),
+        StatusCode::OK,
+        "the ordinary flow resolves at the callback and refuses a stranger there"
+    );
+
+    let v = held(&app, "n-stranger", "ok-unknown").await;
+    assert_eq!(v.get("status").and_then(|x| x.as_str()), Some("held"));
+    let hold = v.get("hold").and_then(|x| x.as_str()).expect("value").to_string();
+    let r = app
+        .clone()
+        .oneshot(native_hold_req("google", &hold, Some(loopback())))
+        .await
+        .expect("apply");
+    assert_ne!(r.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(r).await.get("reason_id").and_then(|x| x.as_str()),
+        Some("auth.oauth.no_local_identity")
+    );
+}
+
+/// A hold value is redeemed only on this machine and only on its own
+/// provider's route. Neither refusal uses it up.
+#[tokio::test]
+async fn a_hold_value_is_refused_off_loopback_and_on_another_provider() {
+    let app = app_with(None).await;
+    let v = held(&app, "n-guard", "ok-owner").await;
+    let hold = v.get("hold").and_then(|x| x.as_str()).expect("value").to_string();
+
+    let remote = app
+        .clone()
+        .oneshot(native_hold_req("google", &hold, None))
+        .await
+        .expect("remote apply");
+    assert_eq!(remote.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(remote).await.get("reason_id").and_then(|x| x.as_str()),
+        Some("auth.loopback_only")
+    );
+
+    let wrong = app
+        .clone()
+        .oneshot(native_hold_req("apple", &hold, Some(loopback())))
+        .await
+        .expect("wrong provider");
+    assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(wrong).await.get("reason_id").and_then(|x| x.as_str()),
+        Some("auth.oauth.hold_wrong_provider")
+    );
+
+    let unknown = app
+        .clone()
+        .oneshot(native_hold_req("google", "not-a-value", Some(loopback())))
+        .await
+        .expect("unknown value");
+    assert_eq!(unknown.status(), StatusCode::GONE);
+
+    let ok = app
+        .clone()
+        .oneshot(native_hold_req("google", &hold, Some(loopback())))
+        .await
+        .expect("apply");
+    assert_eq!(ok.status(), StatusCode::OK, "neither refusal consumed the value");
+}
+
+/// A held sign-in can be asked for only by an app on this machine, with its
+/// nonce; an `intent` this node does not know is refused, never treated as an
+/// ordinary sign-in (which would claim an unclaimed node).
+#[tokio::test]
+async fn a_held_sign_in_is_started_only_on_loopback_with_a_nonce() {
+    let app = app_with(None).await;
+    for (query, from, want, id) in [
+        ("?app_nonce=n1&intent=hold", None, StatusCode::FORBIDDEN, "auth.loopback_only"),
+        ("?intent=hold", Some(loopback()), StatusCode::BAD_REQUEST, "auth.oauth.intent_invalid"),
+        ("?app_nonce=n1&intent=keep", Some(loopback()), StatusCode::BAD_REQUEST, "auth.oauth.intent_invalid"),
+    ] {
+        let r = app.clone().oneshot(login_req(query, from)).await.expect("login");
+        assert_eq!(r.status(), want, "{query}");
+        assert_eq!(
+            body_json(r).await.get("reason_id").and_then(|x| x.as_str()),
+            Some(id),
+            "{query}"
+        );
+    }
+}
+
+/// `signin-state` names where a held sign-in is offered, for THIS caller.
+#[tokio::test]
+async fn signin_state_lists_web_hold_for_a_loopback_caller_only() {
+    let app = app_with(None).await;
+    for (from, want) in [(Some(loopback()), vec!["google"]), (None, vec![])] {
+        let mut b = Request::builder().method("GET").uri("/v1/auth/signin-state");
+        if let Some(ci) = from {
+            b = b.extension(ci);
+        }
+        let r = app
+            .clone()
+            .oneshot(b.body(Body::empty()).expect("request"))
+            .await
+            .expect("signin-state");
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(r).await;
+        let got: Vec<&str> = v
+            .get("web_hold")
+            .and_then(|x| x.as_array())
+            .expect("web_hold is a list")
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert_eq!(got, want);
+        assert!(
+            v.get("providers").and_then(|x| x.as_array()).is_some_and(|a| a.iter().all(serde_json::Value::is_string)),
+            "providers stays a list of strings"
+        );
+    }
+}
+
+// ─── CIRISServer#992: a sign-in before the node has an owner is the owner's ──
+
+fn account(wa_id: &str, role: WaRole, sub: Option<&str>, created: chrono::DateTime<chrono::Utc>) -> WaCert {
+    WaCert {
+        wa_id: wa_id.to_string(),
+        name: format!("name:{wa_id}"),
+        role,
+        pubkey: format!("system-of:{wa_id}"),
+        jwt_kid: format!("kid-{wa_id}"),
+        password_hash: None,
+        api_key_hash: None,
+        oauth_provider: sub.map(|_| "google".to_string()),
+        oauth_external_id: sub.map(str::to_owned),
+        oauth_links: None,
+        veilid_id: None,
+        auto_minted: false,
+        adapter_id: None,
+        adapter_name: None,
+        adapter_metadata: None,
+        scopes: serde_json::json!([]),
+        custom_permissions: None,
+        token_type: TokenType::Standard,
+        parent_wa_id: None,
+        parent_signature: None,
+        created,
+        last_login: None,
+        active: true,
+    }
+}
+
+/// An app over `e` with the google provider configured; the node is in
+/// whatever state `e` is in.
+async fn app_over(e: Arc<Engine>) -> axum::Router {
+    let app = oauth::router_with_client(e, "http://127.0.0.1:4243".to_string(), Arc::new(StubProvider { gate: None }));
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/auth/oauth/providers")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "provider": "google", "client_id": "cid", "client_secret": "sec" }).to_string(),
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("configure provider");
+    assert_eq!(r.status(), StatusCode::OK);
+    app
+}
+
+fn native_req(id_token: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/auth/native/google")
+        .header("content-type", "application/json")
+        .extension(loopback())
+        .body(Body::from(serde_json::json!({ "id_token": id_token }).to_string()))
+        .expect("request")
+}
+
+/// The whole first-run story, the way Eric's desktop went: sign in with Google
+/// on a node that has no owner yet, then the node gets its owner (here the
+/// add-device join's step, `pending_owner::apply`), then sign in again. The
+/// first sign-in makes NO account; the second reaches the OWNER as
+/// SYSTEM_ADMIN.
+#[tokio::test]
+async fn a_sign_in_before_the_node_has_an_owner_makes_no_account_and_becomes_the_owners() {
+    let e = engine().await;
+    let dir = std::env::temp_dir().join(format!("oauth992-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    ciris_server::auth::session::load_persistent_sessions(&e, &dir).await;
+    let app = app_over(Arc::clone(&e)).await;
+
+    let r = app.clone().oneshot(native_req("good-owner")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["held"], serde_json::json!(true), "a sign-in before the owner is held: {v}");
+    assert!(v.get("access_token").is_none(), "no session exists before the owner: {v}");
+    for role in [WaRole::Observer, WaRole::Root, WaRole::Authority] {
+        assert!(store::list_by_role(&e, role, 8).await.unwrap().is_empty(), "no account of role {role:?} was made");
+    }
+
+    // The node gets its owner (the join writes wa-root-<person>, no provider).
+    let owner = "wa-root-person-992";
+    store::upsert(&e, account(owner, WaRole::Root, None, chrono::Utc::now())).await.unwrap();
+    ciris_server::auth::pending_owner::apply(&e, owner).await;
+    let c = store::get(&e, owner).await.unwrap().unwrap();
+    assert_eq!(c.oauth_external_id.as_deref(), Some(OWNER_SUB), "the first-run sign-in is the owner's");
+
+    let r = app.clone().oneshot(native_req("good-owner")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["user_id"], serde_json::json!(owner), "{v}");
+    assert_eq!(v["role"], serde_json::json!("SYSTEM_ADMIN"), "the owner's sign-in is the owner's role: {v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A node the old first-run sign-in left broken: an Observer made BEFORE the
+/// owner holds the owner's Google account. The boot repair moves it to the
+/// owner and turns the Observer off. With two such accounts it moves none.
+#[tokio::test]
+async fn the_boot_repair_gives_a_preclaim_accounts_sign_in_to_the_owner() {
+    let e = engine().await;
+    let t0 = chrono::Utc::now() - chrono::Duration::days(2);
+    store::upsert(&e, account("oauth-google-sub-owner", WaRole::Observer, Some(OWNER_SUB), t0)).await.unwrap();
+    store::upsert(&e, account("wa-root-person-992", WaRole::Root, None, chrono::Utc::now())).await.unwrap();
+    ciris_server::auth::pending_owner::repair_preclaim_account(&e).await;
+    let owner = store::get(&e, "wa-root-person-992").await.unwrap().unwrap();
+    assert_eq!(owner.oauth_external_id.as_deref(), Some(OWNER_SUB));
+    let old = store::get(&e, "oauth-google-sub-owner").await.unwrap().unwrap();
+    assert!(!old.active && old.oauth_external_id.is_none(), "the pre-claim account gave the sign-in up and is off");
+    assert_eq!(store::get_by_oauth(&e, "google", OWNER_SUB).await.unwrap().map(|c| c.wa_id).as_deref(), Some("wa-root-person-992"));
+
+    let e = engine().await;
+    store::upsert(&e, account("oauth-google-a", WaRole::Observer, Some("a"), t0)).await.unwrap();
+    store::upsert(&e, account("oauth-google-b", WaRole::Observer, Some("b"), t0)).await.unwrap();
+    store::upsert(&e, account("wa-root-person-992", WaRole::Root, None, chrono::Utc::now())).await.unwrap();
+    ciris_server::auth::pending_owner::repair_preclaim_account(&e).await;
+    assert!(store::get(&e, "wa-root-person-992").await.unwrap().unwrap().oauth_external_id.is_none(), "ambiguous: nothing moves");
+}
+
+/// The owner links a provider account later (`POST /v1/auth/oauth/link`, a
+/// native ID token): an Observer that held it gives it up, and signing in
+/// with it reaches the owner. A non-owner session is refused.
+#[tokio::test]
+async fn the_owner_links_a_sign_in_and_an_observer_gives_it_up() {
+    let e = engine().await;
+    let t0 = chrono::Utc::now() - chrono::Duration::days(2);
+    store::upsert(&e, account("wa-root-person-992", WaRole::Root, None, chrono::Utc::now())).await.unwrap();
+    store::upsert(&e, account("oauth-google-sub-owner", WaRole::Observer, Some(OWNER_SUB), t0)).await.unwrap();
+    let app = app_over(Arc::clone(&e)).await;
+    let link = |bearer: String| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/auth/oauth/link")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {bearer}"))
+            .extension(loopback())
+            .body(Body::from(serde_json::json!({ "provider": "google", "id_token": "good-owner" }).to_string()))
+            .expect("request")
+    };
+    let observer = ciris_server::auth::session::test_support_issue_session_token("oauth-google-sub-owner");
+    let r = app.clone().oneshot(link(observer)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "only the owner links");
+    let owner = ciris_server::auth::session::test_support_issue_session_token("wa-root-person-992");
+    let r = app.clone().oneshot(link(owner)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", body_text(r).await);
+    let r = app.clone().oneshot(native_req("good-owner")).await.unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["user_id"], serde_json::json!("wa-root-person-992"), "{v}");
+    assert_eq!(v["role"], serde_json::json!("SYSTEM_ADMIN"), "{v}");
+}
+
+/// Linking the sign-in the owner's account ALREADY carries is a success, not
+/// a conflict (agent 3.0.10, 2026-12-14: the first-run claim wrote the held
+/// sign-in onto the owner, then the app linked it and got 409 "a different
+/// sign-in"). A different sign-in on top of it is still refused.
+#[tokio::test]
+async fn linking_the_owners_own_sign_in_again_is_already_linked() {
+    let e = engine().await;
+    store::upsert(&e, account("wa-root-person-dup", WaRole::Root, Some(OWNER_SUB), chrono::Utc::now())).await.unwrap();
+    let app = app_over(Arc::clone(&e)).await;
+    let owner = ciris_server::auth::session::test_support_issue_session_token("wa-root-person-dup");
+    let link = |token: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/auth/oauth/link")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {owner}"))
+            .extension(loopback())
+            .body(Body::from(serde_json::json!({ "provider": "google", "id_token": token }).to_string()))
+            .expect("request")
+    };
+    let r = app.clone().oneshot(link("good-owner")).await.unwrap();
+    let st = r.status();
+    let v = body_json(r).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["already"], serde_json::json!(true), "{v}");
+}

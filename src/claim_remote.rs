@@ -68,7 +68,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::prelude::{Engine, HybridPolicy, LocalSigner};
+use crate::gone::persist::prelude::{Engine, HybridPolicy, LocalSigner};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::ownership::{self, SignedOwnerBinding, OWNER_BINDING_INFRA_SCOPES};
@@ -90,7 +90,7 @@ use crate::nodecode;
 /// Single-sourced here; the receiving side ([`crate::auth::bootstrap`])
 /// validates against this SAME const, and `GET /v1/setup/status` serves it so
 /// the client builds its picker from the node rather than from a copy.
-pub(crate) const COHORT_SCOPES: &[&str] = ciris_persist::federation::types::cohort_scope::ALL;
+pub(crate) const COHORT_SCOPES: &[&str] = crate::gone::persist::federation::types::cohort_scope::ALL;
 
 /// `self|family|…`, for refusals that name the accepted set.
 pub(crate) fn cohort_scopes_listed() -> String {
@@ -190,7 +190,7 @@ struct RemoteSetupRootRequest {
     /// of dropping it from a stranger. The target cannot fetch it itself — a
     /// claimer behind NAT publishes no address.
     #[serde(skip_serializing_if = "Option::is_none")]
-    claimer_key_record: Option<ciris_persist::federation::types::SignedKeyRecord>,
+    claimer_key_record: Option<crate::gone::persist::federation::types::SignedKeyRecord>,
     /// OPTIONAL — the proof that the binding's signer is a ROSTER KEY of a self
     /// (CIRISServer#806). Since #793 the binding is signed by the device's own
     /// roster key, not the fedID; without this the target resolves its owner to
@@ -208,20 +208,26 @@ struct RemoteSetupRootRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RosterProof {
     /// The self's (fedID's) registered key record.
-    pub identity_key_record: ciris_persist::federation::types::SignedKeyRecord,
+    pub identity_key_record: crate::gone::persist::federation::types::SignedKeyRecord,
     /// The signed `identity:occurrence:v1` rows naming the signer under that self.
-    pub occurrences: Vec<ciris_persist::federation::types::SignedIdentityOccurrence>,
+    pub occurrences: Vec<crate::gone::persist::federation::types::SignedIdentityOccurrence>,
 }
 
 /// The [`RosterProof`] for `signer_key_id`, read from THIS node's directory —
 /// `None` when the signer IS its own self (a genesis key signs as the fedID, so
 /// there is nothing to prove) or this node holds no occurrence row for it.
 pub async fn roster_proof_for(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     signer_key_id: &str,
 ) -> Option<RosterProof> {
+    // 0.6: the v39 roster proof (a `SignedKeyRecord` + v39 occurrence rows) is
+    // not day one; a person's roster is persist's `identity:occurrence` rows,
+    // not ported in this rev. No proof is offered.
+    if !signer_key_id.is_empty() {
+        return None;
+    }
     let dir = engine.federation_directory();
-    let me = ciris_persist::federation::self_roster::self_of_at(
+    let me = crate::gone::persist::federation::self_roster::self_of_at(
         dir.as_ref(),
         signer_key_id,
         chrono::Utc::now(),
@@ -243,7 +249,7 @@ pub async fn roster_proof_for(
         return None;
     }
     Some(RosterProof {
-        identity_key_record: ciris_persist::federation::types::SignedKeyRecord { record },
+        identity_key_record: crate::gone::persist::federation::types::SignedKeyRecord { record },
         occurrences,
     })
 }
@@ -254,11 +260,11 @@ pub async fn roster_proof_for(
 /// upgrade-owner) filters through this one function.
 pub fn roster_proof_about<'a>(proof: &'a RosterProof, signer: &str) -> Option<&'a RosterProof> {
     let identity = &proof.identity_key_record.record;
-    let about_signer = |o: &ciris_persist::federation::types::SignedIdentityOccurrence| {
+    let about_signer = |o: &crate::gone::persist::federation::types::SignedIdentityOccurrence| {
         o.identity_occurrence.occurrence_key_id == signer
             && o.identity_occurrence.identity_key_id == identity.key_id
     };
-    (identity.identity_type == ciris_persist::federation::types::identity_type::USER
+    (identity.identity_type == crate::gone::persist::federation::types::identity_type::USER
         && identity.key_id != signer
         && !proof.occurrences.is_empty()
         && proof.occurrences.iter().all(about_signer))
@@ -276,6 +282,9 @@ pub fn roster_proof_about<'a>(proof: &'a RosterProof, signer: &str) -> Option<&'
 /// feed the result straight into [`ownership::apply_signed_owner_binding`] on
 /// node T.
 pub async fn build_claim_for_target(
+    // The claiming node's engine: persist drafts the owner binding there
+    // (`Engine::owner_binding_draft`) and holds the person's key record.
+    engine: &Engine,
     user_signer: &LocalSigner,
     target_node_code: &str,
     // The audience the owner is asserting under. SIGNED into the binding since
@@ -292,7 +301,7 @@ pub async fn build_claim_for_target(
         .map(|s| s.to_string())
         .collect();
     let binding =
-        ownership::build_signed_owner_binding(user_signer, &nc.key_id, &infra_scopes, cohort_scope)
+        ownership::build_signed_owner_binding(engine, user_signer, &nc.key_id, &infra_scopes, cohort_scope)
             .await
             .map_err(ClaimRemoteError::Build)?;
     Ok((nc, binding))
@@ -311,6 +320,7 @@ pub async fn build_claim_for_target(
 // independent — bundling them into a struct would obscure, not clarify.
 #[allow(clippy::too_many_arguments)]
 pub async fn claim_remote(
+    engine: &Engine,
     http: &reqwest::Client,
     user_signer: &LocalSigner,
     target_node_code: &str,
@@ -325,13 +335,13 @@ pub async fn claim_remote(
     owner_oauth: Option<(&str, &str)>,
     // THIS node's self-signed key record, handed to the target so it knows the
     // device that claimed it (CIRISServer#678). `None` sends nothing.
-    claimer_key_record: Option<&ciris_persist::federation::types::SignedKeyRecord>,
+    claimer_key_record: Option<&crate::gone::persist::federation::types::SignedKeyRecord>,
     // The fedID behind a roster-key signer (CIRISServer#806). `None` sends nothing.
     owner_roster_proof: Option<&RosterProof>,
 ) -> Result<serde_json::Value, ClaimRemoteError> {
     let cohort = validate_cohort_scope(cohort_scope)?;
     let (nc, owner_binding) =
-        build_claim_for_target(user_signer, target_node_code, &cohort).await?;
+        build_claim_for_target(engine, user_signer, target_node_code, &cohort).await?;
 
     // The target base URL is the NodeCode's `transport_hint`. A LOOPBACK node (a
     // desktop/local node with no public transport) carries NO hint — for that
@@ -411,7 +421,7 @@ struct ClaimRemoteState {
     /// target admits the device that claimed it (CIRISServer#678). `None` when
     /// compose had none to give — the claim still works; the target then learns
     /// this node's key only from a later peering.
-    self_key_record: Option<ciris_persist::federation::types::SignedKeyRecord>,
+    self_key_record: Option<crate::gone::persist::federation::types::SignedKeyRecord>,
 }
 
 fn err(code: StatusCode, msg: impl Into<String>) -> Response {
@@ -610,6 +620,7 @@ async fn claim_remote_handler(
     }
     let roster_proof = roster_proof_for(&st.engine, user_signer.key_id()).await;
     match claim_remote(
+        &st.engine,
         &st.http,
         &user_signer,
         &req.node_code,
@@ -658,7 +669,6 @@ async fn claim_remote_handler(
             // (`note_convergence`). A kick issued here instead would round
             // toward every peer EXCEPT the one just claimed, because it is not an
             // initiator until the pass has run.
-            crate::replication_reconcile::nudge("claim-remote linked the owner's new device");
             // The new device's owner session belongs to the new device. A target
             // on this release keeps it for its own wizard and sends none; an
             // older one still returns it, and it must not reach the approving
@@ -861,8 +871,7 @@ async fn register_target_key(
     nc: &nodecode::NodeCode,
     base_url: Option<&str>,
 ) -> Result<(), String> {
-    use ciris_persist::federation::types::identity_type;
-    use ciris_persist::federation::SignedKeyRecord;
+    use crate::gone::persist::federation::types::identity_type;
 
     // Idempotent: already-known target ⇒ nothing to do (never clobber a richer,
     // hybrid-complete row a prior peering may have admitted).
@@ -892,48 +901,68 @@ async fn register_target_key(
     if !resp.status().is_success() {
         return Err(format!("fetch {url}: HTTP {}", resp.status()));
     }
-    let signed: SignedKeyRecord = resp
+    let body: serde_json::Value = resp
         .json()
         .await
         .map_err(|e| format!("parse self-key-record from {url}: {e}"))?;
 
-    // SECURITY — the fetched record MUST be the SAME identity that offered the
-    // NodeCode: same key_id, and the operator-scanned Ed25519 must match the
-    // fetched one. Otherwise a substituted/MITM target could get ITS OWN key
-    // admitted under our claim. The Ed25519 is the anchor the operator scanned.
-    if signed.record.key_id != nc.key_id {
-        return Err(format!(
-            "self-key-record key_id {} != claimed NodeCode key_id {} (identity substitution?)",
-            signed.record.key_id, nc.key_id
-        ));
-    }
-    if signed.record.pubkey_ed25519_base64 != nc.pubkey_ed25519_base64 {
-        return Err(
-            "self-key-record Ed25519 does not match the offered NodeCode Ed25519 \
-             (identity substitution?)"
-                .to_string(),
-        );
-    }
-    // Safe-mesh floor (mirrors `peer::register_peer_key`): an `accord_holder`
-    // (kill-switch SEAT) may be admitted ONLY through the custody-gated
-    // `POST /v1/accord/holder` — never via a claim side door.
-    if signed.record.identity_type == identity_type::ACCORD_HOLDER {
-        return Err(
-            "refusing to admit an accord_holder key via claim — accord holders must go through \
-             the custody-gated POST /v1/accord/holder"
-                .to_string(),
-        );
+    // 0.6 (CIRISServer#938): a 0.6 node serves its key record as the signed
+    // edition-2 `key:record` statement (`statement_hex`), never the 0.5
+    // `SignedKeyRecord`. The statement is offered to this node's own door,
+    // which verifies its signatures; then the directory must hold the NodeCode's
+    // key with the NodeCode's Ed25519 half.
+    if let Some(hexed) = body.get("statement_hex").and_then(|v| v.as_str()) {
+        // SECURITY — the record named MUST be the identity that offered the
+        // NodeCode (no substitution).
+        if body.get("key_id").and_then(|v| v.as_str()) != Some(nc.key_id.as_str()) {
+            return Err(format!(
+                "self-key-record key_id {:?} != claimed NodeCode key_id {} (identity substitution?)",
+                body.get("key_id"),
+                nc.key_id
+            ));
+        }
+        let statement = hex::decode(hexed).map_err(|e| format!("self-key-record statement_hex from {url}: {e}"))?;
+        // Safe-mesh floor: an `accord_holder` (kill-switch SEAT) is admitted
+        // ONLY through the custody-gated `POST /v1/accord/holder`.
+        let decoded = ciris_persist::ask::rows::decode_statement(&statement)
+            .map_err(|e| format!("self-key-record statement from {url} does not decode: {e}"))?;
+        let holder = decoded
+            .payload
+            .get_text("identity_types")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.iter().any(|t| t.as_text() == Some(identity_type::ACCORD_HOLDER)));
+        if holder {
+            return Err(
+                "refusing to admit an accord_holder key via claim — accord holders must go through \
+                 the custody-gated POST /v1/accord/holder"
+                    .to_string(),
+            );
+        }
+        let out = engine
+            .put_edition2_statement(&statement, None)
+            .await
+            .map_err(|e| format!("the target's key:record was refused at this node's door: {e}"))?;
+        tracing::info!(target = %nc.key_id, outcome = ?out, "claim-remote: the target's key:record offered to this node's door");
+        let rec = engine
+            .federation_directory()
+            .lookup_public_key(&nc.key_id)
+            .await
+            .map_err(|e| format!("lookup {}: {e}", nc.key_id))?
+            .ok_or_else(|| format!("the target's key:record was not admitted for {} ({out:?})", nc.key_id))?;
+        if rec.pubkey_ed25519_base64 != nc.pubkey_ed25519_base64 {
+            return Err(
+                "the admitted key:record's Ed25519 does not match the offered NodeCode Ed25519 \
+                 (identity substitution?)"
+                    .to_string(),
+            );
+        }
+        return Ok(());
     }
 
-    // STRICT hybrid PoP gate — re-verifies the target's self-signature over BOTH
-    // halves; a forged or incomplete record is rejected here, not stored. Fronted by
-    // the CC 4.2.2.1 hardware-class gate (CIRISServer#159): a claimed hardware class
-    // on a claimed node's record is proven (chain to a pinned root, bound to this
-    // key) or the whole admission is refused — a PoP signature proves key custody,
-    // NOT that the key lives in the hardware it says it does.
-    crate::hardware_attestation::register_attested_federation_key(engine, signed)
-        .await
-        .map_err(|e| format!("register target hybrid key (strict gate): {e}"))
+    // A 0.5 node answers its `SignedKeyRecord`, which no 0.6 door admits.
+    Err(format!(
+        "{url} answered a 0.5 key record; that node must run 0.6 or newer before it can be claimed"
+    ))
 }
 
 /// Append `addr` to the LOCAL node's `net.bootstrap_peers` config:* list (deduped),
@@ -1001,7 +1030,7 @@ async fn record_claimed_target_locally(
     // Re-derive the decoded NodeCode + a user-signed owner-binding for the target.
     // (A fresh envelope — the LOCAL record need not be byte-identical to the one the
     // target stored; it just has to be a valid user-signed delegates_to(owner→target).)
-    let (nc, owner_binding) = match build_claim_for_target(user_signer, node_code, cohort_scope)
+    let (nc, owner_binding) = match build_claim_for_target(&st.engine, user_signer, node_code, cohort_scope)
         .await
     {
         Ok(v) => v,
@@ -1208,10 +1237,11 @@ async fn upgrade_owner_handler(
         .map(|s| s.to_string())
         .collect();
     let binding = match ownership::build_signed_owner_binding(
+        &st.engine,
         &user_signer,
         &st.node_key_id,
         &infra,
-        ciris_persist::federation::types::cohort_scope::SELF,
+        crate::gone::persist::federation::types::cohort_scope::SELF,
     )
     .await
     {
@@ -1228,7 +1258,7 @@ async fn upgrade_owner_handler(
     match ownership::apply_signed_owner_binding(
         &st.engine,
         &st.node_key_id,
-        ciris_persist::federation::types::cohort_scope::SELF,
+        crate::gone::persist::federation::types::cohort_scope::SELF,
         st.policy,
         &binding,
     )
@@ -1264,6 +1294,10 @@ async fn upgrade_owner_handler(
                 | ownership::OwnershipError::Validation(_)
                 | ownership::OwnershipError::Canonicalize(_) => StatusCode::BAD_REQUEST,
                 ownership::OwnershipError::Verify(_) => StatusCode::UNAUTHORIZED,
+                // A wait: the message leads with its flat token.
+                ownership::OwnershipError::Held { .. }
+                | ownership::OwnershipError::OwnedByAnother { .. }
+                | ownership::OwnershipError::NoKeyRecord(_) => StatusCode::CONFLICT,
                 ownership::OwnershipError::Sign(_) | ownership::OwnershipError::Persist(_) => {
                     StatusCode::INTERNAL_SERVER_ERROR
                 }
@@ -1345,7 +1379,7 @@ pub async fn apply_staged_owner_binding(
     staged: &StagedOwnerBinding,
 ) -> Result<ownership::AppliedOwnerBinding, StagedRefusal> {
     let dir = engine.federation_directory();
-    match ciris_persist::federation::admission::owner_of(dir.as_ref(), node_key_id).await {
+    match crate::auth::ownership::owner_of(dir.as_ref(), node_key_id).await {
         Ok(None) => {}
         Ok(Some(owner)) => {
             return Err(StagedRefusal::AlreadyOwned(format!(
@@ -1364,31 +1398,19 @@ pub async fn apply_staged_owner_binding(
             "staged owner-binding rejected for node key {node_key_id}: {e}"
         ))
     })?;
-    // The roster proof, through persist's own gates, before the binding: the
-    // owner then resolves to the fedID, not the roster key that signed.
-    if let Some(p) = staged
+    // A roster proof is 0.5 occurrence rows, which persist 63 has no door for:
+    // refused by name rather than bound to the roster key that signed.
+    if staged
         .owner_roster_proof
         .as_ref()
         .and_then(|p| roster_proof_about(p, &binding.attesting_key_id))
+        .is_some()
     {
-        // Already held on any node the owner reached; a Conflict is benign.
-        let _ = engine
-            .register_federation_key(p.identity_key_record.clone())
-            .await;
-        ownership::register_user_key(engine, binding)
-            .await
-            .map_err(|e| {
-                StagedRefusal::BindingRejected(format!("register the signer's key: {e}"))
-            })?;
-        for occ in &p.occurrences {
-            dir.put_identity_occurrence(occ.clone())
-                .await
-                .map_err(|e| {
-                    StagedRefusal::RosterProofRefused(format!(
-                        "the roster proof's occurrence row was refused: {e:#}"
-                    ))
-                })?;
-        }
+        return Err(StagedRefusal::RosterProofRefused(
+            "the binding is signed by a roster key with a 0.5 roster proof, which this node \
+             can't check; sign it with the owner's own key"
+                .to_owned(),
+        ));
     }
     let applied =
         ownership::apply_signed_owner_binding(engine, node_key_id, &cohort, policy, binding)
@@ -1423,7 +1445,7 @@ pub async fn stage_owner_binding(
         .map(|s| s.to_string())
         .collect();
     let owner_binding =
-        ownership::build_signed_owner_binding(user_signer, node_key_id, &infra, cohort_scope)
+        ownership::build_signed_owner_binding(engine, user_signer, node_key_id, &infra, cohort_scope)
             .await?;
     Ok(StagedOwnerBinding {
         node_key_id: node_key_id.to_owned(),
@@ -1542,7 +1564,7 @@ pub async fn warn_if_owned_but_unbound(
     node_key_id: &str,
     actor_key_id: Option<&str>,
 ) {
-    use ciris_persist::federation::admission::owner_of;
+    use crate::auth::ownership::owner_of;
     if crate::auth::bootstrap::is_first_run(engine).await {
         return; // unclaimed: the claim PIN banner already says what to do
     }
@@ -1709,102 +1731,7 @@ async fn apply_owner_requests_handler(
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct SetAgeSelfRequest {
-    /// `"minor"` | `"adult"` — the owner's self-declared age band.
-    band: String,
-}
 
-/// `POST /v1/self/age` — record the BOUND OWNER's self-declared age band
-/// (loopback + owner-session-gated). The federation `/v1/safety/age-assurance`
-/// route requires an x-ciris-signed REQUEST (the subject signs), which the app
-/// (no crypto) cannot produce. This wizard-time sibling lets the LOCAL node record
-/// the owner's self-declared age in its substrate: the subject is the node's bound
-/// owner fed-ID ([`ownership::is_steward_bound`]) and
-/// [`crate::safety::age::emit_age_assurance`] persists + node-co-signs the
-/// promotion (no caller signature needed). MUST run AFTER the claim (the owner
-/// must exist), before the wizard closes.
-async fn set_age_self(
-    State(st): State<ClaimRemoteState>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    // Owner-session-gated: post-claim the node is owned → require_owner enforces a
-    // session (the wizard logs in with the account password before this call).
-    match require_owner(&st, &headers).await {
-        Ok(caller) => {
-            if let Some(resp) =
-                crate::auth::gate::require_verb(&caller, crate::auth::gate::CapabilityVerb::SetAge)
-            {
-                return resp;
-            }
-        }
-        Err(resp) => return resp,
-    }
-    let req: SetAgeSelfRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, format!("bad request: {e}")),
-    };
-    let Some(band) = crate::safety::age::AgeBand::from_token(req.band.trim()) else {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "band must be \"minor\" or \"adult\"",
-        );
-    };
-    // The subject signs their OWN self-declared age with their fed-ID — a
-    // CEG-native, hybrid-signed federation attestation (NOT the unsigned
-    // local-upsert+promote path, broken by CIRISPersist#247). The node holds the
-    // owner's fed-ID signer (resolved at request time, same as the self-claim).
-    let signer =
-        match crate::compose::resolve_user_signer(
-            &st.engine,
-            crate::compose::FedIdUse::OwnerSession,
-            // Resolve the ACTIVE owner alias (the name-driven fed-ID, e.g.
-            // eric-moore-v1) via the pointer file — NOT the raw <node>-user
-            // default. Without this, set-age looked for <node>-user, missed the
-            // just-minted fed-ID, and 409'd post-claim (the age band never got
-            // recorded). Mirrors the claim-remote signer resolution above.
-            &crate::active_user_alias(&st.user_seed_dir, &st.user_key_id),
-            st.user_seed_dir.clone(),
-        )
-        .await
-        {
-            Ok(Some(s)) => s,
-            Ok(None) => return err(
-                StatusCode::CONFLICT,
-                "node has no federation ID yet — create one + claim ownership before setting age",
-            ),
-            Err(e) => {
-                return err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("resolve user signer: {e}"),
-                )
-            }
-        };
-    let subject = signer.key_id().to_string();
-    match crate::safety::age::emit_age_assurance_signed(
-        &st.engine,
-        &signer,
-        crate::safety::age::AssuranceLevel::SelfDeclared,
-        band,
-    )
-    .await
-    {
-        Ok(attestation_id) => {
-            tracing::info!(subject = %subject, band = %band.as_str(), "self-age recorded (CEG-native, subject-fed-ID-signed; loopback owner session)");
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "subject_key_id": subject,
-                    "band": band.as_str(),
-                    "attestation_id": attestation_id,
-                })),
-            )
-                .into_response()
-        }
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("set age: {e}")),
-    }
-}
 
 /// `POST /v1/federation/announce` — **announce yourself to the federation**
 /// (CIRISServer#125, owner-gated, loopback-only). The OPT-IN that turns a
@@ -1851,6 +1778,22 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
     // the signed typed-column mirror, so widening the audience means the owner
     // re-stating the claim at that audience — not this node re-filing their old
     // signature under a new label. See `promote_owner_binding_to_federation`.
+    // Already announced ⇒ nothing to sign: answered before any signer is
+    // looked for. A device joined by the add-device code holds no person key
+    // (503 "no federation ID") or a key it held before the join (409 "not a
+    // key of that person"), and its binding was announced at the join.
+    let already = match ownership::node_owner(&st.engine, &st.node_key_id).await {
+        Ok(Some(owner)) => match ownership::owner_binding_is_announced(&st.engine, &st.node_key_id, &owner).await {
+            Ok(true) => Some(owner),
+            _ => None,
+        },
+        _ => None,
+    };
+    let promoted = if let Some(owner) = already {
+        tracing::info!(responsible_user = %owner, node_key_id = %st.node_key_id,
+            "announce-self: the owner binding is already federation-scoped (no signer needed)");
+        ownership::PromotedOwnerBinding { responsible_user_key_id: owner, attestation_id: None }
+    } else {
     let owner_signer = match crate::compose::resolve_user_signer(
         &st.engine,
         crate::compose::FedIdUse::OwnerSession,
@@ -1875,7 +1818,7 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
             )
         }
     };
-    let promoted = match crate::auth::ownership::promote_owner_binding_to_federation(
+    match crate::auth::ownership::promote_owner_binding_to_federation(
         &st.engine,
         &owner_signer,
         &st.node_key_id,
@@ -1884,16 +1827,22 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
     {
         Ok(p) => p,
         Err(e) => {
-            let code = match e {
-                ownership::OwnershipError::Validation(_) => StatusCode::CONFLICT,
-                ownership::OwnershipError::Persist(_) => StatusCode::INTERNAL_SERVER_ERROR,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            let (code, reason): (StatusCode, &str) = match &e {
+                ownership::OwnershipError::Validation(_) => (StatusCode::CONFLICT, "federation.announce_refused"),
+                ownership::OwnershipError::Held { token, .. } => (StatusCode::CONFLICT, token),
+                ownership::OwnershipError::Verify(_) => (StatusCode::CONFLICT, "federation.announce_refused"),
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, "federation.announce_failed"),
             };
-            return err(
+            return (
                 code,
-                format!("announce (promote owner-binding) failed: {e}"),
-            );
+                Json(serde_json::json!({
+                    "error": format!("announce (promote owner-binding) failed: {e}"),
+                    "reason_id": reason,
+                })),
+            )
+                .into_response();
         }
+    }
     };
 
     // (2) Enable the boot-structural Reticulum identity announce (owner-authored
@@ -1914,7 +1863,9 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
         );
     }
 
-    crate::contact_trace::owner_binding(&st.engine, "after announce").await;
+    // The person's device occurrence is now due at `federation` too (the mail
+    // pass writes it): run a pass now, not at the next idle poll.
+    crate::room_mail::poke();
     tracing::info!(
         responsible_user = %promoted.responsible_user_key_id,
         node_key_id = %st.node_key_id,
@@ -1960,7 +1911,7 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
         Json(serde_json::json!({
             "owner": promoted.responsible_user_key_id,
             "node_key_id": st.node_key_id,
-            "cohort_scope": ciris_persist::federation::types::cohort_scope::FEDERATION,
+            "cohort_scope": crate::gone::persist::federation::types::cohort_scope::FEDERATION,
             // None ⇒ the binding was already federation-scoped (idempotent re-announce).
             "promoted_owner_binding_attestation_id": promoted.attestation_id,
             "announce_ownership": true,
@@ -1989,8 +1940,10 @@ pub fn router(
     // `self_key_record_json`), sent to every claimed target (CIRISServer#678).
     self_key_record_json: Option<String>,
 ) -> Router {
-    let self_key_record = self_key_record_json.and_then(|j| {
-        serde_json::from_str::<ciris_persist::federation::types::SignedKeyRecord>(&j)
+    // 0.6: a node with no split serves no 0.5 record (compose passes "null"
+    // on purpose, #938); only a record that is there and does not parse warns.
+    let self_key_record = self_key_record_json.filter(|j| j.trim() != "null").and_then(|j| {
+        serde_json::from_str::<crate::gone::persist::federation::types::SignedKeyRecord>(&j)
             .map_err(|e| {
                 tracing::warn!(
                     error = %e,
@@ -2041,7 +1994,6 @@ pub fn router(
             "/v1/self/owner-requests/sign",
             axum::routing::post(sign_owner_requests_handler),
         )
-        .route("/v1/self/age", axum::routing::post(set_age_self))
         .route(
             "/v1/federation/announce",
             axum::routing::post(announce_self_handler),
@@ -2057,7 +2009,7 @@ pub fn router(
 /// the ENGINE's key) lifted none of its traces: the production-shaped ladder
 /// read `offerable=0 ship=0` with the pair Rooted (2026-09-24). Logged, never
 /// fatal; a boot with the pen retries.
-async fn anchor_agent_after_claim(engine: &std::sync::Arc<ciris_persist::prelude::Engine>) {
+async fn anchor_agent_after_claim(engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>) {
     match crate::node_key::anchor_agent_to_owner(engine).await {
         Ok(Some(pair)) => tracing::info!(
             bilateral_pair_id = %pair,
@@ -2079,8 +2031,8 @@ async fn anchor_agent_after_claim(engine: &std::sync::Arc<ciris_persist::prelude
 /// (history: CIRISEdge#659). Logged, never fatal: the claim succeeded either way, and a
 /// missing acceptance shows up as "not Rooted by any peer", named at boot.
 async fn accept_roots_as_owner_with(
-    engine: &std::sync::Arc<ciris_persist::prelude::Engine>,
-    user_signer: &ciris_persist::prelude::LocalSigner,
+    engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>,
+    user_signer: &crate::gone::persist::prelude::LocalSigner,
     owner_key_id: &str,
 ) {
     match crate::mesh_genesis::accept_trust_roots_as_owner(engine, user_signer, owner_key_id).await
@@ -2109,8 +2061,8 @@ async fn accept_roots_as_owner_with(
 /// (history: CIRISServer#606). Logged, never fatal: the claim succeeded; a record the
 /// door refuses stays as it is and `delivery_status.owner_key_record` says so.
 async fn heal_owner_record_with(
-    engine: &std::sync::Arc<ciris_persist::prelude::Engine>,
-    user_signer: &ciris_persist::prelude::LocalSigner,
+    engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>,
+    user_signer: &crate::gone::persist::prelude::LocalSigner,
     owner_key_id: &str,
 ) {
     use crate::auth::ownership::OwnerKeyRecordState as S;
@@ -2148,7 +2100,7 @@ mod tests {
     /// accept three, citing a clause about the key-grant cascade.
     #[test]
     fn every_cohort_scope_is_a_binding_audience() {
-        use ciris_persist::federation::types::cohort_scope;
+        use crate::gone::persist::federation::types::cohort_scope;
         assert_eq!(COHORT_SCOPES, cohort_scope::ALL);
         for s in [
             cohort_scope::SELF,

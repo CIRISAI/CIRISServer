@@ -37,7 +37,7 @@ use ciris_server::auth::store;
 /// The node's federation key id, `<label>-<fingerprint>` of its own Ed25519
 /// key — persist v59 (#1103, CC 2.6.8) refuses a hand-written id.
 fn node_key_id() -> String {
-    ciris_verify_core::fedcode::derive_key_id(
+    ciris_persist::federation::key_id::derive_key_id(
         "ciris-lockout-node",
         SigningKey::from_bytes(&[0xC1; 32])
             .verifying_key()
@@ -47,7 +47,7 @@ fn node_key_id() -> String {
 /// `ciris-lockout-owner`'s federation key id: `<label>-<fingerprint>` of its own Ed25519 key
 /// (persist v59 #1103, CC 2.6.8 refuses a hand-written id).
 fn user_key_id() -> String {
-    ciris_verify_core::fedcode::derive_key_id(
+    ciris_persist::federation::key_id::derive_key_id(
         "ciris-lockout-owner",
         SigningKey::from_bytes(&[0xC3; 32])
             .verifying_key()

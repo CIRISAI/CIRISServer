@@ -50,7 +50,7 @@ fn node_key_id() -> String {
 /// (#1103, CC 2.6.8) refuses registering a key whose id is not
 /// `<label>-<fingerprint of its own Ed25519 key>`.
 fn node_id(label: &str) -> String {
-    ciris_verify_core::fedcode::derive_key_id(
+    ciris_persist::federation::key_id::derive_key_id(
         label,
         SigningKey::from_bytes(&[0xA1; 32])
             .verifying_key()
@@ -58,7 +58,7 @@ fn node_id(label: &str) -> String {
     )
 }
 fn user_id(label: &str) -> String {
-    ciris_verify_core::fedcode::derive_key_id(
+    ciris_persist::federation::key_id::derive_key_id(
         label,
         SigningKey::from_bytes(&[0xF1; 32])
             .verifying_key()

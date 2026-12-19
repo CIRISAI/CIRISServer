@@ -39,7 +39,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -129,7 +129,7 @@ async fn require_owner(engine: &Engine, headers: &HeaderMap) -> Result<(), Respo
         return Err(refuse(
             StatusCode::UNAUTHORIZED,
             "auth.not_signed_in",
-            "You are not signed in. Sign in as this node's owner, then try again.",
+            "You are not signed in. Sign in as this device's owner, then try again.",
         ));
     };
     match resolve_bearer(engine, token).await {
@@ -274,14 +274,13 @@ async fn link_handler(
             }
         },
         None => {
-            match store::list_by_role(&st.engine, ciris_persist::wa_cert::WaRole::Root, 1).await {
+            match store::list_by_role(&st.engine, crate::gone::persist::wa_cert::WaRole::Root, 1).await {
                 Ok(v) if !v.is_empty() => v.into_iter().next().expect("non-empty"),
                 Ok(_) => {
                     return refuse(
                         StatusCode::CONFLICT,
                         "auth.oauth_link.node_unowned",
-                        "This node has no owner yet, so there is no identity to link an account \
-                     to. Claim the node first.",
+                        "This device has no owner yet, so there is no identity to link an account to. Claim it first.",
                     )
                 }
                 Err(e) => {

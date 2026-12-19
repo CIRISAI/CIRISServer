@@ -1,0 +1,31 @@
+# CIRISServer harness/runs/full.yaml: the full scenario list on this commit's server, and the roll rehearsal.
+#
+# `ciris-harness server list` (CIRISHarness docs/server.md) runs the scenarios a release is checked with, two at a
+# time on one runner, so the whole list fits the 60 minutes a mesh may be held. Every node is on the runner itself.
+# seat_peer_memory is left out: it fails on every release so far (CIRISEdge#1117), and it has its own run,
+# seat-peer-memory-suite.yaml.
+harness_run: 1
+run: full
+says: "the server's full scenario list and its roll rehearsal, on the server resolve pinned"
+components: {server: "build:.", client: none, agent: none}
+suites:
+  roll_rehearsal:
+    cmd: "python3 -m ciris_harness server roll --binary {server_bin} --roll-to {server_bin} --work {work}"
+    report: "{work}/report.json"
+    format: native
+    redact: [token]
+    timeout_minutes: 10
+  # A call's frames socket serves the call it was opened for and no other (CIRISServer#1036). Not in the harness's
+  # own list, since it needs ciris-server 0.7.4 and the list is run against older servers too.
+  stale_socket:
+    cmd: "python3 -m ciris_harness server stale_socket --binary {server_bin} --work {work}"
+    report: "{work}/report.json"
+    format: native
+    redact: [token]
+    timeout_minutes: 10
+  full:
+    cmd: "python3 -m ciris_harness server list --lanes 2 --skip seat_peer_memory --binary {server_bin} --work {work} {known_red_flag}"
+    report: "{work}/report.json"
+    format: native
+    redact: [token]
+duration_minutes: 60

@@ -2,7 +2,7 @@
 """Print the cohabitation `pin-overrides` JSON from this server's own Cargo pins.
 
 The CIRISConformance cohabitation gate installs a "coherent set" of the separate
-edge / persist / verify wheels next to the ciris-server wheel under test. With no
+edge / persist wheels next to the ciris-server wheel under test. With no
 override it takes that set from CIRISConformance's live matrix on `main`, which
 moves on its own schedule. When the matrix lagged our pins (0.5.245: matrix edge
 v44.0.0 / persist v61.0.4, our wheel edge v44.1.0 / persist v61.0.5) the process
@@ -53,14 +53,12 @@ def overrides(root: pathlib.Path = ROOT) -> dict[str, str]:
     lock = (root / "Cargo.lock").read_text(encoding="utf-8")
     _, edge_ref = _pin(text, lock, "ciris-edge")
     _, persist_ref = _pin(text, lock, "ciris-persist")
-    verify, _ = _pin(text, lock, "ciris-verify-core")
-    major = int(verify.split(".")[0])
+    # No ciris-verify entry (0.7.2): persist 63.1's wheel declares no
+    # ciris-verify dependency (Verify's code is compiled in), and neither does
+    # this one, so nothing installs a Verify wheel beside them.
     return {
         "ciris-edge": f"git+https://github.com/CIRISAI/CIRISEdge.git@{edge_ref}",
         "ciris-persist": f"git+https://github.com/CIRISAI/CIRISPersist.git@{persist_ref}",
-        # A plain PyPI range: CIRISVerify's Python project is not at the repo
-        # root, and a major range mirrors persist's own Requires-Dist firewall.
-        "ciris-verify": f"ciris-verify>={major},<{major + 1}",
     }
 
 

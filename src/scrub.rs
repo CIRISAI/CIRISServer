@@ -65,9 +65,9 @@
 //! being compiled in does not mean NER is available on any given node, which is
 //! exactly why this is a runtime check and not a `#[cfg]`.
 
-use ciris_persist::pipeline::scrub::{ner, scrub_trace};
-use ciris_persist::schema::{BatchEnvelope, BatchEvent, TraceLevel};
-use ciris_persist::scrub::{ScrubError, ScrubOutcome, Scrubber};
+use crate::gone::persist::pipeline::scrub::{ner, scrub_trace};
+use crate::gone::persist::schema::{BatchEnvelope, BatchEvent, TraceLevel};
+use crate::gone::persist::scrub::{ScrubError, ScrubOutcome, Scrubber};
 
 /// Routes each event in a batch through persist's scrub pipeline.
 ///
@@ -104,9 +104,14 @@ impl Scrubber for EgressScrubber {
 
         for event in env.events.iter_mut() {
             match event {
+                // persist 62 (wave P7) carries the trace's `trace:complete:v1`
+                // row beside it as `statement`. The scrub runs on persist's
+                // COPY for publication (`ingest.rs` step 4), so the agent's
+                // own statement is left as it came.
                 BatchEvent::CompleteTrace {
                     trace,
                     trace_level: event_level,
+                    statement: _,
                 } => {
                     // §7 gating requires the event's level to equal the batch's;
                     // a downgrade that updated only one of them would fail the

@@ -80,7 +80,7 @@ async fn a_home_mint_seals_its_pqc_half_into_the_home_and_not_the_global_store()
          point of --home for the post-quantum half",
         home_keys.display()
     );
-    let global = ciris_verify_core::ceg_outbox::keys_dir();
+    let global = ciris_server::identity::legacy_keys_dir();
     assert!(
         !sealed_half_in(&global, &alias),
         "nothing for this alias may land in the process-global key store ({}) — two homes \
@@ -146,7 +146,7 @@ async fn an_unusable_home_key_store_is_refused_up_front() {
         text.contains("key store") || text.contains("keys_dir"),
         "the refusal must name the key store, got: {text}"
     );
-    let global = ciris_verify_core::ceg_outbox::keys_dir();
+    let global = ciris_server::identity::legacy_keys_dir();
     assert!(
         !sealed_half_in(&global, &alias),
         "a refused home mint must not fall back to sealing globally"
