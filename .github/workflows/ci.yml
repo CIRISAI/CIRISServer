@@ -311,6 +311,7 @@ jobs:
           cargo test --features test-anchor --lib
           --test oauth_surface_shapes --test claimed_node_restarts
           --test owner_is_the_identity --test registry_builds
+          --test claim_keeps_one_first_key_record --test routes_897_v62
       # The gate on a part pinned by commit is the job's last step: while a
       # branch adopts an unreleased part it is red by design, and here it would
       # stop every step below.

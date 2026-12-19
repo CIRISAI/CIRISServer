@@ -206,12 +206,36 @@ pub const OPERATIONS: &[Operation] = &[
 /// `admin_ops` (the #343 rule). A client reading this value stops batching.
 pub const SELECTION_CARDINALITY: &str = "set_valued_key_predicates";
 
+/// **The operations this build mounts**, by `op`. `GET /v1/operations` lists
+/// these and no others.
+///
+/// [`OPERATIONS`] is the ladder as designed: the table a restored
+/// `/v1/admin/*` is built to. Server 0.6 deleted `admin_ops` with the rest of
+/// the 0.5 modules (CIRISServer#914), and from 0.6.0 to 0.7.3 this route went
+/// on listing eleven operations whose routes answered 404. The app had to
+/// refuse to draw the ladder on such a node by other means (CIRISClient#512).
+/// A list of acts is a promise that each can be performed; a node promises
+/// only what it serves.
+///
+/// An op is named here in the change that mounts its route, never before.
+/// `tests/routes_897_v62.rs` holds both directions on a booted node: every
+/// operation the node lists is mounted with POST, and no catalogue route that
+/// is mounted goes unlisted.
+pub const SERVED: &[&str] = &[];
+
+/// The operations this build serves, in ladder order.
+pub fn served() -> impl Iterator<Item = &'static Operation> {
+    OPERATIONS.iter().filter(|o| SERVED.contains(&o.op))
+}
+
 async fn get_operations() -> impl IntoResponse {
     Json(json!({
         "selection_cardinality": SELECTION_CARDINALITY,
         // Every mutating call carries these, whatever the op.
         "commit_fields": ["selection", "selection_hash", "delegation_id", "reason"],
-        "operations": OPERATIONS.iter().map(|o| json!({
+        // Only what this node mounts ([`SERVED`]): empty until `/v1/admin/*`
+        // is restored (CIRISServer#1035).
+        "operations": served().map(|o| json!({
             "op": o.op,
             "route": o.route,
             "tier": o.tier,
@@ -231,3 +255,28 @@ pub fn router() -> Router {
     Router::new().route(ROUTE, get(get_operations))
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every op named as served is a row of the ladder, once.
+    #[test]
+    fn a_served_op_is_a_row_of_the_ladder() {
+        for op in SERVED {
+            assert_eq!(OPERATIONS.iter().filter(|o| o.op == *op).count(), 1, "{op} is named in SERVED and is not one row of OPERATIONS");
+        }
+        assert_eq!(served().count(), SERVED.len(), "SERVED names an op twice");
+    }
+
+    /// A reversal the node lists is one it serves too: nobody is offered an
+    /// act whose stated undo answers 404.
+    #[test]
+    fn a_served_op_is_undone_by_a_served_op() {
+        for o in served() {
+            if let Some(undo) = o.reverses {
+                assert!(SERVED.contains(&undo), "{} is served and its reversal {undo} is not", o.op);
+            }
+        }
+    }
+}
