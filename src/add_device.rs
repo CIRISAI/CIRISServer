@@ -1050,12 +1050,26 @@ impl AddDevice {
     /// The person's own pen on this node, when it opens here (never a
     /// device key: a joined device answers `None`).
     async fn person_pen_here(&self, person: &str) -> Option<crate::rooms::Writer> {
-        let seed_dir = self.seed_dir.get().cloned()?;
-        let capsule = crate::owner_signer_capsule::for_owned_node_in(&self.rooms.engine, self.mesh.key_id(), seed_dir)
-            .await
-            .ok()?;
-        let w = crate::rooms::Writer::of(capsule.local_signer_arc()).await.ok()?;
-        (w.iss() == person).then_some(w)
+        if let Some(seed_dir) = self.seed_dir.get().cloned() {
+            if let Ok(capsule) =
+                crate::owner_signer_capsule::for_owned_node_in(&self.rooms.engine, self.mesh.key_id(), seed_dir).await
+            {
+                if let Ok(w) = crate::rooms::Writer::of(capsule.local_signer_arc()).await {
+                    if w.iss() == person {
+                        return Some(w);
+                    }
+                }
+            }
+        }
+        // A device joined by the code holds no copy of the person's key, but
+        // its own device key is on the person's self roster and signs AS the
+        // person (`iss` the person, `kid` the device key), as the room-mail
+        // loop's pen does on such a device (CIRISServer#951). Without this the
+        // device could sign nothing for its person and asked the person's
+        // other node for every binding; with that node away it stayed
+        // unaddressed to the person's contacts, and they never linked directly
+        // (CIRISServer#1040, field 12-19).
+        self.rooms.seated_device_pen(person).await.ok().flatten()
     }
 
     /// Another node of the person (a device joined by the code) owes its
