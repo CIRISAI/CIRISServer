@@ -658,11 +658,19 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
         declared_by_config,
         capabilities: capabilities.clone(),
         // 0.6 rev 7: the member call routes and ringing are served again.
-        features: vec![
-            crate::call_routes::FEATURE.to_owned(),
-            crate::call_routes::FEATURE_RING.to_owned(),
-            crate::call_routes::FEATURE_DEVICES.to_owned(),
-        ],
+        features: {
+            let mut f = vec![
+                crate::call_routes::FEATURE.to_owned(),
+                crate::call_routes::FEATURE_RING.to_owned(),
+                crate::call_routes::FEATURE_DEVICES.to_owned(),
+            ];
+            // 0.7.4: the routes this node does not serve reach its folded
+            // agent through it (`crate::proxy::BrainProxy`).
+            if crate::proxy::forwards_agent() {
+                f.push(crate::proxy::FEATURE_FORWARDS_AGENT.to_owned());
+            }
+            f
+        },
         edition: ciris_verify_core::edition2::EDITION,
     };
     match crate::graph_config::get_config(engine, KEY_CONFORMANCE_PROFILES).await {

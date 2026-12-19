@@ -84,6 +84,26 @@ pub const FORWARDED_BY: &str = "x-ciris-forwarded-by";
 /// and the app had to reach the brain on its own port. The node serves its own
 /// routes first by construction (axum matches them before the fallback), so a
 /// fallback needs no list and has nothing to shadow.
+/// The word a node names in `features` of `GET /v1/federation/conformance`
+/// while it passes the routes it does not serve to a folded agent: the app
+/// sends every route to the node's port when it reads it (CIRISClient#587
+/// gates on the word, never on the version).
+pub const FEATURE_FORWARDS_AGENT: &str = "node:forwards-agent-routes";
+
+static FORWARDS_AGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Say whether this serve passes unserved routes to a folded agent (set when
+/// the fallback is mounted; a serve without an agent leaves it false).
+pub fn set_forwards_agent(on: bool) {
+    FORWARDS_AGENT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this serve passes unserved routes to a folded agent.
+#[must_use]
+pub fn forwards_agent() -> bool {
+    FORWARDS_AGENT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 pub struct BrainProxy(ProxyState);
 

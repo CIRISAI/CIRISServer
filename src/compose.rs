@@ -1599,6 +1599,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 // nothing of the node's is shadowed and no list of the brain's
                 // routes is kept (`crate::proxy::brain_fallback`). The app then
                 // reaches node and agent alike on the node's port.
+                crate::proxy::set_forwards_agent(adapter.brain_upstream().is_some());
                 let r = match adapter.brain_upstream() {
                     Some(up) => {
                         tracing::info!(upstream = %up, "read API: every route the node does not serve is passed to the brain");
