@@ -33,17 +33,13 @@
 //! threshold that would let a single holder take the mesh down for good, which
 //! is exactly what rc7's fuse forbids; so the exit and the boot gate are gone
 //! together with the 2-of-3 fire. [`load_halt_latch`] replaces the gate: it
-//! reads the latch at boot, consumes a presented offline release token
-//! ([`crate::accord_release`]) and journals it, and **never refuses to start**.
+//! reads the latch at boot and **never refuses to start**.
 //!
-//! ## Ways to end a halt, all accord-authorized
+//! ## What ends a halt
 //!
-//! 1. A majority `accord:lifecycle:active` delivered to `/v1/accord/message`
-//!    (the node is up now, so the wire path reaches it).
-//! 2. **[`crate::accord_release`]** — the offline-verifiable release token
-//!    (file drop / USB / QR / paste), still consumed at boot and by the CLI.
-//! 3. **[`crate::accord_reactivate`]** — a proof verified against the live
-//!    family read from persist.
+//! A majority `accord:lifecycle:active` row naming it (`POST /v1/accord/rows`),
+//! or the fuse. The 0.5 offline release token and `accord reactivate` are gone:
+//! they cleared a latch that kept a node from starting, and this one never does.
 //!
 //! Manually deleting the latch remains a non-conformant operator override.
 
@@ -98,18 +94,17 @@ pub struct HaltRecord {
     /// The majority confirmation, once one names this halt within the fuse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed: Option<HaltConfirmation>,
-    /// The federation `key_id` of the node this latch is on (binds a release
-    /// token to one node).
+    /// The federation `key_id` of the node this latch is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     /// `payload_sha256` of the halt invocation that fired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub halt_payload_sha256: Option<String>,
-    /// A fresh CSPRNG id minted per latch write (makes a token unstockpilable).
+    /// A fresh CSPRNG id minted per latch write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latch_id: Option<String>,
-    /// **Documentation, not authority** — the digest a conformant release token
-    /// carries; [`crate::accord_release::verify_release_token`] recomputes it.
+    /// Read from latches an older build wrote (the digest its offline release
+    /// token carried); never written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_payload_sha256: Option<String>,
     /// The same, expanded.
@@ -129,8 +124,7 @@ pub enum HaltStanding {
 }
 
 impl HaltRecord {
-    /// Build the record the halt path latches, minting the per-latch `latch_id`
-    /// and stamping the release binding. `latched_at` doubles as `received_at`
+    /// Build the record the halt path latches, minting the per-latch `latch_id`. `latched_at` doubles as `received_at`
     /// (the caller writes the latch in the same step it receives the row);
     /// [`Self::with_fuse`] sets the fuse.
     #[must_use]
@@ -150,15 +144,14 @@ impl HaltRecord {
                 Err(e) => {
                     tracing::error!(
                         error = %e,
-                        "CSPRNG unavailable while latching the halt — the latch carries NO \
-                         release binding, so the offline release token is unavailable on this \
-                         node (fail-secure). `accord reactivate` still applies."
+                        "CSPRNG unavailable while latching the halt: the latch carries no \
+                         latch_id"
                     );
                     None
                 }
             }
         };
-        let mut rec = Self {
+        Self {
             invocation_kind,
             invocation_id,
             valid_signers,
@@ -172,12 +165,7 @@ impl HaltRecord {
             latch_id,
             release_payload_sha256: None,
             release_binding: None,
-        };
-        if let Ok(binding) = crate::accord_release::ReleaseBinding::from_halt_record(&rec) {
-            rec.release_payload_sha256 = binding.payload_sha256().ok();
-            rec.release_binding = Some(binding.to_json());
         }
-        rec
     }
 
     /// The fuse this latch runs on (the charter's `halt_fuse_secs`).
@@ -237,6 +225,42 @@ impl HaltRecord {
     }
 }
 
+/// The append-only journal of every ended halt, under `home`.
+pub const RELEASE_JOURNAL_FILE: &str = "HUMANITY_ACCORD_RELEASES.jsonl";
+
+/// How many journal lines a read returns (the newest).
+const MAX_JOURNAL_LINES_READ: usize = 256;
+
+/// Append one JSON line to the journal of ended halts.
+fn append_journal_line(home: &Path, entry: &serde_json::Value) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::io::Write as _;
+    let path = home.join(RELEASE_JOURNAL_FILE);
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("open the release journal {}", path.display()))?;
+    writeln!(f, "{entry}").with_context(|| format!("append to {}", path.display()))?;
+    Ok(())
+}
+
+/// The newest journaled endings, oldest first. Best effort: an absent journal
+/// or a torn line reads as nothing.
+#[must_use]
+pub fn read_release_journal(home: &Path) -> Vec<serde_json::Value> {
+    let Ok(body) = std::fs::read_to_string(home.join(RELEASE_JOURNAL_FILE)) else {
+        return Vec::new();
+    };
+    let all: Vec<serde_json::Value> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let skip = all.len().saturating_sub(MAX_JOURNAL_LINES_READ);
+    all.into_iter().skip(skip).collect()
+}
+
 /// Where the latch lives for `home`.
 #[must_use]
 pub fn halt_latch_path(home: &Path) -> PathBuf {
@@ -257,50 +281,13 @@ pub fn read_halt_latch(home: &Path) -> anyhow::Result<Option<HaltRecord>> {
     Ok(Some(rec))
 }
 
-/// Boot-time: load the latch, consume a presented offline release token, and
-/// say what stands. **Never refuses to start** (rc7: a halt pauses agents, it
-/// does not stop a node). Returns the latch that stands after any release.
-///
-/// A token that fails verification clears nothing: the refusal is journaled
-/// and WARNed, and the latch stays.
+/// Boot-time: load the latch and say what stands. **Never refuses to start**
+/// (rc7: a halt pauses agents, it does not stop a node).
 pub fn load_halt_latch(home: &Path) -> anyhow::Result<Option<HaltRecord>> {
     let Some(record) = read_halt_latch(home)? else {
         return Ok(None);
     };
     let path = halt_latch_path(home);
-    let token_path = crate::accord_release::release_token_path(home);
-    if token_path.exists() {
-        let detail = std::fs::read_to_string(&path).unwrap_or_default();
-        match crate::accord_release::consume_presented_release_token(home, &detail) {
-            Ok(v) => {
-                let line = format!(
-                    "HUMANITY_ACCORD HALT RELEASED — {valid} of {n} accord seats authorized \
-                     accord:lifecycle:active {inv} for latch {latch} on node {node} (authority: \
-                     {src}, verified OFFLINE). The latch is cleared; journal: {journal}",
-                    valid = v.valid_signers,
-                    n = v.roster_size,
-                    inv = v.release_invocation_id,
-                    latch = v.latch_id,
-                    node = v.node_id,
-                    src = v.authority_source,
-                    journal = crate::accord_release::release_journal_path(home).display(),
-                );
-                tracing::warn!("{line}");
-                eprintln!("✅ {line}");
-                return Ok(None);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    token = %token_path.display(),
-                    latch = %path.display(),
-                    error = %format!("{e:#}"),
-                    "a release token was presented and REFUSED — the latch is untouched; have \
-                     a strict majority of the standing roster cosign a release for THIS \
-                     latch's release_binding"
-                );
-            }
-        }
-    }
     let now = chrono::Utc::now();
     match record.standing_at(now) {
         HaltStanding::InEffect { lapses_at } => tracing::warn!(
@@ -310,8 +297,7 @@ pub fn load_halt_latch(home: &Path) -> anyhow::Result<Option<HaltRecord>> {
             ?lapses_at,
             "HUMANITY_ACCORD HALT IN EFFECT — the agents on this node are PAUSED (CC 4.2.1.1, \
              rc7). The node serves; only the agent act gate reads this. It ends by a majority \
-             accord:lifecycle:active naming this halt, an offline release token, or `accord \
-             reactivate`; unconfirmed, it lapses at the instant above."
+             accord:lifecycle:active naming this halt; unconfirmed, it lapses at the instant above."
         ),
         HaltStanding::Lapsed { lapsed_at } => tracing::info!(
             latch = %path.display(),
@@ -349,13 +335,13 @@ pub fn confirm_halt(
 
 /// Remove the latch after a verified resumption delivered over the wire
 /// (`accord:lifecycle:active` at a strict majority naming this halt), and
-/// journal it beside the offline releases so every ending leaves one trace.
+/// journal it so every ending leaves one trace.
 pub fn release_halt(
     home: &Path,
     record: &HaltRecord,
     entry: &serde_json::Value,
 ) -> anyhow::Result<()> {
-    crate::accord_release::append_journal_line(home, entry)
+    append_journal_line(home, entry)
         .map_err(|e| anyhow::anyhow!("journal the resumption: {e:#}"))?;
     let path = halt_latch_path(home);
     match std::fs::remove_file(&path) {
@@ -462,16 +448,6 @@ mod tests {
         assert_eq!(loaded.invocation_id, "halt-001");
         assert!(loaded.in_effect_at(chrono::Utc::now()));
         assert!(r.latch_id.is_some(), "every latch mints a fresh latch_id");
-        assert_eq!(
-            r.release_payload_sha256.as_deref(),
-            Some(
-                crate::accord_release::ReleaseBinding::from_halt_record(&r)
-                    .unwrap()
-                    .payload_sha256()
-                    .unwrap()
-                    .as_str()
-            ),
-        );
         let confirmed = confirm_halt(
             &dir,
             loaded,
@@ -495,6 +471,5 @@ mod tests {
             rec("2026-06-20T00:00:00.000Z"),
         );
         assert_ne!(a.latch_id, b.latch_id);
-        assert_ne!(a.release_payload_sha256, b.release_payload_sha256);
     }
 }

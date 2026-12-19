@@ -257,7 +257,7 @@ async fn probe_heal_a_copied_home() {
         names(&seed_dir),
         names(&keys_dir)
     );
-    let derived = ciris_verify_core::fedcode::derive_key_id(&alias, &ed_pub(&*ed).await);
+    let derived = ciris_persist::federation::key_id::derive_key_id(&alias, &ed_pub(&*ed).await);
     eprintln!(
         "derived={derived} expect={expect} mldsa_pub_len={}",
         ml_pub(&*ml).await.len()

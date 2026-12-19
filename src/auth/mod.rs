@@ -36,18 +36,15 @@ pub mod attestation;
 pub mod bootstrap;
 pub mod consent;
 pub mod device_auth;
-/// Node-side device-authorization grant (RFC 8628 shape): an external client/agent
-/// is authorized to act on the OWNER's behalf via the node API. The owner approves
-/// a human-typeable `user_code` from a hardware-backed (YubiKey/TPM) fed-ID
-/// session; the issued DELEGATED token carries the owner's AUTHORITY and the
-/// client's ATTRIBUTION (`SessionCaller.actor`). The mirror-direction of
-/// [`device_auth`] (which is THIS node as a client of a Portal's grant).
-pub mod device_grant;
 pub mod erasure;
 pub mod gate;
 pub mod loopback;
 pub mod oauth;
 pub mod oauth_link;
+/// 0.6 rev 16: the owner logs in by signing a node-issued challenge.
+pub mod owner_login;
+pub mod pending_owner;
+pub mod remember;
 /// Self-occurrence **enrollment** (CIRISServer#76): add a second device (e.g. a
 /// phone) as an occurrence of your self so a hardware-sealed fed-ID survives the
 /// loss of its first device, and revoke a lost/stolen device. The clean,
@@ -62,12 +59,6 @@ pub mod operator_gate;
 /// verifier ([`ownership::scopes_are_infra_only`]), the owner-binding emitter,
 /// and the [`ownership::is_steward_bound`] reader.
 pub mod ownership;
-/// **Portable software identity occurrence** (bootstrap) — mint a fresh *software*
-/// hybrid keyset that the local TPM-bound primary authorizes as an occurrence of
-/// the same self (written to a USB directory), and associate a portable keyset as
-/// THIS device's user fed-ID. Owner-gated + loopback-only. See
-/// [`portable_occurrence`].
-pub mod portable_occurrence;
 /// The `{error, reason_id}` refusal helper (CIRISServer#389) — binds the
 /// client-facing localization id and the node-side log line in one call, so a
 /// refusal can never again be typed-but-silent or logged-but-untyped.

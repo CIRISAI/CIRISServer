@@ -37,7 +37,7 @@ async fn owned(p: &Person) -> Vec<String> {
 /// owner-binding `delegates_to(owner → node)` signed with the owner's pen.
 async fn second_node(p: &Person, tag: u8) -> String {
     // persist v59 (#1103, CC 2.6.8): the id is `<label>-<fp>` of its own key.
-    let key_id = ciris_verify_core::fedcode::derive_key_id(
+    let key_id = ciris_persist::federation::key_id::derive_key_id(
         &format!("second-node-{tag}"),
         SigningKey::from_bytes(&[tag; 32])
             .verifying_key()
@@ -425,7 +425,7 @@ async fn provision_node_occurrence(p: &Person) -> String {
 /// a SELF-scoped owner-binding, and an occurrence of `p`'s self under it.
 async fn unannounced_second_node(p: &Person, tag: u8) -> String {
     // persist v59 (#1103, CC 2.6.8): the id is `<label>-<fp>` of its own key.
-    let key_id = ciris_verify_core::fedcode::derive_key_id(
+    let key_id = ciris_persist::federation::key_id::derive_key_id(
         &format!("quiet-node-{tag}"),
         SigningKey::from_bytes(&[tag; 32])
             .verifying_key()

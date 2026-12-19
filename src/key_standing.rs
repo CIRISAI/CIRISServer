@@ -107,11 +107,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
-use ciris_persist::federation::register::fold_key_statement_standing;
-use ciris_persist::federation::{
+use crate::gone::persist::federation::register::fold_key_statement_standing;
+use crate::gone::persist::federation::{
     Attestation, Error as FederationError, KeyStatementFold, Revocation,
 };
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 
 /// The envelope field naming the instant the attester CLAIMS, as opposed to
 /// [`Attestation::asserted_at`], the local write column.
@@ -303,7 +303,7 @@ pub fn warn_suspect(path: &'static str, att: &Attestation, fold: &KeyStatementFo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ciris_persist::federation::KeyStatementStanding;
+    use crate::gone::persist::federation::KeyStatementStanding;
 
     fn ts(s: &str) -> DateTime<Utc> {
         s.parse().expect("rfc3339")

@@ -3,6 +3,9 @@
 **Status:** LOCKED at catalogue version 5 (2026-10-22: 4 for the durability atoms, `file.durable.*`, which await T20; 5 for the agent-plane deferral and identity-amendment atoms, promised by T7 and realized by CIRISAgent; vocabulary re-pinned to CIRISConstitution rc10 @ `9f6ff75a`). Version 3 on 2026-10-20 ( version 1 and 2 on 2026-10-18 — 2 when the steward ruled the push waits on exhaustiveness over CC's formally defined states, 3 for the held self-roster ADDITION, `key.membership.proposed_add`). Brought in 2026-10-20 with the multi-device cut (CIRISServer#793, #794), the vocabulary pinned to CIRISConstitution rc9 @ `01b47e75`. **Owner:** CIRISServer (the
 catalogue, the model, the builder). **Consumers:** CIRISClient's CSD cards and
 `check_csd_v3`, the native harness, CC's `tools/topology_to_cfg.py`.
+
+> **0.6 line (2026-12-02):** the model, the catalogue and the requirements moved to `harness/csd4/` (`python -m harness.csd4 evaluate|plan|trace`), unchanged; the release's `csd4-traces.json` is byte-identical. The builder (`run`, `build`) drove 0.5's routes and is not on the 0.6 line; its relation set is frozen in `harness/csd4/rules.py`. 0.6's own harness is `harness/native` (`FSD/SERVER_0_6_HARNESS.md`).
+
 **Source of the ruling:** the steward on CIRISClient#179 §2: *do not give CSD authors
 an open grammar for potential topologies; define the relevant topologies up front as a
 catalogue for testing.* `FSD/TOPOLOGY.md` stays the TYPING of a catalogue entry.
@@ -21,7 +24,7 @@ tests:                       # what the card tests, and AT WHICH STATE
 
 A card names a catalogue id and atoms from the vocabulary (§3), nothing else. The
 server's copy of every card's `topology` and `tests` lives in
-`harness/native/topologies/catalog/requirements.yaml` (§6); the client checker
+`harness/csd4/catalog/requirements.yaml` (§6); the client checker
 compares the card against it. `check_csd_v3` refuses, by name:
 
 1. a `topology` outside T0–T19;
@@ -35,7 +38,7 @@ states (§6.1) and reports the change as `reselected`.
 
 ## 2. The catalogue (version 5)
 
-Twenty entries, each one checked-in yaml file in `harness/native/topologies/catalog/`,
+Twenty entries, each one checked-in yaml file in `harness/csd4/catalog/`,
 named `T<n>-<slug>.yaml`, carrying `catalog_id`, `catalogue_version`, `title`,
 `serves`, `derives`, `promises` (the atoms the entry guarantees to reach, which the
 model verifies) and the `topology` block typed by `FSD/TOPOLOGY.md`.
@@ -91,7 +94,7 @@ Closed, and **owned by the constitution** (steward decision 2026-10-18). CIRISCo
 publishes `manifests/topology_vocabulary.json`, which maps each atom to its plane state
 predicate (over `formal/STATE_TABLE.tsv`), its CC decimal and its meaning. CC CI gates it
 (`tools/check_formal_tables.py`). The model loads a byte copy,
-`harness/native/topologies/catalog/topology_vocabulary.json`, pinned by commit and SHA-256 in
+`harness/csd4/catalog/topology_vocabulary.json`, pinned by commit and SHA-256 in
 `topology_vocabulary.pin`. A test fails when the two disagree, and the model refuses any other
 `catalogue_version`. Atoms are DERIVED from an entry's steps by the model (`model.effects`)
 and never declared by hand, so an entry cannot claim a state its steps do not produce. The
@@ -335,10 +338,10 @@ This is harness work, not a product defect, so it carries no `known_red`.
 ## 6. The planner and the runner
 
 ```
-python -m harness.native evaluate [--json]                      # the model; no binary
-python -m harness.native plan [--csd CSD-091,CSD-129]           # the choice; no binary
-python -m harness.native run --binary <test-anchor ciris-server> [--csd …] [--at-state-cmd '…']
-python -m harness.native build --topology T3 --binary …         # one entry, by id
+python -m harness.csd4 evaluate [--json]                        # the model; no binary
+python -m harness.csd4 plan [--csd CSD-091,CSD-129]             # the choice; no binary
+# run / build: the 0.5 builder; not on the 0.6 line (FSD/SERVER_0_6_HARNESS.md §6)
+
 ```
 
 ### 6.1 Selection
@@ -391,7 +394,7 @@ entry and names its layer. The run writes `csd4_report.json`: per entry its verd
 the steps built and where it stopped; per test its verdict, step, atoms, probe and
 command output; and the tests not run, with the reason.
 
-## 7. The model's checks (`evaluate`, `harness/native/test_model.py`)
+## 7. The model's checks (`evaluate`, `harness/csd4/test_model.py`)
 
 `evaluate` fails on a contradiction:
 

@@ -37,6 +37,15 @@ name: build-wheels
 
 on:
   workflow_call:
+    inputs:
+      # Which platform legs to build: `all` (the default, and what a tag
+      # always builds), or a comma-separated list of `linux`, `macos`,
+      # `windows`, `android`, `sdist`. A preview wheel for one platform asks
+      # for that platform and takes no other runner (CIRISClient#429: the
+      # full matrix is nine runners, two of them macOS).
+      platforms:
+        type: string
+        default: all
 
 permissions:
   contents: read
@@ -66,6 +75,7 @@ jobs:
   # the one the green conformance build-wheel job uses.
   linux:
     name: wheel ${{ matrix.plat.name }}
+    if: inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',linux,')
     runs-on: ${{ matrix.plat.runs-on }}
     strategy:
       fail-fast: false
@@ -166,6 +176,37 @@ jobs:
       # the release version, NOT the client identity). maturin then bundles it into
       # the wheel via [tool.maturin] include (see pyproject.toml). System Java
       # only — no JRE is bundled, keeping each wheel under PyPI's 100 MB cap.
+      # ── The TPM plugin, built here and bundled (0.7.3; Eric 2026-12-18:
+      # device keys are hardware-held, and the server builds and ships the
+      # plugin itself) ────────────────────────────────────────────────────────
+      # `ciris-tpm-plugin` is the crate in CIRISVerify that the keyring dlopens.
+      # It is built from the SAME commit Cargo.lock pins for ciris-keyring, with
+      # the real tss-esapi backend, against this runner's tpm2-tss. It goes
+      # into the package beside `_native`, and `ciris_server/__init__.py` points
+      # CIRIS_TPM_PLUGIN at it. At run time it needs the system's tpm2-tss
+      # libraries and a TPM; without them the keyring reports it unavailable.
+      - name: Build and bundle the TPM plugin (linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for i in 1 2 3; do
+            sudo apt-get install -y libtss2-dev pkg-config && break
+            echo "apt attempt $i failed; retrying in $((i*20))s"; sleep $((i*20))
+          done
+          src=$(python3 - <<'PY'
+          import re
+          lock = open("Cargo.lock").read()
+          m = re.search(r'name = "ciris-keyring"\nversion = "[^"]+"\nsource = "git\+([^?]+)\?tag=([^#]+)#([0-9a-f]+)"', lock)
+          print(m.group(1), m.group(2), m.group(3))
+          PY
+          )
+          read -r repo tag sha <<< "$src"
+          git clone --quiet --depth 1 --branch "$tag" "$repo" "$RUNNER_TEMP/verify"
+          got=$(git -C "$RUNNER_TEMP/verify" rev-parse HEAD)
+          [ "$got" = "$sha" ] || { echo "::error::CIRISVerify $tag is $got, Cargo.lock pins $sha"; exit 1; }
+          (cd "$RUNNER_TEMP/verify" && cargo build --release --locked -p ciris-tpm-plugin --features real)
+          cp "$RUNNER_TEMP/verify/target/release/libciris_tpm_plugin.so" python/ciris_server/libciris_tpm_plugin.so
+          echo "built libciris_tpm_plugin.so from CIRISVerify $tag ($sha): $(sha256sum python/ciris_server/libciris_tpm_plugin.so | cut -d' ' -f1)"
       - name: Build wheel (maturin)
         env:
           # Route rustc through sccache (mirrors PR #215's client-artifacts wiring).
@@ -188,6 +229,8 @@ jobs:
           pip install "maturin>=1.7,<2"
           maturin build --release --strip --out dist
           sccache --show-stats
+          whl=$(ls dist/*.whl | head -1)
+          python3 -c "import zipfile,sys; n=zipfile.ZipFile(sys.argv[1]).namelist(); assert 'ciris_server/libciris_tpm_plugin.so' in n, 'the TPM plugin is not in the wheel'; print('TPM plugin bundled')" "$whl"
       # ── Verify-FFI fold smoke (CIRISServer#232) ─────────────────────────────
       # We fold ciris-verify-ffi (rlib) into _native, but NOTHING in our Rust calls
       # its #[no_mangle] fns (the agent reaches them via ctypes at runtime), so
@@ -243,7 +286,7 @@ jobs:
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           # Match the SHAPE, never the value: a Google desktop client id ends in
@@ -298,22 +341,21 @@ jobs:
         shell: bash
         env:
           NEED: >-
-            ciris_verify_ffi_link_anchor ciris_verify_jcs_canonicalize
+            ciris_verify_ffi_link_anchor ciris_verify_run_attestation
             ciris_verify_self_enc_pubkeys ciris_verify_self_enc_respond
             ciris_verify_wrap_dek_for_recipient ciris_verify_unwrap_dek
             ciris_verify_kex_respond_hybrid_with_public
-            ciris_verify_create_federation_identity
-            ciris_verify_locale_merkle_root ciris_verify_admit_attestation
         run: |
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           echo "wheel: $WHL"
           if python -m pip install --force-reinstall --no-deps "$WHL"; then
+            python -I -c "from ciris_server.persist import jcs_canonicalize as j; assert j('{\"b\":1.0,\"a\":2}') == b'{\"a\":2,\"b\":1}'; print('OK - ciris_server.persist.jcs_canonicalize')"
             python -c "import ctypes,os,ciris_server; p=ciris_server.verify_ffi_path(); print('verify_ffi_path ->',p); lib=ctypes.CDLL(p); need=os.environ['NEED'].split(); missing=[s for s in need if not hasattr(lib,s)]; assert not missing, 'verify FFI symbols MISSING from _native (--gc-sections stripped the fold): %s' % missing; print('OK (ctypes) - verify FFI folded: %d symbols resolvable from the built wheel' % len(need))"
           else
             echo "wheel is cross-compiled for another arch (pip cannot install it here) — using a static symbol dump instead"
             TMP=$(mktemp -d)
-            unzip -q "$WHL" -d "$TMP"
+            python -m zipfile -e "$WHL" "$TMP"
             LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
             test -n "$LIB" || { echo "FATAL: no _native lib found inside the wheel"; exit 1; }
             echo "lib: $LIB"
@@ -333,6 +375,11 @@ jobs:
             for s in $NEED; do grep -q "$s" "$SYMFILE" || MISSING="$MISSING $s"; done
             if [ -n "$MISSING" ]; then echo "verify FFI symbols MISSING from _native (--gc-sections stripped the fold):$MISSING"; exit 1; fi
             echo "OK (nm) - verify FFI folded: all symbols present in the cross-built wheel"
+            # The agent calls ciris_server.persist.jcs_canonicalize on every
+            # platform and its old C symbol is gone: its error text must be in
+            # the library. grep the file (no pipe: see the EPIPE note above).
+            grep -a -q "jcs_canonicalize: input is not valid JSON" "$LIB" || { echo "jcs_canonicalize MISSING from _native (its error text is not in the library)"; exit 1; }
+            echo "OK (static) - jcs_canonicalize present in the cross-built wheel"
           fi
       # ── FFI symbol INVENTORY, not a spot-check (CIRISServer#378) ────────────
       #
@@ -351,15 +398,19 @@ jobs:
       - name: FFI symbol inventory (LTO must not drop what only ctypes calls)
         shell: bash
         env:
-          MIN_VERIFY_SYMBOLS: 88
+          # Verify v24.1.0 and v25.0.0 define 79 `ciris_verify_*` FFI
+          # functions (v23.16.0 defined 89, hence the old floor of 88): count
+          # the `pub extern "C" fn ciris_verify_*` in Verify's source at the
+          # pinned tag when Verify moves. The floor is the full count, so a
+          # single symbol LTO drops still fails the wheel.
+          MIN_VERIFY_SYMBOLS: 79
           NEED_PYINIT: >-
-            PyInit__native PyInit_ciris_edge PyInit_ciris_lens_core
-            PyInit_ciris_persist PyInit_pyo3_async_runtimes
+            PyInit__native PyInit_ciris_persist
         run: |
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           SYMFILE=$(mktemp)
@@ -441,6 +492,7 @@ jobs:
 
   macos:
     name: wheel macos-${{ matrix.target }}
+    if: inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',macos,')
     runs-on: macos-15
     # KNOWN LIMITATION (macos x86_64 leg): the macos-15 runner is Apple Silicon,
     # so `packageUberJarForCurrentOS` produces the arm64 macOS JAR for BOTH
@@ -591,7 +643,7 @@ jobs:
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           # Match the SHAPE, never the value: a Google desktop client id ends in
@@ -646,22 +698,21 @@ jobs:
         shell: bash
         env:
           NEED: >-
-            ciris_verify_ffi_link_anchor ciris_verify_jcs_canonicalize
+            ciris_verify_ffi_link_anchor ciris_verify_run_attestation
             ciris_verify_self_enc_pubkeys ciris_verify_self_enc_respond
             ciris_verify_wrap_dek_for_recipient ciris_verify_unwrap_dek
             ciris_verify_kex_respond_hybrid_with_public
-            ciris_verify_create_federation_identity
-            ciris_verify_locale_merkle_root ciris_verify_admit_attestation
         run: |
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           echo "wheel: $WHL"
           if python -m pip install --force-reinstall --no-deps "$WHL"; then
+            python -I -c "from ciris_server.persist import jcs_canonicalize as j; assert j('{\"b\":1.0,\"a\":2}') == b'{\"a\":2,\"b\":1}'; print('OK - ciris_server.persist.jcs_canonicalize')"
             python -c "import ctypes,os,ciris_server; p=ciris_server.verify_ffi_path(); print('verify_ffi_path ->',p); lib=ctypes.CDLL(p); need=os.environ['NEED'].split(); missing=[s for s in need if not hasattr(lib,s)]; assert not missing, 'verify FFI symbols MISSING from _native (--gc-sections stripped the fold): %s' % missing; print('OK (ctypes) - verify FFI folded: %d symbols resolvable from the built wheel' % len(need))"
           else
             echo "wheel is cross-compiled for another arch (pip cannot install it here) — using a static symbol dump instead"
             TMP=$(mktemp -d)
-            unzip -q "$WHL" -d "$TMP"
+            python -m zipfile -e "$WHL" "$TMP"
             LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
             test -n "$LIB" || { echo "FATAL: no _native lib found inside the wheel"; exit 1; }
             echo "lib: $LIB"
@@ -681,6 +732,11 @@ jobs:
             for s in $NEED; do grep -q "$s" "$SYMFILE" || MISSING="$MISSING $s"; done
             if [ -n "$MISSING" ]; then echo "verify FFI symbols MISSING from _native (--gc-sections stripped the fold):$MISSING"; exit 1; fi
             echo "OK (nm) - verify FFI folded: all symbols present in the cross-built wheel"
+            # The agent calls ciris_server.persist.jcs_canonicalize on every
+            # platform and its old C symbol is gone: its error text must be in
+            # the library. grep the file (no pipe: see the EPIPE note above).
+            grep -a -q "jcs_canonicalize: input is not valid JSON" "$LIB" || { echo "jcs_canonicalize MISSING from _native (its error text is not in the library)"; exit 1; }
+            echo "OK (static) - jcs_canonicalize present in the cross-built wheel"
           fi
       # ── FFI symbol INVENTORY, not a spot-check (CIRISServer#378) ────────────
       #
@@ -699,15 +755,19 @@ jobs:
       - name: FFI symbol inventory (LTO must not drop what only ctypes calls)
         shell: bash
         env:
-          MIN_VERIFY_SYMBOLS: 88
+          # Verify v24.1.0 and v25.0.0 define 79 `ciris_verify_*` FFI
+          # functions (v23.16.0 defined 89, hence the old floor of 88): count
+          # the `pub extern "C" fn ciris_verify_*` in Verify's source at the
+          # pinned tag when Verify moves. The floor is the full count, so a
+          # single symbol LTO drops still fails the wheel.
+          MIN_VERIFY_SYMBOLS: 79
           NEED_PYINIT: >-
-            PyInit__native PyInit_ciris_edge PyInit_ciris_lens_core
-            PyInit_ciris_persist PyInit_pyo3_async_runtimes
+            PyInit__native PyInit_ciris_persist
         run: |
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           SYMFILE=$(mktemp)
@@ -787,6 +847,7 @@ jobs:
 
   windows:
     name: wheel windows-x64
+    if: inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',windows,')
     runs-on: windows-latest
     # The family's Windows wheel has historically failed on persist's Unix-only
     # paths (CIRISPersist#200 / CIRISEdge#90). Don't block the release on it;
@@ -927,7 +988,7 @@ jobs:
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           # Match the SHAPE, never the value: a Google desktop client id ends in
@@ -982,22 +1043,21 @@ jobs:
         shell: bash
         env:
           NEED: >-
-            ciris_verify_ffi_link_anchor ciris_verify_jcs_canonicalize
+            ciris_verify_ffi_link_anchor ciris_verify_run_attestation
             ciris_verify_self_enc_pubkeys ciris_verify_self_enc_respond
             ciris_verify_wrap_dek_for_recipient ciris_verify_unwrap_dek
             ciris_verify_kex_respond_hybrid_with_public
-            ciris_verify_create_federation_identity
-            ciris_verify_locale_merkle_root ciris_verify_admit_attestation
         run: |
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           echo "wheel: $WHL"
           if python -m pip install --force-reinstall --no-deps "$WHL"; then
+            python -I -c "from ciris_server.persist import jcs_canonicalize as j; assert j('{\"b\":1.0,\"a\":2}') == b'{\"a\":2,\"b\":1}'; print('OK - ciris_server.persist.jcs_canonicalize')"
             python -c "import ctypes,os,ciris_server; p=ciris_server.verify_ffi_path(); print('verify_ffi_path ->',p); lib=ctypes.CDLL(p); need=os.environ['NEED'].split(); missing=[s for s in need if not hasattr(lib,s)]; assert not missing, 'verify FFI symbols MISSING from _native (--gc-sections stripped the fold): %s' % missing; print('OK (ctypes) - verify FFI folded: %d symbols resolvable from the built wheel' % len(need))"
           else
             echo "wheel is cross-compiled for another arch (pip cannot install it here) — using a static symbol dump instead"
             TMP=$(mktemp -d)
-            unzip -q "$WHL" -d "$TMP"
+            python -m zipfile -e "$WHL" "$TMP"
             LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
             test -n "$LIB" || { echo "FATAL: no _native lib found inside the wheel"; exit 1; }
             echo "lib: $LIB"
@@ -1017,6 +1077,11 @@ jobs:
             for s in $NEED; do grep -q "$s" "$SYMFILE" || MISSING="$MISSING $s"; done
             if [ -n "$MISSING" ]; then echo "verify FFI symbols MISSING from _native (--gc-sections stripped the fold):$MISSING"; exit 1; fi
             echo "OK (nm) - verify FFI folded: all symbols present in the cross-built wheel"
+            # The agent calls ciris_server.persist.jcs_canonicalize on every
+            # platform and its old C symbol is gone: its error text must be in
+            # the library. grep the file (no pipe: see the EPIPE note above).
+            grep -a -q "jcs_canonicalize: input is not valid JSON" "$LIB" || { echo "jcs_canonicalize MISSING from _native (its error text is not in the library)"; exit 1; }
+            echo "OK (static) - jcs_canonicalize present in the cross-built wheel"
           fi
       # ── FFI symbol INVENTORY, not a spot-check (CIRISServer#378) ────────────
       #
@@ -1035,15 +1100,19 @@ jobs:
       - name: FFI symbol inventory (LTO must not drop what only ctypes calls)
         shell: bash
         env:
-          MIN_VERIFY_SYMBOLS: 88
+          # Verify v24.1.0 and v25.0.0 define 79 `ciris_verify_*` FFI
+          # functions (v23.16.0 defined 89, hence the old floor of 88): count
+          # the `pub extern "C" fn ciris_verify_*` in Verify's source at the
+          # pinned tag when Verify moves. The floor is the full count, so a
+          # single symbol LTO drops still fails the wheel.
+          MIN_VERIFY_SYMBOLS: 79
           NEED_PYINIT: >-
-            PyInit__native PyInit_ciris_edge PyInit_ciris_lens_core
-            PyInit_ciris_persist PyInit_pyo3_async_runtimes
+            PyInit__native PyInit_ciris_persist
         run: |
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
           TMP=$(mktemp -d)
-          unzip -q "$WHL" -d "$TMP"
+          python -m zipfile -e "$WHL" "$TMP"
           LIB=$(find "$TMP" \( -name '_native*.so' -o -name '_native*.pyd' -o -name '_native*.dylib' \) | head -1)
           test -n "$LIB" || { echo "::error::no _native lib inside $WHL"; exit 1; }
           SYMFILE=$(mktemp)
@@ -1127,6 +1196,7 @@ jobs:
   # to green — it must not block the desktop/server publish.
   android:
     name: wheel android-${{ matrix.abi }}
+    if: inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',android,')
     runs-on: ubuntu-latest
     # Green as of 0.2.1 (arm64-v8a + armeabi-v7a both package). A required gate now.
     strategy:
@@ -1266,6 +1336,20 @@ jobs:
           pip install "maturin>=1.7,<2"
           maturin build --release --strip --out dist --target ${{ matrix.target }}
           sccache --show-stats
+      # A cross-built wheel cannot be installed here, so the check is static:
+      # the agent calls ciris_server.persist.jcs_canonicalize on Android too and
+      # its old C symbol is gone, so its error text must be in the library.
+      - name: jcs_canonicalize present (static)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WHL=$(ls dist/*.whl | head -1)
+          TMP=$(mktemp -d)
+          python -m zipfile -e "$WHL" "$TMP"
+          LIB=$(find "$TMP" -name '_native*.so' | head -1)
+          test -n "$LIB" || { echo "FATAL: no _native lib found inside $WHL"; exit 1; }
+          grep -a -q "jcs_canonicalize: input is not valid JSON" "$LIB" || { echo "jcs_canonicalize MISSING from $LIB"; exit 1; }
+          echo "OK (static) - jcs_canonicalize present in $WHL"
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-android-${{ matrix.abi }}
@@ -1283,6 +1367,7 @@ jobs:
 
   sdist:
     name: sdist
+    if: inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',sdist,')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

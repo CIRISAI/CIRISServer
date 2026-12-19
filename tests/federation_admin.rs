@@ -60,14 +60,14 @@ const PEER_ED_SEED: [u8; 32] = [0xB0; 32];
 /// (CIRISPersist#1103) refuses any other key_id shape at registration.
 fn peer_key_id() -> String {
     let ed = SigningKey::from_bytes(&PEER_ED_SEED);
-    ciris_verify_core::fedcode::derive_key_id(PEER_ALIAS, ed.verifying_key().as_bytes())
+    ciris_persist::federation::key_id::derive_key_id(PEER_ALIAS, ed.verifying_key().as_bytes())
 }
 
 /// A fresh software hybrid identity named `<label>-<fp>` of its own Ed25519 key
 /// (persist v59 #1103) — `HybridSigningIdentity::generate(label)` names it `label`.
 fn generate(label: &str) -> HybridSigningIdentity {
     let ed = ciris_crypto::Ed25519Signer::random().expect("ed25519 signer");
-    let key_id = ciris_verify_core::fedcode::derive_key_id(label, ed.verifying_key().as_bytes());
+    let key_id = ciris_persist::federation::key_id::derive_key_id(label, ed.verifying_key().as_bytes());
     let mldsa = ciris_crypto::MlDsa65Signer::new().expect("ML-DSA-65 signer");
     HybridSigningIdentity::new(key_id, ed, mldsa)
 }

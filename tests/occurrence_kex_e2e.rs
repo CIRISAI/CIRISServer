@@ -69,7 +69,7 @@ const MALLORY_ML_SEED: [u8; 32] = [0xE2; 32];
 /// (CIRISPersist#1103) refuses any other key_id shape at registration.
 fn id_for(alias: &str, ed_seed: &[u8; 32]) -> String {
     let ed = SigningKey::from_bytes(ed_seed);
-    ciris_verify_core::fedcode::derive_key_id(alias, ed.verifying_key().as_bytes())
+    ciris_persist::federation::key_id::derive_key_id(alias, ed.verifying_key().as_bytes())
 }
 
 async fn engine(key_id: &str, ed_seed: [u8; 32], ml_seed: [u8; 32]) -> Arc<Engine> {
