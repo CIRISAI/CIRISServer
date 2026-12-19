@@ -27,6 +27,26 @@ See src/python.rs and FSD/SERVER_0_6_REV1_PARKED.md ("Python module").
 # Re-export the compiled extension's surface: persist's Engine + exceptions +
 # functions, and the server's functions (src/python.rs).
 import sys as _sys
+import os as _os
+
+# The TPM plugin ships inside this package (0.7.3; Eric 2026-12-18: device keys
+# are hardware-held). The keyring finds it through CIRIS_TPM_PLUGIN or the
+# system loader's search path, and the loader does not search beside a Python
+# extension, so point the variable at the bundled file before the extension
+# loads. A value the user set stands. Where the plugin cannot load (no TPM, or
+# no tpm2-tss libraries on the system) the keyring reports it unavailable.
+def _point_at_bundled_tpm_plugin():
+    if _os.environ.get("CIRIS_TPM_PLUGIN"):
+        return
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    for name in ("libciris_tpm_plugin.so", "ciris_tpm_plugin.dll", "libciris_tpm_plugin.dylib"):
+        path = _os.path.join(here, name)
+        if _os.path.isfile(path):
+            _os.environ["CIRIS_TPM_PLUGIN"] = path
+            return
+
+
+_point_at_bundled_tpm_plugin()
 
 try:
     from ._native import *  # noqa: F401,F403

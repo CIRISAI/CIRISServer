@@ -176,6 +176,37 @@ jobs:
       # the release version, NOT the client identity). maturin then bundles it into
       # the wheel via [tool.maturin] include (see pyproject.toml). System Java
       # only — no JRE is bundled, keeping each wheel under PyPI's 100 MB cap.
+      # ── The TPM plugin, built here and bundled (0.7.3; Eric 2026-12-18:
+      # device keys are hardware-held, and the server builds and ships the
+      # plugin itself) ────────────────────────────────────────────────────────
+      # `ciris-tpm-plugin` is the crate in CIRISVerify that the keyring dlopens.
+      # It is built from the SAME commit Cargo.lock pins for ciris-keyring, with
+      # the real tss-esapi backend, against this runner's tpm2-tss. It goes
+      # into the package beside `_native`, and `ciris_server/__init__.py` points
+      # CIRIS_TPM_PLUGIN at it. At run time it needs the system's tpm2-tss
+      # libraries and a TPM; without them the keyring reports it unavailable.
+      - name: Build and bundle the TPM plugin (linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for i in 1 2 3; do
+            sudo apt-get install -y libtss2-dev pkg-config && break
+            echo "apt attempt $i failed; retrying in $((i*20))s"; sleep $((i*20))
+          done
+          src=$(python3 - <<'PY'
+          import re
+          lock = open("Cargo.lock").read()
+          m = re.search(r'name = "ciris-keyring"\nversion = "[^"]+"\nsource = "git\+([^?]+)\?tag=([^#]+)#([0-9a-f]+)"', lock)
+          print(m.group(1), m.group(2), m.group(3))
+          PY
+          )
+          read -r repo tag sha <<< "$src"
+          git clone --quiet --depth 1 --branch "$tag" "$repo" "$RUNNER_TEMP/verify"
+          got=$(git -C "$RUNNER_TEMP/verify" rev-parse HEAD)
+          [ "$got" = "$sha" ] || { echo "::error::CIRISVerify $tag is $got, Cargo.lock pins $sha"; exit 1; }
+          (cd "$RUNNER_TEMP/verify" && cargo build --release --locked -p ciris-tpm-plugin --features real)
+          cp "$RUNNER_TEMP/verify/target/release/libciris_tpm_plugin.so" python/ciris_server/libciris_tpm_plugin.so
+          echo "built libciris_tpm_plugin.so from CIRISVerify $tag ($sha): $(sha256sum python/ciris_server/libciris_tpm_plugin.so | cut -d' ' -f1)"
       - name: Build wheel (maturin)
         env:
           # Route rustc through sccache (mirrors PR #215's client-artifacts wiring).
@@ -198,6 +229,8 @@ jobs:
           pip install "maturin>=1.7,<2"
           maturin build --release --strip --out dist
           sccache --show-stats
+          whl=$(ls dist/*.whl | head -1)
+          python3 -c "import zipfile,sys; n=zipfile.ZipFile(sys.argv[1]).namelist(); assert 'ciris_server/libciris_tpm_plugin.so' in n, 'the TPM plugin is not in the wheel'; print('TPM plugin bundled')" "$whl"
       # ── Verify-FFI fold smoke (CIRISServer#232) ─────────────────────────────
       # We fold ciris-verify-ffi (rlib) into _native, but NOTHING in our Rust calls
       # its #[no_mangle] fns (the agent reaches them via ctypes at runtime), so

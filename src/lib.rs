@@ -777,6 +777,32 @@ pub async fn provision_user_identity(
     // (Server 0.5: convention, not env). This names the on-disk user KEYSTORE
     // blob, so it derives from the RAW keystore_alias (NOT the derived key_id).
     let alias = format!("{}-user", cfg.keystore_alias);
+    // `--backend platform-sealed` asked for a TPM-sealed key by name. On Linux
+    // the TPM is reached through the keyring's plugin; with no usable plugin
+    // or TPM the keyring would write software keys under a record saying
+    // platform-sealed (CIRISServer#1033). Refuse before anything is written.
+    // The node's own signer and the wizard's custody ladder fall back as
+    // before; only this explicit request refuses.
+    #[cfg(target_os = "linux")]
+    if matches!(backend, identity::UserIdentityBackend::PlatformSealed) {
+        let usable = ciris_keyring::tpm_plugin::TpmPlugin::load().map(|p| p.available());
+        match usable {
+            Ok(true) => {}
+            Ok(false) => anyhow::bail!(
+                "--backend platform-sealed: the TPM plugin loaded ({}) but reports no usable TPM \
+                 (is /dev/tpmrm0 there and can this user open it?); nothing was minted. \
+                 Use --backend software to mint a software key knowingly",
+                ciris_keyring::tpm_plugin::plugin_path().to_string_lossy()
+            ),
+            Err(e) => anyhow::bail!(
+                "--backend platform-sealed: no TPM plugin could be loaded ({}: {e}); nothing was \
+                 minted. The plugin ships in the ciris-server wheel (linux) and needs the system's \
+                 tpm2-tss libraries; set CIRIS_TPM_PLUGIN to its path if it lives elsewhere, or use \
+                 --backend software to mint a software key knowingly",
+                ciris_keyring::tpm_plugin::plugin_path().to_string_lossy()
+            ),
+        }
+    }
     // The node's OWNER identity, provisioned by the CLI — this is exactly the
     // path a mesh node takes, and the one that used to leave no pointer at all.
     identity::mint_user_identity(
