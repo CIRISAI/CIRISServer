@@ -1211,9 +1211,12 @@ fn py_serve_with_python_adapter(
 }
 
 /// `shutdown_node(timeout_secs=30.0) -> bool` — stop the node
-/// `serve_with_python_adapter` started and wait until its read-API port is
-/// bindable again. `True` once free (or when nothing was serving), `False` on
-/// timeout. Never raises.
+/// `serve_with_python_adapter` started and wait until it has stopped through
+/// its door (listener closed, mesh shut down, serve marker cleared) and its
+/// read-API port is bindable again. `True` once stopped (or when nothing was
+/// serving), `False` on timeout. Never raises. A host may exit when this
+/// returns `True` (CIRISServer#1038: until 0.7.4 it returned at "port free",
+/// before the mesh had stopped).
 #[pyfunction]
 #[pyo3(name = "shutdown_node", signature = (timeout_secs=30.0))]
 fn py_shutdown_node(py: Python<'_>, timeout_secs: f64) -> bool {

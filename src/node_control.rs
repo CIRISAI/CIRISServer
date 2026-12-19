@@ -362,11 +362,24 @@ pub async fn terminated() {
     }
 }
 
-/// The `ciris_server.shutdown_node()` contract: request stop, then block until
-/// the read-API port is bindable again (or `timeout` elapses). Returns `true`
-/// once the port is free (or if nothing was serving — idempotent no-op), `false`
-/// on timeout. Runs no async/tokio itself — pure blocking probe, safe to call
-/// from the agent's Python thread with the GIL released.
+/// The `ciris_server.shutdown_node()` contract: request the stop, then block
+/// until the serve has STOPPED THROUGH ITS DOOR and the read-API port is
+/// bindable again (or `timeout` elapses). `true` once both hold, or if nothing
+/// was serving (an idempotent no-op); `false` on timeout. Runs no async/tokio
+/// itself: a blocking wait, safe to call from the agent's Python thread with
+/// the GIL released.
+///
+/// THE DOOR. The serve calls [`disarm`] once its listener is closed, its mesh
+/// is shut down and the serve marker is cleared (`compose.rs`, the stop
+/// sequence). Until 0.7.4 this returned as soon as the port could be bound,
+/// which is the FIRST of those. An embedding host that exits when
+/// `shutdown_node()` returns then ended the process with the mesh still
+/// stopping and the marker in place, and the next boot said, rightly, that the
+/// previous serve had not stopped through the shutdown door (CIRISServer#1038,
+/// agent 3.0.12 on server 0.7.3).
+///
+/// What follows `disarm` in the stop sequence is the adapter's own unwinding,
+/// which belongs to the host that is calling this, so it is not waited for.
 pub fn shutdown_node_blocking(timeout: Duration) -> bool {
     let addr = match bound_addr() {
         Some(a) => a,
@@ -375,22 +388,21 @@ pub fn shutdown_node_blocking(timeout: Duration) -> bool {
     request_shutdown_from("shutdown_node() from the embedding host");
     let start = Instant::now();
     loop {
-        // Directly test the postcondition: can we bind the port? An ACTIVE
-        // listener still blocks this bind (SO_REUSEADDR permits rebinding a
-        // TIME_WAIT socket, NOT stealing a live listener), so a success means
-        // the node's listener is truly gone and the next serve can bind.
-        match std::net::TcpListener::bind(addr) {
-            Ok(l) => {
+        // Two postconditions. The serve disarmed: its stop went through the
+        // door. And the port binds: an ACTIVE listener still blocks this bind
+        // (SO_REUSEADDR permits rebinding a TIME_WAIT socket, NOT stealing a
+        // live listener), so a success means the node's listener is truly
+        // gone and the next serve can bind.
+        if bound_addr().is_none() {
+            if let Ok(l) = std::net::TcpListener::bind(addr) {
                 drop(l);
                 return true;
             }
-            Err(_) => {
-                if start.elapsed() >= timeout {
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
         }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -419,12 +431,31 @@ mod tests {
             "arm must reset the latch to false"
         );
 
-        // 3. With a FREE port recorded as bound, the probe returns at once.
+        // 3. A FREE port is not a stopped serve (#1038). With the port free
+        //    and the serve still armed (its stop sequence has not reached the
+        //    door), the wait does not return success: it times out.
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let free = l.local_addr().unwrap();
         drop(l);
         arm(free);
-        assert!(shutdown_node_blocking(Duration::from_secs(2)));
+        assert!(
+            !shutdown_node_blocking(Duration::from_millis(400)),
+            "the port is free and the serve has not disarmed: that is not stopped"
+        );
+        assert!(*latch().subscribe().borrow(), "the stop was requested");
+
+        // 3b. The serve disarms part-way through the wait, as its stop
+        //     sequence does after the mesh is down and the marker is cleared:
+        //     the wait returns success then, and not before.
+        arm(free);
+        let stopper = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            disarm();
+        });
+        let began = Instant::now();
+        assert!(shutdown_node_blocking(Duration::from_secs(5)));
+        assert!(began.elapsed() >= Duration::from_millis(300), "returned before the serve disarmed");
+        stopper.join().unwrap();
 
         // 4. disarm clears the recorded addr.
         disarm();
