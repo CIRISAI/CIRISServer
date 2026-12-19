@@ -218,3 +218,21 @@ fn only_identity_creation_signs_a_first_key_record() {
     assert_eq!(sign_calls.len(), 1, "sign_genesis_key_record has one caller, identity creation: {sign_calls:?}");
     assert!(mint_calls[0].contains("identity.rs") && sign_calls[0].contains("identity.rs"), "{mint_calls:?} {sign_calls:?}");
 }
+
+/// A store holding two alike first records of the key answers with the
+/// earliest, whatever order they arrived in, so every node serves, a claim
+/// sends, and `identity key-record` writes the key's original record.
+#[tokio::test]
+async fn the_held_record_is_the_earliest_whatever_order_it_arrived() {
+    let (_dir, person, record) = minted_person().await;
+    let iref = ciris_server::auth::ownership::person_iref(&person).await.expect("iref");
+    let key = ciris_persist::federation::edition2::produce::composite_public_key(&person).await.expect("key");
+    let draft = ciris_persist::ceremony::key_record_draft(&key, &["user"], now_ms() + 5_000, None, None).expect("draft");
+    let sig = person.sign_composite(&draft.sig_structure).await.expect("sign");
+    let later = draft.assemble(sig);
+    let (t, _node) = node().await;
+    // The later one first, as a node can receive them.
+    t.put_edition2_statement(&later, None).await.expect("the later record");
+    t.put_edition2_statement(&record, None).await.expect("the original record");
+    assert_eq!(held_own_key_record(&t, &iref).await, Some(record), "the original record, not the later one");
+}

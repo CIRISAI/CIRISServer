@@ -538,14 +538,26 @@ fn is_own_key_record(st: &[u8], iref: &str) -> bool {
     }
 }
 
-/// The record `iref` issued for itself, when this store holds one.
+/// The record `iref` issued for itself, when this store holds one. Where a
+/// key holds more than one (two alike first records, or a renewal), the
+/// EARLIEST by its signed instant, then by row id, so every node answers with
+/// the same record: the key's original. A claim sends it, `GET
+/// /v1/federation/key-record` serves it, and `identity key-record` writes it
+/// beside a keyset, where it outlives any one node.
 pub async fn held_own_key_record(engine: &Engine, iref: &str) -> Option<Vec<u8>> {
     let held = engine
         .federation_directory()
         .edition2_statements_about("key:record", iref)
         .await
         .ok()?;
-    held.into_iter().find(|st| is_own_key_record(st, iref))
+    held.into_iter()
+        .filter(|st| is_own_key_record(st, iref))
+        .filter_map(|st| {
+            let r = ciris_persist::ask::rows::decode_statement(&st).ok()?;
+            Some(((r.asserted_at_ms, r.row_id.0), st))
+        })
+        .min_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, st)| st)
 }
 
 /// The person's identity reference from their signer.
