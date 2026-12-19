@@ -193,6 +193,20 @@ exclude = [
     # requires an explicit `format`, so it can't express "both" — the string can).
     "python/ciris_server/desktop_app/.gitignore",
 ]
+# THE TPM PLUGIN IS A BUILD ARTIFACT, NAMED HERE SO IT SHIPS.
+#
+# build-wheels.yml builds `libciris_tpm_plugin.so` and copies it into the
+# package. It is in .gitignore (never committed), and maturin leaves a
+# gitignored file out of the wheel: it walks the project from its root and
+# honours .gitignore (1.16.0; v0.7.3's first publish failed its own "the TPM
+# plugin is not in the wheel" check on both linux legs). An `include` is a
+# plain glob that .gitignore does not touch, and in a wheel a file under
+# `python-source` lands at its package path, `ciris_server/`. A leg that
+# builds no plugin (macOS, Windows today, a source build) matches nothing,
+# which is not an error.
+include = [
+    { path = "python/ciris_server/libciris_tpm_plugin.so", format = "wheel" },
+]
 # THE DESKTOP JAR IS NO LONGER BUNDLED (CIRISServer#471).
 #
 # Every one of the nine published wheels carried its own copy of the Compose
