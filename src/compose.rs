@@ -1593,6 +1593,21 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 for ar in adapter.routers(&adapter_ctx) {
                     r = r.merge(ar);
                 }
+                // THE BRAIN FALLBACK (0.7.4): a folded node passes every request
+                // it does not serve itself to its brain: no route, or a route
+                // without that method. The node's own routes match first, so
+                // nothing of the node's is shadowed and no list of the brain's
+                // routes is kept (`crate::proxy::brain_fallback`). The app then
+                // reaches node and agent alike on the node's port.
+                let r = match adapter.brain_upstream() {
+                    Some(up) => {
+                        tracing::info!(upstream = %up, "read API: every route the node does not serve is passed to the brain");
+                        let (a, b) = (crate::proxy::BrainProxy::new(&up), crate::proxy::BrainProxy::new(&up));
+                        r.fallback(move |req: axum::extract::Request| a.clone().forward(req))
+                            .method_not_allowed_fallback(move |req: axum::extract::Request| b.clone().forward(req))
+                    }
+                    None => r,
+                };
                 // "Never guess" — log every 4xx/5xx (method + path + status + FULL
                 // body) to the node log file, so a failed request always leaves a
                 // complete server-side trace even when the client truncates it.
