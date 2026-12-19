@@ -27,6 +27,9 @@ UNMOUNTED = {
 # Declared routes that are not on the read API of a release build.
 NOT_ON_READ_API = {
     ("POST", "/v1/accord/canonical/gossip-partial"),   # the open peer listener
+    # The diagnostics trim door (crate::diag::router): mounted only when the
+    # node runs with diagnostics on; the two diagnostics reads are always on.
+    ("POST", "/v1/node/diagnostics/memory/trim"),
     ("GET", "/v1/federation/test-blessed-self-record"),  # test-anchor builds only
     # The build registry (0.7.0 work): mounted only where the host sets
     # CIRIS_REGISTRY_BUILDS=1, so a node booted without it serves none of them.
@@ -132,12 +135,22 @@ def drop_test_modules(src):
 
 def routes_of(path):
     src = drop_test_modules(strip_comments(path.read_text()))
+    # A path named by a constant of the same file (`.route(ROUTE, get(h))`
+    # with `pub const ROUTE: &str = "/v1/operations";`). Until 0.7.4 only a
+    # literal first argument was read, so every route declared this way was
+    # missing from the list: `/v1/operations`, `/v1/vocabulary`,
+    # `/v1/system/local-shutdown` and the memory and diagnostics routes.
+    consts = dict(re.findall(r"const\s+([A-Z][A-Z0-9_]*)\s*:\s*&(?:'static\s+)?str\s*=\s*\"(/[^\"]*)\"\s*;", src))
     out = set()
     for arg in calls(src, ".route("):
         m = re.match(r'\s*"([^"]+)"\s*,(.*)', arg, re.S)
         if not m:
-            continue
-        p, rest = m.group(1), m.group(2)
+            c = re.match(r'\s*([A-Z][A-Z0-9_]*)\s*,(.*)', arg, re.S)
+            if not c or c.group(1) not in consts:
+                continue
+            p, rest = consts[c.group(1)], c.group(2)
+        else:
+            p, rest = m.group(1), m.group(2)
         if not p.startswith("/"):
             continue
         for v in VERBS:

@@ -142,9 +142,15 @@ POST	/v1/files/{attestation_id}/rename
 GET	/v1/health
 GET	/v1/identity
 GET	/v1/media/policy
+GET	/v1/memory/stats
+GET	/v1/memory/timeline
+GET	/v1/memory/{node_id}
+GET	/v1/memory/{node_id}/{*rest}
 GET	/v1/mesh/node
 GET	/v1/mesh/status
 GET	/v1/my-data/lens-identifier
+GET	/v1/node/diagnostics/memory
+GET	/v1/node/diagnostics/reads
 GET	/v1/node/state
 GET	/v1/node/telemetry/logs
 GET	/v1/node/telemetry/otlp/metrics
@@ -152,6 +158,7 @@ GET	/v1/notes
 POST	/v1/notes
 DELETE	/v1/notes/{attestation_id}
 PUT	/v1/notes/{attestation_id}
+GET	/v1/operations
 DELETE	/v1/self/add-device
 GET	/v1/self/add-device
 POST	/v1/self/add-device
@@ -184,6 +191,7 @@ GET	/v1/self/network/port-mapping
 PUT	/v1/self/network/port-mapping
 POST	/v1/self/nodes/{node_key_id}/announce
 POST	/v1/self/nodes/{node_key_id}/release
+POST	/v1/self/oauth-link
 POST	/v1/self/occurrence
 POST	/v1/self/occurrence/label
 POST	/v1/self/occurrence/portable
@@ -220,6 +228,7 @@ GET	/v1/steward-key
 POST	/v1/system/data/reset-account
 POST	/v1/system/data/wipe-signing-key
 GET	/v1/system/health
+POST	/v1/system/local-shutdown
 GET	/v1/system/verify-status
 GET	/v1/traces
 GET	/v1/traces/{trace_id}
@@ -230,3 +239,4 @@ GET	/v1/trust-root/lineage-head
 GET	/v1/trust-root/statements
 GET	/v1/trust-root/transit-row
 DELETE	/v1/trust-root/{root_key_id}
+GET	/v1/vocabulary
