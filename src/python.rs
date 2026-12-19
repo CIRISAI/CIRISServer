@@ -55,9 +55,14 @@ fn fed_err(read: &str, e: ciris_persist::federation::Error) -> PyErr {
     PyRuntimeError::new_err(format!("{read}: {e}"))
 }
 
-/// Drive `fut` on the open engine's long-lived runtime with the GIL released.
-/// A calling thread that already carries a tokio context (an embedding host's
-/// runtime) hops to a scoped OS thread, so `block_on` never nests.
+/// Drive `fut` on the open engine's long-lived runtime with the GIL released,
+/// on a thread this crate sized ([`crate::sized_thread`]).
+///
+/// It used to poll on the CALLING thread unless that thread carried a tokio
+/// context. The calling thread is the host's: the agent's event loop on iOS
+/// is a 512 KiB thread, a signed write needs 192 KiB of it in a release build
+/// and more than all of it in a debug build (CIRISPersist#1354). The hop also
+/// keeps `block_on` from nesting in a host that has its own runtime.
 pub(crate) fn block<T, F>(py: Python<'_>, fut: F) -> PyResult<T>
 where
     T: Send,
@@ -66,14 +71,11 @@ where
     let handle =
         ciris_persist::ffi::pyo3::current_runtime_handle().ok_or_else(|| PyRuntimeError::new_err(NO_ENGINE))?;
     py.detach(move || {
-        if tokio::runtime::Handle::try_current().is_err() {
-            return handle.block_on(fut);
+        match crate::sized_thread::run("ciris-py-call", crate::sized_thread::CALL_STACK, || handle.block_on(fut)) {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err(PyRuntimeError::new_err("ciris_server: worker thread panicked")),
+            Err(e) => Err(PyRuntimeError::new_err(format!("ciris_server: could not start a worker thread: {e}"))),
         }
-        std::thread::scope(|s| {
-            s.spawn(|| handle.block_on(fut))
-                .join()
-                .unwrap_or_else(|_| Err(PyRuntimeError::new_err("ciris_server: worker thread panicked")))
-        })
     })
 }
 
@@ -1183,9 +1185,9 @@ fn py_serve_with_python_adapter(
         result.map_err(|e| PyRuntimeError::new_err(format!("serve_with_python_adapter: {}", crate::error_chain::render(&e))))
     };
     // The GIL is released while the node runs (the adapter's start/stop take it
-    // on their own threads). A thread that already carries a tokio context
-    // cannot block on a second runtime, so the node then runs on its own OS
-    // thread. A panic is a RuntimeError, never a PanicException the fold's
+    // on their own threads). The node runs on its own OS thread, so a caller
+    // that carries a tokio context is not asked to block on a second runtime.
+    // A panic is a RuntimeError, never a PanicException the fold's
     // `except Exception` would miss.
     py.detach(move || {
         let guarded = move || {
@@ -1198,11 +1200,13 @@ fn py_serve_with_python_adapter(
                 Err(PyRuntimeError::new_err(format!("serve_with_python_adapter panicked: {msg}")))
             })
         };
-        if tokio::runtime::Handle::try_current().is_err() {
-            return guarded();
-        }
+        // Always on its own thread, with a stack this crate sized: the node
+        // used to run on the CALLING thread unless that thread carried a tokio
+        // context, and the calling thread's stack is the host's (512 KiB for
+        // the agent's event loop on iOS; see `crate::sized_thread`).
         std::thread::Builder::new()
             .name("ciris-serve-rt".into())
+            .stack_size(crate::sized_thread::SERVE_STACK)
             .spawn(guarded)
             .map_err(|e| PyRuntimeError::new_err(format!("spawn serve thread: {e}")))?
             .join()

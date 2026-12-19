@@ -318,6 +318,7 @@ pub mod node_control;
 pub mod node_identity;
 pub mod node_key;
 pub mod serve_marker;
+pub mod sized_thread;
 pub mod prior_mesh;
 pub mod setup_options;
 
