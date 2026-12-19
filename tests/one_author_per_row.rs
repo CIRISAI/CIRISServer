@@ -317,12 +317,6 @@ fn no_producer_writes_the_signed_instant_unbucketed() {
              produce_signed_identity_occurrence, never put_attestation. The instant is built \
              from_timestamp_millis, so both halves carry the same millisecond value.",
         ),
-        (
-            "src/auth/portable_occurrence.rs",
-            "associate signs the device's roster OCCURRENCE with the identity it opened \
-             (CIRISServer#805), add-device's shape: verify's produce_signed_identity_occurrence, \
-             never put_attestation; the instant is built from_timestamp_millis.",
-        ),
     ];
 
     let mut offenders = Vec::new();
@@ -385,7 +379,7 @@ fn seed(tag: &str, salt: u8) -> [u8; 32] {
 /// persist v59 (CIRISPersist#1103) refuses any other key_id shape at registration.
 fn id_for(alias: &str) -> String {
     let ed = SigningKey::from_bytes(&seed(alias, 1));
-    ciris_verify_core::fedcode::derive_key_id(alias, ed.verifying_key().as_bytes())
+    ciris_persist::federation::key_id::derive_key_id(alias, ed.verifying_key().as_bytes())
 }
 
 /// A signer for `alias` whose `key_id()` is its registered id ([`id_for`]).

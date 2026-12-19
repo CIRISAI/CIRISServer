@@ -49,10 +49,10 @@ pub async fn require_loopback(req: Request, next: Next) -> Response {
     if is_loopback {
         next.run(req).await
     } else {
-        (
+        super::refusal::refuse(
             StatusCode::FORBIDDEN,
-            "setup routes are localhost-only (run the wizard on the node's own host)",
+            "auth.loopback_only",
+            "This can only be done on the device itself, not over the network.",
         )
-            .into_response()
     }
 }

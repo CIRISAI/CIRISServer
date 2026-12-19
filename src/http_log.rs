@@ -29,9 +29,23 @@ const MAX_LOG_BODY: usize = 64 * 1024;
 pub async fn log_error_responses(req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let uri = req.uri().clone();
+    let t0 = std::time::Instant::now();
     let resp = next.run(req).await;
     let status = resp.status();
     if !(status.is_client_error() || status.is_server_error()) {
+        // A WRITE that succeeded leaves one line too, with how long it took
+        // (client dial 12-12: an accept the client saw reset had been done,
+        // and the node's log could not say when it answered). Path only:
+        // a query string is never logged.
+        if method != axum::http::Method::GET && method != axum::http::Method::HEAD && method != axum::http::Method::OPTIONS {
+            tracing::info!(
+                method = %method,
+                path = uri.path(),
+                status = status.as_u16(),
+                took_ms = t0.elapsed().as_millis() as u64,
+                "request answered"
+            );
+        }
         return resp;
     }
     // Buffer the body so we can log it, then rebuild the response unchanged.

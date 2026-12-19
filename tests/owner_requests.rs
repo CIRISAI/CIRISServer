@@ -19,7 +19,7 @@ use ciris_server::owner_requests::{self, ApplyRefusal, KIND_ANNOUNCE, KIND_COMMU
 
 fn id_of(alias: &str, seed: u8) -> String {
     let ed = SigningKey::from_bytes(&[seed; 32]);
-    ciris_verify_core::fedcode::derive_key_id(alias, ed.verifying_key().as_bytes())
+    ciris_persist::federation::key_id::derive_key_id(alias, ed.verifying_key().as_bytes())
 }
 
 /// A pen for `alias` from `seed`, named by its registered id.

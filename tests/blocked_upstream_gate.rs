@@ -184,10 +184,13 @@ fn load() -> Vec<Row> {
 /// reading the wrong tree looks exactly like a gate that passed.
 fn locked_rev(repo: &str) -> String {
     let lock = std::fs::read_to_string(repo_root().join("Cargo.lock")).expect("read Cargo.lock");
-    let needle = format!("git+https://github.com/CIRISAI/{repo}?tag=");
+    // A tag pin, or a rev pin during an adopt (the substrate rev-pin release
+    // gate keeps a rev from shipping).
+    let tag = format!("git+https://github.com/CIRISAI/{repo}?tag=");
+    let rev = format!("git+https://github.com/CIRISAI/{repo}?rev=");
     let line = lock
         .lines()
-        .find(|l| l.contains(&needle))
+        .find(|l| l.contains(&tag) || l.contains(&rev))
         .unwrap_or_else(|| {
             panic!("Cargo.lock has no git dependency on {repo} — did the pin move?")
         });

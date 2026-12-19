@@ -17,12 +17,10 @@
 //! Three routes, on the read-API listener (the signature is the gate — no
 //! loopback), default [`HybridPolicy::Strict`]:
 //!
-//!   1. `POST /v1/self/occurrence` — ADD an occurrence (this device, or a new
-//!      backup). Auth: the request is hybrid-signed by an EXISTING active
-//!      occurrence of the self, OR by the identity root itself
-//!      ([`super::verify::signer_acts_for`]). The new device's `federation_keys`
-//!      row is admitted via the proof-of-possession gate (`register_federation_key`)
-//!      when a `occurrence_key_record` is supplied and the key is not yet known.
+//!   1. `POST /v1/self/occurrence` — ADD an occurrence, by a 0.5 signed request.
+//!      It answers a named 501: no 0.6 node checks such a request, and the 0.5
+//!      occurrence row it wrote is gone from persist 63. A device is added by
+//!      [`crate::add_device`].
 //!   2. `POST /v1/self/occurrence/revoke` — REVOKE a (lost/stolen) occurrence.
 //!      Auth: a SURVIVING active occurrence (or the root). For a *stolen* device
 //!      you MUST sign with a different surviving key — never the compromised one
@@ -48,9 +46,8 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::federation::types::IdentityOccurrence;
-use ciris_persist::federation::{EncryptionPubkeys, SignedKeyRecord};
-use ciris_persist::prelude::{Engine, HybridPolicy};
+use crate::gone::persist::federation::types::IdentityOccurrence;
+use crate::gone::persist::prelude::{Engine, HybridPolicy};
 use serde::{Deserialize, Serialize};
 
 use super::verify::{self, VerifyError};
@@ -67,367 +64,17 @@ fn err(code: StatusCode, msg: impl Into<String>) -> Response {
 
 // ─── shared DTOs ─────────────────────────────────────────────────────────────
 
-#[derive(Debug, Deserialize, Serialize)]
-struct EncPubkeysDto {
-    x25519_base64: String,
-    ml_kem_768_base64: String,
-}
-
-impl From<EncPubkeysDto> for EncryptionPubkeys {
-    fn from(d: EncPubkeysDto) -> Self {
-        EncryptionPubkeys {
-            x25519_base64: d.x25519_base64,
-            ml_kem_768_base64: d.ml_kem_768_base64,
-        }
-    }
-}
-
-impl From<EncryptionPubkeys> for EncPubkeysDto {
-    fn from(e: EncryptionPubkeys) -> Self {
-        EncPubkeysDto {
-            x25519_base64: e.x25519_base64,
-            ml_kem_768_base64: e.ml_kem_768_base64,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct OccurrenceDto {
-    /// The new device's signing key (a `federation_keys.key_id`). It must already
-    /// exist in the directory, OR be admitted via `occurrence_key_record` below.
-    occurrence_key_id: String,
-    /// Closed set: `phone | laptop | agent` (persist's `check_device_class`).
-    device_class: String,
-    /// Opaque base64 hardware attestation (TPM / Secure Enclave / StrongBox).
-    /// `None` for software-only occurrences.
-    #[serde(default)]
-    hardware_attestation: Option<String>,
-    /// The device's content-encryption pubkeys (the `wrap_algorithm: v2` recipient
-    /// inputs). **Required for the device to decrypt the self's at-rest content** —
-    /// an occurrence WITHOUT them is fail-secure EXCLUDED from the Self-DEK cascade
-    /// (§10.1.4); it can still SIGN as the self, but cannot read encrypted blobs.
-    #[serde(default)]
-    encryption_pubkeys: Option<EncPubkeysDto>,
-    /// Optional reachability rows `[(transport_kind, destination)]` (§5.6.8.8.1).
-    #[serde(default)]
-    transport_destinations: Vec<(String, String)>,
-}
-
-// ─── reusable occurrence-binding core (shared with portable_occurrence) ───────
-
-/// The bound-state of a freshly-admitted occurrence (the three persist effects).
-pub struct OccurrenceBindOutcome {
-    /// `true` when this call admitted the device's `federation_keys` row from a
-    /// supplied `occurrence_key_record`; `false` when the key already existed.
-    pub key_freshly_registered: bool,
-    /// How many `cohort_scope: self` at-rest DEKs were (re-)wrapped to the newcomer.
-    pub self_dek_granted: usize,
-    /// Occurrence key_ids fail-secure EXCLUDED from the cascade (no encryption pubkeys).
-    pub self_dek_excluded: Vec<String>,
-}
-
-/// **THE occurrence-binding core** — register the occurrence's signing key (if a
-/// PoP record is supplied and the key is fresh), bind it under `identity_key_id`,
-/// and run the Self-DEK cascade. This is the exact three-effect sequence
-/// [`add_occurrence`] performs after its authorization gate; factored out so the
-/// owner-gated portable-occurrence path ([`super::portable_occurrence`]) can bind a
-/// node-minted software key as an occurrence of the OWNER's self under the OWNER's
-/// authority — without going back over the signed-request HTTP path.
-///
-/// ## Authorization contract (the security-critical invariant)
-///
-/// This fn performs NO authorization itself — the CALLER must already have proven
-/// that the act of binding `occurrence_key_id` under `identity_key_id` is
-/// authorized by an active occurrence of (or the root of) that self. The two
-/// call sites discharge that obligation differently but equivalently:
-///   - [`add_occurrence`]: the request is hybrid-signed by an active occurrence
-///     of the self (`verify::signer_acts_for(caller, identity_key_id)`).
-///   - [`super::portable_occurrence`]: the route is owner-gated (a live SYSTEM_ADMIN
-///     owner session == the bound owner's login) AND `identity_key_id` is resolved
-///     from `is_steward_bound(node)` — i.e. the owner's OWN primary fed-ID. The
-///     local primary signer is opened (`resolve_user_signer(OwnerSession)`) to
-///     PROVE possession before this binds. The owner authorizing an occurrence of
-///     their own self is the apex authority.
-///
-/// After this returns Ok, `verify::signer_acts_for(engine, occurrence_key_id,
-/// identity_key_id) == true`.
-/// persist's §5.6.8.8 closed set is `phone | laptop | server | embedded |
-/// agent | service`; this is the one an enrolled desktop/laptop device binds
-/// as. Spelled here so a caller cannot invent a class the door refuses — which
-/// is what `"portable_software"` was doing on `/v1/self/associate`, failing the
-/// bind with a 500 after the occurrence key had already been minted and
-/// registered.
-pub const DEVICE_CLASS_LAPTOP: &str = "laptop";
-
-pub async fn bind_occurrence_core(
-    engine: &Engine,
-    identity_key_id: &str,
-    occurrence_key_id: &str,
-    device_class: &str,
-    hardware_attestation: Option<String>,
-    encryption_pubkeys: Option<EncryptionPubkeys>,
-    occurrence_key_record: Option<SignedKeyRecord>,
-) -> Result<OccurrenceBindOutcome, String> {
-    let directory = engine.federation_directory();
-
-    // (1) Admit the new device's signing key if a record was supplied and the key
-    // is not yet known. register_federation_key hybrid-verifies the self-signed
-    // proof-of-possession BEFORE store (fail-secure) — a forged record is rejected.
-    let already_known = directory
-        .lookup_public_key(occurrence_key_id)
-        .await
-        .map_err(|e| format!("directory lookup: {e}"))?
-        .is_some();
-    let mut key_freshly_registered = false;
-    if !already_known {
-        let record = occurrence_key_record.ok_or_else(|| {
-            "occurrence_key_id is not a registered federation key and no \
-             occurrence_key_record was supplied to admit it"
-                .to_string()
-        })?;
-        if record.record.key_id != occurrence_key_id {
-            return Err(
-                "occurrence_key_record.record.key_id does not match occurrence_key_id".to_string(),
-            );
-        }
-        // CC 4.2.2.1 (CIRISServer#159): `occurrence_key_record` is CALLER-SUPPLIED —
-        // a device asserting its own key. Any hardware-class claim on it is proven
-        // (chain to a pinned root, bound to this key) or the admission is refused;
-        // an occurrence is exactly where a "my key lives in a Secure Enclave" lie
-        // would otherwise buy real trust.
-        crate::hardware_attestation::register_attested_federation_key(engine, record)
-            .await
-            .map_err(|e| format!("occurrence key registration rejected: {e}"))?;
-        key_freshly_registered = true;
-    }
-
-    // (2) Bind the occurrence under the identity (idempotent on the
-    // (identity, occurrence) PK; persist runs check_device_class admission).
-    //
-    // v14 (CIRISPersist#418): this is the TRUSTED-LOCAL path — a content-only
-    // occurrence (DEK-cascade KEX target, no reticulum transport binding),
-    // locally produced on behalf of the authenticated requester (the request-
-    // level `signer_acts_for` gate upstream), never peer-received. Persist's
-    // `put_identity_occurrence_local` stores it with NULL signature columns and
-    // deliberately EXCLUDES it from `list_signed_identity_occurrences_for`, so a
-    // local bind can never signed-replicate — only the node's own boot-published
-    // SIGNED occurrence (compose::publish_self_identity_occurrence) rides the
-    // wire. The signed gate (`put_identity_occurrence`) is for producer-signed
-    // envelopes; it now also REQUIRES a transport_destination member, which a
-    // device bind doesn't have.
-    let now = chrono::Utc::now();
-    let row = IdentityOccurrence {
-        identity_key_id: identity_key_id.to_string(),
-        occurrence_key_id: occurrence_key_id.to_string(),
-        device_class: device_class.to_string(),
-        hardware_attestation,
-        asserted_at: now,
-        valid_until: None,
-        encryption_pubkeys,
-        transport_binding: None,
-        persist_row_hash: String::new(),
-    };
-    directory
-        .put_identity_occurrence_local(row)
-        .await
-        .map_err(|e| format!("put_identity_occurrence_local: {e}"))?;
-
-    // (3) Self-DEK cascade: retroactively wrap every existing cohort_scope:self
-    // at-rest DEK to the newcomer so the new key decrypts the self's content.
-    // Idempotent + fail-secure (a keyless occurrence is EXCLUDED, never granted).
-    let newcomers = [occurrence_key_id.to_string()];
-    // WHOSE self is re-wrapped decides who signs it. The OWNER's self (a device
-    // added under the person) is re-wrapped by THIS NODE, their device; an
-    // agent's own self (`register_actor_occurrence`) only by the agent — the
-    // node does not speak for it (`node_key`'s "which key signs what").
-    let owner_of_this_node = match crate::node_key::wire_identity() {
-        Some(node) => ciris_persist::federation::admission::owner_of(
-            engine.federation_directory().as_ref(),
-            node,
-        )
-        .await
-        .ok()
-        .flatten(),
-        None => None,
-    };
-    let rekeyer = if owner_of_this_node.as_deref() == Some(identity_key_id) {
-        crate::node_key::node_engine(engine)
-    } else {
-        engine.clone()
-    };
-    let rekey = rekeyer
-        .rekey_self_occurrence_add(identity_key_id, &newcomers)
-        .await
-        .map_err(|e| format!("self-DEK cascade: {e}"))?;
-
-    Ok(OccurrenceBindOutcome {
-        key_freshly_registered,
-        self_dek_granted: rekey.granted.len(),
-        self_dek_excluded: rekey.excluded,
-    })
-}
-
 // ─── POST /v1/self/occurrence (ADD) ──────────────────────────────────────────
-
-#[derive(Debug, Deserialize)]
-struct AddOccurrenceRequest {
-    /// The root identity (the "self") this device is being enrolled under.
-    identity_key_id: String,
-    /// The occurrence to admit.
-    occurrence: OccurrenceDto,
-    /// OPTIONAL self-signed `SignedKeyRecord` for the new device's signing key.
-    /// When present AND the key is not yet in the directory, it is admitted via
-    /// the fail-secure `register_federation_key` gate (hybrid PoP verified before
-    /// store). When the key already exists this is ignored. When absent the key
-    /// MUST already exist (else 400) — key registration is a precondition of an
-    /// occurrence binding (persist `engine.rs:2447-2451`).
-    #[serde(default)]
-    occurrence_key_record: Option<SignedKeyRecord>,
-}
-
-#[derive(Debug, Serialize)]
-struct AddOccurrenceResponse {
-    /// The root identity the occurrence now speaks for.
-    identity_key_id: String,
-    /// The admitted occurrence's signing `key_id`.
-    occurrence_key_id: String,
-    /// `phone | laptop | agent` (echo).
-    device_class: String,
-    /// `true` when this call admitted the device's `federation_keys` row from the
-    /// supplied `occurrence_key_record`; `false` when the key already existed.
-    key_freshly_registered: bool,
-    /// How many `cohort_scope: self` at-rest DEKs were (re-)wrapped to this device
-    /// by the Self-DEK cascade — `0` when the self holds no encrypted content yet,
-    /// or when the occurrence supplied no `encryption_pubkeys`.
-    self_dek_granted: usize,
-    /// Occurrence key_ids fail-secure EXCLUDED from the cascade (no
-    /// `encryption_pubkeys`). If THIS occurrence appears here, it can sign as the
-    /// self but cannot decrypt the self's at-rest content.
-    self_dek_excluded: Vec<String>,
-    /// Reachability rows registered for this occurrence.
-    transport_destinations_registered: usize,
-}
 
 async fn add_occurrence(
     State(st): State<OccurrenceState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    // (1) Verify the request hybrid signature over its exact body bytes.
-    let caller = match verify::verify_request(&st.engine, &headers, &body, st.policy).await {
-        Ok(c) => c,
-        Err(VerifyError::MissingHeader(h)) => {
-            return err(StatusCode::UNAUTHORIZED, format!("missing {h}"))
-        }
-        Err(VerifyError::NoDirectory) => {
-            return err(StatusCode::SERVICE_UNAVAILABLE, "no federation directory")
-        }
-        Err(VerifyError::SignatureInvalid(e)) => {
-            return err(
-                StatusCode::UNAUTHORIZED,
-                format!("signature verification failed: {e}"),
-            )
-        }
-    };
-
-    // (2) Parse.
-    let req: AddOccurrenceRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, format!("bad request body: {e}")),
-    };
-
-    // (3) Admission (§5.6.8.8): the signer must be the identity itself or an
-    // already-admitted ACTIVE occurrence of it — i.e. a key you already control
-    // authorizes enrolling the next device. A fresh device cannot self-enroll.
-    if !verify::signer_acts_for(&st.engine, &caller.key_id, &req.identity_key_id).await {
-        return err(
-            StatusCode::FORBIDDEN,
-            "signer is neither the identity key nor an active occurrence of it — \
-             enroll a new device by signing with a key you already control",
-        );
+    match verify::verify_request(&st.engine, &headers, &body, st.policy).await {
+        Err(VerifyError::MissingHeader(h)) => err(StatusCode::UNAUTHORIZED, format!("missing {h}")),
+        _ => crate::auth::verify::awaits_persist(),
     }
-
-    let directory = st.engine.federation_directory();
-
-    // (4a-c) Admit the new key (PoP-gated), bind the occurrence, and run the
-    // Self-DEK cascade — the three-effect core shared with the owner-gated
-    // portable-occurrence path. Authorization was discharged above by the
-    // signed-request gate (`signer_acts_for`).
-    let outcome = match bind_occurrence_core(
-        &st.engine,
-        &req.identity_key_id,
-        &req.occurrence.occurrence_key_id,
-        &req.occurrence.device_class,
-        req.occurrence.hardware_attestation.clone(),
-        req.occurrence.encryption_pubkeys.map(Into::into),
-        req.occurrence_key_record,
-    )
-    .await
-    {
-        Ok(o) => o,
-        Err(e) => {
-            // The "fresh key with no PoP record" / mismatch cases are caller errors
-            // (400); the rest are storage failures (500). Disambiguate on the text.
-            let code = if e.contains("occurrence_key_record")
-                || e.contains("not a registered federation key")
-                || e.contains("registration rejected")
-            {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            return err(code, e);
-        }
-    };
-    let key_freshly_registered = outcome.key_freshly_registered;
-
-    // (4d) Reachability rows (§5.6.8.8.1).
-    let now = chrono::Utc::now();
-    let mut transport_rows = 0usize;
-    for (kind, dest) in &req.occurrence.transport_destinations {
-        if let Err(e) = directory
-            .put_transport_destination(&ciris_persist::federation::TransportDestination {
-                occurrence_key_id: req.occurrence.occurrence_key_id.clone(),
-                transport_kind: kind.clone(),
-                destination: dest.clone(),
-                asserted_at: now,
-                last_seen_at: Some(now),
-                // v13.5.0 (#397) / v13.8.0 (#411): the submitted occurrence-bind
-                // carries only (kind, dest); the transport-tier Ed25519 + X25519
-                // are populated by the reticulum self-publish path, not this
-                // generic bind.
-                transport_x25519_pubkey_base64: None,
-                transport_ed25519_pubkey_base64: None,
-                // The occurrence-bind is a federation-key-signed identity_occurrence
-                // (part_3 §1054) — an authoritative binding, not an unverified announce.
-                binding_provenance:
-                    ciris_persist::federation::self_at_login::BindingProvenance::Rooted,
-                epoch: 0,
-                retired_at: None,
-            })
-            .await
-        {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("put_transport_destination: {e}"),
-            );
-        }
-        transport_rows += 1;
-    }
-
-    (
-        StatusCode::OK,
-        Json(AddOccurrenceResponse {
-            identity_key_id: req.identity_key_id,
-            occurrence_key_id: req.occurrence.occurrence_key_id,
-            device_class: req.occurrence.device_class,
-            key_freshly_registered,
-            self_dek_granted: outcome.self_dek_granted,
-            self_dek_excluded: outcome.self_dek_excluded,
-            transport_destinations_registered: transport_rows,
-        }),
-    )
-        .into_response()
 }
 
 // ─── POST /v1/self/occurrence/revoke — MOVED (0.5.218) ───────────────────────
@@ -568,7 +215,7 @@ async fn list_occurrences(
     // WHO IS ASKING decides WHAT they see. The roster is public — people must be
     // contactable — but not EXPOSED: a stranger sees only the devices the person
     // chose to announce. Everything else is the owner's.
-    let audience = match crate::family_api::owner_caller(&st.engine, &headers, true).await {
+    let audience = match crate::owner_gate::owner_caller(&st.engine, &headers, true).await {
         Ok(c) if c.owner_key_id == q.identity_key_id => RosterAudience::Owner,
         _ => RosterAudience::Public,
     };

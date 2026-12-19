@@ -89,8 +89,8 @@
 
 use anyhow::{Context, Result};
 use ciris_keyring::{HardwareSigner, MlDsa65SoftwareSigner, PqcSigner};
-use ciris_persist::federation::types::identity_type;
-use ciris_persist::federation::FederationDirectory;
+use crate::gone::persist::federation::types::identity_type;
+use crate::gone::persist::federation::FederationDirectory;
 use std::sync::Arc;
 
 /// What a key is allowed to be, once we look at it.
@@ -443,7 +443,7 @@ pub async fn plan_owner_binding_move(
     fused_key_id: &str,
     node_key_id: &str,
 ) -> Result<Option<OwnerBindingMove>> {
-    let owner = ciris_persist::federation::admission::owner_of(dir, fused_key_id).await?;
+    let owner = crate::auth::ownership::owner_of(dir, fused_key_id).await?;
     Ok(owner.map(|owner_key_id| OwnerBindingMove {
         owner_key_id,
         from_key_id: fused_key_id.to_owned(),
@@ -669,109 +669,164 @@ mod tests {
     }
 }
 
-/// The node key's ML-DSA-65 half when this home already registered the node
-/// key under its Ed25519 half (see [`node_signer`]): copy the seed that matches
-/// the registered record to `node_ml_dsa_65.seed`. No record: nothing to adopt,
-/// a fresh seed is minted. A record whose PQC half no seed here matches is a
-/// refusal, never a fresh mint: signing on would be a key swap under a kept id.
-async fn adopt_registered_node_pqc(
-    dir: &dyn ciris_persist::federation::FederationDirectory,
+/// The engine's own ML-DSA-65 seed: the agent's on a home with an AI, the
+/// node's on a home that never had one.
+const ENGINE_PQC_SEED: &str = "ml_dsa_65.seed";
+/// The node key's ML-DSA-65 seed on a home that has or had an AI.
+const NODE_PQC_SEED: &str = "node_ml_dsa_65.seed";
+
+/// The ML-DSA-65 public key of a seed file, `None` when there is no file.
+async fn pqc_half(path: &std::path::Path, alias: &str) -> Result<Option<String>> {
+    use base64::Engine as _;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let signer = MlDsa65SoftwareSigner::from_seed_file(path, format!("{alias}-pqc"))
+        .map_err(|e| anyhow::anyhow!("read ML-DSA-65 seed {}: {e}", path.display()))?;
+    let public = signer
+        .public_key()
+        .await
+        .map_err(|e| anyhow::anyhow!("ML-DSA-65 public key of {}: {e}", path.display()))?;
+    Ok(Some(base64::engine::general_purpose::STANDARD.encode(public)))
+}
+
+/// **A home stays the same node when an AI is added to it or taken away.**
+///
+/// The node keeps one Ed25519 key, but two seed files can supply its ML-DSA-65
+/// half, and since 0.6 the key id covers both halves (RFC 9679): the other seed
+/// makes it another node, one with no owner. 0.6.0 to 0.7.1 did that each time
+/// a home started with an AI after running without one, or the reverse, and
+/// chat was refused (`auth.owner_gate.node_unowned`).
+///
+/// On return `node_ml_dsa_65.seed` holds the half of the node this home's owner
+/// owns, when either file does. It is absent only when this home has no node
+/// key record to keep, and then a new one may be minted. A seed that loses is
+/// moved aside, never deleted.
+///
+/// # Errors
+/// A read or a file move failed, or the owned node's half is in neither file
+/// and minting another would leave the owner's node behind.
+async fn settle_node_pqc(
+    dir: &dyn crate::gone::persist::federation::FederationDirectory,
     ed: &Arc<dyn HardwareSigner>,
     alias: &str,
     identity_dir: &std::path::Path,
-    node_pqc_path: &std::path::Path,
 ) -> Result<()> {
     use base64::Engine as _;
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let engine_seed = identity_dir.join("ml_dsa_65.seed");
-    // The id the node key derives to depends on its Ed25519 half alone, so any
-    // PQC half composes the same id; the engine seed is the candidate.
-    let Ok(candidate) = MlDsa65SoftwareSigner::from_seed_file(&engine_seed, format!("{alias}-pqc"))
-    else {
+    let (engine_seed, node_seed) = (identity_dir.join(ENGINE_PQC_SEED), identity_dir.join(NODE_PQC_SEED));
+    let (engine_half, node_half) = (pqc_half(&engine_seed, alias).await?, pqc_half(&node_seed, alias).await?);
+    if node_half.is_some() && node_half == engine_half {
         return Ok(());
-    };
-    let candidate: Arc<dyn PqcSigner> = Arc::new(candidate);
-    let probe = ciris_persist::prelude::LocalSigner::from_hardware_parts(
-        ed.clone(),
-        alias.to_owned(),
-        Some(candidate.clone()),
-        Some(format!("{alias}-pqc")),
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("compose node probe signer: {e}"))?;
-    let key_id = probe.derived_key_id();
-    let Some(rec) = dir
-        .lookup_public_key(&key_id)
+    }
+    let ed_pub = base64::engine::general_purpose::STANDARD.encode(
+        ed.public_key()
+            .await
+            .map_err(|e| anyhow::anyhow!("node Ed25519 public key: {e}"))?,
+    );
+    // Every node this home has been: the records of its Ed25519 key. The
+    // owner is `None` while the reading waits on a row not held.
+    let mut been: Vec<(String, Option<String>, Option<bool>)> = Vec::new();
+    for rec in dir
+        .list_keys_by_identity_type(identity_type::NODE)
         .await
-        .map_err(|e| anyhow::anyhow!("lookup node key {key_id}: {e:#}"))?
-    else {
-        return Ok(());
-    };
-    let Some(registered) = rec.pubkey_ml_dsa_65_base64.as_deref() else {
-        return Ok(());
-    };
-    // The node's own seed already matches its record: nothing to do.
-    if node_pqc_path.exists() {
-        let held = MlDsa65SoftwareSigner::from_seed_file(node_pqc_path, format!("{alias}-pqc"))
-            .map_err(|e| anyhow::anyhow!("read node ML-DSA-65 seed: {e}"))?;
-        let held_pub = b64.encode(
-            held.public_key()
-                .await
-                .map_err(|e| anyhow::anyhow!("node ML-DSA-65 public key: {e}"))?,
-        );
-        if held_pub == registered {
+        .map_err(|e| anyhow::anyhow!("list the node keys held here: {e:#}"))?
+    {
+        if rec.pubkey_ed25519_base64 == ed_pub {
+            let owned = match crate::auth::ownership::owner_of(dir, &rec.key_id).await {
+                Ok(o) => Some(o.is_some()),
+                Err(e) => {
+                    tracing::warn!(node_key_id = %rec.key_id, error = %format!("{e:#}"), "node key: its owner could not be read");
+                    None
+                }
+            };
+            been.push((rec.key_id, rec.pubkey_ml_dsa_65_base64, owned));
+        }
+    }
+    let record = |half: &Option<String>| been.iter().find(|(_, p, _)| half.is_some() && p == half);
+    let owned = |half: &Option<String>| record(half).is_some_and(|(_, _, o)| *o == Some(true));
+    if node_half.is_some() {
+        let unowned = record(&node_half).is_none_or(|(_, _, o)| *o == Some(false));
+        if !unowned || !owned(&engine_half) {
+            return Ok(());
+        }
+    } else if !owned(&engine_half) {
+        if let Some((key_id, _, _)) = been.iter().find(|(_, _, o)| *o == Some(true)) {
+            anyhow::bail!(
+                "this home's owner owns the node {key_id}, and no ML-DSA-65 seed in {} is that node's. \
+                 A new one would start another node, without its owner, contacts and rooms. Restore \
+                 {NODE_PQC_SEED} from a backup of this home",
+                identity_dir.display()
+            );
+        }
+        if record(&engine_half).is_none() {
             return Ok(());
         }
     }
-    let candidate_pub = b64.encode(
-        candidate
-            .public_key()
-            .await
-            .map_err(|e| anyhow::anyhow!("engine ML-DSA-65 public key: {e}"))?,
-    );
-    if candidate_pub == registered {
-        // A mismatched node seed (minted by the broken split) is kept beside
-        // it, never deleted: it is key material.
-        if node_pqc_path.exists() {
-            let aside = node_pqc_path.with_extension("seed.pubkey_swap");
-            std::fs::rename(node_pqc_path, &aside)
-                .with_context(|| format!("set aside {}", node_pqc_path.display()))?;
-            tracing::warn!(
-                node_key_id = %key_id,
-                set_aside = %aside.display(),
-                "split home: this node's ML-DSA-65 seed disagreed with the record it registered \
-                 (a second PQC half under the same id, refused by peers as pubkey_swap); the \
-                 registered half is restored and the other seed is kept aside"
-            );
-        }
-        std::fs::copy(&engine_seed, node_pqc_path).with_context(|| {
-            format!(
-                "adopt {} as {}",
-                engine_seed.display(),
-                node_pqc_path.display()
-            )
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(node_pqc_path, std::fs::Permissions::from_mode(0o600));
-        }
-        tracing::warn!(
-            node_key_id = %key_id,
-            "split home: this node key was registered on an earlier bare boot with the engine's \
-             ML-DSA-65 seed; the node keeps that exact pair (adopted as node_ml_dsa_65.seed) \
-             rather than minting a second PQC half under the same id, which peers refuse as \
-             pubkey_swap"
-        );
-        return Ok(());
+    if node_seed.exists() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let aside = identity_dir.join(format!("{NODE_PQC_SEED}.unowned-{stamp}"));
+        std::fs::rename(&node_seed, &aside).with_context(|| format!("set aside {}", node_seed.display()))?;
+        tracing::warn!(set_aside = %aside.display(), "node key: this seed made the home a second node without an owner; it is kept aside");
     }
-    anyhow::bail!(
-        "node key {key_id} is registered with an ML-DSA-65 public key no seed in {} matches. \
-         Minting a new one would sign a second PQC half under the same id, which every peer \
-         refuses (pubkey_swap). Restore the node's original ML-DSA-65 seed as \
-         node_ml_dsa_65.seed, or re-key the node (a new Ed25519 key, a new id).",
-        identity_dir.display()
-    )
+    std::fs::copy(&engine_seed, &node_seed)
+        .with_context(|| format!("adopt {} as {}", engine_seed.display(), node_seed.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&node_seed, std::fs::Permissions::from_mode(0o600));
+    }
+    tracing::info!(
+        node_key_id = %record(&engine_half).map(|(k, _, _)| k.as_str()).unwrap_or_default(),
+        "node key: this home stays the node it was; its ML-DSA-65 seed is kept as {NODE_PQC_SEED}"
+    );
+    Ok(())
+}
+
+/// Is `alias` this home's NODE key, and not its agent's?
+fn is_node_alias(alias: &str, identity_dir: &std::path::Path) -> bool {
+    match recorded_node_alias(identity_dir) {
+        Some(recorded) => recorded == alias,
+        None => alias == NODE_ALIAS || alias.ends_with("-node"),
+    }
+}
+
+/// The seed file `alias` signs with beside its Ed25519 key.
+#[must_use]
+pub fn pqc_seed_path(alias: &str, identity_dir: &std::path::Path) -> std::path::PathBuf {
+    let node_seed = identity_dir.join(NODE_PQC_SEED);
+    if is_node_alias(alias, identity_dir) && node_seed.exists() {
+        node_seed
+    } else {
+        identity_dir.join(ENGINE_PQC_SEED)
+    }
+}
+
+/// For a home that starts as its node key alone after it had an AI: the
+/// ML-DSA-65 half that node is known by, when the engine's seed is not it (see
+/// [`settle_node_pqc`]). `None`: the engine's seed is the right one.
+///
+/// # Errors
+/// As [`settle_node_pqc`].
+pub async fn node_half_beside_the_engines(
+    dir: &dyn crate::gone::persist::federation::FederationDirectory,
+    ed: &Arc<dyn HardwareSigner>,
+    alias: &str,
+    identity_dir: &std::path::Path,
+) -> Result<Option<Arc<dyn PqcSigner>>> {
+    let node_seed = identity_dir.join(NODE_PQC_SEED);
+    if !is_node_alias(alias, identity_dir) || !node_seed.exists() {
+        return Ok(None);
+    }
+    settle_node_pqc(dir, ed, alias, identity_dir).await?;
+    if pqc_half(&node_seed, alias).await? == pqc_half(&identity_dir.join(ENGINE_PQC_SEED), alias).await? {
+        return Ok(None);
+    }
+    let signer = MlDsa65SoftwareSigner::from_seed_file(&node_seed, format!("{alias}-pqc"))
+        .map_err(|e| anyhow::anyhow!("read node ML-DSA-65 seed: {e}"))?;
+    Ok(Some(Arc::new(signer)))
 }
 
 /// Mint (or re-open) the node's OWN hybrid signer under `<alias>-node`.
@@ -787,11 +842,8 @@ async fn adopt_registered_node_pqc(
 pub async fn node_signer(
     keystore_alias: &str,
     identity_dir: &std::path::Path,
-    directory: Option<&dyn ciris_persist::federation::FederationDirectory>,
-) -> Result<(
-    Arc<ciris_persist::prelude::LocalSigner>,
-    ciris_verify_core::self_at_login::HardwareRootedIdentity,
-)> {
+    directory: Option<&dyn crate::gone::persist::federation::FederationDirectory>,
+) -> Result<Arc<crate::gone::persist::prelude::LocalSigner>> {
     let alias = resolve_node_alias(keystore_alias, identity_dir);
 
     let ed: Arc<dyn HardwareSigner> = Arc::from(
@@ -800,20 +852,11 @@ pub async fn node_signer(
     );
 
     let pqc_alias = format!("{alias}-pqc");
-    let pqc_path = identity_dir.join("node_ml_dsa_65.seed");
-    // A node key this home already REGISTERED keeps the exact hybrid pair it
-    // registered with. A home that first booted bare registered its home-picked
-    // key with the engine's `ml_dsa_65.seed`; when a later agent boot splits
-    // and adopts that key as the node, minting a fresh node seed would put a
-    // second PQC half under the same id (the id fingerprints the Ed25519 half
-    // only), which every peer refuses as `pubkey_swap` (CIRISPersist register
-    // door; first record wins) and every row signed after it then fails its
-    // scrub check. CIRISAgent 2.22.0's five-platform run, linux and windows,
-    // 2026-11-14.
-    // A home that already ran the broken split (0.5.246–0.5.247) holds a node
-    // seed that disagrees with its registered record; the same check heals it.
+    let pqc_path = identity_dir.join(NODE_PQC_SEED);
+    // A home that ran without an AI signed as this node with the engine's
+    // seed; a fresh one here would make it another node.
     if let Some(dir) = directory {
-        adopt_registered_node_pqc(dir, &ed, &alias, identity_dir, &pqc_path).await?;
+        settle_node_pqc(dir, &ed, &alias, identity_dir).await?;
     }
     let pqc = if pqc_path.exists() {
         MlDsa65SoftwareSigner::from_seed_file(&pqc_path, pqc_alias.clone())
@@ -834,22 +877,16 @@ pub async fn node_signer(
     let pqc: Arc<dyn PqcSigner> = Arc::new(pqc);
 
     let signer = Arc::new(
-        ciris_persist::prelude::LocalSigner::from_hardware_parts(
-            ed.clone(),
+        crate::gone::persist::prelude::LocalSigner::from_hardware_parts(
+            ed,
             alias.clone(),
-            Some(pqc.clone()),
+            Some(pqc),
             Some(pqc_alias),
         )
         .await
         .map_err(|e| anyhow::anyhow!("compose node LocalSigner: {e}"))?,
     );
-    let identity = ciris_verify_core::self_at_login::HardwareRootedIdentity::new(
-        signer.derived_key_id(),
-        ed,
-        pqc,
-    )
-    .map_err(|e| anyhow::anyhow!("build node self-signer identity: {e}"))?;
-    Ok((signer, identity))
+    Ok(signer)
 }
 
 /// Register the node's own key as `identity_type = node`.
@@ -867,66 +904,39 @@ pub async fn node_signer(
 /// # Errors
 /// Producer, bridge, or a non-conflict registration failure.
 pub async fn register_node_key(
-    engine: &ciris_persist::prelude::Engine,
-    identity: &ciris_verify_core::self_at_login::HardwareRootedIdentity,
+    engine: &crate::gone::persist::prelude::Engine,
+    signer: &Arc<crate::gone::persist::prelude::LocalSigner>,
 ) -> Result<String> {
-    register_node_key_with_record(engine, identity)
+    register_node_key_with_record(engine, signer)
         .await
         .map(|(key_id, _record_json)| key_id)
 }
 
-/// [`register_node_key`], also returning the node's self-signed
-/// `SignedKeyRecord` as JSON — the public record a peer registers to admit
-/// this node's rows, served by `GET /v1/federation/self-key-record` on a split
-/// node (Codex on #564).
+/// Register the minted node key (persist 62): an engine over the same store
+/// whose signer is the node key (`Engine::try_split_node_engine`) drafts,
+/// signs and admits the node's own `key:record` statement
+/// (`register_self_federation_key("node")`). Persist is the only writer of the
+/// record; the key id returned is the record's identity reference.
+///
+/// The 0.5 `SignedKeyRecord` JSON is gone with the record's old form: the
+/// second value is empty until `GET /v1/federation/self-key-record` is ported.
 ///
 /// # Errors
-/// As [`register_node_key`].
+/// The store already names another key as its node, or the statement door
+/// refuses the record.
 pub async fn register_node_key_with_record(
-    engine: &ciris_persist::prelude::Engine,
-    identity: &ciris_verify_core::self_at_login::HardwareRootedIdentity,
+    engine: &crate::gone::persist::prelude::Engine,
+    signer: &Arc<crate::gone::persist::prelude::LocalSigner>,
 ) -> Result<(String, String)> {
-    use ciris_persist::federation::{Error as FederationError, SignedKeyRecord};
-    use ciris_verify_core::federation_self_record::produce_self_key_record;
-
-    let valid_from = chrono::Utc::now().to_rfc3339();
-    let v_rec = produce_self_key_record(
-        identity,
-        identity_type::NODE,
-        &valid_from,
-        crate::identity_ttl::valid_until_str().as_deref(),
-        &[],
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("produce node self key record: {e}"))?;
-    let mut signed: SignedKeyRecord = serde_json::from_value(serde_json::to_value(&v_rec)?)
-        .map_err(|e| anyhow::anyhow!("bridge verify→persist node SignedKeyRecord: {e}"))?;
-    // See `compose::build_self_key_record`: under a live TEST anchor the node key
-    // may be a root's charter holder, and persist v47.3.0 (CIRISPersist#901)
-    // reads an evidence-less holder as an invalid root. Row metadata, outside
-    // the signed envelope; served to peers in `record_json` as is.
-    if crate::test_anchor_marker_active() {
-        signed.record.attestation_evidence = Some(crate::software_only_test_marker());
-    }
-    let key_id = signed.record.key_id.clone();
-    let pair = (
-        signed.record.pubkey_ed25519_base64.clone(),
-        signed.record.pubkey_ml_dsa_65_base64.clone(),
-    );
-    let record_json = serde_json::to_string(&signed)
-        .map_err(|e| anyhow::anyhow!("serialize node SignedKeyRecord: {e}"))?;
-
-    match engine.register_federation_key(signed).await {
-        Ok(()) => {
-            tracing::info!(node_key_id = %key_id, "node key registered (identity_type=node)");
-        }
-        Err(FederationError::Conflict(_)) => {
-            refuse_a_second_pair(engine, &key_id, &pair).await?;
-            tracing::debug!(node_key_id = %key_id, "node key already registered — idempotent");
-        }
-        Err(e) => return Err(anyhow::anyhow!("register node key {key_id}: {e}")),
-    }
-    Ok((key_id, record_json))
+    let node = engine
+        .try_split_node_engine(signer.clone())
+        .map_err(|e| anyhow::anyhow!("build the node-signed engine: {e}"))?;
+    let key_id = node
+        .register_self_federation_key(identity_type::NODE, crate::identity_ttl::valid_until(), None)
+        .await
+        .map_err(|e| anyhow::anyhow!("register node key (key:record): {e}"))?;
+    tracing::info!(node_key_id = %key_id, "node key registered (identity_type=node)");
+    Ok((key_id, String::new()))
 }
 
 /// A `Conflict` from registering a key is "already registered" ONLY when the
@@ -941,7 +951,7 @@ pub async fn register_node_key_with_record(
 /// The held record names a different Ed25519 or ML-DSA-65 key, or it cannot
 /// be read.
 pub async fn refuse_a_second_pair(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     key_id: &str,
     (ed, pqc): &(String, Option<String>),
 ) -> Result<()> {
@@ -990,7 +1000,7 @@ pub fn set_aside_half_identity(
     alias: &str,
     identity_dir: &std::path::Path,
 ) -> Result<Vec<std::path::PathBuf>> {
-    if identity_dir.join("ml_dsa_65.seed").exists()
+    if pqc_seed_path(alias, identity_dir).exists()
         || identity_dir.join(crate::config::SEED_FILENAME).exists()
     {
         return Ok(Vec::new());
@@ -1063,7 +1073,7 @@ pub fn set_aside_half_identity(
 /// # Errors
 /// Directory read failure, or mint/registration failure for the node key.
 pub async fn resolve_node_identity(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     configured_key_id: &str,
     keystore_alias: &str,
     identity_dir: &std::path::Path,
@@ -1086,14 +1096,14 @@ pub async fn resolve_node_identity(
         IdentityVerdict::Actor { roles }
         | IdentityVerdict::Fused { roles }
         | IdentityVerdict::OtherInfrastructure { roles } => {
-            let (signer, identity) = node_signer(
+            let signer = node_signer(
                 keystore_alias,
                 identity_dir,
                 Some(engine.federation_directory().as_ref()),
             )
             .await?;
             let (node_key_id, record_json) =
-                register_node_key_with_record(engine, &identity).await?;
+                register_node_key_with_record(engine, &signer).await?;
             // The process holds the node's pen — and its public record — from
             // here on (CIRISServer#563).
             set_node_signer(signer.clone(), record_json);
@@ -1131,7 +1141,7 @@ pub struct NodeIdentityResolution {
     pub verdict: IdentityVerdict,
     /// The node key's signer, present exactly when a split happened. Needed to
     /// author rows AS the node while the engine signs as the actor.
-    pub signer: Option<std::sync::Arc<ciris_persist::prelude::LocalSigner>>,
+    pub signer: Option<std::sync::Arc<crate::gone::persist::prelude::LocalSigner>>,
 }
 
 impl NodeIdentityResolution {
@@ -1165,99 +1175,47 @@ impl NodeIdentityResolution {
 /// is the correct outcome for "we could not establish who owns this", and why
 /// this returns the error rather than swallowing it.
 pub async fn move_owner_binding_to_node_key(
-    engine: &ciris_persist::prelude::Engine,
-    owner_signer: &ciris_persist::prelude::LocalSigner,
+    engine: &crate::gone::persist::prelude::Engine,
+    owner_signer: &crate::gone::persist::prelude::LocalSigner,
     actor_key_id: &str,
     node_key_id: &str,
 ) -> Result<Option<OwnerBindingMove>> {
-    use ciris_persist::federation::admission::owner_of;
-
-    let dir = engine.federation_directory();
-
-    // Already owned ⇒ nothing to move. Checked FIRST so a re-boot after a
-    // successful migration is a cheap no-op rather than a re-emit.
-    if owner_of(dir.as_ref(), node_key_id).await?.is_some() {
-        return Ok(None);
-    }
-
-    let Some(owner_key_id) = owner_of(dir.as_ref(), actor_key_id).await? else {
-        // The actor key is not owned either, so there is no binding to move and
-        // nothing to infer. Not an error: an unclaimed node is a real state.
-        return Ok(None);
+    // 0.6: a claim binds the NODE key from the start (the split happens
+    // before any claim, and 0.6 carries no 0.5 rows), so on every boot after
+    // the first there is nothing to move. Only an owner binding that names
+    // the ACTOR key while the node key has none would need a move.
+    let _ = owner_signer;
+    let owned = |k: &str| {
+        let k = k.to_owned();
+        async move {
+            crate::auth::ownership::node_owner(engine, &k)
+                .await
+                .map_err(|e| anyhow::anyhow!("owner reading of {k}: {e}"))
+        }
     };
-
-    // The signer must BE that owner. Anything else would be this node asserting
-    // an ownership claim on behalf of a party whose key it does not hold.
-    if owner_signer.key_id() != owner_key_id {
-        anyhow::bail!(
-            "refusing to move the owner-binding: the actor key is owned by {owner_key_id:?} \
-             but this node holds a signer for {:?}. Moving it would mean authoring an \
-             ownership claim as a party whose key we do not have.",
-            owner_signer.key_id()
-        );
+    if owned(node_key_id).await?.is_some() || owned(actor_key_id).await?.is_none() {
+        return Ok(None);
     }
-
-    let infra_scopes: Vec<String> = crate::auth::ownership::OWNER_BINDING_INFRA_SCOPES
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    let cohort = ciris_persist::federation::types::cohort_scope::SELF;
-
-    let binding = crate::auth::ownership::build_signed_owner_binding(
-        owner_signer,
-        node_key_id,
-        &infra_scopes,
-        cohort,
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("build owner-binding for the node key: {e}"))?;
-
-    crate::auth::ownership::apply_signed_owner_binding(
-        engine,
-        node_key_id,
-        cohort,
-        ciris_persist::prelude::HybridPolicy::Strict,
-        &binding,
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("apply owner-binding for the node key: {e}"))?;
-
-    tracing::info!(
-        owner_key_id = %owner_key_id,
-        from_key_id = %actor_key_id,
-        to_key_id = %node_key_id,
-        "owner-binding moved onto the node key — the same owner, the same infra scopes, \
-         a different subject. `owner_of(node)` now resolves, so CC 3.4.7.3 Clause D can be \
-         answered for agents acting through this node."
-    );
-    Ok(Some(OwnerBindingMove {
-        owner_key_id,
-        from_key_id: actor_key_id.to_owned(),
-        to_key_id: node_key_id.to_owned(),
-    }))
+    anyhow::bail!("node_key.split_awaits_persist: moving the owner binding to a split node key needs a v62 producer")
 }
 
 /// Does `key` carry a FEDERATION-scope owner-binding? Strict: a directory read
 /// failure is an error, never a guess (the caller acts as the owner on a yes).
 async fn federation_scoped_owner_binding(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     key: &str,
 ) -> Result<bool> {
-    use crate::attestation_reads::AllAttestations as _;
-    use ciris_persist::federation::types::{attestation_type, cohort_scope};
-    let rows = engine
-        .federation_directory()
-        .attestations_to_all(key)
+    // 0.6: the owner reading names the owner; the ownership family's rows
+    // say where each binding is placed.
+    let Some(owner) = crate::auth::ownership::node_owner(engine, key)
         .await
-        .map_err(|e| anyhow::anyhow!("attestations_to_all({key}): {e:#}"))?;
-    Ok(rows.iter().any(|a| {
-        a.attestation_type == attestation_type::DELEGATES_TO
-            && a.cohort_scope == cohort_scope::FEDERATION
-            && a.attestation_envelope
-                .get("delegation_purpose")
-                .and_then(|v| v.as_str())
-                == Some(crate::auth::ownership::OWNER_BINDING_PURPOSE)
-    }))
+        .map_err(|e| anyhow::anyhow!("owner reading of {key}: {e}"))?
+    else {
+        return Ok(false);
+    };
+    crate::auth::ownership::owner_binding_is_announced(engine, key, &owner)
+        .await
+        .map_err(|e| anyhow::anyhow!("owner binding scopes of {key}: {e}"))
 }
 
 /// **The announce follows the owner across the split.** When the ACTOR key's
@@ -1274,8 +1232,8 @@ async fn federation_scoped_owner_binding(
 ///
 /// Returns the new federation binding's id, or `None` when nothing was owed.
 pub async fn carry_announce_to_node_key(
-    engine: &ciris_persist::prelude::Engine,
-    owner_signer: &ciris_persist::prelude::LocalSigner,
+    engine: &crate::gone::persist::prelude::Engine,
+    owner_signer: &crate::gone::persist::prelude::LocalSigner,
     actor_key_id: &str,
     node_key_id: &str,
 ) -> Result<Option<String>> {
@@ -1307,8 +1265,8 @@ pub async fn carry_announce_to_node_key(
 /// owner-binding onto the node key ([`move_owner_binding_to_node_key`]), then
 /// carry an announce across ([`carry_announce_to_node_key`]).
 pub async fn follow_owner_across_split(
-    engine: &ciris_persist::prelude::Engine,
-    owner_signer: &ciris_persist::prelude::LocalSigner,
+    engine: &crate::gone::persist::prelude::Engine,
+    owner_signer: &crate::gone::persist::prelude::LocalSigner,
     actor_key_id: &str,
     node_key_id: &str,
 ) -> Result<(Option<OwnerBindingMove>, Option<String>)> {
@@ -1343,7 +1301,7 @@ pub async fn follow_owner_across_split(
 /// owner seed is registered in this process, or when everything already
 /// moved. `Err` only when the owner IS resolvable and a re-sign failed.
 pub async fn migrate_consent_to_owner(
-    engine: &std::sync::Arc<ciris_persist::prelude::Engine>,
+    engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>,
 ) -> Result<Vec<String>> {
     if !crate::peer::owner_authored_consent_enabled() {
         return Ok(Vec::new());
@@ -1371,7 +1329,7 @@ pub async fn migrate_consent_to_owner(
         .iter()
         .filter_map(|g| {
             let peer = g.subject_key_ids.first()?.clone();
-            let for_key = ciris_persist::federation::consent_by_humans::for_key_id_of(
+            let for_key = crate::gone::persist::federation::consent_by_humans::for_key_id_of(
                 &g.attestation_envelope,
             )?
             .to_owned();
@@ -1453,53 +1411,11 @@ pub async fn migrate_consent_to_owner(
 /// Publish the node key's own occurrence under `owner`, signed by the node —
 /// unless the node already agreed to that pair. Returns whether it published.
 async fn publish_node_occurrence(
-    engine: &ciris_persist::prelude::Engine,
-    node: &std::sync::Arc<ciris_persist::prelude::LocalSigner>,
+    engine: &crate::gone::persist::prelude::Engine,
+    node: &std::sync::Arc<crate::gone::persist::prelude::LocalSigner>,
     owner: &str,
 ) -> Result<bool> {
-    use ciris_persist::engine::BackendDispatch;
-    use ciris_persist::federation::key_grant::publish_self_occurrence_with_local_signer;
-    let node_key = node.derived_key_id();
-    let dir = engine.federation_directory();
-    // The peer-portable question: is the CURRENT signed row for the pair the
-    // node's own? `occurrence_agreed_to` is the wrong test here: this node
-    // trusts its own rows locally and reads the history, so it answered yes
-    // while peers held only the identity-signed row.
-    let current_is_mine = dir
-        .list_signed_identity_occurrences_for(owner)
-        .await
-        .map_err(|e| anyhow::anyhow!("list_signed_identity_occurrences_for({owner}): {e}"))?
-        .iter()
-        .any(|r| {
-            r.identity_occurrence.occurrence_key_id == node_key && r.attesting_key_id == node_key
-        });
-    if current_is_mine {
-        return Ok(false);
-    }
-    let class = crate::backend::host_device_class();
-    let published = match engine.backend() {
-        BackendDispatch::Sqlite(b) => {
-            publish_self_occurrence_with_local_signer(b.as_ref(), node, owner, class, None).await
-        }
-        #[cfg(target_os = "linux")]
-        BackendDispatch::Postgres(b) => {
-            publish_self_occurrence_with_local_signer(b.as_ref(), node, owner, class, None).await
-        }
-        // Persist's postgres backend can be compiled in on other targets
-        // (feature unification), but a split home there runs on sqlite.
-        #[allow(unreachable_patterns)]
-        _ => anyhow::bail!("the node's occurrence is published on sqlite or linux postgres only"),
-    }
-    .map_err(|e| anyhow::anyhow!("publish the node's occurrence under {owner}: {e}"))?;
-    tracing::info!(
-        node_key_id = %node_key,
-        owner_key_id = %owner,
-        device_class = class,
-        occurrence = %published.identity_occurrence.occurrence_key_id,
-        "split home: the node agreed, in its own hand, to be its owner's device — peers now \
-         count it as one (room content, room keys and key wraps reach it)"
-    );
-    Ok(true)
+    anyhow::bail!("node_key.occurrence_awaits_persist: the 0.5 occurrence publish takes a v62 producer (edition2::occurrence)")
 }
 
 /// CIRISServer#871 — on a split home, **the agent agrees, in its own hand, to be
@@ -1513,40 +1429,17 @@ async fn publish_node_occurrence(
 ///
 /// A no-op when the current signed row for the pair is already the agent's.
 pub async fn publish_agent_occurrence(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     agent_key: &str,
     owner: &str,
 ) -> Result<bool> {
-    use ciris_persist::federation::types::device_class;
-    let current_is_mine = engine
-        .federation_directory()
-        .list_signed_identity_occurrences_for(owner)
-        .await
-        .map_err(|e| anyhow::anyhow!("list_signed_identity_occurrences_for({owner}): {e}"))?
-        .iter()
-        .any(|r| {
-            r.identity_occurrence.occurrence_key_id == agent_key && r.attesting_key_id == agent_key
-        });
-    if current_is_mine {
-        return Ok(false);
-    }
-    engine
-        .publish_self_occurrence(owner, device_class::AGENT, None)
-        .await
-        .map_err(|e| anyhow::anyhow!("publish the agent's occurrence under {owner}: {e}"))?;
-    tracing::info!(
-        agent_key_id = %agent_key,
-        owner_key_id = %owner,
-        "split home: the agent agreed, in its own hand, to be its owner's occurrence — its \
-         rows now resolve to the person, and the owner's approvals seat (tracked: CIRISServer#871)"
-    );
-    Ok(true)
+    anyhow::bail!("node_key.occurrence_awaits_persist: the 0.5 occurrence publish takes a v62 producer (edition2::occurrence)")
 }
 
 /// Publish the agent's agreement, logging rather than failing: the anchor it
 /// completes has already been written.
 async fn reaffirm_agent_occurrence(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     agent_key: &str,
     owner: &str,
 ) {
@@ -1581,7 +1474,7 @@ async fn reaffirm_agent_occurrence(
 /// registered; the human already anchors the agent (idempotent). `Err` when the
 /// node IS owned and split and the ceremony fails.
 pub async fn anchor_agent_to_owner(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
 ) -> Result<Option<String>> {
     let anchored = anchor_agent_to_owner_inner(engine).await;
     // AFTER the ceremony, on every path (fresh anchor, already anchored, or a
@@ -1600,10 +1493,10 @@ pub async fn anchor_agent_to_owner(
 /// agreement, neither peer held it). Every "is this node one of U's devices"
 /// read on the chat path — room content, the room key, key-grant wraps, the
 /// room hold — needs it. A no-op on a standalone or unowned node.
-pub async fn reaffirm_node_occurrence(engine: &ciris_persist::prelude::Engine) {
+pub async fn reaffirm_node_occurrence(engine: &crate::gone::persist::prelude::Engine) {
     if let Some(node) = held_node_signer() {
         let node_key = node.derived_key_id();
-        let owner = ciris_persist::federation::admission::owner_of(
+        let owner = crate::auth::ownership::owner_of(
             engine.federation_directory().as_ref(),
             &node_key,
         )
@@ -1631,11 +1524,11 @@ pub async fn reaffirm_node_occurrence(engine: &ciris_persist::prelude::Engine) {
 }
 
 async fn anchor_agent_to_owner_inner(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
 ) -> Result<Option<String>> {
-    use ciris_persist::engine::{SelfAtLoginInput, SelfAtLoginOccurrence};
-    use ciris_persist::federation::types::device_class;
-
+    // 0.6: the standalone guards are ported (no split, or the node key is the
+    // engine's: nothing to anchor). The split-home anchor ceremony built a
+    // v39 `SelfAtLoginOccurrence`, which is gone: still a port item.
     let engine_key = engine
         .local_derived_key_id()
         .await
@@ -1643,108 +1536,11 @@ async fn anchor_agent_to_owner_inner(
     let Some(held) = held_node_signer() else {
         return Ok(None);
     };
-    let node_key = held.derived_key_id();
-    if node_key == engine_key {
+    if held.derived_key_id() == engine_key {
         return Ok(None);
     }
-    let agent_key = engine_key;
-    let owner = match ciris_persist::federation::admission::owner_of(
-        engine.federation_directory().as_ref(),
-        &node_key,
-    )
-    .await
-    {
-        Ok(Some(o)) => o,
-        Ok(None) => return Ok(None),
-        Err(e) => anyhow::bail!("owner_of({node_key}): {e}"),
-    };
-    let stewards = engine
-        .steward_bindings_of(&agent_key)
-        .await
-        .map_err(|e| anyhow::anyhow!("steward_bindings_of({agent_key}): {e}"))?;
-    // Already anchored — unless the node's occurrence carries the wrong device
-    // class (persist v53 S1). Every owned node was issued as `server` until
-    // 0.5.220; that row is the OWNER's signed row, so edge cannot re-class it
-    // (`Provisioned::ReclassNeedsSigner`). This fold is what re-issues it, with
-    // the host's real class, on the owner's pen.
-    let misclassed = match engine
-        .federation_directory()
-        .list_identity_occurrences_for(&owner)
-        .await
-    {
-        Ok(occs) => occs.iter().any(|o| {
-            o.occurrence_key_id == node_key && o.device_class != crate::backend::host_device_class()
-        }),
-        Err(_) => false,
-    };
-    if stewards.iter().any(|s| s == &owner) && !misclassed {
-        // Anchored before CIRISServer#871: heal the agent's own agreement.
-        reaffirm_agent_occurrence(engine, &agent_key, &owner).await;
-        return Ok(None);
-    }
-    let Some((seed_dir, default_alias)) = held_user_seed_dir() else {
-        tracing::warn!(
-            agent_key_id = %agent_key,
-            owner_key_id = %owner,
-            "split home is owned but no user seed dir is registered — the agent stays \
-             un-anchored to its human (consent reads for the agent find no steward)"
-        );
-        return Ok(None);
-    };
-    let alias = crate::active_user_alias(&seed_dir, &default_alias);
-    let backend = crate::identity::read_user_backend_marker(&seed_dir, &alias)
-        .map(|l| crate::identity::user_backend_from_label(&l))
-        .unwrap_or(crate::identity::UserIdentityBackend::Software);
-    let login_signer =
-        crate::identity::hardware_user_login_signer(backend, &alias, seed_dir).await?;
-    if login_signer.derived_key_id() != owner {
-        anyhow::bail!(
-            "the user seed at alias {alias:?} derives {:?}, not the steward {owner:?} of \
-             {node_key} — not running a login ceremony as anyone but the owner",
-            login_signer.derived_key_id()
-        );
-    }
-    let enc = crate::backend::content_kem_pubkeys(engine)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let pair_id = format!("fold:{owner}:{agent_key}");
-    let outcome = engine
-        .self_at_login(SelfAtLoginInput {
-            identity_key_id: owner.clone(),
-            identity_signer: Some(std::sync::Arc::new(login_signer)),
-            app: SelfAtLoginOccurrence {
-                occurrence_key_id: node_key.clone(),
-                // The host's real class (persist v53 S1): a person's phone or
-                // laptop must stay in the audience for their own content.
-                device_class: crate::backend::host_device_class().to_owned(),
-                hardware_attestation: None,
-                encryption_pubkeys: enc.clone(),
-                transport_destinations: Vec::new(),
-            },
-            agent: SelfAtLoginOccurrence {
-                occurrence_key_id: agent_key.clone(),
-                device_class: device_class::AGENT.to_owned(),
-                hardware_attestation: None,
-                encryption_pubkeys: enc,
-                transport_destinations: Vec::new(),
-            },
-            bilateral_pair_id: pair_id.clone(),
-            delegation_scope: None,
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("self_at_login(owner={owner}, agent={agent_key}): {e}"))?;
-    reaffirm_agent_occurrence(engine, &agent_key, &owner).await;
-    tracing::info!(
-        owner_key_id = %owner,
-        agent_key_id = %agent_key,
-        node_key_id = %node_key,
-        delegation_promoted = outcome.delegation_promoted,
-        occurrences_published = outcome.occurrences_published.len(),
-        occurrences_local_only = outcome.occurrences_local_only.len(),
-        "split home: the agent is now an OCCURRENCE of its human — the login ceremony \
-         anchors it, so consent for this agent resolves to the person (CIRISServer#601)"
-    );
-    Ok(Some(pair_id))
+    tracing::info!("0.6: split-home agent anchor to owner not ported");
+    Ok(None)
 }
 
 /// Heal the OWNER's registration record if it predates persist #659
@@ -1755,7 +1551,7 @@ async fn anchor_agent_to_owner_inner(
 /// resolution refuses and the record stays as it is — nobody re-signs a key
 /// they do not hold). Otherwise the record's state after this call.
 pub async fn heal_owner_key_record(
-    engine: &std::sync::Arc<ciris_persist::prelude::Engine>,
+    engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>,
 ) -> Result<Option<crate::auth::ownership::OwnerKeyRecordState>> {
     let engine_key = engine
         .local_derived_key_id()
@@ -1837,7 +1633,7 @@ pub fn seated_announce_word() -> Option<&'static str> {
 
 /// See [`SeatedAnnounce`]. Never fails the boot; the caller logs the verdict.
 pub async fn ensure_seated_canonical_announced(
-    engine: &std::sync::Arc<ciris_persist::prelude::Engine>,
+    engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>,
 ) -> SeatedAnnounce {
     let verdict = seated_announce_inner(engine).await;
     *SEATED_ANNOUNCE.lock().unwrap_or_else(|p| p.into_inner()) = verdict.word();
@@ -1845,7 +1641,7 @@ pub async fn ensure_seated_canonical_announced(
 }
 
 async fn seated_announce_inner(
-    engine: &std::sync::Arc<ciris_persist::prelude::Engine>,
+    engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>,
 ) -> SeatedAnnounce {
     let node_key = match wire_identity() {
         Some(w) => w.to_owned(),
@@ -1902,7 +1698,7 @@ async fn seated_announce_inner(
 /// on the held node key, else the engine key); the id handed to the emitter is
 /// the steward `owner_of` named, never derived from the pen.
 pub async fn accept_roots_as_owner(
-    engine: &std::sync::Arc<ciris_persist::prelude::Engine>,
+    engine: &std::sync::Arc<crate::gone::persist::prelude::Engine>,
 ) -> Result<Option<Vec<String>>> {
     let engine_key = engine
         .local_derived_key_id()
@@ -1921,10 +1717,11 @@ pub async fn accept_roots_as_owner(
         );
         return Ok(None);
     };
-    let accepted = crate::mesh_genesis::accept_trust_roots_as_owner(engine, signer, &pen.key_id)
-        .await
-        .map_err(|e| anyhow::anyhow!("owner root acceptance: {e}"))?;
-    Ok(Some(accepted))
+    // 0.6: persist's accept-root producer emits rows Verify refuses (the v62
+    // producer audit); the owner's root acceptance is skipped until it is fixed.
+    let _ = signer;
+    tracing::info!("0.6: owner root acceptance not ported (accept-root producer)");
+    Ok(None)
 }
 
 const REPRODUCIBLE_PAYLOAD_MEMBERS: &[&str] = &[
@@ -1948,8 +1745,8 @@ const REPRODUCIBLE_PAYLOAD_MEMBERS: &[&str] = &[
 /// unmigrated and visible; dropping the member silently widens a consent grant,
 /// which is the failure this function exists to prevent.
 fn policy_of(
-    grant: &ciris_persist::federation::types::Attestation,
-    node_signer: &std::sync::Arc<ciris_persist::prelude::LocalSigner>,
+    grant: &crate::gone::persist::federation::types::Attestation,
+    node_signer: &std::sync::Arc<crate::gone::persist::prelude::LocalSigner>,
 ) -> Result<(crate::peer::ConsentGrantOptions, Vec<String>)> {
     let payload = grant
         .attestation_envelope
@@ -2107,12 +1904,10 @@ fn policy_of(
 /// If the engine does not hold `actor_key_id` (we cannot prove possession of a key
 /// we do not have), or if registration or binding fails.
 pub async fn register_actor_occurrence(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     actor_key_id: &str,
     root_identity_key_id: Option<&str>,
 ) -> Result<()> {
-    use ciris_persist::federation::types::{device_class, identity_type};
-
     let signer = crate::attest::KeySigner::Engine(engine);
     let derived = signer
         .key_id()
@@ -2129,40 +1924,28 @@ pub async fn register_actor_occurrence(
         );
     }
 
-    crate::attest::register_key(
-        engine,
-        crate::attest::KeySigner::Engine(engine),
-        actor_key_id,
-        identity_type::AGENT,
-        serde_json::Value::Null,
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("register actor key {actor_key_id}: {e}"))?;
-
     let identity_key_id = root_identity_key_id.unwrap_or(actor_key_id);
-    crate::auth::occurrence::bind_occurrence_core(
-        engine,
-        identity_key_id,
-        actor_key_id,
-        device_class::AGENT,
-        None,
-        None,
-        None,
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("bind actor occurrence {actor_key_id}: {e}"))?;
+    anyhow::ensure!(
+        identity_key_id == actor_key_id,
+        "node_key.occurrence_awaits_persist: binding {actor_key_id} under {identity_key_id} wrote a \
+         0.5 occurrence row, which persist 63 has no door for"
+    );
+    engine
+        .register_self_federation_key(identity_type::AGENT, crate::identity_ttl::valid_until(), None)
+        .await
+        .map_err(|e| anyhow::anyhow!("register actor key {actor_key_id} (key:record): {e}"))?;
 
     tracing::info!(
         actor_key_id = %actor_key_id,
         identity_key_id = %identity_key_id,
         independent = root_identity_key_id.is_none(),
-        "actor key registered and bound as an agent occurrence"
+        "actor key registered (identity_type=agent)"
     );
     Ok(())
 }
 
 pub async fn provision_node_identity(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     keystore_alias: &str,
     identity_dir: &std::path::Path,
     actor_key_id: Option<&str>,
@@ -2178,13 +1961,13 @@ pub async fn provision_node_identity(
     if let Some(home) = identity_dir.parent() {
         crate::key_tier::pin_process_tier(home);
     }
-    let (signer, identity) = node_signer(
+    let signer = node_signer(
         keystore_alias,
         identity_dir,
         Some(engine.federation_directory().as_ref()),
     )
     .await?;
-    let (key_id, record_json) = register_node_key_with_record(engine, &identity).await?;
+    let (key_id, record_json) = register_node_key_with_record(engine, &signer).await?;
 
     // ── The readiness gate: edge must not start on a half-provisioned identity ──
     //
@@ -2318,7 +2101,7 @@ static WIRE_IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// The signer this process HOLDS for the node key, once the split has minted or
 /// adopted one. `None` on a standalone node, whose engine is the node and signs
 /// for it directly.
-static NODE_SIGNER: std::sync::OnceLock<std::sync::Arc<ciris_persist::prelude::LocalSigner>> =
+static NODE_SIGNER: std::sync::OnceLock<std::sync::Arc<crate::gone::persist::prelude::LocalSigner>> =
     std::sync::OnceLock::new();
 
 /// The node key's own self-signed `SignedKeyRecord`, as the JSON a peer
@@ -2358,11 +2141,13 @@ pub fn held_user_seed_dir() -> Option<(std::path::PathBuf, String)> {
 /// without knowing the split happened. A second set with a different key is
 /// the same boot-ordering bug `set_wire_identity` refuses.
 pub fn set_node_signer(
-    signer: std::sync::Arc<ciris_persist::prelude::LocalSigner>,
+    signer: std::sync::Arc<crate::gone::persist::prelude::LocalSigner>,
     key_record_json: String,
 ) {
     let attempted = signer.derived_key_id();
-    let _ = NODE_KEY_RECORD.set(key_record_json);
+    if !key_record_json.is_empty() {
+        let _ = NODE_KEY_RECORD.set(key_record_json);
+    }
     if let Err(_rejected) = NODE_SIGNER.set(signer) {
         let already = NODE_SIGNER.get().map(|s| s.derived_key_id());
         if already.as_deref() != Some(attempted.as_str()) {
@@ -2378,32 +2163,60 @@ pub fn set_node_signer(
 
 /// The signer held for the node key, if this process split one off.
 #[must_use]
-pub fn held_node_signer() -> Option<std::sync::Arc<ciris_persist::prelude::LocalSigner>> {
+pub fn held_node_signer() -> Option<std::sync::Arc<crate::gone::persist::prelude::LocalSigner>> {
     NODE_SIGNER.get().cloned()
 }
 
-/// The held node key in EDGE's signer type — what the chat plane's `node`
-/// signer is on a split home. `None` when no split happened (the engine's key
-/// IS the node, and compose's own signer stays).
+
+/// The reason the mesh is not started on a key that is not this home's node
+/// key (persist 63.1 refuses a route an agent's key writes,
+/// `occurrence_transport_not_node`).
+pub const MESH_NEEDS_THE_NODE_KEY: &str = "node_key.mesh_needs_the_node_key";
+
+/// **The engine and key the mesh runs as** — the node, never the agent. On a
+/// split home (a node signer held, as the server's boot holds it) that is the
+/// node-signed engine (`node_engine`) and its key, as compose starts the mesh.
+/// Otherwise this engine's own key: kept when its record is typed `node`,
+/// registered as `node` when it has no record yet, and refused by name
+/// ([`MESH_NEEDS_THE_NODE_KEY`]) when its record is another type (an agent's
+/// key, registered as `agent`, whose home has no node key held here).
 ///
-/// The agent never signs as the node (Eric, 2026-10-28). On a split home the
-/// engine is the AGENT, and a row a peer must admit as this node's — the
-/// co-scrub on a room row, a room epoch's key-grant set, a holding claim — is
-/// lifted by the peer through the node's OWNER-BINDING, which replicates. An
-/// agent has none: its tie to the person is a `self` row no peer receives, so
-/// every agent-signed room row was refused on the far side
-/// (`signer_not_active_member`, NoHolders).
-#[must_use]
-pub fn held_node_edge_signer() -> Option<std::sync::Arc<ciris_edge::identity::LocalSigner>> {
-    let node = held_node_signer()?;
-    let pqc = node.pqc_signer()?;
-    Some(std::sync::Arc::new(ciris_edge::identity::LocalSigner::new(
-        node.derived_key_id(),
-        std::sync::Arc::new(ciris_persist::signing::LocalSignerHardwareAdapter::new(
-            node.clone(),
+/// # Errors
+/// The refusal above, or a key the engine cannot derive or register.
+pub async fn mesh_identity(
+    engine: &Arc<crate::gone::persist::prelude::Engine>,
+) -> Result<(Arc<crate::gone::persist::prelude::Engine>, String), String> {
+    if held_node_signer().is_some() {
+        let node = Arc::new(node_engine(engine)?);
+        let key_id = node
+            .local_derived_key_id()
+            .await
+            .map_err(|e| format!("the node engine's key: {e}"))?;
+        return Ok((node, key_id));
+    }
+    let own = engine
+        .local_derived_key_id()
+        .await
+        .map_err(|e| format!("this engine's key: {e}"))?;
+    let held = crate::held_key::held(engine.federation_directory().as_ref(), &own)
+        .await
+        .map_err(|e| format!("read the key record of {own}: {e}"))?;
+    match held {
+        Some(k) if k.identity_type.iter().any(|t| t == identity_type::NODE) => Ok((Arc::clone(engine), own)),
+        Some(k) => Err(format!(
+            "{MESH_NEEDS_THE_NODE_KEY}: this engine's key {own} is registered as {:?}, not as a node, \
+             and no node key is held in this process; the mesh runs as the node (start the node \
+             with its home, which mints and holds the node key)",
+            k.identity_type
         )),
-        Some(pqc),
-    )))
+        None => {
+            let key_id = engine
+                .register_self_federation_key(identity_type::NODE, None, None)
+                .await
+                .map_err(|e| format!("register this engine's key as a node: {e}"))?;
+            Ok((Arc::clone(engine), key_id))
+        }
+    }
 }
 
 /// **THIS node's key id** — the NODE row of the table in the module docs. The
@@ -2413,7 +2226,7 @@ pub fn held_node_edge_signer() -> Option<std::sync::Arc<ciris_edge::identity::Lo
 ///
 /// # Errors
 /// Only on a standalone node whose engine cannot derive its key id.
-pub async fn this_node_id(engine: &ciris_persist::prelude::Engine) -> Result<String> {
+pub async fn this_node_id(engine: &crate::gone::persist::prelude::Engine) -> Result<String> {
     match wire_identity() {
         Some(w) => Ok(w.to_owned()),
         None => engine
@@ -2430,18 +2243,29 @@ pub async fn this_node_id(engine: &ciris_persist::prelude::Engine) -> Result<Str
 /// node's and a peer lifts it through the owner-binding (see
 /// [`held_node_edge_signer`]). On a standalone node, `engine` itself.
 #[must_use]
-pub fn node_engine(engine: &ciris_persist::prelude::Engine) -> ciris_persist::prelude::Engine {
+///
+/// 0.6 rev 17: a split home's node-signed engine awaits persist
+/// (`Engine::from_shared_with_local` is not in v62): `Err` naming
+/// [`SPLIT_ENGINE_AWAITS_PERSIST`], never a row signed by the wrong key.
+pub fn node_engine(
+    engine: &crate::gone::persist::prelude::Engine,
+) -> Result<crate::gone::persist::prelude::Engine, String> {
+    // 0.6: the standalone node (no split) is the engine itself, ported. A
+    // split home's node-signed engine used `Engine::from_shared_with_local`,
+    // which persist v62 does not have: still a port item.
+    // Persist 62.0.3 `Engine::try_split_node_engine`: an engine over the same
+    // backend whose signer is the held node key. A backend that already
+    // knows another key as its node is refused by persist, by name.
     match held_node_signer() {
-        Some(node) => ciris_persist::prelude::Engine::from_shared_with_local(
-            engine.backend().clone(),
-            std::sync::Arc::new(ciris_persist::signing::LocalSignerHardwareAdapter::new(
-                node.clone(),
-            )),
-            Some(node),
-        ),
-        None => engine.clone(),
+        None => Ok(engine.clone()),
+        Some(node) => engine
+            .try_split_node_engine(node)
+            .map_err(|e| format!("{SPLIT_ENGINE_AWAITS_PERSIST}: the node-signed engine could not be built: {e}")),
     }
 }
+
+/// The reason a split home's node-signed act is refused (0.6 rev 17).
+pub const SPLIT_ENGINE_AWAITS_PERSIST: &str = "node_key.split_engine_awaits_persist";
 
 /// The node key's self-signed `SignedKeyRecord` JSON, if this process split one
 /// off — what `GET /v1/federation/self-key-record` must serve on a split node,
@@ -2473,7 +2297,7 @@ static ACTOR_IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// Deliberately not defaulted: "unregistered" and "node" are different facts, and
 /// a surface that renders them alike is what this exists to stop.
 pub async fn identity_type_of(
-    engine: &ciris_persist::prelude::Engine,
+    engine: &crate::gone::persist::prelude::Engine,
     key_id: &str,
 ) -> Option<String> {
     engine
@@ -2538,7 +2362,7 @@ pub enum StartupGate {
 /// `is_first_run` fails CLOSED (a directory error reads as NOT first-run), so an
 /// unreadable directory lets the node start rather than stranding it unreachable —
 /// the same direction the claim routes chose.
-pub async fn startup_gate(engine: &ciris_persist::prelude::Engine) -> StartupGate {
+pub async fn startup_gate(engine: &crate::gone::persist::prelude::Engine) -> StartupGate {
     let unclaimed = crate::auth::bootstrap::is_first_run(engine).await;
     gate_for(actor_identity(), unclaimed)
 }

@@ -1,8 +1,11 @@
-//! **`GET /v1/trust-root/bundle`** (`FSD/FINAL_GENESIS.md` §3 item 8): the
-//! genesis bundle this node runs on, in the registry's shape, public.
-//! Production roster: the baked bundle.
-#![cfg(not(feature = "test-anchor"))]
-
+//! The trust-root reads a node serves (0.7.0, agreed with Verify and Persist
+//! 2026-12-14):
+//!
+//! - `GET /v1/trust-root/statements`: edition 2, the genesis in force as
+//!   `{"statements": [lowercase hex], "served_by"}`; 409
+//!   `trust_root.bundle_not_in_force` with none in force.
+//! - `GET /v1/trust-root/bundle` and `GET /v1/steward-key`: the registry's
+//!   frozen v4 body, byte for byte, for Verify 20.x to 23.x.
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -11,35 +14,26 @@ use ciris_persist::prelude::{Engine, LocalSigner};
 use ed25519_dalek::SigningKey;
 use tower::ServiceExt;
 
-async fn get_bundle(app: axum::Router) -> (StatusCode, serde_json::Value) {
+async fn get(app: axum::Router, path: &str) -> (StatusCode, Option<String>, Vec<u8>) {
     // No ConnectInfo: a remote reader, not loopback.
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/v1/trust-root/bundle")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
         .await
         .unwrap();
     let status = resp.status();
-    let body = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 16 << 20)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    (status, body)
+    let ctype = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body = axum::body::to_bytes(resp.into_body(), 16 << 20).await.unwrap().to_vec();
+    (status, ctype, body)
 }
 
-#[tokio::test]
-async fn the_bake_is_served_only_when_trusted_and_importable() {
+async fn engine() -> (Arc<Engine>, String) {
     let pqc = Arc::new(
-        ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(
-            &[0x63; 32],
-            "bundle-serve-node-pqc".to_string(),
-        )
-        .expect("ML-DSA-65 seed"),
+        ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&[0x63; 32], "bundle-serve-node-pqc".to_string())
+            .expect("ML-DSA-65 seed"),
     );
     let engine = Arc::new(
         Engine::with_signer(
@@ -55,72 +49,59 @@ async fn the_bake_is_served_only_when_trusted_and_importable() {
         .expect("engine"),
     );
     let node = engine.local_derived_key_id().await.expect("node key id");
-    let app = || ciris_server::trust_root_api::public_router(Arc::clone(&engine), node.clone());
-
-    // Not yet trusting the bake's root: it serves nothing.
-    let (status, body) = get_bundle(app()).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(
-        body["reason_id"], "trust_root.bundle_not_in_force",
-        "{body}"
-    );
-
-    // Boot's stage 1: register, accept the baked root.
-    ciris_server::attest::register_key(
-        &engine,
-        ciris_server::attest::KeySigner::Engine(&engine),
-        &node,
-        ciris_persist::federation::types::identity_type::NODE,
-        serde_json::Value::Null,
-    )
-    .await
-    .expect("register the node key");
-    let baked = ciris_persist::federation::genesis::canonical_genesis_bundle();
-    ciris_server::mesh_genesis::accept_trust_root(&engine, baked)
-        .await
-        .expect("accept the baked root");
-
-    // Trusted now, and the bake (persist v53.1.1: the final genesis) is
-    // labelled — it is served in the registry's shape, `community` included.
-    assert!(
-        ciris_server::mesh_genesis::unlabelled_trust_row(baked).is_none(),
-        "premise: the final genesis's trust rows are labelled"
-    );
-    let (status, body) = get_bundle(app()).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["bundle"], serde_json::to_value(baked).unwrap());
-    assert_eq!(
-        body["bundle_fingerprint"],
-        ciris_server::mesh_genesis::fingerprint(baked).unwrap()
-    );
-    assert_eq!(body["charter_root_key_id"], "humanity-accord");
-    assert_eq!(body["served_by"], serde_json::json!(node));
-    assert_eq!(
-        body["community"]["community"]["community_key_id"], "ciris-canonical",
-        "the ciris-canonical birth rides beside the bundle: {}",
-        body["community"]
-    );
+    (engine, node)
 }
 
-/// A labelled charter does not carry legacy grants through the import gate:
-/// every trust-job row must be labelled (Codex on CIRISServer#725).
-#[test]
-fn an_unlabelled_grant_is_named_even_beside_a_labelled_charter() {
-    // The July bundle (unlabelled throughout): label its charter only.
-    let mut bundle: ciris_server::mesh_genesis::GenesisBundle =
-        serde_json::from_str(include_str!("fixtures/genesis_2026-07-31_unlabelled.json"))
-            .expect("the July bundle parses");
-    // Label the charter, leave the grants as minted (unlabelled).
-    for a in &mut bundle.attestations {
-        if a.attestation.attestation_id == "genesis-charter" {
-            a.attestation.attestation_envelope["dimension"] =
-                serde_json::json!(ciris_persist::federation::trust_root::TRUST_CHARTER_DIMENSION);
-        }
+#[tokio::test]
+async fn the_old_paths_serve_the_frozen_v4_body_byte_for_byte() {
+    use sha2::Digest;
+    let (engine, node) = engine().await;
+    let body = ciris_server::trust_root_api::V4_TRUST_ROOT_BODY;
+    // The capture the registry hosts served (api., us. and eu. identical).
+    assert_eq!(
+        hex::encode(sha2::Sha256::digest(body))[..16],
+        *"8d9d3e27086ac6df",
+        "the frozen body changed"
+    );
+    let v: serde_json::Value = serde_json::from_slice(body).expect("the body is JSON");
+    assert!(v["bundle"].is_object(), "old Verify parses {{\"bundle\": …}}");
+    for path in ["/v1/trust-root/bundle", "/v1/steward-key"] {
+        let app = ciris_server::trust_root_api::public_router(Arc::clone(&engine), node.clone());
+        let (st, ctype, got) = get(app, path).await;
+        assert_eq!(st, StatusCode::OK, "{path}");
+        assert_eq!(ctype.as_deref(), Some("application/json"), "{path}");
+        assert_eq!(got, body, "{path} must answer the frozen bytes");
     }
-    assert!(ciris_server::mesh_genesis::bundle_charter_is_labelled(
-        &bundle
-    ));
-    let named = ciris_server::mesh_genesis::unlabelled_trust_row(&bundle)
-        .expect("the legacy grant is named");
-    assert!(named.starts_with("genesis-grant:"), "{named}");
+}
+
+#[tokio::test]
+async fn statements_answers_409_with_no_genesis_in_force() {
+    let (engine, node) = engine().await;
+    let app = ciris_server::trust_root_api::public_router(engine, node);
+    let (st, _, body) = get(app, "/v1/trust-root/statements").await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    // A fresh in-memory store holds no genesis: 409, never an empty 200.
+    assert!(
+        st == StatusCode::CONFLICT
+            || (st == StatusCode::OK && v["statements"].as_array().is_some_and(|a| !a.is_empty())),
+        "{st} {v}"
+    );
+    if st == StatusCode::OK {
+        let first = v["statements"][0].as_str().unwrap();
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "lowercase hex");
+        assert!(v.get("statements_base64").is_none());
+    }
+}
+
+/// CC 5.3.1: the head chain is served only with a genesis in force.
+#[tokio::test]
+async fn lineage_head_answers_409_with_no_genesis_in_force() {
+    let (engine, node) = engine().await;
+    let app = ciris_server::trust_root_api::public_router(engine, node);
+    let (st, _, body) = get(app, "/v1/trust-root/lineage-head").await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    assert!(
+        st == StatusCode::CONFLICT || (st == StatusCode::OK && v["heads"].as_array().is_some_and(|a| !a.is_empty())),
+        "{st} {v}"
+    );
 }

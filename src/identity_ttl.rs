@@ -15,10 +15,14 @@
 //! changes. Every such row is signed exactly as before, with no end.
 //!
 //! The end is fixed once per process (`now + ttl` at first use) and signed
-//! into each row's envelope, never added beside it. A restart inside a run
-//! re-derives a later end, but the rows it would re-sign are already held and
-//! persist answers their re-registration as the idempotent conflict it is, so
-//! the first end stands.
+//! into each row's envelope, never added beside it.
+//!
+//! **Set it on EVERY start of a home, not only the first.** The key record
+//! keeps the LATEST end it was registered with. Measured on 0.7.1 (2026-12-17,
+//! one home started again and again): a start with a later end moves the record
+//! to it; one start without the variable gives the record persist's default of
+//! a year; and a record that has a year keeps it, whatever shorter end a later
+//! start asks for.
 
 use std::sync::OnceLock;
 

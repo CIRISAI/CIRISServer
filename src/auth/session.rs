@@ -27,8 +27,8 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ciris_persist::prelude::Engine;
-use ciris_persist::wa_cert::WaRole;
+use crate::gone::persist::prelude::Engine;
+use crate::gone::persist::wa_cert::WaRole;
 use serde::{Deserialize, Serialize};
 
 use super::refusal::refuse;
@@ -150,10 +150,22 @@ pub(crate) struct SessionGrant {
 /// door is a door with a different security posture nobody chose.
 pub(crate) const SESSION_TTL_SECS: u64 = 86_400;
 
+/// The lifetime [`SessionGrant::issue`] uses. HARNESS ONLY: a test-anchor
+/// build reads `CIRIS_TEST_SESSION_TTL_SECS` so a scenario can watch an owner
+/// session end in seconds, not a day (CIRISServer#992). A production build
+/// has no such knob.
+fn session_ttl_secs() -> u64 {
+    #[cfg(feature = "test-anchor")]
+    if let Some(t) = std::env::var("CIRIS_TEST_SESSION_TTL_SECS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return t.max(1);
+    }
+    SESSION_TTL_SECS
+}
+
 impl SessionGrant {
     /// Mint a session for `wa_id`. THE issuance point.
     pub(crate) fn issue(wa_id: &str, role: &UserRole) -> Self {
-        Self::issue_with_ttl(wa_id, role, SESSION_TTL_SECS)
+        Self::issue_with_ttl(wa_id, role, session_ttl_secs())
     }
 
     /// Mint with an explicit lifetime.
@@ -171,7 +183,7 @@ impl SessionGrant {
     /// keeps them explicit instead of picking a winner here.
     pub(crate) fn issue_with_ttl(wa_id: &str, role: &UserRole, expires_in: u64) -> Self {
         Self {
-            access_token: issue_session_token(wa_id),
+            access_token: issue_session_token_ttl(wa_id, expires_in),
             token_type: "Bearer",
             expires_in,
             role: role.as_str().to_string(),
@@ -243,10 +255,22 @@ fn session_mac(wa_id: &str, nonce: &str) -> String {
 /// constant time — self-verifying, so it needs no store and cannot be replayed
 /// against a different `wa_id`.
 pub(crate) fn issue_session_token(wa_id: &str) -> String {
+    issue_session_token_ttl(wa_id, SESSION_TTL_SECS)
+}
+
+/// [`issue_session_token`] with an explicit lifetime. 0.6 rev 16: the nonce
+/// carries its expiry, `<unix_secs>~<rand>`, under the MAC, so a token's
+/// lifetime survives a restart (the secret is kept in the node's sealed
+/// store, [`load_persistent_sessions`]) and is enforced, not advisory.
+pub(crate) fn issue_session_token_ttl(wa_id: &str, ttl_secs: u64) -> String {
     use base64::Engine as _;
     let mut raw = [0u8; 24];
     ciris_crypto::random::fill(&mut raw).expect("CSPRNG for session token");
-    let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+    let exp = now_unix().saturating_add(ttl_secs);
+    let nonce = format!(
+        "{exp}~{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    );
     let mac = session_mac(wa_id, &nonce);
     format!("sess:{wa_id}:{nonce}.{mac}")
 }
@@ -255,6 +279,13 @@ pub(crate) fn issue_session_token(wa_id: &str) -> String {
 #[doc(hidden)]
 pub fn test_support_issue_session_token(wa_id: &str) -> String {
     issue_session_token(wa_id)
+}
+
+/// Test seam (0.6 rev 16): a token with an explicit lifetime, for the expiry
+/// test (`tests/owner_login_v62.rs`).
+#[doc(hidden)]
+pub fn test_support_issue_session_token_ttl(wa_id: &str, ttl_secs: u64) -> String {
+    issue_session_token_ttl(wa_id, ttl_secs)
 }
 
 /// Verify a session token's MAC. `false` for anything not minted by this process
@@ -333,7 +364,127 @@ fn session_is_revoked(token: &str) -> bool {
 /// process AND not ended by logout. This is the ONE choke point — `wa_id_from_
 /// token` sits behind it, so no handler can act on a revoked session's identity.
 fn session_token_is_authentic(token: &str) -> bool {
-    session_mac_verifies(token) && !session_is_revoked(token)
+    session_mac_verifies(token) && !session_expired(token) && !session_is_revoked(token)
+}
+
+/// The expiry a token's nonce carries (`<unix_secs>~<rand>`), or `None` for a
+/// nonce with none (minted before 0.6 rev 16: refused).
+fn session_expiry(token: &str) -> Option<u64> {
+    session_nonce(token)?.split_once('~')?.0.parse().ok()
+}
+
+/// Has this token's lifetime passed (or does it carry none)?
+fn session_expired(token: &str) -> bool {
+    session_expiry(token).is_none_or(|exp| exp <= now_unix())
+}
+
+// ─── 0.6 rev 16: sessions survive a restart ─────────────────────────────────
+//
+// The HMAC secret and the logout set were process memory, so every session
+// died with the process and a claimed owner had no way back in without a
+// password. Both are now kept in a sealed store the engine opens under its one
+// key root (`Engine::open_mls_state`, the same sealing the rooms' state uses),
+// at `<data_dir>/session_state.kv`. Tokens carry their expiry (see
+// `issue_session_token_ttl`), so a kept token lives exactly as long as it was
+// issued for, across restarts, and no longer.
+
+pub(crate) const SESSION_KV_NS: &str = "server_sessions";
+const SESSION_KV_SECRET: &[u8] = b"secret";
+const SESSION_KV_REVOKED: &[u8] = b"revoked:";
+
+static SESSION_KV: std::sync::OnceLock<Arc<ciris_persist::encrypted_kv::XChaChaKvStore>> =
+    std::sync::OnceLock::new();
+
+/// The sealed session store, once boot opened it (remember tokens live here
+/// too: `auth::remember`).
+pub(crate) fn session_kv() -> Option<Arc<ciris_persist::encrypted_kv::XChaChaKvStore>> {
+    SESSION_KV.get().cloned()
+}
+
+/// Open the sealed session store, adopt its secret (or keep this process's
+/// fresh one there), and reload the live logout set. Called once at boot
+/// before any route is served; a failure leaves sessions process-local, as
+/// before, and says so.
+pub async fn load_persistent_sessions(engine: &Engine, data_dir: &std::path::Path) {
+    use ciris_persist::encrypted_kv::EncryptedKVStore as _;
+    if SESSION_KV.get().is_some() {
+        return;
+    }
+    let kv = match engine.open_mls_state(data_dir.join("session_state.kv")).await {
+        Ok((kv, _custody)) => Arc::new(kv),
+        Err(e) => {
+            tracing::warn!(error = %e, "sessions: the sealed session store did not open — sessions end with this process");
+            return;
+        }
+    };
+    match kv.get(SESSION_KV_NS, SESSION_KV_SECRET).await {
+        Ok(Some(v)) if v.len() == 32 => {
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&v);
+            *SESSION_SECRET.write().expect("session secret lock") = k;
+        }
+        Ok(_) => {
+            let k = *SESSION_SECRET.read().expect("session secret lock");
+            if let Err(e) = kv.put(SESSION_KV_NS, SESSION_KV_SECRET, &k).await {
+                tracing::warn!(error = %e, "sessions: could not keep the session secret — sessions end with this process");
+                return;
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "sessions: the session secret could not be read — sessions end with this process");
+            return;
+        }
+    }
+    let now = now_unix();
+    let mut live = 0usize;
+    if let Ok(rows) = kv.scan(SESSION_KV_NS, SESSION_KV_REVOKED).await {
+        let mut set = REVOKED_SESSION_NONCES.lock().expect("session revocation lock");
+        for (key, _) in rows {
+            let Some(nonce) = key.strip_prefix(SESSION_KV_REVOKED).and_then(|n| std::str::from_utf8(n).ok()) else {
+                continue;
+            };
+            let exp = nonce.split_once('~').and_then(|(e, _)| e.parse::<u64>().ok()).unwrap_or(0);
+            if exp > now {
+                set.insert(nonce.to_owned());
+                live += 1;
+            } else {
+                let kv = Arc::clone(&kv);
+                let key = key.clone();
+                tokio::spawn(async move {
+                    let _ = kv.delete(SESSION_KV_NS, &key).await;
+                });
+            }
+        }
+    }
+    let _ = SESSION_KV.set(kv);
+    tracing::info!(revoked_live = live, "sessions: kept across restarts (sealed session store)");
+}
+
+/// Write-through of the logout set / a rotated secret to the sealed store.
+fn persist_session_change(revoked_nonce: Option<String>, rotated_secret: Option<[u8; 32]>) {
+    use ciris_persist::encrypted_kv::EncryptedKVStore as _;
+    let (Some(kv), Ok(h)) = (SESSION_KV.get().cloned(), tokio::runtime::Handle::try_current()) else {
+        return;
+    };
+    h.spawn(async move {
+        if let Some(k) = rotated_secret {
+            if let Err(e) = kv.put(SESSION_KV_NS, SESSION_KV_SECRET, &k).await {
+                tracing::warn!(error = %e, "sessions: the rotated secret was not kept");
+            }
+            if let Ok(rows) = kv.scan(SESSION_KV_NS, SESSION_KV_REVOKED).await {
+                for (key, _) in rows {
+                    let _ = kv.delete(SESSION_KV_NS, &key).await;
+                }
+            }
+        }
+        if let Some(n) = revoked_nonce {
+            let mut key = SESSION_KV_REVOKED.to_vec();
+            key.extend_from_slice(n.as_bytes());
+            if let Err(e) = kv.put(SESSION_KV_NS, &key, b"").await {
+                tracing::warn!(error = %e, "sessions: a logout was not kept; the token stays ended until a restart only");
+            }
+        }
+    });
 }
 
 /// End the session `token` names (CIRISServer#403). Returns `true` iff the
@@ -354,10 +505,19 @@ pub(crate) fn revoke_session_token(token: &str) -> bool {
         .lock()
         .expect("session revocation lock");
     if revoked.len() >= REVOKED_SESSION_CAP {
+        // An expired token is refused on its own expiry, so its revocation
+        // entry protects nothing: drop those before falling back to a rotate.
+        // (Refresh revokes the token it replaces, #431, so the set grows with
+        // ordinary use.)
+        let now = now_unix();
+        revoked.retain(|n| n.split_once('~').and_then(|(e, _)| e.parse::<u64>().ok()).is_some_and(|e| e > now));
+    }
+    if revoked.len() >= REVOKED_SESSION_CAP {
         let mut k = [0u8; 32];
         ciris_crypto::random::fill(&mut k).expect("CSPRNG for the rotated session secret");
         *SESSION_SECRET.write().expect("session secret lock") = k;
         revoked.clear();
+        persist_session_change(None, Some(k));
         tracing::warn!(
             cap = REVOKED_SESSION_CAP,
             "session revocation set reached its cap — ROTATED the session secret and cleared \
@@ -368,6 +528,7 @@ pub(crate) fn revoke_session_token(token: &str) -> bool {
         return true; // the rotation revoked this token along with everything else
     }
     revoked.insert(nonce.to_string());
+    persist_session_change(Some(nonce.to_string()), None);
     true
 }
 
@@ -497,7 +658,8 @@ impl DelegationConstraints {
 // ─── Delegated device-grant token registry (CIRISServer device-grant) ─────────
 //
 // A delegated token is an opaque random bearer registered HERE when the owner
-// approves a device-authorization grant (see `super::device_grant`). It is NOT a
+// approves a device-authorization grant. No 0.6 route issues one (the
+// `/v1/auth/device/*` doors answer a named 501). It is NOT a
 // `wa_cert` session row — it is an in-process grant of the owner's authority to a
 // distinct actor (the `client_id`). Kept in-process (MVP, matching the manager's
 // in-memory device-code store); a node restart drops outstanding delegations.
@@ -507,7 +669,7 @@ impl DelegationConstraints {
 /// The bearer token + this registry entry are an **ephemeral session credential**
 /// (like any login session — dropped on restart, TTL-bounded). The DURABLE,
 /// revocable authority behind it is a signed `delegates_to(owner → actor)` CEG
-/// attestation (`super::device_grant` emits it on approve); `owner_key_id` /
+/// attestation the approval signed; `owner_key_id` /
 /// `client_id` / `scope` are the edge coordinates so [`resolve_bearer`] can
 /// re-check the GRAPH (`reachable_under_scope`) on every use — an owner who
 /// `withdraws` the edge kills the bearer immediately, not just at TTL.
@@ -611,18 +773,15 @@ impl DelegatedGrant {
 
 /// Resolve a `dgrant:` bearer token to its live grant's [`GrantCharacteristics`]
 /// (or `None` for a non-delegated / unknown / expired token). Backs the
-/// `X-CIRIS-Delegation` transparency header (see `crate::delegation_transparency`).
+/// `X-CIRIS-Delegation` transparency header that
+/// [`crate::delegation_transparency::attach_delegation_header`] stamps on every
+/// response served under a `dgrant:` bearer (compose layers it on the read API).
 pub fn characteristics_for_token(token: &str) -> Option<GrantCharacteristics> {
     if !token.starts_with(DELEGATED_TOKEN_PREFIX) {
         return None;
     }
     lookup_delegated_grant(token).map(|g| g.characteristics())
 }
-
-/// Max delegation-chain depth the bearer graph re-check walks. An act-on-behalf
-/// grant is a DIRECT owner→actor edge (depth 1); a small cap leaves room for a
-/// future deputization hop without an unbounded walk on every request.
-const DELEGATION_REACHABILITY_DEPTH: usize = 4;
 
 /// The opaque-delegated-token prefix. A delegated token is `dgrant:<rand>` — a
 /// random opaque handle into [`DELEGATED_GRANTS`] (the owner_wa_id / client_id
@@ -641,7 +800,7 @@ pub(crate) fn now_unix() -> u64 {
 }
 
 /// Register a delegated grant and return its opaque bearer token (`dgrant:<rand>`).
-/// Called by `super::device_grant` when the owner approves + the client polls.
+/// No 0.6 route calls it; the tests do, to prove such a bearer is refused.
 pub fn register_delegated_grant(grant: DelegatedGrant) -> String {
     use base64::Engine as _;
     let mut raw = [0u8; 24];
@@ -703,68 +862,18 @@ pub async fn resolve_bearer(
     engine: &Engine,
     bearer_token: &str,
 ) -> Result<Option<SessionCaller>, store::StoreError> {
-    // (0) A DELEGATED device-grant token (`dgrant:<rand>`) resolves to a caller
-    // wielding the OWNER's authority but ATTRIBUTED to the actor (`client_id`).
-    // This is the "auth an agent to act on my behalf" path: principal = owner,
-    // actor = client. Checked first because it is a distinct, self-contained
-    // token namespace that never touches the wa_cert store.
+    // (0) A DELEGATED device-grant token (`dgrant:<rand>`) acts on the owner's
+    // authority only while a signed `delegates_to(owner → actor)` row says so,
+    // re-read on every use. Persist 63 reads no such row (`reachable_under_scope`
+    // is gone with the 0.5 delegation plane), so there is no authority to find:
+    // refused, and by name in the log (CIRISServer#389).
     if bearer_token.starts_with(DELEGATED_TOKEN_PREFIX) {
-        let Some(grant) = lookup_delegated_grant(bearer_token) else {
-            // EVERY miss says which branch missed (CIRISServer#389) — four
-            // silent `Ok(None)`s made "401" a guess among four causes with
-            // four different fixes.
-            tracing::info!(
-                branch = "token_unrecognized",
-                "bearer refused: a dgrant-prefixed token that no live delegated grant matches — \
-                 expired, revoked, or minted before this process started"
-            );
-            return Ok(None); // unknown or expired delegated token — fail closed.
-        };
-        // GRAPH RE-CHECK (CEG-native authority): the bearer is only a session
-        // credential — the AUTHORITY is the signed `delegates_to(owner → actor)`
-        // edge. Re-verify it is still LIVE (`reachable_under_scope`, which is
-        // withdraws/recants-aware) on EVERY use, so an owner who revokes the
-        // delegation (emits a `withdraws`) kills the bearer immediately — not
-        // only when the in-memory TTL lapses. Fail closed on a dead/unreachable
-        // edge or a substrate error.
-        match engine
-            .reachable_under_scope(
-                &grant.owner_key_id,
-                &grant.client_id,
-                &grant.scope,
-                DELEGATION_REACHABILITY_DEPTH,
-            )
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::info!(
-                    actor = %grant.client_id,
-                    on_behalf_of = %grant.owner_wa_id,
-                    "delegated device-grant edge no longer reachable (revoked/expired) — rejecting bearer"
-                );
-                return Ok(None);
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "delegation reachability re-check failed — rejecting bearer (fail-closed)");
-                return Ok(None);
-            }
-        }
-        // Attribution: every authorized action under this token is logged with the
-        // distinct actor and the owner it acts on behalf of.
         tracing::info!(
-            actor = %grant.client_id,
-            on_behalf_of = %grant.owner_wa_id,
-            "delegated device-grant caller"
+            branch = "delegation_unsupported",
+            known = lookup_delegated_grant(bearer_token).is_some(),
+            "bearer refused: a delegated device grant, whose authority this node can't check"
         );
-        return Ok(Some(SessionCaller {
-            wa_id: grant.owner_wa_id,      // PRINCIPAL: the owner's identity.
-            name: grant.client_id.clone(), // display = the acting client.
-            role: grant.owner_role,        // AUTHORITY: the owner's role.
-            permissions: permissions_for(grant.owner_role),
-            constraints: Some(grant.constraints), // enforced by `gate::authorize_delegated`.
-            actor: Some(grant.client_id),         // ATTRIBUTION: the distinct actor.
-        }));
+        return Ok(None);
     }
 
     let Some(wa_id) = wa_id_from_token(bearer_token) else {
@@ -1052,7 +1161,8 @@ async fn me(State(st): State<SessionState>, headers: HeaderMap) -> Response {
 // ─── POST /v1/auth/refresh ──────────────────────────────────────────────────
 
 async fn refresh(State(st): State<SessionState>, headers: HeaderMap) -> Response {
-    let Some(wa_id) = bearer(&headers).and_then(|t| wa_id_from_token(t).map(str::to_owned)) else {
+    let presented = bearer(&headers).map(str::to_owned);
+    let Some(wa_id) = presented.as_deref().and_then(|t| wa_id_from_token(t).map(str::to_owned)) else {
         return err(
             StatusCode::UNAUTHORIZED,
             "missing or malformed bearer token",
@@ -1060,11 +1170,19 @@ async fn refresh(State(st): State<SessionState>, headers: HeaderMap) -> Response
     };
     match store::get(&st.engine, &wa_id).await {
         Ok(Some(c)) if c.active => {
+            // A refresh REPLACES the token (#431): the presented one is
+            // revoked, so a stolen token can't keep minting live siblings.
+            if let Some(old) = presented.as_deref() {
+                revoke_session_token(old);
+            }
             let role = UserRole::from_wa_role(c.role);
             // SYSTEM_ADMIN gets the short (24h) window; others 30d — mirrors the
             // agent's refresh policy.
+            // The owner's window is THE session lifetime (one place: a test-anchor
+            // build's CIRIS_TEST_SESSION_TTL_SECS shortens a refreshed session
+            // too, so a harness can watch it end; CIRISServer#992 follow-up).
             let expires_in = if role == UserRole::SystemAdmin {
-                86_400
+                session_ttl_secs()
             } else {
                 2_592_000
             };
@@ -1128,7 +1246,7 @@ pub async fn owner_record(
     else {
         return Ok(None);
     };
-    let owner_key_id = ciris_persist::federation::admission::owner_of(
+    let owner_key_id = crate::auth::ownership::owner_of(
         engine.federation_directory().as_ref(),
         node_key_id,
     )
@@ -1170,7 +1288,15 @@ async fn owner_hint(State(st): State<SessionState>) -> Response {
             .map(mask_email);
         OwnerHint {
             masked_email: email,
-            first_name: c.name.split_whitespace().next().map(str::to_owned),
+            // The owner's display name (0.6.7) when the node holds one: on
+            // 0.6 the cert's own name is `root:<key id>`, which is not a
+            // name. Its first word only, as before.
+            first_name: c
+                .name
+                .strip_prefix("root:")
+                .and_then(crate::names::owner_hint_name)
+                .or_else(|| (!c.name.starts_with("root:")).then(|| c.name.clone()))
+                .and_then(|n| n.split_whitespace().next().map(str::to_owned)),
             auth_type: Some(c.token_type.as_sql_str().to_string()),
             oauth_provider: c.oauth_provider,
         }

@@ -31,69 +31,6 @@ use std::path::{Path, PathBuf};
 /// `(file under src/, enclosing fn, receiver expression, why it is allowed)`.
 const ALLOWED: &[(&str, &str, &str, &str)] = &[
     (
-        "src/family_api.rs",
-        "create_family",
-        "req",
-        "REQUEST VALIDATION: the members the caller asked to found the family with, checked for registration before any record exists",
-    ),
-    (
-        "src/family_api.rs",
-        "leave_inner",
-        "family",
-        "RECORD CONSTRUCTION: a quorum family's record is rewritten minus the leaver so verify's prior-roster binding (persist builds it from the record, not the fold) stays satisfiable",
-    ),
-    (
-        "src/family_api.rs",
-        "leave_inner",
-        "loaded.family",
-        "RECORD SHAPE, not membership (persist v52 #956): is the leaver ON the record, so the self-leave amendment has a seat to remove? A member seated by a widening is not — the record never grows (persist Q2) — and their revocation alone is the leave",
-    ),
-    (
-        "src/family_api.rs",
-        "leave_inner",
-        "next",
-        "RECORD CONSTRUCTION: the rewritten roster assigned to the record being signed",
-    ),
-    (
-        "src/family_api.rs",
-        "terminal_dissolve",
-        "next",
-        "RECORD CONSTRUCTION: the empty roster of the terminal supersede",
-    ),
-    (
-        "src/family_api.rs",
-        "change_envelope",
-        "family",
-        "VERIFY'S BINDING: `supersedes.prior_member_key_ids` must equal the RECORD's roster in order; a quorum family's record is kept equal to its fold",
-    ),
-    (
-        "src/family_api.rs",
-        "assemble",
-        "family",
-        "VERIFY'S BINDING: joined_at of an envelope member is read from the record the quorum verifies against",
-    ),
-    (
-        "src/family_api.rs",
-        "assemble",
-        "next",
-        "RECORD CONSTRUCTION: the assembled roster assigned to the record being signed",
-    ),
-    (
-        "src/accord.rs",
-        "family_supersede",
-        "new.family",
-        "RECORD CONSTRUCTION: the count of the family record this handler just \
-         built from a quorum-verified change envelope, reported in the response",
-    ),
-    (
-        "src/accord_reactivate.rs",
-        "reactivate_accord",
-        "family",
-        "the FOUNDING roster is the question: the genesis-continuity check wants the \
-         accord as originally constituted (version 1, or the never-superseded \
-         record), deliberately not today's fold",
-    ),
-    (
         "src/communities.rs",
         "create_community",
         "req",
