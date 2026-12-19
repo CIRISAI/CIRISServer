@@ -236,3 +236,61 @@ async fn the_held_record_is_the_earliest_whatever_order_it_arrived() {
     t.put_edition2_statement(&record, None).await.expect("the original record");
     assert_eq!(held_own_key_record(&t, &iref).await, Some(record), "the original record, not the later one");
 }
+
+/// **A node that reads an owner takes a claim from that owner only, and keeps
+/// nothing of another's** (registry-us, 2026-12-19: owner seated, claim route
+/// still armed). The other person's claim is refused before a row is written;
+/// the owner's own claim, sent again, is admitted and reads the same.
+#[tokio::test]
+async fn a_claim_by_another_person_on_an_owned_node_is_refused_and_writes_nothing() {
+    let (dir_a, owner, record_a) = minted_person().await;
+    let (dir_b, other, record_b) = minted_person().await;
+    let a = ciris_server::auth::ownership::person_iref(&owner).await.expect("iref a");
+    let b = ciris_server::auth::ownership::person_iref(&other).await.expect("iref b");
+    assert_ne!(a, b);
+    let (t, node) = node().await;
+
+    let drafting_a = scratch(&dir_a).await;
+    person_key_record(&drafting_a, &owner, Some(&record_a)).await.expect("the owner's carried record");
+    let binding_a = build_signed_owner_binding(&drafting_a, &owner, &node, &scopes(), "federation")
+        .await
+        .expect("the owner's binding");
+    apply_signed_owner_binding(&t, &node, "federation", Default::default(), &binding_a)
+        .await
+        .expect("the owner's claim");
+    assert_eq!(node_owner(&t, &node).await.expect("owner reading"), Some(a.clone()));
+    let rows_before = rows_about(&t, &node).await;
+
+    // Another person, holding the PIN, claims the same node.
+    let drafting_b = scratch(&dir_b).await;
+    person_key_record(&drafting_b, &other, Some(&record_b)).await.expect("the other's carried record");
+    let binding_b = build_signed_owner_binding(&drafting_b, &other, &node, &scopes(), "federation")
+        .await
+        .expect("the other's binding");
+    match apply_signed_owner_binding(&t, &node, "federation", Default::default(), &binding_b).await {
+        Err(OwnershipError::OwnedByAnother { owner: o, claimant: c }) => assert_eq!((o, c), (a.clone(), b.clone())),
+        Err(e) => panic!("expected OwnedByAnother, got {e}"),
+        Ok(_) => panic!("another person's claim was applied"),
+    }
+    assert_eq!(own_records_held(&t, &b).await, 0, "the other person's key record was not written");
+    assert_eq!(rows_about(&t, &node).await, rows_before, "no row about the node was written by the refused claim");
+    assert_eq!(node_owner(&t, &node).await.expect("owner reading"), Some(a.clone()), "the owner stands");
+
+    // The owner's own claim again (what finishes registry-us): admitted.
+    apply_signed_owner_binding(&t, &node, "federation", Default::default(), &binding_a)
+        .await
+        .expect("the same owner's claim is taken again");
+    assert_eq!(node_owner(&t, &node).await.expect("owner reading"), Some(a));
+}
+
+/// Every statement held about `key`, in any family the directory lists by
+/// subject, as a sorted set of bytes (to compare before and after).
+async fn rows_about(engine: &Engine, key: &str) -> Vec<Vec<u8>> {
+    let dir = engine.federation_directory();
+    let mut out = Vec::new();
+    for family in ["key:record", "self:delegates_to:owner_binding", "self:delegates_to"] {
+        out.extend(dir.edition2_statements_about(family, key).await.unwrap_or_default());
+    }
+    out.sort();
+    out
+}

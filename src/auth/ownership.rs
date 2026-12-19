@@ -758,6 +758,23 @@ pub async fn apply_signed_owner_binding(
     binding: &SignedOwnerBinding,
 ) -> Result<AppliedOwnerBinding, OwnershipError> {
     verify_signed_owner_binding(this_node_key_id, policy, binding)?;
+    // A NODE THAT READS AN OWNER TAKES A BINDING FROM THAT OWNER ONLY, and
+    // this is asked before anything is written. A node can read an owner
+    // while its claim route is still armed: a claim that seated the binding
+    // and failed before the ROOT record (registry-us, 0.7.2 then 0.7.3,
+    // 2026-12-19). Until 0.7.4 a claim there by ANOTHER key put that person's
+    // key record and binding first, and only the read-back below refused it
+    // ("persist names another owner"): the refusal was right and the rival
+    // rows stayed. The same owner goes on: its binding is admitted again and
+    // reads the same.
+    if let Some(owner) = node_owner(engine, this_node_key_id).await.map_err(OwnershipError::Persist)? {
+        if owner != binding.attesting_key_id {
+            return Err(OwnershipError::OwnedByAnother {
+                owner,
+                claimant: binding.attesting_key_id.clone(),
+            });
+        }
+    }
     let key_record = unhex("owner_binding.key_record_statement_hex", &binding.key_record_statement_hex)?;
     let statement = unhex("owner_binding.statement_hex", &binding.statement_hex)?;
     // The node's own voice is added only by an engine whose key IS the
@@ -1807,6 +1824,14 @@ pub enum OwnershipError {
     /// Persist holds the binding and waits (`VoiceOutcome::Waiting`): a
     /// wait, not a fault. `token` is the flat reason a client shows
     /// ([`held_token`]).
+    /// The node already reads an owner, and the binding is another
+    /// person's: refused before any row of it is written.
+    OwnedByAnother {
+        /// The node's owner, by the owner reading.
+        owner: String,
+        /// The person the refused binding names.
+        claimant: String,
+    },
     Held {
         /// `auth.claim.waits_on_key_covering_record`, `auth.claim.waits_on_key_proof`,
         /// `auth.claim.waits_on_key`, `auth.claim.waits_on_rows` or `auth.claim.held`.
@@ -1853,6 +1878,10 @@ impl std::fmt::Display for OwnershipError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             OwnershipError::Held { token, detail } => write!(f, "{token}: {detail}"),
+            OwnershipError::OwnedByAnother { owner, claimant } => write!(
+                f,
+                "this node already has an owner, {owner}; a claim by {claimant} is refused and nothing of it is kept"
+            ),
             OwnershipError::AgencyScopeRefused => write!(
                 f,
                 "refused to emit owner-binding: a node delegation MUST carry only infra:* scopes \

@@ -741,6 +741,10 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # community.member_keys_unreadable; chat.device_list_unreadable; the two
     # emergency.compose.* ids; files.disk_full; ceremony.mesh_not_running; and
     # membership.answered_on_another_device (0.6.10).
+    # QUEUED 0.7.4: a claim on a node that already has another owner (first
+    # run with an owner seated; the claim CLI on the host and the first-run
+    # wizard read it).
+    "auth.claim.owned_by_another",
     # QUEUED 0.7.2 (persist 63.1): the retired provision-holder route (410).
     "accord.provision_holder_retired",
     # QUEUED 0.7.2: the add-device refusal the scan did not see until `said(`

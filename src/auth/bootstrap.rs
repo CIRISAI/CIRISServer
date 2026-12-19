@@ -1143,8 +1143,14 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
                 // A wait (persist holds the binding), by its flat token.
                 return super::refusal::refuse(StatusCode::CONFLICT, *token, detail.clone());
             }
+            // A node that reads an owner takes a claim from that owner only
+            // (`apply_signed_owner_binding` refuses before anything is written).
+            if let super::ownership::OwnershipError::OwnedByAnother { .. } = &e {
+                return super::refusal::refuse(StatusCode::CONFLICT, "auth.claim.owned_by_another", e.to_string());
+            }
             let code = match e {
                 super::ownership::OwnershipError::Held { .. }
+                | super::ownership::OwnershipError::OwnedByAnother { .. }
                 | super::ownership::OwnershipError::NoKeyRecord(_) => StatusCode::CONFLICT,
                 super::ownership::OwnershipError::AgencyScopeRefused
                 | super::ownership::OwnershipError::Validation(_)
