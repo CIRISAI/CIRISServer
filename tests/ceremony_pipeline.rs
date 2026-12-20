@@ -139,6 +139,15 @@ async fn the_ceremony_grants_a_pipeline_and_the_registry_drafts_its_build() {
     // Granted: the registry drafts the pipeline's build for its project …
     let (st, v) = call(&app, "POST", "/v1/builds/draft", build.clone()).await;
     assert_eq!(st, StatusCode::OK, "the granted pipeline's build is drafted: {v}");
+    // Every signed row put again through its door (an operator carrying the
+    // rows to a second node, or a retry): none is refused, and the pipeline
+    // stays granted.
+    for (st_hex, door) in [(&binding, "owner_binding"), (&voice, "voice"), (&g1, "put"), (&g2, "put"), (&acc, "voice")] {
+        let r = keep(&app, st_hex, door).await;
+        eprintln!("again through {door}: {r}");
+    }
+    let (st, v) = call(&app, "POST", "/v1/builds/draft", build.clone()).await;
+    assert_eq!(st, StatusCode::OK, "still granted after every row was put again: {v}");
     // … and not for another project.
     let mut other = build;
     other["project"] = serde_json::json!("ciris-agent");
