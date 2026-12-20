@@ -3409,6 +3409,47 @@ mod canonical_hint_tests {
         );
         assert_eq!(names, vec![(k, "canonical-1.example".to_owned(), 4242)]);
     }
+
+    /// The seats as they are signed (2026-12): each lists a name, then its
+    /// IPv4 address, then its IPv6 address, all tcp. Every hint is one the
+    /// seat-drafts route takes (`hint_parts`: an IPv6 host has no brackets),
+    /// the literals keep the signed order across the seats with the names
+    /// after them, and the first literal is IPv4 for a node that reads all
+    /// three seats and for each seat reading the other two.
+    #[test]
+    fn three_seats_listed_name_ipv4_ipv6_dial_ipv4_first() {
+        use ciris_verify_core::edition2::fedcode::hint_parts;
+        let seat = |key: &str, name: &str, v4: &str, v6: &str| {
+            [name, v4, v6].map(|h| (key.to_owned(), Hint::Tcp { host: h.to_owned(), port: 4242 }))
+        };
+        let mut hints = Vec::new();
+        hints.extend(seat("urn:canonical-1", "canonical-1.ciris-services-1.ai", "108.61.242.236", "2001:19f0:5c00:4b0c:5400:5ff:fed2:3667"));
+        hints.extend(seat("urn:registry-us", "registry-us.ciris-services-1.ai", "207.148.13.157", "2001:19f0:5c00:41f9:5400:5ff:fef1:bf2b"));
+        hints.extend(seat("urn:registry-eu", "registry-eu.ciris-services-1.ai", "91.99.150.121", "2a01:4f8:c013:3147::1"));
+        for (_, h) in &hints {
+            hint_parts(h).unwrap_or_else(|e| panic!("{h:?} is refused: {}", e.token()));
+        }
+        let (ips, names) = split_hints(&hints);
+        assert_eq!(
+            ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [
+                "108.61.242.236:4242",
+                "[2001:19f0:5c00:4b0c:5400:5ff:fed2:3667]:4242",
+                "207.148.13.157:4242",
+                "[2001:19f0:5c00:41f9:5400:5ff:fef1:bf2b]:4242",
+                "91.99.150.121:4242",
+                "[2a01:4f8:c013:3147::1]:4242",
+            ]
+        );
+        assert_eq!(names.len(), 3);
+        for me in ["urn:someone", "urn:canonical-1", "urn:registry-us", "urn:registry-eu"] {
+            let seen = super::without_own_hints(hints.clone(), me);
+            let first = split_hints(&seen).0.into_iter().next().expect("a literal");
+            assert!(first.is_ipv4(), "{me} would take {first} as its facilitator");
+        }
+        // A bracketed IPv6 host is what the route refuses.
+        assert!(hint_parts(&Hint::Tcp { host: "[2a01:4f8:c013:3147::1]".into(), port: 4242 }).is_err());
+    }
 }
 
 /// `ciris-server config set <key> <value>` (console-trusted, node-signed). Writes a

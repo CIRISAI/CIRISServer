@@ -557,7 +557,8 @@ pub struct DirectSettings {
 ///
 /// - A node with a bootstrap peer proposes through it. `facilitator`
 ///   (`CIRIS_DIRECT_LINK_FACILITATOR`) names another `host:port`; `bootstrap`
-///   or unset is the first bootstrap peer; `off` or empty turns proposing off.
+///   or unset is the first IPv4 bootstrap peer (the first of any family when
+///   none is IPv4); `off` or empty turns proposing off.
 /// - The second NAT observer is the bootstrap peer's port + 1 (a facilitator
 ///   named by hand has none).
 /// - A transport node serves a facilitator on UDP beside its listener
@@ -577,7 +578,14 @@ pub fn direct_settings(
     let chosen = facilitator.map(str::trim);
     let proposing = !chosen.is_some_and(|v| v.is_empty() || v.eq_ignore_ascii_case("off"));
     let by_hand = matches!(chosen, Some(v) if proposing && !v.eq_ignore_ascii_case("bootstrap"));
-    let first = bootstrap.first();
+    // The facilitator is asked over IPv4: edge's observer socket is IPv4
+    // only, and edge takes a literal address as given. The dial list keeps
+    // the seats' signed order (compose `split_hints`), so a seat whose first
+    // tcp literal is IPv6 would otherwise be handed to edge as an IPv6
+    // facilitator that no probe can reach (CIRISServer#1044). So: the first
+    // IPv4 bootstrap peer whatever the order, an IPv6 one only when there is
+    // no other.
+    let first = bootstrap.iter().find(|a| a.is_ipv4()).or_else(|| bootstrap.first());
     let (facilitator, facilitator2) = if !proposing {
         (None, None)
     } else if by_hand {
@@ -1621,6 +1629,22 @@ mod direct_settings_tests {
         assert_eq!(r.facilitator2, None);
         let b = direct_settings(false, None, &[a("203.0.113.9:4242")], Some("bootstrap"), None);
         assert_eq!(b.rns.unwrap().facilitator.as_deref(), Some("203.0.113.9:4242"));
+    }
+
+    #[test]
+    fn the_facilitator_is_the_first_ipv4_bootstrap_peer_whatever_the_order() {
+        // A seat signed with its IPv6 literal first.
+        let d = direct_settings(false, None, &[a("[2001:db8::1]:4242"), a("203.0.113.9:4242")], None, None);
+        let r = d.rns.unwrap();
+        assert_eq!(r.facilitator.as_deref(), Some("203.0.113.9:4242"));
+        assert_eq!(r.facilitator2.as_deref(), Some("203.0.113.9:4243"));
+        // `bootstrap` named by hand reads the same list.
+        let b = direct_settings(false, None, &[a("[2001:db8::1]:4242"), a("203.0.113.9:4242")], Some("bootstrap"), None);
+        assert_eq!(b.rns.unwrap().facilitator.as_deref(), Some("203.0.113.9:4242"));
+        // No IPv4 peer at all: the IPv6 one, as before.
+        let v6 = direct_settings(false, None, &[a("[2001:db8::1]:4242")], None, None).rns.unwrap();
+        assert_eq!(v6.facilitator.as_deref(), Some("[2001:db8::1]:4242"));
+        assert_eq!(v6.facilitator2.as_deref(), Some("[2001:db8::1]:4243"));
     }
 
     #[test]
