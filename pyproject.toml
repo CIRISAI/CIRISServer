@@ -140,10 +140,12 @@ requires-python = ">=3.10"
 # community.public_rooms_off. All seventeen leave KNOWN_UNLOCALIZED.
 # 0.7.5 (2026-12-20): the upper bound moves to <0.8, so the 0.7 client can be
 # installed beside the server when it is released (owner: "allowing client
-# 0.7.0"). The floor stays 0.6.15: the client asked for 0.6.16 as the floor
-# only once it is on PyPI, and nothing in 0.7.5 needs it.
+# 0.7.0").
+# FLOOR 0.6.16 (2026-12-20, for 0.7.5): the first client carrying
+# auth.claim.owned_by_another, which leaves KNOWN_UNLOCALIZED; it is also the
+# first client that sends every route to the node alone.
 dependencies = [
-    "ciris-client>=0.6.15,<0.8",
+    "ciris-client>=0.6.16,<0.8",
 ]
 
 [project.urls]
