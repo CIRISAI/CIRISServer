@@ -66,13 +66,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 
-use ciris_persist::federation::envelope::paths;
-use ciris_persist::federation::types::{attestation_type, cohort_scope};
-use ciris_persist::federation::EmitAttestationInput;
-use ciris_persist::prelude::{CallerScope, Engine};
+use crate::gone::persist::federation::envelope::paths;
+use crate::gone::persist::federation::types::{attestation_type, cohort_scope};
+use crate::gone::persist::federation::EmitAttestationInput;
+use crate::gone::persist::prelude::{CallerScope, Engine};
 
 /// The `config:` family prefix every config row rides under (persist's
 /// `CONFIG_DIMENSION_PREFIX`; catalogued as `config:{scope}` with the second
@@ -271,51 +271,6 @@ pub struct ConfigEntry {
     pub previous_version: Option<String>,
 }
 
-/// Build the `config:{key}:v1` envelope for an entry — the JSON that is JCS-canonicalized
-/// into the signing basis. Mirrors [`crate::peer::emit_replication_consent`]'s
-/// envelope shape (same envelope fields: `dimension`, `attesting_key_id`,
-/// `score`, `cohort_scope`), plus the entry fields carried inline. The signed
-/// instant is NOT among them — the emit stamp owns it (CIRISPersist#598).
-fn config_envelope(
-    node_key_id: &str,
-    entry: &ConfigEntry,
-    renews: Option<&str>,
-) -> serde_json::Value {
-    let mut env = serde_json::json!({
-        (paths::DIMENSION): config_dimension(&entry.key),
-        "attesting_key_id": node_key_id,
-        "score": 1.0,
-        // Config-class content is normatively self-scoped — see [`CONFIG_COHORT_SCOPE`]
-        // for why (structural invisibility, CC 4.4.3.4.3) and why BOTH this envelope
-        // field and `set_config`'s typed input route through the ONE const rather
-        // than repeating the literal.
-        "cohort_scope": CONFIG_COHORT_SCOPE,
-        "witness_relation": "self",
-        // NO `asserted_at` HERE (CIRISServer#402 / CIRISPersist#598). The stamp
-        // writes it — once, truncated to the substrate's resolution — and
-        // `assemble` reads the row column back out of it. A producer that sets it
-        // is honoured and NOT truncated, so a hand-written `Utc::now()` lands with
-        // nanoseconds postgres cannot store and the put is refused. It made every
-        // write on this path fail on v31.
-        // The config entry, carried inline so a read reconstructs it verbatim.
-        "key": entry.key,
-        "value": entry.value,
-        "version": entry.version,
-        "updated_by": entry.updated_by,
-        "scope": entry.scope,
-    });
-    // Absent when there is none: persist refuses an explicit null (CC 2.6.1.1.1).
-    if let Some(previous) = &entry.previous_version {
-        env["previous_version"] = serde_json::Value::String(previous.clone());
-    }
-    // A renewal is a `supersedes` and MUST name the row it replaces on this
-    // leaf (persist v42, CC 3.4.5.1) — the CEG §3.2 composer pointer, read by
-    // persist's `check_config_renewal_supersedes` and its precedence fold.
-    if let Some(prior) = renews {
-        env[paths::REFERENCES_ATTESTATION_ID] = serde_json::Value::String(prior.to_owned());
-    }
-    env
-}
 
 /// Parse a stored config row's envelope back into a [`ConfigEntry`].
 /// Returns `None` for a row whose envelope is not a well-formed config entry
@@ -569,10 +524,132 @@ pub async fn snapshot(engine: &Arc<Engine>) -> Result<Arc<ConfigSnapshot>> {
 /// and the read now derive the SAME identity from the SAME source, so the fork
 /// is structurally unwritable.
 pub async fn self_key_id(engine: &Arc<Engine>) -> Result<String> {
-    engine
+    plane_engine(engine)?
         .local_derived_key_id()
         .await
         .map_err(|e| anyhow::anyhow!("resolve config-plane identity: {e}"))
+}
+
+/// The capture switch: `true` captures the agent's traces, absent or `false`
+/// does not. Written by the owner (`PUT /v1/config/traces.capture`) or by the
+/// node for itself at start ([`author_capture_from_setting`]); the owner's
+/// row stands over the node's. The agent only reads it.
+pub const TRACES_CAPTURE: &str = "traces.capture";
+
+/// The setting a process is started with to have the NODE author
+/// [`TRACES_CAPTURE`] for itself (CC 3.1.9, 3.4.5): `true` / `false`.
+pub const TRACES_CAPTURE_SETTING: &str = "CIRIS_TRACES_CAPTURE";
+
+/// At start: when the process was configured to capture (or not to), the node
+/// writes its own `traces.capture` row under the node's key. No owner session;
+/// the setting never arms capture by itself, the signed row does. An owner's
+/// row in force is left standing (it wins, either way), a node row that
+/// already says the same is left alone, and an unreadable plane writes nothing.
+pub async fn author_capture_from_setting(engine: &Arc<Engine>) {
+    let want = match std::env::var(TRACES_CAPTURE_SETTING).ok().as_deref().map(str::trim) {
+        Some("true" | "1") => true,
+        Some("false" | "0") => false,
+        Some(other) if !other.is_empty() => {
+            tracing::warn!(setting = TRACES_CAPTURE_SETTING, value = other, "not true or false; the capture switch is not written");
+            return;
+        }
+        _ => return,
+    };
+    // The owner's answer stands over the node's, on or off: a row the owner
+    // set (by their own key, or by the node on the owner's session) is never
+    // replaced from a start setting.
+    match author_in_force(engine, TRACES_CAPTURE).await {
+        Ok(Some("owner")) => {
+            tracing::info!("the owner's traces.capture answer stands; the node's start setting does not replace it");
+            return;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "the capture switch cannot be read; the node writes nothing");
+            return;
+        }
+    }
+    match value_strict(engine, TRACES_CAPTURE).await {
+        Ok(Some(ConfigValue::Bool(b))) if b == want => return,
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "the capture switch cannot be read; the node writes nothing");
+            return;
+        }
+    }
+    let by = match self_key_id(engine).await {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!(error = %e, "the capture switch is not written: no node identity");
+            return;
+        }
+    };
+    match set_config(engine, TRACES_CAPTURE, ConfigValue::Bool(want), &by, ConfigScope::default()).await {
+        Ok(e) => tracing::info!(capture = want, version = e.version, "the node authored traces.capture for itself from its start setting"),
+        Err(e) if e.to_string().contains("config.owner_row_in_force") => {
+            tracing::info!("the owner's traces.capture row stands; the node's start setting does not replace it");
+        }
+        Err(e) => tracing::warn!(error = %e, "the node could not author traces.capture"),
+    }
+}
+
+/// Whose answer the row in force for `key` is: `"node"` (the node wrote it
+/// for itself), `"owner"` (signed by another author persist reads as in
+/// force for this node, or written by the node on the owner's session: its
+/// `updated_by` is the owner's, not the node's), or `None` when no row
+/// stands. Errors as [`value_strict`].
+pub async fn author_in_force(engine: &Arc<Engine>, key: &str) -> Result<Option<&'static str>> {
+    use ciris_persist::ask::claims::{live_config, ConfigLive};
+    let node = self_key_id(engine).await?;
+    let dir = engine.federation_directory();
+    let live = live_config(dir.as_ref(), &node).await.map_err(|e| anyhow!("live_config: {e}"))?;
+    match live.live.get(key) {
+        None | Some(ConfigLive::Unset) => Ok(None),
+        Some(ConfigLive::InForce { author, .. }) if *author != node => Ok(Some("owner")),
+        Some(ConfigLive::InForce { row, .. }) => match config_row_62(engine, row).await {
+            Some((_, entry, _)) if matches!(entry.value, ConfigValue::Null) => Ok(None),
+            Some((_, entry, _)) => Ok(Some(if entry.updated_by == node { "node" } else { "owner" })),
+            None => bail!("config.row_unreadable: the row in force for {key} does not read as a config entry"),
+        },
+        Some(ConfigLive::Undecided(claims)) => {
+            bail!("config.key_undecided: {key} has {} claims standing and none in force", claims.len())
+        }
+    }
+}
+
+/// The engine that signs and names the config plane: the NODE's. On a split
+/// home the engine handed in is the agent's, and node configuration is never
+/// signed by an agent's key (CC 3.3.1, 3.1.9); on a standalone node it is the
+/// engine itself.
+fn plane_engine(engine: &Engine) -> Result<Engine> {
+    crate::node_key::node_engine(engine).map_err(|e| anyhow!("config plane: {e}"))
+}
+
+/// What stands for `key` on this node's config plane, strictly: `Ok(None)`
+/// when no row stands (or a tombstone does), the value when one row is in
+/// force (the owner's over the node's, as persist reads it).
+///
+/// # Errors
+/// `config.key_undecided` when two claims stand and neither is in force;
+/// `config.row_unreadable` when the row in force does not read as an entry;
+/// the read's own failure. A caller that must tell "off" from "cannot tell"
+/// uses this, never the snapshot (which answers a default for both).
+pub async fn value_strict(engine: &Arc<Engine>, key: &str) -> Result<Option<ConfigValue>> {
+    use ciris_persist::ask::claims::{live_config, ConfigLive};
+    let node = self_key_id(engine).await?;
+    let dir = engine.federation_directory();
+    let live = live_config(dir.as_ref(), &node).await.map_err(|e| anyhow!("live_config: {e}"))?;
+    match live.live.get(key) {
+        None | Some(ConfigLive::Unset) => Ok(None),
+        Some(ConfigLive::InForce { row, .. }) => match config_row_62(engine, row).await {
+            Some((_, entry, _)) if matches!(entry.value, ConfigValue::Null) => Ok(None),
+            Some((_, entry, _)) => Ok(Some(entry.value)),
+            None => bail!("config.row_unreadable: the row in force for {key} does not read as a config entry"),
+        },
+        Some(ConfigLive::Undecided(claims)) => {
+            bail!("config.key_undecided: {key} has {} claims standing and none in force", claims.len())
+        }
+    }
 }
 
 /// Page size for the filtered config read. `config:*` is a small,
@@ -601,16 +678,147 @@ const CONFIG_READ_LIMIT: i64 = 512;
 ///
 /// `AttestationFilter` already carried every predicate this needs. The fix is
 /// to stop doing the substrate's job in application code.
+/// This node's pen: the key the engine signs with.
+async fn node_pen(engine: &Engine) -> Result<ciris_persist::ask::produce::Pen> {
+    let signer = engine
+        .composite_signer("ciris_server.config")
+        .map_err(|e| anyhow!("this engine's key: {e}"))?;
+    let key = ciris_persist::federation::edition2::produce::composite_public_key(signer)
+        .await
+        .map_err(|e| anyhow!("this engine's composite key: {e}"))?;
+    let kid = ciris_verify_core::edition2::thumbprint(&key);
+    Ok(ciris_persist::ask::produce::Pen { kid, iss: ciris_verify_core::edition2::identity_ref(&kid) })
+}
+
+/// A config entry as a row body. A body carries no null and no float
+/// (CC 2.6.1.5), and a config value may be either, so the value travels as
+/// its JSON text under `value_json`; the other members are plain. An absent
+/// `previous_version` is an absent member.
+fn body_of_entry_62(entry: &ConfigEntry) -> Result<ciris_verify_core::cde::Value> {
+    let mut j = serde_json::json!({
+        "key": entry.key,
+        "value_json": serde_json::to_string(&entry.value)?,
+        "version": entry.version,
+        "updated_by": entry.updated_by,
+        "scope": serde_json::to_value(entry.scope)?,
+    });
+    if let Some(prev) = &entry.previous_version {
+        j["previous_version"] = serde_json::Value::String(prev.clone());
+    }
+    ciris_persist::federation::edition2::group::cbor_of_json(&j)
+        .map_err(|e| anyhow!("config.value_unrepresentable: {e}"))
+}
+
+/// A config value read from JSON by hand. The untagged derive cannot be used
+/// here: with serde_json's arbitrary-precision numbers on (persist 62 turns
+/// them on) it reads a float as a one-member map.
+fn value_of_json_62(j: &serde_json::Value) -> Option<ConfigValue> {
+    use serde_json::Value as J;
+    Some(match j {
+        J::Null => ConfigValue::Null,
+        J::Bool(b) => ConfigValue::Bool(*b),
+        J::Number(n) => match n.as_i64() {
+            Some(i) => ConfigValue::I64(i),
+            None => ConfigValue::F64(n.as_f64()?),
+        },
+        J::String(s) => ConfigValue::Str(s.clone()),
+        J::Array(a) => ConfigValue::List(a.clone()),
+        J::Object(o) => ConfigValue::Dict(o.clone()),
+    })
+}
+
+/// The inverse of [`body_of_entry_62`]; `None` for a body of another shape.
+fn entry_of_body_62(body: &ciris_verify_core::cde::Value) -> Option<ConfigEntry> {
+    let j = ciris_persist::federation::edition2::ingest::json_of(body);
+    Some(ConfigEntry {
+        key: j.get("key")?.as_str()?.to_owned(),
+        value: value_of_json_62(&serde_json::from_str(j.get("value_json")?.as_str()?).ok()?)?,
+        version: j.get("version")?.as_u64()?,
+        updated_by: j.get("updated_by")?.as_str()?.to_owned(),
+        scope: serde_json::from_value(j.get("scope")?.clone()).ok()?,
+        previous_version: j.get("previous_version").and_then(|v| v.as_str()).map(str::to_owned),
+    })
+}
+
+/// One held config row read back: its statement, entry and signed instant.
+async fn config_row_62(
+    engine: &Engine,
+    row: &ciris_persist::federation::edition2::names::RowId,
+) -> Option<(Vec<u8>, ConfigEntry, chrono::DateTime<chrono::Utc>)> {
+    let dir = engine.federation_directory();
+    let st = dir.edition2_voices(row).await.ok()?.into_iter().next()?;
+    let payload = ciris_persist::ask::rows::decode_statement(&st).ok()?.payload;
+    let entry = entry_of_body_62(payload.get_text("body")?)?;
+    let at = payload.get_text("asserted_at").and_then(ciris_verify_core::cde::Value::as_u64)?;
+    let at = chrono::DateTime::from_timestamp_millis(i64::try_from(at).ok()?)?;
+    Some((st, entry, at))
+}
+
+/// **The config plane on persist 62** (CIRISServer#899): persist's claim
+/// reading (`ask::claims::live_config`) says, per key, the ONE row in force
+/// among the rows the node or its owner signed. A key with no single answer
+/// (a split claim, or the node and its owner each standing) reads as not set
+/// and is named in the log; a baked default applies.
+async fn live_rows_62(engine: &Arc<Engine>, node_key_id: &str, scan: u64) -> Result<ConfigSnapshot> {
+    use ciris_persist::ask::claims::{live_config, ConfigLive};
+    let dir = engine.federation_directory();
+    let live = live_config(dir.as_ref(), node_key_id)
+        .await
+        .map_err(|e| anyhow!("live_config: {e}"))?;
+    let mut rows = Vec::new();
+    let mut heads = std::collections::HashMap::new();
+    for (key, state) in &live.live {
+        match state {
+            ConfigLive::InForce { row, .. } => {
+                let Some((_, entry, asserted_at)) = config_row_62(engine, row).await else {
+                    tracing::warn!(key, row = %row.hex(), "config: the row in force does not read as a config entry; the default applies");
+                    continue;
+                };
+                heads.insert(
+                    key.clone(),
+                    ChainHead { attestation_id: row.hex(), version: entry.version, asserted_at },
+                );
+                rows.push(StoredRow { attestation_id: row.hex(), asserted_at, entry });
+            }
+            ConfigLive::Unset => {}
+            ConfigLive::Undecided(claims) => {
+                tracing::warn!(key, claims = claims.len(), "config: no single claim is in force for this key; the default applies");
+            }
+        }
+    }
+    Ok(ConfigSnapshot {
+        node_key_id: node_key_id.to_owned(),
+        rows,
+        heads,
+        loaded_at: std::time::Instant::now(),
+        scan,
+    })
+}
+
 /// ONE scan of the config plane into a [`ConfigSnapshot`]. Callers go through
 /// [`snapshot`], which caches the result; this is the cost the cache amortises.
+/// 0.6 rev 16: see [`live_config_rows`].
+const CONFIG_PLANE_ON_62_IS_EMPTY: bool = true;
+
 async fn live_config_rows(engine: &Arc<Engine>) -> Result<ConfigSnapshot> {
-    use ciris_persist::ceg::list::federation::AttestationFilter;
+    use crate::gone::persist::ceg::list::federation::AttestationFilter;
 
     let t0 = std::time::Instant::now();
     let scan = SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
 
     let node_key_id = self_key_id(engine).await?;
     let node_key_id = node_key_id.as_str();
+
+    // 0.6 rev 16: the config plane is empty on persist 62. Its rows were 0.5
+    // `scores`/`supersedes` attestations read through `build_caller_admission`
+    // + `list_attestations`; persist 62 answers that admission Unsupported
+    // (CIRISPersist#329, logged every tick by the reconcile loop and the
+    // conformance declaration), and 0.6 has no `config:*` writer (`config set`
+    // is not ported). So the snapshot is empty and every knob resolves to its
+    // baked default, without the warning. The code below stays for the port.
+    if CONFIG_PLANE_ON_62_IS_EMPTY {
+        return live_rows_62(engine, node_key_id, scan).await;
+    }
 
     // `AttestationFilter` is #[non_exhaustive] — persist owns its shape and may
     // add predicates. Build-then-set so a new field arrives as a default we did
@@ -649,7 +857,7 @@ async fn live_config_rows(engine: &Arc<Engine>) -> Result<ConfigSnapshot> {
     // `attested_key_id` IS this node. `build_caller_admission` is the only
     // public path to an admission (AV-44 forge resistance: no public
     // constructor), so this cannot fabricate authority it does not hold.
-    let admission = ciris_persist::scope::build_caller_admission(engine, &node_key_id.to_owned())
+    let admission = crate::gone::persist::scope::build_caller_admission(engine, &node_key_id.to_owned())
         .await
         .map_err(|e| anyhow::anyhow!("resolve config-plane caller admission: {e}"))?;
     // Every page: the plane is small (a dozen keys, a few versions each) but
@@ -777,11 +985,11 @@ async fn revoked_config_rows(
     engine: &Arc<Engine>,
     node_key_id: &str,
 ) -> std::collections::HashSet<String> {
-    use ciris_persist::ceg::list::federation::AttestationFilter;
+    use crate::gone::persist::ceg::list::federation::AttestationFilter;
 
     let mut out = std::collections::HashSet::new();
     let Ok(admission) =
-        ciris_persist::scope::build_caller_admission(engine, &node_key_id.to_owned()).await
+        crate::gone::persist::scope::build_caller_admission(engine, &node_key_id.to_owned()).await
     else {
         return out;
     };
@@ -888,77 +1096,64 @@ pub async fn set_config(
     updated_by: &str,
     scope: ConfigScope,
 ) -> Result<ConfigEntry> {
+    use ciris_persist::ask::claims::{live_config, ConfigLive};
+    use ciris_persist::ask::produce::{config_set, ClaimScope, ConfigSet};
     config_key_is_a_leaf(key)?;
-    // A write reads the plane first (the version chain and the head to
-    // supersede), and that read must not be a cached one another writer has
-    // since made stale — nor may the next read be served from before this row.
-    invalidate_engine(engine);
-    let snap = snapshot(engine).await?;
-    let current = latest_for_key(&snap.rows, key);
-    let head = snap.heads.get(key);
-    // The version advances past everything ever written for the key: the
-    // newest LIVE row (which may be a legacy `config:v1` row) and the head of
-    // the key's own leaf (which may be recanted, and so absent from `rows`).
-    let version = current
-        .map(|r| r.entry.version)
-        .into_iter()
-        .chain(head.map(|h| h.version))
-        .max()
-        .unwrap_or(0)
-        + 1;
-    // `previous_version` is the row this one follows: the leaf head when the
-    // key's leaf is open, else the newest live row (a legacy-leaf row).
-    let previous_version = head
-        .map(|h| h.attestation_id.clone())
-        .or_else(|| current.map(|r| r.attestation_id.clone()));
+    let signing = plane_engine(engine)?;
+    let pen = node_pen(&signing).await?;
+    let dir = engine.federation_directory();
+    let live = live_config(dir.as_ref(), &pen.iss)
+        .await
+        .map_err(|e| anyhow!("live_config: {e}"))?;
+    // The node's own row in force is what a renewal replaces. An owner's row
+    // in force is not the node's to replace, and a second standing claim
+    // beside it would read as no answer at all.
+    let prior = match live.live.get(key) {
+        None | Some(ConfigLive::Unset) => None,
+        Some(ConfigLive::InForce { row, author }) if *author == pen.iss => {
+            Some(config_row_62(engine, row).await.ok_or_else(|| {
+                anyhow!("config.prior_unreadable: the row in force for {key} does not read")
+            })?)
+        }
+        Some(ConfigLive::InForce { author, .. }) => {
+            bail!("config.owner_row_in_force: {key} is set by {author}; the node does not write beside it")
+        }
+        Some(ConfigLive::Undecided(_)) => {
+            bail!("config.key_undecided: {key} has no single claim in force; withdraw one before setting it")
+        }
+    };
     let entry = ConfigEntry {
         key: key.to_owned(),
         value,
-        version,
+        version: prior.as_ref().map_or(1, |(_, e, _)| e.version + 1),
         updated_by: updated_by.to_owned(),
         scope,
-        previous_version,
+        previous_version: live.live.get(key).and_then(|l| match l {
+            ConfigLive::InForce { row, .. } => Some(row.hex()),
+            _ => None,
+        }),
     };
-    let node_key_id = self_key_id(engine).await?;
-    // persist v42 (CIRISPersist#814 part 3, CC 3.4.5.1): the first row on a leaf
-    // is a `scores`; every row after it is a `supersedes` naming the head. The
-    // leaf is `config:{key}:v1`, so a key written only before 0.5.201 (on the
-    // legacy `config:v1` leaf) has no head yet and opens its leaf with `scores`.
-    let renews = head.map(|h| h.attestation_id.as_str());
-    let kind = if renews.is_some() {
-        attestation_type::SUPERSEDES
-    } else {
-        attestation_type::SCORES
-    };
-    let dimension = config_dimension(key);
-    let envelope = config_envelope(&node_key_id, &entry, renews);
-    // Attester/scrub = the node's #247 DERIVED federation key_id, stamped by
-    // `Engine::emit_attestation_self` from the engine's own signer.
-    let mut input = EmitAttestationInput::with_envelope(
-        kind,
-        crate::attest::envelope_core(envelope)?,
-        CONFIG_COHORT_SCOPE,
-    );
-    input.attested_key_id = Some(node_key_id.clone());
-    input.subject_key_ids = vec![node_key_id.to_owned()];
-    input.weight = Some(1.0);
-    // Typed cohort_scope — the field persist's admission actually reads (#324).
-    input.cohort_scope = CONFIG_COHORT_SCOPE.to_string();
-    let attestation_id = engine
-        .emit_attestation_self(input)
+    let body = body_of_entry_62(&entry)?;
+    let draft = config_set(
+        &pen,
+        &ConfigSet {
+            node: &pen.iss,
+            key,
+            value: &body,
+            scope: ClaimScope::SelfCollective,
+            head: None,
+            replaces: prior.as_ref().map(|(st, _, _)| st.as_slice()),
+            asserted_at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+        },
+    )
+    .map_err(|e| anyhow!("config_set draft: {e}"))?;
+    let statement = signing.sign_draft(&draft).await.map_err(|e| anyhow!("sign the config row: {e}"))?;
+    engine
+        .put_edition2_statement(&statement, None)
         .await
-        .map_err(|e| anyhow::anyhow!("emit_attestation_self({dimension}, {kind}): {e}"))?;
+        .map_err(|e| anyhow!("put the config row: {e}"))?;
     invalidate_engine(engine);
-    tracing::info!(
-        key,
-        version,
-        updated_by,
-        dimension = %dimension,
-        kind,
-        renews = renews.unwrap_or("-"),
-        attestation_id = %attestation_id,
-        "wrote config entry (signed, owner-gated at the API layer)"
-    );
+    crate::mesh_runtime::wake_store().await;
     Ok(entry)
 }
 

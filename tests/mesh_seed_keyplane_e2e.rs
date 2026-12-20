@@ -68,7 +68,7 @@ async fn engine(seed: u8, alias: &str) -> Arc<Engine> {
 /// `HybridSigningIdentity::generate(label)` (which names it `label`) no longer admits.
 fn generate(label: &str) -> HybridSigningIdentity {
     let ed = ciris_crypto::Ed25519Signer::random().expect("ed25519 signer");
-    let key_id = ciris_verify_core::fedcode::derive_key_id(label, ed.verifying_key().as_bytes());
+    let key_id = ciris_persist::federation::key_id::derive_key_id(label, ed.verifying_key().as_bytes());
     let mldsa = ciris_crypto::MlDsa65Signer::new().expect("ML-DSA-65 signer");
     HybridSigningIdentity::new(key_id, ed, mldsa)
 }

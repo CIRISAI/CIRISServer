@@ -263,6 +263,43 @@ async fn a_revoked_token_cannot_refresh() {
     );
 }
 
+/// A refresh REPLACES the token (#431): the presented one is revoked, so a
+/// stolen token cannot keep minting live siblings; the new one works.
+#[tokio::test]
+async fn a_refresh_revokes_the_token_it_replaces() {
+    let _guard = serial().await;
+    let e = engine().await;
+    let wa = "wa-root-refresh-rotates";
+    owner(&e, wa, "refresh rotates").await;
+    let app = session::router(e.clone());
+
+    let old = session::test_support_issue_session_token(wa);
+    let first = app
+        .clone()
+        .oneshot(bearer_post("/v1/auth/refresh", &old))
+        .await
+        .expect("refresh call");
+    assert_eq!(first.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(first.into_body(), 1 << 20).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let new = v["access_token"].as_str().expect("access_token").to_owned();
+
+    assert!(
+        session::resolve_bearer(&e, &old).await.expect("store").is_none(),
+        "the refreshed-away token still authenticates: a stolen token renews forever"
+    );
+    let again = app
+        .clone()
+        .oneshot(bearer_post("/v1/auth/refresh", &old))
+        .await
+        .expect("second refresh");
+    assert_eq!(again.status(), StatusCode::UNAUTHORIZED, "the old token refreshed a second time");
+    assert!(
+        session::resolve_bearer(&e, &new).await.expect("store").is_some(),
+        "the token the refresh issued must authenticate"
+    );
+}
+
 /// A forged token must log NOBODY out. The wa_id is public (owner-hint), so if
 /// the logout gate were the parse rather than the MAC, an unauthenticated GET
 /// plus one POST would end the owner's sessions.

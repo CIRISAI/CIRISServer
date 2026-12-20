@@ -1,6 +1,6 @@
 [package]
 name = "ciris-server"
-version = "0.5.255" # 0.5.255 (OPENED): the call says who it is waiting on: `reach` on the join answer and call state (per member node: in_call, last heard, reachable_now null until edge 45.3) and a `connecting` event on open and again after 20 s with no ready; the join answer speaks tokens (call_id hex, service_tier load_tier:N, state live|degraded|ended); the desktop UI run from its private copy finds FFmpeg again (the manifest Class-Path comes with the jar, so calls have video); client floor 0.5.243. edge v45.3.1 (paced egress with the R35 budget controller, peer_reach, KeyframeWanted; leviculum v0.34.0+ciris.5) / persist v61.4.4 / verify v22.2.4; KNOWN LIMIT (edge 45.3.1, Eric 2026-11-28 "ship on 45.3.1, calls of 4"): while one caller's uplink is capped, listeners hear the part of that caller the link carries, on time (under 800 ms; 45.2.1 delivered more but seconds late): about 46% at 300 kbit/s and 17% at 250 kbit/s in the av_mesh matrix at four people; after the cap lifts delivery recovers to 99.4-100%; six people at 250 kbit/s does not recover (84%), so calls stay at four
+version = "0.7.5" # 0.7.5 (2026-12-20; persist v63.2.1, edge v47.5.3, verify v25.0.0; no store migration from 0.7.4): UPDATE EVERY NODE, THE SERVE NODES FIRST. Since trust root version 2 was published on 2026-12-20, a node on 0.7.1 or earlier that is handed it reads its trust root as undecided at its next start: an agent on it refuses to start, and a node without one runs with no mesh. 0.7.2 and later read both versions. With edge 47.5.3 a node no longer hands a later trust root to a peer: it sends only the first one at the start of a link, so a node on 0.7.5 cannot break an old node this way (a node on 0.7.2 to 0.7.4 that holds version 2 still can, until it is updated); the trust root's version 2 ships in the release: it adds two serve nodes (registry-us and registry-eu) beside canonical-1 and changes nothing else; it was signed by two of the three holders on 2026-12-20, and a node on version 1 holds it after its first start on 0.7.5, with nothing to do (a node on another trust root is left as it is; nothing is accepted on the node's behalf). It is shipped because the mesh no longer carries it (edge 47.5.3), and before that carried it only at the start of a new link (CIRISEdge#1188). On persist 63.2.1 a node that holds version 2 still counts version 1's one serve node; the persist release that counts a held successor makes the three count, with no further act; a node dials every serve node of the trust root it holds, three now, where it dialled only the one it counts; the order is drawn at each start, and the first serve node that answers is the node's helper for direct links, so a serve node that is down is passed over at start (until 0.7.5 the list was sorted by address and the lowest address was always first); the helper is always an IPv4 address, whatever order a serve node's addresses were signed in (#1044); a node whose own route is contested by route rows of its own publishes one route that names them all, and has a mesh again (a 0.7.1 node that restarted after it received version 2 wrote a rival route at every start, and an upgrade to 0.7.4 did not recover it); the app is ciris-client 0.6.16 or later, up to and not including 0.8 (0.7.4 stopped below 0.7; 0.6.16 is the first client that carries the refusal a node gives a claim by another owner, and that reaches node and assistant on the node's port alone); CI now runs the ceremony tests (pipeline grants, a later trust root that seats a serve node, the shipped version 2 against the real records). No new refusal id and no wire change. Known limits: a serve node chosen as helper that goes down while a node runs is replaced only at the node's next start; the pipeline grants of 2026-12-20 carry the whole `infra:attest` scope because a narrower grant is not counted yet (CIRISPersist#1356); an owner's acceptance of a pipeline grant does not travel between nodes and is carried by hand (CIRISPersist#1357); the build registry is served only where `CIRIS_REGISTRY_BUILDS=1` is set (#1046); `claim` prints the owner's session token (#1042); an owner's repeat claim writes a second owner binding (#1043); a node listens on IPv4 only (#1044); #1029 (add-device, intermittent; a retry within 15 minutes is refused), #1037, CIRISEdge#1169, #1170, #1174, #1185; blocking a person and room moderation are not served yet (#1035). CI runs CIRISHarness v0.14.1. Update all your devices. # 0.7.4 (TAGGED 2026-12-19, 8b61556b; persist v63.2.1, edge v47.5.2, verify v25.0.0; no store migration from 0.7.3): a person's second device links directly with their contacts while the first device is away: a device joined by the code signs for its person with its own key, which is on the person's device list (#1040; calls from such a device stayed on the relay); a node with an agent passes every request it does not serve itself to the agent, streamed both ways and WebSockets included, so the app reaches node and agent on the node's port alone, and the node names `node:forwards-agent-routes` in `features` of `GET /v1/federation/conformance` while it does (the agent no longer has to carry node routes, #1041); edge 47.5.2: a seat no longer re-walks a peer's whole feed on every fresh row once its owner reads (CIRISEdge#1182; a canonical on 0.7.3 used two to four cores for fifteen minutes after start, then a burst a minute), a call key that waits is asked for again after a second (#1180), and a frame wait ends with its call; an invitation into a room of three no longer answers nothing for a minute: every node is asked for the invitee's rows at once, the invitation goes on the moment their key reads, and the whole wait is bounded at 30 s (#1030; red in two of three CI runs before); `ciris-server identity create --portable <folder>` makes a portable keyset with its first key record, so a new keyset can claim a node again (#1037; since 0.7.3 a claim never mints a record, and a keyset of two bare seed files could not claim); a node that already has an owner takes a claim from that owner only and keeps nothing of another's (the owner's own claim, sent again, finishes a claim that stopped half way); `shutdown_node()` returns when the node has stopped through its door, not when the port is free, so a host that exits on its return leaves a clean home (#1038); calls from Python and the embedded node run on threads the server sizes, never on the caller's (512 KiB for the agent's event loop on iOS; CIRISPersist#1354); a call's frames socket serves the call it was opened for and no other (#1036; the app already reopens after a call gives way); `GET /v1/operations` lists only the operations the node serves, none today (0.6.0 to 0.7.3 listed eleven `/v1/admin` acts that answered 404; #1035 step 0), and the wheel's route list names ten routes it left out. Known limits: #1029 (add-device, intermittent), #1037 (seed files that exist with no key record anywhere still cannot claim; make a new keyset with `identity create --portable`), CIRISEdge#1169, #1170, #1174, #1184 (a second lookup of one person at one node can wait a minute; the invitation no longer waits on it); blocking a person and room moderation are not served yet (#1035). CI runs CIRISHarness v0.14.1. Update all your devices. # 0.7.3 (TAGGED 2026-12-19, 3a1a8775; its wheels are built from the tag's tree plus the maturin include that ships the TPM plugin, branch fix/0.7.3-plugin-in-wheel; persist v63.2.1, edge v47.5.1, verify v25.0.0; no store migration from 0.7.2, and a 0.6/0.7.0/0.7.1 store migrates one way at first open: back it up first): a person whose key has two alike first key records reads as one person again (persist 63.2.1; a claim on 0.7.2 could make them, and the owner then read as no one); a claim never mints a person's key record: the first record is signed only when the identity is created, kept beside the key as <alias>.key_record, and reused by every claim (from a portable keyset, a home, or the claimed node's copy), and a node keeps the owner record it holds; `ciris-server identity key-record --owner-key-dir DIR --from-url URL` puts the record beside a keyset made before 0.7.3; the Linux wheels (x86_64 and aarch64) carry the TPM plugin, found with no setting; it needs the system's tpm2-tss; a fresh node starts with the plugin present (#1032), a node made on software keys keeps them when the plugin first loads, and `identity create --backend platform-sealed` refuses when no TPM is usable (#1033); Windows gets the plugin in a later release; a successor of the trust root in force imports with no confirmation; a removed device's key is retired so a re-added device gets a new key; edge 47.5.1 reads this node's own device list and the lists it lacks (#1178). Known limits as 0.7.2 (#1029, #1030, CIRISEdge#1169, #1170, #1174). Update all your devices. # 0.7.2 (TAGGED 2026-12-18, f5a5be90; persist v63.2.0, edge v47.5.0, verify v25.0.0; a 0.7.1 store migrates by itself at first open and an older build cannot open it afterwards, so back it up first; a store from before persist 62 is not opened): calls in a private room run on the room's own MLS group (edge 47.5), with every device its own seat. A person's second device rings and can join or decline. A call's answer, decline and end are sent again until they arrive. Two people pressing call at once in a room that had calls land in one call. A node's limit on rings from one person counts calls, not the copies of a ring, so calls made one after another are not slowed or split by it. Members are told when someone who lost the link comes back. A call that gives way to another ends as "replaced". The conformance features name chat:call:devices. A 0.7.1 node cannot join a call with 0.7.2 nodes, and the app tells its user to update. Public rooms are off on every node. A node's owner binding counts as its announcement. Notes and files that belong to no room go only to the room founded for them. The node watches the disk it fills and steps back before it is full, and a phone's own fetches are bounded. Each caller behind the node's proxy has its own allowance on the build registry (CIRISServer#1012). Python takes JCS from persist's jcs_canonicalize, and no ciris-verify wheel is installed beside the server. The app is ciris-client 0.6.15 or later. CI runs CIRISHarness v0.12.1. Update all your devices.
 # 0.5.252 (TAGGED 2026-11-20, 906ed2c7): edge v45.1.7 / persist v61.4.2 / verify v22.2.0 — a shipped template is pre-approved: an identity amendment may name a shipped template's DERIVED base as `prev="template:<template checksum>"` (stored verbatim in `refs.prev`), so the agent anchors its profile at first boot with no WA base-link deferral (Eric 2026-11-20, CIRISAgent 2.23.2)
 # 0.5.251 (TAGGED 2026-11-20, 2fd2267c): edge v45.1.7 / persist v61.4.2 / verify v22.2.0 — an identity amendment names the link it follows: `emit_identity_amendment(..., prev=None)` writes the identity profile chain position into the signed row (`refs.prev`, rc21 §3; absent on the base link), so an agent can anchor its profile and land corrections on persist v61 (CIRISAgent 2.23.1, Market 4)
 # 0.5.250 (TAGGED 2026-11-20, 0d9fbc8a): edge v45.1.7 / persist v61.4.2 / verify v22.2.0 — VIDEO CALLS ON AN AGENT INSTALL: calls work on a split home (edge acts as the node with the node key; every agent install failed `call.plumbing`), the capsule routes every directory call it stubbed (persist 61.4.2), the first bootstrap peer facilitates direct links on the fold (edge 45.1.7); share a screen, an app or a window in a call (CSD-134); image renditions for chat and drive (display / thumb / thumbhash; GIF, WebP and APNG animate with loop, once or still; a shared photo loses its location); per-call leg metrics over GET /v1/telemetry/otlp/metrics; a star room's key wraps reach every member (CIRISEdge#1014); an identity amendment is the exact text the Wise Authority approved (`amendment_digest`, `amendment_digest_mismatch`); the desktop app can stop the node before a reset (POST /v1/system/local-shutdown, loopback only)
@@ -12,7 +12,7 @@ version = "0.5.255" # 0.5.255 (OPENED): the call says who it is waiting on: `rea
 edition = "2021"
 # MSRV floor is set by the substrate: ciris-verify v5.2.0 requires 1.86
 # (persist v6.0.1 is 1.83). Build with the higher of the two.
-rust-version = "1.86"
+rust-version = "1.92"
 authors = ["Eric Moore <eric@ciris.ai>"]
 description = "The fabric node — the federation's headless cohabitation runtime (registry + lens [+ node] over one shared substrate). agent = fabric node + brain. Shipped as both the ciris-server binary and a PyO3 abi3 wheel CIRISAgent consumes. See MISSION.md."
 license = "AGPL-3.0-or-later"
@@ -27,9 +27,7 @@ publish = false
 #   - [[bin]]       → the headless fabric node deployment.
 # The composition lives in src/lib.rs; src/main.rs is a thin entry point.
 [workspace]
-# lens-core is absorbed in-tree (CIRISLensCore repo retired); the root package
-# composes it as a path dep. node-core folds in here the same way at Server 1.0.
-members = ["crates/ciris-lens-core"]
+members = []
 resolver = "2"
 
 [lib]
@@ -44,45 +42,32 @@ path = "src/main.rs"
 [features]
 # pkcs11 (the YubiKey / PKCS#11-PIV custody backend) ships in DEFAULT so the
 # published wheel + the `ciris-server` binary carry the hardware fed-ID + accord
-# custody path out of the box (no special build). `python`/`extension-module` are
-# deliberately NOT default — the binary must never link libpython; maturin turns
-# them on for the wheel (pyproject [tool.maturin]). TPM/postgres hardware backends
+# custody path out of the box (no special build). `python` / `extension-module`
+# are NOT default: the binary never links libpython. TPM/postgres hardware backends
 # are auto-on per-target on Linux (see the [target.*] tables below).
 default = ["pkcs11"]
+# 0.6 rev 4a — the THIN `ciris_server` Python module (src/python.rs): persist's
+# own pyo3 surface (its `Engine` class and its free functions, unchanged) plus
+# the server's few functions (sign / verify / node_owner / canonical_servers /
+# rows_about / ...). One wheel, one engine, as in 0.5. `pyo3-sqlite` is
+# persist's portable shape (no postgres → no openssl on phones); on Linux the
+# target table below adds persist's `postgres`, which is then the same surface
+# as persist's `pyo3`.
+python = [
+    "dep:pyo3",
+    "ciris-persist/pyo3-sqlite",
+    # Fold the verify FFI C surface into `_native.so` (CIRISServer#232): the
+    # agent's ctypes loader reads `verify_ffi_path()`. Only the wheel needs it.
+    "dep:ciris-verify-ffi",
+]
+# What maturin builds the wheel with (pyproject `[tool.maturin] features`):
+# PyO3 does not link libpython. Propagated to persist, whose pyo3 surface gates
+# it as its own feature.
+extension-module = ["python", "pyo3/extension-module", "ciris-persist/extension-module"]
 # HARNESS-ONLY: forwards to verify-core's test-anchor. Feature unification then
 # applies it to the ONE verify instance persist's root_binding uses, so a SW
 # test root can anchor the local mesh. NEVER in the prod wheel (CIRISServer#258).
 test-anchor = ["ciris-verify-core/test-anchor", "ciris-persist/test-anchor", "ciris-edge/test-anchor"]
-# `python` pulls the PyO3 bindings (for the wheel). The binary builds WITHOUT it,
-# so a plain `cargo build` never links libpython.
-# ONE-WHEEL RE-EXPORT (CIRISServer#4): `python` ALSO turns on the substrate
-# crates' OWN pyo3 surfaces (`ciris-persist/pyo3`, `ciris-edge/pyo3`) so their
-# `#[pyclass]`es compile into THIS cdylib — one `.so`, one PyO3 type registry,
-# so the persist `Engine` handed to edge is the SAME type both sides see (the
-# CIRISPersist#109 cross-wheel type-identity bug CANNOT occur). persist names its
-# feature `pyo3` (not `python`); edge likewise, and edge's `pyo3` already pulls
-# `ciris-persist/pyo3` transitively — both listed for explicitness. verify is
-# deliberately ABSENT: it is a ctypes wheel (libciris_verify_ffi.so via
-# ctypes.CDLL), not a `#[pymodule]`, so it cannot be a pyo3 submodule.
-python = [
-    "dep:pyo3",
-    # Fold the verify FFI C surface into `_native.so` (CIRISServer#232) — only the
-    # wheel the agent loads needs it, so it rides the `python` feature, not the bin.
-    "dep:ciris-verify-ffi",
-    "ciris-lens-core/python",
-    "ciris-persist/pyo3",
-    "ciris-edge/pyo3",
-]
-# `extension-module` is what maturin builds the wheel with (tells PyO3 not to
-# link libpython). The bin must NOT enable it. See pyproject.toml [tool.maturin].
-# Propagated to the substrate crates so THEIR pyo3 surfaces also skip linking
-# libpython (each crate gates `extension-module` as its own feature).
-extension-module = [
-    "python",
-    "pyo3/extension-module",
-    "ciris-persist/extension-module",
-    "ciris-edge/extension-module",
-]
 # `pkcs11` turns on the YubiKey (PKCS#11 / PIV) custody backend for the USER
 # federation identity (`ciris-server identity create --backend pkcs11`). OFF by
 # default: a plain `cargo build` never links `cryptoki`, and the Pkcs11 backend
@@ -120,6 +105,9 @@ pkcs11 = ["ciris-keyring/pkcs11"]
 # (benches/alm_chain.rs). All additive; no composition-root API change. pyo3 0.29.
 # ----------------------------------------------------------------------------
 [dependencies]
+# The Python module (feature `python`). The SAME pyo3 persist links (0.29,
+# abi3-py310): one PyO3 type registry in one .so.
+pyo3 = { version = "0.29", features = ["abi3-py310"], optional = true }
 # Pinned to the SAME minor persist uses (its Cargo.toml: h3o = "0.7") so the
 # lockfile resolves ONE h3o. Two versions would mean two CellIndex types and a
 # cell this crate mints could fail persist's own parse — the duplicate-dep
@@ -132,7 +120,6 @@ h3o = "0.7"
 # OLD floor (persist 5.5.5 / edge 2.2.2 / verify 5.1.3) and would drag a second
 # persist+edge rev into the build. The compose_registry() scaffold stays in
 # src/compose.rs; this dep returns once registry co-bumps.
-ciris-lens-core     = { path = "crates/ciris-lens-core" } # ABSORBED in-tree (workspace member); CIRISLensCore repo retired
 # ciris-node-core   — folds in at Server 1.0 / agent 2.9.10 (a substrate gen behind: persist 4.10).
 
 # The substrate trio (also pulled transitively by the cores; pinned here so the
@@ -143,8 +130,8 @@ ciris-lens-core     = { path = "crates/ciris-lens-core" } # ABSORBED in-tree (wo
 # `cirislens_wa_cert` + `cirislens_service_token_revocation` expose the auth
 # substrate the fabric absorbs (CIRISServer#9, src/auth): the agent's `wa_cert`
 # table (users/WA/OAuth/api-keys) + the `revoked_service_tokens` table.
-ciris-persist     = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v61.4.4", features = ["sqlite", "scrub", "cirisgraph", "cirislens_wa_cert", "cirislens_service_token_revocation", "cirisaudit", "cirislens_tasks", "cirislens_thoughts", "cirislens_tickets", "cirislens_correlations", "cirislens_deferral_reports", "cirislens_maintenance_locks", "cirislens_creation_ceremonies", "cirislens_legacy_migration", "cirisincident", "telemetry", "secrets"] }
-ciris-edge        = { git = "https://github.com/CIRISAI/CIRISEdge", tag = "v45.3.1", features = ["transport-reticulum", "transport-http", "transport-packet-radio", "ffi-uniffi"] }
+ciris-persist     = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v63.2.1", features = ["sqlite", "scrub", "cirisgraph", "cirislens_wa_cert", "cirislens_service_token_revocation", "cirisaudit", "cirislens_tasks", "cirislens_thoughts", "cirislens_tickets", "cirislens_correlations", "cirislens_deferral_reports", "cirislens_maintenance_locks", "cirislens_creation_ceremonies", "cirislens_legacy_migration", "cirisincident", "telemetry", "secrets"] }
+ciris-edge        = { git = "https://github.com/CIRISAI/CIRISEdge", tag = "v47.5.3", features = ["transport-reticulum", "rooms-mls"] }
 # Founder-quorum verification + key-id fingerprint at the composition root
 # (threshold:: module path — NOT re-exported at the crate root).
 # LOCKSTEP: persist v9.4.0 transitively pins verify-core v6.6.x — the whole
@@ -176,31 +163,21 @@ ciris-edge        = { git = "https://github.com/CIRISAI/CIRISEdge", tag = "v45.3
 #
 # What that ceiling costs us is recorded where it bites, not here:
 # src/hardware_attestation.rs (CIRISServer#339 / CIRISVerify#199).
-ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v22.2.4" }
+ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v25.0.0" }
+# The verify FFI (C ABI), folded into `ciris_server._native.so` (CIRISServer#232)
+# so the agent rides the server's verify (no second verify wheel, no skew).
+# Pinned against `--gc-sections` by the `#[used]` link anchor in src/python.rs.
+# Same tag as the rest of the verify family.
+ciris-verify-ffi = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v25.0.0", optional = true }
 # The hybrid crypto primitives (Ed25519 + ML-DSA-65 software signers) — used by
 # the portable software identity occurrence to build a `HybridSigningIdentity`
 # over two software seeds. Same tag as the rest of the verify family.
-ciris-crypto = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v22.2.4", version = "22", features = ["pqc-ml-dsa", "self-enc"] }
+ciris-crypto = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v25.0.0", features = ["pqc-ml-dsa", "self-enc"] }
 # Hardware-backed transport-identity keystore (verify v5.2.0 #68 / edge #99).
 # Base = software keystore + byte-identical migration of an existing .rid (works
 # everywhere, no libtss2). The real TPM-2.0 / SE / StrongBox backend rides the
 # `tpm` feature; runtime auto-detects hardware and falls back to software.
-ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v22.2.4", version = "22", features = ["software", "pqc-ml-dsa"] }
-# The verify FFI (C ABI) — folded into `ciris_server._native.so` (CIRISServer#232)
-# so the agent drops its standalone `ciris-verify` wheel and rides us for verify
-# too (kills the v9.0.0-vs-v5.1.3 wire/canonical-hash skew, CIRISAgent#917). v9.0.1
-# added `rlib` to its crate-type so we can link it; v9.0.2 added
-# `ciris_verify_ffi_link_anchor()` (CIRISVerify#189) — we reference it via `#[used]`
-# in src/lib.rs so `--gc-sections` cannot dead-strip the ~84 `ciris_verify_*` C
-# symbols out of our cdylib. Same tag as the rest of the verify family → the folded
-# FFI version == the bundled substrate version by construction (no skew possible).
-# Default features (secp256k1, key-grant, hybrid-kex) + the crypto features unify
-# with ciris-crypto's above (self-enc, pqc-ml-dsa) across the graph.
-ciris-verify-ffi = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v22.2.4", version = "22", optional = true }
-
-# PyO3 bindings for the abi3 wheel — optional, gated behind the `python` feature
-# so the binary never links them. 0.29 matches the persist/edge family floor.
-pyo3                = { version = "0.29", features = ["abi3-py310"], optional = true }
+ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v25.0.0", features = ["software", "pqc-ml-dsa"] }
 
 tokio   = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
 anyhow  = "1"
@@ -263,7 +240,10 @@ zeroize       = "1"
 jsonwebtoken  = "9"
 urlencoding   = "2"
 async-trait   = "0.1"  # the ProviderClient HTTP seam (async fn in trait)
-reqwest    = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest    = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+# The brain fallback relays a WebSocket to the agent (`proxy::proxy_ws`): the
+# client half of the crate axum's `ws` already pulls in, the same version.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
 # Mesh control-plane relay (#128 Phase D, src/mesh_relay.rs): the RNS responder
 # dispatches a verified control op into the node's OWN axum Router in-process via
 # `tower::ServiceExt::oneshot` (the same-handlers guarantee, RNS_CONTROL_RELAY.md
@@ -276,6 +256,18 @@ tower      = { version = "0.5", features = ["util"] }
 # as axum's own dependency — promoting it adds no new resolution.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 flate2     = "1"     # read the gz'd legacy-trace dump (import-traces subcommand)
+# Device integrity, ported from CIRISRegistry (src/registry_integrity.rs, 0.7.0):
+# Play Integrity + App Attest for field CIRISVerify. All four are already in the
+# lock at these versions (ring via rustls, x509-parser via rcgen and the verify
+# family, ciborium via the verify family, rusqlite via persist): no new
+# resolution. ring: P-256 assertion signatures and nonce randomness;
+# x509-parser: the App Attest x5c chain; ciborium: attestation and assertion
+# CBOR; rusqlite: the node-local attested-key store
+# (<data_dir>/app_attest_keys.sqlite).
+ring        = "0.17"
+x509-parser = "0.16"
+ciborium    = "0.2"
+rusqlite    = "0.41"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # Non-blocking rolling file sink for the node log (so a headless node launched by
@@ -288,16 +280,16 @@ tracing-appender = "0.2"
 # - keyring `tpm` (tss-esapi / TPM 2.0) — the real hardware backend; needs
 #   libtss2 (Linux build dep). Other targets keep the software keystore.
 [target.'cfg(target_os = "linux")'.dependencies]
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v61.4.4", features = ["postgres", "scrub", "cirisgraph", "cirislens_wa_cert", "cirislens_service_token_revocation", "cirisaudit", "cirislens_tasks", "cirislens_thoughts", "cirislens_tickets", "cirislens_correlations", "cirislens_deferral_reports", "cirislens_maintenance_locks", "cirislens_creation_ceremonies", "cirislens_legacy_migration", "cirisincident", "telemetry", "secrets"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v63.2.1", features = ["postgres", "scrub", "cirisgraph", "cirislens_wa_cert", "cirislens_service_token_revocation", "cirisaudit", "cirislens_tasks", "cirislens_thoughts", "cirislens_tickets", "cirislens_correlations", "cirislens_deferral_reports", "cirislens_maintenance_locks", "cirislens_creation_ceremonies", "cirislens_legacy_migration", "cirisincident", "telemetry", "secrets"] }
 # keyring `tpm` (TPM-at-rest, Linux-only via tss-esapi). `pkcs11` is no longer
 # per-target — it rides the global `pkcs11` feature now that cryptoki builds on all
 # targets (CIRISVerify v6.12.0).
-ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v22.2.4", version = "22", features = ["tpm-plugin"] }
+ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v25.0.0", features = ["tpm-plugin"] }
 
 # Android (arm64/arm32/x86_64): the keyring `android` backend (JNI → Android
 # Keystore/StrongBox); sqlite bundles, no postgres/tpm. Mirrors persist/edge.
 [target.'cfg(target_os = "android")'.dependencies]
-ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v22.2.4", version = "22", features = ["android"] }
+ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v25.0.0", features = ["android"] }
 
 # serialport (the RNode LoRa driver dep, src/radio.rs) pulls libudev-sys on Linux,
 # which only resolves where libudev exists: desktop/server Linux (gnu, x86_64 or
@@ -317,7 +309,7 @@ ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v22.2.4
 # `full_traces` at Detailed and RELABELS the trace `detailed`, loudly. A mobile
 # node therefore never ships content claiming a scrub it did not receive; it
 # simply cannot offer the NER tier.
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v61.4.4", features = ["scrub-ner"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v63.2.1", features = ["scrub-ner"] }
 serialport = "4"
 
 # libsqlite3-sys (pulled by persist's `sqlite` feature) links the SYSTEM libsqlite3
@@ -341,13 +333,8 @@ libsqlite3-sys = { version = "0.39", features = ["bundled"] }
 [dev-dependencies]
 # An animated PNG (APNG) fixture for src/media_render.rs; same version `image` pulls in.
 png = "0.18"
-# Generate the mock YubiKey PIV attestation chain (root → f9 → 9c, Ed25519, with
-# the Yubico firmware/touch/FIPS extension OIDs) the CC 4.2.2.1 hardware-class
-# gate test drives (tests/hardware_class_admission.rs, CIRISServer#159). Nobody
-# can mint a cert under the REAL pinned Yubico Attestation Root 1, so proving
-# "a valid attestation admits at the claimed class" requires generating a chain
-# under a test root — the same way CIRISVerify tests `verify_yubikey_piv_attestation`.
-# Already in the locked graph at 0.13.2; dev/test only, no substrate pin touched.
+# Certificates for the mock hardware attestation chains in tests (a Yubico PIV or
+# Apple App Attest chain under a test root: nobody can mint under the real one).
 rcgen         = "0.13"
 ed25519-dalek = "2"
 base64        = "0.22"
@@ -370,16 +357,16 @@ http-body-util   = "0.1"
 # The PQC primitives the realtime-A/V E2E bench drives directly: hybrid KEX
 # (X25519 + ML-KEM-768) for the per-Link transit key, AES-256-GCM for the
 # two-layer chunk seal. Same pin/features edge composes (tag parity).
-ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v22.2.4", version = "22", features = ["hybrid-kex", "aes-gcm", "pqc-ml-dsa", "self-enc"] }
+ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v25.0.0", features = ["hybrid-kex", "aes-gcm", "pqc-ml-dsa", "self-enc"] }
 # Enable edge's OWN fountain codec (`codec-fountain`, L1-A) for the survival-floor
 # proof — dev/test ONLY (feature unification applies to test/bench builds; the
 # shipped wheel stays codec-free, since a relay forwards sealed symbols opaquely
 # and never encodes/decodes). This lets tests/chaos_mesh.rs exercise the SUBSTRATE
 # codec (`fountain_encode`/`fountain_decode`) directly — a real MEASURED proof,
 # not a reference stand-in.
-ciris-edge    = { git = "https://github.com/CIRISAI/CIRISEdge", tag = "v45.3.1", features = ["codec-fountain"] }
+ciris-edge    = { git = "https://github.com/CIRISAI/CIRISEdge", tag = "v47.5.3" }
 # Enable persist's TEST-ONLY genesis-seam (`test-genesis-seam`, CIRISPersist#387) for the
-# accord ceremony tests (tests/accord.rs): `Engine::with_signer_pre_genesis` yields a clean
+# tests that start without a trust root: `Engine::with_signer_pre_genesis` yields a clean
 # engine with the HUMANITY_ACCORD genesis seed SKIPPED, so those tests can stand up their OWN
 # custom-holder family via the assemble ceremony.
 #
@@ -389,20 +376,7 @@ ciris-edge    = { git = "https://github.com/CIRISAI/CIRISEdge", tag = "v45.3.1",
 # without one. Pre-genesis is now a supported boot mode, not a test seam, and an Engine built
 # that way reports `GenesisPosture::PreGenesis` while every ROOT_REQUIRING_GATES gate refuses
 # with `NoConstitutionalRootYet`. A node that trusts nothing is not a node that checks nothing.
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v61.4.4" }
-
-# The QA runner exercises the family/accord ceremony surfaces against a
-# CONTROLLABLE roster — holders it can sign as. persist v31.0.0 made roster growth
-# require an `AdmitSpec`: hybrid signatures over the GROWN record, by a registered
-# authority. Producing one needs persist's `cohort::test_support` signing helpers,
-# which live behind `test-anchor`.
-#
-# So the example is gated rather than softened. The alternative — an unsigned or
-# stubbed spec — would make the QA runner exercise a path production cannot take,
-# which is worse than not building it by default.
-[[example]]
-name = "qa_runner"
-required-features = ["test-anchor"]
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v63.2.1" }
 
 # The final-genesis dry run's three-holder test anchor, for the native harness.
 [[example]]
@@ -588,7 +562,3 @@ opt-level = 3
 
 [profile.test]
 debug = "line-tables-only"
-
-
-
-
