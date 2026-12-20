@@ -148,6 +148,36 @@ async fn the_ceremony_grants_a_pipeline_and_the_registry_drafts_its_build() {
     }
     let (st, v) = call(&app, "POST", "/v1/builds/draft", build.clone()).await;
     assert_eq!(st, StatusCode::OK, "still granted after every row was put again: {v}");
+    // IN-PROCESS PROBE (2026-12-20): the owner's acceptances did not travel
+    // from the keeper node to the serve nodes while the grants and bindings
+    // did. Edge offers a peer only the rows the store says it may receive, so
+    // ask the store the same question for each row, for a serve node of the
+    // genesis in force and for a key nobody knows.
+    {
+        use ciris_persist::ask::audience::may_receive;
+        let dir = node.federation_directory();
+        let f = ciris_persist::federation::edition2::genesis::genesis_in_force(dir.as_ref()).await.unwrap();
+        let seat = f.head.as_ref().and_then(|h| h.seats.first()).map(|s| s.identity_ref.clone()).expect("a seat");
+        let stranger = "urn:ietf:params:oauth:ckt:sha-256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned();
+        let row = |h: &str| RowId::of_statement(&hex::decode(h).unwrap()).unwrap();
+        use ciris_persist::ask::audience::MayReceive;
+        for (name, r) in [("binding", row(&binding)), ("grant", row(&g1)), ("acceptance", row(&acc))] {
+            for (who, peer) in [("seat", &seat), ("stranger", &stranger)] {
+                let ans = may_receive(dir.as_ref(), &r, peer).await.expect("the audience read");
+                eprintln!("may_receive {name} -> {who}: {ans:?}");
+                if name == "acceptance" {
+                    // FOUND 2026-12-20, persist 63.2.1: `Undecided { why: "only
+                    // commons-placed rows are answered by this read" }`, so edge
+                    // never offers an acceptance and it stays where it was
+                    // signed (CIRISPersist#1357). It must never be `No`; make
+                    // this `Yes` with the persist release that fixes it.
+                    assert_ne!(ans, MayReceive::No, "an acceptance is refused to {who}");
+                } else {
+                    assert_eq!(ans, MayReceive::Yes, "{name} is not offered to {who}");
+                }
+            }
+        }
+    }
     // … and not for another project.
     let mut other = build;
     other["project"] = serde_json::json!("ciris-agent");
