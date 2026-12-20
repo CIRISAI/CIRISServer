@@ -48,6 +48,17 @@ async fn a_later_bundle_seats_a_new_serve_node() {
     let node = Arc::new(Engine::with_signer_test_genesis(signer(0xC1, "canonical"), "sqlite::memory:").await.expect("node"));
     let seat = Arc::new(Engine::with_signer_test_genesis(signer(0xC2, "new-seat"), "sqlite::memory:").await.expect("seat"));
 
+    // A node on another trust root than the humanity accord's (this test
+    // genesis, the harness's) is left as it is by the release's shipped
+    // version 2: nothing is offered and nothing is written (0.7.5).
+    {
+        use ciris_server::trust_root_shipped::{offer, Offered};
+        let before = node.genesis_in_force().await.unwrap();
+        assert_eq!(offer(&node).await, Offered::NotThisLineage);
+        let after = node.genesis_in_force().await.unwrap();
+        assert_eq!((after.held, after.statements.len()), (before.held, before.statements.len()));
+    }
+
     // The new seat signs its own two rows.
     let seat_key = ciris_persist::federation::edition2::produce::composite_public_key(seat.composite_signer("t").unwrap()).await.unwrap();
     let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();

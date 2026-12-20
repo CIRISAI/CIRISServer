@@ -397,6 +397,7 @@ pub mod telemetry_otlp;
 #[cfg(feature = "test-anchor")]
 pub mod test_claim;
 pub mod trust_root_api;
+pub mod trust_root_shipped;
 /// 0.6: the agent's reasoning traces on the node's own store (FSD/SERVER_0_6_TRACES_LOCAL.md).
 pub mod scorer;
 pub mod traces;

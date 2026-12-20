@@ -645,6 +645,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // Re-derived per call, never cached: the pre-genesis → entrenched transition
     // happens WHILE THE PROCESS RUNS, because the operator runs the ceremony
     // against a live node and it becomes rooted without a restart.
+    // 0.7.5: the trust root's later versions ship in the release. A node on
+    // version 1 offers its own store version 2 here, before the posture is
+    // read; a node on another lineage, or one that already holds it, is left
+    // as it is, and a refusal never stops the start (`trust_root_shipped`).
+    crate::trust_root_shipped::offer(&engine).await;
     match engine.genesis_posture().await {
         p if p.entrenched() => {
             tracing::info!("trust root entrenched — this node is rooted and serves normally");
@@ -750,17 +755,28 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         tracing::info!(total = peers.len(), "bootstrap dial set = the --bootstrap override (no canonical hints)");
         cfg.bootstrap_peers = peers.clone();
     } else {
+        // 0.7.5 (owner, 2026-12-20: "make sure any of the 3 canonicals is
+        // tried", "ideally it should randomly pick", "then fall back to
+        // another"). The list keeps its order: the serve nodes in an order
+        // drawn at this start, then the operator's peers. It was sorted by
+        // address until 0.7.5, which made the lowest IPv4 address every
+        // node's first peer and direct-link helper.
         let mut peers = canonical_bootstrap_addrs(&engine, &this_node).await;
         let n_canonical = peers.len();
-        peers.extend(crate::config::parse_bootstrap_peers(
-            initial_config.bootstrap_peers.iter().cloned(),
-        ));
-        peers.sort();
-        peers.dedup();
+        for a in crate::config::parse_bootstrap_peers(initial_config.bootstrap_peers.iter().cloned()) {
+            if !peers.contains(&a) {
+                peers.push(a);
+            }
+        }
+        // The first IPv4 peer is the direct-link helper (`direct_settings`).
+        // One that does not answer is passed over for the next that does.
+        let peers = reachable_first(peers, FIRST_PEER_ANSWERS_WITHIN).await;
         tracing::info!(
             canonical_hints = n_canonical,
             total = peers.len(),
-            "bootstrap dial set resolved (baked canonical envelope hints + net.bootstrap_peers override)"
+            first = ?peers.first(),
+            "bootstrap dial set resolved (every serve node of the trust root held, in an order drawn at this \
+             start, a reachable one first; then net.bootstrap_peers)"
         );
         cfg.bootstrap_peers = peers;
     }
@@ -3292,8 +3308,24 @@ pub(crate) async fn canonical_bootstrap_addrs(engine: &Engine, this_node: &str) 
             // was in the dial set, so canonical-1 dialled itself at every
             // retry and took itself as its direct-link facilitator (the first
             // bootstrap peer), proposing links through its own port.
+            // Every serve node of the trust root this node HOLDS, not only
+            // of the version it counts. On persist 63.2.1 a node that holds
+            // version 2 still counts version 1's one serve node; the two
+            // added by version 2 are dialled all the same, so a node reaches
+            // the mesh when the first serve node is down.
+            let held = match engine.genesis_in_force().await {
+                Ok(f) => f
+                    .head
+                    .map(|h| ciris_persist::federation::edition2::genesis::hints_of_seats(&h.seats))
+                    .unwrap_or_default(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "bootstrap dial set: the head held could not be read; dialling the serve nodes in force only");
+                    Vec::new()
+                }
+            };
+            let hints = union_hints(hints, held);
             let all = hints.len();
-            let hints = without_own_hints(hints, this_node);
+            let hints = shuffled_by_seat(without_own_hints(hints, this_node), start_seed());
             if hints.len() != all {
                 tracing::info!(
                     own_hints = all - hints.len(),
@@ -3328,6 +3360,100 @@ pub(crate) async fn canonical_bootstrap_addrs(engine: &Engine, this_node: &str) 
             Vec::new()
         }
     }
+}
+
+/// How long the first choice of peer has to accept a TCP connection before the
+/// next is taken as the direct-link helper ([`reachable_first`]).
+pub(crate) const FIRST_PEER_ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// `first` and then every pair of `more` that `first` does not have, in order.
+pub(crate) fn union_hints<H: PartialEq>(mut first: Vec<(String, H)>, more: Vec<(String, H)>) -> Vec<(String, H)> {
+    for m in more {
+        if !first.contains(&m) {
+            first.push(m);
+        }
+    }
+    first
+}
+
+/// The hints with the SERVE NODES in an order drawn from `seed`, each serve
+/// node's own hints kept together and in their signed order (so its IPv4
+/// literal stays before its IPv6 one). Every node drawing its own order
+/// spreads first links and the direct-link helper role over the serve nodes.
+pub(crate) fn shuffled_by_seat<H>(hints: Vec<(String, H)>, seed: u64) -> Vec<(String, H)> {
+    let mut seats: Vec<(String, Vec<(String, H)>)> = Vec::new();
+    for (key, h) in hints {
+        match seats.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => v.push((key, h)),
+            None => seats.push((key.clone(), vec![(key, h)])),
+        }
+    }
+    // Fisher-Yates over the serve nodes, on splitmix64 of the seed.
+    let mut x = seed;
+    let mut next = move || {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    for i in (1..seats.len()).rev() {
+        let j = usize::try_from(next() % (i as u64 + 1)).unwrap_or(0);
+        seats.swap(i, j);
+    }
+    seats.into_iter().flat_map(|(_, v)| v).collect()
+}
+
+/// A number that differs from start to start and node to node (the standard
+/// library's per-process hash seed, mixed with the clock). Not a secret.
+pub(crate) fn start_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    h.finish()
+}
+
+/// `addrs` with the first IPv4 address that accepts a TCP connection moved to
+/// the front, the rest in their order. The first IPv4 peer is the node's
+/// direct-link helper, and edge takes one address for it, so the choice is
+/// made here: the first in the drawn order that answers within `within`.
+///
+/// Every IPv4 candidate is tried at once, so the wait is one `within` at
+/// most, and none at all beyond the first choice's own answer when it is up.
+/// Nothing answering leaves the order as it is: the node still dials them
+/// all and edge keeps retrying.
+pub(crate) async fn reachable_first(addrs: Vec<std::net::SocketAddr>, within: std::time::Duration) -> Vec<std::net::SocketAddr> {
+    let v4: Vec<std::net::SocketAddr> = addrs.iter().copied().filter(std::net::SocketAddr::is_ipv4).collect();
+    if v4.len() < 2 {
+        return addrs;
+    }
+    let tries: Vec<_> = v4
+        .iter()
+        .map(|a| {
+            let a = *a;
+            tokio::spawn(async move { matches!(tokio::time::timeout(within, tokio::net::TcpStream::connect(a)).await, Ok(Ok(_))) })
+        })
+        .collect();
+    let mut chosen = None;
+    for (a, t) in v4.iter().zip(tries) {
+        if chosen.is_some() {
+            t.abort();
+            continue;
+        }
+        if matches!(t.await, Ok(true)) {
+            chosen = Some(*a);
+        }
+    }
+    let Some(first) = chosen else {
+        tracing::warn!(tried = v4.len(), "bootstrap dial set: no serve node accepted a connection yet; the order is kept and edge goes on dialling");
+        return addrs;
+    };
+    if Some(&first) != v4.first() {
+        tracing::info!(first = %first, "bootstrap dial set: the first choice did not answer; the next serve node that did is taken first");
+    }
+    let mut out = vec![first];
+    out.extend(addrs.into_iter().filter(|a| *a != first));
+    out
 }
 
 /// The canonical hints without this node's own (a canonical's key is in the
@@ -3449,6 +3575,79 @@ mod canonical_hint_tests {
         }
         // A bracketed IPv6 host is what the route refuses.
         assert!(hint_parts(&Hint::Tcp { host: "[2a01:4f8:c013:3147::1]".into(), port: 4242 }).is_err());
+    }
+
+    fn three() -> Vec<(String, Hint)> {
+        let seat = |key: &str, v4: &str, v6: &str| [v4, v6].map(|h| (key.to_owned(), Hint::Tcp { host: h.to_owned(), port: 4242 }));
+        let mut hints = Vec::new();
+        hints.extend(seat("urn:canonical-1", "108.61.242.236", "2001:db8::1"));
+        hints.extend(seat("urn:registry-us", "207.148.13.157", "2001:db8::2"));
+        hints.extend(seat("urn:registry-eu", "91.99.150.121", "2001:db8::3"));
+        hints
+    }
+
+    /// The serve nodes a node holds are added to the ones it counts, once.
+    #[test]
+    fn the_serve_nodes_held_are_added_to_the_ones_in_force() {
+        let all = three();
+        let in_force: Vec<_> = all[..2].to_vec(); // canonical-1 only
+        let u = super::union_hints(in_force.clone(), all.clone());
+        assert_eq!(u.len(), 6);
+        assert_eq!(&u[..2], &in_force[..], "the ones in force stay first before the draw");
+        assert_eq!(super::union_hints(u.clone(), all).len(), 6, "nothing is added twice");
+    }
+
+    /// Any of the three serve nodes can come first, each keeps its own hints
+    /// together with IPv4 before IPv6, and none is lost.
+    #[test]
+    fn the_order_of_the_serve_nodes_is_drawn_and_each_keeps_its_own_order() {
+        let mut firsts = std::collections::BTreeSet::new();
+        for seed in 0..64u64 {
+            let s = super::shuffled_by_seat(three(), seed);
+            assert_eq!(s.len(), 6);
+            for pair in s.chunks(2) {
+                assert_eq!(pair[0].0, pair[1].0, "a serve node's hints stay together: {s:?}");
+                let (ips, _) = split_hints(pair);
+                assert!(ips[0].is_ipv4() && ips[1].is_ipv6(), "IPv4 stays before IPv6: {ips:?}");
+            }
+            let mut keys: Vec<_> = s.iter().map(|(k, _)| k.clone()).collect();
+            keys.dedup();
+            assert_eq!(keys.len(), 3, "no serve node is lost: {keys:?}");
+            firsts.insert(s[0].0.clone());
+            // Whatever the draw, the first address is IPv4 (the helper).
+            assert!(split_hints(&s).0[0].is_ipv4());
+        }
+        assert_eq!(firsts.len(), 3, "each of the three comes first for some start: {firsts:?}");
+        assert_ne!(super::start_seed(), super::start_seed(), "two starts draw differently");
+    }
+
+    /// The helper is the first serve node in the drawn order that answers.
+    #[tokio::test]
+    async fn a_serve_node_that_does_not_answer_is_passed_over() {
+        use std::time::Duration;
+        let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up.local_addr().unwrap();
+        // A port nothing listens on: bound once, then closed.
+        let down_addr = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let v6: std::net::SocketAddr = "[2001:db8::1]:4242".parse().unwrap();
+        let w = Duration::from_millis(800);
+
+        // The first choice is down: the next that answers is taken first.
+        let out = super::reachable_first(vec![down_addr, v6, up_addr], w).await;
+        assert_eq!(out, vec![up_addr, down_addr, v6]);
+        // The first choice is up: nothing moves.
+        let out = super::reachable_first(vec![up_addr, v6, down_addr], w).await;
+        assert_eq!(out, vec![up_addr, v6, down_addr]);
+        // Nothing answers: the order is kept.
+        drop(up);
+        let out = super::reachable_first(vec![down_addr, v6, up_addr], w).await;
+        assert_eq!(out, vec![down_addr, v6, up_addr]);
+        // One IPv4 peer: nothing to choose between, and no connection is made.
+        let out = super::reachable_first(vec![v6, down_addr], w).await;
+        assert_eq!(out, vec![v6, down_addr]);
     }
 }
 
