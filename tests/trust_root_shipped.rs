@@ -3,10 +3,9 @@
 //!
 //! Version 2 of the humanity accord (2026-12-20) adds registry-us and
 //! registry-eu as serve nodes. It was signed by two of the three holders and
-//! imported by hand on the three serve nodes; edge 47.5.2 carries a bundle
-//! only among the first frames of a new link, so a node on a live link does
-//! not receive it. The release carries the six statements, and the start
-//! offers them to the node's own store.
+//! imported by hand on the three serve nodes; from edge 47.5.3 the mesh
+//! carries no later trust root at all. The release carries the six
+//! statements, and the start offers them to the node's own store.
 //!
 //! These run against the REAL statements and the baked production trust
 //! root: the door verifies the holders' signatures under the keys version 1

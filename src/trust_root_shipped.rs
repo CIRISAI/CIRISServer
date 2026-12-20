@@ -10,10 +10,13 @@
 //!
 //! Version 2 (`90da03f1…`, 2026-12-20) adds two serve nodes and changes
 //! nothing else. It was signed by two of the three holders and imported on
-//! the three serve nodes by hand. It does not spread by itself to a node on a
-//! link that was already up: edge 47.5.2 carries a bundle only among the
-//! first frames of a new link. So this release carries it, and a node offers
-//! it to its own store at start.
+//! the three serve nodes by hand. The mesh does not carry it: from edge
+//! 47.5.3 a node sends only the first bundle of its trust root at the start
+//! of a link and no later one, because a node on persist 62.10 or older that
+//! is handed a second bundle reads its trust root as undecided at its next
+//! start (2026-12-20). Before that, edge carried a bundle only among the
+//! first frames of a new link. So this release carries version 2, and a node
+//! offers it to its own store at start.
 //!
 //! What a start does ([`offer`]):
 //! - a store that already holds version 2 is left alone;
