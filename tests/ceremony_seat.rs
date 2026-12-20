@@ -95,4 +95,23 @@ async fn a_later_bundle_seats_a_new_serve_node() {
     assert_eq!(heads.len(), f.valid.len());
     assert_eq!(v["head"], hex::encode(new_head.object_id));
     assert!(heads.last().unwrap()["serve_nodes"].as_array().unwrap().iter().any(|s| s == &serde_json::json!(iref)));
+
+    // What a node asks of its trust root once it holds BOTH bundles
+    // (canonical-1 after the import of 2026-12-20). Each reading answers; on
+    // persist 62.10 one of them was "undecided".
+    let seats = node.seats_in_force_for_node().await.map(|_| "ok").map_err(|e| format!("{e:?}"));
+    eprintln!("seats_in_force_for_node: {seats:?}");
+    let bundle = ciris_server::registry_builds::bundle_in_force_for_node(&node).await.map(|b| b.map(hex::encode)).map_err(|e| format!("{e:?}"));
+    eprintln!("bundle_in_force_for_node: {bundle:?} (v1 {} v2 {})", hex::encode(head.object_id), hex::encode(new_head.object_id));
+    let posture = node.genesis_posture().await;
+    eprintln!("posture: entrenched={:?} banner={:?}", posture.entrenched(), posture.banner());
+    // The same import sent again (a dropped connection, a second node).
+    let again = genesis::put_genesis_bundle(dir.as_ref(), &statements, None).await.map(|a| a.placed.len()).map_err(|e| e.to_string());
+    eprintln!("the same import again: {again:?}");
+    let f2 = genesis::genesis_in_force(dir.as_ref()).await.unwrap();
+    eprintln!("after the repeat: head {} valid bundles {}", f2.head.as_ref().map(|h| hex::encode(h.object_id)).unwrap_or_default(), f2.valid.len());
+    assert!(seats.is_ok(), "{seats:?}");
+    assert!(bundle.is_ok(), "{bundle:?}");
+    assert!(again.is_ok(), "a repeat of the import is not refused: {again:?}");
+    assert_eq!(f2.head.map(|h| h.object_id), Some(new_head.object_id));
 }
