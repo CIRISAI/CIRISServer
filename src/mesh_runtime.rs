@@ -401,20 +401,50 @@ async fn ensure_own_route(
         }
     };
     let dir = engine.federation_directory();
-    let head = match prior {
-        Some(id) => EngineRow(id),
+    // WHAT THE NEW ROW NAMES. With a route in force it names that row. With
+    // none in force it names the node's roster head AND every route row the
+    // node holds about itself (`refs.head` and `refs.further_heads`).
+    //
+    // Persist reads a route as contested where two or more bindings of the
+    // key, none in the past of another, are each unreplaced, and "none is
+    // usable until a binding of the key names them all" (`RouteAnswer`).
+    // Until 0.7.5 a start with no usable route named only the node's key
+    // record, whatever the store already held. A start whose reading only
+    // WAITED (2026-12-20: a 0.7.1 node that had been handed trust root
+    // version 2 read "undecided") therefore put a second binding beside the
+    // first. From then on the route read as contested, every later start
+    // added one more rival, and the node ran without a mesh for good, on any
+    // release, the upgrade included. A binding that names them all ends it.
+    let (head, further_heads) = match prior {
+        Some(id) => (EngineRow(id), Vec::new()),
         None => {
-            let record = dir
-                .edition2_statements_about(
-                    ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY,
-                    key_id,
-                )
-                .await
-                .map_err(|e| anyhow!("read own key:record: {e}"))?
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow!("own key:record is not held (register_self_key first)"))?;
-            EngineRow::of_statement(&record).ok_or_else(|| anyhow!("own key:record is no row"))?
+            let (head, mut further) =
+                ciris_persist::federation::edition2::occurrence::current_roster_heads(dir.as_ref(), key_id)
+                    .await
+                    .map_err(|e| anyhow!("read the node's roster heads: {e}"))?
+                    .ok_or_else(|| anyhow!("own key:record is not held (register_self_key first)"))?;
+            let roster_tips = further.len() + 1;
+            match ciris_persist::ask::reads::node_routes(dir.as_ref(), key_id).await {
+                Ok(held) => {
+                    for r in held {
+                        if r.row != head && !further.contains(&r.row) {
+                            further.push(r.row);
+                        }
+                    }
+                }
+                // A route row of this node that does not read is no reason
+                // to stop: the new binding names what could be read.
+                Err(e) => tracing::warn!(error = %e, "mesh: the node's held route rows could not all be read; the new route names its roster heads only"),
+            }
+            if !further.is_empty() {
+                tracing::warn!(
+                    named = further.len() + 1,
+                    roster_tips,
+                    "mesh: the node holds route rows of its own with none in force; the new route names every one of \
+                     them, so one route is in force again"
+                );
+            }
+            (head, further)
         }
     };
     // v62.0.3: a route row STATES its cohort_scope (None is refused for
@@ -436,6 +466,7 @@ async fn ensure_own_route(
         asserted_at_ms: u64::try_from(now).unwrap_or(0),
         transport: Some(transport),
         head: Some(head),
+        further_heads,
         dial_hints: Vec::new(),
         ..Default::default()
     };
