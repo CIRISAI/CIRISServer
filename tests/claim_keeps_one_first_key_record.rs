@@ -384,3 +384,68 @@ async fn a_portable_keyset_is_created_with_its_first_record_and_claims_a_node() 
     assert_eq!(own_records_held(&t, &iref).await, 1);
     assert_eq!(listing(&keys), made, "the claim wrote nothing to the keyset's folder");
 }
+
+/// **The owner's claim DRAFTED again is a second binding, and the node still
+/// reads one owner** (registry-us, 2026-12-20). The command-line claim drafts
+/// a new binding each time it runs (`build_signed_owner_binding`: a later
+/// `asserted_at`, so another row id); it does not send the first one again.
+/// So a repeat claim by the owner leaves two owner bindings about the node,
+/// both by the same person. The node reads that person as its owner, holds
+/// one key record of theirs, and a second store that receives every row
+/// reads the same owner.
+#[tokio::test]
+async fn the_owners_claim_drafted_again_is_a_second_binding_and_one_owner() {
+    let (dir_a, owner, record_a) = minted_person().await;
+    let a = ciris_server::auth::ownership::person_iref(&owner).await.expect("iref");
+    // The second store, made first (`node` is then the claimed node's name).
+    let (u, _its_own) = node().await;
+    let (t, node) = node().await;
+    let drafting = scratch(&dir_a).await;
+    person_key_record(&drafting, &owner, Some(&record_a)).await.expect("the owner's carried record");
+
+    let first = build_signed_owner_binding(&drafting, &owner, &node, &scopes(), "federation").await.expect("first binding");
+    let one = apply_signed_owner_binding(&t, &node, "federation", Default::default(), &first).await.expect("the first claim");
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let second = build_signed_owner_binding(&drafting, &owner, &node, &scopes(), "federation").await.expect("second binding");
+    assert_ne!(first.statement_hex, second.statement_hex, "a new draft states a later asserted_at");
+    let two = apply_signed_owner_binding(&t, &node, "federation", Default::default(), &second)
+        .await
+        .expect("the owner's new binding is taken");
+    assert_ne!(one.attestation_id, two.attestation_id, "a second row");
+    eprintln!("first binding row {} second {}", one.attestation_id, two.attestation_id);
+
+    assert_eq!(node_owner(&t, &node).await.expect("owner reading"), Some(a.clone()), "one owner, read with two bindings");
+    assert_eq!(own_records_held(&t, &a).await, 1, "one key record of the owner");
+
+    // The second store receives EVERY statement the claimed node holds (the
+    // statement index, as replication walks it), twice over so a statement
+    // that waits on another finds it on the second pass.
+    let dir = t.federation_directory();
+    let ids = dir.edition2_statement_ids_since(None, 10_000).await.expect("the statement index");
+    let mut taken = std::collections::BTreeMap::new();
+    for pass in 0..2 {
+        for id in &ids {
+            let raw: [u8; 32] = hex::decode(id).expect("hex id").try_into().expect("32 bytes");
+            let s = dir.edition2_statement(&raw).await.expect("read").expect("held");
+            let out = match u.put_edition2_statement(&s, None).await {
+                Ok(o) => format!("put {o:?}"),
+                Err(e) => match u.submit_voice(&s).await {
+                    Ok(o) => format!("voice {o:?}"),
+                    Err(e2) => format!("REFUSED put: {e}; voice: {e2}"),
+                },
+            };
+            if pass == 1 {
+                taken.insert(id.clone(), out);
+            }
+        }
+    }
+    for (id, out) in &taken {
+        eprintln!("carried {}…: {}", &id[..8], &out[..out.len().min(150)]);
+    }
+    eprintln!("statements carried: {}", taken.len());
+    assert_eq!(
+        node_owner(&u, &node).await.expect("the second store's owner reading"),
+        Some(a),
+        "a store holding both bindings reads the same owner"
+    );
+}
