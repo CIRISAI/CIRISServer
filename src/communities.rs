@@ -122,6 +122,23 @@ pub(crate) async fn person_pen(st: &ChatState, headers: &HeaderMap, owner: &Owne
     Ok(w)
 }
 
+/// A READ route's mail read: as [`read_mail`], but it never waits behind a
+/// mail pass already running (that pass is reading the same mail); the route
+/// answers from what the node holds. Owner's phone, 2026-12-21: the room
+/// list queued behind the pass for 10 to 30 s on an aged store.
+async fn read_mail_unless_busy(st: &ChatState, headers: &HeaderMap, owner: &Owner) {
+    if owner.caller.actor.is_some() {
+        return;
+    }
+    if let Ok(w) = chat_pen_of(st, headers, owner).await {
+        match st.rooms.read_mail_if_idle(&w).await {
+            Ok(true) => settle_pair_races(st, &owner.key_id, &w).await,
+            Ok(false) => tracing::debug!("rooms: a mail pass is running; the read answers from what is held"),
+            Err(e) => tracing::info!(error = %e, "rooms: mail not read"),
+        }
+    }
+}
+
 /// Read the mailbox with the person's pen, when it can be opened (a read
 /// route may be called by a delegate, who has none: the mail waits).
 async fn read_mail(st: &ChatState, headers: &HeaderMap, owner: &Owner) {
@@ -424,7 +441,7 @@ async fn list_communities(State(st): State<ChatState>, headers: HeaderMap) -> Re
         Ok(o) => o,
         Err(r) => return r,
     };
-    read_mail(&st, &headers, &owner).await;
+    read_mail_unless_busy(&st, &headers, &owner).await;
     let rooms = match st.rooms.rooms_of(&owner.key_id).await {
         Ok(r) => r,
         Err(r) => return answer(r),
@@ -447,7 +464,7 @@ async fn read_community(State(st): State<ChatState>, headers: HeaderMap, Path(id
         Ok(o) => o,
         Err(r) => return r,
     };
-    read_mail(&st, &headers, &owner).await;
+    read_mail_unless_busy(&st, &headers, &owner).await;
     match room_as_member(&st, &owner, &id).await {
         Ok(room) => Json(room_json(&st, &room, &owner).await).into_response(),
         Err(r) => r,
@@ -538,7 +555,7 @@ async fn list_invites(State(st): State<ChatState>, headers: HeaderMap, Path(id):
         Ok(o) => o,
         Err(r) => return r,
     };
-    read_mail(&st, &headers, &owner).await;
+    read_mail_unless_busy(&st, &headers, &owner).await;
     if let Err(r) = room_as_member(&st, &owner, &id).await {
         return r;
     }
@@ -1004,7 +1021,7 @@ async fn list_messages(State(st): State<ChatState>, headers: HeaderMap, Path(id)
         Ok(o) => o,
         Err(r) => return r,
     };
-    read_mail(&st, &headers, &owner).await;
+    read_mail_unless_busy(&st, &headers, &owner).await;
     let room = match room_as_member(&st, &owner, &id).await {
         Ok(r) => r,
         Err(r) => return r,

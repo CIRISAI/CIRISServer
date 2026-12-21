@@ -37,6 +37,20 @@ pub async fn log_error_responses(req: Request, next: Next) -> Response {
         // (client dial 12-12: an accept the client saw reset had been done,
         // and the node's log could not say when it answered). Path only:
         // a query string is never logged.
+        let took = t0.elapsed();
+        // A slow READ leaves a line too (owner's phone, 2026-12-21: list
+        // routes took 10 to 30 s and the log named none of them).
+        if took >= std::time::Duration::from_secs(1)
+            && (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
+        {
+            tracing::warn!(
+                method = %method,
+                path = uri.path(),
+                status = status.as_u16(),
+                took_ms = took.as_millis() as u64,
+                "request slow"
+            );
+        }
         if method != axum::http::Method::GET && method != axum::http::Method::HEAD && method != axum::http::Method::OPTIONS {
             tracing::info!(
                 method = %method,

@@ -19,6 +19,10 @@ name: ios-asset
 # workflow boundary.
 
 on:
+  # Dispatchable on its own for a TEST build (a GitHub prerelease tagged
+  # test-<version>-<sha>, nothing on PyPI): the agent pairs an untagged server
+  # with an untagged client before either is tagged (owner, 2026-12-21).
+  workflow_dispatch:
   workflow_call:
     outputs:
       artifact:

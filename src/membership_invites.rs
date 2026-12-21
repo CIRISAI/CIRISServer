@@ -79,10 +79,13 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
         Ok(x) => x,
         Err(r) => return r,
     };
-    if let Err(e) = st.rooms.read_mail(&w).await {
-        tracing::info!(error = %e, "rooms: mail not read");
+    // A read: it never waits behind a mail pass already running (owner's
+    // phone, 2026-12-21: the inbox queued 5 to 9 s behind it).
+    match st.rooms.read_mail_if_idle(&w).await {
+        Ok(true) => crate::communities::settle_pair_races(&st, &owner.key_id, &w).await,
+        Ok(false) => tracing::debug!("rooms: a mail pass is running; the inbox answers from what is held"),
+        Err(e) => tracing::info!(error = %e, "rooms: mail not read"),
     }
-    crate::communities::settle_pair_races(&st, &owner.key_id, &w).await;
     let mut pairs = std::collections::HashMap::new();
     for i in st.rooms.invitations().await.unwrap_or_default() {
         if let Some(o) = i.pair_with.as_deref() {

@@ -5794,20 +5794,62 @@ impl RoomsHost {
     /// read and the claims still waiting for a challenge (the mail loop
     /// polls sooner while either is non-zero).
     pub async fn mail_pass(&self, person: &Writer) -> Result<MailPass, Refusal> {
+        let waited = std::time::Instant::now();
         let _one = self.mail_lock.lock().await;
+        self.mail_pass_held(person, waited.elapsed()).await
+    }
+
+    /// A list route's mail read: read the mail now only when no pass is
+    /// running. A pass already running is reading the same mail, and a read
+    /// route that queued behind it answered in 10 to 30 s on an aged store
+    /// (owner's phone, 2026-12-21): the list answers from what the node holds
+    /// instead, at most one mail-loop tick behind. `false`: a pass was running.
+    pub async fn read_mail_if_idle(&self, person: &Writer) -> Result<bool, Refusal> {
+        let Ok(_one) = self.mail_lock.try_lock() else {
+            return Ok(false);
+        };
+        self.mail_pass_held(person, std::time::Duration::ZERO).await.map(|_| true)
+    }
+
+    async fn mail_pass_held(&self, person: &Writer, lock_wait: std::time::Duration) -> Result<MailPass, Refusal> {
+        let t0 = std::time::Instant::now();
         let read = self.read_mail_locked(person).await?;
+        let t_mail = t0.elapsed();
         if read > 0 {
             // Rows that just arrived may carry a member's or a contact's
             // route: the nodes this one needs are named to edge now.
             let _ = self.want_needed_peers("mail_read").await;
             self.note_mutual_contacts(person.iss()).await;
         }
+        let t1 = std::time::Instant::now();
         // Rev 14: the admitted-row hook rides the mail pass (persist's
         // statements-since cursor) until edge names an admission event.
-        if let Err(r) = self.admitted_pass().await {
-            self.note(format!("admitted-row pass refused: {r}"));
-        }
+        let admitted = match self.admitted_pass().await {
+            Ok(n) => n,
+            Err(r) => {
+                self.note(format!("admitted-row pass refused: {r}"));
+                0
+            }
+        };
+        let t_admitted = t1.elapsed();
+        let t2 = std::time::Instant::now();
         self.learn_names().await;
+        let t_names = t2.elapsed();
+        let total = t0.elapsed();
+        // A slow pass names where its time went (owner's phone 2026-12-21:
+        // list routes waited 10 to 30 s and no log line said on what).
+        if total >= std::time::Duration::from_secs(1) || lock_wait >= std::time::Duration::from_secs(1) {
+            tracing::warn!(
+                total_ms = total.as_millis() as u64,
+                lock_wait_ms = lock_wait.as_millis() as u64,
+                mail_ms = t_mail.as_millis() as u64,
+                envelopes = read,
+                admitted_ms = t_admitted.as_millis() as u64,
+                admitted_rows = admitted,
+                names_ms = t_names.as_millis() as u64,
+                "rooms: a slow mail pass"
+            );
+        }
         Ok(MailPass { read, waiting: self.bindings.unchallenged().len() + self.bindings.pending_count() })
     }
 
