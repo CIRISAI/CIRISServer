@@ -882,7 +882,8 @@ impl MeshRuntime {
         // Edge joins it with the store's seats in force and drops this node;
         // a link agrees the Seat class only when both ends are class Seat and
         // each has the other on its list (edge 47.5.4).
-        let serve_seats = held_serve_seats(&engine).await;
+        let seats_held = held_serve_seats(&engine).await;
+        let serve_seats = seats_held.clone();
         tracing::info!(seats = serve_seats.len(), "shaping: the serve nodes of the trust root held, given to the shaper");
         wire.serve_seats = serve_seats.iter().map(|k| PeerRef::new(k)).collect();
         // The direct-link policy core reads the same settings as the layer.
@@ -957,9 +958,14 @@ impl MeshRuntime {
         // What the mesh shapes: the person's first-run choice, or, with none, the
         // serve default on a server (owner, 2026-12-20: "Default for servers should
         // be shaping"; canonicals at the Seat rate). A device with no choice: none.
+        // Only a node the trust root seats as a serve node takes the default:
+        // `host_device_class` reads every non-phone host as `server`, so the
+        // class alone would make every desktop and laptop shape.
+        let is_serve_node = seats_held.iter().any(|k| *k == s.key_id);
         let applied_shaping = match s.choices {
             Some((c, class)) => Some(crate::setup_options::shaping_policy(&c, class, s.owned)),
-            None => serve_default_shaping(crate::backend::host_device_class()),
+            None if is_serve_node => serve_default_shaping(crate::backend::host_device_class()),
+            None => None,
         };
         let cfg = MeshConfig {
             store: Arc::clone(&store) as Arc<dyn StorePort>,
