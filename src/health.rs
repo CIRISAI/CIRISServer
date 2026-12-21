@@ -573,7 +573,9 @@ fn fold_brain_degradation(out: &mut serde_json::Value, bd: &serde_json::Value) {
     let brain_status_bad = bd
         .get("status")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|s| s != "ok");
+        // The agent says `healthy` where the node says `ok` (CIRISAgent's
+        // system/health.py); both are a well brain (CIRISServer#1057).
+        .is_some_and(|s| s != "ok" && s != "healthy");
 
     if brain_degraded || brain_status_bad || brain_warning_degrades {
         out["data"]["degraded_mode"] = serde_json::json!(true);
