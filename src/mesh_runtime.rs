@@ -197,6 +197,25 @@ pub async fn wake_store() {
     }
 }
 
+/// **Who the canonicals are, for the shaper** (owner, 2026-12-20:
+/// "Everyone always knows who canonicals are"). Every serve node of the head
+/// of the trust root this node HOLDS, by identity reference: today version
+/// 2's three. Not only the seats the node counts: on persist 63.2.1 a node
+/// that holds version 2 still counts version 1's one seat, and edge's own
+/// read (`seats_in_force_for_node`) would name canonical-1 alone. Edge joins
+/// this list with the store's seats in force and drops the node itself; a
+/// link agrees the Seat class only when both ends are class Seat and each has
+/// the other on its list. Empty when the store holds no trust root.
+pub async fn held_serve_seats(engine: &Engine) -> Vec<String> {
+    match engine.genesis_in_force().await {
+        Ok(f) => f.head.map(|h| h.seats.into_iter().map(|s| s.identity_ref).collect()).unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!(error = %e, "shaping: the trust root held could not be read; the shaper is given no serve nodes");
+            Vec::new()
+        }
+    }
+}
+
 /// **The shaping a server runs when nobody chose one** (owner, 2026-12-20:
 /// "Default for servers should be shaping"; Edge's policy for a serve node).
 /// A server-class host gets edge's policy for the `Seat` class, owned, relay

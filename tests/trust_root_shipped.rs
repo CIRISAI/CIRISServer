@@ -86,6 +86,11 @@ async fn a_node_on_version_1_holds_version_2_after_the_offer() {
     let posture = node.genesis_posture().await;
     assert!(posture.entrenched(), "{:?}", posture.banner());
 
+    // The shaper is told all three serve nodes of the head held, not only
+    // the one seat the node counts on persist 63.2.1.
+    let seats = ciris_server::mesh_runtime::held_serve_seats(&node).await;
+    assert_eq!(seats.len(), 3, "{seats:?}");
+
     // A second start.
     assert_eq!(offer(&node).await, Offered::Held);
     assert_eq!(node.genesis_in_force().await.unwrap().valid.len(), 2);
