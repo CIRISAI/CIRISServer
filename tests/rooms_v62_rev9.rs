@@ -431,9 +431,9 @@ async fn the_device_occurrence_is_live_on_its_own_node() {
     let a = rooms_support::node("r9dev", 0x98, None).await;
     let rows = a.rooms.device_rows(&a.pen).await.expect("device rows");
     let dir = a.engine.federation_directory();
-    let devs = ciris_persist::ask::seats::devices_of(dir.as_ref(), &a.pen.iss().to_owned(), false).await;
+    let devs = ciris_persist::ask::seats::devices_of(dir.as_ref(), &a.pen.iss().to_owned(), false, ciris_persist::ask::seats::Reader::Everyone).await;
     println!("{} device rows; devices_of: {devs:?}", rows.len());
-    let hist = ciris_persist::ask::seats::devices_of(dir.as_ref(), &a.pen.iss().to_owned(), true).await;
+    let hist = ciris_persist::ask::seats::devices_of(dir.as_ref(), &a.pen.iss().to_owned(), true, ciris_persist::ask::seats::Reader::Everyone).await;
     println!("devices_of(history): {hist:?}");
     let pk = ciris_persist::ask::seats::person_keys(dir.as_ref(), &a.pen.iss().to_owned()).await;
     println!("person_keys: {pk:?}");
