@@ -197,6 +197,23 @@ pub async fn wake_store() {
     }
 }
 
+/// **The shaping a server runs when nobody chose one** (owner, 2026-12-20:
+/// "Default for servers should be shaping"; Edge's policy for a serve node).
+/// A server-class host gets edge's policy for the `Seat` class, owned, relay
+/// offered, at the `Offering` position: it offers shaped links and carries
+/// calls and files over them (`ShapedOnly` would refuse those). Edge drops
+/// `Seat` to the `Server` rate on any link that is not proved seat to seat,
+/// and never sheds an obligation peer (the owner and own devices, the other
+/// seats, the send set). Any other host: no shaper, as before.
+#[must_use]
+pub fn serve_default_shaping(device_class: &str) -> Option<ciris_edge::mesh::shape::book::ShapingPolicy> {
+    use ciris_edge::mesh::shape::book::{ShapingPolicy, ShapingPosition};
+    use ciris_edge::mesh::shape::BudgetClass;
+    (device_class == crate::gone::persist::federation::types::device_class::SERVER).then(|| {
+        ShapingPolicy::for_node(BudgetClass::Seat, true, false).with_position(ShapingPosition::Offering)
+    })
+}
+
 /// The class edge's Files plane is told when no shaping policy states one: a
 /// phone, or nothing. Which network a phone is on is not known here, and both
 /// phone classes have the same bound.
@@ -910,6 +927,13 @@ impl MeshRuntime {
             std::env::var("CIRIS_MESH_REASK_MIN_INTERVAL_MS").ok().as_deref(),
             std::env::var("CIRIS_MESH_DIAL_ANNOUNCED").ok().as_deref(),
         );
+        // What the mesh shapes: the person's first-run choice, or, with none, the
+        // serve default on a server (owner, 2026-12-20: "Default for servers should
+        // be shaping"; canonicals at the Seat rate). A device with no choice: none.
+        let applied_shaping = match s.choices {
+            Some((c, class)) => Some(crate::setup_options::shaping_policy(&c, class, s.owned)),
+            None => serve_default_shaping(crate::backend::host_device_class()),
+        };
         let cfg = MeshConfig {
             store: Arc::clone(&store) as Arc<dyn StorePort>,
             layer: Arc::clone(&layer) as Arc<dyn LinkLayer>,
@@ -993,10 +1017,9 @@ impl MeshRuntime {
             mail_opt_out: false,
             // The person's shaping position from first run (edge's policy for
             // the class, with relay opted out when they turned relay off).
-            // Without a choice: no shaper, as before.
-            shaping: s
-                .choices
-                .map(|(c, class)| crate::setup_options::shaping_policy(&c, class, s.owned)),
+            // Without a choice: a SERVER shapes by default (`serve_default`),
+            // a person's device does not.
+            shaping: applied_shaping.clone(),
             // Every node relays by default (its hop key is on its route row
             // and in `link_keys.onion_hop`); it sends anonymously only in
             // anonymous mode, which is turned on below when the person chose
@@ -1023,14 +1046,12 @@ impl MeshRuntime {
             }),
         };
         let want_anonymous = s.choices.is_some_and(|(c, _)| c.anonymous);
-        let applied_shaping = s
-            .choices
-            .map(|(c, class)| crate::setup_options::shaping_policy(&c, class, s.owned));
         // 0.6 rev 16: the applied first-run choices, logged beside `announced`,
         // so the next start's choices can be checked from the log.
-        let shaping_applied = match s.choices {
-            Some((c, class)) => format!("{:?} (class {class:?})", c.shaping),
-            None => "none (no first-run choice; no shaper)".to_owned(),
+        let shaping_applied = match (s.choices, &applied_shaping) {
+            (Some((c, class)), _) => format!("{:?} (class {class:?})", c.shaping),
+            (None, Some(_)) => "serve default (no first-run choice; class Seat, offering)".to_owned(),
+            (None, None) => "none (no first-run choice; no shaper)".to_owned(),
         };
         let relay_applied = match s.choices {
             Some((c, _)) if !c.relay => "opted_out",
@@ -1676,6 +1697,20 @@ mod direct_settings_tests {
         let v6 = direct_settings(false, None, &[a("[2001:db8::1]:4242")], None, None).rns.unwrap();
         assert_eq!(v6.facilitator.as_deref(), Some("[2001:db8::1]:4242"));
         assert_eq!(v6.facilitator2.as_deref(), Some("[2001:db8::1]:4243"));
+    }
+
+    /// A server with no first-run choice shapes at edge's serve-node policy
+    /// (class Seat, offering); a person's device with none does not (owner,
+    /// 2026-12-20: "Default for servers should be shaping").
+    #[test]
+    fn a_server_shapes_by_default_and_a_device_does_not() {
+        use ciris_edge::mesh::shape::BudgetClass;
+        let p = super::serve_default_shaping("server").expect("a server shapes");
+        assert_eq!(p.class, BudgetClass::Seat);
+        assert!(p.offers_by_default, "a serve node offers shaped links");
+        for other in ["phone", "laptop", "desktop", ""] {
+            assert!(super::serve_default_shaping(other).is_none(), "{other} shapes only by its person's choice");
+        }
     }
 
     #[test]
