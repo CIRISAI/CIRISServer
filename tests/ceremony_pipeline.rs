@@ -165,16 +165,10 @@ async fn the_ceremony_grants_a_pipeline_and_the_registry_drafts_its_build() {
             for (who, peer) in [("seat", &seat), ("stranger", &stranger)] {
                 let ans = may_receive(dir.as_ref(), &r, peer).await.expect("the audience read");
                 eprintln!("may_receive {name} -> {who}: {ans:?}");
-                if name == "acceptance" {
-                    // FOUND 2026-12-20, persist 63.2.1: `Undecided { why: "only
-                    // commons-placed rows are answered by this read" }`, so edge
-                    // never offers an acceptance and it stays where it was
-                    // signed (CIRISPersist#1357). It must never be `No`; make
-                    // this `Yes` with the persist release that fixes it.
-                    assert_ne!(ans, MayReceive::No, "an acceptance is refused to {who}");
-                } else {
-                    assert_eq!(ans, MayReceive::Yes, "{name} is not offered to {who}");
-                }
+                // The acceptance read `Undecided` on persist 63.2.1, so it never
+                // left the node it was signed on (CIRISPersist#1357, fixed in
+                // 63.3.0): every row of the ceremony is offered to everyone.
+                assert_eq!(ans, MayReceive::Yes, "{name} is not offered to {who}");
             }
         }
     }
@@ -345,10 +339,8 @@ async fn a_grant_naming_the_predecessor_still_confers_once_a_successor_is_held()
 /// pipeline's build manifest drafted for its project and for no other. On
 /// persist 63.2.1 it is not: the grant is admitted, voiced and accepted, and
 /// `key_confers` answers `grant_count_short` (CIRISPersist#1356). The holders
-/// therefore issued the bare scope on 2026-12-20. Ignored until a persist
-/// release counts it; run with `--ignored` to see the refusal.
+/// therefore issued the bare scope on 2026-12-20. Persist 63.3.0 counts it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "persist 63.2.1 reads a sub-scope pipeline grant as grant_count_short (CIRISPersist#1356); the bare control below passes"]
 async fn a_grant_of_the_build_manifest_sub_scope_under_a_bare_binding_drafts_a_build() {
     std::env::set_var("CIRIS_TESTING_MODE", "true");
     ciris_persist::federation::edition2::genesis::add_test_attestation_root(
