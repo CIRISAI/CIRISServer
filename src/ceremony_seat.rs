@@ -16,7 +16,7 @@
 //! persist 62.10 has no member for them, and a successor that dropped them
 //! would change the charter.
 
-use ciris_persist::ceremony::{BundleTerms, Digest32};
+use ciris_persist::ceremony::{BundleTerms, CharterSuites, Digest32};
 use ciris_verify_core::edition2::genesis::GenesisPlacement;
 
 /// A seat the successor adds: its identity-ref and its two rows' ids.
@@ -86,5 +86,13 @@ pub fn seat_bundle_terms(head: &GenesisPlacement, seats: &[NewSeat], t_ms: u64) 
         recovery_commitments: c.recovery_commitments.iter().map(|(k, v)| (k.clone(), *v)).collect(),
         scope: c.scope.clone(),
         halt_fuse_secs: c.halt_fuse_secs,
+        // A successor carries its predecessor's suites (persist 63.3,
+        // CIRISPersist#1353); a head that names none writes none.
+        suites: c
+            .suites
+            .as_ref()
+            .map(CharterSuites::of_charter)
+            .transpose()
+            .map_err(|e| format!("the head's charter.suites: {e}"))?,
     })
 }
