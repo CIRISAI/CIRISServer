@@ -877,6 +877,14 @@ impl MeshRuntime {
         // Room keys: the engine's sealed key-value store.
         let mut wire = WireConfig::default();
         wire.mail_host = s.mail_host.clone();
+        // The shaper's seat list: every serve node of the trust root held
+        // (owner, 2026-12-20: "Everyone always knows who canonicals are").
+        // Edge joins it with the store's seats in force and drops this node;
+        // a link agrees the Seat class only when both ends are class Seat and
+        // each has the other on its list (edge 47.5.4).
+        let serve_seats = held_serve_seats(&engine).await;
+        tracing::info!(seats = serve_seats.len(), "shaping: the serve nodes of the trust root held, given to the shaper");
+        wire.serve_seats = serve_seats.iter().map(|k| PeerRef::new(k)).collect();
         // The direct-link policy core reads the same settings as the layer.
         wire.direct = Some(ciris_edge::mesh::wire::direct::DirectWireConfig {
             core: ciris_edge::mesh::direct::DirectConfig {
