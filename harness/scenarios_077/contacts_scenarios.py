@@ -1,0 +1,366 @@
+"""0.7.7 contacts: a person's second device and its direct links to contacts,
+and the end of a contact on every node of the person.
+
+Loaded with `ciris-harness server <scenario> --scenarios harness/scenarios_077`.
+
+- `c077_contact_offline_device` (CIRISServer#1086, #1040): Alice and Bob are
+  contacts; Bob's node is DOWN when Alice's second device (the phone) joins.
+  The phone adopts Bob from Alice's rows and its catch-up addresses the phone
+  to Bob while Bob is still away (`catch-up: this device is addressed to a
+  contact now`). Then Bob returns: the phone refuses none of Bob's
+  direct-link requests (`direct_request_refused_no_standing` stays where it
+  was) and a direct link between the two is accepted. The built-in
+  `add_device_then_contact` keeps the contact online throughout, which is
+  why it missed the fault: the catch-up left out a contact whose dial hint
+  had just been re-recorded, and an offline contact's hint is re-recorded
+  about once a minute.
+- `c077_accept_while_first_away` (CIRISServer#1020 point 4): Alice's first
+  device is DOWN; Bob adds Alice by the code her phone gives, and the phone
+  accepts. The phone holds no key of Alice's and her other node does not
+  answer, so the add cannot address the rows; the catch-up does it with the
+  phone's own seated key, and Bob and the phone link directly.
+- `c077_remove_contact` (CIRISServer#956, CC 2.6.8): A adds B, B accepts,
+  the link goes direct; B removes A: B's rows addressed to A are withdrawn
+  (`rows_withdrawn`), the direct link is retired
+  (`direct_link_retired_no_standing` on B), A's next proposal is refused by
+  B (`direct_request_refused_no_standing` on B), and B no longer lists A.
+  B adds A again: the rows are addressed again and the link goes direct
+  again.
+
+Every node is `hidden` (no dial hint, as behind NAT), so the people's links
+cross the canonical and are the ones a direct link is proposed on.
+"""
+from __future__ import annotations
+
+import json
+import time
+from typing import Any, Dict, List, Optional
+
+from ciris_harness.server.mesh import MeshError, Node, wait_for
+from ciris_harness.server.scenarios import Ctx, _direct, _people
+
+ADDRESSED_NOW = r"catch-up: this device is addressed to a contact now"
+NOT_ADDRESSED = r"catch-up: (this device is not addressed to a contact yet|an accepted contact has no owner binding)"
+REFUSED = r"direct link: refused a peer's request"
+DIRECT_LINES = r"direct link|catch-up|contacts:"
+
+
+def _node_named(ctx: Ctx, name: str) -> Node:
+    n = ctx.mesh.nodes.get(name)
+    if n is None:
+        raise MeshError(f"this stage needs the node {name!r}; the topology has {sorted(ctx.mesh.nodes)}")
+    return n
+
+
+def _lists(n: Node, person: str) -> bool:
+    st, body = n.api("GET", "/v1/contacts")
+    rows = (body or {}).get("contacts") if st == 200 and isinstance(body, dict) else None
+    return any(r.get("identity") == person for r in (rows or []))
+
+
+def _addressed_lines(n: Node, person: str) -> List[str]:
+    return [line for line in n.grep(ADDRESSED_NOW) if person in line]
+
+
+def _up_between(x: Node, y: Node) -> Optional[Dict[str, Dict[str, int]]]:
+    dx, dy = _direct(x), _direct(y)
+    if dx.get("direct_up") and dy.get("direct_up"):
+        return {x.name: dx, y.name: dy}
+    return None
+
+
+def _request_of(n: Node, who: str) -> Optional[Dict[str, Any]]:
+    st, inv = n.api("GET", "/v1/self/invites")
+    reqs = (inv or {}).get("contact_requests") if isinstance(inv, dict) else None
+    return next((r for r in (reqs or []) if r.get("requester_key_id") == who), None)
+
+
+def _goes_direct(ctx: Ctx, tag: str, x: Node, y: Node, before: Dict[str, int], wait: float) -> bool:
+    """`y` accepts a direct link with `x` (or one is up on both) within `wait`,
+    and `y` refuses none of `x`'s requests for want of standing meanwhile."""
+    t0 = time.monotonic()
+
+    def accepted() -> Optional[Dict[str, Any]]:
+        dy = _direct(y)
+        if dy.get("direct_request_refused_no_standing", 0) > before.get("direct_request_refused_no_standing", 0):
+            raise MeshError(f"{y.name} refused a direct-link request for want of standing: {dy}")
+        up = _up_between(x, y)
+        if up or dy.get("direct_accepted", 0) > before.get("direct_accepted", 0):
+            return up or {y.name: dy}
+        return None
+
+    try:
+        seen = wait_for(f"{y.name} to accept a direct link with {x.name}", accepted, wait, every=1)
+        ctx.step(f"{tag}:direct", proves=f"{y.name} accepts {x.name}'s direct link and refuses none for standing",
+                 secs=round(time.monotonic() - t0, 1), seen=seen)
+        return True
+    except MeshError as e:
+        ctx.step.fail(f"{tag}:direct_NOT", f"{y.name} refused {x.name}'s direct link, or none was accepted",
+                      [x, y], DIRECT_LINES, error=str(e)[:400], x=_direct(x), y=_direct(y),
+                      refused=[line[-220:] for line in y.grep(REFUSED)[-3:]])
+        return False
+
+
+# ── c077_contact_offline_device ─────────────────────────────────────────────
+
+
+def stage_c077_contact_away(ctx: Ctx) -> None:
+    """Bob's node stops: the contact is offline when Alice's phone joins."""
+    a, b = _people(ctx, 2)
+    ctx.values["c077_contact"] = b
+    b.stop()
+    ctx.step("c077_contact_away", proves=f"{b.name} (the contact) is offline before {a.name}'s second device joins")
+
+
+def stage_c077_contact_returns(ctx: Ctx) -> None:
+    """The phone is addressed to Bob while Bob is away; Bob returns and the
+    phone accepts his direct link (CIRISServer#1086, #1040)."""
+    owner, phone = ctx.values.get("device_owner"), ctx.values.get("device_new")
+    bob = ctx.values.get("c077_contact")
+    if not owner or not phone or not phone.token or bob is None:
+        ctx.step.fail("c077_returns:setup_NOT", "this stage follows c077_contact_away and add_device", [])
+        raise MeshError("no joined device or no away contact")
+    wait = max(ctx.args.arrive_wait, 120)
+    # The phone lists Bob, adopted from Alice's rows (CIRISServer#942).
+    try:
+        wait_for(f"{phone.name} to list {bob.name}", lambda: True if _lists(phone, bob.person) else None, wait, every=3)
+        ctx.step("c077_returns:adopted", proves="the joined device lists the person's contact, adopted from the rows")
+    except MeshError:
+        ctx.step.fail("c077_returns:adopted_NOT", "the joined device never listed the person's contact",
+                      [owner, phone], r"contacts:|addressed")
+        raise
+    # Addressed BEFORE the contact returns: no re-dial of the away contact may
+    # hold the catch-up back (#1086).
+    t0 = time.monotonic()
+    try:
+        wait_for(f"{phone.name} to be addressed to {bob.name} while {bob.name} is away",
+                 lambda: _addressed_lines(phone, bob.person) or None, wait, every=2)
+        ctx.step("c077_returns:addressed_while_away", proves="the joined device is addressed to the away contact "
+                 "before the contact returns", secs=round(time.monotonic() - t0, 1),
+                 line=_addressed_lines(phone, bob.person)[-1][-240:])
+    except MeshError:
+        ctx.step.fail("c077_returns:addressed_while_away_NOT", "the joined device was not addressed to the contact "
+                      "while the contact was away (CIRISServer#1086)", [phone], r"catch-up|contacts:",
+                      not_addressed=[line[-240:] for line in phone.grep(NOT_ADDRESSED)[-3:]])
+        raise
+    before = _direct(phone)
+    secs = bob.start(health_timeout=ctx.args.ready_wait)
+    ctx.step("c077_returns:contact_back", proves=f"{bob.name} is back", secs=secs)
+    _goes_direct(ctx, "c077_returns", bob, phone, before, wait)
+
+
+# ── c077_accept_while_first_away ────────────────────────────────────────────
+
+
+def stage_c077_first_away(ctx: Ctx) -> None:
+    """The person's first device stops; the joined device stays."""
+    owner, phone = ctx.values.get("device_owner"), ctx.values.get("device_new")
+    if not owner or not phone or not phone.token:
+        ctx.step.fail("c077_first_away:setup_NOT", "this stage follows add_device", [])
+        raise MeshError("no joined device")
+    owner.stop()
+    ctx.step("c077_first_away", proves=f"{owner.name}'s first device is offline; {phone.name} stays")
+
+
+def stage_c077_accept_on_second(ctx: Ctx) -> None:
+    """Bob adds the person by the phone's code; the phone accepts while the
+    first device is away; the catch-up addresses the phone; they go direct
+    (CIRISServer#1020 point 4)."""
+    owner, phone = ctx.values.get("device_owner"), ctx.values.get("device_new")
+    bob = next((p for p in ctx.mesh.people if p.token and p is not owner and p is not phone), None)
+    if not owner or not phone or bob is None:
+        ctx.step.fail("c077_accept:setup_NOT", "this stage follows add_device and c077_first_away", [])
+        raise MeshError("no joined device or no contact")
+    wait = max(ctx.args.arrive_wait, 120)
+    for n in (phone, bob):
+        n.node_code()
+        st, body = n.api("POST", "/v1/federation/announce", {})
+        ctx.step(f"c077_accept:announce:{n.name}", status=st, body=str(body)[:160])
+    st, body = phone.api("GET", "/v1/self/contact-code")
+    code = (body or {}).get("code") if isinstance(body, dict) else None
+    ctx.step("c077_accept:phone_code", status=st, has_code=bool(code),
+             included=len((body or {}).get("included_nodes", [])) if isinstance(body, dict) else 0)
+    if st != 200 or not code:
+        ctx.step.fail("c077_accept:phone_code_NOT", "the joined device gave no contact code", [phone], r"contact|code")
+        raise MeshError(f"no code: {body}")
+    st, added = bob.api("POST", "/v1/contacts", {"key_id": code})
+    ctx.step("c077_accept:bob_adds", proves="Bob adds the person by the joined device's code", status=st)
+    if st not in (200, 201):
+        ctx.step.fail("c077_accept:bob_adds_NOT", "Bob's add was refused", [bob], r"contact|code", seen=str(added)[:300])
+        raise MeshError("add refused")
+    try:
+        entry = wait_for(f"{phone.name} to see {bob.name}'s request", lambda: _request_of(phone, bob.person), wait)
+    except MeshError:
+        ctx.step.fail("c077_accept:request_NOT", "Bob's request never reached the joined device", [bob, phone],
+                      r"contacts:|mail|sealed|withheld")
+        raise
+    before = _direct(phone)
+    acc = entry.get("accept") or {}
+    st, back = phone.api(acc.get("method", "POST"), acc.get("path", "/v1/contacts"), acc.get("body"))
+    ctx.step("c077_accept:accept", proves="the joined device accepts while the first device is away", status=st,
+             device_rows_addressed=(back or {}).get("device_rows_addressed") if isinstance(back, dict) else None,
+             reason=(back or {}).get("device_rows_not_addressed_reason") if isinstance(back, dict) else None)
+    if st not in (200, 201):
+        ctx.step.fail("c077_accept:accept_NOT", "the accept was refused", [phone], r"contact", seen=str(back)[:300])
+        raise MeshError("accept refused")
+    addressed_by_add = isinstance(back, dict) and back.get("device_rows_addressed") is True
+    if not addressed_by_add:
+        t0 = time.monotonic()
+        try:
+            wait_for(f"{phone.name}'s catch-up to address it to {bob.name}",
+                     lambda: _addressed_lines(phone, bob.person) or None, wait, every=2)
+            ctx.step("c077_accept:addressed_by_catch_up", proves="the catch-up addresses the joined device to the "
+                     "contact with its own key while the first device is away", secs=round(time.monotonic() - t0, 1))
+        except MeshError:
+            ctx.step.fail("c077_accept:addressed_NOT", "the joined device was never addressed to the contact it "
+                          "accepted (CIRISServer#1020)", [phone], r"catch-up|contacts:",
+                          not_addressed=[line[-240:] for line in phone.grep(NOT_ADDRESSED)[-3:]])
+            raise
+    _goes_direct(ctx, "c077_accept", bob, phone, before, wait)
+
+
+# ── c077_remove_contact ─────────────────────────────────────────────────────
+
+
+def stage_c077_remove(ctx: Ctx) -> None:
+    """After `direct_after_accept`: B removes A; the rows are withdrawn, the
+    direct link is retired and A's next proposal is refused; B adds A again
+    and the link goes direct again (CIRISServer#956)."""
+    a, b = ctx.pair()
+    wait = max(ctx.args.arrive_wait, 90)
+    # `direct_after_accept` records an accepted proposal whose punch did not
+    # complete on this host as a pass; the retirement is read only where the
+    # link was up.
+    was_up = bool(_up_between(a, b))
+    da0, db0 = _direct(a), _direct(b)
+    ctx.step("c077_remove:before", proves="where the link stands before the removal", direct_on_both=was_up,
+             a=da0, b=db0)
+    st, gone = b.api("DELETE", f"/v1/contacts/{a.person}")
+    withdrawn = (gone or {}).get("rows_withdrawn") if isinstance(gone, dict) else None
+    everywhere = (gone or {}).get("withdrawn_everywhere") if isinstance(gone, dict) else None
+    ctx.step("c077_remove:delete", proves="B removes A; B's rows addressed to A are withdrawn, signed by B's person",
+             status=st, rows_withdrawn=withdrawn, withdrawn_everywhere=everywhere,
+             reason=(gone or {}).get("withdrawal_not_signed_reason") if isinstance(gone, dict) else None)
+    if st != 200 or not withdrawn or everywhere is not True:
+        ctx.step.fail("c077_remove:delete_NOT", "the removal must withdraw B's rows addressed to A", [b],
+                      r"contacts:|rooms: the person ended|revocation", seen=str(gone)[:400])
+        raise MeshError(f"removal {st}: {gone}")
+    if _lists(b, a.person):
+        ctx.step.fail("c077_remove:still_listed_NOT", "B still lists A after the removal", [b], r"contacts:")
+    t0 = time.monotonic()
+
+    def retired() -> Optional[Dict[str, int]]:
+        db = _direct(b)
+        return db if db.get("direct_link_retired_no_standing", 0) > db0.get("direct_link_retired_no_standing", 0) else None
+
+    if not was_up:
+        ctx.step.skip("c077_remove:retired", "the link was not direct on both nodes before the removal (the punch "
+                      "did not complete on this host), so there was no direct link to retire")
+    else:
+        try:
+            seen = wait_for("B to retire the direct link for want of standing", retired, wait, every=1)
+            ctx.step("c077_remove:retired", proves="B retires the direct link: its person no longer chose A",
+                     secs=round(time.monotonic() - t0, 1), b=seen)
+        except MeshError:
+            ctx.step.fail("c077_remove:retired_NOT", "the direct link was not retired after the removal", [a, b],
+                          DIRECT_LINES, a=_direct(a), b=_direct(b))
+    # A still holds its binding to B, so A proposes again after its back-off;
+    # B refuses it. B proposes nothing.
+    t1 = time.monotonic()
+
+    def refused() -> Optional[Dict[str, int]]:
+        db = _direct(b)
+        if db.get("direct_request_refused_no_standing", 0) > db0.get("direct_request_refused_no_standing", 0):
+            return db
+        return None
+
+    try:
+        seen = wait_for("B to refuse A's next direct-link request", refused, max(wait, 180), every=2)
+        ctx.step("c077_remove:refused", proves="a new proposal from A is refused by B for want of standing",
+                 secs=round(time.monotonic() - t1, 1), b=seen,
+                 line=next((line[-220:] for line in reversed(b.grep(REFUSED))), None))
+    except MeshError:
+        ctx.step.fail("c077_remove:refused_NOT", "no proposal of A's was refused by B within the wait (none was "
+                      "made, or B accepted it)", [a, b], DIRECT_LINES, a=_direct(a), b=_direct(b))
+    if _up_between(a, b):
+        ctx.step.fail("c077_remove:still_direct_NOT", "the link is direct on both nodes after the removal", [a, b],
+                      DIRECT_LINES, a=_direct(a), b=_direct(b))
+    proposed_by_b = _direct(b).get("direct_proposed", 0) - db0.get("direct_proposed", 0)
+    ctx.step("c077_remove:b_proposes_nothing", proves="B proposes no direct link to a removed contact",
+             proposed=proposed_by_b)
+    if proposed_by_b > 0:
+        ctx.step.fail("c077_remove:b_proposed_NOT", "B proposed a direct link to the contact it removed", [b],
+                      DIRECT_LINES)
+    # Added again: the rows are addressed again and the link goes direct again.
+    st, again = b.api("POST", "/v1/contacts", {"key_id": a.person}, timeout=40)
+    addressed = (again or {}).get("device_rows_addressed") if isinstance(again, dict) else None
+    ctx.step("c077_remove:add_again", proves="B adds A again and its rows are addressed to A again", status=st,
+             device_rows_addressed=addressed,
+             reason=(again or {}).get("device_rows_not_addressed_reason") if isinstance(again, dict) else None)
+    if st not in (200, 201) or addressed is not True:
+        ctx.step.fail("c077_remove:add_again_NOT", "adding A again did not address B's rows again", [b],
+                      r"contacts:|addressed", seen=str(again)[:300])
+        return
+    db1 = _direct(b)
+    t2 = time.monotonic()
+
+    def direct_again() -> Optional[Dict[str, int]]:
+        x, y = _direct(a), _direct(b)
+        if y.get("direct_accepted", 0) > db1.get("direct_accepted", 0) or \
+                y.get("direct_up", 0) > db1.get("direct_up", 0) or _up_between(a, b):
+            return y
+        return None
+
+    try:
+        seen = wait_for("the link to go direct again", direct_again, max(wait, 180), every=1)
+        ctx.step("c077_remove:direct_again", proves="after the add again the link goes direct again",
+                 secs=round(time.monotonic() - t2, 1), b=seen)
+    except MeshError:
+        ctx.step.fail("c077_remove:direct_again_NOT", "the link did not go direct again after the add again",
+                      [a, b], DIRECT_LINES, a=_direct(a), b=_direct(b), before=da0)
+
+
+STAGES = {
+    "c077_contact_away": stage_c077_contact_away,
+    "c077_contact_returns": stage_c077_contact_returns,
+    "c077_first_away": stage_c077_first_away,
+    "c077_accept_on_second": stage_c077_accept_on_second,
+    "c077_remove": stage_c077_remove,
+}
+
+TOPOLOGIES = {
+    # Two people and the first person's new device, every one behind NAT (no
+    # dial hint): their links cross the canonical, so direct links are
+    # proposed on them.
+    "c077-hidden-pair-plus-device": {"nodes": [
+        {"id": "canonical", "canonical": True, "claim": True},
+        {"id": "alice", "hidden": True},
+        {"id": "bob", "hidden": True},
+        {"id": "phone", "claim": False, "hidden": True},
+    ]},
+}
+
+SCENARIOS = {
+    "c077_contact_offline_device": ("c077-hidden-pair-plus-device",
+                                    ["boot", "claim", "contact_request", "c077_contact_away", "add_device",
+                                     "c077_contact_returns"]),
+    "c077_accept_while_first_away": ("c077-hidden-pair-plus-device",
+                                     ["boot", "claim", "add_device", "c077_first_away", "c077_accept_on_second"]),
+    "c077_remove_contact": ("pair-hidden-via-canonical", ["boot", "claim", "direct_after_accept", "c077_remove"]),
+}
+
+PLANS = {
+    "c077_contact_away": "the contact's node stops before the person's second device joins",
+    "c077_contact_returns": "the second device lists the contact and is addressed to it while it is away; the "
+                            "contact returns and the second device accepts its direct link, refusing none",
+    "c077_first_away": "the person's first device stops; the joined device stays",
+    "c077_accept_on_second": "Bob adds the person by the joined device's code; the joined device accepts while the "
+                             "first is away; the catch-up addresses it; Bob and the joined device go direct",
+    "c077_remove": "B removes A: rows withdrawn, direct link retired, A's next proposal refused, A unlisted; "
+                   "B adds A again: rows addressed again, direct again",
+    "c077_contact_offline_device": "CIRISServer#1086/#1040: a second device and a contact offline when it starts",
+    "c077_accept_while_first_away": "CIRISServer#1020 point 4: a contact accepted on a second device while the "
+                                    "first device is offline",
+    "c077_remove_contact": "CIRISServer#956: removing a contact ends its rows and its direct link; adding it "
+                           "again restores both",
+}

@@ -466,69 +466,28 @@ pub(crate) async fn contact_persons(
 }
 
 
-/// The dimension of an IGNORE (FSD/MEMBERSHIP_INVITES.md §8.1): the owner's
-/// local-tier `scores` row citing a request grant. Local tier, never promoted,
-/// so the requester learns nothing (CC 5.3.2.4.1); reversible by a local
-/// `withdraws` under the same dimension citing the ignore.
-pub const CONTACT_IGNORED_DIMENSION: &str = "contact:request:ignored:v1";
-
-/// The owner's live ignores: request grant id → the ignore row's id. Folds the
-/// owner's local `withdraws` (an un-ignore) over their local ignores.
-async fn live_ignores(
-    engine: &Engine,
-    owner_key_id: &str,
-) -> Result<HashMap<String, String>, String> {
-    use crate::gone::persist::federation::attestation_query::{AttestationQuery, QueryTier, FOLD_PAGE};
-    let dir = engine.federation_directory();
-    let mut rows: Vec<Attestation> = Vec::new();
-    let mut pages = AttestationQuery::by(owner_key_id, FOLD_PAGE)
-        .tier(QueryTier::Local)
-        .dimension(CONTACT_IGNORED_DIMENSION)
-        .pages();
-    while let Some(page) = pages
-        .next(dir.as_ref())
-        .await
-        .map_err(|e| format!("ignores by {owner_key_id}: {e:#}"))?
-    {
-        rows.extend(page);
-    }
-    let cited = |r: &Attestation| {
-        r.attestation_envelope
-            .get(crate::gone::persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID)
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
-    };
-    let withdrawn: std::collections::HashSet<String> = rows
-        .iter()
-        .filter(|r| r.attestation_type == attestation_type::WITHDRAWS)
-        .filter_map(cited)
-        .collect();
-    Ok(rows
-        .iter()
-        .filter(|r| r.attestation_type == attestation_type::SCORES)
-        .filter(|r| !withdrawn.contains(&r.attestation_id))
-        .filter_map(|r| cited(r).map(|grant| (grant, r.attestation_id.clone())))
-        .collect())
-}
-
-/// Every unanswered request, split into (pending, ignored). An ignored request
-/// carries its `ignore_id` (to un-ignore). A NEW grant from the same person is a
-/// new request: an ignore answers one grant.
-pub(crate) async fn contact_requests_split(
-    engine: &Engine,
-    owner_key_id: &str,
-    node_key_id: &str,
-) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String> {
-    let _ = (engine, owner_key_id, node_key_id);
-    Err("contacts.awaits_persist: the 0.5 consent-grant read (PersistLens) is not in persist 62".into())
-}
-
 /// **0.6 contact requests** (FSD/MEMBERSHIP_INVITES.md §8 on the 0.6 rows):
 /// the people who addressed an owner binding to this owner and are not yet
 /// this owner's contacts. Accepting is adding the person back
 /// (`POST /v1/contacts {key_id: <their fedID>}`), which clears the entry.
+/// A request the owner ignored on this device is left out here
+/// ([`contact_requests_split_of`] lists it).
 pub(crate) async fn contact_requests_of(st: &ChatState, owner: &Owner) -> Result<Vec<serde_json::Value>, String> {
+    contact_requests_split_of(st, owner).await.map(|(pending, _)| pending)
+}
+
+/// Every unanswered request, split into (pending, ignored) (CIRISServer#1060).
+/// A pending entry carries `accept` and `ignore`, the answers this node
+/// keeps; an ignored one carries its `ignore_id` (the request's
+/// `grant_attestation_id`; the ignore is a mark kept on this device, not a
+/// row) and `unignore`. A NEW binding from the same person is a new request:
+/// an ignore answers one request.
+pub(crate) async fn contact_requests_split_of(
+    st: &ChatState,
+    owner: &Owner,
+) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String> {
     let inbound = st.rooms.inbound_contact_bindings(&owner.key_id).await.map_err(|e| e.to_string())?;
+    let ignores = st.rooms.contact_request_ignores(&owner.key_id).await.map_err(|e| e.to_string())?;
     let dir = st.engine.federation_directory();
     let mine: std::collections::BTreeSet<String> =
         ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref())
@@ -537,24 +496,36 @@ pub(crate) async fn contact_requests_of(st: &ChatState, owner: &Owner) -> Result
             .into_iter()
             .filter_map(|h| h.identity)
             .collect();
-    Ok(inbound
-        .into_iter()
-        .filter(|(who, ..)| !mine.contains(who))
-        .map(|(who, node, row, at)| {
-            serde_json::json!({
-                "kind": "contact",
-                "requester_key_id": who,
-                "requester_label": serde_json::Value::Null,
-                "requester_node_key_id": node,
-                "grant_attestation_id": row,
-                "granted_by_key_id": who,
-                "granted_to_key_id": owner.key_id,
-                "requested_at": chrono::DateTime::from_timestamp_millis(i64::try_from(at).unwrap_or(0))
-                    .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-                "accept": {"method": "POST", "path": "/v1/contacts", "body": {"key_id": who}},
-            })
-        })
-        .collect())
+    let (mut pending, mut ignored) = (Vec::new(), Vec::new());
+    for (who, node, row, at) in inbound.into_iter().filter(|(who, ..)| !mine.contains(who)) {
+        let path = format!("/v1/contacts/requests/{row}/ignore");
+        let mut entry = serde_json::json!({
+            "kind": "contact",
+            "requester_key_id": who,
+            "requester_label": serde_json::Value::Null,
+            "requester_node_key_id": node,
+            "grant_attestation_id": row,
+            "granted_by_key_id": who,
+            "granted_to_key_id": owner.key_id,
+            "requested_at": chrono::DateTime::from_timestamp_millis(i64::try_from(at).unwrap_or(0))
+                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+            "accept": {"method": "POST", "path": "/v1/contacts", "body": {"key_id": who}},
+        });
+        if let Some(o) = entry.as_object_mut() {
+            if ignores.contains_key(&row) {
+                o.insert("ignore_id".into(), serde_json::json!(row));
+                o.insert("unignore".into(), serde_json::json!({"method": "DELETE", "path": path}));
+            } else {
+                o.insert("ignore".into(), serde_json::json!({"method": "POST", "path": path}));
+            }
+        }
+        if ignores.contains_key(&row) {
+            ignored.push(entry);
+        } else {
+            pending.push(entry);
+        }
+    }
+    Ok((pending, ignored))
 }
 
 
@@ -573,7 +544,7 @@ async fn list_contact_requests(State(st): State<ChatState>, headers: HeaderMap) 
     ) {
         return resp;
     }
-    match contact_requests_of(&st, &owner).await.map(|r| (r, Vec::<serde_json::Value>::new())) {
+    match contact_requests_split_of(&st, &owner).await {
         Ok((requests, ignored)) => {
             let total = requests.len();
             (
@@ -606,9 +577,11 @@ fn owner_only(owner: &Owner) -> Result<(), Response> {
 }
 
 /// `POST /v1/contacts/requests/{grant_attestation_id}/ignore` — hide a pending
-/// request, privately (FSD/MEMBERSHIP_INVITES.md §8.1). The owner's local-tier
-/// `contact:request:ignored:v1` row citing the grant; never promoted, so the
-/// requester learns nothing.
+/// request, privately (FSD/MEMBERSHIP_INVITES.md §8.1; CIRISServer#1060).
+/// A mark in this device's sealed store, keyed by the request: never signed
+/// or sent, so the requester learns nothing (as 0.5.237's local row, #820),
+/// and undone by `DELETE` on the same path. The request then lists under
+/// `ignored` on this device.
 async fn ignore_contact_request(
     State(st): State<ChatState>,
     headers: HeaderMap,
@@ -621,13 +594,13 @@ async fn ignore_contact_request(
     if let Err(r) = owner_only(&owner) {
         return r;
     }
-    let pending = match contact_requests_split(&st.engine, &owner.key_id, &owner.node_key_id).await
-    {
-        Ok((p, _)) => p,
+    let pending = match contact_requests_of(&st, &owner).await {
+        Ok(p) => p,
         Err(e) => {
-            return refuse(
+            return crate::auth::refusal::refuse_detail(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "contacts.store_unavailable",
+                "This device could not read its contact records. Nothing was changed. Try again shortly.",
                 e,
             )
         }
@@ -642,44 +615,30 @@ async fn ignore_contact_request(
             format!("{grant_id} is not a pending contact request for this owner"),
         );
     };
-    if let Some(requester) = entry["requester_key_id"].as_str() {
-        direct_contact(&st, requester, &[], false, "ignored").await;
-    }
-    let envelope = serde_json::json!({
-        (crate::gone::persist::federation::envelope::paths::DIMENSION): CONTACT_IGNORED_DIMENSION,
-        (crate::gone::persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID): grant_id,
-        "requester_key_id": entry["requester_key_id"],
-    });
-    match insert_local(
-        &st.engine,
-        &owner.key_id,
-        attestation_type::SCORES,
-        envelope,
-    )
-    .await
-    {
-        Ok(ignore_id) => {
-            crate::contact_trace::contact(crate::contact_trace::REQUEST_IGNORED, &owner.key_id, &grant_id, &format!("ignore={ignore_id}"));
-            (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "state": "ignored",
-                "grant_attestation_id": grant_id,
-                "ignore_id": ignore_id,
-            })),
-        )
-            .into_response()
-        }
-        Err(e) => refuse(
+    let requester = entry["requester_key_id"].as_str().unwrap_or_default().to_owned();
+    if let Err(e) = st.rooms.set_contact_request_ignored(&owner.key_id, &grant_id, Some(&requester)).await {
+        return crate::auth::refusal::refuse_detail(
             StatusCode::SERVICE_UNAVAILABLE,
             "contacts.store_unavailable",
+            "This device could not read its contact records. Nothing was changed. Try again shortly.",
             e,
-        ),
+        );
     }
+    direct_contact(&st, &requester, &[], false, "ignored").await;
+    crate::contact_trace::contact(crate::contact_trace::REQUEST_IGNORED, &owner.key_id, &grant_id, &format!("requester={requester}"));
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "state": "ignored",
+            "grant_attestation_id": grant_id,
+            "ignore_id": grant_id,
+        })),
+    )
+        .into_response()
 }
 
-/// `DELETE /v1/contacts/requests/{grant_attestation_id}/ignore` — un-ignore: a
-/// local `withdraws` citing the ignore, so the request is pending again.
+/// `DELETE /v1/contacts/requests/{grant_attestation_id}/ignore` — un-ignore:
+/// the mark is dropped, so the request is pending again.
 async fn unignore_contact_request(
     State(st): State<ChatState>,
     headers: HeaderMap,
@@ -692,66 +651,43 @@ async fn unignore_contact_request(
     if let Err(r) = owner_only(&owner) {
         return r;
     }
-    let ignore_id = match live_ignores(&st.engine, &owner.key_id).await {
-        Ok(m) => match m.get(&grant_id) {
-            Some(id) => id.clone(),
-            None => {
-                return refuse(
-                    StatusCode::NOT_FOUND,
-                    "contacts.request_not_ignored",
-                    format!("{grant_id} is not an ignored contact request"),
-                )
-            }
-        },
+    let ignored = match st.rooms.contact_request_ignores(&owner.key_id).await {
+        Ok(m) => m.contains_key(&grant_id),
         Err(e) => {
-            return refuse(
+            return crate::auth::refusal::refuse_detail(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "contacts.store_unavailable",
+                "This device could not read its contact records. Nothing was changed. Try again shortly.",
                 e,
             )
         }
     };
-    let envelope = serde_json::json!({
-        (crate::gone::persist::federation::envelope::paths::DIMENSION): CONTACT_IGNORED_DIMENSION,
-        (crate::gone::persist::federation::envelope::paths::REFERENCES_ATTESTATION_ID): ignore_id,
-    });
-    match insert_local(
-        &st.engine,
-        &owner.key_id,
-        attestation_type::WITHDRAWS,
-        envelope,
-    )
-    .await
-    {
-        Ok(withdrawal_id) => {
-            crate::contact_trace::contact(crate::contact_trace::REQUEST_UNIGNORED, &owner.key_id, &grant_id, &format!("withdrawal={withdrawal_id}"));
-            (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "state": "pending",
-                "grant_attestation_id": grant_id,
-                "withdrawal_id": withdrawal_id,
-            })),
-        )
-            .into_response()
-        }
-        Err(e) => refuse(
+    if !ignored {
+        return refuse(
+            StatusCode::NOT_FOUND,
+            "contacts.request_not_ignored",
+            format!("{grant_id} is not an ignored contact request"),
+        );
+    }
+    if let Err(e) = st.rooms.set_contact_request_ignored(&owner.key_id, &grant_id, None).await {
+        return crate::auth::refusal::refuse_detail(
             StatusCode::SERVICE_UNAVAILABLE,
             "contacts.store_unavailable",
+            "This device could not read its contact records. Nothing was changed. Try again shortly.",
             e,
-        ),
+        );
     }
-}
-
-/// One owner-attested local-tier row (never promoted): no subject, cohort self.
-async fn insert_local(
-    engine: &Engine,
-    owner_key_id: &str,
-    attestation_type: &str,
-    envelope: serde_json::Value,
-) -> Result<String, String> {
-    let _ = (engine, owner_key_id, attestation_type, envelope);
-    Err("contacts.awaits_persist: persist 63 has no 0.5 local-tier row to keep an ignored request in".into())
+    crate::contact_trace::contact(crate::contact_trace::REQUEST_UNIGNORED, &owner.key_id, &grant_id, "mark=dropped");
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "state": "pending",
+            "grant_attestation_id": grant_id,
+            // No row is written to undo an ignore on 0.6: nothing to name.
+            "withdrawal_id": serde_json::Value::Null,
+        })),
+    )
+        .into_response()
 }
 
 /// `GET /v1/contacts` (0.6 rev 17, #897): the contact rows persist 62 holds,
@@ -880,12 +816,35 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
         };
     let mut adopted = 0;
     let mut seen = std::collections::BTreeSet::new();
+    // When the person ended each contact (CIRISServer#956), read once when a
+    // contact is first a candidate: a binding stated before an end the
+    // person made is one whose own end has not reached this node yet, and
+    // its contact is not adopted (the person removed it).
+    let mut ends: Option<std::collections::BTreeMap<String, u64>> = None;
     for c in contacts {
         if held.contains(&c.contact) || !seen.insert(c.contact.clone()) {
             continue;
         }
         if st.rooms.contact_removed(&owner.key_id, &c.contact).await.unwrap_or(false) {
             continue;
+        }
+        if ends.is_none() {
+            ends = Some(match st.rooms.contact_ends(&owner.key_id).await {
+                Ok(e) => e,
+                // Unread: adopted from the live bindings alone, as before;
+                // the catch-up drops a contact whose end arrives later.
+                Err(e) => {
+                    tracing::info!(error = %e, "contacts: the ends of the person's contacts are not read yet");
+                    std::collections::BTreeMap::new()
+                }
+            });
+        }
+        if let Some(ended) = ends.as_ref().and_then(|e| e.get(&c.contact)).copied() {
+            let stated = st.rooms.row_asserted_at(&c.binding).await.unwrap_or(0);
+            if stated <= ended {
+                tracing::info!(contact = %c.contact, ended_at_ms = ended, "contacts: a contact the person ended is not adopted");
+                continue;
+            }
         }
         let Some(code) = c.contact_code.as_deref() else {
             tracing::info!(contact = %c.contact, "contacts: a contact of this person states no code; it is not dialled from here");
@@ -912,6 +871,10 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
         let named: Vec<String> = records.iter().map(|h| h.node.clone()).collect();
         if let Err(e) = st.rooms.remember_contact_code(&named, code).await {
             tracing::warn!(error = %e, "contacts: an adopted contact's code is not kept");
+        }
+        // Adopting is this device's acceptance of the contact (#1020, #956).
+        if let Err(e) = st.rooms.note_contacts_accepted(&owner.key_id, std::slice::from_ref(&c.contact)).await {
+            tracing::warn!(error = %e, "contacts: when an adopted contact was accepted is not kept on this device");
         }
         tracing::info!(contact = %c.contact, nodes = named.len(), "contacts: recorded a contact added on another device of this person");
         adopted += 1;
@@ -1155,6 +1118,18 @@ async fn add_contact_for_owner(
     if let Err(e) = st.rooms.set_contacts_removed(&owner.key_id, &again, false).await {
         tracing::warn!(error = %e, "contacts: a re-added contact's removal mark was not cleared");
     }
+    // The person accepted the contact on this device, now (a fresh add, an
+    // add again, or the answer to their request): the instant the catch-up
+    // hands persist as the acceptance (CIRISServer#1020, #956).
+    let accepted: Vec<String> = {
+        let mut v: Vec<String> = records.iter().filter_map(|h| h.identity.clone()).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    if let Err(e) = st.rooms.note_contacts_accepted(&owner.key_id, &accepted).await {
+        tracing::warn!(error = %e, "contacts: when the contact was accepted is not kept on this device");
+    }
     let first = &records[0];
     // This request addresses the rows itself (below): the catch-up leaves the
     // contact alone meanwhile, so the rows are not signed twice
@@ -1193,6 +1168,11 @@ async fn add_contact_for_owner(
     };
     if let Err(e) = &addressed {
         tracing::warn!(owner = %owner.key_id, error = %e, "contacts: device rows not addressed to the contact");
+        // Not addressed by this request: the catch-up does it at its next
+        // pass, with this device's own key if need be (CIRISServer#1020).
+        if let Some(contact) = first.identity.as_deref() {
+            crate::add_device::forget_contact_added(contact);
+        }
     }
     // After the addressed rows exist: the fetch, the dial and the sealed rows.
     {
@@ -1621,10 +1601,67 @@ async fn remove_contact(
     if let Err(e) = st.rooms.set_contacts_removed(&owner.key_id, &names, true).await {
         tracing::warn!(error = %e, "contacts: the removal is not kept; the contact may be adopted back from another device");
     }
-    crate::contact_trace::contact(crate::contact_trace::REMOVED, &owner.key_id, &key_id, &format!("nodes={removed:?}"));
+    // CIRISServer#956, CC 2.6.8: "Withdrawing the binding ends the contact on
+    // every node of the signer's self." The person's bindings and device
+    // occurrences addressed to the contact are withdrawn, signed by the
+    // person, so every node of theirs ends it (and its direct-link standing).
+    // Who signs mirrors the add: the person's pen here; on a device joined by
+    // the code, which holds no key of the person, the person's other node;
+    // with that node away, this device's own seated key (CIRISServer#951),
+    // which signs as the person, as the catch-up's addressing does.
+    let people: Vec<String> = {
+        let mut v: Vec<String> = held
+            .iter()
+            .filter(|h| h.node == key_id || h.identity.as_deref() == Some(key_id.as_str()))
+            .filter_map(|h| h.identity.clone())
+            .filter(|p| *p != owner.key_id)
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let pen = crate::communities::pen_of(&st, &headers, &owner).await.ok();
+    let mut withdrawn = 0usize;
+    let mut not_withdrawn: Vec<String> = Vec::new();
+    for person in &people {
+        let r = match &pen {
+            Some(pen) => st.rooms.end_contact(pen, person).await.map_err(|e| e.to_string()),
+            None => {
+                let asked = match crate::add_device::current() {
+                    Some(add) => add.end_via_own_node(person).await,
+                    None => Err("no add-device host on this node".to_owned()),
+                };
+                match asked {
+                    Ok(n) => Ok(n),
+                    Err(e) => match st.rooms.seated_device_pen(&owner.key_id).await {
+                        Ok(Some(dev)) => st.rooms.end_contact(&dev, person).await.map_err(|r| format!("{e}; this device's own key: {r}")),
+                        _ => Err(format!("the owner's signing key is not open on this node, and the person's other node did not end the contact: {e}")),
+                    },
+                }
+            }
+        };
+        match r {
+            Ok(n) => withdrawn += n,
+            Err(e) => {
+                tracing::warn!(owner = %owner.key_id, contact = %person, error = %e,
+                    "contacts: the rows addressed to a removed contact are not withdrawn; the removal stays on this device");
+                not_withdrawn.push(e);
+            }
+        }
+    }
+    crate::contact_trace::contact(crate::contact_trace::REMOVED, &owner.key_id, &key_id, &format!("nodes={removed:?} withdrawn={withdrawn}"));
     (
         StatusCode::OK,
-        Json(serde_json::json!({ "key_id": key_id, "removed": removed })),
+        Json(serde_json::json!({
+            "key_id": key_id,
+            "removed": removed,
+            // The rows addressed to the contact that were withdrawn (#956):
+            // `rows_withdrawn` counts them; `withdrawal_not_signed_reason` says
+            // why, when the removal stays on this device only.
+            "rows_withdrawn": withdrawn,
+            "withdrawn_everywhere": not_withdrawn.is_empty(),
+            "withdrawal_not_signed_reason": (!not_withdrawn.is_empty()).then(|| not_withdrawn.join("; ")),
+        })),
     )
         .into_response()
 }

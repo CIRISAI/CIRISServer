@@ -612,8 +612,63 @@ fn bad_request(field: &'static str, text: &str) -> Response {
     .into_response()
 }
 
+/// The home the choices are kept in, for the announce route
+/// ([`keep_announce`]); set when the router is built.
+static KEPT_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// What [`keep_announce`] did with the kept first-run choices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnnounceKept {
+    /// `announce` was false and is kept true now: the next start is announced.
+    Kept,
+    /// Already true, or no choice is kept (the default announces).
+    Already,
+    /// Anonymous mode is kept: nothing changed ([`REASON_ANON_ANNOUNCED`]).
+    Anonymous,
+    /// Not kept: no home is known here, or the write failed (the detail).
+    NotKept(String),
+}
+
+/// Whether anonymous mode is the kept choice ([`keep_announce`] refuses then).
+#[must_use]
+pub fn anonymous_kept() -> bool {
+    KEPT_HOME.get().and_then(|h| load(h)).is_some_and(|c| c.anonymous)
+}
+
+/// **`POST /v1/federation/announce` keeps `announce: true` in the first-run
+/// choices** (CIRISServer#1059). The mesh reads only that choice when it
+/// starts (`mesh_runtime` `announced`), and the contact code offers a node
+/// only when its mesh started announced, so without this an announce of a
+/// node whose first-run choice was not to announce changed neither, at once
+/// or after a restart. The other choices are kept as they are.
+#[must_use]
+pub fn keep_announce() -> AnnounceKept {
+    keep_announce_in(KEPT_HOME.get().map(PathBuf::as_path))
+}
+
+/// [`keep_announce`] in `home`.
+#[must_use]
+pub fn keep_announce_in(home: Option<&Path>) -> AnnounceKept {
+    let Some(home) = home else {
+        return AnnounceKept::NotKept("no home for the first-run choices is known here".to_owned());
+    };
+    let Some(mut c) = load(home) else { return AnnounceKept::Already };
+    if c.announce {
+        return AnnounceKept::Already;
+    }
+    if c.anonymous {
+        return AnnounceKept::Anonymous;
+    }
+    c.announce = true;
+    match save(home, &c) {
+        Ok(()) => AnnounceKept::Kept,
+        Err(e) => AnnounceKept::NotKept(e.to_string()),
+    }
+}
+
 /// `GET` + `POST /v1/setup/options`.
 pub fn router(state: SetupOptionsState) -> Router {
+    let _ = KEPT_HOME.set(state.home.clone());
     Router::new()
         .route("/v1/setup/options", get(get_options).post(post_options))
         .with_state(state)
