@@ -10,9 +10,9 @@ Two steps, run by `.github/workflows/register-builds.yml` in two jobs, so the ke
     register_builds.py stage --version 0.7.7 --out STAGED      # no key: PyPI's wheels -> one manifest blob each
     register_builds.py register --version 0.7.7 --staged STAGED [--send]
 
-`stage` downloads the RELEASED wheels of the version from PyPI, checks each against PyPI's sha256, unpacks the files a
-wheel installs into its package folders (every top folder but `*.dist-info` and `*.data`: pip rewrites RECORD and adds
-files there, and puts `.data` elsewhere), reads the target the library names itself by (the framed
+`stage` downloads the RELEASED wheels of the version from PyPI, checks each against PyPI's sha256, unpacks every file a
+wheel installs under its own top folders, whatever its name or extension (every top folder but `*.dist-info`, where pip
+rewrites RECORD and adds files), reads the target the library names itself by (the framed
 `ciris-self-manifest-target=<target>;` literal, src/self_manifest.rs), and writes the `ciris-file-manifest/1` blob with
 `ciris-build-sign file-manifest`. Phone wheels are left out: the stores repackage the app (a node there answers
 `not_checkable`). Nothing from a wheel is ever run.
@@ -30,8 +30,12 @@ every node is judged before any is written to:
   5. read each node back: the file-tree row and its approval stand, with the blob held.
 
 The keys are read from files named by CIRIS_PIPELINE_ED25519_SEED_FILE and CIRIS_PIPELINE_MLDSA_SEED_FILE and are never
-printed. The three CIRIS_PIPELINE_KEY / _HEAD / _STANDS_ON values are public (repository variables, set after the
-ceremony grants the pipeline for `ciris-server`).
+printed. The pipeline's identity is [`PIPELINE_KEY`] (the same key the server ships as `self_manifest::PIPELINE_HINT`;
+`CIRIS_PIPELINE_KEY` overrides it). CIRIS_PIPELINE_HEAD and _STANDS_ON are public repository variables, set once the
+ceremony grants the pipeline for `ciris-server`.
+
+A wheel is refused when it would install a file at the top level of site-packages (no record can list it), or carries a
+`*.data` folder (pip moves its contents elsewhere, outside the folders a record lists).
 
 Limit, said where a person reads it: a `.pth` file in site-packages runs at Python's start and lies outside the folders
 a record lists; no record can speak for it.
@@ -71,8 +75,11 @@ KEY_PREFIX = "urn:ietf:params:oauth:ckt:sha-256:"
 MARKER = re.compile(rb"ciris-self-manifest-target=([A-Za-z0-9._-]{1,64});")
 #: Platform tags of wheels no record is made for (the app stores repackage them).
 PHONES = ("android", "ios")
-#: Top folders of a wheel that are not installed as they are: listed in no record.
-NOT_LISTED = (".dist-info", ".data")
+#: The pipeline key the grant names (2026-12-22), after its `urn:…:sha-256:` prefix. Also shipped in the server as
+#: `self_manifest::PIPELINE_HINT`, whom a node asks about.
+PIPELINE_KEY = "ggFCZ2gKwZiTpH2VFO2ERpHrlSZQxj8Lk9yc17M6pP4"
+#: The one top folder of a wheel that is not listed: pip rewrites RECORD and adds files there.
+NOT_LISTED = ".dist-info"
 
 
 class RegisterError(RuntimeError):
@@ -142,6 +149,8 @@ def unpack(data: bytes, into: Path) -> List[str]:
                 raise RegisterError(f"the wheel installs a loose file at the top: {name!r}")
             if parts[0].endswith(NOT_LISTED):
                 continue
+            if parts[0].endswith(".data"):
+                raise RegisterError(f"the wheel carries {parts[0]}/, whose files pip moves outside every listed folder")
             folders.add(parts[0])
             out = into.joinpath(*parts)
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -306,7 +315,8 @@ def register(version: str, staged: Path, nodes: List[str], send: bool) -> None:
         print("dry run: nothing signed, nothing sent")
         return
 
-    key, head, stands_on = public("CIRIS_PIPELINE_KEY"), public("CIRIS_PIPELINE_HEAD"), public("CIRIS_PIPELINE_STANDS_ON")
+    key = os.environ.get("CIRIS_PIPELINE_KEY", "").strip() or PIPELINE_KEY
+    head, stands_on = public("CIRIS_PIPELINE_HEAD"), public("CIRIS_PIPELINE_STANDS_ON")
     for node in nodes:
         for e in wheels:
             check_draft(node, version, e["target"], staged / "blobs" / e["blob"], key, head, stands_on)

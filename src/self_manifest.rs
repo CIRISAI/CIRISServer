@@ -13,14 +13,16 @@
 //!   This module shows the token of what Persist returned (`stands`,
 //!   `refused:{token}`, `waiting:{token+token}`) unchanged, and calls no
 //!   standing function itself.
-//! - **Whether the files on disk match** is Verify's. Verify has no
-//!   comparison of an edition 2 `ciris-file-manifest/1` with a folder yet
-//!   (planned for 25.3.0 or 26.1.0, with its own result type). Until it
-//!   does, [`compare_files`] is the ONE seam and answers
-//!   [`FileComparison::NotChecked`]; the server never compares a file
-//!   itself. So today a build whose record stands and is approved reads
-//!   `not_checkable` (`self_manifest.cannot_compare_yet`), never
-//!   `verified`.
+//! - **Whether the files on disk match** is Verify's:
+//!   `edition2::file_tree::check_file_tree(&FileManifest, root,
+//!   TreeWalk::ListedDirectories)` (Verify 26). [`compare_files`] is the ONE
+//!   place that touches its types: it calls it and carries its reading over
+//!   unchanged ([`FileTreeReading`]); the server never compares a file
+//!   itself. A cached Python file is unlisted (CC 3.1.2.1, Verify counts it
+//!   apart), so an ordinary install whose files are all unchanged reads
+//!   `files_match_with_caches`, never `verified`; any other unlisted file is
+//!   a `mismatch`. Where Verify answers `not_checked:{reason}` the reason
+//!   gets its own sentence.
 //! - **The server** finds the installed folder ([`installed_tree`]), reads
 //!   the record, hands the decoded tree and the folder to the seam, and
 //!   shows what came back ([`summarize`] reduces it to one word for the app).
@@ -61,12 +63,13 @@
 //! In order: (1) the node's own store; (2) a tree row held without its blob:
 //! the blob is pulled by its row through edge's blob plane, as the serve
 //! nodes pull (`Blobs::pull`), and judged by Persist's door on arrival; (3)
-//! no tree row held: for each pipeline this node can name for the project
-//! (the signers of any held tree row of `ciris-server`), a seat is asked for
-//! the rows about that key ([`crate::registry_builds::Upstream`], edge's
-//! person-rows pull). Everything that arrives goes through Persist's door.
-//! No path asks the mesh for a build row by project and version
-//! (CIRISServer#1091 names what is missing below the server).
+//! no tree row held: a seat is asked for the rows about each pipeline this
+//! node can name ([`crate::registry_builds::Upstream`], edge's person-rows
+//! pull): the shipped [`PIPELINE_HINT`], and the signers of any held tree
+//! row of `ciris-server` (so a later key works without a release where rows
+//! are already held). After [`LANDING`] the store is read again. Everything
+//! that arrives goes through Persist's door. "Nobody could be asked yet" is
+//! `waiting`; "a seat was asked and nothing arrived" is `not_registered`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -106,6 +109,20 @@ pub fn target() -> &'static str {
     m.strip_prefix(MARKER_PREFIX).and_then(|t| t.strip_suffix(';')).unwrap_or(m)
 }
 
+/// **Whom to ask** about this project's build records: the identity of
+/// `ciris-server`'s build pipeline (made 2026-12-22 by the owner's word).
+///
+/// A HINT, never a trust statement. It only names the key a seat is asked
+/// about when this node holds no record of its build. Whether any row signed
+/// by it counts is decided by the pipeline's grant and the owner's
+/// acceptance, as Persist reads them; a row by this key with no grant behind
+/// it does not stand, and this node shows it as not standing.
+pub const PIPELINE_HINT: &str = "urn:ietf:params:oauth:ckt:sha-256:ggFCZ2gKwZiTpH2VFO2ERpHrlSZQxj8Lk9yc17M6pP4";
+
+/// How long the rows a seat was asked for are given to land before the
+/// store is read again (the registry's own wait, `registry_builds`).
+pub const LANDING: Duration = Duration::from_secs(20);
+
 /// How long after the start the first check waits: the start is never
 /// held by it.
 pub const FIRST_DELAY: Duration = Duration::from_secs(30);
@@ -116,19 +133,22 @@ pub const REFRESH_EVERY: Duration = Duration::from_secs(60);
 /// The most failed paths shown (to the owner's session or this device).
 pub const MAX_PATHS_SHOWN: usize = 20;
 
-/// One of the five words the app shows.
+/// One of the six words the app shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     /// The record stands and is approved, and Verify compared the files and
     /// found them equal.
     Verified,
+    /// As `Verified`, except that Python's cache files sit beside the listed
+    /// files (CC 3.1.2.1 counts them as unlisted). Not a fault.
+    FilesMatchWithCaches,
     /// The record stands and is approved, and Verify found files that differ,
-    /// are missing or were added. The only bad news.
+    /// are missing, unreadable or were added. The only bad news.
     Mismatch,
     /// No standing record of this project, version and target is held.
     NotRegistered,
-    /// The record, its file list or its approval is not readable yet; the
-    /// node tries again by itself.
+    /// Nobody could be asked yet, or the record, its file list or its
+    /// approval is not readable yet; the node tries again by itself.
     Waiting,
     /// Nothing on this install can be compared, or this version cannot
     /// compare yet (the reason says which).
@@ -141,6 +161,7 @@ impl State {
     pub const fn word(self) -> &'static str {
         match self {
             Self::Verified => "verified",
+            Self::FilesMatchWithCaches => "files_match_with_caches",
             Self::Mismatch => "mismatch",
             Self::NotRegistered => "not_registered",
             Self::Waiting => "waiting",
@@ -152,18 +173,28 @@ impl State {
 /// Every reason id the check answers, with its one English sentence (the
 /// app shows it; the localization guard reads it here,
 /// `tools/check_server_localization.py`). Only `files_differ` is bad news;
-/// every other sentence says whether anything is known to be wrong.
-pub const REASONS: [(&str, &str); 16] = [
-    ("self_manifest.verified", "This version's files match its published record."),
-    ("self_manifest.files_differ", "Some of this version's files differ from its published record. Reinstall this version from its official source."),
+/// every other sentence says whether anything is known to be wrong, shows a
+/// wait as a wait, and a withdrawn or replaced record as what it is. Words:
+/// "registered by the project's build pipeline" or "on record as
+/// published", never "certified" or "safe".
+pub const REASONS: [(&str, &str); 23] = [
+    ("self_manifest.verified", "This version's files match the record registered by the project's build pipeline."),
+    ("self_manifest.files_match_with_caches", "Every published file is unchanged. Python has also made {caches} working copies on this device. They aren't in the published record, so they weren't checked."),
+    ("self_manifest.files_differ", "Some of this version's files differ from the record registered by the project's build pipeline. Reinstall this version from its official source."),
     ("self_manifest.cannot_compare_yet", "This version is on record as published. It can't compare its own files with that record yet."),
-    ("self_manifest.not_registered", "This version has no published record here yet, so its files can't be checked. Nothing is known to be wrong."),
-    ("self_manifest.row_refused", "This version's published record isn't accepted, so its files can't be checked. Updating to the latest version is the safest choice."),
-    ("self_manifest.approval_refused", "This version's release approval isn't accepted, so its files can't be checked. Updating to the latest version is the safest choice."),
-    ("self_manifest.row_waiting", "This version's published record is still arriving. This device will check again by itself. Nothing is known to be wrong."),
+    ("self_manifest.install_folder_unreadable", "This version is on record as published, but this device couldn't read the folder it is installed in, so its files weren't compared. Nothing is known to be wrong."),
+    ("self_manifest.files_unreadable", "This version is on record as published, but some of its files couldn't be read, so the comparison couldn't finish. Nothing else is known to be wrong."),
+    ("self_manifest.record_unusable", "This version is on record as published, but that record can't be used to compare files. Nothing is known to be wrong with the files."),
+    ("self_manifest.not_registered", "No record of this version from the project's build pipeline was found, so its files can't be checked yet. Nothing is known to be wrong."),
+    ("self_manifest.nobody_asked_yet", "This device hasn't been able to ask for this version's record yet. It will try again by itself. Nothing is known to be wrong."),
+    ("self_manifest.record_withdrawn", "This version's published record was withdrawn. Update to the latest version."),
+    ("self_manifest.record_superseded", "The project's build pipeline replaced its record of this version, and the new record hasn't arrived here yet. This device will check again by itself. Nothing is known to be wrong."),
+    ("self_manifest.row_refused", "This version's record isn't accepted, so its files can't be checked. Updating to the latest version is recommended."),
+    ("self_manifest.approval_refused", "The release approval for this version isn't accepted, so its files can't be checked. Updating to the latest version is recommended."),
+    ("self_manifest.row_waiting", "This version's record is still arriving. This device will check again by itself. Nothing is known to be wrong."),
     ("self_manifest.blob_not_held", "The list of this version's files is still arriving. This device will check again by itself. Nothing is known to be wrong."),
-    ("self_manifest.approval_not_held", "This version's release approval is still arriving. This device will check again by itself. Nothing is known to be wrong."),
-    ("self_manifest.approval_waiting", "This version's release approval is still being confirmed. This device will check again by itself. Nothing is known to be wrong."),
+    ("self_manifest.approval_not_held", "The release approval for this version is still arriving. This device will check again by itself. Nothing is known to be wrong."),
+    ("self_manifest.approval_waiting", "The release approval for this version is still being confirmed. This device will check again by itself. Nothing is known to be wrong."),
     ("self_manifest.store_unavailable", "This device couldn't read its own records just now. It will try again by itself. Nothing is known to be wrong."),
     ("self_manifest.not_checked_yet", "This device hasn't checked its files yet. It will do so by itself shortly. Nothing is known to be wrong."),
     ("self_manifest.no_installed_tree", "This device couldn't find where it is installed, so its files can't be checked. Nothing is known to be wrong."),
@@ -261,50 +292,113 @@ pub fn installed_tree() -> Result<InstalledTree, NotCheckable> {
 
 // ─── the seam to Verify's comparison of files ────────────────────────────────
 
-/// What a comparison of the files found, in Verify's counts.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FilesResult {
-    /// Every listed file is present and equal, and nothing was added.
-    pub valid: bool,
-    /// Files compared.
-    pub checked: usize,
-    /// Equal.
-    pub passed: usize,
-    /// Different.
-    pub failed: usize,
-    /// Listed and not present.
-    pub missing: usize,
-    /// Present and not listed.
-    pub unexpected: usize,
-    /// Verify's reason, as it gave it.
-    pub reason: String,
-    /// The relative paths that did not pass, each with Verify's word.
-    pub paths: Vec<(String, String)>,
+/// Verify's verdict on the folder: `equal`, `not_equal` or
+/// `not_checked:{reason}` (Verify's reason token).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeVerdict {
+    /// Every listed file matched and nothing unlisted stands, caches included.
+    Equal,
+    /// Something differs (the counts say what).
+    NotEqual,
+    /// Nothing refutes and the comparison is not complete; Verify's reason
+    /// (`root_not_a_directory`, `manifest_malformed`, `unreadable`,
+    /// `occupied_root_not_walked`), or the server's own where Verify was not
+    /// called (`no_decoded_tree`).
+    NotChecked(String),
 }
 
-/// What [`compare_files`] answers: the server passes it on.
+/// Verify's reading, carried over field for field (its own type stays
+/// inside [`compare_files`], since it may still change before release).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FileComparison {
-    /// Verify compared the files.
-    Compared(FilesResult),
-    /// Nothing was compared, and why (a stable word).
-    NotChecked {
-        /// `no_comparison_in_verify` until Verify has the function.
-        why: &'static str,
-    },
+pub struct FileTreeReading {
+    /// The verdict.
+    pub verdict: TreeVerdict,
+    /// Verify's token for it, kept for `files.reason`.
+    pub token: String,
+    /// Entries the record lists.
+    pub listed: u64,
+    /// Listed files whose length and bytes are the record's.
+    pub matched: u64,
+    /// Listed files of another length or other bytes.
+    pub mismatched: u64,
+    /// Listed files with nothing at their path.
+    pub missing: u64,
+    /// Listed paths that hold a link or another kind of entry.
+    pub not_files: u64,
+    /// Entries the record does not list, caches apart.
+    pub unlisted: u64,
+    /// Listed files and walked folders that could not be read.
+    pub unreadable: u64,
+    /// Unlisted `.pyc` files in `__pycache__` folders, counted apart.
+    pub caches: u64,
+    /// The paths Verify reported, by class (`mismatched`, `missing`,
+    /// `not_file`, `unlisted`, `unreadable`), up to its cap per class.
+    pub paths: Vec<(String, &'static str)>,
+}
+
+impl FileTreeReading {
+    /// A reading with nothing compared, for `reason`.
+    #[must_use]
+    pub fn not_checked(reason: &str) -> Self {
+        Self {
+            verdict: TreeVerdict::NotChecked(reason.to_owned()),
+            token: format!("not_checked:{reason}"),
+            listed: 0,
+            matched: 0,
+            mismatched: 0,
+            missing: 0,
+            not_files: 0,
+            unlisted: 0,
+            unreadable: 0,
+            caches: 0,
+            paths: Vec::new(),
+        }
+    }
+
+    /// The count of paths that are not unchanged listed files, caches apart.
+    #[must_use]
+    pub fn failed_count(&self) -> u64 {
+        self.mismatched + self.missing + self.not_files + self.unlisted + self.unreadable
+    }
 }
 
 /// **THE SEAM** (CIRISServer#1091): Verify's comparison of the installed
-/// files under `root` (the folder holding the package folders) with the
-/// decoded tree `manifest`. Verify has no such function in 25.2.0 and asked
-/// that the server take no checking logic of its own (no older type, no
-/// hash of its own): so nothing is compared. When Verify's function lands,
-/// this body maps its result into [`FileComparison::Compared`]; nothing else
-/// changes.
+/// files under `root` (the folder holding the package folders, shared with
+/// other packages) with the decoded tree `manifest`, walking only the
+/// folders the tree lists. Reads files: call it on a blocking thread.
 #[must_use]
-pub fn compare_files(manifest: &FileManifest, root: &Path) -> FileComparison {
-    let _ = (manifest, root);
-    FileComparison::NotChecked { why: "no_comparison_in_verify" }
+pub fn compare_files(manifest: &FileManifest, root: &Path) -> FileTreeReading {
+    use ciris_verify_core::edition2::file_tree as vft;
+    let r = vft::check_file_tree(manifest, root, vft::TreeWalk::ListedDirectories);
+    let verdict = match (r.verdict, r.not_checked) {
+        (vft::TreeVerdict::Equal, _) => TreeVerdict::Equal,
+        (vft::TreeVerdict::NotEqual, _) => TreeVerdict::NotEqual,
+        (_, Some(why)) => TreeVerdict::NotChecked(why.token().to_owned()),
+        (_, None) => TreeVerdict::NotChecked("not_checked".to_owned()),
+    };
+    let mut paths = Vec::new();
+    for (class, found) in [
+        ("mismatched", &r.mismatched),
+        ("missing", &r.missing),
+        ("not_file", &r.not_files),
+        ("unlisted", &r.unlisted),
+        ("unreadable", &r.unreadable),
+    ] {
+        paths.extend(found.paths.iter().map(|p| (p.clone(), class)));
+    }
+    FileTreeReading {
+        verdict,
+        token: r.token(),
+        listed: r.listed,
+        matched: r.matched,
+        mismatched: r.mismatched.count,
+        missing: r.missing.count,
+        not_files: r.not_files.count,
+        unlisted: r.unlisted.count,
+        unreadable: r.unreadable.count,
+        caches: r.unlisted_cache_files,
+        paths,
+    }
 }
 
 // ─── the record's words, reduced to one for the app ──────────────────────────
@@ -334,28 +428,70 @@ impl Verdict {
     }
 }
 
-/// **The one word**, from the record's standing (and whether its blob is
-/// held here: without it Persist reads the blob as empty, so the standing is
-/// not about this build's tree yet), the approval's standing, and what the
-/// seam answered. Never `verified` unless the row stands, the approval stands
-/// and Verify compared the files and found them equal; never `mismatch`
-/// against a record that does not stand.
+/// What the node found of the build's record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Record<'a> {
+    /// No tree row held. `asked`: a seat was asked about a pipeline and the
+    /// rows had their time to land.
+    NotHeld {
+        /// Whether a seat was asked.
+        asked: bool,
+    },
+    /// A tree row held: its standing as Persist returned it, and whether its
+    /// blob is held here (without it Persist reads the blob as empty, so the
+    /// standing is not about this build's tree yet).
+    Held(&'a Verdict, bool),
+}
+
+/// The reason for a refused record or approval: a withdrawn or replaced
+/// record is shown as what it is.
+fn refused(token: &str, otherwise: &'static str) -> &'static str {
+    match token {
+        "build_manifest_withdrawn" => "self_manifest.record_withdrawn",
+        "build_manifest_superseded" => "self_manifest.record_superseded",
+        _ => otherwise,
+    }
+}
+
+/// The reason for Verify's `not_checked:{why}`: a sentence a person can use
+/// for each of its reasons, `cannot_compare_yet` for any other.
+fn not_checked(why: &str) -> &'static str {
+    match why {
+        "root_not_a_directory" => "self_manifest.install_folder_unreadable",
+        "unreadable" => "self_manifest.files_unreadable",
+        // The record cannot be used to check: a malformed list, or one that
+        // names a loose file in a folder shared with other packages.
+        "manifest_malformed" | "occupied_root_not_walked" => "self_manifest.record_unusable",
+        _ => "self_manifest.cannot_compare_yet",
+    }
+}
+
+/// **The one word**, from the record's standing, the approval's standing,
+/// and the seam's reading. Never `verified` unless the row stands, the
+/// approval stands and Verify found the files equal; never `mismatch` (nor
+/// a match) against a record that does not stand.
 #[must_use]
-pub fn summarize(tree: Option<(&Verdict, bool)>, approval: Option<&Verdict>, files: Option<&FileComparison>) -> (State, &'static str) {
-    match tree {
-        None => (State::NotRegistered, "self_manifest.not_registered"),
-        Some((_, false)) => (State::Waiting, "self_manifest.blob_not_held"),
-        Some((Verdict::Refused(_), true)) => (State::NotRegistered, "self_manifest.row_refused"),
-        Some((Verdict::Waiting(_), true)) => (State::Waiting, "self_manifest.row_waiting"),
-        Some((Verdict::Stands, true)) => match approval {
+pub fn summarize(record: Record<'_>, approval: Option<&Verdict>, files: Option<&FileTreeReading>) -> (State, &'static str) {
+    match record {
+        Record::NotHeld { asked: false } => (State::Waiting, "self_manifest.nobody_asked_yet"),
+        Record::NotHeld { asked: true } => (State::NotRegistered, "self_manifest.not_registered"),
+        Record::Held(_, false) => (State::Waiting, "self_manifest.blob_not_held"),
+        Record::Held(Verdict::Refused(t), true) => (State::NotRegistered, refused(t, "self_manifest.row_refused")),
+        Record::Held(Verdict::Waiting(_), true) => (State::Waiting, "self_manifest.row_waiting"),
+        Record::Held(Verdict::Stands, true) => match approval {
             None => (State::Waiting, "self_manifest.approval_not_held"),
-            Some(Verdict::Refused(_)) => (State::NotRegistered, "self_manifest.approval_refused"),
+            Some(Verdict::Refused(t)) => (State::NotRegistered, refused(t, "self_manifest.approval_refused")),
             Some(Verdict::Waiting(_)) => (State::Waiting, "self_manifest.approval_waiting"),
             Some(Verdict::Stands) => match files {
                 None => (State::NotCheckable, "self_manifest.comparison_stopped"),
-                Some(FileComparison::NotChecked { .. }) => (State::NotCheckable, "self_manifest.cannot_compare_yet"),
-                Some(FileComparison::Compared(f)) if f.valid => (State::Verified, "self_manifest.verified"),
-                Some(FileComparison::Compared(_)) => (State::Mismatch, "self_manifest.files_differ"),
+                Some(f) => match &f.verdict {
+                    TreeVerdict::NotChecked(why) => (State::NotCheckable, not_checked(why)),
+                    TreeVerdict::Equal => (State::Verified, "self_manifest.verified"),
+                    TreeVerdict::NotEqual if f.failed_count() == 0 && f.caches > 0 => {
+                        (State::FilesMatchWithCaches, "self_manifest.files_match_with_caches")
+                    }
+                    TreeVerdict::NotEqual => (State::Mismatch, "self_manifest.files_differ"),
+                },
             },
         },
     }
@@ -381,7 +517,7 @@ pub struct Report {
     /// The token of the approval's standing, as Persist returned it.
     pub approval: Option<String>,
     /// What the seam answered; only once both rows stand.
-    pub files: Option<FileComparison>,
+    pub files: Option<FileTreeReading>,
     /// What was found about the installed tree, for the node's log.
     pub detail: Option<String>,
     /// The pipelines a seat was asked about, when no tree row was held.
@@ -406,29 +542,27 @@ impl Report {
         }
     }
 
-    fn compared(&self) -> Option<&FilesResult> {
-        match &self.files {
-            Some(FileComparison::Compared(f)) => Some(f),
-            _ => None,
-        }
-    }
-
     /// The `manifest` object of `GET /v1/system/verify-status`, in the shape
-    /// settled with the Client. `files` is `null` until Verify compared
-    /// anything. `private` (the owner's session or this device) adds
-    /// `files_failed`, at most [`MAX_PATHS_SHOWN`] relative paths; everyone
-    /// gets `files_failed_count`.
+    /// settled with the Client, plus `files.caches` and the two counts
+    /// Verify's reading adds (`not_files`, `unreadable`). `files` is `null`
+    /// until Verify was asked; `files.reason` is Verify's token.
+    /// `files_failed_count` counts the paths that are not unchanged listed
+    /// files, caches apart; `private` (the owner's session or this device)
+    /// adds `files_failed`, at most [`MAX_PATHS_SHOWN`] of them.
     #[must_use]
     pub fn to_json(&self, private: bool) -> serde_json::Value {
-        let compared = self.compared();
-        let files = compared.map(|f| {
+        let f = self.files.as_ref();
+        let files = f.map(|f| {
             json!({
-                "checked": f.checked,
-                "passed": f.passed,
-                "failed": f.failed,
+                "checked": f.listed,
+                "passed": f.matched,
+                "failed": f.mismatched,
                 "missing": f.missing,
-                "unexpected": f.unexpected,
-                "reason": f.reason,
+                "unexpected": f.unlisted,
+                "caches": f.caches,
+                "not_files": f.not_files,
+                "unreadable": f.unreadable,
+                "reason": f.token,
             })
         });
         let mut v = json!({
@@ -442,10 +576,10 @@ impl Report {
             "standing": self.standing,
             "approval": self.approval,
             "files": files,
-            "files_failed_count": compared.map_or(0, |f| f.paths.len()),
+            "files_failed_count": f.map_or(0, FileTreeReading::failed_count),
         });
         if private {
-            let paths: Vec<&str> = compared.map(|f| f.paths.iter().take(MAX_PATHS_SHOWN).map(|(p, _)| p.as_str()).collect()).unwrap_or_default();
+            let paths: Vec<&str> = f.map(|f| f.paths.iter().take(MAX_PATHS_SHOWN).map(|(p, _)| p.as_str()).collect()).unwrap_or_default();
             v["files_failed"] = json!(paths);
         }
         v
@@ -545,16 +679,36 @@ async fn pull_tree_blob(row: &RowId) {
     }
 }
 
+/// Whom a check asks about rows it does not hold, and how long it lets
+/// them land.
+#[derive(Clone, Copy)]
+pub struct Asking<'a> {
+    /// The seats (edge's person-rows pull).
+    pub upstream: &'a dyn crate::registry_builds::Upstream,
+    /// Pipelines to ask about before any is known from held rows
+    /// ([`PIPELINE_HINT`] in a release).
+    pub hints: &'a [&'a str],
+    /// How long the rows get to land ([`LANDING`]).
+    pub landing: Duration,
+}
+
+/// The tree rows held for `subject`, or why they could not be read.
+async fn read_trees(
+    engine: &Engine,
+    subject: &Subject,
+) -> Result<Vec<ciris_persist::ask::file_trees::TreeEntry>, (State, &'static str, Option<String>)> {
+    match engine.file_trees_of(&subject.project, &subject.version, Some(&subject.target)).await {
+        Ok(l) => Ok(l),
+        Err(RootError::Waiting { .. }) => Err((State::Waiting, "self_manifest.row_waiting", None)),
+        Err(e) => Err((State::Waiting, "self_manifest.store_unavailable", Some(format!("read the tree rows: {e}")))),
+    }
+}
+
 /// **One check** of `tree` against the record of `subject` held by
-/// `engine`. Pulls what is not held (see the module docs) and shows the
+/// `engine`. Asks for what is not held (see the module docs) and shows the
 /// standings Persist returns. The seam runs on a blocking thread (Verify's
 /// comparison will hash a library of over 100 MB).
-pub async fn check(
-    engine: &Engine,
-    upstream: &dyn crate::registry_builds::Upstream,
-    subject: &Subject,
-    tree: Result<&InstalledTree, &NotCheckable>,
-) -> Report {
+pub async fn check(engine: &Engine, ask: Asking<'_>, subject: &Subject, tree: Result<&InstalledTree, &NotCheckable>) -> Report {
     let mut r = Report::not_yet(subject.clone());
     let finish = |mut r: Report, state: State, reason: &'static str| {
         r.state = state;
@@ -572,23 +726,41 @@ pub async fn check(
             return finish(r, State::NotCheckable, nc.reason_id);
         }
     };
-    let list = match engine.file_trees_of(&subject.project, &subject.version, Some(&subject.target)).await {
+    let mut list = match read_trees(engine, subject).await {
         Ok(l) => l,
-        Err(RootError::Waiting { .. }) => return finish(r, State::Waiting, "self_manifest.row_waiting"),
-        Err(e) => {
-            r.detail = Some(format!("read the tree rows: {e}"));
-            return finish(r, State::Waiting, "self_manifest.store_unavailable");
+        Err((s, why, detail)) => {
+            r.detail = detail.or(r.detail);
+            return finish(r, s, why);
         }
     };
-    let Some(entry) = pick_tree(&list) else {
-        // Nothing held: ask a seat about every pipeline this node can name.
+    if pick_tree(&list).is_none() {
+        // Nothing held: ask a seat about every pipeline this node can name,
+        // the shipped hint first (a hint about whom to ask, never trust).
+        let mut whom: Vec<String> = ask.hints.iter().map(|h| (*h).to_owned()).collect();
         for p in pipelines_of(engine, &subject.project).await {
-            match upstream.rows_about(&p).await {
+            if !whom.contains(&p) {
+                whom.push(p);
+            }
+        }
+        for p in whom {
+            match ask.upstream.rows_about(&p).await {
                 Ok(()) => r.asked_about.push(p),
                 Err(e) => tracing::debug!(pipeline = %p, error = %e, "self manifest: no seat could be asked"),
             }
         }
-        let (s, why) = summarize(None, None, None);
+        if !r.asked_about.is_empty() {
+            tokio::time::sleep(ask.landing).await;
+            list = match read_trees(engine, subject).await {
+                Ok(l) => l,
+                Err((s, why, detail)) => {
+                    r.detail = detail.or(r.detail);
+                    return finish(r, s, why);
+                }
+            };
+        }
+    }
+    let Some(entry) = pick_tree(&list) else {
+        let (s, why) = summarize(Record::NotHeld { asked: !r.asked_about.is_empty() }, None, None);
         return finish(r, s, why);
     };
     r.row_id = Some(entry.row.hex());
@@ -599,7 +771,7 @@ pub async fn check(
         pull_tree_blob(&entry.row).await;
     }
     let (Some(tree_hash), true, Verdict::Stands) = (entry.standing.manifest_hash, entry.blob_held, &verdict) else {
-        let (s, why) = summarize(Some((&verdict, entry.blob_held)), None, None);
+        let (s, why) = summarize(Record::Held(&verdict, entry.blob_held), None, None);
         return finish(r, s, why);
     };
     let approval = match approval_of(engine, &subject.target, &tree_hash).await {
@@ -625,27 +797,26 @@ pub async fn check(
                 }
             }
         }
-        // Standing and approved with no decoded tree: the seam has nothing
-        // to compare; say so rather than "stopped".
-        (Some(Verdict::Stands), None) => Some(FileComparison::NotChecked { why: "no_decoded_tree" }),
+        // Standing and approved with no decoded tree: nothing to compare;
+        // say so rather than "stopped".
+        (Some(Verdict::Stands), None) => Some(FileTreeReading::not_checked("no_decoded_tree")),
         _ => None,
     };
-    let (s, why) = summarize(Some((&verdict, true)), approval_verdict.as_ref(), files.as_ref());
+    let (s, why) = summarize(Record::Held(&verdict, true), approval_verdict.as_ref(), files.as_ref());
     r.files = files;
     finish(r, s, why)
 }
 
 /// When to check again after `state` (`None`: not until asked). `waiting` is
-/// always tried again (the app polls on it); no record held is looked for
-/// again hourly (every minute after a seat was asked); a settled answer
-/// stands until the next start or `?refresh=true`.
+/// always tried again (the app polls on it); a seat that held no record is
+/// asked again hourly; a settled answer stands until the next start or
+/// `?refresh=true`.
 #[must_use]
-pub fn next_try(state: State, tries: u32, asked_upstream: bool) -> Option<Duration> {
+pub fn next_try(state: State, tries: u32) -> Option<Duration> {
     match state {
         State::Waiting => Some(Duration::from_secs(60u64.saturating_mul(1u64 << tries.min(5)))),
-        State::NotRegistered if asked_upstream => Some(Duration::from_secs(60)),
         State::NotRegistered => Some(Duration::from_secs(3600)),
-        State::Verified | State::Mismatch | State::NotCheckable => None,
+        State::Verified | State::FilesMatchWithCaches | State::Mismatch | State::NotCheckable => None,
     }
 }
 
@@ -654,6 +825,8 @@ pub fn next_try(state: State, tries: u32, asked_upstream: bool) -> Option<Durati
 pub struct SelfCheck {
     engine: Arc<Engine>,
     upstream: Arc<dyn crate::registry_builds::Upstream>,
+    hints: Vec<&'static str>,
+    landing: Duration,
     subject: Subject,
     tree: Result<InstalledTree, NotCheckable>,
     last: Mutex<Report>,
@@ -667,7 +840,7 @@ impl SelfCheck {
     #[must_use]
     pub fn for_this_build(engine: Arc<Engine>) -> Arc<Self> {
         let upstream = Arc::new(crate::registry_builds::SeatsUpstream::new(Arc::clone(&engine)));
-        Self::with(engine, upstream, Subject::this_build(), installed_tree())
+        Self::with(engine, upstream, vec![PIPELINE_HINT], LANDING, Subject::this_build(), installed_tree())
     }
 
     /// A check with every part named (tests).
@@ -675,6 +848,8 @@ impl SelfCheck {
     pub fn with(
         engine: Arc<Engine>,
         upstream: Arc<dyn crate::registry_builds::Upstream>,
+        hints: Vec<&'static str>,
+        landing: Duration,
         subject: Subject,
         tree: Result<InstalledTree, NotCheckable>,
     ) -> Arc<Self> {
@@ -682,6 +857,8 @@ impl SelfCheck {
         Arc::new(Self {
             engine,
             upstream,
+            hints,
+            landing,
             subject,
             tree,
             last,
@@ -706,7 +883,8 @@ impl SelfCheck {
     pub async fn run_now(&self) -> Option<Report> {
         let _one = self.running.try_lock().ok()?;
         *self.last_started.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
-        let report = check(&self.engine, self.upstream.as_ref(), &self.subject, self.tree.as_ref()).await;
+        let ask = Asking { upstream: self.upstream.as_ref(), hints: &self.hints, landing: self.landing };
+        let report = check(&self.engine, ask, &self.subject, self.tree.as_ref()).await;
         tracing::info!(
             project = %report.subject.project,
             version = %report.subject.version,
@@ -770,7 +948,7 @@ pub fn spawn(check: Arc<SelfCheck>, mut shutdown: tokio::sync::watch::Receiver<b
                 wait = Some(Duration::from_secs(60));
                 continue;
             };
-            wait = next_try(report.state, tries, !report.asked_about.is_empty());
+            wait = next_try(report.state, tries);
             tries = if report.state == State::Waiting { tries.saturating_add(1) } else { 0 };
         }
     })
@@ -802,12 +980,31 @@ mod tests {
         Verdict::Stands
     }
 
-    fn compared(valid: bool) -> FileComparison {
-        FileComparison::Compared(FilesResult { valid, ..FilesResult::default() })
+    fn held(v: &Verdict) -> Record<'_> {
+        Record::Held(v, true)
     }
 
-    fn not_checked() -> FileComparison {
-        FileComparison::NotChecked { why: "no_comparison_in_verify" }
+    /// A reading in the shape Verify gives: `equal` when nothing differs and
+    /// no cache stands. `unlisted` leaves caches apart, as Verify counts them.
+    fn reading(mismatched: u64, missing: u64, unreadable: u64, not_files: u64, unlisted: u64, caches: u64) -> FileTreeReading {
+        let differs = mismatched + missing + not_files + unlisted + caches > 0;
+        FileTreeReading {
+            verdict: if differs { TreeVerdict::NotEqual } else { TreeVerdict::Equal },
+            token: if differs { "not_equal".into() } else { "equal".into() },
+            listed: 10,
+            matched: 10u64.saturating_sub(mismatched + missing + unreadable + not_files),
+            mismatched,
+            missing,
+            not_files,
+            unlisted,
+            unreadable,
+            caches,
+            paths: Vec::new(),
+        }
+    }
+
+    fn not_checked() -> FileTreeReading {
+        FileTreeReading::not_checked("no_comparison_in_verify")
     }
 
     #[test]
@@ -824,6 +1021,13 @@ mod tests {
     }
 
     #[test]
+    fn the_pipeline_hint_is_an_identity_reference() {
+        let thumb = PIPELINE_HINT.strip_prefix("urn:ietf:params:oauth:ckt:sha-256:").expect("an identity reference");
+        assert_eq!(thumb.len(), 43);
+        assert!(thumb.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'));
+    }
+
+    #[test]
     fn the_tree_of_a_wheel_is_the_folder_holding_its_package() {
         let lib = Path::new("/venv/lib/python3.12/site-packages/ciris_server/_native.abi3.so");
         let t = tree_of_library(lib).expect("a wheel's tree");
@@ -837,141 +1041,183 @@ mod tests {
     }
 
     #[test]
-    fn the_seam_compares_nothing_until_verify_can() {
-        let m = FileManifest {
-            project: PROJECT.into(),
-            version: "0.7.7".into(),
-            target: "wheel-x".into(),
-            tool: "t".into(),
-            files: Vec::new(),
-        };
-        assert_eq!(compare_files(&m, Path::new("/nowhere")), not_checked());
-    }
-
-    #[test]
     fn standing_tokens_read_back_into_their_three_cases() {
         assert_eq!(Verdict::of_token("stands"), Verdict::Stands);
-        assert_eq!(Verdict::of_token("refused:build_withdrawn"), Verdict::Refused("build_withdrawn".into()));
+        assert_eq!(Verdict::of_token("refused:build_manifest_withdrawn"), Verdict::Refused("build_manifest_withdrawn".into()));
         assert_eq!(Verdict::of_token("waiting:acceptance+grant"), Verdict::Waiting("acceptance+grant".into()));
     }
 
     // One test per line of `summarize`.
 
     #[test]
-    fn no_tree_row_is_not_registered() {
-        assert_eq!(summarize(None, None, None), (State::NotRegistered, "self_manifest.not_registered"));
+    fn nobody_could_be_asked_yet_waits() {
+        assert_eq!(summarize(Record::NotHeld { asked: false }, None, None), (State::Waiting, "self_manifest.nobody_asked_yet"));
+    }
+
+    #[test]
+    fn a_seat_was_asked_and_held_none_is_not_registered() {
+        assert_eq!(summarize(Record::NotHeld { asked: true }, None, None), (State::NotRegistered, "self_manifest.not_registered"));
     }
 
     #[test]
     fn a_tree_row_without_its_blob_waits_whatever_its_standing() {
         for v in [Verdict::Stands, Verdict::Refused("x".into()), Verdict::Waiting("blob".into())] {
-            assert_eq!(summarize(Some((&v, false)), Some(&stands()), Some(&compared(true))), (State::Waiting, "self_manifest.blob_not_held"));
+            let f = reading(0, 0, 0, 0, 0, 0);
+            assert_eq!(summarize(Record::Held(&v, false), Some(&stands()), Some(&f)), (State::Waiting, "self_manifest.blob_not_held"));
         }
     }
 
     #[test]
     fn a_refused_tree_row_is_not_registered() {
-        let v = Verdict::Refused("build_withdrawn".into());
-        assert_eq!(summarize(Some((&v, true)), Some(&stands()), Some(&compared(true))), (State::NotRegistered, "self_manifest.row_refused"));
+        let v = Verdict::Refused("build_row_stands_on_nothing".into());
+        assert_eq!(summarize(held(&v), Some(&stands()), None), (State::NotRegistered, "self_manifest.row_refused"));
+    }
+
+    #[test]
+    fn a_withdrawn_record_is_shown_as_withdrawn() {
+        let v = Verdict::Refused("build_manifest_withdrawn".into());
+        assert_eq!(summarize(held(&v), None, None), (State::NotRegistered, "self_manifest.record_withdrawn"));
+        let a = v.clone();
+        assert_eq!(summarize(held(&stands()), Some(&a), None), (State::NotRegistered, "self_manifest.record_withdrawn"));
+    }
+
+    #[test]
+    fn a_superseded_record_is_shown_as_replaced() {
+        let v = Verdict::Refused("build_manifest_superseded".into());
+        assert_eq!(summarize(held(&v), None, None), (State::NotRegistered, "self_manifest.record_superseded"));
     }
 
     #[test]
     fn a_waiting_tree_row_waits() {
         let v = Verdict::Waiting("grant".into());
-        assert_eq!(summarize(Some((&v, true)), Some(&stands()), Some(&compared(true))), (State::Waiting, "self_manifest.row_waiting"));
+        assert_eq!(summarize(held(&v), Some(&stands()), None), (State::Waiting, "self_manifest.row_waiting"));
+        // A node that does not hold the trust root the row's head names
+        // (trust root v2 not yet held) waits on it: a wait, not a fault.
+        let v = Verdict::of_token("waiting:bundle");
+        assert_eq!(summarize(held(&v), None, None), (State::Waiting, "self_manifest.row_waiting"));
     }
 
     #[test]
     fn a_standing_tree_without_an_approval_waits() {
-        assert_eq!(summarize(Some((&stands(), true)), None, Some(&compared(true))), (State::Waiting, "self_manifest.approval_not_held"));
+        assert_eq!(summarize(held(&stands()), None, None), (State::Waiting, "self_manifest.approval_not_held"));
     }
 
     #[test]
     fn a_refused_approval_is_not_registered() {
         let a = Verdict::Refused("x".into());
-        assert_eq!(summarize(Some((&stands(), true)), Some(&a), Some(&compared(true))), (State::NotRegistered, "self_manifest.approval_refused"));
+        assert_eq!(summarize(held(&stands()), Some(&a), None), (State::NotRegistered, "self_manifest.approval_refused"));
     }
 
     #[test]
     fn a_waiting_approval_waits() {
         let a = Verdict::Waiting("cited".into());
-        assert_eq!(summarize(Some((&stands(), true)), Some(&a), Some(&compared(true))), (State::Waiting, "self_manifest.approval_waiting"));
+        assert_eq!(summarize(held(&stands()), Some(&a), None), (State::Waiting, "self_manifest.approval_waiting"));
     }
 
     #[test]
     fn both_standing_and_a_comparison_that_stopped_is_not_checkable() {
-        assert_eq!(summarize(Some((&stands(), true)), Some(&stands()), None), (State::NotCheckable, "self_manifest.comparison_stopped"));
+        assert_eq!(summarize(held(&stands()), Some(&stands()), None), (State::NotCheckable, "self_manifest.comparison_stopped"));
     }
 
     #[test]
-    fn both_standing_and_nothing_compared_is_not_checkable_never_verified() {
-        assert_eq!(
-            summarize(Some((&stands(), true)), Some(&stands()), Some(&not_checked())),
-            (State::NotCheckable, "self_manifest.cannot_compare_yet")
-        );
+    fn both_standing_and_not_checked_is_not_checkable_never_verified() {
+        assert_eq!(summarize(held(&stands()), Some(&stands()), Some(&not_checked())), (State::NotCheckable, "self_manifest.cannot_compare_yet"));
     }
 
     #[test]
-    fn both_standing_and_equal_files_is_the_only_verified() {
-        assert_eq!(summarize(Some((&stands(), true)), Some(&stands()), Some(&compared(true))), (State::Verified, "self_manifest.verified"));
+    fn each_of_verifys_not_checked_reasons_has_its_sentence() {
+        for (why, id) in [
+            ("root_not_a_directory", "self_manifest.install_folder_unreadable"),
+            ("unreadable", "self_manifest.files_unreadable"),
+            ("manifest_malformed", "self_manifest.record_unusable"),
+            ("occupied_root_not_walked", "self_manifest.record_unusable"),
+            ("a_reason_of_verify_27", "self_manifest.cannot_compare_yet"),
+        ] {
+            let f = FileTreeReading::not_checked(why);
+            assert_eq!(f.token, format!("not_checked:{why}"));
+            assert_eq!(summarize(held(&stands()), Some(&stands()), Some(&f)), (State::NotCheckable, id), "{why}");
+        }
     }
 
     #[test]
-    fn both_standing_and_differing_files_is_a_mismatch() {
-        assert_eq!(summarize(Some((&stands(), true)), Some(&stands()), Some(&compared(false))), (State::Mismatch, "self_manifest.files_differ"));
+    fn both_standing_and_equal_is_verified() {
+        assert_eq!(summarize(held(&stands()), Some(&stands()), Some(&reading(0, 0, 0, 0, 0, 0))), (State::Verified, "self_manifest.verified"));
+    }
+
+    #[test]
+    fn both_standing_and_only_caches_unlisted_is_a_match_with_caches() {
+        let f = reading(0, 0, 0, 0, 0, 7);
+        assert_eq!(summarize(held(&stands()), Some(&stands()), Some(&f)), (State::FilesMatchWithCaches, "self_manifest.files_match_with_caches"));
+    }
+
+    #[test]
+    fn both_standing_and_anything_else_not_equal_is_a_mismatch() {
+        // A changed file, a missing one, an unreadable one, a listed path that
+        // is not a file, or an unlisted file that is not a cache, with or
+        // without caches beside it.
+        for f in [
+            reading(1, 0, 0, 0, 0, 0),
+            reading(0, 1, 0, 0, 0, 3),
+            reading(0, 0, 1, 1, 0, 0),
+            reading(0, 0, 0, 1, 0, 0),
+            reading(0, 0, 0, 0, 1, 3),
+            reading(0, 0, 0, 0, 1, 0),
+        ] {
+            assert_eq!(summarize(held(&stands()), Some(&stands()), Some(&f)), (State::Mismatch, "self_manifest.files_differ"), "{f:?}");
+        }
+    }
+
+    #[test]
+    fn a_match_or_a_mismatch_needs_both_rows_standing() {
+        let (st, w, n) = (stands(), Verdict::Waiting("x".into()), Verdict::Refused("x".into()));
+        for f in [reading(0, 0, 0, 0, 0, 0), reading(0, 0, 0, 0, 0, 2), reading(1, 0, 0, 0, 0, 0)] {
+            for (rec, appr) in [(held(&w), Some(&st)), (held(&n), Some(&st)), (held(&st), None), (held(&st), Some(&w)), (held(&st), Some(&n))] {
+                let (s, _) = summarize(rec, appr, Some(&f));
+                assert!(!matches!(s, State::Verified | State::FilesMatchWithCaches | State::Mismatch), "{s:?}");
+            }
+        }
     }
 
     #[test]
     fn the_answer_has_the_settled_shape_and_paths_only_for_the_owner_or_this_device() {
         let mut r = Report::not_yet(Subject { project: PROJECT.into(), version: "0.7.7".into(), target: "wheel-x".into() });
-        r.files = Some(FileComparison::Compared(FilesResult {
-            valid: false,
-            checked: 30,
-            passed: 5,
-            failed: 25,
-            reason: "modified".into(),
-            paths: (0..25).map(|i| (format!("ciris_server/m{i}.py"), "failed".into())).collect(),
-            ..FilesResult::default()
-        }));
+        let mut f = reading(25, 0, 0, 0, 5, 4);
+        f.paths = (0..30).map(|i| (format!("ciris_server/m{i}.py"), "mismatched")).collect();
+        r.files = Some(f);
         r.detail = Some("loaded from /home/alice/venv/ciris_server/_native.abi3.so".into());
         let anon = r.to_json(false);
         for k in ["project", "version", "target", "state", "reason_id", "checked_at", "row_id", "standing", "approval", "files", "files_failed_count"] {
             assert!(anon.get(k).is_some(), "{k}: {anon}");
         }
-        assert_eq!(anon["files"]["checked"].as_u64(), Some(30));
-        assert_eq!(anon["files"]["reason"].as_str(), Some("modified"));
-        assert_eq!(anon["files_failed_count"].as_u64(), Some(25));
+        assert_eq!(anon["files"]["checked"].as_u64(), Some(10));
+        assert_eq!(anon["files"]["caches"].as_u64(), Some(4));
+        assert_eq!(anon["files"]["unexpected"].as_u64(), Some(5), "unlisted files, caches apart");
+        assert_eq!(anon["files"]["reason"].as_str(), Some("not_equal"), "Verify's token");
+        assert_eq!(anon["files_failed_count"].as_u64(), Some(30), "25 changed and 5 unlisted, caches left out");
         assert!(anon.get("files_failed").is_none(), "{anon}");
         assert!(!anon.to_string().contains("m0.py") && !anon.to_string().contains("alice"), "{anon}");
         let own = r.to_json(true);
         assert_eq!(own["files_failed"].as_array().map(Vec::len), Some(MAX_PATHS_SHOWN), "{own}");
         assert_eq!(own["files_failed"][0].as_str(), Some("ciris_server/m0.py"));
-        // Nothing compared: `files` is null and the count is 0.
+        // Not checked: Verify's token is kept, and the count is 0.
         let mut n = r.clone();
-        n.files = Some(not_checked());
-        assert!(n.to_json(true)["files"].is_null());
+        n.files = Some(FileTreeReading::not_checked("root_not_a_directory"));
+        assert_eq!(n.to_json(true)["files"]["reason"].as_str(), Some("not_checked:root_not_a_directory"));
         assert_eq!(n.to_json(false)["files_failed_count"].as_u64(), Some(0));
+        // Verify never asked: `files` is null.
+        n.files = None;
+        assert!(n.to_json(true)["files"].is_null());
     }
 
     #[test]
     fn a_waiting_result_is_tried_again_and_a_settled_one_is_not() {
-        assert_eq!(next_try(State::Waiting, 0, false), Some(Duration::from_secs(60)));
-        assert_eq!(next_try(State::Waiting, 9, false), Some(Duration::from_secs(60 * 32)));
-        assert_eq!(next_try(State::NotRegistered, 0, true), Some(Duration::from_secs(60)));
-        assert_eq!(next_try(State::NotRegistered, 0, false), Some(Duration::from_secs(3600)));
-        for s in [State::Verified, State::Mismatch, State::NotCheckable] {
-            assert_eq!(next_try(s, 0, false), None);
+        assert_eq!(next_try(State::Waiting, 0), Some(Duration::from_secs(60)));
+        assert_eq!(next_try(State::Waiting, 9), Some(Duration::from_secs(60 * 32)));
+        assert_eq!(next_try(State::Waiting, u32::MAX), Some(Duration::from_secs(60 * 32)));
+        assert_eq!(next_try(State::NotRegistered, 0), Some(Duration::from_secs(3600)));
+        for s in [State::Verified, State::FilesMatchWithCaches, State::Mismatch, State::NotCheckable] {
+            assert_eq!(next_try(s, 0), None);
         }
-    }
-
-    #[test]
-    fn every_waiting_reason_is_one_the_node_tries_again_by_itself() {
-        // `waiting` is said only while the node will look again: every
-        // reason that summarizes to Waiting gets a next try.
-        for why in ["self_manifest.blob_not_held", "self_manifest.row_waiting", "self_manifest.approval_not_held", "self_manifest.approval_waiting"] {
-            assert!(reason_ids().contains(&why));
-        }
-        assert!(next_try(State::Waiting, u32::MAX, false).is_some());
     }
 
     #[test]
@@ -991,18 +1237,45 @@ mod tests {
         sorted.dedup();
         assert_eq!(sorted.len(), ids.len(), "a reason id twice");
         assert!(ids.iter().all(|i| i.starts_with("self_manifest.")));
-        assert!(REASONS.iter().all(|(_, s)| !s.contains("Verify")), "a person reads these: no internal names");
-        let v = [Verdict::Stands, Verdict::Refused("r".into()), Verdict::Waiting("w".into())];
-        let f = [None, Some(compared(true)), Some(compared(false)), Some(not_checked())];
+        for (_, sentence) in REASONS {
+            for word in ["Verify", "certified", "safe", "Persist", "Kernel", "reset", "wipe", "Reset", "Wipe"] {
+                assert!(!sentence.contains(word), "a person reads these: {sentence}");
+            }
+        }
+        // One id, one sentence, everywhere: each id is paired with English
+        // exactly once in this file (where the localization guard reads it).
+        let src = include_str!("self_manifest.rs");
+        for id in &ids {
+            let pairs = src.matches(&format!("(\"{id}\", \"")).count();
+            assert_eq!(pairs, 1, "{id} is given a sentence {pairs} times");
+        }
+        // The one placeholder is the cache count the answer carries.
+        let with_caches = REASONS.iter().find(|(id, _)| *id == "self_manifest.files_match_with_caches").unwrap().1;
+        assert!(with_caches.contains("{caches}"));
+        assert!(REASONS.iter().filter(|(_, s)| s.contains('{')).count() == 1);
+        let v = [Verdict::Stands, Verdict::Refused("build_manifest_withdrawn".into()), Verdict::Refused("r".into()), Verdict::Waiting("w".into())];
+        let f = [
+            None,
+            Some(reading(0, 0, 0, 0, 0, 0)),
+            Some(reading(0, 0, 0, 0, 0, 2)),
+            Some(reading(1, 0, 0, 0, 0, 0)),
+            Some(not_checked()),
+            Some(FileTreeReading::not_checked("unreadable")),
+            Some(FileTreeReading::not_checked("root_not_a_directory")),
+            Some(FileTreeReading::not_checked("manifest_malformed")),
+        ];
         for t in &v {
-            for held in [true, false] {
-                for a in [None, Some(&v[0]), Some(&v[1]), Some(&v[2])] {
+            for blob in [true, false] {
+                for a in [None, Some(&v[0]), Some(&v[1]), Some(&v[2]), Some(&v[3])] {
                     for files in &f {
-                        let (_, why) = summarize(Some((t, held)), a, files.as_ref());
+                        let (_, why) = summarize(Record::Held(t, blob), a, files.as_ref());
                         assert!(ids.contains(&why), "{why}");
                     }
                 }
             }
+        }
+        for asked in [true, false] {
+            assert!(ids.contains(&summarize(Record::NotHeld { asked }, None, None).1));
         }
         for nc in ["self_manifest.no_installed_tree", "self_manifest.phone_app", "self_manifest.standalone_binary", "self_manifest.store_unavailable", "self_manifest.not_checked_yet"] {
             assert!(ids.contains(&nc), "{nc}");

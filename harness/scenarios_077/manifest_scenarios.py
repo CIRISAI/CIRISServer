@@ -4,14 +4,16 @@
 version, the target this build names itself by, one word for the app
 (`verified`, `mismatch`, `not_registered`, `waiting`, `not_checkable`), the
 tokens of the record's standing and its approval as Persist returns them, and
-the file counts once Verify can compare files (not in 0.7.7: Verify has no
-edition 2 comparison yet, so a record that stands reads `not_checkable`).
+Verify's file counts once the record stands and is approved (Verify 26's
+`check_file_tree`).
 This scenario boots one node from an INSTALLED WHEEL (the `fold` node, as
 agent 3.0 boots it) and one from the binary, and reads what each says:
 
 - `self_manifest`: each node's first check ends without being asked; the
-  wheel names a `wheel-` target and, with no record held (the harness genesis
-  grants no pipeline), answers `not_registered`; the binary names a `binary-`
+  wheel names a `wheel-` target, asks a seat about the shipped pipeline hint
+  and, with no record held (the harness genesis grants no pipeline), answers
+  `not_registered` (a seat answered) or `waiting` / `nobody_asked_yet` (no
+  seat could be asked); the binary names a `binary-`
   target and answers `not_checkable` / `self_manifest.standalone_binary`
   (left out of 0.7.7); neither claims a pass; `binary_ok` is false with
   `binary_self_check: unavailable:not_run`, `registry_ok` keeps its meaning
@@ -24,9 +26,8 @@ for `ciris-server` can be minted in a run and no tree can be registered for
 the wheel under test. `tests/self_manifest.rs` covers that on persist's test
 genesis. A harness that could boot a node on a test genesis from an installed
 (or `test-anchor`) wheel could register the wheel's own record with
-`tools/release/register_builds.py` and read `not_checkable` /
-`self_manifest.cannot_compare_yet`, then `verified` and `mismatch` once Verify
-can compare.
+`tools/release/register_builds.py` and read `files_match_with_caches` (an
+installed wheel has Python caches), then `mismatch` after changing one byte.
 """
 from __future__ import annotations
 
@@ -60,7 +61,11 @@ def stage_self_manifest(ctx: Ctx) -> None:
         m = wait_for(f"{n.name}'s first check of its own files", lambda n=n: _checked(n), FIRST_CHECK_WITHIN_S)
         data = _status(n)
         kind = "wheel-" if n.fold else "binary-"
-        want = ("not_registered", "self_manifest.not_registered") if n.fold else ("not_checkable", "self_manifest.standalone_binary")
+        # The wheel asks a seat about the shipped pipeline hint: a seat that
+        # answers holds no record here (not_registered); a mesh with no seat it
+        # can reach is a wait (nobody_asked_yet). The binary is left out.
+        wants = ([("not_registered", "self_manifest.not_registered"), ("waiting", "self_manifest.nobody_asked_yet")]
+                 if n.fold else [("not_checkable", "self_manifest.standalone_binary")])
         ctx.step(f"manifest:{n.name}", proves="the node checked its own files once after its start, without being asked",
                  state=m.get("state"), reason_id=m.get("reason_id"), target=m.get("target"),
                  standing=m.get("standing"), approval=m.get("approval"))
@@ -68,8 +73,8 @@ def stage_self_manifest(ctx: Ctx) -> None:
             ctx.step.fail(f"manifest:{n.name}:subject_NOT", f"a {kind[:-1]} names itself ciris-server, {kind}<triple>",
                           [n], PATTERNS, manifest=m)
             raise MeshError(f"{n.name}: the manifest names {m.get('project')} / {m.get('target')}")
-        if (m.get("state"), m.get("reason_id")) != want:
-            ctx.step.fail(f"manifest:{n.name}:state_NOT", f"with nothing registered this node answers {want}",
+        if (m.get("state"), m.get("reason_id")) not in wants:
+            ctx.step.fail(f"manifest:{n.name}:state_NOT", f"with nothing registered this node answers one of {wants}",
                           [n], PATTERNS, manifest=m)
             raise MeshError(f"{n.name}: {m.get('state')} / {m.get('reason_id')}")
         claims = (data.get("binary_ok"), data.get("binary_self_check"), "file_integrity_ok" in data)

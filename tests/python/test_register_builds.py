@@ -90,12 +90,14 @@ def test_stage_makes_one_record_per_server_wheel_and_none_for_a_phone(pypi, tmp_
 
 
 def test_stage_lists_every_package_folder_and_nothing_from_dist_info(pypi, tmp_path):
-    pypi.wheels = {f"ciris_server-{V}-cp310-abi3-manylinux_2_39_x86_64.whl": wheel(LINUX, {"ciris_server_extra/x.py": b"x"})}
+    extra = {"ciris_server_extra/x.py": b"x", "ciris_server/desktop_app/app.jar": b"jar", "ciris_server/routes.tsv": b"t"}
+    pypi.wheels = {f"ciris_server-{V}-cp310-abi3-manylinux_2_39_x86_64.whl": wheel(LINUX, extra)}
     rb.stage(V, tmp_path)
     [made] = pypi.made
     assert made["include"] == ["ciris_server", "ciris_server.libs", "ciris_server_extra"]
     assert not [f for f in made["files"] if ".dist-info" in f], made["files"]
     assert "ciris_server/_native.abi3.so" in made["files"]
+    assert {"ciris_server/desktop_app/app.jar", "ciris_server/routes.tsv"} <= set(made["files"]), "every file, any extension"
 
 
 def test_a_wheel_that_is_not_pypis_bytes_is_refused(pypi, tmp_path):
@@ -111,7 +113,9 @@ def test_a_library_that_names_no_target_is_refused(pypi, tmp_path):
         rb.stage(V, tmp_path)
 
 
-@pytest.mark.parametrize("bad", ["../escape.py", "/abs.py", "ciris_server/../../x.py", "loose.py", "a\\b.py"])
+@pytest.mark.parametrize(
+    "bad", ["../escape.py", "/abs.py", "ciris_server/../../x.py", "loose.py", "a\\b.py", f"ciris_server-{V}.data/purelib/x.py"]
+)
 def test_a_path_that_is_not_plain_is_refused(pypi, tmp_path, bad):
     pypi.wheels = {f"ciris_server-{V}-cp310-abi3-win_amd64.whl": wheel(WINDOWS, {bad: b"x"})}
     with pytest.raises(rb.RegisterError):
@@ -242,10 +246,17 @@ def test_a_node_on_another_trust_root_stops_it_before_anything_is_sent(nodes, st
     assert nodes.sent == []
 
 
-def test_the_public_values_must_be_set_to_send(nodes, staged, monkeypatch):
-    monkeypatch.delenv("CIRIS_PIPELINE_KEY")
-    with pytest.raises(rb.RegisterError, match="CIRIS_PIPELINE_KEY is not set"):
+@pytest.mark.parametrize("name", ["CIRIS_PIPELINE_HEAD", "CIRIS_PIPELINE_STANDS_ON"])
+def test_the_public_values_must_be_set_to_send(nodes, staged, monkeypatch, name):
+    monkeypatch.delenv(name)
+    with pytest.raises(rb.RegisterError, match=f"{name} is not set"):
         go(staged)
+    assert nodes.sent == []
+
+
+def test_the_release_signs_with_the_key_the_server_asks_about():
+    hint = (Path(__file__).resolve().parents[2] / "src/self_manifest.rs").read_text()
+    assert f'"{rb.KEY_PREFIX}{rb.PIPELINE_KEY}"' in hint, "the release signs with the key the server asks about"
 
 
 def test_a_blob_changed_after_staging_is_refused(nodes, staged):

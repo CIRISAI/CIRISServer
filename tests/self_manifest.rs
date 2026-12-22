@@ -2,12 +2,13 @@
 //! (CIRISServer#1091), on persist's test genesis with a granted pipeline, as
 //! `tests/registry_builds.rs` stands one up.
 //!
-//! These tests do not re-test any rule of the record's standing or of a file
-//! comparison. They assert that the node finds the rows, shows the standing
-//! Persist returns unchanged (a refusal and a wait among them), passes on the
-//! seam's answer (nothing is compared until Verify has the function, so a
-//! record that stands reads `not_checkable`, never `verified`), and answers
-//! `GET /v1/system/verify-status` in the shape settled with the Client.
+//! These tests do not re-test any rule of the record's standing or of
+//! Verify's file comparison. They assert that the node finds the rows, shows
+//! the standing Persist returns unchanged (a refusal and a wait among them),
+//! hands real installed files to Verify's `check_file_tree` and shows its
+//! reading (equal, caches only, a changed, missing or added file), and
+//! answers `GET /v1/system/verify-status` in the shape settled with the
+//! Client.
 //!
 //! Run: `cargo test --features test-anchor --test self_manifest`.
 #![cfg(feature = "test-anchor")]
@@ -115,16 +116,24 @@ impl Drop for TempDir {
     }
 }
 
-/// An upstream that counts what it was asked; this test runs no mesh.
+/// An upstream that counts what it was asked and answers as told; this
+/// test runs no mesh, so the rows a seat would send never land.
 struct FakeUpstream {
     asked: Arc<AtomicUsize>,
+    keys: std::sync::Mutex<Vec<String>>,
+    reachable: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
 impl ciris_server::registry_builds::Upstream for FakeUpstream {
-    async fn rows_about(&self, _key: &str) -> Result<(), String> {
+    async fn rows_about(&self, key: &str) -> Result<(), String> {
         self.asked.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        self.keys.lock().unwrap().push(key.to_owned());
+        if self.reachable.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err("no seat is reachable in this test".into())
+        }
     }
 }
 
@@ -150,7 +159,11 @@ async fn world() -> World {
     let pipeline = CompositeSigningKey::from_seeds(&[0x61; 32], &[0x62; 32]);
     let pipeline_pen = pen_of(&pipeline);
     let asked = Arc::new(AtomicUsize::new(0));
-    let upstream = Arc::new(FakeUpstream { asked: Arc::clone(&asked) });
+    let upstream = Arc::new(FakeUpstream {
+        asked: Arc::clone(&asked),
+        keys: std::sync::Mutex::new(Vec::new()),
+        reachable: std::sync::atomic::AtomicBool::new(true),
+    });
     let app = ciris_server::registry_builds::router_with(Arc::clone(&node), Arc::clone(&upstream) as Arc<dyn ciris_server::registry_builds::Upstream>);
     let site = TempDir::new();
     for (path, bytes) in FILES {
@@ -169,9 +182,16 @@ fn installed(w: &World) -> InstalledTree {
     InstalledTree { root: w.site.path().to_path_buf(), loaded_from: w.site.path().join("ciris_server/_native.abi3.so") }
 }
 
+/// One check as a release makes it: the shipped pipeline hint, no wait for
+/// rows to land (none can here).
 async fn check(w: &World, version: &str) -> sm::Report {
+    check_with(w, version, &[sm::PIPELINE_HINT]).await
+}
+
+async fn check_with(w: &World, version: &str, hints: &[&str]) -> sm::Report {
     let tree = installed(w);
-    sm::check(&w.node, w.upstream.as_ref(), &subject(version), Ok(&tree)).await
+    let ask = sm::Asking { upstream: w.upstream.as_ref(), hints, landing: std::time::Duration::ZERO };
+    sm::check(&w.node, ask, &subject(version), Ok(&tree)).await
 }
 
 /// Key records, owner binding, the grant (holders 1 and 2 of 3) naming
@@ -312,41 +332,111 @@ async fn persists_tokens(w: &World, approval: Option<&RowId>) -> (String, Option
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_record_that_stands_and_is_approved_cannot_be_compared_yet_and_is_never_verified() {
+async fn a_record_that_stands_and_is_approved_and_unchanged_files_read_verified() {
     let w = world().await;
     let (tree_row, _, approval) = released(&w).await;
+    // Another package beside ours is not ours: Verify walks only the folders
+    // the record lists.
+    std::fs::create_dir_all(w.site.path().join("requests")).unwrap();
+    std::fs::write(w.site.path().join("requests/__init__.py"), b"# another package\n").unwrap();
     let r = check(&w, VERSION).await;
-    assert_eq!((r.state, r.reason_id), (State::NotCheckable, "self_manifest.cannot_compare_yet"), "{r:?}");
+    assert_eq!((r.state, r.reason_id), (State::Verified, "self_manifest.verified"), "{r:?}");
     assert_eq!(r.row_id.as_deref(), Some(tree_row.hex().as_str()));
     // The standings, as Persist returned them, unchanged.
     let (tree, appr) = persists_tokens(&w, Some(&approval)).await;
     assert_eq!(r.standing.as_deref(), Some(tree.as_str()));
     assert_eq!(r.approval, appr);
     assert_eq!((r.standing.as_deref(), r.approval.as_deref()), (Some("stands"), Some("stands")));
-    // The seam's answer, passed on: nothing compared.
-    assert_eq!(r.files, Some(sm::FileComparison::NotChecked { why: "no_comparison_in_verify" }));
+    // Verify's reading, passed on.
+    let f = r.files.as_ref().expect("Verify's reading");
+    assert_eq!((f.token.as_str(), f.listed, f.matched, f.failed_count(), f.caches), ("equal", 4, 4, 0, 0), "{f:?}");
     assert!(r.checked_at.is_some());
     assert_eq!(w.asked.load(Ordering::SeqCst), 0, "nothing was fetched for rows already held");
-    // And the answer carries no file counts it does not have.
     let m = r.to_json(true);
-    assert!(m["files"].is_null() && m["files_failed_count"] == 0 && m["files_failed"] == serde_json::json!([]), "{m}");
+    assert_eq!((m["files"]["checked"].as_u64(), m["files"]["reason"].as_str()), (Some(4), Some("equal")), "{m}");
+    assert!(m["files_failed_count"] == 0 && m["files_failed"] == serde_json::json!([]), "{m}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_row_is_not_registered_and_a_known_pipeline_is_asked_about() {
+async fn python_caches_beside_unchanged_files_are_a_match_with_caches_not_a_fault() {
     let w = world().await;
+    released(&w).await;
+    let cache = w.site.path().join("ciris_server/__pycache__");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("__init__.cpython-312.pyc"), b"bytecode").unwrap();
+    std::fs::write(cache.join("cli.cpython-312.pyc"), b"bytecode").unwrap();
+    let r = check(&w, VERSION).await;
+    assert_eq!((r.state, r.reason_id), (State::FilesMatchWithCaches, "self_manifest.files_match_with_caches"), "{r:?}");
+    let m = r.to_json(false);
+    assert_eq!((m["files"]["caches"].as_u64(), m["files"]["reason"].as_str()), (Some(2), Some("not_equal")), "{m}");
+    assert_eq!(m["files_failed_count"].as_u64(), Some(0), "a cache is not a failed file");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_changed_byte_is_a_mismatch_naming_the_file() {
+    let w = world().await;
+    released(&w).await;
+    let at = w.site.path().join("ciris_server/cli.py");
+    let mut bytes = std::fs::read(&at).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&at, bytes).unwrap();
+    let r = check(&w, VERSION).await;
+    assert_eq!((r.state, r.reason_id), (State::Mismatch, "self_manifest.files_differ"), "{r:?}");
+    let f = r.files.as_ref().unwrap();
+    assert_eq!(f.paths, vec![("ciris_server/cli.py".to_owned(), "mismatched")]);
+    assert_eq!(r.to_json(true)["files_failed"], serde_json::json!(["ciris_server/cli.py"]));
+    assert!(r.to_json(false).get("files_failed").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_file_is_a_mismatch_naming_it() {
+    let w = world().await;
+    released(&w).await;
+    std::fs::remove_file(w.site.path().join("ciris_server.libs/libsqlite3-0a1b2c3d.so.0")).unwrap();
+    let r = check(&w, VERSION).await;
+    assert_eq!(r.state, State::Mismatch, "{r:?}");
+    assert_eq!(r.files.as_ref().unwrap().paths, vec![("ciris_server.libs/libsqlite3-0a1b2c3d.so.0".to_owned(), "missing")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_added_file_of_any_kind_is_a_mismatch_even_beside_caches() {
+    let w = world().await;
+    released(&w).await;
+    std::fs::create_dir_all(w.site.path().join("ciris_server/__pycache__")).unwrap();
+    std::fs::write(w.site.path().join("ciris_server/__pycache__/cli.cpython-312.pyc"), b"bytecode").unwrap();
+    std::fs::write(w.site.path().join("ciris_server/extra.so"), b"a library nobody listed").unwrap();
+    let r = check(&w, VERSION).await;
+    assert_eq!((r.state, r.reason_id), (State::Mismatch, "self_manifest.files_differ"), "{r:?}");
+    let f = r.files.as_ref().unwrap();
+    assert_eq!((f.unlisted, f.caches), (1, 1), "{f:?}");
+    assert_eq!(f.paths, vec![("ciris_server/extra.so".to_owned(), "unlisted")]);
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_no_record_held_nobody_asked_waits_and_a_seat_asked_is_not_registered() {
+    let w = world().await;
+    // No seat can be asked: a wait, not "not registered".
+    w.upstream.reachable.store(false, Ordering::SeqCst);
+    let r = check(&w, VERSION).await;
+    assert_eq!((r.state, r.reason_id), (State::Waiting, "self_manifest.nobody_asked_yet"), "{r:?}");
+    assert!(r.asked_about.is_empty() && r.standing.is_none() && r.files.is_none());
+    assert_eq!(*w.upstream.keys.lock().unwrap(), vec![sm::PIPELINE_HINT.to_owned()], "the shipped hint is whom it asks");
+
+    // A seat was asked about the hint and nothing landed: not registered,
+    // never more (the hint is whom to ask, not a reason to trust).
+    w.upstream.reachable.store(true, Ordering::SeqCst);
     let r = check(&w, VERSION).await;
     assert_eq!((r.state, r.reason_id), (State::NotRegistered, "self_manifest.not_registered"), "{r:?}");
-    assert!(r.standing.is_none() && r.files.is_none());
-    assert_eq!(w.asked.load(Ordering::SeqCst), 0, "no pipeline of the project is known: nobody to ask about");
+    assert_eq!(r.asked_about, vec![sm::PIPELINE_HINT.to_owned()]);
 
-    // Another version's tree is held: its pipeline is asked about for this one.
+    // Another version's tree is held: its signer is asked about too, after
+    // the hint (a later key works without a new release).
     grant_pipeline(&w).await;
     register_tree(&w, "0.7.6").await;
     let r = check(&w, VERSION).await;
     assert_eq!(r.state, State::NotRegistered, "{r:?}");
-    assert_eq!(r.asked_about, vec![w.pipeline_pen.iss.clone()]);
-    assert_eq!(w.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(r.asked_about, vec![sm::PIPELINE_HINT.to_owned(), w.pipeline_pen.iss.clone()]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -380,8 +470,10 @@ async fn a_row_by_an_ungranted_key_is_not_taken() {
     let row = RowId::of_statement(&statement).unwrap();
     println!("its blob: {}", put_blob(&w, &row, blob).await);
 
-    let r = check(&w, VERSION).await;
-    assert_ne!(r.state, State::Verified, "{r:?}");
+    // The stranger is even the hint: a hint is whom to ask, never trust.
+    let hint = pen_of(&stranger).iss;
+    let r = check_with(&w, VERSION, &[hint.as_str()]).await;
+    assert!(!matches!(r.state, State::Verified | State::FilesMatchWithCaches), "{r:?}");
     assert!(r.files.is_none(), "no file is compared against a row that does not stand: {r:?}");
     if r.row_id.is_some() {
         // Held: Persist's word for it, unchanged, and not a standing one.
@@ -408,7 +500,7 @@ async fn a_tree_without_its_approval_waits_and_compares_nothing() {
 async fn a_withdrawn_row_is_shown_in_the_records_words_and_never_verified() {
     let w = world().await;
     let (_, statement, approval) = released(&w).await;
-    assert_eq!(check(&w, VERSION).await.reason_id, "self_manifest.cannot_compare_yet");
+    assert_eq!(check(&w, VERSION).await.reason_id, "self_manifest.verified");
     // The pipeline withdraws its tree row.
     let wd = ciris_persist::ask::produce::claim_withdraw(&w.pipeline_pen, &statement, None, now_ms()).expect("the withdrawal");
     let kept = w.node.put_edition2_statement(&sign_with(&w.pipeline, &wd), None).await;
@@ -417,7 +509,8 @@ async fn a_withdrawn_row_is_shown_in_the_records_words_and_never_verified() {
     let (tree, _) = persists_tokens(&w, Some(&approval)).await;
     assert_eq!(r.standing.as_deref(), Some(tree.as_str()), "the record's word, unchanged");
     assert!(tree.starts_with("refused:"), "a withdrawn row does not stand: {tree}");
-    assert_eq!((r.state, r.reason_id), (State::NotRegistered, "self_manifest.row_refused"), "{r:?}");
+    assert_eq!(tree, "refused:build_manifest_withdrawn", "the pipeline's withdrawal is read as one");
+    assert_eq!((r.state, r.reason_id), (State::NotRegistered, "self_manifest.record_withdrawn"), "{r:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -425,7 +518,14 @@ async fn verify_status_answers_at_once_in_the_settled_shape_and_refreshes_at_mos
     let w = world().await;
     released(&w).await;
     let up: Arc<dyn ciris_server::registry_builds::Upstream> = Arc::clone(&w.upstream) as _;
-    let check = sm::SelfCheck::with(Arc::clone(&w.node), up, subject(VERSION), Ok(installed(&w)));
+    let check = sm::SelfCheck::with(
+        Arc::clone(&w.node),
+        up,
+        vec![sm::PIPELINE_HINT],
+        std::time::Duration::ZERO,
+        subject(VERSION),
+        Ok(installed(&w)),
+    );
     let app = ciris_server::health::verify_status_router(Arc::clone(&w.node), "SOFTWARE_ONLY".into(), Arc::clone(&check));
     let get = |ip: [u8; 4], q: &str| {
         let mut req = Request::get(format!("/v1/system/verify-status{q}")).body(Body::empty()).unwrap();
@@ -455,7 +555,7 @@ async fn verify_status_answers_at_once_in_the_settled_shape_and_refreshes_at_mos
     let (st, _) = call(&app, get(STRANGER, "?refresh=true")).await;
     assert_eq!(st, StatusCode::OK);
     let m = wait_checked(&app, get(STRANGER, "")).await;
-    assert_eq!((m["state"].as_str(), m["reason_id"].as_str()), (Some("not_checkable"), Some("self_manifest.cannot_compare_yet")), "{m}");
+    assert_eq!((m["state"].as_str(), m["reason_id"].as_str()), (Some("verified"), Some("self_manifest.verified")), "{m}");
     assert!(!check.refresh(), "a second refresh inside the minute starts nothing");
     let (st, body) = call(&app, get(STRANGER, "?refresh=true&x=%zz")).await;
     assert_eq!((st, body["data"]["manifest"]["checked_at"].clone()), (StatusCode::OK, m["checked_at"].clone()), "the last result, at once");
