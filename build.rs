@@ -52,6 +52,20 @@ fn main() {
         }
     }
     println!("cargo:rustc-env=CIRIS_LINKED_SUBSTRATE={line}");
+    // CIRISVerify's own version, as linked (the lock's `ciris-verify-core`):
+    // `verify_version` of `GET /v1/system/verify-status` (CIRISServer#1091).
+    let verify_version = found
+        .iter()
+        .find(|(n, _, _)| n == "ciris-verify-core")
+        .map_or("unknown", |(_, v, _)| v.as_str());
+    println!("cargo:rustc-env=CIRIS_VERIFY_VERSION={verify_version}");
+    // The target this compile is for (cargo gives every build script
+    // `TARGET`): the node's check of its own files names its build by it
+    // (`crate::self_manifest::target`, CIRISServer#1091).
+    println!(
+        "cargo:rustc-env=CIRIS_BUILD_TARGET={}",
+        std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_owned())
+    );
     node_routes();
 }
 

@@ -1,0 +1,111 @@
+# Register the file manifest of each released ciris-server wheel on the registry nodes (CIRISServer#1091), so a node
+# can show its own files against its build's record. Started by hand from main; it sends nothing unless `send` is
+# ticked. tools/release/register_builds.py says what it refuses and why (a node before 0.7.6, a version and target a
+# node already holds with another blob, a draft naming another trust root or acceptance).
+#
+# Two jobs, so the key never sits beside code from a wheel: `stage` (no key) takes the RELEASED wheels from PyPI,
+# checks each against PyPI's sha256 and makes one manifest blob per wheel; `register` (the key's environment, which
+# the owner approves on every run, dry runs included) signs and sends those blobs as data. Same design as the Agent's.
+name: Register builds
+# The page the owner approves on shows neither the inputs nor whether `send` was ticked. The mode comes first, so that
+# nothing typed into `versions` can pass for it.
+run-name: "${{ inputs.send && 'SEND' || 'DRY RUN' }}: register ciris-server ${{ inputs.versions }}"
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: "released versions, space separated (0.7.7 or later)"
+        required: true
+      send:
+        description: "register them (unticked: read the nodes and print only)"
+        type: boolean
+        default: false
+permissions: {contents: read}
+concurrency: {group: register-builds, cancel-in-progress: false}
+jobs:
+  # No key. Downloads the released wheels and reads them as data; prints what the owner approves the next job on.
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: github.repository == 'CIRISAI/CIRISServer' && github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      # The tool of the Verify the server links (Cargo.toml's tag): the blob carries the tool's version, and a second
+      # blob for one version and target loses that version on every node.
+      - name: Install ciris-build-sign
+        run: |
+          set -euo pipefail
+          VV=$(grep -m1 'CIRISVerify.*tag = "v' Cargo.toml | sed -E 's/.*tag = "v([0-9.]+)".*/\1/')
+          pip install "ciris-verify==$VV"
+      - name: Take each released wheel from PyPI, check it, make its file manifest
+        env:
+          VERSIONS: ${{ inputs.versions }}
+          MODE: "${{ inputs.send && 'SEND: this run registers what is below' || 'DRY RUN: reads the nodes, signs and sends nothing' }}"
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/staged"
+          echo "## $MODE" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          for v in $VERSIONS; do
+            [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::'$v' is not X.Y.Z"; exit 1; }
+            python3 -I tools/release/register_builds.py stage --version "$v" --out "$RUNNER_TEMP/staged/$v" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          tar -C "$RUNNER_TEMP/staged" -cf "$RUNNER_TEMP/staged.tar" .
+      - uses: actions/upload-artifact@v4
+        with: {name: staged, path: "${{ runner.temp }}/staged.tar", if-no-files-found: error, retention-days: 7}
+
+  # Holds the key. It checks out main alone and takes the blobs as data: nothing from a wheel is here.
+  register:
+    needs: stage
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # The pipeline key is in this environment only. It admits the main branch, and every run waits for the owner.
+    environment: build-registry
+    steps:
+      - uses: actions/checkout@v5
+        with: {ref: "${{ github.sha }}", persist-credentials: false}
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      - name: Install ciris-build-sign
+        run: |
+          set -euo pipefail
+          VV=$(grep -m1 'CIRISVerify.*tag = "v' Cargo.toml | sed -E 's/.*tag = "v([0-9.]+)".*/\1/')
+          pip install "ciris-verify==$VV"
+      - uses: actions/download-artifact@v4
+        with: {name: staged, path: "${{ runner.temp }}"}
+      - name: Unpack the blobs
+        run: |
+          # The `data` filter refuses absolute paths, `..`, devices, and links that leave the tree.
+          python3 -I - <<'PY'
+          import os, tarfile
+          from pathlib import Path
+          base = Path(os.environ["RUNNER_TEMP"])
+          with tarfile.open(base / "staged.tar") as t:
+              t.extractall(base / "staged", filter="data")
+          PY
+      - name: Sign and register, one version at a time
+        env:
+          VERSIONS: ${{ inputs.versions }}
+          SEND: ${{ inputs.send }}
+          ED: ${{ secrets.CIRIS_PIPELINE_ED25519_SEED }}
+          ML: ${{ secrets.CIRIS_PIPELINE_MLDSA_SEED }}
+          # Public: the pipeline key the grant names, the trust root and the owner's acceptance it stands on.
+          CIRIS_PIPELINE_KEY: ${{ vars.CIRIS_PIPELINE_KEY }}
+          CIRIS_PIPELINE_HEAD: ${{ vars.CIRIS_PIPELINE_HEAD }}
+          CIRIS_PIPELINE_STANDS_ON: ${{ vars.CIRIS_PIPELINE_STANDS_ON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          missing=""
+          [ -n "$ED" ] || missing="$missing CIRIS_PIPELINE_ED25519_SEED"
+          [ -n "$ML" ] || missing="$missing CIRIS_PIPELINE_MLDSA_SEED"
+          [ -z "$missing" ] || { echo "::error::the build-registry environment lacks:$missing"; exit 1; }
+          keys=$(mktemp -d); trap 'rm -rf "$keys"' EXIT
+          printf '%s' "$ED" | base64 -d > "$keys/ed"; printf '%s' "$ML" | base64 -d > "$keys/ml"
+          export CIRIS_PIPELINE_ED25519_SEED_FILE="$keys/ed" CIRIS_PIPELINE_MLDSA_SEED_FILE="$keys/ml"
+          for v in $VERSIONS; do
+            python3 -I tools/release/register_builds.py register --version "$v" --staged "$RUNNER_TEMP/staged/$v" $([ "$SEND" = true ] && echo --send)
+          done

@@ -1137,6 +1137,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // the build blobs a serve node lacks (spawned below, supervised).
     let registry_arrivals =
         crate::registry_legacy::Arrivals::open(Some(&cfg.data_dir), crate::registry_legacy::wall_clock());
+    // CIRISServer#1091: the node's check of its own files against its
+    // registered build, shown on verify-status (spawned below, supervised).
+    let self_check = crate::self_manifest::SelfCheck::for_this_build(Arc::clone(&engine));
     let read = {
         // 0.6 rev 16: sessions survive a restart (sealed session store).
         crate::auth::session::load_persistent_sessions(&engine, &cfg.data_dir).await;
@@ -1195,6 +1198,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     .merge(crate::health::verify_status_router(
                         Arc::clone(&engine),
                         "SOFTWARE_ONLY".to_string(),
+                        Arc::clone(&self_check),
                     ))
                     // login ceremony (self-at-login → user-managed consent). The
                     // admin-eligibility allowlist is the boot-resolved config:*
@@ -2034,6 +2038,10 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     let (registry_blobs_sd_tx, registry_blobs_sd_rx) = watch::channel(false);
     let registry_blobs_join =
         crate::registry_blobs::spawn(Arc::clone(&engine), Arc::clone(&registry_arrivals), registry_blobs_sd_rx);
+    // CIRISServer#1091: the first check of the node's own files waits until
+    // the start is done, and never holds it.
+    let (self_manifest_sd_tx, self_manifest_sd_rx) = watch::channel(false);
+    let self_manifest_join = crate::self_manifest::spawn(Arc::clone(&self_check), self_manifest_sd_rx);
 
     adapter
         .start(&adapter_ctx)
@@ -2139,6 +2147,8 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     stop_step("session claims", stop_by, session_claims_join).await;
     let _ = registry_blobs_sd_tx.send(true);
     stop_step("registry blobs", stop_by, registry_blobs_join).await;
+    let _ = self_manifest_sd_tx.send(true);
+    stop_step("self manifest", stop_by, self_manifest_join).await;
     // Tear down the retention loop (CIRISServer#348). Before the config
     // reconciler: the loop selects on the config watch, and dropping the sender
     // first would race its shutdown branch against a `changed()` error break.
