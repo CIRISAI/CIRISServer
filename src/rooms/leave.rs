@@ -551,7 +551,15 @@ impl RoomsHost {
     /// left}: A alone is not a majority, and the person who accepted the new
     /// invitation was never seated (round 2 of the 0.7.7 test run). Persist's
     /// `seats::counted_cites` names only the voices' key-list entries; this is
-    /// the rest of what CC asks a counted row to cite.
+    /// the rest of what CC asks a counted row to cite, until persist names
+    /// them itself (its next revision).
+    ///
+    /// Private rooms only (the Persist session, reading the Kernel,
+    /// 2026-12-22). There a person who comes back does so under a new room
+    /// key, so an old resignation is the old key's. In a room that lists
+    /// persons directly the same key returns, and a return admitted WITHOUT
+    /// citing the resignation would be counted out again by the next row that
+    /// cites it.
     pub(super) async fn cite_resignations(&self, group: &str, cites: &mut Vec<Digest32>) {
         let Some(fam) = family_of_dimension(REMOVAL_DIMENSION) else { return };
         let dir = self.engine.federation_directory();
