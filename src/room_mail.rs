@@ -111,6 +111,21 @@ pub fn next_delay(prev: Duration, pass: Option<crate::rooms::MailPass>) -> Durat
 }
 
 static POKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Bring the next mail pass forward: a READ route asks for the mail to be
+/// read now. Unlike [`poke`] it changes nothing else: the loop keeps the pen
+/// it holds (re-opened every [`PEN_REFRESH`]) and its contact-redial timer.
+/// A wake inside [`MIN_POLL`] of the last pass waits out the remainder, so a
+/// client that polls every second causes at most one pass per [`MIN_POLL`].
+///
+/// 0.7.6's first candidate woke the loop with [`poke`]: every polled read
+/// then made the next pass open the owner's key again in the background and
+/// cleared the 60 s limit on contact redials (found by the Bridge reading
+/// 46e563b6).
+pub fn wake() {
+    WAKE.notify_one();
+}
 
 /// Run a mail pass now: something the pass acts on changed outside the mail
 /// (the node was just claimed or announced, so the owner's pen opens and the
@@ -203,6 +218,9 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
     let _running = Running;
     tracing::info!("room mail loop started");
     let mut delay = MIN_POLL;
+    // When the last pass began (a read's wake never brings one sooner than
+    // MIN_POLL after it).
+    let mut last_pass = tokio::time::Instant::now() - MIN_POLL;
     let mut pen: Option<(Writer, tokio::time::Instant)> = None;
     let mut receipts_taken = false;
     let mut last_pen_refusal: Option<String> = None;
@@ -276,6 +294,7 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
         }
         let mut pass = None;
         if let Some((w, _)) = pen.clone() {
+            last_pass = tokio::time::Instant::now();
             let guarded = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
                 tokio::time::timeout(PASS_DEADLINE, host.mail_pass(&w)),
             ));
@@ -326,6 +345,16 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                 // the pen and name the needed peers now.
                 pen = None;
                 redialled = None;
+                delay = MIN_POLL;
+            }
+            () = WAKE.notified() => {
+                // A read asked for the mail: the next pass now, with the pen
+                // and the redial timer as they are, and never sooner than
+                // MIN_POLL after the last pass.
+                let since = last_pass.elapsed();
+                if since < MIN_POLL {
+                    tokio::time::sleep(MIN_POLL - since).await;
+                }
                 delay = MIN_POLL;
             }
             () = tokio::time::sleep(delay) => {}

@@ -88,7 +88,7 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
         if let Some(r) = require_verb(&owner, CapabilityVerb::ChatAuthor, "membership.delegate_may_not_answer") {
             return r;
         }
-        crate::room_mail::poke();
+        crate::room_mail::wake();
         owner
     } else {
         // No mail loop in this process (a bare engine): the read reads, with

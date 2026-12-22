@@ -496,6 +496,39 @@ fn signer_key_id(py: Python<'_>) -> PyResult<String> {
     })
 }
 
+/// `finish_pending_reset(home) -> bool`: finish a reset or wipe the last
+/// process of `home` could not (it held files open; on Windows that is the
+/// store itself). Clears what `<home>/reset_pending.json` names, then removes
+/// that file; returns whether there was one. Raises `RuntimeError`, naming
+/// the paths in use, when data or keys still cannot be removed: the record
+/// stays and nothing must be started on that home.
+///
+/// Starts no runtime and opens no store or key. A host that opens files in
+/// the home before it starts the node (the assistant opens the shared store
+/// first) calls this BEFORE anything else in the process; the node's own
+/// start runs the same step for a bare node.
+#[pyfunction]
+#[pyo3(signature = (home=None))]
+fn finish_pending_reset(home: Option<String>) -> PyResult<bool> {
+    let home = std::path::PathBuf::from(home.unwrap_or_else(|| crate::config::DEFAULT_CIRIS_HOME.to_string()));
+    let key_id = crate::home_key_id(&home);
+    let cfg = crate::config::ServerConfig::from_home(home, key_id)
+        .map_err(|e| PyRuntimeError::new_err(format!("finish_pending_reset: {}", crate::error_chain::render(&e))))?;
+    match crate::system_data::finish_pending(&cfg, crate::system_data::Start::BeforeAnythingOpens) {
+        Ok(done) => {
+            if done {
+                // No log is open this early: the console is the only place.
+                eprintln!("ciris-server: finished the reset the last process could not; starting as first run");
+            }
+            Ok(done)
+        }
+        Err(e) => {
+            eprintln!("ciris-server: {e}");
+            Err(PyRuntimeError::new_err(e.to_string()))
+        }
+    }
+}
+
 /// `crate_version() -> str` — this server's version.
 #[pyfunction]
 fn crate_version() -> &'static str {
@@ -1277,6 +1310,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(signer_key_id, m)?)?;
     m.add_function(wrap_pyfunction!(crate_version, m)?)?;
+    m.add_function(wrap_pyfunction!(finish_pending_reset, m)?)?;
     m.add_function(wrap_pyfunction!(start_mesh, m)?)?;
     m.add_function(wrap_pyfunction!(knows_peer, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_peer_kex_pubkeys, m)?)?;

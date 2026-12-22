@@ -5868,14 +5868,13 @@ impl RoomsHost {
         let t2 = std::time::Instant::now();
         self.learn_names().await;
         let t_names = t2.elapsed();
-        // Mail arrived, so an invitation crossing this person's own new chat
-        // may be held now: the read routes no longer settle it (they open no
-        // pen), so the pass that has the pen does.
-        if read > 0 {
-            // `mail_lock` is held by this pass; `answer` takes its own locks,
-            // never the mail lock.
-            self.settle_pair_races(person.iss(), person).await;
-        }
+        // An invitation crossing this person's own new chat is settled by
+        // the pass that has the pen: the read routes open none. After EVERY
+        // pass, not only one that read mail, so an answer that failed is
+        // tried again at the next pass (before 0.7.6 every read retried it).
+        // `mail_lock` is held by this pass; `answer` takes its own locks,
+        // never the mail lock.
+        self.settle_pair_races(person.iss(), person).await;
         let total = t0.elapsed();
         // A slow pass names where its time went (owner's phone 2026-12-21:
         // list routes waited 10 to 30 s and no log line said on what).

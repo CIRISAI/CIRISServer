@@ -136,7 +136,7 @@ async fn read_mail_unless_busy(st: &ChatState, headers: &HeaderMap, owner: &Owne
     // agent's measurement on 0.7.6's second test build, 2026-12-22). The loop
     // holds the pen and settles a crossed chat of two after its pass.
     if crate::room_mail::running() {
-        crate::room_mail::poke();
+        crate::room_mail::wake();
         return;
     }
     // No mail loop in this process (a bare engine, as in the two-node

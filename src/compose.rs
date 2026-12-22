@@ -1596,7 +1596,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     ))
                     // Data page: owner-gated data wipe (reset-account = data-only;
                     // wipe-signing-key = data+keys) + GET /v1/my-data/lens-identifier.
-                    .merge(crate::system_data::router(Arc::clone(&engine), cfg.clone()))
+                    .merge(crate::system_data::router(Arc::clone(&engine), cfg.clone(), adapter.brain_upstream().is_some()))
                     // Memory READS (0.6 rev 21, CIRISServer#916): GET on the node
                     // over persist 62's graph reads; writes go to the folded
                     // brain's upstream (CIRISServer#917), or are refused.

@@ -663,6 +663,10 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 crate::call_routes::FEATURE.to_owned(),
                 crate::call_routes::FEATURE_RING.to_owned(),
                 crate::call_routes::FEATURE_DEVICES.to_owned(),
+                // 0.7.6: Reset and Wipe also remove an assistant's `.env`
+                // and the logs (and Wipe its secrets); the app words its
+                // dialogs by this.
+                crate::system_data::FEATURE_RESET_CLEARS_ASSISTANT_FILES.to_owned(),
             ];
             // 0.7.4: the routes this node does not serve reach its folded
             // agent through it (`crate::proxy::BrainProxy`).

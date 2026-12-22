@@ -1,0 +1,106 @@
+//! **The memory timeline answers the window's rows, not what is left after
+//! metrics have used up the page.**
+//!
+//! The timeline read 500 rows per scope and dropped metric samples
+//! (`tsdb_data`) afterwards. On an agent's home metrics are most of the rows,
+//! so the answer lost memories without saying so: the agent's comparison of
+//! its own port with the node's (2026-12-22) found 273 rows where 434 were
+//! due. Metrics are now left out in the query, the read pages through the
+//! window, and an answer that was cut says `truncated: true`.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use ciris_keyring::MlDsa65SoftwareSigner;
+use ciris_persist::graph::types::{GraphNode, GraphScope};
+use ciris_persist::graph::GraphService as _;
+use ciris_persist::prelude::{Engine, LocalSigner};
+use ed25519_dalek::SigningKey;
+use tower::ServiceExt as _;
+
+const NODE_KEY_ID: &str = "ciris-node-bootstrap-timeline";
+
+async fn node() -> Arc<Engine> {
+    let signing_key = SigningKey::from_bytes(&[0xD1; 32]);
+    let pqc = Arc::new(
+        MlDsa65SoftwareSigner::from_seed_bytes(&[0xD2; 32], format!("{NODE_KEY_ID}-pqc")).expect("node ML-DSA-65 seed"),
+    );
+    let signer = Arc::new(LocalSigner::from_parts(
+        signing_key,
+        NODE_KEY_ID.to_string(),
+        Some(pqc),
+        Some(format!("{NODE_KEY_ID}-pqc")),
+    ));
+    Arc::new(Engine::with_signer(signer, "sqlite::memory:").await.expect("engine"))
+}
+
+fn graph_node(id: String, kind: &str, minutes_ago: i64) -> GraphNode {
+    let at = chrono::Utc::now() - chrono::Duration::minutes(minutes_ago);
+    GraphNode {
+        node_id: id,
+        scope: GraphScope::Local,
+        node_type: kind.to_owned(),
+        attributes: serde_json::json!({}),
+        version: 1,
+        updated_by: "test".into(),
+        updated_at: at,
+        created_at: at,
+        signature: None,
+        signing_key_id: None,
+        signature_verified: false,
+    }
+}
+
+async fn timeline(engine: &Arc<Engine>, query: &str) -> serde_json::Value {
+    let router = ciris_server::memory_api::router(Arc::clone(engine), None);
+    // The memory reads are for the node's own host or its owner: this caller
+    // is the host itself (a loopback peer).
+    let mut req = Request::builder().uri(format!("/v1/memory/timeline?{query}")).body(Body::empty()).expect("request");
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40_000))));
+    let resp = router.oneshot(req).await.expect("response");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024).await.expect("body");
+    serde_json::from_slice(&bytes).expect("json")
+}
+
+#[tokio::test]
+async fn metrics_do_not_use_up_the_timelines_page() {
+    let engine = node().await;
+    let sq = engine.sqlite_backend().expect("a sqlite engine");
+    let graph = ciris_persist::graph::sqlite::SqliteGraphBackend::new(sq.conn_handle());
+    // 1,200 metric samples, all NEWER than the 30 memories: read newest
+    // first, they filled the first two pages of 500.
+    for i in 0..1_200 {
+        graph.upsert_node(graph_node(format!("metric-{i}"), "tsdb_data", 1), 0, true).await.expect("metric");
+    }
+    for i in 0..30 {
+        graph.upsert_node(graph_node(format!("concept-{i}"), "concept", 120), 0, true).await.expect("concept");
+    }
+
+    let v = timeline(&engine, "hours=24&scope=local&include_metrics=false").await;
+    let rows = v["data"]["memories"].as_array().expect("memories");
+    assert_eq!(rows.len(), 30, "every memory of the window, with the metrics left out: {}", v["data"]["total"]);
+    assert!(rows.iter().all(|r| r["type"] != "tsdb_data"), "no metric sample when they are not asked for");
+    assert_eq!(v["data"]["truncated"], false, "nothing was cut");
+
+    // With metrics asked for, all 1,230 rows of the window come (three pages).
+    let v = timeline(&engine, "hours=24&scope=local&include_metrics=true").await;
+    assert_eq!(v["data"]["memories"].as_array().map(Vec::len), Some(1_230), "{}", v["data"]["total"]);
+    assert_eq!(v["data"]["truncated"], false);
+}
+
+#[tokio::test]
+async fn a_window_larger_than_the_bound_says_it_was_cut() {
+    let engine = node().await;
+    let sq = engine.sqlite_backend().expect("a sqlite engine");
+    let graph = ciris_persist::graph::sqlite::SqliteGraphBackend::new(sq.conn_handle());
+    for i in 0..5_600 {
+        graph.upsert_node(graph_node(format!("concept-{i}"), "concept", 5), 0, true).await.expect("concept");
+    }
+    let v = timeline(&engine, "hours=24&scope=local").await;
+    let n = v["data"]["memories"].as_array().map(Vec::len).unwrap_or(0);
+    assert!((5_000..5_600).contains(&n), "the newest rows up to the bound: {n}");
+    assert_eq!(v["data"]["truncated"], true, "the answer says it was cut");
+}

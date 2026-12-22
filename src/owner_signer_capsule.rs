@@ -202,8 +202,8 @@ impl OwnerSignerCapsule {
 static KEY_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static KEY_OPEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How many times this process has opened the owner's key for a request, and
-/// the milliseconds that took in all. A slow request's log line carries the
+/// How many times this process has opened the owner's key (for a request, or
+/// for the mail loop's pen), and the milliseconds that took in all. A slow request's log line carries the
 /// change over the request (owner's phone, 2026-12-21: reads took seconds and
 /// the log could not say the time went to opening keys).
 #[must_use]
@@ -384,6 +384,8 @@ async fn open_owned(
     default_alias: &str,
 ) -> Result<OwnerSignerCapsule, CapsuleRefusal> {
     let alias = crate::active_user_alias(&seed_dir, default_alias);
+    // Counted with a request's opens: the mail loop opens the key here.
+    let _timed = KeyOpenTimer::start();
     match crate::compose::resolve_user_signers(
         engine,
         crate::compose::FedIdUse::OwnerSession,
