@@ -155,18 +155,18 @@ async fn read_mail_unless_busy(st: &ChatState, headers: &HeaderMap, owner: &Owne
     }
 }
 
-/// Read the mailbox with the person's pen, when it can be opened (a read
-/// route may be called by a delegate, who has none: the mail waits).
-async fn read_mail(st: &ChatState, headers: &HeaderMap, owner: &Owner) {
+/// Read the mailbox before a write, with the pen the write already opened.
+/// Until 0.7.7 this opened the owner's key a second time, so every message
+/// sent paid for two opens (tests/key_open_totals.rs, CIRISServer#1090). A
+/// delegate has no pen, and its mail waits.
+async fn read_mail(st: &ChatState, owner: &Owner, pen: &Writer) {
     if owner.caller.actor.is_some() {
         return;
     }
-    if let Ok(w) = chat_pen_of(st, headers, owner).await {
-        if let Err(e) = st.rooms.read_mail(&w).await {
-            tracing::info!(error = %e, "rooms: mail not read");
-        }
-        settle_pair_races(st, &owner.key_id, &w).await;
+    if let Err(e) = st.rooms.read_mail(pen).await {
+        tracing::info!(error = %e, "rooms: mail not read");
     }
+    settle_pair_races(st, &owner.key_id, pen).await;
 }
 
 /// Two people who both open the chat before either's invitation arrives
@@ -942,7 +942,7 @@ async fn send_message(
         Ok(x) => x,
         Err(r) => return r,
     };
-    read_mail(&st, &headers, &owner).await;
+    read_mail(&st, &owner, &pen).await;
     let req: SendMessageRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return malformed(format!("expected {{\"body\": \"…\"}}: {e}")),
@@ -1176,7 +1176,7 @@ async fn pending_gate(st: &ChatState, headers: &HeaderMap, id: &str) -> Result<(
     if st.rooms.left_here(id, &owner.key_id).await {
         return Err(left_room(id));
     }
-    read_mail(st, headers, &owner).await;
+    read_mail(st, &owner, &pen).await;
     let Some(room) = st.rooms.view(id).await.map_err(answer)? else {
         return Err(refuse(StatusCode::NOT_FOUND, "community.not_found", format!("no room {id:?} on this node")));
     };
