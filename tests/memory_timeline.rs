@@ -109,3 +109,58 @@ async fn a_window_larger_than_the_bound_says_it_was_cut() {
     assert!((1_000..1_300).contains(&n), "the newest rows up to the bound: {n}");
     assert_eq!(v["data"]["truncated"], true, "the answer says it was cut");
 }
+
+/// CIRISServer#1083: `limit` is honoured, newest first across the scopes
+/// read, and an answer that `limit` cut says `truncated: true`. With no
+/// `scope` every scope is read, as before.
+#[tokio::test]
+async fn the_timeline_returns_at_most_limit_rows_newest_first() {
+    let engine = node().await;
+    let sq = engine.sqlite_backend().expect("a sqlite engine");
+    let graph = ciris_persist::graph::sqlite::SqliteGraphBackend::new(sq.conn_handle());
+    // Interleaved in time across two scopes: local rows at even minutes,
+    // environment rows at odd minutes, so the newest ten come from both.
+    for i in 0..30 {
+        graph.upsert_node(graph_node(format!("local-{i}"), "concept", 2 * i + 2), 0, true).await.expect("local");
+    }
+    for i in 0..20 {
+        let mut n = graph_node(format!("env-{i}"), "concept", 2 * i + 3);
+        n.scope = GraphScope::Environment;
+        graph.upsert_node(n, 0, true).await.expect("environment");
+    }
+
+    // No limit, no scope: every scope's rows of the window.
+    let v = timeline(&engine, "hours=24").await;
+    assert_eq!(v["data"]["memories"].as_array().map(Vec::len), Some(50), "every scope is read by default");
+    assert_eq!(v["data"]["truncated"], false);
+
+    // A limit above the window cuts nothing.
+    let v = timeline(&engine, "hours=24&limit=1000").await;
+    assert_eq!(v["data"]["memories"].as_array().map(Vec::len), Some(50));
+    assert_eq!(v["data"]["truncated"], false, "nothing was left out");
+
+    // A limit below it returns that many, the newest, from both scopes.
+    let v = timeline(&engine, "hours=24&limit=10").await;
+    let rows = v["data"]["memories"].as_array().expect("memories");
+    assert_eq!(rows.len(), 10, "at most `limit` rows");
+    assert_eq!(v["data"]["truncated"], true, "rows of the window were left out by the limit");
+    assert_eq!(v["data"]["total"], 10);
+    let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+    let mut want: Vec<String> = Vec::new();
+    for i in 0..5 {
+        want.push(format!("local-{i}"));
+        want.push(format!("env-{i}"));
+    }
+    for w in &want {
+        assert!(ids.contains(&w.as_str()), "{w} is among the ten newest: {ids:?}");
+    }
+    let times: Vec<&str> = rows.iter().filter_map(|r| r["updated_at"].as_str()).collect();
+    assert!(times.windows(2).all(|p| p[0] >= p[1]), "newest first: {times:?}");
+
+    // With a scope, the limit applies within it.
+    let v = timeline(&engine, "hours=24&scope=environment&limit=5").await;
+    let rows = v["data"]["memories"].as_array().expect("memories");
+    assert_eq!(rows.len(), 5);
+    assert!(rows.iter().all(|r| r["scope"] == "environment"));
+    assert_eq!(v["data"]["truncated"], true);
+}

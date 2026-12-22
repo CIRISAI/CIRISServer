@@ -1196,6 +1196,8 @@ pub async fn owner_consent_pen(
         return Ok(None);
     };
     let alias = crate::active_user_alias(&seed_dir, &default_alias);
+    // Counted with the node's own key opens (CIRISServer#1090).
+    let timed = crate::owner_signer_capsule::KeyOpenTimer::start(crate::owner_signer_capsule::KeyOpenFor::Loop).await;
     let signer = crate::compose::resolve_user_signer(
         engine,
         crate::compose::FedIdUse::OwnerSession,
@@ -1204,6 +1206,7 @@ pub async fn owner_consent_pen(
     )
     .await
     .map_err(|e| anyhow::anyhow!("resolve the owner's ({owner}) signer at alias {alias:?}: {e}"))?;
+    drop(timed);
     match signer {
         Some(signer) if signer_holds(&signer, &owner) => Ok(Some(ConsentAuthor {
             key_id: owner,

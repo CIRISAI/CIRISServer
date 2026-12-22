@@ -201,30 +201,112 @@ impl OwnerSignerCapsule {
 
 static KEY_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static KEY_OPEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOOP_KEY_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOOP_KEY_OPEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How many times this process has opened the owner's key (for a request, or
-/// for the mail loop's pen), and the milliseconds that took in all. A slow request's log line carries the
-/// change over the request (owner's phone, 2026-12-21: reads took seconds and
-/// the log could not say the time went to opening keys).
+/// How many times this process has opened the owner's key FOR A REQUEST
+/// ([`acquire`], the door a bearer passes), and the milliseconds that took in
+/// all. A slow request's log line carries the change over the request
+/// (owner's phone, 2026-12-21: reads took seconds and the log could not say
+/// the time went to opening keys), and `GET /v1/federation/metrics` serves
+/// the totals since start (`host.owner_key_opens_total`, CIRISServer#1090).
 #[must_use]
 pub fn key_open_totals() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (KEY_OPENS.load(Relaxed), KEY_OPEN_MS.load(Relaxed))
 }
 
-struct KeyOpenTimer(std::time::Instant);
+/// The same for the opens the node's own work makes with no caller: the mail
+/// loop's pen, the add-device catch-up, the owner's root acceptance, the
+/// re-wrap of self files, the owner's consent pen (CIRISServer#1090:
+/// `host.loop_key_opens_total`). Split from [`key_open_totals`] so a read
+/// window can be told from the loops beside it.
+#[must_use]
+pub fn loop_key_open_totals() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (LOOP_KEY_OPENS.load(Relaxed), LOOP_KEY_OPEN_MS.load(Relaxed))
+}
+
+/// Whom an open of a person's key was made for (CIRISServer#1090).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyOpenFor {
+    /// A caller's request ([`acquire`]).
+    Request,
+    /// The node's own work, with no caller.
+    Loop,
+}
+
+/// Counts one open of a person's key when dropped: two relaxed atomic adds,
+/// no lock. Started before the open, so the time includes it.
+pub(crate) struct KeyOpenTimer(std::time::Instant, KeyOpenFor);
 
 impl KeyOpenTimer {
-    fn start() -> Self {
-        Self(std::time::Instant::now())
+    /// Start timing an open. In a test-anchor build with the test delay set,
+    /// the delay is slept here, inside the time counted (a CI runner's
+    /// software key then costs what a phone's secure chip costs).
+    pub(crate) async fn start(kind: KeyOpenFor) -> Self {
+        let t = Self(std::time::Instant::now(), kind);
+        #[cfg(feature = "test-anchor")]
+        test_delay::sleep().await;
+        t
     }
 }
 
 impl Drop for KeyOpenTimer {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
-        KEY_OPENS.fetch_add(1, Relaxed);
-        KEY_OPEN_MS.fetch_add(u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX), Relaxed);
+        let ms = u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (n, t) = match self.1 {
+            KeyOpenFor::Request => (&KEY_OPENS, &KEY_OPEN_MS),
+            KeyOpenFor::Loop => (&LOOP_KEY_OPENS, &LOOP_KEY_OPEN_MS),
+        };
+        n.fetch_add(1, Relaxed);
+        t.fetch_add(ms, Relaxed);
+    }
+}
+
+/// Say at start that the test-only key-open delay is set (test-anchor builds
+/// only; a release build has nothing to say and no code for it).
+pub fn note_test_hooks() {
+    #[cfg(feature = "test-anchor")]
+    test_delay::note();
+}
+
+/// TEST-ANCHOR BUILDS ONLY (CIRISServer#1090): a delay slept at each open of
+/// a person's key, read once from the environment variable named below, so a runner
+/// with software keys behaves like a phone's secure chip and a read that
+/// opens a key is slow in CI as it is on hardware. The variable's name
+/// appears nowhere outside this module's body (tests/key_open_totals.rs
+/// checks), so a release build neither reads it nor holds code for it.
+#[cfg(feature = "test-anchor")]
+mod test_delay {
+    use std::time::Duration;
+
+    fn delay() -> Option<Duration> {
+        static D: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+        *D.get_or_init(|| {
+            std::env::var("CIRIS_TEST_KEY_OPEN_DELAY_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|ms| *ms > 0)
+                .map(Duration::from_millis)
+        })
+    }
+
+    pub(super) async fn sleep() {
+        if let Some(d) = delay() {
+            tokio::time::sleep(d).await;
+        }
+    }
+
+    pub(super) fn note() {
+        if let Some(d) = delay() {
+            tracing::warn!(
+                delay_ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
+                "TEST BUILD: CIRIS_TEST_KEY_OPEN_DELAY_MS is set; every open of a person's key \
+                 sleeps this long first (a test-anchor build only)"
+            );
+        }
     }
 }
 
@@ -272,7 +354,7 @@ pub async fn acquire(
     // THE ENFORCED CHOKE POINT — not a second path to the seed. `resolve_user_signer`
     // re-checks its own authorization, so this gate and that one must BOTH hold.
     let alias = crate::active_user_alias(&seed_dir, user_key_id);
-    let _timed = KeyOpenTimer::start();
+    let _timed = KeyOpenTimer::start(KeyOpenFor::Request).await;
     match crate::compose::resolve_user_signers(
         engine,
         crate::compose::FedIdUse::OwnerSession,
@@ -384,8 +466,9 @@ async fn open_owned(
     default_alias: &str,
 ) -> Result<OwnerSignerCapsule, CapsuleRefusal> {
     let alias = crate::active_user_alias(&seed_dir, default_alias);
-    // Counted with a request's opens: the mail loop opens the key here.
-    let _timed = KeyOpenTimer::start();
+    // Counted as the node's own: the mail loop, the add-device catch-up, the
+    // root acceptance and the re-wrap open the key here, with no caller.
+    let _timed = KeyOpenTimer::start(KeyOpenFor::Loop).await;
     match crate::compose::resolve_user_signers(
         engine,
         crate::compose::FedIdUse::OwnerSession,

@@ -60,6 +60,19 @@ pub async fn serve(cfg: ServerConfig) -> Result<()> {
 /// run; what these bound is the node's OWN loops and the edge's run loop.
 pub const STOP_STEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The most a whole stop may take, from the signal to "node stopped"
+/// (CIRISServer#1085). Each step gets the smaller of [`STOP_STEP_BUDGET`] and
+/// what is left of this, so the steps cannot add up past it: the worst case
+/// is the read API's drain ([`DRAIN_BUDGET`] and half a second to cut what is
+/// still inside), the mesh ([`crate::mesh_runtime::SHUTDOWN_DEADLINE`]) and
+/// the node's own loops, all inside these 25 s. A container or service
+/// manager is told to give a node 30 s or more (`README.md`), so a stop that
+/// runs to its worst case still ends before the kill. A normal stop takes
+/// the drain (milliseconds unless a stream is open), the mesh step (edge
+/// 47.6.3: about 5 s, a task of edge's is aborted at the deadline) and well
+/// under a second for the rest.
+pub const STOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(25);
+
 /// One teardown step, TIMED and BOUNDED (CIRISServer#568).
 ///
 /// The stop probe that found this: after SIGTERM the read API drained in
@@ -75,9 +88,15 @@ pub const STOP_STEP_BUDGET: std::time::Duration = std::time::Duration::from_secs
 /// exits, and the runtime takes the straggler with it. A stop that can hang
 /// on one join is not a stop; a stop that names the straggler is one an
 /// operator can read.
-async fn stop_step<T>(name: &'static str, fut: impl std::future::Future<Output = T>) -> Option<T> {
+async fn stop_step<T>(
+    name: &'static str,
+    stop_by: std::time::Instant,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
     let t0 = std::time::Instant::now();
-    match tokio::time::timeout(STOP_STEP_BUDGET, fut).await {
+    // The step's own budget, or what is left of the whole stop's (#1085).
+    let budget = STOP_STEP_BUDGET.min(stop_by.saturating_duration_since(t0));
+    match tokio::time::timeout(budget, fut).await {
         // The step name is IN the message, not only a field: the log dedup
         // collapses lines whose message normalises the same, and it hid the
         // retention / mesh-config / config steps behind the first three "done"
@@ -93,7 +112,7 @@ async fn stop_step<T>(name: &'static str, fut: impl std::future::Future<Output =
         Err(_) => {
             tracing::error!(
                 step = name,
-                budget_ms = STOP_STEP_BUDGET.as_millis() as u64,
+                budget_ms = budget.as_millis() as u64,
                 "teardown step did NOT finish within its budget: {name} — proceeding without \
                  it; the process will exit and the runtime takes the straggler with it. This \
                  step is the reason a stop of this node used to hang until SIGKILL \
@@ -142,6 +161,8 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         substrate = crate::substrate_line(),
         "ciris-server starting"
     );
+    // A test-anchor build's key-open delay says it is set (#1090; nothing in a release build).
+    crate::owner_signer_capsule::note_test_hooks();
 
     // SIGTERM handling for the life of the PROCESS, installed before anything
     // is bound or spawned (CIRISServer#555; #556 review): a `docker stop`
@@ -2046,6 +2067,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         }
     }
 
+    // The whole stop is timed from here and held to STOP_BUDGET (#1085).
+    let stop_began = std::time::Instant::now();
+    let stop_by = stop_began + STOP_BUDGET;
     // Long-lived responses (the ring SSE, call sockets) end on this, so the
     // drain below has nothing that never finishes (0.5.256).
     crate::node_control::begin_stopping();
@@ -2057,20 +2081,22 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // The room mail loop sends through the mesh: it stops first.
     let _ = room_mail_sd_tx.send(true);
     if let Some(j) = room_mail_join {
-        stop_step("room mail loop", j).await;
+        stop_step("room mail loop", stop_by, j).await;
     }
     // Stops on the same signal; it tells edge's groups who a room seats.
     if let Some(j) = group_seats_join {
-        stop_step("group seats loop", j).await;
+        stop_step("group seats loop", stop_by, j).await;
     }
     // A device join in flight holds the mesh handle: it stops first.
     if let Some(a) = &add_device_host {
         a.stop();
     }
-    // The mesh: bounded (edge aborts what is left after the deadline).
+    // The mesh: one bound for edge and the Reticulum layer together (edge
+    // aborts what is left of its tasks at its share of it; #1085).
     if let Some(m) = &mesh {
         stop_step(
             "mesh",
+            stop_by,
             m.shutdown(crate::mesh_runtime::SHUTDOWN_DEADLINE),
         )
         .await;
@@ -2086,18 +2112,17 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // Signal the lifecycle to return, run the adapter's `stop()`, and join the
     // lifecycle task — around the edge teardown so the adapter unwinds with the
     // rest of the shared core.
-    let stop_began = std::time::Instant::now();
     let _ = adapter_sd_tx.send(true);
-    stop_step("adapter.stop", adapter.stop()).await;
-    stop_step("adapter lifecycle", adapter_join).await;
+    stop_step("adapter.stop", stop_by, adapter.stop()).await;
+    stop_step("adapter lifecycle", stop_by, adapter_join).await;
     // Tear down the CEG-driven reconcile loop (if it was spawned).
     // Tear down the self-room driver BEFORE the edge: it drives the
     // scope-address lifecycle and holds an MLS group, so a tick landing after
     // the edge is gone would install destinations nothing can answer for.
     let _ = self_room_sd_tx.send(true);
-    stop_step("self room drive", self_room_join).await;
+    stop_step("self room drive", stop_by, self_room_join).await;
     let _ = session_claims_sd_tx.send(true);
-    stop_step("session claims", session_claims_join).await;
+    stop_step("session claims", stop_by, session_claims_join).await;
     // Tear down the retention loop (CIRISServer#348). Before the config
     // reconciler: the loop selects on the config watch, and dropping the sender
     // first would race its shutdown branch against a `changed()` error break.
@@ -2105,11 +2130,12 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // readers (the read API, the ingest router) are already gone by here.
     // Tear down the CEG-driven config reconcile loop (Server 0.5 Phase 2).
     let _ = config_sd_tx.send(true);
-    stop_step("config reconciler", config_reconcile_join).await;
+    stop_step("config reconciler", stop_by, config_reconcile_join).await;
     tracing::info!(
         stopped_by_sigterm,
         sigterm_latched = crate::node_control::terminated_now(),
         took_ms = stop_began.elapsed().as_millis() as u64,
+        budget_ms = STOP_BUDGET.as_millis() as u64,
         "node stopped — every teardown step above ran or was left behind by name; the \
          process exits now (a SIGTERM is re-raised with the default action, any other \
          stop returns to the host)"
@@ -2219,10 +2245,22 @@ struct ReadApi {
 
 impl ReadApi {
     async fn bind(addr: std::net::SocketAddr, router: axum::Router) -> Result<Self> {
-        let listener = tokio::net::TcpListener::bind(addr)
+        use axum::serve::ListenerExt as _;
+        // Both address families on a wildcard address (#1044); the fallback
+        // to IPv4 alone is logged inside.
+        let (listener, families) = crate::read_listener::bind(addr)
             .await
             .with_context(|| format!("bind the read API on {addr}"))?;
-        let addr = listener.local_addr().context("read the read API's bound address")?;
+        let addr = listener.addr();
+        tracing::info!(
+            listen_addr = %addr,
+            bound = ?listener.bound().unwrap_or_default(),
+            families = ?families,
+            "read API: listener bound"
+        );
+        // `tap_io` only so axum hands the (canonical) peer address to
+        // `ConnectInfo<SocketAddr>` for a listener of the node's own.
+        let listener = listener.tap_io(|_: &mut tokio::net::TcpStream| {});
         let in_flight = InFlight::new();
         let router = router.layer(axum::middleware::from_fn_with_state(
             std::sync::Arc::clone(&in_flight),

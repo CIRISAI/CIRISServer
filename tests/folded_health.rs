@@ -858,3 +858,74 @@ async fn empty_codes_are_not_valid_and_cannot_consume_the_cap() {
          on one meaningless key: {codes:?}"
     );
 }
+
+/// **The caller's session rides the read** (CIRISServer#1087).
+///
+/// The agent words its warnings for who is asking: its owner is told where to
+/// add the missing setting, a caller without a session is told to ask an
+/// administrator. The node's read of the agent carried no `Authorization`, so
+/// through the node's port the owner got the second sentence. This brain
+/// answers by the header it receives; the folded answer must carry the owner's
+/// sentence for a caller that presented a session, and the general one for a
+/// caller that did not.
+#[tokio::test]
+async fn the_callers_session_reaches_the_agents_health() {
+    quiet_host_probes();
+    let _registry = REGISTRY_LOCK.lock().await;
+    const OWNER_TEXT: &str = "No AI provider is set. Add one in LLM Settings.";
+    const GENERAL_TEXT: &str = "No AI provider is set. An administrator needs to add one.";
+    let app = axum::Router::new().route(
+        "/v1/system/health",
+        axum::routing::get(|headers: axum::http::HeaderMap| async move {
+            let owner = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                == Some("Bearer alice-session");
+            axum::Json(serde_json::json!({
+                "data": {
+                    "cognitive_state": "WORK",
+                    "warnings": [{
+                        "code": "no_llm_provider",
+                        "message": if owner { OWNER_TEXT } else { GENERAL_TEXT },
+                        "severity": "info",
+                    }],
+                }
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind a brain port");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let h = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    async fn message_for(router: axum::Router, auth: Option<&str>) -> String {
+        let mut req = Request::builder().uri("/v1/system/health");
+        if let Some(a) = auth {
+            req = req.header(axum::http::header::AUTHORIZATION, a);
+        }
+        let resp = router.oneshot(req.body(Body::empty()).expect("request")).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        v["data"]["warnings"]
+            .as_array()
+            .expect("warnings array")
+            .iter()
+            .find(|w| w["code"] == "agent.no_llm_provider")
+            .and_then(|w| w["message"].as_str())
+            .unwrap_or_else(|| panic!("the agent's warning was not folded: {v:#}"))
+            .to_owned()
+    }
+
+    let router = ciris_server::health::router_with_brain(Some(base));
+    let with_session = message_for(router.clone(), Some("Bearer alice-session")).await;
+    let without = message_for(router, None).await;
+    h.abort();
+    assert_eq!(
+        with_session, OWNER_TEXT,
+        "a caller with a session was answered as a caller without one: the node did not pass \
+         its Authorization to the agent"
+    );
+    assert_eq!(without, GENERAL_TEXT, "a caller with no session must keep today's read");
+}

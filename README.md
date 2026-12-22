@@ -319,6 +319,23 @@ Data under `$CIRIS_HOME`, SQLite corpus (Postgres via config), Reticulum
 transport up by default. The same wheel is CIRISAgent's substrate: one PyO3
 registry, one shared engine, one edge runtime.
 
+### Stopping: give the node 30 seconds or more
+
+A node stops cleanly on SIGTERM or SIGINT: the read API drains (up to 5 s, then
+what is still inside is cut), the mesh stops (up to 5 s for edge and the
+Reticulum layer together), then the node's own loops; the whole stop is held to
+25 s and its last line, `node stopped`, gives the time it took. A normal stop
+takes about 5 s. Give the node at least 30 s before a forced kill:
+
+- Docker: `docker run --stop-timeout 30 …`, or `stop_grace_period: 30s` in a
+  compose file. Docker's default is 10 s, which a stop can pass.
+- systemd: `TimeoutStopSec=30` or more in the unit (systemd's own default is
+  90 s; the Linux desktop installer's unit sets 90 s).
+
+A kill after the read API has drained should lose nothing (the store is SQLite
+with a write-ahead log), but the next start then reads the home as not cleanly
+stopped (CIRISServer#1085).
+
 ## Status
 
 **v0.5.x — the CEG-native node, rooted, and carrying live traffic.**

@@ -87,6 +87,9 @@ WorkingDirectory=$prefix
 ExecStart="$interp" -m ciris_engine.cli --adapter api
 Restart=on-failure
 RestartSec=5
+# A clean stop of the node is held to 25 s (CIRISServer#1085); systemd's own
+# default (90 s) is set here so a host that lowered it still lets it finish.
+TimeoutStopSec=90
 
 [Install]
 WantedBy=default.target

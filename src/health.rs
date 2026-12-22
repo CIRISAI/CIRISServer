@@ -217,6 +217,7 @@ struct BrainState {
 async fn folded_health(
     State(st): State<BrainState>,
     extensions: axum::http::Extensions,
+    headers: axum::http::HeaderMap,
 ) -> Json<serde_json::Value> {
     let mut out = for_caller(node_health(), &extensions);
     let Some(upstream) = st.upstream.as_deref() else {
@@ -225,12 +226,21 @@ async fn folded_health(
     };
     // Bounded: health is a liveness probe and a client blocks on it during
     // startup. A slow brain must not hang the node's own liveness answer.
-    let probe = st
+    //
+    // The caller's session goes with the read (CIRISServer#1087), as it does
+    // on every route the node forwards to the agent: the agent words its
+    // warnings for who is asking (the owner is told where to fix a setting,
+    // an observer is not), and without the header it answered every caller
+    // of the node's port as a caller with no session. A caller with no
+    // session keeps that read. The header is passed on, never logged.
+    let mut req = st
         .client
         .get(format!("{upstream}/v1/system/health"))
-        .timeout(std::time::Duration::from_secs(3))
-        .send()
-        .await;
+        .timeout(std::time::Duration::from_secs(3));
+    if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
+        req = req.header(axum::http::header::AUTHORIZATION, auth.clone());
+    }
+    let probe = req.send().await;
     let brain: Option<serde_json::Value> = match probe {
         Ok(r) if r.status().is_success() => r.json().await.ok(),
         Ok(r) => {
