@@ -103,7 +103,14 @@ async fn routes_answer_the_owners_session_from_off_the_box_and_refuse_without_on
     assert_ne!(st.as_u16(), 401, "{v}");
     assert_ne!(v["reason_id"].as_str(), Some("auth.loopback_only"), "{v}");
     if st == StatusCode::OK {
-        assert!(v["waiting"].is_array() && v["owner"].is_string(), "{v}");
+        assert!(v["owner"].is_string(), "{v}");
+        // Answered: a list. Waiting on a row (persist 63.3.1 `UndecidedAt`):
+        // the row named and no list, never an empty one.
+        if v["answered"] == json!(true) {
+            assert!(v["waiting"].is_array(), "{v}");
+        } else {
+            assert!(v["waiting"].is_null() && v["waits_on"].is_object(), "{v}");
+        }
     }
     let (st, v) = call_from(&router, OFF_BOX, "GET", "/v1/accord/waiting?keys=not-a-ref", Some(a.token.as_str()), None).await;
     assert_eq!((st.as_u16(), v["reason_id"].as_str()), (400, Some("accord.bad_request")), "{v}");

@@ -15,7 +15,7 @@
 //!   `halt-status` is. Both answered 404 before 0.7.7, which the app drew as
 //!   an empty history.
 //!
-//! Every reading is persist's (63.3.0): `Engine::pending_for` (a root grant,
+//! Every reading is persist's (63.3.0; built on 63.3.1): `Engine::pending_for` (a root grant,
 //! a lifecycle row, an owner binding or a later trust root short of its
 //! count), `Engine::accord_history` (with `in_force_here`), and the grant
 //! reading `ask::accord_root::grant_confers_accepted` for a counted pipeline
@@ -58,6 +58,62 @@ fn refused(code: StatusCode, id: &'static str, detail: impl std::fmt::Display) -
     let detail = detail.to_string();
     tracing::warn!(reason = id, detail = %detail, "accord: a waiting or history read was not answered");
     (code, Json(json!({ "error": id, "reason_id": id, "detail": detail }))).into_response()
+}
+
+/// Why a read was not answered: it waits on a row this node does not hold or
+/// cannot read yet (retry; persist 63.3.1 names the row:
+/// `AskError::UndecidedAt`, `RootError::waited_row`), or it failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadError {
+    /// The read waits. `row` is the row it waits on, where persist names one.
+    Waiting { what: String, row: Option<String> },
+    /// The read failed.
+    Failed(String),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Waiting { what, row: Some(r) } => write!(f, "{what} (waits on row {r})"),
+            Self::Waiting { what, row: None } => write!(f, "{what} (waits)"),
+            Self::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Persist's ask errors, read as a wait where they are one: `UndecidedAt`
+/// (63.3.1, naming the row the root reader waits on), `Undecided` (63.3.0's
+/// shape of the same, naming none) and `Waiting` (rows not held).
+fn from_ask(what: &str, e: ciris_persist::ask::seats::AskError) -> ReadError {
+    use ciris_persist::ask::seats::AskError;
+    let row = match &e {
+        AskError::UndecidedAt { row, .. } => Some(Some(row.hex())),
+        AskError::Undecided { .. } => Some(None),
+        AskError::Waiting { lacks, not_presentable } => {
+            Some(lacks.iter().chain(not_presentable.iter().map(|(id, _)| id)).min().map(|r| r.hex()))
+        }
+        _ => None,
+    };
+    match row {
+        Some(row) => ReadError::Waiting { what: format!("{what}: {e}"), row },
+        None => ReadError::Failed(format!("{what}: {e}")),
+    }
+}
+
+/// The root lane's errors, read as a wait where it names the row it waits on.
+fn from_root(what: &str, e: ciris_persist::ask::root::RootError) -> ReadError {
+    match e.waited_row() {
+        Some(r) => ReadError::Waiting { what: format!("{what}: {e}"), row: Some(r.hex()) },
+        None => ReadError::Failed(format!("{what}: {e}")),
+    }
+}
+
+/// The body every read answers while it waits: the row named, nothing listed.
+fn waits_on(e: &ReadError) -> Value {
+    match e {
+        ReadError::Waiting { what, row } => json!({ "row": row, "what": what }),
+        ReadError::Failed(_) => Value::Null,
+    }
 }
 
 fn rfc3339_ms(ms: u64) -> Value {
@@ -157,17 +213,17 @@ fn pending_entry(p: &PendingVoice, asked: &BTreeSet<String>) -> Option<Value> {
 /// and the grantee's owner (`ask::accord_root::owner_of`). A grant whose
 /// reading cannot be made is left out, as persist's own pending read leaves
 /// such a row out.
-async fn grants_awaiting_acceptance(engine: &Engine, owner: &str) -> Result<Vec<Value>, String> {
+async fn grants_awaiting_acceptance(engine: &Engine, owner: &str) -> Result<Vec<Value>, ReadError> {
     use ciris_persist::ask::accord_root::{self, GrantRefusal};
     use ciris_persist::ask::{root, rows, seats};
     let dir = engine.federation_directory();
     let reader = engine
         .node_root_reader()
         .await
-        .map_err(|e| format!("the node's root reader: {e}"))?;
+        .map_err(|e| from_root("the node's root reader", e))?;
     let grants = rows::rows_by_family(dir.as_ref(), ciris_persist::present::root::GRANT_FAMILY)
         .await
-        .map_err(|e| format!("the held root grants: {e}"))?;
+        .map_err(|e| ReadError::Failed(format!("the held root grants: {e}")))?;
     let mut out = Vec::new();
     for id in grants {
         let Ok(g) = root::grant_in_force(dir.as_ref(), reader.as_ref(), &id).await else {
@@ -218,7 +274,7 @@ async fn grants_awaiting_acceptance(engine: &Engine, owner: &str) -> Result<Vec<
 ///
 /// # Errors
 /// A read that could not be made, named. Never an empty list for that.
-pub async fn waiting_for(engine: &Engine, owner: Option<&str>, keys: &BTreeSet<String>) -> Result<Vec<Value>, String> {
+pub async fn waiting_for(engine: &Engine, owner: Option<&str>, keys: &BTreeSet<String>) -> Result<Vec<Value>, ReadError> {
     let mut asked = keys.clone();
     if let Some(o) = owner {
         asked.insert(o.to_owned());
@@ -226,7 +282,7 @@ pub async fn waiting_for(engine: &Engine, owner: Option<&str>, keys: &BTreeSet<S
     let holders: Vec<String> = engine
         .accord_holders()
         .await
-        .map_err(|e| format!("the accord holders in force: {e}"))?
+        .map_err(|e| from_root("the accord holders in force", e))?
         .into_iter()
         .map(|h| h.identity_ref)
         .collect();
@@ -238,7 +294,7 @@ pub async fn waiting_for(engine: &Engine, owner: Option<&str>, keys: &BTreeSet<S
         let history = engine
             .accord_history(0)
             .await
-            .map_err(|e| format!("the accord history: {e}"))?;
+            .map_err(|e| from_ask("the accord history", e))?;
         for e in history
             .iter()
             .filter(|e| e.kind == AccordEventKind::Halt && e.in_force_here && e.withdrawn != Some(true))
@@ -260,7 +316,7 @@ pub async fn waiting_for(engine: &Engine, owner: Option<&str>, keys: &BTreeSet<S
     let pending = engine
         .pending_for(&asked)
         .await
-        .map_err(|e| format!("the rows waiting on a voice: {e}"))?;
+        .map_err(|e| from_ask("the rows waiting on a voice", e))?;
     out.extend(pending.iter().filter_map(|p| pending_entry(p, &asked)));
 
     // Counted pipeline grants waiting for the owner's acceptance.
@@ -276,11 +332,11 @@ pub async fn waiting_for(engine: &Engine, owner: Option<&str>, keys: &BTreeSet<S
 ///
 /// # Errors
 /// A read that could not be made, named.
-pub async fn history(engine: &Engine, since_ms: u64) -> Result<Value, String> {
+pub async fn history(engine: &Engine, since_ms: u64) -> Result<Value, ReadError> {
     let events = engine
         .accord_history(since_ms)
         .await
-        .map_err(|e| format!("the accord history: {e}"))?;
+        .map_err(|e| from_ask("the accord history", e))?;
     // The app's event cards: `recorded_at` is the signer's stated instant
     // (`instant: asserted_at`); this node keeps no receipt instant per row.
     let card = |e: &AccordEvent, event_type: &str| {
@@ -316,23 +372,23 @@ pub async fn history(engine: &Engine, since_ms: u64) -> Result<Value, String> {
 ///
 /// # Errors
 /// A read that could not be made, named.
-pub async fn invocations(engine: &Engine, since_ms: u64) -> Result<Value, String> {
+pub async fn invocations(engine: &Engine, since_ms: u64) -> Result<Value, ReadError> {
     let holders: Vec<String> = engine
         .accord_holders()
         .await
-        .map_err(|e| format!("the accord holders in force: {e}"))?
+        .map_err(|e| from_root("the accord holders in force", e))?
         .into_iter()
         .map(|h| h.identity_ref)
         .collect();
     let events = engine
         .accord_history(since_ms)
         .await
-        .map_err(|e| format!("the accord history: {e}"))?;
+        .map_err(|e| from_ask("the accord history", e))?;
     let all_holders: BTreeSet<String> = holders.iter().cloned().collect();
     let short: Vec<PendingVoice> = engine
         .pending_for(&all_holders)
         .await
-        .map_err(|e| format!("the rows waiting on a voice: {e}"))?
+        .map_err(|e| from_ask("the rows waiting on a voice", e))?
         .into_iter()
         .filter(|p| matches!(p.kind, PendingKind::AccordLifecycle { .. }))
         .collect();
@@ -427,6 +483,7 @@ async fn waiting(State(st): State<St>, headers: HeaderMap, Query(q): Query<Waiti
     }
     match waiting_for(&st.engine, Some(owner.as_str()), &keys).await {
         Ok(w) => Json(json!({
+            "answered": true,
             "count": w.len(),
             "waiting": w,
             "owner": owner,
@@ -434,21 +491,56 @@ async fn waiting(State(st): State<St>, headers: HeaderMap, Query(q): Query<Waiti
             "halt_standing": STANDING_NOTE,
         }))
         .into_response(),
+        // A wait is a state, not a failure: the read names the row it waits
+        // on and lists nothing (never an empty list, which would read as
+        // "nothing waits"; CSD-149 L4 draws no count for it).
+        Err(e @ ReadError::Waiting { .. }) => Json(json!({
+            "answered": false,
+            "count": Value::Null,
+            "waiting": Value::Null,
+            "waits_on": waits_on(&e),
+            "owner": owner,
+            "keys": keys,
+        }))
+        .into_response(),
         Err(e) => refused(StatusCode::SERVICE_UNAVAILABLE, "accord.waiting_not_read", e),
+    }
+}
+
+/// A history read that waits answers 409 `accord.history_waiting` with the
+/// row named (retry), never a 200: the app decodes a 2xx history with no
+/// lists as an empty history (CSD-067 gap `history-absent-drawn-as-none`).
+fn history_refused(e: ReadError) -> Response {
+    match &e {
+        ReadError::Waiting { .. } => {
+            let detail = e.to_string();
+            tracing::info!(detail = %detail, "accord: a history read waits on a row");
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "accord.history_waiting",
+                    "reason_id": "accord.history_waiting",
+                    "detail": detail,
+                    "waits_on": waits_on(&e),
+                })),
+            )
+                .into_response()
+        }
+        ReadError::Failed(_) => refused(StatusCode::SERVICE_UNAVAILABLE, "accord.history_not_read", e),
     }
 }
 
 async fn events(State(st): State<St>, Query(q): Query<SinceQuery>) -> Response {
     match history(&st.engine, q.since_ms.unwrap_or(0)).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => refused(StatusCode::SERVICE_UNAVAILABLE, "accord.history_not_read", e),
+        Err(e) => history_refused(e),
     }
 }
 
 async fn invocations_route(State(st): State<St>, Query(q): Query<SinceQuery>) -> Response {
     match invocations(&st.engine, q.since_ms.unwrap_or(0)).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => refused(StatusCode::SERVICE_UNAVAILABLE, "accord.history_not_read", e),
+        Err(e) => history_refused(e),
     }
 }
 
@@ -496,6 +588,21 @@ mod tests {
         let drill = event_json(&e(AccordEventKind::Drill, false));
         assert!(drill.get("in_force_here").is_none(), "a drill has no standing: {drill}");
         assert!(drill["asserted_at"].is_string());
+    }
+
+    #[test]
+    fn a_read_that_waits_names_the_row_and_is_no_failure() {
+        use ciris_persist::ask::seats::AskError;
+        use ciris_persist::federation::edition2::names::RowId;
+        // persist 63.3.1: the root reader's wait names its row.
+        let e = from_ask("the rows waiting on a voice", AskError::UndecidedAt { what: "the reader waits", row: RowId([5; 32]) });
+        assert!(matches!(&e, ReadError::Waiting { row: Some(r), .. } if *r == RowId([5; 32]).hex()), "{e:?}");
+        assert_eq!(waits_on(&e)["row"], json!(RowId([5; 32]).hex()));
+        // 63.3.0's shape of the same names no row, and is still a wait.
+        let e = from_ask("x", AskError::Undecided { what: "the reader cannot be read" });
+        assert!(matches!(e, ReadError::Waiting { row: None, .. }), "{e:?}");
+        let e = from_ask("x", AskError::SelfScoring);
+        assert!(matches!(e, ReadError::Failed(_)), "{e:?}");
     }
 
     #[test]
