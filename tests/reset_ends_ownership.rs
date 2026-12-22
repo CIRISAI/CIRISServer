@@ -1,0 +1,275 @@
+//! **After a Reset the device stays unclaimed until somebody claims it**
+//! (CIRISServer#1092; the owner's ruling of 2026-12-22: "one resets so you can
+//! re-run first run").
+//!
+//! The reset signs the end of every owner binding of the node with the
+//! owner's key (`owner_binding_ends::sign_ends`, persist's
+//! `revoke_owner_binding`), keeps the ends in the home, and the next start
+//! puts them in the cleared store (`owner_binding_ends::settle_once`). These
+//! tests drive that with two stores: the reset node, and the owner's other
+//! node, which still holds the old binding and hands it back.
+//!
+//! The persons and nodes are invented; every key is drawn fresh.
+
+use std::sync::Arc;
+
+use ciris_persist::prelude::{Engine, LocalSigner};
+use ciris_server::auth::ownership::{
+    apply_signed_owner_binding, build_signed_owner_binding, node_owner, owner_reading_of, person_iref,
+    person_key_record, OWNER_BINDING_INFRA_SCOPES,
+};
+use ciris_server::identity::{
+    hardware_user_local_signer, mint_user_identity, read_carried_key_record, ActiveAlias, UserIdentityBackend,
+};
+use ciris_server::owner_binding_ends::{self as ends, Settle};
+
+const ALIAS: &str = "reset-person";
+
+fn scopes() -> Vec<String> {
+    OWNER_BINDING_INFRA_SCOPES.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn rand_bytes() -> [u8; 32] {
+    let mut b = [0u8; 32];
+    ciris_crypto::random::fill(&mut b).expect("rng");
+    b
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
+}
+
+/// A folder of its own under the system temp dir, removed on drop.
+struct TempDir(std::path::PathBuf);
+impl TempDir {
+    fn new() -> Self {
+        let p = std::env::temp_dir().join(format!("reset-ends-{}", hex::encode(&rand_bytes()[..8])));
+        std::fs::create_dir_all(&p).expect("temp dir");
+        Self(p)
+    }
+    fn path(&self) -> std::path::PathBuf {
+        let p = self.0.join("user");
+        std::fs::create_dir_all(&p).expect("seed dir");
+        p
+    }
+    fn home(&self) -> std::path::PathBuf {
+        let p = self.0.join("home");
+        std::fs::create_dir_all(&p).expect("home");
+        p
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A person (alice, bob) minted the one way a first record is made.
+async fn person() -> (TempDir, LocalSigner, Vec<u8>, String) {
+    let dir = TempDir::new();
+    mint_user_identity(UserIdentityBackend::Software, ALIAS, None, dir.path(), ActiveAlias::Adopt)
+        .await
+        .expect("mint the person");
+    let record = read_carried_key_record(&dir.path(), ALIAS).expect("read").expect("the first record");
+    let signer = hardware_user_local_signer(UserIdentityBackend::Software, ALIAS, dir.path())
+        .await
+        .expect("re-open the person");
+    let iref = person_iref(&signer).await.expect("iref");
+    (dir, signer, record, iref)
+}
+
+/// A node key, kept so the "reset" node can be opened again on the same key.
+fn node_signer() -> Arc<LocalSigner> {
+    let key = ed25519_dalek::SigningKey::from_bytes(&rand_bytes());
+    let key_id = ciris_persist::federation::key_id::derive_key_id("node", key.verifying_key().as_bytes());
+    let pqc = Arc::new(
+        ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&rand_bytes(), format!("{key_id}-pqc")).expect("ML-DSA seed"),
+    );
+    Arc::new(LocalSigner::from_parts(key, key_id.clone(), Some(pqc), Some(format!("{key_id}-pqc"))))
+}
+
+/// A fresh store for `signer`'s node holding its own key record, as a node
+/// holds after its start (a reset node's store is this again).
+async fn store_for(signer: &Arc<LocalSigner>) -> (Arc<Engine>, String) {
+    let engine = Arc::new(Engine::with_signer(Arc::clone(signer), "sqlite::memory:").await.expect("engine"));
+    let key = ciris_persist::federation::edition2::produce::composite_public_key(signer).await.expect("node key");
+    let draft = ciris_persist::ceremony::key_record_draft(&key, &["node"], now_ms(), None, None).expect("draft");
+    let sig = signer.sign_composite(&draft.sig_structure).await.expect("sign");
+    engine.put_edition2_statement(&draft.assemble(sig), None).await.expect("the node's key record");
+    let node = ciris_verify_core::edition2::identity_ref(&ciris_verify_core::edition2::thumbprint(&key));
+    (engine, node)
+}
+
+/// The claim, as the command line makes it: drafted in an empty store with
+/// the record carried beside the key, applied on the node.
+async fn claim(t: &Engine, node: &str, dir: &TempDir, who: &LocalSigner, record: &[u8]) {
+    let drafting = Engine::with_signer_pre_genesis(
+        Arc::new(hardware_user_local_signer(UserIdentityBackend::Software, ALIAS, dir.path()).await.expect("pen")),
+        "sqlite::memory:",
+    )
+    .await
+    .expect("scratch");
+    person_key_record(&drafting, who, Some(record)).await.expect("carried record");
+    let binding = build_signed_owner_binding(&drafting, who, node, &scopes(), "federation").await.expect("binding");
+    apply_signed_owner_binding(t, node, "federation", Default::default(), &binding).await.expect("the claim");
+}
+
+/// Every statement `from` holds, put into `to` (twice, so one that waits on
+/// another finds it the second time), as replication carries them.
+async fn carry(from: &Engine, to: &Engine) {
+    let dir = from.federation_directory();
+    let ids = dir.edition2_statement_ids_since(None, 100_000).await.expect("statement index");
+    for _ in 0..2 {
+        for id in &ids {
+            let raw: [u8; 32] = hex::decode(id).expect("hex").try_into().expect("32 bytes");
+            let Some(s) = dir.edition2_statement(&raw).await.expect("read") else { continue };
+            if to.put_edition2_statement(&s, None).await.is_err() {
+                let _ = to.submit_voice(&s).await;
+            }
+        }
+    }
+}
+
+fn binding_ids(e: &ends::Ends) -> Vec<ciris_persist::federation::edition2::names::RowId> {
+    e.bindings
+        .iter()
+        .map(|h| ciris_persist::federation::edition2::names::RowId(hex::decode(h).unwrap().try_into().unwrap()))
+        .collect()
+}
+
+/// The world before the reset: alice owns node N; her other node U holds
+/// every row of N's (the old binding among them).
+struct World {
+    alice_dir: TempDir,
+    alice: LocalSigner,
+    alice_record: Vec<u8>,
+    a: String,
+    n_signer: Arc<LocalSigner>,
+    node: String,
+    other: Arc<Engine>,
+    ends: ends::Ends,
+    home: TempDir,
+}
+
+/// Claim, then the reset: the ends are signed with alice's key, kept in the
+/// home, and the store is cleared (a new store on the same node key).
+async fn reset_world() -> (World, Arc<Engine>) {
+    let (alice_dir, alice, alice_record, a) = person().await;
+    let n_signer = node_signer();
+    let (t, node) = store_for(&n_signer).await;
+    claim(&t, &node, &alice_dir, &alice, &alice_record).await;
+    assert_eq!(node_owner(&t, &node).await.expect("reading"), Some(a.clone()), "premise: alice owns N");
+    let (other, _u) = store_for(&node_signer()).await;
+    carry(&t, &other).await;
+
+    let signed = ends::sign_ends(&t, &alice, &node).await.expect("sign").expect("N had an owner");
+    assert_eq!(signed.owner, a);
+    assert_eq!(signed.bindings.len(), 1, "one binding of N by alice");
+    assert_eq!(signed.statements.len(), 1);
+    let home = TempDir::new();
+    ends::save(&home.home(), &signed).expect("kept in the home");
+    // The reset clears the store: N starts on an empty one.
+    let (t2, node2) = store_for(&n_signer).await;
+    assert_eq!(node2, node);
+    (
+        World { alice_dir, alice, alice_record, a, n_signer, node, other, ends: signed, home },
+        t2,
+    )
+}
+
+/// A reset, then a start with the old binding arriving from alice's other
+/// node: N stays unclaimed, and once the end has concluded the file goes.
+/// The other node, given the end, no longer counts N as alice's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_reset_the_old_binding_coming_back_leaves_the_node_unclaimed() {
+    let (w, t2) = reset_world().await;
+    let home = w.home.home();
+    // The start, before the mesh: the ends are put and the node is unowned.
+    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Waiting, "the binding is not held yet");
+    assert_eq!(node_owner(&t2, &w.node).await.expect("reading"), None);
+    assert!(home.join(ends::FILE).exists(), "the file stays while the ends wait");
+
+    // The old binding comes back over the mesh.
+    carry(&w.other, &t2).await;
+    assert_eq!(node_owner(&t2, &w.node).await.expect("reading"), None, "no flash: still unclaimed");
+    assert!(ciris_server::auth::bootstrap::is_first_run(&t2).await, "no ROOT: first-time setup");
+    // Persist's own reading over the old binding names no owner: the end stands.
+    assert_eq!(owner_reading_of(t2.federation_directory().as_ref(), &w.node, &binding_ids(&w.ends)).await, Ok(None));
+    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Done, "the ends concluded");
+    assert!(!home.join(ends::FILE).exists(), "the file is dropped once they have");
+    assert_eq!(node_owner(&t2, &w.node).await.expect("reading"), None);
+
+    // The end reaches alice's other node: it no longer counts N as hers.
+    carry(&t2, &w.other).await;
+    assert_eq!(
+        owner_reading_of(w.other.federation_directory().as_ref(), &w.node, &binding_ids(&w.ends)).await,
+        Ok(None),
+        "the other node reads the old binding as ended"
+    );
+    let owned = format!(
+        "{:?}",
+        ciris_persist::ask::audience::owned_nodes(w.other.federation_directory().as_ref(), &w.a.clone()).await
+    );
+    assert!(!owned.contains(&w.node), "alice's other node no longer lists N: {owned}");
+}
+
+/// The same person claims again after the reset and owns the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_same_person_claims_again_and_owns_it() {
+    let (w, t2) = reset_world().await;
+    let home = w.home.home();
+    ends::settle_once(&t2, &home).await;
+    carry(&w.other, &t2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    claim(&t2, &w.node, &w.alice_dir, &w.alice, &w.alice_record).await;
+    assert_eq!(node_owner(&t2, &w.node).await.expect("reading"), Some(w.a.clone()), "alice owns N again");
+    let _ = &w.n_signer;
+}
+
+/// Another person claims it instead and owns it; alice's other node, given the
+/// end, no longer lists N as hers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_person_claims_it_and_the_first_ones_other_node_lets_it_go() {
+    let (w, t2) = reset_world().await;
+    let home = w.home.home();
+    ends::settle_once(&t2, &home).await;
+    carry(&w.other, &t2).await;
+    let (bob_dir, bob, bob_record, b) = person().await;
+    claim(&t2, &w.node, &bob_dir, &bob, &bob_record).await;
+    assert_eq!(node_owner(&t2, &w.node).await.expect("reading"), Some(b.clone()), "bob owns N");
+    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Done, "a claim stands: the file goes");
+    carry(&t2, &w.other).await;
+    let owned = format!(
+        "{:?}",
+        ciris_persist::ask::audience::owned_nodes(w.other.federation_directory().as_ref(), &w.a.clone()).await
+    );
+    assert!(!owned.contains(&w.node), "alice's other node no longer lists N: {owned}");
+}
+
+/// Offline (no other node): the start puts the ends, nothing comes back, and
+/// the claim after the reset works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_the_claim_after_a_reset_works() {
+    let (w, t2) = reset_world().await;
+    let home = w.home.home();
+    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Waiting);
+    assert_eq!(node_owner(&t2, &w.node).await.expect("reading"), None);
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    claim(&t2, &w.node, &w.alice_dir, &w.alice, &w.alice_record).await;
+    assert_eq!(node_owner(&t2, &w.node).await.expect("reading"), Some(w.a.clone()));
+}
+
+/// A key that is not the owner's cannot sign the ends: the reset says the
+/// ownership was not ended (`system_data.reset.ownership_not_ended`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_that_is_not_the_owners_signs_no_end() {
+    let (alice_dir, alice, alice_record, _a) = person().await;
+    let n_signer = node_signer();
+    let (t, node) = store_for(&n_signer).await;
+    claim(&t, &node, &alice_dir, &alice, &alice_record).await;
+    let (_bob_dir, bob, _bob_record, _b) = person().await;
+    assert!(ends::sign_ends(&t, &bob, &node).await.is_err(), "bob's key ends nothing of alice's");
+    // A node with no owner has nothing to end.
+    let (u, unowned) = store_for(&node_signer()).await;
+    assert_eq!(ends::sign_ends(&u, &alice, &unowned).await.expect("read"), None);
+}

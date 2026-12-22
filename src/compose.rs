@@ -468,6 +468,10 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // self-signed SignedKeyRecord as JSON (info) so an operator can hand it to
     // peer B as CIRIS_PEER_B_KEY_RECORD (the symmetric cross-repo contract).
     register_self_key(&engine, &cfg).await?;
+    // CIRISServer#1092: the ends of the owner's bindings a reset signed are put
+    // in the (cleared) store, and left out of the owner reading, before
+    // anything below reads who owns this node.
+    crate::owner_binding_ends::apply_at_start(&engine, &cfg.home).await;
 
     // ── CC 3.4.7.3: the node's identity must not be an ACTOR's ────────────────
     //

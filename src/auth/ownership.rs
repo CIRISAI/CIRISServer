@@ -1166,6 +1166,13 @@ where
         if crate::room_binding::in_room_binding_of(first).is_some() {
             continue;
         }
+        // CIRISServer#1092: a binding a reset of this home ended is no owner
+        // here, from the moment the reset signed its end: it may come back
+        // over the mesh before the end concludes at the door, and the node
+        // must not read as owned meanwhile.
+        if crate::owner_binding_ends::is_ended(&id) {
+            continue;
+        }
         // Held in a voice that is not its author's (the node's own second
         // voice, say, while the author's statement can't be fetched because
         // its node is away): persist presents a row by the statement whose
@@ -1187,6 +1194,29 @@ where
         return Ok(None);
     }
     let reading = ciris_persist::ask::seats::owner_reading(dir, &node.to_owned(), &ids, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref()))
+        .await
+        .map_err(|e| format!("owner_reading: {e}"))?;
+    Ok(reading.owner)
+}
+
+/// Persist's owner reading of `node` over exactly `bindings`, with nothing
+/// left out here (CIRISServer#1092: whether the ends a reset signed have
+/// concluded at the door, `owner_binding_ends::concluded`).
+///
+/// # Errors
+/// The reading fails or waits (named).
+pub async fn owner_reading_of<D>(
+    dir: &D,
+    node: &str,
+    bindings: &[ciris_persist::federation::edition2::names::RowId],
+) -> Result<Option<String>, String>
+where
+    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
+{
+    if bindings.is_empty() {
+        return Ok(None);
+    }
+    let reading = ciris_persist::ask::seats::owner_reading(dir, &node.to_owned(), bindings, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref()))
         .await
         .map_err(|e| format!("owner_reading: {e}"))?;
     Ok(reading.owner)

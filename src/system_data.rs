@@ -173,6 +173,12 @@ enum Item {
     /// The key store homes shared before CIRISServer#621, when it is THIS
     /// home's ([`legacy_store_is_this_homes`]).
     LegacyKeys,
+    /// `<home>/owner_binding_ends.json` ([`crate::owner_binding_ends`]): the
+    /// ends of the owner's bindings a reset signed, kept so the next start
+    /// puts them in the cleared store. A reset keeps it (it is what keeps the
+    /// device unclaimed); a wipe removes it with the node key the ends were
+    /// about (CIRISServer#1092).
+    OwnerBindingEnds,
 }
 
 impl Item {
@@ -209,6 +215,7 @@ impl Item {
         Item::DotSecrets,
         Item::CirisKeys,
         Item::LegacyKeys,
+        Item::OwnerBindingEnds,
     ];
 
     const fn name(self) -> &'static str {
@@ -230,6 +237,7 @@ impl Item {
             Item::OwnerFile => "owner_file",
             Item::CallsOver => "calls_over",
             Item::LegacyKeys => "legacy_keys",
+            Item::OwnerBindingEnds => "owner_binding_ends",
         }
     }
 
@@ -257,6 +265,7 @@ impl Item {
             Item::CirisKeys => cfg.home.join(".ciris_keys"),
             Item::OwnerFile => cfg.home.join("owner_last_confirmed.json"),
             Item::CallsOver => cfg.home.join("calls_over.json"),
+            Item::OwnerBindingEnds => cfg.home.join(crate::owner_binding_ends::FILE),
             Item::LegacyKeys => {
                 // `$CIRIS_HOME/keys`, else `~/ciris/keys`: it is THIS home's
                 // only when it sits in this home. A node started with `--home`
@@ -795,7 +804,41 @@ async fn reset_account(
         );
     }
 
-    let cleared = clear_now(&st.cfg, "reset", Item::RESET);
+    // CIRISServer#1092: the reset ends the owner's bindings of this node, so
+    // the device stays unclaimed until somebody claims it in first-time
+    // setup. Signed BEFORE anything is removed; then the record that finishes
+    // a reset at the next start is written, so a crash from here on still
+    // ends as a whole reset; then the ends are kept and put; then the clear.
+    let ownership = end_ownership_for_reset(&st.engine, &st.cfg).await;
+    let had_record = !matches!(read_pending(&st.cfg.home), Ok(None));
+    let own_record = !had_record
+        && write_pending(
+            &st.cfg.home,
+            &Pending {
+                kind: "reset".to_owned(),
+                at: chrono::Utc::now().timestamp(),
+                items: Item::RESET.iter().map(|i| i.name().to_owned()).collect(),
+                could_not_clear: Vec::new(),
+            },
+        )
+        .is_ok();
+    let ownership = match ownership {
+        ResetOwnership::Ended(ends) => match crate::owner_binding_ends::save(&st.cfg.home, &ends) {
+            Ok(()) => {
+                crate::owner_binding_ends::note_ended(&ends);
+                crate::owner_binding_ends::put_all(&st.engine, &ends).await;
+                ResetOwnership::Ended(ends)
+            }
+            Err(e) => ResetOwnership::NotEnded(format!("the signed ends could not be kept for the next start: {e}")),
+        },
+        other => other,
+    };
+    let mut cleared = clear_now(&st.cfg, "reset", Item::RESET);
+    // The record written above is ours: with nothing left it finishes nothing.
+    if own_record && cleared.not_removed.is_empty() {
+        let _ = std::fs::remove_file(st.cfg.home.join(PENDING));
+        cleared.finishes_on_restart = false;
+    }
     tracing::warn!(
         wiped = "data-only",
         not_removed = cleared.not_removed.len(),
@@ -821,10 +864,96 @@ async fn reset_account(
                 // What is left is recorded and removed at the next start,
                 // before the node opens anything.
                 "finishes_on_restart": cleared.finishes_on_restart,
+                // CIRISServer#1092: `ended` (the owner's bindings of this
+                // node were ended: it stays unclaimed until somebody claims
+                // it), `unowned` (there was none), or `not_ended` (the
+                // owner's key did not open here: the binding comes back
+                // over the mesh and the node reads as owned again).
+                "ownership": ownership.word(),
+                "owner_bindings_ended": ownership.count(),
+                "ownership_not_ended": ownership.not_ended(),
             }
         })),
     )
         .into_response()
+}
+
+/// What a reset did about the owner's bindings of this node (CIRISServer#1092).
+enum ResetOwnership {
+    /// The node read no owner.
+    Unowned,
+    /// The owner's bindings were ended; the signed ends.
+    Ended(crate::owner_binding_ends::Ends),
+    /// They were not, and why. The reset goes on.
+    NotEnded(String),
+}
+
+impl ResetOwnership {
+    fn word(&self) -> &'static str {
+        match self {
+            Self::Unowned => "unowned",
+            Self::Ended(_) => "ended",
+            Self::NotEnded(_) => "not_ended",
+        }
+    }
+    fn count(&self) -> usize {
+        match self {
+            Self::Ended(e) => e.bindings.len(),
+            _ => 0,
+        }
+    }
+    fn not_ended(&self) -> serde_json::Value {
+        match self {
+            Self::NotEnded(why) => {
+                tracing::warn!(reason_id = "system_data.reset.ownership_not_ended", detail = %why, "reset: the owner's binding was NOT ended");
+                json!({
+                    "error": "The owner's key could not be opened on this device, so its ownership was not ended. After the reset it will read as owned by the same person again.",
+                    "reason_id": "system_data.reset.ownership_not_ended",
+                    "detail": why,
+                })
+            }
+            _ => serde_json::Value::Null,
+        }
+    }
+}
+
+/// Sign the end of every owner binding of this node with the owner's own key,
+/// opened for this reset (`owner_signer_capsule::for_owned_node_in`, which
+/// checks it is the node's owner's). A node whose owner's key is elsewhere (a
+/// hosted node) is reset all the same, and the answer says the ownership was
+/// not ended.
+async fn end_ownership_for_reset(engine: &Arc<Engine>, cfg: &ServerConfig) -> ResetOwnership {
+    let node = match crate::node_key::this_node_id(engine).await {
+        Ok(n) => n,
+        Err(e) => return ResetOwnership::NotEnded(format!("this node's key id: {e:#}")),
+    };
+    match crate::auth::ownership::node_owner(engine, &node).await {
+        Ok(None) => return ResetOwnership::Unowned,
+        Ok(Some(_)) => {}
+        Err(e) => return ResetOwnership::NotEnded(format!("the owner reading: {e}")),
+    }
+    let capsule = match crate::owner_signer_capsule::for_owned_node_in(engine, &node, crate::user_seed_dir(cfg)).await {
+        Ok(c) => c,
+        Err(e) => return ResetOwnership::NotEnded(format!("the owner's key: {e}")),
+    };
+    end_ownership_with_pen(engine, capsule.local_signer(), &node).await
+}
+
+/// [`end_ownership_for_reset`] with the owner's pen already open.
+async fn end_ownership_with_pen(
+    engine: &Engine,
+    owner_signer: &crate::gone::persist::prelude::LocalSigner,
+    node: &str,
+) -> ResetOwnership {
+    match crate::owner_binding_ends::sign_ends(engine, owner_signer, node).await {
+        Ok(Some(ends)) => {
+            tracing::warn!(node = %node, owner = %ends.owner, bindings = ends.bindings.len(),
+                "reset: the owner's bindings of this node are ENDED (signed by the owner); it stays unclaimed until somebody claims it");
+            ResetOwnership::Ended(ends)
+        }
+        Ok(None) => ResetOwnership::Unowned,
+        Err(e) => ResetOwnership::NotEnded(e),
+    }
 }
 
 /// Schedule a clean process exit shortly after the current response flushes.
@@ -1074,6 +1203,63 @@ mod tests {
         assert!(!h.join("owner_last_confirmed.json").exists(), "the earlier owner outlived the reset");
         assert!(!h.join(PENDING).exists(), "nothing was left, so nothing is recorded");
         let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// CIRISServer#1092: the ends of the owner's bindings a reset signed stay
+    /// in the home through the reset (they keep the device unclaimed at the
+    /// next start), and a wipe removes them with the node key.
+    #[test]
+    fn a_reset_keeps_the_owners_binding_ends_and_a_wipe_removes_them() {
+        let h = home("ends");
+        fill(&h);
+        std::fs::write(h.join(crate::owner_binding_ends::FILE), b"{}").expect("ends");
+        let cfg = cfg_at(&h);
+        let c = clear_now(&cfg, "reset", Item::RESET);
+        assert!(c.not_removed.is_empty(), "{:?}", c.not_removed);
+        assert!(h.join(crate::owner_binding_ends::FILE).exists(), "a reset removed the ends it signed");
+        let c = clear_now(&cfg, "wipe", Item::WIPE);
+        assert!(c.not_removed.is_empty(), "{:?}", c.not_removed);
+        assert!(!h.join(crate::owner_binding_ends::FILE).exists(), "a wipe left the ends behind");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// CIRISServer#1092: a reset interrupted between signing the ends and
+    /// clearing the store. The route writes the record that finishes a reset
+    /// BEFORE the ends are kept and anything is removed, so the next start
+    /// clears the store before it opens it, and the ends are still there to
+    /// be put in the cleared store.
+    #[test]
+    fn a_reset_cut_off_after_signing_is_finished_at_the_next_start_and_keeps_the_ends() {
+        let h = home("ends-crash");
+        fill(&h);
+        let record = Pending {
+            kind: "reset".to_owned(),
+            at: chrono::Utc::now().timestamp() - 10,
+            items: Item::RESET.iter().map(|i| i.name().to_owned()).collect(),
+            could_not_clear: Vec::new(),
+        };
+        write_pending(&h, &record).expect("the record");
+        std::fs::write(h.join(crate::owner_binding_ends::FILE), b"{}").expect("ends");
+        // The process stopped here: nothing was removed.
+        assert!(finish_pending(&cfg_at(&h), Start::NodeStart).expect("finish"));
+        assert!(!h.join("data").exists(), "the store from before the reset was not cleared");
+        assert!(h.join("identity/ed25519.sealed").exists(), "a reset keeps the node key");
+        assert!(h.join(crate::owner_binding_ends::FILE).exists(), "finishing the reset lost the ends");
+        assert!(!h.join(PENDING).exists());
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// CIRISServer#1092: what the reset answers when the owner's key does not
+    /// open here, by its own id.
+    #[test]
+    fn a_reset_that_could_not_end_the_ownership_says_so_by_its_own_id() {
+        let o = ResetOwnership::NotEnded("the owner's key: not here".to_owned());
+        assert_eq!(o.word(), "not_ended");
+        assert_eq!(o.count(), 0);
+        let v = o.not_ended();
+        assert_eq!(v["reason_id"], "system_data.reset.ownership_not_ended");
+        assert_eq!(ResetOwnership::Unowned.word(), "unowned");
+        assert!(ResetOwnership::Unowned.not_ended().is_null());
     }
 
     #[test]
