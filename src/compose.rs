@@ -1147,7 +1147,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // Device integrity (Play Integrity, App Attest) the registry
                     // served to field CIRISVerify, under the same gate.
                     .merge(if crate::registry_builds::enabled() {
-                        crate::registry_builds::router(engine.clone())
+                        crate::registry_builds::router_in(engine.clone(), &cfg.data_dir)
                             .merge(crate::registry_integrity::router(&cfg.data_dir))
                     } else {
                         axum::Router::new()
