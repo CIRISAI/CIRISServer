@@ -1950,22 +1950,42 @@ impl RoomsHost {
     /// to the node is in force. `None`: a route is in force, or no code is
     /// kept, or there is no mesh. `Some(Ok)`: a link was opened.
     /// **The people who addressed an owner binding to `owner`** (CC 5.4.6, CC
-    /// 2.6.8; 0.5.237's contact requests on the 0.6 rows): each live
-    /// `ownership:*` row whose `for_key_id` is `owner`, authored by another
-    /// person, as `(requester, the node it binds, row id hex, asserted_at
-    /// ms)`. One entry per requester (the newest). Read from persist's
-    /// addressed index (`edition2_rows_addressed_to`), never a scan.
+    /// 2.6.8; 0.5.237's contact requests on the 0.6 rows): each LIVE
+    /// `ownership:*` binding whose `for_key_id` is `owner`, authored by
+    /// another person, as `(requester, the node it binds, row id hex,
+    /// asserted_at ms)`. One entry per requester (the newest). Candidates are
+    /// read from persist's addressed index (`edition2_rows_addressed_to`),
+    /// never a scan; liveness is persist's: a binding counts only while
+    /// `ask::person::contacts_of(requester)` lists it addressed to `owner`.
+    ///
+    /// Until round 4 of 0.7.7 every addressed row was listed as written: a
+    /// binding the requester had withdrawn (CC 2.6.7: removing a contact) went
+    /// on listing them as a request and as `mutual`, and the withdrawal row
+    /// itself (same family, carrying the same `for_key_id`) was listed too.
+    /// A binding leaves the list only where persist does not read it as live
+    /// AND a row that ends it is held here. `contacts_of` leaves out a node
+    /// whose rows are not all held (a wait, with no error), so "not live" by
+    /// itself would hide a request whose rows are still on their way.
     ///
     /// # Errors
     /// The store's.
     pub async fn inbound_contact_bindings(&self, owner: &str) -> Result<Vec<(String, String, String, u64)>, Refusal> {
         let dir = self.engine.federation_directory();
         let ids = dir.edition2_rows_addressed_to(owner, None, 512).await.map_err(store)?;
-        let mut newest: BTreeMap<String, (String, String, u64)> = BTreeMap::new();
+        // requester -> [(binding, node, asserted_at)]
+        let mut by: BTreeMap<String, Vec<(RowId, String, u64)>> = BTreeMap::new();
+        // The bindings a held withdrawal or recant names.
+        let mut ended: BTreeSet<RowId> = BTreeSet::new();
         for id in ids {
             let Some(st) = first_statement(&self.engine, &id).await? else { continue };
             let Ok(r) = rows::decode_statement(&st) else { continue };
             if !r.family.starts_with("ownership:") {
+                continue;
+            }
+            // An end of a binding (its withdrawal or recant) carries the
+            // binding's `for_key_id` too: it is no binding.
+            if matches!(r.row_type.as_str(), "withdraws" | "recants") {
+                ended.extend(ref_of(&r.payload, "target"));
                 continue;
             }
             if text_of(&r.payload, "for_key_id").as_deref() != Some(owner) {
@@ -1977,15 +1997,23 @@ impl RoomsHost {
             if requester == owner || requester == r.sub {
                 continue;
             }
-            let e = (r.sub.clone(), row_hex(&id), r.asserted_at_ms);
-            match newest.get(&requester) {
-                Some(have) if have.2 >= e.2 => {}
-                _ => {
-                    newest.insert(requester, e);
+            by.entry(requester).or_default().push((id, r.sub.clone(), r.asserted_at_ms));
+        }
+        let mut out = Vec::with_capacity(by.len());
+        for (who, mut bindings) in by {
+            match ciris_persist::ask::person::contacts_of(dir.as_ref(), &who).await {
+                Ok(live) => {
+                    let live: BTreeSet<RowId> = live.into_iter().filter(|c| c.contact == owner).map(|c| c.binding).collect();
+                    bindings.retain(|(id, ..)| live.contains(id) || !ended.contains(id));
                 }
+                Err(e) => tracing::debug!(requester = %who, error = %e,
+                    "rooms: a requester's bindings cannot be read as live or ended yet; listed as written"),
+            }
+            if let Some((id, node, at)) = bindings.into_iter().max_by_key(|(_, _, at)| *at) {
+                out.push((who, node, row_hex(&id), at));
             }
         }
-        Ok(newest.into_iter().map(|(who, (node, row, at))| (who, node, row, at)).collect())
+        Ok(out)
     }
 
     /// **Every node this one needs a link to is named to edge** (edge 47.1.3:

@@ -62,10 +62,38 @@ def _addressed_lines(n: Node, person: str) -> List[str]:
     return [line for line in n.grep(ADDRESSED_NOW) if person in line]
 
 
-def _up_between(x: Node, y: Node) -> Optional[Dict[str, Dict[str, int]]]:
-    dx, dy = _direct(x), _direct(y)
-    if dx.get("direct_up") and dy.get("direct_up"):
-        return {x.name: dx, y.name: dy}
+def _key(n: Node) -> str:
+    """The node's key id (read once from its node code)."""
+    if not n.node_key_id:
+        n.node_code()
+    return n.node_key_id or ""
+
+
+def _about(n: Node, peer: Node, pattern: str) -> List[str]:
+    """`n`'s log lines since its start that match `pattern` and name `peer`'s
+    node, by its full key id or the short form edge logs (`peer=kSqypdKu`)."""
+    key = _key(peer)
+    short = key.rsplit(":", 1)[-1][:8] if key else ""
+    return [line for line in n.grep(pattern, since_start=True) if key and (key in line or (short and short in line))]
+
+
+def _established(n: Node, peer: Node) -> int:
+    """How many times `n` moved its link with `peer` onto a punched path."""
+    return len(_about(n, peer, r"direct link ESTABLISHED"))
+
+
+def _direct_now(n: Node, peer: Node) -> bool:
+    """Is `n`'s link with `peer` on a punched path NOW? Read from the node's
+    own lines (`direct link ESTABLISHED` / `direct link LOST`), not from the
+    metrics: those are totals since boot (`direct_up` never goes down), and a
+    link a peer's nudge takes down is not booked as `direct_down` on every
+    side (round 4: bob counted it, alice did not)."""
+    return _established(n, peer) > len(_about(n, peer, r"direct link LOST"))
+
+
+def _up_between(x: Node, y: Node) -> Optional[Dict[str, bool]]:
+    if _direct_now(x, y) and _direct_now(y, x):
+        return {x.name: True, y.name: True}
     return None
 
 
@@ -75,29 +103,35 @@ def _request_of(n: Node, who: str) -> Optional[Dict[str, Any]]:
     return next((r for r in (reqs or []) if r.get("requester_key_id") == who), None)
 
 
-def _goes_direct(ctx: Ctx, tag: str, x: Node, y: Node, before: Dict[str, int], wait: float) -> bool:
-    """`y` accepts a direct link with `x` (or one is up on both) within `wait`,
-    and `y` refuses none of `x`'s requests for want of standing meanwhile."""
+def _goes_direct(ctx: Ctx, tag: str, x: Node, y: Node, wait: float) -> bool:
+    """From now: `y` takes a direct link with `x` (a new `direct link
+    ESTABLISHED` naming `x`, or one up on both) within `wait`, and refuses
+    none of `x`'s requests for want of standing meanwhile. Read from `y`'s own
+    lines, which are written at once; the metrics lag, and a refusal made
+    BEFORE this point (the contact proposing before `y` accepted it, which is
+    the rule) was booked after the snapshot in round 4 and read as one made
+    after it."""
     t0 = time.monotonic()
+    refused0 = len(_about(y, x, REFUSED))
+    est0 = _established(y, x)
 
     def accepted() -> Optional[Dict[str, Any]]:
-        dy = _direct(y)
-        if dy.get("direct_request_refused_no_standing", 0) > before.get("direct_request_refused_no_standing", 0):
-            raise MeshError(f"{y.name} refused a direct-link request for want of standing: {dy}")
-        up = _up_between(x, y)
-        if up or dy.get("direct_accepted", 0) > before.get("direct_accepted", 0):
-            return up or {y.name: dy}
+        refused = _about(y, x, REFUSED)
+        if len(refused) > refused0:
+            raise MeshError(f"{y.name} refused a direct-link request for want of standing: {refused[-1][-220:]}")
+        if _established(y, x) > est0 or _up_between(x, y):
+            return {"established": _established(y, x), "up_on_both": bool(_up_between(x, y))}
         return None
 
     try:
-        seen = wait_for(f"{y.name} to accept a direct link with {x.name}", accepted, wait, every=1)
-        ctx.step(f"{tag}:direct", proves=f"{y.name} accepts {x.name}'s direct link and refuses none for standing",
+        seen = wait_for(f"{y.name} to take a direct link with {x.name}", accepted, wait, every=1)
+        ctx.step(f"{tag}:direct", proves=f"{y.name} takes {x.name}'s direct link and refuses none for standing",
                  secs=round(time.monotonic() - t0, 1), seen=seen)
         return True
     except MeshError as e:
-        ctx.step.fail(f"{tag}:direct_NOT", f"{y.name} refused {x.name}'s direct link, or none was accepted",
+        ctx.step.fail(f"{tag}:direct_NOT", f"{y.name} refused {x.name}'s direct link, or none was taken",
                       [x, y], DIRECT_LINES, error=str(e)[:400], x=_direct(x), y=_direct(y),
-                      refused=[line[-220:] for line in y.grep(REFUSED)[-3:]])
+                      refused=[line[-220:] for line in _about(y, x, REFUSED)[-3:]])
         return False
 
 
@@ -143,10 +177,10 @@ def stage_c077_contact_returns(ctx: Ctx) -> None:
                       "while the contact was away (CIRISServer#1086)", [phone], r"catch-up|contacts:",
                       not_addressed=[line[-240:] for line in phone.grep(NOT_ADDRESSED)[-3:]])
         raise
-    before = _direct(phone)
     secs = bob.start(health_timeout=ctx.args.ready_wait)
     ctx.step("c077_returns:contact_back", proves=f"{bob.name} is back", secs=secs)
-    _goes_direct(ctx, "c077_returns", bob, phone, before, wait)
+    # From the contact's return (the phone was addressed before it).
+    _goes_direct(ctx, "c077_returns", bob, phone, max(wait, 180))
 
 
 # ── c077_accept_while_first_away ────────────────────────────────────────────
@@ -194,7 +228,6 @@ def stage_c077_accept_on_second(ctx: Ctx) -> None:
         ctx.step.fail("c077_accept:request_NOT", "Bob's request never reached the joined device", [bob, phone],
                       r"contacts:|mail|sealed|withheld")
         raise
-    before = _direct(phone)
     acc = entry.get("accept") or {}
     st, back = phone.api(acc.get("method", "POST"), acc.get("path", "/v1/contacts"), acc.get("body"))
     ctx.step("c077_accept:accept", proves="the joined device accepts while the first device is away", status=st,
@@ -216,7 +249,10 @@ def stage_c077_accept_on_second(ctx: Ctx) -> None:
                           "accepted (CIRISServer#1020)", [phone], r"catch-up|contacts:",
                           not_addressed=[line[-240:] for line in phone.grep(NOT_ADDRESSED)[-3:]])
             raise
-    _goes_direct(ctx, "c077_accept", bob, phone, before, wait)
+    # From the moment the phone is addressed: a request Bob made before the
+    # phone accepted him is refused by rule and is not counted. Bob's next
+    # proposal comes after his back-off (about 70 s in round 4).
+    _goes_direct(ctx, "c077_accept", bob, phone, max(wait, 180))
 
 
 # ── c077_remove_contact ─────────────────────────────────────────────────────
@@ -278,7 +314,7 @@ def stage_c077_remove(ctx: Ctx) -> None:
         seen = wait_for("B to refuse A's next direct-link request", refused, max(wait, 180), every=2)
         ctx.step("c077_remove:refused", proves="a new proposal from A is refused by B for want of standing",
                  secs=round(time.monotonic() - t1, 1), b=seen,
-                 line=next((line[-220:] for line in reversed(b.grep(REFUSED))), None))
+                 line=next((line[-220:] for line in reversed(_about(b, a, REFUSED))), None))
     except MeshError:
         ctx.step.fail("c077_remove:refused_NOT", "no proposal of A's was refused by B within the wait (none was "
                       "made, or B accepted it)", [a, b], DIRECT_LINES, a=_direct(a), b=_direct(b))
@@ -301,22 +337,25 @@ def stage_c077_remove(ctx: Ctx) -> None:
         ctx.step.fail("c077_remove:add_again_NOT", "adding A again did not address B's rows again", [b],
                       r"contacts:|addressed", seen=str(again)[:300])
         return
-    db1 = _direct(b)
+    # Direct again means a NEW punched path on both sides from here: the
+    # metrics are totals since boot, so the counters before the add proved
+    # nothing (round 4: the step "passed" in 0.0 s with the counters as they
+    # were).
+    est_a, est_b = _established(a, b), _established(b, a)
     t2 = time.monotonic()
 
-    def direct_again() -> Optional[Dict[str, int]]:
-        x, y = _direct(a), _direct(b)
-        if y.get("direct_accepted", 0) > db1.get("direct_accepted", 0) or \
-                y.get("direct_up", 0) > db1.get("direct_up", 0) or _up_between(a, b):
-            return y
+    def direct_again() -> Optional[Dict[str, Any]]:
+        na, nb = _established(a, b), _established(b, a)
+        if na > est_a and nb > est_b and _up_between(a, b):
+            return {"established_a": na, "established_b": nb}
         return None
 
     try:
         seen = wait_for("the link to go direct again", direct_again, max(wait, 180), every=1)
-        ctx.step("c077_remove:direct_again", proves="after the add again the link goes direct again",
-                 secs=round(time.monotonic() - t2, 1), b=seen)
+        ctx.step("c077_remove:direct_again", proves="after the add again a new direct link is established on both "
+                 "nodes", secs=round(time.monotonic() - t2, 1), seen=seen)
     except MeshError:
-        ctx.step.fail("c077_remove:direct_again_NOT", "the link did not go direct again after the add again",
+        ctx.step.fail("c077_remove:direct_again_NOT", "no new direct link on both nodes after the add again",
                       [a, b], DIRECT_LINES, a=_direct(a), b=_direct(b), before=da0)
 
 
