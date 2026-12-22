@@ -830,15 +830,21 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
         // here too (CC 2.6.8). Unreadable: not adopted this time.
         let removed_at = st.rooms.contact_removed_at(&owner.key_id, &c.contact).await.unwrap_or(Some(u64::MAX));
         if ends.is_none() {
-            ends = Some(match st.rooms.contact_ends(&owner.key_id).await {
-                Ok(e) => e,
-                // Unread: adopted from the live bindings alone, as before;
-                // the catch-up drops a contact whose end arrives later.
-                Err(e) => {
-                    tracing::info!(error = %e, "contacts: the ends of the person's contacts are not read yet");
-                    std::collections::BTreeMap::new()
+            // Unread, or read in part (persist waited on a row or could not
+            // judge one): an end may be among what is missing, and a contact
+            // adopted now would read as accepted after it. Nothing is adopted
+            // this time; the next read looks again.
+            match st.rooms.contact_ends(&owner.key_id).await {
+                Ok(e) if e.complete => ends = Some(e.latest),
+                Ok(_) => {
+                    tracing::info!("contacts: the ends of the person's contacts are read in part; nothing is adopted now");
+                    return adopted;
                 }
-            });
+                Err(e) => {
+                    tracing::info!(error = %e, "contacts: the ends of the person's contacts are not read yet; nothing is adopted now");
+                    return adopted;
+                }
+            }
         }
         let ended = ends.as_ref().and_then(|e| e.get(&c.contact)).copied();
         if removed_at.is_some() || ended.is_some() {

@@ -36,8 +36,7 @@ use std::sync::Mutex;
 use anyhow::{anyhow, Result};
 
 use super::{
-    family_of_dimension, first_statement, now_ms, row_hex, row_of_hex, rows, seats, store, text_of, Digest32,
-    Invitation, Refusal, RoomsHost, RowId, Voices, Writer, PROPOSAL_TTL_MS, REMOVAL_DIMENSION, RESIGNATION_DIMENSION,
+    now_ms, row_hex, row_of_hex, store, Invitation, Refusal, RoomsHost, RowId, Voices, Writer, PROPOSAL_TTL_MS,
 };
 
 /// A room the person left on this device (`left/{room}` in the sealed store).
@@ -534,61 +533,6 @@ impl RoomsHost {
         self.held_ends()
             .await
             .is_ok_and(|ends| ends.iter().any(|(_, g, m)| g == group && *m == key))
-    }
-
-    /// Add to a counted row's `refs.also.cites` (`cites`, persist's
-    /// `VoiceEntries::Cite`) every concluded resignation of `group` this node
-    /// holds and the list does not already name.
-    ///
-    /// CC 3.1.3.2: "A counted widening, removal or roster version names in
-    /// `refs.also.cites` every resignation its signers hold. From that row on,
-    /// the resigner is out of the members that are counted." A resignation
-    /// names the head it acts from and is no head itself, so a row that does
-    /// not cite it is counted over the member who left (kernel fixture
-    /// `resignation.json`: "a resigns; an admission that does not cite it is
-    /// still counted over a"). In a chat of two after one side left, the
-    /// widening that seats them again was then counted over {A, the key that
-    /// left}: A alone is not a majority, and the person who accepted the new
-    /// invitation was never seated (round 2 of the 0.7.7 test run). Persist's
-    /// `seats::counted_cites` names only the voices' key-list entries; this is
-    /// the rest of what CC asks a counted row to cite, until persist names
-    /// them itself (its next revision).
-    ///
-    /// Private rooms only (the Persist session, reading the Kernel,
-    /// 2026-12-22). There a person who comes back does so under a new room
-    /// key, so an old resignation is the old key's. In a room that lists
-    /// persons directly the same key returns, and a return admitted WITHOUT
-    /// citing the resignation would be counted out again by the next row that
-    /// cites it.
-    pub(super) async fn cite_resignations(&self, group: &str, cites: &mut Vec<Digest32>) {
-        let Some(fam) = family_of_dimension(REMOVAL_DIMENSION) else { return };
-        let dir = self.engine.federation_directory();
-        let Ok(ids) = rows::rows_by_family(dir.as_ref(), &fam).await else { return };
-        let mut added = 0;
-        for id in ids {
-            if cites.contains(&id.0) {
-                continue;
-            }
-            let Ok(Some(st)) = first_statement(&self.engine, &id).await else { continue };
-            let Ok(r) = rows::decode_statement(&st) else { continue };
-            if text_of(&r.payload, "dimension").as_deref() != Some(RESIGNATION_DIMENSION)
-                || text_of(&r.payload, "group").as_deref() != Some(group)
-            {
-                continue;
-            }
-            // Only a resignation that concluded: one that ends no stay is
-            // nothing to count anyone out by.
-            if !matches!(seats::row_concluded(dir.as_ref(), &id).await, Ok(true)) {
-                continue;
-            }
-            cites.push(id.0);
-            added += 1;
-        }
-        if added > 0 {
-            cites.sort_unstable();
-            cites.dedup();
-            tracing::info!(room = %group, resignations = added, "rooms: a counted row cites the resignations held for the room");
-        }
     }
 
     /// Sign every resignation still owed that can be signed now (the mail
