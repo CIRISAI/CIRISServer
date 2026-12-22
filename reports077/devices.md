@@ -293,3 +293,41 @@ Nothing in any tag addresses (e), something else.
 - The shape of `GET /v1/communities` the harness stage reads: it accepts a list or `{communities: [...]}` with `community_id`.
 - Whether edge's `RoomBody` carrier route alone would deliver a ring to a later device if its key were not claimed. This is why Part 2 was not attempted even partly.
 - Nothing compiled or ran.
+
+---
+
+# Round 3: `a_join_whose_answer_was_lost_is_answered_its_seat_again` ends `add_device.seat_failed`
+
+## Cause: (b), the repeat answer from #996/#1029 was incomplete
+
+The repeat answer replayed the FIRST seat's statement, but the joiner put the record of its SECOND join beside it.
+
+- **What the test does** (a): B asks, then cancels (DELETE) before the owner decides. A confirms; `on_join` seats the device with B's FIRST `key:record` (call it R1) and writes the person's statement S1 against it. The answer reaches nobody. B then asks again.
+  - Each `run_join` calls `device_join_offer`, which drafts a NEW record of the same device key with `asserted_at_ms: now`: R2, asserted after S1 (src/rooms/device_add.rs, `device_join_offer`).
+  - This is the field's shape (#1029: "a second try from the app"). The test models it correctly, so the test is not changed.
+- **What A answered** (my round 1 change): the same seat, meaning S1, the row, and `carry_count` of the person's rows. It did not include R1.
+- **What B put** (`accept_seat(&carry, &offer.record, ..)`): the carried rows, then R2, then S1, then its voice.
+  - A holds R1 (put at the first join) and reads the device live: `seated_at_owner: true`.
+  - B holds only R2, a record of the device key younger than the statement that seats the key. B's `device_seated` reads the device not live: "this node does not read the device as the person's live device". The node-owner step then refuses: "the device is not seated here".
+  - The log (`issues077/add_device_v62-run1.log`, lines 738–746) shows exactly this asymmetry. It prints no persist detail, so the "younger record" reading is inferred from the code and the asymmetry, not shown by a log line.
+- **Why the two neighbours pass:** in `a_join_asked_again_after_the_owners_deny_is_shown_and_seats` and `a_join_denied_while_the_window_was_closed_seats_when_asked_again`, the first join is denied before the owner confirms, so A writes nothing. The second join's `seat_device` writes a fresh statement against that join's own record (R2), and both nodes put R2 and that statement. The lost-answer path is the only one where A replays a statement made against an earlier record.
+- **Why the harness's lost answer works:** in your 37 runs, edge's re-issue and `AnswerAgain` replay the answer to the SAME request, whose waiter still holds the same `offer.record`. Record and statement match there.
+- **Not (c):** the failure is the reading on B right after the puts (`device_seated` in `run_join`), and A, which holds the matching record, reads live at the same moment. A longer wait would not change which record B holds.
+
+## What changed (src/add_device.rs)
+
+- `Awaiting.record` (new): the device record the seat was made against.
+- `on_join`, repeat answer: R1 is appended to the awaiting seat's carried rows, once. It reaches the joiner the way the person's rows do: in the `voice` answer within its budget, else by `carry` index. The join answer itself is unchanged: R1 is several KB and does not fit beside the statement in edge's 8 KiB answer.
+- `run_join` on the joiner: if the carried rows hold a `key:record` of this device's own key (`carried_own_record`, new: family `key:record` and the signing key is the device), that record is put in place of this join's own, and is taken out of the carried list so it is not put twice. Otherwise it behaves as before.
+- Mixed versions: a 0.7.6 joiner gets R1 among the carried rows and puts it before R2 and S1. Whether a node holding both R1 and R2 reads S1 as live is not checked. A 0.7.6 owner never sends a repeat answer (it refuses `add_device.join_pending`).
+
+No test changed; the failing test is the one that proves the fix.
+
+## Not checked
+
+- That the cause is the record's `asserted_at` against S1, rather than some other difference between R1 and R2 (they differ only in `asserted_at_ms` and signature). If the rerun still fails, please read on B, right after the failure:
+  - persist `devices_of(person, history = true)`, which shows whether S1's row is held and whether it concluded;
+  - `edition2_statements_about("key:record", device)` on both nodes;
+  - persist's admission outcome for S1 on B, in the `put_kept` debug line "add-device: statement put", target `ciris_server::rooms`.
+- Whether persist refuses a second put of an identical statement (avoided by taking R1 out of the carried list).
+- Nothing compiled or ran.
