@@ -16,6 +16,14 @@ of its key came back over the mesh from the person's other nodes.
   second device no longer lists it among her devices (the end reached it).
   Then she claims it again and owns it.
 
+- `reset_alone` and `reset_alone_announced`: a device with NO other node to
+  ask, never announced or announced before the reset. On 0.7.6 the claim that
+  follows a reset was refused for as long as nobody handed the person's key
+  record back, so here it never worked. Set up, reset and set up again with
+  the calls the first-run wizard makes (`POST /v1/self/identity`, `POST
+  /v1/setup/claim-remote`), under the same name: the FIRST claim after the
+  restart must be taken, by the same person.
+
 Load with `ciris-harness server <name> --scenarios harness/scenarios_077`.
 """
 from __future__ import annotations
@@ -114,10 +122,106 @@ def stage_reset_stays_unclaimed(ctx: Ctx) -> None:
         raise MeshError(f"owner after the claim: {got!r}, wanted {person!r}")
 
 
+# Throwaway values for a node that lives only in the harness's work directory.
+WIZARD_NAME = "gate"
+WIZARD_PASSWORD = "harness-only-pass-1"
+
+
+def _wizard_mint(n: Node) -> Any:
+    """Wizard step 1. 409 `self_identity.alias_held` after a reset: the key was kept."""
+    return n.api("POST", "/v1/self/identity", {"backend": "software", "label": WIZARD_NAME}, token=None)
+
+
+def _wizard_claim(n: Node) -> Any:
+    """Wizard step 2, ONCE: no retry, the first answer is the one that counts."""
+    pin_file = wait_for(f"{n.name} claim_pin_file", lambda: n.setup_status().get("claim_pin_file"), 90)
+    with open(pin_file, encoding="utf-8") as f:
+        pin = f.read().strip()
+    return n.api("POST", "/v1/setup/claim-remote", {
+        "node_code": n.node_code()["code"], "claim_pin": pin, "cohort_scope": "self", "target_url": n.url,
+        "owner_username": WIZARD_NAME, "owner_password": WIZARD_PASSWORD}, token=None, timeout=120.0)
+
+
+def _wizard_sign_in(n: Node) -> int:
+    st, body = n.api("POST", "/v1/auth/login", {"username": WIZARD_NAME, "password": WIZARD_PASSWORD}, token=None)
+    data = body.get("data", body) if isinstance(body, dict) else {}
+    n.token = (data.get("access_token") if isinstance(data, dict) else "") or ""
+    return st
+
+
+def _reason(body: Any) -> Any:
+    return body.get("reason_id") or str(body)[:300] if isinstance(body, dict) else str(body)[:300]
+
+
+def _reset_alone(ctx: Ctx, announced: bool) -> None:
+    n = next(iter(ctx.mesh.nodes.values()))
+    st, body = _wizard_mint(n)
+    ctx.step("alone:mint", proves="the wizard makes the person's key", status=st)
+    if st != 200:
+        raise MeshError(f"mint: {st} {_reason(body)}")
+    st, body = _wizard_claim(n)
+    person = _owner(n)
+    signed_in = _wizard_sign_in(n)
+    ctx.step("alone:claimed", proves="the wizard's claim makes the person the owner", status=st, owner=person,
+             sign_in=signed_in)
+    if st != 200 or person in (None, "<unread>") or not n.token:
+        raise MeshError(f"first claim: {st} {_reason(body)} owner={person!r} sign-in={signed_in}")
+    if announced:
+        st, body = n.api("POST", "/v1/federation/announce", {})
+        ctx.step("alone:announced", proves="the node was announced before the reset", status=st)
+        if st not in (200, 201):
+            raise MeshError(f"announce: {st} {_reason(body)}")
+    st, body = n.api("POST", "/v1/system/data/reset-account", {"confirm": True})
+    ctx.step("alone:reset", proves="the owner's reset is taken", status=st)
+    if st != 200:
+        raise MeshError(f"reset: {st} {_reason(body)}")
+    n.stop()
+    n.token = ""
+    took = n.start()
+    ctx.step("alone:restarted", proves="unclaimed after the reset", seconds=took, owner=_owner(n),
+             first_run=_first_run(n))
+    if _owner(n) is not None or _first_run(n) is not True:
+        ctx.step.fail("alone:NOT_unclaimed", "the reset node is not in first run", [n], r"owner|claim")
+        raise MeshError(f"after the reset: owner={_owner(n)!r} first_run={_first_run(n)!r}")
+
+    st, body = _wizard_mint(n)
+    ctx.step("alone:same_name", proves="the kept key answers to the same name", status=st, reason=_reason(body))
+    t0 = time.monotonic()
+    st, body = _wizard_claim(n)
+    got = _owner(n)
+    ctx.step("alone:first_claim", proves="the FIRST claim after the reset is taken, with nobody to ask", status=st,
+             owner=got, same_person=(got == person), seconds=round(time.monotonic() - t0, 1))
+    if st != 200 or got != person:
+        ctx.step.fail("alone:claim_NOT", "the claim after a reset was refused or named somebody else", [n],
+                      r"claim|key.record|binding", status=st, reason=_reason(body), owner=got, person=person)
+        raise MeshError(f"claim after the reset: {st} {_reason(body)} owner={got!r}, wanted {person!r}")
+    signed_in = _wizard_sign_in(n)
+    ctx.step("alone:sign_in", proves="the owner signs in again", status=signed_in)
+    if signed_in != 200 or not n.token:
+        raise MeshError(f"sign-in after the new claim: {signed_in}")
+
+
+def stage_reset_alone(ctx: Ctx) -> None:
+    _reset_alone(ctx, announced=False)
+
+
+def stage_reset_alone_announced(ctx: Ctx) -> None:
+    _reset_alone(ctx, announced=True)
+
+
+TOPOLOGIES = {
+    # One device and nothing else: no canonical, no peer, no second device.
+    "alone": {"nodes": [{"id": "alice", "claim": False}]},
+}
+
 STAGES = {
     "reset_stays_unclaimed": stage_reset_stays_unclaimed,
+    "reset_alone": stage_reset_alone,
+    "reset_alone_announced": stage_reset_alone_announced,
 }
 
 SCENARIOS = {
+    "reset_alone": ("alone", ["boot", "reset_alone"]),
+    "reset_alone_announced": ("alone", ["boot", "reset_alone_announced"]),
     "reset_stays_unclaimed": ("new-device", ["boot", "claim", "add_device", "reset_stays_unclaimed"]),
 }
