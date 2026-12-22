@@ -250,3 +250,66 @@ Summary of gaps:
 - No phone path exists for grant or bundle voices.
 - The pipeline key's owner binding and voice have no owner request (question 1).
 - The second-machine comparison is by eye.
+
+## 10. Round 5: the two harness scenarios against the routes as they are (run hv26d)
+
+### What broke, and which side was wrong
+
+1. **`registry_all_serve` / `registry_grant`: the scenario was wrong.**
+   - `harness/scenarios_077/registry_scenarios.py` `stage_grant` posted `grant-draft {pipeline, project, holder}` with no plan.
+   - Since 0.7.7 the route drafts only from the agreed plan (`src/ceremony_pipeline.rs`, `grant`: no `plan` → 400 `ceremony.no_plan`). The route is right; the scenario was written for 0.7.6.
+2. **`accord_later_root` / `accord_ceremony_first_voice`: the tool binary was too old; the route and the tool at this commit agree.**
+   - The node's `POST /v1/accord/canonical/voice-draft` answers `{"draft": {protected, payload, sig_structure}, "object_id", "holder", "predecessor"}` (`src/accord_canonical.rs:472`, the same `{"draft": …}` wrapper every ceremony draft route uses, `src/ceremony_pipeline.rs:81-82`).
+   - The binary used, `~/.cache/genesis-ceremony-target/release/genesis-ceremony` of 2026-12-18, is the tool of commit 70137587. Its `draft_of_json` (`tools/genesis-ceremony/src/draft.rs:54-57` at that commit) reads `protected` only at the top level, hence "the draft has no protected".
+   - The tool at this commit reads either form (`draft.rs:56-63`). It also recognises a later trust root's voice and signs it (`draft.rs` `is_bundle_voice_draft` / `check_bundle_voice_draft` / `sign_bundle_voice`; `main.rs:470-485`). The 12-18 tool could not sign that voice at all, even unwrapped: its `check_draft` requires a row header.
+   - **Rebuild the tool from this tree.** Before that, fix its lock: `cargo metadata --manifest-path tools/genesis-ceremony/Cargo.toml --format-version 1 > /dev/null`. The tool must be built on the same Persist and Verify as the node (this run: Verify 26, Persist 7affd16b), with `tools/genesis-ceremony/Cargo.toml` pinned to them exactly as the root `Cargo.toml` is.
+
+### What changed (round 5)
+
+- `harness/scenarios_077/registry_scenarios.py` `stage_grant`:
+  - Builds the agreed plan: `{name, scope: "infra:attest", keeper: serve-1's node key, pipelines: [{pipeline, project}]}`.
+  - Drafts the grant with it and refuses to go on unless every `plan_check` row is `same`; records `plan_digest` and `bundle`.
+  - A1 signs the draft; then `grant-status` must read `short`. B1's voice; then `awaiting_acceptance`. The owner's acceptance; then `granted`.
+  - A `grant-status` that cannot be read is recorded as a FAIL, not BROKEN, so the registry stages after it still run and say whether the grant stands.
+- `harness/scenarios_077/accord_ceremony_scenarios.py`: `_tool_is_current()` runs first in `accord_ceremony_root`. It asks the tool's `sign-draft` usage for the 0.7.7 form, so a stale binary stops the run at once with "build tools/genesis-ceremony from this tree", not three stages later.
+- `tools/check_genesis_ceremony_pins.py`: accepts a `rev` pin as well as a `tag`. A branch on an unreleased Persist or Verify, as this run is, pins by rev; the check found no tag on either side and would have failed.
+
+### Every later stage, read against the routes as they are now
+
+- `accord_later_root`, after `first_voice`:
+  - `second_voice`: `voice-draft` then `cosign` answers `state: "imported"` with `serve_nodes`. `GET /v1/trust-root/lineage-head` `head` is the successor's object id. Matches.
+  - `not_sent`: reads other nodes' `lineage-head` `heads`. No route of mine sends the successor.
+  - Already passed and unchanged: `seat_rows` (owner session on canonical-2), `propose`, `pending`.
+- `registry_all_serve`, after `registry_grant`:
+  - `registry_on_serve`, `registry_on_ordinary`, `registry_waiting_zero` use the registry package's routes (`/v1/builds/...`, `/v1/federation/metrics`), not mine.
+  - What they need from this package: the grant stands for `infra:attest`, which covers the file-tree row's `infra:attest:provenance:file_manifest`.
+  - Open, not checked by reading: persist's grant reading under the harness's THROWAWAY trust root. CIRISHarness's own `two_holder_scenarios.py` says it reads grants only under the baked root. If that still holds on 7affd16b, `grant-status` will not read `granted` there. The new steps record it, and `registry_on_serve` shows whether the row stands.
+
+### The real run: approving the CI keys of `ciris-server` and `ciris-client`, in order
+
+The tool is `genesis-ceremony`, built from the 0.7.7 tree at the release commit, on the same Persist and Verify as the node. It is the release asset `ciris-server-<tag>-genesis-ceremony-linux-x86_64.tar.gz` once the release job runs; until then, build it locally after the lock fix above. The 12-18 binary must not be used: it does not take the node's answers, and it has none of the pre-PIN checks.
+
+Holder machine: ykman 5.5.1 or later, and ykcs11 listing `CKM_EDDSA` (2.7.3 known good). The tool checks both before the PIN.
+
+Keeper node K runs 0.7.7. The `/v1/ceremony/pipeline/*` calls are made on K's own machine (loopback).
+
+| # | call on K | who signs | what it needs |
+|---|---|---|---|
+| 0 | (before the sitting) agree the plan: `{name, scope, keeper: K's node key id, pipelines: [{pipeline: <ciris-server key ref>, project: "ciris-server"}, {pipeline: <ciris-client key ref>, project: "ciris-client"}]}`, scope `infra:attest` (as 12-20) or a pipeline sub-scope | nobody | both pipeline keys' identity refs; K's node key id; the plan's digest (answered by step 6), compared out of band |
+| 1 | `GET /v1/ceremony/pipeline/holders` | — | confirms A1 and B1 refs and the bundle in force |
+| 2 | `POST key-record-draft {ed25519_pub_hex, mldsa65_pub_hex}` per pipeline key, then `POST statements {door:"put"}` | the pipeline key (`ciris-server ceremony sign-draft --ed25519-seed … --mldsa-secret …`) | skip if the key's record is already held |
+| 3 | owner's own record, only if K does not hold it: `key-record-draft {identity_type:"user"}`, then `statements put` | the owner (`ciris-server ceremony sign-draft --owner-key-dir` or `--owner-home`) | the owner's keyset |
+| 4 | `POST binding-draft {pipeline, owner}`, then `statements {door:"owner_binding"}` | the owner | — |
+| 5 | `POST voice-draft {statement: <binding>, voicer: <pipeline>}`, then `statements {door:"voice"}`; outcome `Seated` | the pipeline key | — |
+| 6 | `POST grant-draft {plan, pipeline, project, holder: A1}`; check every `plan_check` row is `same` and `plan_digest` matches the agreed one | A1: `genesis-ceremony sign-draft --draft <the answer as saved> --mldsa-seed <stick> [--key-id A1]` (token, PIN) | the plan file; A1's token and stick |
+| 7 | `POST statements {door:"put"}` with A1's statement; `POST grant-status {grant_row}` reads `short` | — | — |
+| 8 | `POST voice-draft {statement: <A1's grant>, voicer: B1}`, then `statements put`; `grant-status` reads `awaiting_acceptance` | B1: `genesis-ceremony sign-draft` (token, PIN) | B1's token and stick |
+| 9 | the owner's acceptance. Either `GET /v1/self/owner-requests` (owner session on K) lists `grant_acceptance` → `POST /v1/self/owner-requests/sign` on the owner's device → `POST /v1/self/owner-requests/apply` on K. Or `POST acceptance-draft {owner, grant_row}` → `statements {door:"voice"}` | the owner | owner session; for the route path, the owner's keyset |
+| 10 | `grant-status` reads `granted`; repeat 2–9 for the second pipeline | — | — |
+
+Seating a serve node (if one is added at the same sitting):
+1. `POST /v1/ceremony/pipeline/seat-drafts` on the new node (its owner's session).
+2. `POST /v1/accord/canonical/propose {seats:[{record, binding}]}` on K.
+3. `GET /v1/accord/canonical/pending`.
+4. For A1 then B1: `POST /v1/accord/canonical/voice-draft {object_id, holder}`, then `genesis-ceremony sign-draft` (it shows the successor's digest, the predecessor, and the seats added and dropped before the PIN), then `POST /v1/accord/canonical/cosign {object_id, statement}`. The first voice reads `held_short`, the second `imported`.
+5. The successor then reaches other nodes by release only. A node older than 0.7.2 must not be handed it.
