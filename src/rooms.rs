@@ -164,6 +164,10 @@ pub use device_add::{JoinOffer, Seated};
 mod group_seats;
 pub use group_seats::CallSeat;
 
+// 0.7.7: leaving a room never fails (CIRISServer#1071).
+mod leave;
+pub use leave::{LeftRoom, Leaving};
+
 // ─── Refusals ───────────────────────────────────────────────────────────────
 
 /// A refusal of a room verb, by stable token.
@@ -514,7 +518,17 @@ impl Voices {
             .map_err(|e| anyhow!("{e}"))
     }
 
+    /// Every room key held here, less those of rooms the person left on this
+    /// device (CIRISServer#1071: a room left is not read, claimed, granted or
+    /// seated for here again; [`Self::get`] still reads its key, to sign the
+    /// resignation).
     async fn all(&self) -> Result<Vec<Voice>> {
+        let left = self.left_groups().await?;
+        Ok(self.all_with_left().await?.into_iter().filter(|v| !left.contains(&v.group)).collect())
+    }
+
+    /// Every room key held here, those of rooms left included.
+    async fn all_with_left(&self) -> Result<Vec<Voice>> {
         let rows = self.kv.list(b"voice/").await.map_err(|e| anyhow!("{e}"))?;
         rows.into_iter()
             .map(|(_, v)| serde_json::from_slice(&v).map_err(Into::into))
@@ -3144,6 +3158,11 @@ impl RoomsHost {
         }
         let mut out = Vec::new();
         for g in groups {
+            // A room left on this device is gone from its list at once,
+            // whether or not its resignation is signed yet (CIRISServer#1071).
+            if self.left_here(&g, person).await {
+                continue;
+            }
             if let Some(view) = self.view(&g).await? {
                 let me = self.speaker(&view, person).await?;
                 if me.is_some_and(|k| view.roster.contains(&k)) {
@@ -5179,6 +5198,47 @@ impl RoomsHost {
         self.voices().await.ok()?.pair_with(group).await.ok().flatten()
     }
 
+    /// Whether `person` is in `room` as this node can tell (CIRISServer#1072,
+    /// `community.already_member`): a public room's roster names persons; in
+    /// a private one, the person's own room key held here, or a roster key
+    /// whose binding this node opened names them. A member whose binding is
+    /// not opened here is not known, and is not refused by this.
+    pub async fn person_in_room(&self, room: &RoomView, person: &str) -> bool {
+        if !room.private {
+            return room.roster.iter().any(|k| k == person);
+        }
+        if let Ok(Some(k)) = self.speaker(room, person).await {
+            if room.roster.contains(&k) {
+                return true;
+            }
+        }
+        room.roster.iter().any(|k| self.person_behind(&room.group, k).as_deref() == Some(person))
+    }
+
+    /// Whether `other` is one of `owner`'s contacts (CIRISServer#1072,
+    /// `community.not_a_contact`): CC 2.6.8, the person's owner binding
+    /// addressed to them (persist `ask::person::contacts_of`), or a contact
+    /// recorded on this node by its code (`list_dial_hints`), and not removed
+    /// here. `None`: neither could be read (nothing is refused on it).
+    pub async fn is_contact(&self, owner: &str, other: &str) -> Option<bool> {
+        if self.contact_removed(owner, other).await.unwrap_or(false) {
+            return Some(false);
+        }
+        let dir = self.engine.federation_directory();
+        let mut read = false;
+        match ciris_persist::ask::person::contacts_of(dir.as_ref(), &owner.to_owned()).await {
+            Ok(cs) if cs.iter().any(|c| c.contact == other) => return Some(true),
+            Ok(_) => read = true,
+            Err(e) => tracing::debug!(error = %e, "rooms: the person's contacts are not readable"),
+        }
+        match ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await {
+            Ok(hints) if hints.iter().any(|h| h.identity.as_deref() == Some(other)) => return Some(true),
+            Ok(_) => read = true,
+            Err(e) => tracing::debug!(error = %e, "rooms: the contacts' dial hints are not readable"),
+        }
+        read.then_some(false)
+    }
+
     /// Remember the two-person room `owner` opened with `other`.
     /// The person's name as another device of theirs holds it: kept here as
     /// the name the person gave, when this device holds no name of its own
@@ -5875,6 +5935,9 @@ impl RoomsHost {
             }
         };
         let t_admitted = t1.elapsed();
+        // A resignation still owed for a room left on this device is signed
+        // as soon as it can be (CIRISServer#1071).
+        self.finish_leaves(person).await;
         let t2 = std::time::Instant::now();
         self.learn_names().await;
         let t_names = t2.elapsed();
@@ -6037,8 +6100,8 @@ impl RoomsHost {
             self.note("an invitation without a proposal row, not held".into());
             return Ok(false);
         };
-        match rows::decode_statement(&proposal) {
-            Ok(r) if r.sub == person => {}
+        let proposed_at = match rows::decode_statement(&proposal) {
+            Ok(r) if r.sub == person => r.asserted_at_ms,
             Ok(r) => {
                 tracing::warn!(room = %room, invitee = %r.sub, by,
                     "rooms: an invitation whose proposal names another person was not held");
@@ -6048,9 +6111,22 @@ impl RoomsHost {
                 tracing::warn!(room = %room, error = e, by, "rooms: an invitation whose proposal does not read was not held");
                 return Ok(false);
             }
-        }
-        if voices.flag(&format!("inv_done/{room}")).await.map_err(store)?
-            || voices.get(&room).await.map_err(store)?.is_some()
+        };
+        // CIRISServer#1071: asking again is a NEW proposal (CC 3.1.3.2), and
+        // a person who left or declined is invited back by one: it is held
+        // like a first invitation (accepting it mints a new room key; the key
+        // that left is never seated again). The proposal already answered
+        // here, passed again or delivered twice, is not.
+        // A key whose seat ended here (a leave on another device of the
+        // person, a removal) is no live seat either.
+        let left = voices.left(&room).await.map_err(store)?.filter(|l| l.person == person);
+        let ended = left.is_none() && self.seat_ended_here(&room, person).await;
+        let new_ask = match voices.answered_proposal(&room).await.map_err(store)? {
+            Some(p) => p != row_hex(&proposal_row),
+            None => ended || left.as_ref().is_some_and(|l| proposed_at > l.at_ms),
+        };
+        if (voices.flag(&format!("inv_done/{room}")).await.map_err(store)? && !new_ask)
+            || (left.is_none() && !ended && voices.get(&room).await.map_err(store)?.is_some())
         {
             return Ok(false);
         }
@@ -6151,6 +6227,9 @@ impl RoomsHost {
             return Ok(false);
         }
         voices.set_flag(&format!("inv_done/{room}")).await.map_err(store)?;
+        if let Some(inv) = voices.invites().await.map_err(store)?.into_iter().find(|i| i.room == room) {
+            voices.put_answered_proposal(room, &inv.proposal_row).await.map_err(store)?;
+        }
         voices.drop_invite(room).await.map_err(store)?;
         let _ = voices.kv.delete(format!("invite_pt/{room}").as_bytes()).await;
         Ok(true)
@@ -6354,6 +6433,9 @@ impl RoomsHost {
             .ok_or_else(|| Refusal::new(404, "membership.invite_not_found", room.to_owned()))?;
         if accept {
             self.public_rooms_gate(inv.private, "accept an invitation to a public room")?;
+            // A room this person left here: the new acceptance is a new
+            // room key, by a new admission (CC 3.1.3.2, CIRISServer#1071).
+            self.rejoin_after_leave(room, person.iss()).await?;
         }
         let rcpt = identity_ref_thumbprint(&inv.inviter)
             .ok_or_else(|| store("the inviter is not an identity reference"))?;
@@ -6490,6 +6572,8 @@ impl RoomsHost {
         voices.drop_invite(room).await.map_err(store)?;
         // Answered here: not listed again when another device passes it.
         voices.set_flag(&format!("inv_done/{room}")).await.map_err(store)?;
+        // Which proposal: a later one is a new invitation (CIRISServer#1071).
+        voices.put_answered_proposal(room, &inv.proposal_row).await.map_err(store)?;
         let _ = voices.kv.delete(format!("invite_pt/{room}").as_bytes()).await;
         self.answer_for(person.iss()).await?;
         Ok(id)
@@ -7096,6 +7180,9 @@ impl RoomsHost {
             if let Err(e) = self.close_for_removal(&room.group, row).await {
                 self.note(format!("{} concluded in {}, the keys did not close: {e}", row_hex(row), room.group));
             }
+            // A member who left or was removed is out of the room's live
+            // call here too (CIRISServer#1071).
+            self.calls().roster_may_have_changed(&room.group).await;
         }
         Ok(())
     }
@@ -7300,6 +7387,11 @@ impl RoomsHost {
     async fn on_propose(&self, v: &Value) -> Result<(), Refusal> {
         let room = text_of(v, "room").unwrap_or_default();
         let voices = self.voices().await?;
+        // A room the person left while being seated: its key accepts no
+        // proposal, so the seat does not conclude (CIRISServer#1071).
+        if voices.left(&room).await.map_err(store)?.is_some() {
+            return Err(Refusal::new(409, "membership.invite_not_found", format!("{room} was left on this device")));
+        }
         let Some((inviter, inviter_kem)) = voices.accepted(&room).await.map_err(store)? else {
             return Err(Refusal::new(409, "membership.invite_not_found", format!("no accepted invitation for {room}")));
         };
@@ -7785,9 +7877,16 @@ impl RoomsHost {
         Ok(id)
     }
 
-    /// Resign from a room (the leaver's own act).
+    /// Resign from a room (the leaver's own act). The route leaves by
+    /// [`Self::leave_room`], which never fails (CIRISServer#1071).
     pub async fn leave(&self, room: &RoomView, person: &Writer) -> Result<RowId, Refusal> {
         let (w, voice) = self.writer_in(room, person).await?;
+        Ok(self.resign_as(room, &w, voice.as_ref()).await?.0)
+    }
+
+    /// Sign and put the resignation of `w` (the person in a public room, the
+    /// person's room key `voice` in a private one): the row and its statement.
+    async fn resign_as(&self, room: &RoomView, w: &Writer, voice: Option<&Voice>) -> Result<(RowId, Vec<u8>), Refusal> {
         let head = self.head(&room.group).await?;
         // `refs.trusted_through` (persist 62.0.5, CC M10.6): the leaver's
         // newest rows this node holds good, at most 64. Unread names none.
@@ -7798,14 +7897,14 @@ impl RoomsHost {
                 Vec::new()
             }
         };
-        let vh = match &voice {
+        let vh = match voice {
             Some(v) => Some(v.head().map_err(store)?),
             None => None,
         };
         // A public room's resignation names the head of the signer's own
         // device list (persist 63.1): a key in no roster (an agent) has none
         // and cannot resign from a public room.
-        let speaks = self.speaks_as(&w, vh.as_ref()).await?;
+        let speaks = self.speaks_as(w, vh.as_ref()).await?;
         let refs = match (&vh, &speaks) {
             (Some(vh), _) => ResignRefs::PrivateRoom { head: &head, voice: vh, trusted_through: &trusted },
             (None, SpeaksAs::Roster(own)) => ResignRefs::PublicRoom { head: &head, voice: &own.head, voice_cites: &own.cites, trusted_through: &trusted },
@@ -7820,7 +7919,7 @@ impl RoomsHost {
         };
         let d = pr::resign(&w.pen, GroupKind::Community, &room.group, &refs, None, now_ms())
             .map_err(|e| write_failed("resign", e))?;
-        let row = self.sign_put(&w, &d, "resign").await?.0;
+        let (row, st) = self.sign_put(w, &d, "resign").await?;
         // The accepted invitation is settled: a person who left is not
         // "still being added" (client dial 12-12: every send after a leave
         // answered 409 community.seating until the invitation's life ended,
@@ -7832,7 +7931,7 @@ impl RoomsHost {
             }
         }
         tracing::info!(room = %room.group, row = %row_hex(&row), "rooms: this person left the room (resignation signed)");
-        Ok(row)
+        Ok((row, st))
     }
 
     async fn note_removal(&self, group: &str) -> Result<(), Refusal> {

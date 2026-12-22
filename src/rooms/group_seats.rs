@@ -148,7 +148,9 @@ impl RoomsHost {
     /// `person` is held here for it.
     pub async fn call_seat(&self, room: &str, person: &str) -> Option<CallSeat> {
         let v = self.voices().await.ok()?.get(room).await.ok()??;
-        if v.person != person {
+        // A room left on this device seats nobody in its call here, even
+        // while its resignation is owed (CIRISServer#1071).
+        if v.person != person || self.left_here(room, person).await {
             return None;
         }
         let w = v.writer().await.ok()?;

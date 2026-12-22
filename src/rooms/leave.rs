@@ -1,0 +1,497 @@
+//! 0.7.7: a person can ALWAYS leave a room (CIRISServer#1071).
+//!
+//! The owner, 2026-12-21: "make sure the user can always leave a room, that
+//! is the only reason it is safe without the full moderation/block features
+//! active". Leaving is the one protection a person has in a private room until
+//! block and moderation are back (#1035), so a leave never fails for a reason
+//! the person cannot fix.
+//!
+//! A leave takes effect on this device AT ONCE, whatever else happens: a mark
+//! in the sealed store (`left/{room}`) takes the room out of the person's list
+//! ([`RoomsHost::rooms_of`]), out of every pass that reads, claims, grants or
+//! seats for the room's key here (`Voices::all` leaves it out), and answers
+//! the room's routes `community.left`. The pair the room was is forgotten, the
+//! call this device is in there ends, and the seat still being confirmed is
+//! dropped (its key accepts no proposal, `on_propose`).
+//!
+//! The resignation (persist's `resign`; CC 3.1.3.2 "Leaving is the member's
+//! own `membership:resignation`", never refused for leaving the group empty)
+//! is signed at once when it can be. In a private room it is signed by the
+//! person's room key, which this node holds, so no person key has to be open.
+//! When it cannot be signed yet (the room's rows still arriving here, its
+//! member list undecided, the key not seated yet, a public room's person key
+//! not open), it is OWED: the mail pass signs it as soon as it can
+//! ([`RoomsHost::finish_leaves`]), and the person is told the room is left on
+//! this device and will be left everywhere when the device can reach the room.
+//!
+//! Coming back is a NEW invitation, accepted (CC 3.1.3.2: "A room key is not
+//! seated again ... The person returns only under a new room key, by a new
+//! admission"): [`RoomsHost::rejoin_after_leave`] retires the key that left
+//! before the acceptance mints a new one.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use anyhow::{anyhow, Result};
+
+use super::{now_ms, row_hex, row_of_hex, store, Invitation, Refusal, RoomsHost, RowId, Voices, Writer, PROPOSAL_TTL_MS};
+
+/// A room the person left on this device (`left/{room}` in the sealed store).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct LeftRoom {
+    /// The person who left.
+    pub person: String,
+    /// When (ms, this device's clock).
+    pub at_ms: u64,
+    /// The resignation row (hex), once signed here.
+    #[serde(default)]
+    pub resigned: Option<String>,
+    /// Nothing more is owed: the resignation is signed, or the seat ended
+    /// otherwise (another device's resignation, a removal, never seated).
+    #[serde(default)]
+    pub settled: bool,
+    /// Why the resignation is not signed yet (the last try), while owed.
+    #[serde(default)]
+    pub waiting: Option<String>,
+}
+
+/// What a leave did ([`RoomsHost::leave_room`]): the route's answer.
+#[derive(Clone, Debug)]
+pub struct Leaving {
+    /// `left` (the resignation is signed, or the seat had already ended),
+    /// `left_here` (gone on this device; the resignation is owed),
+    /// `declined` (an invitation not yet accepted was declined), or
+    /// `invitation_dropped` (one dropped here; it ends by its own expiry).
+    pub state: &'static str,
+    /// The resignation row, when signed.
+    pub row: Option<RowId>,
+    /// Whether the others are told (the resignation or decline is signed).
+    pub everywhere: bool,
+    /// What is still waited on, for the log and the person.
+    pub detail: String,
+}
+
+/// What signing an owed resignation came to.
+enum Owed {
+    /// Signed now.
+    Signed(RowId),
+    /// Nothing to sign: the seat ended otherwise, or never began.
+    Nothing(&'static str),
+}
+
+/// Leaves this process holds that the sealed store did not take (it was not
+/// readable): still gone from the person's list until a restart, so a store
+/// failure never keeps a person in a room. Keyed by (data dir, room, person),
+/// so two hosts in one process (the tests) never share one.
+fn unstored_leaves() -> &'static Mutex<BTreeSet<(PathBuf, String, String)>> {
+    static L: std::sync::OnceLock<Mutex<BTreeSet<(PathBuf, String, String)>>> = std::sync::OnceLock::new();
+    L.get_or_init(Default::default)
+}
+
+impl Voices {
+    pub(super) async fn left(&self, group: &str) -> Result<Option<LeftRoom>> {
+        let Some(v) = self.kv.get(format!("left/{group}").as_bytes()).await.map_err(|e| anyhow!("{e}"))? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(&v)?))
+    }
+
+    pub(super) async fn put_left(&self, group: &str, l: &LeftRoom) -> Result<()> {
+        self.kv
+            .put(format!("left/{group}").as_bytes(), &serde_json::to_vec(l)?)
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn drop_left(&self, group: &str) -> Result<()> {
+        self.kv.delete(format!("left/{group}").as_bytes()).await.map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Every room left on this device, with its mark.
+    async fn lefts(&self) -> Result<Vec<(String, LeftRoom)>> {
+        let rows = self.kv.list(b"left/").await.map_err(|e| anyhow!("{e}"))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let g = String::from_utf8(k).ok()?.strip_prefix("left/")?.to_owned();
+                Some((g, serde_json::from_slice(&v).ok()?))
+            })
+            .collect())
+    }
+
+    /// The rooms left on this device (`Voices::all` leaves their keys out).
+    pub(super) async fn left_groups(&self) -> Result<BTreeSet<String>> {
+        Ok(self.lefts().await?.into_iter().map(|(g, _)| g).collect())
+    }
+
+    /// The proposal (row id, hex) of the invitation to `room` this device
+    /// last answered or yielded: a different one is a new invitation.
+    pub(super) async fn answered_proposal(&self, room: &str) -> Result<Option<String>> {
+        Ok(self
+            .kv
+            .get(format!("inv_answered/{room}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .map(|v| String::from_utf8_lossy(&v).into_owned()))
+    }
+
+    pub(super) async fn put_answered_proposal(&self, room: &str, proposal_hex: &str) -> Result<()> {
+        self.kv
+            .put(format!("inv_answered/{room}").as_bytes(), proposal_hex.as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+}
+
+impl RoomsHost {
+    /// Whether `person` left `group` on this device (CIRISServer#1071).
+    pub async fn left_here(&self, group: &str, person: &str) -> bool {
+        if let Ok(voices) = self.voices().await {
+            if let Ok(Some(l)) = voices.left(group).await {
+                if l.person == person {
+                    return true;
+                }
+            }
+        }
+        unstored_leaves()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&(self.data_dir.clone(), group.to_owned(), person.to_owned()))
+    }
+
+    /// Whether this node holds a room key of `person` in `group` (a private
+    /// room's resignation is signed by it: no person key need be open).
+    pub async fn holds_room_key(&self, group: &str, person: &str) -> bool {
+        match self.voices().await {
+            Ok(v) => v.get(group).await.ok().flatten().is_some_and(|v| v.person == person),
+            Err(_) => false,
+        }
+    }
+
+    /// `person`'s own key in `group` as this node holds it (their room key
+    /// in a private room), read even after a leave: a removal that names it
+    /// is the person leaving.
+    pub async fn own_key_in(&self, group: &str, person: &str) -> Option<String> {
+        let v = self.voices().await.ok()?.get(group).await.ok()??;
+        if v.person != person {
+            return None;
+        }
+        Some(v.writer().await.ok()?.pen.iss)
+    }
+
+    /// LEAVE `group` as `person`. Never fails: the room is gone on this device
+    /// at once, and the resignation is signed now or owed (see the module).
+    /// `pen`: the person's pen when it opened (a public room's resignation is
+    /// signed by it, and an invitation's decline); a private room's needs
+    /// none. `None`: nothing of the room is held here for the person (no key,
+    /// no seat, no invitation).
+    pub async fn leave_room(&self, group: &str, person: &str, pen: Option<&Writer>) -> Option<Leaving> {
+        let voices = match self.voices().await {
+            Ok(v) => Some(v),
+            Err(r) => {
+                tracing::warn!(refusal = %r, room = %group, "rooms: the sealed store is not readable; the leave is kept in this process");
+                None
+            }
+        };
+        // Left already: the same answer again, the owed resignation tried
+        // once more.
+        if let Some(v) = voices {
+            if let Ok(Some(l)) = v.left(group).await {
+                if l.person == person {
+                    return Some(self.finish_leave(group, l, pen).await);
+                }
+            }
+        }
+        let key = match voices {
+            Some(v) => v.get(group).await.ok().flatten().filter(|v| v.person == person),
+            None => None,
+        };
+        let public_seat = match self.view(group).await {
+            Ok(Some(r)) => !r.private && r.roster.iter().any(|k| k == person),
+            _ => false,
+        };
+        let unstored = unstored_leaves()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&(self.data_dir.clone(), group.to_owned(), person.to_owned()));
+        if key.is_none() && !public_seat && !unstored {
+            // Not in the room here: an invitation not accepted yet is
+            // declined (or dropped here); else nothing is held for them.
+            let held = match voices {
+                Some(v) => v.invites().await.ok().into_iter().flatten().find(|i| i.room == group),
+                None => None,
+            };
+            return match held {
+                Some(inv) => Some(self.leave_invitation(&inv, person, pen).await),
+                None => None,
+            };
+        }
+        let mark = LeftRoom { person: person.to_owned(), at_ms: now_ms(), resigned: None, settled: false, waiting: None };
+        self.keep_left(group, &mark).await;
+        self.leave_here(group, person).await;
+        Some(self.finish_leave(group, mark, pen).await)
+    }
+
+    /// Keep the mark; if the sealed store does not take it, this process
+    /// holds it (the room is still gone from the list until a restart).
+    async fn keep_left(&self, group: &str, mark: &LeftRoom) {
+        let kept = match self.voices().await {
+            Ok(v) => v.put_left(group, mark).await.map_err(|e| e.to_string()),
+            Err(r) => Err(r.to_string()),
+        };
+        if let Err(e) = kept {
+            tracing::warn!(error = %e, room = %group, "rooms: the leave is not kept in the sealed store; this process holds it");
+            unstored_leaves()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((self.data_dir.clone(), group.to_owned(), mark.person.clone()));
+        }
+    }
+
+    /// What a leave does on this device at once, before (and whatever comes
+    /// of) the resignation: the seat being confirmed is dropped, the pair is
+    /// forgotten (opening a chat with that person again is a new start), and
+    /// the call this device is in there ends. Each step is best effort.
+    async fn leave_here(&self, group: &str, person: &str) {
+        if let Ok(voices) = self.voices().await {
+            if let Err(e) = voices.drop_accepted(group).await {
+                tracing::debug!(error = %e, room = %group, "rooms: the accepted invitation of a room left is not dropped");
+            }
+            if let Ok(Some(other)) = voices.pair_with(group).await {
+                if voices.pair(person, &other).await.ok().flatten().as_deref() == Some(group) {
+                    let _ = voices.kv.delete(format!("pair/{person}/{other}").as_bytes()).await;
+                }
+                let _ = voices.kv.delete(format!("pairgroup/{group}").as_bytes()).await;
+            }
+        }
+        if self.calls().leave_room(group, "left").await.is_some() {
+            tracing::info!(room = %group, "rooms: the call in a room left on this device ended here");
+        }
+        self.note(format!("left {group} on this device"));
+    }
+
+    /// Sign the resignation if it is still owed and can be signed now; keep
+    /// what came of it in the mark; answer the leave.
+    async fn finish_leave(&self, group: &str, mut mark: LeftRoom, pen: Option<&Writer>) -> Leaving {
+        if mark.settled || mark.resigned.is_some() {
+            return Leaving {
+                state: "left",
+                row: mark.resigned.as_deref().and_then(row_of_hex),
+                everywhere: true,
+                detail: "left".into(),
+            };
+        }
+        let signed = self.resign_owed(group, &mark.person, pen, mark.at_ms).await;
+        let out = match signed {
+            Ok(Owed::Signed(row)) => {
+                mark.resigned = Some(row_hex(&row));
+                mark.settled = true;
+                mark.waiting = None;
+                Leaving { state: "left", row: Some(row), everywhere: true, detail: "the resignation is signed".into() }
+            }
+            Ok(Owed::Nothing(why)) => {
+                mark.settled = true;
+                mark.waiting = None;
+                Leaving { state: "left", row: None, everywhere: true, detail: why.into() }
+            }
+            Err(why) => {
+                // Kept again only when the reason changed (the mail pass
+                // asks on every pass).
+                let first = mark.waiting.as_deref() != Some(why.as_str());
+                if first {
+                    tracing::info!(room = %group, waiting = %why, "rooms: left on this device; the resignation is owed");
+                    mark.waiting = Some(why.clone());
+                    self.keep_left(group, &mark).await;
+                }
+                return Leaving { state: "left_here", row: None, everywhere: false, detail: why };
+            }
+        };
+        self.keep_left(group, &mark).await;
+        out
+    }
+
+    /// The resignation, if one is owed and can be signed now. `Err`: why it
+    /// cannot be yet (it is tried again).
+    async fn resign_owed(&self, group: &str, person: &str, pen: Option<&Writer>, left_at: u64) -> Result<Owed, String> {
+        let room = match self.view(group).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return Err("the room's rows are not all held on this device yet".into()),
+            Err(r) => return Err(format!("the room's member list is not decided on this device yet: {r}")),
+        };
+        if !room.private {
+            if !room.roster.iter().any(|k| k == person) {
+                return Ok(Owed::Nothing("not on the room's member list"));
+            }
+            let Some(pen) = pen.filter(|p| p.iss() == person) else {
+                return Err("your key is not open on this device right now".into());
+            };
+            let (row, _) = self.resign_as(&room, pen, None).await.map_err(|r| r.to_string())?;
+            return Ok(Owed::Signed(row));
+        }
+        let voices = self.voices().await.map_err(|r| r.to_string())?;
+        let Some(v) = voices.get(group).await.map_err(|e| e.to_string())?.filter(|v| v.person == person) else {
+            return Ok(Owed::Nothing("no room key of this person is held here"));
+        };
+        let w = v.writer().await.map_err(|e| e.to_string())?;
+        if !room.roster.iter().any(|k| k == w.iss()) {
+            // Ended already (a resignation from another device of the
+            // person, or the room's removal): nothing is owed.
+            let ended = self
+                .held_ends()
+                .await
+                .is_ok_and(|ends| ends.iter().any(|(_, g, m)| g == group && m == w.iss()));
+            if ended {
+                return Ok(Owed::Nothing("the seat had already ended"));
+            }
+            // Not seated (yet). A seat can still conclude from an acceptance
+            // already sent; the resignation is signed if it does, for as long
+            // as a proposal lives.
+            if now_ms().saturating_sub(left_at) > PROPOSAL_TTL_MS {
+                return Ok(Owed::Nothing("the room key was never seated"));
+            }
+            return Err("your room key is not seated in the room yet".into());
+        }
+        let (row, st) = self.resign_as(&room, &w, Some(&v)).await.map_err(|r| r.to_string())?;
+        // Carried to the others as well as replicated, as a removal is: a
+        // member who left is read gone by every member it can reach.
+        let others: Vec<String> = room.roster.iter().filter(|k| k.as_str() != w.iss()).cloned().collect();
+        self.carry_to(group, &others, &[st]).await;
+        Ok(Owed::Signed(row))
+    }
+
+    /// An invitation the person has not accepted, left: declined with the
+    /// person's pen; with none, dropped here (nothing is owed: a proposal
+    /// nobody answers ends by its own `expires_at`, CC 3.1.3.2).
+    async fn leave_invitation(&self, inv: &Invitation, person: &str, pen: Option<&Writer>) -> Leaving {
+        if let Some(pen) = pen.filter(|p| p.iss() == person) {
+            match self.answer(pen, &inv.room, false).await {
+                Ok(_) => {
+                    return Leaving { state: "declined", row: None, everywhere: true, detail: "the invitation is declined".into() }
+                }
+                Err(r) => tracing::info!(refusal = %r, room = %inv.room, "rooms: the decline was not sent; the invitation is dropped here"),
+            }
+        }
+        self.drop_invitation_here(inv).await;
+        Leaving {
+            state: "invitation_dropped",
+            row: None,
+            everywhere: false,
+            detail: "the invitation is dropped on this device; it ends by itself".into(),
+        }
+    }
+
+    /// Drop a held invitation on this device without answering it.
+    async fn drop_invitation_here(&self, inv: &Invitation) {
+        let Ok(voices) = self.voices().await else { return };
+        let room = &inv.room;
+        let _ = voices.set_flag(&format!("inv_done/{room}")).await;
+        let _ = voices.put_answered_proposal(room, &inv.proposal_row).await;
+        let _ = voices.drop_invite(room).await;
+        let _ = voices.kv.delete(format!("invite_pt/{room}").as_bytes()).await;
+    }
+
+    /// Decline the invitation to `room` on this device when the person's pen
+    /// cannot be opened: it stops being listed here, and nothing is owed (it
+    /// ends by its own expiry). `false`: no invitation to it is held.
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn decline_here(&self, room: &str) -> Result<bool, Refusal> {
+        let voices = self.voices().await?;
+        let Some(inv) = voices.invites().await.map_err(store)?.into_iter().find(|i| i.room == room) else {
+            return Ok(false);
+        };
+        self.drop_invitation_here(&inv).await;
+        Ok(true)
+    }
+
+    /// Whether the seat of `person`'s room key held here for `group` ended
+    /// by a row this node holds (their own resignation, from any of their
+    /// devices, or the room's removal): that key is never seated again
+    /// (CC 3.1.3.2), so a new invitation to the room is a new one.
+    pub(super) async fn seat_ended_here(&self, group: &str, person: &str) -> bool {
+        let Some(key) = self.own_key_in(group, person).await else {
+            return false;
+        };
+        self.held_ends()
+            .await
+            .is_ok_and(|ends| ends.iter().any(|(_, g, m)| g == group && *m == key))
+    }
+
+    /// Sign every resignation still owed that can be signed now (the mail
+    /// pass, with the person's pen when it is theirs).
+    pub async fn finish_leaves(&self, person: &Writer) {
+        let Ok(voices) = self.voices().await else { return };
+        let Ok(all) = voices.lefts().await else { return };
+        for (group, mark) in all {
+            if mark.settled || mark.resigned.is_some() {
+                continue;
+            }
+            let pen = (mark.person == person.iss()).then_some(person);
+            let l = self.finish_leave(&group, mark, pen).await;
+            if l.everywhere {
+                self.note(format!("leave of {group}: the owed resignation is settled ({})", l.detail));
+            }
+        }
+    }
+
+    /// Before an acceptance of a new invitation to a room the person left:
+    /// the owed resignation is tried once more, the room key that left is
+    /// retired (kept as `left-voice/{room}/{key}`, never used again), and
+    /// what was kept for it (its in-room binding, its seat's acceptance) is
+    /// dropped, so the acceptance mints a new key by a new admission.
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub(super) async fn rejoin_after_leave(&self, group: &str, person: &str) -> Result<(), Refusal> {
+        let voices = self.voices().await?;
+        match voices.left(group).await.map_err(store)?.filter(|l| l.person == person) {
+            Some(mark) => {
+                if !mark.settled && mark.resigned.is_none() {
+                    let l = self.finish_leave(group, mark, None).await;
+                    if !l.everywhere {
+                        tracing::warn!(room = %group, waiting = %l.detail, "rooms: rejoining a room whose resignation is still owed; the key that left is retired unsigned");
+                    }
+                }
+            }
+            // No leave on this device: the key held here is retired only when
+            // its seat ended (another device of the person left, or the room
+            // removed it); a live key is kept.
+            None if self.seat_ended_here(group, person).await => {}
+            None => return Ok(()),
+        }
+        if let Some(v) = voices.get(group).await.map_err(store)? {
+            let iss = v.writer().await.map_err(store)?.pen.iss;
+            let kept = serde_json::to_vec(&v).map_err(store)?;
+            voices.kv.put(format!("left-voice/{group}/{iss}").as_bytes(), &kept).await.map_err(store)?;
+            voices.kv.delete(format!("voice/{group}").as_bytes()).await.map_err(store)?;
+        }
+        for k in ["inroom", "answered", "accepted", "accepted_at"] {
+            let _ = voices.kv.delete(format!("{k}/{group}").as_bytes()).await;
+        }
+        voices.drop_left(group).await.map_err(store)?;
+        unstored_leaves()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(self.data_dir.clone(), group.to_owned(), person.to_owned()));
+        self.note(format!("rejoining {group}: the room key that left is retired; the acceptance mints a new one"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LeftRoom;
+
+    /// A mark kept by this build reads back; one with only the first two
+    /// members (an older shape) reads as owed.
+    #[test]
+    fn a_left_mark_reads_back_and_an_older_one_is_owed() {
+        let l = LeftRoom { person: "alice".into(), at_ms: 7, resigned: Some("ab".into()), settled: true, waiting: None };
+        let back: LeftRoom = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+        assert_eq!((back.person.as_str(), back.at_ms, back.resigned.as_deref(), back.settled), ("alice", 7, Some("ab"), true));
+        let old: LeftRoom = serde_json::from_str(r#"{"person":"bob","at_ms":9}"#).unwrap();
+        assert!(!old.settled && old.resigned.is_none() && old.waiting.is_none(), "an older mark is still owed");
+    }
+}

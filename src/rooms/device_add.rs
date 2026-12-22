@@ -347,7 +347,8 @@ impl RoomsHost {
     /// # Errors
     /// As [`Self::seated_device_pen`].
     pub async fn any_seated_device_pen(&self) -> Result<Option<Writer>, Refusal> {
-        let mut people: Vec<String> = self.voices().await?.all().await.map_err(store)?.into_iter().map(|v| v.person).collect();
+        // Rooms left included: the person's device stays theirs after a leave.
+        let mut people: Vec<String> = self.voices().await?.all_with_left().await.map_err(store)?.into_iter().map(|v| v.person).collect();
         people.sort();
         people.dedup();
         for p in people {

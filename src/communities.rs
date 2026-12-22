@@ -11,7 +11,7 @@
 //! | `POST /v1/communities/{id}/invites` (`…/members` alias) | invite: a sealed envelope |
 //! | `GET /v1/communities/{id}/invites` | invitations this node sent (none kept: `[]`) |
 //! | `DELETE /v1/communities/{id}/members/{key_id}` | counted removal (the room's keys rotate) |
-//! | `POST /v1/communities/{id}/leave` | resignation |
+//! | `POST /v1/communities/{id}/leave` | resignation; never refused for the room's state or the person's key (CIRISServer#1071) |
 //! | `POST /v1/communities/{id}/join` | a public room's open door |
 //! | `POST /v1/chat` | a two-person private room: found + invite |
 //! | `GET/POST /v1/chat/{id}/messages` | read / send (text, reply, reaction, small file) |
@@ -60,6 +60,13 @@ async fn reader(st: &ChatState, headers: &HeaderMap) -> Result<Owner, Response> 
 
 /// Every write: an owner session (never a delegate) and the person's pen.
 async fn writer(st: &ChatState, headers: &HeaderMap) -> Result<(Owner, Writer), Response> {
+    let owner = author(st, headers).await?;
+    let pen = chat_pen_of(st, headers, &owner).await?;
+    Ok((owner, pen))
+}
+
+/// [`writer`]'s gate without the pen: an owner session, never a delegate.
+async fn author(st: &ChatState, headers: &HeaderMap) -> Result<Owner, Response> {
     let owner = require_owner(st, headers).await?;
     if let Some(r) = require_verb(
         &owner,
@@ -68,8 +75,7 @@ async fn writer(st: &ChatState, headers: &HeaderMap) -> Result<(Owner, Writer), 
     ) {
         return Err(r);
     }
-    let pen = chat_pen_of(st, headers, &owner).await?;
-    Ok((owner, pen))
+    Ok(owner)
 }
 
 /// The pen a chat act is signed with: the person's own ([`pen_of`]), or on a
@@ -176,6 +182,38 @@ pub(crate) async fn settle_pair_races(st: &ChatState, owner: &str, w: &Writer) {
 }
 
 pub(crate) async fn room_as_member(st: &ChatState, owner: &Owner, id: &str) -> Result<RoomView, Response> {
+    member_of(st, owner, id, false).await
+}
+
+/// [`room_as_member`] for a chat read or write (`/v1/chat/{id}/…`): a room
+/// held here that the caller is not in answers 403 `chat.not_a_member`
+/// (CIRISServer#1072, CSD-091: the app says "you're no longer in this room"
+/// instead of retrying a 404 as a seat not confirmed yet).
+pub(crate) async fn room_as_chat_member(st: &ChatState, owner: &Owner, id: &str) -> Result<RoomView, Response> {
+    member_of(st, owner, id, true).await
+}
+
+/// 403 `chat.not_a_member`, in the client's words.
+fn not_a_chat_member(id: &str) -> Response {
+    crate::auth::refusal::refuse_detail(
+        StatusCode::FORBIDDEN,
+        "chat.not_a_member",
+        "You are not a member of this conversation. Only its members can read it, whoever owns the device.",
+        format!("you hold no seated key in room {id:?} on this node"),
+    )
+}
+
+fn left_room(id: &str) -> Response {
+    refuse(StatusCode::NOT_FOUND, "community.left", format!("you left room {id:?}"))
+}
+
+async fn member_of(st: &ChatState, owner: &Owner, id: &str, chat: bool) -> Result<RoomView, Response> {
+    // A room left on this device answers so at once, before any read of the
+    // room, and whether or not its resignation is signed yet
+    // (CIRISServer#1071).
+    if st.rooms.left_here(id, &owner.key_id).await {
+        return Err(left_room(id));
+    }
     // The kept display names are in memory before any row of the room is
     // named (0.6.7).
     st.rooms.names_ready().await;
@@ -199,8 +237,10 @@ pub(crate) async fn room_as_member(st: &ChatState, owner: &Owner, id: &str) -> R
         // own reason, and final (client dial 12-12: a bare not_found is what
         // 0.6.6 answered while a seat was confirmed, so a client retried it).
         Err(match st.rooms.ended_how(id, &owner.key_id).await {
-            Some("left") => refuse(StatusCode::NOT_FOUND, "community.left", format!("you left room {id:?}")),
+            Some("left") => left_room(id),
             Some(_) => refuse(StatusCode::NOT_FOUND, "community.removed", format!("you were removed from room {id:?}")),
+            // The room is held here and the caller is not in it.
+            None if chat => not_a_chat_member(id),
             None => nf(),
         })
     }
@@ -509,11 +549,33 @@ async fn invite(
     if room.name.as_deref() == Some(SELF_ROOM_NAME) {
         return refuse(StatusCode::CONFLICT, "community.self_room_private", "Your notes and files stay yours: nobody can be invited to them.");
     }
+    // CIRISServer#1072 (CSD-103, CSD-106 R3): the two refusals the app's
+    // cards key on. Someone already in the room is not invited again; a
+    // person is added only from the adder's contacts (CC 2.6.8: a contact is
+    // the person's owner binding addressed to them). A contact list that
+    // cannot be read refuses nothing.
+    let invitee = req.key_id.trim();
+    if st.rooms.person_in_room(&room, invitee).await {
+        return crate::auth::refusal::refuse_detail(
+            StatusCode::CONFLICT,
+            "community.already_member",
+            "That person is already in this room.",
+            format!("{invitee} is already a member of {:?}", room.group),
+        );
+    }
+    if st.rooms.is_contact(&owner.key_id, invitee).await == Some(false) {
+        return crate::auth::refusal::refuse_detail(
+            StatusCode::FORBIDDEN,
+            "community.not_a_contact",
+            "That person is not a contact yet. Add them as a contact first.",
+            format!("{invitee} is not one of your contacts"),
+        );
+    }
     let intro = match introduction_of(&req.introduction) {
         Ok(k) => k,
         Err(r) => return r,
     };
-    match st.rooms.invite(&room, &pen, req.key_id.trim(), &intro).await {
+    match st.rooms.invite(&room, &pen, invitee, &intro).await {
         Ok(envelope) => (
             StatusCode::ACCEPTED,
             Json(serde_json::json!({
@@ -553,17 +615,23 @@ async fn remove_member(
     headers: HeaderMap,
     Path((id, key_id)): Path<(String, String)>,
 ) -> Response {
-    let (owner, pen) = match writer(&st, &headers).await {
-        Ok(x) => x,
+    let owner = match author(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    // A removal that names the caller's own key (or the caller) is leaving,
+    // and leaving waits on no pen and no state of the room (CIRISServer#1071).
+    if key_id == owner.key_id || st.rooms.own_key_in(&id, &owner.key_id).await.as_deref() == Some(key_id.as_str()) {
+        return leave_as(&st, &headers, &owner, &id).await;
+    }
+    let pen = match chat_pen_of(&st, &headers, &owner).await {
+        Ok(p) => p,
         Err(r) => return r,
     };
     let room = match room_as_member(&st, &owner, &id).await {
         Ok(r) => r,
         Err(r) => return r,
     };
-    if st.rooms.speaker(&room, &owner.key_id).await.ok().flatten().as_deref() == Some(key_id.as_str()) {
-        return leave_room(&st, &room, &pen).await;
-    }
     match st.rooms.remove(&room, &pen, &key_id).await {
         Ok(row) => Json(serde_json::json!({
             "community_id": id,
@@ -576,27 +644,55 @@ async fn remove_member(
     }
 }
 
-async fn leave_room(st: &ChatState, room: &RoomView, pen: &Writer) -> Response {
-    match st.rooms.leave(room, pen).await {
-        Ok(row) => Json(serde_json::json!({
-            "community_id": room.group,
-            "op": "leave",
-            "attestation_id": rooms::hex_of(&row),
-        }))
-        .into_response(),
-        Err(r) => answer(r),
-    }
+/// LEAVE (CIRISServer#1071): never refused for the room's state or the
+/// person's key. The room is gone on this device at once; the resignation is
+/// signed now, or owed and signed when it can be (`RoomsHost::leave_room`).
+/// 200 `{community_id, op: "leave", state, attestation_id, everywhere,
+/// message}`: `state` is `left` (resigned; also a repeated leave),
+/// `left_here` (the resignation is owed), `declined` or `invitation_dropped`
+/// (a room only invited to). 404 `community.not_found` only when nothing of
+/// the room is held here for the caller.
+async fn leave_as(st: &ChatState, headers: &HeaderMap, owner: &Owner, id: &str) -> Response {
+    // A private room's resignation is signed by the person's room key, which
+    // this node holds: the person's own key is opened only where it signs (a
+    // public room, an invitation's decline), and a key that does not open
+    // only delays the resignation.
+    let pen = if st.rooms.holds_room_key(id, &owner.key_id).await {
+        None
+    } else {
+        chat_pen_of(st, headers, owner).await.ok()
+    };
+    let Some(l) = st.rooms.leave_room(id, &owner.key_id, pen.as_ref()).await else {
+        return refuse(
+            StatusCode::NOT_FOUND,
+            "community.not_found",
+            format!("no room {id:?} that you are a member of on this node"),
+        );
+    };
+    let message = if l.everywhere {
+        "You left this room."
+    } else {
+        "You left this room on this device. The others will see it when this device can reach the room."
+    };
+    tracing::info!(room = %id, state = l.state, everywhere = l.everywhere, detail = %l.detail, "chat: left a room");
+    Json(serde_json::json!({
+        "community_id": id,
+        "op": "leave",
+        "state": l.state,
+        "attestation_id": l.row.as_ref().map(rooms::hex_of),
+        "everywhere": l.everywhere,
+        "message": message,
+        "waiting_on": (!l.everywhere).then_some(l.detail),
+    }))
+    .into_response()
 }
 
 async fn leave_community(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    let (owner, pen) = match writer(&st, &headers).await {
-        Ok(x) => x,
+    let owner = match author(&st, &headers).await {
+        Ok(o) => o,
         Err(r) => return r,
     };
-    match room_as_member(&st, &owner, &id).await {
-        Ok(room) => leave_room(&st, &room, &pen).await,
-        Err(r) => r,
-    }
+    leave_as(&st, &headers, &owner, &id).await
 }
 
 /// A public room's open door: the caller asks a founder's node to seat them
@@ -840,7 +936,7 @@ async fn send_message(
             "Only plain text messages are supported. That content type was refused.",
         );
     }
-    let room = match room_as_member(&st, &owner, &id).await {
+    let room = match room_as_chat_member(&st, &owner, &id).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1007,7 +1103,7 @@ async fn list_messages(State(st): State<ChatState>, headers: HeaderMap, Path(id)
         Err(r) => return r,
     };
     read_mail_unless_busy(&st, &headers, &owner).await;
-    let room = match room_as_member(&st, &owner, &id).await {
+    let room = match room_as_chat_member(&st, &owner, &id).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1053,6 +1149,10 @@ fn withdraw_effect() -> serde_json::Value {
 /// is 404 `community.not_a_member`.
 async fn pending_gate(st: &ChatState, headers: &HeaderMap, id: &str) -> Result<(Owner, Writer, RoomView), Response> {
     let (owner, pen) = writer(st, headers).await?;
+    // A room left here voices nothing, even while its resignation is owed.
+    if st.rooms.left_here(id, &owner.key_id).await {
+        return Err(left_room(id));
+    }
     read_mail(st, headers, &owner).await;
     let Some(room) = st.rooms.view(id).await.map_err(answer)? else {
         return Err(refuse(StatusCode::NOT_FOUND, "community.not_found", format!("no room {id:?} on this node")));
@@ -1131,7 +1231,7 @@ async fn revise_message(
         Ok(x) => x,
         Err(r) => return r,
     };
-    let room = match room_as_member(&st, &owner, &id).await {
+    let room = match room_as_chat_member(&st, &owner, &id).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1217,7 +1317,7 @@ async fn upload_file(
             ),
         );
     }
-    let room = match room_as_member(&st, &owner, &id).await {
+    let room = match room_as_chat_member(&st, &owner, &id).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1239,7 +1339,7 @@ async fn upload_file(
 }
 
 async fn files(st: &ChatState, owner: &Owner, id: &str) -> Result<(RoomView, Vec<Message>), Response> {
-    let room = room_as_member(st, owner, id).await?;
+    let room = room_as_chat_member(st, owner, id).await?;
     let ms = st.rooms.messages(&room, &owner.key_id).await.map_err(answer)?;
     Ok((room, ms.into_iter().filter(|m| m.dimension == rooms::FILE_DIMENSION).collect()))
 }
@@ -1247,7 +1347,7 @@ async fn files(st: &ChatState, owner: &Owner, id: &str) -> Result<(RoomView, Vec
 /// The room's file rows AND its messages that carry a file (`{"t":"file"}`):
 /// what `GET …/files/{id}` reads bytes for.
 async fn files_and_messages_with_a_file(st: &ChatState, owner: &Owner, id: &str) -> Result<(RoomView, Vec<Message>), Response> {
-    let room = room_as_member(st, owner, id).await?;
+    let room = room_as_chat_member(st, owner, id).await?;
     let ms = st.rooms.messages(&room, &owner.key_id).await.map_err(answer)?;
     let has_file = |m: &Message| {
         m.dimension == rooms::FILE_DIMENSION || m.inner.as_ref().and_then(|v| inner_text(v, "t")).as_deref() == Some("file")
