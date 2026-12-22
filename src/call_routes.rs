@@ -16,7 +16,12 @@
 //! - `GET /v1/chat/{room}/call`: is there a call, who is in it.
 //! - `WS /v1/chat/{room}/call/frames`: frames both ways in the v1 layout
 //!   ([`crate::call_frames`]) as binary messages, and call events as JSON
-//!   text. Closing the socket leaves the call.
+//!   text. Closing the socket leaves the call. Among the events:
+//!   `stranded`: this node has had no link to anyone else in the call for
+//!   5 s (counted from the moment this node was let into the call, not from
+//!   the press: [`STRANDED_AFTER_JOIN`]); `stranded_over`: a link to someone
+//!   in the call came up after a `stranded`, which no longer holds. A client
+//!   that knows neither skips them.
 //! - `POST /v1/chat/{room}/call/layers` `{member, policy}`: what THIS device
 //!   receives from `member` (`CallWire::subscribe_track` with a cap: edge 47
 //!   asks the publisher's side, not only a filter on arrival).
@@ -239,6 +244,8 @@ pub struct Joined {
     /// Joined from the room's call row and still asking who is in it
     /// ([`Calls::join`]): until a member answers, nobody is known to be in it.
     probing: AtomicBool,
+    /// What the socket was told about being stranded ([`stranded_step`]).
+    stranded: StdMutex<StrandedState>,
 }
 
 impl Joined {
@@ -592,6 +599,126 @@ impl Drop for GiveWay<'_> {
                 m.remove(&self.room);
             }
         }
+    }
+}
+
+/// How long after this node's join completes (it was let into the call's
+/// group) a `Stranded` that edge raised before then is put on the socket, if
+/// no leg to another attendee came up meanwhile. It stands in for edge's own
+/// clock (`STRANDED_AFTER_MS`, 5 s), which runs from the press and not from
+/// the join: a join let in after 5 s raised `Stranded` in a call that then
+/// worked (field 2026-12-22: let in after 6.8 s; the app's "Rejoin" line
+/// never cleared). Until edge measures from the join, the node does.
+pub const STRANDED_AFTER_JOIN: std::time::Duration =
+    std::time::Duration::from_millis(ciris_edge::call::core::STRANDED_AFTER_MS);
+
+/// What one join told its socket about being stranded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StrandedState {
+    /// When the join began (for the logs).
+    pub(crate) begun: std::time::Instant,
+    /// When the join completed (let into the call's group); `None` before.
+    pub(crate) complete_at: Option<std::time::Instant>,
+    /// A `Stranded` edge raised before the join completed, held: when.
+    pub(crate) held_at: Option<std::time::Instant>,
+    /// A `stranded` went out since the last `stranded_over`.
+    pub(crate) sent: bool,
+}
+
+impl StrandedState {
+    pub(crate) fn new(begun: std::time::Instant) -> Self {
+        Self { begun, complete_at: None, held_at: None, sent: false }
+    }
+
+    /// How long the join had waited to be let in, at `now` or at completion.
+    pub(crate) fn waited_ms(&self, now: std::time::Instant) -> u64 {
+        let until = self.complete_at.unwrap_or(now);
+        u64::try_from(until.saturating_duration_since(self.begun).as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// What reaches the stranded rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StrandedInput {
+    /// Edge raised `CallEvent::Stranded`.
+    Stranded,
+    /// This node was let into the call's group (`WireEvent::Started`, or a
+    /// join that started at once).
+    JoinComplete,
+    /// A leg to another attendee came up (`CallEvent::LegUp`).
+    LegUp,
+    /// The join's one wait ([`STRANDED_AFTER_JOIN`]) is over.
+    Tick,
+}
+
+/// What the stranded rule says to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StrandedSay {
+    Nothing,
+    /// The `Stranded` is held: the join is not complete.
+    Held,
+    /// The held `Stranded` is dropped: a leg came up.
+    DroppedHeld,
+    /// Put `stranded` on the socket (`held`: one that was held).
+    Stranded { held: bool },
+    /// Put `stranded_over` on the socket.
+    StrandedOver,
+}
+
+/// The stranded rule of one join. `leg_up`: a leg to another attendee is up
+/// now. A `Stranded` before the join completes is held; at completion, or
+/// [`STRANDED_AFTER_JOIN`] after it, it is dropped if a leg is up and sent if
+/// not. One after completion is sent at once. A leg coming up after a sent
+/// `stranded` takes it back (`stranded_over`), and only then.
+pub(crate) fn stranded_step(
+    s: &mut StrandedState,
+    input: StrandedInput,
+    leg_up: bool,
+    now: std::time::Instant,
+) -> StrandedSay {
+    match input {
+        StrandedInput::Stranded => {
+            if s.complete_at.is_none() {
+                s.held_at.get_or_insert(now);
+                StrandedSay::Held
+            } else {
+                s.sent = true;
+                StrandedSay::Stranded { held: false }
+            }
+        }
+        StrandedInput::JoinComplete => {
+            if s.complete_at.is_some() {
+                return StrandedSay::Nothing;
+            }
+            s.complete_at = Some(now);
+            if s.held_at.is_some() && leg_up {
+                s.held_at = None;
+                StrandedSay::DroppedHeld
+            } else {
+                StrandedSay::Nothing
+            }
+        }
+        StrandedInput::LegUp => {
+            if s.held_at.take().is_some() {
+                StrandedSay::DroppedHeld
+            } else if std::mem::take(&mut s.sent) {
+                StrandedSay::StrandedOver
+            } else {
+                StrandedSay::Nothing
+            }
+        }
+        StrandedInput::Tick => match (s.held_at, s.complete_at) {
+            (Some(_), Some(_)) if leg_up => {
+                s.held_at = None;
+                StrandedSay::DroppedHeld
+            }
+            (Some(_), Some(c)) if now.saturating_duration_since(c) >= STRANDED_AFTER_JOIN => {
+                s.held_at = None;
+                s.sent = true;
+                StrandedSay::Stranded { held: true }
+            }
+            _ => StrandedSay::Nothing,
+        },
     }
 }
 
@@ -1307,6 +1434,7 @@ impl Calls {
             field: StdMutex::new(crate::field_log::CallLog::joined(room, &call_id, body.video, opened)),
             answered: AtomicBool::new(false),
             probing: AtomicBool::new(false),
+            stranded: StdMutex::new(StrandedState::new(std::time::Instant::now())),
         });
         // No key to publish under before this device is in the call's group:
         // the stream waits for `Started` (`on_wire_event`).
@@ -1319,6 +1447,8 @@ impl Calls {
         lock(&self.joined).insert(room.to_owned(), Arc::clone(&j));
         self.ensure_pump(wire.clone());
         if !waits {
+            // In the call's group at once (this node founded it, or was in it).
+            self.stranded_input(&j, StrandedInput::JoinComplete);
             self.publish_own(&wire, &j).await;
         }
         if opened {
@@ -1387,6 +1517,55 @@ impl Calls {
         });
     }
 
+    /// Feed one input to `j`'s stranded rule ([`stranded_step`]) and do what
+    /// it says: put `stranded` / `stranded_over` on the socket, log it, and
+    /// at the join's completion with a `stranded` held, start the join's one
+    /// wait ([`STRANDED_AFTER_JOIN`]).
+    fn stranded_input(&self, j: &Arc<Joined>, input: StrandedInput) {
+        let now = std::time::Instant::now();
+        let leg_up = !j.others_linked().is_empty();
+        let (say, waited, wait_now) = {
+            let mut st = lock(&j.stranded);
+            let say = stranded_step(&mut st, input, leg_up, now);
+            let waited = st.waited_ms(now);
+            (say, waited, input == StrandedInput::JoinComplete && st.held_at.is_some())
+        };
+        let (room, call) = (crate::field_log::short(&j.room), hex::encode(&j.call_id[..6]));
+        match say {
+            StrandedSay::Nothing => {}
+            StrandedSay::Held => {
+                tracing::info!(target: "ciris_field", room = %room, call = %call, join_waited_ms = waited, "call stranded held (not let in yet)");
+            }
+            StrandedSay::DroppedHeld => {
+                tracing::info!(target: "ciris_field", room = %room, call = %call, join_waited_ms = waited, "call stranded held dropped (a leg came up)");
+            }
+            StrandedSay::Stranded { held } => {
+                if held {
+                    tracing::info!(target: "ciris_field", room = %room, call = %call, join_waited_ms = waited, "call stranded held sent (no leg after the join)");
+                }
+                // One key for `stranded` and `stranded_over`: the later
+                // replaces the earlier while the client has not read it.
+                j.events.put(Some("stranded".into()), json!({ "type": "stranded" }));
+            }
+            StrandedSay::StrandedOver => {
+                tracing::info!(target: "ciris_field", room = %room, call = %call, "call stranded over");
+                j.events.put(Some("stranded".into()), json!({ "type": "stranded_over" }));
+            }
+        }
+        if wait_now {
+            if let Some(me) = self.self_arc() {
+                let j = Arc::clone(j);
+                tokio::spawn(async move {
+                    tokio::time::sleep(STRANDED_AFTER_JOIN).await;
+                    // Ends with the join: a call left or given way says nothing.
+                    if me.serves(&j) {
+                        me.stranded_input(&j, StrandedInput::Tick);
+                    }
+                });
+            }
+        }
+    }
+
     async fn on_wire_event(&self, wire: &CallWire, ev: WireEvent) {
         // A join in flight has started the call at edge and is still telling
         // the caller, or writing the call's row: what edge says meanwhile is
@@ -1408,6 +1587,8 @@ impl Calls {
             WireEvent::Started { .. } => {
                 *lock(&j.waiting) = None;
                 j.events.put(Some("waiting".into()), json!({ "type": "call_started" }));
+                // Let into the call's group: this join is complete.
+                self.stranded_input(&j, StrandedInput::JoinComplete);
                 if j.publish_pending.load(Ordering::Acquire) {
                     self.publish_own(wire, &j).await;
                 }
@@ -1571,9 +1752,7 @@ impl Calls {
             CallEvent::KeyRolled { epoch } => {
                 j.events.put(Some("epoch".into()), json!({ "type": "epoch_rolled", "epoch": epoch }));
             }
-            CallEvent::Stranded => {
-                j.events.put(Some("stranded".into()), json!({ "type": "stranded" }));
-            }
+            CallEvent::Stranded => self.stranded_input(j, StrandedInput::Stranded),
             // Edge 47: the uplink is shedding this node's own media (load
             // ladder), and when it clears.
             CallEvent::MediaWithheld { stream } => {
@@ -1587,6 +1766,10 @@ impl Calls {
             // socket adds `person` when this node can name it.
             CallEvent::LegUp { peer, path, opened_ms, .. } => {
                 let p = peer.0.to_string();
+                // Edge's stranded spell ends where a leg comes up.
+                if p != self.node {
+                    self.stranded_input(j, StrandedInput::LegUp);
+                }
                 let voice = self.voice_of(room, &p);
                 if lock(&j.lost).remove(&p) && j.attendees().contains(&p) {
                     let ty = if self.left_type(room, j, &p, voice.as_deref()) == "attendee_left" {
@@ -3320,5 +3503,84 @@ mod tests {
         drop(second);
         assert!(!ways.in_flight("r"));
         assert!(ways.through("r", bound).await);
+    }
+
+    /// The stranded rule, step by step from a join begun at `t0`.
+    fn strand(s: &mut StrandedState, input: StrandedInput, leg_up: bool, at_ms: u64, t0: std::time::Instant) -> StrandedSay {
+        stranded_step(s, input, leg_up, t0 + std::time::Duration::from_millis(at_ms))
+    }
+
+    #[test]
+    fn a_stranded_before_the_join_completes_and_a_leg_within_the_wait_says_nothing() {
+        let t0 = std::time::Instant::now();
+        let mut s = StrandedState::new(t0);
+        // Edge's clock ran from the press: Stranded at 5 s, let in at 6.8 s.
+        assert_eq!(strand(&mut s, StrandedInput::Stranded, false, 5_000, t0), StrandedSay::Held);
+        assert_eq!(strand(&mut s, StrandedInput::JoinComplete, false, 6_800, t0), StrandedSay::Nothing);
+        assert_eq!(s.waited_ms(t0 + std::time::Duration::from_secs(60)), 6_800);
+        assert_eq!(strand(&mut s, StrandedInput::LegUp, true, 7_500, t0), StrandedSay::DroppedHeld);
+        assert_eq!(strand(&mut s, StrandedInput::Tick, true, 11_800, t0), StrandedSay::Nothing);
+        // Nothing went out, so nothing is taken back.
+        assert_eq!(strand(&mut s, StrandedInput::LegUp, true, 12_000, t0), StrandedSay::Nothing);
+        // A leg already up at completion drops it there.
+        let mut s = StrandedState::new(t0);
+        assert_eq!(strand(&mut s, StrandedInput::Stranded, false, 5_000, t0), StrandedSay::Held);
+        assert_eq!(strand(&mut s, StrandedInput::JoinComplete, true, 6_000, t0), StrandedSay::DroppedHeld);
+        assert_eq!(strand(&mut s, StrandedInput::Tick, false, 11_000, t0), StrandedSay::Nothing);
+    }
+
+    #[test]
+    fn a_held_stranded_goes_out_once_no_leg_came_up_for_the_wait_after_the_join() {
+        let t0 = std::time::Instant::now();
+        let mut s = StrandedState::new(t0);
+        assert_eq!(strand(&mut s, StrandedInput::Stranded, false, 5_000, t0), StrandedSay::Held);
+        assert_eq!(strand(&mut s, StrandedInput::JoinComplete, false, 6_800, t0), StrandedSay::Nothing);
+        // Early: not yet.
+        assert_eq!(strand(&mut s, StrandedInput::Tick, false, 9_000, t0), StrandedSay::Nothing);
+        assert_eq!(strand(&mut s, StrandedInput::Tick, false, 11_800, t0), StrandedSay::Stranded { held: true });
+        // Once.
+        assert_eq!(strand(&mut s, StrandedInput::Tick, false, 12_000, t0), StrandedSay::Nothing);
+        assert_eq!(strand(&mut s, StrandedInput::LegUp, true, 20_000, t0), StrandedSay::StrandedOver);
+    }
+
+    #[test]
+    fn a_stranded_after_the_join_goes_out_at_once_and_a_leg_takes_it_back() {
+        let t0 = std::time::Instant::now();
+        let mut s = StrandedState::new(t0);
+        assert_eq!(strand(&mut s, StrandedInput::JoinComplete, false, 100, t0), StrandedSay::Nothing);
+        assert_eq!(strand(&mut s, StrandedInput::Stranded, false, 5_100, t0), StrandedSay::Stranded { held: false });
+        assert_eq!(strand(&mut s, StrandedInput::LegUp, true, 8_000, t0), StrandedSay::StrandedOver);
+        // A leg again, no stranded between: no second take-back.
+        assert_eq!(strand(&mut s, StrandedInput::LegUp, true, 9_000, t0), StrandedSay::Nothing);
+        // A second spell after the take-back goes out again, and is taken back again.
+        assert_eq!(strand(&mut s, StrandedInput::Stranded, false, 30_000, t0), StrandedSay::Stranded { held: false });
+        assert_eq!(strand(&mut s, StrandedInput::LegUp, true, 31_000, t0), StrandedSay::StrandedOver);
+        // The join completing twice changes nothing.
+        assert_eq!(strand(&mut s, StrandedInput::JoinComplete, false, 32_000, t0), StrandedSay::Nothing);
+    }
+
+    #[test]
+    fn stranded_over_never_goes_out_without_a_stranded() {
+        let t0 = std::time::Instant::now();
+        let mut s = StrandedState::new(t0);
+        assert_eq!(strand(&mut s, StrandedInput::LegUp, true, 100, t0), StrandedSay::Nothing);
+        assert_eq!(strand(&mut s, StrandedInput::JoinComplete, true, 200, t0), StrandedSay::Nothing);
+        assert_eq!(strand(&mut s, StrandedInput::LegUp, true, 300, t0), StrandedSay::Nothing);
+        assert_eq!(strand(&mut s, StrandedInput::Tick, false, 6_000, t0), StrandedSay::Nothing);
+        assert!(!s.sent);
+    }
+
+    #[test]
+    fn a_stranded_over_replaces_an_unread_stranded_and_a_later_stranded_still_goes_out() {
+        let b = EventBox::default();
+        b.put(Some("stranded".into()), json!({ "type": "stranded" }));
+        b.put(Some("stranded".into()), json!({ "type": "stranded_over" }));
+        let q: Vec<String> = lock(&b.waiting).iter().map(|e| e.v["type"].as_str().unwrap_or_default().to_owned()).collect();
+        assert_eq!(q, vec!["stranded_over".to_owned()], "the client never draws the line");
+        // Read, then a new spell.
+        let _ = lock(&b.waiting).pop_front();
+        b.put(Some("stranded".into()), json!({ "type": "stranded" }));
+        let q: Vec<String> = lock(&b.waiting).iter().map(|e| e.v["type"].as_str().unwrap_or_default().to_owned()).collect();
+        assert_eq!(q, vec!["stranded".to_owned()]);
     }
 }

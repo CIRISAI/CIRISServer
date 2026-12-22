@@ -23,7 +23,14 @@ holds it:
   names (CIRISClient `CallSession.startMove`); that one refused is a FAIL too;
 - a call ended under a member for any other reason than `replaced` is a FAIL;
 - each round ends with both nodes in ONE call, each holding a socket of that
-  call, and a frame from each heard on the other's socket.
+  call, and a frame from each heard on the other's socket;
+- in a call that works (both in one call, media both ways), no socket of
+  either member ever carried a `stranded` event (round 2 of 0.7.7: a
+  `Stranded` edge raised before the node was let in is held, and dropped when
+  a leg comes up). Every JSON text message each socket reads is kept in
+  `Sock.events`, and the sockets a line closed (a move, the hang-up) are kept
+  in `Line.retired`, so the check covers every socket of the call, read by
+  the socket's own reader thread from the moment it opened.
 """
 from __future__ import annotations
 
@@ -132,6 +139,12 @@ class Line:
         self.moves: List[Tuple[Optional[str], Optional[str]]] = []
         self.thrown_out: Optional[str] = None
         self.join_sock_replaced: Optional[str] = None
+        self.retired: List[Sock] = []
+
+    def events(self) -> List[Dict[str, Any]]:
+        """Every JSON event read on every socket of this line, in order."""
+        socks = self.retired + ([self.sock] if self.sock else [])
+        return [e for s in socks for e in s.events]
 
     def press(self, alert: Optional[str] = "ring") -> None:
         """POST the join; on 200 open the socket AT ONCE, for the call the
@@ -167,6 +180,7 @@ class Line:
                 self.join_sock_replaced = s.replaced_by
             self.moves.append((s.call_id, s.replaced_by))
             s.close()
+            self.retired.append(s)
             self._open(s.replaced_by)
         elif self.thrown_out is None:
             self.thrown_out = s.ended or "socket_lost"
@@ -179,6 +193,7 @@ class Line:
         self.n.api("DELETE", f"/v1/chat/{self.room}/call?left=left")
         if self.sock:
             self.sock.close()
+            self.retired.append(self.sock)
             self.sock = None
 
 
@@ -259,6 +274,19 @@ def _check_line(ctx: Ctx, tag: str, ln: Line, others: List[Node], cid: Optional[
                       joined=cs._short(ln.joined), call_id=cs._short(cid), moves=ln.moves)
 
 
+def _never_stranded(ctx: Ctx, tag: str, lines: List[Line]) -> None:
+    """In a call that works, no socket of either member read `stranded`."""
+    seen = {ln.n.name: [(e.get("type"), e.get("_t")) for e in ln.events()
+                        if e.get("type") in ("stranded", "stranded_over")] for ln in lines}
+    ok = not any(t == "stranded" for v in seen.values() for t, _ in v)
+    ctx.step(f"{tag}:never_stranded", proves="no socket of a working call of two carried `stranded`",
+             ok=ok, seen=seen)
+    if not ok:
+        ctx.step.fail(f"{tag}:never_stranded_NOT", "a `stranded` reached the app in a call that worked: the app "
+                      "draws a Rejoin line for nothing", [ln.n for ln in lines],
+                      r"call stranded|call started|call waiting|LegUp", seen=seen)
+
+
 def stage_both_press_again_077(ctx: Ctx) -> None:
     room = ctx.values.get("room")
     if not room:
@@ -279,8 +307,8 @@ def stage_both_press_again_077(ctx: Ctx) -> None:
     cid = cs._same_call(ctx, "both077:before", nodes, room, 30)
     for ln in (la, lb):
         _check_line(ctx, "both077:before", ln, [x for x in nodes if x is not ln.n], cid)
-    if cid:
-        _talk(ctx, "both077:before", [la, lb], room, cid)
+    if cid and _talk(ctx, "both077:before", [la, lb], room, cid):
+        _never_stranded(ctx, "both077:before", [la, lb])
     _leave_opener_first(ctx, "both077:before", [la, lb])
 
     for i in range(ROUNDS):
@@ -311,8 +339,8 @@ def stage_both_press_again_077(ctx: Ctx) -> None:
                 ln.follow()
             time.sleep(0.05)
         cid = cs._same_call(ctx, tag, nodes, room, SAME_CALL_WITHIN_S)
-        if cid:
-            _talk(ctx, tag, lines, room, cid)
+        if cid and _talk(ctx, tag, lines, room, cid):
+            _never_stranded(ctx, tag, lines)
         for ln in lines:
             ln.follow()
             _check_line(ctx, tag, ln, [x for x in nodes if x is not ln.n], cid)
