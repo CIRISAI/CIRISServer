@@ -180,6 +180,10 @@ async fn open_chat(from: &Node, to: &Node) -> String {
         .post("/v1/chat", json!({ "key_id": to.person, "introduction": k["rows_hex"] }))
         .await;
     assert_eq!(st.as_u16(), 200, "{} opens a chat with {}: {opened}", from.name, to.name);
+    // A NEW chat: the room is founded now (no chat of two existed: taking a
+    // contact opens none), and its invitation left.
+    assert_eq!(opened["freshly_created"], json!(true), "not a new chat: {opened}");
+    assert!(!opened["invitation_id"].is_null(), "the invitation did not leave: {opened}");
     opened["community_id"].as_str().expect("community_id").to_owned()
 }
 
@@ -208,6 +212,18 @@ async fn accept(n: &Node, room: &str) -> (u16, Value) {
     (st.as_u16(), v)
 }
 
+/// `from` takes `to` as a contact, as `POST /v1/contacts` does after
+/// recording a code (`rooms_private_two_node_v62` step 2). A room adds only
+/// from the adder's contacts (CIRISServer#1072, `community.not_a_contact`);
+/// a chat of two (`POST /v1/chat`) asks no contact, and none is opened by
+/// this.
+async fn contact(from: &Node, to: &Node) {
+    from.rooms
+        .address_to_contact(&from.pen, &to.person, None)
+        .await
+        .unwrap_or_else(|r| panic!("{} takes {} as a contact: {r}", from.name, to.name));
+}
+
 async fn pair() -> (Node, Node) {
     let p = free_ports(2);
     let a = rooms_support::node("gate-a", 0x7a, Some((addr(p[0]), Vec::new()))).await;
@@ -219,6 +235,10 @@ async fn pair() -> (Node, Node) {
     }
     linked(&a, &b).await;
     knows(&a, &b).await;
+    // B invites A in these cases: A is one of B's contacts. A does not take
+    // B as a contact, so A holds no chat of two with B before the test opens
+    // one.
+    contact(&b, &a).await;
     (a, b)
 }
 
@@ -301,6 +321,10 @@ async fn in_a_room_of_three_only_the_refused_persons_claim_is_refused() {
     linked(&a, &c).await;
     linked(&b, &c).await;
     knows(&a, &b).await;
+    // C invites B and A; B invites A.
+    contact(&c, &b).await;
+    contact(&c, &a).await;
+    contact(&b, &a).await;
 
     // C's room with B in it.
     let shared = room_with_invite(&c, &b, "c and b").await;
