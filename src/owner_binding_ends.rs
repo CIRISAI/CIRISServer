@@ -13,15 +13,26 @@
 //! else may claim the device, and the old owner's other devices would still
 //! count it as theirs and could send it that person's own rows.
 //!
-//! So the reset, made with the owner's session, signs the END of every owner
-//! binding of this node by that owner (persist's
+//! So Start over (`reset-account`) and Erase everything (`wipe-signing-key`),
+//! made with the owner's session, sign the END of every owner binding of this
+//! node by that owner, before anything is removed (persist's
 //! `ask::produce::revoke_owner_binding`, a `key:revocation:v1` naming the
 //! binding in `refs.head`, placed at `federation` so the mesh carries it; the
 //! node key stays live and unowned, and a later claim makes a new binding
 //! that stands). The signed rows are put in the store at once, and kept in
-//! [`FILE`] in the home, which a reset does not remove and a wipe does. At the
-//! next start they are put in the (cleared) store before anything reads who
-//! owns the node, and again until they conclude; the file is dropped then.
+//! [`FILE`] in the home. At the next start they are put in the (cleared)
+//! store before anything reads who owns the node, and again until they
+//! conclude; an entry is dropped then.
+//!
+//! **Neither act removes the file.** After Erase everything the node key the
+//! ends are about is gone, so this node can never sign them again: the file
+//! is how they still leave it (the next start, on the new key, puts them in
+//! its store and the mesh carries them). What it holds is public signed rows
+//! (each end, and the owner's own public `key:record`), the same rows every
+//! node of the person holds: no secret, and nothing of the person's data. An
+//! entry about a key that is gone is kept until this store reads the end
+//! concluded (it holds the binding and reads it ended), which may be never on
+//! a node no one shares rows with; then it is put again at every start.
 //!
 //! **No flash.** While the file is held, every binding it ends is left out of
 //! this node's owner reading ([`is_ended`], read by
@@ -36,8 +47,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::gone::persist::prelude::{Engine, LocalSigner};
 
-/// `<home>/owner_binding_ends.json`. Outside `data/`: a reset does not remove
-/// it, a wipe does (`system_data::Item::OwnerBindingEnds`).
+/// `<home>/owner_binding_ends.json`: a JSON list of [`Ends`]. Outside `data/`,
+/// and removed by neither Start over nor Erase everything (see the module
+/// docs: public signed rows only).
 pub const FILE: &str = "owner_binding_ends.json";
 
 /// How often a start that holds the file puts the rows again and asks whether
@@ -97,6 +109,18 @@ pub fn is_ended(binding: &ciris_persist::federation::edition2::names::RowId) -> 
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains(&binding.0)
+}
+
+/// `owned` (persist's `ask::audience::owned_nodes`) without the nodes whose
+/// every live binding a reset or erase of this home ended: the person's own
+/// notes and mail must not count this device while the ends are held
+/// (CIRISServer#1092; the same rule as the owner reading's).
+#[must_use]
+pub fn without_ended(
+    mut owned: Vec<ciris_persist::ask::audience::OwnedNode>,
+) -> Vec<ciris_persist::ask::audience::OwnedNode> {
+    owned.retain(|n| n.bindings.is_empty() || n.bindings.iter().any(|b| !is_ended(b)));
+    owned
 }
 
 /// Sign the end of every owner binding of `node` by its owner, with the
@@ -174,14 +198,30 @@ pub async fn sign_ends(engine: &Engine, owner_signer: &LocalSigner, node: &str) 
     }))
 }
 
-/// Keep `ends` in the home: written whole to a second file, synced, renamed
-/// over the name (the reset's process exits 800 ms later).
+/// Add `ends` to the list kept in the home.
 ///
 /// # Errors
-/// The file could not be written.
+/// The kept list cannot be read (it is never overwritten on a guess), or the
+/// file cannot be written.
 pub fn save(home: &Path, ends: &Ends) -> std::io::Result<()> {
+    let mut all = load(home)?;
+    all.retain(|e| e.node != ends.node || e.bindings != ends.bindings);
+    all.push(ends.clone());
+    write_all(home, &all)
+}
+
+/// Write the list whole: to a second file, synced, renamed over the name (the
+/// process exits 800 ms after Start over or Erase everything answers). An
+/// empty list removes the file.
+fn write_all(home: &Path, all: &[Ends]) -> std::io::Result<()> {
     use std::io::Write as _;
-    let body = serde_json::to_vec(ends).map_err(std::io::Error::other)?;
+    if all.is_empty() {
+        return match std::fs::remove_file(home.join(FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let body = serde_json::to_vec(all).map_err(std::io::Error::other)?;
     let tmp = home.join(format!("{FILE}.tmp"));
     {
         let mut f = std::fs::File::create(&tmp)?;
@@ -196,14 +236,14 @@ pub fn save(home: &Path, ends: &Ends) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The ends kept in the home, if any.
+/// The ends kept in the home (empty when there is no file).
 ///
 /// # Errors
 /// The file is there and cannot be read or parsed.
-pub fn load(home: &Path) -> std::io::Result<Option<Ends>> {
+pub fn load(home: &Path) -> std::io::Result<Vec<Ends>> {
     match std::fs::read(home.join(FILE)) {
-        Ok(b) => serde_json::from_slice(&b).map(Some).map_err(std::io::Error::other),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(b) => serde_json::from_slice(&b).map_err(std::io::Error::other),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
 }
@@ -230,10 +270,13 @@ pub async fn put_all(engine: &Engine, ends: &Ends) -> usize {
     taken
 }
 
-/// Have the ends concluded? Every end is held, and either a claim made here
-/// stands (the node has a ROOT again) or every binding they name is held and
-/// persist's owner reading over those bindings names no owner.
-pub async fn concluded(engine: &Engine, ends: &Ends) -> bool {
+/// Have these ends concluded? Every end is held, and either (for this node's
+/// own key) a claim made here stands, the node having a ROOT again, or every
+/// binding they name is held and persist's owner reading over those bindings
+/// names no owner. `this_node`: this node's key id, when it can be read; ends
+/// about another key (a key Erase everything destroyed) never conclude by a
+/// claim here.
+pub async fn concluded(engine: &Engine, ends: &Ends, this_node: Option<&str>) -> bool {
     let dir = engine.federation_directory();
     let held = dir
         .edition2_statements_about("key:revocation", &ends.node)
@@ -242,7 +285,7 @@ pub async fn concluded(engine: &Engine, ends: &Ends) -> bool {
     if !ends.statement_bytes().iter().all(|s| held.contains(s)) {
         return false;
     }
-    if !crate::auth::bootstrap::is_first_run(engine).await {
+    if this_node == Some(ends.node.as_str()) && !crate::auth::bootstrap::is_first_run(engine).await {
         return true;
     }
     let ids = ends.binding_ids();
@@ -257,55 +300,67 @@ pub async fn concluded(engine: &Engine, ends: &Ends) -> bool {
 /// What one settling step found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settle {
-    /// No file: nothing a reset ended is waiting.
+    /// No file: nothing ended here is waiting.
     Nothing,
-    /// The ends are put and have not concluded yet; the file stays.
+    /// Ends about THIS node's key wait; they are put again shortly.
     Waiting,
-    /// They concluded; the file is removed.
+    /// Only ends about a key that is gone are left: put at every start.
+    Kept,
+    /// Every entry concluded; the file is removed.
     Done,
 }
 
 /// Load the file, leave its bindings out of the owner reading, put its rows,
-/// and remove the file once they have concluded.
+/// and drop each entry once it has concluded.
 pub async fn settle_once(engine: &Engine, home: &Path) -> Settle {
-    let ends = match load(home) {
-        Ok(Some(e)) => e,
-        Ok(None) => return Settle::Nothing,
+    let all = match load(home) {
+        Ok(a) if a.is_empty() => return Settle::Nothing,
+        Ok(a) => a,
         Err(e) => {
             // Kept, never guessed away: without it the old owner comes back.
             tracing::error!(error = %e, file = %home.join(FILE).display(), "owner binding ends: the file does not read; it is kept");
             return Settle::Waiting;
         }
     };
-    note_ended(&ends);
-    put_all(engine, &ends).await;
-    if concluded(engine, &ends).await {
-        match std::fs::remove_file(home.join(FILE)) {
-            Ok(()) => {
-                tracing::info!(node = %ends.node, owner = %ends.owner, "owner binding ends concluded; the file is removed");
-                Settle::Done
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settle::Done,
-            Err(e) => {
-                tracing::warn!(error = %e, "owner binding ends concluded and the file could not be removed");
-                Settle::Waiting
-            }
+    let this_node = crate::node_key::this_node_id(engine).await.ok();
+    let mut left = Vec::new();
+    for ends in all {
+        note_ended(&ends);
+        put_all(engine, &ends).await;
+        if concluded(engine, &ends, this_node.as_deref()).await {
+            tracing::info!(node = %ends.node, owner = %ends.owner, "owner binding ends concluded; dropped from the file");
+        } else {
+            left.push(ends);
         }
-    } else {
+    }
+    if let Err(e) = write_all(home, &left) {
+        tracing::warn!(error = %e, "owner binding ends: the file could not be rewritten");
+    }
+    if left.is_empty() {
+        Settle::Done
+    } else if left.iter().any(|e| this_node.as_deref() == Some(e.node.as_str())) {
         Settle::Waiting
+    } else {
+        Settle::Kept
     }
 }
 
 /// At the node's start, right after its own key record is put and before
 /// anything reads who owns the node: settle once, and keep settling in the
-/// background while the ends wait.
+/// background while ends about this node's key wait.
 pub async fn apply_at_start(engine: &std::sync::Arc<Engine>, home: &Path) {
-    if settle_once(engine, home).await != Settle::Waiting {
-        return;
+    match settle_once(engine, home).await {
+        Settle::Waiting => {}
+        Settle::Kept => {
+            tracing::info!(file = %home.join(FILE).display(),
+                "owner binding ends of an erased node key are put in the store for the mesh to carry; kept until they conclude");
+            return;
+        }
+        Settle::Nothing | Settle::Done => return,
     }
     tracing::warn!(
         file = %home.join(FILE).display(),
-        "owner binding ends of a reset are waiting: this node reads UNOWNED until somebody claims it; \
+        "owner binding ends of Start over are waiting: this node reads UNOWNED until somebody claims it; \
          the ends are put again until they conclude"
     );
     let engine = std::sync::Arc::clone(engine);
@@ -325,14 +380,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_file_round_trips_and_a_missing_file_is_none() {
+    fn the_file_keeps_a_list_and_a_missing_file_is_empty() {
         let home = std::env::temp_dir().join(format!(
             "ciris-ends-{}-{}",
             std::process::id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
         ));
         std::fs::create_dir_all(&home).unwrap();
-        assert!(load(&home).unwrap().is_none());
+        assert!(load(&home).unwrap().is_empty());
         let ends = Ends {
             node: "urn:node-alice".into(),
             owner: "urn:alice".into(),
@@ -342,10 +397,15 @@ mod tests {
             at_ms: 1,
         };
         save(&home, &ends).unwrap();
-        assert_eq!(load(&home).unwrap(), Some(ends.clone()));
+        let other = Ends { node: "urn:node-alice-2".into(), bindings: vec!["ef".repeat(32)], ..ends.clone() };
+        save(&home, &other).unwrap();
+        save(&home, &ends).unwrap();
+        assert_eq!(load(&home).unwrap(), vec![other.clone(), ends.clone()], "one entry per node and bindings");
         note_ended(&ends);
         assert!(is_ended(&ciris_persist::federation::edition2::names::RowId([0xab; 32])));
         assert!(!is_ended(&ciris_persist::federation::edition2::names::RowId([0xac; 32])));
+        write_all(&home, &[]).unwrap();
+        assert!(!home.join(FILE).exists(), "an empty list removes the file");
         let _ = std::fs::remove_dir_all(&home);
     }
 }

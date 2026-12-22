@@ -237,7 +237,7 @@ async fn another_person_claims_it_and_the_first_ones_other_node_lets_it_go() {
     let (bob_dir, bob, bob_record, b) = person().await;
     claim(&t2, &w.node, &bob_dir, &bob, &bob_record).await;
     assert_eq!(node_owner(&t2, &w.node).await.expect("reading"), Some(b.clone()), "bob owns N");
-    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Done, "a claim stands: the file goes");
+    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Done, "the ends concluded: the file goes");
     carry(&t2, &w.other).await;
     let owned = format!(
         "{:?}",
@@ -272,4 +272,61 @@ async fn a_key_that_is_not_the_owners_signs_no_end() {
     // A node with no owner has nothing to end.
     let (u, unowned) = store_for(&node_signer()).await;
     assert_eq!(ends::sign_ends(&u, &alice, &unowned).await.expect("read"), None);
+}
+
+/// Erase everything: the ends are signed with the key about to be destroyed
+/// and kept in the home; the next start runs on a NEW node key, puts them in
+/// its store (`Settle::Kept`: they are about a key that is gone), and from
+/// there they reach alice's other node, which then no longer counts the old
+/// device as hers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_erase_everything_the_kept_ends_leave_from_the_new_key() {
+    let (w, _t2) = reset_world().await;
+    let home = w.home.home();
+    // The erased device starts on a new key and an empty store.
+    let (t3, new_node) = store_for(&node_signer()).await;
+    assert_ne!(new_node, w.node);
+    assert_eq!(ends::settle_once(&t3, &home).await, Settle::Kept, "ends about a key that is gone are kept, not waited on");
+    assert!(home.join(ends::FILE).exists(), "the file stays: this device can never sign them again");
+    assert_eq!(node_owner(&t3, &new_node).await.expect("reading"), None, "the new key is unclaimed");
+    carry(&t3, &w.other).await;
+    assert_eq!(
+        owner_reading_of(w.other.federation_directory().as_ref(), &w.node, &binding_ids(&w.ends)).await,
+        Ok(None),
+        "the other node reads the erased device's binding as ended"
+    );
+}
+
+/// The end arrives BEFORE the binding it names (a cleared store, the end put
+/// at the start, the binding back over the mesh later): once both are held,
+/// persist's own reading (no filter of this server's) names no owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_put_before_its_binding_ends_it_when_the_binding_arrives() {
+    let (w, t2) = reset_world().await;
+    ends::put_all(&t2, &w.ends).await;
+    carry(&w.other, &t2).await;
+    let dir = t2.federation_directory();
+    for id in binding_ids(&w.ends) {
+        assert!(!dir.edition2_voices(&id).await.unwrap_or_default().is_empty(), "premise: the binding is held");
+    }
+    // Put again, as the start's settling does, in case the door kept nothing
+    // while the binding was missing.
+    ends::put_all(&t2, &w.ends).await;
+    assert_eq!(owner_reading_of(dir.as_ref(), &w.node, &binding_ids(&w.ends)).await, Ok(None));
+}
+
+/// The binding is held first and the end comes after: the reading moves from
+/// the owner to none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_put_after_its_binding_ends_it() {
+    let (w, t2) = reset_world().await;
+    carry(&w.other, &t2).await;
+    let dir = t2.federation_directory();
+    assert_eq!(
+        owner_reading_of(dir.as_ref(), &w.node, &binding_ids(&w.ends)).await,
+        Ok(Some(w.a.clone())),
+        "premise: the binding alone names alice"
+    );
+    assert!(ends::put_all(&t2, &w.ends).await >= 1, "the door takes the end");
+    assert_eq!(owner_reading_of(dir.as_ref(), &w.node, &binding_ids(&w.ends)).await, Ok(None));
 }

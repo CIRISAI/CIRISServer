@@ -5294,7 +5294,8 @@ impl RoomsHost {
         use ciris_persist::ask::rows::Loaded;
         let dir = self.engine.federation_directory();
         let who = person.to_owned();
-        let owned = ciris_persist::ask::audience::owned_nodes(dir.as_ref(), &who).await.map_err(store)?;
+        // CIRISServer#1092: a device whose bindings a reset of this home ended is not counted.
+        let owned = crate::owner_binding_ends::without_ended(ciris_persist::ask::audience::owned_nodes(dir.as_ref(), &who).await.map_err(store)?);
         let mut owners = seats::person_keys(dir.as_ref(), &who).await.map_err(store)?;
         owners.insert(who.clone());
         let revocation = ciris_verify_core::namespace_match::family_id("key:revocation");
