@@ -5799,6 +5799,41 @@ impl RoomsHost {
         self.mail_pass_held(person, waited.elapsed()).await
     }
 
+    /// Two people who both open the chat before either's invitation arrives
+    /// found two rooms; each side then holds the other's invitation beside
+    /// its own room. The lower room id is kept on both sides: this side
+    /// accepts the other's invitation and marks its own room superseded.
+    /// Run after mail arrives (the mail pass) and by the write routes; it
+    /// needs the person's pen, so a read route never runs it.
+    pub async fn settle_pair_races(&self, owner: &str, w: &Writer) {
+        let Ok(held) = self.invitations().await else {
+            return;
+        };
+        for inv in held {
+            let Some(other) = inv.pair_with.as_deref() else {
+                continue;
+            };
+            let Ok(Some(mine)) = self.pair_room(owner, other).await else {
+                continue;
+            };
+            if mine.group == inv.room || mine.roster.len() >= 2 || inv.room.as_str() >= mine.group.as_str() {
+                continue;
+            }
+            match self.answer(w, &inv.room, true).await {
+                Ok(_) => {
+                    if let Err(e) = self.remember_pair(owner, other, &inv.room).await {
+                        tracing::warn!(refusal = %e, "chat: the settled pair room is not remembered");
+                    }
+                    if let Err(e) = self.mark_superseded(&mine.group, &inv.room).await {
+                        tracing::warn!(refusal = %e, "chat: the losing pair room is not marked");
+                    }
+                    tracing::info!(kept = %inv.room, left = %mine.group, "chat: two rooms for one pair; the lower id is kept");
+                }
+                Err(r) => tracing::info!(refusal = %r, "chat: the pair race is not settled yet"),
+            }
+        }
+    }
+
     /// A read route's mail read when no mail loop runs: read the mail only
     /// when no pass is running; otherwise answer from what is held.
     /// `false`: a pass was running.
@@ -5833,6 +5868,14 @@ impl RoomsHost {
         let t2 = std::time::Instant::now();
         self.learn_names().await;
         let t_names = t2.elapsed();
+        // Mail arrived, so an invitation crossing this person's own new chat
+        // may be held now: the read routes no longer settle it (they open no
+        // pen), so the pass that has the pen does.
+        if read > 0 {
+            // `mail_lock` is held by this pass; `answer` takes its own locks,
+            // never the mail lock.
+            self.settle_pair_races(person.iss(), person).await;
+        }
         let total = t0.elapsed();
         // A slow pass names where its time went (owner's phone 2026-12-21:
         // list routes waited 10 to 30 s and no log line said on what).

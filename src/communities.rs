@@ -130,14 +130,19 @@ async fn read_mail_unless_busy(st: &ChatState, headers: &HeaderMap, owner: &Owne
     if owner.caller.actor.is_some() {
         return;
     }
+    // The mail is read by the mail loop, woken now, never inside a read, and
+    // a read opens NO PEN: opening the owner's key cost every read about
+    // 0.7 s on a TPM-sealed home and repeated key imports on a phone (the
+    // agent's measurement on 0.7.6's second test build, 2026-12-22). The loop
+    // holds the pen and settles a crossed chat of two after its pass.
+    if crate::room_mail::running() {
+        crate::room_mail::poke();
+        return;
+    }
+    // No mail loop in this process (a bare engine, as in the two-node
+    // tests): the read reads, with the pen it then has to open.
     if let Ok(w) = chat_pen_of(st, headers, owner).await {
-        // The mail is read by the mail loop, woken now, never inside a read:
-        // on the owner's phone a pass run in the request held the room list
-        // at about 5.5 s even with nothing else running (2026-12-21).
-        if crate::room_mail::running() {
-            crate::room_mail::poke();
-        } else if let Err(e) = st.rooms.read_mail_if_idle(&w).await {
-            // No mail loop in this process (a bare engine): the read reads.
+        if let Err(e) = st.rooms.read_mail_if_idle(&w).await {
             tracing::info!(error = %e, "rooms: mail not read");
         }
         settle_pair_races(st, &owner.key_id, &w).await;
@@ -167,32 +172,7 @@ async fn read_mail(st: &ChatState, headers: &HeaderMap, owner: &Owner) {
 /// otherwise leave the pair with no room); the losing invitation is shown
 /// `superseded` in the inbox.
 pub(crate) async fn settle_pair_races(st: &ChatState, owner: &str, w: &Writer) {
-    let Ok(held) = st.rooms.invitations().await else {
-        return;
-    };
-    for inv in held {
-        let Some(other) = inv.pair_with.as_deref() else {
-            continue;
-        };
-        let Ok(Some(mine)) = st.rooms.pair_room(owner, other).await else {
-            continue;
-        };
-        if mine.group == inv.room || mine.roster.len() >= 2 || inv.room.as_str() >= mine.group.as_str() {
-            continue;
-        }
-        match st.rooms.answer(w, &inv.room, true).await {
-            Ok(_) => {
-                if let Err(e) = st.rooms.remember_pair(owner, other, &inv.room).await {
-                    tracing::warn!(refusal = %e, "chat: the settled pair room is not remembered");
-                }
-                if let Err(e) = st.rooms.mark_superseded(&mine.group, &inv.room).await {
-                    tracing::warn!(refusal = %e, "chat: the losing pair room is not marked");
-                }
-                tracing::info!(kept = %inv.room, left = %mine.group, "chat: two rooms for one pair; the lower id is kept");
-            }
-            Err(r) => tracing::info!(refusal = %r, "chat: the pair race is not settled yet"),
-        }
-    }
+    st.rooms.settle_pair_races(owner, w).await;
 }
 
 pub(crate) async fn room_as_member(st: &ChatState, owner: &Owner, id: &str) -> Result<RoomView, Response> {

@@ -77,6 +77,7 @@ pub async fn log_error_responses(req: Request, next: Next) -> Response {
     let (guard, in_flight_at_start) = InFlight::enter();
     let cpu0 = process_cpu_ms();
     let reads0 = store_reads();
+    let keys0 = crate::owner_signer_capsule::key_open_totals();
     let resp = next.run(req).await;
     drop(guard);
     let status = resp.status();
@@ -113,6 +114,10 @@ pub async fn log_error_responses(req: Request, next: Next) -> Response {
                 store_contexts_built = d(2),
                 store_standings_read = d(3),
                 store_seat_gathers = d(4),
+                // The owner's key opened for requests meanwhile (a sealed
+                // key costs a TPM round trip each time), and the time in it.
+                owner_key_opens = crate::owner_signer_capsule::key_open_totals().0.saturating_sub(keys0.0),
+                owner_key_open_ms = crate::owner_signer_capsule::key_open_totals().1.saturating_sub(keys0.1),
                 "request slow (counts are process-wide over the request; in_flight sizes what ran beside it)"
             );
         }

@@ -199,6 +199,35 @@ impl OwnerSignerCapsule {
 }
 }
 
+static KEY_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static KEY_OPEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times this process has opened the owner's key for a request, and
+/// the milliseconds that took in all. A slow request's log line carries the
+/// change over the request (owner's phone, 2026-12-21: reads took seconds and
+/// the log could not say the time went to opening keys).
+#[must_use]
+pub fn key_open_totals() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (KEY_OPENS.load(Relaxed), KEY_OPEN_MS.load(Relaxed))
+}
+
+struct KeyOpenTimer(std::time::Instant);
+
+impl KeyOpenTimer {
+    fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+}
+
+impl Drop for KeyOpenTimer {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        KEY_OPENS.fetch_add(1, Relaxed);
+        KEY_OPEN_MS.fetch_add(u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX), Relaxed);
+    }
+}
+
 /// Acquire the capsule for a bearer token, or say precisely why not.
 ///
 /// `user_key_id` / `seed_dir` are the node's configured owner-seed location —
@@ -243,6 +272,7 @@ pub async fn acquire(
     // THE ENFORCED CHOKE POINT — not a second path to the seed. `resolve_user_signer`
     // re-checks its own authorization, so this gate and that one must BOTH hold.
     let alias = crate::active_user_alias(&seed_dir, user_key_id);
+    let _timed = KeyOpenTimer::start();
     match crate::compose::resolve_user_signers(
         engine,
         crate::compose::FedIdUse::OwnerSession,
