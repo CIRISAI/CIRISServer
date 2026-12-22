@@ -11,54 +11,82 @@
 //!
 //! Until `peer:block` is named the two acts run only when the request asks
 //! (`"refuse": true`); the app's plain `{"trust": "blocked"}` saves the label
-//! only, as in 0.7.6 (the lead's ruling, 2026-12-22). A second block writes nothing new; any other word withdraws the refusal and
-//! rejoins nothing; a delegate may do neither; the answer says what a block
-//! does not refuse yet, and the node does not name `peer:block` until it does.
+//! only, as in 0.7.6 (the lead's ruling, 2026-12-22). A second block writes
+//! nothing new; any other word withdraws the refusal and rejoins nothing; a
+//! delegate may do neither; the answer says what a block does not refuse
+//! yet, and the node does not name `peer:block` until it does.
 //!
-//! One node, no mesh: what crosses nodes is the harness scenario
-//! (`harness/scenarios_077/block_scenarios.py`).
+//! On `rooms_support` (a claimed node with its owner session and the chat
+//! router, where `peer_block::routes` is mounted), no mesh: what crosses
+//! nodes is `peer_block_gate_v62` and the harness scenario
+//! (`harness/scenarios_077/block_scenarios.py`). The peer is a second node's
+//! person, whose record is given to the first node as a contact's would be.
+//!
+//! The unblocks run persist's withdrawal door (about 1 MB of stack in a debug
+//! build): run on a larger thread if libtest's 2 MiB overflows.
 
-#[path = "support/owned_node.rs"]
-mod owned_node;
+mod rooms_support;
 
-use std::sync::Arc;
+#[allow(unused_imports)]
+use ciris_persist::federation::FederationDirectory as _;
+use serde_json::{json, Value};
 
-use serde_json::json;
+use rooms_support::Node;
 
-use owned_node::{assert_refused, Person};
+/// One at a time: a node sets the process's `CIRIS_HOME` when it is made
+/// (`rooms_support::node_inner`), and two tests making nodes at once would
+/// cross them.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The chat surface over `p`'s node (the block route is on it: a block
-/// leaves rooms with the person's pen). One router per test: the rooms host
-/// keeps the pair rooms it opened.
-fn chat_router(p: &Person) -> axum::Router {
-    let data = std::env::temp_dir().join(format!(
-        "peer-block-{}-{}-{}",
-        p.name,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&data).expect("rooms data dir");
-    let rooms = ciris_server::rooms::RoomsHost::new(
-        Arc::clone(&p.engine),
-        data,
-        None,
-        ciris_server::rooms::Inbox::new(),
+/// Assert a refusal's status AND its stable id.
+#[track_caller]
+fn assert_refused(got: &(axum::http::StatusCode, Value), status: u16, id: &str) {
+    assert_eq!(
+        (got.0.as_u16(), got.1["reason_id"].as_str()),
+        (status, Some(id)),
+        "expected {status} {id}, got {} {}",
+        got.0,
+        got.1
     );
-    ciris_server::contacts_chat::router(
-        Arc::clone(&p.engine),
-        Arc::new(ciris_server::gone::edge::identity::LocalSigner),
-        p.owner.seed_dir.clone(),
-        rooms,
-    )
 }
 
-/// The peers this node refuses, as persist reads them (`refused_list`):
-/// per peer, the refusal rows that stand.
-async fn refused(p: &Person) -> std::collections::BTreeMap<String, Vec<String>> {
-    ciris_persist::ask::claims::refused_list(p.engine.federation_directory().as_ref(), &p.node_key_id)
+/// Two claimed nodes, no mesh: `a` holds `b`'s person record (the trust route
+/// answers 404 for a person the node does not hold).
+async fn two(a_name: &'static str, a_seed: u8, b_name: &'static str, b_seed: u8) -> (Node, Node) {
+    let a = rooms_support::node(a_name, a_seed, None).await;
+    let b = rooms_support::node(b_name, b_seed, None).await;
+    for n in [&a, &b] {
+        if let Err(e) = &n.claimed {
+            panic!("claim of node {}: {e}", n.name);
+        }
+    }
+    knows(&a, &b).await;
+    (a, b)
+}
+
+/// Give `on` the person record of `of`, as a contact's node would hold it.
+async fn knows(on: &Node, of: &Node) {
+    let dir = on.engine.federation_directory();
+    if dir.lookup_public_key(&of.person).await.expect("lookup").is_some() {
+        return;
+    }
+    let rec = of
+        .engine
+        .federation_directory()
+        .lookup_public_key(&of.person)
+        .await
+        .expect("lookup")
+        .expect("a node holds its person's record");
+    dir.put_public_key(ciris_persist::federation::types::SignedKeyRecord { record: rec })
+        .await
+        .expect("register the person");
+}
+
+/// The peers this node refuses, as persist reads them (`refused_list`, with
+/// the node's id as persist's door uses it): per peer, the refusal rows that
+/// stand.
+async fn refused(n: &Node) -> std::collections::BTreeMap<String, Vec<String>> {
+    ciris_persist::ask::claims::refused_list(n.engine.federation_directory().as_ref(), &n.node_key)
         .await
         .expect("refused_list")
         .into_iter()
@@ -69,62 +97,68 @@ async fn refused(p: &Person) -> std::collections::BTreeMap<String, Vec<String>> 
 /// `PUT …/trust`. A `blocked` here asks for the real block explicitly
 /// (`"refuse": true`): until `peer:block` is named a plain `blocked` is the
 /// label only ([`put_body`] sends one).
-async fn put_trust(
-    p: &Person,
-    router: &axum::Router,
-    peer: &str,
-    trust: &str,
-    bearer: &str,
-) -> (axum::http::StatusCode, serde_json::Value) {
+async fn put_trust(n: &Node, peer: &str, trust: &str, bearer: &str) -> (axum::http::StatusCode, Value) {
     let body = if trust == "blocked" {
         json!({ "trust": trust, "refuse": true })
     } else {
         json!({ "trust": trust })
     };
-    put_body(p, router, peer, body, bearer).await
+    put_body(n, peer, body, bearer).await
 }
 
-async fn put_body(
-    p: &Person,
-    router: &axum::Router,
-    peer: &str,
-    body: serde_json::Value,
-    bearer: &str,
-) -> (axum::http::StatusCode, serde_json::Value) {
-    p.call_on(
-        router.clone(),
-        "PUT",
-        &format!("/v1/federation/peers/{peer}/trust"),
-        Some(bearer),
-        Some(body),
-    )
-    .await
+async fn put_body(n: &Node, peer: &str, body: Value, bearer: &str) -> (axum::http::StatusCode, Value) {
+    rooms_support::call(&n.chat, "PUT", &format!("/v1/federation/peers/{peer}/trust"), Some(bearer), Some(body)).await
 }
 
-#[tokio::test]
+/// A DELEGATED session (`dgrant:`) for `n`'s owner: the owner's role, an
+/// actor set. Persist 63 reads no `delegates_to` row, so the node refuses
+/// such a bearer at the session (`resolve_bearer`), before any route runs.
+fn delegated_session(n: &Node) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    ciris_server::auth::session::register_delegated_grant(ciris_server::auth::session::DelegatedGrant {
+        owner_wa_id: format!("wa-{}", n.name),
+        owner_role: ciris_server::auth::roles::UserRole::SystemAdmin,
+        owner_key_id: n.person.clone(),
+        client_id: format!("{}-helper", n.name),
+        scope: "owner:act-on-behalf".to_string(),
+        expires_at: now + 600,
+        issued_at: now,
+        purpose: Some("a helper".to_string()),
+        attestation_id: None,
+        constraints: ciris_server::auth::session::DelegationConstraints::default(),
+    })
+}
+
+fn ids(list: &Value) -> Vec<String> {
+    list["communities"]
+        .as_array()
+        .expect("communities")
+        .iter()
+        .filter_map(|c| c["community_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_block_refuses_the_peer_and_leaves_the_room_of_two_only() {
-    let alice = Person::new("block-alice").await;
-    let bob = Person::new("block-bob").await;
-    alice.knows(&bob).await;
-    let chat = chat_router(&alice);
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (alice, bob) = two("pb-alice", 0x41, "pb-bob", 0x42).await;
 
     // A chat of two with Bob (founded and held here; no mesh, so the
     // invitation may not leave), and a room that is not a room of two.
-    let (st, pair) = alice
-        .call_on(chat.clone(), "POST", "/v1/chat", Some(&alice.bearer), Some(json!({ "key_id": bob.key() })))
-        .await;
+    let (st, pair) = alice.post("/v1/chat", json!({ "key_id": bob.person })).await;
     assert_eq!(st.as_u16(), 200, "open the chat of two: {pair}");
     let pair_room = pair["community_id"].as_str().expect("community_id").to_owned();
-    let (st, other) = alice
-        .call_on(chat.clone(), "POST", "/v1/communities", Some(&alice.bearer), Some(json!({ "name": "three" })))
-        .await;
+    let (st, other) = alice.post("/v1/communities", json!({ "name": "three" })).await;
     assert_eq!(st.as_u16(), 201, "found a room: {other}");
     let other_room = other["community_id"].as_str().expect("community_id").to_owned();
 
     // Block.
-    let (st, got) = put_trust(&alice, &chat, bob.key(), "blocked", &alice.bearer).await;
+    let (st, got) = put_trust(&alice, &bob.person, "blocked", &alice.token).await;
     assert_eq!(st.as_u16(), 200, "block: {got}");
-    assert_eq!(got["data"]["key_id"], json!(bob.key()), "{got}");
+    assert_eq!(got["data"]["key_id"], json!(bob.person), "{got}");
     assert_eq!(got["data"]["trust"], json!("blocked"), "{got}");
     assert_eq!(got["data"]["refused"], json!(true), "{got}");
     assert_eq!(got["block"]["refused"], json!(true), "{got}");
@@ -158,151 +192,140 @@ async fn a_block_refuses_the_peer_and_leaves_the_room_of_two_only() {
 
     // Persist reads one refusal of Bob, the row the route named.
     let held = refused(&alice).await;
-    assert_eq!(held.get(bob.key()).map(Vec::len), Some(1), "persist's refused_list: {held:?}");
-    assert_eq!(json!(held[bob.key()][0]), rows[0], "the row persist reads is the row written");
+    assert_eq!(held.get(&bob.person).map(Vec::len), Some(1), "persist's refused_list: {held:?}");
+    assert_eq!(json!(held[&bob.person][0]), rows[0], "the row persist reads is the row written");
 
     // The room list no longer carries the chat of two; the other room stays.
-    let (st, list) = alice.call_on(chat.clone(), "GET", "/v1/communities", Some(&alice.bearer), None).await;
+    let (st, list) = alice.get("/v1/communities").await;
     assert_eq!(st.as_u16(), 200, "{list}");
-    let ids: Vec<&str> = list["communities"]
-        .as_array()
-        .expect("communities")
-        .iter()
-        .filter_map(|c| c["community_id"].as_str())
-        .collect();
-    assert!(!ids.contains(&pair_room.as_str()), "the chat of two is still listed: {list}");
-    assert!(ids.contains(&other_room.as_str()), "the other room is gone: {list}");
+    let listed = ids(&list);
+    assert!(!listed.contains(&pair_room), "the chat of two is still listed: {list}");
+    assert!(listed.contains(&other_room), "the other room is gone: {list}");
 }
 
 /// The app's plain request, while `peer:block` is not named: the label only,
 /// as in 0.7.6. No refusal, no room left; the state says the label is no
 /// refusal (`refused: false`).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_plain_block_is_the_label_only() {
-    let alice = Person::new("block-plain-alice").await;
-    let bob = Person::new("block-plain-bob").await;
-    alice.knows(&bob).await;
-    let chat = chat_router(&alice);
-    let (st, pair) = alice
-        .call_on(chat.clone(), "POST", "/v1/chat", Some(&alice.bearer), Some(json!({ "key_id": bob.key() })))
-        .await;
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (alice, bob) = two("pb-plain-alice", 0x43, "pb-plain-bob", 0x44).await;
+    let (st, pair) = alice.post("/v1/chat", json!({ "key_id": bob.person })).await;
     assert_eq!(st.as_u16(), 200, "open the chat of two: {pair}");
     let pair_room = pair["community_id"].as_str().expect("community_id").to_owned();
 
-    let (st, got) = put_body(&alice, &chat, bob.key(), json!({ "trust": "blocked" }), &alice.bearer).await;
+    let (st, got) = put_body(&alice, &bob.person, json!({ "trust": "blocked" }), &alice.token).await;
     assert_eq!(st.as_u16(), 200, "plain block: {got}");
     assert_eq!(got["data"]["refused"], json!(false), "{got}");
     assert_eq!(got["block"]["refused"], json!(false), "{got}");
     assert!(got["block"].get("left_rooms").is_none(), "a plain block left rooms: {got}");
     assert!(refused(&alice).await.is_empty(), "a plain block wrote a refusal");
-    let (st, list) = alice.call_on(chat.clone(), "GET", "/v1/communities", Some(&alice.bearer), None).await;
+    let (st, list) = alice.get("/v1/communities").await;
     assert_eq!(st.as_u16(), 200, "{list}");
-    assert!(
-        list["communities"]
-            .as_array()
-            .expect("communities")
-            .iter()
-            .any(|c| c["community_id"] == json!(pair_room)),
-        "a plain block left the chat of two: {list}"
-    );
+    assert!(ids(&list).contains(&pair_room), "a plain block left the chat of two: {list}");
 
     // `"refuse": false` is the same plain label.
-    let (st, got) = put_body(&alice, &chat, bob.key(), json!({ "trust": "blocked", "refuse": false }), &alice.bearer).await;
+    let (st, got) = put_body(&alice, &bob.person, json!({ "trust": "blocked", "refuse": false }), &alice.token).await;
     assert_eq!(st.as_u16(), 200, "{got}");
     assert!(refused(&alice).await.is_empty(), "refuse:false wrote a refusal");
 }
 
 /// Unblocking withdraws a standing refusal whatever the body says; a plain
 /// `blocked` over it leaves it standing.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_plain_block_leaves_a_refusal_standing_and_an_unblock_lifts_it() {
-    let alice = Person::new("block-mixed-alice").await;
-    let bob = Person::new("block-mixed-bob").await;
-    alice.knows(&bob).await;
-    let chat = chat_router(&alice);
-    let (st, _) = put_trust(&alice, &chat, bob.key(), "blocked", &alice.bearer).await;
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (alice, bob) = two("pb-mixed-alice", 0x45, "pb-mixed-bob", 0x46).await;
+    let (st, _) = put_trust(&alice, &bob.person, "blocked", &alice.token).await;
     assert_eq!(st.as_u16(), 200);
-    let (st, got) = put_body(&alice, &chat, bob.key(), json!({ "trust": "blocked" }), &alice.bearer).await;
+    let (st, got) = put_body(&alice, &bob.person, json!({ "trust": "blocked" }), &alice.token).await;
     assert_eq!(st.as_u16(), 200, "{got}");
     assert_eq!(got["data"]["refused"], json!(true), "{got}");
-    assert_eq!(refused(&alice).await.get(bob.key()).map(Vec::len), Some(1), "a plain block lifted the refusal");
-    let (st, got) = put_body(&alice, &chat, bob.key(), json!({ "trust": "untrusted", "refuse": true }), &alice.bearer).await;
+    assert_eq!(refused(&alice).await.get(&bob.person).map(Vec::len), Some(1), "a plain block lifted the refusal");
+    let (st, got) =
+        put_body(&alice, &bob.person, json!({ "trust": "untrusted", "refuse": true }), &alice.token).await;
     assert_eq!(st.as_u16(), 200, "{got}");
-    assert!(refused(&alice).await.get(bob.key()).is_none(), "an unblock left the refusal standing");
+    assert!(refused(&alice).await.get(&bob.person).is_none(), "an unblock left the refusal standing");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_block_writes_nothing_and_an_unblock_withdraws() {
-    let alice = Person::new("block-twice-alice").await;
-    let bob = Person::new("block-twice-bob").await;
-    alice.knows(&bob).await;
-    let chat = chat_router(&alice);
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (alice, bob) = two("pb-twice-alice", 0x47, "pb-twice-bob", 0x48).await;
 
-    let (st, first) = put_trust(&alice, &chat, bob.key(), "blocked", &alice.bearer).await;
+    let (st, first) = put_trust(&alice, &bob.person, "blocked", &alice.token).await;
     assert_eq!(st.as_u16(), 200, "first block: {first}");
-    let (st, second) = put_trust(&alice, &chat, bob.key(), "blocked", &alice.bearer).await;
+    let (st, second) = put_trust(&alice, &bob.person, "blocked", &alice.token).await;
     assert_eq!(st.as_u16(), 200, "second block: {second}");
     assert_eq!(second["block"]["already_refused"], json!(true), "{second}");
     assert_eq!(second["block"]["refusal_rows"], first["block"]["refusal_rows"], "no second row");
-    assert_eq!(refused(&alice).await.get(bob.key()).map(Vec::len), Some(1), "one refusal stands");
+    assert_eq!(refused(&alice).await.get(&bob.person).map(Vec::len), Some(1), "one refusal stands");
 
     // Unblock: any other word withdraws the refusal.
-    let (st, un) = put_trust(&alice, &chat, bob.key(), "trusted", &alice.bearer).await;
+    let (st, un) = put_trust(&alice, &bob.person, "trusted", &alice.token).await;
     assert_eq!(st.as_u16(), 200, "unblock: {un}");
     assert_eq!(un["block"]["refused"], json!(false), "{un}");
     assert_eq!(un["block"]["withdrawn_rows"], first["block"]["refusal_rows"], "{un}");
     assert_ne!(un["data"]["trust"], json!("blocked"), "{un}");
-    assert!(refused(&alice).await.get(bob.key()).is_none(), "the refusal still stands after an unblock");
+    assert!(refused(&alice).await.get(&bob.person).is_none(), "the refusal still stands after an unblock");
 
     // A second unblock has nothing to withdraw.
-    let (st, again) = put_trust(&alice, &chat, bob.key(), "trusted", &alice.bearer).await;
+    let (st, again) = put_trust(&alice, &bob.person, "trusted", &alice.token).await;
     assert_eq!(st.as_u16(), 200, "{again}");
     assert_eq!(again["block"]["withdrawn_rows"], json!([]), "{again}");
 }
 
-#[tokio::test]
+/// A delegate may neither block nor lift a block. On persist 63 a delegated
+/// bearer is refused at the session (no `delegates_to` row is read), so the
+/// answer is the owner gate's 401; the route's own delegate refusal
+/// (`peer.block_delegation_denied`, `ChatAuthor` is never delegatable) is
+/// the second line and is not reached here. Either way nothing is written
+/// and nothing is withdrawn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delegate_may_not_block() {
-    let alice = Person::new("block-delegate-alice").await;
-    let bob = Person::new("block-delegate-bob").await;
-    alice.knows(&bob).await;
-    let chat = chat_router(&alice);
-    let delegate = alice.delegated_session().await;
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (alice, bob) = two("pb-delegate-alice", 0x49, "pb-delegate-bob", 0x4a).await;
+    let delegate = delegated_session(&alice);
 
-    let got = put_trust(&alice, &chat, bob.key(), "blocked", &delegate).await;
-    assert_refused(&got, 403, "peer.block_delegation_denied");
+    let got = put_trust(&alice, &bob.person, "blocked", &delegate).await;
+    assert_refused(&got, 401, "auth.owner_gate.invalid_session");
     assert!(refused(&alice).await.is_empty(), "a refused block wrote a refusal");
 
     // Nor lift the owner's block.
-    let (st, _) = put_trust(&alice, &chat, bob.key(), "blocked", &alice.bearer).await;
+    let (st, _) = put_trust(&alice, &bob.person, "blocked", &alice.token).await;
     assert_eq!(st.as_u16(), 200);
-    let got = put_trust(&alice, &chat, bob.key(), "trusted", &delegate).await;
-    assert_refused(&got, 403, "peer.block_delegation_denied");
-    assert_eq!(refused(&alice).await.get(bob.key()).map(Vec::len), Some(1), "a delegate lifted the block");
+    let got = put_trust(&alice, &bob.person, "trusted", &delegate).await;
+    assert_refused(&got, 401, "auth.owner_gate.invalid_session");
+    assert_eq!(refused(&alice).await.get(&bob.person).map(Vec::len), Some(1), "a delegate lifted the block");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_block_names_a_known_peer_and_not_oneself() {
-    let alice = Person::new("block-gates-alice").await;
-    let chat = chat_router(&alice);
+    let _one = ONE_AT_A_TIME.lock().await;
+    let alice = rooms_support::node("pb-gates-alice", 0x4b, None).await;
+    if let Err(e) = &alice.claimed {
+        panic!("claim of node {}: {e}", alice.name);
+    }
 
-    let (st, got) = put_trust(&alice, &chat, "no-such-peer", "blocked", &alice.bearer).await;
+    let (st, got) = put_trust(&alice, "no-such-peer", "blocked", &alice.token).await;
     assert_eq!(st.as_u16(), 404, "{got}");
     assert_eq!(got["error"], json!("PEER_NOT_FOUND"), "{got}");
 
-    let got = put_trust(&alice, &chat, alice.key(), "blocked", &alice.bearer).await;
+    let got = put_trust(&alice, &alice.person, "blocked", &alice.token).await;
     assert_refused(&got, 400, "peer.block_self");
 
-    let got = put_trust(&alice, &chat, alice.key(), "bestie", &alice.bearer).await;
+    let got = put_trust(&alice, &alice.person, "bestie", &alice.token).await;
     assert_refused(&got, 400, "peer.trust_malformed");
     assert!(refused(&alice).await.is_empty());
 }
 
-/// Not named while a block still lets an invitation, a contact request or a
-/// direct link through (`peer_block::NOT_YET`): the app's text would promise
-/// more than the node does (CIRISServer#1023).
-#[tokio::test]
+/// Not named while a block still lets a contact request or a direct link
+/// through (`peer_block::NOT_YET`): the app's text would promise more than the
+/// node does (CIRISServer#1023).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_node_does_not_name_peer_block_yet() {
-    let alice = Person::new("block-word-alice").await;
+    let _one = ONE_AT_A_TIME.lock().await;
+    let alice = rooms_support::node("pb-word-alice", 0x4c, None).await;
     let declared = ciris_server::conformance::declared(&alice.engine).await;
     assert!(
         !declared.features.iter().any(|f| f == "peer:block"),
