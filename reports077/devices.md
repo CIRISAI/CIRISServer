@@ -195,3 +195,101 @@ What the candidate (edge dae06a6) does:
 > The server side (0.7.7) shows a new join on a link whose earlier join was decided, answers a repeat join of a device it already seated with the same seat, and decides by the link the owner was shown after a move. The harness scenarios `add_device_after_restart` and `add_device_restart_mid_join` in CIRISServer `harness/scenarios_077/devices_scenarios.py` reproduce both cases.
 
 I did not add a server retry for a join answered `Busy`: that would be a server re-ask of the kind I was told not to build.
+
+---
+
+# Round 2: what sealed mail is addressed to, and the mailbox bound
+
+## The answer: yes, a pen's key id is addressed (category d), so Part 2 was NOT done
+
+**Yes.** Since **v0.7.2**, every call's ring, and every call word that answers or follows it, is sealed to and addressed to a DEVICE's own room key (`identity_ref(pen.kid)`). That covers the answer (here, busy, not-in), the end and the decline. On a later device of a person, that key is not its voice's id.
+
+- The ring list is `call_ring::ring_targets` → `RoomsHost::seated_devices` → `seated_keys` → persist `seats::wrap_set_to`, which lists each key with its voice.
+- `send_ring(&d.key, ..)` addresses `d.key`, the device key (src/call_ring.rs:1008, 1150, and `send_word` at 925 and 1209).
+- Replies go to `From::address()`, the `from_key` the ringing device named, which is its own room key (src/call_ring.rs:739, 752, 801, 1300, 1322; the device fills `from_key` with its own key at src/call_ring.rs:796).
+- The scope is `RoomBody`.
+- Senders that do this: v0.7.2, v0.7.3, v0.7.5, v0.7.6 and 0.7.7. v0.7.1 and v0.6.15 ring each roster VOICE instead (`ring_targets` over `view.roster`), which is category (c).
+
+So `answer_for` still claims both ids on a later device, and the bound stays 62 rooms for a first device and 31 for a later device.
+
+Dropping the pen's key id would leave a later device's rings with no direct route. It would rely on edge's second `RoomBody` route (carriers by room membership), which I could not show reaches it.
+
+Before the id could be dropped, all of these must hold:
+- (1) Rings and call words are addressed to the voice, or to the device's node key (the #1073 route), by every sender in the field. That means a server release that does it, and every node older than it gone: 0.7.2 to 0.7.7 all address the device key.
+- (2) A voice-addressed ring reaches EVERY device of the person, not the one node the mailbox picks. Today a voice id claimed by two devices is routed to one of them, which is wrong for a ring meant to sound on every device.
+- (3) Or edge raises the bound (47.7.0, behind its capability signal). That is the change that actually solves this; nothing on the server side needs to move.
+
+## Part 1: the audit
+
+The three `send_sealed` calls are `src/rooms.rs:6318` (`send_one`, Stranger), `src/rooms.rs:6400` (the outbox resend of the same bytes, same recipient, Stranger) and `src/call_ring.rs:570` (`send_ring`, RoomBody). Everything in rooms goes through `send_envelope` → `send_one`. Categories: (a) a person's id, (b) a node's key, (c) a voice's id, (d) a pen's key id that is not its voice's id.
+
+### 0.7.7 (integration head ee4584a3 plus round 2)
+
+| Mail | Sender site | Scope | Recipient | Cat. |
+|---|---|---|---|---|
+| Contact rows (contact request and acceptance) | `send_contact_rows_sealed` → `send_rows("", rcpt, ..)`; `rcpt = identity_ref_thumbprint(contact)` | Stranger | the contact person | a |
+| Invitation (private or public room) | `invite_with`; `rcpt = identity_ref_thumbprint(invitee)` | Stranger | the invitee person | a |
+| Invitation resealed to a later device of the invitee | `reseal_invitation`; the `rcpt` stored with the invitation (the invitee person) | Stranger | the person | a |
+| Answer to an invitation (accept, decline, keyed offer) | `answer`; `rcpt = identity_ref_thumbprint(&inv.inviter)`; `inviter` is the inviter's `w.iss()` | Stranger | the inviting voice | c |
+| Proposal of a joiner's room key | `on_key_offer` → `rcpts_for_key(room, joiner)` | Stranger | joiner's node (#1073), then the joiner's voice (`w.iss()` of a NEW voice: kid == voice) | b, c |
+| Proposal copy to the joiner's person (kept until older joiners are gone) | `on_key_offer`, `claimed_person` | Stranger | the person | a |
+| Acceptance of the proposal | `on_propose`; `rcpt = identity_ref_thumbprint(&inviter)` | Stranger | the inviting voice | c |
+| Rows carried after a widening, a further voice, a pending removal, a resignation | `carry_to(room, keys)`: `keys` are roster members (voices) and the joiner (voice); `rcpts_for_key` adds the node while not seated; rooms/leave.rs:470 `others` from the roster | Stranger | voices; node while unseated | c, b |
+| Binding rows, claim and challenge | `advance_bindings`: `key` from `bindings.unchallenged()` (keys of claims heard, which are the `joiner`/`from` voices) → `rcpts_for_key` | Stranger | voice; node while unseated | c, b |
+| Binding confirmation and its rows | `on_binding`: `rcpt = identity_ref_thumbprint(&from)`, `send_flows(.., &from, ..)`; `from` is the challenger's `w.iss()` | Stranger | the challenging voice | c |
+| Ring | `call_ring` `ring_targets` → `send_ring(&d.key)`, `d.key` from `wrap_set_to` | RoomBody | each device's own room key | c on a voice's first device, **d on a later device** |
+| Call words: end, decline, answer, here, busy, not-in | `send_word(&d.key)` / `send_word(from.address())` | RoomBody | the device's own room key it named | c / **d** |
+
+What a writer's `w.iss()` is: `Writer::iss()` is `pen.iss`, the voice id. On a later device's further key, `pen.kid` is its own key and `pen.iss` the voice (`answer_for`'s `of_voice`). So every rooms.rs recipient taken from `w.iss()` or a roster is a voice (c), never (d).
+
+### Released tags (read with `git show <tag>:src/rooms.rs` and `:src/call_ring.rs`)
+
+| Tag | rooms.rs recipients | Ring and call words | Differs from 0.7.7 |
+|---|---|---|---|
+| v0.7.6 | same derivations (contact a, invitee a, inviter c, joiner c, person copy a, carry keys c, binding key c, `to`/`from` c); no node-key (b) addresses | `send_ring(key)` to `seated_devices` keys | no (b) addresses; **d** for rings, as 0.7.7 |
+| v0.7.5 | as v0.7.6 | as v0.7.6 | as v0.7.6 |
+| v0.7.3 | as v0.7.6 | as v0.7.6 (`identity_ref_thumbprint(key)` at src/call_ring.rs:561) | as v0.7.6 |
+| v0.7.2 (not on your list; checked because it is where the change came in) | as v0.7.6 | `identity_ref_thumbprint(key)` at src/call_ring.rs:561 | first tag with **d** |
+| v0.7.1 | as v0.7.6 | `send_ring(voice, ..)` to `ring_targets` = roster voices (src/call_ring.rs:828) | rings are (c) |
+| v0.6.15 | as v0.7.6 | as v0.7.1 | rings are (c) |
+
+Nothing in any tag addresses (e), something else.
+
+### A later device joining a room: which id the other members address
+
+- **A room the person was already in** (the later device takes a further key of the person's voice: `place_device_room_key`, the add-device `room_key` op).
+  - Room mail from other members (rows, binding flows, invitation answers) is addressed to the VOICE, before and after the device's key is placed. Both of the person's devices claim the voice id, and the mailbox routes it to one of them.
+  - Rings are addressed to the device's own key, and only once persist's `wrap_set_to` lists that key (once its placement concluded). Before that the device is not rung at all.
+  - `claimed_unseated` does not act on this case. `answer_for` judges "seated" by `room.roster.contains(&w.pen.iss)`, the voice, which is already seated, so a further key's ids are never marked unseated or re-claimed.
+  - So a ring sent in the first moments after the placement, to a peer whose `mail_claim` refused the device key before it held the placement, waits for that peer's 30 s re-ask (edge) or for the `RoomBody` carrier route. The re-claim does not cover that gap, and I did not change it.
+  - Rings DO depend on the device claiming its pen's key id as distinct from the voice id.
+- **A room the later device joins on its own** (it accepts an invitation, as in #1073): it mints a NEW voice, `pen.kid == pen.iss`, one id.
+  - Before the seat, the proposal, rows and challenge go to its node (#1073) and to that key. After the seat they go to the key.
+  - `claimed_unseated` covers that key as before: claimed while unseated, re-claimed once seated.
+  - Nothing here depends on a second id.
+
+## What was written in round 2
+
+- `src/rooms.rs`:
+  - `pub fn mailbox_ids(person, node, voices) -> Vec<[u8; 32]>` (new, pure): the ordered list handed to the mailbox, with the person and the node first, then every room id sorted, each once. `answer_for` now builds its list with it.
+  - The short-lived re-claim list (`without`) is now built from the same ordered list. Before, it was in byte order, so over the bound it could cut the person's id or the node's key for that one tell.
+  - The doc on `MAILBOX_IDS_KEPT` says why a later device keeps two ids per room. The numbers are unchanged: 62 and 31.
+- `src/rooms.rs` `mod mailbox_ids_tests` (unit):
+  - `the_person_and_the_node_are_told_first_and_one_room_is_one_id_on_a_first_device`: ids that sort after the room ids are still first; 10 rooms give 12 ids.
+  - `a_later_device_claims_its_own_key_and_the_voice_in_each_room`: 10 rooms give 22 ids, both ids of each room present.
+  - `past_the_bound_the_person_and_the_node_are_still_inside_it`: 50 rooms on a later device give more than 64 ids; the person and the node are in the first 64.
+  - `an_id_given_twice_is_told_once`.
+- Part 2 tests: not written, because Part 2 was not done.
+- `harness/scenarios_077/devices_scenarios.py`: stage `rooms_mailbox_whole` and scenario `add_device_rooms_mailbox_whole` ("new-device": boot, claim, add_device, rooms_mailbox_whole).
+  - The owner founds `CIRIS_HARNESS_DEVICE_ROOMS` private rooms (default 5).
+  - It waits (recorded, not fatal) for the joined device to list them.
+  - After 10 s it reads `mesh_mail_recipients_truncated` from every node's `GET /v1/federation/metrics` → `data.metrics_totals`, and fails if any is not 0 or does not read. Edge records the token through `RuntimeMailHost::count` → `rec.count(token, Scope::Node)` (edge src/mesh/node.rs:2968), and the server serves `metrics_totals` (src/federation_surface.rs:191). The server's own `Inbox::count` is a no-op, so the edge wrapper is the one that counts.
+  - Set the variable above 31 to see a later device cut under today's bound.
+
+## Not checked
+
+- That the counter really reaches `metrics_totals` in a run.
+- That persist `seats::wrap_set_to` lists a later device's further key with its own key id (the ring path reads it that way: `seated_devices` → `SeatedDevice { voice, key }`; I did not read persist's function).
+- The shape of `GET /v1/communities` the harness stage reads: it accepts a list or `{communities: [...]}` with `community_id`.
+- Whether edge's `RoomBody` carrier route alone would deliver a ring to a later device if its key were not claimed. This is why Part 2 was not attempted even partly.
+- Nothing compiled or ran.

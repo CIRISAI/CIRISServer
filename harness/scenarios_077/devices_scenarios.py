@@ -19,10 +19,20 @@ Three shapes the field and CI saw, each ending with the built-in
   owner denies the request they were shown, by the link they were shown:
   200, never 404. Then the device asks once more and is confirmed.
 
+- `add_device_rooms_mailbox_whole` (0.7.7 round 2): after the device joins,
+  the owner founds rooms (`CIRIS_HARNESS_DEVICE_ROOMS`, default 5); the
+  device takes its own key in each. On every node edge's counter
+  `mesh_mail_recipients_truncated` (`GET /v1/federation/metrics`,
+  `data.metrics_totals`) must stay 0: the mailbox kept every id the node
+  answers for. A later device claims two ids per room (its own room key, for
+  rings and call words, and the voice), so past 31 rooms it is cut until edge
+  raises the bound; set the variable above 31 to see that.
+
 Load with `ciris-harness server <name> --scenarios harness/scenarios_077`.
 """
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -201,7 +211,61 @@ def stage_deny_after_second_join(ctx: Ctx) -> None:
                       r"add.device|pairing", rows=_rows(owner))
 
 
+MAIL_CUT = "mesh_mail_recipients_truncated"
+
+
+def _metric(n: Node, token: str) -> Optional[int]:
+    st, m = n.api("GET", "/v1/federation/metrics", token=None)
+    if st != 200 or not isinstance(m, dict):
+        return None
+    tot = (m.get("data") or {}).get("metrics_totals") or {}
+    return int(tot.get(token, 0))
+
+
+def stage_rooms_mailbox_whole(ctx: Ctx) -> None:
+    """After `add_device`: the owner founds rooms, the joined device takes its
+    key in each, and no node's mailbox cut the ids it answers for."""
+    owner = ctx.values.get("device_owner")
+    new = ctx.values.get("device_new")
+    if owner is None or new is None:
+        ctx.step.fail("mailbox_whole:no_device_NOT", "this stage follows add_device, which left no joined device", [])
+        return
+    want = int(os.environ.get("CIRIS_HARNESS_DEVICE_ROOMS", "5"))
+    rooms: List[str] = []
+    for i in range(want):
+        st, made = owner.api("POST", "/v1/communities", {"name": f"mailbox {i}", "private": True})
+        room = (made or {}).get("community_id") if isinstance(made, dict) else None
+        if st not in (200, 201) or not room:
+            ctx.step.fail("mailbox_whole:found_NOT", "a room was not founded", [owner], r"communit|room",
+                          seen=str(made)[:300])
+            return
+        rooms.append(room)
+    ctx.step("mailbox_whole:founded", proves="the owner founds rooms after the device joined", rooms=len(rooms))
+
+    def held_on_new() -> Optional[int]:
+        st, body = new.api("GET", "/v1/communities")
+        items = body if isinstance(body, list) else ((body or {}).get("communities") or [] if isinstance(body, dict) else [])
+        ids = {str(r.get("community_id")) for r in items if isinstance(r, dict)}
+        n = sum(1 for r in rooms if r in ids)
+        return n if n == len(rooms) else None
+    try:
+        wait_for("the joined device to hold every room", held_on_new, min(ctx.args.arrive_wait, 180), every=3)
+        ctx.step("mailbox_whole:followed", proves="the joined device holds its own key in every room")
+    except MeshError as e:
+        # Recorded, not fatal: the counter below is the point of this stage.
+        ctx.step("mailbox_whole:followed", ok=False, error=str(e)[:200])
+    time.sleep(10)
+    cut: Dict[str, Optional[int]] = {n.name: _metric(n, MAIL_CUT) for n in ctx.mesh.nodes.values()}
+    ok = all(v == 0 for v in cut.values())
+    ctx.step("mailbox_whole:not_cut", proves="no node's mailbox cut the ids it answers for (edge keeps 64)",
+             ok=ok, cut=cut, rooms=len(rooms))
+    if not ok:
+        ctx.step.fail("mailbox_whole:not_cut_NOT", "a node's mailbox cut the ids it answers for (or its counter "
+                      "did not read)", list(ctx.mesh.nodes.values()), r"mailbox keeps|answers for more keys", cut=cut)
+
+
 STAGES = {
+    "rooms_mailbox_whole": stage_rooms_mailbox_whole,
     "device_restart": stage_device_restart,
     "restart_mid_join": stage_restart_mid_join,
     "denied_while_closed": stage_denied_while_closed,
@@ -217,4 +281,5 @@ SCENARIOS = {
     "add_device_retry_after_deny": ("new-device", ["boot", "claim", "denied_while_closed", "add_device"]),
     "add_device_retry_after_owner_deny": ("new-device", ["boot", "claim", "denied_by_owner", "add_device"]),
     "add_device_deny_after_second_join": ("new-device", ["boot", "claim", "deny_after_second_join", "add_device"]),
+    "add_device_rooms_mailbox_whole": ("new-device", ["boot", "claim", "add_device", "rooms_mailbox_whole"]),
 }
