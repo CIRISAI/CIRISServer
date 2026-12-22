@@ -178,17 +178,17 @@ impl State {
 /// "registered by the project's build pipeline" or "on record as
 /// published", never "certified" or "safe".
 pub const REASONS: [(&str, &str); 23] = [
-    ("self_manifest.verified", "This version's files match the record registered by the project's build pipeline."),
-    ("self_manifest.files_match_with_caches", "Every published file is unchanged. Python has also made {caches} working copies on this device. They aren't in the published record, so they weren't checked."),
-    ("self_manifest.files_differ", "Some of this version's files differ from the record registered by the project's build pipeline. Reinstall this version from its official source."),
+    ("self_manifest.verified", "This version's files match the published record."),
+    ("self_manifest.files_match_with_caches", "Every published file is unchanged. Python has also made its own working copies on this device ({caches}). They aren't in the published record, so they weren't checked."),
+    ("self_manifest.files_differ", "Some of this version's files differ from the published record. Reinstall this version from its official source."),
     ("self_manifest.cannot_compare_yet", "This version is on record as published. It can't compare its own files with that record yet."),
     ("self_manifest.install_folder_unreadable", "This version is on record as published, but this device couldn't read the folder it is installed in, so its files weren't compared. Nothing is known to be wrong."),
     ("self_manifest.files_unreadable", "This version is on record as published, but some of its files couldn't be read, so the comparison couldn't finish. Nothing else is known to be wrong."),
     ("self_manifest.record_unusable", "This version is on record as published, but that record can't be used to compare files. Nothing is known to be wrong with the files."),
-    ("self_manifest.not_registered", "No record of this version from the project's build pipeline was found, so its files can't be checked yet. Nothing is known to be wrong."),
+    ("self_manifest.not_registered", "No published record of this version was found, so its files can't be checked. Nothing is known to be wrong."),
     ("self_manifest.nobody_asked_yet", "This device hasn't been able to ask for this version's record yet. It will try again by itself. Nothing is known to be wrong."),
     ("self_manifest.record_withdrawn", "This version's published record was withdrawn. Update to the latest version."),
-    ("self_manifest.record_superseded", "The project's build pipeline replaced its record of this version, and the new record hasn't arrived here yet. This device will check again by itself. Nothing is known to be wrong."),
+    ("self_manifest.record_superseded", "The published record of this version was replaced, and the new one hasn't arrived here yet. This device will check again by itself. Nothing is known to be wrong."),
     ("self_manifest.row_refused", "This version's record isn't accepted, so its files can't be checked. Updating to the latest version is recommended."),
     ("self_manifest.approval_refused", "The release approval for this version isn't accepted, so its files can't be checked. Updating to the latest version is recommended."),
     ("self_manifest.row_waiting", "This version's record is still arriving. This device will check again by itself. Nothing is known to be wrong."),

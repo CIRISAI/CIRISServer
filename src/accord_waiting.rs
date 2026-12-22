@@ -460,14 +460,14 @@ async fn waiting(State(st): State<St>, headers: HeaderMap, Query(q): Query<Waiti
             return refused(
                 StatusCode::FORBIDDEN,
                 "accord.delegate_may_not_act",
-                "A delegated session cannot read what waits on the owner. Sign in as yourself.",
+                "This sign-in acts for the owner, and that doesn't include seeing what's waiting for them. The owner has to sign in themselves.",
             )
         }
         Err(OwnerRefusal::NoOwnerSession) => {
             return refused(
                 StatusCode::UNAUTHORIZED,
                 "accord.owner_session_required",
-                "What waits on you is read by the owner of this device. Sign in as the owner.",
+                "Only this device's owner can see what's waiting for them. Sign in as the owner.",
             )
         }
     };

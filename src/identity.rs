@@ -1515,7 +1515,7 @@ async fn self_identity_handler(
             return crate::auth::refusal::refuse_detail(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "self_identity.owner_unreadable",
-                "This home couldn't read who owns it, so no key was made.",
+                "This device couldn't read who owns it, so no key was made.",
                 format!("{e:#}"),
             )
         }
@@ -1540,7 +1540,7 @@ async fn self_identity_handler(
             return crate::auth::refusal::refuse_detail(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "self_identity.owner_unreadable",
-                "This home couldn't read who owns it, so no key was made.",
+                "This device couldn't read who owns it, so no key was made.",
                 e,
             )
         }

@@ -202,7 +202,7 @@ struct ProposeBody {
 async fn head_in_force(e: &Engine) -> Result<GenesisPlacement, Response> {
     match e.genesis_in_force().await {
         Ok(g) => g.head.ok_or_else(|| {
-            refuse(StatusCode::CONFLICT, "accord.canonical_no_head", "this node holds no single trust root in force to extend")
+            refuse(StatusCode::CONFLICT, "accord.canonical_no_head", "This device has no single trust root in force, so there's nothing to add to.")
         }),
         Err(err) => Err(unavailable(format!("read the trust root in force: {err}"))),
     }

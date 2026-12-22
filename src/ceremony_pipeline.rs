@@ -199,7 +199,7 @@ async fn grant(State(e): State<St>, b: axum::body::Bytes) -> Response {
         Err(r) => return r,
     };
     let Some(plan) = req.plan.as_ref() else {
-        return refuse(StatusCode::BAD_REQUEST, "ceremony.no_plan", "a grant is drafted from the agreed plan: send it as `plan`");
+        return refuse(StatusCode::BAD_REQUEST, "ceremony.no_plan", "The agreed plan was missing from this request, so nothing was drafted.");
     };
     let plan = match Plan::read(plan) {
         Ok(p) => p,
@@ -570,7 +570,7 @@ pub(crate) async fn owner_or_loopback(
         Err(_) => crate::auth::refusal::refuse(
             StatusCode::FORBIDDEN,
             "ceremony.owner_only",
-            "Only this device's owner can do this, from their own session or on the device itself.",
+            "Only this device's owner can do this. Sign in as the owner, or do it on the device itself.",
         ),
     }
 }

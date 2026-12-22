@@ -254,7 +254,7 @@ async fn accept_root(State(st): State<TrustRootState>, Path(root): Path<String>)
         Err(R::NotInForce) => crate::auth::refusal::refuse(
             StatusCode::CONFLICT,
             "trust_root.not_in_force",
-            "This device holds that trust root's records, but they are not in force here yet, so it can't be accepted.",
+            "This device holds that trust root's records, but they aren't in force here yet, so it can't be accepted.",
         ),
         Err(R::Unowned) => crate::auth::refusal::refuse(
             StatusCode::CONFLICT,
@@ -264,7 +264,7 @@ async fn accept_root(State(st): State<TrustRootState>, Path(root): Path<String>)
         Err(R::PenUnavailable(e)) => crate::auth::refusal::refuse_detail(
             StatusCode::CONFLICT,
             "trust_root.owner_pen_unavailable",
-            "The owner's key doesn't open on this device, so the trust root can't be accepted here. Accept it on a device that holds the owner's key.",
+            "The owner's key can't be opened on this device. Accept the trust root on a device that holds it.",
             e,
         ),
         Err(R::Directory(e)) => crate::auth::refusal::refuse_detail(

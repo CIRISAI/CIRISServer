@@ -942,7 +942,7 @@ async fn login(State(st): State<SessionState>, body: axum::body::Bytes) -> Respo
             return refuse_detail(
                 StatusCode::BAD_REQUEST,
                 "auth.login.body_invalid",
-                "The sign-in request couldn't be read, so nothing was signed in.",
+                "The sign-in couldn't be read, so you're not signed in. Try again.",
                 e,
             )
         }
@@ -1163,7 +1163,7 @@ async fn me(State(st): State<SessionState>, headers: HeaderMap) -> Response {
         Ok(None) => refuse(
             StatusCode::UNAUTHORIZED,
             "auth.session.inactive",
-            "unknown or inactive session",
+            "Your sign-in has ended. Sign in again.",
         ),
         // `me` and `refresh` share login's store outage (CIRISServer#1063):
         // each is the app asking whether its sign-in still stands. The cause
@@ -1217,7 +1217,7 @@ async fn refresh(State(st): State<SessionState>, headers: HeaderMap) -> Response
         Ok(_) => refuse(
             StatusCode::UNAUTHORIZED,
             "auth.session.inactive",
-            "unknown or inactive session",
+            "Your sign-in has ended. Sign in again.",
         ),
         // `me` and `refresh` share login's store outage (CIRISServer#1063):
         // each is the app asking whether its sign-in still stands. The cause
@@ -1315,7 +1315,7 @@ async fn owner_hint(State(st): State<SessionState>) -> Response {
             return refuse_detail(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "auth.owner_hint.store_unavailable",
-                "This device could not read its identity store, so it cannot say who owns it right now.",
+                "This device couldn't read who owns it right now. Try again shortly.",
                 format!("store: {e}"),
             )
         }

@@ -46,6 +46,8 @@ use crate::config::ServerConfig;
 struct SystemDataState {
     engine: Arc<Engine>,
     cfg: ServerConfig,
+    /// An AI assistant is folded onto this node.
+    agent_attached: bool,
 }
 
 fn err(code: StatusCode, msg: impl Into<String>) -> Response {
@@ -1022,7 +1024,7 @@ impl ResetOwnership {
             Self::KeyNotHere(why) | Self::Failed(why) => {
                 tracing::warn!(reason_id = "system_data.ownership_not_ended", detail = %why, "the owner's binding was NOT ended");
                 json!({
-                    "error": "Your data here was erased, but your ownership of this device could not be ended, because your key isn't on it. Until you end it, this device may still show as yours. To end it, open the app on a device that has your key and release this device from your devices.",
+                    "error": "Your data here was erased, but your ownership of this device could not be ended, because your key isn't on it. Until you end it, this device may still show as yours. To end it, open CIRIS on a device that has your key, go to Me, then My devices, and release this device.",
                     "reason_id": "system_data.ownership_not_ended",
                     "detail": why,
                 })
@@ -1166,10 +1168,20 @@ async fn wipe_signing_key(
         ownership = ownership.word(),
         "IDENTITY WIPE (Erase everything) — data + signing keys destroyed; fresh identity on restart"
     );
-    let (success, message) = cleared.said(
-        "Everything on this device was erased, its key included. It cannot be recovered.",
-        "Everything on this device was erased, its key included",
-    );
+    let places = not_removed_places(&st.cfg, st.agent_attached);
+    // "All" only when nothing the node knows of stays behind.
+    let (all, short) = if places.is_empty() {
+        (
+            "All CIRIS data on this device was erased, your key included. It can't be recovered.",
+            "All CIRIS data on this device was erased, your key included",
+        )
+    } else {
+        (
+            "CIRIS data on this device was erased, your key included. Some things are still here.",
+            "CIRIS data on this device was erased, your key included, and some things are still here",
+        )
+    };
+    let (success, message) = cleared.said(all, short);
     exit_after_response("data+keys");
     (
         StatusCode::OK,
@@ -1192,14 +1204,14 @@ async fn wipe_signing_key(
                 // use, removed at the next start): these stay. The node does
                 // not reach outside its own home or into the assistant's
                 // files; the assistant removes its own.
-                "not_removed_places": not_removed_places(&st.cfg),
+                "not_removed_places": places.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
             }
         })),
     )
         .into_response()
 }
 
-/// What Erase everything leaves on this device, as `[{"id": …}]`, listing
+/// What Erase everything leaves on this device, by id, listing
 /// only what is really there (CIRISServer#1092). The assistant (CIRISAgent)
 /// keeps these outside the node's reach, or as its own files:
 ///
@@ -1208,19 +1220,37 @@ async fn wipe_signing_key(
 /// | `imported_skills` | `~/ciris/adapters` (`skill_import/converter.py`, `_USER_ADAPTERS_DIR`); `~/.ciris/adapters` from older assistants |
 /// | `skill_drafts` | `~/.ciris/skill_drafts` (`skill_import/builder.py`, `_DRAFTS_DIR`) |
 /// | `assistant_signing_secret` | `~/ciris/secrets` on a desktop (`path_resolution::get_secrets_home`): the gateway secret that signs the assistant's sessions. Listed only when it is outside this home (inside it, Erase everything removes it) |
+/// | `assistant_folder_not_checked` | an assistant in a process of its own: its working directory cannot be named from here, and may hold a key |
 /// | `assistant_keys` | `.ciris_keys` in the assistant's working directory (`essential.py` `secrets_key_path`, relative): the secrets master key. Seen from the process the node runs in (the same process when the assistant hosts the node). Listed only outside this home |
 ///
 /// A key or secret has its own id, never folded into another.
-fn not_removed_places(cfg: &ServerConfig) -> serde_json::Value {
+fn not_removed_places(cfg: &ServerConfig, agent_attached: bool) -> Vec<&'static str> {
     let user_home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
     let cwd = std::env::current_dir().ok();
-    json!(places_left(&cfg.home, user_home.as_deref(), cwd.as_deref())
-        .into_iter()
-        .map(|id| json!({ "id": id }))
-        .collect::<Vec<_>>())
+    let mut out = places_left(&cfg.home, user_home.as_deref(), cwd.as_deref());
+    // An assistant in a process of its own has a working directory this node
+    // cannot name. Said, so an empty list never reads as "nothing left".
+    if agent_attached && !assistant_shares_this_process() {
+        out.push("assistant_folder_not_checked");
+    }
+    out
+}
+
+/// Does the attached AI assistant run in this very process (it imports the
+/// node), so that its working directory is this one's? Its engine is then
+/// among the interpreter's loaded modules.
+fn assistant_shares_this_process() -> bool {
+    #[cfg(feature = "python")]
+    {
+        crate::py_adapter::assistant_is_loaded_here()
+    }
+    #[cfg(not(feature = "python"))]
+    {
+        false
+    }
 }
 
 /// The ids of [`not_removed_places`] for a home, the user's own folder and the
@@ -1307,7 +1337,7 @@ pub fn router(engine: Arc<Engine>, cfg: ServerConfig, agent_attached: bool) -> a
             axum::routing::get(lens_identifier),
         )
     };
-    r.with_state(SystemDataState { engine, cfg })
+    r.with_state(SystemDataState { engine, cfg, agent_attached })
 }
 
 #[cfg(test)]

@@ -37,6 +37,17 @@ use pyo3::types::PyAnyMethods;
 
 use crate::adapter::{Adapter, AdapterConfig, AdapterContext, AdapterStatus};
 
+/// Set when an adapter is read: the AI assistant's engine is loaded in this
+/// interpreter ([`assistant_is_loaded_here`]).
+static ASSISTANT_HERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Does the attached assistant run in this very process? Then its working
+/// directory is this one's, and the node can say what an erase left there
+/// (CIRISServer#1092).
+pub fn assistant_is_loaded_here() -> bool {
+    ASSISTANT_HERE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A Rust [`Adapter`] backed by a Python adapter object.
 pub struct PyAdapter {
     obj: Py<PyAny>,
@@ -83,6 +94,15 @@ impl PyAdapter {
                 proxy_specs.push((prefix, upstream));
             }
         }
+
+        // Is the assistant itself in this interpreter (it imports the node),
+        // or in a process of its own? Read here, while the GIL is held.
+        let here = py
+            .import("sys")
+            .and_then(|sys| sys.getattr("modules"))
+            .and_then(|m| m.contains("ciris_engine"))
+            .unwrap_or(false);
+        ASSISTANT_HERE.store(here, std::sync::atomic::Ordering::Relaxed);
 
         Ok(Self {
             obj,
