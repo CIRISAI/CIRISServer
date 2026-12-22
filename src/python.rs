@@ -411,6 +411,39 @@ fn owner_standing(py: Python<'_>) -> PyResult<Py<PyDict>> {
     standing_dict(py, owner.as_deref(), reason)
 }
 
+/// `check_build(project, version, target, root, walk="listed_directories")
+/// -> dict` — a host's own installed files under `root` against the build
+/// record of `project` `version` `target` held by this process's node
+/// (CIRISServer#1091). The same code and the same members as the node's
+/// `manifest` in `GET /v1/system/verify-status` (`crate::self_manifest`),
+/// with every path Verify reported (`files_failed`, `files_failed_by_class`):
+/// the caller is the host itself. `walk`: `listed_directories` (the tree's
+/// folders in a shared site-packages; the default) or `whole_root` (an app
+/// folder that holds the tree alone). Runs off the async threads with the
+/// GIL released; a seat may be asked about the project's pipeline, which
+/// can take up to 20 s. Raises when no node store is open in this process.
+#[pyfunction]
+#[pyo3(signature = (project, version, target, root, walk="listed_directories"))]
+fn check_build(py: Python<'_>, project: &str, version: &str, target: &str, root: &str, walk: &str) -> PyResult<Py<PyAny>> {
+    let Some(walk) = crate::self_manifest::Walk::of_word(walk) else {
+        return Err(PyValueError::new_err(format!(
+            "check_build: walk {walk:?}; one of listed_directories, whole_root"
+        )));
+    };
+    if project.is_empty() || version.is_empty() || target.is_empty() || root.is_empty() {
+        return Err(PyValueError::new_err("check_build: project, version, target and root are required"));
+    }
+    let engine = engine()?;
+    let subject = crate::self_manifest::Subject { project: project.to_owned(), version: version.to_owned(), target: target.to_owned() };
+    let root = std::path::PathBuf::from(root);
+    let report = block(py, async move {
+        let upstream = crate::registry_builds::SeatsUpstream::new(Arc::clone(&engine));
+        Ok(crate::self_manifest::check_build(&engine, &upstream, &subject, &root, walk, crate::self_manifest::LANDING).await)
+    })?;
+    let doc = report.to_json_for_host().to_string();
+    Ok(py.import("json")?.call_method1("loads", (doc,))?.unbind())
+}
+
 /// `canonical_servers() -> [str]` — the identity-refs of the serve seats in
 /// force for this node; empty before genesis.
 #[pyfunction]
@@ -1307,6 +1340,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(owner_standing, m)?)?;
     m.add_function(wrap_pyfunction!(signer_standing, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_servers, m)?)?;
+    m.add_function(wrap_pyfunction!(check_build, m)?)?;
     m.add_function(wrap_pyfunction!(rows_about, m)?)?;
     m.add_function(wrap_pyfunction!(audit_canonicalize_for_signing, m)?)?;
 

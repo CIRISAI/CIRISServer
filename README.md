@@ -317,7 +317,9 @@ ciris-server identity create --backend pkcs11   # YubiKey-backed CIRIS-V3- fedco
 
 Data under `$CIRIS_HOME`, SQLite corpus (Postgres via config), Reticulum
 transport up by default. The same wheel is CIRISAgent's substrate: one PyO3
-registry, one shared engine, one edge runtime.
+registry, one shared engine, one edge runtime. A host checks its own installed files
+against its build's record with `ciris_server.check_build(project, version,
+target, root)`, the same check the node runs on itself.
 
 ### Stopping: give the node 30 seconds or more
 

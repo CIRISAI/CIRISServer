@@ -119,6 +119,23 @@ pub fn target() -> &'static str {
 /// it does not stand, and this node shows it as not standing.
 pub const PIPELINE_HINT: &str = "urn:ietf:params:oauth:ckt:sha-256:ggFCZ2gKwZiTpH2VFO2ERpHrlSZQxj8Lk9yc17M6pP4";
 
+/// **Whom to ask, by project**: the pipelines the release knows of, each a
+/// HINT and never a trust statement ([`PIPELINE_HINT`]). `ciris-agent`'s is
+/// the key CIRISAgent's own release tooling signs with
+/// (CIRISAgent `tools/release/register_builds.py`, `PIPELINE_KEY`: "the
+/// pipeline key the grant names (December 2026 ceremony)"). Pipelines named by rows this node already holds are
+/// asked about beside these ([`check`]), so a new key needs no release.
+pub const PIPELINE_HINTS: [(&str, &str); 2] = [
+    (PROJECT, PIPELINE_HINT),
+    ("ciris-agent", "urn:ietf:params:oauth:ckt:sha-256:fE2ngZUsFNfE2bkmOwhrPZhK11qa2H7He9bqi1qm14Q"),
+];
+
+/// The hints for `project` (none for a project the table does not name).
+#[must_use]
+pub fn hints_for(project: &str) -> Vec<&'static str> {
+    PIPELINE_HINTS.iter().filter(|(p, _)| *p == project).map(|(_, k)| *k).collect()
+}
+
 /// How long the rows a seat was asked for are given to land before the
 /// store is read again (the registry's own wait, `registry_builds`).
 pub const LANDING: Duration = Duration::from_secs(20);
@@ -230,13 +247,41 @@ impl Subject {
     }
 }
 
+/// Which folders the comparison walks for files the record does not list
+/// (Verify's `TreeWalk`, named here so its type stays in [`compare_files`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Walk {
+    /// The root is shared with other packages (site-packages): only the
+    /// top-level folders the record lists are walked. The default.
+    #[default]
+    ListedDirectories,
+    /// The root holds this tree alone (an app folder): all of it is walked.
+    WholeRoot,
+}
+
+impl Walk {
+    /// `listed_directories` or `whole_root`, as Verify spells them.
+    #[must_use]
+    pub fn of_word(word: &str) -> Option<Self> {
+        match word {
+            "listed_directories" => Some(Self::ListedDirectories),
+            "whole_root" => Some(Self::WholeRoot),
+            _ => None,
+        }
+    }
+}
+
 /// The folder the registered paths are relative to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledTree {
-    /// The folder holding `ciris_server/` (site-packages).
+    /// The folder holding the package folders (site-packages), or an app
+    /// folder.
     pub root: PathBuf,
-    /// The file the running code was loaded from.
+    /// The file the running code was loaded from (the root itself where a
+    /// host named the folder).
     pub loaded_from: PathBuf,
+    /// Which folders the comparison walks.
+    pub walk: Walk,
 }
 
 /// Why nothing can be compared on this install.
@@ -256,7 +301,7 @@ pub struct NotCheckable {
 pub fn tree_of_library(lib: &Path) -> Result<InstalledTree, NotCheckable> {
     let package = lib.parent().filter(|p| p.file_name().is_some_and(|n| n == "ciris_server"));
     match package.and_then(Path::parent) {
-        Some(root) if !root.as_os_str().is_empty() => Ok(InstalledTree { root: root.to_path_buf(), loaded_from: lib.to_path_buf() }),
+        Some(root) if !root.as_os_str().is_empty() => Ok(InstalledTree { root: root.to_path_buf(), loaded_from: lib.to_path_buf(), walk: Walk::ListedDirectories }),
         _ => Err(NotCheckable {
             reason_id: "self_manifest.no_installed_tree",
             detail: format!("the library was loaded from {}, which is not inside a ciris_server folder", lib.display()),
@@ -365,11 +410,17 @@ impl FileTreeReading {
 /// **THE SEAM** (CIRISServer#1091): Verify's comparison of the installed
 /// files under `root` (the folder holding the package folders, shared with
 /// other packages) with the decoded tree `manifest`, walking only the
-/// folders the tree lists. Reads files: call it on a blocking thread.
+/// folders the tree lists ([`Walk::ListedDirectories`]), or the whole root
+/// for an app folder that holds one tree alone ([`Walk::WholeRoot`]). Reads
+/// files: call it on a blocking thread.
 #[must_use]
-pub fn compare_files(manifest: &FileManifest, root: &Path) -> FileTreeReading {
+pub fn compare_files(manifest: &FileManifest, root: &Path, walk: Walk) -> FileTreeReading {
     use ciris_verify_core::edition2::file_tree as vft;
-    let r = vft::check_file_tree(manifest, root, vft::TreeWalk::ListedDirectories);
+    let walk = match walk {
+        Walk::ListedDirectories => vft::TreeWalk::ListedDirectories,
+        Walk::WholeRoot => vft::TreeWalk::WholeRoot,
+    };
+    let r = vft::check_file_tree(manifest, root, walk);
     let verdict = match (r.verdict, r.not_checked) {
         (vft::TreeVerdict::Equal, _) => TreeVerdict::Equal,
         (vft::TreeVerdict::NotEqual, _) => TreeVerdict::NotEqual,
@@ -589,6 +640,29 @@ impl Report {
     }
 }
 
+impl Report {
+    /// The `manifest` object for the host itself (`ciris_server.check_build`):
+    /// as the owner's view, with every path Verify reported (up to its own
+    /// cap per class) in `files_failed`, and the same paths by class in
+    /// `files_failed_by_class`.
+    #[must_use]
+    pub fn to_json_for_host(&self) -> serde_json::Value {
+        let mut v = self.to_json(true);
+        if let Some(f) = &self.files {
+            v["files_failed"] = json!(f.paths.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>());
+            let mut by: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+            for (p, class) in &f.paths {
+                let e = by.entry((*class).to_owned()).or_insert_with(|| json!([]));
+                if let Some(a) = e.as_array_mut() {
+                    a.push(json!(p));
+                }
+            }
+            v["files_failed_by_class"] = serde_json::Value::Object(by);
+        }
+        v
+    }
+}
+
 fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
@@ -791,8 +865,8 @@ pub async fn check(engine: &Engine, ask: Asking<'_>, subject: &Subject, tree: Re
     });
     let files = match (&approval_verdict, &entry.standing.file_manifest) {
         (Some(Verdict::Stands), Some(m)) => {
-            let (m, root) = (m.clone(), tree.root.clone());
-            match tokio::task::spawn_blocking(move || compare_files(&m, &root)).await {
+            let (m, root, walk) = (m.clone(), tree.root.clone(), tree.walk);
+            match tokio::task::spawn_blocking(move || compare_files(&m, &root, walk)).await {
                 Ok(f) => Some(f),
                 Err(e) => {
                     r.detail = Some(format!("the file comparison stopped: {e}"));
@@ -808,6 +882,25 @@ pub async fn check(engine: &Engine, ask: Asking<'_>, subject: &Subject, tree: Re
     let (s, why) = summarize(Record::Held(&verdict, true), approval_verdict.as_ref(), files.as_ref());
     r.files = files;
     finish(r, s, why)
+}
+
+/// **Any build's check** (CIRISServer#1091): the tree under `root` against
+/// the record of `subject` held by `engine`, by the same code as the node's
+/// own ([`check`]), asking a seat about the project's hints
+/// ([`hints_for`]) when no record is held. For a host checking its own
+/// files (the assistant's `ciris-agent` tree): `ciris_server.check_build`.
+pub async fn check_build(
+    engine: &Engine,
+    upstream: &dyn crate::registry_builds::Upstream,
+    subject: &Subject,
+    root: &Path,
+    walk: Walk,
+    landing: Duration,
+) -> Report {
+    let hints = hints_for(&subject.project);
+    let tree = InstalledTree { root: root.to_path_buf(), loaded_from: root.to_path_buf(), walk };
+    let ask = Asking { upstream, hints: &hints, landing };
+    check(engine, ask, subject, Ok(&tree)).await
 }
 
 /// When to check again after `state` (`None`: not until asked). `waiting` is
@@ -843,7 +936,7 @@ impl SelfCheck {
     #[must_use]
     pub fn for_this_build(engine: Arc<Engine>) -> Arc<Self> {
         let upstream = Arc::new(crate::registry_builds::SeatsUpstream::new(Arc::clone(&engine)));
-        Self::with(engine, upstream, vec![PIPELINE_HINT], LANDING, Subject::this_build(), installed_tree())
+        Self::with(engine, upstream, hints_for(PROJECT), LANDING, Subject::this_build(), installed_tree())
     }
 
     /// A check with every part named (tests).
@@ -1024,10 +1117,23 @@ mod tests {
     }
 
     #[test]
-    fn the_pipeline_hint_is_an_identity_reference() {
-        let thumb = PIPELINE_HINT.strip_prefix("urn:ietf:params:oauth:ckt:sha-256:").expect("an identity reference");
-        assert_eq!(thumb.len(), 43);
-        assert!(thumb.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'));
+    fn every_pipeline_hint_is_an_identity_reference_named_by_its_project() {
+        for (_, hint) in PIPELINE_HINTS {
+            let thumb = hint.strip_prefix("urn:ietf:params:oauth:ckt:sha-256:").expect("an identity reference");
+            assert_eq!(thumb.len(), 43, "{hint}");
+            assert!(thumb.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'), "{hint}");
+        }
+        assert_eq!(hints_for(PROJECT), vec![PIPELINE_HINT]);
+        assert_eq!(hints_for("ciris-agent").len(), 1);
+        assert!(hints_for("ciris-lens").is_empty(), "a project the table does not name has no hint");
+    }
+
+    #[test]
+    fn the_walk_is_named_as_verify_names_it() {
+        assert_eq!(Walk::of_word("listed_directories"), Some(Walk::ListedDirectories));
+        assert_eq!(Walk::of_word("whole_root"), Some(Walk::WholeRoot));
+        assert_eq!(Walk::of_word("everything"), None);
+        assert_eq!(Walk::default(), Walk::ListedDirectories);
     }
 
     #[test]

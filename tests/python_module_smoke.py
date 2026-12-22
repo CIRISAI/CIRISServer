@@ -193,6 +193,8 @@ def main() -> int:
         "emit_identity_amendment": ["amendment_digest", "authorized_by", "request_id", "prev"],
         "deferrals_of": ["agent"],
         "deferral_rows": ["ids"],
+        # CIRISServer#1091: the assistant checks its own files with it.
+        "check_build": ["project", "version", "target", "root", "walk"],
     }
     for name, params in want.items():
         fn = getattr(ciris_server, name, None)
