@@ -1156,6 +1156,12 @@ async fn add_contact_for_owner(
         tracing::warn!(error = %e, "contacts: a re-added contact's removal mark was not cleared");
     }
     let first = &records[0];
+    // This request addresses the rows itself (below): the catch-up leaves the
+    // contact alone meanwhile, so the rows are not signed twice
+    // (`add_device::CONTACT_SETTLES`, CIRISServer#1086).
+    if let Some(contact) = first.identity.as_deref() {
+        crate::add_device::note_contact_added(contact);
+    }
     // #921: address this person's owner binding and device occurrence to the
     // contact (a person, never a bare node), so the contact's node can fetch
     // them and invite with no by-hand introduction.

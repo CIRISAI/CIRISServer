@@ -104,8 +104,9 @@ pub const OWED_FIRST: Duration = Duration::from_secs(15);
 /// Catch-up passes after that: what a person owes is read from the rows and
 /// the duties this node can sign or seal are done.
 pub const OWED_EVERY: Duration = Duration::from_secs(20);
-/// A contact recorded this recently is left to the request that added it: it
-/// addresses the rows itself, and a second ask would sign them twice.
+/// A contact a request on this node began adding this recently is left to that
+/// request: it addresses the rows itself, and a second ask would sign them
+/// twice ([`note_contact_added`]).
 pub const CONTACT_SETTLES: Duration = Duration::from_secs(120);
 /// Before a contact's rows are asked of the person's other device again. Each
 /// ask that reaches it signs new rows there, so the wait doubles, up to
@@ -389,21 +390,56 @@ pub struct AddDevice {
     contact_asks: Mutex<HashMap<String, (Instant, u32)>>,
 }
 
+/// The contacts a request on this node began adding, and when
+/// ([`note_contact_added`]). In memory: a restart forgets them, and a catch-up
+/// pass then asks at once; once the add's own rows are written the rows say
+/// so (`stated`) and nothing more is asked.
+static CONTACT_ADDS: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> = std::sync::OnceLock::new();
+
+/// A request on this node began adding `contact` (a person). That request
+/// addresses the rows itself, so the catch-up leaves the contact alone for
+/// [`CONTACT_SETTLES`] ([`contacts_settling`]).
+///
+/// The add is noted here, and not read from the dial hint's `recorded_at_ms`,
+/// because that field is when the hint record was last WRITTEN: edge writes it
+/// again on every dial by the code, and a contact with no link is re-dialled
+/// about once a minute. Read as the time of the add, it made an offline
+/// contact look newly added for as long as it was offline and two minutes
+/// more, so a second device was not addressed to the contact until after the
+/// contact's first direct-link request had been refused (CIRISServer#1086).
+pub fn note_contact_added(contact: &str) {
+    let mut adds = CONTACT_ADDS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    adds.insert(contact.to_owned(), Instant::now());
+}
+
+/// The contacts a request on this node began adding within
+/// [`CONTACT_SETTLES`] of `now`. Older notes are dropped.
+fn contacts_settling(now: Instant) -> std::collections::BTreeSet<String> {
+    let Some(adds) = CONTACT_ADDS.get() else { return std::collections::BTreeSet::new() };
+    let mut adds = adds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    adds.retain(|_, at| now.saturating_duration_since(*at) < CONTACT_SETTLES);
+    adds.keys().cloned().collect()
+}
+
 /// The contacts (person, node) this node's own owner binding is not addressed
-/// to yet. `stated`: the contacts it is addressed to, as the rows say. One
-/// entry a person; a bare node, the person themselves and a contact added
-/// moments ago are left out.
+/// to yet. `stated`: the contacts it is addressed to, as the rows say.
+/// `settling`: the contacts a request on this node is adding now
+/// ([`contacts_settling`]). One entry a person; a bare node, the person
+/// themselves and a contact in `settling` are left out. When a hint record was
+/// written decides nothing ([`note_contact_added`]).
 fn contacts_unaddressed(
     hints: &[ciris_persist::federation::edition2::contact::DialHints],
     stated: &std::collections::BTreeSet<String>,
     person: &str,
-    now_ms: i64,
+    settling: &std::collections::BTreeSet<String>,
 ) -> Vec<(String, String)> {
-    let settled = now_ms.saturating_sub(CONTACT_SETTLES.as_millis() as i64);
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     for h in hints {
         let Some(contact) = h.identity.as_deref() else { continue };
-        if contact == person || stated.contains(contact) || h.recorded_at_ms > settled {
+        if contact == person || stated.contains(contact) || settling.contains(contact) {
             continue;
         }
         out.entry(contact.to_owned()).or_insert_with(|| h.node.clone());
@@ -1249,7 +1285,7 @@ impl AddDevice {
                 return 0;
             }
         };
-        let mut owed = contacts_unaddressed(&hints, &stated, person, chrono::Utc::now().timestamp_millis());
+        let mut owed = contacts_unaddressed(&hints, &stated, person, &contacts_settling(Instant::now()));
         {
             let mut asks = self.contact_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             asks.retain(|c, _| owed.iter().any(|(o, _)| o == c));
@@ -2724,13 +2760,33 @@ mod tests {
             hint("n6", Some("dave"), now - 1_000),
         ];
         let stated = std::collections::BTreeSet::from(["carol".to_owned()]);
+        let none = std::collections::BTreeSet::new();
+        let adding = std::collections::BTreeSet::from(["dave".to_owned()]);
         assert_eq!(
-            contacts_unaddressed(&hints, &stated, "me", now),
+            contacts_unaddressed(&hints, &stated, "me", &adding),
             vec![("bob".to_owned(), "n1".to_owned())],
-            "one ask a person; not the one a row states, a bare node, myself, or one added a second ago"
+            "one ask a person; not the one a row states, a bare node, myself, or one a request here is adding now"
         );
-        let later = now + CONTACT_SETTLES.as_millis() as i64;
-        assert_eq!(contacts_unaddressed(&hints, &stated, "me", later).len(), 2, "dave, once his own request had its time");
+        // CIRISServer#1086: dave's hint record was written a second ago (edge
+        // writes it again at every dial by the code), and no request here is
+        // adding him. He is owed: when the record was written decides nothing.
+        assert_eq!(
+            contacts_unaddressed(&hints, &stated, "me", &none),
+            vec![("bob".to_owned(), "n1".to_owned()), ("dave".to_owned(), "n6".to_owned())],
+            "a contact whose hint was just re-recorded by a re-dial is owed at once"
+        );
+    }
+
+    #[test]
+    fn a_contact_being_added_here_settles_for_its_time_and_no_longer() {
+        let me = "settling-test-contact";
+        let t0 = Instant::now();
+        assert!(!contacts_settling(t0).contains(me));
+        note_contact_added(me);
+        assert!(contacts_settling(Instant::now()).contains(me), "the add's own request addresses the rows");
+        let after = Instant::now() + CONTACT_SETTLES;
+        assert!(!contacts_settling(after).contains(me), "after its time the catch-up asks");
+        assert!(!contacts_settling(Instant::now()).contains(me), "and the note is gone");
     }
 
     #[test]
