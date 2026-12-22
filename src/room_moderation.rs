@@ -13,6 +13,7 @@
 //! | `POST /v1/chat/{id}/items/{item}/flag` `{"class"}` | a member, owner session | a `content_class:{class}` row; it holds only where its signer holds `moderate` at the head it names |
 //! | `POST /v1/chat/{id}/items/{item}/clear` | the flag's signer | a withdrawal of each standing flag of theirs on the item |
 //! | `POST /v1/chat/{id}/items/{item}/reveal` | a member | the member's own `view_consent:{class}` for each class flagged on the item |
+//! | `POST /v1/chat/{id}/items/{item}/hide` | a member | a withdrawal of the member's own standing consents on the item: held again (CC 4.5.13) |
 //! | `GET /v1/chat/{id}/items/{item}/moderation` | a member, or a delegate with `chat_read` | the flags on the item as persist reads them |
 //! | `GET /v1/chat/{id}/flags` | a member, or a delegate with `chat_read` | every flagged item of the room with its flags (who, class, when, cleared) |
 //!
@@ -98,11 +99,19 @@ pub enum Hold {
 /// one reader, over many items of one room in one call, of the form
 /// `(dir, room, items, viewer person, now_ms) -> per item: Shown | Held {
 /// flag, signer, class, asserted_at } | ShownByChoice { … } | Undecided {
-/// waits }`. The withhold is a `content_class:{class}` flag whose signer held
-/// `moderate` at the head it names (`content_class_flags`'s `by_moderator`)
-/// and that its own signer has not withdrawn; the reader's side is
-/// `moderation::held_for` over the reader's own `view_consent` naming the
-/// item. Persist v63.3.0 has neither: `item_view` reads a flag only as a
+/// waits }`, the flag row's id in each held answer. The rule (CC 4.5.13, the
+/// Constitution's ruling of 2026-12-22): a `content_class:{class}` row
+/// against the item at the room's scope, signed by a holder of `moderate`
+/// over the room at the head the row names (`content_class_flags`'s
+/// `by_moderator`), is a withhold, of EVERY class, `reported` included:
+/// immediate, with no window. The same row by a member with no such duty is a
+/// proposal and holds nothing here. A withhold ends only by its own signer's
+/// withdrawal or by the members' lift, and after a lift the item stays gated;
+/// a second moderator's row is a second withhold, not an end. While a
+/// withhold stands the item is shown to a reader only where that reader's own
+/// `view_consent:{class}` of the flag's class naming the item stands (the
+/// Kernel's `moderation::held_for`); its withdrawal withholds it again.
+/// Persist v63.3.0 has neither: `item_view` reads a flag only as a
 /// members' report (`report_state` passes no withhold), `view_of` is
 /// private, and the Kernel's `seat::act_in_force` reads a content_class row
 /// as concluded only (0.8.3 and 0.8.4). The server composes no verdict of
@@ -291,6 +300,21 @@ async fn reveal(State(st): State<ChatState>, headers: HeaderMap, Path((id, item)
     }
 }
 
+async fn hide(State(st): State<ChatState>, headers: HeaderMap, Path((id, item)): Path<(String, String)>) -> Response {
+    let (owner, pen) = match actor(&st, &headers).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let (room, row) = match room_and_item(&st, &owner, &id, &item).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    match st.rooms.hide_item(&room, &pen, &row).await {
+        Ok(ws) => after(&st, &room, &row, &ws).await,
+        Err(r) => answer(r),
+    }
+}
+
 async fn read(State(st): State<ChatState>, headers: HeaderMap, Path((id, item)): Path<(String, String)>) -> Response {
     let owner = match require_owner(&st, &headers).await {
         Ok(o) => o,
@@ -349,6 +373,7 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/v1/chat/{community_id}/items/{item_id}/flag", post(flag))
         .route("/v1/chat/{community_id}/items/{item_id}/clear", post(clear))
         .route("/v1/chat/{community_id}/items/{item_id}/reveal", post(reveal))
+        .route("/v1/chat/{community_id}/items/{item_id}/hide", post(hide))
         .route("/v1/chat/{community_id}/items/{item_id}/moderation", get(read))
 }
 

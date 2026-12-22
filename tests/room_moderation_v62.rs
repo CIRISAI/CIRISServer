@@ -112,6 +112,11 @@ async fn a_moderators_flag_its_clear_and_a_reveal_on_one_node() {
     // A reveal writes the viewer's own consent for the class flagged.
     let consents = r.reveal_item(&room, &a.pen, &m).await.expect("reveal");
     assert_eq!(consents.len(), 1, "one consent for the one class flagged");
+    // Taking the choice back withdraws that consent; once, not twice.
+    let hidden = r.hide_item(&room, &a.pen, &m).await.expect("hide");
+    assert_eq!(hidden.len(), 1, "the one consent is withdrawn");
+    let e = r.hide_item(&room, &a.pen, &m).await.err().expect("nothing left to hide");
+    assert_eq!(e.reason, "moderation.nothing_to_hide", "{e:?}");
 
     // The clear withdraws the flag; persist lists the withdrawal against it.
     let cleared = r.clear_item(&room, &a.pen, &m).await.expect("clear");
@@ -178,6 +183,8 @@ async fn the_apps_paths_flag_read_and_clear() {
 
     let (st, rv) = a.post(&format!("{item}/reveal"), json!({})).await;
     assert_eq!(st.as_u16(), 200, "reveal: {rv}");
+    let (st, hd) = a.post(&format!("{item}/hide"), json!({})).await;
+    assert_eq!(st.as_u16(), 200, "hide: {hd}");
     let (st, c) = a.post(&format!("{item}/clear"), json!({})).await;
     assert_eq!(st.as_u16(), 200, "clear: {c}");
     assert_eq!(c["flags"][0]["retractions"].as_array().map(Vec::len), Some(1), "{c}");
@@ -310,6 +317,10 @@ async fn a_member_s_read_holds_a_moderator_s_flag_until_they_choose_to_see_it() 
     b.rooms.reveal_item(&b_room, &b.pen, &flagged).await.expect("B reveals");
     let h = held_for_viewer(&b.rooms, &b_room, &[flagged], b.pen.iss()).await;
     assert!(matches!(h.get(&flagged), Some(Hold::ShownByChoice(_))), "B's own choice shows it to B: {:?}", h.get(&flagged));
+    // B takes the choice back: held again.
+    b.rooms.hide_item(&b_room, &b.pen, &flagged).await.expect("B hides");
+    let h = held_for_viewer(&b.rooms, &b_room, &[flagged], b.pen.iss()).await;
+    assert!(matches!(h.get(&flagged), Some(Hold::Held(_))), "a withdrawn consent withholds it again: {:?}", h.get(&flagged));
 
     // A clears: shown for every member.
     a.rooms.clear_item(&room, &a.pen, &flagged).await.expect("A clears");

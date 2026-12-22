@@ -6,7 +6,8 @@
 //! (their room key in a private room): `content_class_flag` for a flag,
 //! `content_withdraw` over the flag for a clear (only its own signer can
 //! withdraw it), `view_consent` for a member's choice to see the item (CC
-//! 4.5.13 with 3.1.9.2: the viewer's own row, nobody signs one for another).
+//! 4.5.13 with 3.1.9.2: the viewer's own row, nobody signs one for another,
+//! of the flag's class), and a withdrawal of that consent for taking it back.
 //! The read is persist's `content_class_flags`: for each flag naming the
 //! item, whether its signer held `moderate` over the room at the head the
 //! flag names. The server writes no verdict over it.
@@ -17,7 +18,7 @@
 //! reading of a reader's own consent private (`view_of`), so the hold on the
 //! read path waits on a persist reading (reported on CIRISServer#1035).
 
-use super::{first_statement, rows, seats, store, Digest32, Refusal, RoomView, RoomsHost, RowId, Voice, Writer};
+use super::{first_statement, pr, rows, seats, store, Digest32, Refusal, Retraction, RoomView, RoomVoice, RoomsHost, RowId, Voice, Writer};
 use ciris_persist::ask::moderation::{self as pm, Flag, FlagReading, RoomAct};
 use ciris_persist::ask::produce::GroupKind;
 
@@ -305,6 +306,63 @@ impl RoomsHost {
             let d = pm::view_consent(&w.pen, &act, class, &item.0)
                 .map_err(|e| Refusal::new(400, "moderation.malformed", e.to_string()))?;
             out.push(self.sign_put(&w, &d, "view_consent").await?.0);
+        }
+        Ok(out)
+    }
+
+    /// **A member takes back their choice to see a flagged item** (CC 4.5.13:
+    /// "a withdrawal of that consent withholds it again"): a
+    /// `content_withdraw` of each of `person`'s own `view_consent` rows naming
+    /// the item that no withdrawal of theirs names yet. The consent names no
+    /// voice head (persist `view_consent` writes `refs.also.cites` alone), so
+    /// its withdrawal states none either: persist's `content_withdraw` asks
+    /// the retraction's privacy to be the target's.
+    ///
+    /// # Errors
+    /// `moderation.nothing_to_hide` (409) when no consent of the caller's
+    /// stands on the item; as [`Self::flag_item`] otherwise.
+    pub async fn hide_item(&self, room: &RoomView, person: &Writer, item: &RowId) -> Result<Vec<RowId>, Refusal> {
+        let (w, _) = self.writer_in(room, person).await?;
+        self.room_item(room, item).await?;
+        let dir = self.engine.federation_directory();
+        let consent = ciris_verify_core::namespace_match::family_id("view_consent:{class}");
+        let named = dir.edition2_rows_naming(item, "also:cites").await.map_err(store)?;
+        let head = self.head(&room.group).await?;
+        let mut out = Vec::new();
+        for id in named {
+            let Some(st) = first_statement(&self.engine, &id).await? else { continue };
+            let Ok(r) = rows::decode_statement(&st) else { continue };
+            if r.family != consent || r.iss != w.pen.iss {
+                continue;
+            }
+            let mut ended = false;
+            for e in dir.edition2_rows_naming(&id, "target").await.map_err(store)? {
+                let Some(est) = first_statement(&self.engine, &e).await? else { continue };
+                if rows::decode_statement(&est).is_ok_and(|x| x.row_type == "withdraws" && x.iss == w.pen.iss) {
+                    ended = true;
+                }
+            }
+            if ended {
+                continue;
+            }
+            let d = pr::content_withdraw(
+                &w.pen,
+                &Retraction {
+                    target_statement: &st,
+                    head: &head,
+                    voice: RoomVoice::Public,
+                    asserted_at_ms: super::now_ms(),
+                },
+            )
+            .map_err(|e| Refusal::new(400, "moderation.malformed", e.to_string()))?;
+            out.push(self.sign_put(&w, &d, "view_consent withdraw").await?.0);
+        }
+        if out.is_empty() {
+            return Err(Refusal::new(
+                409,
+                "moderation.nothing_to_hide",
+                format!("no choice of yours to see {} stands in room {}", hex_id(item), room.group),
+            ));
         }
         Ok(out)
     }

@@ -16,7 +16,8 @@ second person holds no duty.
    founder's flagged message must answer it held (`moderation.withheld`,
    no body, `unopened_reason: withheld_by_moderation`) and the second
    person's flagged message not held; the second person's reveal shows it
-   to them and to nobody else; the founder's clear releases it for all.
+   to them and to nobody else, taking it back (`…/hide`) holds it again,
+   and the founder's clear releases it for all.
    A node that does not name the word does not hold items yet (persist
    v63.3.0 has no reading of a moderator's withhold for one reader): the
    hold is skipped there, by name, never passed.
@@ -164,6 +165,16 @@ def stage_flags(ctx: Ctx) -> None:
         if n is not member and not _held(_message(n, room, item)):
             ctx.step.fail(f"flags:reveal_spread:{n.name}", "one member's reveal showed the item to another",
                           [n], PATTERNS)
+    # Taking the choice back withholds it again (CC 4.5.13).
+    st, body = member.api("POST", f"/v1/chat/{room}/items/{item}/hide", {})
+    ctx.step("flags:hide", proves=f"{member.name} takes back the choice to see it", status=st,
+             answer=str(body)[:200])
+    try:
+        wait_for(f"{member.name} to hold the item again", lambda: _held(_message(member, room, item)), wait)
+        ctx.step(f"flags:held_again:{member.name}", proves="a withdrawn consent withholds the item again")
+    except MeshError:
+        ctx.step.fail(f"flags:held_again_NOT:{member.name}", "the member took the choice back and the item "
+                      "is still shown", [member], PATTERNS, message=str(_message(member, room, item))[:300])
     # The moderator's clear releases it for every member.
     st, body = founder.api("POST", f"/v1/chat/{room}/items/{item}/clear", {})
     ctx.step("flags:clear", proves="the moderator clears the flag", status=st, answer=str(body)[:200])
