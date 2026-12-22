@@ -137,11 +137,11 @@ async fn a_block_refuses_the_peer_and_leaves_the_room_of_two_only() {
         .collect();
     assert_eq!(
         not_yet,
-        ["invitation", "contact_request", "direct_link"],
+        ["contact_request", "direct_link"],
         "the answer says what a block does not refuse yet: {got}"
     );
     assert!(
-        got["block"]["not_yet"][1]["why"].as_str().is_some_and(|w| w.contains("CC 3.4")),
+        got["block"]["not_yet"][0]["why"].as_str().is_some_and(|w| w.contains("CC 3.4")),
         "the contact request's gap cites CC 3.4: {got}"
     );
     assert_eq!(got["block"]["held_invitations"], json!([]), "no invitation is held here: {got}");

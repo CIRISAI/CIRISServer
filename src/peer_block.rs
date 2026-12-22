@@ -78,20 +78,18 @@ pub const FEATURE: &str = "peer:block";
 /// rooms of two. `false` while [`NOT_YET`] is non-empty: a plain block then
 /// saves the label only, as the released app says it does. This and the
 /// [`FEATURE`] word in `conformance.rs` are turned on together, in one change,
-/// when the three gaps of [`NOT_YET`] close
+/// when the gaps of [`NOT_YET`] close
 /// (`tests::the_default_and_the_word_turn_on_together`).
 pub const BLOCK_REFUSES_BY_DEFAULT: bool = false;
 
 /// What still reaches this node from a blocked person at persist 63.3.1 /
 /// edge 47.6, each with why, stated in every block answer (`block.not_yet`,
 /// `[{what, why}]`) so a caller is not told more than happens. Each is a gap
-/// below the server, with a ruling:
+/// below the server, with a ruling, both coming in a Persist 63.3.x commit.
+/// (A new invitation is no longer one: the server's own gate,
+/// [`gate_claims`], holds none that claims a refused peer and returns it no
+/// room key, CC 3.4 rc24.)
 ///
-/// - `invitation`: a new invitation. Its rows are signed by a fresh room key
-///   that persist's `refused_at` does not tie to the person (CC 3.4: a row is
-///   from the peer where its signer is "the peer, a device of theirs or a node
-///   they own"), and the server holds an invitation whatever the door said of
-///   its rows (to change with persist's door, not before).
 /// - `contact_request`: a contact request. CC 3.4 (rc24): "A row addressed to
 ///   the node's person as a request is none of the three, whatever its family,
 ///   and it is not taken." Persist's `taken_anyway` does not exclude it yet.
@@ -99,10 +97,6 @@ pub const BLOCK_REFUSES_BY_DEFAULT: bool = false;
 ///   giver's node refuses the peer"; persist's `may_show_address` reads no
 ///   refusal yet.
 pub const NOT_YET: &[(&str, &str)] = &[
-    (
-        "invitation",
-        "a new invitation's rows are signed by a room key persist's refused_at does not tie to the person (CC 3.4)",
-    ),
     (
         "contact_request",
         "CC 3.4: \"A row addressed to the node's person as a request is none of the three, whatever its family, \
@@ -114,6 +108,136 @@ pub const NOT_YET: &[(&str, &str)] = &[
          refusal yet",
     ),
 ];
+
+/// Sealed invitations not held because they claim a refused peer (CC 3.4),
+/// since this process started.
+static INVITATIONS_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many sealed invitations this process did not hold because they claim a
+/// refused peer.
+#[must_use]
+pub fn invitations_refused() -> u64 {
+    INVITATIONS_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Count one invitation not held (the gate's arrival arm).
+pub(crate) fn count_invitation_refused() {
+    INVITATIONS_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What the gate answers for the persons and keys a sealed invitation claims
+/// as its inviter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClaimGate {
+    /// No refusal in force names any claim: take the invitation, answer it.
+    Take,
+    /// A refusal in force names the claim's person (`peer`, the refused
+    /// identity reference persist names): hold nothing, return no room key.
+    Refused { peer: String },
+    /// Not known yet: the rows persist's reading waits on. Return no room key
+    /// yet; the person presses again.
+    Waiting(Vec<String>),
+    /// The reading failed otherwise: fail closed for an answer.
+    Unreadable(String),
+}
+
+/// **THE ROOM-KEY GATE** (CC 3.4 rc24, CIRISServer#1023): "A room key is the
+/// peer's where a binding the node holds names the peer as its person, or a
+/// sealed invitation the node opened claims so. A node returns no room key to
+/// a sealed invitation that claims a refused peer." And: "A claim is enough
+/// to refuse, proven or not."
+///
+/// `claims` are what the invitation claims about its inviter (its person,
+/// the person of a chat of two, the inviting voice, the node its in-room
+/// binding names). Each is asked of persist's `refused_at` with THIS node as
+/// `node` (the id persist's own door uses as "me": the node engine's
+/// identity reference, [`crate::graph_config::node_pen`]). Refused wins; a wait
+/// is a wait; no claim at all is a take ("while no binding or claim is held
+/// the answer is take").
+pub(crate) async fn gate_claims(engine: &Arc<Engine>, claims: &[String]) -> ClaimGate {
+    use ciris_persist::ask::claims::{refused_at, RefusedAt};
+    let claims: BTreeSet<&str> = claims.iter().map(String::as_str).filter(|c| !c.is_empty()).collect();
+    if claims.is_empty() {
+        return ClaimGate::Take;
+    }
+    let node = match node_of(engine).await {
+        Ok((_, pen)) => pen.iss,
+        Err(e) => return ClaimGate::Unreadable(format!("this node's key: {e}")),
+    };
+    let dir = engine.federation_directory();
+    let mut waits: Vec<String> = Vec::new();
+    for c in claims {
+        match refused_at(dir.as_ref(), &node, c).await {
+            Ok(RefusedAt::No) => {}
+            Ok(RefusedAt::Refused { peer, .. }) => return ClaimGate::Refused { peer },
+            Ok(RefusedAt::Waiting(rows)) => waits.extend(rows.iter().map(RowId::hex)),
+            Err(ciris_persist::ask::seats::AskError::Waiting { lacks, .. }) => {
+                waits.extend(lacks.iter().map(RowId::hex));
+            }
+            Err(e) => return ClaimGate::Unreadable(format!("refused_at: {e}")),
+        }
+    }
+    if waits.is_empty() {
+        ClaimGate::Take
+    } else {
+        waits.sort();
+        waits.dedup();
+        ClaimGate::Waiting(waits)
+    }
+}
+
+/// The routes a person is offered when an accept is refused because the
+/// inviter is refused: decline the invitation, or unblock the person.
+pub(crate) fn refused_accept_routes(room: &str, peer: &str) -> serde_json::Value {
+    serde_json::json!({
+        "decline": { "method": "POST", "path": format!("/v1/self/invites/{room}/decline") },
+        "unblock": {
+            "method": "PUT",
+            "path": format!("/v1/federation/peers/{peer}/trust"),
+            "body": { "trust": "trusted" },
+        },
+    })
+}
+
+/// **The accept route's gate** (`POST /v1/self/invites/{id}/accept`): `None`
+/// to go on; otherwise the refusal, with the routes the person has. Refused:
+/// 409 `block.inviter_refused`, naming the decline route and the unblock
+/// route; the invitation stays held. Waiting: 409 `block.refusal_undecided`
+/// and what it waits on (no retry here: the person presses again).
+/// Unreadable: 503 `block.refusal_unreadable`. An invitation not held is
+/// left to the route's own 404.
+pub(crate) async fn accept_gate(st: &ChatState, room: &str) -> Option<Response> {
+    let inv = st.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == room)?;
+    let claims = st.rooms.invitation_claims(&inv).await;
+    match gate_claims(&st.engine, &claims).await {
+        ClaimGate::Take => None,
+        ClaimGate::Refused { peer } => Some(
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "You blocked the person who sent this invitation. Unblock them to accept it, or decline it.",
+                    "reason_id": "block.inviter_refused",
+                    "proposal_id": room,
+                    "routes": refused_accept_routes(room, &peer),
+                })),
+            )
+                .into_response(),
+        ),
+        ClaimGate::Waiting(rows) => Some(
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "This device can't tell yet whether you blocked the person who sent this. Try again shortly.",
+                    "reason_id": "block.refusal_undecided",
+                    "proposal_id": room,
+                    "waits_on": rows,
+                })),
+            )
+                .into_response(),
+        ),
+        ClaimGate::Unreadable(e) => Some(refuse(StatusCode::SERVICE_UNAVAILABLE, "block.refusal_unreadable", e)),
+    }
+}
 
 /// [`NOT_YET`] as the answer states it.
 fn not_yet_json() -> serde_json::Value {
@@ -360,10 +484,13 @@ async fn peer_nodes_of(st: &ChatState, peer: &str) -> BTreeSet<String> {
 /// offer (`POST /v1/self/invites/{proposal_id}/decline`,
 /// [`crate::membership_invites`]), and declines nothing itself.
 ///
-/// An invitation is the peer's when it is their chat of two (`pair_with`),
-/// when its inviting voice is the peer (a public room), or when the inviting
-/// room key reaches a node of the peer through the in-room binding the
-/// invitation carried.
+/// An invitation is the peer's when what it claims about its inviter
+/// ([`crate::rooms::RoomsHost::invitation_claims`]: the person it names, the
+/// person of a chat of two, the inviting voice, the node its in-room binding
+/// names) is the peer or a node of theirs. The claim was read when the
+/// invitation arrived (CC 3.4 rc24: "a sealed invitation the node opened
+/// claims so"); an invitation held from before 0.7.7 is read from its stored
+/// fields.
 async fn held_invitations_from(st: &ChatState, peer: &str, peer_nodes: &BTreeSet<String>) -> Vec<serde_json::Value> {
     let held = match st.rooms.invitations().await {
         Ok(h) => h,
@@ -374,12 +501,12 @@ async fn held_invitations_from(st: &ChatState, peer: &str, peer_nodes: &BTreeSet
     };
     let mut out = Vec::new();
     for i in held {
-        let from_peer = i.pair_with.as_deref() == Some(peer)
-            || i.inviter == peer
-            || match st.rooms.node_of_room_key(&i.room, &i.inviter).await {
-                Some(node) => peer_nodes.contains(&node),
-                None => false,
-            };
+        let from_peer = st
+            .rooms
+            .invitation_claims(&i)
+            .await
+            .iter()
+            .any(|c| c == peer || peer_nodes.contains(c));
         if !from_peer {
             continue;
         }
@@ -565,18 +692,17 @@ mod tests {
     }
 
     /// **The node does not name `peer:block` while a block lets things through.**
-    /// The app's text says all traffic will be refused. Three gaps must close
-    /// first (CIRISServer#1023, #1035 step 1):
-    /// 1. a new invitation from the blocked person still arrives (persist
-    ///    `ask::claims::refused_at` does not resolve a room key to its person;
-    ///    the server's `hold_invitation` ignores the door's verdict);
-    /// 2. the direct link is not ended: CC 5.4.6 "A yes also ends when its
+    /// The app's text says all traffic will be refused. Two gaps, both
+    /// persist's, must close first (CIRISServer#1023, #1035 step 1):
+    /// 1. the direct link is not ended: CC 5.4.6 "A yes also ends when its
     ///    giver's node refuses the peer", and persist's
     ///    `ask::reads::may_show_address` reads no refusal;
-    /// 3. a contact request still arrives: CC 3.4 (rc24) rules "A row addressed
+    /// 2. a contact request still arrives: CC 3.4 (rc24) rules "A row addressed
     ///    to the node's person as a request is none of the three, whatever its
     ///    family, and it is not taken", and persist's `taken_anyway` does not
     ///    exclude it yet.
+    /// (A new invitation from the blocked person was a third gap; the
+    /// server's own gate closes it, CC 3.4 rc24: `gate_claims`.)
     /// When they close, empty [`NOT_YET`], name the word in `conformance.rs`,
     /// and turn this test around.
     #[test]
