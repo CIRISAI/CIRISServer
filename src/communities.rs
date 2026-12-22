@@ -320,6 +320,10 @@ async fn room_json(st: &ChatState, room: &RoomView, owner: &Owner) -> serde_json
         // A two-person chat: the contact it is with (its roster is fixed).
         "is_pair_room": pair_with.is_some(),
         "chat_with": pair_with,
+        // 0.7.7: a chat begun on this device that nobody ever came to, and no
+        // request works on: the app offers to go on or to leave. The node
+        // never removes it.
+        "unfinished_chat": st.rooms.unfinished_chat(room, &owner.key_id).await,
         "tier": "community",
         "cohort_scope": "community",
         "private": room.private,
@@ -509,7 +513,7 @@ struct InviteRequest {
     introduction: Vec<String>,
 }
 
-fn introduction_of(rows: &[String]) -> Result<Vec<Vec<u8>>, Response> {
+pub(crate) fn introduction_of(rows: &[String]) -> Result<Vec<Vec<u8>>, Response> {
     rows.iter()
         .map(|k| hex::decode(k.trim()).map_err(|e| malformed(format!("introduction rows are hex: {e}"))))
         .collect()
@@ -768,11 +772,23 @@ struct StartChatRequest {
     /// confirm sheet: the preview is the execution's own decision).
     #[serde(default)]
     dry_run: bool,
+    /// 0.7.7: the caller follows the request
+    /// (`GET /v1/contacts/connect-requests`): answered as soon as the room is
+    /// there, with `request`; 202 with `community_id: null` when it is not
+    /// there in time. Without it the answers are those of 0.7.6.
+    #[serde(default)]
+    connect_request: bool,
 }
 
 /// `POST /v1/chat`: a two-person private room, founded here, the other
 /// person invited (they join by accepting).
+///
+/// The work is a connect request (`connect_requests`, 0.7.7): this call starts
+/// it, or joins the open one, and then only watches it. A caller who goes away
+/// ends nothing, and one who comes back finds the same room and the same
+/// invitation. Until 0.7.6 the work was the call's own and ended with it.
 async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let began = tokio::time::Instant::now();
     let (owner, pen) = match writer(&st, &headers).await {
         Ok(x) => x,
         Err(r) => return r,
@@ -781,36 +797,24 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
         Ok(r) => r,
         Err(e) => return malformed(format!("expected {{\"key_id\": \"…\"}}: {e}")),
     };
-    let intro = match introduction_of(&req.introduction) {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
+    if let Err(r) = introduction_of(&req.introduction) {
+        return r;
+    }
     let other = req.key_id.trim();
     // Oneself, or this machine's own node key (a node is not a person to
     // chat with; the person's agent has its own key).
     if other == owner.key_id || crate::node_key::wire_identity() == Some(other) || st.rooms.mesh_runtime().is_some_and(|m| m.key_id() == other) {
         return refuse(StatusCode::BAD_REQUEST, "chat.with_self", "You can't start a chat with yourself.".to_owned());
     }
-    // The other person already asked: opening the chat accepts their
-    // invitation (0.5's joiner side), so two people who both press "open
-    // chat" share one room, whoever pressed first.
-    if let Err(e) = st.rooms.read_mail(&pen).await {
-        tracing::info!(error = %e, "chat: mail not read");
-    }
-    let asked = st
-        .rooms
-        .invitations()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .find(|i| i.pair_with.as_deref() == Some(other));
-    // A room of our own with them that is the lower id keeps; their
-    // invitation is then the loser of a both-opened race (see
-    // [`settle_pair_races`]), not one to accept.
-    let own = st.rooms.pair_room(&owner.key_id, other).await.ok().flatten();
-    let asked = asked.filter(|i| own.as_ref().is_none_or(|r| r.group != i.room && i.room.as_str() < r.group.as_str() && r.roster.len() < 2));
     if req.dry_run {
+        // The other person already asked: opening the chat accepts their
+        // invitation (0.5's joiner side), so two people who both press "open
+        // chat" share one room, whoever pressed first.
+        if let Err(e) = st.rooms.read_mail(&pen).await {
+            tracing::info!(error = %e, "chat: mail not read");
+        }
         let held = st.rooms.pair_room(&owner.key_id, other).await.ok().flatten();
+        let asked = st.rooms.their_invitation(other, held.as_ref()).await;
         let seated = held.as_ref().is_some_and(|r| r.roster.len() >= 2);
         let (state, community) = match (&asked, &held) {
             (Some(inv), _) => ("would_accept", Some(inv.room.clone())),
@@ -829,71 +833,164 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
         }))
         .into_response();
     }
-    if let Some(inv) = asked {
-        return match st.rooms.answer(&pen, &inv.room, true).await {
-            Ok(reply) => {
-                if let Err(e) = st.rooms.remember_pair(&owner.key_id, other, &inv.room).await {
-                    tracing::warn!(refusal = %e, "chat: the accepted pair room is not remembered");
-                }
-                Json(serde_json::json!({
+    // Both are in it already: nothing to send, and no request to follow (the
+    // app opens a chat it has the same way).
+    if let Ok(rooms::PairState::Seated(room)) = st.rooms.pair_state(&owner.key_id, other).await {
+        // A request that led here is answered, whichever way it came about.
+        crate::connect_requests::answered(&st.rooms, &room.group, true).await;
+        let me = st.rooms.speaker(&room, &owner.key_id).await.ok().flatten();
+        let mut v = opened_json(&room.group, room.name.clone(), me, false, true, None, serde_json::Value::Null);
+        if let (true, Some(o)) = (req.connect_request, v.as_object_mut()) {
+            o.insert("request".into(), serde_json::Value::Null);
+        }
+        return Json(v).into_response();
+    }
+    let ask = crate::connect_requests::Ask {
+        owner: owner.key_id.clone(),
+        person: other.to_owned(),
+        request_id: crate::connect_requests::id_of(&headers),
+        introduction: req.introduction,
+        pen: Some(pen),
+    };
+    let mut joined = match crate::connect_requests::start_apart(&st.rooms, ask).await {
+        Ok(j) => j,
+        Err(r) => return answer(r),
+    };
+    let p = if req.connect_request {
+        crate::connect_requests::wait(&mut joined, began + crate::connect_requests::ROOM_WAIT, crate::connect_requests::has_a_room).await
+    } else {
+        let settled = crate::connect_requests::invitation_settled(joined.want());
+        crate::connect_requests::wait(&mut joined, began + crate::connect_requests::INVITE_WAIT, settled).await
+    };
+    let room = match p.rec.community_id.as_deref() {
+        Some(id) => st.rooms.view(id).await.ok().flatten(),
+        None => None,
+    };
+    let me = match &room {
+        Some(r) => st.rooms.speaker(r, &owner.key_id).await.ok().flatten(),
+        None => None,
+    };
+    let fresh = p.founded && !joined.joined;
+    match opened(&p, room.as_ref(), me, fresh, req.connect_request) {
+        Opened::Said(code, v) => (code, Json(v)).into_response(),
+        Opened::Refused(r) => answer(r),
+        Opened::Stopped(why) => {
+            // The words are the reason's own (`connect_requests::REASONS`).
+            (StatusCode::CONFLICT, Json(serde_json::json!({ "error": crate::connect_requests::words(&why), "reason_id": why }))).into_response()
+        }
+        Opened::NotYet => refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "connect.still_preparing",
+            "This chat is still being prepared on this device. Try again in a moment.",
+        ),
+    }
+}
+
+/// What `POST /v1/chat` answers.
+enum Opened {
+    /// This status and body.
+    Said(StatusCode, serde_json::Value),
+    /// The rooms' own refusal: there is no room to name.
+    Refused(Refusal),
+    /// The request stopped before there was a room: the reason's id.
+    Stopped(String),
+    /// Nothing yet, for a caller who cannot read a 202.
+    NotYet,
+}
+
+/// The answer to an open whose request stands at `p`. `connect`: the caller
+/// asked with `connect_request`. A 202 is said to such a caller ONLY: an app
+/// from before it reads no answer without a `community_id`.
+fn opened(p: &crate::connect_requests::Progress, room: Option<&RoomView>, me: Option<String>, fresh: bool, connect: bool) -> Opened {
+    use crate::connect_requests::Stage;
+    let rec = &p.rec;
+    let request = |mut v: serde_json::Value, state: Option<&str>| {
+        if let (true, Some(o)) = (connect, v.as_object_mut()) {
+            if let Some(s) = state {
+                o.insert("state".into(), serde_json::json!(s));
+            }
+            o.insert("request".into(), rec.json());
+        }
+        v
+    };
+    let Some(community) = rec.community_id.as_deref() else {
+        return match (&p.refusal, rec.stage.over(), &rec.reason) {
+            // Under way, and the caller can follow it.
+            (_, false, _) if connect => {
+                Opened::Said(StatusCode::ACCEPTED, request(serde_json::json!({ "community_id": serde_json::Value::Null }), None))
+            }
+            (Some(r), _, _) => Opened::Refused(r.clone()),
+            (None, true, Some(why)) => Opened::Stopped(why.clone()),
+            _ => Opened::NotYet,
+        };
+    };
+    // This person accepted the other's own invitation (they asked first), or
+    // had, and their seat is on its way.
+    let seated = room.is_some_and(|r| r.roster.len() >= 2 && me.as_ref().is_some_and(|m| r.roster.contains(m)));
+    if rec.stage == Stage::Accepted && (p.reply.is_some() || !seated) {
+        return Opened::Said(
+            StatusCode::OK,
+            request(
+                serde_json::json!({
                     "state": "accepted",
-                    "community_id": inv.room,
-                    "community_name": inv.name,
+                    "community_id": community,
+                    "community_name": p.name.clone().or_else(|| room.and_then(|r| r.name.clone())),
                     "cohort_scope": "community",
                     "freshly_created": false,
                     "already_member": false,
-                    "reply_id": reply,
+                    "reply_id": p.reply,
                     "invitation_id": serde_json::Value::Null,
                     "invitation_refused": serde_json::Value::Null,
                     "awaiting": "the group's widening",
-                }))
-                .into_response()
-            }
-            Err(r) => answer(r),
-        };
+                }),
+                None,
+            ),
+        );
     }
-    // One room per pair: a second open (a retry, or one with the
-    // introduction) re-invites into the room already opened.
-    let held = st.rooms.pair_room(&owner.key_id, other).await.ok().flatten();
-    let fresh = held.is_none();
-    let room = match held {
-        Some(r) => r,
-        None => match st.rooms.found(&pen, "chat", true).await {
-            Ok(r) => {
-                if let Err(e) = st.rooms.remember_pair(&owner.key_id, other, &r.group).await {
-                    tracing::warn!(refusal = %e, "chat: the pair room is not remembered; a second open founds another");
-                }
-                r
-            }
-            Err(r) => return answer(r),
-        },
-    };
-    // Already seated: nothing to send. A pair room seats two, so a second
-    // member is the other person.
-    let seated = !fresh && room.roster.len() >= 2;
-    let (invitation, refused) = if seated {
-        (None, None)
+    let invitation = rec.envelopes.first().filter(|_| !seated).cloned();
+    // To a caller who follows the request, "still under way" is no refusal: its
+    // `request` says where it stands.
+    let refused = if seated || invitation.is_some() || (connect && !rec.stage.over()) {
+        serde_json::Value::Null
+    } else if let (true, Some(why)) = (rec.stage.over(), &rec.reason) {
+        serde_json::json!({ "reason_id": why, "error": crate::connect_requests::words(why) })
+    } else if let Some(r) = p.refusal.as_ref().filter(|_| p.tries_ended > 0) {
+        // The try this call saw did not get through; the request goes on
+        // (the detail names it).
+        serde_json::json!({ "reason_id": r.reason, "error": r.detail })
     } else {
-        match st.rooms.invite_with(&room, &pen, other, &intro, true).await {
-            Ok(e) => (Some(e), None),
-            Err(r) => {
-                tracing::info!(refusal = %r, "chat: the room is held; the invitation did not leave");
-                (None, Some(serde_json::json!({"reason_id": r.reason, "error": r.detail})))
-            }
-        }
+        let (id, text) = STILL_TRYING;
+        serde_json::json!({ "reason_id": id, "error": text })
     };
-    let me = st.rooms.speaker(&room, &owner.key_id).await.ok().flatten();
-    Json(serde_json::json!({
-        "community_id": room.group,
-        "community_name": room.name,
+    let v = opened_json(community, room.and_then(|r| r.name.clone()), me, fresh, seated, invitation, refused);
+    Opened::Said(StatusCode::OK, request(v, (!seated).then_some("invited")))
+}
+
+/// `invitation_refused` when the caller's time ran out before the first try
+/// did: nothing failed, and the node goes on.
+const STILL_TRYING: (&str, &str) =
+    ("connect.still_trying", "The invitation hasn't gone out yet. This device keeps trying by itself.");
+
+/// The answer for a room of two that is there (0.7.6's members).
+fn opened_json(
+    community: &str,
+    name: Option<String>,
+    me: Option<String>,
+    fresh: bool,
+    seated: bool,
+    invitation: Option<String>,
+    refused: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "community_id": community,
+        "community_name": name,
         "member_key_ids": me.into_iter().collect::<Vec<_>>(),
         "cohort_scope": "community",
         "freshly_created": fresh,
         "already_member": seated,
         "invitation_refused": refused,
         "invitation_id": invitation,
-    }))
-    .into_response()
+    })
 }
 
 // ─── Messages ───────────────────────────────────────────────────────────────
@@ -2009,5 +2106,139 @@ mod self_room_tests {
         for n in ["selfie", "my notes", "chat"] {
             assert!(!name_is_reserved(n), "{n:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod opened_tests {
+    use super::*;
+    use crate::connect_requests::{reason, Progress, Record, Stage};
+
+    fn at(stage: Stage, room: Option<&str>) -> Progress {
+        let rec: Record = serde_json::from_value(serde_json::json!({
+            "request_id": "ab12cd34", "owner": "urn:alice", "key_id": "urn:bob", "stage": stage.as_str(),
+            "since_ms": 1, "started_at_ms": 1, "community_id": room,
+        }))
+        .expect("a record");
+        Progress { rec, tries_ended: 0, refusal: None, reply: None, name: None, founded: false }
+    }
+
+    fn room(roster: &[&str]) -> RoomView {
+        RoomView {
+            group: "room-1".into(),
+            founding: rooms::row_id([0; 32]),
+            name: Some("chat".into()),
+            private: true,
+            founders: vec!["me".into()],
+            consensus_protocol: None,
+            roster: roster.iter().map(|r| (*r).to_owned()).collect(),
+            founded_at_ms: 1,
+            duty_holders: Default::default(),
+        }
+    }
+
+    fn said(o: Opened) -> (u16, serde_json::Value) {
+        match o {
+            Opened::Said(c, v) => (c.as_u16(), v),
+            Opened::Refused(r) => (r.status, serde_json::json!({ "reason_id": r.reason })),
+            Opened::Stopped(w) => (409, serde_json::json!({ "reason_id": w })),
+            Opened::NotYet => (503, serde_json::json!({ "reason_id": "connect.still_preparing" })),
+        }
+    }
+
+    const OUT: [Stage; 8] = [
+        Stage::Preparing,
+        Stage::FindingKeys,
+        Stage::Sending,
+        Stage::HeldForThem,
+        Stage::Delivered,
+        Stage::Accepted,
+        Stage::Declined,
+        Stage::Stopped,
+    ];
+
+    /// An app from before the flag is never answered 202, a 200 without a
+    /// `community_id`, a `request`, or a `state` it does not know: whatever
+    /// the request has come to.
+    #[test]
+    fn without_the_flag_the_answers_are_the_old_ones() {
+        for stage in OUT {
+            for held in [None, Some("room-1")] {
+                for refusal in [None, Some(Refusal::new(503, "chat.store_unavailable", "x"))] {
+                    let mut p = at(stage, held);
+                    p.tries_ended = u32::from(refusal.is_some());
+                    p.refusal = refusal;
+                    let r = room(&["me"]);
+                    let (code, v) = said(opened(&p, held.map(|_| &r), held.map(|_| "me".to_owned()), false, false));
+                    assert_ne!(code, 202, "{stage:?} {v}");
+                    assert!(v.get("request").is_none(), "{stage:?} {v}");
+                    if code == 200 {
+                        assert_eq!(v["community_id"], "room-1", "{stage:?} {v}");
+                        assert!(v.get("state").is_none_or(|s| s == "accepted"), "{stage:?} {v}");
+                    } else {
+                        assert!(held.is_none(), "a room is held and the answer is {code}: {v}");
+                        assert!(v["reason_id"].as_str().is_some_and(|r| !r.is_empty()), "{stage:?} {v}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The caller's time ran out before the first try did: the room, and the
+    /// words that it goes on. A try that found no key says that, as 0.7.6 did.
+    #[test]
+    fn without_the_flag_a_slow_try_says_it_goes_on() {
+        let r = room(&["me"]);
+        let mut p = at(Stage::FindingKeys, Some("room-1"));
+        let (code, v) = said(opened(&p, Some(&r), Some("me".into()), true, false));
+        assert_eq!((code, v["freshly_created"].as_bool()), (200, Some(true)));
+        assert!(v["invitation_id"].is_null());
+        assert_eq!(v["invitation_refused"]["reason_id"], "connect.still_trying");
+        assert_eq!(v["member_key_ids"], serde_json::json!(["me"]));
+        p.tries_ended = 1;
+        p.refusal = Some(Refusal::new(409, "membership.invitee_has_no_binding_key", "none held"));
+        let (_, v) = said(opened(&p, Some(&r), Some("me".into()), true, false));
+        assert_eq!(v["invitation_refused"]["reason_id"], "membership.invitee_has_no_binding_key");
+        p.rec.envelopes = vec!["e1".into(), "e2".into()];
+        let (_, v) = said(opened(&p, Some(&r), Some("me".into()), true, false));
+        assert_eq!((v["invitation_id"].as_str(), v["invitation_refused"].is_null()), (Some("e1"), true));
+    }
+
+    /// With the flag: the room at once, `invited`, only this person listed, the
+    /// request beside it; 202 while there is no room.
+    #[test]
+    fn with_the_flag_the_request_is_named() {
+        let r = room(&["me"]);
+        let p = at(Stage::FindingKeys, Some("room-1"));
+        let (code, v) = said(opened(&p, Some(&r), Some("me".into()), true, true));
+        assert_eq!((code, v["state"].as_str()), (200, Some("invited")));
+        assert_eq!(v["member_key_ids"], serde_json::json!(["me"]));
+        assert!(v["invitation_refused"].is_null(), "{v}");
+        assert_eq!(v["request"]["request_id"], "ab12cd34");
+        assert_eq!(v["request"]["stage"], "finding_keys");
+        let (code, v) = said(opened(&at(Stage::Preparing, None), None, None, false, true));
+        assert_eq!(code, 202);
+        assert!(v["community_id"].is_null() && v["request"]["stage"] == "preparing", "{v}");
+        let mut stopped = at(Stage::Stopped, None);
+        stopped.rec.reason = Some(reason::BLOCKED.into());
+        let (code, v) = said(opened(&stopped, None, None, false, true));
+        assert_eq!((code, v["reason_id"].as_str()), (409, Some(reason::BLOCKED)));
+    }
+
+    /// They asked first: opening the chat accepted their invitation.
+    #[test]
+    fn an_accepted_invitation_of_theirs_reads_accepted() {
+        let mut p = at(Stage::Accepted, Some("room-1"));
+        p.reply = Some("r1".into());
+        for connect in [false, true] {
+            let (code, v) = said(opened(&p, None, None, false, connect));
+            assert_eq!((code, v["state"].as_str(), v["reply_id"].as_str()), (200, Some("accepted"), Some("r1")));
+            assert_eq!(v.get("request").is_some(), connect);
+        }
+        // Both in it: a member already, nothing sent.
+        p.reply = None;
+        let r = room(&["me", "them"]);
+        let (_, v) = said(opened(&p, Some(&r), Some("me".into()), false, false));
+        assert_eq!((v["already_member"].as_bool(), v["invitation_id"].is_null()), (Some(true), true));
     }
 }

@@ -92,7 +92,9 @@ pub enum PenSource {
 }
 
 impl PenSource {
-    async fn open(&self, host: &RoomsHost) -> Result<Writer, String> {
+    /// Open the pen. Also the door of a connect request that goes on after a
+    /// restart (`connect_requests`: the same binding, the same checks).
+    pub(crate) async fn open(&self, host: &RoomsHost) -> Result<Writer, String> {
         match self {
             Self::Fixed(w) => Ok(w.clone()),
             Self::OwnedNode { node_key, seed_dir } => {

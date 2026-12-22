@@ -130,6 +130,9 @@ GET	/v1/config/{key}
 PUT	/v1/config/{key}
 GET	/v1/contacts
 POST	/v1/contacts
+GET	/v1/contacts/connect-requests
+DELETE	/v1/contacts/connect-requests/{request_id}
+POST	/v1/contacts/connect-requests/{request_id}/try
 GET	/v1/contacts/requests
 DELETE	/v1/contacts/requests/{grant_id}/ignore
 POST	/v1/contacts/requests/{grant_id}/ignore

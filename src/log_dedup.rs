@@ -398,6 +398,11 @@ const NEVER_COLLAPSED: &[&str] = &[
     SUMMARY_TARGET,
     "ciris_server::compose_status",
     "ciris_server::diag",
+    // Connect requests: one line per change of stage, and either side's log
+    // alone must tell the story. A collapsed one is the line that was needed
+    // (0.7.7; the fields that differ are ids and counts, which `normalize`
+    // folds into one key).
+    crate::connect_requests::LOG_TARGET,
     // A dropped reply is read per occurrence: collapsing hid 11 of 14 in the run
     // that needed them timed.
     "crate::gone::edge::edge",
@@ -500,6 +505,34 @@ mod tests {
         );
         // One peer repeating is told apart from many.
         assert_eq!(link_storm(50, 1)["distinct_peers"], "1");
+    }
+
+    /// The lines a connect request is followed by are never folded into a
+    /// count: they differ in ids and numbers only, which is what `normalize`
+    /// takes away, and each is the one somebody needs.
+    #[test]
+    fn the_lines_of_a_connect_request_are_never_collapsed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::prelude::*;
+        #[derive(Clone, Default)]
+        struct Printed(Arc<AtomicUsize>);
+        impl<S: Subscriber> Layer<S> for Printed {
+            fn on_event(&self, e: &Event<'_>, _c: Context<'_, S>) {
+                if e.metadata().target() == crate::connect_requests::LOG_TARGET {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let (dedup, state) = DedupLayer::new();
+        let printed = Printed::default();
+        let sub = tracing_subscriber::registry().with(dedup).with(printed.clone());
+        tracing::subscriber::with_default(sub, || {
+            for i in 0..20 {
+                tracing::info!(target: crate::connect_requests::LOG_TARGET, "connect request ab12cd34 to BobKey: finding_keys, {i} s");
+            }
+            assert_eq!(state.flush(), 0, "nothing was held back");
+        });
+        assert_eq!(printed.0.load(Ordering::Relaxed), 20);
     }
 
     #[test]

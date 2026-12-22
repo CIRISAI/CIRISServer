@@ -109,6 +109,8 @@ mod compose;
 /// non-member is refused even when they own the node.
 /// One line per contact transition, owner-binding resolution and chat readiness.
 pub mod contacts_chat;
+/// 0.7.7: requests to connect with a person, which outlive their caller.
+pub mod connect_requests;
 /// 0.6 rev 20: one log line per contact transition.
 pub mod contact_trace;
 pub mod owner_requests;

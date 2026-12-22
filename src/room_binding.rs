@@ -192,6 +192,14 @@ impl OpenedBindings {
         lock(&self.claims).insert((room.to_owned(), room_key.to_owned()), person.to_owned());
     }
 
+    /// The person `room_key` says it is in `room`: the one its opened binding
+    /// names, else the one it claimed.
+    pub(crate) fn person_claimed(&self, room: &str, room_key: &str) -> Option<String> {
+        let at = (room.to_owned(), room_key.to_owned());
+        let opened = lock(&self.held).get(&at).map(|b| b.person.clone());
+        opened.or_else(|| lock(&self.claims).get(&at).cloned())
+    }
+
     /// The claims not yet opened here and with no challenge out:
     /// `(room, room key, person)`.
     #[must_use]

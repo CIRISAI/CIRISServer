@@ -768,6 +768,36 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     "trust_root.not_held",
     "trust_root.not_in_force",
     "trust_root.owner_pen_unavailable",
+    # 0.7.7: connect requests (feature `contacts:connect-request`). The ids are
+    # the contract with the client; the words are in the package's report and are
+    # paid at the client release that follows the feature.
+    "connect.blocked",
+    "connect.busy_there",
+    "connect.cancelled",
+    "connect.cannot_sign",
+    "connect.contact_removed",
+    "connect.device_not_ready",
+    "connect.device_on_hold",
+    "connect.id_unreadable",
+    "connect.in_answered_before",
+    "connect.in_blocked",
+    "connect.in_declined_before",
+    "connect.in_for_someone_else",
+    "connect.in_ignored",
+    "connect.in_not_readable",
+    "connect.in_not_saved",
+    "connect.in_waits_on_details",
+    "connect.key_not_found",
+    "connect.looking",
+    "connect.no_answer",
+    "connect.no_route_yet",
+    "connect.nobody_to_ask",
+    "connect.not_connected",
+    "connect.not_found",
+    "connect.owner_only",
+    "connect.rows_not_kept",
+    "connect.still_preparing",
+    "connect.still_trying",
     # 0.7.7, behind features the node does not name yet (the holder's device
     # drill and halt, #1049; flags, #911): the client asks for their words
     # when the features are named.
