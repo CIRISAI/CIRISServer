@@ -36,8 +36,8 @@ use std::sync::Mutex;
 use anyhow::{anyhow, Result};
 
 use super::{
-    identity_ref, now_ms, row_hex, row_of_hex, store, Invitation, Refusal, RoomView, RoomsHost, RowId, Voice, Voices,
-    Writer, PROPOSAL_TTL_MS,
+    identity_ref, now_ms, row_hex, row_of_hex, seats, store, Invitation, Refusal, RoomView, RoomsHost, RowId, Voice,
+    Voices, Writer, PROPOSAL_TTL_MS,
 };
 
 /// How long a new leave is left to the route that made it before the mail
@@ -591,6 +591,49 @@ impl RoomsHost {
         if let Err(e) = self.close_ended(room, voice, &ends).await {
             tracing::debug!(refusal = %e, room = %room.group, "rooms: the ends held for the room were not acted on before a write");
         }
+    }
+
+    /// Before a write: rotate when the room holds a removal the writer's
+    /// current epoch does not cover (round 5). CC 4.4.3.22, Kernel
+    /// `epoch::seal_under`: the writer seals under its own current mint only
+    /// where that mint covers every row of `seats::room_removals` (removals,
+    /// resignations, and a device evicted from a member who stays: "A device
+    /// revoked from a member who stays is a removal for this purpose");
+    /// otherwise it mints first. The end-of-seat hooks close the keys for
+    /// removals and resignations; nothing closed them for an evicted device,
+    /// which kept holding the current epoch. The removals each mint here
+    /// covered are kept (`mint_covers/{room}`); one not among them closes
+    /// the keys, and the mint that follows cites it (`grant`).
+    ///
+    /// TO BE REPLACED by Persist's `ask::key_grants::mint_is_open` once the
+    /// server builds on the revision that has it.
+    pub(super) async fn rotate_for_uncovered_removals(&self, room: &RoomView) {
+        let Some(gid) = seats::group_id32(&room.group) else { return };
+        let dir = self.engine.federation_directory();
+        let Ok(removals) = seats::room_removals(dir.as_ref(), &gid).await else { return };
+        let Ok(voices) = self.voices().await else { return };
+        let k = format!("mint_covers/{}", room.group);
+        let covered: BTreeSet<String> = voices
+            .kv
+            .get(k.as_bytes())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or_default();
+        let all: BTreeSet<String> = removals.iter().map(row_hex).collect();
+        if all.is_subset(&covered) {
+            return;
+        }
+        let uncovered = all.difference(&covered).count();
+        if let Err(e) = self.note_removal(&room.group).await {
+            tracing::debug!(refusal = %e, room = %room.group, "rooms: the keys did not close for an uncovered removal");
+            return;
+        }
+        if let Ok(bytes) = serde_json::to_vec(&all) {
+            let _ = voices.kv.put(k.as_bytes(), &bytes).await;
+        }
+        tracing::info!(room = %room.group, uncovered, "rooms: a removal the current epoch does not cover; the keys rotate before this write");
     }
 
     /// Sign every resignation still owed that can be signed now (the mail
