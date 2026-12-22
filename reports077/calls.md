@@ -112,3 +112,103 @@ None: no `src/lib.rs`, `src/compose.rs`, `Cargo.toml` or workflow changes.
 ## 8. Questions
 
 - The issue's step 1: should the last person to leave an empty call tell its opener the call is empty, so that the opener's row is not rejoined? It needs a new word on the wire, so I left it for a decision.
+
+## Round 2 (branch wip/077/calls-2): a stranded that comes before the node is let in
+
+None of this was compiled or run. It was checked by reading only.
+
+### What was written (all in `src/call_routes.rs`, plus the harness file)
+
+- **The rule is a pure function, `stranded_step(&mut StrandedState, StrandedInput, leg_up, now) -> StrandedSay`.**
+  - Inputs: `Stranded`, `JoinComplete`, `LegUp`, and `Tick` (the join's one wait has ended).
+  - Outputs: `Nothing`, `Held`, `DroppedHeld`, `Stranded { held }`, `StrandedOver`.
+  - Each `Joined` carries its own `stranded: StdMutex<StrandedState>`.
+- **Hold.** A `Stranded` that arrives before the join completes is held (the first arrival time is kept).
+  - At completion: if a leg to another node is already up (`others_linked()` is non-empty), the held one is dropped.
+  - Otherwise ONE task per join starts at completion. It is spawned only when a stranded is held at that moment, and completion happens once. It sleeps `STRANDED_AFTER_JOIN` and then feeds `Tick`, but only if `serves(&j)` still holds, so it ends with the join.
+  - On `Tick`: a leg that is up drops the held one; otherwise `stranded` goes out.
+  - Any `LegUp` from another node before then drops the held one.
+  - A `Stranded` after completion goes out at once, as before.
+- **New constant `STRANDED_AFTER_JOIN`** = `Duration::from_millis(ciris_edge::call::core::STRANDED_AFTER_MS)` (5 s). Its doc says it stands in for edge's clock until edge measures from the join.
+- **Take back.** On `CallEvent::LegUp` from another node, after a `stranded` went out, the node puts `{"type":"stranded_over"}` and clears "sent". A `stranded_over` never goes out without a `stranded` before it.
+  - Key choice: `stranded` and `stranded_over` share the EventBox key `"stranded"`. `EventBox::put` removes an unread event with the same key, so an unread `stranded` is replaced by `stranded_over` and the client never draws the line.
+  - Once the client has read `stranded_over`, a later `stranded` is simply queued.
+- **Logs.** Four `ciris_field` lines, with room shortened by `field_log::short` and call as the first 6 bytes in hex, as `CallLog` does:
+  - `call stranded held (not let in yet)`, with `join_waited_ms`;
+  - `call stranded held dropped (a leg came up)`;
+  - `call stranded held sent (no leg after the join)`;
+  - `call stranded over`.
+- **Docs.** The module doc's frames socket bullet now lists `stranded` ("this node has had no link to anyone else in the call for 5 s", counted from the moment it was let in) and `stranded_over`.
+  - There is no other list of socket event types in this repo's `docs/`. The client's card (CSD-134) is in the client repo and was not touched.
+- **Edge's `Stranded` → `j.events.put` direct path** is replaced by `stranded_input`. Nothing else changed.
+
+### Where "join complete" comes from
+
+- **The server side.** "Join complete" means the node was let into the call's group, at either of two places:
+  - `src/call_routes.rs:1451`: `join_once`, when `wire.join` answered `JoinOutcome::Started` (the founder, or already in the group).
+  - `src/call_routes.rs:1587-1591`: `on_wire_event`, at `WireEvent::Started`, the same place that clears `j.waiting` and sends `call_started`.
+  - These are the same signals behind the `call_waiting`/`call_started` socket events and `state_of`'s `degraded`.
+- **The edge side.**
+  - `src/mesh/wire/call.rs:1190-1196` (v47.6.3 d7e3a1c): `begin` starts the call and returns `Wait(WAITING_LET_IN)` with `announce = true` when the node holds no epoch yet.
+  - `call.rs:1755-1766`: the first keyed epoch (let in) emits `WireEvent::Started`.
+  - The call core runs before the let-in, which is why `Stranded` (`src/call/core.rs:70`, `STRANDED_AFTER_MS`; raised at core.rs:1980-1991) can arrive first.
+
+### Give-way check (item 5)
+
+- **A join that waits for a give-way does not count as complete early.** The round-1 wait lives in the HTTP-level `Calls::join` wrapper and touches no `Joined`. Completion is set only by that `Joined`'s own `JoinOutcome::Started` or `WireEvent::Started`.
+- **A held stranded is neither lost nor sent stale.**
+  - A give-way creates a new `Joined` with a fresh `StrandedState`. The old one's state goes with the old call.
+  - The old join's wait task checks `serves(&j)` before it sends, so a held stranded of a call that gave way never reaches any socket.
+  - The new socket opens on the new `Joined`, whose events are its own.
+- **One thing that is not new.** `on_wire_event` gives every edge event to whichever call the node holds now. A `Stranded` for the old call that edge raised after the new call was inserted would land on the new call: held if the new join is not complete, sent if it is. I did not change that routing.
+
+### Tests
+
+- **Unit tests** (in `call_routes` tests):
+  - `a_stranded_before_the_join_completes_and_a_leg_within_the_wait_says_nothing`: held, then dropped by a leg after completion, and also dropped when a leg is already up at completion.
+  - `a_held_stranded_goes_out_once_no_leg_came_up_for_the_wait_after_the_join`: not at 2.2 s, once at 5 s after completion, then taken back by a leg.
+  - `a_stranded_after_the_join_goes_out_at_once_and_a_leg_takes_it_back`: also covers a second spell after `stranded_over`.
+  - `stranded_over_never_goes_out_without_a_stranded`.
+  - `a_stranded_over_replaces_an_unread_stranded_and_a_later_stranded_still_goes_out`: through `EventBox::put` itself.
+- **No seam test.** No existing seam feeds `CallEvent`s to a join and reads the socket queue: `on_call_event` needs a whole `Calls`, meaning a node with a mesh. As asked, no mesh test was built.
+- **Harness.** `both_press_again_077` gains `_never_stranded`: once a round's call works (one call, media both ways), no socket of either member may have carried `stranded`. It runs for the call before and for each of the 6 rounds.
+  - How the events are read: each `Sock` has its own reader thread from the moment it opens, and every JSON text message it reads goes into `Sock.events`.
+  - Sockets a line closed (a `call_replaced` move, or the hang-up) are kept in `Line.retired`, and `Line.events()` reads all of them.
+  - The check runs right after the media check. A `stranded` arriving in the few seconds between that check and the hang-up is not caught.
+
+### Not verified
+
+- **Compilation**, in particular:
+  - the `tokio::spawn` inside the sync `stranded_input`, which is always called from async code on the runtime;
+  - `ciris_edge::call::core::STRANDED_AFTER_MS` being reachable (it is `pub const` in a `pub mod`, read at core.rs:70);
+  - test access to `EventBox.waiting` and `Ev.v` (same module).
+- **The leg tests.**
+  - "A leg is up" at completion and at `Tick` is `others_linked()`, which is fed by `CallEvent::Reach`, not by `LegUp`. If `Reach` lags `LegUp`, the `LegUp` input itself still drops the held stranded.
+  - The `LegUp` input counts a leg to any other node in the call. It does not check the attendee list, because edge's spell ends at any `LegUp`.
+- **A completion before edge's 5 s.** Fixed in 2b, below.
+- **The harness addition** has not been run.
+
+### 2b: the node never says `stranded` earlier than 5 s after it was let in
+
+This builds on d431638c. It has not been compiled or run.
+
+- **The changed rule.** `stranded_step` now also holds a `Stranded` that arrives after the join completed but less than `STRANDED_AFTER_JOIN` after it.
+  - It stays held until completion + `STRANDED_AFTER_JOIN`. It is sent then unless a leg came up meanwhile.
+  - Only a `Stranded` later than that goes out at once.
+- **The wait task.** It is decided by a new pure function, `stranded_wait(&mut StrandedState, now) -> Option<Duration>`.
+  - It answers a duration only when a stranded is held, the join is complete, and no task is running (new field `ticking`).
+  - The duration is the time left until completion + 5 s.
+  - `Tick` clears `ticking`.
+  - `stranded_input` calls `stranded_wait` after every input, so there is at most one task per join at a time. A task is started again with the time left if one is needed and the last has ended. The deadline is fixed per join (completion + 5 s), so a task already running covers any stranded held after it started.
+- **Log wording.**
+  - `call stranded held (not let in yet, or let in less than 5 s ago)`
+  - `call stranded held sent (no leg 5 s after the let-in)`
+- **Module doc.** `stranded` is "no link to anyone else in the call for 5 s, and never earlier than 5 s after this node was let into the call".
+- **New unit test `a_stranded_soon_after_the_let_in_is_held_to_five_seconds_after_it`:**
+  - let in at 4.5 s, `Stranded` at 5.0 s, leg at 5.2 s: nothing on the socket;
+  - the same with no leg: one `stranded` at 9.5 s (completion + 5 s), once;
+  - `Stranded` 6 s after the let-in: out at once, with no wait;
+  - one held before completion: the wait is the full 5 s from completion;
+  - a second `stranded_wait` while a task is running answers `None`.
+  - The round-2 tests still hold as written: their post-completion `Stranded` comes exactly 5 s after completion.
+- **Not verified:** compilation. `Option::is_none_or` is already used in `src/call_ring.rs`.
