@@ -172,6 +172,115 @@ pub fn piv_private_key_label(slot: &str) -> String {
     }
 }
 
+/// The tool versions a holder's sitting needs (CIRISServer#1045, 2026-12-20:
+/// stock Ubuntu ykman 5.2.1 and ykcs11 2.2.0 could not handle the holders'
+/// Ed25519 keys; ykman 5.5.1 and ykcs11 2.7.3 did).
+pub const YKMAN_MIN: (u32, u32, u32) = (5, 5, 1);
+/// The ykcs11 release known to work. What is checked is what it does: the
+/// module loads, finds the token, and lists `CKM_EDDSA`.
+pub const YKCS11_KNOWN_GOOD: &str = "2.7.3";
+
+/// The version `ykman --version` prints ("YubiKey Manager (ykman) version:
+/// 5.5.1"), as three numbers; `None` for text that names none.
+#[must_use]
+pub fn parse_ykman_version(text: &str) -> Option<(u32, u32, u32)> {
+    let word = text.split_whitespace().rev().find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
+    let mut it = word.trim_end_matches(|c: char| !c.is_ascii_digit()).split('.').map(|x| {
+        let digits: String = x.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().ok()
+    });
+    let major = it.next()??;
+    let minor = it.next().flatten().unwrap_or(0);
+    let patch = it.next().flatten().unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// The installed ykman's version; `None` when it does not run.
+#[must_use]
+pub fn ykman_version() -> Option<(u32, u32, u32)> {
+    let out = std::process::Command::new("ykman").arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_ykman_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// What the token and its PKCS#11 module answer before any PIN.
+#[cfg(feature = "pkcs11")]
+#[derive(Debug, Clone)]
+pub struct TokenPreflight {
+    /// The module's maker and description (`C_GetInfo`).
+    pub library: String,
+    /// The module's version as it states it (`libraryVersion`, major.minor).
+    pub library_version: String,
+    /// The token present (model and serial).
+    pub token: String,
+    /// Whether the module lists `CKM_EDDSA` for the token.
+    pub eddsa: bool,
+    /// The slot's Ed25519 public key, read from its public object (no PIN).
+    pub ed25519: Option<[u8; 32]>,
+}
+
+/// The public label ykcs11 gives a PIV slot's public key object.
+#[cfg(feature = "pkcs11")]
+fn piv_public_key_label(slot: &str) -> String {
+    piv_private_key_label(slot).replacen("Private key", "Public key", 1)
+}
+
+/// **The pre-PIN check of the module and the token** (CIRISServer#1045):
+/// load ykcs11, find the token, list its mechanisms, read the slot's public
+/// key. No `C_Login`, so no PIN attempt can be spent. On 2026-12-20 the
+/// module was opened only after the PIN, so a half-installed libykcs11 would
+/// have been found after one.
+///
+/// # Errors
+/// The module does not load or initialise, or no token is present.
+#[cfg(feature = "pkcs11")]
+pub fn preflight_token(module: &std::path::Path, piv_slot: &str) -> Result<TokenPreflight, String> {
+    use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
+    use cryptoki::mechanism::MechanismType;
+    use cryptoki::object::{Attribute, AttributeType, ObjectClass};
+    let ctx = Pkcs11::new(module).map_err(|e| format!("load the PKCS#11 module {}: {e}", module.display()))?;
+    ctx.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK))
+        .map_err(|e| format!("C_Initialize ({}): {e}", module.display()))?;
+    let res = (|| -> Result<TokenPreflight, String> {
+        let info = ctx.get_library_info().map_err(|e| format!("C_GetInfo: {e}"))?;
+        let v = info.library_version();
+        let slots = ctx.get_slots_with_token().map_err(|e| format!("C_GetSlotList: {e}"))?;
+        let slot = *slots.first().ok_or("the module sees no token: insert the YubiKey")?;
+        let t = ctx.get_token_info(slot).map_err(|e| format!("C_GetTokenInfo: {e}"))?;
+        let eddsa = ctx.get_mechanism_list(slot).map_err(|e| format!("C_GetMechanismList: {e}"))?.contains(&MechanismType::EDDSA);
+        let session = ctx.open_ro_session(slot).map_err(|e| format!("C_OpenSession: {e}"))?;
+        let label = piv_public_key_label(piv_slot);
+        let ed25519 = session
+            .find_objects(&[Attribute::Class(ObjectClass::PUBLIC_KEY), Attribute::Label(label.into_bytes())])
+            .ok()
+            .and_then(|h| h.first().copied())
+            .and_then(|h| session.get_attributes(h, &[AttributeType::EcPoint]).ok())
+            .and_then(|attrs| {
+                attrs.into_iter().find_map(|a| match a {
+                    Attribute::EcPoint(p) => Some(p),
+                    _ => None,
+                })
+            })
+            .and_then(|der| match der.as_slice() {
+                // A DER OCTET STRING of 32 bytes: the raw Ed25519 key.
+                [0x04, 0x20, rest @ ..] if rest.len() == 32 => <[u8; 32]>::try_from(rest).ok(),
+                _ => None,
+            });
+        drop(session);
+        Ok(TokenPreflight {
+            library: format!("{} {}", info.manufacturer_id().trim(), info.library_description().trim()),
+            library_version: format!("{}.{}", v.major(), v.minor()),
+            token: format!("{} {}", t.model().trim(), t.serial_number().trim()),
+            eddsa,
+            ed25519,
+        })
+    })();
+    let _ = ctx.finalize();
+    res
+}
+
 /// An accord holder's key as it is held: the Ed25519 half on a PKCS#11 token
 /// (YubiKey PIV), the ML-DSA-65 half from a seed read off removable media.
 /// The token signs the 127-byte representative `M'`; the split signer checks
@@ -236,5 +345,20 @@ impl CeremonySigner for TokenSigner {
 
     fn custody(&self) -> Option<Custody> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ykman_versions_read_as_three_numbers() {
+        assert_eq!(parse_ykman_version("YubiKey Manager (ykman) version: 5.5.1\n"), Some((5, 5, 1)));
+        assert_eq!(parse_ykman_version("YubiKey Manager (ykman) version: 5.2.1"), Some((5, 2, 1)));
+        assert_eq!(parse_ykman_version("ykman 5.6"), Some((5, 6, 0)));
+        assert_eq!(parse_ykman_version("no version here"), None);
+        assert!(parse_ykman_version("version: 5.2.1").unwrap() < YKMAN_MIN);
+        assert!(parse_ykman_version("version: 5.5.1").unwrap() >= YKMAN_MIN);
     }
 }

@@ -314,6 +314,31 @@ jobs:
           --test claim_keeps_one_first_key_record --test routes_897_v62
           --test ceremony_pipeline --test ceremony_seat --test trust_root_shipped
           --test memory_timeline
+      # The genesis-ceremony tool (CIRISServer#1045). On 2026-12-20 its tests
+      # were run by hand before the sitting, and it pinned persist v63.2.0
+      # beside a server on v63.2.1. Its Persist and Verify tags are the
+      # server's, and its own tests run here. (The server's ceremony suites,
+      # ceremony_pipeline and ceremony_seat, are in the step above since 0.7.5.)
+      - name: genesis-ceremony pins the server's Persist and Verify
+        if: runner.os == 'Linux'
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          def tags(path, repo):
+              return set(re.findall(r'github\.com/CIRISAI/%s", tag = "([^"]+)"' % repo, open(path).read()))
+          bad = []
+          for repo in ("CIRISPersist", "CIRISVerify"):
+              server, tool = tags("Cargo.toml", repo), tags("tools/genesis-ceremony/Cargo.toml", repo)
+              if not tool or tool != server:
+                  bad.append(f"{repo}: server {sorted(server)}, genesis-ceremony {sorted(tool)}")
+          if bad:
+              print("::error::genesis-ceremony and the server pin different substrate tags: " + "; ".join(bad))
+              sys.exit(1)
+          print("genesis-ceremony pins the server's tags")
+          PY
+      - name: test (genesis-ceremony's own tests)
+        if: runner.os == 'Linux'
+        run: cargo test --manifest-path tools/genesis-ceremony/Cargo.toml
       # The gate on a part pinned by commit is the job's last step: while a
       # branch adopts an unreleased part it is red by design, and here it would
       # stop every step below.

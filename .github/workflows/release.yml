@@ -434,9 +434,36 @@ jobs:
     name: ios asset
     uses: ./.github/workflows/ios-asset.yml
 
+  # ── The genesis-ceremony tool, a release asset (CIRISServer#1045) ─────────
+  # On 2026-12-20 the holders' signing tool was not in the release and was
+  # built on the day. It ships beside the server, built from the same tag and
+  # pinned to the same Persist and Verify (ci.yml checks the pins), for the
+  # machine a holder signs on (Linux x86_64). The artifact's name gives the
+  # asset `ciris-server-<tag>-genesis-ceremony-linux-x86_64.tar.gz` in the
+  # packaging loop below; it matches none of the required-platform names.
+  build-genesis-ceremony:
+    name: Build (genesis-ceremony, linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: Build
+        run: cargo build --release --manifest-path tools/genesis-ceremony/Cargo.toml
+      - name: Stage
+        run: |
+          mkdir -p staged
+          cp tools/genesis-ceremony/target/release/genesis-ceremony staged/
+          strip staged/genesis-ceremony || true
+          cp tools/genesis-ceremony/README.md staged/genesis-ceremony-README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ciris-server-genesis-ceremony-linux-x86_64
+          path: staged/
+          if-no-files-found: error
+
   create-release:
     name: Create Release
-    needs: [build-native, build-musl, ios-asset]
+    needs: [build-native, build-musl, ios-asset, build-genesis-ceremony]
     # Run as long as the build stage finished (not cancelled) — the allowed-to-fail
     # ARM lanes (armv7 cross, aarch64 musl) must not skip the release; it ships
     # whatever built (x86_64 linux/mac/win + aarch64-linux-gnu native). Same

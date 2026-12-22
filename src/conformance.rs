@@ -672,6 +672,13 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 // until the owner decides their shape.
                 crate::accord_waiting::FEATURE_WAITING.to_owned(),
                 crate::accord_waiting::FEATURE_HISTORY.to_owned(),
+                // 0.7.7 (CIRISServer#1052): a later trust root proposed,
+                // voiced and imported through the node. The pipeline-grant
+                // words (`ceremony:pipeline-plan`,
+                // `owner-requests:grant-acceptance`) are NOT named while the
+                // owner-binding half of approving a CI key is missing
+                // (CIRISServer#1051); a test keeps them out.
+                crate::accord_canonical::FEATURE.to_owned(),
             ];
             // 0.7.4: the routes this node does not serve reach its folded
             // agent through it (`crate::proxy::BrainProxy`).
@@ -1005,6 +1012,26 @@ pub fn wire_refusal_response(refusal: WireRefusal) -> axum::response::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A feature word is named only for a flow that works end to end
+    /// (0.7.7): the later trust root is; approving a CI key from the app is
+    /// not, while the owner binding of the pipeline key has no carrier
+    /// (CIRISServer#1051). Take the pipeline words in here when it does.
+    #[tokio::test]
+    async fn only_whole_flows_are_named_as_features() {
+        use crate::gone::persist::prelude::LocalSigner;
+        let signer = Arc::new(LocalSigner::from_parts(
+            ed25519_dalek::SigningKey::from_bytes(&[0x7F; 32]),
+            "conformance-features-test".to_string(),
+            None,
+            None,
+        ));
+        let engine = Arc::new(Engine::with_signer(signer, "sqlite::memory:").await.expect("engine"));
+        let f = declared(&engine).await.features;
+        assert!(f.iter().any(|w| w == crate::accord_canonical::FEATURE), "{f:?}");
+        assert!(!f.iter().any(|w| w == crate::ceremony_pipeline::FEATURE_PLAN), "{f:?}");
+        assert!(!f.iter().any(|w| w == crate::owner_requests::FEATURE_GRANT_ACCEPTANCE), "{f:?}");
+    }
 
     /// **`null` and `[]` are different facts.** A client that cannot tell "this
     /// node holds no capabilities" from "this node could not read its own record"

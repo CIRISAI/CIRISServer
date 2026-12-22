@@ -180,7 +180,7 @@ fn roots_of(root: Option<&std::path::Path>) -> Result<ciris_verify_core::trust_a
 }
 
 const SIGN_AMEND_USAGE: &str = "usage: genesis-ceremony sign-amend --predecessor PACKAGE_DIR --amend DIR [--root DER] [--yes]\n  \
-     accord holder (YubiKey): --key-id A1|B1|C1 --mldsa-seed FILE [--module LIBYKCS11] [--piv-slot 9c] [--pin-stdin]\n  \
+     accord holder (YubiKey): --key-id A1|B1|C1 --mldsa-seed FILE [--module LIBYKCS11] [--piv-slot 9c] [--pin-stdin] [--go-on-unread-slot]\n  \
      rehearsal (software seeds): --ed25519-seed FILE --mldsa-secret FILE";
 
 /// `sign-amend`: show what the successor changes, take "yes", sign it as one
@@ -191,6 +191,7 @@ fn sign_amend(args: &[String]) -> Result<(), String> {
     use ciris_genesis_ceremony::successor;
     let (mut pred_dir, mut dir, mut root, mut ed_seed, mut ml_seed, mut key_id) = (None, None, None, None, None, None);
     let (mut module, mut slot, mut pin_stdin, mut yes) = (None, "9c".to_owned(), false, false);
+    let mut go_on_unread = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or(format!("{a} needs a value\n{SIGN_AMEND_USAGE}"));
@@ -204,6 +205,7 @@ fn sign_amend(args: &[String]) -> Result<(), String> {
             "--module" => module = Some(PathBuf::from(val()?)),
             "--piv-slot" => slot = val()?,
             "--pin-stdin" => pin_stdin = true,
+            "--go-on-unread-slot" => go_on_unread = true,
             "--yes" => yes = true,
             other => return Err(format!("unknown argument {other}\n{SIGN_AMEND_USAGE}")),
         }
@@ -251,7 +253,7 @@ fn sign_amend(args: &[String]) -> Result<(), String> {
             row_type: String::new(),
             family: String::new(),
         };
-        token_signer(&mldsa, Some(label), &header, module, &slot, pin_stdin, &confirm)?
+        token_signer(&mldsa, Some(label), &header, module, &slot, pin_stdin, go_on_unread, &confirm)?
     };
     drop(mldsa);
     let out = dir.join(format!("voice-{}.cose", &hex::encode(signer.kid())[..16]));
@@ -427,7 +429,9 @@ fn read_pin(from_stdin: bool) -> Result<String, String> {
 }
 
 const SIGN_USAGE: &str = "usage: genesis-ceremony sign-draft --draft DRAFT.json --out FILE.statement [--yes]\n  \
-     accord holder (YubiKey): --mldsa-seed FILE [--key-id A1] [--identity-ref REF] [--module LIBYKCS11] [--piv-slot 9c] [--pin-stdin]\n  \
+     DRAFT.json: a row's draft, or a holder's voice over a later trust root (a node's canonical/voice-draft answer)\n  \
+     accord holder (YubiKey): --mldsa-seed FILE [--key-id A1] [--identity-ref REF] [--module LIBYKCS11] [--piv-slot 9c] [--pin-stdin] [--go-on-unread-slot]\n  \
+     needs ykman 5.5.1 or later and ykcs11 2.7.3 or later (checked before the PIN)\n  \
      rehearsal (software seeds): --ed25519-seed FILE --mldsa-secret FILE";
 
 /// `sign-draft`: show the draft, take "yes", sign as the holder, check the
@@ -437,6 +441,7 @@ fn sign_draft(args: &[String]) -> Result<(), String> {
     use ciris_genesis_ceremony::signer::{read_seed_file, CeremonySigner, SoftwareSigner};
     let (mut draft_path, mut out, mut ed_seed, mut ml_seed, mut key_id, mut want_ref) = (None, None, None, None, None, None);
     let (mut module, mut slot, mut pin_stdin, mut yes) = (None, "9c".to_owned(), false, false);
+    let mut go_on_unread = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or(format!("{a} needs a value\n{SIGN_USAGE}"));
@@ -450,6 +455,7 @@ fn sign_draft(args: &[String]) -> Result<(), String> {
             "--module" => module = Some(PathBuf::from(val()?)),
             "--piv-slot" => slot = val()?,
             "--pin-stdin" => pin_stdin = true,
+            "--go-on-unread-slot" => go_on_unread = true,
             "--yes" => yes = true,
             other => return Err(format!("unknown argument {other}\n{SIGN_USAGE}")),
         }
@@ -460,11 +466,22 @@ fn sign_draft(args: &[String]) -> Result<(), String> {
     if out.exists() {
         return Err(format!("{} exists; a statement is never overwritten", out.display()));
     }
-    let d = draft::draft_of_json(
-        &std::fs::read_to_string(&draft_path).map_err(|e| format!("{}: {e}", draft_path.display()))?,
-    )?;
-    let header = draft::check_draft(&d)?;
-    eprintln!("THE DRAFT ({}):\n{}", draft_path.display(), draft::summary(&d)?);
+    let text = std::fs::read_to_string(&draft_path).map_err(|e| format!("{}: {e}", draft_path.display()))?;
+    let d = draft::draft_of_json(&text)?;
+    // 0.7.7 (CIRISServer#1052): a holder's voice over a LATER trust root, as
+    // a node's `POST /v1/accord/canonical/voice-draft` answers it, is a new
+    // form. Every other draft takes the path it took before, unchanged.
+    let bundle = draft::is_bundle_voice_draft(&d);
+    let header = if bundle {
+        let v = draft::check_bundle_voice_draft(&d)?;
+        let pred = draft::predecessor_of_json(&text);
+        eprintln!("THE LATER TRUST ROOT ({}):\n{}", draft_path.display(), draft::bundle_voice_summary(&v, pred.as_ref())?);
+        v.header()
+    } else {
+        let header = draft::check_draft(&d)?;
+        eprintln!("THE DRAFT ({}):\n{}", draft_path.display(), draft::summary(&d)?);
+        header
+    };
     if let Some(r) = &want_ref {
         if *r != header.iss {
             return Err(format!("the draft is for {}, not {r}: nothing signed", header.iss));
@@ -494,10 +511,21 @@ fn sign_draft(args: &[String]) -> Result<(), String> {
         confirm(&s.identity_ref())?;
         Box::new(s)
     } else {
-        token_signer(&mldsa, key_id.as_deref(), &header, module, &slot, pin_stdin, &confirm)?
+        token_signer(&mldsa, key_id.as_deref(), &header, module, &slot, pin_stdin, go_on_unread, &confirm)?
     };
     drop(mldsa);
 
+    if bundle {
+        let statement = draft::sign_bundle_voice(&d, signer.as_ref())?;
+        std::fs::write(&out, hex::encode(&statement)).map_err(|e| format!("{}: {e}", out.display()))?;
+        eprintln!(
+            "signed: the voice verifies under {} ({} bytes); give it to the node's POST /v1/accord/canonical/cosign\nwritten: {}",
+            signer.identity_ref(),
+            statement.len(),
+            out.display()
+        );
+        return Ok(());
+    }
     let (statement, v) = draft::sign(&d, signer.as_ref())?;
     // Hex, as `ciris-server ceremony sign-draft` writes it: the ceremony
     // script posts either tool's file to the node as it stands.
@@ -524,12 +552,42 @@ fn token_signer(
     module: Option<PathBuf>,
     slot: &str,
     pin_stdin: bool,
+    go_on_unread: bool,
     confirm: &dyn Fn(&str) -> Result<(), String>,
 ) -> Result<Box<dyn ciris_genesis_ceremony::signer::CeremonySigner>, String> {
-    use ciris_genesis_ceremony::signer::{CeremonySigner, TokenSigner};
+    use ciris_genesis_ceremony::signer::{preflight_token, ykman_version, CeremonySigner, TokenSigner, YKCS11_KNOWN_GOOD, YKMAN_MIN};
     use ciris_verify_core::edition2::{identity_ref, thumbprint};
     let module = module.unwrap_or_else(default_ykcs11_module);
-    match piv_slot_ed25519(slot) {
+    // Before any PIN (CIRISServer#1045): the tools this sitting needs, stated
+    // and checked, and the module and token read with no login.
+    let (a, b, c) = YKMAN_MIN;
+    match ykman_version() {
+        Some(v) if v >= YKMAN_MIN => eprintln!("ykman {}.{}.{} (needs {a}.{b}.{c} or later)", v.0, v.1, v.2),
+        Some(v) => {
+            return Err(format!(
+                "ykman {}.{}.{} cannot read the holders' Ed25519 keys: install ykman {a}.{b}.{c} or later (no PIN attempt was spent)",
+                v.0, v.1, v.2
+            ))
+        },
+        None => return Err(format!("ykman does not run: install ykman {a}.{b}.{c} or later (no PIN attempt was spent)")),
+    }
+    let pre = preflight_token(&module, slot).map_err(|e| {
+        format!("{e}: install ykcs11 {YKCS11_KNOWN_GOOD} or later and insert the YubiKey (no PIN attempt was spent)")
+    })?;
+    eprintln!(
+        "ykcs11: {} version {} (known good: {YKCS11_KNOWN_GOOD}); token {}",
+        pre.library, pre.library_version, pre.token
+    );
+    if !pre.eddsa {
+        return Err(format!(
+            "{} lists no CKM_EDDSA, so it cannot sign with an Ed25519 key: install ykcs11 {YKCS11_KNOWN_GOOD} or later \
+             (no PIN attempt was spent)",
+            module.display()
+        ));
+    }
+    // The slot's key with no PIN: through ykman, else from the token's own
+    // public object.
+    match piv_slot_ed25519(slot).or(pre.ed25519) {
         Some(ed) => {
             if let Some((label, _)) = GENESIS_HOLDER_ED25519.iter().find(|(_, k)| *k == b64_encode(&ed)) {
                 eprintln!("the YubiKey inserted holds {label}'s genesis key");
@@ -553,10 +611,19 @@ fn token_signer(
                 ));
             }
         },
-        None => eprintln!(
-            "(ykman could not read slot {slot} without a PIN; the key is checked against the draft after the PIN, \
-             before anything is signed)"
+        // On 2026-12-20 an old ykman could not read the slot and the tool went
+        // on to the PIN. It stops here now unless told to go on.
+        None if go_on_unread => eprintln!(
+            "(slot {slot} could not be read without a PIN; going on as asked: the key is checked against the draft \
+             after the PIN, before anything is signed)"
         ),
+        None => {
+            return Err(format!(
+                "slot {slot}'s key could not be read without a PIN (neither ykman nor ykcs11 read it), so the token \
+                 cannot be checked against the draft before the PIN: stopping (no PIN attempt was spent). Pass \
+                 --go-on-unread-slot to go on; the key is then checked after the PIN"
+            ))
+        },
     }
     confirm(&format!("{}{}", key_id.map(|k| format!("{k}, ")).unwrap_or_default(), header.iss))?;
     let pin = read_pin(pin_stdin)?;
@@ -580,6 +647,7 @@ fn token_signer(
     _module: Option<PathBuf>,
     _slot: &str,
     _pin_stdin: bool,
+    _go_on_unread: bool,
     _confirm: &dyn Fn(&str) -> Result<(), String>,
 ) -> Result<Box<dyn ciris_genesis_ceremony::signer::CeremonySigner>, String> {
     Err("this build has no PKCS#11 signer (build with the default `pkcs11` feature)".into())

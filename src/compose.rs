@@ -1175,7 +1175,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // credentials are configured (#1046).
                     .merge(crate::registry_integrity::router_if_configured(&cfg.data_dir))
                     // The pipeline-grant ceremony's drafting (0.7.0): loopback
-                    // only, on every node (#1046).
+                    // only (seat-drafts also to the owner's session), on every
+                    // node: the ceremony no longer waits on the build
+                    // registry's switch (CIRISServer#1046, #1051).
                     .merge(crate::ceremony_pipeline::router(engine.clone()))
                     // The graded-act ladder, so the UI renders tiers, scopes and
                     // reversals from one table instead of re-deriving them.
@@ -1537,6 +1539,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                             axum::middleware::from_fn(crate::auth::loopback::require_loopback),
                         ),
                     )
+                    // A later trust root through the node (0.7.7, CIRISServer#1052):
+                    // proposals by the owner or on the node's own machine; the
+                    // pending list, the voice drafts and the voices open, as the
+                    // accord row door is. Nothing here sends a successor to a peer.
+                    .merge(crate::accord_canonical::router(Arc::clone(&engine), Some(cfg.home.clone())))
                     // FEDERATION PEERS (agent-compat Network card): GET
                     // /v1/federation/peers + GET /v1/federation/peers/{key_id}
                     // — projects the federation_directory `federation_keys`

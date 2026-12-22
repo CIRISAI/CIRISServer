@@ -42,6 +42,8 @@ NOT_ON_READ_API = {
     ("GET", "/v1/integrity/ios/nonce"),
     ("POST", "/v1/integrity/ios/verify"),
     ("POST", "/v1/integrity/ios/assert"),
+    # The ceremony routes (crate::ceremony_pipeline) are mounted on every node
+    # since 0.7.7 (CIRISServer#1051), loopback only, so they are listed.
 }
 
 
