@@ -182,6 +182,8 @@ L4=( "rustfmt"             "cargo fmt --all --check"
      "csd4-deps"           "python3 -m pip install --quiet pyyaml pytest"
      "csd4-evaluate"       "python3 -m harness.csd4 evaluate"
      "csd4-model"          "python3 -m pytest -q harness/csd4/test_model.py"
+     # The build registration tool and its workflow (CIRISServer#1091), as ci.yml runs them.
+     "register-builds"     "python3 -m pytest -q tests/python/test_register_builds.py tests/python/test_register_builds_keeps_the_key_apart.py"
      "release-gates"       "CARGO_TARGET_DIR=target/pf-default cargo test --test release_gates -- --skip gate_no_substrate_rev_pin_at_release"
      # Red by design while a pin is a commit, not a tag: run on its own, as CI does.
      "release-no-rev-pin"  "CARGO_TARGET_DIR=target/pf-default cargo test --test release_gates gate_no_substrate_rev_pin_at_release"

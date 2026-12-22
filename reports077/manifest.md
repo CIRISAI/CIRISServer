@@ -1,298 +1,252 @@
-# 0.7.7 work package: the node's own manifest check (CIRISServer#1091)
+# 0.7.7 work package: the node's own manifest check (CIRISServer#1091), round 2
 
-Nothing here was compiled or run (RULES.md). Every claim below is from reading the code and the pinned sources.
+Nothing here was compiled or run (RULES.md). The Python and YAML files were only syntax-parsed.
 
-## What works and what does not (as written)
+## Reason ids and their English (for the Client's 29 languages)
 
-- **Works by construction:** a node with no agent finds its installed folder, asks Persist for the
-  file-tree row of `ciris-server` at its version and target and for that tree's approval, shows
-  Verify's verdict tokens unchanged, passes the tree and the folder to Verify's file check (one seam),
-  and reduces Verify's words to one state for the app. `GET /v1/system/verify-status` carries the
-  answer in `manifest`; `registry_ok` and `file_integrity_ok` are true only when that state is
-  `verified`. A fresh check is `POST /v1/system/verify-status/manifest` (owner's session or this device).
-  Each finished check logs one line.
-- **Release side:** a tag-only job registers and approves each desktop/server wheel's tree with
-  `ciris-build-sign register-edition2 --tree --approve`, reads it back, and ends red by name when the
-  pipeline secrets are absent, without touching the PyPI upload.
-- **Does not work yet:**
-  - Today no pipeline is granted for `ciris-server`, so every node answers `not_registered`, and
-    `registry_ok` goes from `true` (it meant "has a key") to `false`. In the app, `registry_ok` feeds
-    the trust page's level 3/5 badges (TrustPage.kt, SettingsScreen.kt). Nodes will show "Registry ✗"
-    until the ceremony has run and a tag has registered its trees. This is the change the brief
-    asked for. The Client session should know about it.
-  - A plain (non-serve) node gets the rows only if it can name the pipeline (see "Fetching" below).
-    Until it holds one tree row of the project, it answers `not_registered` and asks nobody.
-  - The standalone binaries (`release.yml`) are not registered. A node run from one answers `not_registered`.
-  - Android and iOS answer `not_checkable` (`self_manifest.platform_not_registered`). Verify has been asked for a rule.
+One id, one sentence, used only through `self_manifest::REASONS`. Only `files_differ` is bad news.
 
-## Files
+| reason_id | state | sentence |
+|---|---|---|
+| `self_manifest.verified` | verified | This version's files match its published record. |
+| `self_manifest.files_differ` | mismatch | Some of this version's files differ from its published record. Reinstall this version from its official source. |
+| `self_manifest.cannot_compare_yet` | not_checkable | This version is on record as published. It can't compare its own files with that record yet. |
+| `self_manifest.not_registered` | not_registered | This version has no published record here yet, so its files can't be checked. Nothing is known to be wrong. |
+| `self_manifest.row_refused` | not_registered | This version's published record isn't accepted, so its files can't be checked. Updating to the latest version is the safest choice. |
+| `self_manifest.approval_refused` | not_registered | This version's release approval isn't accepted, so its files can't be checked. Updating to the latest version is the safest choice. |
+| `self_manifest.row_waiting` | waiting | This version's published record is still arriving. This device will check again by itself. Nothing is known to be wrong. |
+| `self_manifest.blob_not_held` | waiting | The list of this version's files is still arriving. This device will check again by itself. Nothing is known to be wrong. |
+| `self_manifest.approval_not_held` | waiting | This version's release approval is still arriving. This device will check again by itself. Nothing is known to be wrong. |
+| `self_manifest.approval_waiting` | waiting | This version's release approval is still being confirmed. This device will check again by itself. Nothing is known to be wrong. |
+| `self_manifest.store_unavailable` | waiting | This device couldn't read its own records just now. It will try again by itself. Nothing is known to be wrong. |
+| `self_manifest.not_checked_yet` | waiting | This device hasn't checked its files yet. It will do so by itself shortly. Nothing is known to be wrong. |
+| `self_manifest.no_installed_tree` | not_checkable | This device couldn't find where it is installed, so its files can't be checked. Nothing is known to be wrong. |
+| `self_manifest.phone_app` | not_checkable | On phones the app store repackages the app, so its files can't be compared with the published record. Nothing is known to be wrong. |
+| `self_manifest.standalone_binary` | not_checkable | This kind of install can't be compared with a published record yet. Nothing is known to be wrong. |
+| `self_manifest.comparison_stopped` | not_checkable | This device started to compare its files and couldn't finish. Ask it to check again. Nothing is known to be wrong. |
 
-| file | change |
-|---|---|
-| `src/self_manifest.rs` (new) | the module: target, installed tree, the seam to Verify, the state mapping, the check, the loop, the recheck route, unit tests |
-| `src/health.rs` | `verify_status` takes headers and extensions, adds `manifest`, `file_integrity_ok`, `registry_ok = verified`; `binary_ok` unchanged with a comment; new `verify_status_router_with` |
-| `src/compose.rs` | build one `SelfCheck`, mount `verify_status_router_with`, spawn the loop supervised (shutdown beside the registry blobs loop) |
-| `src/lib.rs` | `pub mod self_manifest;` |
-| `src/registry_builds.rs` | `SeatsUpstream::new` (its field is private) |
-| `build.rs` | `cargo:rustc-env=CIRIS_BUILD_TARGET=$TARGET` |
-| `python/ciris_server/routes.tsv` | `POST /v1/system/verify-status/manifest` after the verify-status line (the generator's sort order) |
-| `tools/check_server_localization.py` | 15 `self_manifest.*` ids queued on `KNOWN_UNLOCALIZED` |
-| `.github/workflows/ci.yml`, `scripts/preflight.sh` | `--test self_manifest` added to the named suites |
-| `.github/workflows/publish-pypi.yml` | new job `register-file-manifests` |
-| `.github/workflows/release.yml` | the TODO(post-#210) about self-attestation replaced by a pointer to the new job |
-| `tests/self_manifest.rs` (new) | integration suite |
-| `harness/scenarios_077/manifest_scenarios.py` (new) | harness scenario |
+## Working and not working
 
-## The target names and why
+**Written:**
+- The node reads its build's record (Persist's `file_trees_of` and `approval_standing`) and shows the
+  standing tokens unchanged.
+- It passes the decoded tree and the installed folder to one seam, and answers `verify-status` in the
+  shape settled with the Client.
+- `?refresh=true` starts one background check at most once a minute. The route never waits for it.
+- The release side is a separate, owner-approved workflow, built on the Agent's design.
 
-- The target is `wheel-{rust target triple}` when the code runs from the wheel (the `python` feature)
-  and `binary-{triple}` for the standalone `ciris-server`. The triple comes from cargo's `TARGET` for
-  the compile (`build.rs` → `CIRIS_BUILD_TARGET`), so it is a compile-time fact. Examples:
-  `wheel-x86_64-unknown-linux-gnu`, `wheel-aarch64-unknown-linux-gnu`, `wheel-aarch64-apple-darwin`,
-  `wheel-x86_64-apple-darwin`, `wheel-x86_64-pc-windows-msvc`.
-- Verify's grammar (`file_manifest::check_target`) is printable ASCII, 1 to 64 bytes. The name also
-  avoids `:`, because it is the `{target}` of the dimension `provenance:file_manifest:{target}:v1`.
-  `registry_builds::Kind::of_dimension` would read it either way, but persist's `family_of_dimension`
-  resolver was not checked against a colon. A unit test asserts the grammar.
-- A wheel and the binary install different files, so they get different names.
-- **The release cannot name a target the node does not:** the library carries the framed literal
-  `ciris-self-manifest-target=wheel-<triple>;` (`TARGET_MARKER`, read through `black_box` by
-  `target()` so the literal is kept). The release job greps it out of the `_native*` library it is
-  registering. There is no mapping table from wheel tags.
+**Not working by design:**
+- The seam compares nothing (`NotChecked { why: "no_comparison_in_verify" }`). A record that stands
+  and is approved reads `not_checkable` / `cannot_compare_yet`, never `verified`.
+- `verified` and `mismatch` are written and unit-tested against the seam's enum. Swapping in Verify's
+  function changes only the body of `compare_files`.
 
-## The installed tree
+**Not working until the ceremony:**
+- No pipeline is granted for `ciris-server` yet. Every wheel node answers `not_registered` until a
+  version is registered with `register-builds.yml`.
 
-- Wheel: the path of the loaded library comes from `dladdr` (Unix) or `GetModuleHandleExW` +
-  `GetModuleFileNameW` (Windows, declared against kernel32 with no new crate). The library must sit in a
-  `ciris_server/` folder, and the root is the folder holding it (site-packages). The registered paths
-  are `ciris_server/...` and `ciris_server.libs/...`. macOS keeps its bundled libraries in
-  `ciris_server/.dylibs`, so they are covered by `ciris_server/`. `*.dist-info` is never registered.
-- Binary: `current_exe()`, and the root is its folder.
+## Changes this round, over the first commit (5e412a39)
 
-## The seam to Verify (`compare_files`)
+- **`src/self_manifest.rs`**: rewritten.
+  - **Removed:**
+    - the conversion to Verify's older type and the call to `check_full`;
+    - my own `dladdr`/Windows module lookup. It is replaced by Verify's
+      `registry::self_module_path()` (`registry.rs:1512`), which also refuses an APK-mapped library;
+    - the POST route.
+  - **Seam:** `compare_files(&FileManifest, &Path) -> FileComparison { Compared(FilesResult) | NotChecked { why } }`.
+  - **Not checkable:** phones answer `phone_app`. The standalone binary answers `standalone_binary`
+    (left out of 0.7.7: there is no comparison of a running module with an edition-2 binary manifest).
+  - **`waiting`:** only for reasons the node retries by itself (`next_try`).
+- **`src/health.rs`**:
+  - `verify_status` takes `RawQuery`. `?refresh=true` is parsed by hand, so a malformed query can
+    never turn the answer into a 400.
+  - Unchanged: `loaded: true`, `version`, and `registry_ok` (key registered).
+  - New: `verify_version`, from `build.rs` reading `ciris-verify-core` in the lock (Verify exports no
+    version constant).
+  - Changed: `binary_ok: false`, `binary_self_check: "unavailable:not_run"`.
+  - New: `manifest`.
+  - Removed: `file_integrity_ok`.
+  - `verify_status_router` now takes the `SelfCheck`. The `_with` variant is gone.
+- **Self-check:** Verify does have `registry::verify_self_against_manifest` (`registry.rs:1688`), but
+  it compares the file Verify's code runs from with a CIRISVerify release's binary manifest. Linked
+  statically, that file is the server's own `_native` library, which no CIRISVerify manifest lists. So
+  nothing is run and nothing is claimed.
+- **Workflows:**
+  - `publish-pypi.yml` is back to its original; the release job is removed.
+  - `release.yml`'s TODO is replaced by one line naming `register-builds.yml`.
+- **New `.github/workflows/register-builds.yml`:** `workflow_dispatch` from main, inputs `versions`
+  and `send` (default off), with the mode first in `run-name`. Two jobs:
+  1. `stage`, no key: takes PyPI's released wheels, checks each against PyPI's sha256, makes one blob
+     per wheel with `ciris-build-sign file-manifest`.
+  2. `register`, environment `build-registry`, secrets `CIRIS_PIPELINE_ED25519_SEED` and
+     `CIRIS_PIPELINE_MLDSA_SEED` (base64): checks out `github.sha`, takes the blobs as data
+     (tar `filter="data"`), runs no wheel code.
+  The tool is `pip install ciris-verify==<the Verify tag in Cargo.toml>`.
+- **New `tools/release/register_builds.py`** (`stage` / `register`):
+  - The folders listed are taken from the wheel: every top folder but `*.dist-info` and `*.data`.
+  - Refused: a loose top-level file, a link, and any path that is absolute, contains `..` or contains a backslash.
+  - The target is read as bytes from `ciris_server/_native*` (the framed
+    `ciris-self-manifest-target=…;`); a wheel without it (before 0.7.7) is refused. Phone wheels are skipped.
+  - `register` without `--send` sends GETs only.
+  - With `--send`, every node is judged before any is written to:
+    1. refuse a node older than 0.7.6;
+    2. stop when any row about the version and target names another blob;
+    3. the node's own draft must name `CIRIS_PIPELINE_HEAD` and `CIRIS_PIPELINE_STANDS_ON`;
+    4. one signing (`--dry-run`), with the pipeline key checked in the row and in the approval;
+    5. the same statements go to each node not already standing;
+    6. read back: the file-tree row and its approval stand, with our blob held.
+- **Tests:**
+  - New `tests/python/test_register_builds.py` and `tests/python/test_register_builds_keeps_the_key_apart.py`.
+    Both run in ci.yml's CSD/4 step and in preflight (`register-builds`).
+  - `tests/self_manifest.rs` is rewritten (below).
+- **Localization:** the queued ids are updated to the 16 above. The route line is removed from
+  `routes.tsv`, since there is no new route.
+- **Harness:** `harness/scenarios_077/manifest_scenarios.py` updated (below).
 
-Verify has no function yet that compares an edition-2 `FileManifest` with a folder offline. Until it
-does, the seam converts the tree to `security::file_integrity::FileManifest` and calls `check_full`.
+## The `manifest` object
 
-- Hashes become bare lowercase hex (`hex::encode`), which is what `check_full` compares.
-- `manifest_hash` is set to the concatenation construction `check_full` reproduces, only so that its
-  structural check passes.
-- `check_full` also walks its root for `.py` files the manifest does not list (exempting
-  `__pycache__`, `.pyc` and others, by Verify's list). If it were rooted at site-packages it would
-  report every other package as unexpected. So the seam calls it once per top-level folder of the tree
-  (`ciris_server`, `ciris_server.libs`), rooted at that folder, adds up Verify's counts, and restores
-  the folder prefix on the paths. Verify's `failure_reason` from each call is kept as given (no
-  precedence of my own).
-- When Verify's edition-2 call exists, only the body of `compare_files` changes.
+```
+{project, version, target, state, reason_id, checked_at, row_id, standing, approval,
+ files: null | {checked, passed, failed, missing, unexpected, reason},
+ files_failed: [<= 20 relative paths]   (owner's session or this device only),
+ files_failed_count}
+```
 
-## The state, from Verify's words only (`summarize`, one unit test per line)
+`files` is `null` while nothing was compared, so every node in 0.7.7 sends `null`. I chose `null`
+over zero counts: a 0 would read as "checked nothing and found nothing wrong".
 
-| tree row (blob held?) | approval | files (Verify) | state | reason_id |
-|---|---|---|---|---|
-| none held | - | - | not_registered | self_manifest.not_registered |
-| any, blob not held | - | - | waiting | self_manifest.blob_not_held |
-| `refused:*` | - | - | not_registered | self_manifest.row_refused |
-| `waiting:*` | - | - | waiting | self_manifest.row_waiting |
-| `stands` | none held | - | waiting | self_manifest.approval_not_held |
-| `stands` | `refused:*` | - | not_registered | self_manifest.approval_refused |
-| `stands` | `waiting:*` | - | waiting | self_manifest.approval_waiting |
-| `stands` | `stands` | not run | waiting | self_manifest.not_checked_yet |
-| `stands` | `stands` | valid | **verified** | self_manifest.verified |
-| `stands` | `stands` | not valid | mismatch | self_manifest.files_differ |
+## Targets
 
-The blob row is there because Persist reads an absent blob as an empty one. Its verdict then is not
-about this tree. Files are hashed only when both rows stand, on a blocking thread, at most once per
-start plus once per request.
+- `wheel-{cargo TARGET triple}`, from a compile-time `build.rs` env. The library carries it framed;
+  the release reads it from the library, so the node and the release cannot disagree.
+- Printable ASCII, at most 64 bytes, no `:`.
+- Windows and Linux files differ, so there is one record per wheel and target.
 
-`not_checkable` comes from the tree search: `no_installed_tree` or `platform_not_registered`.
-`store_unavailable` is a waiting state.
+## Fetching a row this node does not hold
 
-## How a row is fetched when this node does not hold it
+Unchanged from round 1:
+1. the node's own store;
+2. a tree row held without its blob: the blob is pulled by edge's `Blobs::pull`;
+3. no tree row held: a seat is asked for the rows about each pipeline the node can name (edge PERSON_ROWS).
 
-1. **The node's own store** (`Engine::file_trees_of`, `Engine::approval_standing`).
-2. **Tree row held, blob not held:** the blob is pulled by its row through edge's blob plane
-   (`Blobs::pull(row, None)`, then `done()` with a 20 s cap), the same call the serve nodes'
-   `registry_blobs` loop makes. Persist's door judges the bytes.
-3. **No tree row held:** the node names the pipelines it can, meaning the signers (`iss`) of any held
-   tree row whose `tree.project` is `ciris-server`, at any version. For each one it asks a seat for the
-   rows about that key with `registry_builds::Upstream::rows_about` (`SeatsUpstream` →
-   `MeshRuntime::fetch_person` → edge `MeshHandle::fetch_person`, PERSON_ROWS). Persist's
-   `person_rows` includes "rows the identity authored" when their placement is not `self`, so the
-   pipeline's manifest and approval rows should come with it.
-
-**Which path can really fetch a build row by project and version today: none.**
-- PERSON_ROWS is keyed by identity, not by project and version.
-- Edge has no by-row-id or by-family request; `registry_builds`' own header says the same.
-- The HTTP read-back `GET /v1/builds/{project}/{version}` on a serve node returns verdicts, not
-  statements. Its rows could only be trusted because of where they came from.
-
-So a fresh non-serve node that has never held a `ciris-server` tree row has nobody to ask, and
-answers `not_registered`. It retries hourly, and every minute after a seat was asked.
-
-**The smallest honest addition, proposed and not written (it belongs below the server):** a
-`BUILD_ROWS` request beside PERSON_ROWS in edge. It takes `(family, descriptor project, version,
-target)` and answers statement ids that the asker offers to the replication session, as PERSON_ROWS
-does, so every row enters through the store's door. Persist would need the matching read (manifest
-rows of a family by descriptor; `ask::builds::manifest_rows_of` is the local form of it). Writing it
-in the server would mean the server reaching into edge's replication session. A lighter alternative
-needs the owner's word: ship the granted pipeline's identity ref in the release, so step 3 has a key
-to ask about from the first start.
+No path fetches a build row by project and version today. A fresh node that holds no
+`ciris-server` tree row has nobody to ask, and answers `not_registered`. The fix belongs in edge and
+persist: a by-descriptor build-rows request.
 
 ## Platforms
 
-| platform | installed tree found | what is compared | answer |
-|---|---|---|---|
-| Linux x86_64 / aarch64 wheel | `dladdr` → `site-packages/ciris_server/_native.abi3.so` | `ciris_server/`, `ciris_server.libs/` | verified or mismatch, once registered |
-| macOS arm64 / x86_64 wheel | `dladdr` | `ciris_server/` (including `.dylibs/`) | verified or mismatch, once registered |
-| Windows x64 wheel | `GetModuleFileNameW` → `..\ciris_server\_native.pyd` | `ciris_server/`, `ciris_server.libs/` (delvewheel) | verified or mismatch, once registered |
-| standalone binary (release.yml) | `current_exe()` | the binary in its folder | not_registered (the release does not register binaries yet) |
-| Android (Chaquopy wheel) | not attempted | nothing | not_checkable `platform_not_registered`; the detail names where the library was loaded from. App packaging may strip or move the library, and the release does not register Android wheels |
-| iOS | not attempted | nothing | not_checkable `platform_not_registered`; the library is re-signed inside the app, so its bytes are not the wheel's |
+| platform | installed folder | answer in 0.7.7 |
+|---|---|---|
+| Linux x86_64/aarch64 wheel | `self_module_path` → `site-packages/ciris_server/_native.abi3.so`; root = site-packages | `not_registered`, then `not_checkable`/`cannot_compare_yet` once registered; `verified`/`mismatch` when Verify compares |
+| macOS wheel | same | same |
+| Windows wheel | `_native.pyd` | same |
+| Android, iOS | not looked for | `not_checkable` / `phone_app` |
+| standalone binary | not looked for | `not_checkable` / `standalone_binary` |
 
-## Release job (`publish-pypi.yml` → `register-file-manifests`)
-
-- Runs on tags only, `needs: [build]`, `environment: release`, `contents: read`. It is not a `needs`
-  of `publish`.
-- Step one checks `CIRIS_PIPELINE_ED25519_SEED` and `CIRIS_PIPELINE_MLDSA_SECRET` and fails naming
-  whichever is missing. It never echoes a value. The seeds are decoded (hex, base64 or raw) into a
-  0700 temp folder and shredded on exit.
-- `ciris-build-sign` is installed with `cargo install --git CIRISVerify --tag <the server's Verify tag,
-  read from Cargo.toml>`, so the tool is pinned to the Verify the server links (v25.2.0 today).
-- For each wheel except Android:
-  1. Check that the wheel's version equals the tag.
-  2. Unzip it and read the target from the library.
-  3. Run `register-edition2 --tree <unzipped> --tree-include ciris_server [ciris_server.libs] --approve --wait-secs 600`.
-  4. Read back `GET /v1/builds/ciris-server/{v}?target=` and require a standing `file_manifest` row
-     and a standing `build_approval` row with the blob held.
-- The server is `vars.CIRIS_REGISTRY_URL`, defaulting to `https://api.registry.ciris-services-1.ai` (an assumption, below).
-
-## Reason ids (all new; queued on `KNOWN_UNLOCALIZED`)
-
-`self_manifest.verified`, `files_differ`, `not_registered`, `row_refused`, `row_waiting`,
-`blob_not_held`, `approval_not_held`, `approval_refused`, `approval_waiting`, `store_unavailable`,
-`no_installed_tree`, `platform_not_registered`, `not_checked_yet`, `check_running`,
-`owner_or_device_only` (the 403 of the recheck route). Their English is in `self_manifest::REASONS` /
-`NOT_ALLOWED` as `("id", "text")` pairs, the shape the guard's `_SERVER_MSG` reads.
-
-## Routes
-
-- `GET /v1/system/verify-status` (changed; still unauthenticated) adds `manifest`:
-  `{project, version, target, state, reason_id, checked_at, files_checked, files_failed, row_id,
-  standing, approval_row_id, approval, files: {valid, total_files, files_checked, files_passed,
-  files_failed, files_missing, files_unexpected, reasons}}`, plus `file_integrity_ok`.
-  `registry_ok` is now `state == verified`. `files_failed` at the top is the number of paths Verify did
-  not pass (failed + missing + unreadable + unexpected).
-  - The owner's session or this device (loopback with no forwarding header) also gets
-    `files.paths[{path,status}]`, `detail` (where the code was loaded from) and `asked_about`.
-    Anonymous readers get counts only.
-- `POST /v1/system/verify-status/manifest` (new): the owner's session or this device. 200
-  `{data:{manifest}}` after a check, 202 with the last result and `running: true` while one runs, 403
-  `self_manifest.owner_or_device_only` for anyone else.
-- Feature words: none. Settings: none (the release reads the `vars.CIRIS_REGISTRY_URL` repo variable).
-
-## Substrate calls added (pinned sources)
-
-- Persist (`~/CIRISServer-mls/persist-snap`, 63.3.1):
-  - `Engine::file_trees_of`: `src/engine.rs:5392` → `ask/file_trees.rs:110`
-  - `Engine::approval_standing`: `src/engine.rs:5347` → `ask/file_trees.rs:207`
-  - `ask::rows::rows_by_family`: `src/ask/rows.rs:2331`
-  - `emit::family_of_dimension`: `src/federation/edition2/emit.rs:457`
-  - `ask::rows::decode_statement`, `edition2_voices`: as already used in `registry_builds.rs`
-  - `RootError`: `src/ask/root.rs:67`
-- Verify (7118d79, v25.2.0):
-  - `BuildStanding::token`: `edition2/build_standing.rs:2205`
-  - fields `stands`, `manifest_hash`, `file_manifest`: `edition2/build_standing.rs:2073-2116`
-  - `file_manifest::FileManifest`: `edition2/file_manifest.rs`
-  - `security::file_integrity::{check_full, FileManifest, FileCheckStatus}`: `security/file_integrity.rs:314, 138, 36`
-- Edge (d7e3a1c, v47.6.3):
-  - `MeshHandle::blobs`: `src/mesh/node.rs:7885`
-  - `Blobs::pull`: `src/mesh/wire/blob.rs:760`
-  - `Pull::done`: `src/mesh/wire/blob.rs:598`
-  - `fetch_person` (through `SeatsUpstream`, unchanged): `src/mesh/node.rs:6701`
-- libc 0.2.189 (in the lock): `dladdr` and `Dl_info` (`src/unix/mod.rs:2265`, linux_like, apple).
+**Limit:** a `.pth` file in site-packages runs at Python's start and lies outside every folder a
+record lists. No record speaks for it.
 
 ## Tests
 
-Integration (`tests/self_manifest.rs`, `--features test-anchor`). Each test builds a node on persist's
-test genesis with a pipeline granted for `ciris-server` (the recipe from `tests/registry_builds.rs`),
-registers through the registry routes, and writes a fake installed tree.
+**`tests/self_manifest.rs`** (test genesis, a granted pipeline):
+- `a_record_that_stands_and_is_approved_cannot_be_compared_yet_and_is_never_verified`:
+  - tokens equal Persist's;
+  - the seam's `NotChecked` is passed on;
+  - `files` is null.
+- `no_row_is_not_registered_and_a_known_pipeline_is_asked_about`.
+- `a_row_by_an_ungranted_key_is_not_taken`.
+- `a_tree_without_its_approval_waits_and_compares_nothing`.
+- `a_withdrawn_row_is_shown_in_the_records_words_and_never_verified`:
+  - the token is passed through and is `refused:`;
+  - the state is `row_refused`.
+- `verify_status_answers_at_once_in_the_settled_shape_and_refreshes_at_most_once_a_minute`:
+  - `loaded`, `binary_ok: false`, `unavailable:not_run`, `registry_ok` true for a keyed node, no
+    `file_integrity_ok`, and `verify_version` are present;
+  - the state is `waiting` before any check;
+  - a refresh starts one check;
+  - a second refresh starts nothing and answers at once with the last result;
+  - a stranger gets no `files_failed`, and this device gets the list.
 
-| test | asserts |
-|---|---|
-| `registered_approved_and_matching_files_read_verified_in_verifys_words` | `verified`; the `standing` and `approval` tokens equal Persist's own `file_trees_of` / `approval_standing` tokens; 4/4 files; `__pycache__` is no finding; no fetch |
-| `one_changed_byte_is_a_mismatch_naming_the_file` | `mismatch`, path `ciris_server/cli.py` `failed`, Verify's reason `modified` |
-| `a_missing_file_is_a_mismatch_naming_it` | `ciris_server.libs/...` `missing` |
-| `an_added_module_is_a_mismatch_naming_it` | `ciris_server/extra.py` `unexpected`; another package beside it is not walked |
-| `no_row_is_not_registered_and_a_known_pipeline_is_asked_about` | `not_registered`, nobody asked; after another version's tree is held, its pipeline is asked once |
-| `a_row_by_an_ungranted_key_is_not_taken` | never `verified`, no file compared; if held, its token equals Persist's and is `refused:` or `waiting:` |
-| `a_tree_without_its_approval_waits_and_compares_nothing` | `waiting` / `approval_not_held` |
-| `a_withdrawn_row_is_shown_in_verifys_words_and_never_verified` | after the pipeline's `claim_withdraw` of the tree row: the token equals Persist's, starts `refused:`, state `not_registered` / `row_refused` |
-| `the_seam_returns_verifys_comparison_unchanged` | `compare_files` gives `check_full`'s counts and reason on the same folder |
-| `verify_status_shows_the_answer_and_the_paths_only_to_this_device` | before a check: `waiting`, both flags false; a stranger's recheck is 403; this device's recheck is `mismatch` with paths; a stranger's GET has counts and no paths; after the fix `verified`, both flags true, `binary_ok` still true |
-
-Unit tests (`src/self_manifest.rs`):
-- the target is framed and meets the grammar;
-- the tree of a wheel and of the binary;
+**Unit tests in `src/self_manifest.rs`:**
+- the target and its framing;
+- the tree of a wheel (Unix and Windows paths);
+- the seam answers `NotChecked`;
 - the token parse;
-- one test per mapping line (10);
-- paths hidden from anonymous readers;
+- one test per `summarize` line (11), including `cannot_compare_yet` and the `verified`/`mismatch`
+  lines against `Compared`;
+- the JSON shape, with the 20-path cap and privacy;
 - the retry schedule;
-- the reason ids are unique.
+- every `waiting` reason is retried;
+- `asks_refresh`;
+- every reason id is unique, has a sentence without internal names, and covers every summary.
 
-Helpers used that I could not check by running: all of `tests/registry_builds.rs`'s setup, copied
-(`Engine::with_signer_test_genesis`, `owner_binding_draft`, `submit_owner_binding`, `submit_voice`,
-`pipeline_grant`, `grant_acceptance_draft`, `CompositeSigningKey::from_seeds`).
+**Python:**
+- staging:
+  - one record per server wheel and none for a phone;
+  - folders come from the wheel, dist-info is excluded;
+  - sha256 mismatch, missing target and non-plain paths are refused.
+- registering:
+  - a dry run signs and posts nothing;
+  - every node gets the same instant;
+  - an old node, another blob, another key or another trust root stops it before any send;
+  - a standing build is not re-sent;
+  - the public values are required;
+  - a blob changed after staging is refused.
+- the key stays apart:
+  - the secrets appear only in the `register` job, in `build-registry`;
+  - no other workflow names them;
+  - the register job runs nothing from PyPI or a wheel;
+  - starts by hand from main, sends only when asked, and the mode comes first.
 
-## Harness scenario (`harness/scenarios_077/manifest_scenarios.py`)
+## Harness
 
-`self_manifest` runs on `fold-codes-only`: alice is booted from the installed wheel (`fold`), bob from
-the binary. For each node it checks that:
-- the first check ends unasked;
-- the target is `wheel-*` for alice and `binary-*` for bob;
-- the state is one of the five;
-- no pass is claimed (`verified`, `registry_ok` and `file_integrity_ok` are all off);
-- a recheck from loopback gives the same state;
-- the wheel node's detail names `ciris_server`;
-- a log line is written for each check.
+`self_manifest` runs on `fold-codes-only`:
+- the wheel node answers `not_registered` with a `wheel-` target;
+- the binary node answers `not_checkable` / `standalone_binary` with a `binary-` target;
+- `binary_ok` is false and `binary_self_check` is `unavailable:not_run`; there is no
+  `file_integrity_ok`, and `verify_version` is present;
+- `?refresh=true` answers 200. The scenario asks again until a check runs, because of the one-a-minute
+  limit;
+- each finished check writes a log line.
 
-**What the harness lacks:** its nodes boot on the release's baked genesis, whose holders are real
-people, so no pipeline grant can be minted and no tree registered in a run. `verified` and `mismatch`
-cannot be shown there. They need a node booted from an installed (or `test-anchor`) wheel on a test
-genesis. `tests/self_manifest.rs` covers them.
+The harness cannot mint a pipeline grant (its genesis holders are real people), so a record that
+stands is shown only in `tests/self_manifest.rs`.
 
-## Assumptions not checked by reading (or not checkable without running)
+## Substrate calls
 
-1. That Verify reads `claim_withdraw` (a generic `withdraws`, head `None`) of a tree row as the
-   pipeline's withdrawal (`build_row_state` → `build_manifest_withdrawn`). If it does not, the withdrawn
-   test fails. That would be a real finding about how a pipeline withdraws a tree row; no dedicated
-   producer exists in persist.
-2. That persist's `person_rows` serves a pipeline's manifest rows to a non-seat. Edge answers empty for
-   an identity "whose rows carry no owner binding or no occurrence", and a CI pipeline has an owner
-   binding but likely no occurrence or route. `registry_builds` relies on the same pull.
-3. That `dladdr` returns the absolute path Python used to `dlopen` `_native` (canonicalized afterwards),
-   and that `GetModuleHandleExW` with `FROM_ADDRESS` finds the `.pyd`.
-4. That pip installs the wheel's `ciris_server/` and `ciris_server.libs/` byte for byte. It does for
-   regular files. Pip writes `.pyc` only into `__pycache__`, which Verify exempts.
-5. That the desktop app or the node never writes inside `ciris_server/` at runtime. If it does, a `.py`
-   written there would read as `unexpected`, and other files are not walked.
-6. That maturin's `--strip` leaves the framed target literal in `.rodata`. It should, since stripping
-   removes symbols, not data, and `black_box` keeps the literal referenced. The release job fails by
-   name if it is missing.
-7. That `https://api.registry.ciris-services-1.ai` is a node serving the 0.7.x build registry and is
-   the right place to register. Set the `CIRIS_REGISTRY_URL` repo variable if it is not.
-8. That the approval drafted through `/v1/builds/draft` with `cites: [tree_row]` is what
-   `register-edition2 --approve` sends. It matches `the_real_tool_registers_a_file_tree_and_its_approval`.
+- Persist 63.3.1:
+  - `Engine::file_trees_of` (`engine.rs:5392`)
+  - `Engine::approval_standing` (`engine.rs:5347`)
+  - `ask::rows::rows_by_family` (`ask/rows.rs:2331`)
+  - `emit::family_of_dimension` (`federation/edition2/emit.rs:457`)
+  - `decode_statement` and `edition2_voices`, as in `registry_builds.rs`
+- Verify 25.2.0:
+  - `registry::self_module_path` (`registry.rs:1512`)
+  - `BuildStanding::token` (`edition2/build_standing.rs:2205`), only on what Persist returned
+  - `edition2::file_manifest::FileManifest`
+- Edge 47.6.3:
+  - `MeshHandle::blobs` (`mesh/node.rs:7885`)
+  - `Blobs::pull` (`mesh/wire/blob.rs:760`)
+  - `Pull::done` (`:598`)
+
+## Assumptions not checked by reading
+
+1. Verify reads persist's generic `claim_withdraw` of a tree row as the pipeline's withdrawal. The
+   withdrawn test will show it.
+2. Edge's PERSON_ROWS serves a pipeline's rows to a non-seat. A CI key likely has no route.
+3. The `ciris-verify` PyPI package ships `ciris-build-sign`, and `register-edition2 --tree-manifest
+   --approve --head --stands-on --asserted-at --dry-run --statement-output` writes the approval
+   statement at `<path>.approval` (the tool's help says so).
+4. Sending the same statements to a node that already holds an earlier run's row for the same blob is
+   harmless. Verify's equivocation rule compares `build`/`tree` members, which would be identical, but
+   I did not trace it. The script skips nodes where both rows already stand.
+5. A wheel's PyPI platform tag contains `android` or `ios` for phone wheels.
+6. maturin's `--strip` keeps the framed target string. The stage step refuses the wheel by name if not.
 
 ## Questions for the owner
 
-1. **`registry_ok` turns false on every node until the first registered tag.** Accept that, or keep it
-   at "has a key" until the pipeline is granted? (The brief said verified-only; the app's trust page
-   will show the drop.)
-2. **Fetching on a plain node:** add a by-descriptor build-rows request in edge and persist (proposed
-   above), or ship the granted pipeline's identity in the release so a fresh node knows whom to ask?
-3. **Android:** should the release register Android wheels, once Verify has a rule for a library the
-   app's packaging may strip? And iOS: should Verify compare the Python files only, leaving out the
-   re-signed library?
-4. **Standalone binaries:** register them too (one file per target, `binary-<triple>`)? Verify's
-   `check_full` would walk the binary's folder (e.g. `/usr/local/bin`) for `.py` files, so the edition-2
-   call from Verify should come first.
+1. The pipeline key id, the trust-root head and the acceptance row id go in as repository variables
+   `CIRIS_PIPELINE_KEY`, `CIRIS_PIPELINE_HEAD` and `CIRIS_PIPELINE_STANDS_ON`, set after the ceremony.
+   Or bake them as constants, as the Agent does?
+2. Plain-node fetching: a by-descriptor build-rows request in edge and persist, or ship the pipeline's
+   identity in the release?

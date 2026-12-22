@@ -494,6 +494,7 @@ jobs:
           python3 -m pip install --quiet pyyaml pytest
           python3 -m harness.csd4 evaluate
           python3 -m pytest -q harness/csd4/test_model.py
+          python3 -m pytest -q tests/python/test_register_builds.py tests/python/test_register_builds_keeps_the_key_apart.py
       # The NOISE FLOOR proof (CIRISServer#14, CEG §19.7 / §19.3 N5) — provable
       # individual-unrecoverability for erasure compliance, run explicitly so the
       # MEASURED residual-fidelity numbers land in the CI log (Linux only — one
