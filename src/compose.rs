@@ -556,7 +556,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         let user_seed_dir = crate::user_seed_dir(&cfg);
         let owner_alias =
             crate::active_user_alias(&user_seed_dir, &format!("{}-user", cfg.keystore_alias));
-        match resolve_user_signer(
+        match resolve_user_signer_for_own_work(
             &engine,
             FedIdUse::OwnerSession,
             &owner_alias,
@@ -2698,12 +2698,39 @@ pub(crate) async fn resolve_user_signers(
     resolve_user_signer_inner(engine, auth, user_key_id, seed_dir).await
 }
 
+/// The owner's signer for a caller's request (a claim, a first-run step).
+/// The open is counted with the requests' opens of a person's key
+/// (`host.owner_key_opens_total`, CIRISServer#1090).
 pub(crate) async fn resolve_user_signer(
     engine: &Engine,
     auth: FedIdUse,
     user_key_id: &str,
     seed_dir: std::path::PathBuf,
 ) -> Result<Option<Arc<crate::gone::persist::prelude::LocalSigner>>> {
+    resolve_user_signer_counted(engine, auth, user_key_id, seed_dir, crate::owner_signer_capsule::KeyOpenFor::Request).await
+}
+
+/// [`resolve_user_signer`] for the node's own work with no caller (the owner
+/// following a split at start): counted with the loops' opens
+/// (`host.loop_key_opens_total`).
+pub(crate) async fn resolve_user_signer_for_own_work(
+    engine: &Engine,
+    auth: FedIdUse,
+    user_key_id: &str,
+    seed_dir: std::path::PathBuf,
+) -> Result<Option<Arc<crate::gone::persist::prelude::LocalSigner>>> {
+    resolve_user_signer_counted(engine, auth, user_key_id, seed_dir, crate::owner_signer_capsule::KeyOpenFor::Loop).await
+}
+
+async fn resolve_user_signer_counted(
+    engine: &Engine,
+    auth: FedIdUse,
+    user_key_id: &str,
+    seed_dir: std::path::PathBuf,
+    opened_for: crate::owner_signer_capsule::KeyOpenFor,
+) -> Result<Option<Arc<crate::gone::persist::prelude::LocalSigner>>> {
+    // Timed over the open alone: dropped when this returns.
+    let _timed = crate::owner_signer_capsule::KeyOpenTimer::start(opened_for).await;
     Ok(
         resolve_user_signer_inner(engine, auth, user_key_id, seed_dir)
             .await?

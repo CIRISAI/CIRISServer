@@ -128,6 +128,19 @@ pub fn host_kind() -> String {
     "server".to_owned()
 }
 
+/// Is this node a person's own install: a phone, a desktop, or the desktop
+/// app's node? The same reading [`ServerTier::detect`] makes, and never true
+/// for a managed agent's node or a container, whatever the host under them
+/// is. A hosted node is not somebody's own device: what is asked of "this
+/// device" (a holder's second half, CIRISServer#1049) is refused there.
+#[must_use]
+pub fn is_personal_install() -> bool {
+    if crate::deployment::is_managed() || in_container() {
+        return false;
+    }
+    cfg!(any(target_os = "android", target_os = "ios")) || is_desktop()
+}
+
 /// Server tier needs a data disk of at least this many bytes: 1 TB (decimal).
 pub const SERVER_TIER_MIN_DISK_BYTES: u64 = 1_000_000_000_000;
 

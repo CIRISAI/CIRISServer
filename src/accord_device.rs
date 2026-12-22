@@ -41,7 +41,11 @@
 //! or copied: the route reads the public fields first, with the secret
 //! fields skipped in place. A reverse proxy in front of the node adds a
 //! forwarding header, which makes the request not this device's; a proxy
-//! that adds none would read as local (the existing rule's limit).
+//! that adds none would read as local (the existing rule's limit), so a
+//! secret second half is also taken only where the node is a person's own
+//! install, a phone or a desktop
+//! ([`crate::host_kind::is_personal_install`]): never on a hosted node, a
+//! container or a managed agent's node.
 //!
 //! **Where a seed is taken, it is used for this one call.** It is decoded
 //! into a zeroizing buffer, signs once and is dropped. It is never written to
@@ -397,8 +401,10 @@ pub struct Submission {
     pub ed25519_signature: [u8; 64],
     pub second_half: SecondHalf,
     /// The request came straight from this device: a loopback peer and no
-    /// proxy between ([`crate::caller_address::is_own_device`]). A second
-    /// half that is a secret is taken only then.
+    /// proxy between ([`crate::caller_address::is_own_device`]), on a node
+    /// that is a person's own install
+    /// ([`crate::host_kind::is_personal_install`]). A second half that is a
+    /// secret is taken only then.
     pub from_own_device: bool,
 }
 
@@ -577,6 +583,9 @@ async fn check_and_assemble(
 #[derive(Clone)]
 struct St {
     engine: Arc<Engine>,
+    /// This node is a person's own install (a phone, a desktop), read once
+    /// when the routes are mounted. A secret second half is taken only there.
+    personal_install: bool,
 }
 
 async fn owner_of_session(engine: &Engine, headers: &HeaderMap) -> Result<String, Refusal> {
@@ -699,7 +708,10 @@ async fn submit_route(kind: InvokeKind, st: St, req: axum::extract::Request) -> 
     // IPv4-mapped one included) and no forwarding header, so a proxy in
     // front of the node never reads as local (`crate::caller_address`).
     let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
-    let own_device = crate::caller_address::is_own_device(&parts.headers, peer);
+    // And only on a person's own install (a phone, a desktop): on a hosted
+    // node a proxy on the same host that adds no forwarding header would read
+    // as loopback, and a hosted node is nobody's own device.
+    let own_device = st.personal_install && crate::caller_address::is_own_device(&parts.headers, peer);
     let Ok(body) = axum::body::to_bytes(body, SUBMIT_BODY_LIMIT).await else {
         return bad_request("The body could not be read (at most 64 KiB).").into_response();
     };
@@ -807,12 +819,18 @@ async fn halt_submit(State(st): State<St>, req: axum::extract::Request) -> Respo
 
 /// The four routes, each over the owner's session (checked in the handler).
 pub fn router(engine: Arc<Engine>) -> Router {
+    router_on(engine, crate::host_kind::is_personal_install())
+}
+
+/// [`router`], with the reading of whether this node is a person's own
+/// install given by the caller (tests name both cases on any machine).
+pub fn router_on(engine: Arc<Engine>, personal_install: bool) -> Router {
     Router::new()
         .route("/v1/accord/drill/draft", axum::routing::post(drill_draft))
         .route("/v1/accord/drill/submit", axum::routing::post(drill_submit))
         .route("/v1/accord/halt/draft", axum::routing::post(halt_draft))
         .route("/v1/accord/halt/submit", axum::routing::post(halt_submit))
-        .with_state(St { engine })
+        .with_state(St { engine, personal_install })
 }
 
 #[cfg(test)]

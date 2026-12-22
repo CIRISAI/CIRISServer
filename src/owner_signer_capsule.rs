@@ -205,8 +205,9 @@ static LOOP_KEY_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 static LOOP_KEY_OPEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many times this process has opened the owner's key FOR A REQUEST
-/// ([`acquire`], the door a bearer passes), and the milliseconds that took in
-/// all. A slow request's log line carries the change over the request
+/// ([`acquire`], the door a bearer passes, and a claim's or a first-run
+/// step's open, `crate::compose::resolve_user_signer`), and the milliseconds
+/// that took in all. A slow request's log line carries the change over the request
 /// (owner's phone, 2026-12-21: reads took seconds and the log could not say
 /// the time went to opening keys), and `GET /v1/federation/metrics` serves
 /// the totals since start (`host.owner_key_opens_total`, CIRISServer#1090).
@@ -218,7 +219,8 @@ pub fn key_open_totals() -> (u64, u64) {
 
 /// The same for the opens the node's own work makes with no caller: the mail
 /// loop's pen, the add-device catch-up, the owner's root acceptance, the
-/// re-wrap of self files, the owner's consent pen (CIRISServer#1090:
+/// re-wrap of self files, the owner's consent pen, the owner following a
+/// split at start (CIRISServer#1090:
 /// `host.loop_key_opens_total`). Split from [`key_open_totals`] so a read
 /// window can be told from the loops beside it.
 #[must_use]

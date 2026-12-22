@@ -153,6 +153,13 @@ const RATE_LIMITED_WAIT: std::time::Duration = std::time::Duration::from_secs(60
 pub const PROPOSAL_TTL_MS: u64 = 7 * 24 * 3600 * 1000;
 /// The device class this server states on a person's device occurrence.
 pub const DEVICE_CLASS: &str = "server";
+/// How many identity ids the mailbox keeps for one node: edge's
+/// `MAX_RECIPIENTS_PER_FRAME`. A node answers for its person, its own key,
+/// and one id per room voice (two on a later device of the person, the pen's
+/// key and the voice), so a first device is whole up to 62 rooms and a later
+/// device up to 31; a chat of two is a room. Past that the mailbox cuts the
+/// list without a refusal, and `answer_for` says so.
+pub const MAILBOX_IDS_KEPT: usize = crate::gone::edge::mesh::frame::MAX_RECIPIENTS_PER_FRAME;
 /// The sealed store this module keeps its voices and binding keys in.
 const VOICES_FILE: &str = "server-room-voices.db";
 
@@ -2997,11 +3004,16 @@ impl RoomsHost {
     }
 
     /// Tell the mailbox which identity ids this node answers for: the
-    /// person's, and every room key it holds. Replaces the set when it grew.
+    /// person's, this node's key, and every room key it holds. Replaces the
+    /// set when it changed. The mailbox keeps [`MAILBOX_IDS_KEPT`] of them.
     async fn answer_for(&self, person: &str) -> Result<(), Refusal> {
         let mut ids: BTreeSet<[u8; 32]> = BTreeSet::new();
+        // The two ids that are told FIRST, so the mailbox's bound on the
+        // list never cuts them (see where the list is told, below).
+        let mut first: Vec<[u8; 32]> = Vec::new();
         if let Some(p) = identity_ref_thumbprint(person) {
             ids.insert(p);
+            first.push(p);
         }
         // This node's own key (CIRISServer#1073): while a room key of this
         // node is not seated yet (a join's proposal, rows and binding
@@ -3009,7 +3021,9 @@ impl RoomsHost {
         // which routes at once (edge `mail_claim`: `node_answers_for`); the
         // room key would be refused until the widening that seats it counts.
         if let Some(n) = self.mesh().and_then(|m| identity_ref_thumbprint(m.key_id())) {
-            ids.insert(n);
+            if ids.insert(n) {
+                first.push(n);
+            }
         }
         let mut unreadable = 0usize;
         // A room key claimed BEFORE it is seated is claimed again once it is
@@ -3126,13 +3140,31 @@ impl RoomsHost {
             // that is not up yet, or a refused set, is told again on the
             // next pass (CIRISServer#962).
             let n = ids.len();
+            // The mailbox keeps the first MAILBOX_IDS_KEPT ids of the list
+            // and cuts the rest with no refusal (edge `on_local`; its counter
+            // `mesh_mail_recipients_truncated`). The person's id and the
+            // node's key go first, so a cut takes room ids only, and a list
+            // over the bound is said here: mail for the cut rooms does not
+            // reach this node until the bound is raised.
+            let mut list = first.clone();
+            list.extend(ids.iter().copied().filter(|i| !first.contains(i)));
+            if n > MAILBOX_IDS_KEPT {
+                tracing::warn!(
+                    recipients = n,
+                    kept = MAILBOX_IDS_KEPT,
+                    cut = n - MAILBOX_IDS_KEPT,
+                    "rooms: this node answers for more keys than the mailbox keeps; mail for the rooms that were cut does not reach it"
+                );
+                self.note(format!(
+                    "the mailbox keeps {MAILBOX_IDS_KEPT} of this node's {n} keys; mail for {} of them does not arrive here",
+                    n - MAILBOX_IDS_KEPT
+                ));
+            }
             let told = match self.mesh() {
                 Some(m) => {
                     let g = m.handle().await;
                     match g.as_ref() {
-                        Some(h) => h
-                            .set_identity_recipients(ids.into_iter().collect())
-                            .map_err(|e| e.to_string()),
+                        Some(h) => h.set_identity_recipients(list).map_err(|e| e.to_string()),
                         None => Err("the mesh has no handle yet".to_owned()),
                     }
                 }
@@ -5019,7 +5051,9 @@ impl RoomsHost {
                 &person.pen,
                 &pr::KeyRevocation {
                     revoked_key: &b.node,
-                    revoked_after_ms: Some(now),
+                    // CC 2.4.1.1: only a key's own revocation carries
+                    // `revoked_after`; the owner's names the binding it ends.
+                    revoked_after_ms: None,
                     placement: pr::GrantPlacement::SelfScope,
                     cites: &[],
                     trusted_through: &[],

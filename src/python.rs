@@ -669,8 +669,10 @@ fn metrics_snapshot() -> PyResult<std::collections::BTreeMap<String, u64>> {
     Ok(mesh()?.metrics_totals())
 }
 
-/// `close() -> None` — stop the mesh (bounded: tasks get 5 s, then are
-/// aborted). A no-op when no mesh runs.
+/// `close() -> None` — stop the mesh (bounded at 5 s in all: its tasks get
+/// 4 s, then are aborted, and the last second is the layers' under them;
+/// `mesh_runtime::SHUTDOWN_DEADLINE`, `LAYER_SHUTDOWN_SHARE`). A no-op when
+/// no mesh runs.
 #[pyfunction]
 fn close(py: Python<'_>) -> PyResult<()> {
     let Some(m) = crate::mesh_runtime::current() else {

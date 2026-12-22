@@ -112,9 +112,20 @@ async fn routes_answer_the_owners_session_from_off_the_box_and_refuse_without_on
         assert_eq!((st.as_u16(), v["reason_id"].as_str()), (403, Some("accord.device.second_half_loopback_only")), "{from:?} {headers:?}: {v}");
         assert!(!v.to_string().contains("secret-seed"), "a refusal never quotes the second half: {v}");
     }
-    // On this device it passes the guard and is read (and this one is not a seed file).
-    let (st, v) = call_from(&router, [127, 0, 0, 1], "POST", "/v1/accord/drill/submit", Some(a.token.as_str()), Some(seed_body)).await;
+    // On a person's own install, from this device, it passes the guard and
+    // is read (and this one is not a seed file). The reading of the install
+    // is given here, so the case does not depend on the machine the test
+    // runs on.
+    let own = ciris_server::accord_device::router_on(Arc::clone(&a.engine), true);
+    let (st, v) = call_from(&own, [127, 0, 0, 1], "POST", "/v1/accord/drill/submit", Some(a.token.as_str()), Some(seed_body.clone())).await;
     assert_eq!((st.as_u16(), v["reason_id"].as_str()), (400, Some("accord.device.second_half_unreadable")), "{v}");
+    assert!(!v.to_string().contains("secret-seed"), "a refusal never quotes the second half: {v}");
+    // On a hosted node the same request from loopback is refused: a proxy on
+    // the same host that adds no forwarding header reads as loopback, and a
+    // hosted node is nobody's own device.
+    let hosted = ciris_server::accord_device::router_on(Arc::clone(&a.engine), false);
+    let (st, v) = call_from(&hosted, [127, 0, 0, 1], "POST", "/v1/accord/drill/submit", Some(a.token.as_str()), Some(seed_body)).await;
+    assert_eq!((st.as_u16(), v["reason_id"].as_str()), (403, Some("accord.device.second_half_loopback_only")), "{v}");
     assert!(!v.to_string().contains("secret-seed"), "a refusal never quotes the second half: {v}");
     // The two-signature form carries no secret and is taken from off the box
     // (no such draft here, so it is judged and refused by that name).
