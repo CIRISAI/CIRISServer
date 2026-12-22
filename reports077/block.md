@@ -399,3 +399,34 @@ Mechanics:
 - **Leaving a room with one member.** The block leaving that pair room (Alice the only seated member) relies on the rooms package's leave not failing for a lone member.
 - **Lookup across nodes.** `lookup_public_key(&b.person)` on B's own node is assumed to return B's person record.
 - **Stack.** The unblocks run persist's withdrawal door (about 1.07 MB of stack in debug). If a test overflows libtest's thread, give it a larger one.
+
+---
+
+## Round 4 (on 869e2c95): a person's record enters through the row door
+
+Nothing was built or run.
+
+### The fault
+
+All five failures were at the same setup line: `knows` (and the same block inline in `peer_block_held_invitation_v62`) put the peer's person record with `FederationDirectory::put_public_key`. Edition-2 stores retired it: `persist-snap/src/store/sqlite.rs:3967` answers `Unsupported { method: "put_public_key" }`.
+
+### What changed
+
+The three files now do the same thing in `knows`:
+- `tests/peer_block_v62.rs` and `tests/peer_block_gate_v62.rs` in their `knows` helper;
+- `tests/peer_block_held_invitation_v62.rs` inline.
+
+The steps:
+1. Read the person's signed `key:record` statements from their own node with `edition2_statements_about("key:record", person)`. This is the read `RoomsHost::person_record` uses, `src/rooms.rs:7291`.
+2. Put each into the other node with `Engine::put_edition2_statement(st, None)`.
+3. Assert that `lookup_public_key(person)` now answers `Some`.
+
+Why the lookup works afterwards: in edition 2, `lookup_public_key` reads `federation_keys` (`sqlite.rs:3978`). A key-plane statement admitted through the door upserts its row there (`sqlite_upsert_edition2_key`, `sqlite.rs:14036`). This matches how the passing two-node suites give one node another person's record: the person's key record travels as a signed row (the introduction's `rows_hex` from `/v1/self/device-rows`, whose first row is that same `key:record`).
+
+### Other writes checked
+
+Apart from that call, the three files write nothing to a directory directly. Every other store access is a read: `refused_list`, `lookup_public_key`, `conformance::declared`. Everything else goes through the routes.
+
+### Not checked by running
+
+- That the person's `key:record` statement is admitted on a node that holds nothing else of that person. A self-issued key record should need no prior row. The final assertion in `knows` says plainly if it does not.
