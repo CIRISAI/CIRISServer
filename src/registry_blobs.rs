@@ -17,9 +17,12 @@
 //! 2. **The pull.** On a node the trust root it holds seats as a serve node,
 //!    each held build-manifest or file-tree row whose blob is not held
 //!    (`Engine::build_blobs_missing`, a listing that judges nothing) is
-//!    pulled by its row through edge (`Blobs::pull(row, None)`). Edge adopts
-//!    the bytes through Persist's byte door, which runs the same check as an
-//!    upload, and signs this node's `here` after them. A pull the gate ends as
+//!    pulled by its row through edge (`Blobs::pull(row, None)`). Edge asks
+//!    Persist's gate (`may_receive_blob`) before the pull and again when the
+//!    bytes arrive, adopts them through Persist's byte door (the same check
+//!    as an upload) and signs this node's `here`; the loop then asks
+//!    `sign_manifest_receipt` for the row too (`InForce` where edge signed),
+//!    so the node can offer the blob onward. A pull the gate ends as
 //!    `withdrawn` is final and never asked again; another refusal is asked
 //!    again after [`REFUSED_RETRY_PASSES`]; a pull still parked when the pass
 //!    has waited [`PULL_WAIT`] stays with edge, which re-asks on the store's
@@ -312,7 +315,7 @@ async fn run_pass(
     // that pass stopped waiting.
     for (row, l) in &walk.gone {
         match engine.blob_len(&l.digest).await {
-            Ok(Some(_)) => landed(engine, arrivals, row, l).await,
+            Ok(Some(_)) => landed(engine, arrivals, book, row, l).await,
             Ok(None) => tracing::debug!(row = %row.hex(), "registry blobs: a row left the listing with no blob held (it went away)"),
             Err(e) => tracing::debug!(row = %row.hex(), error = %e, "registry blobs: could not read whether a blob is held"),
         }
@@ -328,7 +331,7 @@ async fn run_pass(
                 tracing::info!(row = %row.hex(), word = %word, "registry blobs: a blob pull was refused; asked again later");
             }
             if let Some(l) = book.ended(&row, &outcome, pass) {
-                landed(engine, arrivals, &row, &l).await;
+                landed(engine, arrivals, book, &row, &l).await;
             }
         }
     }
@@ -345,31 +348,60 @@ async fn run_pass(
 async fn sign_owed_receipts(engine: &Engine, book: &mut Book) -> Result<(), String> {
     let held = engine.build_blobs_held().await.map_err(|e| format!("list the build blobs held: {e}"))?;
     for row in book.receipts_owed(&held) {
-        match engine.sign_manifest_receipt(&row).await {
-            Ok(answer) => {
-                if let ManifestReceipt::Signed(r) = &answer {
-                    RECEIPTS_SIGNED.fetch_add(1, Ordering::Relaxed);
-                    tracing::info!(row = %row.hex(), receipt = %r.hex(), "registry blobs: signed this node's receipt for a blob kept before persist 63.3.1");
-                }
-                if let ManifestReceipt::NoSigner = answer {
-                    // Nothing else will sign on this engine this pass.
-                    tracing::info!("registry blobs: this node holds no signing key; no receipt is signed");
-                    return Ok(());
-                }
-                book.receipt(&row, &answer);
-            }
-            Err(e) => tracing::info!(row = %row.hex(), error = %e, "registry blobs: this node's receipt was not signed; asked again on the next slow beat"),
+        if !sign_receipt(engine, book, &row, "catch-up").await {
+            // Nothing else will sign on this engine this pass.
+            return Ok(());
         }
     }
     Ok(())
 }
 
+/// Sign this node's `here` for `row` (`Engine::sign_manifest_receipt`) and
+/// log what came of it, every answer by name. `false` where the engine holds
+/// no signing key, so the caller asks no further row this pass.
+async fn sign_receipt(engine: &Engine, book: &mut Book, row: &RowId, why: &'static str) -> bool {
+    match engine.sign_manifest_receipt(row).await {
+        Ok(answer) => {
+            match &answer {
+                ManifestReceipt::Signed(r) => {
+                    RECEIPTS_SIGNED.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(row = %row.hex(), receipt = %r.hex(), why, "registry blobs: signed this node's receipt for a held build blob");
+                }
+                ManifestReceipt::InForce => {
+                    tracing::debug!(row = %row.hex(), why, "registry blobs: this node's receipt for the blob is in force already");
+                }
+                ManifestReceipt::BytesNotHeld => {
+                    tracing::info!(row = %row.hex(), why, "registry blobs: no receipt signed: the bytes held at the row's digest are not this row's manifest, or none are held");
+                }
+                ManifestReceipt::NoManifestRow => {
+                    tracing::info!(row = %row.hex(), why, "registry blobs: no receipt signed: the row is not a held manifest row read as valid at federation");
+                }
+                ManifestReceipt::NoSigner => {
+                    tracing::info!(row = %row.hex(), why, "registry blobs: no receipt signed: this node holds no signing key");
+                    return false;
+                }
+            }
+            book.receipt(row, &answer);
+            true
+        }
+        Err(e) => {
+            tracing::info!(row = %row.hex(), error = %e, why, "registry blobs: this node's receipt was not signed; asked again on the next slow beat");
+            true
+        }
+    }
+}
+
 /// A build blob landed here: an arrival for its version (as an upload is),
 /// for a pipeline that is not plainly ungranted. A tree blob is no arrival
 /// (the old build paths' clock counts build rows and build blobs).
-async fn landed(engine: &Engine, arrivals: &crate::registry_legacy::Arrivals, row: &RowId, l: &Listed) {
+async fn landed(engine: &Engine, arrivals: &crate::registry_legacy::Arrivals, book: &mut Book, row: &RowId, l: &Listed) {
     BLOBS_LANDED.fetch_add(1, Ordering::Relaxed);
     tracing::info!(row = %row.hex(), kind = ?l.kind, project = %l.project, version = %l.version, "registry blobs: a build blob landed on this node");
+    // Edge signs this node's `here` after it adopts pulled bytes, but it
+    // adopts them through Persist's general byte door, which signs nothing;
+    // make sure, so this node can offer the blob onward (`InForce` when edge
+    // signed).
+    sign_receipt(engine, book, row, "landed").await;
     if l.kind != ManifestRowKind::Build {
         return;
     }
