@@ -496,8 +496,19 @@ pub(crate) async fn contact_requests_split_of(
             .into_iter()
             .filter_map(|h| h.identity)
             .collect();
+    // A person this node refuses (a block with `"refuse": true`) is shown
+    // nothing, whatever its kind (CIRISServer#1023, CC 3.4). Persist's door
+    // takes no new request from them (63.3.1, `taken_anyway`), but a binding
+    // held from before the block stays held (a refusal drops nothing held),
+    // and it would otherwise be listed here as a request. Nothing tells the
+    // sender. After an unblock it is listed again.
+    let refused = crate::peer_block::refused_here(&st.engine).await;
     let (mut pending, mut ignored) = (Vec::new(), Vec::new());
-    for (who, node, row, at) in inbound.into_iter().filter(|(who, ..)| !mine.contains(who)) {
+    for (who, node, row, at) in inbound
+        .into_iter()
+        .filter(|(who, ..)| !mine.contains(who))
+        .filter(|(who, node, ..)| !refused.contains(who) && !refused.contains(node))
+    {
         let path = format!("/v1/contacts/requests/{row}/ignore");
         let mut entry = serde_json::json!({
             "kind": "contact",
