@@ -41,6 +41,11 @@ pub struct FlagView {
     /// Held withdrawals naming the flag, hex. Persist lists them and does not
     /// judge them; the clear this server writes is the flag signer's own.
     pub retractions: Vec<String>,
+    /// A withdrawal names the flag (`retractions` is not empty).
+    pub cleared: bool,
+    /// The flag's signed instant (`asserted_at`), ms; 0 where its row is not
+    /// held here.
+    pub asserted_at_ms: u64,
 }
 
 /// The flags of one item in one room.
@@ -64,14 +69,22 @@ fn undecided(what: &str, e: impl std::fmt::Display) -> Refusal {
     Refusal::new(503, "moderation.undecided", format!("{what}: {e}"))
 }
 
-fn view_of(f: &FlagReading) -> FlagView {
+fn view_of(f: &FlagReading, asserted_at_ms: u64) -> FlagView {
     FlagView {
         flag_attestation_id: hex_id(&f.flag),
         class: f.class.clone(),
         flagged_by: f.signer.clone(),
         by_moderator: f.by_moderator,
         retractions: f.retractions.iter().map(hex_id).collect(),
+        cleared: !f.retractions.is_empty(),
+        asserted_at_ms,
     }
+}
+
+/// The flag family as the door files it (`content_class:{class}`), the one
+/// persist's `content_class_flags` reads.
+fn flag_family() -> String {
+    ciris_verify_core::namespace_match::family_id("content_class:{class}")
 }
 
 impl RoomsHost {
@@ -111,13 +124,62 @@ impl RoomsHost {
     /// room; `moderation.undecided` when persist cannot read the room yet.
     pub async fn item_flags(&self, room: &RoomView, item: &RowId) -> Result<ItemFlagsView, Refusal> {
         self.room_item(room, item).await?;
+        self.flags_view(room, item).await
+    }
+
+    async fn flags_view(&self, room: &RoomView, item: &RowId) -> Result<ItemFlagsView, Refusal> {
         let readings = self.flag_readings(room, item).await?;
+        let mut flags = Vec::with_capacity(readings.flags.len());
+        for f in &readings.flags {
+            let at = match first_statement(&self.engine, &f.flag).await? {
+                Some(st) => rows::decode_statement(&st).map(|r| r.asserted_at_ms).unwrap_or(0),
+                None => 0,
+            };
+            flags.push(view_of(f, at));
+        }
         Ok(ItemFlagsView {
             community_id: room.group.clone(),
             item_attestation_id: hex_id(item),
-            flags: readings.flags.iter().map(view_of).collect(),
+            flags,
             waiting: readings.waiting.iter().map(hex_id).collect(),
         })
+    }
+
+    /// **Every flagged item of `room`**, each with its flags as
+    /// [`Self::item_flags`] reads them: who flagged what, the class, when,
+    /// cleared or not. The flags are found by the door's family index
+    /// (`edition2_rows_of_family`) and kept where they are placed in this
+    /// room; the items are those they name under `also:cites`.
+    ///
+    /// # Errors
+    /// `chat.store_unavailable` when the index cannot be read; as
+    /// [`Self::item_flags`] for each item.
+    pub async fn room_flags(&self, room: &RoomView) -> Result<Vec<ItemFlagsView>, Refusal> {
+        let dir = self.engine.federation_directory();
+        let ids = dir.edition2_rows_of_family(&flag_family()).await.map_err(store)?;
+        let mut items: Vec<RowId> = Vec::new();
+        for id in ids {
+            let Some(st) = first_statement(&self.engine, &id).await? else { continue };
+            let Ok(r) = rows::decode_statement(&st) else { continue };
+            if r.payload.get_text("community_id").and_then(|v| v.as_text()) != Some(room.group.as_str()) {
+                continue;
+            }
+            for n in r.names.iter().filter(|n| n.role == "also:cites") {
+                if !items.contains(&n.row) {
+                    items.push(n.row);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for item in &items {
+            // A flag in a private room also cites its voice's key-list
+            // entries; only a message or file of the room is an item.
+            if self.room_item(room, item).await.is_err() {
+                continue;
+            }
+            out.push(self.flags_view(room, item).await?);
+        }
+        Ok(out)
     }
 
     async fn flag_readings(&self, room: &RoomView, item: &RowId) -> Result<pm::ItemFlags, Refusal> {

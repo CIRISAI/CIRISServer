@@ -11,9 +11,11 @@
 //!    older roster head, where A held the duty) still reads as a moderator's
 //!    on both nodes; B's flag (B holds no duty) reads as no moderator's.
 //!
-//! The hold on the read path is not served (persist v63.3.0 has no reading
-//! of a moderator's withhold for one reader), so nothing here asserts that a
-//! read holds an item.
+//! 4. The hold's contract over `room_moderation::held_for_viewer` (held for
+//!    a member, shown by their own choice, released by a clear, nothing held
+//!    by a non-holder's flag): `#[ignore]`d until persist presents the
+//!    reading of a moderator's withhold for one reader (CIRISServer#1035).
+//!    Until then test 2 asserts the read shows a flagged item as before.
 //!
 //! `timeout 1500 cargo test --test room_moderation_v62 -- --nocapture --test-threads=1`
 
@@ -84,15 +86,15 @@ async fn a_moderators_flag_its_clear_and_a_reveal_on_one_node() {
     let m = r.send(&room, &a.pen, &rooms::text_inner("something to flag"), None).await.expect("send").id;
 
     // A class outside the two is refused by name; so is a row of no room.
-    let bad = r.flag_item(&room, &a.pen, &m, "nonsense").await.expect_err("an unknown class");
+    let bad = r.flag_item(&room, &a.pen, &m, "nonsense").await.err().expect("an unknown class");
     assert_eq!(bad.reason, "moderation.class_unknown", "{bad:?}");
     let nowhere = ciris_persist::federation::edition2::names::RowId([7u8; 32]);
-    let nf = r.flag_item(&room, &a.pen, &nowhere, "reported").await.expect_err("no such item");
+    let nf = r.flag_item(&room, &a.pen, &nowhere, "reported").await.err().expect("no such item");
     assert_eq!(nf.reason, "moderation.item_not_found", "{nf:?}");
     // Nothing flagged yet: nothing to clear and nothing to reveal.
-    let e = r.clear_item(&room, &a.pen, &m).await.expect_err("nothing flagged");
+    let e = r.clear_item(&room, &a.pen, &m).await.err().expect("nothing flagged");
     assert_eq!(e.reason, "moderation.nothing_to_clear", "{e:?}");
-    let e = r.reveal_item(&room, &a.pen, &m).await.expect_err("nothing flagged");
+    let e = r.reveal_item(&room, &a.pen, &m).await.err().expect("nothing flagged");
     assert_eq!(e.reason, "moderation.nothing_to_reveal", "{e:?}");
 
     // The founder's flag reads as a moderator's.
@@ -118,9 +120,9 @@ async fn a_moderators_flag_its_clear_and_a_reveal_on_one_node() {
     println!("after the clear: {v:?}");
     assert_eq!(v.flags.len(), 1, "the flag stays as history: {v:?}");
     assert_eq!(v.flags[0].retractions, vec![rooms::hex_of(&cleared[0])], "{v:?}");
-    let e = r.clear_item(&room, &a.pen, &m).await.expect_err("cleared already");
+    let e = r.clear_item(&room, &a.pen, &m).await.err().expect("cleared already");
     assert_eq!(e.reason, "moderation.nothing_to_clear", "{e:?}");
-    let e = r.reveal_item(&room, &a.pen, &m).await.expect_err("no flag stands");
+    let e = r.reveal_item(&room, &a.pen, &m).await.err().expect("no flag stands");
     assert_eq!(e.reason, "moderation.nothing_to_reveal", "{e:?}");
 
     let _ = std::fs::remove_dir_all(&a.home);
@@ -151,6 +153,22 @@ async fn the_apps_paths_flag_read_and_clear() {
     let (st, g) = a.get(&format!("{item}/moderation")).await;
     assert_eq!(st.as_u16(), 200, "read: {g}");
     assert_eq!(g["flags"], r["flags"], "{g}");
+    assert!(g["flags"][0]["asserted_at_ms"].as_u64().unwrap_or(0) > 0, "the flag's instant: {g}");
+    assert_eq!(g["flags"][0]["cleared"], json!(false), "{g}");
+
+    // The room's flags: the one flagged item.
+    let (st, rf) = a.get(&format!("/v1/chat/{id}/flags")).await;
+    assert_eq!(st.as_u16(), 200, "room flags: {rf}");
+    assert_eq!(rf["items"].as_array().map(Vec::len), Some(1), "{rf}");
+    assert_eq!(rf["items"][0]["item_attestation_id"], json!(m), "{rf}");
+
+    // The hold is not in force on this build: the read shows the item as
+    // before (CIRISServer#1035).
+    let (st, t) = a.get(&format!("/v1/chat/{id}/messages")).await;
+    assert_eq!(st.as_u16(), 200, "{t}");
+    let read = t["messages"].as_array().unwrap().iter().find(|x| x["attestation_id"] == json!(m)).cloned().expect("the message");
+    assert_eq!(read["body"], json!("flag me"), "{read}");
+    assert!(read.get("moderation").is_none(), "{read}");
 
     let (st, b) = a.post(&format!("{item}/flag"), json!({"klass": "reported"})).await;
     assert_eq!(st.as_u16(), 400, "{b}");
@@ -214,7 +232,7 @@ async fn a_flag_counts_only_by_a_holder_at_the_head_it_names() {
     assert_eq!(mine.flagged_by, b_voice, "step 4: B's flag is signed by B's room key");
     assert!(!mine.by_moderator, "step 4: B holds no moderate seat: {v:?}");
     // B did not flag the early message: nothing of B's to clear there.
-    let e = b.rooms.clear_item(&b_room, &b.pen, &early).await.expect_err("not B's flag");
+    let e = b.rooms.clear_item(&b_room, &b.pen, &early).await.err().expect("not B's flag");
     assert_eq!(e.reason, "moderation.nothing_to_clear", "{e:?}");
 
     // 5. On A, once it holds B's flag: the same answer.
@@ -241,6 +259,67 @@ async fn a_flag_counts_only_by_a_holder_at_the_head_it_names() {
             b.rooms.notes()
         ),
     }
+
+    let _ = std::fs::remove_dir_all(&a.home);
+    let _ = std::fs::remove_dir_all(&b.home);
+}
+
+/// The hold's contract (CIRISServer#1035 step 2), over the one function every
+/// read path asks. Ignored until persist presents the reading
+/// `held_for_viewer` waits for; turn it on with `HOLD_IN_FORCE`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "the hold waits on persist's reading of a moderator's withhold for one reader (CIRISServer#1035); not in persist 63.3.1 / kernel 0.8.4"]
+async fn a_member_s_read_holds_a_moderator_s_flag_until_they_choose_to_see_it() {
+    use ciris_server::room_moderation::{held_for_viewer, Hold};
+    let ad = addrs(2);
+    let a = rooms_support::node("holda", 0x67, Some((ad[0], Vec::new()))).await;
+    let b = rooms_support::node("holdb", 0x68, Some((ad[1], vec![ad[0]]))).await;
+    assert!(linked(&a, &b).await, "A and B never linked");
+    let room = a.rooms.found(&a.pen, "held", true).await.expect("found");
+    let room = seat_b(&a, &b, &room).await;
+    let flagged = a.rooms.send(&room, &a.pen, &rooms::text_inner("flagged"), None).await.expect("send").id;
+    let plain = a.rooms.send(&room, &a.pen, &rooms::text_inner("plain"), None).await.expect("send").id;
+    let flag = a.rooms.flag_item(&room, &a.pen, &flagged, "infohazard").await.expect("A flags");
+
+    // B's node, once it holds the flag: the flagged item is held for B, with
+    // the flag it rests on; the other item is shown.
+    let b_room = rooms_support::until(120, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        let v = b.rooms.view(&room.group).await.ok()??;
+        let h = held_for_viewer(&b.rooms, &v, &[flagged, plain], b.pen.iss()).await;
+        matches!(h.get(&flagged), Some(Hold::Held(_))).then_some((v, h))
+    })
+    .await;
+    let (b_room, h) = b_room.expect("B's read never held the moderator's flagged item");
+    match h.get(&flagged) {
+        Some(Hold::Held(by)) => {
+            assert_eq!(by.flag, rooms::hex_of(&flag));
+            assert_eq!(by.class, "infohazard");
+        }
+        other => panic!("held: {other:?}"),
+    }
+    assert_eq!(h.get(&plain), Some(&Hold::Shown), "an unflagged item is shown");
+
+    // A flag by B (no duty) holds nothing, for A or for B.
+    let b_msg = b.rooms.send(&b_room, &b.pen, &rooms::text_inner("b's"), None).await.expect("B sends").id;
+    b.rooms.flag_item(&b_room, &b.pen, &b_msg, "reported").await.expect("B flags");
+    let h = held_for_viewer(&b.rooms, &b_room, &[b_msg], b.pen.iss()).await;
+    assert_eq!(h.get(&b_msg), Some(&Hold::Shown), "a non-holder's flag holds nothing");
+
+    // B chooses to see it: shown to B by choice.
+    b.rooms.reveal_item(&b_room, &b.pen, &flagged).await.expect("B reveals");
+    let h = held_for_viewer(&b.rooms, &b_room, &[flagged], b.pen.iss()).await;
+    assert!(matches!(h.get(&flagged), Some(Hold::ShownByChoice(_))), "B's own choice shows it to B: {:?}", h.get(&flagged));
+
+    // A clears: shown for every member.
+    a.rooms.clear_item(&room, &a.pen, &flagged).await.expect("A clears");
+    let shown = rooms_support::until(120, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        let h = held_for_viewer(&b.rooms, &b_room, &[flagged], b.pen.iss()).await;
+        (h.get(&flagged) == Some(&Hold::Shown)).then_some(())
+    })
+    .await;
+    assert!(shown.is_some(), "a cleared flag still holds the item on B");
 
     let _ = std::fs::remove_dir_all(&a.home);
     let _ = std::fs::remove_dir_all(&b.home);
