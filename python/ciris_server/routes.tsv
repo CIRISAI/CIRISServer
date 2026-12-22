@@ -239,4 +239,5 @@ GET	/v1/trust-root/lineage-head
 GET	/v1/trust-root/statements
 GET	/v1/trust-root/transit-row
 DELETE	/v1/trust-root/{root_key_id}
+POST	/v1/trust-root/{root_key_id}/accept
 GET	/v1/vocabulary

@@ -574,3 +574,102 @@ async fn an_owners_withdrawal_of_a_root_stands_through_a_repeat_claim_and_an_upg
         .expect("live");
     assert!(live.iter().all(|x| x.root != root), "the owner holds no live acceptance of the withdrawn root");
 }
+
+/// **The owner accepts a withdrawn root again by their own act**
+/// (CIRISServer#1079; `POST /v1/trust-root/{root_key_id}/accept`, whose
+/// write is `mesh_genesis::accept_trust_root_with_pen` with the owner's pen).
+/// Accept, withdraw, repeat claim (nothing written); the owner accepts again
+/// and the root reads as accepted (the latest act decides); a later repeat
+/// claim and acceptance pass change nothing. A root the node does not hold
+/// is refused as `NotHeld` and writes nothing.
+#[tokio::test]
+async fn an_owner_accepts_a_withdrawn_root_again_by_their_own_act() {
+    use ciris_server::mesh_genesis::{
+        accept_trust_root_with_pen, accept_trust_roots_as_owner, roots_the_owner_withdrew, AcceptRefusal,
+    };
+    let (dir_a, owner, record_a) = minted_person().await;
+    let a = ciris_server::auth::ownership::person_iref(&owner).await.expect("iref");
+    let (t, node) = node().await;
+    let drafting = scratch(&dir_a).await;
+    person_key_record(&drafting, &owner, Some(&record_a)).await.expect("the owner's carried record");
+    let first = build_signed_owner_binding(&drafting, &owner, &node, &scopes(), "federation").await.expect("binding");
+    apply_signed_owner_binding(&t, &node, "federation", Default::default(), &first).await.expect("the claim");
+    let accepted = accept_trust_roots_as_owner(&t, &owner, &a).await.expect("the owner's acceptance");
+    assert!(!accepted.is_empty(), "premise: a trust root in force");
+    let root = accepted[0].clone();
+    withdraw_as(&t, &owner, &root).await;
+
+    // A repeat claim writes nothing.
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let again = build_signed_owner_binding(&drafting, &owner, &node, &scopes(), "federation").await.expect("binding");
+    owners_repeat_claim(&t, &node, Default::default(), &again).await.expect("repeat").expect("owned");
+    assert!(accept_trust_roots_as_owner(&t, &owner, &a).await.expect("pass").is_empty());
+    assert_eq!(roots_the_owner_withdrew(&t, &a).await.expect("read"), vec![root.clone()]);
+
+    // A root this node does not hold: refused, nothing written.
+    let before = every_statement(&t).await;
+    match accept_trust_root_with_pen(&t, &owner, "no-such-root").await {
+        Err(AcceptRefusal::NotHeld) => {}
+        other => panic!("expected NotHeld, got {other:?}"),
+    }
+    assert_eq!(every_statement(&t).await, before);
+
+    // The owner's own act: accepted again.
+    assert!(accept_trust_root_with_pen(&t, &owner, &root).await.expect("the owner accepts again"));
+    assert!(
+        live_root(&t, &a, &root).await,
+        "the root reads as accepted"
+    );
+    assert!(roots_the_owner_withdrew(&t, &a).await.expect("read").is_empty(), "the latest act decides");
+    assert!(
+        !accept_trust_root_with_pen(&t, &owner, &root).await.expect("a second accept"),
+        "a second accept writes nothing"
+    );
+
+    // A later repeat claim and the pass change nothing.
+    let after_accept = every_statement(&t).await;
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let later = build_signed_owner_binding(&drafting, &owner, &node, &scopes(), "federation").await.expect("binding");
+    owners_repeat_claim(&t, &node, Default::default(), &later).await.expect("repeat").expect("owned");
+    assert!(accept_trust_roots_as_owner(&t, &owner, &a).await.expect("pass").is_empty());
+    assert_eq!(every_statement(&t).await, after_accept, "nothing written after the owner's accept");
+    assert!(live_root(&t, &a, &root).await);
+}
+
+/// The accept route refuses a root this node does not hold by its own id,
+/// before any pen is opened, and sits behind the loopback guard as the
+/// withdrawal does (CIRISServer#1079).
+#[tokio::test]
+async fn the_accept_route_refuses_a_root_not_held_and_is_loopback_only() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+    let (t, node) = node().await;
+    let app = ciris_server::trust_root_api::router(t, node);
+    let req = |from: [u8; 4]| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/trust-root/no-such-root/accept")
+            .extension(ConnectInfo(std::net::SocketAddr::from((from, 40000))))
+            .body(Body::empty())
+            .expect("request")
+    };
+    let r = app.clone().oneshot(req([127, 0, 0, 1])).await.expect("call");
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let v: serde_json::Value = serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).expect("json");
+    assert_eq!(v["reason_id"].as_str(), Some("trust_root.not_held"), "{v}");
+    let r = app.clone().oneshot(req([203, 0, 113, 7])).await.expect("call");
+    assert_ne!(r.status(), StatusCode::OK, "off the machine is refused by the loopback guard");
+    assert_ne!(r.status(), StatusCode::NOT_FOUND, "refused at the guard, not by the handler");
+}
+
+/// Does `author` hold a live acceptance of `root` (the read the node's reader counts)?
+async fn live_root(engine: &Engine, author: &str, root: &str) -> bool {
+    ciris_persist::ask::accord_root::live_acceptances(engine.federation_directory().as_ref(), author)
+        .await
+        .expect("live acceptances")
+        .iter()
+        .any(|x| x.root == root)
+}

@@ -25,7 +25,7 @@
   - Called before `apply_signed_owner_binding` in `POST /v1/setup/root` (`bootstrap.rs`) and in claim-remote's local record (`claim_remote.rs::record_claimed_target_locally`).
   - `apply_signed_owner_binding` itself is unchanged: the announce path in `owner_requests.rs` legitimately applies a second, federation-scope binding by the same owner.
   - In the test file, `rows_about` is replaced by `every_statement`, which walks the statement index.
-- **#1079: DONE (one open question, Q2).** `accept_trust_roots_as_owner` (`src/mesh_genesis.rs`) is the only writer of an acceptance for the owner. Claim, repeat claim, upgrade-owner, claim-remote and the boot pass all go through it. It now skips every root in `withdrawals_that_stand`:
+- **#1079: DONE** (Q2 ruled 12-22; the owner's accept route is added, see "Update after the rulings" below). `accept_trust_roots_as_owner` (`src/mesh_genesis.rs`) is the only writer of an acceptance for the owner. Claim, repeat claim, upgrade-owner, claim-remote and the boot pass all go through it. It now skips every root in `withdrawals_that_stand`:
   - any root ever signed (live or withdrawn) by the owner's pen key or by `owner_key_id`; reading both carries a withdrawal over a change of key;
   - any root this node's own keys (wire identity and engine key) signed and withdrew, with none still live.
 
@@ -37,6 +37,67 @@
     - "Lookup at the node that attested it": needs a new cross-node request, which belongs to edge or to an HTTP fan-out to the serve nodes. That is a decision.
   - **Single use across nodes:** still open.
   - `src/registry_integrity.rs` may also count among the off-limits "registry files".
+
+## Update after the rulings (on top of 5a063a31)
+
+**What withdraws an acceptance today:** `DELETE /v1/trust-root/{root_key_id}` (`src/trust_root_api.rs::delete_root` → `mesh_genesis::withdraw_trust_acceptance`).
+- Its gate is the trust-root router's loopback layer (`auth::loopback::require_loopback`) and nothing else. It takes no session, owner or delegated.
+- Its signer is the owner's pen, opened for the request through `owner_signer_capsule::for_owned_node`, plus the node and engine keys.
+
+**The accept mirrors it exactly:** `POST /v1/trust-root/{root_key_id}/accept`.
+- Same router, so the same loopback layer; still no session.
+- Signer: the owner's pen through `for_owned_node`. The node key never accepts on the owner's behalf.
+- Answer shape: the withdrawal's, with `accepted` in place of `withdrawn`: `{root_key_id, accepted, entrenched, banner}`, 200.
+- `accepted: false` when the owner already holds a live acceptance; nothing is written.
+
+The ruling asked for "owner session, no delegated session". The withdraw route has no session gate, so I followed "mirror it exactly". If an owner session should be added, it belongs on both routes at once.
+
+**Code (all in `src/mesh_genesis.rs`):**
+- `write_owner_acceptance`, factored out of `accept_trust_roots_as_owner` with no change in behaviour: persist `produce::accept_root` at `self`, signed by the owner's key, put through the door, read back live.
+- `accept_trust_root_by_owner` (the route: resolves the tip in force, then opens the pen through the capsule).
+- `accept_trust_root_with_pen` (the write, given an open pen).
+- `root_tip_in_force`.
+- `AcceptRefusal { NotHeld, NotInForce, Unowned, PenUnavailable, Directory }`.
+
+**"The latest act decides" (`withdrawals_that_stand`):**
+- For the owner's keys (pen and identity), a root counts as withdrawn only when one of them signed an acceptance and NONE of them holds one live. A withdrawal retires only the edge it names, so an acceptance written after it is live and the root reads accepted.
+- The node-key rule now applies only to a root no owner key ever signed; once the owner has signed for a root, the owner's own acts decide it.
+- `accept_trust_roots_as_owner` also counts a live acceptance under `owner_key_id` as held when the pen is another key of the owner, so no duplicate edge is written.
+
+**Refusals:**
+- A root the node does not hold: 404 `trust_root.not_held`.
+- Held but not in force (a Valid bundle that is not a tip in force, named by its object id, or another root's first bundle in `other_roots`): 409 `trust_root.not_in_force`.
+- Note: persist's door stores only bundles Verify reads Valid, so a successor the holders have not yet made Valid is not held at all and answers `not_held`.
+
+**First claim on a fresh node** (never accepted, never withdrawn): still writes the acceptance, as before. Covered by the first step of `an_owners_withdrawal_of_a_root_stands_through_a_repeat_claim_and_an_upgrade` and of `an_owner_accepts_a_withdrawn_root_again_by_their_own_act`, both of which assert `accept_trust_roots_as_owner` returns the root after the first claim. Nothing in the ceremony or accord files was needed.
+
+**New tests (`tests/claim_keeps_one_first_key_record.rs`):**
+- `an_owner_accepts_a_withdrawn_root_again_by_their_own_act`:
+  - claim, accept, withdraw; a repeat claim plus the pass write nothing; the root is listed as withdrawn;
+  - `accept_trust_root_with_pen("no-such-root")` gives `NotHeld` and writes nothing;
+  - the owner accepts again, giving `true`; the root reads live and is no longer listed as withdrawn;
+  - a second accept gives `false`;
+  - a later repeat claim plus the pass leave the statement index unchanged and the root live.
+- `the_accept_route_refuses_a_root_not_held_and_is_loopback_only`: the real router from loopback gives 404 `trust_root.not_held`; from off the machine it is refused by the guard, not by the handler.
+- New helper `live_root`.
+
+**New reason ids** (need en.json entries):
+- `trust_root.not_held`: "This device doesn't hold that trust root, so it can't be accepted here."
+- `trust_root.not_in_force`: "This device holds that trust root's records, but they are not in force here yet, so it can't be accepted."
+- `trust_root.no_owner`: "This device has no owner yet, so there is no one to accept a trust root for."
+- `trust_root.owner_pen_unavailable`: "The owner's key doesn't open on this device, so the trust root can't be accepted here. Accept it on a device that holds the owner's key."
+- `trust_root.accept_failed`: "This device couldn't accept that trust root."
+- `trust_root.no_root` (existing) is reused with its existing text.
+
+**New route:** `POST /v1/trust-root/{root_key_id}/accept`, loopback only, answering as above. Added to `python/ciris_server/routes.tsv` by hand, in the sorted order `tools/gen_routes.py` writes. I did not run the generator; the integrator's `gen_routes.py --check` confirms it.
+
+**Files changed in this round:** `src/mesh_genesis.rs`, `src/trust_root_api.rs`, `python/ciris_server/routes.tsv`, `tests/claim_keeps_one_first_key_record.rs`, this report.
+
+**Substrate calls added:** `ciris_persist::ask::produce::accept_root` (`src/ask/produce.rs:2702`, already used here, now through the shared writer). `Engine::genesis_in_force` (`src/engine.rs:1040`) with `GenesisInForce.valid` / `.other_roots` (`src/federation/edition2/genesis.rs:489`) and `GenesisPlacement.object_id` / `.family_key_id` (verify `src/ciris-verify-core/src/edition2/genesis.rs:363`).
+
+**Not verified:** nothing compiled. The off-machine case assumes `require_loopback` answers with something other than 200 or 404; I read that it uses FORBIDDEN.
+
+**#1078:** stays NOT DONE per the ruling; `registry_integrity.rs` is not touched.
 
 ## 2. Files changed
 
@@ -135,4 +196,5 @@ None. No changes to `lib.rs`, `compose.rs`, `Cargo.toml` or workflows.
   - Single use per node, or reuse allowed inside the expiry?
   - Key store as a persist row (needs a new family and producer in CIRISPersist) or a lookup at the attesting node (edge or HTTP)?
   - Is `registry_integrity.rs` in this package's scope?
-- **Q2 (#1079):** after a withdrawal there is no route where the owner can accept a root again (`/v1/trust-root/import` places bundles but writes no acceptance). Should 0.7.7 add one (e.g. `POST /v1/trust-root/{root}/accept`, owner session, loopback), or is that left to the ceremony and accord package?
+- **Q2 (#1079):** ruled: add the route. Built; see "Update after the rulings".
+- **Q3 (new):** the withdraw and accept routes are loopback only, with no session. Should both also require the owner's session?
