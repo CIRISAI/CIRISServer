@@ -228,3 +228,124 @@ Nothing was built or run. Every finding below comes from reading the code.
    - the real block is `"refuse": true` until `peer:block` is named;
    - `refused` is on LocalPeerState;
    - `block.not_yet` and `block.held_invitations` are new in the block answer.
+
+---
+
+## Round 2 (branch `wip/077/block-2`, from ee4584a3): the room-key gate
+
+Nothing was built or run; everything below comes from reading.
+
+### What was written
+
+The ruling is CC 3.4 rc24 (c477a5dd): "A node returns no room key to a sealed invitation that claims a refused peer", and "A claim is enough to refuse, proven or not."
+
+**The gate, `peer_block::gate_claims`** (`src/peer_block.rs:157`):
+- For each claim of an invitation, it asks persist's `ask::claims::refused_at(dir, node, claim)`.
+  - `refused_at` is at `persist-snap/src/ask/claims.rs:725` and `RefusedAt` at `:657`. Both are identical in the pinned 63.3.0 checkout.
+  - `node` is this node's id (see "The node id" below).
+- It answers `Take`, `Refused { peer }`, `Waiting(rows)` or `Unreadable(e)`:
+  - **`Refused`:** any claim is refused.
+  - **`Waiting`:** `RefusedAt::Waiting`, or `AskError::Waiting`, with no refusal.
+  - **`Unreadable`:** any other error.
+  - **`Take`:** no claim at all (by the ruling: "while no binding or claim is held the answer is take").
+
+**What an invitation claims.** `rooms.rs` `invitation_claims_of`, `src/rooms.rs:1462`, reads, from the opened envelope:
+- `inviter_person`: new, sent from 0.7.7 by `invite_with` (`src/rooms.rs:6143`).
+- `pair_with`: the person of a chat of two, sent by every 0.6/0.7 sender.
+- `inviter`: the inviting voice. That is a person in a public room, a room key in a private one.
+- The node of each in-room owner binding the envelope carries (`inviter_binding`, read with `room_binding::in_room_binding_of`). `refused_at` reads that node's owner.
+
+These claims are stored on the held invitation, in a new field `Invitation.claims` (`#[serde(default)]`).
+- **An invitation held from before 0.7.7** is read by `RoomsHost::invitation_claims` (`src/rooms.rs:6984`) from its stored `pair_with`, its `inviter`, and the node `node_of_room_key` gives.
+- **An old sender's private-room invitation that is not a chat of two** claims only its fresh room key, which `refused_at` answers No for. So it is taken, as the ruling says for "no claim".
+- **An invitation carrying nothing at all** claims nothing and is taken. This is pinned by the unit tests `rooms::invitation_claims_tests`.
+
+**Counter.** `peer_block::invitations_refused()` counts invitations not held because they claim a refused peer (process-wide).
+
+**The node id (round 1, section 7, settled by reading).**
+- Persist's door uses the directory's `node_key_id()`. The server sets it once at boot in `compose.rs:3118-3131` (`arm_backend_node_key`): `node_key::node_engine(engine).local_derived_key_id()`. It reads it back and refuses to boot if it did not stick.
+- `local_derived_key_id()` is `LocalSigner::federation_id()` (`persist-snap/src/signing/mod.rs:574`). For a hybrid signer that is `signer_identity()`, which is `identity_ref(thumbprint(composite_public_key(signer)))` (`federation/edition2/produce.rs:86`).
+- `graph_config::node_pen` builds exactly `identity_ref(thumbprint(composite_public_key(composite_signer)))` over the same `node_engine` (`plane_engine`).
+- So the three are one id on a hybrid node (every server node). The gate and the refusal row both use `node_pen().iss`.
+- They would differ only on a signer with no ML-DSA half: `federation_id` then falls back to `derived_key_id`, while `node_pen` errors. The gate then answers `Unreadable`, which fails closed at accept.
+
+### Each place a sealed invitation is opened or answered
+
+| # | Where | What it does | Gate |
+|---|---|---|---|
+| 1 | `src/rooms.rs:6640` `hold_invitation`, called by the mail pass (`read_mail_locked`, `t: "invite"`) | opens the sealed invitation and holds it | **Gated at :6666**, before the carried rows go through the door and before `invitation_is_held`. Refused: not held, no carried row admitted, nothing answered or said to the sender, counted, one info line with the room only. Waiting: held as today, flag `inv_refusal_waits/{room}` set, nothing answered. Unreadable: held as today, warn, accept asks again. |
+| 2 | `src/rooms.rs:6818` `take_passed_invitation`, from `add_device.rs:1655` (another device of the person passes its held invitation) | holds it | Same gate: it calls `hold_invitation`. |
+| 3 | `src/rooms.rs:7003` `RoomsHost::answer(accept=true)` | mints and offers a room key (private), or signs an acceptance (public) | **Gated at :7019**, before any room key is minted or sent. Refused: 409 `block.inviter_refused`. Waiting: 409 `block.refusal_undecided` with the rows. Unreadable: 503 `block.refusal_unreadable`. The invitation stays held. On a private accept the claims are kept as `accepted_claims/{room}` for #5. Every accept path goes through here. |
+| 3a | `src/membership_invites.rs:193`, `POST /v1/self/invites/{id}/accept` | the person presses accept | **Gated before** `add_device::claim_invitation_answer` asks the person's other devices to yield, so a refused accept does not make them drop their copy. Same reason ids. The 409 for Refused carries `routes.decline` (`POST /v1/self/invites/{room}/decline`) and `routes.unblock` (`PUT /v1/federation/peers/{peer}/trust` with `{"trust":"trusted"}`). |
+| 3b | `src/communities.rs:833` `start_chat` (an automatic answer) | pressing "open chat" with someone who already invited you accepts their invitation | Gated by #3. With #1 such an invitation is not held in the first place. |
+| 3c | `src/rooms.rs:6420` `settle_pair_races` (automatic, every mail pass) | accepts the other's pair invitation when both opened a chat | Gated by #3 (an info line, nothing sent). Not held anyway after #1. |
+| 4 | `src/rooms/leave.rs:479` `leave_invitation`, `answer(accept=false)` | a decline | **No gate.** A decline returns no room key, and the person can always say no. |
+| 5 | `src/rooms.rs:8048` `on_propose` | after a private accept, the inviter proposes the offered room key; this node's room key signs the acceptance that seats it | **Gated** on the `accepted_claims` kept at #3. A block made between the accept and the proposal stops the seat: refused or waiting gives a 409 refusal noted, and nothing is signed. An accept from before 0.7.7 kept no claims and is taken. |
+| 6 | `src/rooms/device_add.rs:253` `accept_seat` | a later device of the same person is seated | **No gate.** The other party is the person's own device, never a peer. |
+| 7 | `src/rooms.rs:7262` `on_answer` | the inviter's side: an invitee answered this node's invitation | **No gate.** It returns no room key to an invitation; it seats the invitee. When A invited B before blocking B, A's chat of two is left at the block; a larger room is a room both are in (CC 3.4 takes its rows). |
+
+### Tests written (round 2)
+
+- **`rooms::invitation_claims_tests::an_invitation_claims_its_person`:** an envelope with `inviter_person`, `pair_with` and `inviter` claims the person and the voice.
+- **`rooms::invitation_claims_tests::an_old_invitation_with_no_claim_claims_nothing`:** an old shape with no inviter claims nothing, so it is taken.
+- **`tests/peer_block_gate_v62.rs`** (mesh, `rooms_support`, serial):
+  - **`a_blocked_persons_new_chat_is_never_held_and_after_unblock_it_is`:**
+    - A blocks B (`"refuse": true`) and B opens a chat of two with A;
+    - the gate's counter moves (the invitation arrived and was refused);
+    - A's inbox never lists it for the whole quiet window;
+    - B's room still reads 1 member (no room key came back);
+    - A's room list is unchanged;
+    - A unblocks, B founds a room and invites A: it is held, accepted (200), and B reads 2 members.
+  - **`an_invitation_held_from_before_the_block_is_not_accepted_until_the_unblock`:**
+    - A holds B's chat and B's other room, then blocks B;
+    - accept answers 409 `block.inviter_refused` with the decline and unblock routes;
+    - the invitation stays held, and B's room stays at 1;
+    - a decline of the other invitation succeeds;
+    - after the unblock, accept answers 200.
+  - **`in_a_room_of_three_only_the_refused_persons_claim_is_refused`:**
+    - B is seated in C's room, and A blocks B;
+    - B's invitation to a new room is never held (counter moves);
+    - C's invitation to the room B is in is held and accepted (200).
+  - **`the_label_only_block_changes_nothing`:** a plain `{"trust":"blocked"}`; B's chat is held and accepted.
+- **Updated:** `peer_block_v62` now expects `block.not_yet` = `contact_request`, `direct_link`.
+- **Stack:** no new test runs a withdrawal except the unblocks (`claim_withdraw` of the refusal row) in `peer_block_gate_v62` and the earlier `peer_block_v62`. If the debug-build withdrawal door overflows libtest's thread, run those on a larger thread.
+
+### Harness
+
+`block_peer` now:
+- states that the re-invitation and the new room's invitation are stopped by A's own node;
+- adds `blocked:no_room_key`: B's new room must still read 1 member, with the count of A's gate log lines recorded as evidence;
+- marks `blocked:contact_request_arrived` as expected FAIL until persist's `taken_anyway` exclusion lands.
+
+Not checked by running: that edge delivers B's sealed invitation to A's node at all. The gate's counter and log line on A say whether it did.
+
+### `block.not_yet` and the round-1 question
+
+- **`not_yet` drops `invitation`.** Two gaps remain, both persist's and both coming in a 63.3.x commit:
+  - `contact_request` (the `taken_anyway` exclusion, CC 3.4 rc24);
+  - `direct_link` (`may_show_address`, CC 5.4.6).
+- The doc comments on `NOT_YET` and on the guard test `the_word_is_not_named_while_gaps_stand` are updated. `peer:block` stays unnamed and `BLOCK_REFUSES_BY_DEFAULT` stays false.
+- **The open question from round 1 (`held_invitations_from` outside a chat of two): yes.** The list now uses the claims read at arrival (`RoomsHost::invitation_claims`). An invitation is listed when any claim is the peer or one of the peer's nodes, so it no longer depends on `node_of_room_key`. That read remains only as the fallback for an invitation held before 0.7.7.
+
+### New reason ids (localization owed)
+
+`block.inviter_refused` (409), `block.refusal_undecided` (409), `block.refusal_unreadable` (503).
+
+### Edits outside `peer_block`
+
+- `src/rooms.rs`:
+  - `Invitation.claims`;
+  - `invitation_claims_of` and its unit tests;
+  - `inviter_person` in `invite_with`;
+  - the gates in `hold_invitation`, `answer` and `on_propose`;
+  - `RoomsHost::invitation_claims`.
+- `src/membership_invites.rs`: the accept pre-gate (8 lines).
+- Nothing in the contacts package, `end_contact` or `contact_ends` was touched. `rooms/leave.rs` and `device_add.rs` are unchanged.
+
+### Not done, and assumptions
+
+- **Privacy.** `inviter_person` puts the inviter's person reference inside every sealed invitation (it was already there for a chat of two, as `pair_with`). It is sealed to the invitee alone, and the ruling reads such a claim. Please confirm it is wanted for rooms that are not chats of two.
+- **The wait flag.** `inv_refusal_waits/{room}` is set but not shown in `GET /v1/self/invites`. Accept asks again anyway.
+- **`on_propose`.** A gate refusal there is noted like other `on_propose` refusals. The inviter's proposal will come again (it is resent up to three times and after a restart). It is not accepted while the refusal stands.
+- **Persist error type.** `AskError::Waiting` is matched as `ciris_persist::ask::seats::AskError::Waiting { lacks, .. }` with `lacks: Vec<RowId>` (`persist-snap/src/ask/seats.rs:269`).
+- **The gate's own cost.** It calls `refused_at` once per claim (at most about four). That function returns `No` at once when no refusal is in force (`claims.rs:734`).

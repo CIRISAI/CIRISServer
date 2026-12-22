@@ -1521,6 +1521,66 @@ pub struct Invitation {
     /// A two-person chat (POST /v1/chat): the person who opened it.
     #[serde(default)]
     pub pair_with: Option<String>,
+    /// What the sealed invitation claims about its inviter, read when it was
+    /// opened (CC 3.4 rc24, CIRISServer#1023): its person
+    /// (`inviter_person`), the person of a chat of two, the inviting voice,
+    /// the node its in-room binding names. Proven or not: "A claim is enough
+    /// to refuse". Empty on an invitation held before 0.7.7
+    /// ([`RoomsHost::invitation_claims`] reads its stored fields then).
+    #[serde(default)]
+    pub claims: Vec<String>,
+}
+
+/// What a sealed invitation `v` claims about its inviter (CC 3.4 rc24): the
+/// inviter's person (`inviter_person`, sent from 0.7.7), the person of a chat
+/// of two (`pair_with`), the inviting voice (a person in a public room), and
+/// the node each in-room owner binding it carries names (whose owner
+/// persist's `refused_at` reads). An old sender's invitation carries fewer of
+/// these, and one that carries none is taken.
+fn invitation_claims_of(v: &Value) -> Vec<String> {
+    let mut out: Vec<String> = ["inviter_person", "pair_with", "inviter"]
+        .iter()
+        .filter_map(|k| text_of(v, k))
+        .filter(|c| !c.is_empty())
+        .collect();
+    if let Some(Value::Array(ob)) = v.get_text("inviter_binding") {
+        out.extend(
+            ob.iter()
+                .filter_map(Value::as_bytes)
+                .filter_map(|st| crate::room_binding::in_room_binding_of(st).map(|(_, node, _)| node)),
+        );
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod invitation_claims_tests {
+    use super::{invitation_claims_of, map, t};
+
+    /// An invitation from 0.7.7 claims its inviter's person, and a chat of
+    /// two its person too (CC 3.4 rc24); the inviting voice is read as well.
+    #[test]
+    fn an_invitation_claims_its_person() {
+        let v = map(vec![
+            ("t", t("invite")),
+            ("room", t("room-1")),
+            ("inviter", t("urn:room-key")),
+            ("inviter_person", t("urn:bob")),
+            ("pair_with", t("urn:bob")),
+        ]);
+        assert_eq!(invitation_claims_of(&v), vec!["urn:bob".to_owned(), "urn:room-key".to_owned()]);
+    }
+
+    /// An old sender's invitation that names no inviter claims nothing, and
+    /// the gate then takes it ("while no binding or claim is held the answer
+    /// is take").
+    #[test]
+    fn an_old_invitation_with_no_claim_claims_nothing() {
+        let v = map(vec![("t", t("invite")), ("room", t("room-1")), ("inviter", t(""))]);
+        assert!(invitation_claims_of(&v).is_empty());
+    }
 }
 
 /// A proposal this node made (kept to check the acceptance that answers it).
@@ -6160,6 +6220,11 @@ impl RoomsHost {
             // The person, never the room key the invitation is signed by.
             members.push(("pair_with", t(person.iss())));
         }
+        // The inviter's person, the claim the invitee's node reads before it
+        // holds the invitation or returns a room key (CC 3.4 rc24: "a sealed
+        // invitation the node opened claims so", CIRISServer#1023). Sealed to
+        // the invitee alone; an older invitee's node reads known keys only.
+        members.push(("inviter_person", t(person.iss())));
         if let Some(v) = &voice {
             // The inviting voice's key record: the invitee's door verifies
             // the founding and the proposal against it.
@@ -6677,6 +6742,27 @@ impl RoomsHost {
                 return Ok(false);
             }
         };
+        // CC 3.4 rc24 (CIRISServer#1023): "A node returns no room key to a
+        // sealed invitation that claims a refused peer", and none of that
+        // room's rows is ever addressed to it. Not held, nothing answered,
+        // nothing said to the sender. A wait is held as today and answered
+        // by nobody until the person presses accept (which asks again).
+        let claims = invitation_claims_of(v);
+        match crate::peer_block::gate_claims(&self.engine, &claims).await {
+            crate::peer_block::ClaimGate::Take => {}
+            crate::peer_block::ClaimGate::Refused { .. } => {
+                crate::peer_block::count_invitation_refused();
+                tracing::info!(room = %room, by, "rooms: an invitation that claims a refused peer is not held (CC 3.4)");
+                return Ok(false);
+            }
+            crate::peer_block::ClaimGate::Waiting(rows) => {
+                tracing::info!(room = %room, by, waits_on = rows.len(), "rooms: an invitation is held; whether its inviter is refused waits");
+                voices.set_flag(&format!("inv_refusal_waits/{room}")).await.map_err(store)?;
+            }
+            crate::peer_block::ClaimGate::Unreadable(e) => {
+                tracing::warn!(room = %room, by, error = %e, "rooms: an invitation is held; whether its inviter is refused does not read (it is asked again at accept)");
+            }
+        }
         // Held or not: one rule, in one place (`invitation_is_held`,
         // CIRISServer#1071; to be revisited when block is served, #1035).
         let inviter = text_of(v, "inviter").unwrap_or_default();
@@ -6714,6 +6800,7 @@ impl RoomsHost {
             proposal_row: row_hex(&proposal_row),
             received_at_ms: now_ms(),
             pair_with: text_of(v, "pair_with"),
+            claims,
         };
         tracing::info!(room = %inv.room, by, "rooms: an invitation arrived");
         voices.put_invite(&inv).await.map_err(store)?;
@@ -6973,6 +7060,25 @@ impl RoomsHost {
         self.voices().await?.invites().await.map_err(store)
     }
 
+    /// What a held invitation claims about its inviter (CC 3.4 rc24): the
+    /// claims read when it was opened, or, for one held before 0.7.7, its
+    /// stored fields: the person of a chat of two, the inviting voice, and
+    /// the node the inviting room key reaches through the in-room binding
+    /// the invitation carried.
+    pub async fn invitation_claims(&self, inv: &Invitation) -> Vec<String> {
+        if !inv.claims.is_empty() {
+            return inv.claims.clone();
+        }
+        let mut out: Vec<String> = inv.pair_with.iter().cloned().collect();
+        if !inv.inviter.is_empty() {
+            out.push(inv.inviter.clone());
+        }
+        if let Some(node) = self.node_of_room_key(&inv.room, &inv.inviter).await {
+            out.push(node);
+        }
+        out
+    }
+
     /// Accept (or decline) an invitation. Accepting signs a
     /// `membership:acceptance:v1` row naming the inviter's proposal (in a
     /// private room under a fresh room key of the person's), and the answer
@@ -6988,6 +7094,48 @@ impl RoomsHost {
             .find(|i| i.room == room)
             .ok_or_else(|| Refusal::new(404, "membership.invite_not_found", room.to_owned()))?;
         if accept {
+            // CC 3.4 rc24 (CIRISServer#1023): no room key, no acceptance, to an
+            // invitation that claims a refused peer. Every accept passes here:
+            // the inbox's accept, a chat of two opened back
+            // (`communities::start_chat`), the pair-race settle. The
+            // invitation stays held (a refusal drops nothing held); a decline
+            // still answers it.
+            let claims = self.invitation_claims(&inv).await;
+            match crate::peer_block::gate_claims(&self.engine, &claims).await {
+                crate::peer_block::ClaimGate::Take => {}
+                crate::peer_block::ClaimGate::Refused { .. } => {
+                    return Err(said(
+                        409,
+                        "block.inviter_refused",
+                        "You blocked the person who sent this invitation. Unblock them to accept it, or decline it.",
+                        format!("{room}: the invitation claims a peer this node refuses (CC 3.4)"),
+                    ));
+                }
+                crate::peer_block::ClaimGate::Waiting(rows) => {
+                    return Err(said(
+                        409,
+                        "block.refusal_undecided",
+                        "This device can't tell yet whether you blocked the person who sent this. Try again shortly.",
+                        format!("{room}: whether the inviter is refused waits on rows {}", rows.join(",")),
+                    ));
+                }
+                crate::peer_block::ClaimGate::Unreadable(e) => {
+                    return Err(said(
+                        503,
+                        "block.refusal_unreadable",
+                        "This device couldn't check whether you blocked the person who sent this. Nothing was sent.",
+                        format!("{room}: {e}"),
+                    ));
+                }
+            }
+            if inv.private {
+                // Read again when the inviter proposes the room key
+                // (`on_propose`): a block made in between stops the seat.
+                let _ = voices
+                    .kv
+                    .put(format!("accepted_claims/{room}").as_bytes(), &serde_json::to_vec(&claims).unwrap_or_default())
+                    .await;
+            }
             self.public_rooms_gate(inv.private, "accept an invitation to a public room")?;
             // A room this person left here: the new acceptance is a new
             // room key, by a new admission (CC 3.1.3.2, CIRISServer#1071).
@@ -7992,6 +8140,29 @@ impl RoomsHost {
         let Some((inviter, inviter_kem)) = voices.accepted(&room).await.map_err(store)? else {
             return Err(Refusal::new(409, "membership.invite_not_found", format!("no accepted invitation for {room}")));
         };
+        // CC 3.4 rc24 (CIRISServer#1023): the room key offered at accept
+        // signs no acceptance for an inviter this node has refused since. An
+        // accept from before 0.7.7 kept no claims: taken.
+        let accepted_claims: Vec<String> = voices
+            .kv
+            .get(format!("accepted_claims/{room}").as_bytes())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        match crate::peer_block::gate_claims(&self.engine, &accepted_claims).await {
+            crate::peer_block::ClaimGate::Take => {}
+            crate::peer_block::ClaimGate::Refused { .. } => {
+                return Err(Refusal::new(409, "block.inviter_refused", format!("{room}: the inviter is refused here; the proposal is not accepted")));
+            }
+            crate::peer_block::ClaimGate::Waiting(_) => {
+                return Err(Refusal::new(409, "block.refusal_undecided", format!("{room}: whether the inviter is refused waits; the proposal is not accepted yet")));
+            }
+            crate::peer_block::ClaimGate::Unreadable(e) => {
+                return Err(Refusal::new(503, "block.refusal_unreadable", format!("{room}: {e}")));
+            }
+        }
         let voice = voices
             .get(&room)
             .await

@@ -12,7 +12,11 @@ and Edge answers of 2026-12-19), on three nodes linked by codes alone:
 - While the block stands, B sends a new message in the chat of two, rings
   it, opens the chat again (a re-invitation), founds a new room and invites
   A, and adds A back as a contact after each side removed the other. None of
-  it arrives at A within the quiet window. In the same window B's message in
+  it arrives at A within the quiet window. The re-invitation and the new
+  room's invitation are stopped by A's own node (0.7.7, CC 3.4 rc24: "A node
+  returns no room key to a sealed invitation that claims a refused peer"):
+  A holds neither, and B's new room still has B alone (no room key came
+  back). In the same window B's message in
   the room of three does arrive at A (a room both are in is still taken).
 - A unblocks (`{"trust": "trusted"}`): the refusal is withdrawn and no room
   is rejoined. B founds a room and invites A: the invitation arrives, A
@@ -20,7 +24,12 @@ and Edge answers of 2026-12-19), on three nodes linked by codes alone:
 
 What this cannot see at the pin (reported, not asserted): whether the direct
 link between A and B fell back to a forwarder (CC 5.4.6); the topology has no
-forwarder, and persist 63.3's `may_show_address` reads no refusal.
+forwarder, and persist 63.3's `may_show_address` reads no refusal. The
+contact request (`blocked:contact_request_arrived`) is expected to FAIL until
+persist's `taken_anyway` exclusion lands (CC 3.4 rc24).
+Not checked by running: that B's sealed invitation reaches A's node at all
+(edge carries sealed mail; the gate's log line on A, recorded as evidence,
+says it did).
 
 Run: `ciris-harness server block_peer --scenarios harness/scenarios_077`.
 """
@@ -187,6 +196,18 @@ def stage_block_peer(ctx: Ctx) -> None:
     else:
         ctx.step.fail("blocked:room3_NOT", "B's message in the room of three never reached A: a room both are "
                       "in must still be taken", [a, b, c], r"refus|room|deliver|decrypt")
+    # The gate (0.7.7): A returned no room key, so B's new room is B alone.
+    if new_room:
+        st_r, row = b.api("GET", f"/v1/communities/{new_room}")
+        row = row if isinstance(row, dict) and row.get("community_id") else (row or {}).get("data", {}) \
+            if isinstance(row, dict) else {}
+        count = row.get("member_count") if isinstance(row, dict) else None
+        gate_lines = a.grep(r"claims a refused peer is not held")
+        ctx.step("blocked:no_room_key", proves="A's node returned no room key to B's new room (CC 3.4 rc24)",
+                 member_count=count, gate_lines=len(gate_lines))
+        if count != 1:
+            ctx.step.fail("blocked:room_key_returned", "B's new room seated someone while A refused B: A's node "
+                          "answered the invitation", [a, b], r"refus|invit|answer|room key", member_count=count)
     b.api("DELETE", f"/v1/chat/{pair}/call?left=left")
     direct_after = {n.name: _direct(n) for n in (a, b)}
     ctx.step("blocked:direct_link", proves="(evidence only) the direct-link counters before and after the block",

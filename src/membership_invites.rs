@@ -185,6 +185,15 @@ async fn answer(st: ChatState, headers: HeaderMap, room: String, accept: bool) -
     if let Err(e) = st.rooms.read_mail(&w).await {
         tracing::info!(error = %e, "rooms: mail not read");
     }
+    // CC 3.4 rc24 (CIRISServer#1023): an invitation that claims a refused
+    // peer is not accepted, before the person's other devices are asked to
+    // yield their copy (it stays held everywhere). `RoomsHost::answer` asks
+    // again for every other path that accepts.
+    if accept {
+        if let Some(r) = crate::peer_block::accept_gate(&st, &room).await {
+            return r;
+        }
+    }
     // One device of the person answers (CC 3.1.3.1): the others yield first.
     if let Some(add) = crate::add_device::current() {
         if let Err(node) = add.claim_invitation_answer(&room).await {
