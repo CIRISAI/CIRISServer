@@ -449,3 +449,55 @@ So the message from while bob was away is readable to him under the rule. I did 
 
 - That `current_key` answers `None` for a minter whose key was closed by `close_for_removal` (edge filters `!e.closed`, `src/rooms/keys.rs:1288`).
 - The suite's 10 s wait for the sweep after the return.
+
+## Round 5: what a mint must cite after a removal
+
+### 1. Our mint, checked against Persist's point
+
+"A new epoch counts as open only if each of its grant rows has every removal of the room in its past" (Kernel `epoch::mint_covers`/`seal_under`, `src/epoch.rs:117-156`; the rows are `seat::room_removals`, `src/seat.rs:14185-14215`).
+
+**What our grant rows have in their past (read from `grant` and persist's `key_grant_signed`, `ask/produce.rs:2175`):**
+- `refs.head`, the room's roster head (`self.head`);
+- `refs.also.voice`, the minter's voice head;
+- `refs.also.cites`, which holds the recipient voice's key-roster heads (`WrapTo.roster_heads`), plus the signer's own key-roster heads, plus the entitling grant on a forward.
+
+Nothing else. Against the three cases:
+- **A counted removal: covered.** It is a roster version, so it is the head we name or in its past.
+- **A resignation: NOT covered.** "A resignation is an end that names the head it acts from and is no head itself" (CC 3.1.3.2). Until a later counted row cites it, the roster head does not have it in its past, so a mint made after a leave, such as the round-3 mint right before a write, does not cover it. A counted widening or removal made after the leave cites it (Persist's `counted_cites` now names resignations), but a pair or room where nobody is added or removed after a leave never gets such a row.
+- **A device evicted from a member who stays: NOT covered** for any grant except, perhaps, grants TO that member's voice, whose cited key-roster heads may have the eviction in their past. Worse, nothing rotated for it at all. The end-of-seat hooks (`close_ended`, `close_ends_before_write`) act on membership removals and resignations only, so a member's removed device kept holding the writer's current epoch.
+
+**Where `room_removals` exists:**
+
+| Persist tree | `seats::room_removals` | `rows::past` | `grantable` / `mint_is_open` |
+|---|---|---|---|
+| the pinned 63.3.0 (`ec5b228`, `Cargo.lock`) | `src/ask/seats.rs:4136` | `src/ask/rows.rs:1899` | no |
+| `persist-26` | `:4136` | yes | no |
+| `persist-634` (ca76e4d0) | `:4093` | yes | no |
+
+The fix builds on what we have.
+
+### 2. What a member sees today if a removal is not covered
+
+**Nothing is lost today.** Persist 63.3.0 reads no mint's coverage: no caller of the Kernel's `seal_under` or `mint_covers` exists in it, and a grant's reading (`key_grants::reading_with`) does not ask. Every grant row concludes as before and every member installs its key. Only the bookkeeping is wrong, and it becomes a loss on adoption:
+
+- **Once the server builds on a Persist that reads coverage (`grantable`/`mint_is_open`)**, an uncovered mint reads closed and "nobody new is owed it". A member admitted while that mint is our current epoch would not be granted it, while our writer kept sealing under it. That member would read nothing from us until our next rotation.
+- **The evicted device was a confidentiality gap today, not bookkeeping.** A device removed from a member who stays still held the writer's current epoch, and every later message was sealed under a key it holds. It is not served the rows while out of the wrap set, but the key covers them.
+
+### What changed (`src/rooms.rs`, `src/rooms/leave.rs`)
+
+- **`grant` cites the uncovered removals in every grant row**, its own mints and a holder's forwards alike, since every grant row of a mint counts.
+  - The rows are `seats::room_removals` less those already in the past of the roster head the grant names (`rows::past`), via the new `removals_to_cite`.
+  - They go under `refs.also.cites` through persist's `GrantTo.roster`, as `forward_grant` adds its entitling grant.
+  - A read that fails cites none (logged), and the grant is otherwise as before.
+- **`ensure_mint` first calls the new `rotate_for_uncovered_removals`.**
+  - It reads `room_removals` and compares it with the removals this node's last mint covered (kept as `mint_covers/{room}` in the sealed store).
+  - Any not covered closes the keys (`note_removal` → edge `require_fresh_epoch`), so this write mints, and the mint's grants cite it.
+  - This is the Kernel's writer duty ("it mints first"). It now also turns the epoch for an evicted device of a member who stays.
+  - On the first write after an upgrade, a room with past removals rotates once.
+- **`reach_mint` is marked for Persist's `grantable`** ("TO BE REPLACED by one call …"): `unreached`, `is_current`, the wrap read and `epoch_recipients` go; a forward's own-key and own-voice filters stay. `rotate_for_uncovered_removals` is marked for `mint_is_open`.
+
+### Not checked (nothing built or run)
+
+- That the door takes a `key_grant:epoch:v1` whose `refs.also.cites` names removal and resignation rows besides the voice's key-roster heads. The producer puts whatever `GrantTo.roster` holds there, but I did not find a check on what those cites may be.
+- The cost: `room_removals` is a fold of the room, now read before every sealed write, and `rows::past` of the head is read at each grant batch. Cites grow with a room's removals not in the head's past.
+- That `room_removals` lists an evicted device's row on THIS tree the way the Kernel says (`room_removals` reads each seated key's self or voice roster). No test reaches a device eviction in a room yet.

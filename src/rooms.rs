@@ -4144,6 +4144,9 @@ impl RoomsHost {
         // A member who left since the last write here: the keys close first,
         // so this write mints an epoch they are not granted (#1071).
         self.close_ends_before_write(room, voice).await;
+        // And for any removal the current epoch does not cover, an evicted
+        // device of a member who stays included (round 5).
+        self.rotate_for_uncovered_removals(room).await;
         let rid = RoomId(room.group.clone());
         let minter = w.iss().to_owned();
         let current = {
@@ -4253,6 +4256,15 @@ impl RoomsHost {
                 }
             }
         };
+        // CC 4.4.3.22 (Kernel `epoch::mint_covers`, `seal_under`): a mint is
+        // open only where EVERY grant row of it has every removal of the room
+        // in its past: removals, resignations, and the room keys evicted from
+        // the voice of a member who stays (`seats::room_removals`). A
+        // resignation is no head, and an eviction lives on its voice's own
+        // roster, so `refs.head` does not carry them: each grant cites those
+        // its head does not have in its past (round 5; Persist 63.4.0 reads a
+        // mint that does not cover them as closed: nobody new is owed it).
+        let removals = self.removals_to_cite(&room.group, &head).await;
         let mut excluded = Vec::new();
         for r in recipients {
             let Some(kem) = self.kem_of(&r.key).await? else {
@@ -4281,14 +4293,42 @@ impl RoomsHost {
                 head: &head,
                 voice: &vhead,
             };
+            let mut cited = r.roster_heads.clone();
+            for x in &removals {
+                if !cited.contains(x) {
+                    cited.push(*x);
+                }
+            }
+            let to = pr::GrantTo { voice: &r.voice, key: &r.key, roster: &cited };
             let d = match &entitling {
-                None => pr::key_grant_signed(&w.pen, &signer_roster, &r.grant_to(), &axis, &placement, g.algorithm, &g.wrapped_dek, now_ms()),
-                Some(e) => pr::forward_grant(&w.pen, &signer_roster, &r.grant_to(), e, &axis, &placement, g.algorithm, &g.wrapped_dek, now_ms()),
+                None => pr::key_grant_signed(&w.pen, &signer_roster, &to, &axis, &placement, g.algorithm, &g.wrapped_dek, now_ms()),
+                Some(e) => pr::forward_grant(&w.pen, &signer_roster, &to, e, &axis, &placement, g.algorithm, &g.wrapped_dek, now_ms()),
             }
             .map_err(|e| write_failed("key_grant", e))?;
             self.sign_put(w, &d, "key_grant").await?;
         }
         Ok(excluded)
+    }
+
+    /// The room's removals (`seats::room_removals`) the roster head `head`
+    /// does not have in its past (`rows::past`): what a grant row of a mint
+    /// cites so the mint covers them. A read that fails cites every removal
+    /// held (a cite already in the past changes nothing).
+    async fn removals_to_cite(&self, group: &str, head: &Digest32) -> Vec<RowId> {
+        let Some(gid) = seats::group_id32(group) else { return Vec::new() };
+        let dir = self.engine.federation_directory();
+        let removals = match seats::room_removals(dir.as_ref(), &gid).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::info!(room = %group, error = %e, "rooms: the room's removals are not readable; a grant cites none");
+                return Vec::new();
+            }
+        };
+        if removals.is_empty() {
+            return removals;
+        }
+        let past = rows::past(dir.as_ref(), &BTreeSet::from([RowId(*head)])).await.unwrap_or_default();
+        removals.into_iter().filter(|r| !past.contains(r)).collect()
     }
 
     /// The grant that entitles this voice to forward `name`'s key: a
@@ -4344,6 +4384,13 @@ impl RoomsHost {
             g.k().current_key(&RoomId(room.group.clone()), &name.minter).map(|(n, _)| n.epoch) == Some(name.epoch)
         };
         let wrap = if is_current { Vec::new() } else { self.wrap_set(&room.group).await? };
+        // TO BE REPLACED by one call when the server builds on the Persist
+        // revision with `ask::key_grants::grantable(dir, community, minter,
+        // epoch)` (its `unreached` = the keys that may be granted the mint
+        // now: a further key of a voice that already holds it, any other key
+        // only while the mint is open). `unreached` above, `is_current`, the
+        // wrap read and `epoch_recipients` then go; the own-key and
+        // own-voice-only filters of a forward stay.
         let to = epoch_recipients(unreached, &wrap, &own, w.iss(), own_voice_only, is_current);
         if to.is_empty() {
             return Ok(Vec::new());
