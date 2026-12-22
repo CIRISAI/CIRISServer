@@ -317,76 +317,15 @@ fn write_failed(what: &str, e: impl std::fmt::Display) -> Refusal {
     Refusal::new(502, "chat.write_failed", format!("{what}: {e}"))
 }
 
-/// One held `key:revocation` about a node of a person, as
-/// [`RoomsHost::contact_ends`] reads it: its author (the payload `author`,
-/// else the signer), its `asserted_at`, and for each binding its
-/// `refs.head` names, that binding's author and `for_key_id`.
-#[derive(Debug, Clone)]
-pub(crate) struct HeldEnd {
-    pub(crate) by: String,
-    pub(crate) at_ms: u64,
-    pub(crate) heads: Vec<(String, Option<String>)>,
-}
-
-/// The latest end of each contact, by `owners` (the person and the person's
-/// keys), over `held`. Interim copy of persist's rule (see
-/// [`RoomsHost::contact_ends`]): a revocation by anyone else, a head that is
-/// not a binding in the owner's name, and a binding addressed to nobody end
-/// no contact; of several ends the latest stands.
-pub(crate) fn fold_contact_ends(owners: &BTreeSet<String>, held: &[HeldEnd]) -> BTreeMap<String, u64> {
-    let mut ends: BTreeMap<String, u64> = BTreeMap::new();
-    for r in held.iter().filter(|r| owners.contains(&r.by)) {
-        for (bound_by, to) in &r.heads {
-            let (true, Some(to)) = (owners.contains(bound_by), to) else { continue };
-            let e = ends.entry(to.clone()).or_insert(0);
-            *e = (*e).max(r.at_ms);
-        }
-    }
-    ends
-}
-
-#[cfg(test)]
-mod contact_ends_tests {
-    use super::{fold_contact_ends, HeldEnd};
-    use std::collections::BTreeSet;
-
-    fn end(by: &str, at_ms: u64, heads: &[(&str, Option<&str>)]) -> HeldEnd {
-        HeldEnd {
-            by: by.to_owned(),
-            at_ms,
-            heads: heads.iter().map(|(b, t)| ((*b).to_owned(), t.map(str::to_owned))).collect(),
-        }
-    }
-
-    /// Pins the cases taken from persist's `owed.rs` (ec5b228, 524-561), so a
-    /// drift between this interim copy and persist's rule shows.
-    #[test]
-    fn the_ends_follow_persists_rule() {
-        let owners: BTreeSet<String> = ["urn:alice", "urn:alice-phone"].iter().map(|s| (*s).to_owned()).collect();
-        let held = vec![
-            // Ended by the person: counts.
-            end("urn:alice", 1_000, &[("urn:alice", Some("urn:bob"))]),
-            // By a key of the person, later: the latest stands.
-            end("urn:alice-phone", 3_000, &[("urn:alice-phone", Some("urn:bob"))]),
-            // An earlier end does not lower it.
-            end("urn:alice", 2_000, &[("urn:alice", Some("urn:bob"))]),
-            // A revocation by someone else ends nothing (owed.rs 541-543).
-            end("urn:mallory", 9_000, &[("urn:alice", Some("urn:carol"))]),
-            // A binding not in the owner's name ends nothing (524-531).
-            end("urn:alice", 9_000, &[("urn:mallory", Some("urn:dave"))]),
-            // A binding addressed to nobody (the node's own binding) ends no contact.
-            end("urn:alice", 9_000, &[("urn:alice", None)]),
-            // Two heads in one revocation: each ends its contact.
-            end("urn:alice", 4_000, &[("urn:alice", Some("urn:erin")), ("urn:alice", Some("urn:frank"))]),
-        ];
-        let ends = fold_contact_ends(&owners, &held);
-        assert_eq!(ends.get("urn:bob"), Some(&3_000));
-        assert_eq!(ends.get("urn:erin"), Some(&4_000));
-        assert_eq!(ends.get("urn:frank"), Some(&4_000));
-        assert!(!ends.contains_key("urn:carol"), "{ends:?}");
-        assert!(!ends.contains_key("urn:dave"), "{ends:?}");
-        assert_eq!(ends.len(), 3, "{ends:?}");
-    }
+/// What [`RoomsHost::contact_ends`] answers: the latest end of each contact
+/// (persist `ContactEnds::latest`), and whether nothing the reading rests on
+/// was missing or unjudged.
+#[derive(Debug, Clone, Default)]
+pub struct ContactEndsRead {
+    /// The latest instant each contact was ended, POSIX ms.
+    pub latest: BTreeMap<String, u64>,
+    /// No row the reading waited on, none it could not judge.
+    pub complete: bool,
 }
 
 // ─── Small helpers ──────────────────────────────────────────────────────────
@@ -1740,18 +1679,20 @@ impl RoomsHost {
         }
     }
 
-    /// **The voices' key list entries a counted row names** (persist 63.1,
-    /// `refs.also.cites`): in a private room, what
-    /// `ask::seats::counted_cites` answers over the SAME head the row names
-    /// in `head`, so a second device's vote counts; a public room names none.
+    /// **What a counted row names under `refs.also.cites`** (persist 63.1,
+    /// 63.3.1): what `ask::seats::counted_cites` answers over the SAME head
+    /// the row names in `head`, in every room: in a private room the voices'
+    /// key list entries, so a second device's vote counts; in every room each
+    /// concluded resignation of the room (CC 3.1.3.2: "A counted widening,
+    /// removal or roster version names in `refs.also.cites` every resignation
+    /// its signers hold"), so the member who left is out of the count
+    /// (CIRISServer#1071). Asked before every counted widening, removal and
+    /// proposal this node drafts.
     /// A read that fails is refused by name, never written as none (the
     /// vote would then silently not count). Rows of a member's key list
     /// that can't be read yet are left out and noted; the row may still be
     /// written.
     async fn counted_cites(&self, room: &RoomView, head: &Digest32) -> Result<Vec<Digest32>, Refusal> {
-        if !room.private {
-            return Ok(Vec::new());
-        }
         let unreadable = |diag: String| {
             said(
                 503,
@@ -5168,22 +5109,27 @@ impl RoomsHost {
         Ok(())
     }
 
-    /// **The person ends a contact** (CIRISServer#956; CC 2.6.8: "Withdrawing
+    /// **The person ends a contact** (CIRISServer#956; CC 2.6.7: "Withdrawing
     /// the binding ends the contact on every node of the signer's self").
-    /// With the person's pen: the owner's revocation of each live owner
-    /// binding, of any node of the person, addressed to `contact` (persist's
-    /// `revoke_owner_binding`, at `self` as the bindings are); then each
-    /// occurrence of the person's devices addressed to `contact`, which no
-    /// binding calls for any more, is withdrawn as persist's occurrence
-    /// planner owes it (CC part 5, "An occurrence follows its bindings").
-    /// The mark that the rows were addressed is cleared, so adding the
-    /// contact again writes them again. Every node of the person then reads
-    /// the contact as ended: its direct-link standing goes (persist
-    /// `may_show_address`), and each device drops the contact
-    /// ([`Self::contact_ends`]). Answers how many rows were written.
+    /// With the person's pen: persist's `claim_withdraw` of each live owner
+    /// binding, of any node of the person, addressed to `contact`. The
+    /// withdrawal carries the binding's `for_key_id` (CC 2.4.1.1: it reaches
+    /// the row's audience, the named party among them), so the person's own
+    /// nodes and the contact's node read the binding as ended, and nobody
+    /// else is sent anything. (`revoke_owner_binding` is for ending the
+    /// ownership of a node: a key revocation is placed where the node key's
+    /// record is, a commons row every node receives.) Then each occurrence
+    /// of the person's devices addressed to `contact`, which no binding
+    /// calls for any more, is withdrawn as persist's occurrence planner owes
+    /// it (CC part 5, "An occurrence follows its bindings"). The mark that
+    /// the rows were addressed is cleared, so adding the contact again
+    /// writes them again. Every node of the person then reads the contact as
+    /// ended (persist `contact_ends`): its direct-link standing goes, and
+    /// each device drops the contact. Answers how many rows were written.
     ///
     /// # Errors
-    /// The contacts read; a producer's or the door's refusal.
+    /// The contacts read; a binding whose person's statement is not held;
+    /// the producer's or the door's refusal.
     pub async fn end_contact(&self, person: &Writer, contact: &str) -> Result<usize, Refusal> {
         let dir = self.engine.federation_directory();
         let who = person.iss().to_owned();
@@ -5191,25 +5137,24 @@ impl RoomsHost {
         let now = now_ms();
         let mut written = 0;
         for b in live.iter().filter(|b| b.contact == contact) {
-            let d = pr::revoke_owner_binding(
-                &person.pen,
-                &pr::KeyRevocation {
-                    revoked_key: &b.node,
-                    // CC 2.4.1.1: only a key's own revocation carries
-                    // `revoked_after`; the owner's names the binding it ends.
-                    revoked_after_ms: None,
-                    placement: pr::GrantPlacement::SelfScope,
-                    cites: &[],
-                    trusted_through: &[],
-                    asserted_at_ms: now,
-                },
-                &b.binding.0,
-            )
-            .map_err(|e| write_failed("owner binding revocation (contact ended)", e))?;
-            self.sign_put(person, &d, "key:revocation (an owner binding addressed to a contact)").await?;
+            // The statement the withdrawal names: the one in the person's
+            // name (the node's own voice is the binding's second statement).
+            let statements = dir.edition2_voices(&b.binding).await.map_err(store)?;
+            let Some(target) = statements
+                .iter()
+                .find(|st| rows::decode_statement(st).is_ok_and(|r| r.iss == who))
+            else {
+                return Err(store(format!(
+                    "the person's statement of the binding {} addressed to {contact} is not held",
+                    row_hex(&b.binding)
+                )));
+            };
+            let d = pr::claim_withdraw(&person.pen, target, None, now)
+                .map_err(|e| write_failed("withdrawal of an owner binding addressed to a contact", e))?;
+            self.sign_put(person, &d, "withdraws (an owner binding addressed to a contact)").await?;
             written += 1;
             tracing::info!(contact, node = %b.node, binding = %row_hex(&b.binding),
-                "rooms: the person ended an owner binding addressed to a contact");
+                "rooms: the person withdrew an owner binding addressed to a contact");
         }
         written += self.withdraw_addressed_occurrences(person, contact).await;
         self.voices().await?.clear_addressed_to(&who, contact).await.map_err(store)?;
@@ -5268,54 +5213,31 @@ impl RoomsHost {
         done
     }
 
-    /// **When the person ended each contact** (CIRISServer#956): for each
-    /// contact, the latest `asserted_at` of the person's revocation (by the
-    /// person or one of the person's keys) of an owner binding in the
-    /// person's name, of any node of theirs, that was addressed to that
-    /// contact. A device compares it with its own acceptance of the contact
-    /// ([`Self::contact_accepted_at`]), as persist's `owed_by` does: an end
-    /// after the acceptance ends the contact here too.
+    /// **The contacts the person ended, and when** (CIRISServer#956; persist
+    /// 63.3.1 `Engine::contact_ends`): every end of a binding of one of the
+    /// person's nodes addressed to a contact, a withdrawal or (as a test
+    /// build of 0.7.7 wrote them) an owner's revocation, with the instant it
+    /// states. A device compares `latest()` with its own acceptance of the
+    /// contact ([`Self::contact_accepted_at`]): an end after the acceptance
+    /// ends the contact here and nothing new is signed for it; an acceptance
+    /// at or after the end is a fresh contact.
     ///
-    /// INTERIM COPY OF PERSIST'S RULE, to be replaced by a persist read (asked
-    /// of Persist for 0.7.7): persist 63.3 has no read that answers it. This
-    /// reads persist's held rows and applies the rule of
-    /// `ciris_persist::ask::owed::addressed_binding_duties` (persist ec5b228,
-    /// `src/ask/owed.rs`): a binding counts only in the owner's name with a
-    /// `for_key_id` (lines 524-531); a revocation counts only by the person
-    /// or a person key (541-543), for the bindings its `refs.head` names
-    /// (545-547); the latest end of a binding stands (557-561); an end counts
-    /// against an acceptance only when later (564, here
-    /// `add_device::contact_ended_after`). The fold is [`fold_contact_ends`],
-    /// whose unit test pins these cases so a drift shows.
+    /// `waiting` and `failed` are not "no end": an end may rest on a row not
+    /// held yet. A caller acts on the ends it has and looks again; it adopts
+    /// nothing while the reading is incomplete ([`ContactEndsRead::complete`]).
     ///
     /// # Errors
-    /// The reads'.
-    pub async fn contact_ends(&self, person: &str) -> Result<BTreeMap<String, u64>, Refusal> {
-        use ciris_persist::ask::rows::Loaded;
-        let dir = self.engine.federation_directory();
-        let who = person.to_owned();
-        let owned = ciris_persist::ask::audience::owned_nodes(dir.as_ref(), &who).await.map_err(store)?;
-        let mut owners = seats::person_keys(dir.as_ref(), &who).await.map_err(store)?;
-        owners.insert(who.clone());
-        let revocation = ciris_verify_core::namespace_match::family_id("key:revocation");
-        let mut held: Vec<HeldEnd> = Vec::new();
-        for n in &owned {
-            for id in rows::rows_about_in_family(dir.as_ref(), &revocation, &n.node).await.map_err(store)? {
-                let Ok(Loaded::Row(r)) = rows::load_row(dir.as_ref(), &id).await else { continue };
-                let mut heads = Vec::new();
-                for h in r.refs.iter().filter(|m| m.role == "head") {
-                    let Ok(Loaded::Row(b)) = rows::load_row(dir.as_ref(), &h.row).await else { continue };
-                    let to = b.payload.as_ref().and_then(|p| p.get_text("for_key_id")).and_then(Value::as_text).map(str::to_owned);
-                    heads.push((b.author.clone().unwrap_or_else(|| b.signer.clone()), to));
-                }
-                held.push(HeldEnd {
-                    by: r.author.clone().unwrap_or_else(|| r.signer.clone()),
-                    at_ms: u64::try_from(r.asserted_at_ms).unwrap_or(0),
-                    heads,
-                });
-            }
+    /// The read's.
+    pub async fn contact_ends(&self, person: &str) -> Result<ContactEndsRead, Refusal> {
+        let r = self.engine.contact_ends(&person.to_owned()).await.map_err(store)?;
+        if !r.waiting.is_empty() || !r.failed.is_empty() {
+            tracing::debug!(person, waiting = r.waiting.len(), failed = ?r.failed,
+                "rooms: the ends of the person's contacts are read in part; looked at again on the next pass");
         }
-        Ok(fold_contact_ends(&owners, &held))
+        Ok(ContactEndsRead {
+            latest: r.latest(),
+            complete: r.waiting.is_empty() && r.failed.is_empty(),
+        })
     }
 
     /// A held row's `asserted_at`, POSIX ms (`None`: not held or not a row).
@@ -7466,13 +7388,9 @@ impl RoomsHost {
         }
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
         let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
-        let mut cites = self.counted_cites(&room, &head).await?;
-        // A counted row names every resignation its signer holds, or it is
-        // counted over the member who left (CIRISServer#1071). In a private
-        // room only: see `cite_resignations`.
-        if room.private {
-            self.cite_resignations(&room.group, &mut cites).await;
-        }
+        // Persist names every resignation of the room here too (CC 3.1.3.2,
+        // CIRISServer#1071), in every room kind.
+        let cites = self.counted_cites(&room, &head).await?;
         let change = Change {
             kind: GroupKind::Community,
             group: &room.group,
@@ -8654,13 +8572,9 @@ impl RoomsHost {
         let at = now_ms();
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
         let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
-        let mut cites = self.counted_cites(&room, &head).await?;
-        // A counted row names every resignation its signer holds, or it is
-        // counted over the member who left (CIRISServer#1071). In a private
-        // room only: see `cite_resignations`.
-        if room.private {
-            self.cite_resignations(&room.group, &mut cites).await;
-        }
+        // Persist names every resignation of the room here too (CC 3.1.3.2,
+        // CIRISServer#1071), in every room kind.
+        let cites = self.counted_cites(&room, &head).await?;
         let change = Change {
             kind: GroupKind::Community,
             group: &room.group,

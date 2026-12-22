@@ -1452,9 +1452,11 @@ impl AddDevice {
         if held.is_empty() {
             return Vec::new();
         }
-        // Unread, nothing is dropped this pass.
+        // Unread, nothing is dropped this pass. Read in part (persist names
+        // rows it waited on), the ends it has are acted on and the rest is
+        // looked at again on the next pass.
         let ends = match self.rooms.contact_ends(person).await {
-            Ok(e) => e,
+            Ok(e) => e.latest,
             Err(e) => {
                 tracing::debug!(error = %e, "catch-up: the ends of the person's contacts are not read yet");
                 BTreeMap::new()

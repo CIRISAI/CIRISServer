@@ -378,11 +378,164 @@ async fn an_invite_finds_the_invitees_rows_without_an_introduction() {
     let after = ciris_persist::ask::person::contacts_of(dir.as_ref(), &b.person).await.expect("B's contacts");
     assert_eq!(to_a(after), 0, "no live binding addressed to A after the end");
     let ends = b.rooms.contact_ends(&b.person).await.expect("the ends are read");
-    assert!(ends.contains_key(&a.person), "the end of the binding to A is read: {ends:?}");
+    assert!(ends.latest.contains_key(&a.person), "the end of the binding to A is read: {ends:?}");
     assert!(
         b.rooms.address_to_contact(&b.pen, &a.person, None).await.expect("again"),
         "adding A again writes the rows again"
     );
     let again = ciris_persist::ask::person::contacts_of(dir.as_ref(), &b.person).await.expect("B's contacts");
     assert_eq!(to_a(again), 1, "A is B's contact again");
+}
+
+/// The withdrawn rows of B's node that end a binding of it (`withdraws`
+/// rows whose `sub` is the node), by row id.
+async fn withdrawals_about(n: &rooms_support::Node, node: &str) -> Vec<ciris_persist::federation::edition2::names::RowId> {
+    use ciris_persist::ask::rows::{load_row, rows_about, Loaded};
+    let dir = n.engine.federation_directory();
+    let mut out = Vec::new();
+    for id in rows_about(dir.as_ref(), node).await.unwrap_or_default() {
+        if let Ok(Loaded::Row(r)) = load_row(dir.as_ref(), &id).await {
+            if r.row_type == "withdraws" {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// CIRISServer#956 round 2 (persist 63.3.1, CC 2.6.7, CC 2.4.1.1): removing
+/// a contact is the WITHDRAWAL of each owner binding addressed to it. It
+/// carries the binding's `for_key_id`, so it reaches the person's own nodes
+/// and the contact's node, and nobody else.
+///
+/// Three nodes: A (the contact), B (the person who removes A), C (a stranger
+/// linked to A). B addresses its rows to A and A holds B's binding; B ends
+/// A; A stops reading B as a person who addressed it; C never holds the
+/// withdrawal. Then an end written the old way (the owner's revocation, by a
+/// test build of 0.7.7) is still read as an end: persist's `contact_ends`
+/// lists both kinds. Adding A again works after each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_contact_ends_at_the_contact_and_no_stranger_gets_it() {
+    use ciris_persist::ask::person::EndedBy;
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let a_listen: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut ports = vec![a_listen.port()];
+    let mut next = || loop {
+        let p = free_port();
+        if !ports.contains(&p) {
+            ports.push(p);
+            return p;
+        }
+    };
+    let b_listen: SocketAddr = format!("127.0.0.1:{}", next()).parse().unwrap();
+    let c_listen: SocketAddr = format!("127.0.0.1:{}", next()).parse().unwrap();
+    let a = rooms_support::node("a956", 0x71, Some((a_listen, Vec::new()))).await;
+    let b = rooms_support::node("b956", 0x72, Some((b_listen, vec![a_listen]))).await;
+    let c = rooms_support::node("c956", 0x73, Some((c_listen, vec![a_listen]))).await;
+    for n in [&a, &b, &c] {
+        if let Err(e) = &n.claimed {
+            panic!("claim of node {}: {e}", n.name);
+        }
+    }
+    let (ma, mb, mc) = (a.mesh.clone().unwrap(), b.mesh.clone().unwrap(), c.mesh.clone().unwrap());
+    let linked = rooms_support::until(120, || {
+        let (ma, mb, mc) = (ma.clone(), mb.clone(), mc.clone());
+        let (ak, bk, ck) = (a.node_key.clone(), b.node_key.clone(), c.node_key.clone());
+        async move { (ma.knows_peer(&bk) && mb.knows_peer(&ak) && mc.knows_peer(&ak)).then_some(()) }
+    })
+    .await;
+    assert!(linked.is_some(), "A, B and C did not link within 120 s");
+    // B's node is announced, so A reads that B's node is B's (as the
+    // first-run wizard does).
+    ciris_server::auth::ownership::promote_owner_binding_to_federation(&b.engine, b.pen.signer(), &b.node_key)
+        .await
+        .expect("B announces its node");
+
+    // B takes A as a contact; A holds B's binding addressed to it.
+    assert!(b.rooms.address_to_contact(&b.pen, &a.person, None).await.expect("B addresses its rows to A"));
+    let addressed_to_a = |n: &rooms_support::Node| {
+        let (rooms, me, who) = (n.rooms.clone(), a.person.clone(), b.person.clone());
+        async move { rooms.inbound_contact_bindings(&me).await.map(|v| v.iter().any(|(r, ..)| *r == who)).unwrap_or(false) }
+    };
+    let held = rooms_support::until(90, || async {
+        let _ = a.rooms.fetch_person_rows(&b.person).await;
+        addressed_to_a(&a).await.then_some(())
+    })
+    .await;
+    assert!(held.is_some(), "A never held B's binding addressed to A");
+
+    // B removes A: a withdrawal, carrying A as its addressee.
+    let ended = b.rooms.end_contact(&b.pen, &a.person).await.expect("B ends the contact");
+    assert!(ended >= 1, "at least the addressed binding is withdrawn: {ended}");
+    let withdrawn = withdrawals_about(&b, &b.node_key).await;
+    assert!(!withdrawn.is_empty(), "B's node holds the withdrawal of its binding");
+    let ends = b.engine.contact_ends(&b.person).await.expect("B's ends");
+    assert!(
+        ends.ends.iter().any(|e| e.contact == a.person && e.how == EndedBy::Withdrawal),
+        "persist reads the removal as a withdrawal: {ends:?}"
+    );
+
+    // The contact's node stops reading B as someone who addressed it.
+    let gone = rooms_support::until(90, || async {
+        let _ = a.rooms.fetch_person_rows(&b.person).await;
+        (!addressed_to_a(&a).await).then_some(())
+    })
+    .await;
+    assert!(gone.is_some(), "A still reads B's binding addressed to it as live after the withdrawal");
+    for id in &withdrawn {
+        assert!(
+            !a.engine.federation_directory().edition2_voices(id).await.unwrap_or_default().is_empty(),
+            "the contact's node holds the withdrawal {id:?}"
+        );
+    }
+    // The stranger never gets it (persist's door refuses an addressed row to
+    // a third node: `federation_addressed_not_recipient`).
+    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    for id in &withdrawn {
+        assert!(
+            c.engine.federation_directory().edition2_voices(id).await.unwrap_or_default().is_empty(),
+            "a stranger's node holds the withdrawal {id:?}"
+        );
+    }
+
+    // Adding A again works: the rows are written again and A is B's contact.
+    assert!(b.rooms.address_to_contact(&b.pen, &a.person, None).await.expect("again"), "adding A again writes the rows");
+    let dir = b.engine.federation_directory();
+    let live: Vec<_> = ciris_persist::ask::person::contacts_of(dir.as_ref(), &b.person)
+        .await
+        .expect("B's contacts")
+        .into_iter()
+        .filter(|x| x.contact == a.person)
+        .collect();
+    assert_eq!(live.len(), 1, "A is B's contact again: {live:?}");
+
+    // An end written the old way, the owner's revocation of the binding (a
+    // test build of 0.7.7), is still an end.
+    let bound = &live[0];
+    let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+    let d = ciris_persist::ask::produce::revoke_owner_binding(
+        &b.pen.pen,
+        &ciris_persist::ask::produce::KeyRevocation {
+            revoked_key: &bound.node,
+            revoked_after_ms: None,
+            placement: ciris_persist::ask::produce::GrantPlacement::SelfScope,
+            cites: &[],
+            trusted_through: &[],
+            asserted_at_ms: now,
+        },
+        &bound.binding.0,
+    )
+    .expect("revocation draft");
+    let st = b.pen.sign(&d).await.expect("B signs");
+    b.engine.put_edition2_statement(&st, None).await.expect("kept");
+    let ends = b.engine.contact_ends(&b.person).await.expect("B's ends");
+    let kinds: Vec<EndedBy> = ends.ends.iter().filter(|e| e.contact == a.person).map(|e| e.how).collect();
+    assert!(kinds.contains(&EndedBy::Withdrawal) && kinds.contains(&EndedBy::Revocation), "both kinds are ends: {ends:?}");
+    let read = b.rooms.contact_ends(&b.person).await.expect("read");
+    assert_eq!(read.latest.get(&a.person).copied(), Some(now), "the latest end is the revocation's instant");
+    // And adding again still works after an end of the old kind (the
+    // removal route clears the addressed mark; done here as it does).
+    b.rooms.set_contacts_removed(&b.person, std::slice::from_ref(&a.person), true).await.expect("removed");
+    b.rooms.set_contacts_removed(&b.person, std::slice::from_ref(&a.person), false).await.expect("added again");
+    assert!(b.rooms.address_to_contact(&b.pen, &a.person, None).await.expect("again"), "adding A again after a revocation");
 }

@@ -243,7 +243,7 @@ def stage_c077_remove(ctx: Ctx) -> None:
              reason=(gone or {}).get("withdrawal_not_signed_reason") if isinstance(gone, dict) else None)
     if st != 200 or not withdrawn or everywhere is not True:
         ctx.step.fail("c077_remove:delete_NOT", "the removal must withdraw B's rows addressed to A", [b],
-                      r"contacts:|rooms: the person ended|revocation", seen=str(gone)[:400])
+                      r"contacts:|rooms: the person withdrew|withdraw", seen=str(gone)[:400])
         raise MeshError(f"removal {st}: {gone}")
     if _lists(b, a.person):
         ctx.step.fail("c077_remove:still_listed_NOT", "B still lists A after the removal", [b], r"contacts:")
@@ -386,6 +386,9 @@ def stage_c077_remove_then_readd(ctx: Ctx) -> None:
     except MeshError:
         ctx.step.fail("c077_readd:dropped_again_NOT", "the second device kept the contact ended again", [phone],
                       r"catch-up|contacts:")
+    # The second device signs nothing new for the ended contact: no further
+    # "addressed to a contact now" line for Bob on it while it is held.
+    signed_before = len(_addressed_lines(phone, bob.person))
     hold = 60.0
     end = time.monotonic() + hold
     back: List[str] = []
@@ -397,6 +400,12 @@ def stage_c077_remove_then_readd(ctx: Ctx) -> None:
     if back:
         ctx.step.fail("c077_readd:came_back_NOT", "a contact removed with nothing added again came back",
                       [owner, phone], r"contacts:|catch-up", back=back)
+    signed_after = len(_addressed_lines(phone, bob.person))
+    ctx.step("c077_readd:second_signs_nothing", proves="the second device signs nothing new for the ended contact",
+             addressed_lines_before=signed_before, addressed_lines_after=signed_after)
+    if signed_after > signed_before:
+        ctx.step.fail("c077_readd:second_signed_NOT", "the second device addressed itself again to a contact the "
+                      "person ended", [phone], r"catch-up|contacts:")
 
 
 STAGES = {
