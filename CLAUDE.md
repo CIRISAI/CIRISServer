@@ -154,10 +154,10 @@ $P down   --work W                                # the home is kept; `up` start
   without the five `/v1/auth/remember*`, `/v1/auth/oauth/link` and
   `/v1/auth/owner/password` routes (corrected in 0.6.12). Run the two tools
   before every commit that touches a `.route(` or a `reason_id`.
-- A route mounted only under a switch (the build registry,
-  `CIRIS_REGISTRY_BUILDS=1`) is listed in `NOT_ON_READ_API` in
-  `tools/gen_routes.py`, because the table is checked against a node booted
-  without the switch.
+- A route mounted only under a condition the test node does not meet (device
+  integrity, which needs its platform credentials) is listed in
+  `NOT_ON_READ_API` in `tools/gen_routes.py`, because the table is checked
+  against a node booted without them.
 
 ## Rows a released client already decodes
 
@@ -212,8 +212,11 @@ scenario is `names`; with a device, use the field peer above.
   They are the wire `ciris-build-sign register-edition2` speaks since
   CIRISVerify v23.16.1; the tool's `src/ciris-build-tool/src/edition2/routes.rs`
   is the other half. Change one side only with the other.
-- Mounted only with `CIRIS_REGISTRY_BUILDS=1`. Public: the row's signature
-  and the pipeline's grant are the authority.
+- Mounted on every node, with no switch (0.7.7, #1046; `CIRIS_REGISTRY_BUILDS`
+  is gone). Public: the row's signature and the pipeline's grant are the
+  authority. On a serve node `src/registry_blobs.rs` pulls every build and
+  file-tree blob it lacks (#1074); the server signs no receipt after the PUT
+  (Persist 63.3.1's doors do).
 - A name (project and version) is a search over held rows and starts no
   fetch. A draft for a pipeline nothing is held about asks a seat for the
   rows about that key, once, and answers 202.

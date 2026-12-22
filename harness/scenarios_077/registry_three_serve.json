@@ -1,0 +1,9 @@
+{
+  "name": "registry-three-serve",
+  "nodes": [
+    {"id": "serve-1", "canonical": true, "claim": true},
+    {"id": "serve-2", "canonical": true, "claim": true, "dial": ["serve-1"]},
+    {"id": "serve-3", "canonical": true, "claim": true, "dial": ["serve-1", "serve-2"]},
+    {"id": "alice"}
+  ]
+}

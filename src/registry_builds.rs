@@ -58,11 +58,16 @@
 //! pipeline a seat had nothing about is remembered for [`MISS_TTL`] and
 //! refused locally.
 //!
-//! The routes are mounted only when `CIRIS_REGISTRY_BUILDS=1` ([`enabled`]).
+//! The routes are mounted on every node (CIRISServer#1046; the owner,
+//! 2026-12-13: every node serves builds). Who may register is the row's
+//! signature and the pipeline's grant, never a deployment setting.
+//!
+//! A build or file-tree row registered on any node reaches the serve nodes
+//! as an ordinary row, and each serve node pulls the blob it lacks
+//! ([`crate::registry_blobs`], CIRISServer#1074).
 //!
 //! Not in this slice: a row asked for by id that is not held (edge has no
-//! by-row-id request yet), and the tree blob fetch and cache budget (persist
-//! 62.11).
+//! by-row-id request yet).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -90,6 +95,10 @@ use crate::gone::persist::prelude::Engine;
 /// The largest blob the upload takes: a file-tree manifest's cap, plus room
 /// for nothing else (a build manifest is far smaller).
 const MAX_BLOB_BYTES: usize = ciris_persist::ask::file_trees::FILE_MANIFEST_MAX_BYTES;
+
+/// The largest blob the store keeps (inline, until chunked blobs exist):
+/// a larger one is refused at the route by name (CIRISServer#1074).
+pub const MAX_STORED_BLOB_BYTES: usize = ciris_persist::federation::blobs::DEFAULT_INLINE_BYTES_CAP;
 
 /// The three kinds, by the word the wire uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -695,7 +704,7 @@ fn statement_was_new(outcome: &ciris_persist::federation::edition2::ingest::Stat
 }
 
 /// The signer (`iss`) of the held row `row`, read off its held statement.
-async fn held_iss(engine: &Engine, row: &RowId) -> Option<String> {
+pub(crate) async fn held_iss(engine: &Engine, row: &RowId) -> Option<String> {
     let voices = engine.federation_directory().edition2_voices(row).await.ok()?;
     let statement = voices.first()?;
     ciris_persist::ask::rows::decode_statement(statement).ok().map(|r| r.iss)
@@ -726,6 +735,17 @@ async fn put_manifest(State(st): State<BuildsState>, Path((row_hex, leaf)): Path
     };
     if body.is_empty() {
         return refuse(StatusCode::BAD_REQUEST, "builds.malformed_body", "malformed_body", "the blob is empty");
+    }
+    // The store keeps a blob inline only up to its cap (1 MiB until chunked
+    // blobs exist), while the route takes a tree up to 8 MiB: refuse here by
+    // name, not with the store's failure (CIRISServer#1074).
+    if body.len() > MAX_STORED_BLOB_BYTES {
+        return refuse(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "builds.blob_too_large",
+            "blob_too_large",
+            format!("the blob is {} bytes; this node keeps a manifest blob of at most {MAX_STORED_BLOB_BYTES} bytes", body.len()),
+        );
     }
     if !crate::disk_watch::room_for(body.len() as u64) {
         return refuse(StatusCode::INSUFFICIENT_STORAGE, "builds.disk_full", "disk_full", "this node's disk has no room for the blob");
@@ -790,17 +810,27 @@ async fn put_manifest(State(st): State<BuildsState>, Path((row_hex, leaf)): Path
         // An approval names the tree blob by digest and keeps none of its own:
         // the blob is put with the tree row. The upload is answered by
         // whether that blob is held.
+        //
+        // Persist promises no order between an approval and the file-tree
+        // row it cites (both travel as separate rows at federation), so a
+        // node may hold the approval before the tree row, and longer before
+        // the tree blob. That is a wait, never a refusal (CIRISServer#1074):
+        // 202 with what it lacks. Only Verify's own refusal of the approval
+        // is answered as one.
         Kind::Approval => match st.engine.approval_standing(&row).await {
-            Ok(a) if a.blob_held => {
-                let address = a.standing.manifest_hash.unwrap_or_default();
-                held(address, true)
+            Ok(a) => {
+                let waits: Vec<&str> = a.standing.waiting.iter().map(|w| w.token()).collect();
+                match approval_put(a.blob_held, a.standing.refusal.as_ref().map(|r| r.token()), &waits) {
+                    ApprovalPut::Held => held(a.standing.manifest_hash.unwrap_or_default(), true),
+                    ApprovalPut::Refused(token) => refuse(
+                        StatusCode::FORBIDDEN,
+                        "builds.approval_refused",
+                        token,
+                        "Verify refused this approval; it does not stand on this node",
+                    ),
+                    ApprovalPut::Waiting(lacks) => waiting(lacks),
+                }
             }
-            Ok(_) => refuse(
-                StatusCode::CONFLICT,
-                "builds.tree_blob_not_held",
-                "tree_blob_not_held",
-                "the tree blob this approval names is not held here; register the file-tree row and put its blob first",
-            ),
             Err(e) => root_error("read the approval", &e),
         },
     }
@@ -829,19 +859,52 @@ fn row_json(kind: Kind, row: &RowId, s: &BuildStanding, blob_held: bool) -> serd
     if let Some(r) = &s.refusal {
         v["refusal"] = json!(r.token());
     } else if !s.stands {
-        // Nothing refused and it does not stand: it waits. Always state what
-        // on, so a reader never takes "not yet" for "never".
-        let mut lacks: Vec<String> = s.waiting.iter().map(|w| w.token().to_owned()).collect();
-        if !blob_held && !lacks.iter().any(|l| l == "blob") {
-            lacks.push("blob".to_owned());
-        }
-        if lacks.is_empty() {
-            lacks.push("standing".to_owned());
-        }
-        v["lacks"] = json!(lacks);
+        v["lacks"] = json!(lacks_of(s, blob_held));
         v["waiting"] = json!(true);
     }
     v
+}
+
+/// What a row that is not refused and does not stand waits on, in the
+/// tokens the tool prints. Never empty, so a reader never takes "not yet"
+/// for "never": `blob` where the blob is not held, `standing` where Verify
+/// names nothing.
+fn lacks_of(s: &BuildStanding, blob_held: bool) -> Vec<String> {
+    let waits: Vec<&str> = s.waiting.iter().map(|w| w.token()).collect();
+    lacks_from(&waits, blob_held)
+}
+
+/// [`lacks_of`] over Verify's wait tokens.
+fn lacks_from(waits: &[&str], blob_held: bool) -> Vec<String> {
+    let mut lacks: Vec<String> = waits.iter().map(|w| (*w).to_owned()).collect();
+    if !blob_held && !lacks.iter().any(|l| l == "blob") {
+        lacks.push("blob".to_owned());
+    }
+    if lacks.is_empty() {
+        lacks.push("standing".to_owned());
+    }
+    lacks
+}
+
+/// What `PUT /v1/builds/{row}/manifest` answers for an approval row, which
+/// keeps no blob of its own (CIRISServer#1074).
+#[derive(Debug, PartialEq, Eq)]
+enum ApprovalPut {
+    /// The tree blob it names is held here: 200, `already_held`.
+    Held,
+    /// Verify refuses the approval: 403 with Verify's token.
+    Refused(String),
+    /// Its file-tree row or tree blob has not arrived (Persist promises no
+    /// order between the two rows): 202 with what it lacks, never a refusal.
+    Waiting(Vec<String>),
+}
+
+fn approval_put(blob_held: bool, refusal: Option<String>, waits: &[&str]) -> ApprovalPut {
+    match (blob_held, refusal) {
+        (true, _) => ApprovalPut::Held,
+        (false, Some(token)) => ApprovalPut::Refused(token),
+        (false, None) => ApprovalPut::Waiting(lacks_from(waits, false)),
+    }
 }
 
 async fn read_back(
@@ -926,17 +989,6 @@ async fn held_dimension(engine: &Engine, row: &RowId) -> Result<Option<String>, 
     }))
 }
 
-/// The environment variable that mounts the registry's routes (`1`). Unset,
-/// the node serves none of them: the registry is 0.7.0 work and is not part
-/// of a release until it is complete.
-pub const ENABLE_ENV: &str = "CIRIS_REGISTRY_BUILDS";
-
-/// Whether this process mounts the build registry.
-#[must_use]
-pub fn enabled() -> bool {
-    std::env::var(ENABLE_ENV).is_ok_and(|v| v.trim() == "1")
-}
-
 /// The build registry's routes. Public: a row's signature and the pipeline's
 /// grant are the authority, not the caller. With no home: the record of
 /// build arrivals is kept in memory only.
@@ -945,11 +997,13 @@ pub fn router(engine: Arc<Engine>) -> Router {
     router_with(engine, upstream)
 }
 
-/// [`router`] on a node's home: the record of build arrivals is kept under
-/// `data_dir` and survives a restart (`crate::registry_legacy::Arrivals`).
-pub fn router_in(engine: Arc<Engine>, data_dir: &std::path::Path) -> Router {
+/// [`router`] on a node's home, over the node's one record of build
+/// arrivals (`crate::registry_legacy::Arrivals`, opened under the node's
+/// data dir): the same record the serve node's blob catch-up stamps when a
+/// pulled build blob lands ([`crate::registry_blobs`], CIRISServer#1074).
+pub fn router_in(engine: Arc<Engine>, arrivals: Arc<crate::registry_legacy::Arrivals>) -> Router {
     let upstream = Arc::new(SeatsUpstream { engine: Arc::clone(&engine) });
-    router_with_parts(engine, upstream, Some(data_dir), crate::registry_legacy::wall_clock())
+    router_on(engine, upstream, arrivals)
 }
 
 /// [`router`] with the upstream named by the caller (tests).
@@ -966,12 +1020,17 @@ pub fn router_with_parts(
     data_dir: Option<&std::path::Path>,
     clock: crate::registry_legacy::Clock,
 ) -> Router {
+    router_on(engine, upstream, crate::registry_legacy::Arrivals::open(data_dir, clock))
+}
+
+/// The routes over a given record of build arrivals.
+fn router_on(engine: Arc<Engine>, upstream: Arc<dyn Upstream>, arrivals: Arc<crate::registry_legacy::Arrivals>) -> Router {
     let state = BuildsState {
         engine,
         upstream,
         pulls: Arc::new(Mutex::new(PullBook::default())),
         limits: Arc::new(Mutex::new(Limits::new())),
-        arrivals: crate::registry_legacy::Arrivals::open(data_dir, clock),
+        arrivals,
     };
     // The registry's old read paths, answered from the same rows
     // (crate::registry_legacy), behind the same limiter.
@@ -1076,6 +1135,29 @@ mod tests {
         assert_eq!((0..601).filter(|_| l.allow(&me, true, now)).count(), 600);
         // Another unknown address is not charged for the first one.
         assert!(l.allow(&"198.51.100.9".to_owned(), false, now));
+    }
+
+    #[test]
+    fn an_approval_whose_tree_has_not_arrived_waits_and_only_verify_refuses_it() {
+        // The tree blob is held: the approval's upload is answered as held.
+        assert_eq!(approval_put(true, None, &[]), ApprovalPut::Held);
+        // Neither the cited file-tree row nor its blob has arrived (Persist
+        // promises no order): a wait naming what it lacks, never a refusal.
+        assert_eq!(approval_put(false, None, &["cited"]), ApprovalPut::Waiting(vec!["cited".into(), "blob".into()]));
+        assert_eq!(approval_put(false, None, &["blob"]), ApprovalPut::Waiting(vec!["blob".into()]));
+        assert_eq!(approval_put(false, None, &[]), ApprovalPut::Waiting(vec!["blob".into()]));
+        // Verify's own refusal is the only refusal.
+        assert_eq!(
+            approval_put(false, Some("approval_statement_invalid:x".into()), &[]),
+            ApprovalPut::Refused("approval_statement_invalid:x".into())
+        );
+    }
+
+    #[test]
+    fn a_row_that_waits_always_says_on_what() {
+        assert_eq!(lacks_from(&[], true), vec!["standing".to_owned()]);
+        assert_eq!(lacks_from(&[], false), vec!["blob".to_owned()]);
+        assert_eq!(lacks_from(&["grant", "blob"], false), vec!["grant".to_owned(), "blob".to_owned()]);
     }
 
     #[test]

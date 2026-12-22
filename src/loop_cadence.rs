@@ -78,7 +78,7 @@ use tokio::time::{sleep_until, Instant};
 ///
 /// Adding a loop here moves the others' slots. That is intended: the invariant
 /// is even spread, not a fixed offset for any one loop.
-pub const LOOPS: [&str; 8] = [
+pub const LOOPS: [&str; 9] = [
     "config_reconcile",
     // 0.6.5: the scorer's loop runs again (`crate::scorer`); unregistered it
     // shared slot 0 with `config_reconcile` (seen on the canonical's 0.6.4 boot).
@@ -107,6 +107,10 @@ pub const LOOPS: [&str; 8] = [
     "call_field_sample",
     // Edge's refusal feed, flushed once per window (`field_log::spawn_refusals`).
     "field_refusals",
+    // 0.7.7: every serve node pulls the build blobs it lacks, and every node
+    // signs its receipt for blobs kept before persist 63.3.1
+    // (`registry_blobs::spawn`, CIRISServer#1074).
+    "registry_blobs",
 ];
 
 /// The origin every cadence measures its phase from, captured once per process.

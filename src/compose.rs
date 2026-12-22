@@ -1107,6 +1107,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         crate::user_seed_dir(&cfg),
         rooms_host,
     );
+    // CIRISServer#1074: the build registry's one record of build arrivals
+    // (under the node's home), shared by its routes and the loop that pulls
+    // the build blobs a serve node lacks (spawned below, supervised).
+    let registry_arrivals =
+        crate::registry_legacy::Arrivals::open(Some(&cfg.data_dir), crate::registry_legacy::wall_clock());
     let read = {
         // 0.6 rev 16: sessions survive a restart (sealed session store).
         crate::auth::session::load_persistent_sessions(&engine, &cfg.data_dir).await;
@@ -1141,24 +1146,16 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // The build registry (0.7.0): a pipeline registers build,
                     // file-tree and approval rows; anyone reads them back with
                     // Verify's verdict. Public: the row's signature and the
-                    // pipeline's grant are the authority.
-                    // Mounted only where the host turns it on (0.7.0 work;
-                    // off in 0.6.12, which is the phone fix).
+                    // pipeline's grant are the authority. On every node, with
+                    // no switch (CIRISServer#1046).
+                    .merge(crate::registry_builds::router_in(engine.clone(), Arc::clone(&registry_arrivals)))
                     // Device integrity (Play Integrity, App Attest) the registry
-                    // served to field CIRISVerify, under the same gate.
-                    .merge(if crate::registry_builds::enabled() {
-                        crate::registry_builds::router_in(engine.clone(), &cfg.data_dir)
-                            .merge(crate::registry_integrity::router(&cfg.data_dir))
-                    } else {
-                        axum::Router::new()
-                    })
-                    // The pipeline-grant ceremony's drafting (0.7.0):
-                    // loopback only, with the build registry's gate.
-                    .merge(if crate::registry_builds::enabled() {
-                        crate::ceremony_pipeline::router(engine.clone())
-                    } else {
-                        axum::Router::new()
-                    })
+                    // served to field CIRISVerify: only where its platform
+                    // credentials are configured (#1046).
+                    .merge(crate::registry_integrity::router_if_configured(&cfg.data_dir))
+                    // The pipeline-grant ceremony's drafting (0.7.0): loopback
+                    // only, on every node (#1046).
+                    .merge(crate::ceremony_pipeline::router(engine.clone()))
                     // The graded-act ladder, so the UI renders tiers, scopes and
                     // reversals from one table instead of re-deriving them.
                     .merge(crate::operations_catalogue::router())
@@ -1999,6 +1996,12 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     let (session_claims_sd_tx, session_claims_sd_rx) = watch::channel(false);
     let session_claims_join =
         crate::session_claims::spawn(Arc::clone(&engine), session_claims_sd_rx);
+    // CIRISServer#1074: receipts for build blobs kept before persist 63.3.1,
+    // and on a serve node the pull of every build blob it lacks. SUPERVISED:
+    // an embedded restart must not leave a loop on the old engine.
+    let (registry_blobs_sd_tx, registry_blobs_sd_rx) = watch::channel(false);
+    let registry_blobs_join =
+        crate::registry_blobs::spawn(Arc::clone(&engine), Arc::clone(&registry_arrivals), registry_blobs_sd_rx);
 
     adapter
         .start(&adapter_ctx)
@@ -2098,6 +2101,8 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     stop_step("self room drive", self_room_join).await;
     let _ = session_claims_sd_tx.send(true);
     stop_step("session claims", session_claims_join).await;
+    let _ = registry_blobs_sd_tx.send(true);
+    stop_step("registry blobs", registry_blobs_join).await;
     // Tear down the retention loop (CIRISServer#348). Before the config
     // reconciler: the loop selects on the config watch, and dropping the sender
     // first would race its shutdown branch against a `changed()` error break.

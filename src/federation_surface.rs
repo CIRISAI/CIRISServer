@@ -223,6 +223,9 @@ pub fn metrics(mesh: Option<&MeshRuntime>) -> Value {
             "want_peer_no_route": want_no_route,
             "direct_links": direct_links,
             "media_links": media_links,
+            // The build rows and approvals waiting for a blob here, and the
+            // blobs pulled (CIRISServer#1074).
+            "builds": crate::registry_blobs::totals(),
         }),
     );
     // Persist's read-side work (62.5.0): what the seat-shaped harness case and
