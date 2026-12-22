@@ -317,6 +317,47 @@ fn write_failed(what: &str, e: impl std::fmt::Display) -> Refusal {
     Refusal::new(502, "chat.write_failed", format!("{what}: {e}"))
 }
 
+/// **The withdrawal of an owner binding addressed to a contact** (CC 2.6.7,
+/// CC 2.4.1.1; persist 63.3.1), drafted for `pen` over the person's
+/// statement of the binding (`owner_statement`) of `node`. Shared by the
+/// contact removal ([`RoomsHost::end_contact`]) and a reset's end of this
+/// node's bindings (`owner_binding_ends`), which both end such a binding.
+///
+/// - The person's own key (`kid` is the person's identity): persist's
+///   `claim_withdraw`. `head` as persist's `contact_removal.rs` writes it
+///   for the author's own withdrawal: `None`.
+/// - A key bound under the person (a device joined by the code, whose pen
+///   signs with `iss` the person and `kid` the device):
+///   `claim_withdraw_voiced` naming the device's voice head and the answers
+///   it landed through (`ask::consent::consent_refs`), so the withdrawal
+///   has the device's seat in its own past and reads as the person, not as
+///   the bare key (persist's doc of `claim_withdraw_voiced`).
+///
+/// # Errors
+/// The voice head read; the producer's.
+pub(crate) async fn addressed_binding_withdrawal<D>(
+    dir: &D,
+    pen: &Pen,
+    node: &str,
+    owner_statement: &[u8],
+    head: Option<&Digest32>,
+    at_ms: u64,
+) -> std::result::Result<Draft, String>
+where
+    D: ciris_persist::federation::FederationDirectory + ?Sized,
+{
+    let own_ref = identity_ref(&pen.kid);
+    if own_ref == pen.iss {
+        return pr::claim_withdraw(pen, owner_statement, head, at_ms).map_err(|e| e.to_string());
+    }
+    let r = ciris_persist::ask::consent::consent_refs(dir, &own_ref, &node.to_owned())
+        .await
+        .map_err(|e| format!("the voice head of {own_ref}: {e}"))?;
+    let cites: Vec<Digest32> = r.voice_cites.iter().map(|c| c.0).collect();
+    pr::claim_withdraw_voiced(pen, owner_statement, head, r.voice.as_ref().map(|v| &v.0), &cites, at_ms)
+        .map_err(|e| e.to_string())
+}
+
 /// What [`RoomsHost::contact_ends`] answers: the latest end of each contact
 /// (persist `ContactEnds::latest`), and whether nothing the reading rests on
 /// was missing or unjudged.
@@ -5177,7 +5218,8 @@ impl RoomsHost {
                     row_hex(&b.binding)
                 )));
             };
-            let d = pr::claim_withdraw(&person.pen, target, None, now)
+            let d = addressed_binding_withdrawal(dir.as_ref(), &person.pen, &b.node, target, None, now)
+                .await
                 .map_err(|e| write_failed("withdrawal of an owner binding addressed to a contact", e))?;
             self.sign_put(person, &d, "withdraws (an owner binding addressed to a contact)").await?;
             written += 1;
