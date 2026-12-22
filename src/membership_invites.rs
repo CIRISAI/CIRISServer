@@ -158,6 +158,28 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
 async fn answer(st: ChatState, headers: HeaderMap, room: String, accept: bool) -> Response {
     let (_owner, w) = match pen(&st, &headers).await {
         Ok(x) => x,
+        // Saying no never waits on a key (CIRISServer#1071: a person can
+        // always leave): with no pen the invitation is dropped on this
+        // device, unanswered, and ends by its own expiry.
+        Err(r) if !accept => {
+            // Only the person's own session: never a delegate's.
+            match require_owner(&st, &headers).await {
+                Ok(o) if require_verb(&o, CapabilityVerb::ChatAuthor, "membership.delegate_may_not_answer").is_none() => {}
+                _ => return r,
+            }
+            return match st.rooms.decline_here(&room).await {
+                Ok(true) => Json(serde_json::json!({
+                    "state": "declined_here",
+                    "proposal_id": room,
+                    "reply_id": serde_json::Value::Null,
+                    "group_kind": "community",
+                    "group_id": room,
+                    "awaiting": serde_json::Value::Null,
+                }))
+                .into_response(),
+                _ => r,
+            };
+        }
         Err(r) => return r,
     };
     if let Err(e) = st.rooms.read_mail(&w).await {
