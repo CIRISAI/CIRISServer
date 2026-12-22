@@ -8,6 +8,13 @@
 //! through "add a device" on G1. F invites G, sealed to G2's device
 //! occurrence; G2 accepts with its seated device pen; F seats G.
 //!
+//! CIRISServer#1073, the same shape in a PRIVATE room: the inviter proposes
+//! the second device's room key, sends it the rows and the binding challenge
+//! while that key is not seated yet. Each goes to the device's NODE (sealed to
+//! the room key), which routes at once. The copies 0.7.6 sent (to the room
+//! key, and the proposal to the person) are still sent for older joiners; the
+//! joiner acts on the first copy and skips the others.
+//!
 //! `timeout 1200 cargo test --features test-anchor --test public_invite_on_a_second_device -- --nocapture`
 
 #![cfg(feature = "test-anchor")]
@@ -124,6 +131,99 @@ async fn a_guest_accepts_a_public_invitation_on_their_second_device() {
         f.rooms.notes(),
         g2.rooms.notes()
     );
+    for n in [&f, &g1, &g2] {
+        n.mesh.as_ref().unwrap().shutdown(Duration::from_secs(5)).await;
+        let _ = std::fs::remove_dir_all(&n.home);
+    }
+}
+
+/// CIRISServer#1073: G2, G's second device, accepts a PRIVATE room's
+/// invitation. F proposes G2's room key to G2's node (the room key is not
+/// seated until that proposal's widening counts) and seats G2's key. The
+/// older copies are still sent; G2 signs ONE acceptance however many copies
+/// of the proposal reach it, and F widens once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_private_invitation_on_a_second_device_is_proposed_to_its_node() {
+    let fl = free_addr(&[]);
+    let g1l = free_addr(&[fl]);
+    let g2l = free_addr(&[fl, g1l]);
+    let f = rooms_support::node("pvf", 0xB1, Some((fl, Vec::new()))).await;
+    let g1 = rooms_support::node("pvg1", 0xB2, Some((g1l, vec![fl]))).await;
+    let g2 = rooms_support::node_unclaimed("pvg2", 0xB3, Some((g2l, vec![g1l, fl]))).await;
+    assert!(linked(&f, &g1).await && linked(&g1, &g2).await, "the three nodes never linked");
+
+    add_second_device(&g1, &g2).await;
+    let pen2 = g2
+        .rooms
+        .seated_device_pen(&g1.person)
+        .await
+        .expect("seat lane")
+        .expect("G2 holds a seated device pen of G");
+
+    let room = f.rooms.found(&f.pen, "private, second device", true).await.expect("found");
+    assert!(room.private);
+    let intro = g2.rooms.device_rows(&pen2).await.expect("G2's device rows");
+    if let Err(r) = f.rooms.invite(&room, &f.pen, &g1.person, &intro).await {
+        panic!("invite: {r:?}; F's notes: {:?}", f.rooms.notes());
+    }
+    let got = until(90, || async {
+        g2.rooms.read_mail(&pen2).await.ok()?;
+        g2.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == room.group)
+    })
+    .await;
+    assert!(got.is_some(), "G2 never held the invitation; F's notes: {:?}; G2's notes: {:?}", f.rooms.notes(), g2.rooms.notes());
+    if let Err(r) = g2.rooms.answer(&pen2, &room.group, true).await {
+        panic!("accept on the second device: {r:?}; G2's notes: {:?}", g2.rooms.notes());
+    }
+    // Every node reads its mail, G1 too: whatever F sends it, it must open.
+    // F's notes are kept as they come (the host keeps only its last 64).
+    let seen = std::sync::Mutex::new(Vec::<String>::new());
+    let seen2 = std::sync::Mutex::new(Vec::<String>::new());
+    let keep = |into: &std::sync::Mutex<Vec<String>>, ns: Vec<String>| {
+        let mut g = into.lock().unwrap();
+        for n in ns {
+            if !g.contains(&n) {
+                g.push(n);
+            }
+        }
+    };
+    keep(&seen, f.rooms.notes());
+    let seated = until(120, || async {
+        let _ = g2.rooms.read_mail(&pen2).await;
+        keep(&seen2, g2.rooms.notes());
+        let _ = g1.rooms.read_mail(&g1.pen).await;
+        let read = f.rooms.read_mail(&f.pen).await;
+        keep(&seen, f.rooms.notes());
+        read.ok()?;
+        let v = f.rooms.view(&room.group).await.ok()??;
+        (v.roster.len() == 2).then_some(v)
+    })
+    .await;
+    // The later copies (to the room key once it is seated, to the person)
+    // arrive after the seat: the mail is read a while longer.
+    for _ in 0..20 {
+        let _ = g2.rooms.read_mail(&pen2).await;
+        keep(&seen2, g2.rooms.notes());
+        let _ = g1.rooms.read_mail(&g1.pen).await;
+        let _ = f.rooms.read_mail(&f.pen).await;
+        keep(&seen, f.rooms.notes());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let notes = seen.lock().unwrap().clone();
+    let notes2 = seen2.lock().unwrap().clone();
+    assert!(seated.is_some(), "F never seated G2's room key; F's notes: {notes:?}; G2's notes: {:?}", g2.rooms.notes());
+    assert!(
+        notes.iter().any(|n| n.starts_with("proposal ") && n.contains("sent to the joiner's node")),
+        "the proposal went to G2's node: {notes:?}"
+    );
+    // G2 acts on one copy of the proposal: one acceptance, one widening.
+    let accepted: Vec<&String> = notes2.iter().filter(|n| n.starts_with("acceptance ") && n.contains(" of proposal ")).collect();
+    assert_eq!(accepted.len(), 1, "G2 signs one acceptance however many copies arrive: {notes2:?}");
+    let skipped = notes2.iter().filter(|n| n.contains("was already accepted here; this copy is skipped")).count();
+    println!("G2 skipped {skipped} repeated cop(ies) of the proposal");
+    let widened = notes.iter().filter(|n| n.starts_with("widening ") && n.contains(" put (cites acceptance ")).count();
+    assert_eq!(widened, 1, "F widens once: {notes:?}");
+    assert_eq!(f.rooms.view(&room.group).await.ok().flatten().map(|v| v.roster.len()), Some(2), "still two seats");
     for n in [&f, &g1, &g2] {
         n.mesh.as_ref().unwrap().shutdown(Duration::from_secs(5)).await;
         let _ = std::fs::remove_dir_all(&n.home);

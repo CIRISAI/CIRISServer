@@ -47,7 +47,7 @@ use ciris_edge::mesh::frame::Status;
 use ciris_edge::mesh::link::LinkHandle;
 use ciris_edge::mesh::node::{IncomingRequest, RequestHandler};
 use ciris_edge::mesh::wire::anchor::DialError;
-use ciris_edge::mesh::wire::pairing::PairingEvent;
+use ciris_edge::mesh::wire::pairing::{PairingError, PairingEvent};
 use ciris_edge::store_port::ContactCode;
 use ciris_persist::prelude::Engine;
 use ciris_verify_core::cde::{self, Value};
@@ -249,6 +249,10 @@ struct Code {
 
 struct Awaiting {
     row: ciris_persist::federation::edition2::names::RowId,
+    /// The person's statement of that row, as the join's answer carried it:
+    /// answered again to a second join of the same device from the same node
+    /// (CIRISServer#1029: the first answer was lost on the way).
+    statement: Vec<u8>,
     sender: String,
     person: String,
     link: u64,
@@ -338,6 +342,9 @@ struct Outgoing {
     session_for: Option<(String, Instant)>,
 }
 
+/// Most links remembered as moved ([`HostState::moved`]).
+const MOVED_CAP: usize = 64;
+
 #[derive(Default)]
 struct HostState {
     window_until: Option<Instant>,
@@ -345,6 +352,11 @@ struct HostState {
     pens: HashMap<u64, Writer>,
     awaiting: HashMap<String, Awaiting>,
     outgoing: Option<Outgoing>,
+    /// Links whose code moved to another link (edge's `Moved`), oldest
+    /// first: `(from, to)`. The owner's screen may still name `from`
+    /// (CIRISServer#1080: a deny by the link the owner was shown answered
+    /// 404 once the code had moved).
+    moved: Vec<(u64, u64)>,
 }
 
 impl HostState {
@@ -354,6 +366,51 @@ impl HostState {
 
     fn outgoing_live(&self) -> bool {
         self.outgoing.as_ref().is_some_and(|o| !o.progress.terminal())
+    }
+
+    /// The link a code shown on `link` is on now: `link` itself, or the link
+    /// its code moved to (followed a bounded number of hops).
+    fn current(&self, link: u64) -> u64 {
+        let mut at = link;
+        for _ in 0..8 {
+            if self.codes.contains_key(&at) {
+                break;
+            }
+            match self.moved.iter().rev().find(|(f, _)| *f == at) {
+                Some((_, to)) if *to != link => at = *to,
+                _ => break,
+            }
+        }
+        at
+    }
+
+    /// A code shown on `link` for a join edge holds there. A link whose
+    /// earlier join was decided (denied, expired, gone, failed, confirmed or
+    /// seated) shows a NEW join: edge removed the earlier one's slot when it
+    /// was decided. Its row is replaced, so the owner sees the new request
+    /// and can confirm it (CIRISServer#996: a retry on the same link after a
+    /// denied or unanswered first request was held by edge, never shown, and
+    /// expired). A row still held is the same join and is left as it is.
+    fn hold(&mut self, link: u64, fresh: Code) {
+        match self.codes.get(&link) {
+            Some(old) if old.state == Shown::Held => {}
+            Some(old) => {
+                tracing::info!(link, was = ?old.state, "add-device: a new join is held on a link whose earlier join was decided; it is shown");
+                self.codes.insert(link, fresh);
+            }
+            None => {
+                self.codes.insert(link, fresh);
+            }
+        }
+    }
+
+    /// `from`'s code moved to `to`.
+    fn note_moved(&mut self, from: u64, to: u64) {
+        self.moved.retain(|(f, _)| *f != from);
+        self.moved.push((from, to));
+        if self.moved.len() > MOVED_CAP {
+            self.moved.remove(0);
+        }
     }
 
     fn sweep(&mut self) {
@@ -560,12 +617,15 @@ impl AddDevice {
                         if claimed.is_some() {
                             false
                         } else if g.open() {
-                            g.codes.entry(link).or_insert_with(|| Code {
-                                digits: c.digits.clone(),
-                                words: c.words.iter().map(|w| (*w).to_owned()).collect(),
-                                at: Instant::now(),
-                                state: Shown::Held,
-                            });
+                            g.hold(
+                                link,
+                                Code {
+                                    digits: c.digits.clone(),
+                                    words: c.words.iter().map(|w| (*w).to_owned()).collect(),
+                                    at: Instant::now(),
+                                    state: Shown::Held,
+                                },
+                            );
                             false
                         } else {
                             !g.outgoing_live()
@@ -603,10 +663,26 @@ impl AddDevice {
                 PairingEvent::Moved { from, to, .. } => {
                     let mut g = self.lock();
                     if let Some(code) = g.codes.remove(&from.0) {
-                        g.codes.entry(to.0).or_insert(code);
+                        // A row on `to` from an earlier, decided join is
+                        // replaced by the one that moved there; a row still
+                        // in hand on `to` is the same join (edge merges them).
+                        let keep_to = g.codes.get(&to.0).is_some_and(|c| {
+                            matches!(c.state, Shown::Held | Shown::Confirmed | Shown::AwaitingVoice { .. })
+                        });
+                        if !keep_to {
+                            g.codes.insert(to.0, code);
+                        }
+                        // CIRISServer#1080: the owner may still decide by the
+                        // link they were shown.
+                        g.note_moved(from.0, to.0);
                     }
                     if let Some(pen) = g.pens.remove(&from.0) {
                         g.pens.entry(to.0).or_insert(pen);
+                    }
+                    for a in g.awaiting.values_mut() {
+                        if a.link == from.0 {
+                            a.link = to.0;
+                        }
                     }
                     if let Some(o) = g.outgoing.as_mut() {
                         if o.expect_link == Some(from.0) {
@@ -710,9 +786,12 @@ impl AddDevice {
     /// `add_device.request_unknown` / `add_device.not_waiting`, or edge's
     /// pairing token as detail.
     pub async fn confirm(&self, link: u64, pen: Writer) -> Result<String, (&'static str, String)> {
-        let digits = {
+        // The link the owner named, or the one its code moved to since they
+        // were shown it (CIRISServer#1080).
+        let (at, digits) = {
             let mut g = self.lock();
-            let Some(code) = g.codes.get_mut(&link) else {
+            let at = g.current(link);
+            let Some(code) = g.codes.get_mut(&at) else {
                 return Err(("add_device.request_unknown", format!("no code on link {link}")));
             };
             if code.state != Shown::Held {
@@ -720,17 +799,28 @@ impl AddDevice {
             }
             code.state = Shown::Confirmed;
             let d = code.digits.clone();
-            g.pens.insert(link, pen);
-            d
+            // Keyed by the link the join is held on now: the handler reads it
+            // by the link the released request names.
+            g.pens.insert(at, pen);
+            (at, d)
         };
         let g = self.mesh.handle().await;
         let Some(h) = g.as_ref() else {
             return Err(("add_device.no_transport", String::from("the mesh stopped").into()));
         };
-        if let Err(e) = h.confirm_pairing(LinkHandle(link)).await {
+        // Edge is asked by the link the owner named first: it follows a moved
+        // code to the very join it was shown for, never to a later one from
+        // the same key. Only if edge no longer knows that link is it asked by
+        // the link the code is on now, where this node's record holds the
+        // same join (CIRISServer#1080).
+        let decided = match h.confirm_pairing(LinkHandle(link)).await {
+            Err(PairingError::UnknownLink) if at != link => h.confirm_pairing(LinkHandle(at)).await,
+            other => other,
+        };
+        if let Err(e) = decided {
             let mut st = self.lock();
-            st.pens.remove(&link);
-            if let Some(c) = st.codes.get_mut(&link) {
+            st.pens.remove(&at);
+            if let Some(c) = st.codes.get_mut(&at) {
                 c.state = Shown::Gone;
             }
             return Err(("add_device.request_unknown", e.token().to_owned()));
@@ -743,24 +833,39 @@ impl AddDevice {
     /// # Errors
     /// As [`Self::confirm`].
     pub async fn deny(&self, link: u64) -> Result<(), (&'static str, String)> {
-        {
+        // As in `confirm`: the link the owner named may have moved
+        // (CIRISServer#1080).
+        let at = {
             let mut g = self.lock();
-            let Some(code) = g.codes.get_mut(&link) else {
+            let at = g.current(link);
+            let Some(code) = g.codes.get_mut(&at) else {
                 return Err(("add_device.request_unknown", format!("no code on link {link}")));
             };
             if code.state != Shown::Held {
                 return Err(("add_device.not_waiting", format!("{:?}", code.state)));
             }
             code.state = Shown::Denied;
-            g.pens.remove(&link);
-        }
+            g.pens.remove(&at);
+            at
+        };
         let g = self.mesh.handle().await;
         let Some(h) = g.as_ref() else {
             return Err(("add_device.no_transport", String::from("the mesh stopped").into()));
         };
-        h.deny_pairing(LinkHandle(link))
-            .await
-            .map_err(|e| ("add_device.request_unknown", e.token().to_owned()))
+        let decided = match h.deny_pairing(LinkHandle(link)).await {
+            Err(PairingError::UnknownLink) if at != link => h.deny_pairing(LinkHandle(at)).await,
+            other => other,
+        };
+        if let Err(e) = decided {
+            // Edge holds no join for it any more: nothing can be released by
+            // it, and the owner's list stops showing it (as a failed confirm
+            // does), rather than showing a request nobody can decide.
+            if let Some(c) = self.lock().codes.get_mut(&at) {
+                c.state = Shown::Gone;
+            }
+            return Err(("add_device.request_unknown", e.token().to_owned()));
+        }
+        Ok(())
     }
 
     fn set_code(&self, link: u64, state: Shown) {
@@ -795,7 +900,30 @@ impl AddDevice {
         if let Some(d) = &device {
             let mut g = self.lock();
             g.sweep();
-            if g.awaiting.contains_key(d) {
+            if let Some(a) = g.awaiting.get_mut(d) {
+                // CIRISServer#1029, #996: the same device asks again from the
+                // same node, and the owner confirmed this request too. Its
+                // first answer was lost on the way (the device moved links,
+                // or its wait ran out), so it never sent its voice: the same
+                // seat is answered again, nothing new is written. A device
+                // key is minted once per person, so refusing here refused
+                // every retry until AWAIT_TTL ran out.
+                if a.sender == req.sender_key_id && a.person == person {
+                    a.link = link;
+                    a.at = Instant::now();
+                    let answer = cde::encode(&crate::rooms::map(vec![
+                        ("v", Value::Uint(PAYLOAD_V)),
+                        ("device", s(d)),
+                        ("row", b(&a.row.0)),
+                        ("occurrence", b(&a.statement)),
+                        ("carry_count", Value::Uint(a.carry.len() as u64)),
+                    ]));
+                    if let Some(c) = g.codes.get_mut(&link) {
+                        c.state = Shown::AwaitingVoice { device_key_id: d.clone() };
+                    }
+                    tracing::info!(device = %d, link, "add-device: a confirmed second join of a device whose seat waits for its voice; the same seat is answered again");
+                    return (Status::Ok, answer);
+                }
                 return said("add_device.join_pending", d.clone());
             }
         }
@@ -835,6 +963,7 @@ impl AddDevice {
                         seat.device.clone(),
                         Awaiting {
                             row: seat.row.clone(),
+                            statement: seat.statement.clone(),
                             sender: req.sender_key_id.clone(),
                             person,
                             link,
@@ -2806,6 +2935,59 @@ mod tests {
         assert!(code_is_this_joins(&Some((None, Some(node.into()))), a, node));
         assert!(!code_is_this_joins(&Some((None, Some("urn:c".into()))), a, node));
         assert!(!code_is_this_joins(&Some((None, None)), a, node), "a link nobody names is not claimed");
+    }
+
+    fn held(digits: &str) -> Code {
+        Code { digits: digits.into(), words: Vec::new(), at: Instant::now(), state: Shown::Held }
+    }
+
+    #[test]
+    fn a_new_join_on_a_link_whose_join_was_decided_is_shown() {
+        // CIRISServer#996: the retry came on the link the denied (or the
+        // unanswered) first request came on, and the old row hid it.
+        for decided in [
+            Shown::Denied,
+            Shown::Expired,
+            Shown::Gone,
+            Shown::Confirmed,
+            Shown::AwaitingVoice { device_key_id: "urn:d".into() },
+            Shown::Seated { device_key_id: "urn:d".into() },
+            Shown::Failed { reason_id: "add_device.seat_failed".into(), detail: String::new() },
+        ] {
+            let mut st = HostState::default();
+            st.codes.insert(4, Code { state: decided.clone(), ..held("111111") });
+            st.hold(4, held("222222"));
+            let row = &st.codes[&4];
+            assert_eq!(row.state, Shown::Held, "after {decided:?}");
+            assert_eq!(row.digits, "222222", "after {decided:?}");
+        }
+        // A row still held is the same join: kept, with its first time.
+        let mut st = HostState::default();
+        st.codes.insert(4, held("111111"));
+        st.hold(4, held("222222"));
+        assert_eq!(st.codes[&4].digits, "111111");
+    }
+
+    #[test]
+    fn a_decision_by_the_link_the_owner_was_shown_finds_a_moved_code() {
+        // CIRISServer#1080: the code moved 3 -> 5 -> 9 after the owner read it.
+        let mut st = HostState::default();
+        st.codes.insert(9, held("333333"));
+        st.note_moved(3, 5);
+        st.note_moved(5, 9);
+        assert_eq!(st.current(3), 9);
+        assert_eq!(st.current(5), 9);
+        assert_eq!(st.current(9), 9, "a link with a code is its own");
+        assert_eq!(st.current(4), 4, "a link nobody moved is itself");
+        // A loop is not followed for ever.
+        st.note_moved(20, 21);
+        st.note_moved(21, 20);
+        assert!(matches!(st.current(20), 20 | 21));
+        // Bounded.
+        for i in 0..(MOVED_CAP as u64 * 2) {
+            st.note_moved(1_000 + i, 2_000 + i);
+        }
+        assert_eq!(st.moved.len(), MOVED_CAP);
     }
 
     #[test]
