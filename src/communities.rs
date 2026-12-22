@@ -1015,11 +1015,12 @@ async fn list_messages(State(st): State<ChatState>, headers: HeaderMap, Path(id)
         Ok(m) => m,
         Err(r) => return answer(r),
     };
-    let messages: Vec<serde_json::Value> = ms
+    let mut messages: Vec<serde_json::Value> = ms
         .iter()
         .filter(|m| m.dimension != rooms::FILE_DIMENSION)
         .map(|m| message_json(&st.rooms, &room, &owner, m))
         .collect();
+    crate::room_moderation::hold_items(&st.rooms, &room, &owner.key_id, &mut messages).await;
     Json(serde_json::json!({
         "community_id": room.group,
         "cohort_scope": "community",
@@ -1306,6 +1307,7 @@ async fn list_files(State(st): State<ChatState>, headers: HeaderMap, Path(id): P
             for m in &fs {
                 out.push(file_json_full(&st, &room, m).await);
             }
+            crate::room_moderation::hold_items(&st.rooms, &room, &owner.key_id, &mut out).await;
             Json(serde_json::json!({ "community_id": room.group, "files": out })).into_response()
         }
         Err(r) => r,
@@ -1350,7 +1352,7 @@ async fn download_file(
     match bytes {
         Ok(bytes) => {
             let get = |k: &str| m.inner.as_ref().and_then(|v| inner_text(v, k));
-            Json(serde_json::json!({
+            let mut out = [serde_json::json!({
                 "attestation_id": rooms::hex_of(&m.id),
                 "community_id": room.group,
                 "name": get("name"),
@@ -1359,8 +1361,10 @@ async fn download_file(
                 "size": bytes.len(),
                 "sha256": hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)),
                 "data_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),
-            }))
-            .into_response()
+            })];
+            crate::room_moderation::hold_items(&st.rooms, &room, &owner.key_id, &mut out).await;
+            let [out] = out;
+            Json(out).into_response()
         }
         Err(r) => answer(r),
     }
@@ -1635,7 +1639,12 @@ async fn file_meta_by_row(State(st): State<ChatState>, headers: HeaderMap, Path(
         Err(r) => return r,
     };
     match find_file(&st, &owner, &id).await {
-        Ok((room, m)) => Json(file_json_full(&st, &room, &m).await).into_response(),
+        Ok((room, m)) => {
+            let mut out = [file_json_full(&st, &room, &m).await];
+            crate::room_moderation::hold_items(&st.rooms, &room, &owner.key_id, &mut out).await;
+            let [out] = out;
+            Json(out).into_response()
+        }
         Err(r) => r,
     }
 }

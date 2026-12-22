@@ -1767,6 +1767,8 @@ pub fn router(
             axum::routing::post(revoke_grant),
         )
         .merge(crate::communities::routes())
+        // 0.7.7: flag, clear and reveal a room item (CIRISServer#911).
+        .merge(crate::room_moderation::routes())
         // CALLS (0.6 rev 7): the 0.5.255 member call routes on edge 47.
         .merge(crate::call_routes::routes())
         .merge(crate::emergency_compose::routes())
