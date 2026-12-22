@@ -6933,17 +6933,19 @@ impl RoomsHost {
             return;
         }
         for k in keys {
-            // A joiner's key not seated yet is reached by its node
+            // A joiner's key not seated yet is reached by its node too
             // (CIRISServer#1073).
-            let rcpt = self.rcpt_for_key(room, k).await;
+            let rcpts = self.rcpts_for_key(room, k).await;
             let kem = self.kem_of(k).await.ok().flatten();
-            let (Some(rcpt), Some(kem)) = (rcpt, kem) else {
+            let (false, Some(kem)) = (rcpts.is_empty(), kem) else {
                 self.note(format!("carry: no record held for {k}; {} rows not carried", rows_.len()));
                 continue;
             };
-            match self.send_rows(room, rcpt, &kem, &rows_).await {
-                Ok(()) => self.note(format!("carry: {} rows to {k} in {room}", rows_.len())),
-                Err(e) => self.note(format!("carry: rows to {k} in {room} not sent: {e}")),
+            for rcpt in rcpts {
+                match self.send_rows(room, rcpt, &kem, &rows_).await {
+                    Ok(()) => self.note(format!("carry: {} rows to {k} in {room}", rows_.len())),
+                    Err(e) => self.note(format!("carry: rows to {k} in {room} not sent: {e}")),
+                }
             }
         }
     }
@@ -7227,6 +7229,7 @@ impl RoomsHost {
     /// (`propose_member` naming it, CC 3.1.3.2) and sends the proposal to it,
     /// sealed to its `kem_xwing_pubkey`.
     async fn on_key_offer(&self, person: &Writer, room: &RoomView, joiner: &str, v: &Value) -> Result<(), Refusal> {
+        let mut claimed_person: Option<String> = None;
         let room_id = room.group.clone();
         self.admit_carried(&bytes_of(v, "person_record").unwrap_or_default(), "the joiner's person record").await;
         let record = bytes_of(v, "record").unwrap_or_default();
@@ -7256,6 +7259,7 @@ impl RoomsHost {
                         }
                         self.note_claimed_device(&room_id, &joiner, &c.occurrence);
                         self.note(format!("binding claim heard: {joiner} in {room_id} claims {}", c.person));
+                        claimed_person = Some(c.person.clone());
                     }
                 }
                 Err(e) => self.note(format!("an answer's binding flows did not decode: {e:?}")),
@@ -7275,11 +7279,13 @@ impl RoomsHost {
         // key only to a node it places in the key's room (edge `mail_claim`),
         // so the proposal addressed to the key waited for ever. The node is
         // the one the joiner's in-room owner binding (carried in its answer,
-        // noted above) names.
-        let rcpt = self
-            .rcpt_for_key(&room_id, joiner)
-            .await
-            .ok_or_else(|| said(400, "membership.invitee_malformed", "That person's identity couldn't be read.", joiner))?;
+        // noted above) names. The key's own address follows, as 0.7.6 sent
+        // it ([`Self::rcpts_for_key`]).
+        let rcpts = self.rcpts_for_key(&room_id, joiner).await;
+        let node_rcpt = self.bindings.noted_node(&room_id, joiner).as_deref().and_then(identity_ref_thumbprint);
+        if rcpts.is_empty() {
+            return Err(said(400, "membership.invitee_malformed", "That person's identity couldn't be read.", joiner));
+        }
         let (proposal, prow) = self.propose(room, &w, Some(&voice), joiner).await?;
         let pt = cde::encode(&map(vec![
             ("t", t("propose")),
@@ -7289,19 +7295,49 @@ impl RoomsHost {
             ("inviter_kem", Value::Bytes(voice.kem_pub().map_err(store)?)),
             ("inviter_record", Value::Bytes(hex::decode(&voice.record_statement).map_err(store)?)),
         ]));
-        let id = self.send_envelope(rcpt, &kem, &pt).await?;
-        let to_node = identity_ref_thumbprint(joiner) != Some(rcpt);
-        self.note(format!(
-            "proposal {} of room key {joiner} in {room_id} sent{} (envelope {id})",
-            row_hex(&prow),
-            if to_node { " to the joiner's node" } else { "" }
-        ));
-        // No copy goes to the joiner's PERSON any more (CIRISServer#1073).
-        // It was sealed to the joiner's room key, which only the joining
-        // device holds, and a person's mail is handed to one of their nodes:
-        // when that was another device of the person, it could not open the
-        // copy (`keys_tried=1`), and the joining device never had it. The
-        // address above reaches the joining device itself.
+        let mut refused: Option<Refusal> = None;
+        let mut sent = false;
+        for rcpt in rcpts {
+            match self.send_envelope(rcpt, &kem, &pt).await {
+                Ok(id) => {
+                    sent = true;
+                    self.note(format!(
+                        "proposal {} of room key {joiner} in {room_id} sent{} (envelope {id})",
+                        row_hex(&prow),
+                        if Some(rcpt) == node_rcpt { " to the joiner's node" } else { "" }
+                    ));
+                }
+                Err(r) => {
+                    self.note(format!("proposal {} of room key {joiner} in {room_id}: a copy was not sent: {r}", row_hex(&prow)));
+                    if refused.is_none() {
+                        refused = Some(r);
+                    }
+                }
+            }
+        }
+        if let (false, Some(r)) = (sent, refused) {
+            return Err(r);
+        }
+        // The same proposal, addressed to the joiner's PERSON and sealed to
+        // the same room key (CIRISServer#962): how a joiner on 0.7.6 or
+        // earlier, which neither claims nor opens mail addressed to its node
+        // key, is reached when its person's mail is handed to it. The
+        // person's other devices cannot open it (CIRISServer#1073: they log
+        // `keys_tried=1`), and a 0.7.7 joiner that gets it beside the copy to
+        // its node acts on whichever arrives first and skips the other
+        // (`on_propose`: one acceptance per proposal). DROP this copy in the
+        // first release after every field node reads mail addressed to its
+        // node key (0.7.7 and later); until then a 0.7.7 inviter must still
+        // reach an older joiner.
+        if let Some(rcpt_person) = claimed_person.as_deref().and_then(identity_ref_thumbprint) {
+            match self.send_envelope(rcpt_person, &kem, &pt).await {
+                Ok(id) => self.note(format!(
+                    "proposal {} of room key {joiner} in {room_id} also sent to the joiner's person (envelope {id})",
+                    row_hex(&prow)
+                )),
+                Err(r) => self.note(format!("the proposal's copy to the joiner's person was not sent: {r}")),
+            }
+        }
         Ok(())
     }
 
@@ -7337,9 +7373,11 @@ impl RoomsHost {
         if signer != inviter || p.iss != inviter {
             return Err(said(409, "membership.acceptance_mismatch", "That answer doesn't match the invitation it names.", format!("the proposal is signed by {}, the invitation by {inviter}", p.iss)));
         }
-        // One acceptance per proposal: the proposal arrives twice (to the
-        // room key and to the person), and again when the inviter's outbox
-        // sends it after a restart.
+        // One acceptance per proposal: the proposal arrives up to three
+        // times (to this node, to the room key once it routes, and to the
+        // person: CIRISServer#1073 keeps all three while older joiners are in
+        // the field), and again when the inviter's outbox sends it after a
+        // restart. Whichever arrives first is acted on; the rest are skipped.
         let pid = row_hex(&p.row_id);
         if voices.answered(&room).await.map_err(store)?.as_deref() == Some(pid.as_str()) {
             self.note(format!("proposal {pid} for {room} was already accepted here; this copy is skipped"));
@@ -7524,37 +7562,63 @@ impl RoomsHost {
     }
 
     /// **Where mail for the room key `key` in `room` is addressed**
-    /// (CIRISServer#1073). A key seated in the room: the key itself. A key
-    /// not seated yet (a joiner's, until the widening that seats it counts):
-    /// the node its in-room owner binding names, when this node noted one.
-    /// The mailbox routes a room key only to a node its store places in the
-    /// key's room (edge `mail_claim`), so mail addressed to an unseated key
-    /// waited for ever; a node's own key routes at once. The envelope is
-    /// sealed to the room key either way: only its holder opens it.
-    async fn rcpt_for_key(&self, room: &str, key: &str) -> Option<[u8; 32]> {
+    /// (CIRISServer#1073), first address first. A key seated in the room:
+    /// the key itself. A key not seated yet (a joiner's, until the widening
+    /// that seats it counts): the node its in-room owner binding names, when
+    /// this node noted one, AND the key itself. The mailbox routes a room key
+    /// only to a node its store places in the key's room (edge `mail_claim`),
+    /// so mail addressed to an unseated key waited until the key was seated
+    /// (for the proposal that seats it: for ever); a node's own key routes at
+    /// once. The envelope is sealed to the room key either way: only its
+    /// holder opens it.
+    ///
+    /// The key's own address stays beside the node's for joiners on 0.7.6
+    /// or earlier, which neither claim nor open mail addressed to their node
+    /// key. It may be dropped in the first release after every field node
+    /// reads mail to its node key (0.7.7 and later); a 0.7.7 joiner reads
+    /// the second copy as a repeat.
+    async fn rcpts_for_key(&self, room: &str, key: &str) -> Vec<[u8; 32]> {
+        let mut out = Vec::new();
         let seated = matches!(self.view(room).await, Ok(Some(v)) if v.roster.iter().any(|k| k == key));
         if !seated {
             if let Some(node) = self.bindings.noted_node(room, key).as_deref().and_then(identity_ref_thumbprint) {
-                return Some(node);
+                out.push(node);
             }
         }
-        identity_ref_thumbprint(key)
+        if let Some(k) = identity_ref_thumbprint(key) {
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        out
     }
 
     /// Send binding flows (`RoomSealed`) from this node's voice to a room key
-    /// (to its node while it is not seated, [`Self::rcpt_for_key`]).
+    /// (also to its node while it is not seated, [`Self::rcpts_for_key`]).
+    /// Answers the first envelope's id; refused only when no copy was sent.
     async fn send_flows(&self, room: &str, from: &str, to: &str, sealed: &RoomSealed) -> Result<String, Refusal> {
-        let rcpt = self
-            .rcpt_for_key(room, to)
-            .await
-            .ok_or_else(|| store("a room key that is no identity reference"))?;
+        let rcpts = self.rcpts_for_key(room, to).await;
+        if rcpts.is_empty() {
+            return Err(store("a room key that is no identity reference"));
+        }
         let kem = self
             .kem_of(to)
             .await?
             .ok_or_else(|| Refusal::new(409, "binding.room_key_record_not_held", to.to_owned()))?;
         let enc = sealed.encode().map_err(|e| write_failed("binding flows", format!("{e:?}")))?;
         let m = map(vec![("t", t("binding")), ("room", t(room)), ("from", t(from)), ("sealed", Value::Bytes(enc))]);
-        self.send_envelope(rcpt, &kem, &cde::encode(&m)).await
+        let pt = cde::encode(&m);
+        let mut first: Option<Result<String, Refusal>> = None;
+        for rcpt in rcpts {
+            let sent = self.send_envelope(rcpt, &kem, &pt).await;
+            let have_one = matches!(first, Some(Ok(_)));
+            match sent {
+                Err(e) if have_one => self.note(format!("binding: a second copy to {to} in {room} not sent: {e}")),
+                Ok(_) if have_one => {}
+                r => first = Some(r),
+            }
+        }
+        first.unwrap_or_else(|| Err(store("a room key that is no identity reference")))
     }
 
     /// The seat commitment on a room key's held record.
@@ -7623,18 +7687,21 @@ impl RoomsHost {
                 &key,
                 crate::room_binding::Pending { challenge: ct.clone(), secret: ss, person: claimed.clone(), binding_key: bk },
             );
-            // The joiner's node while its key is not seated (CIRISServer#1073).
-            let rcpt = self.rcpt_for_key(&room, &key).await;
+            // The joiner's node too while its key is not seated
+            // (CIRISServer#1073).
+            let rcpts = self.rcpts_for_key(&room, &key).await;
             let kem = self.kem_of(&key).await.ok().flatten();
-            let (Some(rcpt), Some(kem)) = (rcpt, kem) else {
+            let (false, Some(kem)) = (rcpts.is_empty(), kem) else {
                 self.note(format!("binding: no record held for {key}; challenge waits"));
                 self.bindings.drop_pending(&room, &key);
                 continue;
             };
             match self.binding_rows(person, &voice).await {
                 Ok(rows_) => {
-                    if let Err(e) = self.send_rows(&room, rcpt, &kem, &rows_).await {
-                        self.note(format!("binding: rows to {key} not sent: {e}"));
+                    for rcpt in &rcpts {
+                        if let Err(e) = self.send_rows(&room, *rcpt, &kem, &rows_).await {
+                            self.note(format!("binding: rows to {key} not sent: {e}"));
+                        }
                     }
                 }
                 Err(e) => self.note(format!("binding: rows for {key} not read: {e}")),

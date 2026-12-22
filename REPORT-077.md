@@ -1,5 +1,11 @@
 # 0.7.7 package "devices": report
 
+Revision 2 (after the lead's rulings on top of 2b669416). What changed since revision 1:
+
+- **#1073:** the 0.7.6 copies are back. The proposal goes to the joiner's node, to its room key and to its person. The rows and binding flows go to the node and to the room key. A repeat is skipped. The mixed-version pairs are in section 9.
+- **#991 item 1:** the Constitution answers it. The code is unchanged and already matches; see section 10.
+- **#996:** Edge's next-release re-ask is read, and an ask for Edge is written; see section 11.
+
 Nothing was compiled or run (RULES.md). Every claim below comes from reading the code.
 
 ## 1. Per issue
@@ -21,10 +27,11 @@ Nothing was compiled or run (RULES.md). Every claim below comes from reading the
   - `JOIN_SESSION_TTL` is not involved: it only bounds the owner-session pickup on the new device.
   - Edge's parts: the `bad_proof` refusal (fixed in 47.6.1) and asking again for an unanswered request (its next release, not re-implemented here). The stage that crashes instead of failing is CIRISHarness's.
 - **#1073: DONE.**
-  - The proposal (`on_key_offer`), the rows (`carry_to`) and the binding flows and challenge (`send_flows`, `advance_bindings`) for a joiner's room key that is not seated are addressed to the joiner's NODE. The node is the one its in-room owner binding names (`bindings.noted_node`), through the new `rcpt_for_key`. They are still sealed to the room key.
-  - A seated key is addressed as before.
-  - A receiving node now adds its own node key to the mailbox recipients (`answer_for`), and opens mail addressed to its node key with its binding key and every room key it holds (`read_mail_locked`).
-  - The proposal copy to the joiner's person is dropped. It was sealed to a room key only the joining device holds, so the person's other device could never open it.
+  - **Revision 2:** for a joiner's room key that is not seated, mail now goes to every address in `rcpts_for_key`: first the joiner's node (the node its in-room owner binding names, `bindings.noted_node`), then the room key itself, as 0.7.6 addressed it. That covers the proposal (`on_key_offer`), the rows (`carry_to`) and the binding rows, claim and challenge (`advance_bindings`, `send_flows`). All are sealed to the room key.
+  - The proposal copy to the joiner's PERSON is sent again, exactly as 0.7.6 sent it. A comment at the send says it may be dropped in the first release after every field node reads mail addressed to its node key (0.7.7 and later), and why.
+  - A seated key is addressed by the key alone, as before.
+  - A receiving node adds its own node key to the mailbox recipients (`answer_for`), and opens mail addressed to its node key with its binding key and every room key it holds (`read_mail_locked`).
+  - A joiner acts on the first copy of the proposal and skips the others (`on_propose`: one acceptance per proposal; the comment there is updated). Duplicate rows are idempotent. A duplicate binding challenge is answered twice, and the challenger refuses the second confirmation `binding.no_challenge_out` (one note, nothing else). An opened binding is not challenged again (`OpenedBindings::unchallenged` skips `held`).
 - **#985: DONE (all three symptoms were already fixed before this commit; nothing changed).**
   - Other members' messages not opening: `reach_room` / `reach_mint` forward other voices' mints to the voice's own later keys, and `catch_up_room_keys` runs on each owed pass (src/rooms.rs).
   - Announce answering 409: an already-announced binding is answered before any signer is looked for (src/claim_remote.rs, around lines 1781–1792).
@@ -36,7 +43,7 @@ Nothing was compiled or run (RULES.md). Every claim below comes from reading the
 - **#991: PARTLY.**
   - Item 2 (short-code add hangs): already fixed. The person-rows lookup is bounded by its deadline (src/rooms.rs, the comment citing #991, around line 5320). The internal 403 `community.author_signer_unavailable` log line comes from `communities::pen_of(..).ok()` in src/contacts_chat.rs, which I may not change; that path then asks the other node.
   - Item 3 (names): already fixed. The name is resolved through the noted node's owner (src/rooms.rs, around line 2447), and `adopt_person_name` comes via the `rooms` op.
-  - Item 1 (a third person not seated): seating is helped by #1073 (mail to an unseated key now routes). An inviter in a room of three who is not the invitee's contact and cannot reach the invitee's node still holds no rows, so it is still refused `invitee_has_no_binding_key`. That needs a ruling (question 2). Not done.
+  - Item 1 (a third person not seated): seating is helped by #1073 (mail to an unseated key now routes). The refusal `invitee_has_no_binding_key` to an inviter who is not the unannounced invitee's contact is what the Constitution requires (section 10), so the code is left as it is. What remains open is a product question, not a server defect.
 - **#1081: DONE.** The test is written in `tests/add_device_v62.rs`, and `add_device_v62` is added to CI's named list.
 - **#963: DONE (the server owes nothing more).** The cause is Edge's, fixed in 47.6.1. The ended-state status read is correct (withdrawn in the issue's comment), and the three log lines are in place (`run_join`, `pump`).
 
@@ -51,11 +58,12 @@ Nothing was compiled or run (RULES.md). Every claim below comes from reading the
   - two unit tests;
   - import `PairingError`.
 - `src/rooms.rs`:
-  - `rcpt_for_key` (new);
+  - `rcpts_for_key` (new: the node, then the key, while the key is not seated);
   - node key added in `answer_for`;
   - node-addressed mail opened in `read_mail_locked`;
-  - `on_key_offer`, `carry_to`, `send_flows` and `advance_bindings` use `rcpt_for_key`;
-  - the person copy and `claimed_person` removed.
+  - `on_key_offer` sends the proposal to each address and, as 0.7.6 did, to the person, with a comment on when that copy may be dropped;
+  - `carry_to`, `send_flows` and `advance_bindings` send to each address;
+  - `on_propose` comment updated (up to three copies; the first is acted on).
 - `tests/add_device_v62.rs`: four tests, header table.
 - `tests/public_invite_on_a_second_device.rs`: one test, header (file is `test-anchor` gated).
 - `harness/scenarios_077/devices_scenarios.py`: new.
@@ -74,10 +82,12 @@ Nothing was compiled or run (RULES.md). Every claim below comes from reading the
   - B starts unclaimed and runs `room_mail::spawn(OwnedNode)` before the join.
   - After the join, B's notes say "the owner's pen opened (person)".
   - Node C invites the person with B's device rows; B holds the invitation through its loop alone.
-- `a_private_invitation_on_a_second_device_is_proposed_to_its_node`:
+- `a_private_invitation_on_a_second_device_is_proposed_to_its_node` (revised):
   - G2 joins G1 by the code; F invites G to a private room; G2 accepts.
-  - F seats G2's key, with all three nodes reading their mail.
-  - F's note says "sent to the joiner's node"; no note names "joiner's person".
+  - F seats G2's key, with all three nodes reading their mail, then 20 s more of reads so the later copies arrive.
+  - F's note says "sent to the joiner's node".
+  - The repeat test: G2 has exactly one "acceptance … of proposal" note, and F exactly one widening note, however many copies arrived. The test prints how many "this copy is skipped" notes G2 logged.
+  - Limit: the test cannot force a second copy to reach G2. It asserts that nothing is done twice, not that a second copy arrived.
 - Harness, `harness/scenarios_077/devices_scenarios.py`:
   - `add_device_after_restart`: the new device restarts 4 s before the join.
   - `add_device_restart_mid_join`: the request is held, then the new device restarts.
@@ -120,9 +130,68 @@ None. The confirm and deny routes (`POST /v1/self/add-device/{link}/confirm|deny
 - That B's own notes keep "the owner's pen opened" (notes are capped at 64).
 - The run time of `add_device_v62` in CI (nine mesh tests, run one at a time).
 - Nothing in the harness scenario file was run.
+- Adding the node key to the identity recipients: Edge cuts a node's recipient list at `MAX_RECIPIENTS_PER_FRAME` (64, edge src/mesh/frame.rs:115). A node with about 31 rooms (two ids per room key) was already at that bound, and the node key is one id more. This was not checked further.
+- The re-sent key and person copies cost outbox entries and resends until delivered or expired (`INVITE_TTL_S`).
 
 ## 8. Questions
 
-1. Dropping the person copy (#1073) means a joiner on 0.7.6 or earlier, which neither claims nor opens mail to its node key, gets no proposal from a 0.7.7 inviter. Accept that, or keep the copy for one release?
-2. #991 item 1: should a room member who is not the invitee's contact be able to fetch the invitee's device rows (CC 5.2 / 5.4.6)? That needs a ruling.
-3. #996 restart-before-join and an owner whose link to the old process lingers (a re-ask answered busy until it closes): should Edge's fold or orphan handling be raised with Edge?
+1. **#1073 against the Constitution.** CC 3.1.3.2 ("A binding before a seat") says: "So the three flows of a binding also ride a sealed envelope addressed to one room key, outside any content-key wrap." The node-key copy is addressed to a node and sealed to the room key. The room-key copy that is also sent meets the text. Does the node-addressed copy need a reading from the Constitution session? (Edge's own correction asked for it.)
+2. **#991 item 1, product.** The Constitution forbids it (section 10). Should the app send a member who is not the invitee's contact through the invitee's contact (that contact invites), or tell them the person must add them first? Today the member gets 409 `membership.invitee_has_no_binding_key`, whose English is not this reason.
+
+## 9. Mixed versions for #1073
+
+- **0.7.7 inviter, joiner on 0.7.6 or earlier.** The inviter sends the proposal to the joiner's node, to its room key and to its person.
+  - The node copy is never claimed by the old joiner, so it waits in Edge as `Waiting` and in the outbox until it expires. Nothing is acted on.
+  - The room-key copy and the person copy are exactly what 0.7.6 sent, so the old joiner is reached as before: the person copy when its person's mail is handed to it, the key copy once its key is seated.
+  - The rows and binding flows also go to the room key, as before, so the challenge reaches the old joiner when its key routes, as on 0.7.6.
+  - Nothing the old joiner relied on is gone. The cost is one more outbox entry per send.
+- **Inviter on 0.7.6 or earlier, 0.7.7 joiner.** The old inviter sends to the room key and to the person, as before.
+  - The 0.7.7 joiner opens person-addressed and key-addressed mail exactly as before: the branches in `read_mail_locked` are unchanged, and only a branch for node-addressed mail was added.
+  - It also claims its own node key now. Nothing used to address mail to a node key: the call ringer's `voice_secret` finds no voice for it and ignores it.
+  - The only new effect is one more id in the recipient list (see section 7, the 64-id bound).
+- **Both on 0.7.7:** the node copy arrives first and is acted on; the key and person copies are repeats and are skipped. The person's other device cannot open the person copy and logs `keys_tried=1` again; that was the complaint in #1073, and it stays until the person copy is dropped.
+
+## 10. #991 item 1 and the Constitution
+
+The text answers the question.
+
+- CC 5.4.6, "What an unannounced identity does without (normative)": "A fedID with no announced node is reached only by handing its node code directly … no forwarder serves a route for it and no stranger can find it." And: "The owner-signed identity occurrence and owner-binding that tie the node to its person ride sealed inside the contact request and inside the acceptance. They are placed addressed to that contact and held by the owner's nodes and the contact alone, inside the audience check."
+- CC 5.4.6, "An occurrence follows its bindings (normative)": "A seat in a room places no device there. The co-members of a room hold the occurrences placed at that room, which is how they wrap content keys to them." And: "That is each group the owner re-signed a binding at and each contact a binding was addressed to."
+- CC 5.2: "A row is served to a node in its audience and to no other."
+
+**Reading:** an unannounced person's device occurrence, which carries the `room_binding_xwing_pubkey` an invitation is sealed to, is held by that person's nodes and by the contacts it was addressed to. Co-members of a room hold it only once the person's binding is placed at that room. A room member who is not the invitee's contact is outside its audience before the invitee joins. That member's node is refused the rows, so it refuses the invitation `membership.invitee_has_no_binding_key`.
+
+The server already does this (`invite_with` fetches only from the invitee's contact node, owned nodes and linked peers, which serve only within the audience). The code is left as it is. Only the invitee's contact (or, for an announced invitee, anyone) can invite.
+
+## 11. #996 and Edge's next release
+
+What the candidate (edge dae06a6) does:
+- In `MeshHandle::request` (src/mesh/node.rs around line 7110), a request with no answer is re-signed for the live link to its target and sent again with the same id, at 3 s, doubling up to 24 s, until its deadline (`fold::ask_again`, src/mesh/node/fold.rs:67–81, `reissue_one(.., true)`).
+- At the owner's door a repeat of a pending id is re-proven, and a repeat of an answered one is answered again (`RequestDecision::AnswerAgain`). An id the door never recorded (refused before the door kept it, such as a bad proof) is a new request and is held and shown.
+
+**Covered:**
+- An answer lost on a link that is gone at the device's end (#1029's new shape): the re-ask fetches it.
+- A join that never reached the owner's door, as long as the device holds a keyed link to the owner: the re-ask delivers it.
+
+**The restart case: not covered by the re-ask alone.**
+- After the device restarts, the owner may still hold a link to the device's old process. When the device's new link is attributed, rule 1 of the dialer keeps one link per peer. The restarted-peer exception (`STALE_LINK`, `DialEvent::FarEndLeft`, already in 47.6.3, src/mesh/dialer.rs:30–40) closes the stale link only when frame order proves the far end left: the far end's replication session ran on the old link and the new link was dialled by it, or its session started on the new link.
+- A first-run device that has no replication session with the owner gives no such proof. The new link can then lose to the stale one until the transport's own stale close.
+- The re-ask sends only on a keyed link to the target (`keyed_link_in`). With no surviving link it counts `mesh_request_reissue_no_link` and sends nothing.
+
+**The busy-until-closed case: not covered.**
+- The device restarts while its join is held at the owner's door. The device's new process has a new request id and no record of the old one, so there is nothing to re-ask.
+- The owner's door still holds the old request on the stale link: pending and not an orphan. So the new request is refused `mesh_request_key_pending`, answered `Busy` (src/mesh/request.rs:615).
+- `Busy` is an answer, so nothing re-asks it, and the server ends the join `add_device.owner_busy`.
+- That repeats until the stale link closes (then the old request is an orphan, and a new one replaces it) or the old request's time runs out.
+
+**Ask for Edge (to forward as it stands):**
+
+> CIRISServer#996, the add-device join after the new device restarts (edge 47.6.3, and the candidate dae06a6 with the re-ask).
+>
+> 1. **Stale link after a restart, with no replication session.** A first-run device (unowned, no replication session with the owner's node) restarts and dials the owner again. The owner still holds a link to the device's old process. `FarEndLeft` needs frame-order proof from a replication session, which this pair never has, so the stale link can survive rule 1 and the device's new link loses until the transport's own stale close. The join request goes out on the new link and is lost, and the re-ask finds no keyed link (`mesh_request_reissue_no_link`). Please give rule 1 a proof that holds for an unowned joiner too. For example: a new link from the same peer key whose handshake is newer than the last frame received on the old link, or a keep-alive on a link that carries only the pairing plane. The newer link should then be kept.
+> 2. **A join held on a stale link refuses the restarted device's new join.** The door keeps the old join pending on the stale link (not an orphan, since the link is not known closed), and the new join from the same verified key is answered `Busy` / `mesh_request_key_pending` (src/mesh/request.rs:615) until that link closes. Please treat a pending request whose only links are older than the link the same key just proved a new request on as replaceable (orphan it, withdraw its pairing code with `Gone`, deliver the new one). Alternatively, make the `Busy` for `key_pending` on the join kind a wait the asker repeats, not a final answer.
+> 3. For both, a counter the host can read (for example `mesh_dial_stale_link_unproven`, `mesh_request_key_pending_stale`), so a harness run can tell this case from a real busy.
+>
+> The server side (0.7.7) shows a new join on a link whose earlier join was decided, answers a repeat join of a device it already seated with the same seat, and decides by the link the owner was shown after a move. The harness scenarios `add_device_after_restart` and `add_device_restart_mid_join` in CIRISServer `harness/scenarios_077/devices_scenarios.py` reproduce both cases.
+
+I did not add a server retry for a join answered `Busy`: that would be a server re-ask of the kind I was told not to build.
