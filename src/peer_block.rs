@@ -1,0 +1,599 @@
+//! **Blocking a person** (CIRISServer#1023, #1035 step 1): `PUT
+//! /v1/federation/peers/{key_id}/trust` with `{"trust": "blocked"}`, the
+//! route and body the app already sends from the peer card
+//! (`setFederationPeerTrust`).
+//!
+//! Until 0.7.7 this saved a label and nothing more, while the app said all
+//! traffic would be refused. A block is now two acts, as the Constitution, Persist
+//! and Edge sessions answered on #1035 (2026-12-19):
+//!
+//! 1. **The refusal** (CC 3.4, "A node's refusal of a peer"): one
+//!    `config:refused_peer` row about this node naming the peer, made by
+//!    persist's producer (`ask::moderation::refuse_peer`). While it stands the
+//!    node takes nothing new from the peer, a device of theirs or a node they
+//!    own, except every row of a room both are in and the rows it needs to
+//!    read what it holds. The refusing is persist's admission door (63.3) and
+//!    edge's store (47.6.0, "rows signed by a peer this node refuses are
+//!    refused by the store"). The server adds no check of its own.
+//! 2. **Leaving the rooms of two**: the person leaves every room of exactly
+//!    two they share with the peer, through the room's own leave. Once left it
+//!    is no longer a room both are in, so the refusal covers its messages,
+//!    rings and a re-founding. Larger shared rooms are not left; hiding the
+//!    peer's posts there is the client's.
+//!
+//! **Opt-in until the word is named** (the lead's ruling, 2026-12-22). The
+//! released app tells the person a block "only marks the person on this
+//! device" while `peer:block` is not named. So the app's plain request
+//! (`{"trust": "blocked"}`) saves the #261 label only, as in 0.7.6, and the two
+//! acts above run when the request asks for them (`"refuse": true`), or by
+//! default once [`BLOCK_REFUSES_BY_DEFAULT`] is turned on with the word.
+//!
+//! Any other trust word, while a refusal of the peer stands, is the unblock:
+//! every standing refusal row of the peer is withdrawn (CC 3.4: "lifted by its
+//! withdrawal and by nothing else"). It rejoins no room; a new invitation is
+//! needed. An address already shown is not taken back (CC 5.4.6). The other
+//! words stay the #261 label ([`crate::federation_peers`]).
+//!
+//! **Who signs.** CC 3.4: "The node or its live owner signs it", and the node,
+//! as the row's subject, may withdraw a refusal whoever signed it. The node
+//! signs here: its own row names no head and needs no person's key on the
+//! node. The leave is the person's own act, signed with the pen opened for
+//! this request; a delegate may do neither (`CapabilityVerb::ChatAuthor`, never
+//! delegatable).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use serde::Deserialize;
+
+use ciris_persist::ask::claims::{refusals_in_force, refused_list};
+use ciris_persist::ask::moderation::{refuse_peer, RefusedPeer};
+use ciris_persist::ask::produce::claim_withdraw;
+use ciris_persist::federation::edition2::names::RowId;
+#[allow(unused_imports)]
+use ciris_persist::federation::FederationDirectory as _;
+
+use crate::auth::gate::CapabilityVerb;
+use crate::auth::refusal::refuse;
+use crate::contacts_chat::{require_owner, require_verb, ChatState, Owner};
+use crate::gone::persist::prelude::Engine;
+use crate::rooms::{RoomView, Writer};
+
+/// The word in `features` of `GET /v1/federation/conformance` that will say
+/// this node serves a block that refuses (CIRISServer#1023): the app turns its
+/// "all traffic will be refused" text back on from it, never from a version
+/// (CIRISClient#512).
+///
+/// **Not named yet.** It is named only once everything in [`NOT_YET`] is
+/// refused; until then the word would promise what the node does not do,
+/// which is #1023's own defect. `tests::the_word_is_not_named_while_gaps_stand`
+/// holds that.
+pub const FEATURE: &str = "peer:block";
+
+/// Whether a plain `{"trust": "blocked"}` refuses the peer and leaves the
+/// rooms of two. `false` while [`NOT_YET`] is non-empty: a plain block then
+/// saves the label only, as the released app says it does. This and the
+/// [`FEATURE`] word in `conformance.rs` are turned on together, in one change,
+/// when the three gaps of [`NOT_YET`] close
+/// (`tests::the_default_and_the_word_turn_on_together`).
+pub const BLOCK_REFUSES_BY_DEFAULT: bool = false;
+
+/// What still reaches this node from a blocked person at persist 63.3.1 /
+/// edge 47.6, each with why, stated in every block answer (`block.not_yet`,
+/// `[{what, why}]`) so a caller is not told more than happens. Each is a gap
+/// below the server, with a ruling:
+///
+/// - `invitation`: a new invitation. Its rows are signed by a fresh room key
+///   that persist's `refused_at` does not tie to the person (CC 3.4: a row is
+///   from the peer where its signer is "the peer, a device of theirs or a node
+///   they own"), and the server holds an invitation whatever the door said of
+///   its rows (to change with persist's door, not before).
+/// - `contact_request`: a contact request. CC 3.4 (rc24): "A row addressed to
+///   the node's person as a request is none of the three, whatever its family,
+///   and it is not taken." Persist's `taken_anyway` does not exclude it yet.
+/// - `direct_link`: the direct link. CC 5.4.6: "A yes also ends when its
+///   giver's node refuses the peer"; persist's `may_show_address` reads no
+///   refusal yet.
+pub const NOT_YET: &[(&str, &str)] = &[
+    (
+        "invitation",
+        "a new invitation's rows are signed by a room key persist's refused_at does not tie to the person (CC 3.4)",
+    ),
+    (
+        "contact_request",
+        "CC 3.4: \"A row addressed to the node's person as a request is none of the three, whatever its family, \
+         and it is not taken\"; persist's taken_anyway does not exclude it yet",
+    ),
+    (
+        "direct_link",
+        "CC 5.4.6: \"A yes also ends when its giver's node refuses the peer\"; persist's may_show_address reads no \
+         refusal yet",
+    ),
+];
+
+/// [`NOT_YET`] as the answer states it.
+fn not_yet_json() -> serde_json::Value {
+    NOT_YET
+        .iter()
+        .map(|(what, why)| serde_json::json!({ "what": what, "why": why }))
+        .collect()
+}
+
+/// What a block refuses today: every row the person, a device of theirs or a
+/// node they own signs, outside a room both are in (persist's admission door,
+/// CC 3.4); and the rooms of two, which the blocker leaves.
+const REFUSES: &[&str] = &["rows_they_sign_outside_a_shared_room", "rooms_of_two_left"];
+
+/// The trust word that blocks.
+const BLOCKED: &str = "blocked";
+
+/// Body for `PUT /v1/federation/peers/{key_id}/trust` — the agent's
+/// `FederationPeerTrustUpdateRequest` (`extra="forbid"` ⇒ `deny_unknown_fields`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustUpdateRequest {
+    trust: String,
+    /// With `blocked`: `true` refuses the peer and leaves the rooms of two;
+    /// `false` saves the label only. Absent: [`BLOCK_REFUSES_BY_DEFAULT`].
+    #[serde(default)]
+    refuse: Option<bool>,
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
+}
+
+/// This node's refusals in force, per peer (persist `refused_list`: the
+/// `config:refused_peer` rows that stand, and a legacy `refused_peers` set's
+/// peers). Read for the peer list and card: a store that cannot answer reads
+/// as none, and is logged.
+pub(crate) async fn refused_here(engine: &Arc<Engine>) -> BTreeSet<String> {
+    let node = match node_of(engine).await {
+        Ok((_, pen)) => pen.iss,
+        Err(e) => {
+            tracing::warn!(error = %e, "peer block: this node's key is not readable; no refusal is shown");
+            return BTreeSet::new();
+        }
+    };
+    match refused_list(engine.federation_directory().as_ref(), &node).await {
+        Ok(m) => m.into_keys().collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "peer block: the refusals in force do not read; none is shown");
+            BTreeSet::new()
+        }
+    }
+}
+
+/// The engine that signs as this node and its pen (the config plane's,
+/// [`crate::graph_config::node_pen`]: a refusal is a `config:` row about
+/// the node).
+async fn node_of(engine: &Arc<Engine>) -> anyhow::Result<(Engine, ciris_persist::ask::produce::Pen)> {
+    let signing = crate::graph_config::plane_engine(engine)?;
+    let pen = crate::graph_config::node_pen(&signing).await?;
+    Ok((signing, pen))
+}
+
+/// The refusal rows of `peer` that stand on this node (persist
+/// `refusals_in_force`), with the node's signing engine and pen.
+async fn standing_of(
+    engine: &Arc<Engine>,
+    peer: &str,
+) -> Result<(Engine, ciris_persist::ask::produce::Pen, Vec<RowId>), Response> {
+    let (signing, pen) = node_of(engine).await.map_err(|e| unavailable(format!("this node's key: {e}")))?;
+    let refusals = refusals_in_force(engine.federation_directory().as_ref(), &pen.iss)
+        .await
+        .map_err(|e| unavailable(format!("refusals_in_force: {e}")))?;
+    let rows = refusals.standing.get(peer).cloned().unwrap_or_default();
+    Ok((signing, pen, rows))
+}
+
+fn unavailable(detail: String) -> Response {
+    refuse(StatusCode::SERVICE_UNAVAILABLE, "peer.block_store_unavailable", detail)
+}
+
+/// Sign `draft` as the node and put it through the door, as a config write
+/// does ([`crate::graph_config::set_config`]). Answers the row id.
+async fn sign_put(
+    engine: &Arc<Engine>,
+    signing: &Engine,
+    draft: &ciris_persist::federation::edition2::emit::Draft,
+    what: &str,
+) -> Result<RowId, Response> {
+    let statement = signing
+        .sign_draft(draft)
+        .await
+        .map_err(|e| unavailable(format!("sign the {what}: {e}")))?;
+    engine
+        .put_edition2_statement(&statement, None)
+        .await
+        .map_err(|e| unavailable(format!("put the {what}: {e}")))?;
+    crate::graph_config::invalidate_engine(engine);
+    crate::mesh_runtime::wake_store().await;
+    RowId::of_statement(&statement).ok_or_else(|| unavailable(format!("the {what} names no row")))
+}
+
+/// **Refuse `peer`**: one `config:refused_peer` row, unless one already
+/// stands (a second block writes nothing: two rows naming one peer would both
+/// stand and each need its own withdrawal). Answers the standing rows and
+/// whether they were there before.
+async fn refuse_peer_here(engine: &Arc<Engine>, peer: &str) -> Result<(Vec<RowId>, bool), Response> {
+    let (signing, pen, standing) = standing_of(engine, peer).await?;
+    if !standing.is_empty() {
+        return Ok((standing, true));
+    }
+    let draft = refuse_peer(
+        &pen,
+        &RefusedPeer {
+            node: &pen.iss,
+            peer,
+            // The node's own row exercises no standing and names no head
+            // (CC 3.4, "A node's configuration leaf is one slot").
+            head: None,
+            asserted_at_ms: now_ms(),
+        },
+    )
+    .map_err(|e| refuse(StatusCode::BAD_REQUEST, "peer.block_malformed", format!("refuse_peer: {e}")))?;
+    let row = sign_put(engine, &signing, &draft, "refusal").await?;
+    tracing::info!(peer = %peer, row = %row.hex(), "peer block: this node refuses the peer (CC 3.4)");
+    Ok((vec![row], false))
+}
+
+/// **Lift every refusal of `peer`**: a withdrawal by the node of each
+/// standing row. The node may withdraw its own row and, as the row's subject,
+/// its owner's (CC 3.4). Answers the rows withdrawn.
+async fn withdraw_refusals(engine: &Arc<Engine>, peer: &str) -> Result<Vec<RowId>, Response> {
+    let (signing, pen, standing) = standing_of(engine, peer).await?;
+    let dir = engine.federation_directory();
+    let mut out = Vec::with_capacity(standing.len());
+    for id in standing {
+        let statement = dir
+            .edition2_voices(&id)
+            .await
+            .map_err(|e| unavailable(format!("the refusal {}: {e}", id.hex())))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| unavailable(format!("the refusal {} is not held whole", id.hex())))?;
+        // `head` None: the signer's or the subject's own withdrawal.
+        let draft = claim_withdraw(&pen, &statement, None, now_ms())
+            .map_err(|e| unavailable(format!("claim_withdraw {}: {e}", id.hex())))?;
+        sign_put(engine, &signing, &draft, "withdrawal").await?;
+        tracing::info!(peer = %peer, row = %id.hex(), "peer block: a refusal of the peer is withdrawn");
+        out.push(id);
+    }
+    Ok(out)
+}
+
+/// Whether `room` is a room of exactly two that the owner shares with
+/// `peer`: the two-person chat this node keeps with them, or a room whose
+/// roster is two keys, the other one the peer's (a public room's roster
+/// names the person; a private room's names a room key, read through the
+/// binding this node opened for it).
+async fn shared_room_of_two(
+    st: &ChatState,
+    owner: &Owner,
+    room: &RoomView,
+    peer: &str,
+    peer_nodes: &BTreeSet<String>,
+) -> bool {
+    if st.rooms.pair_with(&room.group).await.as_deref() == Some(peer) {
+        return true;
+    }
+    if room.roster.len() != 2 {
+        return false;
+    }
+    let me = st.rooms.speaker(room, &owner.key_id).await.ok().flatten();
+    let Some(other) = room.roster.iter().find(|k| Some(k.as_str()) != me.as_deref()) else {
+        return false;
+    };
+    if other == peer {
+        return true;
+    }
+    match st.rooms.node_of_room_key(&room.group, other).await {
+        Some(node) => peer_nodes.contains(&node),
+        None => false,
+    }
+}
+
+/// **Leave every room of exactly two shared with `peer`** (the second act of
+/// a block), through the room's own leave ([`crate::rooms::RoomsHost::leave`]).
+/// Answers the rooms left and, for each one not left, why.
+async fn leave_rooms_of_two(
+    st: &ChatState,
+    owner: &Owner,
+    pen: &Writer,
+    peer: &str,
+    peer_nodes: &BTreeSet<String>,
+) -> (Vec<String>, Vec<serde_json::Value>) {
+    let rooms = match st.rooms.rooms_of(&owner.key_id).await {
+        Ok(r) => r,
+        Err(r) => {
+            return (
+                Vec::new(),
+                vec![serde_json::json!({ "community_id": null, "reason_id": r.reason, "detail": r.detail })],
+            )
+        }
+    };
+    let (mut left, mut not_left) = (Vec::new(), Vec::new());
+    for room in rooms {
+        if !shared_room_of_two(st, owner, &room, peer, peer_nodes).await {
+            continue;
+        }
+        match st.rooms.leave(&room, pen).await {
+            Ok(_) => {
+                tracing::info!(room = %room.group, peer = %peer, "peer block: left the room of two");
+                left.push(room.group);
+            }
+            Err(r) => {
+                tracing::warn!(room = %room.group, reason = r.reason, detail = %r.detail, "peer block: the room of two was not left");
+                not_left.push(serde_json::json!({
+                    "community_id": room.group,
+                    "reason_id": r.reason,
+                    "detail": r.detail,
+                }));
+            }
+        }
+    }
+    (left, not_left)
+}
+
+/// The peer and the nodes they own (an owner reading that fails reads none).
+async fn peer_nodes_of(st: &ChatState, peer: &str) -> BTreeSet<String> {
+    let dir = st.engine.federation_directory();
+    let mut nodes: BTreeSet<String> = crate::auth::ownership::nodes_owned_by(dir.as_ref(), peer)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    nodes.insert(peer.to_owned());
+    nodes
+}
+
+/// **The invitations this node already holds from the peer** (the
+/// Constitution session's answer on #1035, 2026-12-22): a refusal takes
+/// nothing new and drops nothing held (CC 3.4: it "changes no count" and is
+/// "never a verdict on the peer"), and a decline is the person's own signed
+/// act. So the block answer lists them, each with the decline the app may
+/// offer (`POST /v1/self/invites/{proposal_id}/decline`,
+/// [`crate::membership_invites`]), and declines nothing itself.
+///
+/// An invitation is the peer's when it is their chat of two (`pair_with`),
+/// when its inviting voice is the peer (a public room), or when the inviting
+/// room key reaches a node of the peer through the in-room binding the
+/// invitation carried.
+async fn held_invitations_from(st: &ChatState, peer: &str, peer_nodes: &BTreeSet<String>) -> Vec<serde_json::Value> {
+    let held = match st.rooms.invitations().await {
+        Ok(h) => h,
+        Err(r) => {
+            tracing::warn!(reason = r.reason, detail = %r.detail, "peer block: the held invitations do not read");
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for i in held {
+        let from_peer = i.pair_with.as_deref() == Some(peer)
+            || i.inviter == peer
+            || match st.rooms.node_of_room_key(&i.room, &i.inviter).await {
+                Some(node) => peer_nodes.contains(&node),
+                None => false,
+            };
+        if !from_peer {
+            continue;
+        }
+        out.push(serde_json::json!({
+            "proposal_id": i.room,
+            "group_id": i.room,
+            "group_name": i.name,
+            "is_pair_room": i.pair_with.is_some(),
+            "decline": {
+                "method": "POST",
+                "path": format!("/v1/self/invites/{}/decline", i.room),
+            },
+        }));
+    }
+    out
+}
+
+fn hexes(rows: &[RowId]) -> Vec<String> {
+    rows.iter().map(RowId::hex).collect()
+}
+
+/// `PUT /v1/federation/peers/{key_id}/trust` (OWNER) → `{ "data":
+/// LocalPeerState, "block": {…} }`. `blocked` refuses the peer and leaves
+/// the rooms of two; any other word lifts a standing refusal and keeps the
+/// word as the #261 label. 404 `PEER_NOT_FOUND` for a key not in the
+/// directory, as before.
+async fn set_trust(
+    State(st): State<ChatState>,
+    Path(key_id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let owner = match require_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let req: TrustUpdateRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return refuse(StatusCode::BAD_REQUEST, "peer.trust_malformed", format!("expected {{\"trust\": \"…\"}}: {e}")),
+    };
+    if !crate::federation_peers::TRUST_VOCAB.contains(&req.trust.as_str()) {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "peer.trust_malformed",
+            format!(
+                "trust must be one of {}: got {:?}",
+                crate::federation_peers::TRUST_VOCAB.join("|"),
+                req.trust
+            ),
+        );
+    }
+    let key_id = key_id.trim().to_owned();
+    let rec = match st.engine.federation_directory().lookup_public_key(&key_id).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => return crate::federation_peers::peer_not_found(&key_id),
+        Err(e) => return unavailable(format!("store: {e}")),
+    };
+    if req.trust == BLOCKED && req.refuse.unwrap_or(BLOCK_REFUSES_BY_DEFAULT) {
+        block(&st, &headers, &owner, rec, &key_id).await
+    } else {
+        unblock_and_label(&st, &owner, rec, &key_id, &req.trust).await
+    }
+}
+
+async fn block(
+    st: &ChatState,
+    headers: &HeaderMap,
+    owner: &Owner,
+    rec: crate::gone::persist::federation::types::KeyRecord,
+    peer: &str,
+) -> Response {
+    if let Some(r) = require_verb(owner, CapabilityVerb::ChatAuthor, "peer.block_delegation_denied") {
+        return r;
+    }
+    if peer == owner.key_id || peer == owner.node_key_id {
+        return refuse(StatusCode::BAD_REQUEST, "peer.block_self", "You can't block yourself.");
+    }
+    // The person's pen first: a block that could not leave its rooms of two
+    // is not written at all.
+    let pen = match crate::communities::chat_pen_of(st, headers, owner).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let (rows, already) = match refuse_peer_here(&st.engine, peer).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let peer_nodes = peer_nodes_of(st, peer).await;
+    let (left, not_left) = leave_rooms_of_two(st, owner, &pen, peer, &peer_nodes).await;
+    let held = held_invitations_from(st, peer, &peer_nodes).await;
+    let data = crate::federation_peers::peer_state(&st.engine, rec, true).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "data": data,
+            "block": {
+                "refused": true,
+                "refusal_rows": hexes(&rows),
+                "already_refused": already,
+                "left_rooms": left,
+                "rooms_not_left": not_left,
+                "refuses": REFUSES,
+                "not_yet": not_yet_json(),
+                "held_invitations": held,
+            },
+        })),
+    )
+        .into_response()
+}
+
+async fn unblock_and_label(
+    st: &ChatState,
+    owner: &Owner,
+    rec: crate::gone::persist::federation::types::KeyRecord,
+    peer: &str,
+    trust: &str,
+) -> Response {
+    let standing = match standing_of(&st.engine, peer).await {
+        Ok((_, _, rows)) => rows,
+        Err(r) => return r,
+    };
+    let mut withdrawn: Vec<RowId> = Vec::new();
+    // Any word but `blocked` lifts a standing refusal, whatever the body says;
+    // a plain `blocked` (the label) leaves it standing.
+    if trust != BLOCKED && !standing.is_empty() {
+        if let Some(r) = require_verb(owner, CapabilityVerb::ChatAuthor, "peer.block_delegation_denied") {
+            return r;
+        }
+        withdrawn = match withdraw_refusals(&st.engine, peer).await {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
+    }
+    let label_kept =
+        match crate::federation_peers::write_trust_label(&st.engine, peer, trust, &owner.caller.wa_id).await {
+            Ok(k) => k,
+            Err(r) => return r,
+        };
+    // A legacy `refused_peers` set may still name the peer: it is read, never
+    // written, and ends only with its `config:admission` row (CC 3.4).
+    let refused = refused_here(&st.engine).await.contains(peer);
+    let data = crate::federation_peers::peer_state(&st.engine, rec, refused).await;
+    let mut block: BTreeMap<&str, serde_json::Value> = BTreeMap::new();
+    block.insert("refused", serde_json::json!(refused));
+    block.insert("withdrawn_rows", serde_json::json!(hexes(&withdrawn)));
+    block.insert("label_kept", serde_json::json!(label_kept));
+    (StatusCode::OK, Json(serde_json::json!({ "data": data, "block": block }))).into_response()
+}
+
+/// The block route, on the chat state (it leaves rooms with the person's pen).
+pub(crate) fn routes() -> Router<ChatState> {
+    Router::new().route("/v1/federation/peers/{key_id}/trust", axum::routing::put(set_trust))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The word the app reads (CIRISClient#512). A rename is a wire break: the
+    /// app would hide a block that works.
+    #[test]
+    fn the_feature_word_is_the_one_the_app_reads() {
+        assert_eq!(FEATURE, "peer:block");
+    }
+
+    /// The default and the conformance word go on together: a plain block
+    /// that refuses while the word is unnamed does more than the app says; a
+    /// named word while a plain block only labels promises what is not done.
+    #[test]
+    fn the_default_and_the_word_turn_on_together() {
+        let named = include_str!("conformance.rs").contains("peer_block::FEATURE");
+        assert_eq!(BLOCK_REFUSES_BY_DEFAULT, named, "BLOCK_REFUSES_BY_DEFAULT and the conformance word disagree");
+        assert_eq!(BLOCK_REFUSES_BY_DEFAULT, NOT_YET.is_empty(), "the default may go on only when NOT_YET is empty");
+    }
+
+    /// A plain block is the label; `refuse` asks for the two acts.
+    #[test]
+    fn a_plain_block_does_not_ask_for_the_refusal() {
+        let plain: TrustUpdateRequest = serde_json::from_str(r#"{"trust":"blocked"}"#).expect("parse");
+        assert!(!plain.refuse.unwrap_or(BLOCK_REFUSES_BY_DEFAULT));
+        let asked: TrustUpdateRequest = serde_json::from_str(r#"{"trust":"blocked","refuse":true}"#).expect("parse");
+        assert_eq!(asked.refuse, Some(true));
+    }
+
+    /// **The node does not name `peer:block` while a block lets things through.**
+    /// The app's text says all traffic will be refused. Three gaps must close
+    /// first (CIRISServer#1023, #1035 step 1):
+    /// 1. a new invitation from the blocked person still arrives (persist
+    ///    `ask::claims::refused_at` does not resolve a room key to its person;
+    ///    the server's `hold_invitation` ignores the door's verdict);
+    /// 2. the direct link is not ended: CC 5.4.6 "A yes also ends when its
+    ///    giver's node refuses the peer", and persist's
+    ///    `ask::reads::may_show_address` reads no refusal;
+    /// 3. a contact request still arrives: CC 3.4 (rc24) rules "A row addressed
+    ///    to the node's person as a request is none of the three, whatever its
+    ///    family, and it is not taken", and persist's `taken_anyway` does not
+    ///    exclude it yet.
+    /// When they close, empty [`NOT_YET`], name the word in `conformance.rs`,
+    /// and turn this test around.
+    #[test]
+    fn the_word_is_not_named_while_gaps_stand() {
+        let conformance = include_str!("conformance.rs");
+        assert!(!NOT_YET.is_empty(), "NOT_YET is empty: name the word and turn this test around");
+        assert!(
+            !conformance.contains("peer_block::FEATURE") && !conformance.contains(FEATURE),
+            "conformance.rs names the block's feature word while {NOT_YET:?} still reach the node"
+        );
+    }
+
+    /// The body is the agent's shape, strictly.
+    #[test]
+    fn the_body_is_one_trust_word() {
+        let ok: TrustUpdateRequest = serde_json::from_str(r#"{"trust":"blocked"}"#).expect("parse");
+        assert_eq!(ok.trust, BLOCKED);
+        assert!(serde_json::from_str::<TrustUpdateRequest>(r#"{"trust":"blocked","why":"x"}"#).is_err());
+    }
+}

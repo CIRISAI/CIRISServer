@@ -23,7 +23,11 @@
 //!   - `PUT /v1/federation/peers/{key_id}/trust` (OWNER) — body
 //!     `{ "trust": "trusted"|"untrusted"|"blocked"|"unknown" }` → `{ "data":
 //!     LocalPeerState }` (the agent's `SuccessResponse(data=updated)` envelope;
-//!     the client's `decodeFederationEnvelope` unwraps `data`).
+//!     the client's `decodeFederationEnvelope` unwraps `data`). Served from
+//!     0.7.7 by [`crate::peer_block`] on the chat state: `blocked` with
+//!     `"refuse": true` refuses the peer and leaves the rooms of two
+//!     (CIRISServer#1023); a plain `blocked` and the other words are the label
+//!     written here ([`write_trust_label`]) until `peer:block` is named.
 //!   - `PUT /v1/federation/peers/{key_id}/appearance` (OWNER) — body
 //!     `{ "appearance": { "icon"?, "fg_color"?, "bg_color"? } }` → same envelope.
 //!   - `GET /v1/federation/peers/{key_id}/sas` → `{ "data": { "key_id",
@@ -57,8 +61,11 @@
 //!   - `canonical`  ← the `identity_type` set contains `canonical` (the
 //!     authoritative `admission::is_canonical` predicate — earned via
 //!     anchor-scrub, not guessed from role/key_id).
-//!   - `trust`  ← the owner's sideband override if one exists, else `"trusted"`
-//!     (a directory row is an admitted key).
+//!   - `trust`  ← `"blocked"` while a refusal of the peer stands
+//!     ([`crate::peer_block::refused_here`]), else the owner's sideband label
+//!     if one exists, else `"trusted"` (a directory row is an admitted key).
+//!   - `refused`  ← whether a refusal of the peer stands (a `blocked` label
+//!     alone refuses nothing).
 //!   - `first_seen`  ← record `valid_from` (RFC3339).
 //!   - `appearance`  ← the owner's sideband annotation (Sideband convention:
 //!     appearance is a LOCAL-user annotation, never trusted from the wire).
@@ -140,7 +147,7 @@ async fn self_key_id(st: &PeersState) -> Result<String, Response> {
 /// `routes/federation/peers.py`'s `PEER_NOT_FOUND` envelope verbatim
 /// (`{"error", "key_id", "detail"}`), so a client that pattern-matches the
 /// agent shape keeps working against the node.
-fn peer_not_found(key_id: &str) -> Response {
+pub(crate) fn peer_not_found(key_id: &str) -> Response {
     (
         StatusCode::NOT_FOUND,
         Json(serde_json::json!({
@@ -342,6 +349,9 @@ struct LocalPeerState {
     /// One of "trusted"|"untrusted"|"blocked"|"unknown". A directory row is an
     /// admitted key ⇒ "trusted", unless the owner wrote a sideband override.
     trust: String,
+    /// Whether a refusal of the peer stands on this node (CIRISServer#1023):
+    /// `trust: "blocked"` alone may be a label that refuses nothing.
+    refused: bool,
     /// RFC3339 — the record's `valid_from`.
     first_seen: String,
     // Per-peer user sideband (#261) — overlaid from the config-as-CEG rows
@@ -397,10 +407,24 @@ async fn is_canonical(
     }
 }
 
+/// The `trust` word a peer reads as: `blocked` while a refusal stands
+/// (CIRISServer#1023, CC 3.4), else the owner's label (a `blocked` label reads
+/// `blocked`, as before 0.7.7), else `default`. Whether a refusal stands is
+/// [`LocalPeerState::refused`].
+fn trust_word(sideband: Option<&PeerSideband>, refused: bool, default: &str) -> String {
+    if refused {
+        return "blocked".to_string();
+    }
+    sideband
+        .and_then(|s| s.trust.clone())
+        .unwrap_or_else(|| default.to_string())
+}
+
 async fn to_peer(
     dir: &dyn crate::gone::persist::federation::FederationDirectory,
     rec: KeyRecord,
     sideband: Option<&PeerSideband>,
+    refused: bool,
 ) -> LocalPeerState {
     let canonical = is_canonical(dir, &rec).await;
     LocalPeerState {
@@ -408,9 +432,8 @@ async fn to_peer(
         pubkey_ed25519_base64: rec.pubkey_ed25519_base64,
         pubkey_ml_dsa_65_base64: rec.pubkey_ml_dsa_65_base64,
         canonical,
-        trust: sideband
-            .and_then(|s| s.trust.clone())
-            .unwrap_or_else(|| "trusted".to_string()),
+        trust: trust_word(sideband, refused, "trusted"),
+        refused,
         first_seen: rec.valid_from.to_rfc3339(),
         appearance: sideband.and_then(|s| s.appearance.clone()),
         alias_override: None,
@@ -425,6 +448,7 @@ async fn to_peer(
 async fn collect_peers(st: &PeersState) -> Result<Vec<LocalPeerState>, Response> {
     let self_key_id = self_key_id(st).await?;
     let sidebands = load_all_sidebands(st).await;
+    let refused = crate::peer_block::refused_here(&st.engine).await;
     let dir = st.engine.federation_directory();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut peers: Vec<LocalPeerState> = Vec::new();
@@ -441,7 +465,8 @@ async fn collect_peers(st: &PeersState) -> Result<Vec<LocalPeerState>, Response>
                 continue; // already collected under an earlier identity_type
             }
             let sideband = sidebands.get(&rec.key_id);
-            peers.push(to_peer(dir.as_ref(), rec, sideband).await);
+            let is_refused = refused.contains(&rec.key_id);
+            peers.push(to_peer(dir.as_ref(), rec, sideband, is_refused).await);
         }
     }
 
@@ -466,6 +491,7 @@ async fn collect_peers(st: &PeersState) -> Result<Vec<LocalPeerState>, Response>
                     continue;
                 }
                 let sideband = sidebands.get(&a.key_id);
+                let is_refused = refused.contains(&a.key_id);
                 peers.push(LocalPeerState {
                     key_id: a.key_id,
                     pubkey_ed25519_base64: a.pubkey_ed25519_base64,
@@ -474,9 +500,8 @@ async fn collect_peers(st: &PeersState) -> Result<Vec<LocalPeerState>, Response>
                     // "unknown" is the DEFAULT, not a constant: an owner who has
                     // explicitly marked this key (say `blocked`) means it, and a
                     // bookmark is exactly where that matters most.
-                    trust: sideband
-                        .and_then(|s| s.trust.clone())
-                        .unwrap_or_else(|| "unknown".to_string()),
+                    trust: trust_word(sideband, is_refused, "unknown"),
+                    refused: is_refused,
                     first_seen: a.first_seen_at.to_rfc3339(),
                     appearance: sideband.and_then(|s| s.appearance.clone()),
                     alias_override: None,
@@ -579,10 +604,12 @@ async fn get_peer(State(st): State<PeersState>, Path(key_id): Path<String>) -> R
         Ok(sb) => sb,
         Err(resp) => return resp,
     };
+    let refused = crate::peer_block::refused_here(&st.engine).await.contains(&key_id);
     let peer = to_peer(
         st.engine.federation_directory().as_ref(),
         rec,
         sideband.as_ref(),
+        refused,
     )
     .await;
     (
@@ -596,15 +623,7 @@ async fn get_peer(State(st): State<PeersState>, Path(key_id): Path<String>) -> R
 
 /// The agent's `PeerTrustState` wire vocabulary — locked to Edge's
 /// `EdgePeerTrust` enum; don't extend without an Edge counterpart.
-const TRUST_VOCAB: &[&str] = &["trusted", "untrusted", "blocked", "unknown"];
-
-/// Body for `PUT /v1/federation/peers/{key_id}/trust` — the agent's
-/// `FederationPeerTrustUpdateRequest` (`extra="forbid"` ⇒ `deny_unknown_fields`).
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TrustUpdateRequest {
-    trust: String,
-}
+pub(crate) const TRUST_VOCAB: &[&str] = &["trusted", "untrusted", "blocked", "unknown"];
 
 /// Body for `PUT /v1/federation/peers/{key_id}/appearance` — the agent's
 /// `FederationPeerAppearanceUpdateRequest`.
@@ -635,48 +654,35 @@ async fn sideband_put_prologue(
     Ok((caller, rec))
 }
 
-/// `PUT /v1/federation/peers/{key_id}/trust` (OWNER) → `{ "data":
-/// LocalPeerState }` with the new trust applied. 404 `PEER_NOT_FOUND` for a
-/// key not in the directory — same as the agent's seeder-miss.
-async fn set_peer_trust(
-    State(st): State<PeersState>,
-    Path(key_id): Path<String>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let (caller, rec) = match sideband_put_prologue(&st, &headers, &key_id).await {
-        Ok(x) => x,
-        Err(resp) => return resp,
-    };
-    let req: TrustUpdateRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
-    };
-    if !TRUST_VOCAB.contains(&req.trust.as_str()) {
-        return err(
-            StatusCode::BAD_REQUEST,
-            &format!(
-                "trust must be one of {}: got {:?}",
-                TRUST_VOCAB.join("|"),
-                req.trust
-            ),
-        );
+/// The trust LABEL of a peer (#261), `blocked` included: a plain block is the
+/// label until [`crate::peer_block::BLOCK_REFUSES_BY_DEFAULT`] (the route's
+/// handler is [`crate::peer_block`]). An id
+/// that cannot name a config leaf keeps no label and answers `Ok(false)`: a
+/// person's identity reference holds `:` and the store refused it with a 500
+/// (CIRISServer#1023, the 0.7.3 run), which turned an unblock into a failure.
+pub(crate) async fn write_trust_label(
+    engine: &Arc<Engine>,
+    key_id: &str,
+    trust: &str,
+    updated_by: &str,
+) -> Result<bool, Response> {
+    if graph_config::config_key_is_a_leaf(&sideband_config_key(key_id)).is_err() {
+        return Ok(false);
     }
-    let mut sideband = match load_sideband(&st, &key_id).await {
-        Ok(sb) => sb.unwrap_or_default(),
-        Err(resp) => return resp,
-    };
-    sideband.trust = Some(req.trust);
-    if let Err(resp) = store_sideband(&st, &key_id, &sideband, &caller.wa_id).await {
-        return resp;
-    }
-    let peer = to_peer(
-        st.engine.federation_directory().as_ref(),
-        rec,
-        Some(&sideband),
-    )
-    .await;
-    (StatusCode::OK, Json(serde_json::json!({ "data": peer }))).into_response()
+    let st = PeersState { engine: Arc::clone(engine) };
+    let mut sideband = load_sideband(&st, key_id).await?.unwrap_or_default();
+    sideband.trust = Some(trust.to_owned());
+    store_sideband(&st, key_id, &sideband, updated_by).await?;
+    Ok(true)
+}
+
+/// A peer as the trust route answers it (`LocalPeerState`, JSON), with
+/// `refused` the reading of [`crate::peer_block::refused_here`].
+pub(crate) async fn peer_state(engine: &Arc<Engine>, rec: KeyRecord, refused: bool) -> serde_json::Value {
+    let st = PeersState { engine: Arc::clone(engine) };
+    let sideband = load_sideband(&st, &rec.key_id).await.ok().flatten();
+    let peer = to_peer(engine.federation_directory().as_ref(), rec, sideband.as_ref(), refused).await;
+    serde_json::to_value(&peer).unwrap_or(serde_json::Value::Null)
 }
 
 /// `PUT /v1/federation/peers/{key_id}/appearance` (OWNER) → `{ "data":
@@ -703,10 +709,12 @@ async fn set_peer_appearance(
     if let Err(resp) = store_sideband(&st, &key_id, &sideband, &caller.wa_id).await {
         return resp;
     }
+    let refused = crate::peer_block::refused_here(&st.engine).await.contains(&key_id);
     let peer = to_peer(
         st.engine.federation_directory().as_ref(),
         rec,
         Some(&sideband),
+        refused,
     )
     .await;
     (StatusCode::OK, Json(serde_json::json!({ "data": peer }))).into_response()
@@ -766,12 +774,9 @@ pub fn router(engine: Arc<Engine>) -> Router {
             "/v1/federation/people/{fed_id}/nodes",
             axum::routing::get(person_nodes),
         )
-        // The #261 write sideband + SAS (see module doc): owner-gated PUTs,
-        // unauthenticated SAS read — the routes the agent wave-2 purge deletes.
-        .route(
-            "/v1/federation/peers/{key_id}/trust",
-            axum::routing::put(set_peer_trust),
-        )
+        // The #261 write sideband (see module doc): owner-gated PUTs. The
+        // trust PUT is `crate::peer_block`'s from 0.7.7, on the chat state (a
+        // block leaves rooms with the person's pen, CIRISServer#1023).
         .route(
             "/v1/federation/peers/{key_id}/appearance",
             axum::routing::put(set_peer_appearance),
