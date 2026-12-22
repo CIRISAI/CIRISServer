@@ -663,6 +663,51 @@ impl RoomsHost {
 #[cfg(test)]
 mod tests {
     use super::{invitation_held, HeldAbout, LeftRoom};
+    use crate::rooms::epoch_recipients;
+    use ciris_persist::ask::seats::WrapTo;
+
+    fn wt(voice: &str, key: &str) -> WrapTo {
+        WrapTo { voice: voice.into(), key: key.into(), roster_heads: Vec::new() }
+    }
+
+    fn keys(v: &[WrapTo]) -> Vec<&str> {
+        v.iter().map(|t| t.key.as_str()).collect()
+    }
+
+    /// CC 4.4.3.16 (round 4): who a mint of A's voice is granted to by the
+    /// sweep. A = alice's voice (her key a1 is this node's, `own`).
+    #[test]
+    fn an_earlier_epoch_goes_only_to_a_voice_that_holds_it() {
+        // (b) Carol joined after A's epoch 1 rotated out (A is on epoch 2):
+        // epoch 1 is not hers; A's current epoch 2 is.
+        let wrap = vec![wt("A", "a1"), wt("B", "b1"), wt("C", "c1")];
+        let e1_unreached = vec![wt("A", "a1"), wt("C", "c1")];
+        assert!(epoch_recipients(e1_unreached.clone(), &wrap, "a1", "A", false, false).is_empty(),
+            "a new member gets no earlier epoch");
+        assert_eq!(keys(&epoch_recipients(e1_unreached, &wrap, "a1", "A", false, true)), vec!["c1"],
+            "the current epoch goes to every key it has not reached");
+
+        // (a) Bob left (key b1 ended) and came back under a NEW room key b2,
+        // a new voice B2: none of A's earlier epochs reaches it.
+        let wrap = vec![wt("A", "a1"), wt("B2", "b2")];
+        assert!(epoch_recipients(vec![wt("B2", "b2")], &wrap, "a1", "A", false, false).is_empty(),
+            "one who came back is a new member: no earlier epoch");
+
+        // (c) Bob's later device b3 (a further key of his voice B, which holds
+        // epoch 1 through b1): epoch 1 reaches b3.
+        let wrap = vec![wt("A", "a1"), wt("B", "b1"), wt("B", "b3")];
+        assert_eq!(keys(&epoch_recipients(vec![wt("A", "a1"), wt("B", "b3")], &wrap, "a1", "A", false, false)), vec!["b3"],
+            "a member's new device gets the epochs its voice holds");
+
+        // The minter's own later device (a2, voice A): A holds its own mint.
+        let wrap = vec![wt("A", "a1"), wt("A", "a2"), wt("B", "b1")];
+        assert_eq!(keys(&epoch_recipients(vec![wt("A", "a1"), wt("A", "a2")], &wrap, "a1", "A", false, false)), vec!["a2"]);
+
+        // A forward (another voice's mint this node holds): own voice only.
+        let wrap = vec![wt("A", "a1"), wt("A", "a2"), wt("B", "b1"), wt("C", "c1")];
+        assert_eq!(keys(&epoch_recipients(vec![wt("A", "a2"), wt("C", "c1")], &wrap, "a1", "A", true, false)), vec!["a2"],
+            "a holder forwards only to its own voice's keys");
+    }
 
     fn about<'a>(proposal: &'a str) -> HeldAbout<'a> {
         HeldAbout { proposal, proposed_at: 100, ..HeldAbout::default() }

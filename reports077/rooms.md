@@ -380,3 +380,72 @@ One thing to know, not a defect of the leave: after bob rejoined under a new key
 - That carrying to the first device's key (its room key's own record and kem, through `carry_to`) reaches it and that it admits the resignation.
 - That `close_ends_before_write` closes in time in `leave_call`. It needs the resignation held when alice writes, which it was: alice read bob gone 0.6 s earlier.
 - The cost of `held_ends` on the first write after a start: one scan of the membership family per room.
+
+## Round 4: a joiner gets the current epoch only (CC 4.4.3.16)
+
+### The fault
+
+`reach_room` hands every mint this node holds to `reach_mint`. `reach_mint` grants each mint to every key persist's `key_grants::unreached` lists, whatever the epoch. So a new member, and a person who came back under a new room key, was granted every earlier epoch this node minted. In run hv26b (`leave_pair`), alice granted bob's new key epochs 2 and 1 at 22:48:50.65 and 22:48:51.00.
+
+### The rule, and where it already lives
+
+- **CC 4.4.3.16 (part 4, line 926; `history_on_join`, line 734):** "A new member at those scopes is granted the current epoch's key when a minter's roster gains them … and no earlier epoch's", and "A member's new device at those scopes is granted every epoch that member's other devices already hold".
+- **Persist already states it**, in `owed_by` (`ask/owed.rs`, `epoch_grants`, line 837 in the pinned ec5b228; the same in persist-26):
+  - "For the minter's CURRENT epoch … every key of the wrap set the mint has not reached is owed; for an EARLIER epoch only an unreached key whose voice already holds it through another key (a member's new device), never a new member".
+  - A voice "holds" a mint there when a key of it in the wrap set is not among the unreached.
+  - That function is private to `owed_by`. `unreached`, which the server's sweep reads, applies no epoch rule.
+
+### What changed
+
+- **`src/rooms.rs`, new `epoch_recipients`** (the one rule, pure), used by `reach_mint`:
+  - never this node's own key;
+  - a forward of another voice's mint goes to the holder's own voice's keys only, unchanged;
+  - this voice's CURRENT epoch goes to every unreached key;
+  - an EARLIER epoch goes only to keys of a voice that already holds it: a key of the voice in the wrap set is not unreached, or is this node's own key, because the minter's voice holds its own mints.
+- **"Current"** is the minter's open key (`Rooms::current_key`, edge `src/rooms/keys.rs:1283`). A key closed by a leave or removal (a rotation due) is not current. So after a close, a joiner is granted nothing until the minter's next write mints the new epoch, which goes to every member then.
+- **Admission is unchanged.** `grant_current_to` already reaches the current epoch, or mints when there is none: "where a rotation is due, the minter rotates at that instant". A joiner is never left with nothing once the minter has a current epoch.
+- **"Was a member then" uses persist's own test:** the voice holds the mint through another key. A person who came back under a new room key is a new voice, holds nothing, and gets the current epoch only. A member's later device is a further key of a voice that holds the mint, and gets it.
+
+### The #949 case, decided
+
+A member seated DURING epoch E whom the minter had not reached:
+
+- **E still current:** they are reached by the sweep. This is #949's real case ("reaches a member whose seat concluded after the mint"), kept.
+- **E turned before the reach:** they get the new current epoch, not E. The turn is a rotation for a removal (CC: "Removal rotates the epoch; admission does not"). The rule reads only what the rows show now (which voice holds which mint), not when a seat stood. It is the same answer `owed_by` gives, so the sweep and persist's owed list cannot disagree. The cost: what was sealed under E before they were reached is not theirs.
+
+### A conflict with test (a) as asked, by the Constitution
+
+"B reads what is written after the return and never the message from while B was away" does not hold under CC 4.4.3.16.
+
+- Bob leaves, so alice's epoch 1 closes. Alice writes while bob is away, which mints epoch 2 (wrapped to nobody else).
+- When bob comes back, epoch 2 is alice's CURRENT epoch, and CC grants it to him: "content sealed earlier in the epoch the member joins is readable".
+- Admission rotates nothing (CC: "Removal rotates the epoch; admission does not"), and no rotation is due at his return, since epoch 2 was never wrapped to a departed device.
+
+So the message from while bob was away is readable to him under the rule. I did not assert either way on it. What the rule forbids, and the tests now check, is the epoch that rotated out at the leave. If the owner wants "nothing from while I was away", that is a rotation at re-admission, which CC 4.4.3.16 would have to say. It is not a server choice.
+
+### Tests
+
+- **Unit, `rooms::leave::tests::an_earlier_epoch_goes_only_to_a_voice_that_holds_it`:**
+  - (b) a new member gets no earlier epoch, and the current one goes to every unreached key;
+  - (a) one who came back under a new key (a new voice) gets no earlier epoch;
+  - (c) a member's later device gets the epochs its voice holds;
+  - the minter's own later device gets its mints;
+  - a forward goes to the holder's own voice only.
+- **Suite, `a_member_of_three_leaves_and_is_invited_back`:**
+  - alice writes before bob leaves (an epoch bob holds) and records it;
+  - after bob is back, bob reads a message written after the return;
+  - alice holds no concluding grant of that pre-leave epoch to bob's new key (persist `concluded_grants_to` on alice's node, by minter and epoch).
+  - (c) on the suite level is the existing later-device coverage (`a_second_device_joins`, harness `add_device_later_rooms`, `later_chat`). The rule keeps that case by name, but I added no suite test for it.
+- **Harness, `leave_pair` and `leave_room3`, new `_no_earlier_epoch`:**
+  - the returner reads a message written after the return;
+  - the writer's log, from the moment the re-invitation starts, has no "granting a mint to keys it has not reached room=<room> epoch=<epoch before the leave> … forwarded=false".
+
+### For Persist (please forward)
+
+1. Give the sweep the rule directly. `key_grants::unreached` lists keys with no epoch rule, so every host that sweeps with it must re-apply 4.4.3.16, as the server now does. A read such as `key_grants::owed_keys(community, minter, epoch)`, with the `epoch_grants` filter, would let the server drop `epoch_recipients`.
+2. `owed_by`'s "current" is the highest epoch among the grant rows held. After a removal closed the minter's key and before its next write, that is the closed epoch, so `owed_by` would list it as owed to a new member. The server does not act on `EpochGrant` owed items (`add_device.rs`, the `other =>` arm), so nothing is granted wrongly today. The two readings of "current" differ, and a host that does act on them would grant a rotated-out epoch.
+
+### Not checked (nothing built or run)
+
+- That `current_key` answers `None` for a minter whose key was closed by `close_for_removal` (edge filters `!e.closed`, `src/rooms/keys.rs:1288`).
+- The suite's 10 s wait for the sweep after the return.

@@ -48,7 +48,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from ciris_harness.server.mesh import MeshError, Node, wait_for
-from ciris_harness.server.scenarios import Ctx, _invited, _linked_to, _people
+from ciris_harness.server.scenarios import Ctx, _invited, _linked_to, _people, _utc
 
 LEFT_AT_ONCE_S = 15.0
 QUIET_S = 20.0
@@ -199,6 +199,39 @@ def _gone(ctx: Ctx, tag: str, leaver: Optional[Node], leaver_key: Optional[str],
                       "left", [leaver], r"content row admitted|grant|epoch", row=row)
 
 
+def _no_earlier_epoch(ctx: Ctx, tag: str, writer: Node, returner: Node, room: str, before: Optional[int],
+                      since: str) -> None:
+    """Round 4, CC 4.4.3.16: one who comes back is a NEW member (a new room
+    key), granted the current epoch only, "and no earlier epoch's". The writer
+    never grants the epoch that rotated out at the leave (`before`) after the
+    return (its log, from `since`); and the returner reads what is written
+    after the return.
+
+    What the Constitution does NOT forbid: a message written while the person
+    was away, under the epoch that is still current when they come back, is
+    readable to them ("content sealed earlier in the epoch the member joins
+    is readable"). No step asserts on it either way."""
+    text = f"{writer.name} after the return {os.urandom(3).hex()}"
+    st, _ = writer.say(room, text)
+    try:
+        wait_for(f"{returner.name} to read the message after the return",
+                 lambda: next((m for m in returner.messages(room) if m.get("body") == text), None), ctx.args.arrive_wait)
+        ctx.step(f"{tag}:reads_after_return", proves="the person who came back reads what is written after the return")
+    except MeshError:
+        ctx.step.fail(f"{tag}:reads_after_return_NOT", "the person who came back never read a message written "
+                      "after the return", [writer, returner], r"grant|epoch|minted", status=st)
+    if before is None:
+        return
+    time.sleep(5)
+    lines = [ln for ln in writer.grep(rf"granting a mint to keys it has not reached room={room} epoch={before} ")
+             if ln[:27] > since and "forwarded=false" in ln]
+    ctx.step(f"{tag}:no_earlier_epoch", proves="the writer never grants the epoch that rotated out at the leave to "
+             "the person who came back (CC 4.4.3.16)", epoch=before, grants_after_return=len(lines))
+    if lines:
+        ctx.step.fail(f"{tag}:no_earlier_epoch_NOT", "an epoch rotated out at the leave was granted to the person "
+                      "who came back", [writer], r"granting a mint|minted an epoch", lines=lines[-3:])
+
+
 def _epoch_before(n: Node, room: str) -> Optional[int]:
     """The epoch `n` writes the room under, read before a leave."""
     return _epoch(n, room)
@@ -293,7 +326,9 @@ def stage_leave_room3(ctx: Ctx) -> None:
     if _left(ctx, "room3_leave", b, room) is None:
         return
     _gone(ctx, "room3_leave", b, old, [a, c], room, 2, ctx.args.arrive_wait, before)
+    since = _utc()
     _back(ctx, "room3_leave", b, a, room, [a, c], 3, old)
+    _no_earlier_epoch(ctx, "room3_leave", a, b, room, before, since)
 
 
 def stage_leave_pair(ctx: Ctx) -> None:
@@ -308,7 +343,9 @@ def stage_leave_pair(ctx: Ctx) -> None:
     if _left(ctx, "pair_leave", b, room) is None:
         return
     _gone(ctx, "pair_leave", b, old, [a], room, 1, ctx.args.arrive_wait, before)
+    since = _utc()
     _back(ctx, "pair_leave", b, a, room, [a], 2, old, pair=True)
+    _no_earlier_epoch(ctx, "pair_leave", a, b, room, before, since)
 
 
 def stage_leave_decline(ctx: Ctx) -> None:
