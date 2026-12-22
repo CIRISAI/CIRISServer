@@ -185,5 +185,30 @@ None of this was compiled or run. It was checked by reading only.
 - **The leg tests.**
   - "A leg is up" at completion and at `Tick` is `others_linked()`, which is fed by `CallEvent::Reach`, not by `LegUp`. If `Reach` lags `LegUp`, the `LegUp` input itself still drops the held stranded.
   - The `LegUp` input counts a leg to any other node in the call. It does not check the attendee list, because edge's spell ends at any `LegUp`.
-- **A completion before edge's 5 s.** If the node is let in before the 5 s are up, edge's `Stranded` comes after completion and goes out at once, as before. It can then go out up to the let-in time sooner than 5 s after the join: edge's clock started at the press. I did not add a hold for that case. The order asked for "after completion goes out at once".
+- **A completion before edge's 5 s.** Fixed in 2b, below.
 - **The harness addition** has not been run.
+
+### 2b: the node never says `stranded` earlier than 5 s after it was let in
+
+This builds on d431638c. It has not been compiled or run.
+
+- **The changed rule.** `stranded_step` now also holds a `Stranded` that arrives after the join completed but less than `STRANDED_AFTER_JOIN` after it.
+  - It stays held until completion + `STRANDED_AFTER_JOIN`. It is sent then unless a leg came up meanwhile.
+  - Only a `Stranded` later than that goes out at once.
+- **The wait task.** It is decided by a new pure function, `stranded_wait(&mut StrandedState, now) -> Option<Duration>`.
+  - It answers a duration only when a stranded is held, the join is complete, and no task is running (new field `ticking`).
+  - The duration is the time left until completion + 5 s.
+  - `Tick` clears `ticking`.
+  - `stranded_input` calls `stranded_wait` after every input, so there is at most one task per join at a time. A task is started again with the time left if one is needed and the last has ended. The deadline is fixed per join (completion + 5 s), so a task already running covers any stranded held after it started.
+- **Log wording.**
+  - `call stranded held (not let in yet, or let in less than 5 s ago)`
+  - `call stranded held sent (no leg 5 s after the let-in)`
+- **Module doc.** `stranded` is "no link to anyone else in the call for 5 s, and never earlier than 5 s after this node was let into the call".
+- **New unit test `a_stranded_soon_after_the_let_in_is_held_to_five_seconds_after_it`:**
+  - let in at 4.5 s, `Stranded` at 5.0 s, leg at 5.2 s: nothing on the socket;
+  - the same with no leg: one `stranded` at 9.5 s (completion + 5 s), once;
+  - `Stranded` 6 s after the let-in: out at once, with no wait;
+  - one held before completion: the wait is the full 5 s from completion;
+  - a second `stranded_wait` while a task is running answers `None`.
+  - The round-2 tests still hold as written: their post-completion `Stranded` comes exactly 5 s after completion.
+- **Not verified:** compilation. `Option::is_none_or` is already used in `src/call_ring.rs`.
