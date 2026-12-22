@@ -5234,10 +5234,44 @@ impl RoomsHost {
             tracing::debug!(person, waiting = r.waiting.len(), failed = ?r.failed,
                 "rooms: the ends of the person's contacts are read in part; looked at again on the next pass");
         }
-        Ok(ContactEndsRead {
-            latest: r.latest(),
-            complete: r.waiting.is_empty() && r.failed.is_empty(),
-        })
+        let mut complete = r.waiting.is_empty() && r.failed.is_empty();
+        // CIRISServer#1092 (round 5): Start over ends the bindings of ONE node,
+        // its contact bindings among them, and is not the person removing a
+        // contact. Once the person claims the node again its old ends are
+        // listed (they are ends on a node the person owns), and without this
+        // every other device of theirs would drop every contact. A reset
+        // signs all its rows at one instant (`owner_binding_ends`), so an end
+        // on node N that states the instant of the person's own
+        // `key:revocation` about N is the reset's and is left out.
+        let dir = self.engine.federation_directory();
+        let mut reset_at: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        for node in r.ends.iter().map(|e| e.node.clone()).collect::<BTreeSet<_>>() {
+            let mut at = BTreeSet::new();
+            for st in dir.edition2_statements_about("key:revocation", &node).await.unwrap_or_default() {
+                if let Ok(row) = rows::decode_statement(&st) {
+                    if row.author.as_deref() == Some(person) {
+                        at.insert(row.asserted_at_ms);
+                    }
+                }
+            }
+            reset_at.insert(node, at);
+        }
+        let live = match ciris_persist::ask::person::contacts_of(dir.as_ref(), &person.to_owned()).await {
+            Ok(l) => l.into_iter().map(|c| (c.contact, c.node)).collect::<Vec<_>>(),
+            Err(e) => {
+                tracing::debug!(person, error = %e, "rooms: the person's live contacts are not read; ends that may be a reset's wait");
+                complete = false;
+                Vec::new()
+            }
+        };
+        let (latest, folded_complete) = crate::owner_binding_ends::contact_ends_latest(
+            r.ends.iter().map(|e| (e.contact.as_str(), e.node.as_str(), e.at_ms)),
+            &reset_at,
+            &live,
+            now_ms(),
+        );
+        complete &= folded_complete;
+        Ok(ContactEndsRead { latest, complete })
     }
 
     /// A held row's `asserted_at`, POSIX ms (`None`: not held or not a row).
