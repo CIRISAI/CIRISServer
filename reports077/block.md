@@ -430,3 +430,55 @@ Apart from that call, the three files write nothing to a directory directly. Eve
 ### Not checked by running
 
 - That the person's `key:record` statement is admitted on a node that holds nothing else of that person. A self-issued key record should need no prior row. The final assertion in `knows` says plainly if it does not.
+
+---
+
+## Round 5 (branch `wip/077/block-4`): the gate tests make the inviters' contacts first
+
+Nothing was built or run.
+
+### The fault
+
+Three tests in `peer_block_gate_v62` stopped at a room invitation: 403 `community.not_a_contact` (CIRISServer#1072).
+- **The rule:** `communities.rs:566` checks `RoomsHost::is_contact` before inviting into a room. It is the only place the rule is enforced (`POST /v1/chat` asks no contact).
+- **What the log shows about test 1:** the run's failure in `a_blocked_persons_new_chat_is_never_held_and_after_unblock_it_is` was at the invite AFTER the unblock. So its blocked half had already passed: the gate's counter moved and A never held B's new chat.
+
+### What changed (`tests/peer_block_gate_v62.rs` only)
+
+- **New helper `contact(from, to)`:** `from.rooms.address_to_contact(&from.pen, &to.person, None)`. That is what `rooms_private_two_node_v62` step 2 does before it invites, and what `POST /v1/contacts` does after recording a code.
+- **`pair()`:** B takes A as a contact (B is the inviter in every two-node case). A does not take B, so A holds no chat of two with B before a test opens one.
+- **The room of three:** C takes B and A; B takes A.
+- **`open_chat`** now also asserts `freshly_created == true` and a non-null `invitation_id`. So "B opens a NEW chat with A after the block" is proven to be a room founded at that moment, with its invitation sent. Taking a contact opens no chat (`address_to_contact` writes the addressed owner binding and device occurrence only), and `start_chat` founds a room only when `pair_room(B, A)` is none.
+
+### Walk of each test against the handlers as they are
+
+1. **`a_blocked_persons_new_chat_is_never_held_and_after_unblock_it_is`:**
+   - block (refusal row; A has no room of two to leave);
+   - B's fresh chat, founded with its invitation sent;
+   - on A: arrival gate Refused, not held, counter moves;
+   - B's room stays at 1;
+   - unblock withdraws;
+   - B founds a room and invites A (contact ✓, 202);
+   - A holds it, accepts (gate Take, 200), and B reads 2.
+2. **`an_invitation_held_from_before_the_block_is_not_accepted_until_the_unblock`:**
+   - B's fresh chat and B's room "the other" (contact ✓) are both held by A;
+   - block;
+   - accept of the chat: `accept_gate` finds the claim `inviter_person = B`, so 409 `block.inviter_refused` with routes, still held, B's room at 1;
+   - decline of the other (no gate) succeeds and drops it;
+   - unblock;
+   - accept 200.
+3. **`in_a_room_of_three_only_the_refused_persons_claim_is_refused`:**
+   - C invites B (contact ✓), B accepts, and C reads 2;
+   - block(A, B);
+   - B founds "b alone" and invites A (contact ✓): Refused at arrival, never held;
+   - C invites A to the room B is in (contact ✓): its claims are C's person, C's room key and C's node, so No; held, and accept answers 200.
+4. **`the_label_only_block_changes_nothing`:** unchanged and passing. B's contact of A changes nothing it asserts.
+
+### Whether the contact step changes what the cases prove
+
+- **It makes them stronger.** In cases 2 and 3 the refused inviter is someone who took the blocker as a contact. The gate still refuses them, because it reads only the refusal and the claim, never contact-ness. That is the field case: you block a person you know.
+- **A side effect, asserted by nothing here:** B's addressed binding (a contact request) reaches A while blocked. Persist still takes it (`taken_anyway`, a gap in `block.not_yet`). None of these tests asserts on contact requests.
+
+### Not checked by running
+
+- That `address_to_contact` succeeds on a node whose directory holds nothing of the contact but their id. `rooms_private_two_node_v62` calls it the same way after only linking, and passes that step.
