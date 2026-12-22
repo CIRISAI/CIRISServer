@@ -951,7 +951,10 @@ async fn a_member_of_three_leaves_and_is_invited_back() {
         (r.len() == 3).then_some(r)
     })
     .await;
-    let r = back.unwrap_or_else(|| panic!("step 11: A never seated B again: {:?}; A's notes {:?}", roster_on(&a, &id).await, a.rooms.notes()));
+    let r = match back {
+        Some(r) => r,
+        None => panic!("step 11: A never seated B again: {:?}; A's notes {:?}", roster_on(&a, &id).await, a.rooms.notes()),
+    };
     assert!(!r.contains(&b_voice), "step 11: the room key that left is never seated again (CC 3.1.3.2): {r:?}");
     let seen = rooms_support::until(120, || async { lists(&b, &id).await.then_some(()) }).await;
     assert!(seen.is_some(), "step 11: B's list never showed the room again after accepting");
