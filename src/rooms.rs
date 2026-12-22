@@ -164,6 +164,10 @@ pub use device_add::{JoinOffer, Seated};
 mod group_seats;
 pub use group_seats::CallSeat;
 
+// 0.7.7: a moderator's flag, its clear, a member's reveal (CIRISServer#911).
+mod flags;
+pub use flags::{FlagView, ItemFlagsView, FLAG_CLASSES};
+
 // ─── Refusals ───────────────────────────────────────────────────────────────
 
 /// A refusal of a room verb, by stable token.

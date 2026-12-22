@@ -378,6 +378,8 @@ pub mod amendment_profile;
 pub mod rooms;
 /// 0.6 rev 8: a room key reaches a node only by a binding this node opened (CC 2.6.1.11).
 pub mod room_binding;
+/// 0.7.7: a moderator's flag, its clear, a member's reveal (CIRISServer#911).
+pub mod room_moderation;
 /// 0.6 rev 11: the room mail loop (binding flows and answers with no route read).
 pub mod room_mail;
 pub mod scrub;
