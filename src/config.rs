@@ -308,6 +308,11 @@ impl ServerConfig {
 
     pub fn ensure_dirs(&self) -> Result<()> {
         use anyhow::Context;
+        // A reset or wipe the last process could not finish (it held its own
+        // store open) is finished HERE, before a folder is made or anything
+        // in the home is opened: every entry that opens this home passes
+        // through this function first.
+        crate::system_data::finish_pending(self, crate::system_data::Start::NodeStart)?;
         std::fs::create_dir_all(&self.data_dir)
             .with_context(|| format!("create {}", self.data_dir.display()))?;
         std::fs::create_dir_all(&self.identity_dir)

@@ -75,14 +75,34 @@ fn rfc3339(ms: u64) -> String {
 }
 
 async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
-    let (owner, w) = match pen(&st, &headers).await {
-        Ok(x) => x,
-        Err(r) => return r,
+    // A read: it wakes the mail loop, never runs or waits for a mail pass,
+    // and opens NO PEN (owner's phone, 2026-12-21: the inbox took 5 to 26 s;
+    // the agent's measurement, 12-22: opening the owner's key was about 0.7 s
+    // of every read). The mail loop holds the pen and settles a crossed chat
+    // of two after its pass.
+    let owner = if crate::room_mail::running() {
+        let owner = match require_owner(&st, &headers).await {
+            Ok(o) => o,
+            Err(r) => return r,
+        };
+        if let Some(r) = require_verb(&owner, CapabilityVerb::ChatAuthor, "membership.delegate_may_not_answer") {
+            return r;
+        }
+        crate::room_mail::wake();
+        owner
+    } else {
+        // No mail loop in this process (a bare engine): the read reads, with
+        // the pen it then has to open.
+        let (owner, w) = match pen(&st, &headers).await {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        if let Err(e) = st.rooms.read_mail_if_idle(&w).await {
+            tracing::info!(error = %e, "rooms: mail not read");
+        }
+        crate::communities::settle_pair_races(&st, &owner.key_id, &w).await;
+        owner
     };
-    if let Err(e) = st.rooms.read_mail(&w).await {
-        tracing::info!(error = %e, "rooms: mail not read");
-    }
-    crate::communities::settle_pair_races(&st, &owner.key_id, &w).await;
     let mut pairs = std::collections::HashMap::new();
     for i in st.rooms.invitations().await.unwrap_or_default() {
         if let Some(o) = i.pair_with.as_deref() {

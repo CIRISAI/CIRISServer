@@ -320,6 +320,10 @@ struct BuildsState {
     upstream: Arc<dyn Upstream>,
     pulls: Arc<Mutex<PullBook>>,
     limits: Arc<Mutex<Limits>>,
+    /// When a build row or build blob of each version last arrived here: the
+    /// old build paths show a version only once it is complete and the hold
+    /// has passed since ([`crate::registry_legacy::Arrivals`]).
+    arrivals: Arc<crate::registry_legacy::Arrivals>,
 }
 
 /// Who is asking, for the limiter: the caller's address
@@ -631,8 +635,32 @@ async fn register(State(st): State<BuildsState>, body: Bytes) -> Response {
             format!("a row of family {:?} is not a build manifest, a file-tree manifest or an approval", row.family),
         );
     };
-    if let Err(e) = st.engine.put_edition2_statement(&statement, None).await {
-        return refuse(StatusCode::FORBIDDEN, "builds.statement_refused", e.kind().to_string(), format!("the statement door refused the row: {e}"));
+    let outcome = match st.engine.put_edition2_statement(&statement, None).await {
+        Ok(o) => o,
+        Err(e) => {
+            return refuse(StatusCode::FORBIDDEN, "builds.statement_refused", e.kind().to_string(), format!("the statement door refused the row: {e}"))
+        }
+    };
+    // A build row this node did not hold is an arrival for its version: the
+    // old build paths wait the hold after it (crate::registry_legacy). A
+    // repeat of a row already held is not one, by the door's own word.
+    if kind == Kind::Build && statement_was_new(&outcome) {
+        let member = |k: &str| {
+            row.payload
+                .get_text("build")
+                .and_then(|b| b.get_text(k))
+                .and_then(ciris_verify_core::cde::Value::as_text)
+        };
+        match (member("project"), member("version")) {
+            // Only a pipeline that is not plainly ungranted moves the clock:
+            // the door admits any validly signed row.
+            (Some(project), Some(version)) => {
+                if crate::registry_legacy::pipeline_not_ungranted(&st.engine, &row.iss, project).await {
+                    st.arrivals.record(project, version);
+                }
+            }
+            _ => tracing::warn!(row = %row.row_id.hex(), "builds: a new build row names no project and version; no arrival was recorded for it"),
+        }
     }
     crate::mesh_runtime::wake_store().await;
     tracing::info!(row = %row.row_id.hex(), kind = kind.token(), pipeline = %row.iss, "builds: a row was registered");
@@ -654,6 +682,23 @@ async fn held_kind(engine: &Engine, row: &RowId) -> Result<Option<Kind>, Respons
         return Ok(None);
     };
     Ok(ciris_persist::ask::rows::decode_statement(statement).ok().and_then(|r| kind_of(&r)))
+}
+
+/// Did the statement door keep a statement it did not hold? Its own word
+/// (`new`), for every outcome that carries one.
+fn statement_was_new(outcome: &ciris_persist::federation::edition2::ingest::StatementOutcome) -> bool {
+    use ciris_persist::federation::edition2::ingest::StatementOutcome as O;
+    matches!(
+        outcome,
+        O::KeyPlane { new: true, .. } | O::Voice { new: true, .. } | O::Row { new: true, .. } | O::Pending { new: true, .. }
+    )
+}
+
+/// The signer (`iss`) of the held row `row`, read off its held statement.
+async fn held_iss(engine: &Engine, row: &RowId) -> Option<String> {
+    let voices = engine.federation_directory().edition2_voices(row).await.ok()?;
+    let statement = voices.first()?;
+    ciris_persist::ask::rows::decode_statement(statement).ok().map(|r| r.iss)
 }
 
 /// The kind of a decoded row, by its payload's `dimension`.
@@ -701,7 +746,27 @@ async fn put_manifest(State(st): State<BuildsState>, Path((row_hex, leaf)): Path
     };
     match kind {
         Kind::Build => match st.engine.put_build_manifest_bytes(&row, &body).await {
-            Ok(PutOutcome::Stored(a)) => held(a, false),
+            Ok(PutOutcome::Stored(a)) => {
+                // A blob this node did not hold is an arrival for its
+                // version (a blob already held is not: anyone can re-send
+                // one). The blob was just checked against its row, so it
+                // decodes and names the row's project and version.
+                match ciris_verify_core::edition2::build_manifest::decode(&body) {
+                    Ok(m) => {
+                        // As for a row: only for a pipeline not plainly
+                        // ungranted (the row's signer).
+                        let granted = match held_iss(&st.engine, &row).await {
+                            Some(iss) => crate::registry_legacy::pipeline_not_ungranted(&st.engine, &iss, &m.project).await,
+                            None => true,
+                        };
+                        if granted {
+                            st.arrivals.record(&m.project, &m.version);
+                        }
+                    }
+                    Err(e) => tracing::warn!(row = %row.hex(), error = ?e, "builds: a kept build blob does not decode; no arrival was recorded for it"),
+                }
+                held(a, false)
+            }
             Ok(PutOutcome::AlreadyHeld(a)) => held(a, true),
             Ok(PutOutcome::NotTheAddress) => refuse(
                 StatusCode::FORBIDDEN,
@@ -873,19 +938,40 @@ pub fn enabled() -> bool {
 }
 
 /// The build registry's routes. Public: a row's signature and the pipeline's
-/// grant are the authority, not the caller.
+/// grant are the authority, not the caller. With no home: the record of
+/// build arrivals is kept in memory only.
 pub fn router(engine: Arc<Engine>) -> Router {
     let upstream = Arc::new(SeatsUpstream { engine: Arc::clone(&engine) });
     router_with(engine, upstream)
 }
 
+/// [`router`] on a node's home: the record of build arrivals is kept under
+/// `data_dir` and survives a restart (`crate::registry_legacy::Arrivals`).
+pub fn router_in(engine: Arc<Engine>, data_dir: &std::path::Path) -> Router {
+    let upstream = Arc::new(SeatsUpstream { engine: Arc::clone(&engine) });
+    router_with_parts(engine, upstream, Some(data_dir), crate::registry_legacy::wall_clock())
+}
+
 /// [`router`] with the upstream named by the caller (tests).
 pub fn router_with(engine: Arc<Engine>, upstream: Arc<dyn Upstream>) -> Router {
+    router_with_parts(engine, upstream, None, crate::registry_legacy::wall_clock())
+}
+
+/// [`router`] with every part named: the upstream, where the record of
+/// build arrivals is kept (`None`: in memory), and the clock it is stamped
+/// and read with (a test moves time with it).
+pub fn router_with_parts(
+    engine: Arc<Engine>,
+    upstream: Arc<dyn Upstream>,
+    data_dir: Option<&std::path::Path>,
+    clock: crate::registry_legacy::Clock,
+) -> Router {
     let state = BuildsState {
         engine,
         upstream,
         pulls: Arc::new(Mutex::new(PullBook::default())),
         limits: Arc::new(Mutex::new(Limits::new())),
+        arrivals: crate::registry_legacy::Arrivals::open(data_dir, clock),
     };
     // The registry's old read paths, answered from the same rows
     // (crate::registry_legacy), behind the same limiter.
@@ -893,12 +979,13 @@ pub fn router_with(engine: Arc<Engine>, upstream: Arc<dyn Upstream>) -> Router {
         use crate::registry_legacy as l;
         let e = |st: &BuildsState| Arc::clone(&st.engine);
         let (e1, e2, e3, e4, e5, e6) = (e(&state), e(&state), e(&state), e(&state), e(&state), e(&state));
+        let (a3, a4, a5) = (Arc::clone(&state.arrivals), Arc::clone(&state.arrivals), Arc::clone(&state.arrivals));
         Router::new()
             .route("/v1/builds/{version}", get(move |p, q| l::build_by_version(e1, p, q)))
             .route("/v1/builds/hash/{hash}", get(move |p| l::build_by_hash(e2, p)))
-            .route("/v1/verify/binary-manifest/{version}", get(move |p, q| l::binary_manifest(e3, p, q)))
-            .route("/v1/verify/function-manifest/{version}/{target}", get(move |p, q| l::function_manifest(e4, p, q)))
-            .route("/v1/verify/function-manifests/{version}", get(move |p, q| l::function_manifest_targets(e5, p, q)))
+            .route("/v1/verify/binary-manifest/{version}", get(move |p, q| l::binary_manifest(e3, a3, p, q)))
+            .route("/v1/verify/function-manifest/{version}/{target}", get(move |p, q| l::function_manifest(e4, a4, p, q)))
+            .route("/v1/verify/function-manifests/{version}", get(move |p, q| l::function_manifest_targets(e5, a5, p, q)))
             .route("/v1/verify/key/{fingerprint}", get(move |p| l::verify_key(e6, p)))
             .route("/v1/revocation/{id}", get(l::revocation))
     };

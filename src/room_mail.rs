@@ -51,6 +51,13 @@ pub const PASS_DEADLINE: Duration = Duration::from_secs(90);
 /// The owner's pen is re-opened this often (a re-claim changes the owner).
 const PEN_REFRESH: Duration = Duration::from_secs(300);
 
+/// While the loop holds no pen, a read's wake brings the next TRY of the pen
+/// forward, and never sooner than this after the last try. A read is someone
+/// waiting (a device just added, an owner's key just restored), so the wait
+/// is not left at [`MAX_IDLE_POLL`]; a try on every read would go to the key
+/// store once a second for as long as an app polls a node whose key is refused.
+const NO_PEN_RETRY: Duration = Duration::from_secs(5);
+
 /// Where the loop takes the person's pen.
 #[derive(Clone)]
 pub enum PenSource {
@@ -81,10 +88,25 @@ impl PenSource {
                     // CIRISServer#951: a device added later holds no key of
                     // the person but its own seated device key.
                     Err(e) => {
+                        // The person is this node's OWNER, asked first. A
+                        // device just added to a person with no rooms holds
+                        // no room key, and `any_seated_device_pen` names
+                        // people only by the room keys held here: it found
+                        // nobody, the loop had no pen, the mailbox was never
+                        // told whose mail to take, and that device received
+                        // nothing until it held a room key. Until 0.7.6 the
+                        // first read opened this pen for the session's owner
+                        // (found by the Bridge in the harness records: red in
+                        // every full run since reads stopped opening a pen).
+                        if let Ok(Some(owner)) = crate::auth::ownership::node_owner(&host.engine, node_key).await {
+                            if let Ok(Some(w)) = host.seated_device_pen(&owner).await {
+                                return Ok(w);
+                            }
+                        }
                         return match host.any_seated_device_pen().await {
                             Ok(Some(w)) => Ok(w),
                             _ => Err(format!("{e}")),
-                        }
+                        };
                     }
                 };
                 Writer::of(capsule.local_signer_arc())
@@ -111,6 +133,21 @@ pub fn next_delay(prev: Duration, pass: Option<crate::rooms::MailPass>) -> Durat
 }
 
 static POKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Bring the next mail pass forward: a READ route asks for the mail to be
+/// read now. Unlike [`poke`] it changes nothing else: the loop keeps the pen
+/// it holds (re-opened every [`PEN_REFRESH`]) and its contact-redial timer.
+/// A wake inside [`MIN_POLL`] of the last pass waits out the remainder, so a
+/// client that polls every second causes at most one pass per [`MIN_POLL`].
+///
+/// 0.7.6's first candidate woke the loop with [`poke`]: every polled read
+/// then made the next pass open the owner's key again in the background and
+/// cleared the 60 s limit on contact redials (found by the Bridge reading
+/// 46e563b6).
+pub fn wake() {
+    WAKE.notify_one();
+}
 
 /// Run a mail pass now: something the pass acts on changed outside the mail
 /// (the node was just claimed or announced, so the owner's pen opens and the
@@ -181,11 +218,37 @@ async fn file_receipts(host: RoomsHost, mut asked: tokio::sync::mpsc::Receiver<c
     }
 }
 
+/// Mail loops running in this process. A read route leaves the mail to a
+/// running loop (it wakes it); with none running it reads the mail itself.
+static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Is a mail loop running to read the mail a read route leaves to it?
+#[must_use]
+pub fn running() -> bool {
+    RUNNING.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+struct Running;
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) {
+    RUNNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _running = Running;
     tracing::info!("room mail loop started");
     let mut delay = MIN_POLL;
+    // When the last pass ENDED (a read's wake never brings one sooner than
+    // MIN_POLL after it; counted from its start, a pass longer than MIN_POLL
+    // was followed by the next at once for as long as a client polled).
+    let mut last_pass = tokio::time::Instant::now() - MIN_POLL;
     let mut pen: Option<(Writer, tokio::time::Instant)> = None;
     let mut receipts_taken = false;
+    // When the last try of the pen ENDED (see NO_PEN_RETRY; from its start,
+    // a refusal that takes longer than that was followed by the next at once).
+    let mut last_pen_try = tokio::time::Instant::now();
     let mut last_pen_refusal: Option<String> = None;
     let mut pen_opened_once: Option<()> = None;
     // Contacts are re-dialled by their codes at boot and then on a slow
@@ -227,7 +290,9 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
             pen = None;
         }
         if pen.is_none() {
-            match pens.open(&host).await {
+            let opened = pens.open(&host).await;
+            last_pen_try = tokio::time::Instant::now();
+            match opened {
                 Ok(w) => {
                     if last_pen_refusal.take().is_some() || pen_opened_once.is_none() {
                         tracing::info!(person = %w.iss(), "room mail loop: the owner's pen opened");
@@ -290,26 +355,49 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                     }
                 },
             }
+            last_pass = tokio::time::Instant::now();
         }
         delay = if pen.is_some() { next_delay(delay, pass) } else { MAX_IDLE_POLL };
-        tokio::select! {
-            biased;
-            r = stop.changed() => {
-                if r.is_err() || *stop.borrow() {
-                    break;
+        // The wait for the next pass. A read's wake brings its END forward
+        // and stays in the wait, so a stop, an arrival and a poke are heard
+        // meanwhile. (The wake slept out its floor on its own, up to
+        // MIN_POLL, deaf to all three: with an app polling every second the
+        // loop was nearly always there, a stop took that much longer and an
+        // arrived envelope waited. Found by the Bridge.)
+        let mut until = tokio::time::Instant::now() + delay;
+        let stopped = loop {
+            tokio::select! {
+                biased;
+                r = stop.changed() => {
+                    break r.is_err() || *stop.borrow();
                 }
+                () = host.inbox().arrived() => {
+                    delay = MIN_POLL;
+                    break false;
+                }
+                () = POKE.notified() => {
+                    // The owner, the announce or the contacts changed: re-open
+                    // the pen and name the needed peers now.
+                    pen = None;
+                    redialled = None;
+                    delay = MIN_POLL;
+                    break false;
+                }
+                // A read asked for the mail. With a pen: the next pass, as
+                // soon as MIN_POLL has passed since the last one ended, with
+                // the pen and the redial timer as they are. Without one: the
+                // next try of the pen, as soon as NO_PEN_RETRY has passed
+                // since the last try (never at once on every read).
+                () = WAKE.notified() => {
+                    let floor = if pen.is_some() { last_pass + MIN_POLL } else { last_pen_try + NO_PEN_RETRY };
+                    until = until.min(floor);
+                    delay = MIN_POLL;
+                }
+                () = tokio::time::sleep_until(until) => break false,
             }
-            () = host.inbox().arrived() => {
-                delay = MIN_POLL;
-            }
-            () = POKE.notified() => {
-                // The owner, the announce or the contacts changed: re-open
-                // the pen and name the needed peers now.
-                pen = None;
-                redialled = None;
-                delay = MIN_POLL;
-            }
-            () = tokio::time::sleep(delay) => {}
+        };
+        if stopped {
+            break;
         }
     }
     tracing::info!("room mail loop stopped");

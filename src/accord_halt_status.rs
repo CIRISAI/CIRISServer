@@ -45,14 +45,121 @@ pub const ACCORD_FAMILY_KEY_ID: &str = "humanity-accord";
 struct HaltStatusState {
     engine: Arc<Engine>,
     home: Option<PathBuf>,
+    /// The held halt as last read by this router's own reader thread.
+    held: Arc<HeldReading>,
+}
+
+/// The held halt, read by a thread of its own and answered from memory
+/// (owner's phone, 2026-12-21: the agent's 1 s halt read timed out under load
+/// and paused the assistant 68 times; the agent stops acting after 5 s with
+/// no good read, which stays). The reading is fresh to within
+/// [`HELD_READ_EVERY`]; a halt put through this node refreshes it at once.
+#[derive(Default)]
+pub(crate) struct HeldReading {
+    last: std::sync::Mutex<Option<(std::time::Instant, Result<Option<Value>, String>)>>,
+    poke: tokio::sync::Notify,
+}
+
+/// How often the reader thread looks at edge's accord-traffic counters (in
+/// memory; no store read).
+const ACCORD_TRAFFIC_LOOK: std::time::Duration = std::time::Duration::from_millis(50);
+/// The second read after accord traffic arrives, once it has been admitted.
+const ACCORD_ADMIT_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Accord rows and objects edge has received so far (its in-memory
+/// counters): a change means a halt may have arrived over the mesh, so the
+/// reader reads at once instead of at its next tick (CIRISAgent's ask,
+/// 2026-12-21: a cached "no halt" must not trail a mesh-delivered halt).
+fn accord_traffic() -> u64 {
+    crate::mesh_runtime::current().map_or(0, |m| {
+        let t = m.metrics_totals();
+        ["mesh_accord_row_received", "mesh_accord_object_received"]
+            .iter()
+            .map(|k| t.get(*k).copied().unwrap_or(0))
+            .sum()
+    })
+}
+
+/// How often the reader thread reads the held halt.
+const HELD_READ_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+/// A reading older than this is not answered from memory: the route reads
+/// the store itself (bounded by [`HELD_READ_DIRECT_BOUND`]).
+const HELD_READ_FRESH: std::time::Duration = std::time::Duration::from_secs(3);
+/// The longest the route waits for its own read of the store.
+const HELD_READ_DIRECT_BOUND: std::time::Duration = std::time::Duration::from_millis(700);
+
+impl HeldReading {
+    fn fresh(&self) -> Option<(u64, Result<Option<Value>, String>)> {
+        let g = self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.as_ref()
+            .filter(|(at, _)| at.elapsed() <= HELD_READ_FRESH)
+            .map(|(at, r)| (at.elapsed().as_millis() as u64, r.clone()))
+    }
+    fn set(&self, r: Result<Option<Value>, String>) {
+        *self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((std::time::Instant::now(), r));
+    }
+}
+
+/// The reader thread: its own OS thread and runtime, so nothing that fills
+/// the node's runtime can hold it up. It ends when the router is dropped.
+fn spawn_held_reader(engine: &Arc<Engine>, held: &Arc<HeldReading>) {
+    let engine = Arc::downgrade(engine);
+    let held = Arc::downgrade(held);
+    let spawned = std::thread::Builder::new().name("halt-reader".into()).spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            tracing::warn!("accord: the halt reader's runtime did not start; halt-status reads the store per request");
+            return;
+        };
+        rt.block_on(async move {
+            let mut seen = accord_traffic();
+            // Read again shortly after accord traffic arrives, as well as at
+            // once: a row is counted on arrival and admitted a moment later.
+            let mut again_at: Option<tokio::time::Instant> = None;
+            loop {
+                let (Some(engine), Some(held)) = (engine.upgrade(), held.upgrade()) else {
+                    return;
+                };
+                let r = held_halt(&engine).await;
+                held.set(r);
+                drop(engine);
+                let next_regular = tokio::time::Instant::now() + HELD_READ_EVERY;
+                loop {
+                    let wake = again_at.map_or(next_regular, |a| a.min(next_regular));
+                    tokio::select! {
+                        () = held.poke.notified() => break,
+                        () = tokio::time::sleep_until(wake) => {
+                            again_at = None;
+                            break;
+                        }
+                        () = tokio::time::sleep(ACCORD_TRAFFIC_LOOK) => {
+                            let now_seen = accord_traffic();
+                            if now_seen != seen {
+                                // An accord row or object came over the mesh
+                                // (a halt among them, maybe): read now, and
+                                // again once it has had time to be admitted.
+                                seen = now_seen;
+                                again_at = Some(tokio::time::Instant::now() + ACCORD_ADMIT_GRACE);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "accord: the halt reader thread did not start; halt-status reads the store per request");
+    }
 }
 
 /// The route, for [`crate::accord::router_with_halt`].
 pub fn router(engine: Arc<Engine>, home: Option<PathBuf>) -> Router {
+    let held = Arc::new(HeldReading::default());
+    spawn_held_reader(&engine, &held);
     Router::new()
         .route("/v1/accord/halt-status", axum::routing::get(halt_status))
         .route("/v1/accord/rows", axum::routing::post(put_accord_row))
-        .with_state(HaltStatusState { engine: Arc::clone(&engine), home })
+        .with_state(HaltStatusState { engine: Arc::clone(&engine), home, held })
         .merge(crate::accord_invoke::router(engine))
 }
 
@@ -82,7 +189,11 @@ async fn put_accord_row(State(st): State<HaltStatusState>, Json(body): Json<Valu
         )
             .into_response();
     };
-    put_row(&st.engine, &bytes).await
+    let answer = put_row(&st.engine, &bytes).await;
+    // A halt put here is answered by the next halt-status read, not one
+    // reading later.
+    st.held.poke.notify_one();
+    answer
 }
 
 /// Put one signed accord row through persist's door and answer as
@@ -180,8 +291,24 @@ async fn halt_status(State(st): State<HaltStatusState>) -> Response {
     let now = chrono::Utc::now();
     let mut errors: Vec<String> = Vec::new();
 
-    // 1. The held halt row (persist's edition-2 halt door).
-    let held = match held_halt(&st.engine).await {
+    // 1. The held halt row (persist's edition-2 halt door): the reader
+    // thread's reading when it is fresh, else this request's own read of the
+    // store, bounded so the answer is never later than the caller's limit.
+    let (reading, held_read_age_ms) = match st.held.fresh() {
+        Some((age, r)) => (r, json!(age)),
+        None => {
+            let r = match tokio::time::timeout(HELD_READ_DIRECT_BOUND, held_halt(&st.engine)).await {
+                Ok(r) => r,
+                Err(_) => Err(format!(
+                    "the held halt was not read within {} ms (the store is busy)",
+                    HELD_READ_DIRECT_BOUND.as_millis()
+                )),
+            };
+            st.held.set(r.clone());
+            (r, json!(0))
+        }
+    };
+    let held = match reading {
         Ok(h) => h,
         Err(e) => {
             errors.push(e);
@@ -268,6 +395,9 @@ async fn halt_status(State(st): State<HaltStatusState>) -> Response {
             // 0.5's offline release token is gone: a halt ends by a majority
             // lifecycle row, or lapses. The key stays for readers of the shape.
             "release_token_path": Value::Null,
+            // How old the held-halt reading is (ms): read by the node's own
+            // halt reader at most this long ago.
+            "held_read_age_ms": held_read_age_ms,
             "error": if errors.is_empty() { Value::Null } else { json!(errors.join("; ")) },
         })),
     )

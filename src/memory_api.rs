@@ -118,6 +118,20 @@ impl Graph {
         }
     }
 
+    /// [`Self::query_nodes`] from a cursor: the next page of a read.
+    async fn query_nodes_from(
+        &self,
+        f: NodeFilter,
+        cursor: Option<ciris_persist::graph::types::ListCursor>,
+        limit: i64,
+    ) -> GResult<NodeListPage> {
+        match self {
+            Self::Sqlite(g) => g.query_nodes(f, cursor, limit).await,
+            #[cfg(target_os = "linux")]
+            Self::Postgres(g) => g.query_nodes(f, cursor, limit).await,
+        }
+    }
+
     async fn get_node(&self, id: &str, s: GraphScope) -> GResult<Option<GraphNode>> {
         match self {
             Self::Sqlite(g) => g.get_node(id, s).await,
@@ -193,7 +207,18 @@ struct WireTimeline {
     end_time: Option<String>,
     total: usize,
     buckets: Option<serde_json::Value>,
+    /// `true` when the window held more rows than [`TIMELINE_ROWS_PER_SCOPE`]
+    /// in some scope and the newest were kept: the answer says it was cut.
+    truncated: bool,
 }
+
+/// One page of the timeline's read.
+const TIMELINE_PAGE: i64 = 500;
+/// The most rows the timeline returns from one scope (newest first). A window
+/// that holds more is answered with `truncated: true`.
+const TIMELINE_ROWS_PER_SCOPE: usize = 1_000;
+/// The node type of a metric sample.
+const METRIC_NODE_TYPE: &str = "tsdb_data";
 
 fn scope_str(s: GraphScope) -> &'static str {
     match s {
@@ -348,7 +373,9 @@ async fn get_timeline(State(st): State<MemState>, Query(p): Query<TimelineParams
     };
     let hours = p.hours.unwrap_or(24).max(1);
     let include_edges = p.include_edges.unwrap_or(false);
-    let include_metrics = p.include_metrics.unwrap_or(true);
+    // Left out unless asked for, as in the assistant's own route: the app's
+    // memory list names neither, and metrics are most of a store's rows.
+    let include_metrics = p.include_metrics.unwrap_or(false);
     let now = Utc::now();
     let start = now - chrono::Duration::hours(hours);
     let scopes: Vec<GraphScope> = match p.scope.as_deref() {
@@ -360,23 +387,47 @@ async fn get_timeline(State(st): State<MemState>, Query(p): Query<TimelineParams
     };
     let mut nodes: Vec<WireNode> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut truncated = false;
     for scope in scopes {
+        // Metric samples are left out IN the query, not after it: read first
+        // and dropped afterwards, they used up the page, and on a small home
+        // the timeline lost 204 of 434 rows without saying so (the agent's
+        // comparison of the two ports, 2026-12-22). The read then pages on
+        // until the window is exhausted or the bound is reached.
         let f = NodeFilter {
             scope: Some(scope),
             node_type: p.node_type.clone(),
             updated_after: Some(start),
+            exclude: (!include_metrics).then(|| ciris_persist::graph::types::NodeExcludeRule {
+                node_type: METRIC_NODE_TYPE.to_owned(),
+                node_id_pattern: "%".to_owned(),
+            }),
             ..Default::default()
         };
-        let page = match g.query_nodes(f, 500).await {
-            Ok(p) => p,
-            Err(e) => return unreadable(e),
-        };
-        for n in page.items {
-            if !include_metrics && n.node_type == "tsdb_data" {
-                continue;
+        let mut cursor = None;
+        let mut taken = 0usize;
+        loop {
+            let page = match g.query_nodes_from(f.clone(), cursor.take(), TIMELINE_PAGE).await {
+                Ok(p) => p,
+                Err(e) => return unreadable(e),
+            };
+            for n in page.items {
+                // Belt beside the query's rule (a backend that ignores it).
+                if !include_metrics && n.node_type == METRIC_NODE_TYPE {
+                    continue;
+                }
+                if seen.insert(n.node_id.clone()) {
+                    nodes.push(wire_node(n));
+                    taken += 1;
+                }
             }
-            if seen.insert(n.node_id.clone()) {
-                nodes.push(wire_node(n));
+            match page.next_cursor {
+                Some(next) if taken < TIMELINE_ROWS_PER_SCOPE => cursor = Some(next),
+                Some(_) => {
+                    truncated = true;
+                    break;
+                }
+                None => break,
             }
         }
     }
@@ -406,6 +457,7 @@ async fn get_timeline(State(st): State<MemState>, Query(p): Query<TimelineParams
         end_time: Some(now.to_rfc3339()),
         total,
         buckets: None,
+        truncated,
     })
 }
 

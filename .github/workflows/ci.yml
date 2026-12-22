@@ -313,6 +313,7 @@ jobs:
           --test owner_is_the_identity --test registry_builds
           --test claim_keeps_one_first_key_record --test routes_897_v62
           --test ceremony_pipeline --test ceremony_seat --test trust_root_shipped
+          --test memory_timeline
       # The gate on a part pinned by commit is the job's last step: while a
       # branch adopts an unreleased part it is red by design, and here it would
       # stop every step below.
