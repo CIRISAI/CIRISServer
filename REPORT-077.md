@@ -1,5 +1,7 @@
 # 0.7.7 package "contacts": report
 
+Revision 2 (after the lead's rulings on the four questions): see "Rulings applied" at the end; sections below are updated.
+
 Nothing here was compiled or run (RULES). Every substrate call was checked against the pinned source.
 
 ## 1. Per issue
@@ -14,7 +16,11 @@ Nothing here was compiled or run (RULES). Every substrate call was checked again
   - Who signs: the person's own key (`pen_of`); else the person's other node, asked over a new seat op `end_contact` (`end_via_own_node`); if that node does not answer, the device's own seated key (`seated_device_pen`, iss = person).
   - Other devices: the catch-up reads the person's ends (`RoomsHost::contact_ends`); an end later than this device's acceptance drops the contact (hints, peer wants, acceptance record, addressed mark). No removal mark is set there, so adding the contact again on any device brings it back.
   - Adoption guard: a live binding stated at or before an end is not adopted (covers the window before that binding's own end arrives).
-  - Open point: persist 63.3 has no read for "when did the person end contact C". `contact_ends` builds it from persist's generic row reads (`key:revocation` rows about the person's nodes, by the person or a person key, whose `refs.head` is a binding with `for_key_id`). That mirrors persist's rule in `src/ask/owed.rs:534-566`. It should become a persist read (question 1).
+  - The removal mark now carries the instant of the removal. A device that removed a contact adopts it again when the person's rows hold a live binding to it stated AFTER that instant (the person's new yes, on any device), and then clears its mark; a binding stated before it is not adopted. A mark kept before 0.7.7 (value `1`) states no instant and is read as never (`u64::MAX`): such a contact comes back only by an add on that device.
+  - Removal logs which key signed (`signed_by` = `person_key`, `persons_other_node` or `this_devices_seated_key`) and answers it as `withdrawal_signed_by`.
+  - Blocks: nothing in the removal or drop path reads or assumes a block. Removal touches only dial hints, the sealed-store marks and the person's addressed bindings and occurrences; the drop on other devices reacts only to the person's revocations of addressed bindings. It neither leaves rooms nor writes or reads refusals, so the block package's room-of-two exit and refusal row are independent of it.
+  - Interim (asked of Persist by the lead): persist 63.3 has no read for "when did the person end contact C". `RoomsHost::contact_ends` reads persist's held rows and is marked at its head as an INTERIM COPY of `ask::owed::addressed_binding_duties` (persist ec5b228 `src/ask/owed.rs`: binding in the owner's name with `for_key_id` 524-531; revocation by the person or a person key 541-543; `refs.head` 545-547; latest end 557-561; end later than acceptance 564). The fold is a pure `fold_contact_ends` (now also checks the binding is in the owner's name, as 524-531 does), pinned by the unit test `the_ends_follow_persists_rule`.
+  - Placement of the revocation (who learns of the end): the pinned source is unambiguous. A `key:revocation` is placed where the record of the key it revokes is placed, and its stated `cohort_scope` is not read (kernel a498906 `crates/ciris-kernel/src/audience.rs:21-27` and `:100-140`, `KEY_FAMILIES`, `key_room_of_records`; persist `src/ask/audience.rs:274-279`, `:364-379`, which presents the revoked key's records' rooms; `src/present/audience.rs:148-157`). A node key's `key:record` carries no `room`, so the revocation is placed at the commons and reaches every node, the contact's node included, whatever `placement` the draft states. No code change: `GrantPlacement::SelfScope` in `end_contact` is not read for this family. Consequence to note: the end of an addressed binding is a public row (it names the node key and the binding's row id; the binding itself stays served only to the person's nodes and the contact). The addressed occurrence's withdrawal is drafted by persist's planner with `for_key_id` at `self` (CC 6.1.9), so it reaches the person's nodes and the contact only.
 - **#1020 point 3 / #1040: DONE.** An accepted contact with no addressed binding from this node is logged once when it starts (`warn`) and once when it ends (`info`), not every pass.
 - **#1020 point 4: DONE.** Harness scenario (b). Also fixed: when an add could not address the rows, the contact sat out the 120 s settle window; `forget_contact_added` clears that note so the next catch-up pass (≤20 s) addresses it with the device's seated key.
 - **#1086 remaining parts: DONE.** `accepted_contacts` no longer reads the hint's time; harness scenario (a) written.
@@ -50,6 +56,9 @@ Nothing here was compiled or run (RULES). Every substrate call was checked again
 
 ## 3. Tests written
 
+- `rooms.rs` unit test `contact_ends_tests::the_ends_follow_persists_rule`: pins the interim copy against persist's `owed.rs` cases (owner or person-key revocation counts; others do not; binding must be in the owner's name and addressed; latest end stands; two heads end two contacts).
+- `contacts_chat.rs` unit test `adopt_after_tests::a_removed_or_ended_contact_comes_back_only_by_a_later_binding`: adoption after a removal or an end only for a binding stated after both; a pre-0.7.7 mark is never undone by adoption.
+- Harness `c077_remove_then_readd` (`pair-plus-device`, after `codes` and `add_device`): the first device removes the contact, the second drops it; the second adds it again and the first lists it again; removed again with nothing added, neither lists it for 60 s.
 - `add_device.rs` unit tests:
   - `a_contact_ends_here_only_when_ended_after_this_devices_acceptance`: an end after the acceptance drops; at/before it, or none, does not.
   - `an_unaddressed_contact_is_said_once_per_change`: the log set reports only changes.
@@ -70,10 +79,10 @@ Nothing here was compiled or run (RULES). Every substrate call was checked again
   - `POST /v1/contacts/requests/{grant_id}/ignore` (owner, not delegate): 200 as above; 404 `contacts.request_not_found`; 503 `contacts.store_unavailable`.
   - `DELETE /v1/contacts/requests/{grant_id}/ignore`: 200 as above; 404 `contacts.request_not_ignored`; 503.
   - `GET /v1/contacts/requests`: entries gain `ignore`/`unignore`; `ignored` filled.
-  - `DELETE /v1/contacts/{id}`: gains `rows_withdrawn`, `withdrawn_everywhere`, `withdrawal_not_signed_reason`.
+  - `DELETE /v1/contacts/{id}`: gains `rows_withdrawn`, `withdrawn_everywhere`, `withdrawal_signed_by`, `withdrawal_not_signed_reason`.
   - `POST /v1/federation/announce`: three new fields and the 409 above.
 - New seat op `end_contact` (answered only for a node of the same person).
-- Sealed-store keys: `contact_accepted/`, `contact_ignored/`.
+- Sealed-store keys: `contact_accepted/`, `contact_ignored/`; `contact_removed/` now holds the removal's instant (ms) instead of `1`.
 - No feature words, no settings.
 
 ## 5. Substrate calls added (persist ec5b228 unless noted)
@@ -96,7 +105,7 @@ Nothing here was compiled or run (RULES). Every substrate call was checked again
 
 ## 7. Not verified
 
-- That persist's door admits `revoke_owner_binding` at `SelfScope` with `revoked_after: Some(now)` for an addressed binding (persist's tests use Federation, one uses Self), and that the node key stays live afterwards as persist's doc says.
+- (Asked of Persist by the lead, items below 1-3.) That persist's door admits `revoke_owner_binding` at `SelfScope` with `revoked_after: Some(now)` for an addressed binding (persist's tests use Federation, one uses Self), and that the node key stays live afterwards as persist's doc says.
 - That a revocation signed by a joined device's seated key (iss = person, kid = device) counts as the person's end.
 - That the planner-drafted addressed-occurrence withdrawal (template head = planner head or person record, cites = [person record]) is admitted for a person with several devices.
 - That `contact_ends` matches persist's ends in every case; only `key:revocation` ends are read, not a `claim_withdraw` of a binding. Clock skew between devices affects the comparison (as in persist).
@@ -105,9 +114,17 @@ Nothing here was compiled or run (RULES). Every substrate call was checked again
 - An ignore is per device (as 0.5.237's local row). New removal response fields are not read by the app yet.
 - Unused imports left in `contacts_chat.rs` (`attestation_type`, `Attestation`, `HashMap` may now be unused) — warnings only, as the file already had some.
 
-## 8. Questions
+## 8. Questions (answered by the lead; see below)
 
 1. Should "when did the person end contact C" become a persist read (e.g. `ask::person::contact_ends(person) -> {contact: ms}`) so `RoomsHost::contact_ends` stops mirroring `owed.rs`?
 2. Revocation placement: `self` (used; reaches only the person's nodes) or `federation` (persist's tests)?
 3. Removing on a device without the person's key: is the fallback to the device's seated key acceptable when the person's other node is away? (The brief said "the person's own key, else ask the other node".)
 4. Should the device where a removal is done keep its permanent removal mark? Today it does, so it will not adopt the contact back if the person re-adds it on another device.
+
+## Rulings applied (revision 2)
+
+- Q1/Q2: `contact_ends` kept, marked as an interim copy of persist's rule with the `owed.rs` lines, refactored into the pure `fold_contact_ends` with a pinning unit test. Placement read from the source (section 1, #956): a key revocation is placed by the revoked key's record, so it reaches the contact's node; no code change.
+- Q3: order kept (person's key, then the other node, then the device's seated key); which one signed is logged and answered (`withdrawal_signed_by`).
+- Q4: the removal mark carries its instant; a later binding on any device brings the contact back on the removing device too, and clears the mark; tests added (unit `adopt_after`, `contact_removed_at` in `tests/contact_acceptance_v077.rs`, harness `c077_remove_then_readd`).
+- Block check: the removal path assumes nothing about blocks (section 1, #956).
+- Files changed in revision 2: `src/rooms.rs`, `src/contacts_chat.rs`, `tests/contact_acceptance_v077.rs`, `harness/scenarios_077/contacts_scenarios.py`, this report.

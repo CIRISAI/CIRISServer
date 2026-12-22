@@ -45,13 +45,19 @@ async fn the_acceptance_record_is_kept_moved_only_by_an_acceptance_and_dropped_o
 
     // Dropped on removal: the next read finds none and records the instant it
     // is handed once (here the hint's time, as for a contact from 0.7.6).
+    let t_removed = now();
     n.rooms.set_contacts_removed(&me, std::slice::from_ref(&bob), true).await.expect("removed");
+    // The removal mark keeps its instant (CC 2.6.8: a later acceptance on any
+    // device brings the contact back).
+    let at = n.rooms.contact_removed_at(&me, &bob).await.expect("read").expect("marked");
+    assert!(at >= t_removed && at <= now(), "the mark states the removal's instant: {at}");
     assert_eq!(n.rooms.contact_accepted_at(&me, &bob, 4_242).await.expect("read"), 4_242, "dropped by the removal");
     // Added again: a new acceptance, and the removal mark is cleared.
     n.rooms.set_contacts_removed(&me, std::slice::from_ref(&bob), false).await.expect("added again");
     n.rooms.note_contacts_accepted(&me, std::slice::from_ref(&bob)).await.expect("kept");
     assert!(n.rooms.contact_accepted_at(&me, &bob, 1).await.expect("read") > 4_242);
     assert!(!n.rooms.contact_removed(&me, &bob).await.expect("read"));
+    assert_eq!(n.rooms.contact_removed_at(&me, &bob).await.expect("read"), None);
 
     // The one-time fill for a contact held from before the record: recorded
     // once, at the first read, and never moved again.

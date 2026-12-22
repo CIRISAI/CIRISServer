@@ -320,12 +320,92 @@ def stage_c077_remove(ctx: Ctx) -> None:
                       [a, b], DIRECT_LINES, a=_direct(a), b=_direct(b), before=da0)
 
 
+# ── c077_remove_then_readd ─────────────────────────────────────────────────
+
+
+def stage_c077_remove_then_readd(ctx: Ctx) -> None:
+    """CC 2.6.8 both ways (CIRISServer#956): a removal on the first device
+    ends the contact on the second; adding it again on the second brings it
+    back on the first, the device that removed it; removed again with nothing
+    added, it never comes back on either."""
+    owner, phone = ctx.values.get("device_owner"), ctx.values.get("device_new")
+    bob = next((p for p in ctx.mesh.people if p.token and p is not owner and p is not phone), None)
+    if not owner or not phone or not phone.token or bob is None:
+        ctx.step.fail("c077_readd:setup_NOT", "this stage follows codes and add_device", [])
+        raise MeshError("no joined device or no contact")
+    wait = max(ctx.args.arrive_wait, 120)
+
+    def listed(n: Node) -> Optional[bool]:
+        return True if _lists(n, bob.person) else None
+
+    def unlisted(n: Node) -> Optional[bool]:
+        return None if _lists(n, bob.person) else True
+
+    try:
+        wait_for(f"{phone.name} to list {bob.name}", lambda: listed(phone), wait, every=3)
+    except MeshError:
+        ctx.step.fail("c077_readd:adopted_NOT", "the joined device never listed the person's contact", [owner, phone],
+                      r"contacts:")
+        raise
+    st, gone = owner.api("DELETE", f"/v1/contacts/{bob.person}")
+    ctx.step("c077_readd:remove_on_first", status=st, body=str(gone)[:240],
+             proves="the first device removes the contact and withdraws the person's rows addressed to it")
+    if st != 200 or not (gone or {}).get("rows_withdrawn"):
+        ctx.step.fail("c077_readd:remove_NOT", "the removal withdrew nothing", [owner], r"contacts:|rooms:")
+        raise MeshError(f"removal {st}: {gone}")
+    try:
+        wait_for(f"{phone.name} to drop {bob.name}", lambda: unlisted(phone), wait, every=3)
+        ctx.step("c077_readd:dropped_on_second", proves="the second device drops the contact the person ended")
+    except MeshError:
+        ctx.step.fail("c077_readd:dropped_on_second_NOT", "the second device still lists the ended contact",
+                      [owner, phone], r"catch-up|contacts:")
+        raise
+    st, again = phone.api("POST", "/v1/contacts", {"key_id": bob.person}, timeout=40)
+    ctx.step("c077_readd:add_on_second", status=st, proves="the person adds the contact again on the second device",
+             device_rows_addressed=(again or {}).get("device_rows_addressed") if isinstance(again, dict) else None)
+    if st not in (200, 201):
+        ctx.step.fail("c077_readd:add_on_second_NOT", "the add again was refused", [phone], r"contact",
+                      seen=str(again)[:300])
+        raise MeshError("add again refused")
+    t0 = time.monotonic()
+    try:
+        wait_for(f"{owner.name} to list {bob.name} again", lambda: listed(owner), wait, every=3)
+        ctx.step("c077_readd:back_on_first", proves="the device that removed the contact lists it again once the "
+                 "person accepted it again elsewhere", secs=round(time.monotonic() - t0, 1))
+    except MeshError:
+        ctx.step.fail("c077_readd:back_on_first_NOT", "the first device never listed the contact accepted again "
+                      "on the second", [owner, phone], r"contacts:|catch-up")
+        raise
+    st, gone = owner.api("DELETE", f"/v1/contacts/{bob.person}")
+    ctx.step("c077_readd:remove_again", status=st, body=str(gone)[:240])
+    if st != 200:
+        ctx.step.fail("c077_readd:remove_again_NOT", "the second removal was refused", [owner], r"contacts:")
+        raise MeshError(f"removal {st}: {gone}")
+    try:
+        wait_for(f"{phone.name} to drop {bob.name} again", lambda: unlisted(phone), wait, every=3)
+    except MeshError:
+        ctx.step.fail("c077_readd:dropped_again_NOT", "the second device kept the contact ended again", [phone],
+                      r"catch-up|contacts:")
+    hold = 60.0
+    end = time.monotonic() + hold
+    back: List[str] = []
+    while time.monotonic() < end and not back:
+        back = [n.name for n in (owner, phone) if _lists(n, bob.person)]
+        time.sleep(4)
+    ctx.step("c077_readd:never_back", proves=f"with nothing added again, neither device lists the contact for "
+             f"{int(hold)} s", back=back)
+    if back:
+        ctx.step.fail("c077_readd:came_back_NOT", "a contact removed with nothing added again came back",
+                      [owner, phone], r"contacts:|catch-up", back=back)
+
+
 STAGES = {
     "c077_contact_away": stage_c077_contact_away,
     "c077_contact_returns": stage_c077_contact_returns,
     "c077_first_away": stage_c077_first_away,
     "c077_accept_on_second": stage_c077_accept_on_second,
     "c077_remove": stage_c077_remove,
+    "c077_remove_then_readd": stage_c077_remove_then_readd,
 }
 
 TOPOLOGIES = {
@@ -347,6 +427,8 @@ SCENARIOS = {
     "c077_accept_while_first_away": ("c077-hidden-pair-plus-device",
                                      ["boot", "claim", "add_device", "c077_first_away", "c077_accept_on_second"]),
     "c077_remove_contact": ("pair-hidden-via-canonical", ["boot", "claim", "direct_after_accept", "c077_remove"]),
+    "c077_remove_then_readd": ("pair-plus-device", ["boot", "claim", "codes", "add_device",
+                                                    "c077_remove_then_readd"]),
 }
 
 PLANS = {
@@ -361,6 +443,8 @@ PLANS = {
     "c077_contact_offline_device": "CIRISServer#1086/#1040: a second device and a contact offline when it starts",
     "c077_accept_while_first_away": "CIRISServer#1020 point 4: a contact accepted on a second device while the "
                                     "first device is offline",
+    "c077_remove_then_readd": "CIRISServer#956 both ways: removed on the first device, added again on the second, "
+                              "listed again on the first; removed again, back on neither",
     "c077_remove_contact": "CIRISServer#956: removing a contact ends its rows and its direct link; adding it "
                            "again restores both",
 }

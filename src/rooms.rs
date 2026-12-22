@@ -225,6 +225,78 @@ fn write_failed(what: &str, e: impl std::fmt::Display) -> Refusal {
     Refusal::new(502, "chat.write_failed", format!("{what}: {e}"))
 }
 
+/// One held `key:revocation` about a node of a person, as
+/// [`RoomsHost::contact_ends`] reads it: its author (the payload `author`,
+/// else the signer), its `asserted_at`, and for each binding its
+/// `refs.head` names, that binding's author and `for_key_id`.
+#[derive(Debug, Clone)]
+pub(crate) struct HeldEnd {
+    pub(crate) by: String,
+    pub(crate) at_ms: u64,
+    pub(crate) heads: Vec<(String, Option<String>)>,
+}
+
+/// The latest end of each contact, by `owners` (the person and the person's
+/// keys), over `held`. Interim copy of persist's rule (see
+/// [`RoomsHost::contact_ends`]): a revocation by anyone else, a head that is
+/// not a binding in the owner's name, and a binding addressed to nobody end
+/// no contact; of several ends the latest stands.
+pub(crate) fn fold_contact_ends(owners: &BTreeSet<String>, held: &[HeldEnd]) -> BTreeMap<String, u64> {
+    let mut ends: BTreeMap<String, u64> = BTreeMap::new();
+    for r in held.iter().filter(|r| owners.contains(&r.by)) {
+        for (bound_by, to) in &r.heads {
+            let (true, Some(to)) = (owners.contains(bound_by), to) else { continue };
+            let e = ends.entry(to.clone()).or_insert(0);
+            *e = (*e).max(r.at_ms);
+        }
+    }
+    ends
+}
+
+#[cfg(test)]
+mod contact_ends_tests {
+    use super::{fold_contact_ends, HeldEnd};
+    use std::collections::BTreeSet;
+
+    fn end(by: &str, at_ms: u64, heads: &[(&str, Option<&str>)]) -> HeldEnd {
+        HeldEnd {
+            by: by.to_owned(),
+            at_ms,
+            heads: heads.iter().map(|(b, t)| ((*b).to_owned(), t.map(str::to_owned))).collect(),
+        }
+    }
+
+    /// Pins the cases taken from persist's `owed.rs` (ec5b228, 524-561), so a
+    /// drift between this interim copy and persist's rule shows.
+    #[test]
+    fn the_ends_follow_persists_rule() {
+        let owners: BTreeSet<String> = ["urn:alice", "urn:alice-phone"].iter().map(|s| (*s).to_owned()).collect();
+        let held = vec![
+            // Ended by the person: counts.
+            end("urn:alice", 1_000, &[("urn:alice", Some("urn:bob"))]),
+            // By a key of the person, later: the latest stands.
+            end("urn:alice-phone", 3_000, &[("urn:alice-phone", Some("urn:bob"))]),
+            // An earlier end does not lower it.
+            end("urn:alice", 2_000, &[("urn:alice", Some("urn:bob"))]),
+            // A revocation by someone else ends nothing (owed.rs 541-543).
+            end("urn:mallory", 9_000, &[("urn:alice", Some("urn:carol"))]),
+            // A binding not in the owner's name ends nothing (524-531).
+            end("urn:alice", 9_000, &[("urn:mallory", Some("urn:dave"))]),
+            // A binding addressed to nobody (the node's own binding) ends no contact.
+            end("urn:alice", 9_000, &[("urn:alice", None)]),
+            // Two heads in one revocation: each ends its contact.
+            end("urn:alice", 4_000, &[("urn:alice", Some("urn:erin")), ("urn:alice", Some("urn:frank"))]),
+        ];
+        let ends = fold_contact_ends(&owners, &held);
+        assert_eq!(ends.get("urn:bob"), Some(&3_000));
+        assert_eq!(ends.get("urn:erin"), Some(&4_000));
+        assert_eq!(ends.get("urn:frank"), Some(&4_000));
+        assert!(!ends.contains_key("urn:carol"), "{ends:?}");
+        assert!(!ends.contains_key("urn:dave"), "{ends:?}");
+        assert_eq!(ends.len(), 3, "{ends:?}");
+    }
+}
+
 // ─── Small helpers ──────────────────────────────────────────────────────────
 
 fn now_ms() -> u64 {
@@ -999,10 +1071,31 @@ impl Voices {
             .is_some())
     }
 
+    /// When `person` removed `contact` on this node, POSIX ms. A mark kept
+    /// before 0.7.7 (value `1`) states no instant: read as never, so a
+    /// contact removed then is adopted back only by an add here.
+    async fn contact_removed_at(&self, person: &str, contact: &str) -> Result<Option<u64>> {
+        Ok(self
+            .kv
+            .get(format!("contact_removed/{person}/{contact}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .map(|v| {
+                String::from_utf8(v)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|at| *at > 1)
+                    .unwrap_or(u64::MAX)
+            }))
+    }
+
     async fn set_contact_removed(&self, person: &str, contact: &str, removed: bool) -> Result<()> {
         let k = format!("contact_removed/{person}/{contact}");
         if removed {
-            self.kv.put(k.as_bytes(), b"1").await.map_err(|e| anyhow!("{e}"))
+            // The instant of the removal (CIRISServer#956, CC 2.6.8): a later
+            // acceptance on any device of the person brings the contact back.
+            let at = now_ms().to_string();
+            self.kv.put(k.as_bytes(), at.as_bytes()).await.map_err(|e| anyhow!("{e}"))
         } else {
             self.kv.delete(k.as_bytes()).await.map_err(|e| anyhow!("{e}")).map(|_| ())
         }
@@ -1624,8 +1717,9 @@ impl RoomsHost {
     /// # Errors
     /// The sealed store.
     /// Record that `person` removed (or, `removed` false, added again) each of
-    /// `contacts` on this node: GET /v1/contacts does not adopt a removed
-    /// contact back from the person's other devices.
+    /// `contacts` on this node, with the instant of the removal: GET
+    /// /v1/contacts adopts a removed contact back from the person's rows only
+    /// through a binding stated after it (CC 2.6.8, CIRISServer#956).
     ///
     /// # Errors
     /// The sealed store.
@@ -1715,6 +1809,16 @@ impl RoomsHost {
             .set_contact_request_ignored(owner, grant, requester)
             .await
             .map_err(store)
+    }
+
+    /// When `person` removed `contact` on this node, POSIX ms (`u64::MAX` for
+    /// a mark kept before 0.7.7, which states no instant). `None`: not
+    /// removed here.
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn contact_removed_at(&self, person: &str, contact: &str) -> Result<Option<u64>, Refusal> {
+        self.voices().await?.contact_removed_at(person, contact).await.map_err(store)
     }
 
     /// Whether `person` removed `contact` on this node.
@@ -4958,15 +5062,23 @@ impl RoomsHost {
 
     /// **When the person ended each contact** (CIRISServer#956): for each
     /// contact, the latest `asserted_at` of the person's revocation (by the
-    /// person or one of the person's keys) of an owner binding, of any node
-    /// of theirs, that was addressed to that contact. A device compares it
-    /// with its own acceptance of the contact ([`Self::contact_accepted_at`]),
-    /// as persist's `owed_by` does: an end after the acceptance ends the
-    /// contact here too.
+    /// person or one of the person's keys) of an owner binding in the
+    /// person's name, of any node of theirs, that was addressed to that
+    /// contact. A device compares it with its own acceptance of the contact
+    /// ([`Self::contact_accepted_at`]), as persist's `owed_by` does: an end
+    /// after the acceptance ends the contact here too.
     ///
-    /// Read here from persist's row reads because persist 63.3 has no read
-    /// that answers it (its `owed_by` makes the same comparison one node at a
-    /// time, and answers duties, not ends).
+    /// INTERIM COPY OF PERSIST'S RULE, to be replaced by a persist read (asked
+    /// of Persist for 0.7.7): persist 63.3 has no read that answers it. This
+    /// reads persist's held rows and applies the rule of
+    /// `ciris_persist::ask::owed::addressed_binding_duties` (persist ec5b228,
+    /// `src/ask/owed.rs`): a binding counts only in the owner's name with a
+    /// `for_key_id` (lines 524-531); a revocation counts only by the person
+    /// or a person key (541-543), for the bindings its `refs.head` names
+    /// (545-547); the latest end of a binding stands (557-561); an end counts
+    /// against an acceptance only when later (564, here
+    /// `add_device::contact_ended_after`). The fold is [`fold_contact_ends`],
+    /// whose unit test pins these cases so a drift shows.
     ///
     /// # Errors
     /// The reads'.
@@ -4978,26 +5090,24 @@ impl RoomsHost {
         let mut owners = seats::person_keys(dir.as_ref(), &who).await.map_err(store)?;
         owners.insert(who.clone());
         let revocation = ciris_verify_core::namespace_match::family_id("key:revocation");
-        let mut ends: BTreeMap<String, u64> = BTreeMap::new();
+        let mut held: Vec<HeldEnd> = Vec::new();
         for n in &owned {
             for id in rows::rows_about_in_family(dir.as_ref(), &revocation, &n.node).await.map_err(store)? {
                 let Ok(Loaded::Row(r)) = rows::load_row(dir.as_ref(), &id).await else { continue };
-                let by = r.author.clone().unwrap_or_else(|| r.signer.clone());
-                if !owners.contains(&by) {
-                    continue;
-                }
-                let at = u64::try_from(r.asserted_at_ms).unwrap_or(0);
+                let mut heads = Vec::new();
                 for h in r.refs.iter().filter(|m| m.role == "head") {
                     let Ok(Loaded::Row(b)) = rows::load_row(dir.as_ref(), &h.row).await else { continue };
-                    let Some(to) = b.payload.as_ref().and_then(|p| p.get_text("for_key_id")).and_then(Value::as_text) else {
-                        continue;
-                    };
-                    let e = ends.entry(to.to_owned()).or_insert(0);
-                    *e = (*e).max(at);
+                    let to = b.payload.as_ref().and_then(|p| p.get_text("for_key_id")).and_then(Value::as_text).map(str::to_owned);
+                    heads.push((b.author.clone().unwrap_or_else(|| b.signer.clone()), to));
                 }
+                held.push(HeldEnd {
+                    by: r.author.clone().unwrap_or_else(|| r.signer.clone()),
+                    at_ms: u64::try_from(r.asserted_at_ms).unwrap_or(0),
+                    heads,
+                });
             }
         }
-        Ok(ends)
+        Ok(fold_contact_ends(&owners, &held))
     }
 
     /// A held row's `asserted_at`, POSIX ms (`None`: not held or not a row).

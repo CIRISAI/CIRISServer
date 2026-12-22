@@ -822,12 +822,13 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
     // its contact is not adopted (the person removed it).
     let mut ends: Option<std::collections::BTreeMap<String, u64>> = None;
     for c in contacts {
-        if held.contains(&c.contact) || !seen.insert(c.contact.clone()) {
+        if held.contains(&c.contact) || seen.contains(&c.contact) {
             continue;
         }
-        if st.rooms.contact_removed(&owner.key_id, &c.contact).await.unwrap_or(false) {
-            continue;
-        }
+        // A removal here keeps its instant: a binding stated after it is the
+        // person's new yes, on whichever device, and the contact comes back
+        // here too (CC 2.6.8). Unreadable: not adopted this time.
+        let removed_at = st.rooms.contact_removed_at(&owner.key_id, &c.contact).await.unwrap_or(Some(u64::MAX));
         if ends.is_none() {
             ends = Some(match st.rooms.contact_ends(&owner.key_id).await {
                 Ok(e) => e,
@@ -839,13 +840,16 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
                 }
             });
         }
-        if let Some(ended) = ends.as_ref().and_then(|e| e.get(&c.contact)).copied() {
+        let ended = ends.as_ref().and_then(|e| e.get(&c.contact)).copied();
+        if removed_at.is_some() || ended.is_some() {
             let stated = st.rooms.row_asserted_at(&c.binding).await.unwrap_or(0);
-            if stated <= ended {
-                tracing::info!(contact = %c.contact, ended_at_ms = ended, "contacts: a contact the person ended is not adopted");
+            if !adopt_after(removed_at, ended, stated) {
+                tracing::debug!(contact = %c.contact, removed_at_ms = ?removed_at, ended_at_ms = ?ended, stated_at_ms = stated,
+                    "contacts: a contact removed or ended is not adopted from a binding stated before that");
                 continue;
             }
         }
+        seen.insert(c.contact.clone());
         let Some(code) = c.contact_code.as_deref() else {
             tracing::info!(contact = %c.contact, "contacts: a contact of this person states no code; it is not dialled from here");
             continue;
@@ -872,6 +876,13 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
         if let Err(e) = st.rooms.remember_contact_code(&named, code).await {
             tracing::warn!(error = %e, "contacts: an adopted contact's code is not kept");
         }
+        // Accepted again after this device removed it: no longer removed here.
+        if removed_at.is_some() {
+            if let Err(e) = st.rooms.set_contacts_removed(&owner.key_id, std::slice::from_ref(&c.contact), false).await {
+                tracing::warn!(error = %e, "contacts: a contact accepted again keeps its removal mark here");
+            }
+            tracing::info!(contact = %c.contact, "contacts: a contact removed here was accepted again on another device of this person; it is listed again");
+        }
         // Adopting is this device's acceptance of the contact (#1020, #956).
         if let Err(e) = st.rooms.note_contacts_accepted(&owner.key_id, std::slice::from_ref(&c.contact)).await {
             tracing::warn!(error = %e, "contacts: when an adopted contact was accepted is not kept on this device");
@@ -883,6 +894,32 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
         crate::mesh_runtime::wake_store().await;
     }
     adopted
+}
+
+/// Whether a contact stated by a live binding asserted at `stated_ms` is
+/// adopted on this device (CIRISServer#956, CC 2.6.8): never removed here
+/// and never ended by the person, or stated after both (the person's new
+/// acceptance, on whichever device). `removed_at` is this device's removal
+/// mark (`u64::MAX` for one kept before 0.7.7); `ended_at` the person's
+/// latest end of it (`RoomsHost::contact_ends`).
+pub(crate) fn adopt_after(removed_at: Option<u64>, ended_at: Option<u64>, stated_ms: u64) -> bool {
+    removed_at.is_none_or(|r| stated_ms > r) && ended_at.is_none_or(|e| stated_ms > e)
+}
+
+#[cfg(test)]
+mod adopt_after_tests {
+    use super::adopt_after;
+
+    #[test]
+    fn a_removed_or_ended_contact_comes_back_only_by_a_later_binding() {
+        assert!(adopt_after(None, None, 0), "never removed or ended: adopted");
+        assert!(!adopt_after(Some(5_000), None, 4_000), "removed here after the binding: not adopted back");
+        assert!(adopt_after(Some(5_000), None, 6_000), "added again on another device after the removal");
+        assert!(!adopt_after(None, Some(5_000), 5_000), "a binding whose end has not arrived yet");
+        assert!(adopt_after(Some(5_000), Some(5_001), 7_000), "after both");
+        assert!(!adopt_after(Some(5_000), Some(8_000), 7_000), "ended again since");
+        assert!(!adopt_after(Some(u64::MAX), None, u64::MAX - 1), "a removal kept before 0.7.7 is never undone by adoption");
+    }
 }
 
 // ─── POST /v1/contacts ──────────────────────────────────────────────────────
@@ -1623,25 +1660,37 @@ async fn remove_contact(
     let pen = crate::communities::pen_of(&st, &headers, &owner).await.ok();
     let mut withdrawn = 0usize;
     let mut not_withdrawn: Vec<String> = Vec::new();
+    let mut signed_by: Vec<&'static str> = Vec::new();
     for person in &people {
-        let r = match &pen {
-            Some(pen) => st.rooms.end_contact(pen, person).await.map_err(|e| e.to_string()),
+        // (rows written, who signed them)
+        let r: Result<(usize, &'static str), String> = match &pen {
+            Some(pen) => st.rooms.end_contact(pen, person).await.map(|n| (n, "person_key")).map_err(|e| e.to_string()),
             None => {
                 let asked = match crate::add_device::current() {
                     Some(add) => add.end_via_own_node(person).await,
                     None => Err("no add-device host on this node".to_owned()),
                 };
                 match asked {
-                    Ok(n) => Ok(n),
+                    Ok(n) => Ok((n, "persons_other_node")),
                     Err(e) => match st.rooms.seated_device_pen(&owner.key_id).await {
-                        Ok(Some(dev)) => st.rooms.end_contact(&dev, person).await.map_err(|r| format!("{e}; this device's own key: {r}")),
+                        Ok(Some(dev)) => st
+                            .rooms
+                            .end_contact(&dev, person)
+                            .await
+                            .map(|n| (n, "this_devices_seated_key"))
+                            .map_err(|r| format!("{e}; this device's own key: {r}")),
                         _ => Err(format!("the owner's signing key is not open on this node, and the person's other node did not end the contact: {e}")),
                     },
                 }
             }
         };
         match r {
-            Ok(n) => withdrawn += n,
+            Ok((n, by)) => {
+                tracing::info!(owner = %owner.key_id, contact = %person, rows = n, signed_by = by,
+                    "contacts: the rows addressed to a removed contact are withdrawn");
+                withdrawn += n;
+                signed_by.push(by);
+            }
             Err(e) => {
                 tracing::warn!(owner = %owner.key_id, contact = %person, error = %e,
                     "contacts: the rows addressed to a removed contact are not withdrawn; the removal stays on this device");
@@ -1659,6 +1708,9 @@ async fn remove_contact(
             // `rows_withdrawn` counts them; `withdrawal_not_signed_reason` says
             // why, when the removal stays on this device only.
             "rows_withdrawn": withdrawn,
+            // Who signed: `person_key`, `persons_other_node` or
+            // `this_devices_seated_key`, one per contact ended.
+            "withdrawal_signed_by": signed_by,
             "withdrawn_everywhere": not_withdrawn.is_empty(),
             "withdrawal_not_signed_reason": (!not_withdrawn.is_empty()).then(|| not_withdrawn.join("; ")),
         })),
