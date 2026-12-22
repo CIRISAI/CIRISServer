@@ -1230,6 +1230,10 @@ impl Calls {
         since_ms: i64,
         why: &'static str,
     ) {
+        // In flight from here until the other call is joined (or could not
+        // be): a join answered and a frames socket opened in between wait it
+        // out (CIRISServer#1082).
+        let moving = self.give_ways.begin(room);
         lock(&self.ring.incoming).insert(
             room.to_owned(),
             Incoming {
@@ -1254,7 +1258,10 @@ impl Calls {
         if let Some(row) = own_row {
             self.withdraw_call_row(room, &pen, &row).await;
         }
-        match self.join(room, &pen, &body, Vec::new()).await {
+        // `join_now`: `join` waits out the give-ways in flight, this one too.
+        let joined = self.join_now(room, &pen, &body, Vec::new()).await;
+        drop(moving);
+        match joined {
             Ok(_) => {
                 tracing::info!(room = %room, why, "call: joined the other call");
                 // The member who named the live call may be one this node has

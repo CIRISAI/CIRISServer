@@ -517,6 +517,8 @@ pub struct Calls {
     /// Joins in flight: accepted for work and not yet in `joined` (or
     /// failed). A host that sleeps in that window would drop the call.
     joining: std::sync::atomic::AtomicUsize,
+    /// Give-ways in flight, by room (CIRISServer#1082).
+    pub(crate) give_ways: GiveWays,
     pub(crate) ring: RingState,
     pump: AtomicBool,
 }
@@ -537,6 +539,104 @@ impl Drop for Joining<'_> {
     }
 }
 
+/// The give-ways in flight, by room ([`Calls::give_way`]: leave this node's
+/// call, then join the other). Between the leave and the join the node is in
+/// no call of the room, for 155 to 560 ms in the harness records
+/// (CIRISServer#1082). A join answered in that moment named the call that
+/// gave way, and a frames socket opened in it was refused `call.not_joined`;
+/// the app reads that refusal as the end of the call and leaves the new one.
+/// Both now wait the give-way out ([`call_after_give_way`]).
+#[derive(Default)]
+pub(crate) struct GiveWays(StdMutex<HashMap<String, usize>>);
+
+/// One give-way in flight in a room, for as long as it lives.
+pub(crate) struct GiveWay<'a> {
+    ways: &'a GiveWays,
+    room: String,
+}
+
+impl GiveWays {
+    /// A give-way starts in `room`. It is through when the guard drops.
+    pub(crate) fn begin(&self, room: &str) -> GiveWay<'_> {
+        *lock(&self.0).entry(room.to_owned()).or_insert(0) += 1;
+        GiveWay { ways: self, room: room.to_owned() }
+    }
+
+    /// Whether a give-way is in flight in `room`.
+    pub(crate) fn in_flight(&self, room: &str) -> bool {
+        lock(&self.0).get(room).is_some_and(|n| *n > 0)
+    }
+
+    /// Wait until no give-way is in flight in `room`, at most `bound`.
+    /// Whether it is through (false: the bound ran out first).
+    pub(crate) async fn through(&self, room: &str, bound: std::time::Duration) -> bool {
+        let until = tokio::time::Instant::now() + bound;
+        loop {
+            if !self.in_flight(room) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+}
+
+impl Drop for GiveWay<'_> {
+    fn drop(&mut self) {
+        let mut m = lock(&self.ways.0);
+        if let Some(n) = m.get_mut(&self.room) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.room);
+            }
+        }
+    }
+}
+
+/// What a join answers once a give-way in flight in its room is through
+/// (CIRISServer#1082).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinAnswer {
+    /// The call the join answered for is the node's call: as joined.
+    AsJoined,
+    /// The node is in another call now (the joined one gave way): that one.
+    TheCallNow,
+    /// The joined call gave way and the node is in no call: the other call
+    /// could not be joined.
+    GaveWayAndLost,
+}
+
+/// [`JoinAnswer`] for a join that answered for call `joined` (hex), when
+/// the node's call in the room is now `now`, and `gave_way` says whether a
+/// give-way was in flight when the join answered. No call and no give-way:
+/// the person left while the join answered, and the answer stands.
+#[must_use]
+pub(crate) fn join_answer(joined: Option<&str>, now: Option<&[u8; 32]>, gave_way: bool) -> JoinAnswer {
+    match now {
+        Some(id) if joined != Some(hex::encode(id).as_str()) => JoinAnswer::TheCallNow,
+        Some(_) => JoinAnswer::AsJoined,
+        None if gave_way => JoinAnswer::GaveWayAndLost,
+        None => JoinAnswer::AsJoined,
+    }
+}
+
+/// The room's call once a give-way in flight there is through (at most
+/// `bound`): what a join answers and what a frames socket opens on. With
+/// none in flight, the room's call now. `current` reads the room's call.
+pub(crate) async fn call_after_give_way<T>(
+    ways: &GiveWays,
+    room: &str,
+    bound: std::time::Duration,
+    current: impl Fn() -> Option<T>,
+) -> Option<T> {
+    if !ways.through(room, bound).await {
+        tracing::info!(room, "call: a give-way did not finish in time; answering with the room's call as it is");
+    }
+    current()
+}
+
 impl Calls {
     /// The calls of the node `rooms` serves. Starts the ring receiver.
     #[must_use]
@@ -553,6 +653,7 @@ impl Calls {
             node,
             joined: StdMutex::new(HashMap::new()),
             joining: std::sync::atomic::AtomicUsize::new(0),
+            give_ways: GiveWays::default(),
             ring: RingState::default(),
             pump: AtomicBool::new(false),
         });
@@ -858,7 +959,51 @@ impl Calls {
 
     /// Join (or open) `room`'s call as `person` (below the HTTP owner gate:
     /// the routes call this with the owner's pen). `extra_ring` names voices
-    /// to ring beyond the room's roster (with their keys).
+    /// to ring beyond the room's roster (with their keys). As
+    /// [`Self::join_now`], and it never answers for a call this node is
+    /// leaving or has left for another (CIRISServer#1082): a give-way in
+    /// flight in the room ([`Calls::give_way`]) is waited out, before the
+    /// join and after it, and the answer is the call the node is in then.
+    ///
+    /// # Errors
+    /// [`CallRefusal`]; `call.plumbing` when the call this join was in gave
+    /// way and the other call could not be joined.
+    pub async fn join(
+        &self,
+        room: &str,
+        person: &Writer,
+        body: &JoinBody,
+        extra_ring: Vec<(String, Vec<u8>)>,
+    ) -> Result<serde_json::Value, CallRefusal> {
+        // A press during a give-way: the node is about to be in the other
+        // call. Joining now would open or join a third beside it.
+        if !self.give_ways.through(room, GIVE_WAY_WAIT).await {
+            tracing::info!(room, "call: a give-way did not finish before the join; joining as things are");
+        }
+        let v = self.join_now(room, person, body, extra_ring).await?;
+        // The call joined above may have given way while the join answered
+        // (it joined the room's last call through its row; the member it
+        // asked is in another call and named it, or rang it). The answer is
+        // the call the node is in once that is through, never the one that
+        // gave way: the app opens the frames socket of the call it is told.
+        let gave_way = self.give_ways.in_flight(room);
+        let now = call_after_give_way(&self.give_ways, room, GIVE_WAY_WAIT, || self.current(room)).await;
+        let answer = join_answer(v["call_id"].as_str(), now.as_ref().map(|j| &j.call_id), gave_way);
+        match (answer, now) {
+            (JoinAnswer::TheCallNow, Some(j)) => Ok(self.join_view(&j, true).await),
+            (JoinAnswer::GaveWayAndLost, _) => Err(refusal(
+                503,
+                "call.plumbing",
+                "Calls aren't available on this device right now.",
+                "the call gave way to another in the room, and that one could not be joined",
+            )),
+            _ => Ok(v),
+        }
+    }
+
+    /// Join (or open) `room`'s call as `person`, without waiting out a
+    /// give-way ([`Self::join`] does; [`Calls::give_way`] calls this, inside
+    /// its own).
     ///
     /// A join of the room's live call through its call row (no ring heard)
     /// asks the room who is in it (a `ring {alert: notify}` for that call id;
@@ -878,7 +1023,7 @@ impl Calls {
     ///
     /// # Errors
     /// [`CallRefusal`].
-    pub async fn join(
+    pub(crate) async fn join_now(
         &self,
         room: &str,
         person: &Writer,
@@ -894,6 +1039,13 @@ impl Calls {
         }
         let deadline = tokio::time::Instant::now() + ROW_JOIN_PROBE;
         let present = loop {
+            // A give-way in flight moves this node to another call: that is
+            // not this probe's to judge, and leaving "empty" here would race
+            // its join. [`Self::join`] answers with the call it lands in
+            // (CIRISServer#1082).
+            if self.give_ways.in_flight(room) {
+                return Ok(v);
+            }
             match self.current(room) {
                 // Left while the join was answering: nothing more to do.
                 None => return Ok(v),
@@ -1967,6 +2119,17 @@ async fn slow_step<T>(room: &str, step: &'static str, f: impl std::future::Futur
 /// member before it reads the call as empty (see [`Calls::join`]).
 pub const ROW_JOIN_PROBE: std::time::Duration = std::time::Duration::from_secs(4);
 
+/// How long a join waits for a give-way in flight in its room to be through
+/// (CIRISServer#1082). A give-way leaves one call, withdraws its row and joins
+/// the other; the harness records show 155 to 560 ms between the leave and
+/// the join, and a join's own steps can take seconds on a loaded device.
+pub const GIVE_WAY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long the frames socket waits for a give-way in flight in its room
+/// before it refuses `call.not_joined` (CIRISServer#1082: the app reads that
+/// refusal as the end of the call). A refusal after this is a real one.
+pub const SOCKET_GIVE_WAY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Whether a call this node leaves is over for it (`why`: the leave's reason).
 /// Left with others still in it (`others_present`), it is not: the person
 /// pressing call again rejoins it. `replaced` (it gave way to another call)
@@ -2385,7 +2548,12 @@ async fn frames_socket(
         }
     }
     let calls = st.rooms.calls();
-    let Some(j) = calls.current(&room) else {
+    // A socket opened while this node gives way to another call in the room
+    // (it left one call and is joining the other) opens on the call the node
+    // is in once that is through: refused in the gap, the app ended the call
+    // the node was about to be in (CIRISServer#1082). It still serves that
+    // one call and no other (#1036).
+    let Some(j) = call_after_give_way(&calls.give_ways, &room, SOCKET_GIVE_WAY_WAIT, || calls.current(&room)).await else {
         return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
     };
     if j.socket_open.swap(true, Ordering::AcqRel) {
@@ -3066,5 +3234,91 @@ mod tests {
             assert_eq!(back, w);
             assert_eq!(f, from);
         }
+    }
+
+    /// CIRISServer#1082: a give-way of a room as the node makes it, on a
+    /// stand-in for the room's call: the stale call `1` is left at once, and
+    /// the other call `2` is joined `gap` later. Says on `left` once the old
+    /// call is left.
+    fn give_way_of(
+        ways: &Arc<GiveWays>,
+        call: &Arc<StdMutex<Option<u8>>>,
+        gap: std::time::Duration,
+        left: tokio::sync::oneshot::Sender<()>,
+    ) -> tokio::task::JoinHandle<()> {
+        let (ways, call) = (Arc::clone(ways), Arc::clone(call));
+        tokio::spawn(async move {
+            let moving = ways.begin("r");
+            *lock(&call) = None;
+            let _ = left.send(());
+            tokio::time::sleep(gap).await;
+            *lock(&call) = Some(2);
+            drop(moving);
+        })
+    }
+
+    #[tokio::test]
+    async fn a_join_answered_during_a_give_way_names_the_call_the_node_moves_to() {
+        let ways = Arc::new(GiveWays::default());
+        let call = Arc::new(StdMutex::new(Some(1u8)));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = give_way_of(&ways, &call, std::time::Duration::from_millis(300), tx);
+        rx.await.unwrap();
+        // In the gap: the node is in no call, and a give-way is in flight.
+        assert!(lock(&call).is_none());
+        assert!(ways.in_flight("r"));
+        let gave_way = ways.in_flight("r");
+        let now = call_after_give_way(&ways, "r", GIVE_WAY_WAIT, || *lock(&call)).await;
+        assert_eq!(now, Some(2), "the join waits the give-way out and answers the call the node is in then");
+        assert!(!ways.in_flight("r"));
+        task.await.unwrap();
+        // The join had answered for the stale call: its answer is the other.
+        let stale = hex::encode([1u8; 32]);
+        assert_eq!(join_answer(Some(&stale), Some(&[2u8; 32]), gave_way), JoinAnswer::TheCallNow);
+        assert_eq!(join_answer(Some(&stale), Some(&[1u8; 32]), gave_way), JoinAnswer::AsJoined);
+        // The other call could not be joined: no answer for a call that is over.
+        assert_eq!(join_answer(Some(&stale), None, true), JoinAnswer::GaveWayAndLost);
+        // The person left while the join answered, no give-way: as before.
+        assert_eq!(join_answer(Some(&stale), None, false), JoinAnswer::AsJoined);
+    }
+
+    #[tokio::test]
+    async fn a_frames_socket_opened_in_a_give_way_opens_on_the_new_call() {
+        let ways = Arc::new(GiveWays::default());
+        let call = Arc::new(StdMutex::new(Some(1u8)));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // The longest gap in the harness records was 560 ms.
+        let task = give_way_of(&ways, &call, std::time::Duration::from_millis(560), tx);
+        rx.await.unwrap();
+        assert!(lock(&call).is_none(), "the socket opens in the gap");
+        let t = std::time::Instant::now();
+        let opened_on = call_after_give_way(&ways, "r", SOCKET_GIVE_WAY_WAIT, || *lock(&call)).await;
+        assert_eq!(opened_on, Some(2), "not refused call.not_joined: it opens on the call the node joined");
+        assert!(t.elapsed() < SOCKET_GIVE_WAY_WAIT);
+        task.await.unwrap();
+        // Another room's give-way holds nobody here.
+        let _other = ways.begin("elsewhere");
+        let t = std::time::Instant::now();
+        assert_eq!(call_after_give_way(&ways, "r", SOCKET_GIVE_WAY_WAIT, || *lock(&call)).await, Some(2));
+        assert!(t.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn a_give_way_that_does_not_finish_holds_the_socket_only_to_its_bound() {
+        let ways = GiveWays::default();
+        let stuck = ways.begin("r");
+        let t = std::time::Instant::now();
+        let bound = std::time::Duration::from_millis(150);
+        assert!(!ways.through("r", bound).await);
+        assert!(t.elapsed() >= bound);
+        // No call after the bound: the refusal is a real one.
+        assert_eq!(call_after_give_way(&ways, "r", bound, || None::<u8>).await, None);
+        // Two give-ways in one room: in flight until both are through.
+        let second = ways.begin("r");
+        drop(stuck);
+        assert!(ways.in_flight("r"));
+        drop(second);
+        assert!(!ways.in_flight("r"));
+        assert!(ways.through("r", bound).await);
     }
 }
