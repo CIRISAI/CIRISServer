@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use ciris_persist::prelude::{Engine, LocalSigner};
 use ciris_server::auth::ownership::{
-    apply_signed_owner_binding, build_signed_owner_binding, held_own_key_record, node_owner, person_key_record,
-    OwnershipError, OWNER_BINDING_INFRA_SCOPES,
+    apply_signed_owner_binding, build_signed_owner_binding, held_own_key_record, node_owner, owners_repeat_claim,
+    person_key_record, OwnershipError, OWNER_BINDING_INFRA_SCOPES,
 };
 use ciris_server::identity::{
     hardware_user_local_signer, mint_user_identity, read_carried_key_record, ActiveAlias, UserIdentityBackend,
@@ -281,7 +281,7 @@ async fn a_claim_by_another_person_on_an_owned_node_is_refused_and_writes_nothin
         .await
         .expect("the owner's claim");
     assert_eq!(node_owner(&t, &node).await.expect("owner reading"), Some(a.clone()));
-    let rows_before = rows_about(&t, &node).await;
+    let rows_before = every_statement(&t).await;
 
     // Another person, holding the PIN, claims the same node.
     let drafting_b = scratch(&dir_b).await;
@@ -295,23 +295,31 @@ async fn a_claim_by_another_person_on_an_owned_node_is_refused_and_writes_nothin
         Ok(_) => panic!("another person's claim was applied"),
     }
     assert_eq!(own_records_held(&t, &b).await, 0, "the other person's key record was not written");
-    assert_eq!(rows_about(&t, &node).await, rows_before, "no row about the node was written by the refused claim");
+    assert_eq!(every_statement(&t).await, rows_before, "no statement was written by the refused claim");
     assert_eq!(node_owner(&t, &node).await.expect("owner reading"), Some(a.clone()), "the owner stands");
 
-    // The owner's own claim again (what finishes registry-us): admitted.
-    apply_signed_owner_binding(&t, &node, "federation", Default::default(), &binding_a)
+    // The owner's own claim again (what finishes registry-us): taken, and
+    // it writes nothing (CIRISServer#1043).
+    let repeat = owners_repeat_claim(&t, &node, Default::default(), &binding_a)
         .await
-        .expect("the same owner's claim is taken again");
+        .expect("the same owner's claim is taken again")
+        .expect("the node reads the claimant as its owner");
+    assert_eq!(repeat.responsible_user_key_id, a);
+    assert_eq!(every_statement(&t).await, rows_before, "the owner's repeat claim wrote nothing");
     assert_eq!(node_owner(&t, &node).await.expect("owner reading"), Some(a));
 }
 
-/// Every statement held about `key`, in any family the directory lists by
-/// subject, as a sorted set of bytes (to compare before and after).
-async fn rows_about(engine: &Engine, key: &str) -> Vec<Vec<u8>> {
+/// Every statement the store holds, by walking its statement index (as
+/// replication walks it), as a sorted list of bytes, to compare before and
+/// after. (It listed three family names by subject, found only key records,
+/// and so checked less than "no row was written" says: CIRISServer#1043.)
+async fn every_statement(engine: &Engine) -> Vec<Vec<u8>> {
     let dir = engine.federation_directory();
-    let mut out = Vec::new();
-    for family in ["key:record", "self:delegates_to:owner_binding", "self:delegates_to"] {
-        out.extend(dir.edition2_statements_about(family, key).await.unwrap_or_default());
+    let ids = dir.edition2_statement_ids_since(None, 100_000).await.expect("the statement index");
+    let mut out = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let raw: [u8; 32] = hex::decode(id).expect("hex id").try_into().expect("32 bytes");
+        out.push(dir.edition2_statement(&raw).await.expect("read").expect("held"));
     }
     out.sort();
     out
@@ -385,67 +393,283 @@ async fn a_portable_keyset_is_created_with_its_first_record_and_claims_a_node() 
     assert_eq!(listing(&keys), made, "the claim wrote nothing to the keyset's folder");
 }
 
-/// **The owner's claim DRAFTED again is a second binding, and the node still
-/// reads one owner** (registry-us, 2026-12-20). The command-line claim drafts
-/// a new binding each time it runs (`build_signed_owner_binding`: a later
-/// `asserted_at`, so another row id); it does not send the first one again.
-/// So a repeat claim by the owner leaves two owner bindings about the node,
-/// both by the same person. The node reads that person as its owner, holds
-/// one key record of theirs, and a second store that receives every row
-/// reads the same owner.
+/// **The owner's claim DRAFTED again writes no second binding** (CIRISServer#1043;
+/// registry-us, 2026-12-20). The command-line claim drafts a new binding each
+/// time it runs (`build_signed_owner_binding`: a later `asserted_at`, so
+/// another row id); it does not send the first one again. On a node that
+/// already reads the claimant as its owner the claim path
+/// (`owners_repeat_claim`) checks the new statement against the owner's held
+/// key record and writes nothing: one owner binding, one key record, and the
+/// answer names the first binding. Until 0.7.7 every repeat left a second,
+/// permanent binding.
 #[tokio::test]
-async fn the_owners_claim_drafted_again_is_a_second_binding_and_one_owner() {
+async fn the_owners_claim_drafted_again_writes_no_second_binding() {
     let (dir_a, owner, record_a) = minted_person().await;
     let a = ciris_server::auth::ownership::person_iref(&owner).await.expect("iref");
-    // The second store, made first (`node` is then the claimed node's name).
-    let (u, _its_own) = node().await;
     let (t, node) = node().await;
     let drafting = scratch(&dir_a).await;
     person_key_record(&drafting, &owner, Some(&record_a)).await.expect("the owner's carried record");
 
+    // An unowned node: not a repeat; the claim applies.
     let first = build_signed_owner_binding(&drafting, &owner, &node, &scopes(), "federation").await.expect("first binding");
+    assert!(
+        owners_repeat_claim(&t, &node, Default::default(), &first).await.expect("read").is_none(),
+        "a node with no owner takes a first claim"
+    );
     let one = apply_signed_owner_binding(&t, &node, "federation", Default::default(), &first).await.expect("the first claim");
+    let before = every_statement(&t).await;
+
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     let second = build_signed_owner_binding(&drafting, &owner, &node, &scopes(), "federation").await.expect("second binding");
     assert_ne!(first.statement_hex, second.statement_hex, "a new draft states a later asserted_at");
-    let two = apply_signed_owner_binding(&t, &node, "federation", Default::default(), &second)
+    let repeat = owners_repeat_claim(&t, &node, Default::default(), &second)
         .await
-        .expect("the owner's new binding is taken");
-    assert_ne!(one.attestation_id, two.attestation_id, "a second row");
-    eprintln!("first binding row {} second {}", one.attestation_id, two.attestation_id);
+        .expect("the owner's repeat claim verifies")
+        .expect("the node reads the owner");
+    assert_eq!(repeat.attestation_id, one.attestation_id, "the answer names the first binding");
+    assert_eq!(repeat.responsible_user_key_id, a);
+    assert_eq!(every_statement(&t).await, before, "nothing was written: no key record, no binding");
 
-    assert_eq!(node_owner(&t, &node).await.expect("owner reading"), Some(a.clone()), "one owner, read with two bindings");
+    let family = ciris_verify_core::namespace_match::family_id(ciris_server::auth::ownership::OWNERSHIP_FAMILY);
+    let rows: std::collections::BTreeSet<_> = t
+        .federation_directory()
+        .edition2_statements_about(&family, &node)
+        .await
+        .expect("ownership rows")
+        .iter()
+        .filter_map(|s| ciris_persist::federation::edition2::names::RowId::of_statement(s))
+        .collect();
+    assert_eq!(rows.len(), 1, "exactly one owner binding about the node");
+    assert_eq!(node_owner(&t, &node).await.expect("owner reading"), Some(a.clone()));
     assert_eq!(own_records_held(&t, &a).await, 1, "one key record of the owner");
+}
 
-    // The second store receives EVERY statement the claimed node holds (the
-    // statement index, as replication walks it), twice over so a statement
-    // that waits on another finds it on the second pass.
-    let dir = t.federation_directory();
-    let ids = dir.edition2_statement_ids_since(None, 10_000).await.expect("the statement index");
-    let mut taken = std::collections::BTreeMap::new();
-    for pass in 0..2 {
-        for id in &ids {
-            let raw: [u8; 32] = hex::decode(id).expect("hex id").try_into().expect("32 bytes");
-            let s = dir.edition2_statement(&raw).await.expect("read").expect("held");
-            let out = match u.put_edition2_statement(&s, None).await {
-                Ok(o) => format!("put {o:?}"),
-                Err(e) => match u.submit_voice(&s).await {
-                    Ok(o) => format!("voice {o:?}"),
-                    Err(e2) => format!("REFUSED put: {e}; voice: {e2}"),
-                },
-            };
-            if pass == 1 {
-                taken.insert(id.clone(), out);
-            }
-        }
+/// A repeat claim proves the claimant holds the owner's key (CIRISServer#1043):
+/// a statement that does not verify under the owner's held key record, or
+/// one about another node, is refused and nothing is written.
+#[tokio::test]
+async fn a_repeat_claim_that_is_not_the_owners_own_signature_is_refused() {
+    let (dir_a, owner, record_a) = minted_person().await;
+    // Another node, made first (`node` is then the claimed node's name).
+    let (_u, other_node) = node().await;
+    let (t, node) = node().await;
+    let drafting = scratch(&dir_a).await;
+    person_key_record(&drafting, &owner, Some(&record_a)).await.expect("the owner's carried record");
+    let first = build_signed_owner_binding(&drafting, &owner, &node, &scopes(), "federation").await.expect("binding");
+    apply_signed_owner_binding(&t, &node, "federation", Default::default(), &first).await.expect("the first claim");
+    let before = every_statement(&t).await;
+
+    // The owner's statement with its signature cut: the shape reads, the
+    // signature does not.
+    let mut forged = first.clone();
+    let mut bytes = hex::decode(&forged.statement_hex).expect("hex");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    forged.statement_hex = hex::encode(bytes);
+    let got = owners_repeat_claim(&t, &node, Default::default(), &forged).await;
+    assert!(got.is_err(), "a statement that is not the owner's signature is refused: {:?}", got.map(|o| o.map(|a| a.attestation_id)));
+
+    // A binding about another node is refused by its shape.
+    let elsewhere = build_signed_owner_binding(&drafting, &owner, &other_node, &scopes(), "federation").await.expect("binding");
+    assert!(owners_repeat_claim(&t, &node, Default::default(), &elsewhere).await.is_err());
+
+    assert_eq!(every_statement(&t).await, before, "nothing was written");
+}
+
+/// The owner withdraws their acceptance of `root` the way
+/// `DELETE /v1/trust-root/{root}` does it for the owner's pen: persist drafts a
+/// `withdraws` of each live edge (`produce::accept_root_withdraw`), the
+/// owner's key signs it, the door takes it.
+async fn withdraw_as(engine: &Engine, signer: &LocalSigner, root: &str) {
+    let key = ciris_persist::federation::edition2::produce::composite_public_key(signer).await.expect("key");
+    let kid = ciris_verify_core::edition2::thumbprint(&key);
+    let pen = ciris_persist::ask::produce::Pen { kid, iss: ciris_verify_core::edition2::identity_ref(&kid) };
+    let dir = engine.federation_directory();
+    let live = ciris_persist::ask::accord_root::live_acceptances(dir.as_ref(), &pen.iss).await.expect("live acceptances");
+    let mut any = false;
+    for a in live.iter().filter(|a| a.root == root) {
+        let draft = ciris_persist::ask::produce::accept_root_withdraw(&pen, &a.statement, now_ms()).expect("withdraw draft");
+        let sig = signer.sign_composite(&draft.sig_structure).await.expect("sign");
+        engine.put_edition2_statement(&draft.assemble(sig), None).await.expect("the withdrawal");
+        any = true;
     }
-    for (id, out) in &taken {
-        eprintln!("carried {}…: {}", &id[..8], &out[..out.len().min(150)]);
+    assert!(any, "premise: a live acceptance of {root} to withdraw");
+}
+
+async fn signed_by(engine: &Engine, author: &str) -> Vec<(String, bool)> {
+    let dir = engine.federation_directory();
+    let mut v: Vec<(String, bool)> = ciris_persist::ask::accord_root::acceptances_signed(dir.as_ref(), author)
+        .await
+        .expect("acceptances signed")
+        .into_iter()
+        .map(|a| (a.root, a.withdrawn))
+        .collect();
+    v.sort();
+    v
+}
+
+/// **An owner's withdrawal of a trust root stands through a repeat claim and
+/// an owner upgrade** (CIRISServer#1079). The start-up pass wrote an
+/// acceptance only for a root the owner had never accepted; a claim and
+/// `POST /v1/self/upgrade-owner` skipped only a root with a LIVE acceptance,
+/// so either wrote a fresh one over the owner's withdrawal. Claim, accept,
+/// withdraw; then (a) the claim again and (b) the owner-upgrade path (an
+/// owner binding applied at `self`, then the owner's acceptance pass, as
+/// `upgrade_owner_handler` runs them), and (c) the pass with a different
+/// signing key for the same owner (an upgrade that changes the key): no new
+/// acceptance in any, and the root still reads as withdrawn.
+#[tokio::test]
+async fn an_owners_withdrawal_of_a_root_stands_through_a_repeat_claim_and_an_upgrade() {
+    use ciris_server::mesh_genesis::{accept_trust_roots_as_owner, roots_the_owner_withdrew};
+    let (dir_a, owner, record_a) = minted_person().await;
+    let a = ciris_server::auth::ownership::person_iref(&owner).await.expect("iref");
+    let (t, node) = node().await;
+    let drafting = scratch(&dir_a).await;
+    person_key_record(&drafting, &owner, Some(&record_a)).await.expect("the owner's carried record");
+
+    // Claim, and the owner accepts the roots in force (what a claim runs).
+    let first = build_signed_owner_binding(&drafting, &owner, &node, &scopes(), "federation").await.expect("binding");
+    apply_signed_owner_binding(&t, &node, "federation", Default::default(), &first).await.expect("the claim");
+    let accepted = accept_trust_roots_as_owner(&t, &owner, &a).await.expect("the owner's acceptance");
+    assert!(!accepted.is_empty(), "premise: the engine has a trust root in force for the owner to accept");
+    let root = accepted[0].clone();
+
+    // The owner withdraws it.
+    withdraw_as(&t, &owner, &root).await;
+    let after_withdrawal = signed_by(&t, &a).await;
+    assert!(after_withdrawal.iter().any(|(r, w)| r == &root && *w), "premise: withdrawn: {after_withdrawal:?}");
+    assert_eq!(roots_the_owner_withdrew(&t, &a).await.expect("read"), vec![root.clone()]);
+    let before = every_statement(&t).await;
+
+    // (a) The owner's claim again, then the acceptance pass a claim runs.
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let again = build_signed_owner_binding(&drafting, &owner, &node, &scopes(), "federation").await.expect("binding");
+    owners_repeat_claim(&t, &node, Default::default(), &again)
+        .await
+        .expect("the repeat claim")
+        .expect("the node reads the owner");
+    let newly = accept_trust_roots_as_owner(&t, &owner, &a).await.expect("the pass after the repeat claim");
+    assert!(newly.is_empty(), "a repeat claim wrote an acceptance back: {newly:?}");
+    assert_eq!(every_statement(&t).await, before, "the repeat claim wrote nothing at all");
+    assert_eq!(signed_by(&t, &a).await, after_withdrawal, "no new acceptance row");
+
+    // (b) The owner-upgrade path: a binding at `self`, then the pass.
+    let upgrade = build_signed_owner_binding(&drafting, &owner, &node, &scopes(), "self").await.expect("binding");
+    apply_signed_owner_binding(&t, &node, "self", Default::default(), &upgrade).await.expect("the upgrade's binding");
+    let newly = accept_trust_roots_as_owner(&t, &owner, &a).await.expect("the pass after the upgrade");
+    assert!(newly.is_empty(), "an owner upgrade wrote an acceptance back: {newly:?}");
+    assert_eq!(signed_by(&t, &a).await, after_withdrawal, "no new acceptance row");
+
+    // (c) The same owner signing with another key (bob's key stands in for
+    // a key the owner moved to): the withdrawal under the earlier key holds.
+    let (_dir_b, other_key, _record_b) = minted_person().await;
+    let b = ciris_server::auth::ownership::person_iref(&other_key).await.expect("iref");
+    let newly = accept_trust_roots_as_owner(&t, &other_key, &a).await.expect("the pass under another key");
+    assert!(newly.is_empty(), "a changed key wrote an acceptance back: {newly:?}");
+    assert!(signed_by(&t, &b).await.is_empty(), "nothing was signed under the other key");
+
+    assert_eq!(roots_the_owner_withdrew(&t, &a).await.expect("read"), vec![root.clone()], "the root still reads as withdrawn");
+    let live = ciris_persist::ask::accord_root::live_acceptances(t.federation_directory().as_ref(), &a)
+        .await
+        .expect("live");
+    assert!(live.iter().all(|x| x.root != root), "the owner holds no live acceptance of the withdrawn root");
+}
+
+/// **The owner accepts a withdrawn root again by their own act**
+/// (CIRISServer#1079; `POST /v1/trust-root/{root_key_id}/accept`, whose
+/// write is `mesh_genesis::accept_trust_root_with_pen` with the owner's pen).
+/// Accept, withdraw, repeat claim (nothing written); the owner accepts again
+/// and the root reads as accepted (the latest act decides); a later repeat
+/// claim and acceptance pass change nothing. A root the node does not hold
+/// is refused as `NotHeld` and writes nothing.
+#[tokio::test]
+async fn an_owner_accepts_a_withdrawn_root_again_by_their_own_act() {
+    use ciris_server::mesh_genesis::{
+        accept_trust_root_with_pen, accept_trust_roots_as_owner, roots_the_owner_withdrew, AcceptRefusal,
+    };
+    let (dir_a, owner, record_a) = minted_person().await;
+    let a = ciris_server::auth::ownership::person_iref(&owner).await.expect("iref");
+    let (t, node) = node().await;
+    let drafting = scratch(&dir_a).await;
+    person_key_record(&drafting, &owner, Some(&record_a)).await.expect("the owner's carried record");
+    let first = build_signed_owner_binding(&drafting, &owner, &node, &scopes(), "federation").await.expect("binding");
+    apply_signed_owner_binding(&t, &node, "federation", Default::default(), &first).await.expect("the claim");
+    let accepted = accept_trust_roots_as_owner(&t, &owner, &a).await.expect("the owner's acceptance");
+    assert!(!accepted.is_empty(), "premise: a trust root in force");
+    let root = accepted[0].clone();
+    withdraw_as(&t, &owner, &root).await;
+
+    // A repeat claim writes nothing.
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let again = build_signed_owner_binding(&drafting, &owner, &node, &scopes(), "federation").await.expect("binding");
+    owners_repeat_claim(&t, &node, Default::default(), &again).await.expect("repeat").expect("owned");
+    assert!(accept_trust_roots_as_owner(&t, &owner, &a).await.expect("pass").is_empty());
+    assert_eq!(roots_the_owner_withdrew(&t, &a).await.expect("read"), vec![root.clone()]);
+
+    // A root this node does not hold: refused, nothing written.
+    let before = every_statement(&t).await;
+    match accept_trust_root_with_pen(&t, &owner, "no-such-root").await {
+        Err(AcceptRefusal::NotHeld) => {}
+        other => panic!("expected NotHeld, got {other:?}"),
     }
-    eprintln!("statements carried: {}", taken.len());
-    assert_eq!(
-        node_owner(&u, &node).await.expect("the second store's owner reading"),
-        Some(a),
-        "a store holding both bindings reads the same owner"
+    assert_eq!(every_statement(&t).await, before);
+
+    // The owner's own act: accepted again.
+    assert!(accept_trust_root_with_pen(&t, &owner, &root).await.expect("the owner accepts again"));
+    assert!(
+        live_root(&t, &a, &root).await,
+        "the root reads as accepted"
     );
+    assert!(roots_the_owner_withdrew(&t, &a).await.expect("read").is_empty(), "the latest act decides");
+    assert!(
+        !accept_trust_root_with_pen(&t, &owner, &root).await.expect("a second accept"),
+        "a second accept writes nothing"
+    );
+
+    // A later repeat claim and the pass change nothing.
+    let after_accept = every_statement(&t).await;
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let later = build_signed_owner_binding(&drafting, &owner, &node, &scopes(), "federation").await.expect("binding");
+    owners_repeat_claim(&t, &node, Default::default(), &later).await.expect("repeat").expect("owned");
+    assert!(accept_trust_roots_as_owner(&t, &owner, &a).await.expect("pass").is_empty());
+    assert_eq!(every_statement(&t).await, after_accept, "nothing written after the owner's accept");
+    assert!(live_root(&t, &a, &root).await);
+}
+
+/// The accept route refuses a root this node does not hold by its own id,
+/// before any pen is opened, and sits behind the loopback guard as the
+/// withdrawal does (CIRISServer#1079).
+#[tokio::test]
+async fn the_accept_route_refuses_a_root_not_held_and_is_loopback_only() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+    let (t, node) = node().await;
+    let app = ciris_server::trust_root_api::router(t, node);
+    let req = |from: [u8; 4]| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/trust-root/no-such-root/accept")
+            .extension(ConnectInfo(std::net::SocketAddr::from((from, 40000))))
+            .body(Body::empty())
+            .expect("request")
+    };
+    let r = app.clone().oneshot(req([127, 0, 0, 1])).await.expect("call");
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let v: serde_json::Value = serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).expect("json");
+    assert_eq!(v["reason_id"].as_str(), Some("trust_root.not_held"), "{v}");
+    let r = app.clone().oneshot(req([203, 0, 113, 7])).await.expect("call");
+    assert_ne!(r.status(), StatusCode::OK, "off the machine is refused by the loopback guard");
+    assert_ne!(r.status(), StatusCode::NOT_FOUND, "refused at the guard, not by the handler");
+}
+
+/// Does `author` hold a live acceptance of `root` (the read the node's reader counts)?
+async fn live_root(engine: &Engine, author: &str, root: &str) -> bool {
+    ciris_persist::ask::accord_root::live_acceptances(engine.federation_directory().as_ref(), author)
+        .await
+        .expect("live acceptances")
+        .iter()
+        .any(|x| x.root == root)
 }

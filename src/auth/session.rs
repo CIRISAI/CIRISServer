@@ -31,7 +31,7 @@ use crate::gone::persist::prelude::Engine;
 use crate::gone::persist::wa_cert::WaRole;
 use serde::{Deserialize, Serialize};
 
-use super::refusal::refuse;
+use super::refusal::{refuse, refuse_detail};
 use super::roles::{permissions_for, Permission, Role, UserRole};
 use super::store;
 
@@ -53,9 +53,6 @@ struct SessionState {
     engine: Arc<Engine>,
 }
 
-fn err(code: StatusCode, msg: impl Into<String>) -> Response {
-    (code, Json(serde_json::json!({ "error": msg.into() }))).into_response()
-}
 
 // ─── Password verification (caller-side; persist stores the hash opaque) ────
 
@@ -939,7 +936,16 @@ pub async fn resolve_bearer(
 async fn login(State(st): State<SessionState>, body: axum::body::Bytes) -> Response {
     let req: LoginRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, format!("bad request: {e}")),
+        // CIRISServer#1063: a body the node cannot read is said by its own id;
+        // the parser's words (which name fields) go in `detail`, not `error`.
+        Err(e) => {
+            return refuse_detail(
+                StatusCode::BAD_REQUEST,
+                "auth.login.body_invalid",
+                "The sign-in request couldn't be read, so nothing was signed in.",
+                e,
+            )
+        }
     };
 
     // Resolve the login identifier → WA cert the way the agent's `_users` cache
@@ -1134,8 +1140,9 @@ struct UserInfo {
 
 async fn me(State(st): State<SessionState>, headers: HeaderMap) -> Response {
     let Some(token) = bearer(&headers) else {
-        return err(
+        return refuse(
             StatusCode::UNAUTHORIZED,
+            "auth.session.missing_bearer",
             "missing or malformed bearer token",
         );
     };
@@ -1153,8 +1160,20 @@ async fn me(State(st): State<SessionState>, headers: HeaderMap) -> Response {
             }),
         )
             .into_response(),
-        Ok(None) => err(StatusCode::UNAUTHORIZED, "unknown or inactive session"),
-        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, format!("store: {e}")),
+        Ok(None) => refuse(
+            StatusCode::UNAUTHORIZED,
+            "auth.session.inactive",
+            "unknown or inactive session",
+        ),
+        // `me` and `refresh` share login's store outage (CIRISServer#1063):
+        // each is the app asking whether its sign-in still stands. The cause
+        // goes in `detail` and the log, never in `error`.
+        Err(e) => refuse_detail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "auth.login.store_unavailable",
+            "This device could not read its identity store, so sign-in could not be completed. This is a problem with this device, not with your account.",
+            format!("store: {e}"),
+        ),
     }
 }
 
@@ -1163,8 +1182,9 @@ async fn me(State(st): State<SessionState>, headers: HeaderMap) -> Response {
 async fn refresh(State(st): State<SessionState>, headers: HeaderMap) -> Response {
     let presented = bearer(&headers).map(str::to_owned);
     let Some(wa_id) = presented.as_deref().and_then(|t| wa_id_from_token(t).map(str::to_owned)) else {
-        return err(
+        return refuse(
             StatusCode::UNAUTHORIZED,
+            "auth.session.missing_bearer",
             "missing or malformed bearer token",
         );
     };
@@ -1192,8 +1212,22 @@ async fn refresh(State(st): State<SessionState>, headers: HeaderMap) -> Response
             )
                 .into_response()
         }
-        Ok(_) => err(StatusCode::UNAUTHORIZED, "session not active"),
-        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, format!("store: {e}")),
+        // The same refusal `me` gives a session whose cert is gone or inactive:
+        // one id for "this session no longer stands" (CIRISServer#1063).
+        Ok(_) => refuse(
+            StatusCode::UNAUTHORIZED,
+            "auth.session.inactive",
+            "unknown or inactive session",
+        ),
+        // `me` and `refresh` share login's store outage (CIRISServer#1063):
+        // each is the app asking whether its sign-in still stands. The cause
+        // goes in `detail` and the log, never in `error`.
+        Err(e) => refuse_detail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "auth.login.store_unavailable",
+            "This device could not read its identity store, so sign-in could not be completed. This is a problem with this device, not with your account.",
+            format!("store: {e}"),
+        ),
     }
 }
 
@@ -1275,7 +1309,16 @@ async fn owner_hint(State(st): State<SessionState>) -> Response {
     // ROOT-role active certs (ordered created DESC) and take the oldest.
     let founder = match store::list_by_role(&st.engine, WaRole::Root, 1000).await {
         Ok(v) => v.into_iter().min_by_key(|c| c.created),
-        Err(e) => return err(StatusCode::SERVICE_UNAVAILABLE, format!("store: {e}")),
+        // CIRISServer#1063: its own id, so the sign-in screen can tell a store
+        // outage from a node that names no owner (both used to draw nothing).
+        Err(e) => {
+            return refuse_detail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth.owner_hint.store_unavailable",
+                "This device could not read its identity store, so it cannot say who owns it right now.",
+                format!("store: {e}"),
+            )
+        }
     };
     let hint = founder.map(|c| {
         // The agent surfaces a masked email + first name only (GDPR). The email

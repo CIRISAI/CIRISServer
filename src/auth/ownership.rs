@@ -844,6 +844,130 @@ pub async fn apply_signed_owner_binding(
     })
 }
 
+/// How old a repeat claim's binding statement may be (CIRISServer#1043): the
+/// command line drafts it at the moment it claims, so a statement older than
+/// this was not made for this claim. A little skew ahead is allowed.
+const REPEAT_CLAIM_MAX_AGE_MS: u64 = 15 * 60 * 1000;
+const REPEAT_CLAIM_MAX_SKEW_MS: u64 = 5 * 60 * 1000;
+
+/// **The owner's claim, sent again, finishes the first run and writes
+/// nothing** (CIRISServer#1043).
+///
+/// A claim can seat the owner binding and fail before the node makes its
+/// ROOT record; the owner's claim again finishes it. Until 0.7.7 that repeat
+/// went through [`apply_signed_owner_binding`], and because the command line
+/// drafts a new binding each run (a later `asserted_at`, another row), every
+/// repeat left a second, permanent owner binding that said nothing new.
+///
+/// `Ok(None)`: the node reads no owner, so this is a first claim; apply it.
+/// `Ok(Some(_))`: the node already reads the claimant as its owner, and the
+/// claim's binding statement proves the claimant holds the owner's key: it
+/// is about this node (shape, [`verify_signed_owner_binding`]), its signature
+/// verifies under the owner's key record this node holds, and it is recent.
+/// Nothing is written (no key record, no binding); the answer names the
+/// owner binding the node already holds, as a first claim names its own.
+///
+/// # Errors
+/// [`OwnershipError::OwnedByAnother`] for another person's claim (nothing
+/// written, as [`apply_signed_owner_binding`] refuses it); the shape;
+/// [`OwnershipError::Verify`] when the statement is not the owner's own
+/// signature or is stale; a directory read.
+pub async fn owners_repeat_claim(
+    engine: &Engine,
+    this_node_key_id: &str,
+    policy: HybridPolicy,
+    binding: &SignedOwnerBinding,
+) -> Result<Option<AppliedOwnerBinding>, OwnershipError> {
+    verify_signed_owner_binding(this_node_key_id, policy, binding)?;
+    let Some(owner) = node_owner(engine, this_node_key_id).await.map_err(OwnershipError::Persist)? else {
+        return Ok(None);
+    };
+    if owner != binding.attesting_key_id {
+        return Err(OwnershipError::OwnedByAnother {
+            owner,
+            claimant: binding.attesting_key_id.clone(),
+        });
+    }
+    // The owner's key, from the record this node holds (never the copy the
+    // claim brings: that is what is being proved).
+    let record = held_own_key_record(engine, &owner).await.ok_or_else(|| {
+        OwnershipError::Verify(format!(
+            "this node reads {owner} as its owner and holds no key record of theirs to check the claim against"
+        ))
+    })?;
+    let key = ciris_persist::ask::rows::decode_statement(&record)
+        .ok()
+        .and_then(|r| ciris_verify_core::edition2::keys::check_key_record(&r.payload).ok())
+        .map(|rec| rec.key)
+        .ok_or_else(|| OwnershipError::Verify(format!("the held key record of {owner} does not read")))?;
+    let statement = unhex("owner_binding.statement_hex", &binding.statement_hex)?;
+    let mut keys = std::collections::BTreeMap::new();
+    keys.insert(ciris_verify_core::edition2::thumbprint(&key), key);
+    let row = match ciris_verify_core::edition2::verify_row_statement(&statement, &keys) {
+        ciris_verify_core::edition2::Verdict::Valid(row) => row,
+        ciris_verify_core::edition2::Verdict::Invalid(i) => {
+            return Err(OwnershipError::Verify(format!(
+                "the repeat claim's owner binding is not the owner's signature: {i:?}"
+            )))
+        }
+        ciris_verify_core::edition2::Verdict::Waiting { .. } => {
+            return Err(OwnershipError::Verify(format!(
+                "the repeat claim's owner binding is not signed by the key of {owner}'s record held here"
+            )))
+        }
+    };
+    if row.iss != owner || row.sub != this_node_key_id {
+        return Err(OwnershipError::Verify(format!(
+            "the repeat claim's owner binding is by {} about {}, not by {owner} about this node",
+            row.iss, row.sub
+        )));
+    }
+    let now = now_ms();
+    if row.asserted_at.saturating_add(REPEAT_CLAIM_MAX_AGE_MS) < now
+        || row.asserted_at > now.saturating_add(REPEAT_CLAIM_MAX_SKEW_MS)
+    {
+        return Err(OwnershipError::Verify(format!(
+            "the repeat claim's owner binding was signed at {} ms, not within {} minutes of now: \
+             claim again from the owner's key",
+            row.asserted_at,
+            REPEAT_CLAIM_MAX_AGE_MS / 60_000
+        )));
+    }
+    // The owner binding the node holds: the owner's own statement about this
+    // node in the ownership family (an in-room binding is a room's delivery
+    // row, not the node's owner), the earliest, so every repeat names the same.
+    let family = ciris_verify_core::namespace_match::family_id(OWNERSHIP_FAMILY);
+    let held = engine
+        .federation_directory()
+        .edition2_statements_about(&family, this_node_key_id)
+        .await
+        .map_err(|e| OwnershipError::Persist(format!("read the owner bindings of {this_node_key_id}: {e}")))?;
+    let attestation_id = held
+        .iter()
+        .filter(|st| crate::room_binding::in_room_binding_of(st).is_none())
+        .filter_map(|st| ciris_persist::ask::rows::decode_statement(st).ok())
+        .filter(|r| r.iss == owner && r.author.as_deref() == Some(owner.as_str()))
+        .map(|r| (r.asserted_at_ms, r.row_id))
+        .min()
+        .map(|(_, id)| id.hex())
+        .ok_or_else(|| {
+            OwnershipError::Persist(format!(
+                "this node reads {owner} as its owner and holds no owner binding of theirs to name"
+            ))
+        })?;
+    tracing::info!(
+        owner = %owner,
+        node = %this_node_key_id,
+        owner_binding = %attestation_id,
+        "claim: the owner's repeat claim verifies against the owner's held key record; nothing written \
+         (the first run's owner binding stands)"
+    );
+    Ok(Some(AppliedOwnerBinding {
+        responsible_user_key_id: owner,
+        attestation_id,
+    }))
+}
+
 /// **The owner of this node also owns the agent that runs on it** (split
 /// home). Persist 62.0.5 reads an agent's owner from the ownership rows about
 /// the AGENT key itself (`ask::consent`), and a claim binds only the node

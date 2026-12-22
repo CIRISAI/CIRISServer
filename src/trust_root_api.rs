@@ -211,6 +211,71 @@ async fn delete_root(State(st): State<TrustRootState>, Path(root): Path<String>)
     }
 }
 
+/// `POST /v1/trust-root/{root_key_id}/accept` — the owner TRUSTS a root again
+/// (CIRISServer#1079).
+///
+/// The inverse of [`delete_root`], with its gate (this router's loopback
+/// guard: the operator's own machine) and its signer (the owner's own pen,
+/// opened for this request; `mesh_genesis::accept_trust_root_by_owner`).
+/// A withdrawal is never undone on the owner's behalf (a claim, a repeat
+/// claim and an owner upgrade all leave it standing), so without this a
+/// withdrawn root could be trusted again only by a reset. Writes one
+/// `trust:accepts:v1` edge naming the root's bundle in force. Logged at WARN
+/// with the root named, as the withdrawal is.
+async fn accept_root(State(st): State<TrustRootState>, Path(root): Path<String>) -> Response {
+    use crate::mesh_genesis::AcceptRefusal as R;
+    let root = root.trim().to_string();
+    if root.is_empty() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "trust_root.no_root",
+            "which root? the path must name the root_key_id to un-trust",
+        );
+    }
+    match crate::mesh_genesis::accept_trust_root_by_owner(&st.engine, &root).await {
+        Ok(accepted) => {
+            let posture = st.engine.genesis_posture().await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "root_key_id": root,
+                    "accepted": accepted,
+                    "entrenched": posture.entrenched(),
+                    "banner": posture.banner(),
+                })),
+            )
+                .into_response()
+        }
+        Err(R::NotHeld) => crate::auth::refusal::refuse(
+            StatusCode::NOT_FOUND,
+            "trust_root.not_held",
+            "This device doesn't hold that trust root, so it can't be accepted here.",
+        ),
+        Err(R::NotInForce) => crate::auth::refusal::refuse(
+            StatusCode::CONFLICT,
+            "trust_root.not_in_force",
+            "This device holds that trust root's records, but they are not in force here yet, so it can't be accepted.",
+        ),
+        Err(R::Unowned) => crate::auth::refusal::refuse(
+            StatusCode::CONFLICT,
+            "trust_root.no_owner",
+            "This device has no owner yet, so there is no one to accept a trust root for.",
+        ),
+        Err(R::PenUnavailable(e)) => crate::auth::refusal::refuse_detail(
+            StatusCode::CONFLICT,
+            "trust_root.owner_pen_unavailable",
+            "The owner's key doesn't open on this device, so the trust root can't be accepted here. Accept it on a device that holds the owner's key.",
+            e,
+        ),
+        Err(R::Directory(e)) => crate::auth::refusal::refuse_detail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "trust_root.accept_failed",
+            "This device couldn't accept that trust root.",
+            format!("could not accept {root}: {e}"),
+        ),
+    }
+}
+
 /// `GET /v1/trust-root/bundle` — the genesis bundle this node runs on, in the
 /// shape the registry serves (`FSD/FINAL_GENESIS.md` §3 item 8):
 /// `{bundle, community, bundle_fingerprint, charter_root_key_id, served_by}`.
@@ -396,6 +461,10 @@ pub fn router(engine: Arc<Engine>, node_key_id: String) -> Router {
         .route(
             "/v1/trust-root/{root_key_id}",
             axum::routing::delete(delete_root),
+        )
+        .route(
+            "/v1/trust-root/{root_key_id}/accept",
+            axum::routing::post(accept_root),
         )
         .with_state(state)
         .layer(axum::middleware::from_fn(
