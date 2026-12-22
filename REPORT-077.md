@@ -1,5 +1,15 @@
 # 0.7.7 package "rooms": report (#1071, #1072)
 
+Second round (after the lead's rulings of 2026-12-22, on top of commit
+74ad21d1). It changes four things:
+
+- the notes-to-self room;
+- an invitation after a decline;
+- a harness scenario that cuts every link of the leaver's node;
+- the consequence of the MLS group-seat gap, with the ask for Edge.
+
+The sections below are the whole report, updated.
+
 Nothing here was built or run (RULES.md); every claim below is from reading the code.
 
 ## 1. Per issue
@@ -24,7 +34,7 @@ Leaving now always succeeds, but it is not yet "proven in the harness": nothing 
 - **Mid-seating:** answers left at once, never `community.seating`. The accepted invitation is dropped and the key accepts no further proposal. If the seat concludes anyway, the owed resignation is signed (retried for up to `PROPOSAL_TTL_MS`).
 - **Room held only partly:** `left_here`, retried by the mail pass.
 - **Pair room:** the pair is forgotten on the leaver's side.
-- **Notes-to-self room:** left like any room; the next note founds a new self room (see Questions).
+- **Notes-to-self room (ruling):** the leave answers 200 `state:"own_notes"` and changes nothing. There is nobody to leave, and hiding a person's notes is a loss they did not ask for. It applies to the leave route and to a removal naming your own key; deleting notes has its own routes.
 - **Repeated leave:** same answer again, with the same resignation row.
 - **A removal naming your own key, or your own person:** treated as a leave.
 - **Leave while another member's removal is pending:** nothing special; the resignation is independent of it.
@@ -32,7 +42,18 @@ Leaving now always succeeds, but it is not yet "proven in the harness": nothing 
 - **Decline route with no key open:** answers 200 `declined_here`.
 
 **Coming back.**
-- A new invitation after a leave, a decline or an ended seat is held as a new invitation (CC 3.1.3.2: "asking again is a new proposal"). The node records the proposal it last answered (`inv_answered/{room}`) and holds any other one.
+- One rule decides whether an invitation is shown: `invitation_held` in `src/rooms/leave.rs`, called only from `hold_invitation`. Following the lead's ruling, a new proposal is shown:
+  - after a leave;
+  - after the person's seat ended otherwise (another device's leave, a removal);
+  - after an invitation that was never answered and ran out.
+- It is NOT shown from an inviter the person declined in that room. A decline records the inviter in `inv_declined/{room}`. That covers the decline route, a leave of an invitation-only room, and `declined_here` with no key open. Accepting any invitation to the room clears it.
+- The comment on the rule says it is to be revisited when block is served (CIRISServer#1035).
+- **What tells "the same proposal sent again" from "a new proposal", in the rows.** Only the `membership:proposal:v1` row id: `RowId::of_statement` of the proposal statement the invitation envelope carries.
+  - The same proposal sent again (the envelope redelivered, or passed by the person's other device) carries the same signed statement, so the same row id.
+  - A new ask is a new statement with its own `asserted_at` and `expires_at`, so a new row id. Persist's `propose_member` is called on every `invite_with`, and POST `/v1/chat`'s re-ask (the app repeats it every 15 s while waiting) mints a new proposal row each time.
+  - Nothing else in the rows marks an ask as "again": no counter, and no reference to the earlier proposal.
+  - So CC 3.1.3.2's "asking again is a new proposal" holds at the row level. Today's rule overrides it for a declined inviter on this device only. When block lands, the decline exception should become "a blocked inviter is not shown", and a plain decline should show a new proposal again.
+- The node records the proposal it last answered (`inv_answered/{room}`).
 - Accepting retires the old key (kept as `left-voice/{room}/{key}`) and mints a new one (CC 3.1.3.2: a room key is never seated again).
 - Before this change such invitations were silently dropped, and accepting would have reused the ended key.
 
@@ -40,7 +61,11 @@ Leaving now always succeeds, but it is not yet "proven in the harness": nothing 
 - The integrator's build, plus the test and harness runs.
 - The feature word `room:leave_always` is NOT added; the issue says to add it once every scenario passes.
 - The MLS group-seat code in `group_seats.rs` has no way to tell edge "no longer seated" for a room left. That edge call is probably owned by the calls package or edge.
-- "Leaver's node offline" is modelled as the other member's node being down, because the harness cannot cut a node off while its API still answers.
+- The issue's offline case is now written: `leave_cut_off` on `wired-pair-hidden`. It cuts every wire of the leaver's node with `WireLink.drop(hold)` while the API answers: TCP is closed and refused, and UDP (punched paths included) is dropped. Nothing is missing from the wire stages for this case. Two small limits, both handled:
+  - `drop` cuts for a fixed `hold` and has no "restore now", so the stage cuts for 45 s and waits the rest out.
+  - Only a fully wired topology guarantees no path bypasses the wires; `wired-pair-hidden` is one, with every node hidden and wired.
+  The simpler `leave_others_offline` scenario stays.
+- MLS group seat: see section 9 for the consequence and the ask for Edge.
 
 ### #1072: DONE in code, untested
 
@@ -86,8 +111,11 @@ No refusal site in `src/contacts_chat.rs` was involved; that file is untouched.
 
 ## 3. Tests written
 
-**Unit test**
+**Unit tests**
 - `rooms::leave::tests::a_left_mark_reads_back_and_an_older_one_is_owed`: the mark round-trips; a mark missing the newer fields reads as still owed.
+- `rooms::leave::tests::a_new_proposal_is_held_except_from_a_declined_inviter`: both sides of the ruling.
+  - Shown: a first invitation; one after an invitation that ran out; a new proposal after a leave; after a leave that followed a decline; after a seat ended on another device; another inviter after a decline; an older build's answer with a proposal signed after the leave.
+  - Not shown: the same proposal again; a declined inviter's new proposal; while a live seat is held; an older build's answer with a proposal signed before the leave.
 
 **`tests/leaving_never_fails.rs`** (no mesh)
 - `the_last_member_and_founder_of_a_private_room_leaves`:
@@ -99,6 +127,7 @@ No refusal site in `src/contacts_chat.rs` was involved; that file is untouched.
   - `finish_leaves` with the key then gives `left` with a row.
 - `a_room_nothing_of_which_is_held_is_not_found`: 404 `community.not_found`.
 - `an_add_names_already_member_and_not_a_contact`: inviting yourself gives 409 `already_member` with the en.json text; a stranger gives 403 `not_a_contact` on both `/members` and `/invites`.
+- `the_persons_own_notes_room_is_not_left`: a leave of the self room gives 200 `own_notes` with no row; the room is still listed and readable; a DELETE of your own key gives `own_notes` too; no leave is marked.
 
 **`tests/rooms_private_two_node_v62.rs`** (mesh)
 - `a_member_of_three_leaves_and_is_invited_back`:
@@ -114,6 +143,7 @@ No refusal site in `src/contacts_chat.rs` was involved; that file is untouched.
   - The leave right after accepting answers 200 (`left` or `left_here`); the room is gone from the list.
   - A send answers 404 `community.left`, never `seating`.
   - After 60 s of mail, A's roster is 1 and the room never returns to B's list.
+- `a_declined_inviter_is_not_shown_again`: B declines A's invitation (HTTP). A's new proposal reaches B's node, and within 45 s it is not held and gives no room. The other side, a new proposal after a leave being shown, is proved by the two `…_is_invited_back` tests and the unit test.
 - `an_add_names_its_refusals_and_a_non_member_is_told`:
   - Inviting B gives 403 `not_a_contact`; after `address_to_contact` it gives 202.
   - B's read of the room it is only invited to gives 403 `chat.not_a_member` with the en.json text.
@@ -129,9 +159,15 @@ Every leave stage checks the same five things:
 - invited again, the person holds a new invitation, has no room until they accept, and comes back under a new key.
 
 Scenarios:
-- `leave_room3`, `leave_pair`, `leave_decline`, `leave_seating`, `leave_others_offline`, `leave_device`.
+- `leave_room3`, `leave_pair`, `leave_seating`, `leave_others_offline`, `leave_device`.
+- `leave_cut_off` (`wired-pair-hidden`): every wire of B's node is cut (B's API still answers).
+  - B leaves: 200 at once, and the room is gone from B's list.
+  - A still reads two members while the cut holds; if not, the step fails as "the cut did not hold".
+  - When the links return, A reads B gone, B's key is off A's roster, and the keys turn.
+  - A invites B again, and B comes back under a new key.
+- `leave_decline`: B declines, then A asks again; the new invitation must NOT be shown within 40 s.
 - `leave_call`: also checks the call ends on the leaver's node.
-- `leave_self_room`: the next note founds a new self room.
+- `leave_self_room`: a leave of the notes room answers 200 `own_notes`, and the note and the room are still there.
 - `add_refusals`: `chat.not_a_member` 403 and `already_member` 409.
 
 **Helpers or assumptions I could not check by reading**
@@ -151,7 +187,7 @@ Scenarios:
 **Changed routes**
 - POST `/v1/communities/{id}/leave` (owner session, never a delegate):
   - Answers 200 `{community_id, op:"leave", state, attestation_id|null, everywhere, message, waiting_on}`.
-  - `state` is one of `left`, `left_here`, `declined`, `invitation_dropped`.
+  - `state` is one of `left`, `left_here`, `declined`, `invitation_dropped`, `own_notes`.
   - Answers 404 `community.not_found` only when nothing of the room is held here for the caller.
 - DELETE `/v1/communities/{id}/members/{own room key or own person}`: the same leave.
 - POST `/v1/self/invites/{room}/decline` with no key open: 200 `state:"declined_here"` (dropped here, unanswered).
@@ -192,6 +228,40 @@ Scenarios:
 
 ## 8. Questions
 
-- **Leaving the notes-to-self room.** #1071 does not rule on it. I made it leave like any room: the old notes stop showing and the next note founds a new self room. Confirm, or rule otherwise.
-- **Re-invites after a decline.** Following CC 3.1.3.2 ("asking again is a new proposal"), a new invitation after a decline is now shown. The app re-sends POST `/v1/chat` every 15 s while waiting, so a declined chat invitation could keep reappearing until block and moderation (#1035) are back. Keep this, or show a new proposal only after a leave?
-- **"Leaver's node offline" in the harness.** The harness cannot cut a node off while its API answers. Is "the other member's node down" acceptable as the proof?
+The three earlier questions are ruled and applied:
+- the own notes room answers `own_notes` and changes nothing;
+- a declined inviter is not shown again until block is served;
+- the leaver-cut-off scenario is written.
+
+No open questions.
+
+## 9. The MLS group seat of a room left: consequence today, and the ask for Edge
+
+**What the server does.**
+- `group_seats::tell_seat` installs this device's seat in a room's MLS groups (`MeshHandle::mls_install_seat`) and reports roster heads (`mls_note_roster`).
+- Edge offers no call that takes a seat back out. Its MLS API, edge `src/mesh/node.rs:7337-7420`, has install_seat, start_chat_group, accept_invitation, readd, ask_again and note_roster; nothing that removes a seat or leaves a group.
+- Before this work a seat that ended was only dropped from the server's own `told` map ("edge reads a removal from the rows").
+- After a leave the room is left out of `Voices::all`, so it is never told again. After a restart, the left room's seat is not re-supplied to edge, because the host re-supplies seats at every start.
+
+**Consequence until the node restarts** (read from the code, not run):
+1. Edge still holds this device's installed seat for the room: the room key's signer, and the X-Wing secret its Welcomes open with.
+2. Edge keeps putting this device's KeyPackages for the room at the other members' nodes. Edge's own doc says it puts them "for every room whose seat … the host told it".
+3. While the resignation is owed (`left_here`), the leaver's key is still on the others' rosters. A member who opens a call then may add the leaver's device from one of those KeyPackages. The leaver's edge would accept the Welcome and hold that call group's epoch secrets. The server never joins the leaver to the call: `call_seat` gives no seat for a room left, and the call routes need it. So no media flows to the leaver's node, but the group's secrets sit in its MLS state.
+4. Once the resignation is read by the others, their `mls_note_roster` lists the leaver as removed, and their runtimes commit the leaf out after the removal window. Until that Commit, the leaver's edge keeps the current epoch of any group it was in.
+5. Chat messages do not depend on this. Room chat is sealed under the room-key epochs, which close on the resignation (`close_ended`) and are never granted to the leaver again.
+
+Whether point 2 still runs after the leaver's key leaves the roster, and whether edge drops the leaver's seat by itself on reading its own resignation, I could not settle from the edge source in the time.
+
+**Ask for Edge (as it stands, to forward):**
+
+> Edge 47.x: a way for the host to take a device's MLS seat out of a room it left.
+>
+> `MeshHandle::mls_leave_seat(room: &str) -> Result<(), MlsWireError>`
+>
+> Called when the person leaves a room on this device (CIRISServer#1071: "a person can always leave a room"). It must:
+> 1. drop this device's installed seat for `room` (the signer and the Welcome secret), and keep that across a restart: whatever the sealed MLS state "still owes from before a restart" for the room is not placed again;
+> 2. stop minting and putting KeyPackages for `room`, and withdraw the unused ones already put at other members' nodes (or say that they expire, and when);
+> 3. delete the local state of every MLS group of the room (its chat group and its call groups: epoch secrets and the tree) and ignore later Welcomes and Commits for the room;
+> 4. optionally, send this leaf's own Remove proposal into each group it is in, so the others commit it out at once rather than when the resignation row reaches them.
+>
+> If edge already drops the seat on reading the device's own resignation or removal row, say so and on which row, and the host will rely on that; a leave whose resignation is not signed yet (the device cut off) still needs the call above.

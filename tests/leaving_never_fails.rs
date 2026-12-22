@@ -135,3 +135,31 @@ async fn an_add_names_already_member_and_not_a_contact() {
     assert_eq!((st.as_u16(), v["reason_id"].clone()), (403, json!("community.not_a_contact")), "the invites route too: {v}");
     let _ = std::fs::remove_dir_all(&a.home);
 }
+
+/// The person's own notes room (the lead's ruling, 2026-12-22): there is
+/// nobody to leave, and a client's leave must not hide the person's notes.
+/// The leave answers success, `state: "own_notes"`, and changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_persons_own_notes_room_is_not_left() {
+    let a = rooms_support::node("leave4", 0x39, None).await;
+    if let Err(e) = &a.claimed {
+        panic!("claim: {e}");
+    }
+    // Founded as the node founds a self room on a first note (the name is
+    // kept for it, so only the node founds one).
+    let room = a.rooms.found(&a.pen, "self", true).await.expect("found the self room");
+    let id = room.group.clone();
+    let (st, l) = a.post(&format!("/v1/communities/{id}/leave"), json!({})).await;
+    assert_eq!(st.as_u16(), 200, "a leave never fails: {l}");
+    assert_eq!(l["state"], json!("own_notes"), "{l}");
+    assert!(l["attestation_id"].is_null(), "nothing is signed: {l}");
+    let (_, list) = a.get("/v1/communities").await;
+    assert!(lists(&list, &id), "the notes room is still the person's: {list}");
+    let (st, v) = a.get(&format!("/v1/communities/{id}")).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+    let mine = v["my_key_id"].as_str().unwrap().to_owned();
+    let (st, rm) = a.delete(&format!("/v1/communities/{id}/members/{mine}")).await;
+    assert_eq!((st.as_u16(), rm["state"].clone()), (200, json!("own_notes")), "a removal of one's own key there too: {rm}");
+    assert!(!a.rooms.left_here(&id, &a.person).await, "no leave is marked");
+    let _ = std::fs::remove_dir_all(&a.home);
+}

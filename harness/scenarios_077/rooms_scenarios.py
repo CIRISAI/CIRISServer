@@ -21,18 +21,22 @@ Stages (each after the built-in stages that seat its room):
 
 - `leave_room3`: a member of a room of three leaves (after `codes_room3`).
 - `leave_pair`: one side of a chat of two leaves (after `codes_chat`).
-- `leave_decline`: an invitation declined before it is accepted; invited again.
+- `leave_decline`: an invitation declined before it is accepted; the same
+  inviter asking again is NOT shown (until block is served, #1035).
 - `leave_seating`: the invitation accepted and the room left at once, while
   the seat is still being confirmed.
 - `leave_others_offline`: the only other member's node is DOWN when the
   person leaves: the leave answers at once and the room is gone locally; the
   resignation reaches the other member when its node is back.
+- `leave_cut_off`: the issue's case, the LEAVER's node cut off (every wire of
+  it dropped while its API answers, `wired-pair-hidden`); the others read it
+  gone when the links return.
 - `leave_device`: the person's second device (joined by the add-device code)
   leaves; the person's first device follows (after `later_chat`).
 - `leave_call`: a member leaves a room while in its live call: the call
   ends on the leaver's node.
-- `leave_self_room`: the person leaves their own notes room; the next note
-  founds a new one.
+- `leave_self_room`: a leave of the person's own notes room answers 200
+  `own_notes` and changes nothing.
 - `add_refusals` (#1072): adding someone already in the room answers 409
   `community.already_member`; a person reading a room their node holds but
   they are not in answers 403 `chat.not_a_member`.
@@ -48,6 +52,8 @@ from ciris_harness.server.scenarios import Ctx, _invited, _linked_to, _people
 
 LEFT_AT_ONCE_S = 15.0
 QUIET_S = 20.0
+# How long the leaver's links stay cut in `leave_cut_off`.
+CUT_S = 45.0
 
 
 def _row(n: Node, room: str) -> Dict[str, Any]:
@@ -267,7 +273,9 @@ def stage_leave_pair(ctx: Ctx) -> None:
 
 def stage_leave_decline(ctx: Ctx) -> None:
     """An invitation declined before it is accepted: gone from the inbox, no
-    room; invited again, it arrives as a new invitation."""
+    room. The same inviter asking again (a NEW proposal row) is NOT shown:
+    the lead's ruling 2026-12-22, until block is served (CIRISServer#1035),
+    because the app re-asks every 15 s and the person could not stop it."""
     a, b = _people(ctx, 2)
     room = _found_and_invite(ctx, "decline", a, b, "declined")
     st, body = b.api("POST", f"/v1/self/invites/{room}/decline", {})
@@ -284,7 +292,18 @@ def stage_leave_decline(ctx: Ctx) -> None:
     time.sleep(QUIET_S)
     if _count(a, room) != 1:
         ctx.step.fail("decline:not_seated_NOT", "a declined invitation seated the person", [a, b], r"declin|widening")
-    _back(ctx, "decline", b, a, room, [a], 2, None)
+    st, body = a.api("POST", f"/v1/communities/{room}/members", {"key_id": b.person})
+    ctx.step("decline:asked_again", status=st, body=str(body)[:160])
+    deadline = time.monotonic() + QUIET_S * 2
+    shown = False
+    while time.monotonic() < deadline and not shown:
+        shown = _invited(b, room) is not None
+        time.sleep(2)
+    ctx.step("decline:not_shown_again", proves="the inviter a person declined is not shown again in that room "
+             "(until block is served, CIRISServer#1035)", shown=shown)
+    if shown:
+        ctx.step.fail("decline:not_shown_again_NOT", "a declined inviter's new invitation came back", [b],
+                      r"invit|held|declin")
 
 
 def stage_leave_seating(ctx: Ctx) -> None:
@@ -398,24 +417,72 @@ def stage_leave_call(ctx: Ctx) -> None:
 
 def stage_leave_self_room(ctx: Ctx) -> None:
     """The person's own notes room (the room of one the node founds for
-    notes and files): leaving it is leaving a room like any other; the room
-    is gone, and the next note founds a new one."""
+    notes and files): there is nobody to leave, so a leave answers success,
+    `state: own_notes`, and changes nothing (the lead's ruling, 2026-12-22)."""
     a = _people(ctx, 1)[0]
-    st, body = a.api("POST", "/v1/notes", {"body": f"a note {os.urandom(3).hex()}"})
+    text = f"a note {os.urandom(3).hex()}"
+    st, body = a.api("POST", "/v1/notes", {"body": text})
     room = (body or {}).get("community_id") if isinstance(body, dict) else None
     ctx.step("self_leave:note", status=st, room=room)
     if st not in (200, 201) or not room:
         ctx.step.fail("self_leave:note_NOT", "the first note was not written", [a], r"note|self|found")
         return
-    if _left(ctx, "self_leave", a, room) is None:
+    st, body = a.api("POST", f"/v1/communities/{room}/leave", {})
+    state = (body or {}).get("state") if isinstance(body, dict) else None
+    ctx.step("self_leave:left", proves="a leave of the own notes room answers success and changes nothing",
+             status=st, state=state)
+    if st != 200 or state != "own_notes":
+        ctx.step.fail("self_leave:left_NOT", "a leave of the own notes room must answer 200 own_notes", [a],
+                      r"leave|self|note", answer=str(body)[:200])
+    st, notes = a.api("GET", "/v1/notes")
+    kept = st == 200 and text in str(notes)
+    listed = _lists(a, room)
+    ctx.step("self_leave:kept", proves="the notes and the room are still the person's", notes_kept=kept, listed=listed)
+    if not kept or not listed:
+        ctx.step.fail("self_leave:kept_NOT", "a leave hid the person's notes", [a], r"leave|self|note")
+
+
+def _cut(ctx: Ctx, n: Node, hold: float) -> List[str]:
+    """Cut EVERY wire of `n` (both its own dials and any dial to it) for
+    `hold` seconds: TCP closed and refused, UDP (punched paths included)
+    dropped (wire.WireLink.drop). The node's API still answers."""
+    links = [w for ws in ctx.mesh.wires.values() for w in ws if n.name in (w.src, w.dst)]
+    if not links:
+        raise MeshError(f"{n.name} has no wire: leave_cut_off needs a wired topology (wired-pair-hidden)")
+    for w in links:
+        w.drop(hold=hold)
+    return [w.name for w in links]
+
+
+def stage_leave_cut_off(ctx: Ctx) -> None:
+    """THE LEAVER'S NODE OFFLINE (the issue's case): every link of the
+    leaver's node is cut while its API still answers. The leave answers at
+    once and the room is gone from the leaver's own list; the other member
+    does not see it while the links are down; when they return, the other
+    member reads the leaver gone."""
+    a, b = _people(ctx, 2)
+    room = ctx.values.get("room")
+    if not room:
+        raise MeshError("leave_cut_off follows codes_chat")
+    old = _row(b, room).get("my_key_id")
+    t0 = time.monotonic()
+    names = _cut(ctx, b, CUT_S)
+    ctx.step("cut_leave:cut", proves="every link of the leaver's node is cut; its API still answers", links=names,
+             hold_s=CUT_S)
+    if _left(ctx, "cut_leave", b, room) is None:
         return
-    st, body = a.api("POST", "/v1/notes", {"body": f"a later note {os.urandom(3).hex()}"})
-    new_room = (body or {}).get("community_id") if isinstance(body, dict) else None
-    ctx.step("self_leave:new_self_room", proves="the next note founds a new notes room", status=st,
-             new_room=new_room, same=new_room == room)
-    if st not in (200, 201) or not new_room or new_room == room:
-        ctx.step.fail("self_leave:new_self_room_NOT", "after leaving the notes room the next note must found a new "
-                      "one", [a], r"note|self|found", status=st)
+    still = _count(a, room)
+    ctx.step("cut_leave:not_told_while_cut", proves="while the leaver is cut off the other member still reads it "
+             "(the cut holds)", count=still)
+    if still != 2:
+        ctx.step.fail("cut_leave:cut_held_NOT", "the other member read the leave while the leaver was cut off: "
+                      "the cut did not hold", [a, b], r"resign|carry|wire", count=still)
+    rest = CUT_S - (time.monotonic() - t0)
+    if rest > 0:
+        time.sleep(rest)
+    ctx.step("cut_leave:links_back", proves="the wires accept connections again")
+    _gone(ctx, "cut_leave", old, [a], room, 1, max(ctx.args.arrive_wait, 180))
+    _back(ctx, "cut_leave", b, a, room, [a], 2, old, pair=True)
 
 
 def stage_add_refusals(ctx: Ctx) -> None:
@@ -467,6 +534,7 @@ STAGES = {
     "leave_device": stage_leave_device,
     "leave_call": stage_leave_call,
     "leave_self_room": stage_leave_self_room,
+    "leave_cut_off": stage_leave_cut_off,
     "add_refusals": stage_add_refusals,
 }
 
@@ -482,6 +550,10 @@ SCENARIOS = {
                                           "leave_device"]),
     "leave_call": ("pair-codes-only", _PAIR + ["leave_call"]),
     "leave_self_room": ("pair-codes-only", ["boot", "claim", "leave_self_room"]),
+    # The leaver cut off: every node hidden and every link a wire
+    # (`wired-pair-hidden`, ext/wire_scenarios.py), so the harness can cut all
+    # of the leaver's links while its API answers.
+    "leave_cut_off": ("wired-pair-hidden", ["boot", "claim", "contact_request", "codes_chat", "leave_cut_off"]),
     "add_refusals": ("pair-codes-only", ["boot", "claim", "codes", "add_refusals"]),
     # Every state, one after another on one mesh each (room:leave_always is
     # earned when all of these pass).
@@ -493,7 +565,8 @@ PLANS = {
                    "again: a new invitation, no room until B accepts; B is back under a new key",
     "leave_pair": "pair chat by codes; B leaves; A reads one member and turns the keys; A opens the chat again: B "
                   "holds a new invitation and comes back by accepting",
-    "leave_decline": "A invites B; B declines: gone from the inbox, no room; A invites again: a new invitation",
+    "leave_decline": "A invites B; B declines: gone from the inbox, no room; A asks again: not shown (until block, "
+                     "CIRISServer#1035)",
     "leave_seating": "A invites B; B accepts and leaves at once while the seat is confirmed: 200, never "
                      "community.seating; A ends with B not seated; invited again, B comes back",
     "leave_others_offline": "pair chat; A's node is stopped; B leaves (200 at once, gone locally); A's node comes "
@@ -501,7 +574,9 @@ PLANS = {
     "leave_device": "the person's second device (add-device code) leaves the chat; the first device follows; the "
                     "other person reads them gone and invites them back",
     "leave_call": "pair chat in a live call; B leaves the room: the call ends on B's node; A reads B gone",
-    "leave_self_room": "the person's notes room is left like any room; the next note founds a new one",
+    "leave_self_room": "a leave of the person's own notes room answers 200 own_notes and changes nothing",
+    "leave_cut_off": "pair chat on wires; every link of B's node is cut; B leaves (200 at once, gone locally) while "
+                     "A still reads two; the links return and A reads B gone; A invites B again",
     "add_refusals": "CIRISServer#1072: an invitee's read of the room answers 403 chat.not_a_member; a second add "
                     "of a seated member answers 409 community.already_member",
 }

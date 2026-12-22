@@ -1125,3 +1125,40 @@ async fn an_add_names_its_refusals_and_a_non_member_is_told() {
     assert_eq!((st.as_u16(), v["reason_id"].clone()), (409, json!("community.already_member")), "{v}");
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
 }
+
+/// The lead's ruling, 2026-12-22 (to revisit when block is served,
+/// CIRISServer#1035): a person who DECLINED an inviter in a room is not shown
+/// that inviter's new proposal to the room (the app re-asks every 15 s). The
+/// other side, a new proposal after a LEAVE is shown, is
+/// `a_member_of_three_leaves_and_is_invited_back` and
+/// `one_side_of_a_pair_leaves_and_is_invited_back`; the rule itself is
+/// unit-tested in `rooms::leave::tests`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declined_inviter_is_not_shown_again() {
+    let [a, b] = two_nodes(["da", "db"], 0x6a).await;
+    let room = a.rooms.found(&a.pen, "declined", true).await.expect("found");
+    let id = room.group.clone();
+    let intro = b.rooms.device_rows(&b.pen).await.expect("B's device rows");
+    a.rooms.invite(&room, &a.pen, b.pen.iss(), &intro).await.expect("invite");
+    let got = rooms_support::until(90, || async {
+        b.rooms.read_mail(&b.pen).await.ok()?;
+        b.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == id)
+    })
+    .await;
+    assert!(got.is_some(), "B never held the first invitation");
+    let (st, d) = b.post(&format!("/v1/self/invites/{id}/decline"), json!({})).await;
+    assert_eq!(st.as_u16(), 200, "decline: {d}");
+    assert!(b.rooms.invitations().await.unwrap().iter().all(|i| i.room != id), "the declined invitation is gone");
+
+    // A asks again: a NEW proposal row, from the inviter B declined.
+    let view = a.rooms.view(&id).await.unwrap().expect("A holds the room");
+    a.rooms.invite(&view, &a.pen, b.pen.iss(), &intro).await.expect("the second invitation leaves");
+    let again = rooms_support::until(45, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        b.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == id)
+    })
+    .await;
+    assert!(again.is_none(), "a declined inviter's new invitation was shown again: {again:?}");
+    assert!(!lists(&b, &id).await, "and no room");
+    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
+}

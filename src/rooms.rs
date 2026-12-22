@@ -6112,21 +6112,12 @@ impl RoomsHost {
                 return Ok(false);
             }
         };
-        // CIRISServer#1071: asking again is a NEW proposal (CC 3.1.3.2), and
-        // a person who left or declined is invited back by one: it is held
-        // like a first invitation (accepting it mints a new room key; the key
-        // that left is never seated again). The proposal already answered
-        // here, passed again or delivered twice, is not.
-        // A key whose seat ended here (a leave on another device of the
-        // person, a removal) is no live seat either.
-        let left = voices.left(&room).await.map_err(store)?.filter(|l| l.person == person);
-        let ended = left.is_none() && self.seat_ended_here(&room, person).await;
-        let new_ask = match voices.answered_proposal(&room).await.map_err(store)? {
-            Some(p) => p != row_hex(&proposal_row),
-            None => ended || left.as_ref().is_some_and(|l| proposed_at > l.at_ms),
-        };
-        if (voices.flag(&format!("inv_done/{room}")).await.map_err(store)? && !new_ask)
-            || (left.is_none() && !ended && voices.get(&room).await.map_err(store)?.is_some())
+        // Held or not: one rule, in one place (`invitation_is_held`,
+        // CIRISServer#1071; to be revisited when block is served, #1035).
+        let inviter = text_of(v, "inviter").unwrap_or_default();
+        if !self
+            .invitation_is_held(voices, &room, person, &row_hex(&proposal_row), &inviter, proposed_at)
+            .await?
         {
             return Ok(false);
         }
@@ -6436,6 +6427,8 @@ impl RoomsHost {
             // A room this person left here: the new acceptance is a new
             // room key, by a new admission (CC 3.1.3.2, CIRISServer#1071).
             self.rejoin_after_leave(room, person.iss()).await?;
+            // Accepting clears an earlier decline in this room.
+            let _ = self.voices().await?.kv.delete(format!("inv_declined/{room}").as_bytes()).await;
         }
         let rcpt = identity_ref_thumbprint(&inv.inviter)
             .ok_or_else(|| store("the inviter is not an identity reference"))?;
@@ -6537,6 +6530,8 @@ impl RoomsHost {
                 members.push(("owner_binding", Value::Array(ob.into_iter().map(Value::Bytes).collect())));
             }
         } else {
+            // This inviter is not shown again in this room (`invitation_is_held`).
+            voices.put_declined_inviter(room, &inv.inviter).await.map_err(store)?;
             // A decline is a row (persist's `ask::produce::decline_invitation`,
             // `refs.answers` = the proposal), signed by the person the
             // proposal names, and carried to the inviter.

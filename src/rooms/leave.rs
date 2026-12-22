@@ -136,6 +136,23 @@ impl Voices {
             .map(|v| String::from_utf8_lossy(&v).into_owned()))
     }
 
+    /// The inviter (the inviting voice) this person declined in `room` here.
+    async fn declined_inviter(&self, room: &str) -> Result<Option<String>> {
+        Ok(self
+            .kv
+            .get(format!("inv_declined/{room}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .map(|v| String::from_utf8_lossy(&v).into_owned()))
+    }
+
+    pub(super) async fn put_declined_inviter(&self, room: &str, inviter: &str) -> Result<()> {
+        self.kv
+            .put(format!("inv_declined/{room}").as_bytes(), inviter.as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
     pub(super) async fn put_answered_proposal(&self, room: &str, proposal_hex: &str) -> Result<()> {
         self.kv
             .put(format!("inv_answered/{room}").as_bytes(), proposal_hex.as_bytes())
@@ -144,7 +161,101 @@ impl Voices {
     }
 }
 
+/// What this device holds about a room an invitation reaches it for
+/// ([`invitation_held`]).
+#[derive(Clone, Debug, Default)]
+struct HeldAbout<'a> {
+    /// The inviter of this invitation is one this person declined in the room.
+    declined_this_inviter: bool,
+    /// The proposal (row id, hex) this device last answered or yielded.
+    answered: Option<&'a str>,
+    /// This invitation's proposal (row id, hex).
+    proposal: &'a str,
+    /// When this invitation's proposal was signed (ms, the inviter's clock).
+    proposed_at: u64,
+    /// When the person left the room on this device, if they did.
+    left_at: Option<u64>,
+    /// The person's room key here had its seat ended (another device's
+    /// leave, a removal).
+    ended: bool,
+    /// An invitation to the room was answered or yielded here (`inv_done`).
+    done: bool,
+    /// A room key of the person's is held here for the room.
+    key_held: bool,
+}
+
+/// THE RULE for whether an invitation reaching this device is held (listed
+/// in the person's inbox): one place (CIRISServer#1071; the lead's ruling,
+/// 2026-12-22).
+///
+/// "The same proposal sent again" and "a new proposal" are told apart by the
+/// `membership:proposal:v1` ROW ID alone. A redelivered envelope, or one
+/// passed by the person's other device, carries the same signed proposal
+/// statement, so the same row id. Every new ask is a new statement with its
+/// own `asserted_at` and `expires_at`, so a new row id; `POST /v1/chat`'s
+/// re-ask (the app repeats it every 15 s while it waits) mints a new
+/// proposal each time.
+///
+/// - The same proposal is never held twice.
+/// - A NEW proposal is held after a leave, after the person's seat ended
+///   otherwise (another device's leave, a removal), and after an invitation
+///   that was never answered and ran out.
+/// - A new proposal from an inviter this person DECLINED in the room is not
+///   held.
+///
+/// TO REVISIT WHEN BLOCK IS SERVED (CIRISServer#1035): CC 3.1.3.2 says
+/// "Asking again is a new proposal", which would show it. Until a person can
+/// block, a declined inviter whose app re-asks every 15 s would come back
+/// with no way to stop it, so a decline holds for that inviter in that room.
+fn invitation_held(h: &HeldAbout<'_>) -> bool {
+    if h.declined_this_inviter && h.left_at.is_none() && !h.ended {
+        return false;
+    }
+    let new_ask = match h.answered {
+        Some(p) => p != h.proposal,
+        // Answered by a build before 0.7.7 (no proposal kept): a seat that
+        // ended, or a proposal signed after the leave, is a new ask.
+        None => h.ended || h.left_at.is_some_and(|at| h.proposed_at > at),
+    };
+    let live_seat = h.key_held && h.left_at.is_none() && !h.ended;
+    !(h.done && !new_ask) && !live_seat
+}
+
 impl RoomsHost {
+    /// [`invitation_held`] over what this device holds for `room`.
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub(super) async fn invitation_is_held(
+        &self,
+        voices: &Voices,
+        room: &str,
+        person: &str,
+        proposal: &str,
+        inviter: &str,
+        proposed_at: u64,
+    ) -> Result<bool, Refusal> {
+        let left = voices.left(room).await.map_err(store)?.filter(|l| l.person == person);
+        let ended = left.is_none() && self.seat_ended_here(room, person).await;
+        let answered = voices.answered_proposal(room).await.map_err(store)?;
+        let declined = voices.declined_inviter(room).await.map_err(store)?;
+        let h = HeldAbout {
+            declined_this_inviter: !inviter.is_empty() && declined.as_deref() == Some(inviter),
+            answered: answered.as_deref(),
+            proposal,
+            proposed_at,
+            left_at: left.map(|l| l.at_ms),
+            ended,
+            done: voices.flag(&format!("inv_done/{room}")).await.map_err(store)?,
+            key_held: voices.get(room).await.map_err(store)?.is_some(),
+        };
+        let held = invitation_held(&h);
+        if !held {
+            tracing::info!(room, proposal, ?h, "rooms: an invitation is not held (answered here already, a live seat, or a declined inviter)");
+        }
+        Ok(held)
+    }
+
     /// Whether `person` left `group` on this device (CIRISServer#1071).
     pub async fn left_here(&self, group: &str, person: &str) -> bool {
         if let Ok(voices) = self.voices().await {
@@ -385,6 +496,9 @@ impl RoomsHost {
     async fn drop_invitation_here(&self, inv: &Invitation) {
         let Ok(voices) = self.voices().await else { return };
         let room = &inv.room;
+        // Saying no on this device is a decline: that inviter is not shown
+        // again in this room (`invitation_held`).
+        let _ = voices.put_declined_inviter(room, &inv.inviter).await;
         let _ = voices.set_flag(&format!("inv_done/{room}")).await;
         let _ = voices.put_answered_proposal(room, &inv.proposal_row).await;
         let _ = voices.drop_invite(room).await;
@@ -482,7 +596,46 @@ impl RoomsHost {
 
 #[cfg(test)]
 mod tests {
-    use super::LeftRoom;
+    use super::{invitation_held, HeldAbout, LeftRoom};
+
+    fn about<'a>(proposal: &'a str) -> HeldAbout<'a> {
+        HeldAbout { proposal, proposed_at: 100, ..HeldAbout::default() }
+    }
+
+    /// The rule's two sides (the lead's ruling, 2026-12-22): a new proposal
+    /// is held after a leave, an ended seat, or one that ran out unanswered;
+    /// never from an inviter the person declined; the same proposal never twice.
+    #[test]
+    fn a_new_proposal_is_held_except_from_a_declined_inviter() {
+        // First invitation: held.
+        assert!(invitation_held(&about("p1")));
+        // Ran out unanswered (nothing answered here): a new one is held.
+        assert!(invitation_held(&HeldAbout { answered: None, ..about("p2") }));
+        // The same proposal again, after it was answered here: not held.
+        assert!(!invitation_held(&HeldAbout { answered: Some("p1"), done: true, ..about("p1") }));
+        // Declined, then the same inviter asks again (a new proposal): not held.
+        assert!(!invitation_held(&HeldAbout {
+            declined_this_inviter: true, answered: Some("p1"), done: true, ..about("p2")
+        }));
+        // Declined one inviter; another member of the room invites: held.
+        assert!(invitation_held(&HeldAbout { answered: Some("p1"), done: true, ..about("p2") }));
+        // Left the room (the old key still held): a new proposal is held,
+        // the one answered before is not.
+        let left = HeldAbout { answered: Some("p1"), done: true, key_held: true, left_at: Some(50), ..about("p2") };
+        assert!(invitation_held(&left));
+        assert!(!invitation_held(&HeldAbout { proposal: "p1", ..left.clone() }));
+        // A leave after an earlier decline of the same inviter: held.
+        assert!(invitation_held(&HeldAbout { declined_this_inviter: true, ..left }));
+        // The seat ended on another device (no leave here): a new proposal is held.
+        assert!(invitation_held(&HeldAbout { answered: Some("p1"), done: true, key_held: true, ended: true, ..about("p2") }));
+        // A live seat here: nothing is held.
+        assert!(!invitation_held(&HeldAbout { key_held: true, ..about("p2") }));
+        // Answered by an older build (no proposal kept), left at 50: a
+        // proposal signed after the leave is held, one signed before is not.
+        let old = HeldAbout { done: true, key_held: true, left_at: Some(50), ..about("p9") };
+        assert!(invitation_held(&old));
+        assert!(!invitation_held(&HeldAbout { proposed_at: 40, ..old }));
+    }
 
     /// A mark kept by this build reads back; one with only the first two
     /// members (an older shape) reads as owed.

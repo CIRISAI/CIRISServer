@@ -650,9 +650,31 @@ async fn remove_member(
 /// 200 `{community_id, op: "leave", state, attestation_id, everywhere,
 /// message}`: `state` is `left` (resigned; also a repeated leave),
 /// `left_here` (the resignation is owed), `declined` or `invitation_dropped`
-/// (a room only invited to). 404 `community.not_found` only when nothing of
+/// (a room only invited to), `own_notes` (the person's own notes room: nothing
+/// changes). 404 `community.not_found` only when nothing of
 /// the room is held here for the caller.
 async fn leave_as(st: &ChatState, headers: &HeaderMap, owner: &Owner, id: &str) -> Response {
+    // The person's own notes room (a room of one the node founded for their
+    // notes and files): there is nobody to leave, and hiding a person's notes
+    // because a client sent a leave is a loss they did not ask for (the lead's
+    // ruling, 2026-12-22). The leave answers success and changes nothing,
+    // `state: "own_notes"`; deleting notes has its own routes.
+    if let Ok(Some(room)) = st.rooms.view(id).await {
+        let mine = st.rooms.speaker(&room, &owner.key_id).await.ok().flatten().is_some_and(|k| room.roster.contains(&k));
+        if mine && is_self_room(&room) {
+            tracing::info!(room = %id, "chat: a leave of the person's own notes room changes nothing");
+            return Json(serde_json::json!({
+                "community_id": id,
+                "op": "leave",
+                "state": "own_notes",
+                "attestation_id": serde_json::Value::Null,
+                "everywhere": true,
+                "message": "This is your own notes room. There is nobody to leave, so nothing changed.",
+                "waiting_on": serde_json::Value::Null,
+            }))
+            .into_response();
+        }
+    }
     // A private room's resignation is signed by the person's room key, which
     // this node holds: the person's own key is opened only where it signs (a
     // public room, an invitation's decline), and a key that does not open
