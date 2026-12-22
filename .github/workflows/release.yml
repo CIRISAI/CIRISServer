@@ -40,12 +40,7 @@ permissions:
 # LIBRARY crates this binary composes (they build them in their own repos so the
 # AGENT — fabric node + brain — can embed them on mobile).
 #
-# TODO(post-#210): when the binary actually builds (CIRISPersist#210 +
-# CIRISEdge v2.3.0 land the shared-edge-singleton API), port the deeper
-# conformance pipeline from CIRISVerify/.github/workflows/release.yml —
-# function-manifest generation + signed BuildManifest self-attestation +
-# upload to the registry's /v1/verify/build-manifest. The fabric node is part
-# of the conformance fabric; it must attest its own builds.
+# Build registration (the file manifest of each released wheel): register-builds.yml.
 # ============================================================================
 
 # One publish per tag at a time. `cancel-in-progress` is deliberately FALSE:

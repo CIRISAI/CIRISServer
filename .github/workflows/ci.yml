@@ -313,7 +313,7 @@ jobs:
           --test owner_is_the_identity --test registry_builds
           --test claim_keeps_one_first_key_record --test routes_897_v62
           --test ceremony_pipeline --test ceremony_seat --test trust_root_shipped
-          --test memory_timeline --test add_device_v62
+          --test memory_timeline --test add_device_v62 --test self_manifest
       # The genesis-ceremony tool (CIRISServer#1045). On 2026-12-20 its tests
       # were run by hand before the sitting, and it pinned persist v63.2.0
       # beside a server on v63.2.1. Its Persist and Verify tags are the

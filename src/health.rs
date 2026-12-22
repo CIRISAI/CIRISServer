@@ -635,18 +635,38 @@ pub struct VerifyStatusState {
     pub engine: Arc<Engine>,
     /// `TPM_2_0` | `EXTERNAL_SECURE_ELEMENT` | `PKCS11` | `SOFTWARE_ONLY`.
     pub hardware_type: String,
+    /// The node's check of its own files against its build's record
+    /// (CIRISServer#1091).
+    pub self_check: Arc<crate::self_manifest::SelfCheck>,
 }
 
 /// `GET /v1/system/verify-status` — read-only CIRISVerify / attestation status for
 /// the client's Trust & Security display.
 ///
 /// CIRISVerify is part of the node substrate (it's statically linked into the
-/// wheel), so `loaded`/`binary_ok` are always true on a bare node; the node's
+/// wheel), so `loaded` is always true on a bare node (`binary_ok` is Verify's
+/// own self-check, which a statically linked host does not run); the node's
 /// federation identity is reported via its derived key_id. This closes the gap
 /// where the client GET-ed the POST-only `/v1/auth/attestation` *emit* route (405)
 /// and there was no read-only verify-status route at all. Unauthenticated like
 /// `/v1/system/health` — the key_id is public (it's in the NodeCode / federation_keys).
-async fn verify_status(State(st): State<VerifyStatusState>) -> Json<serde_json::Value> {
+///
+/// `?refresh=true` starts a fresh check of the node's own files in the
+/// background (one at a time, at most one a minute) and the answer carries
+/// the last result: the route answers at once, always (CIRISServer#1091).
+async fn verify_status(
+    State(st): State<VerifyStatusState>,
+    headers: axum::http::HeaderMap,
+    ext: axum::http::Extensions,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> Json<serde_json::Value> {
+    if crate::self_manifest::asks_refresh(query.as_deref()) {
+        st.self_check.refresh();
+    }
+    // The last result, never a check per read. The failed paths go to the
+    // owner's session and this device only; everyone gets the count.
+    let private = crate::self_manifest::private_caller(&st.engine, &headers, crate::self_manifest::peer_of(&ext)).await;
+    let manifest = st.self_check.last().to_json(private);
     // THIS NODE's key (the held node key on a split home), never the agent.
     let key_id = crate::node_key::this_node_id(&st.engine).await.ok();
     let has_key = key_id.is_some();
@@ -678,8 +698,18 @@ async fn verify_status(State(st): State<VerifyStatusState>) -> Json<serde_json::
         "data": {
             // Core: the verify family is statically linked into the node wheel.
             "loaded": true,
-            "binary_ok": true,
+            // CIRISVerify's own self-check (`attestation:self_verify`), a
+            // different claim from the build's record (`manifest`, below).
+            // Verify's `registry::verify_self_against_manifest` compares the
+            // file its code runs from with a CIRISVerify release's binary
+            // manifest; linked statically, that file is this server's
+            // library, which no CIRISVerify manifest lists. So no self-check
+            // runs, and none is claimed (CIRISServer#1091; released apps
+            // already showed a node at level 0 on the old `"ok"`).
+            "binary_ok": false,
             "version": env!("CARGO_PKG_VERSION"),
+            // CIRISVerify's own version, as linked (build.rs reads the lock).
+            "verify_version": env!("CIRIS_VERIFY_VERSION"),
             "agent_version": env!("CARGO_PKG_VERSION"),
             "role": "fabric-node",
             // Custody + identity.
@@ -697,7 +727,9 @@ async fn verify_status(State(st): State<VerifyStatusState>) -> Json<serde_json::
             // bare node → reported false rather than over-claimed.
             "registry_ok": has_key,
             "audit_ok": true,
-            "binary_self_check": "ok",
+            "binary_self_check": "unavailable:not_run",
+            // The node's own files against its build's record (#1091).
+            "manifest": manifest,
             "max_level": max_level,
             "level_pending": false,
             "attestation_mode": if hardware_backed { "full" } else { "partial" },
@@ -716,11 +748,16 @@ async fn verify_status(State(st): State<VerifyStatusState>) -> Json<serde_json::
 
 /// The verify-status route (state-bearing — needs the node Engine + custody class).
 /// Merged onto the read API next to [`router`].
-pub fn verify_status_router(engine: Arc<Engine>, hardware_type: String) -> Router {
+pub fn verify_status_router(
+    engine: Arc<Engine>,
+    hardware_type: String,
+    self_check: Arc<crate::self_manifest::SelfCheck>,
+) -> Router {
     Router::new()
         .route("/v1/system/verify-status", get(verify_status))
         .with_state(VerifyStatusState {
             engine,
             hardware_type,
+            self_check,
         })
 }

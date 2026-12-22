@@ -190,6 +190,15 @@ pub struct SeatsUpstream {
     engine: Arc<Engine>,
 }
 
+impl SeatsUpstream {
+    /// The seats of the genesis in force for `engine`'s node (also used by
+    /// the node's check of its own files, `crate::self_manifest`).
+    #[must_use]
+    pub fn new(engine: Arc<Engine>) -> Self {
+        Self { engine }
+    }
+}
+
 #[async_trait::async_trait]
 impl Upstream for SeatsUpstream {
     async fn rows_about(&self, key: &str) -> Result<(), String> {

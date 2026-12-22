@@ -148,7 +148,7 @@ if [ "$FAST" = "0" ]; then
   # What ci.yml's test job runs since 0.6.12 (CIRISServer#997): the library's
   # unit tests and the named suites that pass against persist 62.
   L3+=( "named-suites" \
-        "cargo test --features test-anchor --lib --test oauth_surface_shapes --test claimed_node_restarts --test owner_is_the_identity --test registry_builds" )
+        "cargo test --features test-anchor --lib --test oauth_surface_shapes --test claimed_node_restarts --test owner_is_the_identity --test registry_builds --test self_manifest" )
   L3+=( "trace-round" \
         "cargo test --features test-anchor --test trace_round_e2e --test final_genesis_dry_run --test contact_key_pull_e2e --test anchor_block_verifies" )
   # The 0.6 native mesh on a PRODUCTION binary (FSD/SERVER_0_6_HARNESS.md):

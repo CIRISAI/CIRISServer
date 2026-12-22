@@ -779,6 +779,27 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     "builds.statement_refused",
     "builds.store_unavailable",
     "builds.tree_blob_refused",
+    # QUEUED 0.7.7 (CIRISServer#1091): the node's check of its own files
+    # against its build's record, in the `manifest` object of
+    # `GET /v1/system/verify-status`. The English is sent to the Client for
+    # its 29 languages in the same release; they leave this list when the
+    # client floor carries them.
+    "self_manifest.approval_not_held",
+    "self_manifest.approval_refused",
+    "self_manifest.approval_waiting",
+    "self_manifest.blob_not_held",
+    "self_manifest.cannot_compare_yet",
+    "self_manifest.comparison_stopped",
+    "self_manifest.files_differ",
+    "self_manifest.no_installed_tree",
+    "self_manifest.not_checked_yet",
+    "self_manifest.not_registered",
+    "self_manifest.phone_app",
+    "self_manifest.row_refused",
+    "self_manifest.row_waiting",
+    "self_manifest.standalone_binary",
+    "self_manifest.store_unavailable",
+    "self_manifest.verified",
     # PAID AT CLIENT 0.6.9 (2026-12-13): the sixteen 0.6.11 sign-in ids
     # (auth.oauth.link_*, auth.owner_password.*, auth.remember.*; CIRISServer#992).
     # PAID AT CLIENT 0.5.244 (2026-11-29): call.decline_reason_unknown and
