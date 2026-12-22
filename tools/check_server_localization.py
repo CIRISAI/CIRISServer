@@ -838,6 +838,7 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     "builds.not_a_statement",
     "builds.pipeline_not_granted",
     "builds.rate_limited",
+    "builds.row_withdrawn",
     "builds.statement_refused",
     "builds.store_unavailable",
     "builds.tree_blob_refused",

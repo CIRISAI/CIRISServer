@@ -453,7 +453,9 @@ fn outcome_of(end: &ciris_edge::mesh::wire::blob::PullEnd) -> PullOutcome {
     use ciris_edge::mesh::wire::blob::PullEnd;
     match end {
         PullEnd::Complete { .. } => PullOutcome::Landed,
-        PullEnd::Refused(name) if &*name.0 == GATE_WITHDRAWN => PullOutcome::Withdrawn,
+        // The gate's word before the pull, or the byte door's for bytes that
+        // landed after the withdrawal (Persist 63.4.0): both are final.
+        PullEnd::Refused(name) if &*name.0 == GATE_WITHDRAWN || &*name.0 == crate::registry_builds::ROW_WITHDRAWN => PullOutcome::Withdrawn,
         PullEnd::Refused(name) => PullOutcome::Refused(name.0.to_string()),
         PullEnd::Cancelled => PullOutcome::NotEnded,
     }
@@ -620,6 +622,11 @@ mod tests {
         use ciris_edge::mesh::wire::blob::PullEnd;
         use ciris_edge::store_port::RefusalName;
         assert_eq!(outcome_of(&PullEnd::Refused(RefusalName(GATE_WITHDRAWN.into()))), PullOutcome::Withdrawn);
+        assert_eq!(
+            outcome_of(&PullEnd::Refused(RefusalName(crate::registry_builds::ROW_WITHDRAWN.into()))),
+            PullOutcome::Withdrawn,
+            "bytes that land after the withdrawal are not asked for again"
+        );
         assert_eq!(
             outcome_of(&PullEnd::Refused(RefusalName("sender_no_receipt".into()))),
             PullOutcome::Refused("sender_no_receipt".to_owned())
