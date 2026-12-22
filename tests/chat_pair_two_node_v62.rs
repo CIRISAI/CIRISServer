@@ -440,16 +440,32 @@ async fn a_removed_contact_ends_at_the_contact_and_no_stranger_gets_it() {
     let (ma, mb, mc) = (a.mesh.clone().unwrap(), b.mesh.clone().unwrap(), c.mesh.clone().unwrap());
     let linked = rooms_support::until(120, || {
         let (ma, mb, mc) = (ma.clone(), mb.clone(), mc.clone());
-        let (ak, bk, ck) = (a.node_key.clone(), b.node_key.clone(), c.node_key.clone());
+        let (ak, bk) = (a.node_key.clone(), b.node_key.clone());
         async move { (ma.knows_peer(&bk) && mb.knows_peer(&ak) && mc.knows_peer(&ak)).then_some(()) }
     })
     .await;
     assert!(linked.is_some(), "A, B and C did not link within 120 s");
-    // B's node is announced, so A reads that B's node is B's (as the
-    // first-run wizard does).
-    ciris_server::auth::ownership::promote_owner_binding_to_federation(&b.engine, b.pen.signer(), &b.node_key)
-        .await
-        .expect("B announces its node");
+    // Both nodes are announced, as the first-run wizard does (and the
+    // harness's `codes` stage). A's announce is what this setup needs: B's
+    // node serves a row addressed to A only to a node it reads as A's
+    // (persist `may_receive`: the peer node's one live owner is a key in the
+    // row's audience), and it reads A's node as A's from A's owner binding
+    // at `federation`. B's announce lets A read B's node as B's.
+    for n in [&a, &b] {
+        ciris_server::auth::ownership::promote_owner_binding_to_federation(&n.engine, n.pen.signer(), &n.node_key)
+            .await
+            .unwrap_or_else(|e| panic!("{} announces its node: {e}", n.name));
+    }
+    let knows = rooms_support::until(90, || async {
+        let (da, db) = (a.engine.federation_directory(), b.engine.federation_directory());
+        let a_is_as = ciris_server::auth::ownership::owner_of(db.as_ref(), &a.node_key).await.ok().flatten().as_deref()
+            == Some(a.person.as_str());
+        let b_is_bs = ciris_server::auth::ownership::owner_of(da.as_ref(), &b.node_key).await.ok().flatten().as_deref()
+            == Some(b.person.as_str());
+        (a_is_as && b_is_bs).then_some(())
+    })
+    .await;
+    assert!(knows.is_some(), "A and B never read each other's node as its person's (the announced bindings did not arrive)");
 
     // B takes A as a contact; A holds B's binding addressed to it.
     assert!(b.rooms.address_to_contact(&b.pen, &a.person, None).await.expect("B addresses its rows to A"));
