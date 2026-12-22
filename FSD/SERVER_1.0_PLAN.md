@@ -1,3 +1,89 @@
+# CIRISServer: the plan to 1.0
+
+**Rewritten 2026-12-22.** The plan of 2026-06-13 is kept below, unchanged, under
+"Superseded plan (2026-06-13), kept for the record".
+
+Tracker: [CIRISServer#1075](https://github.com/CIRISAI/CIRISServer/issues/1075).
+
+## 1. Verdict
+
+Server 1.0 was to be reached by folding the `ciris-node-core` crate into the server
+("co-bump + de-stub", [CIRISNodeCore#38](https://github.com/CIRISAI/CIRISNodeCore/issues/38)).
+That cannot be done. CIRISNodeCore is **superseded as code**, and the parts of it that
+are still wanted are **rebuilt in the server, on the Kernel and Persist**. Owner's
+word, 2026-12-22.
+
+## 2. Why the crate cannot be folded
+
+- CIRISNodeCore `main` pins persist v4.4.0, edge v1.3.2 and verify v4.11.0. Its last
+  code commit is 2026-06-08. The server is on persist 63 and edge 47.
+- The crate is built on Persist's `cirisnode` feature (`NodeCoreService`,
+  `NodeCoreDispatch`). Persist deleted that feature in 63.0.0 (2026-12-14). Bringing
+  the crate forward is a port of every line, not a version bump.
+- Nothing links it. The server names it only in a comment in `Cargo.toml`; the agent
+  has one optional version probe.
+- The feed model changed under it. The crate's `compose_local_feed`,
+  `compose_community_feed` and `compose_global_feed` aggregate raw attestation JSON
+  with federation-wide expertise weighting. The Constitution now says a feed is a fold
+  over the items of the rooms a reader reads (CC 3.3), weighted by the reader's own
+  rows, with a filter being the reader's own acceptance edges (CC 4.4.3.13).
+
+## 3. Each part of the crate, and where it lives now
+
+| Part of `ciris-node-core` | Today | Class |
+|---|---|---|
+| Trust depth and the trust hierarchy (`trust_depth.rs`, `trust.rs`) | The Kernel's trust walk (`trust.rs`, `trust_rows.rs`), with a depth on each acceptance edge | superseded |
+| Moderation, slashing, reconsideration and takedown payloads | Persist `ask/moderation.rs`, `ask/takedown.rs`, `ask/steward.rs`; the server's part is [#1035](https://github.com/CIRISAI/CIRISServer/issues/1035) | superseded |
+| Serving agent files (`serving.rs`) | The server's build registry and blob plane | superseded |
+| Envelope signing, wire wrappers, the cohabitation bootstrap, the PyO3 client (`sign.rs`, `wire.rs`, `cohabitation.rs`, `python.rs`) | Edition 2 statements; the server is the host | obsolete |
+| Content builders and ingest (`ingest.rs`: twelve content kinds, H3 cell helpers) | Edition 2 content rows; the server writes notes, files and chat | obsolete as code; the list of kinds stays useful as a specification |
+| Feeds (`compose.rs`) | Nothing serves them ([#1067](https://github.com/CIRISAI/CIRISServer/issues/1067)) | **wanted: rebuild** |
+| Contributions, votes, the weighted aggregate and promotion (`aggregate.rs`, `service.rs`) | The row families are in Persist's edition-2 catalogue; there are no producers and no evaluator | **wanted: rebuild** |
+| Credits and expertise ledgers, and the profile scorecard | The row families exist; there is no projection | **wanted: rebuild** |
+| Deferral routing by expertise diversity, and locality-aware quorum sizing (`routing.rs`, `locality.rs`) | Not in the server, Persist or the Kernel | **wanted: rebuild** (confirmed by the owner, 2026-12-22) |
+
+## 4. The work: four items
+
+| # | Item | Size | Depends on |
+|---|---|---|---|
+| 1 | **"Mine" feed** (`local_feed`, `cohort_scope: self`): a fold over the items of the reader's own rooms, served as a read route. Feature word `feeds`, named in `features` of `GET /v1/federation/conformance` only while served. Refusals in `{error, reason_id, detail}`. "The node could not compose this feed" has its own reason id and is never a `200` with an empty list. | M | Nothing upstream. Needs no public rooms. |
+| 2 | **Community and Everyone feeds** (`community_feed`: family, community, affiliations; `global_feed`: species, biosphere, federation). Reader-weighted (CC 4.4.3.13): the weight is the reader's own rows, the filter is the reader's own acceptance edges. | L | Public rooms, which stay off until block and the moderation ladder are proven on a real node ([#1035](https://github.com/CIRISAI/CIRISServer/issues/1035)). A Kernel reading for vote weight and filter edges. |
+| 3 | **The contribution, vote and promotion engine, with the credits and expertise ledgers.** | L | Persist producers and readers. A Kernel model of the aggregate and of promotion. The Constitution's vote-weight text. |
+| 4 | **Deferral routing by expertise diversity, and locality-aware quorum sizing.** | M | The ledgers of item 3, for expertise. The agent's deferral surface. |
+
+## 5. Requirements carried over
+
+Found against `ciris-node-core` 0.1.0; they are requirements of the rebuild, not bugs
+to fix in the crate.
+
+- [#1067](https://github.com/CIRISAI/CIRISServer/issues/1067): serve the three feeds, name them in `features`, refuse by reason id, and tell an empty feed from one that could not be composed.
+- [#1068](https://github.com/CIRISAI/CIRISServer/issues/1068): the wide scope is spelled `biosphere`, not `planet`.
+- [#1069](https://github.com/CIRISAI/CIRISServer/issues/1069): the cohort filter must be read, and `display_label` filled for every content kind.
+- [#1070](https://github.com/CIRISAI/CIRISServer/issues/1070): composed feed items carry the CC 3.4.14 machine-origin marking (`content_class:generated` / `generated_modified`, and the attester's identity type).
+- [#246](https://github.com/CIRISAI/CIRISServer/issues/246): EU AI Act Art. 50 AI-content marking.
+
+## 6. What the client needs
+
+- CSD-135 Feeds (Mine, My communities, Everyone), drawn only while the `feeds` word is named.
+- A display for trust depth.
+- The feature words, as each item ships.
+
+## 7. Order
+
+After 0.7.7. Item 1 can start once the base features (contacts, private rooms and
+device management) are solid. Items 2 to 4 follow their dependencies.
+
+## 8. What happens to CIRISNodeCore
+
+It is marked specification only. Its mission, schema and FSDs stay as the
+specification the rebuild reads. Its adopt issues (#38, #39) are closed as superseded.
+
+---
+
+# Superseded plan (2026-06-13), kept for the record
+
+Everything below is the earlier plan, unchanged. It is not the plan.
+
 # CIRISServer — Roadmap to 1.0, Dependencies & GANTT
 
 > **Three increments, driven by the CIRISAgent train (the clock):**
