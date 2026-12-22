@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""Register the file manifest of each released ciris-server wheel on the registry nodes (CIRISServer#1091).
+"""Register the records of each released ciris-server wheel on the registry nodes (CIRISServer#1091).
 
-A node checks its own installed files against its build's record: a `provenance:file_manifest:{target}` row signed by
-this repository's PIPELINE key, with the pipeline's approval (`agent_files:build:{target}`) beside it. One record per
-wheel: the files differ between platforms (Windows line endings, Linux's bundled libraries).
+Two records per wheel, each a row signed by this repository's PIPELINE key:
+
+- the FILE MANIFEST (`provenance:file_manifest:wheel-{triple}`, a `ciris-file-manifest/1` blob, with the pipeline's
+  approval `agent_files:build:{target}` beside it): a node checks its installed files against it;
+- the BINARY MANIFEST (`provenance:build_manifest:{triple}`, a `ciris-binary-manifest/1` blob made by
+  `ciris-manifest-tool generate-blob` from the wheel's own `ciris_server/_native*` library, the final file after every
+  post-link step): Verify 26.3.0 passes Level 1 from it. Its target is the name Verify's runtime looks itself up by
+  (`registry::current_target`: the Rust target triple; Android ABI names, not registered here).
+
+One record of each kind per wheel: the files differ between platforms (Windows line endings, Linux's bundled
+libraries), and so does the library.
 
 Two steps, run by `.github/workflows/register-builds.yml` in two jobs, so the key never sits beside code from a wheel:
 
@@ -14,7 +22,8 @@ Two steps, run by `.github/workflows/register-builds.yml` in two jobs, so the ke
 wheel installs under its own top folders, whatever its name or extension (every top folder but `*.dist-info`, where pip
 rewrites RECORD and adds files), reads the target the library names itself by (the framed
 `ciris-self-manifest-target=<target>;` literal, src/self_manifest.rs), and writes the `ciris-file-manifest/1` blob with
-`ciris-build-sign file-manifest`. Phone wheels are left out: the stores repackage the app (a node there answers
+`ciris-build-sign file-manifest`, and the binary blob of the library inside that same unpacked wheel (never one from a
+build folder). Phone wheels are left out: the stores repackage the app (a node there answers
 `not_checkable`). Nothing from a wheel is ever run.
 
 `register` without --send reads the nodes and prints what it would do: it signs nothing and posts nothing. With --send,
@@ -28,6 +37,9 @@ every node is judged before any is written to:
   4. sign the row and the approval once (one instant, whole seconds), check they are signed by the pipeline key
      (`CIRIS_PIPELINE_KEY`), and send the same statements to every node that does not already hold them standing;
   5. read each node back: the file-tree row and its approval stand, with the blob held.
+
+A failure of one record (one wheel, one kind) is named and does not hide the others: `stage` records it in the index
+and goes on; `register` registers every other record and then fails, naming each one that did not register.
 
 The keys are read from files named by CIRIS_PIPELINE_ED25519_SEED_FILE and CIRIS_PIPELINE_MLDSA_SEED_FILE and are never
 printed. The pipeline's identity is [`PIPELINE_KEY`] (the same key the server ships as `self_manifest::PIPELINE_HINT`;
@@ -111,6 +123,13 @@ def _download(url: str) -> bytes:
         raise RegisterError(f"{url}: {e}") from None
 
 
+def _manifest_tool(argv: List[str]) -> str:
+    done = subprocess.run(["ciris-manifest-tool", *argv], capture_output=True, text=True)
+    if done.returncode != 0:
+        raise RegisterError(f"ciris-manifest-tool {argv[0]}: {(done.stderr or done.stdout).strip()[-600:]}")
+    return done.stdout.strip()
+
+
 def _tool(argv: List[str]) -> str:
     done = subprocess.run(["ciris-build-sign", *argv], capture_output=True, text=True)
     if done.returncode != 0:
@@ -160,26 +179,42 @@ def unpack(data: bytes, into: Path) -> List[str]:
     return sorted(folders)
 
 
-def target_of(tree: Path) -> str:
-    """The target the wheel's library names itself by. Read as bytes: nothing is run."""
+def library_of(tree: Path) -> Path:
+    """The wheel's own `ciris_server/_native*` library, as the wheel carries it."""
     libs = sorted(p for p in (tree / "ciris_server").glob("_native*") if p.is_file())
     if not libs:
         raise RegisterError("no ciris_server/_native library in the wheel")
-    found = {m.decode() for m in MARKER.findall(libs[0].read_bytes())}
+    return libs[0]
+
+
+def target_of(tree: Path) -> str:
+    """The target the wheel's library names itself by. Read as bytes: nothing is run."""
+    lib = library_of(tree)
+    found = {m.decode() for m in MARKER.findall(lib.read_bytes())}
     if len(found) != 1:
-        raise RegisterError(f"{libs[0].name} names {sorted(found) or 'no target'}: a release before 0.7.7 cannot be registered")
+        raise RegisterError(f"{lib.name} names {sorted(found) or 'no target'}: a release before 0.7.7 cannot be registered")
     target = found.pop()
     if not target.startswith("wheel-"):
-        raise RegisterError(f"{libs[0].name} names {target}, not a wheel's target")
+        raise RegisterError(f"{lib.name} names {target}, not a wheel's target")
     return target
 
 
-def stage(version: str, out: Path) -> List[Dict[str, object]]:
+def binary_target(target: str) -> str:
+    """The binary manifest's target: the Rust triple the library was built for, the name Verify's runtime looks
+    itself up by (`registry::current_target`, `env!("TARGET")` off Android)."""
+    return target[len("wheel-") :]
+
+
+def stage(version: str, out: Path) -> Dict[str, object]:
+    """Stage every desktop or server wheel of `version`: per wheel, a file-manifest record and a binary-manifest
+    record. A failure is recorded by wheel and kind, and the others go on."""
     status, meta = _call(f"{PYPI}/{PROJECT}/{version}/json")
     if status != 200 or not isinstance(meta, dict):
         raise RegisterError(f"PyPI has no {PROJECT} {version} (answered {status})")
     (out / "blobs").mkdir(parents=True, exist_ok=True)
-    entries: List[Dict[str, object]] = []
+    records: List[Dict[str, object]] = []
+    failed: List[Dict[str, str]] = []
+    targets: set = set()
     for f in meta.get("urls", []):
         name = str(f.get("filename", ""))
         if f.get("packagetype") != "bdist_wheel":
@@ -187,31 +222,56 @@ def stage(version: str, out: Path) -> List[Dict[str, object]]:
         if any(p in platform_tag(name) for p in PHONES):
             print(f"{name}: a phone wheel, no record (the store repackages it)")
             continue
-        if wheel_version(name) != version:
-            raise RegisterError(f"{name} is not version {version}")
-        data = _download(str(f["url"]))
-        want = str(f.get("digests", {}).get("sha256", ""))
-        got = hashlib.sha256(data).hexdigest()
-        if not want or got != want:
-            raise RegisterError(f"{name}: sha256 {got[:16]}…, PyPI says {want[:16] or 'nothing'}…")
+        try:
+            if wheel_version(name) != version:
+                raise RegisterError(f"{name} is not version {version}")
+            data = _download(str(f["url"]))
+            want = str(f.get("digests", {}).get("sha256", ""))
+            got = hashlib.sha256(data).hexdigest()
+            if not want or got != want:
+                raise RegisterError(f"{name}: sha256 {got[:16]}…, PyPI says {want[:16] or 'nothing'}…")
+        except RegisterError as e:
+            failed.append({"wheel": name, "kind": "wheel", "error": str(e)})
+            print(f"::error::{e}")
+            continue
         with tempfile.TemporaryDirectory() as tmp:
             tree = Path(tmp)
-            folders = unpack(data, tree)
-            target = target_of(tree)
-            if any(e["target"] == target for e in entries):
-                raise RegisterError(f"two wheels of {version} name the target {target}")
-            blob = out / "blobs" / f"{target}.blob"
-            _tool(["file-manifest", "--tree", str(tree), "--tree-include", *folders, "--project", PROJECT,
-                   "--version", version, "--target", target, "-o", str(blob)])  # fmt: skip
+            try:
+                folders = unpack(data, tree)
+                target = target_of(tree)
+                if target in targets:
+                    raise RegisterError(f"two wheels of {version} name the target {target}")
+                targets.add(target)
+            except RegisterError as e:
+                failed.append({"wheel": name, "kind": "wheel", "error": str(e)})
+                print(f"::error::{name}: {e}")
+                continue
             files = sum(1 for p in tree.rglob("*") if p.is_file())
-        raw = blob.read_bytes()
-        entries.append({"wheel": name, "wheel_sha256": got, "target": target, "folders": folders, "files": files,
-                        "blob": blob.name, "blob_sha256": hashlib.sha256(raw).hexdigest(), "blob_size": len(raw)})  # fmt: skip
-        print(f"{name}: {target}, {files} files in {', '.join(folders)}")
-    if not entries:
+            for kind, rec_target, make in (
+                ("file_manifest", target, lambda blob: _tool(
+                    ["file-manifest", "--tree", str(tree), "--tree-include", *folders, "--project", PROJECT,
+                     "--version", version, "--target", target, "-o", str(blob)])),  # fmt: skip
+                ("build_manifest", binary_target(target), lambda blob: _manifest_tool(
+                    ["generate-blob", "--binary", str(library_of(tree)), "--project", PROJECT, "--version", version,
+                     "--target", binary_target(target), "--inline-functions", "--output", str(blob)])),  # fmt: skip
+            ):
+                blob = out / "blobs" / f"{kind}.{rec_target}.blob"
+                try:
+                    make(blob)
+                    raw = blob.read_bytes()
+                except (RegisterError, OSError) as e:
+                    failed.append({"wheel": name, "kind": kind, "target": rec_target, "error": str(e)})
+                    print(f"::error::{name} {kind}: {e}")
+                    continue
+                records.append({"wheel": name, "wheel_sha256": got, "kind": kind, "target": rec_target,
+                                "folders": folders, "files": files, "blob": blob.name,
+                                "blob_sha256": hashlib.sha256(raw).hexdigest(), "blob_size": len(raw)})  # fmt: skip
+                print(f"{name}: {kind} {rec_target}" + (f", {files} files in {', '.join(folders)}" if kind == "file_manifest" else ""))
+    if not records and not failed:
         raise RegisterError(f"PyPI lists no desktop or server wheel of {version}")
-    (out / "index.json").write_text(json.dumps({"version": version, "wheels": entries}, indent=2))
-    return entries
+    index = {"version": version, "records": records, "failed": failed}
+    (out / "index.json").write_text(json.dumps(index, indent=2))
+    return index
 
 
 # ─── register: sign and send what `stage` made (holds the key) ─────────────────
@@ -243,14 +303,15 @@ def check_rows(node: str, version: str, target: str, ours: str) -> None:
                             f"{ours[:16]}…; sending this one would lose the version on every node")  # fmt: skip
 
 
-def stands(node: str, version: str, target: str, ours: str) -> bool:
-    """The file-tree row and its approval stand on `node`, naming our blob, with the blob held."""
+def stands(node: str, version: str, target: str, ours: str, kind: str = "file_manifest") -> bool:
+    """The record stands on `node`, naming our blob, with the blob held: for a file manifest, its approval too."""
+    held = rows(node, version, target)
 
-    def kind(k: str) -> bool:
+    def one(k: str) -> bool:
         return any(r.get("kind") == k and r.get("stands") is True and r.get("blob_held") is True
-                   and r.get("manifest_hash") == ours for r in rows(node, version, target))  # fmt: skip
+                   and r.get("manifest_hash") == ours for r in held)  # fmt: skip
 
-    return kind("file_manifest") and kind("build_approval")
+    return one(kind) and (kind != "file_manifest" or one("build_approval"))
 
 
 def public(name: str) -> str:
@@ -260,10 +321,12 @@ def public(name: str) -> str:
     return value
 
 
-def check_draft(node: str, version: str, target: str, blob: Path, key: str, head: str, stands_on: str) -> None:
+def check_draft(
+    node: str, version: str, target: str, blob: Path, key: str, head: str, stands_on: str, kind: str = "file_manifest"
+) -> None:
     """The node's own draft of this row names the trust root and the acceptance this script signs over."""
     data = blob.read_bytes()
-    ask: Dict[str, object] = {"kind": "file_manifest", "project": PROJECT, "version": version, "target": target,
+    ask: Dict[str, object] = {"kind": kind, "project": PROJECT, "version": version, "target": target,
                               "manifest_hash": hashlib.sha256(data).hexdigest(), "manifest_size": len(data),
                               "pipeline_key_id": KEY_PREFIX + key, "cites": []}  # fmt: skip
     status, body = 0, None
@@ -296,50 +359,76 @@ def _keys() -> List[str]:
 
 
 def register(version: str, staged: Path, nodes: List[str], send: bool) -> None:
+    """Register every staged record. One that fails is named and the others still go; then this raises, naming
+    every record that did not register (staging failures included)."""
     index = json.loads((staged / "index.json").read_text())
     if index.get("version") != version:
         raise RegisterError(f"{staged} holds {index.get('version')}, not {version}")
-    wheels = index["wheels"]
-    for e in wheels:
-        raw = (staged / "blobs" / e["blob"]).read_bytes()
-        if hashlib.sha256(raw).hexdigest() != e["blob_sha256"]:
-            raise RegisterError(f"{e['blob']} is not the blob the staging job made")
+    failures: List[str] = [f"{f.get('wheel')} {f.get('kind')}: staging: {f.get('error')}" for f in index.get("failed", [])]
+    records = index.get("records", [])
     for node in nodes:
-        check_node(node)
-        for e in wheels:
-            check_rows(node, version, e["target"], e["blob_sha256"])
-    if not send:
-        for e in wheels:
-            todo = [n for n in nodes if not stands(n, version, e["target"], e["blob_sha256"])]
-            print(f"{version} {e['target']}: {e['files']} files; would register on {todo or 'no node (all stand)'}")
-        print("dry run: nothing signed, nothing sent")
-        return
-
-    key = os.environ.get("CIRIS_PIPELINE_KEY", "").strip() or PIPELINE_KEY
-    head, stands_on = public("CIRIS_PIPELINE_HEAD"), public("CIRIS_PIPELINE_STANDS_ON")
-    for node in nodes:
-        for e in wheels:
-            check_draft(node, version, e["target"], staged / "blobs" / e["blob"], key, head, stands_on)
-    made_ms = int(time.time()) * 1000
-    with tempfile.TemporaryDirectory() as tmp:
-        for e in wheels:
-            target, ours, blob = e["target"], e["blob_sha256"], staged / "blobs" / e["blob"]
-            statement = Path(tmp) / f"{target}.cose"
-            row = ["register-edition2", "--project", PROJECT, "--version", version, "--target", target,
-                   "--tree-manifest", str(blob), "--approve", *_keys(), "--head", head, "--stands-on", stands_on,
-                   "--asserted-at", str(made_ms), "--statement-output", str(statement)]  # fmt: skip
-            _tool([*row, "--dry-run"])
-            check_signer(statement.read_bytes(), key)
-            check_signer(Path(f"{statement}.approval").read_bytes(), key)
-            print(f"{version} {target}: signed by the pipeline key, and checked")
+        check_node(node)  # an old node stops everything: it would serve every record wrongly
+    good: List[Dict[str, object]] = []
+    for e in records:
+        name = f"{e['kind']} {e['target']}"
+        try:
+            raw = (staged / "blobs" / e["blob"]).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != e["blob_sha256"]:
+                raise RegisterError(f"{e['blob']} is not the blob the staging job made")
             for node in nodes:
-                if stands(node, version, target, ours):
-                    print(f"  {node}: already stands")
-                    continue
-                _tool([*row, "--server", node])
-                if not stands(node, version, target, ours):
-                    raise RegisterError(f"{node}: registered {version} {target}, but it does not read back standing")
-                print(f"  {node}: registered and read back")
+                check_rows(node, version, e["target"], e["blob_sha256"])
+            good.append(e)
+        except RegisterError as err:
+            failures.append(f"{name}: {err}")
+            print(f"::error::{name}: {err}")
+    if not send:
+        for e in good:
+            todo = [n for n in nodes if not stands(n, version, e["target"], e["blob_sha256"], e["kind"])]
+            print(f"{version} {e['kind']} {e['target']}: would register on {todo or 'no node (all stand)'}")
+        print("dry run: nothing signed, nothing sent")
+    else:
+        key = os.environ.get("CIRIS_PIPELINE_KEY", "").strip() or PIPELINE_KEY
+        head, stands_on = public("CIRIS_PIPELINE_HEAD"), public("CIRIS_PIPELINE_STANDS_ON")
+        made_ms = int(time.time()) * 1000
+        with tempfile.TemporaryDirectory() as tmp:
+            for e in good:
+                name = f"{e['kind']} {e['target']}"
+                try:
+                    send_record(version, e, staged, nodes, key, head, stands_on, made_ms, Path(tmp))
+                except RegisterError as err:
+                    failures.append(f"{name}: {err}")
+                    print(f"::error::{name}: {err}")
+    if failures:
+        raise RegisterError(f"{len(failures)} record(s) not registered: " + "; ".join(failures))
+
+
+def send_record(
+    version: str, e: Dict[str, object], staged: Path, nodes: List[str], key: str, head: str, stands_on: str,
+    made_ms: int, tmp: Path,
+) -> None:  # fmt: skip
+    """One record: judged on every node before any is written to, signed once, sent, read back on every node."""
+    kind, target, ours = str(e["kind"]), str(e["target"]), str(e["blob_sha256"])
+    blob = staged / "blobs" / str(e["blob"])
+    for node in nodes:
+        check_draft(node, version, target, blob, key, head, stands_on, kind)
+    statement = tmp / f"{kind}.{target}.cose"
+    which = ["--tree-manifest", str(blob), "--approve"] if kind == "file_manifest" else ["--manifest", str(blob)]
+    row = ["register-edition2", "--project", PROJECT, "--version", version, "--target", target, *which, *_keys(),
+           "--head", head, "--stands-on", stands_on, "--asserted-at", str(made_ms),
+           "--statement-output", str(statement)]  # fmt: skip
+    _tool([*row, "--dry-run"])
+    check_signer(statement.read_bytes(), key)
+    if kind == "file_manifest":
+        check_signer(Path(f"{statement}.approval").read_bytes(), key)
+    print(f"{version} {kind} {target}: signed by the pipeline key, and checked")
+    for node in nodes:
+        if stands(node, version, target, ours, kind):
+            print(f"  {node}: already stands")
+            continue
+        _tool([*row, "--server", node])
+        if not stands(node, version, target, ours, kind):
+            raise RegisterError(f"{node}: registered, but it does not read back standing")
+        print(f"  {node}: registered and read back")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
