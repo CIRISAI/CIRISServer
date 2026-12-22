@@ -445,11 +445,14 @@ pub enum Record<'a> {
 
 /// The reason for a refused record or approval: a withdrawn or replaced
 /// record is shown as what it is.
-fn refused(token: &str, otherwise: &'static str) -> &'static str {
+///
+/// A replaced record WAITS: the new one is on its way and the node looks
+/// again by itself, which is what `waiting` tells the app to poll on.
+fn refused(token: &str, otherwise: &'static str) -> (State, &'static str) {
     match token {
-        "build_manifest_withdrawn" => "self_manifest.record_withdrawn",
-        "build_manifest_superseded" => "self_manifest.record_superseded",
-        _ => otherwise,
+        "build_manifest_withdrawn" => (State::NotRegistered, "self_manifest.record_withdrawn"),
+        "build_manifest_superseded" => (State::Waiting, "self_manifest.record_superseded"),
+        _ => (State::NotRegistered, otherwise),
     }
 }
 
@@ -476,11 +479,11 @@ pub fn summarize(record: Record<'_>, approval: Option<&Verdict>, files: Option<&
         Record::NotHeld { asked: false } => (State::Waiting, "self_manifest.nobody_asked_yet"),
         Record::NotHeld { asked: true } => (State::NotRegistered, "self_manifest.not_registered"),
         Record::Held(_, false) => (State::Waiting, "self_manifest.blob_not_held"),
-        Record::Held(Verdict::Refused(t), true) => (State::NotRegistered, refused(t, "self_manifest.row_refused")),
+        Record::Held(Verdict::Refused(t), true) => refused(t, "self_manifest.row_refused"),
         Record::Held(Verdict::Waiting(_), true) => (State::Waiting, "self_manifest.row_waiting"),
         Record::Held(Verdict::Stands, true) => match approval {
             None => (State::Waiting, "self_manifest.approval_not_held"),
-            Some(Verdict::Refused(t)) => (State::NotRegistered, refused(t, "self_manifest.approval_refused")),
+            Some(Verdict::Refused(t)) => refused(t, "self_manifest.approval_refused"),
             Some(Verdict::Waiting(_)) => (State::Waiting, "self_manifest.approval_waiting"),
             Some(Verdict::Stands) => match files {
                 None => (State::NotCheckable, "self_manifest.comparison_stopped"),
@@ -1084,7 +1087,7 @@ mod tests {
     #[test]
     fn a_superseded_record_is_shown_as_replaced() {
         let v = Verdict::Refused("build_manifest_superseded".into());
-        assert_eq!(summarize(held(&v), None, None), (State::NotRegistered, "self_manifest.record_superseded"));
+        assert_eq!(summarize(held(&v), None, None), (State::Waiting, "self_manifest.record_superseded"));
     }
 
     #[test]
