@@ -237,12 +237,13 @@ async fn the_same_person_claims_again_and_owns_it() {
 async fn another_person_claims_it_and_the_first_ones_other_node_lets_it_go() {
     let (w, t2) = reset_world().await;
     let home = w.home.home();
-    ends::settle_once(&t2, &home).await;
+    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Done, "the end concludes at the first start");
     carry(&w.other, &t2).await;
     let (bob_dir, bob, bob_record, b) = person().await;
     claim(&t2, &w.node, &bob_dir, &bob, &bob_record).await;
     assert_eq!(node_owner(&t2, &w.node).await.expect("reading"), Some(b.clone()), "bob owns N");
-    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Done, "the ends concluded: the file goes");
+    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Nothing, "nothing is left to settle");
+    assert!(!home.join(ends::FILE).exists(), "the file went when the ends concluded");
     carry(&t2, &w.other).await;
     let owned = format!(
         "{:?}",
