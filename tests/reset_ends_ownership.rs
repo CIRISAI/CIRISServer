@@ -420,7 +420,7 @@ async fn a_stranger_reads_a_reset_nodes_key_live_announced_or_not() {
 async fn the_contacts_node_given_the_withdrawal_lets_the_binding_go() {
     use ciris_persist::ask::produce::{further_voice, owner_binding_for, Addressed, BindingScope, Pen};
     let (alice_dir, alice, alice_record, a) = person().await;
-    let (_bob_dir, _bob, bob_record, b) = person().await;
+    let (bob_dir, bob, bob_record, b) = person().await;
     let n_signer = node_signer();
     let (t, node) = store_for(&n_signer).await;
     claim_at(&t, &node, &alice_dir, &alice, &alice_record, "self").await;
@@ -447,7 +447,10 @@ async fn the_contacts_node_given_the_withdrawal_lets_the_binding_go() {
     let addressed = ciris_persist::federation::edition2::names::RowId::of_statement(&own).expect("row id");
 
     // Bob's node holds what it was sent before the reset.
-    let (bob_node, _bn) = store_for(&node_signer()).await;
+    // It is bob's: the door takes a row addressed to a person only on a node
+    // of that person.
+    let (bob_node, bn) = store_for(&node_signer()).await;
+    claim_at(&bob_node, &bn, &bob_dir, &bob, &bob_record, "self").await;
     carry(&t, &bob_node).await;
     assert_eq!(contacts_count(&bob_node, &a).await, 1, "premise: bob's node counts the binding as alice's contact");
 

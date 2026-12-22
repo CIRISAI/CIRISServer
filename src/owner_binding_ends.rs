@@ -345,6 +345,27 @@ pub async fn sign_ends(engine: &Engine, owner_signer: &LocalSigner, node: &str) 
         }
     }
     past.reverse();
+    // The key records of every key that signed one of these rows, before them.
+    // A signature counts only where a held record of its key covers its
+    // instant (CC 2.4.1.1), and the cleared store makes the node a NEW record,
+    // dated after the node's own voice on the old binding: without the old
+    // record that voice is not covered, the binding is not read, and its end
+    // concludes nothing.
+    let mut signers: BTreeSet<String> = BTreeSet::from([node.to_owned(), owner.clone(), pen.iss.clone(), own_ref.clone()]);
+    for r in past.iter().filter_map(|h| hex::decode(h).ok()).filter_map(|b| ciris_persist::ask::rows::decode_statement(&b).ok()) {
+        signers.insert(ciris_verify_core::edition2::identity_ref(&r.kid));
+        signers.insert(r.iss);
+    }
+    let mut records: Vec<String> = Vec::new();
+    for key in &signers {
+        let held = dir
+            .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, key)
+            .await
+            .map_err(|e| format!("read the key records of {key}: {e}"))?;
+        records.extend(held.iter().map(hex::encode).filter(|h| !past.contains(h)));
+    }
+    records.append(&mut past);
+    let past = records;
     let owner_key_record = crate::auth::ownership::held_own_key_record(engine, &owner).await.map(hex::encode);
     Ok(Some(Ends {
         node: node.to_owned(),
