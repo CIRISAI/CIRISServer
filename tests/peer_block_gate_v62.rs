@@ -383,7 +383,20 @@ async fn requested_by(n: &Node, who: &Node) -> bool {
 async fn a_blocked_persons_contact_request_is_not_shown() {
     let _one = ONE_AT_A_TIME.lock().await;
     let (a, b) = pair().await;
-    let shown = rooms_support::until(90, || async { requested_by(&a, &b).await.then_some(()) }).await;
+    // Both nodes are announced, as the first-run wizard does: B's node serves
+    // the row addressed to A only to a node it reads as A's, from A's owner
+    // binding at `federation`.
+    for n in [&a, &b] {
+        ciris_server::auth::ownership::promote_owner_binding_to_federation(&n.engine, n.pen.signer(), &n.node_key)
+            .await
+            .unwrap_or_else(|e| panic!("{} announces its node: {e}", n.name));
+    }
+    let shown = rooms_support::until(120, || async {
+        let _ = b.rooms.address_to_contact(&b.pen, &a.person, None).await;
+        let _ = a.rooms.fetch_person_rows(&b.person).await;
+        requested_by(&a, &b).await.then_some(())
+    })
+    .await;
     assert!(shown.is_some(), "B's contact request never reached A before the block (the precondition)");
 
     block(&a, &b).await;
