@@ -140,6 +140,7 @@ pub struct MeshStart {
 /// A running mesh, its store and its layer.
 pub struct MeshRuntime {
     handle: Arc<tokio::sync::RwLock<Option<MeshHandle>>>,
+    engine: Arc<Engine>,
     store: Arc<PersistStore>,
     clock: Arc<MeshClock>,
     layer: Arc<RnsLink>,
@@ -326,6 +327,22 @@ impl Clock for MeshClock {
     }
 }
 
+/// The words for a key dated `key_ms` where this device's clock reads
+/// `now_ms` (both POSIX ms); `None` where the key is not dated ahead.
+fn dated_ahead(key_ms: i64, now_ms: i64) -> Option<String> {
+    if key_ms <= now_ms {
+        return None;
+    }
+    let t = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms).map_or_else(|| format!("{ms} ms"), |d| d.format("%Y-%m-%d %H:%M:%SZ").to_string())
+    };
+    Some(format!(
+        "their key is dated {} and this device's clock reads {}: a key counts only from its own date, so one of the two clocks is wrong",
+        t(key_ms),
+        t(now_ms)
+    ))
+}
+
 #[cfg(test)]
 mod mesh_clock_tests {
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -342,6 +359,13 @@ mod mesh_clock_tests {
         DEVICE.fetch_add(3_600_000, Ordering::SeqCst);
         assert_eq!(c.wall_ms() - date, 3_600_000, "the date moved on with the device");
         assert!(c.now_ms() - timer < 60_000, "deadlines count only the time awake");
+    }
+
+    #[test]
+    fn a_key_dated_ahead_is_said_with_both_times() {
+        assert_eq!(super::dated_ahead(1_000, 1_000), None);
+        let said = super::dated_ahead(1_800_003_600_000, 1_800_000_000_000).expect("ahead");
+        assert!(said.contains("2027-01-15 09:00:00Z") && said.contains("2027-01-15 08:00:00Z"), "{said}");
     }
 }
 
@@ -1199,6 +1223,7 @@ impl MeshRuntime {
                 }
                 let rt = Arc::new(Self {
                     handle: handle_cell,
+                    engine: Arc::clone(&engine),
                     store,
                     clock,
                     layer,
@@ -1517,7 +1542,10 @@ impl MeshRuntime {
             .ok_or_else(|| anyhow!("{node} is not an identity reference"))?;
         let destination = match self.route_of(node).await? {
             RouteAnswer::Usable { route, .. } => route.destination_hash,
-            other => return Err(anyhow!("no route in force to {node}: {other:?}")),
+            other => {
+                let ahead = self.key_dated_ahead(node).await.map(|w| format!("; {w}")).unwrap_or_default();
+                return Err(anyhow!("no route in force to {node}: {other:?}{ahead}"));
+            }
         };
         let g = self.handle().await;
         let h = g.as_ref().ok_or_else(|| anyhow!("the mesh is stopped"))?;
@@ -1587,6 +1615,16 @@ impl MeshRuntime {
     /// started): it holds mail for recipients that are away from then on.
     pub fn set_owned(&self, owned: bool) -> bool {
         self.with_handle(|h| h.set_owned(owned).is_ok()).unwrap_or(false)
+    }
+
+    /// Where the key held for `node` is dated later than this device's clock:
+    /// both times, in words. A key counts only from its own date, so one of
+    /// the two devices has its clock set wrong, and either person's log can
+    /// show which. `None`: no key is held, or it is not dated ahead.
+    async fn key_dated_ahead(&self, node: &str) -> Option<String> {
+        let dir = self.engine.federation_directory();
+        let held = crate::held_key::held(dir.as_ref(), node).await.ok()??;
+        dated_ahead(i64::try_from(held.asserted_at).ok()?, self.clock.wall_ms())
     }
 
     /// The route in force for `peer`, read from the store now.
