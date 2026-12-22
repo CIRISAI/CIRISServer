@@ -9,6 +9,9 @@
 //!   through persist's replicated one.
 //! * The holder-device acts (`/v1/accord/halt`, `/drill`, `/sign-bytes`) are in
 //!   [`crate::accord_invoke`] and [`crate::accord_sign_bytes`].
+//! * 0.7.7: what waits on someone and the accord's history
+//!   ([`crate::accord_waiting`]), and a drill or a halt signed on a holder's
+//!   own device ([`crate::accord_device`]).
 //!
 //! A halt pauses agents and never stops the node; it ends by a majority
 //! `accord:lifecycle:active` row, or lapses with its fuse
@@ -68,6 +71,10 @@ pub fn router_with_halt(engine: Arc<Engine>, halt: AccordHalt) -> Router {
         crate::accord_halt_status::spawn_fuse_checkpoint(Arc::clone(&engine), std::time::Duration::from_secs(60));
     }
     tracing::info!("0.6: accord halt-status and the accord row door mounted");
-    crate::accord_halt_status::router(engine, halt.home)
+    crate::accord_halt_status::router(Arc::clone(&engine), halt.home)
+        // 0.7.7: what waits on someone and the accord's history (#1050), and
+        // the drill and halt signed on a holder's own device (#1049).
+        .merge(crate::accord_waiting::router(Arc::clone(&engine)))
+        .merge(crate::accord_device::router(engine))
 }
 

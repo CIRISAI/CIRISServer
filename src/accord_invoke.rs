@@ -56,7 +56,18 @@ pub struct Drafted {
 pub fn draft_for(kind: InvokeKind, public_key: &[u8], now_ms: u64) -> Result<Drafted, String> {
     let pk = ciris_crypto::composite::CompositePublicKey::from_bytes(public_key)
         .map_err(|e| format!("the composite public key does not decode: {e}"))?;
-    let kid = ciris_verify_core::edition2::thumbprint(&pk);
+    draft_for_kid(kind, &ciris_verify_core::edition2::thumbprint(&pk), now_ms)
+}
+
+/// Draft `kind` for the holder whose key's thumbprint is `kid`: what
+/// [`draft_for`] does once it has the key, for a caller that names the
+/// holder by its seated record and holds no key (the device routes,
+/// [`crate::accord_device`]; CIRISServer#1049).
+///
+/// # Errors
+/// No randomness, or persist refuses the payload.
+pub fn draft_for_kid(kind: InvokeKind, kid: &[u8; 32], now_ms: u64) -> Result<Drafted, String> {
+    let kid = *kid;
     let holder = ciris_verify_core::edition2::identity_ref(&kid);
     let mut nonce = [0u8; 32];
     ciris_crypto::random::fill(&mut nonce).map_err(|e| format!("no randomness for the nonce: {e}"))?;
