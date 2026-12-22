@@ -34,6 +34,10 @@ pub mod accord;
 pub mod accord_halt;
 pub mod accord_halt_status;
 pub mod accord_invoke;
+/// A drill or a halt drafted for a holder and signed on their own device (0.7.7, #1049).
+pub mod accord_device;
+/// What waits on someone, and the accord's history (0.7.7, #1050).
+pub mod accord_waiting;
 pub mod not_in_0_6;
 pub mod names;
 pub mod self_age;

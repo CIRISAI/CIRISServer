@@ -667,6 +667,13 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 // and the logs (and Wipe its secrets); the app words its
                 // dialogs by this.
                 crate::system_data::FEATURE_RESET_CLEARS_ASSISTANT_FILES.to_owned(),
+                // 0.7.7: what waits on someone and the accord's history
+                // (#1050); a drill and a halt signed on a holder's own
+                // device (#1049).
+                crate::accord_waiting::FEATURE_WAITING.to_owned(),
+                crate::accord_waiting::FEATURE_HISTORY.to_owned(),
+                crate::accord_device::FEATURE_DRILL.to_owned(),
+                crate::accord_device::FEATURE_HALT.to_owned(),
             ];
             // 0.7.4: the routes this node does not serve reach its folded
             // agent through it (`crate::proxy::BrainProxy`).
