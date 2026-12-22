@@ -862,12 +862,12 @@ mod tests {
         };
         let id = keep(kept).unwrap();
         let (exp, k) = take(&id).expect("taken");
-        assert_eq!(take(&id).unwrap_err().reason_id, "accord.device.already_submitted", "in progress");
+        assert_eq!(take(&id).err().expect("refused").reason_id, "accord.device.already_submitted", "in progress");
         give_back(&id, exp, k);
         let (exp, _k) = take(&id).expect("taken again after it was given back");
         used(&id, exp);
-        assert_eq!(take(&id).unwrap_err().reason_id, "accord.device.already_submitted");
-        assert_eq!(take("ad-none").unwrap_err().reason_id, "accord.device.draft_unknown");
+        assert_eq!(take(&id).err().expect("refused").reason_id, "accord.device.already_submitted");
+        assert_eq!(take("ad-none").err().expect("refused").reason_id, "accord.device.draft_unknown");
     }
 
     /// The drill and halt device words are not named in `features` until

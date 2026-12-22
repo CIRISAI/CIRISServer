@@ -750,7 +750,7 @@ async fn the_rehearsal_grants_a_pipeline_and_the_acceptance_arrives_as_an_owner_
     let signed = owner_requests::sign(&node, &owner, &node_iss, &asked).await.expect("signed on the owner's device");
     assert!(signed.refused.is_empty(), "{:?}", signed.refused);
     assert_eq!(signed.statements.len(), 1);
-    let applied = owner_requests::apply(&node, ciris_persist::prelude::HybridPolicy::Strict, &signed)
+    let applied = owner_requests::apply(&node, ciris_server::gone::persist::prelude::HybridPolicy, &signed)
         .await
         .unwrap_or_else(|e| panic!("applied: {e:?}"));
     assert!(applied.outcomes.iter().all(|o| o.outcome == "applied"), "{:?}", applied.outcomes);
@@ -765,6 +765,6 @@ async fn the_rehearsal_grants_a_pipeline_and_the_acceptance_arrives_as_an_owner_
     // A bundle whose acceptance is signed by anyone but the owner is refused.
     let mut forged = signed.clone();
     forged.statements[0].statement = g2.clone();
-    let applied = owner_requests::apply(&node, ciris_persist::prelude::HybridPolicy::Strict, &forged).await.expect("judged per row");
+    let applied = owner_requests::apply(&node, ciris_server::gone::persist::prelude::HybridPolicy, &forged).await.expect("judged per row");
     assert!(applied.outcomes.iter().all(|o| o.outcome == "refused"), "{:?}", applied.outcomes);
 }
