@@ -465,7 +465,20 @@ async fn voice_draft(State(st): State<St>, b: axum::body::Bytes) -> Response {
     if d.payload != payload {
         return unavailable("the kept payload does not encode back to itself; nothing drafted");
     }
-    Json(json!({ "draft": d.to_json(), "object_id": req.object_id.trim(), "holder": h.identity_ref })).into_response()
+    // The bundle it extends, as this node holds it, so the holder's tool can
+    // show the seats added and dropped (it checks the object id against the
+    // payload's own `refs.prev`).
+    Json(json!({
+        "draft": d.to_json(),
+        "object_id": req.object_id.trim(),
+        "holder": h.identity_ref,
+        "predecessor": {
+            "object_id": hex::encode(head.object_id),
+            "version": head.version,
+            "serve_nodes": head.seats.iter().map(|s| s.identity_ref.clone()).collect::<Vec<_>>(),
+        },
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]

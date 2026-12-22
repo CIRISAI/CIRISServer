@@ -291,6 +291,210 @@ pub fn voice_draft(statement: &[u8], voicer: &str) -> Result<Draft, String> {
     further_voice(statement, &pen).map_err(|e| format!("persist refuses to draft a further voice: {e}"))
 }
 
+// ------------------------------------------------------------------ a later trust root's voice (0.7.7)
+
+/// A node's statement of the bundle a later trust root extends, as its
+/// `POST /v1/accord/canonical/voice-draft` answers it (`predecessor`). Used
+/// only to tell the holder which seats the successor adds and drops; it is
+/// checked against the payload's own `refs.prev`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Predecessor {
+    /// Its object id.
+    pub object_id: Digest32,
+    /// Its version.
+    pub version: u64,
+    /// Its serve nodes.
+    pub serve_nodes: Vec<String>,
+}
+
+/// The `predecessor` member of a node's voice-draft answer; `None` when the
+/// file is a bare draft or names none.
+#[must_use]
+pub fn predecessor_of_json(text: &str) -> Option<Predecessor> {
+    let j: serde_json::Value = serde_json::from_str(text).ok()?;
+    let p = j.get("predecessor")?;
+    Some(Predecessor {
+        object_id: hex::decode(p.get("object_id")?.as_str()?).ok()?.try_into().ok()?,
+        version: p.get("version")?.as_u64()?,
+        serve_nodes: p.get("serve_nodes")?.as_array()?.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect(),
+    })
+}
+
+/// What a holder's voice over a later trust root says (CC 2.6.1.11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleVoice {
+    /// The holder key that is to sign (`kid`).
+    pub kid: Digest32,
+    /// The holder (`iss`).
+    pub iss: String,
+    /// The lineage (`sub` = the payload's `family_key_id`).
+    pub family: String,
+    /// The successor's object id: the digest the holder compares.
+    pub object_id: Digest32,
+    /// Its version.
+    pub version: u64,
+    /// The bundle it extends (`refs.prev`).
+    pub prev: Digest32,
+    /// Its `asserted_at`, POSIX ms.
+    pub asserted_at: u64,
+    /// Its holders.
+    pub holders: Vec<String>,
+    /// Its serve nodes.
+    pub serve_nodes: Vec<String>,
+}
+
+impl BundleVoice {
+    /// The header the token check reads (the key and the reference only).
+    #[must_use]
+    pub fn header(&self) -> Header {
+        Header {
+            kid: self.kid,
+            iss: self.iss.clone(),
+            sub: self.family.clone(),
+            typ: ciris_verify_core::edition2::genesis::GENESIS_BUNDLE_TYP.into(),
+            row_type: String::new(),
+            family: String::new(),
+        }
+    }
+}
+
+/// Is `d` the draft of a voice over a trust-root bundle (`typ`
+/// `ceg-genesis-bundle/2`), not of a row?
+#[must_use]
+pub fn is_bundle_voice_draft(d: &Draft) -> bool {
+    cde::decode(&d.protected)
+        .ok()
+        .and_then(|h| h.get_int(H_TYP).and_then(Value::as_text).map(str::to_owned))
+        .is_some_and(|t| t == ciris_verify_core::edition2::genesis::GENESIS_BUNDLE_TYP)
+}
+
+/// The texts of a payload member (a CBOR set is a tagged array).
+fn texts(v: Option<&Value>) -> Vec<String> {
+    let mut v = v;
+    while let Some(Value::Tag(_, inner)) = v {
+        v = Some(inner.as_ref());
+    }
+    v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_text).map(str::to_owned).collect()).unwrap_or_default()
+}
+
+/// Check a voice draft over a LATER trust root and read it: its
+/// `Sig_structure` is its own, both parts are in the deterministic encoding,
+/// `typ` is the bundle's, `sub` is the payload's lineage, and the payload names
+/// a predecessor (a first genesis is never signed through this path: its
+/// holders sign with `dry-run`'s ceremony, under custody evidence).
+///
+/// # Errors
+/// Any of those that does not hold.
+pub fn check_bundle_voice_draft(d: &Draft) -> Result<BundleVoice, String> {
+    if d.sig_structure != sig_structure(&d.protected, &d.payload) {
+        return Err("the draft's sig_structure is not the Sig_structure of its own protected header and payload: \
+                    refusing to sign bytes other than the ones shown"
+            .into());
+    }
+    let h = cde::decode(&d.protected).map_err(|e| format!("the protected header does not decode: {e:?}"))?;
+    if cde::encode(&h) != d.protected {
+        return Err("the protected header is not in the deterministic encoding".into());
+    }
+    let p = cde::decode(&d.payload).map_err(|e| format!("the payload does not decode: {e:?}"))?;
+    if cde::encode(&p) != d.payload {
+        return Err("the payload is not in the deterministic encoding".into());
+    }
+    if !is_bundle_voice_draft(d) {
+        return Err("the draft is not a voice over a trust-root bundle".into());
+    }
+    let cwt = h.get_int(H_CWT).ok_or("the header has no CWT claims")?;
+    let kid: Digest32 = h
+        .get_int(H_KID)
+        .and_then(Value::as_bytes)
+        .and_then(|b| b.try_into().ok())
+        .ok_or("the header's kid is not 32 bytes")?;
+    let iss = cwt.get_int(C_ISS).and_then(Value::as_text).ok_or("the header has no iss")?.to_owned();
+    let family = p.get_text("family_key_id").and_then(Value::as_text).ok_or("the payload names no family_key_id")?.to_owned();
+    if cwt.get_int(C_SUB).and_then(Value::as_text) != Some(family.as_str()) {
+        return Err("the header's sub is not the payload's family_key_id".into());
+    }
+    let prev = ciris_persist::federation::edition2::names::names_of(&p)
+        .ok()
+        .and_then(|n| ciris_persist::federation::edition2::names::single(&n, "prev"))
+        .map(|r| r.0)
+        .ok_or("the payload names no predecessor (refs.prev): this path signs a LATER trust root only")?;
+    Ok(BundleVoice {
+        kid,
+        iss,
+        family,
+        object_id: ciris_verify_core::edition2::object_id(ciris_verify_core::edition2::genesis::GENESIS_BUNDLE_TYP, None, &d.payload),
+        version: p.get_text("version").and_then(Value::as_u64).ok_or("the payload has no version")?,
+        prev,
+        asserted_at: p.get_text("asserted_at").and_then(Value::as_u64).ok_or("the payload has no asserted_at")?,
+        holders: texts(p.get_text("holders")),
+        serve_nodes: texts(p.get_text("serve_nodes")),
+    })
+}
+
+/// The later trust root as a holder reads it before the PIN: the digest to
+/// compare, the predecessor, the seats added and dropped (against the
+/// predecessor the node named, which must be the payload's own `prev`), and
+/// every seat and holder it lists.
+///
+/// # Errors
+/// A predecessor named by the node that is not the payload's `refs.prev`.
+pub fn bundle_voice_summary(v: &BundleVoice, pred: Option<&Predecessor>) -> Result<String, String> {
+    let mut s = String::new();
+    let mut line = |k: &str, x: String| s.push_str(&format!("  {k:<16}{x}\n"));
+    line("signer (iss)", v.iss.clone());
+    line("signer kid", hex::encode(v.kid));
+    line("trust root", v.family.clone());
+    line("SUCCESSOR", format!("{} (version {})", hex::encode(v.object_id), v.version));
+    line("predecessor", hex::encode(v.prev));
+    line("asserted_at", format!("{} ({})", v.asserted_at, utc(v.asserted_at)));
+    match pred {
+        Some(pr) => {
+            if pr.object_id != v.prev {
+                return Err(format!(
+                    "the node names {} as the predecessor, and the payload extends {}: nothing signed",
+                    hex::encode(pr.object_id),
+                    hex::encode(v.prev)
+                ));
+            }
+            let added: Vec<&String> = v.serve_nodes.iter().filter(|x| !pr.serve_nodes.contains(x)).collect();
+            let dropped: Vec<&String> = pr.serve_nodes.iter().filter(|x| !v.serve_nodes.contains(x)).collect();
+            line("seats ADDED", if added.is_empty() { "none".into() } else { added.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(", ") });
+            line("seats DROPPED", if dropped.is_empty() { "none".into() } else { dropped.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(", ") });
+        },
+        None => line("seats ADDED", "not known: the draft came with no predecessor; every seat is listed below".into()),
+    }
+    line("serve nodes", v.serve_nodes.join(", "));
+    line("holders", v.holders.join(", "));
+    Ok(s)
+}
+
+/// Sign a later trust root's voice draft as `signer`. Refused BEFORE the
+/// signer is asked when the draft names another key, and AFTER when the
+/// composite signature does not verify over the draft's `Sig_structure`
+/// under the signer's key. The statement is persist's `Draft::assemble`.
+///
+/// # Errors
+/// As [`check_bundle_voice_draft`]; a draft for another key; the signer's
+/// error; a signature that does not verify.
+pub fn sign_bundle_voice(d: &Draft, signer: &dyn CeremonySigner) -> Result<Vec<u8>, String> {
+    let v = check_bundle_voice_draft(d)?;
+    if v.kid != signer.kid() || v.iss != signer.identity_ref() {
+        return Err(format!(
+            "this voice is for {} (kid {}); the key presented is {} (kid {}): nothing signed",
+            v.iss,
+            hex::encode(v.kid),
+            signer.identity_ref(),
+            hex::encode(signer.kid())
+        ));
+    }
+    let sig = signer.sign(&d.sig_structure).map_err(|e| format!("signing failed: {e}"))?;
+    signer
+        .public_key()
+        .verify(&d.sig_structure, &sig)
+        .map_err(|e| format!("the signature does not verify under the signer's key: {e}: not written"))?;
+    Ok(d.assemble(sig))
+}
+
 #[cfg(test)]
 mod tests {
     use super::utc;

@@ -15,18 +15,25 @@
   - `seat-drafts` (now also served to the node's owner over a session, not only loopback) → `propose` (seat rows checked as the import reads them, successor built over the head in force with `ceremony_seat::successor_terms`, kept as a proposal file under `<home>/ceremony/proposals/`) → `pending` (public: the unsigned payload, voices held, count, who may voice) → `voice-draft` (the bytes a named holder signs) → `cosign` (voice plus seat rows through `put_genesis_bundle`). One voice is held short. Meeting the count imports it.
   - `withdraw` and `supersede` are proposals that drop a seat, or drop one and add one. `add` imports a whole signed successor.
   - No path sends a successor to a peer: no wake or replication call in this module.
-- **#1045: PARTLY.** The items under "What tripped us on 2026-12-20":
-  - `genesis-ceremony sign-draft` takes either draft form: done.
-  - It stops before the PIN when the slot cannot be read: done (`--go-on-unread-slot` to go on).
-  - The pre-PIN check covers ykcs11: done (module loads, token found, `CKM_EDDSA` listed, slot public key read, all with no login).
-  - The tool states and checks its versions: done (ykman 5.5.1 or later; ykcs11 must list EdDSA, 2.7.3 named as known good).
-  - Grant scope from the plan: done (#1051).
-  - The tool pins the server's Persist v63.3.0 and Verify v25.2.0, and CI checks the pins: done.
-  - The tool is in the release assets (Linux x86_64): done.
-  - CI runs the tool's own tests: done. `ceremony_pipeline` and `ceremony_seat` were already run by `ci.yml` since 0.7.5 (the "named suites" step).
-  - Rehearsal: written as route-driven tests with software seeds, to "granted" and to "imported".
-  - **NOT DONE: the two guided commands** (holder sitting, owner sitting). I stopped there; every route they would drive now exists.
-  - Also not done: `genesis-ceremony sign-draft` signs row drafts only, so a holder's token cannot sign a canonical (bundle) voice draft through the tool yet (question 3).
+- **#1045: DONE, on the rulings of the second round.**
+  - Every item under "What tripped us on 2026-12-20" is fixed:
+    - `genesis-ceremony sign-draft` takes either draft form.
+    - It stops before the PIN when the slot cannot be read (`--go-on-unread-slot` to go on).
+    - The pre-PIN check covers ykcs11: the module loads, the token is found, `CKM_EDDSA` is listed, and the slot's public key is read, all with no login.
+    - The tool states and checks its versions: ykman 5.5.1 or later; ykcs11 must list EdDSA, with 2.7.3 known good.
+    - Grant scope comes from the plan (#1051).
+    - The tool pins the server's Persist v63.3.0 and Verify v25.2.0, and CI checks the pins.
+    - The tool is in the release assets (Linux x86_64).
+    - CI runs the tool's tests. `ceremony_pipeline` and `ceremony_seat` were already in `ci.yml`'s "named suites" step since 0.7.5.
+    - Rehearsals are written as tests with software seeds, to "granted" and to "imported".
+  - **Holders sign a later trust root's voice with the tool (ruling 3), added in round 2.**
+    - `genesis-ceremony sign-draft` accepts a new form: a holder's voice over a LATER trust root (`typ` `ceg-genesis-bundle/2`, with `refs.prev`), bare or as the node's `POST /v1/accord/canonical/voice-draft` answer.
+    - Before anything is asked, it shows the successor's digest and version, the predecessor, the seats ADDED and DROPPED (against the `predecessor` the node answers, which must be the payload's own `refs.prev`, or nothing is signed), and every serve node and holder.
+    - The new form takes the same signer selection, so the token path's pre-PIN checks (ykman version, ykcs11 preflight, the slot key compared with the draft's kid, the unread-slot stop) apply unchanged.
+    - After signing, the composite signature is verified over the draft's `Sig_structure` under the signer's key before the file is written. A first genesis (no `refs.prev`) is refused on this path.
+    - Every existing form takes the code path it took before, untouched; the new form is a separate branch. The test `every_existing_form_signs_the_same_bytes` shows it (section 3).
+    - `ciris-server ceremony sign-draft` already signed any draft (`rooms::Writer::sign`) and shares no code with the tool, so it is unchanged.
+  - **The guided commands are SUPERSEDED, not built.** The owner ruled on 2026-12-20: "all of the steps need to be in the client and server like it used to be, but now each step should automatically flow to the responsible party(ies)". Which route or owner request now carries each step of a sitting, with the gaps marked, is in section 9.
 
 ## 2. Files changed
 
@@ -55,7 +62,14 @@
 - `tools/genesis-ceremony/README.md`: what changed in 0.7.7; dependency line no longer names stale tags.
 - `.github/workflows/ci.yml`: step "genesis-ceremony pins the server's Persist and Verify" and step "test (genesis-ceremony's own tests)", both Linux.
 - `.github/workflows/release.yml`: job `build-genesis-ceremony` (artifact `ciris-server-genesis-ceremony-linux-x86_64`, which becomes asset `ciris-server-<tag>-genesis-ceremony-linux-x86_64.tar.gz`), added to `create-release` needs.
-- `harness/scenarios_077/accord_ceremony_scenarios.py` (new).
+- `harness/scenarios_077/accord_ceremony_scenarios.py` (new). Round 2: voices are signed with `genesis-ceremony sign-draft` on the node's voice-draft answer as it came, not with `ciris-server ceremony sign-draft`.
+- Round 2:
+  - `tools/genesis-ceremony/src/draft.rs`: `Predecessor`, `predecessor_of_json`, `BundleVoice`, `is_bundle_voice_draft`, `check_bundle_voice_draft`, `bundle_voice_summary`, `sign_bundle_voice`.
+  - `tools/genesis-ceremony/src/main.rs`: `sign-draft` branches on the new form (summary before the prompt and the PIN; signing through `sign_bundle_voice`); usage text.
+  - `tools/genesis-ceremony/tests/sign_draft.rs`: two tests.
+  - `src/accord_canonical.rs`: `voice-draft` also answers `predecessor` `{object_id, version, serve_nodes}` (the head in force).
+  - `src/conformance.rs`: the two pipeline feature words taken out; a test keeps them out.
+  - `tests/ceremony_seat.rs`: asserts `predecessor` in the voice-draft answer.
 
 ## 3. Tests written
 
@@ -80,6 +94,18 @@
   - B1's voice → `imported`; the head is the successor and seats the node; `pending` is empty.
   - `withdraw` proposes over the new head without the seat.
 - Tool unit tests: `a_draft_reads_bare_or_inside_a_routes_answer`, `ykman_versions_read_as_three_numbers`.
+- Tool `every_existing_form_signs_the_same_bytes` (round 2):
+  - Composite signing is deterministic (`ciris-crypto` `sign_deterministic`). Before this release the tool's path for a row draft was `Draft::assemble(key.sign(sig_structure))`.
+  - For a key record, a pipeline grant and a further voice, the binary's statement equals exactly that, computed independently with the same seeds.
+  - The same draft inside a node's answer (`{"draft":…,"bundle":…,"plan_digest":…}`) gives the identical bytes.
+- Tool `a_holder_signs_a_later_trust_root_from_the_nodes_voice_draft_and_the_node_imports_it` (round 2):
+  - A node on persist's test genesis; a new seat's rows; the successor built as the server's `successor_terms` builds it.
+  - Each voice is drafted as `canonical/voice-draft` drafts it and written in that answer's shape.
+  - A wrong `predecessor` is refused, and so are another holder's seeds, with nothing written.
+  - Holder 1 sees the successor's digest, the predecessor, the new seat, "seats ADDED" and "seats DROPPED", and no seed.
+  - One voice is held short (not in force, listed by `held_successors`); holder 2's voice puts it in force with the new seat.
+- `conformance::tests::only_whole_flows_are_named_as_features` (round 2): `accord:canonical:later-root` is named; `ceremony:pipeline-plan` and `owner-requests:grant-acceptance` are not.
+- The full rehearsal through the real routes (propose → voice-draft → `genesis-ceremony sign-draft` with software seeds → cosign → imported) is the harness scenario `accord_later_root`. In-process, the server test covers the routes and the tool test covers the tool's half on the same answer shape: no server test can run the tool (separate crate) and no tool test can mount the server's routes.
 - Harness scenario `accord_later_root` (topology `pair-two-canonicals`): canonical-2's seat rows, then propose on canonical-1, then pending, then A1 held short with v1 in force, then B1 imported with canonical-2 seated, then no other node holds v2 within 30 s.
 - Helpers I could not check by reading: `owner_requests::pending` on a bare test engine (its announce, root-acceptance and community-trust reads); harness `Node.binary`, `Node.port`, `ctx.mesh.canonicals` names; the `dry-run --rehearsal-keys` file layout.
 
@@ -108,7 +134,20 @@
 | `POST /v1/accord/canonical/cosign` | anyone (the holder's signature is the authority, as at `/v1/accord/rows`) | `{object_id, statement, rows?}` → `held_short` with counts, or `imported` |
 | `GET /v1/self/owner-requests` and `.../sign`, `.../apply` (changed shape) | as before | new kind `grant_acceptance` with fields `grant_row`, `subject_key_id`, `scope`, `projects`; the signed bundle has `statements` |
 
-**Feature words:** `ceremony:pipeline-plan`, `owner-requests:grant-acceptance`, `accord:canonical:later-root`. accord-reads uses `accord:waiting`, `accord:history`, `accord:drill:device`, `accord:halt:device`, so none collide.
+**Feature words (round 2, the check asked for):**
+- NAMED: `accord:canonical:later-root` (`crate::accord_canonical::FEATURE`). It covers `/v1/accord/canonical/{propose, pending, voice-draft, cosign, add, withdraw, supersede}` and `POST /v1/ceremony/pipeline/seat-drafts`. The flow works end to end: seat rows → proposal → holders' voices (tool or software) → import.
+- DEFINED BUT NOT NAMED, kept out by `only_whole_flows_are_named_as_features`:
+  - `ceremony:pipeline-plan` (`grant-draft` with a plan, `grant-status`).
+  - `owner-requests:grant-acceptance` (the `grant_acceptance` owner request).
+  - Both belong to approving a CI key, whose owner-binding half (the pipeline key's owner binding and the key's voice as owner requests) has no carrier (question 1).
+- accord-reads uses `accord:waiting`, `accord:history`, `accord:drill:device`, `accord:halt:device`; no collision.
+
+**Seeds and wrapped files (round 2, the check asked for): none of my routes takes one.**
+- `cosign` and `add` take finished signed statements.
+- `seat-drafts` signs with the node's own engine key, which never leaves the host.
+- The pipeline routes answer drafts and keep signed rows.
+- The owner-request `sign` route opens the owner's pen on the owner's own device through `compose::resolve_user_signer`, as before; it takes no key material in the request.
+- The tool reads seed files from local disk only. It is not a route.
 
 **Settings:** tool flag `--go-on-unread-slot`. Proposal files are kept under `<home>/ceremony/proposals/<object_id>.json`.
 
@@ -139,7 +178,11 @@ cryptoki 0.12.1 (tool): `Pkcs11::new`, `initialize`, `get_library_info`, `get_sl
 - `src/owner_requests.rs`: the issue asks for the acceptance as an owner request.
 - `tools/gen_routes.py`, `python/ciris_server/routes.tsv`: edited by hand; regenerate after merging all packages.
 - `.github/workflows/ci.yml` and `release.yml`: #1045's CI and release-asset items.
-- `tools/genesis-ceremony/Cargo.lock` was NOT edited and is now stale (tag bumps, `cryptoki` now a direct dependency). A plain `cargo build` or `test` refreshes it; `--locked` will fail.
+- `tools/genesis-ceremony/Cargo.lock` was NOT edited and is stale (both git tags moved; `cryptoki` became a direct dependency of the package). **What the integrator must run, once, from the repository root:**
+
+      cargo metadata --manifest-path tools/genesis-ceremony/Cargo.toml --format-version 1 > /dev/null
+
+  This re-resolves only what the manifest changed and writes the lock. It moves the CIRISPersist source to v63.3.0 and CIRISVerify to v25.2.0, and adds `cryptoki` to the package's own dependency list (0.12.1 is already in the lock through ciris-keyring). It does not bump unrelated crates, unlike `cargo update` or `cargo generate-lockfile`, which must NOT be used. Then commit `tools/genesis-ceremony/Cargo.lock`. The CI steps added here run without `--locked`, so they pass either way; the release job builds without `--locked` too.
 
 ## 7. Not verified, and assumptions
 
@@ -163,13 +206,47 @@ cryptoki 0.12.1 (tool): `Pkcs11::new`, `initialize`, `get_library_info`, `get_sl
   - Their device submit is drill/halt only, so grant and bundle voices cannot use it. The reusable pieces are `accord_device::seed_from_file` and the `SplitCompositeSigner::new(seed, ed_pub).assemble(...)` pattern.
   - Their `GET /v1/accord/waiting` already lists short grants, held successors and a `grant_acceptance` kind. My owner request is a separate surface (CSD-131) and `/v1/accord/canonical/pending` carries the payload, so the two do not double-list within one read. The integrator should still decide whether both surfaces keep a grant-acceptance entry. I recommend keeping both: the owner request is what the owner's device signs; "waiting" is the notification list.
 
-## 8. Questions
+- Round 2:
+  - The tool's new form uses `ciris_verify_core::edition2::object_id(GENESIS_BUNDLE_TYP, None, payload)` for the digest shown, which is persist's `bundle_object_id` reading (Verify `genesis.rs:1317`).
+  - `ciris_persist::federation::edition2::names::names_of` reads `refs.prev` (the tool depends on persist's core).
+  - `CompositePublicKey::verify` (`ciris-crypto` `composite.rs:477`) checks the signature.
+  - The tool's rehearsal test builds the successor's terms by hand, mirroring `ceremony_seat::successor_terms`; a later change to one must be made in the other.
 
-1. **The owner binding of a pipeline key as an owner request: which person is asked?** A key with no binding has no owner yet. Options:
+## 8. Questions and rulings
+
+1. **Still open (the owner decides; not guessed).** The owner binding of a pipeline key, and the key's own voice, as owner requests. A key with no binding has no owner yet. Options:
    - The plan names the owner, and the plan is kept on the keeper node.
    - The owner of the keeper node is asked.
 
-   Separately: the pipeline key's own voice comes from a CI key with no devices, so who carries it? Neither the issue nor the Constitution decides this.
-2. **Proposals with no voices.** Should a proposal with zero voices stay on the proposing node only (as built), or be served by others? Persist holds a proposal only once it has one voice.
-3. **Holders signing canonical voices with a token.** Should `genesis-ceremony sign-draft` accept a bundle voice draft (an object, not a row), so a holder's token can sign it? It is a new accepted form, but a new signing path. The alternative is a device route for voices built on accord-reads' assemble pattern; that would belong in the next release.
-4. **The guided commands (#1045).** The owner's comment of 2026-12-20 replaced "guided command" with "every step in client and server". Are command-line guided sittings still wanted, now that the routes and owner requests carry each step?
+   The pipeline key's own voice comes from a CI key with no devices: who carries it?
+2. Ruled: a proposal with no voices stays on the proposing node only (as built).
+3. Ruled and done in round 2: holders sign a later trust root's voice with `genesis-ceremony sign-draft`.
+4. Ruled: the guided command-line sittings are superseded by the owner's ruling of 2026-12-20. The carriers are in section 9.
+
+## 9. Each step of a sitting, and what now carries it
+
+| step of a sitting (#1045) | carrier | gap |
+|---|---|---|
+| Check machine and token before any PIN | `genesis-ceremony sign-draft` pre-PIN checks (any draft form); accord-reads' device pair for drill/halt | No device path for a GRANT or BUNDLE voice from a phone: their submit is drill/halt only |
+| Draft from the plan, refuse anything else; show the plan beside the draft | `POST /v1/ceremony/pipeline/grant-draft` (`plan_check`, `plan_digest`) | Loopback only: a holder on another machine cannot call it, and no route serves it to a holder session |
+| A holder signs a grant | `genesis-ceremony sign-draft` (token or seeds) on the draft or the route answer | As above: from a phone, no carrier |
+| The second holder's voice draft | `POST /v1/ceremony/pipeline/voice-draft` (loopback) | Loopback only |
+| Keep the rows on the named node, with the right door | `POST /v1/ceremony/pipeline/statements` `{door}` (loopback); the plan's `keeper` is checked | Loopback only |
+| Report what the node says (short, Seated, granted) | `POST /v1/ceremony/pipeline/grant-status`; `statements`' outcome per row | — |
+| A waiting row reaches whoever must act | accord-reads' `GET /v1/accord/waiting` (short grants, held successors, owner bindings, `grant_acceptance`) | Notifications are the Client's |
+| The owner's own key record; the pipeline key's record | `POST /v1/ceremony/pipeline/key-record-draft` (loopback) | Loopback only; no owner request |
+| The owner binding of the pipeline key, and the key's own voice | `binding-draft`, `voice-draft`, `statements` (loopback) | **No owner request: question 1** |
+| The owner's acceptance of the grant | Owner request `grant_acceptance`: `GET /v1/self/owner-requests`, `POST …/sign` (owner's device, owner's pen), `POST …/apply`; reaches peers (persist 63.3) | — |
+| New serve node's seat rows | `POST /v1/ceremony/pipeline/seat-drafts` (the seat's owner session, or its own machine) | — |
+| Build the successor, check it | `POST /v1/accord/canonical/propose` (`withdraw`, `supersede`); rows checked as the import reads them | — |
+| Check it against a second machine's build (same bytes) | The `object_id` answered by `propose` and `pending`, which every holder's tool shows before signing | The comparison is by eye; no route compares two nodes' proposals |
+| Pending proposal shown to every holder | `GET /v1/accord/canonical/pending` (payload, voices, count) on the proposing node; on other nodes once one voice is held and persist carries it | Other nodes receive held voices only when edge carries them (CIRISEdge#1188) |
+| A holder signs the successor | `POST /v1/accord/canonical/voice-draft` → `genesis-ceremony sign-draft` (token, pre-PIN checks) | From a phone: no device submit for bundle voices |
+| Collect voices, check the count, import | `POST /v1/accord/canonical/cosign` (held short → imported); `POST /v1/accord/canonical/add` for a whole import file | — |
+| Safe resume after a stop | Proposals kept on disk; voices held by persist; `sign-draft` never overwrites a statement; `statements`/`cosign` are idempotent doors | — |
+
+Summary of gaps:
+- The pipeline-grant steps are served on the node's own machine only (loopback), not to a holder's or owner's session.
+- No phone path exists for grant or bundle voices.
+- The pipeline key's owner binding and voice have no owner request (question 1).
+- The second-machine comparison is by eye.

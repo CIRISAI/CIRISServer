@@ -16,8 +16,8 @@ The steps, each through a served route, as the app would drive them:
    (`POST /v1/accord/canonical/propose`).
 3. Every holder reads it as pending (`GET /v1/accord/canonical/pending`).
 4. Holder A1 takes its voice draft (`POST /v1/accord/canonical/voice-draft`),
-   signs it with its rehearsal seeds (`ciris-server ceremony sign-draft`, the
-   real run differs only in the signer), and gives it
+   signs the answer as it came with its rehearsal seeds (`genesis-ceremony
+   sign-draft`, the real run differs only in the signer), and gives it
    (`POST /v1/accord/canonical/cosign`): HELD short, still pending, NOT in
    force.
 5. Holder B1 does the same: the count is met and canonical-1 imports it; its
@@ -91,19 +91,16 @@ def _holder(ctx: Ctx, who: str) -> Dict[str, str]:
     return json.loads((ctx.values["keys"] / f"{who}.public.json").read_text())
 
 
-def _sign(ctx: Ctx, binary: Path, who: str, draft: Any, name: str) -> str:
-    """Sign a draft with a holder's rehearsal seeds, as the server's own
-    `ceremony sign-draft` signs (any draft, after `--yes`)."""
+def _sign(ctx: Ctx, who: str, answer: Any, name: str) -> str:
+    """Sign the node's voice-draft answer AS IT CAME with the holder's
+    rehearsal seeds through `genesis-ceremony sign-draft`, the tool a holder
+    signs with on a token (0.7.7): the real run differs only in the signer."""
     d = Path(ctx.mesh.work) / "voices"
     d.mkdir(exist_ok=True)
-    (d / f"{name}.draft.json").write_text(json.dumps(draft))
+    (d / f"{name}.answer.json").write_text(json.dumps(answer))
     k = ctx.values["keys"]
-    got = subprocess.run([str(binary), "ceremony", "sign-draft", "--draft", str(d / f"{name}.draft.json"),
-                          "--out", str(d / f"{name}.statement"), "--yes",
-                          "--ed25519-seed", str(k / f"{who}.ed25519.seed"), "--mldsa-secret", str(k / f"{who}.mldsa65.seed")],
-                         capture_output=True, text=True, timeout=120)
-    if got.returncode != 0:
-        raise MeshError(f"sign-draft as {who} exited {got.returncode}: {got.stderr[-600:]}")
+    _tool("sign-draft", "--draft", str(d / f"{name}.answer.json"), "--out", str(d / f"{name}.statement"), "--yes",
+          "--ed25519-seed", str(k / f"{who}.ed25519.seed"), "--mldsa-secret", str(k / f"{who}.mldsa65.seed"))
     return (d / f"{name}.statement").read_text().strip()
 
 
@@ -144,7 +141,7 @@ def _voice(ctx: Ctx, n: Node, who: str) -> Dict[str, Any]:
     oid = ctx.values["v2"]
     holder = _holder(ctx, who)["identity_ref"]
     d = n.must("POST", f"{CAN}/voice-draft", {"object_id": oid, "holder": holder}, token=None)
-    statement = _sign(ctx, n.binary, who, d, f"v2-{who}")
+    statement = _sign(ctx, who, d, f"v2-{who}")
     return n.must("POST", f"{CAN}/cosign", {"object_id": oid, "statement": statement}, token=None)
 
 

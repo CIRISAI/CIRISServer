@@ -202,6 +202,12 @@ async fn a_later_trust_root_is_proposed_voiced_and_imported_through_the_node() {
     let (st, v) = call(&app, "POST", "/v1/accord/canonical/voice-draft", serde_json::json!({ "object_id": oid, "holder": iref }), false).await;
     assert_eq!((st, v["reason_id"].clone()), (StatusCode::CONFLICT, serde_json::json!("accord.canonical_not_a_holder")), "{v}");
 
+    // The draft names the predecessor, so the holder's tool shows the seats
+    // added and dropped.
+    let (st, d) = call(&app, "POST", "/v1/accord/canonical/voice-draft", serde_json::json!({ "object_id": oid, "holder": identity_ref_of(1) }), false).await;
+    assert_eq!(st, StatusCode::OK, "{d}");
+    assert_eq!(d["predecessor"]["object_id"], serde_json::json!(hex::encode(head.object_id)), "{d}");
+
     // 4. Holder 1 voices it: held short, pending, not in force.
     let voice_of = |n: u8| {
         let app = app.clone();

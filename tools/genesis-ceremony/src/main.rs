@@ -429,6 +429,7 @@ fn read_pin(from_stdin: bool) -> Result<String, String> {
 }
 
 const SIGN_USAGE: &str = "usage: genesis-ceremony sign-draft --draft DRAFT.json --out FILE.statement [--yes]\n  \
+     DRAFT.json: a row's draft, or a holder's voice over a later trust root (a node's canonical/voice-draft answer)\n  \
      accord holder (YubiKey): --mldsa-seed FILE [--key-id A1] [--identity-ref REF] [--module LIBYKCS11] [--piv-slot 9c] [--pin-stdin] [--go-on-unread-slot]\n  \
      needs ykman 5.5.1 or later and ykcs11 2.7.3 or later (checked before the PIN)\n  \
      rehearsal (software seeds): --ed25519-seed FILE --mldsa-secret FILE";
@@ -465,11 +466,22 @@ fn sign_draft(args: &[String]) -> Result<(), String> {
     if out.exists() {
         return Err(format!("{} exists; a statement is never overwritten", out.display()));
     }
-    let d = draft::draft_of_json(
-        &std::fs::read_to_string(&draft_path).map_err(|e| format!("{}: {e}", draft_path.display()))?,
-    )?;
-    let header = draft::check_draft(&d)?;
-    eprintln!("THE DRAFT ({}):\n{}", draft_path.display(), draft::summary(&d)?);
+    let text = std::fs::read_to_string(&draft_path).map_err(|e| format!("{}: {e}", draft_path.display()))?;
+    let d = draft::draft_of_json(&text)?;
+    // 0.7.7 (CIRISServer#1052): a holder's voice over a LATER trust root, as
+    // a node's `POST /v1/accord/canonical/voice-draft` answers it, is a new
+    // form. Every other draft takes the path it took before, unchanged.
+    let bundle = draft::is_bundle_voice_draft(&d);
+    let header = if bundle {
+        let v = draft::check_bundle_voice_draft(&d)?;
+        let pred = draft::predecessor_of_json(&text);
+        eprintln!("THE LATER TRUST ROOT ({}):\n{}", draft_path.display(), draft::bundle_voice_summary(&v, pred.as_ref())?);
+        v.header()
+    } else {
+        let header = draft::check_draft(&d)?;
+        eprintln!("THE DRAFT ({}):\n{}", draft_path.display(), draft::summary(&d)?);
+        header
+    };
     if let Some(r) = &want_ref {
         if *r != header.iss {
             return Err(format!("the draft is for {}, not {r}: nothing signed", header.iss));
@@ -503,6 +515,17 @@ fn sign_draft(args: &[String]) -> Result<(), String> {
     };
     drop(mldsa);
 
+    if bundle {
+        let statement = draft::sign_bundle_voice(&d, signer.as_ref())?;
+        std::fs::write(&out, hex::encode(&statement)).map_err(|e| format!("{}: {e}", out.display()))?;
+        eprintln!(
+            "signed: the voice verifies under {} ({} bytes); give it to the node's POST /v1/accord/canonical/cosign\nwritten: {}",
+            signer.identity_ref(),
+            statement.len(),
+            out.display()
+        );
+        return Ok(());
+    }
     let (statement, v) = draft::sign(&d, signer.as_ref())?;
     // Hex, as `ciris-server ceremony sign-draft` writes it: the ceremony
     // script posts either tool's file to the node as it stands.
