@@ -44,7 +44,14 @@ Done: draft and submit, `POST /v1/accord/{drill,halt}/draft` and `/submit`, over
   for a holder the trust root seats, named by identity reference or by the token's Ed25519 key.
 - The draft answers:
   - `sign`: the 127-byte message representative the token signs.
-  - `sign_mldsa65`: the same bytes, the composite label as the FIPS 204 context, and the signature length.
+  - `sign_mldsa65`: the same bytes, the composite label as the FIPS 204 context (hex and text), and the signature
+    length.
+  - `what_each_half_signs`: the contract in words, from Verify's `VERIFY-composite-contract.md`, each line checked
+    against `ciris-crypto/src/composite.rs`. Both halves sign the same 127 bytes (32-byte prefix, 30-byte label, 0x00,
+    SHA-512 of `draft.sig_structure`; `:99-106`), never the `sig_structure` itself. Ed25519 is PureEdDSA (64 bytes).
+    ML-DSA-65 uses FIPS 204 with the 30-byte label as its context (`:52`), 3309 bytes (`:58`); an empty context is
+    refused. The node assembles over `draft.sig_structure`: `assemble_composite` takes `msg`, not the representative
+    (`:343-382`).
   - `submit_forms`: which forms the node takes, and from where.
   - `show`: kind, target, expiry, effect.
 - The draft is kept under a single-use `draft_id` for the 15-minute window.
@@ -184,8 +191,10 @@ All paths are in `/home/emoore/CIRISServer-077w/accord-reads`.
     - the same seed from this device is admitted.
   - `two_signatures_made_on_the_device_are_assembled_and_admitted` (`from_own_device: false`):
     - the draft offers the form and the label;
-    - ML-DSA-65 halves made with the keyring's software signer under another context, by another key (holder 2),
-      and over another draft are each refused 422 `bad_mldsa_signature`;
+    - the draft states the contract, and both `sign` blocks carry the same representative;
+    - these ML-DSA-65 halves, made with the keyring's software signer, are each refused 422 `bad_mldsa_signature`:
+      the **empty** context, another context, signed over the `sig_structure` instead of the representative, by
+      another key (holder 2), and over another draft;
     - a 12-byte half is refused `mldsa_signature_malformed`;
     - nothing was sent;
     - the right half (label context, holder 1, this draft) is assembled and admitted, and equals the whole key's
@@ -263,7 +272,7 @@ Reused: `accord.bad_request`, and the door's own `accord.waiting` and `accord.ro
 - `POST /v1/accord/drill/draft` and `POST /v1/accord/halt/draft`
   - Who: the owner's session.
   - Body: `{holder}` or `{ed25519_public_hex}`.
-  - Answers `{draft_id, kind, holder, accord_root, invocation_id, asserted_at_ms, valid_until_ms, sign{message_representative_hex, algorithm, piv_slot, ed25519_public_hex}, sign_mldsa65{message_representative_hex, fips204_context_hex, signature_len}, submit_forms[], wrap_challenge_hex: null, show{kind, target, holder, expires_at, effect}, draft{protected, payload, sig_structure}}`.
+  - Answers `{draft_id, kind, holder, accord_root, invocation_id, asserted_at_ms, valid_until_ms, sign{message_representative_hex, algorithm, piv_slot, ed25519_public_hex}, sign_mldsa65{message_representative_hex, fips204_context_hex, fips204_context_text, signature_len}, what_each_half_signs, submit_forms[], wrap_challenge_hex: null, show{kind, target, holder, expires_at, effect}, draft{protected, payload, sig_structure}}`.
 - `POST /v1/accord/drill/submit` and `POST /v1/accord/halt/submit`
   - Who: the owner's session.
   - Two-signature form, from any connection: `{draft_id, ed25519_public_hex, ed25519_signature_hex, mldsa_signature_hex}`.
