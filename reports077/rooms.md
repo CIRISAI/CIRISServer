@@ -265,3 +265,57 @@ Whether point 2 still runs after the leaver's key leaves the roster, and whether
 > 4. optionally, send this leaf's own Remove proposal into each group it is in, so the others commit it out at once rather than when the resignation row reaches them.
 >
 > If edge already drops the seat on reading the device's own resignation or removal row, say so and on which row, and the host will rely on that; a leave whose resignation is not signed yet (the device cut off) still needs the call above.
+
+## Round 2 (branch `wip/077/rooms-2`, on bd41528b)
+
+**Failure:** `one_side_of_a_pair_leaves_and_is_invited_back`, step 7: "A never seated B again" (`rooms_private-run1.log`, line 742).
+
+### Where the second seating stops (A's notes, quoted)
+
+Every step of the second seating happened on A, up to and including the widening:
+
+- The invitation and its proposal: "invitation f6e402ec… carries proposal 65e46ee7…".
+- The new room key's claim: "binding claim heard: …q3s_jd… claims …ypIAY0…".
+- A's proposal of the new key: "proposal 69702945… of room key …q3s_jd… sent to the joiner's node / sent / also sent to the joiner's person".
+- On B's side: "acceptance 6d742f7b… of proposal 69702945… signed by …q3s_jd…" and "proposal … accepted by its room key".
+- Back on A: "answer for group-5YMOD… acted on", then "binding: claim + challenge sent to …q3s_jd…".
+- **"widening 778c1db1… of …q3s_jd… in group-5YMOD… put (cites acceptance 6d742f7b… of proposal 69702945…)"**.
+- "binding opened: …q3s_jd… is …ypIAY0…".
+
+Nothing on A refused anything. The widening was signed and put, but it never concluded: A's roster stayed at one member for the whole 180 s wait. Before it, A's notes show the leave concluding: "removal a8841669… concluded …: every key held for the room is closed" (the resignation, read by `close_ended`).
+
+### The cause
+
+The widening was counted over a member who had left.
+
+- **What CC requires.** CC 3.1.3.2 (part_3 line 1886): "A resignation is an end that names the head it acts from and is no head itself … A counted widening, removal or roster version names in `refs.also.cites` every resignation its signers hold. From that row on, the resigner is out of the members that are counted."
+- **The kernel agrees.** Its fixture `crates/ciris-kernel/tests/fixtures/resignation.json` has two cases: "a resigns; an admission that does not cite it is still counted over a" and "an admission citing a's resignation is counted over b and c".
+- **What the server cited.** Its widening named only the acceptance, plus what persist's `seats::counted_cites` returns. That is only the voices' key-list entries (persist `src/ask/seats/counted_cites.rs:44`), never resignations.
+- **So, in the chat of two.** The widening seating B's new key was counted over {A, B's key that left}. Under `majority`, A's voice alone is 1 of 2, not a majority, so the widening waited for ever.
+- **Why three members passed.** After B left, the room was {A, C, B's old key}. The widening voiced by A and then C is 2 of 3, which is a majority even with the old key counted. That is the only difference between the two stories. Same code path, same `left/{room}` mark on B, same rejoin (B's notes: "rejoining group-5YMOD…: the room key that left is retired; the acceptance mints a new one", then a new key offered and its acceptance signed).
+
+### The merged items, checked
+
+- **#1073 (devices: the proposal sent to the joiner's node, room key and person).** It appears identically in the FIRST seating, which concluded: proposal 7325d9ea…, "sent to the joiner's node / sent / also sent to the joiner's person". B skipped the duplicates ("was already accepted here; this copy is skipped"). Not the cause.
+- **"binding flow not acted on: binding.no_challenge_out (409)".** It follows "binding opened" in BOTH seatings, so it is a repeated challenge reply after the binding had already opened. The first seating concluded with it. Not the cause.
+- **The block gate (`peer_block::gate_claims` at accept, `src/rooms.rs` accept path).** B's accept answered 200 and signed the acceptance, and A acted on the answer and put the widening. The gate refused nothing on either side. Not the cause.
+- **Timing.** Not the cause. The widening was put, and a pending widening concludes on no clock. No wait was changed.
+
+### What changed
+
+- New `RoomsHost::cite_resignations` (`src/rooms/leave.rs`). It adds to a counted row's `refs.also.cites` (persist's `VoiceEntries::Cite`) every concluded resignation of the room this node holds:
+  - it reads the membership-stage family, keeps the rows whose `dimension` is `membership:resignation:v1` and whose `group` is the room, and requires `seats::row_concluded`;
+  - it is called before the counted widening (`on_answer`) and before the counted removal (`remove`);
+  - the proposal (not a counted row) is unchanged.
+- Substrate calls used, all already called elsewhere in `rooms.rs`:
+  - `rows::rows_by_family`;
+  - `seats::row_concluded` (persist `src/ask/seats.rs:4636`);
+  - `produce::counted_widening`, whose cites go under `refs.also.cites` (persist `src/ask/produce.rs:952-980`).
+- No test changed. The failing test is the proof once it runs.
+
+### Not checked (not built, not run)
+
+- That the door and kernel take a widening citing the resignation in the chat of two and conclude it with A's voice alone. This is the kernel fixture's case, but not on this tree.
+- That every member's node holds the cited resignation. If one does not, the widening waits there until it arrives. B signed it, and A holds and carried it.
+- A persist ask follows from this and is not filed: every host must do the same. `seats::counted_cites` should name the held resignations as well, and the server's `cite_resignations` would then go. Please forward it to Persist if you agree.
+- The scan reads the whole membership-stage family on every counted row. It is fine at room sizes; on a node holding many rooms it is a cost to measure.
