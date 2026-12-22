@@ -41,13 +41,7 @@ async fn bare_booted_home(dir: &std::path::Path, alias: &str, engine: &Engine) -
     )
     .await
     .expect("signer");
-    let identity = ciris_verify_core::self_at_login::HardwareRootedIdentity::new(
-        signer.derived_key_id(),
-        ed,
-        pqc.clone(),
-    )
-    .expect("identity");
-    let (key_id, _) = ciris_server::node_key::register_node_key_with_record(engine, &identity)
+    let (key_id, _) = ciris_server::node_key::register_node_key_with_record(engine, &Arc::new(signer))
         .await
         .expect("the bare boot registers its node key");
     let pqc_pub = B64.encode(pqc.public_key().await.expect("pqc pub"));
@@ -108,7 +102,7 @@ async fn the_agent_boot_keeps_the_pair_the_bare_boot_registered() {
 
     // The agent boot: the configured key is the actor's; the node alias is the
     // recorded one. With the directory the node keeps its registered pair.
-    let (signer, identity) = ciris_server::node_key::node_signer(
+    let signer = ciris_server::node_key::node_signer(
         "qa-runner-ciris-agent",
         &dir,
         Some(engine.federation_directory().as_ref()),
@@ -120,7 +114,6 @@ async fn the_agent_boot_keeps_the_pair_the_bare_boot_registered() {
         key_id,
         "the same node, the same id"
     );
-    let _ = identity;
     let pqc_now = node_pqc_pub(&dir).await;
     assert_eq!(
         pqc_now, registered_pqc,
@@ -131,7 +124,7 @@ async fn the_agent_boot_keeps_the_pair_the_bare_boot_registered() {
         "the adopted seed is recorded as the node's own"
     );
     // Registering again is the idempotent no-op it always was.
-    ciris_server::node_key::register_node_key_with_record(&engine, &identity)
+    ciris_server::node_key::register_node_key_with_record(&engine, &signer)
         .await
         .expect("re-registering the same pair is a no-op");
 }
@@ -144,7 +137,7 @@ async fn without_the_store_the_old_path_mints_a_second_pqc_half() {
     let engine = store().await;
     let alias = "cirisserver-testhost-node";
     let (key_id, registered_pqc) = bare_booted_home(&dir, alias, &engine).await;
-    let (signer, _identity) =
+    let signer =
         ciris_server::node_key::node_signer("qa-runner-ciris-agent", &dir, None)
             .await
             .expect("node signer");
@@ -193,7 +186,7 @@ async fn a_home_the_broken_split_already_re_keyed_heals_on_its_next_boot() {
         registered_pqc,
         "broken as shipped"
     );
-    let (signer, _) = ciris_server::node_key::node_signer(
+    let signer = ciris_server::node_key::node_signer(
         "qa-runner-ciris-agent",
         &dir,
         Some(engine.federation_directory().as_ref()),

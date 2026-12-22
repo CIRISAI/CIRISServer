@@ -1,5 +1,8 @@
 //! Delegation transparency — the "no silent authority" middleware.
 //!
+//! 0.6 rev 20 (CIRISServer#912): restored from 0.5 unchanged; compose layers it
+//! on the read API's merged router beside `http_log`.
+//!
 //! Whenever a request is authenticated by a **delegation grant** (`dgrant:` bearer),
 //! this layer attaches the grant's FULL [`GrantCharacteristics`](crate::auth::session::GrantCharacteristics)
 //! to the response as the [`DELEGATION_HEADER`] — on EVERY use, success or error,

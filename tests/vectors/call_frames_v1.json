@@ -348,7 +348,16 @@
     "reason_id": "call.full",
     "max_people": 4,
     "people": 5
-   }
+   },
+   {"type": "leg_up", "member": "native-bob-v5lo2uulck", "person": "bob-person-user-n7utwedh3z", "node": "native-bob-v5lo2uulck", "path": "neighbour", "opened_ms": 37},
+   {"type": "leg_down", "member": "native-bob-v5lo2uulck", "person": "bob-person-user-n7utwedh3z", "node": "native-bob-v5lo2uulck", "cause": "link_closed", "up_for_ms": 16886},
+   {"type": "leg_down", "member": "native-bob-v5lo2uulck", "person": "bob-person-user-n7utwedh3z", "node": "native-bob-v5lo2uulck", "cause": "replaced", "up_for_ms": 4200},
+   {"type": "leg_down", "member": "native-bob-v5lo2uulck", "person": "bob-person-user-n7utwedh3z", "node": "native-bob-v5lo2uulck", "cause": "roster_dropped", "up_for_ms": 900},
+   {"type": "leg_down", "member": "native-bob-v5lo2uulck", "person": "bob-person-user-n7utwedh3z", "node": "native-bob-v5lo2uulck", "cause": "call_ended", "up_for_ms": 61000},
+   {"type": "leg_path_changed", "member": "native-bob-v5lo2uulck", "person": "bob-person-user-n7utwedh3z", "node": "native-bob-v5lo2uulck", "from": "forwarded", "to": "direct"},
+   {"type": "no_answer", "why": "declined"},
+   {"type": "no_answer", "why": "timeout"},
+   {"type": "no_answer", "why": "unreachable"}
   ],
   "in_call_example": {
    "where": "join answer and GET /v1/chat/{room}/call (under `joined`): `in_call`",

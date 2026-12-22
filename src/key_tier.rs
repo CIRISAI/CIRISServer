@@ -66,8 +66,17 @@ fn software_master(alias: &str, dir: &Path) -> PathBuf {
 }
 
 /// Read the tier from disk. Never constructs storage, so it can never mint.
+///
+/// A plugin seal that holds no blob for the alias, beside a live software
+/// master, is the SOFTWARE tier: the key is the software one, and the seal is
+/// what a probe left. Reading it as the plugin tier would open a TPM key that
+/// does not exist and stop the node at start (a node made on software keys,
+/// started later where the plugin loads: a 0.7.3 Windows node moving to a
+/// release that ships the Windows plugin).
 pub fn on_disk_tier(alias: &str, dir: &Path) -> OnDiskTier {
-    if seal_path(alias, dir).exists() {
+    if seal_path(alias, dir).exists()
+        && (plugin_tier_has_blobs(alias, dir) || !software_master(alias, dir).exists())
+    {
         OnDiskTier::TpmPlugin
     } else if software_master(alias, dir).exists() {
         OnDiskTier::Software
@@ -206,8 +215,29 @@ pub fn ed25519_open_or_create(
         OnDiskTier::Absent => Ok(Box::new(SealedEd25519Signer::open_or_create(
             alias, dir, None,
         )?)),
+        // A plugin seal with no Ed25519 key behind it and no software key
+        // beside it is not a key: an earlier probe of the alias made the seal
+        // before any key existed, and a fresh node then failed at start with
+        // "Key not found: ed25519.seed" (CIRISServer#1032). Mint in the plugin
+        // tier, which reuses the seal.
+        OnDiskTier::TpmPlugin if plugin_seal_holds_no_ed25519(alias, dir) => Ok(Box::new(
+            SealedEd25519Signer::open_or_create(alias, dir, None)?,
+        )),
         _ => ed25519_open_existing(alias, dir),
     }
+}
+
+/// A plugin seal exists for `alias`, but no Ed25519 key blob is sealed under
+/// it and no software master or archived one is beside it: nothing to open,
+/// so a first mint is right. The plugin tier names the blob
+/// `{alias}.ed25519_seed.tpmp_blob` (seen on a real TPM, 2026-12-19); the
+/// dotted form is accepted too.
+fn plugin_seal_holds_no_ed25519(alias: &str, dir: &Path) -> bool {
+    seal_path(alias, dir).exists()
+        && !dir.join(format!("{alias}.ed25519_seed.tpmp_blob")).exists()
+        && !dir.join(format!("{alias}.{ED25519_SEED_ID}.tpmp_blob")).exists()
+        && !software_master(alias, dir).exists()
+        && !dir.join(format!("{alias}.master.key{SUPERSEDED_SUFFIX}")).exists()
 }
 
 /// Re-open an existing ML-DSA-65 key — load-only, from its on-disk tier.
@@ -226,6 +256,28 @@ pub fn mldsa65_open_existing(alias: &str, dir: &Path) -> Result<Box<dyn PqcSigne
         OnDiskTier::TpmPlugin | OnDiskTier::Absent => {
             Ok(Box::new(SealedMlDsa65Signer::open_existing(alias, dir)?))
         }
+    }
+}
+
+/// Open the ML-DSA-65 key, or mint and seal one when the alias holds none (a
+/// deliberate mint only; a re-open uses [`mldsa65_open_existing`]).
+///
+/// A key already sealed on the software tier is opened from that tier: the
+/// keyring's own `open_or_create` would look for it in a TPM tier that has
+/// since appeared, find nothing, and mint a second key over a live identity.
+pub fn mldsa65_open_or_create(
+    alias: &str,
+    dir: &Path,
+) -> Result<Box<dyn PqcSigner>, KeyringError> {
+    heal_orphaned_supersession(alias, dir);
+    let sealed_in_software = on_disk_tier(alias, dir) == OnDiskTier::Software
+        && dir.join(format!("{alias}.{MLDSA65_SEED_ID}.blob")).exists();
+    if sealed_in_software {
+        mldsa65_open_existing(alias, dir)
+    } else {
+        Ok(Box::new(SealedMlDsa65Signer::open_or_create(
+            alias, dir, None,
+        )?))
     }
 }
 
@@ -421,6 +473,37 @@ fn import_home(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plugin_seal_with_no_key_behind_it_is_not_a_key() {
+        let dir = std::env::temp_dir().join(format!("key-tier-1032-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.tpmplugin_seal"), b"seal").unwrap();
+        assert!(plugin_seal_holds_no_ed25519("a", &dir), "a seal alone holds no key");
+        std::fs::write(dir.join("a.ed25519_seed.tpmp_blob"), b"blob").unwrap();
+        assert!(!plugin_seal_holds_no_ed25519("a", &dir), "a sealed Ed25519 blob is a key");
+        std::fs::remove_file(dir.join("a.ed25519_seed.tpmp_blob")).unwrap();
+        std::fs::write(dir.join("a.master.key"), b"m").unwrap();
+        assert!(!plugin_seal_holds_no_ed25519("a", &dir), "a software master beside it is a key");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_seal_beside_a_software_key_reads_as_the_software_tier() {
+        let dir = std::env::temp_dir().join(format!("key-tier-sw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("n.master.key"), b"m").unwrap();
+        assert_eq!(on_disk_tier("n", &dir), OnDiskTier::Software);
+        std::fs::write(dir.join("n.tpmplugin_seal"), b"seal").unwrap();
+        assert_eq!(on_disk_tier("n", &dir), OnDiskTier::Software, "a probe's empty seal does not move a software key");
+        std::fs::write(dir.join("n.ed25519_seed.tpmp_blob"), b"blob").unwrap();
+        assert_eq!(on_disk_tier("n", &dir), OnDiskTier::TpmPlugin, "a sealed blob is the plugin tier");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::import_home;
     use std::path::PathBuf;
 
