@@ -326,3 +326,101 @@ Written, not compiled or run.
   - that pyo3 0.29's `py.import(...)?.call_method1(...)?.unbind()` gives a `Py<PyAny>`
     (`src/traces/py.rs` uses the same calls);
   - that Verify 26's `TreeWalk::WholeRoot` is spelled as in the copy I read.
+
+## Round 5: the binary manifest of each wheel's library (branch `wip/077/manifest-3`)
+
+Written, not run. The Python and YAML were syntax-parsed only.
+
+### What was written
+- **`tools/release/register_builds.py`**: each published wheel now gets two records.
+  1. The file manifest, as before.
+  2. The binary manifest (`provenance:build_manifest:{triple}`, a `ciris-binary-manifest/1` blob).
+     - `stage` makes it with `ciris-manifest-tool generate-blob --binary <ciris_server/_native*> --project
+       ciris-server --version V --target <triple> --inline-functions --output …`.
+     - The library is the one inside the unpacked PyPI wheel, sha256 checked against PyPI, so it is never
+       one from a build folder.
+     - `register` sends it with `ciris-build-sign register-edition2 --manifest <blob>` and no `--approve`.
+       In 26.1.0 the flag is `--manifest`; there is no `--kind` (`src/ciris-build-tool/src/sign.rs`, the
+       `RegisterEdition2` arguments, around line 337).
+     - It goes through the same dry run, the same per-node checks (version, another blob, the node's own
+       draft with `kind: build_manifest`), one signing, and the same read-back on every node. Here the
+       read-back means: a standing `build_manifest` row naming our blob, with the blob held.
+- **One failure never hides another.**
+  - `stage` records each failure in `index.json` under `failed`, naming the wheel and the kind (`wheel`,
+    `file_manifest` or `build_manifest`), and goes on.
+  - `register` registers every other record, then fails with one line per record that did not register,
+    staging failures included.
+  - Two things still stop everything, as before: a node older than 0.7.6, and missing
+    `CIRIS_PIPELINE_HEAD` / `CIRIS_PIPELINE_STANDS_ON`.
+- **`register-builds.yml`**: the stage job also installs `ciris-manifest-tool`. It is built with
+  `cargo install --git CIRISVerify --tag v<the Verify tag in Cargo.toml> ciris-manifest-tool --locked`,
+  because no Python package ships it.
+  - A Cargo.toml that pins Verify by rev fails the step by name.
+  - The register job is unchanged in shape. It holds the key and only takes blobs.
+- **`src/self_manifest.rs`**: a NOT WIRED note in `SelfCheck::run_now` marks where the node knows its own
+  build's row and would hand it to `set_host_build`. Nothing calls it.
+- **Tests**: `tests/python/test_register_builds.py` is rewritten.
+  - Staging:
+    - both records per server wheel, none for a phone wheel;
+    - the binary blob is made from the library bytes inside the wheel;
+    - the binary target is the triple;
+    - a sha mismatch, a missing target, a non-plain path or a failing `generate-blob` is named while the
+      other records (the same wheel's file manifest included) are still staged.
+  - Registering:
+    - a dry run signs and posts nothing;
+    - all four records reach all three nodes at one instant, with no approval on a binary manifest and a
+      draft of each kind;
+    - another blob for one target is named and the other three still register;
+    - a staging failure is named after the others register;
+    - a standing build is not re-sent;
+    - another key, another trust root, or missing public values stop every send;
+    - a blob changed after staging is named.
+
+### 2. Target names
+- The binary manifest's target is the plain Rust triple, e.g. `x86_64-unknown-linux-gnu`,
+  `aarch64-apple-darwin` or `x86_64-pc-windows-msvc`.
+- That is what Verify's runtime looks itself up by: `registry::current_target()`
+  (`verify-261/src/ciris-verify-core/src/registry.rs:1662-1676`) returns `env!("TARGET")` off Android, and
+  the ABI names `android-arm64-v8a`, `android-armeabi-v7a` and `android-x86_64` on Android.
+- Verify is compiled into our `_native` for the wheel's own target, so its `TARGET` is the same triple
+  cargo gives our `build.rs`. The release therefore takes the triple from the library's framed
+  `wheel-<triple>` and drops the `wheel-` prefix (`binary_target`).
+- **Not checked by reading:** the reader 26.3.0 will use behind `set_host_build`. If it takes the target
+  from the host rather than from `current_target()`, the node must pass the same triple.
+  `self_manifest::target()` minus `wheel-` gives it.
+
+### 3. Where the installed library cannot equal the wheel's
+- **Hashing:** the blob's `binary_hash` is `binary_format::canonical_binary_hash`. For Mach-O this is
+  SHA-256 of the `__TEXT` code region, "stable across codesign". For ELF and PE it is SHA-256 of the whole
+  file.
+- **Wheels, no difference:**
+  - pip writes the wheel's files byte for byte; it compiles `.pyc` only into `__pycache__`.
+  - Our wheel build does every post-link step before the wheel is final: maturin `--strip`, and on Linux
+    patchelf through maturin. No later step in our tooling signs or rewrites `_native`; I found no
+    signtool or codesign on it in `build-wheels.yml`.
+  - So Linux x86_64/aarch64, macOS (even if a user re-signs, since `__TEXT` is what is hashed) and Windows
+    wheels installed with pip can match.
+- **Cannot match:**
+  - **Windows desktop installer** (`windows-installer.yml`): it builds its OWN wheel (`maturin … --out
+    dist-wheel`) and freezes it with PyInstaller, so its `_native.pyd` is a different compile from the
+    PyPI file. A user of that installer never has the registered library. Fixes: build the installer from
+    the PyPI wheel of the tag, or register the installer's library too, under its own target. UPX
+    compression in PyInstaller would also rewrite it; it is not set here, but it is PyInstaller's default
+    when UPX is on the runner's PATH.
+  - **iOS:** the library is re-signed and wrapped in a framework, and App Store distribution encrypts
+    `__TEXT` (FairPlay). The hashed region changes, so Level 1 cannot pass this way. It is not registered.
+  - **Android:** Verify names Android by ABI, not by the triple, and the library runs from the agent's
+    app package, which is the agent's build, not this wheel. It is not registered, and Verify knows this
+    already.
+  - **The standalone `ciris-server` binary** (`release.yml`): not registered (round 2).
+- **Assumption:** the macOS `.app` from `desktop-installers.yml` installs the PyPI wheels with pip (it runs
+  `pip install ciris-agent==…`), so it can match. I did not trace whether it signs anything inside the app.
+
+### Not checked by reading
+1. That the `ciris-verify` PyPI package and `cargo install … ciris-manifest-tool` at the same tag produce
+   blobs whose `tool` member names the same Verify version.
+2. That a stripped `_native` still gives `generate-blob` the `ciris_verify_*` functions. CI's FFI-fold
+   check says they stay exported, but the tool's parser table for ELF and Mach-O was not read.
+   `NoFunctionsFound` would be named per target.
+3. The blob's size with `--inline-functions`. The store keeps blobs of up to 1 MiB inline, and about 84
+   functions is far below that.

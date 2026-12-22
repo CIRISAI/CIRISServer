@@ -33,14 +33,18 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/setup-python@v6
         with: {python-version: "3.12"}
-      # The tool of the Verify the server links (Cargo.toml's tag): the blob carries the tool's version, and a second
-      # blob for one version and target loses that version on every node.
-      - name: Install ciris-build-sign
+      # The tools of the Verify the server links (Cargo.toml's tag): each blob carries its tool's version, and a
+      # second blob for one version and target loses that version on every node. `ciris-manifest-tool` makes the
+      # binary manifest (`generate-blob`) and ships in no Python package, so it is built from the same tag.
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: Install ciris-build-sign and ciris-manifest-tool
         run: |
           set -euo pipefail
           VV=$(grep -m1 'CIRISVerify.*tag = "v' Cargo.toml | sed -E 's/.*tag = "v([0-9.]+)".*/\1/')
+          test -n "$VV" || { echo "::error::no CIRISVerify tag in Cargo.toml (a rev pin cannot name the tools)"; exit 1; }
           pip install "ciris-verify==$VV"
-      - name: Take each released wheel from PyPI, check it, make its file manifest
+          cargo install --git https://github.com/CIRISAI/CIRISVerify --tag "v$VV" ciris-manifest-tool --locked
+      - name: Take each released wheel from PyPI, check it, make its file manifest and its library's binary manifest
         env:
           VERSIONS: ${{ inputs.versions }}
           MODE: "${{ inputs.send && 'SEND: this run registers what is below' || 'DRY RUN: reads the nodes, signs and sends nothing' }}"
