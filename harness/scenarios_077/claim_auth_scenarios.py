@@ -24,10 +24,18 @@ of its key came back over the mesh from the person's other nodes.
   /v1/setup/claim-remote`), under the same name: the FIRST claim after the
   restart must be taken, by the same person.
 
+- `reset_keeps_contacts_elsewhere` (round 5) on `pair-plus-device`: alice
+  and bob are contacts with a pair chat, alice adds her phone; she starts over
+  on her first device, it stays unclaimed, she claims it again as herself;
+  for 150 s (`CIRIS_HARNESS_CONTACT_HOLD_S`, past the 2-minute window an end
+  that may be half of a reset is held back) her phone must still list bob,
+  and then it messages him and he reads it.
+
 Load with `ciris-harness server <name> --scenarios harness/scenarios_077`.
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 from typing import Any, Dict, Optional
@@ -209,6 +217,75 @@ def stage_reset_alone_announced(ctx: Ctx) -> None:
     _reset_alone(ctx, announced=True)
 
 
+def _lists(n: Node, person: Optional[str]) -> bool:
+    st, body = n.api("GET", "/v1/contacts")
+    return st == 200 and bool(person) and person in json.dumps(body)
+
+
+def stage_reset_keeps_contacts_elsewhere(ctx: Ctx) -> None:
+    """Round 5 (CIRISServer#1092): Start over of ONE of alice's devices is not
+    alice removing her contacts. After she claims it again as herself, her
+    other device still lists bob, past the 2-minute window in which an end that
+    may be half of a reset is held back, and can still message him."""
+    owner, new, room = ctx.values.get("device_owner"), ctx.values.get("device_new"), ctx.values.get("room")
+    if not owner or not new or not new.token or not room:
+        ctx.step.fail("keep_contacts:no_device_NOT", "this stage follows codes_chat and add_device", [])
+        raise MeshError("needs device_owner, device_new and room")
+    bob = next(p for p in ctx.mesh.people if p.token and p is not owner and p is not new)
+    person = owner.person
+    wait_for(f"{new.name} to list {bob.name}", lambda: _lists(new, bob.person) or None, 120)
+    ctx.step("keep_contacts:before", proves="alice's second device lists bob before the reset", listed=True)
+
+    st, body = owner.api("POST", "/v1/system/data/reset-account", {"confirm": True})
+    data = (body or {}).get("data", {}) if isinstance(body, dict) else {}
+    ctx.step("keep_contacts:reset", proves="alice starts over on her first device", status=st,
+             ownership=data.get("ownership"))
+    if st != 200:
+        raise MeshError(f"reset: {st} {body}")
+    owner.stop()
+    owner.token = ""
+    owner.start()
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 30:
+        if _owner(owner) is not None or _first_run(owner) is not True:
+            ctx.step.fail("keep_contacts:owned_again", "the reset device read as owned with nobody claiming", [owner],
+                          r"owner|claim")
+            raise MeshError("owned again after the reset")
+        time.sleep(5)
+    ctx.step("keep_contacts:unclaimed", proves="the reset device stays unclaimed")
+
+    owner.claim()
+    got = wait_for(f"{owner.name} owner after the new claim", lambda: _owner(owner) or None, 60)
+    ctx.step("keep_contacts:claimed_again", proves="alice claims it again as herself", same_person=(got == person))
+    if got != person:
+        raise MeshError(f"owner after the claim: {got!r}, wanted {person!r}")
+
+    hold = float(os.environ.get("CIRIS_HARNESS_CONTACT_HOLD_S", "150"))
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < hold:
+        if not _lists(new, bob.person):
+            ctx.step.fail("keep_contacts:dropped", "alice's other device dropped bob after the reset of one device",
+                          [owner, new], r"contact|ended|withdraw")
+            raise MeshError(f"{new.name} no longer lists {bob.name} after {round(time.monotonic() - t0)} s")
+        time.sleep(10)
+    ctx.step("keep_contacts:still_listed", proves="alice's other device still lists bob past the race window",
+             held_s=round(time.monotonic() - t0))
+
+    words = f"after a reset elsewhere {os.urandom(3).hex()}"
+    st, sent = new.say(room, words)
+    ctx.step("keep_contacts:post", proves="alice's other device can still message bob", status=st)
+    if st not in (200, 201):
+        raise MeshError(f"post: {st} {sent}")
+    try:
+        wait_for(f"{bob.name} to read the message", lambda: any(
+            m.get("body") == words for m in bob.messages(room)) or None, 120)
+    except MeshError:
+        ctx.step.fail("keep_contacts:not_read", "bob did not receive the message from alice's other device",
+                      [new, bob], r"chat|rooms")
+        raise
+    ctx.step("keep_contacts:read", proves="bob reads it")
+
+
 TOPOLOGIES = {
     # One device and nothing else: no canonical, no peer, no second device.
     "alone": {"nodes": [{"id": "alice", "claim": False}]},
@@ -218,10 +295,13 @@ STAGES = {
     "reset_stays_unclaimed": stage_reset_stays_unclaimed,
     "reset_alone": stage_reset_alone,
     "reset_alone_announced": stage_reset_alone_announced,
+    "reset_keeps_contacts_elsewhere": stage_reset_keeps_contacts_elsewhere,
 }
 
 SCENARIOS = {
     "reset_alone": ("alone", ["boot", "reset_alone"]),
     "reset_alone_announced": ("alone", ["boot", "reset_alone_announced"]),
     "reset_stays_unclaimed": ("new-device", ["boot", "claim", "add_device", "reset_stays_unclaimed"]),
+    "reset_keeps_contacts_elsewhere": ("pair-plus-device", ["boot", "claim", "codes", "codes_chat", "add_device",
+                                                            "reset_keeps_contacts_elsewhere"]),
 }

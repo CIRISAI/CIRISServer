@@ -14,25 +14,52 @@
 //! count it as theirs and could send it that person's own rows.
 //!
 //! So Start over (`reset-account`) and Erase everything (`wipe-signing-key`),
-//! made with the owner's session, sign the END of every owner binding of this
-//! node by that owner, before anything is removed (persist's
-//! `ask::produce::revoke_owner_binding`, a `key:revocation:v1` naming the
-//! binding in `refs.head`, placed at `federation` so the mesh carries it; the
-//! node key stays live and unowned, and a later claim makes a new binding
-//! that stands). The signed rows are put in the store at once, and kept in
-//! [`FILE`] in the home. At the next start they are put in the (cleared)
-//! store before anything reads who owns the node, and again until they
-//! conclude; an entry is dropped then.
+//! made with the owner's session, sign the END of every live owner binding of
+//! this node by that owner, before anything is removed, and node key stays
+//! live and unowned, so a later claim makes a new binding that stands.
+//!
+//! **Each end has the audience of the binding it ends** (round 5). A binding
+//! at `self` is ended by persist's `revoke_owner_binding` placed at `self`; at
+//! `federation` (an announced node has both) at `federation`. A binding
+//! addressed to one contact (`for_key_id`) cannot be ended by a revocation,
+//! which cannot be addressed: it is withdrawn (`claim_withdraw`, as
+//! `RoomsHost::end_contact` withdraws a contact's binding), and from persist
+//! 63.3.1 the withdrawal carries the binding's `for_key_id`, so the contact
+//! learns it and nobody else does. An end placed wider than its binding
+//! reached nodes that never held the binding, and they could no longer read
+//! this node's key at all (persist's key lane waits on every row a
+//! `key:revocation` names).
+//!
+//! **The ends keep their bindings** (round 5). Persist's key lane of a node
+//! (`ask::route_read::key_state_of`) gathers every `key:revocation` about the
+//! key AND every row those name, and waits while one is missing. An end put
+//! alone in the cleared store named a binding nobody had: the node could not
+//! read its own route, its mesh did not start, and the binding could never
+//! arrive over it (seen in all three reset runs of the harness). So [`Ends`]
+//! keeps the signed statements of each binding it ends and of the rows that
+//! binding names, and the start puts them, the owner's key record first, then
+//! the bindings and their past, then the ends: the end concludes at the first
+//! start with nobody else there.
+//!
+//! **One instant.** Every row one reset signs states the same `asserted_at`
+//! ([`Ends::at_ms`]). `RoomsHost::contact_ends` relies on it: a withdrawal of
+//! an addressed binding on node N that states the instant of the person's
+//! own `key:revocation` about N is a reset's, not a contact removed.
+//!
+//! The signed rows are put in the store at once, and kept in [`FILE`] in the
+//! home. At the next start they are put in the (cleared) store before
+//! anything reads who owns the node, and again until they conclude; an entry
+//! is dropped then.
 //!
 //! **Neither act removes the file.** After Erase everything the node key the
 //! ends are about is gone, so this node can never sign them again: the file
 //! is how they still leave it (the next start, on the new key, puts them in
-//! its store and the mesh carries them). What it holds is public signed rows
-//! (each end, and the owner's own public `key:record`), the same rows every
-//! node of the person holds: no secret, and nothing of the person's data. An
+//! its store and the mesh carries them). What it holds is public signed rows,
+//! the rows the person's own nodes and the bindings' audiences hold anyway:
+//! each end, each binding it ends with the rows that binding names, and the
+//! owner's own `key:record`. No secret, and nothing of the person's data. An
 //! entry about a key that is gone is kept until this store reads the end
-//! concluded (it holds the binding and reads it ended), which may be never on
-//! a node no one shares rows with; then it is put again at every start.
+//! concluded, which, now that the binding is kept with it, is at once.
 //!
 //! **No flash.** While the file is held, every binding it ends is left out of
 //! this node's owner reading ([`is_ended`], read by
@@ -65,8 +92,15 @@ pub struct Ends {
     pub owner: String,
     /// The row ids of the bindings ended.
     pub bindings: Vec<String>,
-    /// The signed `key:revocation:v1` statements, one per binding.
+    /// The signed ends, one per binding: a `key:revocation:v1`, or for a
+    /// binding addressed to a contact a `withdraws`.
     pub statements: Vec<String>,
+    /// Round 5: the statements of each binding ended (all its voices) and of
+    /// the rows it names, transitively, as far as this store held them, put
+    /// before the ends so the ends never name a row the store lacks. A file
+    /// written before round 5 has none and still loads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past: Vec<String>,
     /// The owner's own `key:record`, so the door can check the ends in a
     /// store the reset cleared (it is put first).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,63 +157,169 @@ pub fn without_ended(
     owned
 }
 
-/// Sign the end of every owner binding of `node` by its owner, with the
-/// owner's pen `owner_signer` (opened for the reset). `Ok(None)`: the node
-/// reads no owner, so there is nothing to end. Nothing is stored here.
+/// How long a contact's end that may be half of a reset waits (round 5): a
+/// reset's withdrawal can arrive before its revocation.
+pub const RESET_RACE_MS: u64 = 120_000;
+
+/// **The contacts a person ended, a reset's ends left out** (CIRISServer#1092,
+/// round 5), for `RoomsHost::contact_ends`. `ends`: `(contact, node, at_ms)`
+/// of each end persist lists (`Engine::contact_ends`); `reset_at`: per node,
+/// the instants of the person's own `key:revocation` rows about it; `live`:
+/// `(contact, node)` of the person's live addressed bindings. Answers the
+/// latest end per contact and whether the reading is complete.
+///
+/// - An end on node N at the instant of the person's own revocation about N
+///   is a reset's (a reset dates all its rows with one instant), not a
+///   contact removed: left out, or every other device of the person drops
+///   every contact once N is claimed again by the same person.
+/// - A real removal ends the bindings to the contact on ALL the person's
+///   nodes; a reset ends one node's. An end younger than [`RESET_RACE_MS`]
+///   while the contact still has a live binding on another node may be a
+///   reset whose revocation has not arrived: left out this pass, and the
+///   reading is incomplete. Past that it counts, so a device whose own
+///   binding the remover did not know of still drops the contact.
+pub fn contact_ends_latest<'a>(
+    ends: impl IntoIterator<Item = (&'a str, &'a str, u64)>,
+    reset_at: &std::collections::BTreeMap<String, BTreeSet<u64>>,
+    live: &[(String, String)],
+    now_ms: u64,
+) -> (std::collections::BTreeMap<String, u64>, bool) {
+    let mut complete = true;
+    let mut latest: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for (contact, node, at) in ends {
+        if reset_at.get(node).is_some_and(|s| s.contains(&at)) {
+            continue;
+        }
+        let elsewhere = live.iter().any(|(c, n)| c == contact && n != node);
+        if elsewhere && now_ms.saturating_sub(at) < RESET_RACE_MS {
+            complete = false;
+            continue;
+        }
+        let e = latest.entry(contact.to_owned()).or_insert(at);
+        *e = (*e).max(at);
+    }
+    (latest, complete)
+}
+
+/// The most rows kept as an end's past (the binding and what it names).
+const PAST_MAX: usize = 256;
+
+/// Sign the end of every live owner binding of `node` by its owner, with the
+/// owner's pen `owner_signer` (opened for the act). `Ok(None)`: the node reads
+/// no owner, so there is nothing to end. Nothing is stored here.
+///
+/// The pen is persist's (`signer_pen`): a key bound under the person (a
+/// joined device) signs as the person. A binding at `self` or `federation` is
+/// ended by `revoke_owner_binding` at that placement; one addressed to a
+/// contact by a withdrawal of the person's statement of it
+/// (`claim_withdraw`; `claim_withdraw_voiced` naming the device's voice head
+/// where the pen's key is not the person's own identity key). Rows the
+/// person's statements already ended are skipped. Every row states one
+/// instant.
 ///
 /// # Errors
 /// The pen is not a key of the node's owner; a read; a draft or signature.
 pub async fn sign_ends(engine: &Engine, owner_signer: &LocalSigner, node: &str) -> Result<Option<Ends>, String> {
-    use ciris_persist::ask::produce::{revoke_owner_binding, GrantPlacement, KeyRevocation, Pen};
+    use ciris_persist::ask::produce::{
+        claim_withdraw, claim_withdraw_voiced, revoke_owner_binding, GrantPlacement, KeyRevocation, Pen,
+    };
+    use ciris_persist::federation::edition2::names::RowId;
     let Some(owner) = crate::auth::ownership::node_owner(engine, node).await? else {
         return Ok(None);
     };
-    let key = ciris_persist::federation::edition2::produce::composite_public_key(owner_signer)
+    let dir = engine.federation_directory();
+    let (kid, iss) = ciris_persist::federation::edition2::produce::signer_pen(dir.as_ref(), owner_signer, false)
         .await
-        .map_err(|e| format!("the owner's composite key: {e}"))?;
-    let kid = ciris_verify_core::edition2::thumbprint(&key);
-    let pen = Pen { kid, iss: ciris_verify_core::edition2::identity_ref(&kid) };
+        .map_err(|e| format!("the owner's pen: {e}"))?;
+    let own_ref = ciris_verify_core::edition2::identity_ref(&kid);
+    let pen = Pen { kid, iss };
     if !crate::auth::verify::signer_is_owner(engine, &pen.iss, &owner).await {
         return Err(format!("{} is not a key of {owner}, the owner of this node", pen.iss));
     }
-    // The owner's bindings of this node: the ownership rows about it the
-    // owner authored (an in-room binding is a room's delivery row, not the
-    // node's owner).
     let family = ciris_verify_core::namespace_match::family_id(crate::auth::ownership::OWNERSHIP_FAMILY);
-    let held = engine
-        .federation_directory()
+    let held = dir
         .edition2_statements_about(&family, node)
         .await
         .map_err(|e| format!("read the owner bindings of {node}: {e}"))?;
-    let mut ids: BTreeSet<ciris_persist::federation::edition2::names::RowId> = BTreeSet::new();
+    let revocations = dir.edition2_statements_about("key:revocation", node).await.unwrap_or_default();
+    // What is ended already: the targets of every withdrawal of this family
+    // about the node, and what the owner's revocations about it name.
+    let mut ended: BTreeSet<RowId> = BTreeSet::new();
+    for st in held.iter().chain(revocations.iter()) {
+        if let Ok(r) = ciris_persist::ask::rows::decode_statement(st) {
+            let withdrawal = r.row_type == "withdraws";
+            let owners_revocation = r.family == "key:revocation" && r.author.as_deref() == Some(owner.as_str());
+            for n in &r.names {
+                if (withdrawal && n.role == "target") || (owners_revocation && n.role == "head") {
+                    ended.insert(n.row);
+                }
+            }
+        }
+    }
+    // The owner's live bindings of this node: `delegates_to` rows about it
+    // the owner authored (a `withdraws` copies its target's family and `sub`,
+    // so it is in this list too and is left out; an in-room binding is a
+    // room's delivery row, not the node's owner), with the owner's statement.
+    let mut bindings: std::collections::BTreeMap<RowId, (Vec<u8>, ciris_persist::federation::edition2::door::AdmittedRow)> =
+        std::collections::BTreeMap::new();
     for st in &held {
         if crate::room_binding::in_room_binding_of(st).is_some() {
             continue;
         }
-        if let Ok(r) = ciris_persist::ask::rows::decode_statement(st) {
-            if r.author.as_deref() == Some(owner.as_str()) {
-                ids.insert(r.row_id);
-            }
+        let Ok(r) = ciris_persist::ask::rows::decode_statement(st) else { continue };
+        if r.row_type != "delegates_to" || r.author.as_deref() != Some(owner.as_str()) || ended.contains(&r.row_id) {
+            continue;
+        }
+        if r.iss == owner || !bindings.contains_key(&r.row_id) {
+            bindings.insert(r.row_id, (st.clone(), r));
         }
     }
+    // A bound key (a joined device) names its voice head, so the withdrawal
+    // is read as the person and not as the bare key.
+    let voice = if own_ref == pen.iss {
+        None
+    } else {
+        match ciris_persist::ask::consent::consent_refs(dir.as_ref(), &own_ref, &node.to_owned()).await {
+            Ok(r) => Some((r.voice, r.voice_cites)),
+            Err(e) => return Err(format!("the voice head of {own_ref}: {e}")),
+        }
+    };
     let at_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
-    let mut statements = Vec::with_capacity(ids.len());
-    for id in &ids {
-        let draft = revoke_owner_binding(
-            &pen,
-            &KeyRevocation {
-                revoked_key: node,
-                // Revoke-all: persist does not read it on an owner's end of a
-                // binding; `None` as the ruling asks.
-                revoked_after_ms: None,
-                // Mesh-wide, so the owner's other nodes take it.
-                placement: GrantPlacement::Federation,
-                cites: &[],
-                trusted_through: &[],
-                asserted_at_ms: at_ms,
-            },
-            &id.0,
-        )
+    let mut statements = Vec::with_capacity(bindings.len());
+    for (id, (owner_statement, row)) in &bindings {
+        let text = |k: &str| row.payload.get_text(k).and_then(ciris_verify_core::cde::Value::as_text).map(str::to_owned);
+        let draft = if text("for_key_id").is_some() {
+            match &voice {
+                // `refs.head` names the binding itself, as persist's own test of
+                // ending a contact does (`tests/owner_ends_contacts.rs`).
+                None => claim_withdraw(&pen, owner_statement, Some(&id.0), at_ms),
+                Some((v, cites)) => {
+                    let cites: Vec<_> = cites.iter().map(|c| c.0).collect();
+                    claim_withdraw_voiced(&pen, owner_statement, Some(&id.0), v.as_ref().map(|v| &v.0), &cites, at_ms)
+                }
+            }
+        } else {
+            let placement = match text("cohort_scope").as_deref() {
+                Some("self") => GrantPlacement::SelfScope,
+                Some("species") => GrantPlacement::Species,
+                Some("biosphere") => GrantPlacement::Biosphere,
+                _ => GrantPlacement::Federation,
+            };
+            revoke_owner_binding(
+                &pen,
+                &KeyRevocation {
+                    revoked_key: node,
+                    // persist reads no `revoked_after` on an owner's end of a
+                    // binding (and will refuse one that carries it).
+                    revoked_after_ms: None,
+                    placement,
+                    cites: &[],
+                    trusted_through: &[],
+                    asserted_at_ms: at_ms,
+                },
+                &id.0,
+            )
+        }
         .map_err(|e| format!("draft the end of binding {}: {e}", id.hex()))?;
         let sig = owner_signer
             .sign_composite(&draft.sig_structure)
@@ -187,12 +327,31 @@ pub async fn sign_ends(engine: &Engine, owner_signer: &LocalSigner, node: &str) 
             .map_err(|e| format!("sign the end of binding {}: {e}", id.hex()))?;
         statements.push(hex::encode(draft.assemble(sig)));
     }
+    // The bindings and what they name, as far as held, deepest last (put in
+    // reverse, so a row goes in after what it names).
+    let mut past: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<RowId> = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<RowId> = bindings.keys().copied().collect();
+    while let Some(id) = queue.pop_front() {
+        if !seen.insert(id) || seen.len() > PAST_MAX {
+            continue;
+        }
+        let voices = dir.edition2_voices(&id).await.unwrap_or_default();
+        for v in &voices {
+            past.push(hex::encode(v));
+            if let Ok(r) = ciris_persist::ask::rows::decode_statement(v) {
+                queue.extend(r.names.iter().map(|n| n.row));
+            }
+        }
+    }
+    past.reverse();
     let owner_key_record = crate::auth::ownership::held_own_key_record(engine, &owner).await.map(hex::encode);
     Ok(Some(Ends {
         node: node.to_owned(),
         owner,
-        bindings: ids.iter().map(ciris_persist::federation::edition2::names::RowId::hex).collect(),
+        bindings: bindings.keys().map(RowId::hex).collect(),
         statements,
+        past,
         owner_key_record,
         at_ms,
     }))
@@ -257,6 +416,17 @@ pub async fn put_all(engine: &Engine, ends: &Ends) -> usize {
             tracing::debug!(error = %e, owner = %ends.owner, "owner binding ends: the owner's key record was not put");
         }
     }
+    // The bindings and the rows they name, before the ends (twice: a row
+    // that waits on another finds it the second time). A further voice of a
+    // row already held goes in as a voice.
+    let past: Vec<Vec<u8>> = ends.past.iter().filter_map(|h| hex::decode(h).ok()).collect();
+    for _ in 0..2 {
+        for st in &past {
+            if engine.put_edition2_statement(st, None).await.is_err() {
+                let _ = engine.submit_voice(st).await;
+            }
+        }
+    }
     let mut taken = 0usize;
     for st in ends.statement_bytes() {
         match engine.put_edition2_statement(&st, None).await {
@@ -278,10 +448,13 @@ pub async fn put_all(engine: &Engine, ends: &Ends) -> usize {
 /// claim here.
 pub async fn concluded(engine: &Engine, ends: &Ends, this_node: Option<&str>) -> bool {
     let dir = engine.federation_directory();
-    let held = dir
+    let family = ciris_verify_core::namespace_match::family_id(crate::auth::ownership::OWNERSHIP_FAMILY);
+    let mut held = dir
         .edition2_statements_about("key:revocation", &ends.node)
         .await
         .unwrap_or_default();
+    // A withdrawal (of an addressed binding) is kept in its target's family.
+    held.extend(dir.edition2_statements_about(&family, &ends.node).await.unwrap_or_default());
     if !ends.statement_bytes().iter().all(|s| held.contains(s)) {
         return false;
     }
@@ -379,6 +552,33 @@ pub async fn apply_at_start(engine: &std::sync::Arc<Engine>, home: &Path) {
 mod tests {
     use super::*;
 
+    /// Round 5: one person, two devices N1 and N2, one contact bob.
+    #[test]
+    fn a_reset_of_one_device_is_not_a_contact_removed_and_a_real_removal_is() {
+        use std::collections::BTreeMap;
+        let t = 1_000_000u64;
+        let live_on_n2 = vec![("bob".to_owned(), "n2".to_owned())];
+        // Start over of N1 (its withdrawal and its revocation at one instant),
+        // and N1 claimed again by the same person: the end is listed again.
+        let mut reset_at = BTreeMap::new();
+        reset_at.insert("n1".to_owned(), BTreeSet::from([t]));
+        let (latest, complete) = contact_ends_latest([("bob", "n1", t)], &reset_at, &live_on_n2, t + 1);
+        assert!(latest.is_empty(), "a reset dropped bob on the other device");
+        assert!(complete);
+        // The withdrawal before the revocation: not yet counted, read again.
+        let (latest, complete) = contact_ends_latest([("bob", "n1", t)], &BTreeMap::new(), &live_on_n2, t + 1);
+        assert!(latest.is_empty() && !complete);
+        // ...and past the race window with no revocation, it counts.
+        let (latest, _) = contact_ends_latest([("bob", "n1", t)], &BTreeMap::new(), &live_on_n2, t + RESET_RACE_MS);
+        assert_eq!(latest.get("bob"), Some(&t));
+        // A real removal ends bob on both devices: nothing live elsewhere, so
+        // it counts at once.
+        let (latest, complete) =
+            contact_ends_latest([("bob", "n1", t), ("bob", "n2", t)], &BTreeMap::new(), &[], t + 1);
+        assert_eq!(latest.get("bob"), Some(&t));
+        assert!(complete);
+    }
+
     #[test]
     fn the_file_keeps_a_list_and_a_missing_file_is_empty() {
         let home = std::env::temp_dir().join(format!(
@@ -393,6 +593,7 @@ mod tests {
             owner: "urn:alice".into(),
             bindings: vec!["ab".repeat(32)],
             statements: vec!["cd".repeat(8)],
+            past: Vec::new(),
             owner_key_record: None,
             at_ms: 1,
         };
