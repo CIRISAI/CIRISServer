@@ -2729,13 +2729,50 @@ async fn resolve_user_signer_counted(
     seed_dir: std::path::PathBuf,
     opened_for: crate::owner_signer_capsule::KeyOpenFor,
 ) -> Result<Option<Arc<crate::gone::persist::prelude::LocalSigner>>> {
-    // Timed over the open alone: dropped when this returns.
-    let _timed = crate::owner_signer_capsule::KeyOpenTimer::start(opened_for).await;
-    Ok(
-        resolve_user_signer_inner(engine, auth, user_key_id, seed_dir)
+    let opened = {
+        // Timed over the open alone.
+        let _timed = crate::owner_signer_capsule::KeyOpenTimer::start(opened_for).await;
+        resolve_user_signer_inner(engine, auth, user_key_id, seed_dir.clone())
             .await?
-            .map(|(persist, _edge)| persist),
-    )
+            .map(|(persist, _edge)| persist)
+    };
+    if let Some(signer) = &opened {
+        put_carried_key_record(engine, signer, &seed_dir, user_key_id).await;
+    }
+    Ok(opened)
+}
+
+/// Put the person's first `key:record`, kept beside their key
+/// (`<alias>.key_record`), into a store that does not hold it.
+///
+/// A reset clears the store and keeps the signing keys, the record beside them
+/// included. The claim that follows needs that record and never mints one
+/// ([`crate::auth::ownership::person_key_record`]), and nothing gave it the
+/// file: until the record came back over the mesh, half a minute to a minute
+/// after the start, the second setup was refused with 500
+/// `claim.binding_unsigned` and "Put it beside the key", where it already was
+/// (the agent's reset run on 0.7.6, 2026-12-22). A node with no mesh could not
+/// be claimed again at all.
+///
+/// Nothing is minted. A file that is not this key's own record is refused by
+/// `person_key_record`; the act that follows then says what is missing.
+async fn put_carried_key_record(
+    engine: &Engine,
+    signer: &crate::gone::persist::prelude::LocalSigner,
+    seed_dir: &std::path::Path,
+    alias: &str,
+) {
+    let carried = match crate::identity::read_carried_key_record(seed_dir, alias) {
+        Ok(Some(c)) => c,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), alias, "the key:record kept beside the person's key does not read");
+            return;
+        }
+    };
+    if let Err(e) = crate::auth::ownership::person_key_record(engine, signer, Some(&carried)).await {
+        tracing::warn!(error = %e, alias, "the key:record kept beside the person's key was not put in the store");
+    }
 }
 
 /// The quiet-repeat site of the owner-pen lookup (`crate::workload::say_on_change`).
@@ -3819,5 +3856,94 @@ mod own_key_ids_tests {
     }
 }
 
+#[cfg(test)]
+mod claim_after_a_reset_tests {
+    //! A reset clears the store and keeps the signing keys, with the person's
+    //! first `key:record` beside them. The claim that follows must find it
+    //! there: on 0.7.6 it was refused until the record came back over the mesh.
 
+    use std::sync::Arc;
 
+    use crate::auth::ownership::{build_signed_owner_binding, held_own_key_record, person_iref, OwnershipError};
+    use crate::gone::persist::prelude::{Engine, LocalSigner};
+    use crate::identity::{key_record_file_name, mint_user_identity, read_carried_key_record, ActiveAlias, UserIdentityBackend};
+
+    const ALIAS: &str = "gate";
+    const OTHER: &str = "someone-else";
+
+    fn folder(tag: &str) -> std::path::PathBuf {
+        let mut b = [0u8; 8];
+        ciris_crypto::random::fill(&mut b).expect("rng");
+        let p = std::env::temp_dir().join(format!("claim-after-reset-{tag}-{}", hex::encode(b))).join("user");
+        std::fs::create_dir_all(&p).expect("seed dir");
+        p
+    }
+
+    /// The node after the reset: its own key, an EMPTY store.
+    async fn empty_node() -> Engine {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x51; 32]);
+        let pqc = Arc::new(ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&[0x52; 32], "reset-node-pqc".to_string()).expect("seed"));
+        let node = LocalSigner::from_parts(key, "reset-node".into(), Some(pqc), Some("reset-node-pqc".into()));
+        Engine::with_signer(Arc::new(node), "sqlite::memory:").await.expect("engine")
+    }
+
+    async fn mint(dir: &std::path::Path, alias: &str) {
+        mint_user_identity(UserIdentityBackend::Software, alias, None, dir.to_path_buf(), ActiveAlias::Adopt)
+            .await
+            .expect("mint");
+    }
+
+    async fn open(node: &Engine, dir: &std::path::Path) -> Arc<LocalSigner> {
+        super::resolve_user_signer(node, super::FedIdUse::FirstRunBootstrap, ALIAS, dir.to_path_buf())
+            .await
+            .expect("the person's key opens")
+            .expect("the person's key is there")
+    }
+
+    fn scopes() -> Vec<String> {
+        crate::auth::ownership::OWNER_BINDING_INFRA_SCOPES.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_claim_after_a_reset_uses_the_record_kept_beside_the_key() {
+        let dir = folder("kept");
+        mint(&dir, ALIAS).await;
+        let kept = read_carried_key_record(&dir, ALIAS).expect("read").expect("creation keeps the record");
+        let node = empty_node().await;
+        let person = open(&node, &dir).await;
+        let iref = person_iref(&person).await.expect("iref");
+        assert_eq!(held_own_key_record(&node, &iref).await.as_deref(), Some(kept.as_slice()), "the store holds the kept record");
+        let to = node.local_derived_key_id().await.expect("node id");
+        let binding = build_signed_owner_binding(&node, &person, &to, &scopes(), "self").await.expect("the claim's binding builds");
+        assert_eq!(hex::decode(&binding.key_record_statement_hex).unwrap(), kept, "the same record, not a new one");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn without_the_file_nothing_is_minted_and_the_claim_says_so() {
+        let dir = folder("gone");
+        mint(&dir, ALIAS).await;
+        std::fs::remove_file(dir.join(key_record_file_name(ALIAS))).expect("remove the kept record");
+        let node = empty_node().await;
+        let person = open(&node, &dir).await;
+        let iref = person_iref(&person).await.expect("iref");
+        assert!(held_own_key_record(&node, &iref).await.is_none(), "opening the key mints no record");
+        let to = node.local_derived_key_id().await.expect("node id");
+        let got = build_signed_owner_binding(&node, &person, &to, &scopes(), "self").await;
+        assert!(matches!(got, Err(OwnershipError::NoKeyRecord(_))), "{:?}", got.err());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn another_keys_record_in_the_file_is_not_taken() {
+        let dir = folder("other");
+        mint(&dir, ALIAS).await;
+        mint(&dir, OTHER).await;
+        std::fs::copy(dir.join(key_record_file_name(OTHER)), dir.join(key_record_file_name(ALIAS))).expect("swap the file");
+        let node = empty_node().await;
+        let person = open(&node, &dir).await;
+        let iref = person_iref(&person).await.expect("iref");
+        assert!(held_own_key_record(&node, &iref).await.is_none(), "another key's record is not put in the store");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+}
