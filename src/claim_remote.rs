@@ -741,6 +741,17 @@ fn claim_refusal(e: &ClaimRemoteError) -> Response {
             "claim.cohort_invalid",
             format!("claim-remote failed: {e}"),
         ),
+        // The key is here and its first record is not (a keyset made before
+        // 0.7.3, whose store went with a reset). Said by name: it is the one
+        // failure to sign a person can do something about.
+        ClaimRemoteError::Build(ownership::OwnershipError::NoKeyRecord(why)) => {
+            tracing::warn!(detail = %why, "claim: the person's key:record is neither held nor beside the key");
+            refuse(
+                StatusCode::CONFLICT,
+                "claim.key_record_missing",
+                "This device holds your key but not the record that goes with it, so it can't be claimed with that key yet. Connect to the internet and try again, or restore the key from your backup.",
+            )
+        }
         ClaimRemoteError::Build(_) => refuse(
             StatusCode::INTERNAL_SERVER_ERROR,
             "claim.binding_unsigned",
