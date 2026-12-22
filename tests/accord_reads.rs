@@ -39,7 +39,23 @@ async fn call_from(
     token: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    call_with(router, from, &[], method, path, token, body).await
+}
+
+/// [`call_from`] with extra headers (a proxy's forwarding header).
+async fn call_with(
+    router: &axum::Router,
+    from: [u8; 4],
+    headers: &[(&str, &str)],
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let mut b = Request::builder().method(method).uri(path).header("content-type", "application/json");
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
     if let Some(t) = token {
         b = b.header("authorization", format!("Bearer {t}"));
     }
@@ -83,6 +99,25 @@ async fn routes_answer_the_owners_session_from_off_the_box_and_refuse_without_on
     );
     let (st, v) = call_from(&router, OFF_BOX, "POST", "/v1/accord/drill/draft", Some(a.token.as_str()), Some(json!({}))).await;
     assert_eq!((st.as_u16(), v["reason_id"].as_str()), (400, Some("accord.device.bad_request")), "{v}");
+    // A secret second half is taken on this device only (#1049, the Verify
+    // session's concern): from off the box, and from loopback behind a
+    // proxy, it is refused before it is read, and never echoed.
+    let seed_body = json!({
+        "draft_id": "ad-none", "ed25519_public_hex": "00".repeat(32), "ed25519_signature_hex": "00".repeat(64),
+        "mldsa_seed_file_base64": "%%secret-seed-bytes%%",
+    });
+    for (from, headers) in [(OFF_BOX, &[][..]), ([127, 0, 0, 1], &[("x-forwarded-for", "198.51.100.7")][..])] {
+        let (st, v) =
+            call_with(&router, from, headers, "POST", "/v1/accord/drill/submit", Some(a.token.as_str()), Some(seed_body.clone())).await;
+        assert_eq!((st.as_u16(), v["reason_id"].as_str()), (403, Some("accord.device.second_half_loopback_only")), "{from:?} {headers:?}: {v}");
+        assert!(!v.to_string().contains("secret-seed"), "a refusal never quotes the second half: {v}");
+    }
+    // On this device it passes the guard and is read (and this one is not a seed file).
+    let (st, v) = call_from(&router, [127, 0, 0, 1], "POST", "/v1/accord/drill/submit", Some(a.token.as_str()), Some(seed_body)).await;
+    assert_eq!((st.as_u16(), v["reason_id"].as_str()), (400, Some("accord.device.second_half_unreadable")), "{v}");
+    assert!(!v.to_string().contains("secret-seed"), "a refusal never quotes the second half: {v}");
+    // The two-signature form carries no secret and is taken from off the box
+    // (no such draft here, so it is judged and refused by that name).
     let (st, v) = call_from(
         &router,
         OFF_BOX,
@@ -91,12 +126,11 @@ async fn routes_answer_the_owners_session_from_off_the_box_and_refuse_without_on
         Some(a.token.as_str()),
         Some(json!({
             "draft_id": "ad-none", "ed25519_public_hex": "00".repeat(32), "ed25519_signature_hex": "00".repeat(64),
-            "mldsa_seed_file_base64": "%%secret-seed-bytes%%",
+            "mldsa_signature_hex": "00".repeat(3309),
         })),
     )
     .await;
-    assert_eq!((st.as_u16(), v["reason_id"].as_str()), (400, Some("accord.device.second_half_unreadable")), "{v}");
-    assert!(!v.to_string().contains("secret-seed"), "a refusal never quotes the second half: {v}");
+    assert_eq!((st.as_u16(), v["reason_id"].as_str()), (404, Some("accord.device.draft_unknown")), "{v}");
 
     let (st, v) = call_from(&router, OFF_BOX, "GET", "/v1/accord/waiting", Some(a.token.as_str()), None).await;
     println!("waiting over the owner's session -> {st} {v}");
@@ -185,13 +219,27 @@ mod genesis {
         hex::decode(v["sign"]["message_representative_hex"].as_str().expect("the bytes to sign")).unwrap()
     }
 
+    /// A submit from this device itself (the node on the holder's device).
     fn submission(v: &Value, tok: &SigningKey, signed: &[u8], second_half: SecondHalf) -> Submission {
         Submission {
             draft_id: v["draft_id"].as_str().unwrap().to_owned(),
             ed25519_public: tok.verifying_key().to_bytes(),
             ed25519_signature: tok.sign(signed).to_bytes(),
             second_half,
+            from_own_device: true,
         }
+    }
+
+    /// The ML-DSA-65 half of `test_key(n)` signed on the "device" over
+    /// `representative` under FIPS 204 context `ctx` (the keyring's software
+    /// signer, as the stick's half would sign it on a phone).
+    async fn mldsa_half(n: u8, ctx: &[u8], representative: &[u8]) -> Vec<u8> {
+        use ciris_keyring::PqcSigner as _;
+        ciris_keyring::MlDsa65SoftwareSigner::from_seed_bytes(&[n; 32], format!("device-{n}"))
+            .unwrap()
+            .sign_with_context(ctx, representative)
+            .await
+            .expect("the ML-DSA-65 half signs")
     }
 
     fn kinds(w: &[Value]) -> Vec<String> {
@@ -299,6 +347,78 @@ mod genesis {
         // The draft is still there: the right submit is admitted.
         let (st, out) = accord_device::submit(&node, InvokeKind::Drill, OWNER, submission(&v, &tok, &rep, stick(1))).await.expect("admitted");
         assert_eq!(st, StatusCode::OK, "{out}");
+    }
+
+    /// #1049 (the Verify session's concern): a seed sent from anywhere but
+    /// this device is refused and nothing is signed; the same seed from this
+    /// device is taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seed_is_taken_only_on_this_device() {
+        let node = node(0xA6).await;
+        let tok = token(1);
+        let v = accord_device::draft(&node, InvokeKind::Drill, OWNER, Some(identity_ref_of(1).as_str()), None).await.expect("a draft");
+        let rep = to_sign(&v);
+        let mut off_box = submission(&v, &tok, &rep, stick(1));
+        off_box.from_own_device = false;
+        let r = accord_device::submit(&node, InvokeKind::Drill, OWNER, off_box).await.unwrap_err();
+        assert_eq!((r.status, r.reason_id), (StatusCode::FORBIDDEN, "accord.device.second_half_loopback_only"));
+        assert!(ciris_server::accord_waiting::history(&node, 0).await.unwrap()["events"].as_array().unwrap().is_empty(), "nothing was signed");
+        let mut wrapped = submission(&v, &tok, &rep, SecondHalf::Wrapped);
+        wrapped.from_own_device = false;
+        let r = accord_device::submit(&node, InvokeKind::Drill, OWNER, wrapped).await.unwrap_err();
+        assert_eq!(r.reason_id, "accord.device.second_half_loopback_only");
+        let (st, out) = accord_device::submit(&node, InvokeKind::Drill, OWNER, submission(&v, &tok, &rep, stick(1))).await.expect("on this device");
+        assert_eq!(st, StatusCode::OK, "{out}");
+    }
+
+    /// #1049: both halves signed on the device, from any connection: the
+    /// node assembles with Verify's `assemble_composite` under the holder's
+    /// seated key, and the row is admitted. An ML-DSA-65 half under another
+    /// context, by another key, over another draft, or of the wrong length
+    /// is refused by name, and the draft survives each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_signatures_made_on_the_device_are_assembled_and_admitted() {
+        let node = node(0xA7).await;
+        let tok = token(1);
+        let label = ciris_crypto::composite::LABEL;
+        let v = accord_device::draft(&node, InvokeKind::Drill, OWNER, Some(identity_ref_of(1).as_str()), None).await.expect("a draft");
+        assert!(v["submit_forms"].as_array().unwrap().iter().any(|f| f["form"] == "two_signatures"), "{v}");
+        assert_eq!(v["sign_mldsa65"]["fips204_context_hex"], json!(hex::encode(label)));
+        assert_eq!(label.len(), 30);
+        assert_eq!(v["sign_mldsa65"]["message_representative_hex"], v["sign"]["message_representative_hex"], "both halves sign the same bytes");
+        assert!(v["what_each_half_signs"].as_str().unwrap().contains("Never sign draft.sig_structure"), "{v}");
+        let rep = to_sign(&v);
+        let other = accord_device::draft(&node, InvokeKind::Drill, OWNER, Some(identity_ref_of(1).as_str()), None).await.expect("another draft");
+        let other_rep = to_sign(&other);
+        let off_box = |ml: Vec<u8>| {
+            let mut s = submission(&v, &tok, &rep, SecondHalf::Signature(ml));
+            s.from_own_device = false;
+            s
+        };
+        for (what, ml) in [
+            // Verify's contract: the ML-DSA half's FIPS 204 context is the
+            // 30-byte label; the empty context (the most likely mistake) and
+            // any other are refused.
+            ("the empty context", mldsa_half(1, b"", &rep).await),
+            ("another context", mldsa_half(1, b"not-the-composite-label", &rep).await),
+            // The half made over the sig_structure instead of the representative.
+            ("the sig_structure, not the representative", mldsa_half(1, label, &ciris_server::ceremony_sign::draft_of(&v).unwrap().sig_structure).await),
+            ("another key", mldsa_half(2, label, &rep).await),
+            ("another draft", mldsa_half(1, label, &other_rep).await),
+        ] {
+            let r = accord_device::submit(&node, InvokeKind::Drill, OWNER, off_box(ml)).await.unwrap_err();
+            assert_eq!((r.status, r.reason_id), (StatusCode::UNPROCESSABLE_ENTITY, "accord.device.bad_mldsa_signature"), "{what}");
+        }
+        let r = accord_device::submit(&node, InvokeKind::Drill, OWNER, off_box(vec![0; 12])).await.unwrap_err();
+        assert_eq!(r.reason_id, "accord.device.mldsa_signature_malformed");
+        assert!(ciris_server::accord_waiting::history(&node, 0).await.unwrap()["events"].as_array().unwrap().is_empty(), "nothing was sent");
+
+        let ml = mldsa_half(1, label, &rep).await;
+        let (st, out) = accord_device::submit(&node, InvokeKind::Drill, OWNER, off_box(ml)).await.expect("assembled and admitted");
+        assert_eq!((st, out["family"].clone()), (StatusCode::OK, json!("invocation")), "{out}");
+        // The same statement as the holder's whole key makes.
+        let d = ciris_server::ceremony_sign::draft_of(&v).unwrap();
+        assert_eq!(hex::decode(out["statement_hex"].as_str().unwrap()).unwrap(), d.assemble(test_key(1).sign(&d.sig_structure).unwrap()));
     }
 
     /// Holder `i`'s voice of the `confirmed` lifecycle row of `target`, as

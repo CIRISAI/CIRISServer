@@ -4,7 +4,7 @@
 //! `POST /v1/accord/drill` and `/halt` open the holder's token on the node
 //! itself through PKCS#11, which a phone's embedded node cannot do. These
 //! routes split the act in two, over the owner's session (the holder signs in
-//! on their own device as its owner), never loopback only:
+//! on their own device as its owner), not loopback only (a secret second half excepted, below):
 //!
 //! 1. **Draft** (`POST /v1/accord/{drill,halt}/draft {holder | ed25519_public_hex}`):
 //!    the node drafts the invocation with persist (`halt::invocation_draft`,
@@ -13,27 +13,44 @@
 //!    representative `M'` of the draft (CC 2.6.1.7), with what the person must
 //!    be shown (kind, target, expiry). The draft is kept here, under a
 //!    `draft_id`, until it is submitted or its window ends.
-//! 2. **Submit** (`POST /v1/accord/{drill,halt}/submit`): the Ed25519
-//!    signature the token made over `M'`, the slot's public key, and the
-//!    holder's ML-DSA-65 half for this one call. The node checks the
-//!    signature under the slot key, checks the slot key and the second half
-//!    are the seated holder's, signs the ML-DSA-65 half
-//!    (`ciris_crypto::composite::SplitCompositeSigner`), assembles the
-//!    composite, and puts the row through the accord door
-//!    ([`crate::accord_halt_status::put_row`]) as every accord row is put.
+//! 2. **Submit** (`POST /v1/accord/{drill,halt}/submit`), in one of two forms:
+//!    - **two signatures**, from any connection over the owner's session: the
+//!      Ed25519 signature the token made over `M'`, the slot's public key, and
+//!      the ML-DSA-65 half's signature made on the device over the same `M'`
+//!      under the composite's label as its FIPS 204 context. Nothing secret
+//!      is sent. The node assembles with Verify's `assemble_composite`, which
+//!      checks both halves under the holder's composite key as the trust root
+//!      seats it (taken at draft time, never from the request);
+//!    - **the seed**, on this device only (a loopback peer and no proxy
+//!      between, [`crate::caller_address::is_own_device`]): the holder's plain
+//!      ML-DSA-65 seed file for this one call; the node signs that half
+//!      (`ciris_crypto::composite::SplitCompositeSigner`) and drops it.
+//!
+//!    Either way the node checks the Ed25519 signature under the slot key and
+//!    the slot key against the seated holder, and puts the row through the
+//!    accord door ([`crate::accord_halt_status::put_row`]).
 //!
 //! Rulings that bind it (owner, 2026-12-20): the second half stays on the
 //! holder's USB key; the node assembles; the app holds no key and has no
-//! ML-DSA code.
+//! ML-DSA code. **A seed is a secret that does not end with the call**:
+//! whatever sees the request or the node's memory holds that holder's
+//! post-quantum half for good, and a seat requires `pq_custody:
+//! removable_offline` (CC 4.2.3). So a submit that carries a secret second
+//! half from anywhere but this device is refused
+//! (`accord.device.second_half_loopback_only`) before the secret is parsed
+//! or copied: the route reads the public fields first, with the secret
+//! fields skipped in place. A reverse proxy in front of the node adds a
+//! forwarding header, which makes the request not this device's; a proxy
+//! that adds none would read as local (the existing rule's limit).
 //!
-//! **The second half is used for this one call.** It arrives in the request
-//! body, is decoded into a zeroizing buffer, signs once and is dropped. It is
-//! never written to disk, never logged and never named in an answer: every
-//! refusal on its path is a fixed sentence (a decoder's own error can quote
-//! the bytes it choked on, so none is passed on), and the node's error-body
-//! log (`crate::http_log`) therefore records nothing of it. The request body
-//! is parsed from a copy this module scrubs; the buffer the HTTP stack read
-//! it into is freed by that stack, unscrubbed.
+//! **Where a seed is taken, it is used for this one call.** It is decoded
+//! into a zeroizing buffer, signs once and is dropped. It is never written to
+//! disk, never logged and never named in an answer: every refusal on its path
+//! is a fixed sentence (a decoder's own error can quote the bytes it choked
+//! on, so none is passed on), and the node's error-body log
+//! (`crate::http_log`) therefore records nothing of it. The request body is
+//! parsed from a copy this module scrubs; the buffer the HTTP stack read it
+//! into is freed by that stack, unscrubbed.
 //!
 //! **The wrapped layout is not served yet.** A holder whose second half is
 //! the USB-wrapped file (`ciris-keyring` `usb_wrapped_mldsa65`) needs the
@@ -41,8 +58,8 @@
 //! elsewhere; the pinned keyring (v25.2.0) opens it only from a directory and
 //! with a signer it calls itself, and keeps the wrap challenge private.
 //! Writing the file to disk to open it would break the ruling above, so such
-//! a submit is refused by name (`accord.device.wrapped_not_served`). The
-//! genesis holders' layout (a plain seed on the stick) is served.
+//! a submit is refused by name (`accord.device.wrapped_not_served`). This
+//! blocks no real holder: the genesis holders' sticks hold plain seeds.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -280,18 +297,46 @@ pub async fn draft(
         "invocation_id": d.invocation_id,
         "asserted_at_ms": asserted_at_ms,
         "valid_until_ms": valid_until_ms,
+        // CC 2.6.1.7, Verify's contract (`ciris-crypto` composite.rs):
+        // both halves sign the SAME 127 bytes, the message representative of
+        // the draft's `sig_structure`; the node assembles over the
+        // `sig_structure` itself (`assemble_composite` recomputes the
+        // representative). Said in words too, so the device cannot get it wrong.
         "sign": {
-            // CC 2.6.1.7: the Ed25519 half signs M' as given (PureEdDSA),
-            // the token's slot 9c, one tap.
             "message_representative_hex": hex::encode(representative),
             "algorithm": "Ed25519 (RFC 8032 PureEdDSA) over these exact bytes",
             "piv_slot": "9c",
             "ed25519_public_hex": hex::encode(ed_half),
         },
-        // The wrapped layout is not served (see the module's note); a plain
-        // seed needs no second signature.
+        "sign_mldsa65": {
+            "message_representative_hex": hex::encode(representative),
+            "fips204_context_hex": hex::encode(ciris_crypto::composite::LABEL),
+            "fips204_context_text": std::str::from_utf8(ciris_crypto::composite::LABEL).unwrap_or_default(),
+            "signature_len": ciris_crypto::composite::MLDSA65_SIG_LEN,
+        },
+        "what_each_half_signs":
+            "Both halves sign the same 127 bytes, message_representative_hex: \
+             \"CompositeAlgorithmSignatures2025\" (32 bytes), then \"COMPSIG-MLDSA65-Ed25519-SHA512\" (30 bytes), \
+             then 0x00, then SHA-512 of draft.sig_structure (64 bytes). Never sign draft.sig_structure itself. \
+             The Ed25519 half is PureEdDSA over those 127 bytes, no prehash, 64 bytes. The ML-DSA-65 half is \
+             FIPS 204 signing over those 127 bytes with the context string set to the 30-byte label \
+             COMPSIG-MLDSA65-Ed25519-SHA512 (fips204_context_hex), 3309 bytes; an empty context is refused. \
+             The node assembles the two over draft.sig_structure.",
+        // What a submit may carry (#1049; the owner decides the final shape).
+        "submit_forms": [
+            {
+                "form": "two_signatures",
+                "fields": ["draft_id", "ed25519_public_hex", "ed25519_signature_hex", "mldsa_signature_hex"],
+                "from": "any connection, over the owner's session",
+            },
+            {
+                "form": "seed",
+                "fields": ["draft_id", "ed25519_public_hex", "ed25519_signature_hex", "mldsa_seed_file_base64"],
+                "from": "this device only (loopback, no proxy between)",
+            },
+        ],
+        // The wrapped layout is not served (see the module's note).
         "wrap_challenge_hex": Value::Null,
-        "second_half_layouts": ["seed"],
         "show": {
             "kind": name,
             "target": crate::accord_halt_status::ACCORD_FAMILY_KEY_ID,
@@ -335,9 +380,13 @@ pub fn seed_from_file(file: &[u8]) -> Result<Zeroizing<[u8; 32]>, Refusal> {
 
 /// The holder's second half, as the submit carries it.
 pub enum SecondHalf {
-    /// A plain ML-DSA-65 seed (the genesis layout).
+    /// The ML-DSA-65 half's signature, made on the device over the same
+    /// message representative under the composite's label as its FIPS 204
+    /// context. Carries no secret; taken over any connection.
+    Signature(Vec<u8>),
+    /// A plain ML-DSA-65 seed (the genesis layout). Taken on this device only.
     Seed(Zeroizing<[u8; 32]>),
-    /// The USB-wrapped file (not served yet).
+    /// The USB-wrapped file (not served yet). Taken on this device only.
     Wrapped,
 }
 
@@ -347,6 +396,20 @@ pub struct Submission {
     pub ed25519_public: [u8; 32],
     pub ed25519_signature: [u8; 64],
     pub second_half: SecondHalf,
+    /// The request came straight from this device: a loopback peer and no
+    /// proxy between ([`crate::caller_address::is_own_device`]). A second
+    /// half that is a secret is taken only then.
+    pub from_own_device: bool,
+}
+
+/// The refusal of a secret second half sent from anywhere but this device.
+fn second_half_loopback_only() -> Refusal {
+    refusal(
+        StatusCode::FORBIDDEN,
+        "accord.device.second_half_loopback_only",
+        "The second half of a holder's key is taken only on the device the stick is plugged into. Do this on that \
+         device, or sign both halves on your own device and send the two signatures. Nothing was signed.",
+    )
 }
 
 /// **Submit a drafted act**: verify the device's Ed25519 signature, check
@@ -399,6 +462,13 @@ async fn check_and_assemble(
     sub: &Submission,
 ) -> Result<Vec<u8>, (String, Refusal)> {
     let fail = |r: Refusal| (sub.draft_id.clone(), r);
+    // A secret second half is never used off this device (CC 4.2.3: a
+    // holder's post-quantum half is `removable_offline`; no person's key is
+    // on a node beyond the node's own). The route refuses it before parsing;
+    // this is the same rule for every other caller of `submit`.
+    if matches!(sub.second_half, SecondHalf::Seed(_) | SecondHalf::Wrapped) && !sub.from_own_device {
+        return Err(fail(second_half_loopback_only()));
+    }
     // Another owner's draft reads as unknown: it names nothing to them.
     if kept.owner != owner {
         return Err(fail(refusal(
@@ -434,6 +504,43 @@ async fn check_and_assemble(
         .map_err(|_| fail(bad_signature()))?;
     let seed = match &sub.second_half {
         SecondHalf::Seed(s) => s,
+        SecondHalf::Signature(ml) => {
+            // Both halves were signed on the device. Verify's assembler checks
+            // each under the holder's composite key as the trust root seats it
+            // (kept at draft time, never taken from the request): a half by
+            // another key, over another representative or under another
+            // context is refused (`assemble_composite`, CC 2.6.1.7).
+            if ml.len() != ciris_crypto::composite::MLDSA65_SIG_LEN {
+                return Err(fail(refusal(
+                    StatusCode::BAD_REQUEST,
+                    "accord.device.mldsa_signature_malformed",
+                    format!(
+                        "The ML-DSA-65 signature is {} bytes, not {}. Nothing was sent.",
+                        ml.len(),
+                        ciris_crypto::composite::MLDSA65_SIG_LEN
+                    ),
+                )));
+            }
+            let public = ciris_crypto::composite::CompositePublicKey::from_bytes(&kept.composite).map_err(|_| {
+                fail(refusal(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "accord.device.holders_not_judged",
+                    "The holder's key as the trust root seats it could not be read. Nothing was sent.",
+                ))
+            })?;
+            let signature =
+                ciris_crypto::composite::assemble_composite(&public, &kept.draft.sig_structure, ml, &sub.ed25519_signature)
+                    .map_err(|_| {
+                        fail(refusal(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "accord.device.bad_mldsa_signature",
+                            "The ML-DSA-65 signature is not the holder's over the bytes this draft asked for (another \
+                             key, another draft, or another context). Nothing was sent.",
+                        ))
+                    })?;
+            seated_holder(engine, Some(kept.holder.as_str()), None).await.map_err(fail)?;
+            return Ok(kept.draft.assemble(signature));
+        }
         SecondHalf::Wrapped => {
             return Err(fail(refusal(
                 StatusCode::NOT_IMPLEMENTED,
@@ -562,52 +669,123 @@ async fn draft_route(kind: InvokeKind, st: St, headers: HeaderMap, body: axum::b
     }
 }
 
-async fn submit_route(kind: InvokeKind, st: St, headers: HeaderMap, body: axum::body::Bytes) -> Response {
-    let owner = match owner_of_session(&st.engine, &headers).await {
+/// The submit's public fields, and whether a secret was sent, read without
+/// copying the secret (`IgnoredAny` skips a value in place).
+#[derive(Deserialize)]
+struct SubmitShape {
+    draft_id: String,
+    ed25519_public_hex: String,
+    ed25519_signature_hex: String,
+    #[serde(default)]
+    mldsa_signature_hex: Option<String>,
+    #[serde(default)]
+    mldsa_seed_file_base64: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    mldsa_wrapped_file_base64: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    wrap_challenge_signature_hex: Option<serde::de::IgnoredAny>,
+}
+
+/// A submit body is small: two signatures in hex, or a seed file.
+const SUBMIT_BODY_LIMIT: usize = 64 * 1024;
+
+async fn submit_route(kind: InvokeKind, st: St, req: axum::extract::Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let owner = match owner_of_session(&st.engine, &parts.headers).await {
         Ok(o) => o,
         Err(r) => return r.into_response(),
+    };
+    // The existing rule for "this device itself": a loopback peer (an
+    // IPv4-mapped one included) and no forwarding header, so a proxy in
+    // front of the node never reads as local (`crate::caller_address`).
+    let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+    let own_device = crate::caller_address::is_own_device(&parts.headers, peer);
+    let Ok(body) = axum::body::to_bytes(body, SUBMIT_BODY_LIMIT).await else {
+        return bad_request("The body could not be read (at most 64 KiB).").into_response();
     };
     // Parse from a copy this module scrubs; a parse error is never quoted
     // (serde's message can carry the value it read).
     let mut raw: Vec<u8> = body.into();
-    let parsed = serde_json::from_slice::<SubmitBody>(&raw);
-    raw.zeroize();
-    let Ok(b) = parsed else {
+    let Ok(shape) = serde_json::from_slice::<SubmitShape>(&raw) else {
+        raw.zeroize();
         return bad_request(
-            "The body is {draft_id, ed25519_public_hex, ed25519_signature_hex, mldsa_seed_file_base64}.",
+            "The body is {draft_id, ed25519_public_hex, ed25519_signature_hex, mldsa_signature_hex}.",
         )
         .into_response();
     };
-    let (Some(ed25519_public), Some(ed25519_signature)) = (hex32(&b.ed25519_public_hex), hex64(&b.ed25519_signature_hex))
+    let secret = shape.mldsa_seed_file_base64.is_some()
+        || shape.mldsa_wrapped_file_base64.is_some()
+        || shape.wrap_challenge_signature_hex.is_some();
+    // A secret second half from off this device is refused before it is
+    // parsed or copied anywhere.
+    if secret && !own_device {
+        raw.zeroize();
+        return second_half_loopback_only().into_response();
+    }
+    let (Some(ed25519_public), Some(ed25519_signature)) =
+        (hex32(&shape.ed25519_public_hex), hex64(&shape.ed25519_signature_hex))
     else {
+        raw.zeroize();
         return bad_request("ed25519_public_hex is 32 bytes of hex and ed25519_signature_hex 64.").into_response();
     };
-    let second_half = match (b.mldsa_seed_file_base64.as_deref(), b.mldsa_wrapped_file_base64.as_deref()) {
-        (Some(seed), None) => {
-            let file = match base64::engine::general_purpose::STANDARD.decode(seed.trim()) {
-                Ok(f) => Zeroizing::new(f),
-                Err(_) => {
-                    return refusal(
-                        StatusCode::BAD_REQUEST,
-                        "accord.device.second_half_unreadable",
-                        "mldsa_seed_file_base64 is not base64. Nothing was signed.",
-                    )
-                    .into_response()
-                }
-            };
-            match seed_from_file(&file) {
-                Ok(s) => SecondHalf::Seed(s),
-                Err(r) => return r.into_response(),
+    let second_half = match (secret, shape.mldsa_signature_hex.as_deref()) {
+        (true, Some(_)) => {
+            raw.zeroize();
+            return bad_request("Send the second half once: two signatures, or (on this device) the seed file.")
+                .into_response();
+        }
+        (false, Some(h)) => {
+            raw.zeroize();
+            match hex::decode(h.trim()) {
+                Ok(sig) => SecondHalf::Signature(sig),
+                Err(_) => return bad_request("mldsa_signature_hex is not hex.").into_response(),
             }
         }
-        (None, Some(_)) => SecondHalf::Wrapped,
-        _ => {
-            return bad_request("Send the second half of the key once: mldsa_seed_file_base64 (or, when served, the wrapped file).")
-                .into_response()
+        (false, None) => {
+            raw.zeroize();
+            return bad_request("Send the ML-DSA-65 signature (mldsa_signature_hex), or on this device the seed file.")
+                .into_response();
+        }
+        (true, None) => {
+            let parsed = serde_json::from_slice::<SubmitBody>(&raw);
+            raw.zeroize();
+            let Ok(b) = parsed else {
+                return bad_request("The second half could not be read. Nothing was signed.").into_response();
+            };
+            let half = match (b.mldsa_seed_file_base64.as_deref(), b.mldsa_wrapped_file_base64.as_deref()) {
+                (Some(seed), None) => {
+                    let file = match base64::engine::general_purpose::STANDARD.decode(seed.trim()) {
+                        Ok(f) => Zeroizing::new(f),
+                        Err(_) => {
+                            return refusal(
+                                StatusCode::BAD_REQUEST,
+                                "accord.device.second_half_unreadable",
+                                "mldsa_seed_file_base64 is not base64. Nothing was signed.",
+                            )
+                            .into_response()
+                        }
+                    };
+                    match seed_from_file(&file) {
+                        Ok(s) => SecondHalf::Seed(s),
+                        Err(r) => return r.into_response(),
+                    }
+                }
+                (None, Some(_)) => SecondHalf::Wrapped,
+                _ => {
+                    return bad_request("Send the second half of the key once.").into_response();
+                }
+            };
+            drop(b);
+            half
         }
     };
-    let sub = Submission { draft_id: b.draft_id.trim().to_owned(), ed25519_public, ed25519_signature, second_half };
-    drop(b);
+    let sub = Submission {
+        draft_id: shape.draft_id.trim().to_owned(),
+        ed25519_public,
+        ed25519_signature,
+        second_half,
+        from_own_device: own_device,
+    };
     match submit(&st.engine, kind, &owner, sub).await {
         Ok((status, v)) => (status, Json(v)).into_response(),
         Err(r) => r.into_response(),
@@ -620,11 +798,11 @@ async fn drill_draft(State(st): State<St>, headers: HeaderMap, body: axum::body:
 async fn halt_draft(State(st): State<St>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     draft_route(InvokeKind::Constitutional, st, headers, body).await
 }
-async fn drill_submit(State(st): State<St>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
-    submit_route(InvokeKind::Drill, st, headers, body).await
+async fn drill_submit(State(st): State<St>, req: axum::extract::Request) -> Response {
+    submit_route(InvokeKind::Drill, st, req).await
 }
-async fn halt_submit(State(st): State<St>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
-    submit_route(InvokeKind::Constitutional, st, headers, body).await
+async fn halt_submit(State(st): State<St>, req: axum::extract::Request) -> Response {
+    submit_route(InvokeKind::Constitutional, st, req).await
 }
 
 /// The four routes, each over the owner's session (checked in the handler).
@@ -672,6 +850,18 @@ mod tests {
         used(&id, exp);
         assert_eq!(take(&id).unwrap_err().reason_id, "accord.device.already_submitted");
         assert_eq!(take("ad-none").unwrap_err().reason_id, "accord.device.draft_unknown");
+    }
+
+    /// The drill and halt device words are not named in `features` until
+    /// the owner decides the shape of the submit (#1049: the seed form is
+    /// loopback only, the two-signature form is new). Naming them is that
+    /// decision; this test is to be changed with it, not around it.
+    #[test]
+    fn the_device_words_are_not_named_until_the_owner_decides_the_shape() {
+        let conformance = include_str!("conformance.rs");
+        for word in ["accord_device::FEATURE_DRILL", "accord_device::FEATURE_HALT", FEATURE_DRILL, FEATURE_HALT] {
+            assert!(!conformance.contains(word), "{word} is named in features before the owner decided the shape");
+        }
     }
 
     #[test]

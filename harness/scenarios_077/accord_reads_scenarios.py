@@ -12,7 +12,10 @@ store here and no node dials outside this machine.
 The scripted "token" is holder A1's rehearsal Ed25519 seed: this file signs the
 bytes the node's draft names with it (RFC 8032, PureEdDSA), as the app's NFC
 signer would on the YubiKey's slot 9c. The "stick" is A1's rehearsal ML-DSA-65
-seed file, sent for the one call as the app sends the file from the USB key.
+seed file, sent for the one call. The harness reaches every node from
+loopback, which is the only place a node takes a seed (the node on the
+holder's own device); the two-signature form needs ML-DSA-65 here, which
+this harness does not carry, and is proven by `tests/accord_reads.rs`.
 
 Asked: are the routes named in `features`; does the drill drafted on alice's
 node, signed here and submitted, get admitted; is a replay and a wrong
@@ -34,7 +37,9 @@ from ciris_harness.server.scenarios import Ctx
 
 ARRIVE_S = 120.0
 PATTERNS = r"accord|drill|refus|holder|waiting"
-FEATURES = ("accord:drill:device", "accord:halt:device", "accord:waiting", "accord:history")
+FEATURES = ("accord:waiting", "accord:history")
+# Not named until the owner decides the submit's shape (#1049).
+NOT_YET = ("accord:drill:device", "accord:halt:device")
 
 
 # ── the scripted token: Ed25519 (RFC 8032 section 6) ────────────────────────
@@ -193,9 +198,11 @@ def stage_drill(ctx: Ctx) -> None:
     st, conf = a.api("GET", "/v1/federation/conformance", token=None)
     feats = ((conf or {}).get("data") or conf or {}).get("features") or []
     missing = [f for f in FEATURES if f not in feats]
-    ctx.step("accord_device:features", ok=not missing, status=st, missing=missing)
-    if missing:
-        ctx.step.fail("accord_device:features_NOT", "the device routes are not named in features", [a], PATTERNS, missing=missing)
+    early = [f for f in NOT_YET if f in feats]
+    ctx.step("accord_device:features", ok=not missing and not early, status=st, missing=missing, named_early=early)
+    if missing or early:
+        ctx.step.fail("accord_device:features_NOT", "features names the reads, and not the device acts yet", [a], PATTERNS,
+                      missing=missing, named_early=early)
 
     # Draft, sign on the "token", submit with the "stick".
     d = _draft(ctx, a, a1, "first")
