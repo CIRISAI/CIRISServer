@@ -130,3 +130,8 @@ decimal_id	claim_id	repo	path#symbol	crate@version
 6.1.8	CLM-trust	CIRISVerify	src/ciris-verify-core/src/substrate/bootstrap.rs#recursive_trust_bootstrap	ciris-verify-core@v10.1.1
 6.1.2	CLM-noise-dominance	CIRISPersist	src/fountain/aggregation.rs#verify_for_admission	ciris-persist@v17.0.1
 6.1.2.1.2	CLM-neff-dominance-gate	CIRISVerify	src/ciris-verify-core/src/substrate/aggregation.rs#passes_dominance_gate	ciris-verify-core@v10.1.1
+8.8.5	CLM-await-oauth-redirect-allowlist	CIRISServer	src/auth/oauth.rs#redirect_refusal	ciris-server@main
+8.8.5	CLM-await-oauth-state-single-use	CIRISServer	src/auth/oauth.rs#consume	ciris-server@main
+8.8.5	CLM-await-apple-id-token-verified	CIRISServer	src/auth/oauth.rs#verify_apple_native	ciris-server@main
+8.8.5	CLM-await-google-token-fails-closed	CIRISServer	src/auth/oauth.rs#verify_google_native	ciris-server@main
+8.8.5	CLM-await-degraded-path-no-weaker	CIRISServer	src/auth/oauth.rs#google_exp_in_force	ciris-server@main
