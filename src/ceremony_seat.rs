@@ -40,6 +40,22 @@ pub fn seat_bundle_terms(head: &GenesisPlacement, seats: &[NewSeat], t_ms: u64) 
     if seats.is_empty() {
         return Err("no seat to add".into());
     }
+    successor_terms(head, seats, &[], t_ms)
+}
+
+/// The successor's terms over `head`, adding `seats` and leaving out the
+/// seats named in `withdraw` (their record and binding are no longer cited),
+/// asserted at `t_ms` (0.7.7, CIRISServer#1052: a seat leaves, or is
+/// replaced, only by a later bundle, CC 4.2.1). Everything else of the head is
+/// kept.
+///
+/// # Errors
+/// As [`seat_bundle_terms`]; nothing to change, a withdrawn identity that is
+/// no seat, a seat both added and withdrawn, or a successor left with no seat.
+pub fn successor_terms(head: &GenesisPlacement, seats: &[NewSeat], withdraw: &[String], t_ms: u64) -> Result<BundleTerms, String> {
+    if seats.is_empty() && withdraw.is_empty() {
+        return Err("no seat to add or withdraw".into());
+    }
     if t_ms <= head.asserted_at {
         return Err("the successor's asserted_at must be later than the head's".into());
     }
@@ -51,14 +67,23 @@ pub fn seat_bundle_terms(head: &GenesisPlacement, seats: &[NewSeat], t_ms: u64) 
     {
         return Err("the head's charter names transparency members, which these terms cannot carry".into());
     }
-    for s in &head.seats {
+    for w in withdraw {
+        if !head.seats.iter().any(|s| s.identity_ref == *w) {
+            return Err(format!("{w} is no seat of the trust root in force"));
+        }
+        if seats.iter().any(|n| n.identity_ref == *w) {
+            return Err(format!("{w} is both added and withdrawn"));
+        }
+    }
+    let kept: Vec<_> = head.seats.iter().filter(|s| !withdraw.contains(&s.identity_ref)).collect();
+    for s in &kept {
         if s.valid_until <= t_ms {
             return Err(format!("seat {}'s record ends before the successor's instant: re-seat it first", s.identity_ref));
         }
     }
-    let mut serve_nodes: Vec<String> = head.seats.iter().map(|s| s.identity_ref.clone()).collect();
+    let mut serve_nodes: Vec<String> = kept.iter().map(|s| s.identity_ref.clone()).collect();
     let mut cites: Vec<Digest32> = head.holders.iter().map(|h| h.record).collect();
-    for s in &head.seats {
+    for s in &kept {
         cites.push(s.record);
         cites.push(s.binding);
     }
@@ -72,6 +97,9 @@ pub fn seat_bundle_terms(head: &GenesisPlacement, seats: &[NewSeat], t_ms: u64) 
         serve_nodes.push(n.identity_ref.clone());
         cites.push(n.record);
         cites.push(n.binding);
+    }
+    if serve_nodes.is_empty() {
+        return Err("the successor would seat no serve node".into());
     }
     cites.sort_unstable();
     cites.dedup();

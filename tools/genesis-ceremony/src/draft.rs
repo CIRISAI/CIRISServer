@@ -46,13 +46,21 @@ pub struct Header {
 }
 
 /// A draft as persist's `Draft::to_json` writes it:
-/// `{"protected": hex, "payload": hex, "sig_structure": hex}`. Other members
-/// (a host's answer may carry more) are ignored.
+/// `{"protected": hex, "payload": hex, "sig_structure": hex}`, or a node's
+/// draft route's whole answer, `{"draft": {...}, ...}` (CIRISServer#1045: on
+/// 2026-12-20 the tool took only the inner draft, as `ciris-server ceremony
+/// sign-draft` already took both). Other members are ignored.
 ///
 /// # Errors
 /// Not JSON, or a member missing or not hex.
 pub fn draft_of_json(text: &str) -> Result<Draft, String> {
-    let j: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("the draft is not JSON: {e}"))?;
+    let outer: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("the draft is not JSON: {e}"))?;
+    // The route's answer carries the draft under `draft`; the draft itself
+    // has no such member. The bytes read are the same either way.
+    let j = match outer.get("draft") {
+        Some(inner) if inner.is_object() && outer.get("protected").is_none() => inner.clone(),
+        _ => outer,
+    };
     let member = |k: &str| -> Result<Vec<u8>, String> {
         let s = j[k].as_str().ok_or(format!("the draft has no {k}"))?;
         hex::decode(s).map_err(|_| format!("the draft's {k} is not hex"))
@@ -286,6 +294,17 @@ pub fn voice_draft(statement: &[u8], voicer: &str) -> Result<Draft, String> {
 #[cfg(test)]
 mod tests {
     use super::utc;
+
+    /// A route's whole answer and the bare draft read as the same bytes.
+    #[test]
+    fn a_draft_reads_bare_or_inside_a_routes_answer() {
+        let bare = r#"{"protected":"a1","payload":"a0","sig_structure":"84"}"#;
+        let wrapped = format!(r#"{{"draft":{bare},"bundle":"00","plan_digest":"ff"}}"#);
+        let a = super::draft_of_json(bare).unwrap();
+        let b = super::draft_of_json(&wrapped).unwrap();
+        assert_eq!((a.protected, a.payload, a.sig_structure), (b.protected, b.payload, b.sig_structure));
+        assert!(super::draft_of_json(r#"{"draft":{"payload":"a0"}}"#).unwrap_err().contains("protected"));
+    }
 
     #[test]
     fn utc_reads_known_instants() {

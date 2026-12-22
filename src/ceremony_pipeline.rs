@@ -1,6 +1,10 @@
 //! `/v1/ceremony/pipeline/*` — drafting and keeping the rows that grant a
 //! CI pipeline (0.7.0; Eric's ceremony of 2026-12-14). LOOPBACK ONLY: an
-//! operator on the ceremony node's host.
+//! operator on the ceremony node's host; `seat-drafts` is also served to the
+//! node's owner over a session (0.7.7, CIRISServer#1052: the new seat's owner
+//! takes its rows from the app). Mounted on every node since 0.7.7: until
+//! 0.7.6 only where the build registry's switch `CIRIS_REGISTRY_BUILDS=1` was
+//! set (CIRISServer#1046, #1051).
 //!
 //! A build row stands only when its pipeline key holds `infra:attest` for the
 //! project (CC 3.1.2.1): the key's own record, the owner's binding of it at
@@ -14,7 +18,8 @@
 //! |---|---|
 //! | `POST key-record-draft {ed25519_pub_hex, mldsa65_pub_hex}` | the key's own `key:record` draft (`node`, one year) |
 //! | `POST binding-draft {pipeline, owner}` | the owner binding draft at federation with `infra:attest` |
-//! | `POST grant-draft {pipeline, project, holder}` | the pipeline grant draft for the first holder |
+//! | `POST grant-draft {plan, pipeline, holder, project?, scope?}` | the pipeline grant draft for the first holder, from the agreed plan (`crate::ceremony_plan`), with the plan's value beside the draft's |
+//! | `POST grant-status {grant_row}` | the holders' voices a grant holds, the count, and whether it waits for the owner's acceptance |
 //! | `POST voice-draft {statement, voicer}` | the further-voice draft of a signed row for another signer |
 //! | `POST acceptance-draft {owner, grant_row}` | the owner's acceptance draft of a held grant |
 //! | `POST statements {statements, door}` | keeps signed rows (`door`: put, voice or owner_binding) |
@@ -39,6 +44,9 @@ use serde_json::json;
 const ONE_YEAR_MS: u64 = 365 * 24 * 3600 * 1000;
 /// The one scope a pipeline is granted.
 const SCOPE: &str = "infra:attest";
+/// The conformance feature word: `grant-draft` takes the agreed plan and
+/// `grant-status` answers (0.7.7, CIRISServer#1051).
+pub const FEATURE_PLAN: &str = "ceremony:pipeline-plan";
 
 type St = Arc<Engine>;
 
@@ -143,30 +151,149 @@ async fn binding(State(e): State<St>, b: axum::body::Bytes) -> Response {
 
 #[derive(Deserialize)]
 struct GrantBody {
+    /// The agreed plan (`crate::ceremony_plan`): the pipeline, its project
+    /// and its scope come from it (CIRISServer#1045, #1051).
+    #[serde(default)]
+    plan: Option<serde_json::Value>,
     pipeline: String,
-    project: String,
+    /// Restated by the caller, or left out; never other than the plan's.
+    #[serde(default)]
+    project: Option<String>,
+    /// As `project`.
+    #[serde(default)]
+    scope: Option<String>,
     holder: String,
 }
 
+/// The refusal of a request or a draft that does not match the plan.
+fn plan_refused(r: crate::ceremony_plan::PlanRefusal) -> Response {
+    use crate::ceremony_plan::PlanRefusal as R;
+    let (code, id) = match &r {
+        R::Invalid(_) => (StatusCode::BAD_REQUEST, "ceremony.plan_invalid"),
+        R::NotInPlan(_) => (StatusCode::CONFLICT, "ceremony.not_in_plan"),
+        R::ScopeNotPipeline(_) => (StatusCode::BAD_REQUEST, "ceremony.scope_not_pipeline"),
+        R::NotThisNode(_) => (StatusCode::CONFLICT, "ceremony.plan_not_this_node"),
+        R::DraftOffPlan(_) => (StatusCode::INTERNAL_SERVER_ERROR, "ceremony.draft_off_plan"),
+    };
+    refuse(code, id, r)
+}
+
+/// The bundle in force for this node's reader, the one a grant names
+/// (`refs.head`). The ceremony's own read, so it stands without the build
+/// registry (CIRISServer#1046).
+async fn bundle_in_force(e: &Engine) -> Result<Option<[u8; 32]>, ciris_persist::ask::root::RootError> {
+    let reader = e.node_root_reader().await?;
+    let dir = e.federation_directory();
+    let r = ciris_persist::ask::root::in_force(dir.as_ref(), reader.as_ref(), None).await?;
+    Ok(r.bundle.map(|b| b.0))
+}
+
+/// `POST grant-draft`: the pipeline grant for one holder, drafted from the
+/// agreed plan and refused for anything the plan does not say (0.7.7,
+/// CIRISServer#1051). Until 0.7.6 it drafted any pipeline and project it was
+/// asked for, always with the bare `infra:attest`.
 async fn grant(State(e): State<St>, b: axum::body::Bytes) -> Response {
+    use crate::ceremony_plan::{compare_grant, Plan};
     let req: GrantBody = match body(&b) {
         Ok(r) => r,
         Err(r) => return r,
+    };
+    let Some(plan) = req.plan.as_ref() else {
+        return refuse(StatusCode::BAD_REQUEST, "ceremony.no_plan", "a grant is drafted from the agreed plan: send it as `plan`");
+    };
+    let plan = match Plan::read(plan) {
+        Ok(p) => p,
+        Err(r) => return plan_refused(r),
+    };
+    let terms = match plan.grant_terms(&req.pipeline, req.project.as_deref(), req.scope.as_deref()) {
+        Ok(t) => t,
+        Err(r) => return plan_refused(r),
     };
     let holder = match pen("holder", &req.holder) {
         Ok(p) => p,
         Err(r) => return r,
     };
-    // The bundle in force for this node's reader, as the registry names it.
-    let bundle = match crate::registry_builds::bundle_in_force_for_node(&e).await {
+    // Only a holder of the trust root in force may voice a grant; a draft
+    // for anyone else would be signed for nothing.
+    match e.genesis_in_force().await {
+        Ok(g) if g.head.as_ref().is_some_and(|h| h.holders.iter().any(|x| x.identity_ref == holder.iss)) => {},
+        Ok(_) => return refuse(StatusCode::CONFLICT, "ceremony.not_a_holder", format!("{} is no holder of the trust root in force", holder.iss)),
+        Err(err) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "ceremony.refused", format!("{err:?}")),
+    }
+    let bundle = match bundle_in_force(&e).await {
         Ok(Some(b)) => b,
         Ok(None) => return refused("no genesis in force on this node"),
         Err(err) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "ceremony.refused", format!("{err:?}")),
     };
-    match pipeline_grant(&holder, req.pipeline.trim(), &[SCOPE], &[req.project.trim()], &bundle, now_ms()) {
-        Ok(d) => draft_answer(&d, json!({ "bundle": hex::encode(bundle) })),
-        Err(err) => bad(format!("{err:?}")),
+    let node = crate::node_key::this_node_id(&e).await.ok();
+    if let Err(r) = plan.check_node(Some(&bundle), node.as_deref()) {
+        return plan_refused(r);
     }
+    let d = match pipeline_grant(&holder, &terms.pipeline, &[terms.scope.as_str()], &[terms.project.as_str()], &bundle, now_ms()) {
+        Ok(d) => d,
+        Err(err) => return bad(format!("{err:?}")),
+    };
+    // The draft is read back and compared with the plan before it is shown.
+    let checked = match compare_grant(&plan, &terms, &d) {
+        Ok(v) => v,
+        Err(r) => return plan_refused(r),
+    };
+    draft_answer(&d, json!({ "bundle": hex::encode(bundle), "plan_digest": plan.digest(), "plan_check": checked }))
+}
+
+#[derive(Deserialize)]
+struct GrantStatusBody {
+    grant_row: String,
+}
+
+/// `POST grant-status {grant_row}`: where a pipeline grant stands for this
+/// node: the holders' voices it holds and the count it asks for, and whether
+/// it waits for the owner's acceptance or is granted (CIRISServer#1051). The
+/// answer `state` is `short` (voices missing), `awaiting_acceptance` (the
+/// count is met, the key's owner has not accepted), `granted`, or `refused`
+/// with the kernel's reason.
+async fn grant_status(State(e): State<St>, b: axum::body::Bytes) -> Response {
+    use ciris_persist::ask::accord_root::GrantRefusal;
+    let req: GrantStatusBody = match body(&b) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let Some(row) = hex::decode(req.grant_row.trim()).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()).map(RowId) else {
+        return bad("grant_row: 32 bytes of hex");
+    };
+    let reader = match e.node_root_reader().await {
+        Ok(r) => r,
+        Err(err) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "ceremony.refused", format!("{err}")),
+    };
+    let dir = e.federation_directory();
+    let reading = match ciris_persist::ask::root::grant_in_force(dir.as_ref(), reader.as_ref(), &row).await {
+        Ok(g) => g,
+        Err(err) => return refused(format!("the grant {}: {err}", row.hex())),
+    };
+    let holders: Vec<String> = match e.genesis_in_force().await {
+        Ok(g) => g.head.map(|h| h.holders.iter().map(|x| x.identity_ref.clone()).collect()).unwrap_or_default(),
+        Err(err) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "ceremony.refused", format!("{err:?}")),
+    };
+    let needed = ciris_persist::federation::edition2::genesis::root_count_needed(holders.iter().map(String::as_str), holders.len());
+    let state = match ciris_persist::ask::accord_root::grant_confers(dir.as_ref(), reader.as_ref(), &row, &reading.duty, None).await {
+        Ok(_) => json!({ "state": "granted" }),
+        Err(GrantRefusal::NotAccepted(why)) => json!({ "state": "awaiting_acceptance", "detail": why }),
+        Err(GrantRefusal::NotInForce { reason, .. }) if reason == "grant_count_short" => json!({ "state": "short" }),
+        Err(other) => json!({ "state": "refused", "detail": other.to_string() }),
+    };
+    let mut v = json!({
+        "grant_row": row.hex(),
+        "pipeline": reading.to,
+        "scope": reading.duty,
+        "projects": reading.projects,
+        "voices_held": reading.voices.iter().filter(|k| holders.contains(k)).collect::<Vec<_>>(),
+        "voices_needed": needed,
+        "who_may_voice": holders.iter().filter(|k| !reading.voices.contains(*k)).collect::<Vec<_>>(),
+    });
+    if let (Some(o), Some(s)) = (v.as_object_mut(), state.as_object()) {
+        o.extend(s.clone());
+    }
+    Json(v).into_response()
 }
 
 #[derive(Deserialize)]
@@ -403,18 +530,47 @@ pub async fn seat_rows(
     }))
 }
 
-/// The ceremony routes, loopback only.
+/// The ceremony routes: loopback only, but `seat-drafts`, which the node's
+/// owner may also ask over a session.
 pub fn router(engine: Arc<Engine>) -> Router {
     use axum::routing::post;
     Router::new()
         .route("/v1/ceremony/pipeline/key-record-draft", post(key_record))
         .route("/v1/ceremony/pipeline/binding-draft", post(binding))
         .route("/v1/ceremony/pipeline/grant-draft", post(grant))
+        .route("/v1/ceremony/pipeline/grant-status", post(grant_status))
         .route("/v1/ceremony/pipeline/voice-draft", post(voice))
         .route("/v1/ceremony/pipeline/acceptance-draft", post(acceptance))
         .route("/v1/ceremony/pipeline/statements", post(statements))
         .route("/v1/ceremony/pipeline/holders", axum::routing::get(holders))
-        .route("/v1/ceremony/pipeline/seat-drafts", post(seat_drafts))
         .layer(axum::middleware::from_fn(crate::auth::loopback::require_loopback))
-        .with_state(engine)
+        .with_state(Arc::clone(&engine))
+        .merge(
+            Router::new()
+                .route("/v1/ceremony/pipeline/seat-drafts", post(seat_drafts))
+                .layer(axum::middleware::from_fn_with_state(Arc::clone(&engine), owner_or_loopback))
+                .with_state(engine),
+        )
+}
+
+/// The gate of `seat-drafts`: the operator on the node's own machine, or the
+/// node's owner over a session (not a delegate: the rows are signed by the
+/// node for a trust root, an act a delegation does not reach).
+pub(crate) async fn owner_or_loopback(
+    State(e): State<St>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if crate::auth::loopback::caller_is_loopback(req.extensions()) {
+        return next.run(req).await;
+    }
+    match crate::owner_gate::owner_caller(&e, req.headers(), false).await {
+        Ok(_) => next.run(req).await,
+        Err(crate::owner_gate::GateRefusal::Store(m)) => refuse(StatusCode::SERVICE_UNAVAILABLE, "ceremony.refused", m),
+        Err(_) => crate::auth::refusal::refuse(
+            StatusCode::FORBIDDEN,
+            "ceremony.owner_only",
+            "Only this device's owner can do this, from their own session or on the device itself.",
+        ),
+    }
 }

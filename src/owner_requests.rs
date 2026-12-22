@@ -50,6 +50,16 @@ pub const KIND_ROOT_ACCEPTANCE: &str = "root_acceptance";
 /// The owner's `consent:community_trust` grant: this node's sealed traces may
 /// be captured (CC 3.3.1; CIRISPersist#1096).
 pub const KIND_COMMUNITY_TRUST: &str = "community_trust";
+/// The owner's acceptance of a pipeline grant the holders have counted
+/// (0.7.7, CIRISServer#1051; CC 3.1.2.1: a grant confers nothing until the
+/// owner of its key accepts it). Asked of the owner of this node when that
+/// person is also the owner of the grant's key. Signed on the owner's device
+/// as an edition-2 statement (`grant_acceptance_draft`), kept on the node
+/// through persist's voice door, and it reaches every node from there
+/// (persist 63.3, CIRISPersist#1357). Until 0.7.6 it was carried by hand.
+pub const KIND_GRANT_ACCEPTANCE: &str = "grant_acceptance";
+/// The conformance feature word for [`KIND_GRANT_ACCEPTANCE`].
+pub const FEATURE_GRANT_ACCEPTANCE: &str = "owner-requests:grant-acceptance";
 
 /// One thing the node needs its owner to sign. Its `id` is stable for as long
 /// as the need stands, so a client can de-duplicate across reads.
@@ -67,6 +77,18 @@ pub struct OwnerRequest {
     /// The root a `root_acceptance` is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_key_id: Option<String>,
+    /// The grant a `grant_acceptance` accepts (its row id, hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_row: Option<String>,
+    /// The key a `grant_acceptance`'s grant is about (the pipeline key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_key_id: Option<String>,
+    /// What the grant confers: its one scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// The grant's projects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
     /// One sentence a person reads before signing.
     pub why: String,
 }
@@ -90,6 +112,10 @@ pub struct SignedOwnerRequests {
     /// Every other request, signed.
     #[serde(default)]
     pub rows: Vec<SignedRequestRow>,
+    /// The requests answered by an edition-2 statement (0.7.7: a
+    /// `grant_acceptance`), signed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<SignedRequestStatement>,
     /// Requests this device would not sign, and why.
     #[serde(default)]
     pub refused: Vec<RequestOutcome>,
@@ -100,6 +126,14 @@ pub struct SignedRequestRow {
     pub request_id: String,
     pub kind: String,
     pub attestation: Attestation,
+}
+
+/// One request answered by an edition-2 statement: the statement, hex.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedRequestStatement {
+    pub request_id: String,
+    pub kind: String,
+    pub statement: String,
 }
 
 /// What happened to one request, on either side.
@@ -193,6 +227,10 @@ pub async fn pending(engine: &Engine) -> anyhow::Result<Vec<OwnerRequest>> {
         owner_key_id: owner.clone(),
         agent_key_id: None,
         root_key_id: None,
+        grant_row: None,
+        subject_key_id: None,
+        scope: None,
+        projects: Vec::new(),
         why: why.to_owned(),
     };
     let mut out = Vec::new();
@@ -243,6 +281,75 @@ pub async fn pending(engine: &Engine) -> anyhow::Result<Vec<OwnerRequest>> {
         r.agent_key_id = Some(agent);
         out.push(r);
     }
+    for g in grants_awaiting_acceptance(engine, &owner).await? {
+        let mut r = request(
+            KIND_GRANT_ACCEPTANCE,
+            Some(&g.grant_row),
+            "Accept the accord holders' grant to a pipeline key you own, so the builds it signs \
+             for its project count. Nothing is granted until you accept.",
+        );
+        r.grant_row = Some(g.grant_row);
+        r.subject_key_id = Some(g.pipeline);
+        r.scope = Some(g.scope);
+        r.projects = g.projects;
+        out.push(r);
+    }
+    Ok(out)
+}
+
+/// A pipeline grant whose count is met and that waits for its key's owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AwaitingAcceptance {
+    /// The grant's row id, hex.
+    pub grant_row: String,
+    /// The key it confers on.
+    pub pipeline: String,
+    /// Its one scope.
+    pub scope: String,
+    /// Its projects.
+    pub projects: Vec<String>,
+}
+
+/// **The pipeline grants held here that wait only for `owner`'s
+/// acceptance** (0.7.7, CIRISServer#1051): every row of the grant family the
+/// kernel reads as a root grant, counted, whose refusal is the missing
+/// acceptance (`root_grant_not_accepted`), and whose key's one live owner is
+/// `owner`. A grant short of its holders' voices is not listed here: it waits
+/// on the holders, not the owner. Read from the rows on every call.
+///
+/// # Errors
+/// The root reader or the grant family cannot be read.
+pub async fn grants_awaiting_acceptance(engine: &Engine, owner: &str) -> anyhow::Result<Vec<AwaitingAcceptance>> {
+    use ciris_persist::ask::accord_root::{grant_confers, GrantRefusal};
+    let dir = engine.federation_directory();
+    let reader = engine
+        .node_root_reader()
+        .await
+        .map_err(|e| anyhow::anyhow!("the node's root reader: {e}"))?;
+    let ids = ciris_persist::ask::rows::rows_by_family(dir.as_ref(), ciris_persist::present::root::GRANT_FAMILY)
+        .await
+        .map_err(|e| anyhow::anyhow!("the grant rows: {e}"))?;
+    let mut out = Vec::new();
+    for id in ids {
+        // An acceptance shares the family and is no grant: passed over.
+        let Ok(g) = ciris_persist::ask::root::grant_in_force(dir.as_ref(), reader.as_ref(), &id).await else {
+            continue;
+        };
+        if !matches!(
+            grant_confers(dir.as_ref(), reader.as_ref(), &id, &g.duty, None).await,
+            Err(GrantRefusal::NotAccepted(_))
+        ) {
+            continue;
+        }
+        let key_owner = ciris_persist::ask::accord_root::owner_of(dir.as_ref(), &g.to, ciris_persist::ask::seats::Reader::Everyone)
+            .await
+            .ok()
+            .and_then(|r| r.owner);
+        if key_owner.as_deref() != Some(owner) {
+            continue;
+        }
+        out.push(AwaitingAcceptance { grant_row: id.hex(), pipeline: g.to, scope: g.duty, projects: g.projects });
+    }
     Ok(out)
 }
 
@@ -274,6 +381,12 @@ pub async fn sign(
 ) -> anyhow::Result<SignedOwnerRequests> {
     let signer_key_id = signer.key_id().to_owned();
     let me = self_of(engine, &signer_key_id).await;
+    // The pen's edition-2 identity reference (its composite key's): the name
+    // an edition-2 owner reading gives the owner (0.7.7).
+    let pen_ref = ciris_persist::federation::edition2::produce::composite_public_key(signer)
+        .await
+        .ok()
+        .map(|k| ciris_persist::ceremony::identity_ref_of(&k));
     let mut out = SignedOwnerRequests {
         node_key_id: node_key_id.to_owned(),
         signer_key_id: signer_key_id.clone(),
@@ -287,6 +400,7 @@ pub async fn sign(
         roster_proof: roster_proof_for(engine, &signer_key_id).await,
         announce: None,
         rows: Vec::new(),
+        statements: Vec::new(),
         refused: Vec::new(),
     };
     for r in requests {
@@ -298,7 +412,7 @@ pub async fn sign(
             ));
             continue;
         }
-        if r.owner_key_id != me && r.owner_key_id != signer_key_id {
+        if r.owner_key_id != me && r.owner_key_id != signer_key_id && pen_ref.as_deref() != Some(r.owner_key_id.as_str()) {
             out.refused.push(RequestOutcome::new(
                 &r.id,
                 "not_this_owner",
@@ -355,6 +469,14 @@ pub async fn sign(
                     )),
                 }
             }
+            KIND_GRANT_ACCEPTANCE => match grant_acceptance_statement(engine, signer, r).await {
+                Ok(statement) => out.statements.push(SignedRequestStatement {
+                    request_id: r.id.clone(),
+                    kind: r.kind.clone(),
+                    statement: hex::encode(statement),
+                }),
+                Err(e) => out.refused.push(RequestOutcome::new(&r.id, "sign_failed", format!("{e:#}"))),
+            },
             other => out.refused.push(RequestOutcome::new(
                 &r.id,
                 "unknown_kind",
@@ -363,6 +485,31 @@ pub async fn sign(
         }
     }
     Ok(out)
+}
+
+/// The owner's acceptance of the grant `r` names, drafted on THIS device by
+/// persist's own producer (`Engine::grant_acceptance_draft`: it cites the
+/// one live owner binding of the grant's key and refuses a signer who is not
+/// that owner) and signed with the owner's pen. The device must hold the
+/// grant; grants are placed at federation, so it does once it has synced.
+async fn grant_acceptance_statement(engine: &Engine, signer: &LocalSigner, r: &OwnerRequest) -> anyhow::Result<Vec<u8>> {
+    let grant_row = r
+        .grant_row
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("the request names no grant"))?;
+    let key = ciris_persist::federation::edition2::produce::composite_public_key(signer)
+        .await
+        .map_err(|e| anyhow::anyhow!("this device's owner key: {e}"))?;
+    let (iss, kid) = (ciris_persist::ceremony::identity_ref_of(&key), ciris_persist::ceremony::kid_of(&key));
+    let d = engine
+        .grant_acceptance_draft(&iss, &hex::encode(kid), grant_row)
+        .await
+        .map_err(|e| anyhow::anyhow!("the acceptance draft: {e}"))?;
+    let sig = signer
+        .sign_composite(&d.sig_structure)
+        .await
+        .map_err(|e| anyhow::anyhow!("sign: {e}"))?;
+    Ok(d.assemble(sig))
 }
 
 /// The capture grant, in [`crate::federation_delivery::author_community_trust`]'s
@@ -376,6 +523,44 @@ async fn community_trust_row(
 ) -> anyhow::Result<Attestation> {
     crate::federation_delivery::community_trust_grant(signer, signer.key_id(), node, owner, agent)
         .await
+}
+
+/// The dimension of an owner's acceptance of a grant
+/// (`ciris_persist::ask::produce::grant_acceptance`).
+const ACCEPTANCE_DIMENSION: &str = "membership:acceptance:v1";
+
+/// One edition-2 statement of the bundle: a `grant_acceptance` whose `iss`
+/// is this node's owner, admitted through persist's voice door, which
+/// verifies the signature under the owner's key and checks the acceptance
+/// against the grant and the key's owner binding.
+async fn apply_statement(engine: &Engine, owner: &str, st: &SignedRequestStatement) -> RequestOutcome {
+    if st.kind != KIND_GRANT_ACCEPTANCE {
+        return RequestOutcome::new(&st.request_id, "refused", format!("{} is answered by no statement", st.kind));
+    }
+    let Ok(bytes) = hex::decode(st.statement.trim()) else {
+        return RequestOutcome::new(&st.request_id, "refused", "the statement is not hex");
+    };
+    let row = match ciris_persist::ask::rows::decode_statement(&bytes) {
+        Ok(r) => r,
+        Err(e) => return RequestOutcome::new(&st.request_id, "refused", format!("the statement does not read: {e}")),
+    };
+    let dimension = row.payload.get_text("dimension").and_then(ciris_verify_core::cde::Value::as_text);
+    if row.iss != owner || dimension != Some(ACCEPTANCE_DIMENSION) {
+        return RequestOutcome::new(
+            &st.request_id,
+            "refused",
+            format!("not an acceptance signed by this node's owner {owner} (signed by {}, {dimension:?})", row.iss),
+        );
+    }
+    match engine.submit_voice(&bytes).await {
+        Ok(o) => {
+            // Held here, the acceptance is offered to every peer (persist
+            // 63.3: an acceptance reaches everyone, CIRISPersist#1357).
+            crate::mesh_runtime::wake_store().await;
+            RequestOutcome::new(&st.request_id, "applied", format!("{} {o:?}", row.row_id.hex()))
+        },
+        Err(e) => RequestOutcome::new(&st.request_id, "refused", format!("{e:?}")),
+    }
 }
 
 /// What [`apply`] did with each row.
@@ -416,8 +601,12 @@ pub async fn apply(
     let signer = bundle.signer_key_id.as_str();
 
     // The bundle's 0.5 key record and roster proof are read by no 0.6 door; the
-    // signer counts as the owner by what this node already holds.
-    if signer != owner && !crate::auth::verify::signer_acts_for(engine, signer, &owner).await {
+    // signer counts as the owner by what this node already holds. A bundle of
+    // edition-2 statements only is not judged by its signer's name: each
+    // statement must be signed by the owner's own key, which persist's door
+    // verifies (`apply_statement`).
+    let statements_only = bundle.announce.is_none() && bundle.rows.is_empty() && !bundle.statements.is_empty();
+    if !statements_only && signer != owner && !crate::auth::verify::signer_acts_for(engine, signer, &owner).await {
         return Err(ApplyRefusal::NotTheOwner(format!(
             "signed by {signer}, which is neither this node's owner {owner} nor a live roster \
              key of it"
@@ -488,6 +677,9 @@ pub async fn apply(
             Ok(id) => RequestOutcome::new(&row.request_id, "applied", id),
             Err(e) => RequestOutcome::new(&row.request_id, "refused", format!("{e:#}")),
         });
+    }
+    for st in &bundle.statements {
+        outcomes.push(apply_statement(engine, &owner, st).await);
     }
     if outcomes.iter().any(|o| o.outcome == "applied") {
         crate::compose::kick_replication("owner-signed requests applied");

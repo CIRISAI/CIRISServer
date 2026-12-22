@@ -47,6 +47,10 @@ pub mod ceremony_pipeline;
 pub mod ceremony_sign;
 /// Seating new serve nodes in a later genesis bundle (0.7.0).
 pub mod ceremony_seat;
+/// The plan a pipeline-grant ceremony is drafted from (0.7.7, #1051).
+pub mod ceremony_plan;
+/// `/v1/accord/canonical/*`: a later trust root through the node (0.7.7, #1052).
+pub mod accord_canonical;
 pub mod accord_provision;
 pub mod accord_sign_bytes;
 /// The public **adapter seam** — a Rust mirror of CIRISAgent's

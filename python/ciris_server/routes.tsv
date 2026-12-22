@@ -6,6 +6,7 @@ GET	/v1/accord/canonical/pending
 POST	/v1/accord/canonical/propose
 GET	/v1/accord/canonical/servers
 POST	/v1/accord/canonical/supersede
+POST	/v1/accord/canonical/voice-draft
 POST	/v1/accord/canonical/withdraw
 GET	/v1/accord/canonical/withdrawals
 POST	/v1/accord/ci-key/cosign
@@ -61,6 +62,15 @@ GET	/v1/auth/signin-state
 GET	/v1/calls/events
 GET	/v1/calls/joined
 GET	/v1/calls/ringing
+POST	/v1/ceremony/pipeline/acceptance-draft
+POST	/v1/ceremony/pipeline/binding-draft
+POST	/v1/ceremony/pipeline/grant-draft
+POST	/v1/ceremony/pipeline/grant-status
+GET	/v1/ceremony/pipeline/holders
+POST	/v1/ceremony/pipeline/key-record-draft
+POST	/v1/ceremony/pipeline/seat-drafts
+POST	/v1/ceremony/pipeline/statements
+POST	/v1/ceremony/pipeline/voice-draft
 POST	/v1/chat
 GET	/v1/chat/{community_id}/files
 POST	/v1/chat/{community_id}/files

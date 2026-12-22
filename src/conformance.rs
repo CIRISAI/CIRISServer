@@ -667,6 +667,12 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 // and the logs (and Wipe its secrets); the app words its
                 // dialogs by this.
                 crate::system_data::FEATURE_RESET_CLEARS_ASSISTANT_FILES.to_owned(),
+                // 0.7.7 (CIRISServer#1051, #1052): grants drafted from the
+                // agreed plan, the owner's acceptance as an owner request,
+                // and a later trust root proposed and voiced through the node.
+                crate::ceremony_pipeline::FEATURE_PLAN.to_owned(),
+                crate::owner_requests::FEATURE_GRANT_ACCEPTANCE.to_owned(),
+                crate::accord_canonical::FEATURE.to_owned(),
             ];
             // 0.7.4: the routes this node does not serve reach its folded
             // agent through it (`crate::proxy::BrainProxy`).

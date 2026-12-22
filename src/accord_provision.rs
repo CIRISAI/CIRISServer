@@ -6,7 +6,10 @@
 //!   key (and the USB-wrapped ML-DSA-65 key) as signers, for
 //!   `POST /v1/accord/sign-bytes` and the halt's holder-device signing.
 //! * `GET /v1/accord/canonical/{servers,withdrawals}`: the canonical servers
-//!   the genesis in force seats, and the withdrawn ones.
+//!   the genesis in force seats, and the withdrawn ones. A later trust root
+//!   that adds, withdraws or replaces one is proposed and voiced through
+//!   [`crate::accord_canonical`] (0.7.7; until 0.7.6 those paths answered a
+//!   named 501 here).
 //!
 //! The 0.5 ceremonies that were driven from here (provisioning a holder, the
 //! family co-sign, and the co-scrub that gave a node or a CI key its roles)
@@ -534,13 +537,6 @@ async fn remint_superseded() -> axum::response::Response {
     )
 }
 
-/// `GET /v1/accord/canonical/pending`: the co-signs waiting for a holder. The
-/// co-scrub that filled this list is gone, so it is always empty; the client's
-/// card still reads it.
-async fn list_pending() -> Response {
-    (StatusCode::OK, Json(serde_json::json!({ "pending": [] }))).into_response()
-}
-
 /// `POST /v1/accord/provision-holder`: retired. It made a 0.5 holder record and
 /// custody attestation that no node admits; holders are seated by the genesis
 /// ceremony (`tools/genesis-ceremony`).
@@ -560,7 +556,6 @@ pub fn router(engine: Arc<Engine>) -> Router {
     Router::new()
         .route("/v1/accord/canonical/servers", get(list_canonical_servers))
         .route("/v1/accord/canonical/withdrawals", get(list_canonical_withdrawals))
-        .route("/v1/accord/canonical/pending", get(list_pending))
         .route("/v1/accord/yubikey-status", get(yubikey_status))
         .route("/v1/accord/provision-holder", post(provision_holder_retired))
         .route("/v1/accord/genesis/propose", post(remint_superseded))
@@ -574,24 +569,11 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .merge(not_in_0_6::router(
             &[
                 ("/v1/accord/admit-node", "post"),
-                ("/v1/accord/canonical/add", "post"),
-                ("/v1/accord/canonical/propose", "post"),
-                ("/v1/accord/canonical/cosign", "post"),
                 ("/v1/accord/ci-key/propose", "post"),
                 ("/v1/accord/ci-key/cosign", "post"),
             ],
             "accord.coscrub_awaits_persist",
             "Co-signing a key upgrade isn't available on this device yet.",
-        ))
-        .merge(not_in_0_6::router(
-            &[("/v1/accord/canonical/withdraw", "post")],
-            "accord.canonical_withdraw_awaits_persist",
-            "Leaving a seat isn't available on this device yet. A seat leaves through the genesis ceremony's amendment.",
-        ))
-        .merge(not_in_0_6::router(
-            &[("/v1/accord/canonical/supersede", "post")],
-            "accord.canonical_supersede_awaits_persist",
-            "Changing a seat isn't available on this device yet. A seat changes through the genesis ceremony's amendment.",
         ))
 }
 
@@ -667,14 +649,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_withdrawal_and_pending_lists_are_empty_on_a_fresh_node() {
+    async fn the_withdrawal_list_is_empty_on_a_fresh_node() {
         let app = app().await;
         let (status, v) = call(&app, "GET", "/v1/accord/canonical/withdrawals").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["withdrawals"].as_array().map(Vec::len), Some(0), "{v}");
-        let (status, v) = call(&app, "GET", "/v1/accord/canonical/pending").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(v["pending"].as_array().map(Vec::len), Some(0), "{v}");
     }
 
     /// The retired ceremonies answer a named refusal, never a bare 404 a client
@@ -685,11 +664,6 @@ mod tests {
         for path in [
             "family/cosign",
             "admit-node",
-            "canonical/add",
-            "canonical/propose",
-            "canonical/cosign",
-            "canonical/withdraw",
-            "canonical/supersede",
             "ci-key/propose",
             "ci-key/cosign",
         ] {

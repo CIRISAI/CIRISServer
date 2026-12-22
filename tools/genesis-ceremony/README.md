@@ -7,7 +7,7 @@ same package layout as the record of the 21-Nov ceremony (`CIRISConstitution/gen
 
 This crate rebuilds the ceremony tool whose only copy was lost. It is a standalone crate with its own `[workspace]`
 table: it is not a member of the server's workspace and does not pull the server's edge graph. Its CIRIS
-dependencies are `ciris-verify-core`, `ciris-crypto` and `ciris-keyring` at git tag `v23.16.0`, and ciris-persist `v62.10.0` (core only, no store) for `sign-draft` / `voice-draft`.
+dependencies are `ciris-verify-core`, `ciris-crypto` and `ciris-keyring` at the server's Verify tag, and ciris-persist at the server's Persist tag (core only, no store) for `sign-draft` / `voice-draft`.
 
 ## Build and run
 
@@ -54,6 +54,19 @@ nothing is asked (a token holding another genesis holder's key is named). After 
 again. The statement is assembled by persist's `Draft::assemble`, read back by Verify's `verify_row_statement`
 under the signer's key (Valid, same row, same signer) and only then written; an existing `--out` is never
 overwritten. With `--pin-stdin` and no `--yes`, stdin gives `yes` then the PIN. No seed or PIN is printed.
+
+Since server 0.7.7 (CIRISServer#1045, what tripped the sitting of 2026-12-20):
+
+- `--draft` takes either the bare draft or a node's draft route's whole answer (`{"draft": {...}, ...}`); the
+  bytes signed are the same.
+- Before any PIN the tool states and checks what it needs: **ykman 5.5.1 or later** (`ykman --version`; stock
+  Ubuntu 5.2.1 cannot read the holders' keys) and a **ykcs11** module that loads, finds the token and lists
+  `CKM_EDDSA` (2.7.3 is known good; 2.2.0 is not). The module is opened and the token read with no login.
+- The slot's key is read before the PIN through ykman, else from the token's public object through ykcs11. If
+  neither reads it, the tool STOPS before the PIN; `--go-on-unread-slot` goes on as before (the key is then
+  checked after the PIN, before anything is signed).
+- The tool pins the same Persist and Verify tags as the server; CI checks it, runs its tests, and the release
+  carries its binary for Linux x86_64.
 
 ## The amend (a later bundle over a predecessor)
 
