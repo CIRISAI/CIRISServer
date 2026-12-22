@@ -216,7 +216,7 @@ struct WireTimeline {
 const TIMELINE_PAGE: i64 = 500;
 /// The most rows the timeline returns from one scope (newest first). A window
 /// that holds more is answered with `truncated: true`.
-const TIMELINE_ROWS_PER_SCOPE: usize = 5_000;
+const TIMELINE_ROWS_PER_SCOPE: usize = 1_000;
 /// The node type of a metric sample.
 const METRIC_NODE_TYPE: &str = "tsdb_data";
 
@@ -373,7 +373,9 @@ async fn get_timeline(State(st): State<MemState>, Query(p): Query<TimelineParams
     };
     let hours = p.hours.unwrap_or(24).max(1);
     let include_edges = p.include_edges.unwrap_or(false);
-    let include_metrics = p.include_metrics.unwrap_or(true);
+    // Left out unless asked for, as in the assistant's own route: the app's
+    // memory list names neither, and metrics are most of a store's rows.
+    let include_metrics = p.include_metrics.unwrap_or(false);
     let now = Utc::now();
     let start = now - chrono::Duration::hours(hours);
     let scopes: Vec<GraphScope> = match p.scope.as_deref() {

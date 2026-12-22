@@ -149,12 +149,28 @@ async fn world() -> World {
 
 /// [`world`], with whether a seat can be asked, and the count of asks.
 async fn world_with(reachable: bool) -> (World, Arc<std::sync::atomic::AtomicUsize>) {
+    world_at(reachable, None).await
+}
+
+/// [`world_with`], on a store and a home under `dir` when one is named, so a
+/// second PROCESS can open what the first one wrote (the store's rows and the
+/// arrivals record). With no `dir` the store is in memory and the home is a
+/// temp dir, as every other test here uses.
+async fn world_at(reachable: bool, dir: Option<std::path::PathBuf>) -> (World, Arc<std::sync::atomic::AtomicUsize>) {
     std::env::set_var("CIRIS_TESTING_MODE", "true");
     ciris_persist::federation::edition2::genesis::add_test_attestation_root(
         ciris_persist::federation::edition2::fixture_genesis::mock_attestation_root_der(),
     );
+    let (dsn, reopened) = match &dir {
+        Some(d) => {
+            std::fs::create_dir_all(d).expect("the world's directory");
+            let store = d.join("store.db");
+            (format!("sqlite:///{}", store.display()), store.exists())
+        }
+        None => ("sqlite::memory:".to_owned(), false),
+    };
     let node = Arc::new(
-        Engine::with_signer_test_genesis(signer(0xD1), "sqlite::memory:")
+        Engine::with_signer_test_genesis(signer(0xD1), &dsn)
             .await
             .expect("a node on the test genesis"),
     );
@@ -168,10 +184,14 @@ async fn world_with(reachable: bool) -> (World, Arc<std::sync::atomic::AtomicUsi
     let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let upstream = Arc::new(FakeUpstream { asked: Arc::clone(&asked), reachable });
     let ahead_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let home = Arc::new(TempDir::new());
+    let home = Arc::new(dir.map_or_else(TempDir::new, TempDir::kept));
     // Start the arrivals record as a node that has run before: an empty
-    // record on disk, so nothing counts as "arrived at this start".
-    std::fs::write(home.path().join(ciris_server::registry_legacy::ARRIVALS_FILE), b"{}").expect("an empty arrivals record");
+    // record on disk, so nothing counts as "arrived at this start". A store
+    // that is being REOPENED keeps whatever record its last process left
+    // (or lost): that is what a restart is.
+    if !reopened {
+        std::fs::write(home.path().join(ciris_server::registry_legacy::ARRIVALS_FILE), b"{}").expect("an empty arrivals record");
+    }
     let app = ciris_server::registry_builds::router_with_parts(Arc::clone(&node), upstream, Some(home.path()), clock_of(&ahead_ms));
     (World { node, app, pipeline, pipeline_pen, ahead_ms, home }, asked)
 }
@@ -905,7 +925,7 @@ async fn serve(w: &World) -> String {
 }
 
 /// A directory of this test's own under the system temp dir, removed on drop.
-struct TempDir(std::path::PathBuf);
+struct TempDir(std::path::PathBuf, bool);
 
 impl TempDir {
     fn new() -> Self {
@@ -913,7 +933,14 @@ impl TempDir {
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("ciris-registry-builds-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a temp dir");
-        Self(dir)
+        Self(dir, false)
+    }
+
+    /// A directory the caller named: made if absent and NOT removed on drop,
+    /// so a second process can open what the first one left.
+    fn kept(dir: std::path::PathBuf) -> Self {
+        std::fs::create_dir_all(&dir).expect("the kept directory");
+        Self(dir, true)
     }
 
     fn path(&self) -> &std::path::Path {
@@ -923,7 +950,9 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if !self.1 {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -1437,10 +1466,11 @@ async fn serve_a_granted_world_for_an_outside_tool() {
     let port: u16 = env("CIRIS_HOLD_PORT").and_then(|p| p.parse().ok()).unwrap_or(7650);
     let secs: u64 = env("CIRIS_HOLD_SECS").and_then(|p| p.parse().ok()).unwrap_or(3600);
     let kept;
-    let dir = match env("CIRIS_HOLD_DIR") {
+    let named_dir = env("CIRIS_HOLD_DIR").map(std::path::PathBuf::from);
+    let dir = match &named_dir {
         Some(d) => {
-            std::fs::create_dir_all(&d).expect("the hold directory");
-            std::path::PathBuf::from(d)
+            std::fs::create_dir_all(d).expect("the hold directory");
+            d.clone()
         }
         None => {
             kept = TempDir::new();
@@ -1448,11 +1478,21 @@ async fn serve_a_granted_world_for_an_outside_tool() {
         }
     };
 
-    let w = world().await;
+    // With CIRIS_HOLD_DIR the store and the arrivals record live under it,
+    // so this can be killed and started again on the same directory: a real
+    // process restart (run by hand for the hold, 2026-12-22). The pipeline is
+    // granted once, by the process that made the store.
+    let reopened = named_dir.as_ref().is_some_and(|d| d.join("granted").exists());
+    let w = match &named_dir {
+        Some(d) => world_at(false, Some(d.join("world"))).await.0,
+        None => world().await,
+    };
     let named: Vec<&str> = projects.iter().map(String::as_str).collect();
-    grant_pipeline_for(&w, &named).await;
+    if !reopened {
+        grant_pipeline_for(&w, &named).await;
+    }
     // Every project named drafts, or this stops before anyone is pointed at it.
-    for project in &projects {
+    for project in projects.iter().filter(|_| !reopened) {
         let body = serde_json::json!({
             "kind": "file_manifest", "project": project, "version": "0.0.0", "target": PYTHON_TREE,
             "manifest_hash": hex::encode([0u8; 32]), "manifest_size": 1,
@@ -1470,8 +1510,14 @@ async fn serve_a_granted_world_for_an_outside_tool() {
         let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
     });
     let (ed, ml) = seed_files(&dir);
+    if let Some(d) = &named_dir {
+        std::fs::write(d.join("granted"), b"1").expect("the granted mark");
+        // A binary manifest to register with the tool (`--manifest`): the old
+        // build paths hold a version by its build-manifest rows.
+        std::fs::write(d.join("build.ciris-binary-manifest"), manifest_blob().0).expect("the manifest blob");
+    }
     println!(
-        "HOLD base=http://127.0.0.1:{port} ed25519_seed={} mldsa_seed={} projects={} legacy_set_hold_secs={}",
+        "HOLD base=http://127.0.0.1:{port} ed25519_seed={} mldsa_seed={} projects={} legacy_set_hold_secs={} reopened={reopened}",
         ed.display(),
         ml.display(),
         projects.join(","),

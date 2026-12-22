@@ -70,9 +70,9 @@ async fn metrics_do_not_use_up_the_timelines_page() {
     let engine = node().await;
     let sq = engine.sqlite_backend().expect("a sqlite engine");
     let graph = ciris_persist::graph::sqlite::SqliteGraphBackend::new(sq.conn_handle());
-    // 1,200 metric samples, all NEWER than the 30 memories: read newest
-    // first, they filled the first two pages of 500.
-    for i in 0..1_200 {
+    // 700 metric samples, all NEWER than the 30 memories: read newest
+    // first, they filled the first page of 500 and the memories were lost.
+    for i in 0..700 {
         graph.upsert_node(graph_node(format!("metric-{i}"), "tsdb_data", 1), 0, true).await.expect("metric");
     }
     for i in 0..30 {
@@ -85,9 +85,14 @@ async fn metrics_do_not_use_up_the_timelines_page() {
     assert!(rows.iter().all(|r| r["type"] != "tsdb_data"), "no metric sample when they are not asked for");
     assert_eq!(v["data"]["truncated"], false, "nothing was cut");
 
-    // With metrics asked for, all 1,230 rows of the window come (three pages).
+    // The app's memory list names no `include_metrics`: metrics are left out
+    // then too, as the assistant's own route does.
+    let v = timeline(&engine, "hours=24&scope=local").await;
+    assert_eq!(v["data"]["memories"].as_array().map(Vec::len), Some(30), "metrics are left out unless asked for");
+
+    // With metrics asked for, all 730 rows of the window come (two pages).
     let v = timeline(&engine, "hours=24&scope=local&include_metrics=true").await;
-    assert_eq!(v["data"]["memories"].as_array().map(Vec::len), Some(1_230), "{}", v["data"]["total"]);
+    assert_eq!(v["data"]["memories"].as_array().map(Vec::len), Some(730), "{}", v["data"]["total"]);
     assert_eq!(v["data"]["truncated"], false);
 }
 
@@ -96,11 +101,11 @@ async fn a_window_larger_than_the_bound_says_it_was_cut() {
     let engine = node().await;
     let sq = engine.sqlite_backend().expect("a sqlite engine");
     let graph = ciris_persist::graph::sqlite::SqliteGraphBackend::new(sq.conn_handle());
-    for i in 0..5_600 {
+    for i in 0..1_300 {
         graph.upsert_node(graph_node(format!("concept-{i}"), "concept", 5), 0, true).await.expect("concept");
     }
     let v = timeline(&engine, "hours=24&scope=local").await;
     let n = v["data"]["memories"].as_array().map(Vec::len).unwrap_or(0);
-    assert!((5_000..5_600).contains(&n), "the newest rows up to the bound: {n}");
+    assert!((1_000..1_300).contains(&n), "the newest rows up to the bound: {n}");
     assert_eq!(v["data"]["truncated"], true, "the answer says it was cut");
 }

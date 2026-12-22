@@ -218,8 +218,9 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
     let _running = Running;
     tracing::info!("room mail loop started");
     let mut delay = MIN_POLL;
-    // When the last pass began (a read's wake never brings one sooner than
-    // MIN_POLL after it).
+    // When the last pass ENDED (a read's wake never brings one sooner than
+    // MIN_POLL after it; counted from its start, a pass longer than MIN_POLL
+    // was followed by the next at once for as long as a client polled).
     let mut last_pass = tokio::time::Instant::now() - MIN_POLL;
     let mut pen: Option<(Writer, tokio::time::Instant)> = None;
     let mut receipts_taken = false;
@@ -294,7 +295,6 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
         }
         let mut pass = None;
         if let Some((w, _)) = pen.clone() {
-            last_pass = tokio::time::Instant::now();
             let guarded = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
                 tokio::time::timeout(PASS_DEADLINE, host.mail_pass(&w)),
             ));
@@ -328,36 +328,50 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                     }
                 },
             }
+            last_pass = tokio::time::Instant::now();
         }
         delay = if pen.is_some() { next_delay(delay, pass) } else { MAX_IDLE_POLL };
-        tokio::select! {
-            biased;
-            r = stop.changed() => {
-                if r.is_err() || *stop.borrow() {
-                    break;
+        // The wait for the next pass. A read's wake brings its END forward
+        // and stays in the wait, so a stop, an arrival and a poke are heard
+        // meanwhile. (The wake slept out its floor on its own, up to
+        // MIN_POLL, deaf to all three: with an app polling every second the
+        // loop was nearly always there, a stop took that much longer and an
+        // arrived envelope waited. Found by the Bridge.)
+        let mut until = tokio::time::Instant::now() + delay;
+        let stopped = loop {
+            tokio::select! {
+                biased;
+                r = stop.changed() => {
+                    break r.is_err() || *stop.borrow();
                 }
-            }
-            () = host.inbox().arrived() => {
-                delay = MIN_POLL;
-            }
-            () = POKE.notified() => {
-                // The owner, the announce or the contacts changed: re-open
-                // the pen and name the needed peers now.
-                pen = None;
-                redialled = None;
-                delay = MIN_POLL;
-            }
-            () = WAKE.notified() => {
-                // A read asked for the mail: the next pass now, with the pen
-                // and the redial timer as they are, and never sooner than
-                // MIN_POLL after the last pass.
-                let since = last_pass.elapsed();
-                if since < MIN_POLL {
-                    tokio::time::sleep(MIN_POLL - since).await;
+                () = host.inbox().arrived() => {
+                    delay = MIN_POLL;
+                    break false;
                 }
-                delay = MIN_POLL;
+                () = POKE.notified() => {
+                    // The owner, the announce or the contacts changed: re-open
+                    // the pen and name the needed peers now.
+                    pen = None;
+                    redialled = None;
+                    delay = MIN_POLL;
+                    break false;
+                }
+                // Only with a pen: without one there is no pass to bring
+                // forward, and a wake would make the loop try to open the key
+                // again at once on every read, where it otherwise waits
+                // MAX_IDLE_POLL.
+                () = WAKE.notified(), if pen.is_some() => {
+                    // A read asked for the mail: the next pass as soon as
+                    // MIN_POLL has passed since the last one ended, with the
+                    // pen and the redial timer as they are.
+                    until = until.min(last_pass + MIN_POLL);
+                    delay = MIN_POLL;
+                }
+                () = tokio::time::sleep_until(until) => break false,
             }
-            () = tokio::time::sleep(delay) => {}
+        };
+        if stopped {
+            break;
         }
     }
     tracing::info!("room mail loop stopped");

@@ -153,6 +153,15 @@ enum Item {
     /// `<home>/secrets`: the assistant's gateway secret (it signs the
     /// assistant's own session tokens; a new one is made when it is missing).
     Secrets,
+    /// `<home>/audit_keys`: a hosted agent's mount for its audit signing
+    /// keys. No current assistant uses it; an older one may have left keys.
+    AuditKeys,
+    /// `<home>/.secrets`: the same, for an older assistant's secrets.
+    DotSecrets,
+    /// `<home>/.ciris_keys`: an assistant's install key (in the home in a
+    /// container and on a phone; on a desktop it sits in the working
+    /// directory, which is not this home's to clear).
+    CirisKeys,
     /// `<home>/owner_last_confirmed.json`: the owner each node key was last
     /// confirmed to have ([`crate::auth::ownership`]), read while the store's
     /// own answer is still waiting. The store that said so goes with a reset,
@@ -196,6 +205,9 @@ impl Item {
         Item::Logs,
         Item::Identity,
         Item::Secrets,
+        Item::AuditKeys,
+        Item::DotSecrets,
+        Item::CirisKeys,
         Item::LegacyKeys,
     ];
 
@@ -212,6 +224,9 @@ impl Item {
             Item::Logs => "logs",
             Item::Identity => "identity",
             Item::Secrets => "secrets",
+            Item::AuditKeys => "audit_keys",
+            Item::DotSecrets => "dot_secrets",
+            Item::CirisKeys => "ciris_keys",
             Item::OwnerFile => "owner_file",
             Item::CallsOver => "calls_over",
             Item::LegacyKeys => "legacy_keys",
@@ -237,6 +252,9 @@ impl Item {
             Item::Logs => cfg.home.join("logs"),
             Item::Identity => cfg.identity_dir.clone(),
             Item::Secrets => cfg.home.join("secrets"),
+            Item::AuditKeys => cfg.home.join("audit_keys"),
+            Item::DotSecrets => cfg.home.join(".secrets"),
+            Item::CirisKeys => cfg.home.join(".ciris_keys"),
             Item::OwnerFile => cfg.home.join("owner_last_confirmed.json"),
             Item::CallsOver => cfg.home.join("calls_over.json"),
             Item::LegacyKeys => {
@@ -287,18 +305,27 @@ fn legacy_store_is_this_homes(legacy: &Path, home: &Path) -> bool {
 /// followed, so nothing outside the home is reached through one.
 ///
 /// `skip` names files to leave alone without counting them as left.
-fn clear(path: &Path, skip: &dyn Fn(&Path) -> bool, left: &mut Vec<std::path::PathBuf>) {
+///
+/// A FOLDER is left only for what is in it. An empty folder that will not go
+/// holds nothing of the person's and is not left: a folder that is its own
+/// mount never goes from inside (a hosted agent's `data`, `data_archive`,
+/// `logs` and `identity` are four mounts), and counting it made every start
+/// after a reset refuse (found by the Bridge on 44cee676, in a container laid
+/// out as CIRISManager does). A folder that is NOT empty although nothing in
+/// it was reported got a file while it was being cleared: that folder is left.
+fn clear(path: &Path, skip: &dyn Fn(&Path) -> bool, left: &mut Left) {
     use std::io::ErrorKind::NotFound;
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == NotFound => return,
         Err(_) => {
-            left.push(path.to_path_buf());
+            left.paths.insert(path.to_path_buf());
             return;
         }
     };
     if !meta.is_dir() {
         if skip(path) {
+            left.stays.insert(path.to_path_buf());
             return;
         }
         match std::fs::remove_file(path) {
@@ -307,12 +334,20 @@ fn clear(path: &Path, skip: &dyn Fn(&Path) -> bool, left: &mut Vec<std::path::Pa
             // A link to a folder is removed as a folder on Windows.
             Err(_) if meta.file_type().is_symlink() && std::fs::remove_dir(path).is_ok() => {}
             Err(_) if remove_read_only(path) => {}
-            Err(_) => left.push(path.to_path_buf()),
+            Err(_) => {
+                left.paths.insert(path.to_path_buf());
+            }
         }
         return;
     }
     let Ok(entries) = std::fs::read_dir(path) else {
-        left.push(path.to_path_buf());
+        // A disk's own `lost+found` (a data folder that is a whole disk) is
+        // root's: this process can neither read it nor have written to it.
+        if path.file_name().is_some_and(|n| n == "lost+found") {
+            left.stays.insert(path.to_path_buf());
+        } else {
+            left.paths.insert(path.to_path_buf());
+        }
         return;
     };
     for entry in entries.flatten() {
@@ -322,14 +357,37 @@ fn clear(path: &Path, skip: &dyn Fn(&Path) -> bool, left: &mut Vec<std::path::Pa
         Ok(()) => {}
         Err(e) if e.kind() == NotFound => {}
         Err(_) => {
-            // Not empty: what is in it is already in `left`, or was skipped.
-            // An EMPTY folder that will not go is itself what is left.
-            let empty = std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_none());
-            if empty {
-                left.push(path.to_path_buf());
+            // It will not go. Something in it that is not accounted for was
+            // written meanwhile: the folder is left. With nothing left in it
+            // (a mount point, or a folder that holds only mount points) it
+            // stays, and the folder above it is judged the same way.
+            let late = std::fs::read_dir(path).map_or(true, |d| {
+                d.flatten().any(|e| !holds(&left.paths, &e.path()) && !holds(&left.stays, &e.path()))
+            });
+            if late {
+                left.paths.insert(path.to_path_buf());
+            } else if !holds(&left.paths, path) {
+                left.stays.insert(path.to_path_buf());
             }
         }
     }
+}
+
+/// What a [`clear`] could not remove (`paths`), and what it leaves without
+/// counting it (`stays`): the files it was told to skip, and folders with
+/// nothing left in them that will not go.
+#[derive(Default)]
+struct Left {
+    paths: std::collections::BTreeSet<std::path::PathBuf>,
+    stays: std::collections::BTreeSet<std::path::PathBuf>,
+}
+
+/// Is `p`, or anything under it, in `set`? (Paths sort by component, so what
+/// is under `p` follows it.)
+fn holds(set: &std::collections::BTreeSet<std::path::PathBuf>, p: &Path) -> bool {
+    set.range::<Path, _>((std::ops::Bound::Included(p), std::ops::Bound::Unbounded))
+        .next()
+        .is_some_and(|q| q.starts_with(p))
 }
 
 /// On Windows a read-only file is not removed until its flag is cleared
@@ -386,12 +444,36 @@ struct Pending {
     could_not_clear: Vec<String>,
 }
 
+/// Write the record whole: to a second file, synced, then renamed over the
+/// name. The process exits 800 ms later, so an unsynced record could come
+/// back empty after a power cut, and an empty record of a wipe would read as
+/// a reset.
 fn write_pending(home: &Path, pending: &Pending) -> std::io::Result<()> {
+    use std::io::Write as _;
     let body = serde_json::to_vec(pending).map_err(std::io::Error::other)?;
     let tmp = home.join(format!("{PENDING}.tmp"));
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, home.join(PENDING))
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&body)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, home.join(PENDING))?;
+    // The rename is made durable where a folder can be synced.
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(home) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
+
+/// What the person does next, in both answers. The process ends after a
+/// reset or a wipe. A person at their own desktop or phone starts the app
+/// again; a hosted agent stays down until its operator starts it (its manager
+/// reads the clean exit as a deliberate stop and tells nobody), and its new
+/// claim PIN is printed where only the operator sees it. The node cannot tell
+/// the two apart, so this names both.
+const STOPPED: &str = "CIRIS has stopped. Start it again to set it up. If someone else runs it for you, \
+                       contact them: they have to start it and give you the new claim PIN.";
 
 /// What a reset or wipe did, for the answer.
 struct Cleared {
@@ -408,7 +490,7 @@ impl Cleared {
     /// something is left AND could not be recorded: then nothing finishes it.
     fn said(&self, all_gone: &str, short: &str) -> (bool, String) {
         if self.not_removed.is_empty() {
-            return (true, all_gone.to_owned());
+            return (true, format!("{all_gone} {STOPPED}"));
         }
         let n = self.not_removed.len();
         match &self.record_error {
@@ -416,7 +498,7 @@ impl Cleared {
                 true,
                 format!(
                     "{short}. {n} file(s) are in use by the running app and are removed when CIRIS \
-                     restarts, before it opens anything: {}",
+                     restarts, before it opens anything: {}. {STOPPED}",
                     self.not_removed.join(", ")
                 ),
             ),
@@ -439,11 +521,11 @@ fn clear_now(cfg: &ServerConfig, kind: &str, items: &[Item]) -> Cleared {
     let mut all_left = Vec::new();
     for &item in items {
         let Some(path) = item.path(cfg) else { continue };
-        let mut left = Vec::new();
+        let mut left = Left::default();
         clear(&path, &|_| false, &mut left);
-        if !left.is_empty() {
+        if !left.paths.is_empty() {
             pending_items.push(item);
-            all_left.extend(left);
+            all_left.extend(left.paths);
         }
     }
     let mut not_removed: Vec<String> = all_left.iter().map(|p| relative_name(p, &cfg.home)).collect();
@@ -452,7 +534,19 @@ fn clear_now(cfg: &ServerConfig, kind: &str, items: &[Item]) -> Cleared {
     not_removed.truncate(200);
     // An earlier record that was never finished is kept in force: its items
     // are still owed, and a wipe stays a wipe.
-    let earlier = read_pending(&cfg.home).ok().flatten();
+    let earlier = match read_pending(&cfg.home) {
+        Ok(earlier) => earlier.map(|(record, _)| record),
+        // An earlier record that cannot be read is left as it is: the next
+        // start refuses until it can be, and finishes what it names.
+        Err(e) => {
+            let unfinished = !not_removed.is_empty();
+            return Cleared {
+                not_removed,
+                finishes_on_restart: false,
+                record_error: unfinished.then(|| format!("an earlier record cannot be read: {e}")),
+            };
+        }
+    };
     if pending_items.is_empty() && earlier.is_none() {
         return Cleared { not_removed, finishes_on_restart: false, record_error: None };
     }
@@ -482,27 +576,38 @@ fn clear_now(cfg: &ServerConfig, kind: &str, items: &[Item]) -> Cleared {
 }
 
 /// The record at `home`, if one is there. `Ok(None)` only when the home
-/// plainly holds no such file. A record that is there and cannot be read is
+/// plainly holds no such file. A record that reads and does not parse is
 /// treated as a RESET of everything a reset removes: the data goes (both
-/// kinds remove it) and no key is destroyed on a guess.
+/// kinds remove it) and no key is destroyed on a guess; the second value
+/// answers `false` then, and the start says so. (The record is written
+/// whole and synced, so this takes a damaged disk or a hand.)
 ///
 /// # Errors
-/// Whether the file is there cannot be told (an I/O error that is not "no
-/// such file"). Nothing is removed on that.
-fn read_pending(home: &Path) -> std::io::Result<Option<Pending>> {
+/// Whether the file is there cannot be told, or it is there and cannot be
+/// READ. Nothing is removed and nothing is guessed: a record of a wipe that
+/// was read as nothing would be finished as a reset and removed, and the node
+/// would start with the old signing key (found by the Bridge on 44cee676
+/// with an unreadable record; a scanner holding the file does it on Windows).
+fn read_pending(home: &Path) -> std::io::Result<Option<(Pending, bool)>> {
     let path = home.join(PENDING);
     match std::fs::symlink_metadata(&path) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     }
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    Ok(Some(serde_json::from_str(&text).unwrap_or_else(|_| Pending {
-        kind: "reset".to_owned(),
-        at: chrono::Utc::now().timestamp(),
-        items: Item::RESET.iter().map(|i| i.name().to_owned()).collect(),
-        could_not_clear: Vec::new(),
-    })))
+    let text = std::fs::read(&path)?;
+    Ok(Some(match serde_json::from_slice::<Pending>(&text) {
+        Ok(pending) => (pending, true),
+        Err(_) => (
+            Pending {
+                kind: "reset".to_owned(),
+                at: chrono::Utc::now().timestamp(),
+                items: Item::RESET.iter().map(|i| i.name().to_owned()).collect(),
+                could_not_clear: Vec::new(),
+            },
+            false,
+        ),
+    }))
 }
 
 /// When in a start [`finish_pending`] runs.
@@ -543,15 +648,35 @@ fn finish_pending_within(
     tries: u32,
     pause: std::time::Duration,
 ) -> anyhow::Result<bool> {
-    let pending = read_pending(&cfg.home).map_err(|e| {
+    // Whatever holds the record (a scanner) usually lets go within a second
+    // or two: it is read inside the same tries before the start refuses.
+    let mut read = read_pending(&cfg.home);
+    for _ in 1..tries {
+        if read.is_ok() {
+            break;
+        }
+        std::thread::sleep(pause);
+        read = read_pending(&cfg.home);
+    }
+    let pending = read.map_err(|e| {
         anyhow::anyhow!(
-            "cannot tell whether a reset of {} is waiting to be finished ({e}); not starting on it",
-            cfg.home.display()
+            "a reset or wipe of {} may be waiting to be finished, and its record {} cannot be read ({e}). \
+             Nothing was removed and CIRIS does not start on it. Close every CIRIS window, or restart the \
+             computer, and start CIRIS again.",
+            cfg.home.display(),
+            cfg.home.join(PENDING).display()
         )
     })?;
-    let Some(mut pending) = pending else {
+    let Some((mut pending, parsed)) = pending else {
         return Ok(false);
     };
+    if !parsed {
+        // Said on the console too: this can run before any log is open.
+        let said = "the record of a waiting reset or wipe did not parse. It is finished as a RESET: the data goes and \
+                    the signing keys are KEPT. If a wipe was waiting, the keys have NOT been destroyed: wipe again.";
+        eprintln!("ciris-server: {said}");
+        tracing::error!(record = %cfg.home.join(PENDING).display(), "{said}");
+    }
     let items: Vec<Item> = pending.items.iter().filter_map(|n| Item::named(n)).collect();
     let old_log_until = pending.at.saturating_add(OLD_LOG_GRACE_SECS);
     // At the node's start, a log written after the reset belongs to the
@@ -564,11 +689,11 @@ fn finish_pending_within(
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .is_some_and(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX) > old_log_until)
     };
-    let mut blocking = Vec::new();
-    let mut logs_left = Vec::new();
+    let mut blocking = Left::default();
+    let mut logs_left = Left::default();
     for attempt in 0..tries.max(1) {
-        blocking.clear();
-        logs_left.clear();
+        blocking = Left::default();
+        logs_left = Left::default();
         for &item in &items {
             let Some(path) = item.path(cfg) else { continue };
             if item.may_stay_at_start() {
@@ -577,22 +702,22 @@ fn finish_pending_within(
                 clear(&path, &|_| false, &mut blocking);
             }
         }
-        if blocking.is_empty() {
+        if blocking.paths.is_empty() {
             break;
         }
         if attempt + 1 < tries {
             std::thread::sleep(pause);
         }
     }
-    let names = |paths: &[std::path::PathBuf]| -> Vec<String> {
+    let names = |paths: &std::collections::BTreeSet<std::path::PathBuf>| -> Vec<String> {
         let mut n: Vec<String> = paths.iter().map(|p| relative_name(p, &cfg.home)).collect();
         n.sort();
         n.dedup();
         n.truncate(50);
         n
     };
-    if !blocking.is_empty() {
-        let left = names(&blocking);
+    if !blocking.paths.is_empty() {
+        let left = names(&blocking.paths);
         pending.could_not_clear.clone_from(&left);
         let _ = write_pending(&cfg.home, &pending);
         tracing::error!(
@@ -606,7 +731,7 @@ fn finish_pending_within(
              could not be removed ({}). Close every CIRIS window, or restart the computer, \
              and start CIRIS again. It does not open the old data.",
             pending.kind,
-            blocking.len(),
+            blocking.paths.len(),
             cfg.home.display(),
             left.join(", "),
         );
@@ -623,8 +748,9 @@ fn finish_pending_within(
     })?;
     tracing::warn!(
         kind = %pending.kind,
+        record_parsed = parsed,
         cleared = ?items.iter().map(|i| i.name()).collect::<Vec<_>>(),
-        logs_left = ?names(&logs_left),
+        logs_left = ?names(&logs_left.paths),
         "finished the reset the last process could not: the files it held open are removed; starting as first run"
     );
     Ok(true)
@@ -677,7 +803,7 @@ async fn reset_account(
         "DATA RESET — store, config, the assistant's .env and the logs cleared; signing keys PRESERVED"
     );
     let (success, message) = cleared.said(
-        "Account data reset. Signing key preserved. Restart the app to re-run setup.",
+        "Account data reset. Signing key preserved.",
         "Account data reset",
     );
     exit_after_response("data-only reset");
@@ -785,8 +911,7 @@ async fn wipe_signing_key(
         "IDENTITY WIPE — data + signing keys destroyed; fresh identity on restart"
     );
     let (success, message) = cleared.said(
-        "Signing key and all data wiped. This identity is permanently destroyed. \
-         Restart the app to set up a fresh identity.",
+        "Signing key and all data wiped. This identity is permanently destroyed.",
         "Signing key and data wiped",
     );
     exit_after_response("data+keys");
@@ -884,7 +1009,7 @@ mod tests {
 
     /// A home as an install with an assistant leaves it.
     fn fill(home: &Path) {
-        for d in ["data/sub", "logs", "identity/keys", "secrets"] {
+        for d in ["data/sub", "logs", "identity/keys", "secrets", "audit_keys", ".secrets", ".ciris_keys"] {
             std::fs::create_dir_all(home.join(d)).expect("dir");
         }
         for f in [
@@ -896,6 +1021,9 @@ mod tests {
             "identity/ed25519.sealed",
             "identity/keys/k",
             "secrets/gateway.secret.enc",
+            "audit_keys/audit.pem",
+            ".secrets/old",
+            ".ciris_keys/secrets_master.key",
             "owner_last_confirmed.json",
             "install.json",
         ] {
@@ -930,7 +1058,15 @@ mod tests {
         for gone in [".env", "claim_pin", "data", "logs"] {
             assert!(!h.join(gone).exists(), "{gone} is still there");
         }
-        for kept in ["identity/ed25519.sealed", "identity/keys/k", "secrets/gateway.secret.enc", "install.json"] {
+        for kept in [
+            "identity/ed25519.sealed",
+            "identity/keys/k",
+            "secrets/gateway.secret.enc",
+            "audit_keys/audit.pem",
+            ".secrets/old",
+            ".ciris_keys/secrets_master.key",
+            "install.json",
+        ] {
             assert!(h.join(kept).exists(), "{kept} went with a reset");
         }
         // The node may be claimed by someone else after a reset: the owner it
@@ -947,7 +1083,18 @@ mod tests {
         let cfg = cfg_at(&h);
         let c = clear_now(&cfg, "wipe", Item::WIPE);
         assert!(c.not_removed.is_empty(), "{:?}", c.not_removed);
-        for gone in [".env", "claim_pin", "data", "logs", "identity", "secrets", "owner_last_confirmed.json"] {
+        for gone in [
+            ".env",
+            "claim_pin",
+            "data",
+            "logs",
+            "identity",
+            "secrets",
+            "audit_keys",
+            ".secrets",
+            ".ciris_keys",
+            "owner_last_confirmed.json",
+        ] {
             assert!(!h.join(gone).exists(), "{gone} is still there");
         }
         assert!(h.join("install.json").exists(), "install.json is not the person's data");
@@ -1051,6 +1198,147 @@ mod tests {
         assert!(!old.exists(), "the reset process's log is removed");
         assert!(new.exists(), "the starting process's log is left alone");
         assert!(!h.join(PENDING).exists());
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// A hosted agent's `data`, `data_archive`, `logs` and `identity` are each
+    /// their own mount, and a mount never goes from inside. An emptied folder
+    /// that stays is not something left: the reset is whole, nothing is
+    /// recorded, and the next start starts. (Stood in for here by a home that
+    /// cannot be written: its folders empty and stay.)
+    #[cfg(unix)]
+    #[test]
+    fn an_emptied_folder_that_cannot_be_removed_is_not_left() {
+        if is_root() {
+            return;
+        }
+        let h = home("mounts");
+        for d in ["data/sub", "data_archive", "logs", "identity/keys"] {
+            std::fs::create_dir_all(h.join(d)).expect("dir");
+        }
+        for f in ["data/ciris_engine.db", "data/sub/more", "data_archive/old", "logs/ciris.log", "identity/ed25519.sealed", "identity/keys/k"] {
+            std::fs::write(h.join(f), b"marker-word").expect("file");
+        }
+        hold(&h, true);
+        let cfg = cfg_at(&h);
+        let c = clear_now(&cfg, "wipe", Item::WIPE);
+        hold(&h, false);
+        assert!(c.not_removed.is_empty(), "an empty folder was counted as left: {:?}", c.not_removed);
+        assert!(!c.finishes_on_restart, "nothing is left, so nothing is recorded");
+        let (whole, message) = c.said("all gone.", "wiped");
+        assert!(whole);
+        assert!(message.contains("contact them"), "the answer says who starts it again: {message}");
+        for kept_empty in ["data", "data_archive", "logs", "identity"] {
+            let dir = h.join(kept_empty);
+            assert!(dir.is_dir(), "{kept_empty} is a folder that stays");
+            assert!(std::fs::read_dir(&dir).expect("read").next().is_none(), "{kept_empty} still holds something");
+        }
+        assert!(!h.join(PENDING).exists());
+        assert!(!finish_pending(&cfg, Start::NodeStart).expect("the next start starts"));
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// A mount INSIDE one of the folders, and a data folder that is a whole
+    /// disk (root's `lost+found` in it): the folder above is then not empty
+    /// and nothing in it is left. Counted as left, it kept every start from
+    /// starting, like the mounts themselves. (Stood in for here by a folder
+    /// whose empty subfolder cannot be removed, and by an unreadable one.)
+    #[cfg(unix)]
+    #[test]
+    fn a_mount_inside_the_folder_and_a_disks_lost_and_found_are_not_left() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        let h = home("nested");
+        std::fs::create_dir_all(h.join("data/deep/models")).expect("nested");
+        std::fs::create_dir_all(h.join("data_archive/lost+found")).expect("lost+found");
+        std::fs::write(h.join("data/ciris_engine.db"), b"marker-word").expect("store");
+        std::fs::write(h.join("data_archive/old"), b"marker-word").expect("archive");
+        hold(&h.join("data/deep"), true);
+        std::fs::set_permissions(h.join("data_archive/lost+found"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let cfg = cfg_at(&h);
+        let c = clear_now(&cfg, "reset", Item::RESET);
+        assert!(c.not_removed.is_empty(), "counted as left: {:?}", c.not_removed);
+        assert!(!h.join(PENDING).exists());
+        assert!(!h.join("data/ciris_engine.db").exists() && !h.join("data_archive/old").exists());
+        // A file that comes meanwhile beside a mount is still not missed.
+        let dir = h.join("data");
+        std::fs::write(dir.join("a"), b"x").expect("a");
+        let written = std::cell::Cell::new(false);
+        let meanwhile = |_: &Path| {
+            if !written.replace(true) {
+                std::fs::write(dir.join("written-meanwhile"), b"marker-word").expect("the late file");
+            }
+            false
+        };
+        let mut left = Left::default();
+        clear(&dir, &meanwhile, &mut left);
+        assert_eq!(left.paths.iter().collect::<Vec<_>>(), vec![&dir]);
+        hold(&h.join("data/deep"), false);
+        std::fs::set_permissions(h.join("data_archive/lost+found"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// A file written into a folder while it is being cleared was not in the
+    /// listing: the folder is then what is left, so it is recorded and the
+    /// next start finishes it. (It used to answer "all gone" with the file
+    /// still there.)
+    #[test]
+    fn a_file_written_while_the_folder_is_cleared_is_not_missed() {
+        let h = home("meanwhile");
+        let dir = h.join("data");
+        std::fs::create_dir_all(&dir).expect("data");
+        std::fs::write(dir.join("a"), b"x").expect("a");
+        let written = std::cell::Cell::new(false);
+        let meanwhile = |_: &Path| {
+            if !written.replace(true) {
+                std::fs::write(dir.join("written-meanwhile"), b"marker-word").expect("the late file");
+            }
+            false
+        };
+        let mut left = Left::default();
+        clear(&dir, &meanwhile, &mut left);
+        assert_eq!(left.paths.iter().collect::<Vec<_>>(), vec![&dir], "the folder that got a file meanwhile is left");
+        // The next clear takes it.
+        let mut left = Left::default();
+        clear(&dir, &|_| false, &mut left);
+        assert!(left.paths.is_empty());
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// A record that is there and cannot be read is never guessed at: a wipe
+    /// read as nothing would be finished as a reset, the record removed, and
+    /// the node would start with the key it was asked to destroy.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_cannot_be_read_stops_the_start_and_removes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        let h = home("unreadable");
+        fill(&h);
+        write_pending(
+            &h,
+            &Pending { kind: "wipe".into(), at: chrono::Utc::now().timestamp(), items: vec!["data".into(), "identity".into()], could_not_clear: vec![] },
+        )
+        .expect("record");
+        let record = h.join(PENDING);
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let cfg = cfg_at(&h);
+        let refused = finish_pending_within(&cfg, Start::NodeStart, 1, std::time::Duration::ZERO).expect_err("a start on a guess");
+        assert!(refused.to_string().contains("cannot be read"), "{refused}");
+        assert!(record.exists(), "the record stays");
+        assert!(h.join("data/ciris_engine.db").exists(), "nothing is removed on a guess");
+        assert!(h.join("identity/ed25519.sealed").exists());
+        // Readable again: the wipe is finished as a wipe.
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert!(finish_pending(&cfg, Start::NodeStart).expect("finish"));
+        assert!(!h.join("data").exists());
+        assert!(!h.join("identity").exists(), "the wipe stayed a wipe");
+        assert!(!record.exists());
         let _ = std::fs::remove_dir_all(&h);
     }
 
