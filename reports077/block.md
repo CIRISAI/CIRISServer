@@ -482,3 +482,61 @@ Three tests in `peer_block_gate_v62` stopped at a room invitation: 403 `communit
 ### Not checked by running
 
 - That `address_to_contact` succeeds on a node whose directory holds nothing of the contact but their id. `rooms_private_two_node_v62` calls it the same way after only linking, and passes that step.
+
+---
+
+## Round 4 of the real-program runs (branch `wip/077/block-4b`): a blocked person's contact request was shown
+
+Nothing was built or run.
+
+### What it was
+
+**Of your three possibilities, the first.** The contact-request READ had no block check.
+- `contact_requests_split_of` (`src/contacts_chat.rs`) lists every owner binding addressed to the owner (`RoomsHost::inbound_contact_bindings`) whose author is not a contact on this device. It never read the refusal.
+- It backs both `GET /v1/contacts/requests` and the `contact_requests` member of `GET /v1/self/invites`.
+
+**Persist 7affd16b does have the door's request exclusion.** `src/ask/refusal_door.rs` `taken_anyway` / `is_request`: a row from a refused peer whose `for_key_id` names the node's person is not taken, unless it ends something held or is the peer's key or device-list row. So a binding B signs after the block should be refused at the door.
+
+**What A's log shows** (`hv26b/block_peer/alice/node.log`, 22:46:50 to 22:47:00):
+- no door refusal of a binding from B;
+- B's request was listed 3.1 s after `blocked:b_adds_a`.
+
+**The likely cause is a binding held from before the block.** B took A as a contact in `codes`, long before the block. A refusal drops nothing held (CC 3.4), and a binding that ends something held is still taken. Once A removed B (the scenario's `DELETE /v1/contacts/{B}`), A's own contact list no longer hid B's older binding, so it read as a request.
+
+**Not proven by running:** which of B's bindings was listed (old or new). The report gives only the requester, and the run kept no row id for it.
+
+### The fix (small, in the read only)
+
+`contact_requests_split_of` now drops every entry whose requester or requester's node this node refuses (`peer_block::refused_here`, persist's `refused_list`, the same read the peer list uses).
+- Nothing is withdrawn or declined, and nothing is told to the sender.
+- After an unblock the held request is listed again.
+- This covers `GET /v1/contacts/requests`, `GET /v1/self/invites` `contact_requests`, and both the pending and the ignored lists.
+- No change in `start_chat`, the invite path, `contact_ends` or `end_contact`.
+
+### Test
+
+`peer_block_gate_v62::a_blocked_persons_contact_request_is_not_shown` (mesh, two nodes):
+- B takes A as a contact (in `pair()`), and A's list shows B's request (the precondition, up to 90 s);
+- A blocks B (`"refuse": true`): `GET /v1/contacts/requests` (pending and ignored) and `GET /v1/self/invites` `contact_requests` no longer name B;
+- A unblocks: the request is shown again.
+
+**Not checked by running:** that B's addressed binding reaches A's node in this two-node test. The real-program run shows it does between two linked nodes.
+
+### Other ways in, checked by reading
+
+The rule: with `refuse: true` nothing from the blocked person is shown, and nothing tells the sender.
+
+| Way in | State |
+|---|---|
+| A new room invitation (any room, a chat of two included) | Refused at arrival by the server's gate (round 2). No room key is returned, and the sender hears nothing. |
+| A contact request, new | Refused by persist's door (63.3.1 `taken_anyway`). |
+| A contact request, held from before the block | Now hidden (this round). |
+| A room invitation held from before the block | **Shown.** It is listed in `GET /v1/self/invites` and in the block answer's `held_invitations`, by the Constitution's ruling of 12-22: the refusal drops nothing held, the client MAY offer to decline, and "ceasing to show a held invitation from a refused peer is the client's choice". Accept is refused (`block.inviter_refused`). If "nothing is shown" is meant to override that ruling, the same one-line filter belongs in the inbox's `invites` list. That is a decision for you, and I did not make it. |
+| Messages, rows and rings in a room both are in (a room of three) | Shown by the rule (CC 3.4: "still takes every row of a room both are in"). Hiding them is the client's. |
+| The chat of two | Left at the block, so B's later messages and rings there do not reach A (the scenario's steps pass). |
+| B's answer to an invitation A sent B before the block (a room other than the chat of two) | `on_answer` (`src/rooms.rs`) still seats B in A's room. It is no new item shown to A, but it is a way B enters a room A founded. I left it alone (the invite path is the `invites` package's); say if it should be gated. |
+| B's display name, device list, key records | Taken as rows the node needs (CC 3.4). Shown only where B is otherwise shown (a shared room). |
+| The direct link | Persist 7affd16b ("refusals end an address") reads the refusal ahead of every ground in `may_show_address`, so on that revision the yes ends. |
+| A call ring outside a shared room | A ring is sealed to a room's members only; after the chat of two is left there is no room to ring A in. |
+
+**On `block.not_yet`.** Both entries (`contact_request` and `direct_link`) look closed on Persist 7affd16b, but this branch's `Cargo.lock` still pins persist v63.3.0 (`ec5b228`). I have not emptied `NOT_YET`, because that turns on `peer:block` and the block-by-default together (the unit test holds them together). Once the pin moves to a persist carrying 7affd16b and `block_peer` passes, empty `NOT_YET`, name the word in `conformance.rs`, and set `BLOCK_REFUSES_BY_DEFAULT = true` in one change.
