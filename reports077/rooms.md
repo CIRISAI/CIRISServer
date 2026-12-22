@@ -319,3 +319,64 @@ The widening was counted over a member who had left.
 - That every member's node holds the cited resignation. If one does not, the widening waits there until it arrives. B signed it, and A holds and carried it.
 - A persist ask follows from this and is not filed: every host must do the same. `seats::counted_cites` should name the held resignations as well, and the server's `cite_resignations` would then go. Please forward it to Persist if you agree.
 - The scan reads the whole membership-stage family on every counted row. It is fine at room sizes; on a node holding many rooms it is a cost to measure.
+
+## Round 3: `keys_turned_NOT` in `leave_pair` and `leave_room3` (run `hv26b`)
+
+### Why "before" read null
+
+`_gone` read the writer's epoch (`GET /v1/chat/{room}/messages` → `epoch`, i.e. `RoomsHost::current_epoch`) AFTER the leave. The leave had already concluded on the writer, so its `close_ended` had closed every key held for the room ("every key held for the room is closed; the next write mints"). That makes `current_key` answer none, and the route answers `epoch: null` until the next write mints.
+
+So the null was the keys closing, not a missing read. The check compared the minted epoch with a value that is null by construction, and it could never pass. The member asked (the writer, `others[0]`) and the time were right; the field reads null between a close and the next mint.
+
+### Did the keys really turn? Yes, in both runs (from the node logs)
+
+**`leave_pair`** (alice wrote, bob left):
+- alice `22:48:40.037` "minted an epoch key … epoch=1 recipients=1" (bob's key).
+- bob `22:48:46.615` "this person left the room (resignation signed)".
+- alice `22:48:47.115` "minted an epoch key … epoch=2 **recipients=0**": nobody besides alice, so not bob's key.
+- alice `22:48:47.266` "content row admitted … row=0e03a1bf…" (the message after the leave).
+- **bob's `node.log` has no admission of row `0e03a1bf…`.** Bob's last admitted row is `0459d967…` at 22:48:46.02, before the leave, and the next line about the room is "rejoining" at 22:48:49.70.
+
+**`leave_room3`** (alice wrote, bob left, carol stayed):
+- alice `22:49:02.865` epoch=1 recipients=1.
+- bob `22:49:33.651` resignation signed.
+- alice `22:49:34.998` "epoch=2 **recipients=1**" (carol's key only).
+- Row `26479efc…` admitted on alice (22:49:36.70) and carol (22:49:36.73), and **not on bob**. Bob's next room line is "rejoining" at 22:49:40.72.
+
+One thing to know, not a defect of the leave: after bob rejoined under a new key, alice logged "granting a mint to keys it has not reached … epoch=2" and "… epoch=1" at 22:48:50 (`leave_pair`). So a person who comes back is granted the room's earlier epochs, including the one written while they were away. That is the existing joiner rule (`reach_room` grants every mint to a key that has not had it). Whether a returning member should read what was said while they were gone is a policy question for the owner. The leave code does not decide it.
+
+### What changed in the harness (`harness/scenarios_077/rooms_scenarios.py`)
+
+- Each leave stage reads the writer's epoch BEFORE the leave (`_epoch_before`) and passes it to `_gone`:
+  - `leave_room3`, `leave_pair`, `leave_device` (the peer), `leave_call`;
+  - `leave_others_offline` (read before the other node is stopped);
+  - `leave_cut_off` (read before the cut).
+- `keys_turned` now asserts that the epoch after the first write following the leave is new: greater than the one before the leave, or any minted epoch when the writer had never written. It records the null read between the close and the mint as `epoch_after_leave_before_write`.
+- New step `leaver_never_takes_it`, the "cannot open it" half. It takes the message's `attestation_id` from the send's answer and asserts, about 10 s later, that the leaver's `node.log` has no "content row admitted … row=<id>". The leaver's route answers `community.left` whatever it holds, so the node's own admission log is the evidence. In both runs above the row never reached the leaver.
+
+### The other leave scenarios (`summary.txt`, all ten in)
+
+- **PASS:** `leave`, `leave_self_room`, `leave_decline`, `leave_seating`.
+- **`leave_others_offline`, `leave_cut_off`: `keys_turned_NOT` only, the same false check.** The keys did turn (node logs):
+  - `leave_others_offline`: bob signs the resignation at 23:00:36.48; alice mints "epoch=2 **recipients=0**" at 23:00:39.89 (alice's epoch 1 had recipients=1).
+  - `leave_cut_off`: bob signs, cut off, at 23:02:12.96; alice mints "epoch=2 **recipients=0**" at 23:03:04.20, once the links were back.
+  - In both, the cut-off and offline parts passed: `cut_leave:not_told_while_cut` read count 2 while cut, `others_see_gone` came after the links returned, and `back` was true with a new key.
+- **`leave_call`: `keys_turned_NOT`, a REAL miss.** It read `epoch_before: 1, epoch_after: 1`. Alice read bob gone at +2.1 s and wrote at +2.7 s still under epoch 1, a key bob holds. Alice's node logged no "removal … concluded … every key held for the room is closed" for this resignation. The keys are closed only by the admitted-row hook, which rides the mail pass, and alice's pass (busy with the call) had not run yet. The row was not served to bob (bob is out of the wrap set), but it was sealed under a key bob has, which a leave must not allow.
+  - Also: bob signed TWO resignations 1 ms apart ("resignation signed … row=74a325…" and "… row=e1bd4777…" at 23:03:25.486/.487). The mail pass's `finish_leaves` found the leave's mark (it is kept before signing) while the route was still in `leave_here`, ending the call, and signed it too.
+- **`leave_device`: three failures.**
+  - `keys_turned_NOT`: the same false check. Bob minted "epoch=2 recipients=0" at 22:55:08.45, so neither of the person's devices was granted.
+  - `first_device_follows_NOT`, a real miss. The phone's resignation was carried only to bob's key ("carry: 1 rows to …iwgfA…"). Alice's node, the person's first device, never took it in: no row admitted after 22:52:06 and no envelope read after 22:51:47. The resignation ends the whole voice, so after it both devices are out of the wrap set and replication never serves it to the first device. The carry was the only way, and `others` was the roster's other VOICES, which leaves out the person's own other keys.
+  - `invited_again_NOT`: bob's re-invitation was sealed to both of the person's binding keys ("sealed to 2 binding key(s)"), and it arrived at, and was held by, the PHONE ("an invitation arrived … by=\"mail\"" at 22:55:08.98), not alice. The mailbox delivers a person's mail to one of their nodes (the harness's known red CIRISServer#982). The harness asked only alice.
+
+### What changed for those
+
+- **`src/rooms/leave.rs`, `resign_owed`.** It reads the person's other keys in the voice from the wrap set BEFORE signing (after the resignation the wrap set leaves the voice out) and carries the resignation to them too. The person's first device then reads the second device's leave and follows.
+- **`src/rooms/leave.rs`, new `close_ends_before_write`, called first in `ensure_mint` (`src/rooms.rs`).** Before a write into a private room, when a key left the roster since this host last wrote there (or at the first write since a start), it closes the room's keys for every concluded end held. It uses the existing `close_ended`, once per end, marked. The write then mints a new epoch the leaver is not granted, whether or not the mail pass has run. It keeps the roster at the last write per (home, room) in process memory, so the end scan runs only when a member is gone.
+- **`src/rooms/leave.rs`, `finish_leaves`.** It skips a leave less than 30 s old (`FRESH_LEAVE_MS`): the route that made it is still signing. So one leave signs one resignation. `tests/leaving_never_fails.rs` changed to match: the owed resignation is signed by a leave again with the pen, rather than by an immediate `finish_leaves`.
+- **Harness `_back`.** It takes the person's other devices (`devices=`) and lets whichever device holds the new invitation accept it, as a person would on the device that shows it. `leave_device` passes the phone.
+
+### Not checked (nothing built or run)
+
+- That carrying to the first device's key (its room key's own record and kem, through `carry_to`) reaches it and that it admits the resignation.
+- That `close_ends_before_write` closes in time in `leave_call`. It needs the resignation held when alice writes, which it was: alice read bob gone 0.6 s earlier.
+- The cost of `held_ends` on the first write after a start: one scan of the membership family per room.

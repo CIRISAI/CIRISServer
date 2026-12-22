@@ -4036,6 +4036,9 @@ impl RoomsHost {
     /// new key to every other key of the wrap set. Returns the recipients
     /// excluded (no `kem_xwing_pubkey` held for them).
     async fn ensure_mint(&self, room: &RoomView, w: &Writer, voice: &Voice) -> Result<Vec<String>, Refusal> {
+        // A member who left since the last write here: the keys close first,
+        // so this write mints an epoch they are not granted (#1071).
+        self.close_ends_before_write(room, voice).await;
         let rid = RoomId(room.group.clone());
         let minter = w.iss().to_owned();
         let current = {

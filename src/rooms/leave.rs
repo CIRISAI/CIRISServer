@@ -29,15 +29,20 @@
 //! admission"): [`RoomsHost::rejoin_after_leave`] retires the key that left
 //! before the acceptance mints a new one.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use anyhow::{anyhow, Result};
 
 use super::{
-    now_ms, row_hex, row_of_hex, store, Invitation, Refusal, RoomsHost, RowId, Voices, Writer, PROPOSAL_TTL_MS,
+    identity_ref, now_ms, row_hex, row_of_hex, store, Invitation, Refusal, RoomView, RoomsHost, RowId, Voice, Voices,
+    Writer, PROPOSAL_TTL_MS,
 };
+
+/// How long a new leave is left to the route that made it before the mail
+/// pass tries its owed resignation.
+const FRESH_LEAVE_MS: u64 = 30_000;
 
 /// A room the person left on this device (`left/{room}` in the sealed store).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -86,6 +91,14 @@ enum Owed {
 /// readable): still gone from the person's list until a restart, so a store
 /// failure never keeps a person in a room. Keyed by (data dir, room, person),
 /// so two hosts in one process (the tests) never share one.
+/// The roster each room had at this host's last write into it, by (data
+/// dir, room): a write that finds a key gone since closes the room's keys for
+/// the end first ([`RoomsHost::close_ends_before_write`]).
+fn rosters_at_last_write() -> &'static Mutex<BTreeMap<(PathBuf, String), BTreeSet<String>>> {
+    static R: std::sync::OnceLock<Mutex<BTreeMap<(PathBuf, String), BTreeSet<String>>>> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
 fn unstored_leaves() -> &'static Mutex<BTreeSet<(PathBuf, String, String)>> {
     static L: std::sync::OnceLock<Mutex<BTreeSet<(PathBuf, String, String)>>> = std::sync::OnceLock::new();
     L.get_or_init(Default::default)
@@ -465,10 +478,24 @@ impl RoomsHost {
             }
             return Err("your room key is not seated in the room yet".into());
         }
+        // The person's OTHER devices' keys in this voice, read before the
+        // resignation (after it the wrap set leaves the whole voice out). The
+        // resignation ends the voice, so every device of the person follows
+        // the leave; but those devices are out of the wrap set from that row
+        // on, so replication never serves it to them: it is carried (harness
+        // `leave_device`, run hv26b: the first device never read the second
+        // device's leave and kept listing the room).
+        let own = identity_ref(&w.pen.kid);
+        let siblings: Vec<String> = self
+            .wrap_set(group)
+            .await
+            .map(|ws| ws.into_iter().filter(|t| t.voice == w.iss() && t.key != own).map(|t| t.key).collect())
+            .unwrap_or_default();
         let (row, st) = self.resign_as(&room, &w, Some(&v)).await.map_err(|r| r.to_string())?;
         // Carried to the others as well as replicated, as a removal is: a
         // member who left is read gone by every member it can reach.
-        let others: Vec<String> = room.roster.iter().filter(|k| k.as_str() != w.iss()).cloned().collect();
+        let mut others: Vec<String> = room.roster.iter().filter(|k| k.as_str() != w.iss()).cloned().collect();
+        others.extend(siblings);
         self.carry_to(group, &others, &[st]).await;
         Ok(Owed::Signed(row))
     }
@@ -535,6 +562,37 @@ impl RoomsHost {
             .is_ok_and(|ends| ends.iter().any(|(_, g, m)| g == group && *m == key))
     }
 
+    /// Before a write into a private room: when a key left the roster since
+    /// this host last wrote there (or at the first write since a start),
+    /// close the room's keys for every concluded end held and not acted on
+    /// yet, so the write mints a new epoch the one who left is not granted.
+    ///
+    /// The admitted-row hook closes them too, but only on the mail pass: a
+    /// message written between the resignation's arrival and that pass went
+    /// out under the old epoch, a key the leaver holds (harness `leave_call`,
+    /// run hv26b: the other member read the leaver gone at +2.1 s and wrote
+    /// under epoch 1 at +2.7 s; its mail loop, busy with the call, had not
+    /// passed yet).
+    pub(super) async fn close_ends_before_write(&self, room: &RoomView, voice: &Voice) {
+        let now: BTreeSet<String> = room.roster.iter().cloned().collect();
+        let lost = {
+            let mut m = rosters_at_last_write().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            m.insert((self.data_dir.clone(), room.group.clone()), now.clone())
+                .is_none_or(|prev| !prev.is_subset(&now))
+        };
+        if !lost {
+            return;
+        }
+        let Ok(ends) = self.held_ends().await else { return };
+        let ends: Vec<_> = ends.into_iter().filter(|(_, g, _)| *g == room.group).collect();
+        if ends.is_empty() {
+            return;
+        }
+        if let Err(e) = self.close_ended(room, voice, &ends).await {
+            tracing::debug!(refusal = %e, room = %room.group, "rooms: the ends held for the room were not acted on before a write");
+        }
+    }
+
     /// Sign every resignation still owed that can be signed now (the mail
     /// pass, with the person's pen when it is theirs).
     pub async fn finish_leaves(&self, person: &Writer) {
@@ -542,6 +600,12 @@ impl RoomsHost {
         let Ok(all) = voices.lefts().await else { return };
         for (group, mark) in all {
             if mark.settled || mark.resigned.is_some() {
+                continue;
+            }
+            // A leave the route is still signing (it keeps the mark first):
+            // left to it, or one leave signs two resignations (harness
+            // `leave_call`, run hv26b: two within 1 ms).
+            if now_ms().saturating_sub(mark.at_ms) < FRESH_LEAVE_MS {
                 continue;
             }
             let pen = (mark.person == person.iss()).then_some(person);

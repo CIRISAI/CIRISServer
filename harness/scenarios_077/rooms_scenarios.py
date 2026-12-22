@@ -138,10 +138,18 @@ def _left(ctx: Ctx, tag: str, leaver: Node, room: str) -> Optional[Dict[str, Any
     return body if isinstance(body, dict) else {}
 
 
-def _gone(ctx: Ctx, tag: str, leaver_key: Optional[str], others: List[Node], room: str, want: int,
-          wait: float) -> None:
+def _gone(ctx: Ctx, tag: str, leaver: Optional[Node], leaver_key: Optional[str], others: List[Node], room: str,
+          want: int, wait: float, before: Optional[int]) -> None:
     """(3) and (4): every other member reads one member fewer and the
-    leaver's key off its roster; the next message turns the room's keys."""
+    leaver's key off its roster; the next message is under a NEW epoch, and
+    the leaver's node never takes it in.
+
+    `before` is the writer's (`others[0]`) epoch read BEFORE the leave
+    (`_epoch_before`). After the leave the writer's epoch reads null: the
+    resignation closed every key held for the room and the next write mints
+    (round 3: the check read its "before" after the leave, so it was always
+    null). The writer's epoch is per minter, so `before` is null only when
+    the writer never wrote in the room; any minted epoch then is new."""
     for n in others:
         t0 = time.monotonic()
         try:
@@ -157,16 +165,18 @@ def _gone(ctx: Ctx, tag: str, leaver_key: Optional[str], others: List[Node], roo
     if not others:
         return
     writer = others[0]
-    before = _epoch(writer, room)
+    closed = _epoch(writer, room)
     text = f"{writer.name} after the leave {os.urandom(3).hex()}"
-    st, _ = writer.say(room, text)
+    st, sent = writer.say(room, text)
+    row = (sent or {}).get("attestation_id") if isinstance(sent, dict) else None
     after = _epoch(writer, room)
-    turned = before is not None and after is not None and after > before
-    ctx.step(f"{tag}:keys_turned", proves="the next message is written under a new epoch: the leaver is granted "
-             "none of it", status=st, epoch_before=before, epoch_after=after)
+    turned = after is not None and (before is None or after > before)
+    ctx.step(f"{tag}:keys_turned", proves="the next message after the leave is written under a new epoch",
+             status=st, epoch_before_leave=before, epoch_after_leave_before_write=closed, epoch_after=after)
     if st != 200 or not turned:
         ctx.step.fail(f"{tag}:keys_turned_NOT", "after a member left, the room's next message must be under a new "
-                      "epoch", [writer], r"removal|resign|closed|epoch", status=st, before=before, after=after)
+                      "epoch", [writer], r"removal|resign|closed|minted an epoch", status=st, before=before,
+                      after=after)
     for n in others[1:]:
         try:
             wait_for(f"{n.name} to read the message after the leave",
@@ -174,13 +184,38 @@ def _gone(ctx: Ctx, tag: str, leaver_key: Optional[str], others: List[Node], roo
         except MeshError:
             ctx.step.fail(f"{tag}:others_read_NOT:{n.name}", "a member who stayed never read the message after "
                           "the leave", [writer, n], r"grant|epoch|room")
+    if leaver is None or not row:
+        return
+    # The leaver's node never takes the row in: it is not in the room's wrap
+    # set, so the row is not served to it, and no key of the new epoch is
+    # wrapped to it. Its route answers community.left whatever it holds, so
+    # the node's own admission log is what shows it.
+    time.sleep(min(QUIET_S, 10.0))
+    taken = leaver.grep(rf"content row admitted.*row={row}")
+    ctx.step(f"{tag}:leaver_never_takes_it", proves="the message after the leave never reaches the leaver's node",
+             row=row, admitted_on_leaver=len(taken))
+    if taken:
+        ctx.step.fail(f"{tag}:leaver_never_takes_it_NOT", "the leaver's node took in a message written after it "
+                      "left", [leaver], r"content row admitted|grant|epoch", row=row)
+
+
+def _epoch_before(n: Node, room: str) -> Optional[int]:
+    """The epoch `n` writes the room under, read before a leave."""
+    return _epoch(n, room)
 
 
 def _back(ctx: Ctx, tag: str, leaver: Node, inviter: Node, room: str, voicers: List[Node], want: int,
-          old_key: Optional[str], pair: bool = False) -> None:
+          old_key: Optional[str], pair: bool = False, devices: Optional[List[Node]] = None) -> None:
     """(5): invited again, the leaver holds a NEW invitation and no room until
-    they accept; once they accept, they are back under a new room key."""
+    they accept; once they accept, they are back under a new room key.
+
+    `devices`: the person's other devices. The invitation is sealed to every
+    device of the person, but the mailbox delivers a person's mail to ONE of
+    their nodes (CIRISServer#982, a known red of the harness), so the device
+    that holds it accepts it, as a person would on whichever device shows it."""
     wait = ctx.args.arrive_wait
+    first = leaver
+    holders = [leaver] + list(devices or [])
     if pair:
         st, body = inviter.api("POST", "/v1/chat", {"key_id": leaver.person})
         ok = st == 200 and isinstance(body, dict) and bool(body.get("invitation_id"))
@@ -193,11 +228,14 @@ def _back(ctx: Ctx, tag: str, leaver: Node, inviter: Node, room: str, voicers: L
                       r"invit|binding|already|contact", answer=str(body)[:300])
         return
     try:
-        wait_for(f"{leaver.name} to hold the new invitation", lambda: _invited(leaver, room), wait)
+        leaver = wait_for(f"{'/'.join(n.name for n in holders)} to hold the new invitation",
+                          lambda: next((n for n in holders if _invited(n, room)), None), wait)
     except MeshError:
-        ctx.step.fail(f"{tag}:invited_again_NOT", "the leaver's inbox never held the new invitation", [inviter, leaver],
-                      r"invit|held|deliver|envelope")
+        ctx.step.fail(f"{tag}:invited_again_NOT", "the leaver's inbox never held the new invitation",
+                      [inviter, *holders], r"invit|held|deliver|envelope")
         return
+    if leaver is not first:
+        ctx.step(f"{tag}:held_on", device=leaver.name, note="the person's other device holds the invitation")
     listed = _lists(leaver, room)
     ctx.step(f"{tag}:no_auto_rejoin", proves="a new invitation is no rejoin: the room is not the leaver's until "
              "they accept", listed=listed)
@@ -251,9 +289,10 @@ def stage_leave_room3(ctx: Ctx) -> None:
     if not room:
         raise MeshError("leave_room3 follows codes_room3")
     old = _row(b, room).get("my_key_id")
+    before = _epoch_before(a, room)
     if _left(ctx, "room3_leave", b, room) is None:
         return
-    _gone(ctx, "room3_leave", old, [a, c], room, 2, ctx.args.arrive_wait)
+    _gone(ctx, "room3_leave", b, old, [a, c], room, 2, ctx.args.arrive_wait, before)
     _back(ctx, "room3_leave", b, a, room, [a, c], 3, old)
 
 
@@ -265,9 +304,10 @@ def stage_leave_pair(ctx: Ctx) -> None:
     if not room:
         raise MeshError("leave_pair follows codes_chat")
     old = _row(b, room).get("my_key_id")
+    before = _epoch_before(a, room)
     if _left(ctx, "pair_leave", b, room) is None:
         return
-    _gone(ctx, "pair_leave", old, [a], room, 1, ctx.args.arrive_wait)
+    _gone(ctx, "pair_leave", b, old, [a], room, 1, ctx.args.arrive_wait, before)
     _back(ctx, "pair_leave", b, a, room, [a], 2, old, pair=True)
 
 
@@ -339,6 +379,7 @@ def stage_leave_others_offline(ctx: Ctx) -> None:
     if not room:
         raise MeshError("leave_others_offline follows codes_chat")
     old = _row(b, room).get("my_key_id")
+    before = _epoch_before(a, room)
     a.stop()
     try:
         wait_for(f"{b.name} to lose its link to {a.name}", lambda: (not _linked_to(b, a)) or None, 60)
@@ -357,7 +398,7 @@ def stage_leave_others_offline(ctx: Ctx) -> None:
         ctx.step.fail("offline:relinked_NOT", "the nodes never linked again after the restart", [a, b],
                       r"dial|link|contact")
         return
-    _gone(ctx, "offline_leave", old, [a], room, 1, max(ctx.args.arrive_wait, 120))
+    _gone(ctx, "offline_leave", b, old, [a], room, 1, max(ctx.args.arrive_wait, 120), before)
     _back(ctx, "offline_leave", b, a, room, [a], 2, old, pair=True)
 
 
@@ -372,6 +413,7 @@ def stage_leave_device(ctx: Ctx) -> None:
     peer = next(p for p in ctx.mesh.people if p.token and p is not owner and p is not new)
     wait = max(ctx.args.arrive_wait, 90)
     old = _row(owner, room).get("my_key_id")
+    before = _epoch_before(peer, room)
     if _left(ctx, "device_leave", new, room) is None:
         return
     try:
@@ -380,8 +422,8 @@ def stage_leave_device(ctx: Ctx) -> None:
     except MeshError:
         ctx.step.fail("device_leave:first_device_follows_NOT", "the person's first device still lists the room "
                       "its second device left", [owner, new], r"resign|left|voice", status=_row(owner, room))
-    _gone(ctx, "device_leave", old, [peer], room, 1, wait)
-    _back(ctx, "device_leave", owner, peer, room, [peer], 2, old, pair=True)
+    _gone(ctx, "device_leave", new, old, [peer], room, 1, wait, before)
+    _back(ctx, "device_leave", owner, peer, room, [peer], 2, old, pair=True, devices=[new])
 
 
 def stage_leave_call(ctx: Ctx) -> None:
@@ -398,6 +440,7 @@ def stage_leave_call(ctx: Ctx) -> None:
     if st != 200 or st2 != 200:
         ctx.step.fail("call_leave:in_call_NOT", "both members must be in the room's call first", [a, b], r"call")
     old = _row(b, room).get("my_key_id")
+    before = _epoch_before(a, room)
     if _left(ctx, "call_leave", b, room) is None:
         return
 
@@ -412,7 +455,7 @@ def stage_leave_call(ctx: Ctx) -> None:
         ctx.step.fail("call_leave:call_ended_NOT", "the leaver's node is still in the room's call", [b], r"call|left")
     for n in (a,):
         n.api("DELETE", f"/v1/chat/{room}/call")
-    _gone(ctx, "call_leave", old, [a], room, 1, ctx.args.arrive_wait)
+    _gone(ctx, "call_leave", b, old, [a], room, 1, ctx.args.arrive_wait, before)
 
 
 def stage_leave_self_room(ctx: Ctx) -> None:
@@ -465,6 +508,7 @@ def stage_leave_cut_off(ctx: Ctx) -> None:
     if not room:
         raise MeshError("leave_cut_off follows codes_chat")
     old = _row(b, room).get("my_key_id")
+    before = _epoch_before(a, room)
     t0 = time.monotonic()
     names = _cut(ctx, b, CUT_S)
     ctx.step("cut_leave:cut", proves="every link of the leaver's node is cut; its API still answers", links=names,
@@ -481,7 +525,7 @@ def stage_leave_cut_off(ctx: Ctx) -> None:
     if rest > 0:
         time.sleep(rest)
     ctx.step("cut_leave:links_back", proves="the wires accept connections again")
-    _gone(ctx, "cut_leave", old, [a], room, 1, max(ctx.args.arrive_wait, 180))
+    _gone(ctx, "cut_leave", b, old, [a], room, 1, max(ctx.args.arrive_wait, 180), before)
     _back(ctx, "cut_leave", b, a, room, [a], 2, old, pair=True)
 
 
