@@ -158,8 +158,86 @@ pub const DEVICE_CLASS: &str = "server";
 /// and one id per room voice (two on a later device of the person, the pen's
 /// key and the voice), so a first device is whole up to 62 rooms and a later
 /// device up to 31; a chat of two is a room. Past that the mailbox cuts the
-/// list without a refusal, and `answer_for` says so.
+/// list without a refusal, and `answer_for` says so. A later device cannot
+/// drop its pen's key from the list: rings and call words are addressed to
+/// it (since 0.7.2; [`mailbox_ids`]). The bound is raised by edge, not here.
 pub const MAILBOX_IDS_KEPT: usize = crate::gone::edge::mesh::frame::MAX_RECIPIENTS_PER_FRAME;
+
+/// **The identity ids a node hands its mailbox, in the order it hands them**
+/// (`RoomsHost::answer_for`). The person's id and the node's own key come
+/// first, so the mailbox's bound ([`MAILBOX_IDS_KEPT`]) never cuts them;
+/// then each room voice's ids, sorted, each once. `voices` holds one entry
+/// per room voice held here: the pen's key id, then the voice's id when it
+/// differs (a later device of the person). Both are claimed: a call's ring,
+/// its answer, end and decline are sealed to a DEVICE's own room key
+/// (`call_ring::send_ring`, since 0.7.2), which on a later device is not its
+/// voice's id; the rest of a room's mail is addressed to the voice.
+#[must_use]
+pub fn mailbox_ids(person: Option<[u8; 32]>, node: Option<[u8; 32]>, voices: &[Vec<[u8; 32]>]) -> Vec<[u8; 32]> {
+    let mut out: Vec<[u8; 32]> = Vec::new();
+    for id in [person, node].into_iter().flatten() {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    let rest: BTreeSet<[u8; 32]> = voices.iter().flatten().copied().filter(|i| !out.contains(i)).collect();
+    out.extend(rest);
+    out
+}
+
+#[cfg(test)]
+mod mailbox_ids_tests {
+    use super::{mailbox_ids, MAILBOX_IDS_KEPT};
+
+    fn id(n: u16) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[..2].copy_from_slice(&n.to_be_bytes());
+        b
+    }
+
+    #[test]
+    fn the_person_and_the_node_are_told_first_and_one_room_is_one_id_on_a_first_device() {
+        // Ids that sort BEFORE the room ids, and ids that sort after: the
+        // order is the list's, never the bytes'.
+        let (person, node) = (id(0xFFFF), id(0xFFFE));
+        let rooms: Vec<Vec<[u8; 32]>> = (1..=10).map(|n| vec![id(n)]).collect();
+        let l = mailbox_ids(Some(person), Some(node), &rooms);
+        assert_eq!(&l[..2], &[person, node]);
+        assert_eq!(l.len(), 2 + 10, "one id per room on the device that founded each voice");
+    }
+
+    #[test]
+    fn a_later_device_claims_its_own_key_and_the_voice_in_each_room() {
+        // CIRISServer#1073 round 2: a ring is sealed to the device's own room
+        // key, the rest of the room's mail to the voice: both are claimed.
+        let (person, node) = (id(0x0001), id(0x0002));
+        let rooms: Vec<Vec<[u8; 32]>> = (0..10u16).map(|n| vec![id(0x100 + n), id(0x200 + n)]).collect();
+        let l = mailbox_ids(Some(person), Some(node), &rooms);
+        assert_eq!(&l[..2], &[person, node]);
+        assert_eq!(l.len(), 2 + 20, "two ids per room on a later device");
+        for r in &rooms {
+            assert!(r.iter().all(|i| l.contains(i)), "both the device's key and the voice are claimed");
+        }
+    }
+
+    #[test]
+    fn past_the_bound_the_person_and_the_node_are_still_inside_it() {
+        let (person, node) = (id(0xFFFF), id(0xFFFE));
+        let rooms: Vec<Vec<[u8; 32]>> = (0..50u16).map(|n| vec![id(0x100 + n), id(0x200 + n)]).collect();
+        let l = mailbox_ids(Some(person), Some(node), &rooms);
+        assert!(l.len() > MAILBOX_IDS_KEPT, "this list is over the bound: {}", l.len());
+        let kept = &l[..MAILBOX_IDS_KEPT];
+        assert!(kept.contains(&person) && kept.contains(&node));
+    }
+
+    #[test]
+    fn an_id_given_twice_is_told_once() {
+        let person = id(7);
+        let l = mailbox_ids(Some(person), Some(person), &[vec![person, id(8)], vec![id(8)]]);
+        assert_eq!(l, vec![person, id(8)]);
+        assert_eq!(mailbox_ids(None, None, &[]), Vec::<[u8; 32]>::new());
+    }
+}
 /// The sealed store this module keeps its voices and binding keys in.
 const VOICES_FILE: &str = "server-room-voices.db";
 
@@ -3010,10 +3088,12 @@ impl RoomsHost {
         let mut ids: BTreeSet<[u8; 32]> = BTreeSet::new();
         // The two ids that are told FIRST, so the mailbox's bound on the
         // list never cuts them (see where the list is told, below).
-        let mut first: Vec<[u8; 32]> = Vec::new();
-        if let Some(p) = identity_ref_thumbprint(person) {
+        let person_id = identity_ref_thumbprint(person);
+        let mut node_id: Option<[u8; 32]> = None;
+        // Each room voice's ids, as `mailbox_ids` takes them.
+        let mut voice_ids: Vec<Vec<[u8; 32]>> = Vec::new();
+        if let Some(p) = person_id {
             ids.insert(p);
-            first.push(p);
         }
         // This node's own key (CIRISServer#1073): while a room key of this
         // node is not seated yet (a join's proposal, rows and binding
@@ -3021,9 +3101,8 @@ impl RoomsHost {
         // which routes at once (edge `mail_claim`: `node_answers_for`); the
         // room key would be refused until the widening that seats it counts.
         if let Some(n) = self.mesh().and_then(|m| identity_ref_thumbprint(m.key_id())) {
-            if ids.insert(n) {
-                first.push(n);
-            }
+            ids.insert(n);
+            node_id = Some(n);
         }
         let mut unreadable = 0usize;
         // A room key claimed BEFORE it is seated is claimed again once it is
@@ -3086,11 +3165,17 @@ impl RoomsHost {
                         cu.extend(of_voice.iter().copied());
                     }
                 }
-                ids.extend(of_voice);
+                ids.extend(of_voice.iter().copied());
+                voice_ids.push(of_voice);
             }
         }
+        // The order the mailbox is told the ids in (`mailbox_ids`): the
+        // person's id and the node's key first, then every room id.
+        let ordered = mailbox_ids(person_id, node_id, &voice_ids);
         if !reclaim.is_empty() {
-            let without: Vec<[u8; 32]> = ids.iter().filter(|i| !reclaim.contains(*i)).copied().collect();
+            // Ordered as the full list, so the person and the node stay
+            // first in this short-lived list too.
+            let without: Vec<[u8; 32]> = ordered.iter().filter(|i| !reclaim.contains(*i)).copied().collect();
             let dropped = match self.mesh() {
                 Some(m) => {
                     let g = m.handle().await;
@@ -3146,8 +3231,7 @@ impl RoomsHost {
             // node's key go first, so a cut takes room ids only, and a list
             // over the bound is said here: mail for the cut rooms does not
             // reach this node until the bound is raised.
-            let mut list = first.clone();
-            list.extend(ids.iter().copied().filter(|i| !first.contains(i)));
+            let list = ordered;
             if n > MAILBOX_IDS_KEPT {
                 tracing::warn!(
                     recipients = n,
