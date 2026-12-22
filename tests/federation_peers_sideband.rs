@@ -1,7 +1,6 @@
 //! The #261 federation-peers WRITE SIDEBAND + SAS — the agent-compat routes
 //! the CIRISAgent wave-2 DRY purge deletes from Python:
 //!
-//!   - `PUT /v1/federation/peers/{key_id}/trust` (OWNER)
 //!   - `PUT /v1/federation/peers/{key_id}/appearance` (OWNER)
 //!   - `PUT /v1/federation/peers/{key_id}/sas` (OWNER)
 //!   - `GET /v1/federation/peers/{key_id}/sas` (open read)
@@ -10,10 +9,12 @@
 //! listener (full HTTP + auth stack), mirroring `tests/federation_admin.rs`,
 //! and proves:
 //!
-//!   1. The sideband PUT/GET ROUND-TRIP: an owner PUT of trust + appearance
+//!   1. The sideband PUT/GET ROUND-TRIP: an owner PUT of appearance
 //!      lands in the config-as-CEG store and is overlaid on BOTH the peer
 //!      detail read and the peer list read (the `{"data": LocalPeerState}`
-//!      envelope carries the fresh state immediately).
+//!      envelope carries the fresh state immediately). The trust PUT is the
+//!      block's from 0.7.7, on the chat state (`tests/peer_block_v62.rs`,
+//!      CIRISServer#1023).
 //!   2. The SAS leg: GET serves the deterministic `ciris_edge::sas` words +
 //!      digits (recomputed independently in the test — byte-equal), and the
 //!      owner PUT records the out-of-band verification state the GET then
@@ -279,19 +280,6 @@ async fn owner_sideband_put_get_round_trip() {
     let (base, _h) = serve(Arc::clone(&engine)).await;
     let client = reqwest::Client::new();
 
-    // ── PUT trust → the {"data": LocalPeerState} envelope carries it ──────────
-    let resp = client
-        .put(format!("{base}/v1/federation/peers/{PEER_KEY_ID}/trust"))
-        .bearer_auth(&owner)
-        .json(&serde_json::json!({ "trust": "blocked" }))
-        .send()
-        .await
-        .expect("PUT trust");
-    assert_eq!(resp.status(), 200, "owner trust PUT must succeed");
-    let json: serde_json::Value = resp.json().await.expect("trust response json");
-    assert_eq!(json["data"]["key_id"], PEER_KEY_ID);
-    assert_eq!(json["data"]["trust"], "blocked");
-
     // ── PUT appearance (partial tuple — icon + fg only) ───────────────────────
     let resp = client
         .put(format!(
@@ -308,9 +296,8 @@ async fn owner_sideband_put_get_round_trip() {
     let json: serde_json::Value = resp.json().await.expect("appearance response json");
     assert_eq!(json["data"]["appearance"]["icon"], "satellite");
     assert_eq!(json["data"]["appearance"]["fg_color"], "#ffffff");
-    // The earlier trust write survives the appearance write (read-modify-write
-    // on ONE sideband row, not last-writer-clobbers).
-    assert_eq!(json["data"]["trust"], "blocked");
+    // No refusal of the peer stands: the directory default.
+    assert_eq!(json["data"]["trust"], "trusted");
 
     // ── GET detail overlays the sideband ──────────────────────────────────────
     let resp = client
@@ -320,7 +307,7 @@ async fn owner_sideband_put_get_round_trip() {
         .expect("GET peer detail");
     assert_eq!(resp.status(), 200);
     let json: serde_json::Value = resp.json().await.expect("detail json");
-    assert_eq!(json["peer"]["trust"], "blocked");
+    assert_eq!(json["peer"]["trust"], "trusted");
     assert_eq!(json["peer"]["appearance"]["icon"], "satellite");
 
     // ── GET list overlays the sideband too ────────────────────────────────────
@@ -337,7 +324,7 @@ async fn owner_sideband_put_get_round_trip() {
         .iter()
         .find(|p| p["key_id"] == PEER_KEY_ID)
         .expect("seeded peer present in list");
-    assert_eq!(peer["trust"], "blocked");
+    assert_eq!(peer["trust"], "trusted");
     assert_eq!(peer["appearance"]["icon"], "satellite");
 
     // ── GET sas — deterministic ciris_edge::sas words + digits ────────────────
@@ -419,25 +406,25 @@ async fn unauthorized_and_unknown_peer_are_rejected() {
     let observer = mint_session(&engine, "wa-observer", WaRole::Observer).await;
     let (base, _h) = serve(Arc::clone(&engine)).await;
     let client = reqwest::Client::new();
-    let body = serde_json::json!({ "trust": "blocked" });
+    let body = serde_json::json!({ "appearance": { "icon": "satellite" } });
 
     // No bearer at all → 401.
     let no_auth = client
-        .put(format!("{base}/v1/federation/peers/{PEER_KEY_ID}/trust"))
+        .put(format!("{base}/v1/federation/peers/{PEER_KEY_ID}/appearance"))
         .json(&body)
         .send()
         .await
-        .expect("PUT trust (no auth)");
+        .expect("PUT appearance (no auth)");
     assert_eq!(no_auth.status(), 401, "missing session ⇒ 401");
 
     // Insufficient role (Observer, not SYSTEM_ADMIN) → 403.
     let forbidden = client
-        .put(format!("{base}/v1/federation/peers/{PEER_KEY_ID}/trust"))
+        .put(format!("{base}/v1/federation/peers/{PEER_KEY_ID}/appearance"))
         .bearer_auth(&observer)
         .json(&body)
         .send()
         .await
-        .expect("PUT trust (observer)");
+        .expect("PUT appearance (observer)");
     assert_eq!(forbidden.status(), 403, "non-owner role ⇒ 403");
 
     // Neither rejected call wrote a sideband: the read still serves the
@@ -455,24 +442,24 @@ async fn unauthorized_and_unknown_peer_are_rejected() {
 
     // Unknown peer → 404 PEER_NOT_FOUND (the agent's envelope shape).
     let missing = client
-        .put(format!("{base}/v1/federation/peers/no-such-peer/trust"))
+        .put(format!("{base}/v1/federation/peers/no-such-peer/appearance"))
         .bearer_auth(&owner)
         .json(&body)
         .send()
         .await
-        .expect("PUT trust (unknown peer)");
+        .expect("PUT appearance (unknown peer)");
     assert_eq!(missing.status(), 404, "unknown peer ⇒ 404");
     let json: serde_json::Value = missing.json().await.expect("404 json");
     assert_eq!(json["error"], "PEER_NOT_FOUND");
     assert_eq!(json["key_id"], "no-such-peer");
 
-    // A garbage trust token → 400 (vocabulary locked to EdgePeerTrust).
+    // A member the agent's model forbids → 400 (`deny_unknown_fields`).
     let bad_vocab = client
-        .put(format!("{base}/v1/federation/peers/{PEER_KEY_ID}/trust"))
+        .put(format!("{base}/v1/federation/peers/{PEER_KEY_ID}/appearance"))
         .bearer_auth(&owner)
-        .json(&serde_json::json!({ "trust": "bestie" }))
+        .json(&serde_json::json!({ "appearance": { "bestie": "yes" } }))
         .send()
         .await
-        .expect("PUT trust (bad vocab)");
-    assert_eq!(bad_vocab.status(), 400, "unknown trust token ⇒ 400");
+        .expect("PUT appearance (bad member)");
+    assert_eq!(bad_vocab.status(), 400, "unknown appearance member ⇒ 400");
 }

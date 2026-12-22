@@ -354,6 +354,8 @@ pub mod operations_catalogue;
 /// 0.6 rev 20: `GET /v1/node/state`, the operator's read over 0.6's planes.
 pub mod operator_surface;
 pub mod peer;
+/// 0.7.7: a block refuses the peer and leaves the rooms of two (CIRISServer#1023, #1035 step 1).
+pub mod peer_block;
 /// Mount-by-proxy router (CIRISServer#80) — reverse-proxy a path prefix to a
 /// sibling service's upstream base URL, so an out-of-process brain folds onto the
 /// node's one read-API. Used by the Python adapter bridge (`py_adapter`).

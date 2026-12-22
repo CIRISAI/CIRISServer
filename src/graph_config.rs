@@ -621,7 +621,7 @@ pub async fn author_in_force(engine: &Arc<Engine>, key: &str) -> Result<Option<&
 /// home the engine handed in is the agent's, and node configuration is never
 /// signed by an agent's key (CC 3.3.1, 3.1.9); on a standalone node it is the
 /// engine itself.
-fn plane_engine(engine: &Engine) -> Result<Engine> {
+pub(crate) fn plane_engine(engine: &Engine) -> Result<Engine> {
     crate::node_key::node_engine(engine).map_err(|e| anyhow!("config plane: {e}"))
 }
 
@@ -679,7 +679,7 @@ const CONFIG_READ_LIMIT: i64 = 512;
 /// `AttestationFilter` already carried every predicate this needs. The fix is
 /// to stop doing the substrate's job in application code.
 /// This node's pen: the key the engine signs with.
-async fn node_pen(engine: &Engine) -> Result<ciris_persist::ask::produce::Pen> {
+pub(crate) async fn node_pen(engine: &Engine) -> Result<ciris_persist::ask::produce::Pen> {
     let signer = engine
         .composite_signer("ciris_server.config")
         .map_err(|e| anyhow!("this engine's key: {e}"))?;
