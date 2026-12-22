@@ -446,7 +446,14 @@ persist majors):
   (the fabric IS the config; all config is signed `config:*` CEG, owner-authored,
   runtime-reconciled, replicated). See §3.4.
 - **0.6** — co-bump `ciris-registry-core` ([CIRISRegistry#76](https://github.com/CIRISAI/CIRISRegistry/issues/76); narrowed to co-bump, no API change — we adapt).
-- **1.0** — co-bump + de-stub `ciris-node-core` ([CIRISNodeCore#38](https://github.com/CIRISAI/CIRISNodeCore/issues/38)).
+- **1.0** — **rebuild** the wanted parts of `ciris-node-core` in the server, on the
+  Kernel and Persist: feeds, contributions and votes, the credits and expertise
+  ledgers, and deferral routing. See [`FSD/SERVER_1.0_PLAN.md`](FSD/SERVER_1.0_PLAN.md)
+  and [#1075](https://github.com/CIRISAI/CIRISServer/issues/1075).
+  *(Until 2026-12-22 this line read "co-bump + de-stub `ciris-node-core`
+  ([CIRISNodeCore#38](https://github.com/CIRISAI/CIRISNodeCore/issues/38))". The
+  crate cannot be co-bumped: it is built on Persist's `cirisnode` feature, which
+  Persist deleted in 63.0.0. CIRISNodeCore is now specification only.)*
 
 **No core API change is needed (adapt, don't fix):** `attach_handler` is unchanged;
 registry wires via `build_client(Some(engine))` + `http::serve(..., transport_pubkeys)`;
