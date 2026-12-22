@@ -727,9 +727,21 @@ fn kind_of(row: &ciris_persist::federation::edition2::door::AdmittedRow) -> Opti
         .and_then(Kind::of_dimension)
 }
 
+/// Persist's token where the bytes offered are for a row this node holds as
+/// withdrawn (63.4.0).
+pub(crate) const ROW_WITHDRAWN: &str = "row_withdrawn";
+
 fn blob_plane_error(e: &BlobPlaneError) -> Response {
     match e {
         BlobPlaneError::Waiting { lacks } => waiting(lacks.iter().map(RowId::hex).collect()),
+        // The pipeline withdrew the row: its bytes are not kept, now or on a
+        // second try (Persist 63.4.0's byte doors). Final, so not a 503.
+        BlobPlaneError::Directory(ciris_persist::federation::Error::PurgeRefused { token, .. }) if *token == ROW_WITHDRAWN => refuse(
+            StatusCode::GONE,
+            "builds.row_withdrawn",
+            ROW_WITHDRAWN,
+            "this row was withdrawn by its pipeline; this node keeps no blob for it",
+        ),
         other => refuse(StatusCode::SERVICE_UNAVAILABLE, "builds.store_unavailable", "store_unavailable", other.to_string()),
     }
 }
