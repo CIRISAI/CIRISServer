@@ -10,8 +10,8 @@
 //!    a larger room is not left.
 //!
 //! A second block writes nothing new; any other word withdraws the refusal and
-//! rejoins nothing; a delegate may do neither; the node names `peer:block` in
-//! its conformance features.
+//! rejoins nothing; a delegate may do neither; the answer says what a block
+//! does not refuse yet, and the node does not name `peer:block` until it does.
 //!
 //! One node, no mesh: what crosses nodes is the harness scenario
 //! (`harness/scenarios_077/block_scenarios.py`).
@@ -108,6 +108,11 @@ async fn a_block_refuses_the_peer_and_leaves_the_room_of_two_only() {
     assert_eq!(got["data"]["trust"], json!("blocked"), "{got}");
     assert_eq!(got["block"]["refused"], json!(true), "{got}");
     assert_eq!(got["block"]["already_refused"], json!(false), "{got}");
+    assert_eq!(
+        got["block"]["not_yet"],
+        json!(["invitation", "contact_request", "direct_link"]),
+        "the answer says what a block does not refuse yet: {got}"
+    );
     let rows = got["block"]["refusal_rows"].as_array().expect("refusal_rows").clone();
     assert_eq!(rows.len(), 1, "one refusal row: {got}");
     let left: Vec<String> = got["block"]["left_rooms"]
@@ -203,12 +208,15 @@ async fn a_block_names_a_known_peer_and_not_oneself() {
     assert!(refused(&alice).await.is_empty());
 }
 
+/// Not named while a block still lets an invitation, a contact request or a
+/// direct link through (`peer_block::NOT_YET`): the app's text would promise
+/// more than the node does (CIRISServer#1023).
 #[tokio::test]
-async fn the_node_names_peer_block() {
+async fn the_node_does_not_name_peer_block_yet() {
     let alice = Person::new("block-word-alice").await;
     let declared = ciris_server::conformance::declared(&alice.engine).await;
     assert!(
-        declared.features.iter().any(|f| f == "peer:block"),
+        !declared.features.iter().any(|f| f == "peer:block"),
         "features: {:?}",
         declared.features
     );

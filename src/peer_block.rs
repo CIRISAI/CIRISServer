@@ -56,10 +56,35 @@ use crate::contacts_chat::{require_owner, require_verb, ChatState, Owner};
 use crate::gone::persist::prelude::Engine;
 use crate::rooms::{RoomView, Writer};
 
-/// The word in `features` of `GET /v1/federation/conformance` that says this
-/// node serves a block that refuses (CIRISServer#1023): the app turns its
-/// block text back on from it, never from a version (CIRISClient#512).
+/// The word in `features` of `GET /v1/federation/conformance` that will say
+/// this node serves a block that refuses (CIRISServer#1023): the app turns its
+/// "all traffic will be refused" text back on from it, never from a version
+/// (CIRISClient#512).
+///
+/// **Not named yet.** It is named only once everything in [`NOT_YET`] is
+/// refused; until then the word would promise what the node does not do,
+/// which is #1023's own defect. `tests::the_word_is_not_named_while_gaps_stand`
+/// holds that.
 pub const FEATURE: &str = "peer:block";
+
+/// What still reaches this node from a blocked person at persist 63.3.1 /
+/// edge 47.6, stated in every block answer (`block.not_yet`) so a caller is not
+/// told more than happens:
+///
+/// - `invitation`: a new invitation. Its rows are signed by a fresh room key
+///   that persist's `refused_at` does not tie to the person, and the server
+///   holds an invitation whatever the door said of its rows.
+/// - `contact_request`: a contact request, an addressed owner binding, which
+///   CC 3.4 lists among the rows a node still takes ("an owner-binding of the
+///   peer").
+/// - `direct_link`: the direct link. Persist's `may_show_address` reads no
+///   refusal, so the yes does not end (CC 5.4.6).
+pub const NOT_YET: &[&str] = &["invitation", "contact_request", "direct_link"];
+
+/// What a block refuses today: every row the person, a device of theirs or a
+/// node they own signs, outside a room both are in (persist's admission door,
+/// CC 3.4); and the rooms of two, which the blocker leaves.
+const REFUSES: &[&str] = &["rows_they_sign_outside_a_shared_room", "rooms_of_two_left"];
 
 /// The trust word that blocks.
 const BLOCKED: &str = "blocked";
@@ -357,6 +382,8 @@ async fn block(
                 "already_refused": already,
                 "left_rooms": left,
                 "rooms_not_left": not_left,
+                "refuses": REFUSES,
+                "not_yet": NOT_YET,
             },
         })),
     )
@@ -414,6 +441,28 @@ mod tests {
     #[test]
     fn the_feature_word_is_the_one_the_app_reads() {
         assert_eq!(FEATURE, "peer:block");
+    }
+
+    /// **The node does not name `peer:block` while a block lets things through.**
+    /// The app's text says all traffic will be refused. Three gaps must close
+    /// first (CIRISServer#1023, #1035 step 1):
+    /// 1. a new invitation from the blocked person still arrives (persist
+    ///    `ask::claims::refused_at` does not resolve a room key to its person;
+    ///    the server's `hold_invitation` ignores the door's verdict);
+    /// 2. the direct link is not ended (persist `ask::reads::may_show_address`
+    ///    reads no refusal; CC 5.4.6);
+    /// 3. a contact request may arrive (CC 3.4 takes "an owner-binding of the
+    ///    peer").
+    /// When they close, empty [`NOT_YET`], name the word in `conformance.rs`,
+    /// and turn this test around.
+    #[test]
+    fn the_word_is_not_named_while_gaps_stand() {
+        let conformance = include_str!("conformance.rs");
+        assert!(!NOT_YET.is_empty(), "NOT_YET is empty: name the word and turn this test around");
+        assert!(
+            !conformance.contains("peer_block::FEATURE") && !conformance.contains(FEATURE),
+            "conformance.rs names the block's feature word while {NOT_YET:?} still reach the node"
+        );
     }
 
     /// The body is the agent's shape, strictly.

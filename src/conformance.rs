@@ -667,10 +667,6 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 // and the logs (and Wipe its secrets); the app words its
                 // dialogs by this.
                 crate::system_data::FEATURE_RESET_CLEARS_ASSISTANT_FILES.to_owned(),
-                // 0.7.7: a block writes the refusal and leaves the rooms of
-                // two (CIRISServer#1023); the app turns its block text back
-                // on from this word (CIRISClient#512).
-                crate::peer_block::FEATURE.to_owned(),
             ];
             // 0.7.4: the routes this node does not serve reach its folded
             // agent through it (`crate::proxy::BrainProxy`).
