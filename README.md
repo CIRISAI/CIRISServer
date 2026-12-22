@@ -403,10 +403,10 @@ that intention binds, because pretending a copyright license can carry it would 
   CIRIS Constitution. Forks are welcome under the AGPL; calling an unethical deployment by
   this project's name is not.
 - **The community is governed by the Constitution.** Contribution, maintainer support,
-  partnership, and any commercial licensing beyond the AGPL are extended only to
-  Constitution-aligned uses, at the maintainers' discretion.
+  and partnership are extended only to Constitution-aligned uses, at the maintainers'
+  discretion.
 
-If your use case needs a grant the AGPL does not give, the ethical-use review IS the
-licensing conversation: contact the maintainers.
+The AGPL-3.0 is the only license this code is offered under. There is no commercial or
+other dual license, for anyone.
 
 The license identifier is `AGPL-3.0-or-later`.
