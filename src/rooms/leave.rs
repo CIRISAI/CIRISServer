@@ -139,7 +139,7 @@ impl Voices {
     }
 
     /// The inviter (the inviting voice) this person declined in `room` here.
-    async fn declined_inviter(&self, room: &str) -> Result<Option<String>> {
+    pub(super) async fn declined_inviter(&self, room: &str) -> Result<Option<String>> {
         Ok(self
             .kv
             .get(format!("inv_declined/{room}").as_bytes())

@@ -683,6 +683,10 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 // owner-binding half of approving a CI key is missing
                 // (CIRISServer#1051); a test keeps them out.
                 crate::accord_canonical::FEATURE.to_owned(),
+                // 0.7.7: a connect request outlives the call that made it, is
+                // tried again by itself, and can be followed
+                // (`GET /v1/contacts/connect-requests`).
+                crate::connect_requests::FEATURE.to_owned(),
             ];
             // 0.7.4: the routes this node does not serve reach its folded
             // agent through it (`crate::proxy::BrainProxy`).

@@ -156,6 +156,13 @@ pub fn phase() -> Phase {
     *phase_tx().borrow()
 }
 
+/// The phase as it changes, for a loop that has something else to wait for too
+/// (`connect_requests`: coming to the front makes its open requests due).
+#[must_use]
+pub fn watch_phase() -> watch::Receiver<Phase> {
+    phase_tx().subscribe()
+}
+
 /// Wait until the node is in the foreground. Returns at once when it is.
 pub async fn foreground() {
     let mut rx = phase_tx().subscribe();

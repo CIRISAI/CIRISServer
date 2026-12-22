@@ -594,6 +594,8 @@ async fn block(
         Ok(x) => x,
         Err(r) => return r,
     };
+    // Nothing more is sent to a person who is blocked (0.7.7).
+    let _ = crate::connect_requests::stop(&st.rooms, &owner.key_id, peer, crate::connect_requests::reason::BLOCKED).await;
     let peer_nodes = peer_nodes_of(st, peer).await;
     let (left, not_left) = leave_rooms_of_two(st, owner, &pen, peer, &peer_nodes).await;
     let held = held_invitations_from(st, peer, &peer_nodes).await;
@@ -645,6 +647,11 @@ async fn unblock_and_label(
             Ok(k) => k,
             Err(r) => return r,
         };
+    if trust == BLOCKED {
+        // The label alone refuses nothing, but whoever sets it does not want
+        // their own request to that person to go on (0.7.7).
+        let _ = crate::connect_requests::stop(&st.rooms, &owner.key_id, peer, crate::connect_requests::reason::BLOCKED).await;
+    }
     // A legacy `refused_peers` set may still name the peer: it is read, never
     // written, and ends only with its `config:admission` row (CC 3.4).
     let refused = refused_here(&st.engine).await.contains(peer);

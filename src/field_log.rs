@@ -94,16 +94,80 @@ impl Refusals {
     }
 }
 
+/// **A node linked and was refused** (0.7.7): one line with its short id per
+/// (node, reason), said again after [`LINK_SAID_AGAIN`]. A person whose
+/// contact cannot connect reads here that the other device came, and why it
+/// was turned away; the coalesced refusal line above names a link number only.
+#[derive(Default)]
+pub struct LinkRefusals {
+    said: std::collections::HashMap<(String, &'static str), Instant>,
+}
+
+/// See [`LinkRefusals`].
+const LINK_SAID_AGAIN: Duration = Duration::from_secs(600);
+/// The most (node, reason) pairs remembered: strangers dial a serve node all
+/// day, and past this they are counted in the coalesced lines only.
+const LINKS_SAID: usize = 512;
+
+impl LinkRefusals {
+    /// Whether to say that `who` was refused with `token` at `now`.
+    pub fn due(&mut self, who: &str, token: &'static str, now: Instant) -> bool {
+        // The tokens of a link's bring-up (edge `mesh_peer_*`), not a row's or
+        // a frame's on a link that stands.
+        if !token.starts_with("mesh_peer_") || matches!(token, "mesh_peer_apply_refused" | "mesh_peer_no_consumer") {
+            return false;
+        }
+        if self.said.len() >= LINKS_SAID {
+            self.said.retain(|_, at| now.duration_since(*at) < LINK_SAID_AGAIN);
+        }
+        let key = (who.to_owned(), token);
+        match self.said.get(&key) {
+            Some(at) if now.duration_since(*at) < LINK_SAID_AGAIN => false,
+            None if self.said.len() >= LINKS_SAID => false,
+            _ => {
+                self.said.insert(key, now);
+                true
+            }
+        }
+    }
+}
+
+/// Who is at the other end of the link a refusal came from, in six characters:
+/// the node edge attributed it to, or its address in the mesh while edge has
+/// attributed it to nobody (edge does not tell the host whom an unproven
+/// hello claims to be). `None`: not a link, or it is gone already.
+fn other_end(scope: &Scope) -> Option<String> {
+    let Scope::Link(h) = scope else { return None };
+    let links = crate::mesh_runtime::current()?.with_handle(|m| m.peers())?;
+    let link = links.into_iter().find(|p| p.link == *h)?;
+    match (link.peer, link.destination) {
+        (Some(p), _) => Some(format!("node {}", crate::connect_requests::short(&p.0))),
+        (None, Some(d)) => Some(format!("the node at {}", hex::encode(&d[..3]))),
+        (None, None) => None,
+    }
+}
+
 /// Drain edge's refusal feed for the node's life, coalesced per window. The
 /// feed can be taken once; a node without it logs nothing here.
 pub fn spawn_refusals(mut rx: tokio::sync::mpsc::Receiver<TelemetryEvent>) {
     tokio::spawn(async move {
         let mut acc = Refusals::default();
+        let mut links = LinkRefusals::default();
         let mut tick = crate::loop_cadence::Cadence::new("field_refusals", WINDOW);
         loop {
             tokio::select! {
                 ev = rx.recv() => match ev {
-                    Some(e) => acc.add(&e),
+                    Some(e) => {
+                        acc.add(&e);
+                        if let Some(who) = other_end(&e.scope) {
+                            if links.due(&who, e.token, Instant::now()) {
+                                tracing::info!(
+                                    target: crate::connect_requests::LOG_TARGET,
+                                    "a node linked and was refused: {who}: {}", e.token
+                                );
+                            }
+                        }
+                    }
                     None => break,
                 },
                 () = tick.tick() => { acc.flush(); }
@@ -339,6 +403,26 @@ mod tests {
         assert_eq!(short("urn:ietf:params:oauth:ckt:sha-256:jw41tCGZHwI_3TkOpufV"), "I_3TkOpufV");
         assert_eq!(short("ciris-node-bootstrap-mj4qwr2n4m"), "mj4qwr2n4m");
         assert_eq!(short("abc"), "abc");
+    }
+
+    /// A refused link is said once per node and reason, again after ten
+    /// minutes, never for a row refused on a link that stands, and the memory
+    /// of it is bounded.
+    #[test]
+    fn a_refused_link_is_said_once_per_node_and_reason() {
+        let mut l = LinkRefusals::default();
+        let t = Instant::now();
+        assert!(l.due("node abc123", "mesh_peer_no_route_after_hello", t));
+        assert!(!l.due("node abc123", "mesh_peer_no_route_after_hello", t));
+        assert!(l.due("node abc123", "mesh_peer_handshake_timeout", t), "another reason is news");
+        assert!(l.due("node def456", "mesh_peer_no_route_after_hello", t), "another node is news");
+        assert!(!l.due("node abc123", "mesh_row_refused", t));
+        assert!(!l.due("node abc123", "mesh_peer_apply_refused", t));
+        assert!(l.due("node abc123", "mesh_peer_no_route_after_hello", t + LINK_SAID_AGAIN));
+        for i in 0..2_000 {
+            l.due(&format!("node {i}"), "mesh_peer_handshake_timeout", t);
+        }
+        assert!(l.said.len() <= LINKS_SAID);
     }
 
     #[test]

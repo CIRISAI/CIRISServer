@@ -332,3 +332,47 @@ Catalogue v6 (CC first, then the server re-vendors) adds `contact.request.{pendi
 accepted, ignored, declined}`. T2 promises pending → accepted and ignored.
 `declined` waits as AWAITING_ENTRY "CIRISPersist#1121" until the door lands.
 
+
+## 9. Connect requests (0.7.7, feature `contacts:connect-request`)
+
+Asking to connect with a person is the node's own work, not the call's. A record
+is written first; a repeat joins it; it goes on after the caller, after the
+session and after a restart. `src/connect_requests.rs` keeps the requests,
+`src/rooms/connect.rs` does what each needs in the rooms.
+
+- `x-ciris-request-id` (eight of `a-z0-9`) on `POST /v1/contacts` and
+  `POST /v1/chat` names the call in the log and the record, and rides INSIDE the
+  sealed invitation (`request_id`, read by name only, so an older receiver never
+  sees it). It starts nothing.
+- `connect_request: true` in the body of either route: the answer carries
+  `request`. `POST /v1/chat` then answers as soon as the room is there
+  (`state: "invited"`), or 202 with `community_id: null` after 20 s. Without it
+  the answers are those of 0.7.6; the work outlives the caller all the same.
+
+| Route | Who | Answers |
+|---|---|---|
+| `GET /v1/contacts/connect-requests[?key_id=]` | the owner's session (no delegate) | 200 `{requests: [entry], total}` |
+| `POST /v1/contacts/connect-requests/{request_id}/try` | the same | 200 the entry; 404 `connect.not_found` |
+| `DELETE /v1/contacts/connect-requests/{request_id}` | the same | 200 the entry, `stopped`; 404 `connect.not_found` |
+
+An entry: `request_id, key_id, direction, stage, reason_id, since, started_at,
+next_try_at, tries, community_id, waits_on: [{who, id, answer, reason?}]`.
+
+- `out`: `preparing`, `finding_keys`, `sending`, `held_for_them` (a mail node took
+  it: edge says "holds it or passed it on" and no more), `delivered` (their node
+  took it), `accepted`, `declined` (their signed decline is held here), `stopped`
+  (cancelled, contact removed, person blocked, id unreadable). A missing key never
+  stops a request.
+- `in`: `arrived`, `waiting`, `not_shown`, each with why. Kept on the receiving node
+  and answered to its owner's session; nothing about it is sent, so to a sender a
+  block looks like `delivered`.
+- `rows_not_kept` carries `reason`: persist's own word for why the rows held do not
+  read (`waiting_on_rows`, `undecided`, `unreadable_row`, `store_error`), or
+  `not_arrived` where the offered rows never reached the store.
+
+A try is made when rows land, when a node links, when the app comes to the front,
+and on a timer from 30 s growing to 10 min; at most two ask other nodes at once.
+An invitation a mail node held for its two hours is sealed again, with the same
+signed proposal, until that proposal closes. The room list says
+`unfinished_chat: true` on a chat this device began, with nobody else in it, no
+message, and no request working on it; the node never removes it.

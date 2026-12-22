@@ -941,8 +941,26 @@ struct AddContactRequest {
     /// reachable without the directory.
     #[serde(alias = "code", alias = "contact")]
     key_id: String,
+    /// 0.7.7: also ask to connect with the person: a room of two is made and
+    /// they are invited, by the node, for as long as it takes
+    /// (`connect_requests`). The answer then carries `request`.
+    #[serde(default)]
+    connect_request: bool,
+    /// As `POST /v1/chat`'s: signed rows (hex) that introduce the person's
+    /// devices. Read with `connect_request` only.
+    #[serde(default)]
+    introduction: Vec<String>,
 }
 
+/// What the node goes on with by itself once the contact is recorded
+/// ([`crate::connect_requests`]).
+struct AddWork {
+    /// The id of the call.
+    request_id: String,
+    /// Also ask to connect; with the signed rows (hex) that introduce the
+    /// person's devices.
+    connect: Option<Vec<String>>,
+}
 
 /// `POST /v1/contacts` — add a contact by fedID.
 ///
@@ -987,7 +1005,27 @@ async fn add_contact(
     // joined by the add-device code holds none: the add asks the person's
     // other node to address them (below).
     let pen = crate::communities::pen_of(&st, &headers, &owner).await.ok();
-    add_contact_for_owner(st, owner, req.key_id.trim().to_owned(), pen).await
+    let connect = if req.connect_request {
+        if let Err(r) = crate::communities::introduction_of(&req.introduction) {
+            return r;
+        }
+        Some(req.introduction)
+    } else {
+        None
+    };
+    let work = AddWork { request_id: crate::connect_requests::id_of(&headers), connect };
+    // In a task of its own (0.7.7): an app that gives up while the person is
+    // looked up (up to 12 s) must not leave the contact half recorded, and a
+    // request that was asked for must be made.
+    match crate::workload::spawn_carried(add_contact_for_owner(st, owner, req.key_id.trim().to_owned(), pen, work)).await {
+        Ok(r) => r,
+        Err(e) => crate::auth::refusal::refuse_detail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "contacts.store_unavailable",
+            "This device could not read its contact records. Nothing was changed. Try again shortly.",
+            format!("the add did not finish: {e}"),
+        ),
+    }
 }
 
 /// The add-contact ladder for an ALREADY-AUTHORIZED owner — the body of
@@ -1032,6 +1070,7 @@ async fn add_contact_for_owner(
     owner: Owner,
     key_id: String,
     pen: Option<crate::rooms::Writer>,
+    work: AddWork,
 ) -> Response {
     // 0.6 rev 18: a contact is the dial hint of each node a pasted node or
     // user code names (persist 62 `edition2::contact`: local, unsigned, never
@@ -1217,57 +1256,50 @@ async fn add_contact_for_owner(
             crate::add_device::forget_contact_added(contact);
         }
     }
-    // After the addressed rows exist: the fetch, the dial and the sealed rows.
+    // The connect request, once the contact and its addressed rows are written
+    // (0.7.7). From here it is the node's own work: this call only names it. A
+    // code that names a node and no person has nobody to connect with.
+    let AddWork { request_id, connect } = work;
+    let ask_for = |person: &str, introduction: Vec<String>| crate::connect_requests::Ask {
+        owner: owner.key_id.clone(),
+        person: person.to_owned(),
+        request_id: request_id.clone(),
+        introduction,
+        pen: pen.clone(),
+    };
+    let request: Option<serde_json::Value> = match (connect, first.identity.as_deref()) {
+        (Some(introduction), Some(person)) if person != owner.key_id => {
+            let ask = ask_for(person, introduction);
+            match crate::connect_requests::start_apart(&st.rooms, ask).await {
+                Ok(j) => Some(j.record().json()),
+                Err(r) => {
+                    // The contact stands; the request was not begun, and the
+                    // answer says so instead of naming one.
+                    tracing::warn!(refusal = %r, "contacts: the contact is recorded, but the connect request was not begun");
+                    Some(serde_json::Value::Null)
+                }
+            }
+        }
+        (Some(_), _) => Some(serde_json::Value::Null),
+        (None, _) => None,
+    };
+    // The sealed contact rows (or, when adding back, the acceptance): this
+    // person's rows for the contact through the mailbox, so they arrive with no
+    // link between the two nodes, and are held at the canonical while the
+    // contact is away. They go once a binding key of the contact READS here;
+    // asking the nodes for the contact's rows until then is the same worker's
+    // job as a connect request's (0.7.7: the add used to do both, took "a node
+    // offered them" for "they are here", and gave up after two minutes).
+    if let Some(person) = first.identity.as_deref() {
+        crate::connect_requests::send_rows_to(&st.rooms, ask_for(person, Vec::new())).await;
+    }
+    // The dial, in the background: the contact's node is needed from now, so
+    // it (and the rest) is named to edge, which dials it through the relay,
+    // and it is dialled by its code.
     {
         let rooms = st.rooms.clone();
-        let contact_person = records[0].identity.clone();
-        let seal_pen = pen.clone();
         tokio::spawn(async move {
-            // The contact's announce package, from the nodes already linked
-            // (the canonical holds it, on request): before, and whether or
-            // not, a direct link to the contact's node opens (#944).
-            // Asked again while nobody has answered with rows: a contact
-            // added seconds after the other side announced is asked before
-            // the canonical holds their package.
-            let ask = |rooms: crate::rooms::RoomsHost, person: Option<String>, attempt: u32| async move {
-                let Some(person) = person else { return true };
-                match rooms.fetch_person_rows(&person).await {
-                    Some(said) => {
-                        let fetched = said.contains("Fetched");
-                        tracing::info!(contact = %person, attempt, fetched, answers = %said, "contacts: asked the linked nodes for the contact's rows");
-                        fetched
-                    }
-                    None => {
-                        tracing::info!(contact = %person, attempt, "contacts: nobody to ask for the contact's rows yet");
-                        false
-                    }
-                }
-            };
-            let mut fetched = ask(rooms.clone(), contact_person.clone(), 1).await;
-            // The contact's node is needed from now: name it (and the rest)
-            // to edge, so it is dialled through the relay.
             let _ = rooms.want_needed_peers("contact_add").await;
-            // The sealed request (or, when adding back, the acceptance): this
-            // person's rows for the contact through the mailbox, so they
-            // arrive with no link between the two nodes, and are held at the
-            // canonical while the contact is away. Sent once a binding key of
-            // the contact is held (their federation occurrence, fetched above,
-            // or the addressed one they sent), and once more at the end.
-            let seal = |rooms: crate::rooms::RoomsHost, pen: Option<crate::rooms::Writer>, person: Option<String>| async move {
-                let (Some(pen), Some(person)) = (pen, person) else { return false };
-                match rooms.send_contact_rows_sealed(&pen, &person).await {
-                    Ok(0) => false,
-                    Ok(n) => {
-                        tracing::info!(contact = %person, device_keys = n, "contacts: this person's rows for the contact went sealed through the mailbox");
-                        true
-                    }
-                    Err(e) => {
-                        tracing::warn!(contact = %person, error = %e, "contacts: the sealed contact rows were not sent");
-                        false
-                    }
-                }
-            };
-            let mut sealed = seal(rooms.clone(), seal_pen.clone(), contact_person.clone()).await;
             for node in &named {
                 match rooms.dial_contact(node, std::time::Duration::from_secs(30)).await {
                     Some(Ok(())) => tracing::info!(node = %node, "contacts: linked to the contact's node by its code"),
@@ -1278,22 +1310,6 @@ async fn add_contact_for_owner(
                     }
                 }
             }
-            for (attempt, wait_s) in [(2u32, 5u64), (3, 10), (4, 20), (5, 30), (6, 60)] {
-                if fetched {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(wait_s)).await;
-                fetched = ask(rooms.clone(), contact_person.clone(), attempt).await;
-                let _ = rooms.want_needed_peers("contact_add_retry").await;
-                if !sealed {
-                    sealed = seal(rooms.clone(), seal_pen.clone(), contact_person.clone()).await;
-                }
-            }
-            if !sealed {
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                let _ = seal(rooms.clone(), seal_pen.clone(), contact_person.clone()).await;
-            }
-
         });
     }
     crate::mesh_runtime::wake_store().await;
@@ -1321,9 +1337,7 @@ async fn add_contact_for_owner(
             records.iter().map(|h| format!("{}:{}", h.node, h.hints.len())).collect::<Vec<_>>().join(", ")
         ),
     );
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
+    let mut answer = serde_json::json!({
             "key_id": first.identity.clone().unwrap_or_else(|| first.node.clone()),
             "identity": first.identity,
             "device_rows_addressed": addressed.is_ok(),
@@ -1337,9 +1351,11 @@ async fn add_contact_for_owner(
                 .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
             "contact": true,
             "freshly_added": freshly_added,
-        })),
-    )
-        .into_response()
+    });
+    if let (Some(r), Some(o)) = (request, answer.as_object_mut()) {
+        o.insert("request".into(), r);
+    }
+    (StatusCode::OK, Json(answer)).into_response()
 }
 
 fn now_ms() -> i64 {
@@ -1830,6 +1846,8 @@ pub fn router(
         let r = rooms.clone();
         rt.spawn(async move { r.names_ready().await });
     }
+    // 0.7.7: the connect requests an earlier run left open go on.
+    crate::connect_requests::configure(&rooms, user_seed_dir.clone());
     let state = ChatState {
         engine,
         user_seed_dir,
@@ -1862,6 +1880,8 @@ pub fn router(
             axum::routing::post(revoke_grant),
         )
         .merge(crate::communities::routes())
+        // 0.7.7: requests to connect with a person, and what became of them.
+        .merge(crate::connect_requests::routes())
         // 0.7.7: flag, clear and reveal a room item (CIRISServer#911).
         .merge(crate::room_moderation::routes())
         // 0.7.7: the block (CIRISServer#1023): it leaves rooms with the person's pen.

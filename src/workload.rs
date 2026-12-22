@@ -446,6 +446,7 @@ mod tests {
             ("/v1/qa/call/start", "server.route.calls"),
             ("/v1/chat/{community_id}/messages", "server.route.chat"),
             ("/v1/contacts/requests", "server.route.chat"),
+            ("/v1/contacts/connect-requests/{request_id}/try", "server.route.chat"),
             ("/v1/files/{attestation_id}", "server.route.files"),
             ("/v1/drive/x", "server.route.files"),
             ("/v1/communities/{community_id}", "server.route.communities"),

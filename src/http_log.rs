@@ -58,6 +58,64 @@ fn store_reads() -> [u64; 5] {
     [c.rows_read, c.scans_built, c.contexts_built, c.standings_read, c.seat_gathers]
 }
 
+tokio::task_local! {
+    /// What the handler that runs now has got to, for the line a caller who
+    /// goes away leaves ([`Gone`]).
+    static NOTE: std::sync::Arc<std::sync::Mutex<String>>;
+}
+
+/// Say how far this request has got. Outside a request it says nothing.
+pub(crate) fn note(got_to: String) {
+    let _ = NOTE.try_with(|n| *n.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = got_to);
+}
+
+/// The routes that begin a connection with a person. Each leaves a line when it
+/// STARTS and one when its caller goes away, both under the target the log
+/// never collapses: an app gave up on such calls and the node's log held no
+/// trace of any (a person's phone, December 2026).
+const CONNECT_ROUTES: &[&str] = &["/v1/chat", "/v1/contacts"];
+
+/// A caller who went away before the answer: the handler is dropped with the
+/// connection, so nothing after `next.run` runs, and this is said on drop.
+struct Gone {
+    method: axum::http::Method,
+    path: String,
+    t0: std::time::Instant,
+    note: std::sync::Arc<std::sync::Mutex<String>>,
+    /// The request id of a [`CONNECT_ROUTES`] call.
+    id: Option<String>,
+    answered: bool,
+}
+
+impl Gone {
+    /// The line, or `None` once the request was answered.
+    fn line(&self) -> Option<String> {
+        if self.answered {
+            return None;
+        }
+        let note = self.note.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        Some(format!(
+            "{} {}{}: the caller went away before the answer, after {} ms{}",
+            self.method,
+            self.path,
+            self.id.as_deref().map(|i| format!(" (call {i})")).unwrap_or_default(),
+            self.t0.elapsed().as_millis(),
+            if note.is_empty() { String::new() } else { format!("; {note}, and it goes on") },
+        ))
+    }
+}
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let Some(line) = self.line() else { return };
+        if self.id.is_some() {
+            tracing::info!(target: crate::connect_requests::LOG_TARGET, "{line}");
+        } else {
+            tracing::info!("{line}");
+        }
+    }
+}
+
 struct InFlight;
 impl InFlight {
     fn enter() -> (Self, usize) {
@@ -70,15 +128,29 @@ impl Drop for InFlight {
     }
 }
 
-pub async fn log_error_responses(req: Request, next: Next) -> Response {
+pub async fn log_error_responses(mut req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let uri = req.uri().clone();
     let t0 = std::time::Instant::now();
+    let id = (method == axum::http::Method::POST && CONNECT_ROUTES.contains(&uri.path())).then(|| {
+        let id = crate::connect_requests::id_of(req.headers());
+        // One id for this line and for the handler, also when the app sent
+        // none (or one of another shape).
+        if let Ok(v) = axum::http::HeaderValue::from_str(&id) {
+            req.headers_mut().insert(crate::connect_requests::HEADER, v);
+        }
+        tracing::info!(target: crate::connect_requests::LOG_TARGET, "POST {} (call {id}): started", uri.path());
+        id
+    });
+    let note = std::sync::Arc::<std::sync::Mutex<String>>::default();
+    let mut gone =
+        Gone { method: method.clone(), path: uri.path().to_owned(), t0, note: std::sync::Arc::clone(&note), id, answered: false };
     let (guard, in_flight_at_start) = InFlight::enter();
     let cpu0 = process_cpu_ms();
     let reads0 = store_reads();
     let keys0 = crate::owner_signer_capsule::key_open_totals();
-    let resp = next.run(req).await;
+    let resp = NOTE.scope(note, next.run(req)).await;
+    gone.answered = true;
     drop(guard);
     let status = resp.status();
     if !(status.is_client_error() || status.is_server_error()) {
@@ -157,4 +229,68 @@ pub async fn log_error_responses(req: Request, next: Next) -> Response {
         );
     }
     Response::from_parts(parts, Body::from(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::{get, post};
+    use tower::ServiceExt as _;
+
+    fn gone(id: Option<&str>, note: &str, answered: bool) -> Gone {
+        Gone {
+            method: axum::http::Method::POST,
+            path: "/v1/chat".into(),
+            t0: std::time::Instant::now(),
+            note: std::sync::Arc::new(std::sync::Mutex::new(note.to_owned())),
+            id: id.map(str::to_owned),
+            answered,
+        }
+    }
+
+    /// The line of a caller who went away: the route, the call's id, how long,
+    /// and how far the work had got. An answered request leaves none.
+    #[test]
+    fn a_caller_who_went_away_leaves_a_line() {
+        let l = gone(Some("ab12cd34"), "connect request ab12cd34 at finding_keys", false).line().expect("a line");
+        assert!(l.starts_with("POST /v1/chat (call ab12cd34): the caller went away before the answer, after "), "{l}");
+        assert!(l.ends_with(" ms; connect request ab12cd34 at finding_keys, and it goes on"), "{l}");
+        let l = gone(None, "", false).line().expect("a line");
+        assert!(l.ends_with(" ms"), "{l}");
+        assert!(gone(None, "", true).line().is_none());
+    }
+
+    /// The handler reads the id the line names, made here when the app sent
+    /// none; a route that begins no connection gets none; a note outside a
+    /// request is nothing.
+    #[tokio::test]
+    async fn the_handler_and_the_line_share_one_id() {
+        async fn echo(h: axum::http::HeaderMap) -> String {
+            note("here".into());
+            h.get(crate::connect_requests::HEADER).and_then(|v| v.to_str().ok()).unwrap_or("none").to_owned()
+        }
+        let app = axum::Router::new()
+            .route("/v1/chat", post(echo))
+            .route("/v1/other", get(echo))
+            .layer(axum::middleware::from_fn(log_error_responses));
+        let ask = |method: &str, path: &str, id: Option<&str>| {
+            let mut b = axum::http::Request::builder().method(method).uri(path);
+            if let Some(i) = id {
+                b = b.header(crate::connect_requests::HEADER, i);
+            }
+            let app = app.clone();
+            let req = b.body(Body::empty()).unwrap();
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                String::from_utf8(to_bytes(r.into_body(), 1024).await.unwrap().to_vec()).unwrap()
+            }
+        };
+        assert_eq!(ask("POST", "/v1/chat", Some("ab12cd34")).await, "ab12cd34");
+        let made = ask("POST", "/v1/chat", None).await;
+        assert!(crate::connect_requests::read_id(&made).is_some(), "{made}");
+        let made = ask("POST", "/v1/chat", Some("<script>")).await;
+        assert!(crate::connect_requests::read_id(&made).is_some(), "{made}");
+        assert_eq!(ask("GET", "/v1/other", None).await, "none");
+        note("nobody listens".into());
+    }
 }

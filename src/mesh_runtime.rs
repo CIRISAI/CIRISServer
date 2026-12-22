@@ -537,6 +537,24 @@ fn explain(e: &MeshError) -> &'static str {
     }
 }
 
+/// Why a node gave no answer about a person
+/// ([`MeshRuntime::fetch_person_answer`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FetchFailed {
+    /// No way to it is known here.
+    NoRoute(String),
+    /// It was asked, or dialled, and nothing came back.
+    NoAnswer(String),
+}
+
+impl std::fmt::Display for FetchFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoRoute(s) | Self::NoAnswer(s) => f.write_str(s),
+        }
+    }
+}
+
 /// The peers already said to be wanted (one info line each), and the pass's
 /// totals for the metrics export (CIRISServer#952).
 static WANTED_SAID: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> = std::sync::Mutex::new(None);
@@ -1458,19 +1476,34 @@ impl MeshRuntime {
     /// No route in force to `node`, a node id that is not an identity
     /// reference, or edge's refusal.
     pub async fn fetch_person(&self, node: &str, person: &str) -> Result<String> {
+        match self.fetch_person_answer(node, person).await {
+            Ok(got) => Ok(format!("{got:?}")),
+            Err(e) => Err(anyhow!("{e}")),
+        }
+    }
+
+    /// [`Self::fetch_person`], with edge's answer as it is: a connect request
+    /// tells the person what each node answered (0.7.7).
+    ///
+    /// # Errors
+    /// [`FetchFailed`]: no way to the node is known, or it did not answer.
+    pub async fn fetch_person_answer(
+        &self,
+        node: &str,
+        person: &str,
+    ) -> std::result::Result<ciris_edge::mesh::person_rows::PersonFetch, FetchFailed> {
         let kid = ciris_verify_core::edition2::identity_ref_thumbprint(node)
-            .ok_or_else(|| anyhow!("{node} is not an identity reference"))?;
-        let destination = match self.route_of(node).await? {
-            RouteAnswer::Usable { route, .. } => route.destination_hash,
-            other => return Err(anyhow!("no route in force to {node}: {other:?}")),
+            .ok_or_else(|| FetchFailed::NoRoute(format!("{node} is not an identity reference")))?;
+        let destination = match self.route_of(node).await {
+            Ok(RouteAnswer::Usable { route, .. }) => route.destination_hash,
+            Ok(other) => return Err(FetchFailed::NoRoute(format!("no route in force to {node}: {other:?}"))),
+            Err(e) => return Err(FetchFailed::NoRoute(format!("{e:#}"))),
         };
         let g = self.handle().await;
-        let h = g.as_ref().ok_or_else(|| anyhow!("the mesh is stopped"))?;
-        let got = h
-            .fetch_person(destination, &kid, person)
+        let h = g.as_ref().ok_or_else(|| FetchFailed::NoAnswer("the mesh is stopped".to_owned()))?;
+        h.fetch_person(destination, &kid, person)
             .await
-            .map_err(|e| anyhow!("fetch_person: {e}"))?;
-        Ok(format!("{got:?}"))
+            .map_err(|e| FetchFailed::NoAnswer(format!("fetch_person: {e}")))
     }
 
     /// **Dial a contact code** (edge `MeshHandle::dial_contact_code`): open a

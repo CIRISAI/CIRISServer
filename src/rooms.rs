@@ -255,6 +255,13 @@ pub use flags::{FlagView, ItemFlagsView, FLAG_CLASSES};
 // 0.7.7: leaving a room never fails (CIRISServer#1071).
 mod leave;
 pub use leave::{LeftRoom, Leaving};
+// 0.7.7: what a connect request does in the rooms (`crate::connect_requests`).
+mod connect;
+// 0.7.7: somebody blocked here who says yes to an older invitation.
+mod blocked_answer;
+pub(crate) use connect::{EnvelopeState, PairState};
+pub use connect::{person_id_reads, PAIR_ROOM_NAME};
+use connect::Shown;
 
 // ─── Refusals ───────────────────────────────────────────────────────────────
 
@@ -1312,6 +1319,9 @@ pub struct Inbox {
     /// 5.4.6: a serve seat; the canonical group by default). Edge asks
     /// [`MailHost::is_forwarder`] once, when a link is attributed.
     forwarders: Mutex<BTreeSet<String>>,
+    /// 0.7.7: told on every outcome, so a connect request reads what became of
+    /// its invitation as edge says it.
+    settled: tokio::sync::Notify,
 }
 
 impl Inbox {
@@ -1334,6 +1344,21 @@ impl Inbox {
     /// (edge's `MailHost::deliver`, the arrival event).
     pub async fn arrived(&self) {
         self.arrived.notified().await;
+    }
+
+    /// Resolves when edge said what became of an envelope since the last wait.
+    pub(crate) async fn settled(&self) {
+        self.settled.notified().await;
+    }
+
+    /// Whether mail arrived that no pass has read yet.
+    pub(crate) fn has_unread(&self) -> bool {
+        !self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
+    }
+
+    /// The nodes named by [`Self::set_forwarders`].
+    pub(crate) fn forwarder_nodes(&self) -> Vec<String> {
+        self.forwarders.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned().collect()
     }
 
     fn take(&self) -> Vec<([u8; 32], Vec<u8>)> {
@@ -1412,6 +1437,7 @@ impl MailHost for Inbox {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, o.to_owned());
+        self.settled.notify_one();
     }
 
     fn count(&self, _token: &'static str) {}
@@ -1595,6 +1621,8 @@ pub struct RoomsHost {
     file_withdrawn: Arc<tokio::sync::Notify>,
     /// What edge was told of this device's seats ([`group_seats`]).
     group_seats: Arc<group_seats::GroupSeats>,
+    /// The connect requests of this node (`crate::connect_requests`).
+    pub(crate) connect: Arc<crate::connect_requests::Board>,
 }
 
 /// What [`RoomsHost::sign_owed_receipts`] did.
@@ -1835,6 +1863,7 @@ impl RoomsHost {
             if removed {
                 voices.set_contact_accepted(person, c, None).await.map_err(store)?;
                 voices.clear_addressed_to(person, c).await.map_err(store)?;
+                let _ = crate::connect_requests::stop(self, person, c, crate::connect_requests::reason::CONTACT_REMOVED).await;
             }
         }
         Ok(())
@@ -3035,6 +3064,7 @@ impl RoomsHost {
             receipts_missing: Arc::default(),
             file_withdrawn: Arc::default(),
             group_seats: Arc::default(),
+            connect: Arc::default(),
         }
     }
 
@@ -3566,11 +3596,18 @@ impl RoomsHost {
     /// Found a room. `person` is the caller's pen. A private room's founder is
     /// a fresh room key of the person's.
     pub async fn found(&self, person: &Writer, name: &str, private: bool) -> Result<RoomView, Refusal> {
+        self.found_with(person, name, private, None).await
+    }
+
+    /// [`Self::found`]; with `pair`, a private room of two with that person,
+    /// written down as theirs before any of its rows exists
+    /// ([`Self::found_for_pair`]).
+    async fn found_with(&self, person: &Writer, name: &str, private: bool, pair: Option<&str>) -> Result<RoomView, Refusal> {
         self.public_rooms_gate(private, "found a public room")?;
         let at = now_ms();
         let nonce = rand32().map_err(store)?;
         let group = if private {
-            let (voice, w) = self.new_voice_for(person.iss(), None, at, &nonce).await?;
+            let (voice, w) = self.new_voice_of(person.iss(), None, at, &nonce, None, pair).await?;
             let head = voice.head().map_err(store)?;
             let founders = [Founder {
                 key: w.iss().to_owned(),
@@ -3662,13 +3699,14 @@ impl RoomsHost {
         at: u64,
         nonce: &[u8; 32],
     ) -> Result<(Voice, Writer), Refusal> {
-        self.new_voice_of(person, group, at, nonce, None).await
+        self.new_voice_of(person, group, at, nonce, None, None).await
     }
 
     /// [`Self::new_voice_for`], and when `of_voice` names an existing voice
     /// of the person in the room, the new key is a FURTHER key of that voice
     /// (a person's later device, CC 3.3.6.4: "each device holds its own room
-    /// key in the person's voice"): its record names the voice.
+    /// key in the person's voice"): its record names the voice. `pair`: the
+    /// other person of a room of two being founded.
     async fn new_voice_of(
         &self,
         person: &str,
@@ -3676,6 +3714,7 @@ impl RoomsHost {
         at: u64,
         nonce: &[u8; 32],
         of_voice: Option<&str>,
+        pair: Option<&str>,
     ) -> Result<(Voice, Writer), Refusal> {
         let (ed, pqc, xw, seat_nonce) = (
             rand32().map_err(store)?,
@@ -3705,6 +3744,12 @@ impl RoomsHost {
             ),
         };
         v.group = group.clone();
+        if let Some(other) = pair {
+            // BEFORE the first row that names the room: work that ends between
+            // here and the founding leaves a pair naming a room that is not
+            // there (read as none), never a room no pair names (0.7.7).
+            self.voices().await?.put_pair(person, other, &group).await.map_err(store)?;
+        }
         let commitment = ciris_verify_core::edition2::room::seat_commitment(
             &group,
             &w.pen.kid,
@@ -3852,7 +3897,7 @@ impl RoomsHost {
         if let Some(v) = self.voices().await?.get(room).await.map_err(store)? {
             return hex::decode(&v.record_statement).map_err(store);
         }
-        let (v, _) = self.new_voice_of(person, Some(room), now_ms(), &[0; 32], Some(voice_iss)).await?;
+        let (v, _) = self.new_voice_of(person, Some(room), now_ms(), &[0; 32], Some(voice_iss), None).await?;
         hex::decode(&v.record_statement).map_err(store)
     }
 
@@ -5279,6 +5324,7 @@ impl RoomsHost {
             let _ = voices.set_contact_accepted(person, contact, None).await;
             let _ = voices.clear_addressed_to(person, contact).await;
         }
+        let _ = crate::connect_requests::stop(self, person, contact, crate::connect_requests::reason::CONTACT_REMOVED).await;
         dropped
     }
 
@@ -5838,13 +5884,10 @@ impl RoomsHost {
         self.voices().await.ok()?.superseded(group).await.ok().flatten()
     }
 
-    /// [`Self::fetch_invitee_rows`], for the contact add: the person's
-    /// announce package is asked of the linked nodes (the canonical) as soon
-    /// as the contact is recorded, so this node reads who owns the contact's
-    /// node, and so may serve it the rows addressed to the person, without a
-    /// direct link to it.
+    /// [`Self::fetch_invitee_rows`] for a caller with no request of its own
+    /// (the add by ID alone): what each node asked answered, in words.
     pub async fn fetch_person_rows(&self, person: &str) -> Option<String> {
-        self.fetch_invitee_rows(person).await
+        self.fetch_invitee_rows(person, "contact lookup", false).await.map(|a| a.said)
     }
 
     /// **A person looked up by their ID alone.** The nodes their announce
@@ -5932,9 +5975,12 @@ impl RoomsHost {
 
     /// The nodes this one is linked to (the canonical first among them) and
     /// the contact's node for `person` (this node's dial hints), each asked
-    /// for the rows it holds about them. `None` when nobody was asked, or no
-    /// mesh runs here.
-    async fn fetch_invitee_rows(&self, person: &str) -> Option<String> {
+    /// for the rows it holds about them. `None` when there is nobody to ask,
+    /// or no mesh runs here. `label` names the asker in the line that says,
+    /// ten seconds later, what became of the offered rows. A node asked less
+    /// than a minute ago is left out ([`Self::turns_to_ask`]; `sparing`: also
+    /// one whose answer held no rows).
+    async fn fetch_invitee_rows(&self, person: &str, label: &str, sparing: bool) -> Option<connect::AskedAbout> {
         let mesh = self.mesh()?;
         let dir = self.engine.federation_directory();
         let hints = ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await.ok()?;
@@ -5951,6 +5997,7 @@ impl RoomsHost {
         }
         nodes.sort();
         nodes.dedup();
+        let theirs: BTreeSet<String> = nodes.iter().cloned().collect();
         // The person's announce package (their key record, their node's key
         // record, owner binding and occurrence at `federation`) is held by
         // the canonical and by any other announced node, available on
@@ -5961,7 +6008,12 @@ impl RoomsHost {
         linked.sort();
         linked.dedup();
         linked.extend(nodes);
-        let nodes = linked;
+        let (nodes, left_out) = self.turns_to_ask(person, linked, sparing);
+        for n in &nodes {
+            self.note_node_asked(person, n, theirs.contains(n));
+        }
+        let before = if nodes.is_empty() { 0 } else { self.statements_about(person).await };
+        let counts = self.mesh_counts();
         // EVERY NODE IS ASKED AT ONCE, never one after another. Edge's fetch
         // can wait a whole minute on one node: a responder that already has a
         // lookup pending for this node's key refuses the second
@@ -5973,6 +6025,7 @@ impl RoomsHost {
         // (CIRISServer#1030). The wait is now the slowest single node's.
         let ask = |node: String| {
             let mesh = &mesh;
+            let is_theirs = theirs.contains(&node);
             async move {
                 let began = std::time::Instant::now();
                 // A contact's code may be the only link to its node (no mesh
@@ -5980,19 +6033,25 @@ impl RoomsHost {
                 // then ask until the new link answers.
                 let dialled = self.dial_contact(&node, std::time::Duration::from_secs(20)).await;
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(if dialled.is_some() { 15 } else { 0 });
+                let mut offer = connect::Offer::Nothing;
                 let line = loop {
-                    match mesh.fetch_person(&node, person).await {
-                        Ok(a) => break format!("{node}: {a}"),
+                    match mesh.fetch_person_answer(&node, person).await {
+                        Ok(a) => {
+                            self.note_node_answer(person, &node, is_theirs, Ok(&a));
+                            offer = connect::Offer::of(&a);
+                            break format!("{node}: {a:?}");
+                        }
                         Err(_) if std::time::Instant::now() < until => {
                             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                         }
                         Err(e) => {
+                            self.note_node_answer(person, &node, is_theirs, Err(&e));
                             let dial = match &dialled {
                                 Some(Err(d)) => format!(" (dial by code: {d})"),
                                 Some(Ok(())) => " (dialled by code)".to_owned(),
                                 None => String::new(),
                             };
-                            break format!("{node}: {e:#}{dial}");
+                            break format!("{node}: {e}{dial}");
                         }
                     }
                 };
@@ -6004,11 +6063,11 @@ impl RoomsHost {
                         "rooms: a node was slow to answer for a person's rows"
                     );
                 }
-                line
+                (line, offer)
             }
         };
-        let said: Vec<String> = futures_util::future::join_all(nodes.into_iter().map(ask)).await;
-        (!said.is_empty()).then(|| said.join("; "))
+        let answers = futures_util::future::join_all(nodes.into_iter().map(ask)).await;
+        self.asked_about(person, label, answers, &left_out, before, counts)
     }
 
     /// [`Self::invite`]; `pair` marks the invitation as a two-person chat
@@ -6056,7 +6115,9 @@ impl RoomsHost {
             // that only its end clears.
             let began = std::time::Instant::now();
             let (host, who) = (self.clone(), invitee.to_owned());
-            let mut fetch = Some(tokio::spawn(async move { host.fetch_invitee_rows(&who).await }));
+            let mut fetch = Some(tokio::spawn(async move {
+                host.fetch_invitee_rows(&who, "an invitation to a room", false).await.map(|a| a.said)
+            }));
             let mut fetched: Option<Option<String>> = None;
             let mut landed_by = began + INVITE_FETCH_WAIT;
             loop {
@@ -6120,14 +6181,36 @@ impl RoomsHost {
                 ),
             ));
         }
-        let my_kem = match &voice {
+        let (_, ids) = self.send_invitation(room, person, &w, voice.as_ref(), rcpt, invitee, &kems, pair, None).await?;
+        Ok(ids.into_iter().next().unwrap_or_default())
+    }
+
+    /// The sending half of [`Self::invite_with`]: propose `invitee`, and seal
+    /// the invitation to each of `kems`. `request_id`: the connect request it
+    /// belongs to, carried inside for the receiver's log and record (0.7.7).
+    /// Answers the proposal's row and the envelopes' ids.
+    #[allow(clippy::too_many_arguments)] // two callers, each with all of it at hand
+    async fn send_invitation(
+        &self,
+        room: &RoomView,
+        person: &Writer,
+        w: &Writer,
+        voice: Option<&Voice>,
+        rcpt: [u8; 32],
+        invitee: &str,
+        kems: &[Vec<u8>],
+        pair: bool,
+        request_id: Option<&str>,
+    ) -> Result<(RowId, Vec<String>), Refusal> {
+        let my_kem = match voice {
             Some(v) => v.kem_pub().map_err(store)?,
             None => self.own_binding_pub(person).await?,
         };
         let founding = first_statement(&self.engine, &room.founding)
             .await?
             .unwrap_or_default();
-        let (proposal, prow) = self.propose(room, &w, voice.as_ref(), invitee).await?;
+        let (proposal, prow) = self.propose(room, w, voice, invitee).await?;
+        self.invited_anew(&room.group, invitee).await;
         let mut members = vec![
             ("t", t("invite")),
             ("room", t(&room.group)),
@@ -6147,7 +6230,12 @@ impl RoomsHost {
         // invitation the node opened claims so", CIRISServer#1023). Sealed to
         // the invitee alone; an older invitee's node reads known keys only.
         members.push(("inviter_person", t(person.iss())));
-        if let Some(v) = &voice {
+        if let Some(id) = request_id {
+            // Read by name only: a node before 0.7.7 opens the map and never
+            // looks at it.
+            members.push(("request_id", t(id)));
+        }
+        if let Some(v) = voice {
             // The inviting voice's key record: the invitee's door verifies
             // the founding and the proposal against it.
             members.push((
@@ -6187,19 +6275,18 @@ impl RoomsHost {
         if let Err(e) = voices_kv.put_invitation(&row_hex(&prow), &rcpt, &pt).await {
             tracing::warn!(error = %e, room = %room.group, "rooms: the invitation is not kept; a device of the invitee added later will not be sent it");
         }
-        let mut first = None;
-        for kem in &kems {
-            let id = self.send_envelope(rcpt, kem, &pt).await?;
-            first.get_or_insert(id);
+        let mut ids = Vec::with_capacity(kems.len());
+        for kem in kems {
+            ids.push(self.send_envelope(rcpt, kem, &pt).await?);
             let _ = voices_kv.set_flag(&format!("inv_sealed/{}/{}", row_hex(&prow), kem_mark(kem))).await;
         }
-        let id = first.unwrap_or_default();
         self.note(format!(
-            "invitation {id} carries proposal {} (sealed to {} binding key(s))",
+            "invitation {} carries proposal {} (sealed to {} binding key(s))",
+            ids.first().map(String::as_str).unwrap_or_default(),
             row_hex(&prow),
             kems.len()
         ));
-        Ok(id)
+        Ok((prow, ids))
     }
 
     /// The inviter's `membership:proposal:v1` row (persist's
@@ -6590,7 +6677,9 @@ impl RoomsHost {
             );
             match text_of(&v, "t").as_deref() {
                 Some("invite") => {
-                    self.hold_invitation(person.iss(), &v, &pt, "mail").await?;
+                    // One that could not be saved said so in the log; the
+                    // rest of the mail is still read (0.7.7: it was lost).
+                    let _ = self.hold_invitation(person.iss(), &v, &pt, "mail").await;
                 }
                 Some("rows") => {
                     if let Some(Value::Array(sts)) = v.get_text("rows") {
@@ -6613,10 +6702,10 @@ impl RoomsHost {
                     Err(e) => self.note(format!("proposal not accepted: {e}")),
                 },
                 Some("answer") => match self.on_answer(person, &v).await {
-                    Ok(()) => self.note(format!(
-                        "answer for {} acted on",
-                        text_of(&v, "room").unwrap_or_default()
-                    )),
+                    Ok(()) => {
+                        self.connect_answered(&v).await;
+                        self.note(format!("answer for {} acted on", text_of(&v, "room").unwrap_or_default()));
+                    }
                     Err(e) => self.note(format!("answer not acted on: {e}")),
                 },
                 _ => {}
@@ -6642,26 +6731,29 @@ impl RoomsHost {
     /// THIS person (the envelope is unsigned: without the check, whoever
     /// knows a device's binding key seals it an invitation made to someone
     /// else, `HeldInvitation_nocheck`), and not once this device answered it
-    /// or holds a voice in the room. Answers whether it is held now.
-    async fn hold_invitation(&self, person: &str, v: &Value, pt: &[u8], by: &str) -> Result<bool, Refusal> {
+    /// or holds a voice in the room. Answers whether it is held now, and why
+    /// not. [`Self::hold_invitation`] (`rooms/connect.rs`) calls it and says in
+    /// the log what came of it.
+    async fn hold_invitation_checked(&self, person: &str, v: &Value, pt: &[u8], by: &str) -> Result<Shown, Refusal> {
+        use crate::connect_requests::reason;
         let voices = self.voices().await?;
         let room = text_of(v, "room").unwrap_or_default();
         let founding = bytes_of(v, "founding").unwrap_or_default();
         let proposal = bytes_of(v, "proposal").unwrap_or_default();
         let Some(proposal_row) = RowId::of_statement(&proposal) else {
             self.note("an invitation without a proposal row, not held".into());
-            return Ok(false);
+            return Ok(Shown::No(reason::IN_NOT_READABLE));
         };
         let proposed_at = match rows::decode_statement(&proposal) {
             Ok(r) if r.sub == person => r.asserted_at_ms,
             Ok(r) => {
                 tracing::warn!(room = %room, invitee = %r.sub, by,
                     "rooms: an invitation whose proposal names another person was not held");
-                return Ok(false);
+                return Ok(Shown::No(reason::IN_FOR_SOMEONE_ELSE));
             }
             Err(e) => {
                 tracing::warn!(room = %room, error = e, by, "rooms: an invitation whose proposal does not read was not held");
-                return Ok(false);
+                return Ok(Shown::No(reason::IN_NOT_READABLE));
             }
         };
         // CC 3.4 rc24 (CIRISServer#1023): "A node returns no room key to a
@@ -6670,14 +6762,16 @@ impl RoomsHost {
         // nothing said to the sender. A wait is held as today and answered
         // by nobody until the person presses accept (which asks again).
         let claims = invitation_claims_of(v);
+        let mut shown = Shown::Yes;
         match crate::peer_block::gate_claims(&self.engine, &claims).await {
             crate::peer_block::ClaimGate::Take => {}
             crate::peer_block::ClaimGate::Refused { .. } => {
                 crate::peer_block::count_invitation_refused();
                 tracing::info!(room = %room, by, "rooms: an invitation that claims a refused peer is not held (CC 3.4)");
-                return Ok(false);
+                return Ok(Shown::No(reason::IN_BLOCKED));
             }
             crate::peer_block::ClaimGate::Waiting(rows) => {
+                shown = Shown::Waits(reason::IN_WAITS_ON_DETAILS);
                 tracing::info!(room = %room, by, waits_on = rows.len(), "rooms: an invitation is held; whether its inviter is refused waits");
                 voices.set_flag(&format!("inv_refusal_waits/{room}")).await.map_err(store)?;
             }
@@ -6692,8 +6786,18 @@ impl RoomsHost {
             .invitation_is_held(voices, &room, person, &row_hex(&proposal_row), &inviter, proposed_at)
             .await?
         {
-            return Ok(false);
+            let declined = voices.declined_inviter(&room).await.map_err(store)?.is_some_and(|d| d == inviter);
+            return Ok(Shown::No(if declined { reason::IN_DECLINED_BEFORE } else { reason::IN_ANSWERED_BEFORE }));
         }
+        // The same invitation again (the sender's later send of it) keeps the
+        // time it first came: the list shows one invitation, not a newer one.
+        let received_at_ms = voices
+            .invites()
+            .await
+            .map_err(store)?
+            .into_iter()
+            .find(|i| i.room == room && i.proposal_row == row_hex(&proposal_row))
+            .map_or_else(now_ms, |i| i.received_at_ms);
         // The carried rows (the inviting voice's record, the founding, the
         // proposal) go through the door like any row, in that order.
         for (what, st) in [
@@ -6720,7 +6824,7 @@ impl RoomsHost {
             inviter_kem: hex::encode(bytes_of(v, "inviter_kem").unwrap_or_default()),
             founding: hex::encode(founding),
             proposal_row: row_hex(&proposal_row),
-            received_at_ms: now_ms(),
+            received_at_ms,
             pair_with: text_of(v, "pair_with"),
             claims,
         };
@@ -6731,7 +6835,7 @@ impl RoomsHost {
         if let Err(e) = voices.kv.put(format!("invite_pt/{room}").as_bytes(), pt).await {
             tracing::warn!(error = %e, room = %room, "rooms: the invitation's text is not kept; it cannot be passed to another device");
         }
-        Ok(true)
+        Ok(shown)
     }
 
     /// The invitations this node holds and has not answered, each with the
@@ -7376,6 +7480,8 @@ impl RoomsHost {
                 format!("the acceptance {} is asserted at or after the proposal's expiry", row_hex(&acc.row_id)),
             ));
         }
+        // Blocked since they were invited: not seated, and told nothing.
+        self.let_in_unless_blocked(&room.group, &joiner).await?;
         let (w, voice) = self.writer_in(&room, person).await?;
         let head = self.head(&room.group).await?;
         let at = now_ms();
@@ -7972,6 +8078,9 @@ impl RoomsHost {
                 Err(e) => self.note(format!("an answer's binding flows did not decode: {e:?}")),
             }
         }
+        // Blocked since they were invited: their key is not proposed, and
+        // they are told nothing.
+        self.let_in_unless_blocked(&room_id, joiner).await?;
         let (w, voice) = self.writer_in(room, person).await?;
         let Some(voice) = voice else {
             return Err(said(409, "community.private_room", "This is a private room. You join it when a member invites you and you accept.", "a private room's proposal is made by a room key"));
