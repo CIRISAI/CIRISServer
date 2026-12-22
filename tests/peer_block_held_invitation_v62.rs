@@ -76,19 +76,24 @@ async fn a_block_lists_the_held_invitation_and_leaves_it_held() {
 
     // The trust route answers 404 for a peer not in A's directory: make sure
     // A holds B's person record (a contact would).
+    // Edition 2 takes a key as its signed statement through the row door
+    // (`put_public_key` is retired, `Unsupported`).
     let dir_a = a.engine.federation_directory();
     if dir_a.lookup_public_key(&b.person).await.expect("lookup on A").is_none() {
-        let rec = b
+        let sts = b
             .engine
             .federation_directory()
-            .lookup_public_key(&b.person)
+            .edition2_statements_about("key:record", &b.person)
             .await
-            .expect("lookup on B")
-            .expect("B holds its person's record");
-        dir_a
-            .put_public_key(ciris_persist::federation::types::SignedKeyRecord { record: rec })
-            .await
-            .expect("register B's person on A");
+            .expect("read B's person key record");
+        assert!(!sts.is_empty(), "B holds no key record of its person");
+        for st in &sts {
+            a.engine.put_edition2_statement(st, None).await.expect("admit B's person on A");
+        }
+        assert!(
+            dir_a.lookup_public_key(&b.person).await.expect("lookup on A").is_some(),
+            "A still does not hold B's person after admitting its key record"
+        );
     }
 
     // A blocks B.

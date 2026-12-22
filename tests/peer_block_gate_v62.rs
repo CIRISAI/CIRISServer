@@ -76,16 +76,28 @@ async fn knows(on: &Node, of: &Node) {
     if dir.lookup_public_key(&of.person).await.expect("lookup").is_some() {
         return;
     }
-    let rec = of
+    // Edition 2 takes a key as its signed statement through the row door
+    // (`put_public_key` is retired, `Unsupported`); the admitted record is
+    // what `lookup_public_key` then reads.
+    let sts = of
         .engine
         .federation_directory()
-        .lookup_public_key(&of.person)
+        .edition2_statements_about("key:record", &of.person)
         .await
-        .expect("lookup")
-        .expect("a node holds its person's record");
-    dir.put_public_key(ciris_persist::federation::types::SignedKeyRecord { record: rec })
-        .await
-        .expect("register the person");
+        .expect("read the person's key record");
+    assert!(!sts.is_empty(), "{} holds no key record of its person", of.name);
+    for st in &sts {
+        on.engine
+            .put_edition2_statement(st, None)
+            .await
+            .expect("admit the person's key record");
+    }
+    assert!(
+        dir.lookup_public_key(&of.person).await.expect("lookup").is_some(),
+        "{} still does not hold {}'s person after admitting its key record",
+        on.name,
+        of.name
+    );
 }
 
 async fn trust(a: &Node, peer: &Node, body: Value) -> Value {

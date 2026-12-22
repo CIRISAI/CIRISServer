@@ -349,3 +349,84 @@ Not checked by running: that edge delivers B's sealed invitation to A's node at 
 - **`on_propose`.** A gate refusal there is noted like other `on_propose` refusals. The inviter's proposal will come again (it is resent up to three times and after a restart). It is not accepted while the refusal stands.
 - **Persist error type.** `AskError::Waiting` is matched as `ciris_persist::ask::seats::AskError::Waiting { lacks, .. }` with `lacks: Vec<RowId>` (`persist-snap/src/ask/seats.rs:269`).
 - **The gate's own cost.** It calls `refused_at` once per claim (at most about four). That function returns `No` at once when no refusal is in force (`claims.rs:734`).
+
+---
+
+## Round 3 (branch `wip/077/block-3`, from 0e2c0406): `tests/peer_block_v62.rs` rewritten on `rooms_support`
+
+Nothing was built or run.
+
+### What changed
+
+The file no longer pulls in `tests/support/owned_node.rs` (a 0.5 fixture that does not compile on persist 62/63). It uses `mod rooms_support;`, like `peer_block_gate_v62.rs` and `peer_block_held_invitation_v62.rs`. All seven tests are kept, with the same assertions on what the node did:
+- a real block writes one refusal and leaves the room of two;
+- a plain block is the label only;
+- the mixed case;
+- a second block writes nothing new, and an unblock withdraws;
+- a delegate may do neither;
+- `peer.block_self` / `peer.trust_malformed` / 404 `PEER_NOT_FOUND`;
+- `block.not_yet` and the feature list.
+
+Mechanics:
+- Each test makes its node(s) with `rooms_support::node(name, seed, None)`: claimed, with an owner session, no mesh. It calls the trust route through `Node.chat`, the router built in `node_inner` (`tests/rooms_support/mod.rs:313`). That is `contacts_chat::router(…)`, which merges `crate::peer_block::routes()` (`src/contacts_chat.rs:1862`), so the route under test is the one really mounted.
+- The peer is a second node's person.
+- `refused()` reads persist's `refused_list` with `Node.node_key`. That is `engine.local_derived_key_id()` (`rooms_support` `node_inner`), the id the door uses on a node with no split.
+- Every test is `multi_thread` and serialized by a file-local mutex, because `node_inner` sets the process's `CIRIS_HOME` for each node.
+
+**One assertion changed, because the tree changed.**
+- `src/auth/session.rs:867-874`, `resolve_bearer`, now refuses every delegated `dgrant:` bearer at the session (persist 63 reads no `delegates_to` row). So a delegate's block and unblock are answered by the owner gate: 401 `auth.owner_gate.invalid_session` (`src/contacts_chat.rs:329`). They no longer reach the route's own 403 `peer.block_delegation_denied`.
+- The test now asserts the 401 and, as before, that nothing was written and nothing was withdrawn.
+- The route's own `ChatAuthor` refusal stays in the code as the second line. No test reaches it on this tree.
+
+### Helpers added (in the test file itself, not in `rooms_support`)
+
+- `assert_refused`: copied, 8 lines.
+- `two(..)`: two claimed nodes; the first is given the second's person record.
+- `knows(on, of)`: copies `of`'s person `KeyRecord` into `on`'s directory, so the trust route finds the peer. The same helper already lives in `peer_block_gate_v62.rs`. I kept a copy rather than moving it into `rooms_support`, since the lead asked for no change there unless shared. Say if you want it moved.
+- `refused(n)`.
+- `put_trust` / `put_body`: through `rooms_support::call(&n.chat, "PUT", …)`.
+- `delegated_session(n)`: `ciris_server::auth::session::register_delegated_grant(DelegatedGrant { … })`, every field public (`src/auth/session.rs:674-701`), with `owner_wa_id = "wa-{name}"` (the `wa_id` `node_inner` mints).
+- `ids(list)`.
+
+### Checked by reading
+
+- **Every `rooms_support` item I use:** `node(name: &'static str, seed: u8, mesh: Option<…>)`, `Node.{name, engine, node_key, person, token, chat, claimed}`, `Node::{get, post}`, and `call(router, method, path, Option<&str>, Option<Value>)` (`tests/rooms_support/mod.rs:22-106`).
+- **The other two block test files** (`peer_block_gate_v62.rs`, `peer_block_held_invitation_v62.rs`) use only `mod rooms_support;`. Neither has a `#[path]` or any other `tests/support/` file.
+
+### Not checked
+
+- **The chat of two with no mesh.** `POST /v1/chat` on a node with no mesh is assumed to found and remember the pair room and answer 200, with `invitation_refused` set; that is what `chat_pair_two_node_v62` step 1 allows.
+- **Leaving a room with one member.** The block leaving that pair room (Alice the only seated member) relies on the rooms package's leave not failing for a lone member.
+- **Lookup across nodes.** `lookup_public_key(&b.person)` on B's own node is assumed to return B's person record.
+- **Stack.** The unblocks run persist's withdrawal door (about 1.07 MB of stack in debug). If a test overflows libtest's thread, give it a larger one.
+
+---
+
+## Round 4 (on 869e2c95): a person's record enters through the row door
+
+Nothing was built or run.
+
+### The fault
+
+All five failures were at the same setup line: `knows` (and the same block inline in `peer_block_held_invitation_v62`) put the peer's person record with `FederationDirectory::put_public_key`. Edition-2 stores retired it: `persist-snap/src/store/sqlite.rs:3967` answers `Unsupported { method: "put_public_key" }`.
+
+### What changed
+
+The three files now do the same thing in `knows`:
+- `tests/peer_block_v62.rs` and `tests/peer_block_gate_v62.rs` in their `knows` helper;
+- `tests/peer_block_held_invitation_v62.rs` inline.
+
+The steps:
+1. Read the person's signed `key:record` statements from their own node with `edition2_statements_about("key:record", person)`. This is the read `RoomsHost::person_record` uses, `src/rooms.rs:7291`.
+2. Put each into the other node with `Engine::put_edition2_statement(st, None)`.
+3. Assert that `lookup_public_key(person)` now answers `Some`.
+
+Why the lookup works afterwards: in edition 2, `lookup_public_key` reads `federation_keys` (`sqlite.rs:3978`). A key-plane statement admitted through the door upserts its row there (`sqlite_upsert_edition2_key`, `sqlite.rs:14036`). This matches how the passing two-node suites give one node another person's record: the person's key record travels as a signed row (the introduction's `rows_hex` from `/v1/self/device-rows`, whose first row is that same `key:record`).
+
+### Other writes checked
+
+Apart from that call, the three files write nothing to a directory directly. Every other store access is a read: `refused_list`, `lookup_public_key`, `conformance::declared`. Everything else goes through the routes.
+
+### Not checked by running
+
+- That the person's `key:record` statement is admitted on a node that holds nothing else of that person. A self-issued key record should need no prior row. The final assertion in `knows` says plainly if it does not.
