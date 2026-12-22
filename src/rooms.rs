@@ -7466,7 +7466,13 @@ impl RoomsHost {
         }
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
         let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
-        let cites = self.counted_cites(&room, &head).await?;
+        let mut cites = self.counted_cites(&room, &head).await?;
+        // A counted row names every resignation its signer holds, or it is
+        // counted over the member who left (CIRISServer#1071). In a private
+        // room only: see `cite_resignations`.
+        if room.private {
+            self.cite_resignations(&room.group, &mut cites).await;
+        }
         let change = Change {
             kind: GroupKind::Community,
             group: &room.group,
@@ -8648,7 +8654,13 @@ impl RoomsHost {
         let at = now_ms();
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
         let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
-        let cites = self.counted_cites(&room, &head).await?;
+        let mut cites = self.counted_cites(&room, &head).await?;
+        // A counted row names every resignation its signer holds, or it is
+        // counted over the member who left (CIRISServer#1071). In a private
+        // room only: see `cite_resignations`.
+        if room.private {
+            self.cite_resignations(&room.group, &mut cites).await;
+        }
         let change = Change {
             kind: GroupKind::Community,
             group: &room.group,
