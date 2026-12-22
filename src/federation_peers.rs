@@ -24,9 +24,10 @@
 //!     `{ "trust": "trusted"|"untrusted"|"blocked"|"unknown" }` → `{ "data":
 //!     LocalPeerState }` (the agent's `SuccessResponse(data=updated)` envelope;
 //!     the client's `decodeFederationEnvelope` unwraps `data`). Served from
-//!     0.7.7 by [`crate::peer_block`] on the chat state: `blocked` is a
-//!     refusal of the peer and leaves the rooms of two (CIRISServer#1023); the
-//!     other words are the label written here ([`write_trust_label`]).
+//!     0.7.7 by [`crate::peer_block`] on the chat state: `blocked` with
+//!     `"refuse": true` refuses the peer and leaves the rooms of two
+//!     (CIRISServer#1023); a plain `blocked` and the other words are the label
+//!     written here ([`write_trust_label`]) until `peer:block` is named.
 //!   - `PUT /v1/federation/peers/{key_id}/appearance` (OWNER) — body
 //!     `{ "appearance": { "icon"?, "fg_color"?, "bg_color"? } }` → same envelope.
 //!   - `GET /v1/federation/peers/{key_id}/sas` → `{ "data": { "key_id",
@@ -63,6 +64,8 @@
 //!   - `trust`  ← `"blocked"` while a refusal of the peer stands
 //!     ([`crate::peer_block::refused_here`]), else the owner's sideband label
 //!     if one exists, else `"trusted"` (a directory row is an admitted key).
+//!   - `refused`  ← whether a refusal of the peer stands (a `blocked` label
+//!     alone refuses nothing).
 //!   - `first_seen`  ← record `valid_from` (RFC3339).
 //!   - `appearance`  ← the owner's sideband annotation (Sideband convention:
 //!     appearance is a LOCAL-user annotation, never trusted from the wire).
@@ -346,6 +349,9 @@ struct LocalPeerState {
     /// One of "trusted"|"untrusted"|"blocked"|"unknown". A directory row is an
     /// admitted key ⇒ "trusted", unless the owner wrote a sideband override.
     trust: String,
+    /// Whether a refusal of the peer stands on this node (CIRISServer#1023):
+    /// `trust: "blocked"` alone may be a label that refuses nothing.
+    refused: bool,
     /// RFC3339 — the record's `valid_from`.
     first_seen: String,
     // Per-peer user sideband (#261) — overlaid from the config-as-CEG rows
@@ -401,20 +407,17 @@ async fn is_canonical(
     }
 }
 
-/// The `trust` word a peer reads as. `blocked` names a refusal that stands
-/// (CIRISServer#1023, CC 3.4). A `blocked` label written before 0.7.7 only
-/// marked the peer and refuses nothing, so without a refusal it reads as
-/// `untrusted`: the app must not say a peer is blocked while its traffic is
-/// taken.
+/// The `trust` word a peer reads as: `blocked` while a refusal stands
+/// (CIRISServer#1023, CC 3.4), else the owner's label (a `blocked` label reads
+/// `blocked`, as before 0.7.7), else `default`. Whether a refusal stands is
+/// [`LocalPeerState::refused`].
 fn trust_word(sideband: Option<&PeerSideband>, refused: bool, default: &str) -> String {
     if refused {
         return "blocked".to_string();
     }
-    match sideband.and_then(|s| s.trust.as_deref()) {
-        Some("blocked") => "untrusted".to_string(),
-        Some(t) => t.to_string(),
-        None => default.to_string(),
-    }
+    sideband
+        .and_then(|s| s.trust.clone())
+        .unwrap_or_else(|| default.to_string())
 }
 
 async fn to_peer(
@@ -430,6 +433,7 @@ async fn to_peer(
         pubkey_ml_dsa_65_base64: rec.pubkey_ml_dsa_65_base64,
         canonical,
         trust: trust_word(sideband, refused, "trusted"),
+        refused,
         first_seen: rec.valid_from.to_rfc3339(),
         appearance: sideband.and_then(|s| s.appearance.clone()),
         alias_override: None,
@@ -497,6 +501,7 @@ async fn collect_peers(st: &PeersState) -> Result<Vec<LocalPeerState>, Response>
                     // explicitly marked this key (say `blocked`) means it, and a
                     // bookmark is exactly where that matters most.
                     trust: trust_word(sideband, is_refused, "unknown"),
+                    refused: is_refused,
                     first_seen: a.first_seen_at.to_rfc3339(),
                     appearance: sideband.and_then(|s| s.appearance.clone()),
                     alias_override: None,
@@ -649,8 +654,9 @@ async fn sideband_put_prologue(
     Ok((caller, rec))
 }
 
-/// The trust LABEL of a peer (#261): any word but `blocked`, which is a
-/// refusal from 0.7.7 ([`crate::peer_block`], the route's handler). An id
+/// The trust LABEL of a peer (#261), `blocked` included: a plain block is the
+/// label until [`crate::peer_block::BLOCK_REFUSES_BY_DEFAULT`] (the route's
+/// handler is [`crate::peer_block`]). An id
 /// that cannot name a config leaf keeps no label and answers `Ok(false)`: a
 /// person's identity reference holds `:` and the store refused it with a 500
 /// (CIRISServer#1023, the 0.7.3 run), which turned an unblock into a failure.

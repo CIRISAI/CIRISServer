@@ -5,8 +5,9 @@ and Edge answers of 2026-12-19), on three nodes linked by codes alone:
 
 - A and B share a chat of two (`codes_chat`); A, B and C share a room of
   three (`codes_room3`).
-- A blocks B (`PUT /v1/federation/peers/{B}/trust {"trust": "blocked"}`, the
-  app's call). The answer says the refusal was written and the chat of two
+- A blocks B (`PUT /v1/federation/peers/{B}/trust {"trust": "blocked",
+  "refuse": true}`: the app's call with the explicit field; a plain `blocked`
+  is the label only until `peer:block` is named). The answer says the refusal was written and the chat of two
   was left; the room of three was not left; A no longer lists the chat.
 - While the block stands, B sends a new message in the chat of two, rings
   it, opens the chat again (a re-invitation), founds a new room and invites
@@ -48,7 +49,12 @@ QUIET_S = 60.0
 
 
 def _trust(a: Node, peer: str, word: str) -> tuple:
-    return a.api("PUT", f"/v1/federation/peers/{peer}/trust", {"trust": word})
+    # Until `peer:block` is named a plain `blocked` is the label only; the real
+    # block is asked for explicitly (`"refuse": true`).
+    body: Dict[str, Any] = {"trust": word}
+    if word == "blocked":
+        body["refuse"] = True
+    return a.api("PUT", f"/v1/federation/peers/{peer}/trust", body)
 
 
 def _rooms(n: Node) -> List[str]:

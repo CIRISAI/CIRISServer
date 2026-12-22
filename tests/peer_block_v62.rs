@@ -9,7 +9,9 @@
 //! 2. the person leaves every room of exactly two they share with the peer;
 //!    a larger room is not left.
 //!
-//! A second block writes nothing new; any other word withdraws the refusal and
+//! Until `peer:block` is named the two acts run only when the request asks
+//! (`"refuse": true`); the app's plain `{"trust": "blocked"}` saves the label
+//! only, as in 0.7.6 (the lead's ruling, 2026-12-22). A second block writes nothing new; any other word withdraws the refusal and
 //! rejoins nothing; a delegate may do neither; the answer says what a block
 //! does not refuse yet, and the node does not name `peer:block` until it does.
 //!
@@ -64,6 +66,9 @@ async fn refused(p: &Person) -> std::collections::BTreeMap<String, Vec<String>> 
         .collect()
 }
 
+/// `PUT …/trust`. A `blocked` here asks for the real block explicitly
+/// (`"refuse": true`): until `peer:block` is named a plain `blocked` is the
+/// label only ([`put_body`] sends one).
 async fn put_trust(
     p: &Person,
     router: &axum::Router,
@@ -71,12 +76,27 @@ async fn put_trust(
     trust: &str,
     bearer: &str,
 ) -> (axum::http::StatusCode, serde_json::Value) {
+    let body = if trust == "blocked" {
+        json!({ "trust": trust, "refuse": true })
+    } else {
+        json!({ "trust": trust })
+    };
+    put_body(p, router, peer, body, bearer).await
+}
+
+async fn put_body(
+    p: &Person,
+    router: &axum::Router,
+    peer: &str,
+    body: serde_json::Value,
+    bearer: &str,
+) -> (axum::http::StatusCode, serde_json::Value) {
     p.call_on(
         router.clone(),
         "PUT",
         &format!("/v1/federation/peers/{peer}/trust"),
         Some(bearer),
-        Some(json!({ "trust": trust })),
+        Some(body),
     )
     .await
 }
@@ -106,6 +126,7 @@ async fn a_block_refuses_the_peer_and_leaves_the_room_of_two_only() {
     assert_eq!(st.as_u16(), 200, "block: {got}");
     assert_eq!(got["data"]["key_id"], json!(bob.key()), "{got}");
     assert_eq!(got["data"]["trust"], json!("blocked"), "{got}");
+    assert_eq!(got["data"]["refused"], json!(true), "{got}");
     assert_eq!(got["block"]["refused"], json!(true), "{got}");
     assert_eq!(got["block"]["already_refused"], json!(false), "{got}");
     assert_eq!(
@@ -140,6 +161,63 @@ async fn a_block_refuses_the_peer_and_leaves_the_room_of_two_only() {
         .collect();
     assert!(!ids.contains(&pair_room.as_str()), "the chat of two is still listed: {list}");
     assert!(ids.contains(&other_room.as_str()), "the other room is gone: {list}");
+}
+
+/// The app's plain request, while `peer:block` is not named: the label only,
+/// as in 0.7.6. No refusal, no room left; the state says the label is no
+/// refusal (`refused: false`).
+#[tokio::test]
+async fn a_plain_block_is_the_label_only() {
+    let alice = Person::new("block-plain-alice").await;
+    let bob = Person::new("block-plain-bob").await;
+    alice.knows(&bob).await;
+    let chat = chat_router(&alice);
+    let (st, pair) = alice
+        .call_on(chat.clone(), "POST", "/v1/chat", Some(&alice.bearer), Some(json!({ "key_id": bob.key() })))
+        .await;
+    assert_eq!(st.as_u16(), 200, "open the chat of two: {pair}");
+    let pair_room = pair["community_id"].as_str().expect("community_id").to_owned();
+
+    let (st, got) = put_body(&alice, &chat, bob.key(), json!({ "trust": "blocked" }), &alice.bearer).await;
+    assert_eq!(st.as_u16(), 200, "plain block: {got}");
+    assert_eq!(got["data"]["refused"], json!(false), "{got}");
+    assert_eq!(got["block"]["refused"], json!(false), "{got}");
+    assert!(got["block"].get("left_rooms").is_none(), "a plain block left rooms: {got}");
+    assert!(refused(&alice).await.is_empty(), "a plain block wrote a refusal");
+    let (st, list) = alice.call_on(chat.clone(), "GET", "/v1/communities", Some(&alice.bearer), None).await;
+    assert_eq!(st.as_u16(), 200, "{list}");
+    assert!(
+        list["communities"]
+            .as_array()
+            .expect("communities")
+            .iter()
+            .any(|c| c["community_id"] == json!(pair_room)),
+        "a plain block left the chat of two: {list}"
+    );
+
+    // `"refuse": false` is the same plain label.
+    let (st, got) = put_body(&alice, &chat, bob.key(), json!({ "trust": "blocked", "refuse": false }), &alice.bearer).await;
+    assert_eq!(st.as_u16(), 200, "{got}");
+    assert!(refused(&alice).await.is_empty(), "refuse:false wrote a refusal");
+}
+
+/// Unblocking withdraws a standing refusal whatever the body says; a plain
+/// `blocked` over it leaves it standing.
+#[tokio::test]
+async fn a_plain_block_leaves_a_refusal_standing_and_an_unblock_lifts_it() {
+    let alice = Person::new("block-mixed-alice").await;
+    let bob = Person::new("block-mixed-bob").await;
+    alice.knows(&bob).await;
+    let chat = chat_router(&alice);
+    let (st, _) = put_trust(&alice, &chat, bob.key(), "blocked", &alice.bearer).await;
+    assert_eq!(st.as_u16(), 200);
+    let (st, got) = put_body(&alice, &chat, bob.key(), json!({ "trust": "blocked" }), &alice.bearer).await;
+    assert_eq!(st.as_u16(), 200, "{got}");
+    assert_eq!(got["data"]["refused"], json!(true), "{got}");
+    assert_eq!(refused(&alice).await.get(bob.key()).map(Vec::len), Some(1), "a plain block lifted the refusal");
+    let (st, got) = put_body(&alice, &chat, bob.key(), json!({ "trust": "untrusted", "refuse": true }), &alice.bearer).await;
+    assert_eq!(st.as_u16(), 200, "{got}");
+    assert!(refused(&alice).await.get(bob.key()).is_none(), "an unblock left the refusal standing");
 }
 
 #[tokio::test]

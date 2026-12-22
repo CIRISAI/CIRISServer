@@ -21,6 +21,13 @@
 //!    rings and a re-founding. Larger shared rooms are not left; hiding the
 //!    peer's posts there is the client's.
 //!
+//! **Opt-in until the word is named** (the lead's ruling, 2026-12-22). The
+//! released app tells the person a block "only marks the person on this
+//! device" while `peer:block` is not named. So the app's plain request
+//! (`{"trust": "blocked"}`) saves the #261 label only, as in 0.7.6, and the two
+//! acts above run when the request asks for them (`"refuse": true`), or by
+//! default once [`BLOCK_REFUSES_BY_DEFAULT`] is turned on with the word.
+//!
 //! Any other trust word, while a refusal of the peer stands, is the unblock:
 //! every standing refusal row of the peer is withdrawn (CC 3.4: "lifted by its
 //! withdrawal and by nothing else"). It rejoins no room; a new invitation is
@@ -67,6 +74,14 @@ use crate::rooms::{RoomView, Writer};
 /// holds that.
 pub const FEATURE: &str = "peer:block";
 
+/// Whether a plain `{"trust": "blocked"}` refuses the peer and leaves the
+/// rooms of two. `false` while [`NOT_YET`] is non-empty: a plain block then
+/// saves the label only, as the released app says it does. This and the
+/// [`FEATURE`] word in `conformance.rs` are turned on together, in one change,
+/// when the three gaps of [`NOT_YET`] close
+/// (`tests::the_default_and_the_word_turn_on_together`).
+pub const BLOCK_REFUSES_BY_DEFAULT: bool = false;
+
 /// What still reaches this node from a blocked person at persist 63.3.1 /
 /// edge 47.6, stated in every block answer (`block.not_yet`) so a caller is not
 /// told more than happens:
@@ -95,6 +110,10 @@ const BLOCKED: &str = "blocked";
 #[serde(deny_unknown_fields)]
 struct TrustUpdateRequest {
     trust: String,
+    /// With `blocked`: `true` refuses the peer and leaves the rooms of two;
+    /// `false` saves the label only. Absent: [`BLOCK_REFUSES_BY_DEFAULT`].
+    #[serde(default)]
+    refuse: Option<bool>,
 }
 
 fn now_ms() -> u64 {
@@ -340,7 +359,7 @@ async fn set_trust(
         Ok(None) => return crate::federation_peers::peer_not_found(&key_id),
         Err(e) => return unavailable(format!("store: {e}")),
     };
-    if req.trust == BLOCKED {
+    if req.trust == BLOCKED && req.refuse.unwrap_or(BLOCK_REFUSES_BY_DEFAULT) {
         block(&st, &headers, &owner, rec, &key_id).await
     } else {
         unblock_and_label(&st, &owner, rec, &key_id, &req.trust).await
@@ -402,7 +421,9 @@ async fn unblock_and_label(
         Err(r) => return r,
     };
     let mut withdrawn: Vec<RowId> = Vec::new();
-    if !standing.is_empty() {
+    // Any word but `blocked` lifts a standing refusal, whatever the body says;
+    // a plain `blocked` (the label) leaves it standing.
+    if trust != BLOCKED && !standing.is_empty() {
         if let Some(r) = require_verb(owner, CapabilityVerb::ChatAuthor, "peer.block_delegation_denied") {
             return r;
         }
@@ -441,6 +462,25 @@ mod tests {
     #[test]
     fn the_feature_word_is_the_one_the_app_reads() {
         assert_eq!(FEATURE, "peer:block");
+    }
+
+    /// The default and the conformance word go on together: a plain block
+    /// that refuses while the word is unnamed does more than the app says; a
+    /// named word while a plain block only labels promises what is not done.
+    #[test]
+    fn the_default_and_the_word_turn_on_together() {
+        let named = include_str!("conformance.rs").contains("peer_block::FEATURE");
+        assert_eq!(BLOCK_REFUSES_BY_DEFAULT, named, "BLOCK_REFUSES_BY_DEFAULT and the conformance word disagree");
+        assert_eq!(BLOCK_REFUSES_BY_DEFAULT, NOT_YET.is_empty(), "the default may go on only when NOT_YET is empty");
+    }
+
+    /// A plain block is the label; `refuse` asks for the two acts.
+    #[test]
+    fn a_plain_block_does_not_ask_for_the_refusal() {
+        let plain: TrustUpdateRequest = serde_json::from_str(r#"{"trust":"blocked"}"#).expect("parse");
+        assert!(!plain.refuse.unwrap_or(BLOCK_REFUSES_BY_DEFAULT));
+        let asked: TrustUpdateRequest = serde_json::from_str(r#"{"trust":"blocked","refuse":true}"#).expect("parse");
+        assert_eq!(asked.refuse, Some(true));
     }
 
     /// **The node does not name `peer:block` while a block lets things through.**

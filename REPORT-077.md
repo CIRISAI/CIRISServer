@@ -4,7 +4,7 @@ Nothing was built or run. Every finding below comes from reading the code.
 
 ## 1. Per issue
 
-- **#1023: PARTLY.** `PUT /v1/federation/peers/{key_id}/trust` keeps the path and body the app already sends. The app's call is `CIRISApiClient.kt:1859-1887` (client tree), called from `NetworkPeerDetailViewModel.kt:181`. The app reads `data` as LocalPeerState and ignores unknown keys (`CIRISApiClient.kt:1535-1541`; `ignoreUnknownKeys` at `:696`).
+- **#1023: PARTLY.** (Round 3: the refusal and the room leaving run only with `"refuse": true`; see Ruling A below.) `PUT /v1/federation/peers/{key_id}/trust` keeps the path and body the app already sends. The app's call is `CIRISApiClient.kt:1859-1887` (client tree), called from `NetworkPeerDetailViewModel.kt:181`. The app reads `data` as LocalPeerState and ignores unknown keys (`CIRISApiClient.kt:1535-1541`; `ignoreUnknownKeys` at `:696`).
   - **Block (`blocked`):**
     - writes one `config:refused_peer` row with persist's producer, signed by the node (CC 3.4 lets the node or its live owner sign);
     - then leaves every room of exactly two shared with the peer, through the existing `RoomsHost::leave` (unchanged);
@@ -20,6 +20,14 @@ Nothing was built or run. Every finding below comes from reading the code.
     - **The direct link is not ended.** Persist 63.3's `may_show_address` reads no refusal.
     - **A re-invitation is likely to reach the blocker.** Persist's door cannot tie B's fresh room key to B, and `hold_invitation` lists an invitation whatever the door says.
     - **The contact request may arrive.** CC 3.4 lists "an owner-binding of the peer" among the rows the node still takes.
+- **Ruling A (lead, 12-22): the real block is opt-in until the word is named.**
+  - A plain `{"trust": "blocked"}` (the released app's request) saves the label only, as in 0.7.6: no refusal, no room left. An old `blocked` label reads `blocked`, as before (the `untrusted` mapping of round 2 is gone).
+  - The two acts run when the body says `"refuse": true`, or by default once `peer_block::BLOCK_REFUSES_BY_DEFAULT` (now `false`) is turned on.
+  - `BLOCK_REFUSES_BY_DEFAULT` and the `peer:block` word in `conformance.rs` go on together, and only when `NOT_YET` is empty. A unit test fails otherwise.
+  - Any word but `blocked` withdraws a standing refusal, whatever the body says. A plain `blocked` over a standing refusal leaves it standing.
+  - LocalPeerState gains `refused` (bool) everywhere it is served (list, card, appearance answer, trust answer), so a caller can tell a label from a standing refusal. The app ignores unknown keys.
+  - Tests and the harness scenario use `"refuse": true`.
+- **Ruling B: invitations already held when a block is made are left as they are.** The question is with the Constitution session (question 5).
 - **#1035 step 0: DONE (read only).**
   - `SERVED` in `src/operations_catalogue.rs` is empty, and `served()` filters on it. So `GET /v1/operations` lists only operations the node serves, as shipped in 0.7.4.
   - Block is not added to that list. The list's own rule covers the graded `/v1/admin/*` POST acts that carry `selection` / `selection_hash`, and `tests/routes_897_v62.rs` checks that every listed op is mounted with POST. Block is a PUT on the peer route and has no tier, scope or selection.
@@ -55,14 +63,16 @@ Nothing was built or run. Every finding below comes from reading the code.
 - `src/peer_block.rs` (new):
   - the trust PUT handler on the chat state;
   - refuse (persist `refuse_peer`), withdraw (persist `claim_withdraw`), leave the rooms of two;
-  - `FEATURE = "peer:block"` (not named in conformance), `NOT_YET`, `REFUSES`;
+  - `FEATURE = "peer:block"` (not named in conformance), `BLOCK_REFUSES_BY_DEFAULT = false`, `NOT_YET`, `REFUSES`;
+  - the body field `refuse: Option<bool>`;
   - `refused_here()` (persist `refused_list`), read by the peer list and card;
   - two unit tests.
 - `src/federation_peers.rs`:
   - the trust route and `set_peer_trust` removed (now `peer_block`);
   - new `pub(crate) write_trust_label` and `pub(crate) peer_state`;
   - `to_peer` takes a `refused` flag, with the overlay in the list, the card and the appearance answer;
-  - new `trust_word()`;
+  - new `trust_word()` (a `blocked` label reads `blocked`, as before);
+  - new `refused: bool` field on LocalPeerState;
   - `TRUST_VOCAB` and `peer_not_found` made `pub(crate)`;
   - module docs updated.
 - `src/graph_config.rs`: `plane_engine` and `node_pen` made `pub(crate)` (two words).
@@ -77,13 +87,17 @@ Nothing was built or run. Every finding below comes from reading the code.
 
 - **`peer_block::tests::the_feature_word_is_the_one_the_app_reads`:** `FEATURE == "peer:block"`.
 - **`peer_block::tests::the_word_is_not_named_while_gaps_stand`:** fails if `conformance.rs` contains `peer_block::FEATURE` or `peer:block` while `NOT_YET` is non-empty. Its comment lists the three gaps.
+- **`peer_block::tests::the_default_and_the_word_turn_on_together`:** fails if `BLOCK_REFUSES_BY_DEFAULT` differs from "conformance.rs names `peer_block::FEATURE`", or if it is on while `NOT_YET` is non-empty.
+- **`peer_block::tests::a_plain_block_does_not_ask_for_the_refusal`:** a body without `refuse` asks for no refusal at the current default; `"refuse": true` parses.
 - **`peer_block::tests::the_body_is_one_trust_word`:** the body parses, and an unknown member is refused.
 - **`peer_block_v62::a_block_refuses_the_peer_and_leaves_the_room_of_two_only`:**
-  - the block answers 200, `data.trust == "blocked"`, one refusal row and `already_refused: false`;
+  - the block (`"refuse": true`) answers 200, `data.trust == "blocked"`, `data.refused == true`, one refusal row and `already_refused: false`;
   - `block.not_yet == ["invitation", "contact_request", "direct_link"]`;
   - persist's `refused_list` holds exactly that row for Bob;
   - the chat of two is in `left_rooms` and no longer in `GET /v1/communities`;
   - a one-member room is not left.
+- **`peer_block_v62::a_plain_block_is_the_label_only`:** a plain `{"trust":"blocked"}` answers 200 with `data.refused == false` and `block.refused == false`; no `left_rooms`; no refusal in persist; the chat of two is still listed. `"refuse": false` writes no refusal either.
+- **`peer_block_v62::a_plain_block_leaves_a_refusal_standing_and_an_unblock_lifts_it`:** after a real block, a plain `blocked` keeps the refusal (`data.refused == true`); `untrusted` with `"refuse": true` still withdraws it.
 - **`peer_block_v62::a_second_block_writes_nothing_and_an_unblock_withdraws`:**
   - a second block gives `already_refused: true`, the same row, and still one refusal;
   - `trusted` withdraws that row, so `refused_list` is empty and trust is not `blocked`;
@@ -124,10 +138,12 @@ Nothing was built or run. Every finding below comes from reading the code.
   - `peer.block_store_unavailable`
   - `peer.block_malformed`
 - **Route changed:** `PUT /v1/federation/peers/{key_id}/trust`.
-  - **Who:** an owner session on an owned node (`contacts_chat::require_owner`). Block, and an unblock that lifts a refusal, also require `ChatAuthor` (no delegate). Label-only words are not verb-gated, as before.
+  - **Body:** `{"trust": word, "refuse"?: bool}` (`deny_unknown_fields`). `refuse` matters only with `blocked`; absent = `BLOCK_REFUSES_BY_DEFAULT` (false).
+  - **Who:** an owner session on an owned node (`contacts_chat::require_owner`). The real block, and an unblock that lifts a refusal, also require `ChatAuthor` (no delegate). Label-only writes (a plain `blocked` included) are not verb-gated, as before.
   - **Answer:** `{data: LocalPeerState, block: {…}}`.
     - **Block:** `block` = `{refused, refusal_rows, already_refused, left_rooms, rooms_not_left: [{community_id, reason_id, detail}], refuses: [..], not_yet: ["invitation", "contact_request", "direct_link"]}`.
-    - **Otherwise:** `{refused, withdrawn_rows, label_kept}`.
+    - **Otherwise (a label write, a plain block or an unblock):** `{refused, withdrawn_rows, label_kept}`. For a person's `urn:` id `label_kept` is `false`: no label is kept, where 0.7.6 answered 500.
+  - **LocalPeerState** gains `refused` (bool).
   - **404:** `PEER_NOT_FOUND`, unchanged.
   - **Mounting:** it moved from the federation_peers router to the chat router (same path and method).
 - **Feature word:** none named. `peer:block` is held back until `NOT_YET` is empty (lead's instruction, 12-22).
@@ -184,9 +200,9 @@ Nothing was built or run. Every finding below comes from reading the code.
    - **Why that misses re-invitations:** a re-invitation's founding and proposal are signed by a fresh private-room key of the blocked person. That key is in no roster the read sees, so `refused_at` answers `No` and the door (`ask/refusal_door.rs:87`) takes them.
    - **What the Constitution says:** CC 3.4 ("A node's refusal of a peer", `part_3_the_namespace.md:2788`): "the node takes nothing new from the peer, from a device of theirs or from a node they own. That is content, a request, an invitation …" and "A row is from the peer where its signer is the peer, a device of theirs or a node they own".
    - **The ask:** resolve a room key (a voice) to the person it speaks for, through the room key's key record, its in-room owner binding, or the person's device that holds it, so that an invitation's carried rows are refused.
-   - **The server's half:** `hold_invitation` (`src/rooms.rs:6030`) holds an invitation whatever `admit_carried` answered. Once the door refuses the carried rows, the server must not hold the invitation. That is a small server change in the rooms code, to be made with the persist change.
+   - **The server's half:** `hold_invitation` (`src/rooms.rs:6030`) holds an invitation whatever `admit_carried` answered. Once the door refuses the carried rows, the server must not hold the invitation. This small change in `src/rooms.rs` is to be made **when Persist's door refuses the carried rows**, and is deliberately **not made now** (lead, 12-22).
 3. **To the Constitution: does a blocked person's contact request get through?**
    - **Where:** `ask::refusal_door::taken_anyway`, `src/ask/refusal_door.rs:132` (identical in 63.3.1), applies CC 3.4's third kind of needed row: "a key record, a roster row or an owner-binding of the peer or of a node they own".
    - **The question:** a contact request is an owner binding addressed to the blocker. CC 3.4 also says the node takes no "request" from the peer. Should an owner binding *addressed to this node's person* be excepted from the "needed rows", so that the contact request is refused? If yes, persist's `taken_anyway` needs that exclusion.
-4. **Old "blocked" labels.** A `blocked` label written before 0.7.7 with no refusal row now reads `untrusted`, so the app does not show "blocked" while nothing is refused. That was my call. Confirm it, or say whether the server should write refusals for such labels.
-5. **Invitations already held.** Invitations from B already held at A are not declined by a block. Should they be?
+4. **Old "blocked" labels: settled by Ruling A.** They read `blocked` as before, and `refused: false` tells them from a standing refusal.
+5. **To the Constitution (open, Ruling B): invitations already held.** Invitations from the blocked person already held at the blocker's node when the block is made are not declined. CC 3.4 speaks of taking nothing *new*. Should a block decline (or drop) invitations already held? Until answered they are left as they are.
