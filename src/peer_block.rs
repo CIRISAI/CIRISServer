@@ -83,18 +83,45 @@ pub const FEATURE: &str = "peer:block";
 pub const BLOCK_REFUSES_BY_DEFAULT: bool = false;
 
 /// What still reaches this node from a blocked person at persist 63.3.1 /
-/// edge 47.6, stated in every block answer (`block.not_yet`) so a caller is not
-/// told more than happens:
+/// edge 47.6, each with why, stated in every block answer (`block.not_yet`,
+/// `[{what, why}]`) so a caller is not told more than happens. Each is a gap
+/// below the server, with a ruling:
 ///
 /// - `invitation`: a new invitation. Its rows are signed by a fresh room key
-///   that persist's `refused_at` does not tie to the person, and the server
-///   holds an invitation whatever the door said of its rows.
-/// - `contact_request`: a contact request, an addressed owner binding, which
-///   CC 3.4 lists among the rows a node still takes ("an owner-binding of the
-///   peer").
-/// - `direct_link`: the direct link. Persist's `may_show_address` reads no
-///   refusal, so the yes does not end (CC 5.4.6).
-pub const NOT_YET: &[&str] = &["invitation", "contact_request", "direct_link"];
+///   that persist's `refused_at` does not tie to the person (CC 3.4: a row is
+///   from the peer where its signer is "the peer, a device of theirs or a node
+///   they own"), and the server holds an invitation whatever the door said of
+///   its rows (to change with persist's door, not before).
+/// - `contact_request`: a contact request. CC 3.4 (rc24): "A row addressed to
+///   the node's person as a request is none of the three, whatever its family,
+///   and it is not taken." Persist's `taken_anyway` does not exclude it yet.
+/// - `direct_link`: the direct link. CC 5.4.6: "A yes also ends when its
+///   giver's node refuses the peer"; persist's `may_show_address` reads no
+///   refusal yet.
+pub const NOT_YET: &[(&str, &str)] = &[
+    (
+        "invitation",
+        "a new invitation's rows are signed by a room key persist's refused_at does not tie to the person (CC 3.4)",
+    ),
+    (
+        "contact_request",
+        "CC 3.4: \"A row addressed to the node's person as a request is none of the three, whatever its family, \
+         and it is not taken\"; persist's taken_anyway does not exclude it yet",
+    ),
+    (
+        "direct_link",
+        "CC 5.4.6: \"A yes also ends when its giver's node refuses the peer\"; persist's may_show_address reads no \
+         refusal yet",
+    ),
+];
+
+/// [`NOT_YET`] as the answer states it.
+fn not_yet_json() -> serde_json::Value {
+    NOT_YET
+        .iter()
+        .map(|(what, why)| serde_json::json!({ "what": what, "why": why }))
+        .collect()
+}
 
 /// What a block refuses today: every row the person, a device of theirs or a
 /// node they own signs, outside a room both are in (persist's admission door,
@@ -279,14 +306,8 @@ async fn leave_rooms_of_two(
     owner: &Owner,
     pen: &Writer,
     peer: &str,
+    peer_nodes: &BTreeSet<String>,
 ) -> (Vec<String>, Vec<serde_json::Value>) {
-    let dir = st.engine.federation_directory();
-    let mut peer_nodes: BTreeSet<String> = crate::auth::ownership::nodes_owned_by(dir.as_ref(), peer)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    peer_nodes.insert(peer.to_owned());
     let rooms = match st.rooms.rooms_of(&owner.key_id).await {
         Ok(r) => r,
         Err(r) => {
@@ -298,7 +319,7 @@ async fn leave_rooms_of_two(
     };
     let (mut left, mut not_left) = (Vec::new(), Vec::new());
     for room in rooms {
-        if !shared_room_of_two(st, owner, &room, peer, &peer_nodes).await {
+        if !shared_room_of_two(st, owner, &room, peer, peer_nodes).await {
             continue;
         }
         match st.rooms.leave(&room, pen).await {
@@ -317,6 +338,63 @@ async fn leave_rooms_of_two(
         }
     }
     (left, not_left)
+}
+
+/// The peer and the nodes they own (an owner reading that fails reads none).
+async fn peer_nodes_of(st: &ChatState, peer: &str) -> BTreeSet<String> {
+    let dir = st.engine.federation_directory();
+    let mut nodes: BTreeSet<String> = crate::auth::ownership::nodes_owned_by(dir.as_ref(), peer)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    nodes.insert(peer.to_owned());
+    nodes
+}
+
+/// **The invitations this node already holds from the peer** (the
+/// Constitution session's answer on #1035, 2026-12-22): a refusal takes
+/// nothing new and drops nothing held (CC 3.4: it "changes no count" and is
+/// "never a verdict on the peer"), and a decline is the person's own signed
+/// act. So the block answer lists them, each with the decline the app may
+/// offer (`POST /v1/self/invites/{proposal_id}/decline`,
+/// [`crate::membership_invites`]), and declines nothing itself.
+///
+/// An invitation is the peer's when it is their chat of two (`pair_with`),
+/// when its inviting voice is the peer (a public room), or when the inviting
+/// room key reaches a node of the peer through the in-room binding the
+/// invitation carried.
+async fn held_invitations_from(st: &ChatState, peer: &str, peer_nodes: &BTreeSet<String>) -> Vec<serde_json::Value> {
+    let held = match st.rooms.invitations().await {
+        Ok(h) => h,
+        Err(r) => {
+            tracing::warn!(reason = r.reason, detail = %r.detail, "peer block: the held invitations do not read");
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for i in held {
+        let from_peer = i.pair_with.as_deref() == Some(peer)
+            || i.inviter == peer
+            || match st.rooms.node_of_room_key(&i.room, &i.inviter).await {
+                Some(node) => peer_nodes.contains(&node),
+                None => false,
+            };
+        if !from_peer {
+            continue;
+        }
+        out.push(serde_json::json!({
+            "proposal_id": i.room,
+            "group_id": i.room,
+            "group_name": i.name,
+            "is_pair_room": i.pair_with.is_some(),
+            "decline": {
+                "method": "POST",
+                "path": format!("/v1/self/invites/{}/decline", i.room),
+            },
+        }));
+    }
+    out
 }
 
 fn hexes(rows: &[RowId]) -> Vec<String> {
@@ -389,7 +467,9 @@ async fn block(
         Ok(x) => x,
         Err(r) => return r,
     };
-    let (left, not_left) = leave_rooms_of_two(st, owner, &pen, peer).await;
+    let peer_nodes = peer_nodes_of(st, peer).await;
+    let (left, not_left) = leave_rooms_of_two(st, owner, &pen, peer, &peer_nodes).await;
+    let held = held_invitations_from(st, peer, &peer_nodes).await;
     let data = crate::federation_peers::peer_state(&st.engine, rec, true).await;
     (
         StatusCode::OK,
@@ -402,7 +482,8 @@ async fn block(
                 "left_rooms": left,
                 "rooms_not_left": not_left,
                 "refuses": REFUSES,
-                "not_yet": NOT_YET,
+                "not_yet": not_yet_json(),
+                "held_invitations": held,
             },
         })),
     )
@@ -489,10 +570,13 @@ mod tests {
     /// 1. a new invitation from the blocked person still arrives (persist
     ///    `ask::claims::refused_at` does not resolve a room key to its person;
     ///    the server's `hold_invitation` ignores the door's verdict);
-    /// 2. the direct link is not ended (persist `ask::reads::may_show_address`
-    ///    reads no refusal; CC 5.4.6);
-    /// 3. a contact request may arrive (CC 3.4 takes "an owner-binding of the
-    ///    peer").
+    /// 2. the direct link is not ended: CC 5.4.6 "A yes also ends when its
+    ///    giver's node refuses the peer", and persist's
+    ///    `ask::reads::may_show_address` reads no refusal;
+    /// 3. a contact request still arrives: CC 3.4 (rc24) rules "A row addressed
+    ///    to the node's person as a request is none of the three, whatever its
+    ///    family, and it is not taken", and persist's `taken_anyway` does not
+    ///    exclude it yet.
     /// When they close, empty [`NOT_YET`], name the word in `conformance.rs`,
     /// and turn this test around.
     #[test]

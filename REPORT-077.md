@@ -27,7 +27,12 @@ Nothing was built or run. Every finding below comes from reading the code.
   - Any word but `blocked` withdraws a standing refusal, whatever the body says. A plain `blocked` over a standing refusal leaves it standing.
   - LocalPeerState gains `refused` (bool) everywhere it is served (list, card, appearance answer, trust answer), so a caller can tell a label from a standing refusal. The app ignores unknown keys.
   - Tests and the harness scenario use `"refuse": true`.
-- **Ruling B: invitations already held when a block is made are left as they are.** The question is with the Constitution session (question 5).
+- **Ruling B, answered by the Constitution session (12-22): invitations already held stay as they are.** A refusal "takes nothing new", "changes no count" and is "never a verdict on the peer". It signs nothing on the person's behalf and drops nothing held. A decline is the person's own signed act.
+  - So the real block's answer (`"refuse": true`) now lists `block.held_invitations`: the invitations this node holds from the peer. Each entry carries `proposal_id`, `group_id`, `group_name`, `is_pair_room` and `decline: {method: "POST", path: "/v1/self/invites/{proposal_id}/decline"}`, the existing route in `src/membership_invites.rs:230`.
+  - The server declines nothing.
+  - An invitation counts as the peer's when it is their chat of two (`pair_with`), when its inviting voice is the peer, or when the inviting room key reaches one of the peer's nodes through the in-room binding the invitation carried (`RoomsHost::node_of_room_key`).
+- **The Constitution's answer on the contact request (CC 3.4, rc24):** "A row addressed to the node's person as a request is none of the three, whatever its family, and it is not taken." So a refused peer's contact request IS refused by the text. It remains a gap below the server until Persist's `taken_anyway` excludes it.
+- **`block.not_yet` now carries the reason for each gap.** It is `[{what, why}]`; the contact request's `why` quotes that CC 3.4 sentence, and the direct link's quotes CC 5.4.6.
 - **#1035 step 0: DONE (read only).**
   - `SERVED` in `src/operations_catalogue.rs` is empty, and `served()` filters on it. So `GET /v1/operations` lists only operations the node serves, as shipped in 0.7.4.
   - Block is not added to that list. The list's own rule covers the graded `/v1/admin/*` POST acts that carry `selection` / `selection_hash`, and `tests/routes_897_v62.rs` checks that every listed op is mounted with POST. Block is a PUT on the peer route and has no tier, scope or selection.
@@ -56,7 +61,7 @@ Nothing was built or run. Every finding below comes from reading the code.
 - **The three gaps at 63.3.1 (each read in `/home/emoore/CIRISPersist-fin`):**
   - **Direct link: unchanged.** `ask/reads.rs:476` `may_show_address`; the file is identical to 63.3.0 and has no reference to a refusal.
   - **Invitation: unchanged.** `ask/claims.rs:725` `refused_at` (identical) resolves a signer through `seats::person_of_key(dir, signer, Reader::Everyone)` and the signer's own owner bindings only. The door is `ask/refusal_door.rs:87` (identical).
-  - **Contact request: unchanged.** `ask/refusal_door.rs:132` `taken_anyway` (identical) applies CC 3.4's "rows the node needs", which include an owner-binding of the peer.
+  - **Contact request: unchanged.** `ask/refusal_door.rs:132` `taken_anyway` (identical) applies CC 3.4's "rows the node needs", which include an owner-binding of the peer. It does not yet apply rc24's exclusion of a row addressed to the node's person as a request.
 
 ## 2. Files changed
 
@@ -81,6 +86,7 @@ Nothing was built or run. Every finding below comes from reading the code.
 - `src/lib.rs`: `pub mod peer_block;`.
 - `tests/federation_peers_sideband.rs`: the trust PUT left that router. Its round trip and its gate checks now use `/appearance`, and the trust assertions expect `trusted`.
 - `tests/peer_block_v62.rs` (new).
+- `tests/peer_block_held_invitation_v62.rs` (new; two-node mesh).
 - `harness/scenarios_077/block_scenarios.py` (new).
 
 ## 3. Tests written
@@ -92,10 +98,17 @@ Nothing was built or run. Every finding below comes from reading the code.
 - **`peer_block::tests::the_body_is_one_trust_word`:** the body parses, and an unknown member is refused.
 - **`peer_block_v62::a_block_refuses_the_peer_and_leaves_the_room_of_two_only`:**
   - the block (`"refuse": true`) answers 200, `data.trust == "blocked"`, `data.refused == true`, one refusal row and `already_refused: false`;
-  - `block.not_yet == ["invitation", "contact_request", "direct_link"]`;
+  - `block.not_yet[].what == ["invitation", "contact_request", "direct_link"]`, and the contact request's `why` cites CC 3.4;
+  - `block.held_invitations == []`;
   - persist's `refused_list` holds exactly that row for Bob;
   - the chat of two is in `left_rooms` and no longer in `GET /v1/communities`;
   - a one-member room is not left.
+- **`peer_block_held_invitation_v62::a_block_lists_the_held_invitation_and_leaves_it_held`** (two nodes over the mesh, `rooms_support`):
+  - B opens a chat of two with A, and A's inbox holds the invitation;
+  - A blocks B with `"refuse": true`;
+  - `block.held_invitations` lists the room, with the decline method `POST` and path `/v1/self/invites/{room}/decline`;
+  - `GET /v1/self/invites` still lists it afterwards.
+  - If A's directory lacks B's person record, the test copies it from B's node.
 - **`peer_block_v62::a_plain_block_is_the_label_only`:** a plain `{"trust":"blocked"}` answers 200 with `data.refused == false` and `block.refused == false`; no `left_rooms`; no refusal in persist; the chat of two is still listed. `"refuse": false` writes no refusal either.
 - **`peer_block_v62::a_plain_block_leaves_a_refusal_standing_and_an_unblock_lifts_it`:** after a real block, a plain `blocked` keeps the refusal (`data.refused == true`); `untrusted` with `"refuse": true` still withdraws it.
 - **`peer_block_v62::a_second_block_writes_nothing_and_an_unblock_withdraws`:**
@@ -141,7 +154,7 @@ Nothing was built or run. Every finding below comes from reading the code.
   - **Body:** `{"trust": word, "refuse"?: bool}` (`deny_unknown_fields`). `refuse` matters only with `blocked`; absent = `BLOCK_REFUSES_BY_DEFAULT` (false).
   - **Who:** an owner session on an owned node (`contacts_chat::require_owner`). The real block, and an unblock that lifts a refusal, also require `ChatAuthor` (no delegate). Label-only writes (a plain `blocked` included) are not verb-gated, as before.
   - **Answer:** `{data: LocalPeerState, block: {…}}`.
-    - **Block:** `block` = `{refused, refusal_rows, already_refused, left_rooms, rooms_not_left: [{community_id, reason_id, detail}], refuses: [..], not_yet: ["invitation", "contact_request", "direct_link"]}`.
+    - **Block:** `block` = `{refused, refusal_rows, already_refused, left_rooms, rooms_not_left: [{community_id, reason_id, detail}], refuses: [..], not_yet: [{what, why}] (what ∈ invitation, contact_request, direct_link), held_invitations: [{proposal_id, group_id, group_name, is_pair_room, decline: {method, path}}]}`.
     - **Otherwise (a label write, a plain block or an unblock):** `{refused, withdrawn_rows, label_kept}`. For a person's `urn:` id `label_kept` is `false`: no label is kept, where 0.7.6 answered 500.
   - **LocalPeerState** gains `refused` (bool).
   - **404:** `PEER_NOT_FOUND`, unchanged.
@@ -187,6 +200,9 @@ Nothing was built or run. Every finding below comes from reading the code.
 - **An old test file was already stale.** `tests/federation_peers_sideband.rs` still calls the retired `/sas` routes and GETs the operator-gated peer routes with no session. I edited only its trust parts.
 - **Peer named by a node key.** If the app names a node key rather than the person, the refusal names that node. Persist's `refused_at` then refuses that node and not the person's other devices.
 
+- **Held invitations outside a chat of two.** For a room that is not a chat of two, an invitation is listed as the peer's only if `node_of_room_key(room, inviter)` resolves through the in-room binding the invitation carried (`note_in_room_binding`). I did not check that this binding is always present. The two-node test covers only the chat of two (`pair_with`).
+- **The two-node test's directory step.** `lookup_public_key(b.person)` on B's node is assumed to return B's person record, which the test then copies to A.
+
 ## 8. Questions (each gap as an ask that can be handed on as it stands)
 
 1. **To Persist: a refusal must end the direct-link yes.**
@@ -201,8 +217,14 @@ Nothing was built or run. Every finding below comes from reading the code.
    - **What the Constitution says:** CC 3.4 ("A node's refusal of a peer", `part_3_the_namespace.md:2788`): "the node takes nothing new from the peer, from a device of theirs or from a node they own. That is content, a request, an invitation …" and "A row is from the peer where its signer is the peer, a device of theirs or a node they own".
    - **The ask:** resolve a room key (a voice) to the person it speaks for, through the room key's key record, its in-room owner binding, or the person's device that holds it, so that an invitation's carried rows are refused.
    - **The server's half:** `hold_invitation` (`src/rooms.rs:6030`) holds an invitation whatever `admit_carried` answered. Once the door refuses the carried rows, the server must not hold the invitation. This small change in `src/rooms.rs` is to be made **when Persist's door refuses the carried rows**, and is deliberately **not made now** (lead, 12-22).
-3. **To the Constitution: does a blocked person's contact request get through?**
-   - **Where:** `ask::refusal_door::taken_anyway`, `src/ask/refusal_door.rs:132` (identical in 63.3.1), applies CC 3.4's third kind of needed row: "a key record, a roster row or an owner-binding of the peer or of a node they own".
-   - **The question:** a contact request is an owner binding addressed to the blocker. CC 3.4 also says the node takes no "request" from the peer. Should an owner binding *addressed to this node's person* be excepted from the "needed rows", so that the contact request is refused? If yes, persist's `taken_anyway` needs that exclusion.
+3. **To Persist (the Constitution has ruled): a refused peer's contact request must not be taken.**
+   - **Function:** `ask::refusal_door::taken_anyway`, `src/ask/refusal_door.rs:132` (63.3.0 and 63.3.1, identical).
+   - **What it reads today:** it takes a refused peer's row when it is one of CC 3.4's three "needed" kinds, which include "an owner-binding of the peer". A contact request is an owner binding addressed to this node's person, so it is taken.
+   - **What the Constitution says:** CC 3.4 (rc24): "A row addressed to the node's person as a request is none of the three, whatever its family, and it is not taken."
+   - **The ask:** exclude from the needed rows a row from the peer whose `for_key_id` (its addressee) is this node's person.
 4. **Old "blocked" labels: settled by Ruling A.** They read `blocked` as before, and `refused: false` tells them from a standing refusal.
-5. **To the Constitution (open, Ruling B): invitations already held.** Invitations from the blocked person already held at the blocker's node when the block is made are not declined. CC 3.4 speaks of taking nothing *new*. Should a block decline (or drop) invitations already held? Until answered they are left as they are.
+5. **Invitations already held: answered (Constitution session, 12-22).** They stay held. The block answer lists them with their decline route, and the client MAY offer "decline what this person sent you" at the moment of the block. Hiding a held invitation from a refused peer is the client's choice.
+6. **To the app (CIRISClient), for information:**
+   - the real block is `"refuse": true` until `peer:block` is named;
+   - `refused` is on LocalPeerState;
+   - `block.not_yet` and `block.held_invitations` are new in the block answer.

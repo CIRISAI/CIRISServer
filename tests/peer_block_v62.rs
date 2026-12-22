@@ -129,11 +129,22 @@ async fn a_block_refuses_the_peer_and_leaves_the_room_of_two_only() {
     assert_eq!(got["data"]["refused"], json!(true), "{got}");
     assert_eq!(got["block"]["refused"], json!(true), "{got}");
     assert_eq!(got["block"]["already_refused"], json!(false), "{got}");
+    let not_yet: Vec<&str> = got["block"]["not_yet"]
+        .as_array()
+        .expect("not_yet")
+        .iter()
+        .filter_map(|g| g["what"].as_str())
+        .collect();
     assert_eq!(
-        got["block"]["not_yet"],
-        json!(["invitation", "contact_request", "direct_link"]),
+        not_yet,
+        ["invitation", "contact_request", "direct_link"],
         "the answer says what a block does not refuse yet: {got}"
     );
+    assert!(
+        got["block"]["not_yet"][1]["why"].as_str().is_some_and(|w| w.contains("CC 3.4")),
+        "the contact request's gap cites CC 3.4: {got}"
+    );
+    assert_eq!(got["block"]["held_invitations"], json!([]), "no invitation is held here: {got}");
     let rows = got["block"]["refusal_rows"].as_array().expect("refusal_rows").clone();
     assert_eq!(rows.len(), 1, "one refusal row: {got}");
     let left: Vec<String> = got["block"]["left_rooms"]
