@@ -161,6 +161,8 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         substrate = crate::substrate_line(),
         "ciris-server starting"
     );
+    // A test-anchor build's key-open delay says it is set (#1090; nothing in a release build).
+    crate::owner_signer_capsule::note_test_hooks();
 
     // SIGTERM handling for the life of the PROCESS, installed before anything
     // is bound or spawned (CIRISServer#555; #556 review): a `docker stop`

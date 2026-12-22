@@ -216,6 +216,11 @@ pub fn metrics(mesh: Option<&MeshRuntime>) -> Value {
     // (CIRISServer#952) and the links on a punched path now (#953).
     let (want_named, want_no_route) = crate::mesh_runtime::want_totals();
     let (direct_links, media_links) = mesh.map(MeshRuntime::link_gauges).unwrap_or((0, 0));
+    // Opens of a person's key since start (CIRISServer#1090): for requests,
+    // and for the node's own loops, so a read window can be compared with an
+    // idle one. Read from two pairs of atomics; no lock.
+    let (owner_key_opens, owner_key_open_ms) = crate::owner_signer_capsule::key_open_totals();
+    let (loop_key_opens, loop_key_open_ms) = crate::owner_signer_capsule::loop_key_open_totals();
     data.insert(
         "host".into(),
         json!({
@@ -223,6 +228,10 @@ pub fn metrics(mesh: Option<&MeshRuntime>) -> Value {
             "want_peer_no_route": want_no_route,
             "direct_links": direct_links,
             "media_links": media_links,
+            "owner_key_opens_total": owner_key_opens,
+            "owner_key_open_ms_total": owner_key_open_ms,
+            "loop_key_opens_total": loop_key_opens,
+            "loop_key_open_ms_total": loop_key_open_ms,
         }),
     );
     // Persist's read-side work (62.5.0): what the seat-shaped harness case and

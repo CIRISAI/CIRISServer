@@ -136,3 +136,101 @@ None. Read to decide:
 - #1084: the issue links this to the owner's pending decision on keeping the owner's and the room voices' signers open for the session. I kept one re-open path, after a refused pass and at most every 300 s. Keep it, or wait on that decision?
 - #1085: the 25 s whole-stop budget and the 1 s layer share are my choices; please confirm them.
 - #1044: the mesh half needs an Edge issue: a way to set whether a TCP server's IPv6 socket also takes IPv4 (or to hand edge a listener the node has already bound), then the harness scenario with one IPv6 and one IPv4 peer.
+
+---
+
+# #1090 (added to the ops package): key-open totals and a test-only key-open delay
+
+Nothing was compiled or run.
+
+## 1. Per issue
+
+- **#1090: DONE.**
+  - Opens of a person's key are now counted in two pairs of relaxed atomics, one for requests and one for the node's own loops. Each open costs two atomic adds and takes no lock. The four totals are served under `data.host` on `GET /v1/federation/metrics`.
+  - In test-anchor builds only, a delay read once from `CIRIS_TEST_KEY_OPEN_DELAY_MS` is slept at each counted open, inside the time counted, with one WARN at serve start when it is set. A release build has no code that names or reads the variable.
+  - Remains: the opens listed under "not counted" below. Those doors are not delayed either.
+
+Every place a person's key is opened, and whether it is counted:
+
+| Door | Who calls it | Counted as |
+|---|---|---|
+| `owner_signer_capsule::acquire` | every owner-session write (`communities::person_pen`, `contacts_chat` withdrawal pen, `self_devices`, `add_device.rs:2442`) | **request** |
+| `owner_signer_capsule::open_owned` (`for_owned_node` / `for_owned_node_in`) | the mail loop's `PenSource::open` (`room_mail.rs:99`); add-device `person_pen_here` and `address_for_own_node` (`add_device.rs:1091`, `:1056`); owner root acceptance (`mesh_genesis.rs:333`, `:522`); self-file re-wrap (`self_rewrap.rs:142`) | **loop** |
+| `peer::owner_consent_pen` | community-trust grant (`federation_delivery.rs:245`), consent at boot (`peer.rs:1086`), the owner key record heals (`node_key.rs:1316`, `:1563`, `:1666`, `:1710`), and `anchor_agent_to_owner` (also reached from a claim, `claim_remote.rs:2013`) | **loop** (timer added in `peer.rs`) |
+| `compose::resolve_user_signer` in `claim_remote.rs:550`, `:1204`, `:1511`, `:1663`, `:1797` | claim and first-run requests | **not counted** |
+| `compose::resolve_user_signer` in `compose.rs:557` | boot: the owner follows a split, once | **not counted** |
+| `RoomsHost::seated_device_pen` / `any_seated_device_pen` / `device_key_of` (`rooms/device_add.rs:328`, `:349`; `rooms.rs:1471`) | mail loop fallback, chat-pen fallback | **not counted**: the device key is a software key read from the voices store, which is opened once per host (`OnceCell`, `rooms.rs:2713`); no key-store use per call |
+| session-claims loop (`session_claims.rs`) | | opens no person's key: it signs with the held node signer |
+| halt reader (`accord_halt_status.rs`, `halt_gate.rs`) | | opens no key |
+
+On add-device:
+- `person_pen_here` (`add_device.rs:1088`) goes through `for_owned_node_in`, so it is now counted as loop with no edit to that file.
+- Its device-key fallback (`seated_device_pen`) is not counted, as in the table.
+
+To count the uncounted doors, wrap each call in a timer (each wrap is a one-line edit; none is made):
+- each `resolve_user_signer` call in `claim_remote.rs` (5 sites): `let _timed = crate::owner_signer_capsule::KeyOpenTimer::start(crate::owner_signer_capsule::KeyOpenFor::Request).await;` immediately before the call;
+- `compose.rs:557`: the same with `KeyOpenFor::Loop`.
+
+Two limits of classifying by door:
+- `anchor_agent_to_owner`, reached during a claim, counts as loop.
+- A request that falls back to a device pen counts nothing.
+
+## 2. Files changed
+
+- `src/owner_signer_capsule.rs`:
+  - `KeyOpenFor`;
+  - `KeyOpenTimer` is now `pub(crate)`, takes a kind, has an async `start` that sleeps the test delay, and adds to the per-kind atomics on drop;
+  - new `loop_key_open_totals()`;
+  - `key_open_totals()` is now requests only (before, it also counted the mail loop's opens);
+  - `note_test_hooks()`;
+  - `#[cfg(feature = "test-anchor")] mod test_delay`;
+  - `acquire` counts as Request, `open_owned` as Loop.
+- `src/peer.rs`: `owner_consent_pen` times its `resolve_user_signer` call as Loop (3 lines).
+- `src/federation_surface.rs`: `host` gains `owner_key_opens_total`, `owner_key_open_ms_total`, `loop_key_opens_total`, `loop_key_open_ms_total`.
+- `src/compose.rs`: one call, `owner_signer_capsule::note_test_hooks()`, after "ciris-server starting".
+- `tests/key_open_totals.rs` (new binary): it holds the process-wide totals to one case.
+- `tests/key_open_delay.rs` (new binary, `#![cfg(feature = "test-anchor")]`): the variable is read once per process.
+
+## 3. Tests written
+
+- `key_open_totals::writes_count_one_open_each_and_the_room_reads_count_none`, on a claimed node with a mesh and the mail loop spawned:
+  - the loop's first pen open moves `loop_key_opens_total` and not the request total;
+  - `POST /v1/communities` (private) moves the request total by exactly 1, and so does `POST /v1/chat/{id}/messages`;
+  - `GET /v1/communities`, `GET /v1/communities/{id}`, `GET /v1/chat/{id}/messages` and `GET /v1/self/invites`, three times each, then 5 s for the woken passes, move neither the request nor the loop total.
+- `key_open_totals::the_key_open_delay_exists_only_in_test_anchor_builds`: a source check. Exactly one file in `src/` names the variable (`owner_signer_capsule.rs`), and every line naming it lies inside `mod test_delay`, whose preceding line is `#[cfg(feature = "test-anchor")]`.
+- `key_open_delay::each_open_of_a_persons_key_takes_the_delay` (test-anchor only): with the variable at 400 ms, `for_owned_node_in` takes at least 400 ms, the loop count moves by 1, and the loop ms total moves by at least 400.
+
+## 4. New reason ids, routes, feature words, settings
+
+- Reason ids: none. Feature words: none.
+- Changed route: `GET /v1/federation/metrics` (operator only, as before) gains four counts under `data.host`.
+- Setting: `CIRIS_TEST_KEY_OPEN_DELAY_MS`, test-anchor builds only, in milliseconds, read once per process; unset or 0 means no delay.
+- Changed meaning: `key_open_totals()`, which the "request slow" log line reads, no longer includes the loops' opens, so that line's `owner_key_opens` is now requests only. This matches what its comment already said.
+
+## 5. Substrate calls added
+
+None.
+
+## 6. Edits outside my own area
+
+- `src/compose.rs`: one boot line (the WARN at start).
+- `src/peer.rs`: the timer in `owner_consent_pen`.
+- `src/federation_surface.rs`: the four counts.
+- `src/add_device.rs` and `src/claim_remote.rs` are not edited; the edits they would need are described above.
+
+## 7. Not verified
+
+- **The totals test:**
+  - The private room founds on one node with no peer (as in `rooms_private_two_node_v62.rs` step 1).
+  - Founding and sending each open the key exactly once: read in `communities::writer` and `person_pen`, not run.
+  - `room_mail::spawn` with `PenSource::OwnedNode` opens through `open_owned` in `rooms_support` (the `room_mail_loop_v62` test relies on the same path). If the capsule refuses and the loop falls back to a device pen, the loop total does not move and the test fails.
+  - Nothing else in the process opens a key during the read window; `rooms_support` starts no other loop.
+- **The delay test:** it runs only when the integrator builds tests with `--features test-anchor`; without it the binary is empty.
+- **Compile:**
+  - `#[cfg(feature = "test-anchor")]` on an expression statement inside `KeyOpenTimer::start`.
+  - With the feature off, `note_test_hooks` is an empty function, so no unused-code warning should appear.
+
+## 8. Questions
+
+- Should the claim's opens (`claim_remote.rs`, 5 sites) be counted as requests? If so, the integrator or the devices package adds the one-line timer described in section 1.
+- Should a person's device key read from the sealed store also take the test delay? On a phone it costs no secure-chip use, so I left it out.
