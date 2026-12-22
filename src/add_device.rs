@@ -253,6 +253,13 @@ struct Awaiting {
     /// answered again to a second join of the same device from the same node
     /// (CIRISServer#1029: the first answer was lost on the way).
     statement: Vec<u8>,
+    /// The device key's record the seat was written against (the one the
+    /// first join carried). A second join carries a NEW record of the same
+    /// key, asserted after the seat's statement; the device then held a
+    /// record younger than the statement that seats its key and did not read
+    /// itself as seated (CIRISServer#996 round 3). The first record rides
+    /// the second answer's carried rows.
+    record: Vec<u8>,
     sender: String,
     person: String,
     link: u64,
@@ -946,6 +953,14 @@ impl AddDevice {
                 if a.sender == req.sender_key_id && a.person == person {
                     a.link = link;
                     a.at = Instant::now();
+                    // The record the statement was made against goes with
+                    // the person's rows the device is carried, so the device
+                    // holds it before the statement, as A does. A device
+                    // that already holds it puts it again, which changes
+                    // nothing; one on an earlier release reads it the same.
+                    if !a.carry.contains(&a.record) {
+                        a.carry.push(a.record.clone());
+                    }
                     let answer = cde::encode(&crate::rooms::map(vec![
                         ("v", Value::Uint(PAYLOAD_V)),
                         ("device", s(d)),
@@ -999,6 +1014,7 @@ impl AddDevice {
                         Awaiting {
                             row: seat.row.clone(),
                             statement: seat.statement.clone(),
+                            record: record.clone(),
                             sender: req.sender_key_id.clone(),
                             person,
                             link,
@@ -2172,7 +2188,20 @@ impl AddDevice {
             }
         }
         drop(g);
-        if let Err(r) = self.rooms.accept_seat(&carry, &offer.record, &occurrence, &voice).await {
+        // A repeat answer (the owner seated this device on an earlier join
+        // whose answer never arrived) carries the record the seat was made
+        // against. That record is put, not this join's newer one: the seat's
+        // statement is older than the newer record (CIRISServer#996 round 3).
+        let (carry, record) = match carried_own_record(&carry, &device) {
+            Some(i) => {
+                let mut rest = carry;
+                let first = rest.remove(i);
+                tracing::info!(device = %device, "add-device: the seat was answered again; the record it was made against is put");
+                (rest, first)
+            }
+            None => (carry, offer.record.clone()),
+        };
+        if let Err(r) = self.rooms.accept_seat(&carry, &record, &occurrence, &voice).await {
             return self.fail("failed", "add_device.seat_failed", format!("{}: {}", r.reason, r.detail));
         }
         let here = self.rooms.device_seated(&target.person, &device).await.unwrap_or(false);
@@ -2578,6 +2607,17 @@ impl AddDevice {
             Err(e) => NodeOwner::refused("add_device.node_owner_refused", e),
         }
     }
+}
+
+/// Where `carry` holds a `key:record` of `device` itself (its own key, the
+/// record a repeat answer carries), if it does.
+fn carried_own_record(carry: &[Vec<u8>], device: &str) -> Option<usize> {
+    carry.iter().position(|st| {
+        ciris_persist::ask::rows::decode_statement(st).ok().is_some_and(|r| {
+            r.family == ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY
+                && ciris_verify_core::edition2::identity_ref(&r.kid) == device
+        })
+    })
 }
 
 /// The device a `key:record` statement is about, if it decodes.
