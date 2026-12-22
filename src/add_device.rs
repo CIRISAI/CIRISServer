@@ -1903,6 +1903,14 @@ impl AddDevice {
         tracing::info!(person = %target.person, device = %device, seated_here = here, seated_at_owner,
             node_owner = %node_owner.state, session = ?session, rooms_seated = ?rooms_seated,
             "add-device: this device's join finished");
+        if here && matches!(node_owner.state.as_str(), "bound" | "already_owned") {
+            // This device is a live device of the person and this node is
+            // theirs: the mail loop's pen opens from now on (through the
+            // seated device key), so it is opened now and the mailbox told
+            // whose mail to take. Since 0.7.6 a read opens no pen itself;
+            // without this the loop's next try came up to 30 s after the join.
+            crate::room_mail::poke();
+        }
         self.update(|p| {
             p.session = session.map(str::to_owned);
             p.state = if here { "seated" } else { "failed" }.into();
@@ -2072,6 +2080,11 @@ impl AddDevice {
                 }
                 Err(r) => tracing::warn!(room = %group, reason = r.reason, detail = %r.detail, "add-device: this device's room key was not concluded"),
             }
+        }
+        if seated > 0 {
+            // This device holds a room key it did not hold: the room's mail
+            // is read now, not at the loop's next idle poll.
+            crate::room_mail::wake();
         }
         (seated, tried)
     }

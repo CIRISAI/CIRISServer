@@ -51,6 +51,13 @@ pub const PASS_DEADLINE: Duration = Duration::from_secs(90);
 /// The owner's pen is re-opened this often (a re-claim changes the owner).
 const PEN_REFRESH: Duration = Duration::from_secs(300);
 
+/// While the loop holds no pen, a read's wake brings the next TRY of the pen
+/// forward, and never sooner than this after the last try. A read is someone
+/// waiting (a device just added, an owner's key just restored), so the wait
+/// is not left at [`MAX_IDLE_POLL`]; a try on every read would go to the key
+/// store once a second for as long as an app polls a node whose key is refused.
+const NO_PEN_RETRY: Duration = Duration::from_secs(5);
+
 /// Where the loop takes the person's pen.
 #[derive(Clone)]
 pub enum PenSource {
@@ -81,10 +88,25 @@ impl PenSource {
                     // CIRISServer#951: a device added later holds no key of
                     // the person but its own seated device key.
                     Err(e) => {
+                        // The person is this node's OWNER, asked first. A
+                        // device just added to a person with no rooms holds
+                        // no room key, and `any_seated_device_pen` names
+                        // people only by the room keys held here: it found
+                        // nobody, the loop had no pen, the mailbox was never
+                        // told whose mail to take, and that device received
+                        // nothing until it held a room key. Until 0.7.6 the
+                        // first read opened this pen for the session's owner
+                        // (found by the Bridge in the harness records: red in
+                        // every full run since reads stopped opening a pen).
+                        if let Ok(Some(owner)) = crate::auth::ownership::node_owner(&host.engine, node_key).await {
+                            if let Ok(Some(w)) = host.seated_device_pen(&owner).await {
+                                return Ok(w);
+                            }
+                        }
                         return match host.any_seated_device_pen().await {
                             Ok(Some(w)) => Ok(w),
                             _ => Err(format!("{e}")),
-                        }
+                        };
                     }
                 };
                 Writer::of(capsule.local_signer_arc())
@@ -224,6 +246,9 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
     let mut last_pass = tokio::time::Instant::now() - MIN_POLL;
     let mut pen: Option<(Writer, tokio::time::Instant)> = None;
     let mut receipts_taken = false;
+    // When the last try of the pen ENDED (see NO_PEN_RETRY; from its start,
+    // a refusal that takes longer than that was followed by the next at once).
+    let mut last_pen_try = tokio::time::Instant::now();
     let mut last_pen_refusal: Option<String> = None;
     let mut pen_opened_once: Option<()> = None;
     // Contacts are re-dialled by their codes at boot and then on a slow
@@ -265,7 +290,9 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
             pen = None;
         }
         if pen.is_none() {
-            match pens.open(&host).await {
+            let opened = pens.open(&host).await;
+            last_pen_try = tokio::time::Instant::now();
+            match opened {
                 Ok(w) => {
                     if last_pen_refusal.take().is_some() || pen_opened_once.is_none() {
                         tracing::info!(person = %w.iss(), "room mail loop: the owner's pen opened");
@@ -356,15 +383,14 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                     delay = MIN_POLL;
                     break false;
                 }
-                // Only with a pen: without one there is no pass to bring
-                // forward, and a wake would make the loop try to open the key
-                // again at once on every read, where it otherwise waits
-                // MAX_IDLE_POLL.
-                () = WAKE.notified(), if pen.is_some() => {
-                    // A read asked for the mail: the next pass as soon as
-                    // MIN_POLL has passed since the last one ended, with the
-                    // pen and the redial timer as they are.
-                    until = until.min(last_pass + MIN_POLL);
+                // A read asked for the mail. With a pen: the next pass, as
+                // soon as MIN_POLL has passed since the last one ended, with
+                // the pen and the redial timer as they are. Without one: the
+                // next try of the pen, as soon as NO_PEN_RETRY has passed
+                // since the last try (never at once on every read).
+                () = WAKE.notified() => {
+                    let floor = if pen.is_some() { last_pass + MIN_POLL } else { last_pen_try + NO_PEN_RETRY };
+                    until = until.min(floor);
                     delay = MIN_POLL;
                 }
                 () = tokio::time::sleep_until(until) => break false,
