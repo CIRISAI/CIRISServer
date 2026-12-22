@@ -55,8 +55,10 @@
 //! `POST /v1/integrity/tpm/verify` (Verify's advisory desktop call) is not
 //! served: the registry never served it either.
 //!
-//! The routes are mounted only when `CIRIS_REGISTRY_BUILDS=1`, beside the
-//! build registry ([`crate::registry_builds::enabled`]).
+//! The routes are mounted only where the platform credentials are configured
+//! (`PLAY_INTEGRITY_SERVICE_ACCOUNT`, or an `IOS_APP_ID` that is not the
+//! default), whatever else the node serves; where neither is, the node says
+//! so by name in its log at start ([`router_if_configured`], CIRISServer#1046).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -183,6 +185,12 @@ impl IntegrityConfig {
 
     fn ios_configured(&self) -> bool {
         !self.ios_app_id.starts_with("TEAMID")
+    }
+
+    /// Whether either platform's credentials are configured.
+    #[must_use]
+    pub fn any_configured(&self) -> bool {
+        self.service_account_json.is_some() || self.ios_configured()
     }
 }
 
@@ -1250,6 +1258,20 @@ pub fn router(data_dir: &Path) -> Router {
     router_with(cfg, Some(data_dir.join(KEY_STORE_FILE)))
 }
 
+/// The routes where the environment configures either platform; none where
+/// it configures neither, and a line that names the settings (CIRISServer#1046:
+/// the build registry is on every node, device integrity only where its
+/// credentials are).
+pub fn router_if_configured(data_dir: &Path) -> Router {
+    if IntegrityConfig::from_env().any_configured() {
+        return router(data_dir);
+    }
+    tracing::info!(
+        "registry integrity routes not mounted: neither PLAY_INTEGRITY_SERVICE_ACCOUNT nor IOS_APP_ID is set on this node"
+    );
+    Router::new()
+}
+
 /// The routes with an explicit configuration; `key_store` `None` keeps the
 /// attested keys in memory.
 pub fn router_with(cfg: IntegrityConfig, key_store: Option<PathBuf>) -> Router {
@@ -1292,6 +1314,17 @@ pub fn router_with_store(cfg: IntegrityConfig, keys: Arc<KeyStore>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn either_platform_configured_mounts_the_routes_and_neither_does_not() {
+        assert!(!IntegrityConfig::unconfigured().any_configured());
+        let mut android = IntegrityConfig::unconfigured();
+        android.service_account_json = Some("{}".to_owned());
+        assert!(android.any_configured());
+        let mut ios = IntegrityConfig::unconfigured();
+        ios.ios_app_id = "ABCDE12345.ai.ciris.app".to_owned();
+        assert!(ios.any_configured());
+    }
 
     #[test]
     fn nonce_expires_and_is_single_use() {

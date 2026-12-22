@@ -100,10 +100,10 @@
 //! is the check for that.
 //!
 //! Rows that reach this node by replication, not through its routes, are not
-//! seen by the arrival hooks. On this release a replicated build row has no
-//! blob here, so completeness hides its version. TODO(#1074): when build
-//! blobs replicate, the admitted-row and blob-arrival hooks must record
-//! arrivals too.
+//! seen by the arrival hooks; their blobs are. A replicated build row has no
+//! blob here until the serve node pulls it, so completeness hides its version
+//! meanwhile, and the pulled blob is an arrival like an uploaded one
+//! (`crate::registry_blobs`, #1074).
 //!
 //! The rule does not touch the edition-2 read (`GET
 //! /v1/builds/{project}/{version}`: a row is listed there at once, with what

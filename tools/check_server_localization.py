@@ -756,10 +756,14 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # screen shows them):
     "ceremony.bad_request",
     "ceremony.refused",
-    # QUEUED 0.7.0 (CIRISServer#867, the build registry; its routes are
-    # mounted only with CIRIS_REGISTRY_BUILDS=1 and its readers are CI
-    # pipelines and tools, which print the `refusal` token; no client words
-    # them yet):
+    # QUEUED 0.7.0 (CIRISServer#867, the build registry; its routes are on
+    # every node since 0.7.7 (#1046) and its readers are CI pipelines and
+    # tools, which print the `refusal` token; no client words them yet;
+    # `builds.approval_refused` and `builds.blob_too_large` are 0.7.7's,
+    # #1074, and an approval whose tree blob has not arrived now waits, so
+    # `builds.tree_blob_not_held` is no longer emitted):
+    "builds.approval_refused",
+    "builds.blob_too_large",
     "builds.chunked_not_served",
     "builds.disk_full",
     "builds.draft_refused",
@@ -774,7 +778,6 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     "builds.rate_limited",
     "builds.statement_refused",
     "builds.store_unavailable",
-    "builds.tree_blob_not_held",
     "builds.tree_blob_refused",
     # PAID AT CLIENT 0.6.9 (2026-12-13): the sixteen 0.6.11 sign-in ids
     # (auth.oauth.link_*, auth.owner_password.*, auth.remember.*; CIRISServer#992).

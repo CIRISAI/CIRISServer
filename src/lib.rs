@@ -329,6 +329,9 @@ pub mod network_watch;
 pub mod stall_probe;
 /// The build registry every node serves (0.7.0): draft, register, blob, read-back.
 pub mod registry_builds;
+/// Every serve node holds every build's blob (CIRISServer#1074): the receipt
+/// catch-up, the pull of missing blobs, the count of builds waiting.
+pub mod registry_blobs;
 /// Device integrity the registry served (Play Integrity, App Attest), for field
 /// CIRISVerify; mounted beside the build registry.
 pub mod registry_integrity;

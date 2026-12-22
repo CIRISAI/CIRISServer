@@ -232,6 +232,9 @@ pub fn metrics(mesh: Option<&MeshRuntime>) -> Value {
             "owner_key_open_ms_total": owner_key_open_ms,
             "loop_key_opens_total": loop_key_opens,
             "loop_key_open_ms_total": loop_key_open_ms,
+            // The build rows and approvals waiting for a blob here, and the
+            // blobs pulled (CIRISServer#1074).
+            "builds": crate::registry_blobs::totals(),
         }),
     );
     // Persist's read-side work (62.5.0): what the seat-shaped harness case and

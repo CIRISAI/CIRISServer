@@ -31,36 +31,17 @@ NOT_ON_READ_API = {
     # node runs with diagnostics on; the two diagnostics reads are always on.
     ("POST", "/v1/node/diagnostics/memory/trim"),
     ("GET", "/v1/federation/test-blessed-self-record"),  # test-anchor builds only
-    # The build registry (0.7.0 work): mounted only where the host sets
-    # CIRIS_REGISTRY_BUILDS=1, so a node booted without it serves none of them.
-    ("POST", "/v1/builds/draft"),
-    ("POST", "/v1/builds"),
-    ("GET", "/v1/builds/{a}/{b}"),
-    ("PUT", "/v1/builds/{a}/{b}"),
-    # The registry's old read paths (crate::registry_legacy), same gate.
-    ("GET", "/v1/builds/{version}"),
-    ("GET", "/v1/builds/hash/{hash}"),
-    ("GET", "/v1/verify/binary-manifest/{version}"),
-    ("GET", "/v1/verify/function-manifest/{version}/{target}"),
-    ("GET", "/v1/verify/function-manifests/{version}"),
-    ("GET", "/v1/revocation/{id}"),
-    ("GET", "/v1/verify/key/{fingerprint}"),
-    # Device integrity (crate::registry_integrity), same gate.
+    # Device integrity (crate::registry_integrity): mounted only where its
+    # platform credentials are set (PLAY_INTEGRITY_SERVICE_ACCOUNT or
+    # IOS_APP_ID, CIRISServer#1046), so a node booted without them serves
+    # none of these. The build registry, its old read paths and the ceremony
+    # routes are on every node since 0.7.7 and are listed.
     ("GET", "/v1/integrity/nonce"),
     ("POST", "/v1/integrity/verify"),
     ("POST", "/v1/integrity/auth"),
     ("GET", "/v1/integrity/ios/nonce"),
     ("POST", "/v1/integrity/ios/verify"),
     ("POST", "/v1/integrity/ios/assert"),
-    # The ceremony routes (crate::ceremony_pipeline): same gate, loopback only.
-    ("POST", "/v1/ceremony/pipeline/key-record-draft"),
-    ("POST", "/v1/ceremony/pipeline/binding-draft"),
-    ("POST", "/v1/ceremony/pipeline/grant-draft"),
-    ("POST", "/v1/ceremony/pipeline/voice-draft"),
-    ("POST", "/v1/ceremony/pipeline/acceptance-draft"),
-    ("POST", "/v1/ceremony/pipeline/statements"),
-    ("GET", "/v1/ceremony/pipeline/holders"),
-    ("POST", "/v1/ceremony/pipeline/seat-drafts"),
 }
 
 
