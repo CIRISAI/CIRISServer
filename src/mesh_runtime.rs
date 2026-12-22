@@ -141,7 +141,7 @@ pub struct MeshStart {
 pub struct MeshRuntime {
     handle: Arc<tokio::sync::RwLock<Option<MeshHandle>>>,
     store: Arc<PersistStore>,
-    clock: Arc<SystemClock>,
+    clock: Arc<MeshClock>,
     layer: Arc<RnsLink>,
     key_id: String,
     destination: [u8; 16],
@@ -288,6 +288,61 @@ fn wall_now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// **The mesh's clock: deadlines on the monotonic timer, dates on the
+/// device's own clock, read each time.**
+///
+/// Edge's `SystemClock` takes the wall time once, at the start, and adds the
+/// monotonic timer. On Android, iOS, Linux and macOS that timer stops while
+/// the device sleeps, so the mesh's date falls behind by every minute slept.
+/// A key counts only from its own date (CC 2.4.1.1), so a person who set up
+/// after that late date had no route here: every direct link to a new contact
+/// failed (`mesh_peer_no_route_after_hello`) until the app was started again
+/// (a person's phone, December 2026).
+#[derive(Debug)]
+pub struct MeshClock {
+    timer: SystemClock,
+    wall: fn() -> i64,
+}
+
+impl MeshClock {
+    fn new() -> Self {
+        Self::reading(wall_now_ms)
+    }
+
+    fn reading(wall: fn() -> i64) -> Self {
+        Self { timer: SystemClock::new(), wall }
+    }
+}
+
+impl Clock for MeshClock {
+    fn now_ms(&self) -> u64 {
+        self.timer.now_ms()
+    }
+
+    fn wall_ms(&self) -> i64 {
+        (self.wall)()
+    }
+}
+
+#[cfg(test)]
+mod mesh_clock_tests {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use super::{Clock, MeshClock};
+
+    static DEVICE: AtomicI64 = AtomicI64::new(1_000_000);
+
+    /// The device sleeps an hour: its clock moves on and the timer does not.
+    #[test]
+    fn the_mesh_date_follows_the_device_through_sleep() {
+        let c = MeshClock::reading(|| DEVICE.load(Ordering::SeqCst));
+        let (timer, date) = (c.now_ms(), c.wall_ms());
+        DEVICE.fetch_add(3_600_000, Ordering::SeqCst);
+        assert_eq!(c.wall_ms() - date, 3_600_000, "the date moved on with the device");
+        assert!(c.now_ms() - timer < 60_000, "deadlines count only the time awake");
+    }
 }
 
 /// Signs a request's proof with the engine's composite key.
@@ -955,7 +1010,7 @@ impl MeshRuntime {
             .next()
             .ok_or_else(|| anyhow!("own key:record is not held"))?;
         mesh_start_step("own_key_record", step_t0);
-        let clock = Arc::new(SystemClock::with_wall_base(wall_now_ms()));
+        let clock = Arc::new(MeshClock::new());
         let seat_dial = seat_dial_settings(
             std::env::var("CIRIS_MESH_REASK_MIN_INTERVAL_MS").ok().as_deref(),
             std::env::var("CIRIS_MESH_DIAL_ANNOUNCED").ok().as_deref(),
