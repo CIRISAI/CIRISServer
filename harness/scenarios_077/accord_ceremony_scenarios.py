@@ -53,8 +53,23 @@ def _tool(*args: str) -> str:
     return got.stdout
 
 
+def _tool_is_current() -> None:
+    """The tool must be built from this tree (0.7.7): an older one reads only
+    a bare row draft, so it stops on the node's voice-draft answer with "the
+    draft has no protected", and cannot sign a later trust root's voice at
+    all. Its usage text names the new form; checked before anything runs."""
+    tool = os.environ.get("CIRIS_HARNESS_CEREMONY_TOOL", "")
+    if not Path(tool).is_file():
+        raise MeshError("set CIRIS_HARNESS_CEREMONY_TOOL to the genesis-ceremony binary")
+    got = subprocess.run([tool, "sign-draft"], capture_output=True, text=True, timeout=30)
+    if "canonical/voice-draft" not in (got.stderr + got.stdout):
+        raise MeshError(f"{tool} is older than 0.7.7 (its sign-draft does not take a node's voice-draft answer): "
+                        "build tools/genesis-ceremony from this tree")
+
+
 def stage_root(ctx: Ctx) -> None:
     """Mint a throwaway v1 that seats canonical-1 only, with rehearsal keys."""
+    _tool_is_current()
     out = Path(ctx.mesh.work) / "root"
     _tool("dry-run", "--out", str(out), "--rehearsal-keys", "--seat", "canonical-1=127.0.0.1:9")
     pkg = out / "package"

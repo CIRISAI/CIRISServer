@@ -13,7 +13,8 @@ seats them, as the real ceremony seated registry-us and registry-eu:
    B1 sign it with their rehearsal seeds, and every node imports it. Each
    node must then read all three as serve nodes of the trust root it holds.
 3. `registry_grant`: the pipeline grant ceremony on serve-1 (the pipeline's
-   record and binding, A1's grant, B1's voice, the owner's acceptance).
+   record and binding, A1's grant drafted from the agreed plan, B1's voice,
+   the owner's acceptance; `grant-status` read after each).
 4. `registry_on_serve`: `ciris-build-sign register-edition2 --tree` against
    serve-1; serve-2 and serve-3 must answer the row `stands: true,
    blob_held: true` on `GET /v1/builds/{project}/{version}?target=`.
@@ -185,9 +186,34 @@ def _keep(ctx: Ctx, n: Node, f: Path, door: str) -> Optional[str]:
     return got.get("row")
 
 
+def _grant_status(ctx: Ctx, n: Node, row: str, label: str) -> Optional[str]:
+    code, st = n.api("POST", f"{CER}/grant-status", {"grant_row": row}, token=None)
+    st = st if isinstance(st, dict) else {}
+    ctx.step(f"registry:grant_status:{label}", on=n.name, status=code, state=st.get("state"), held=st.get("voices_held"),
+             needed=st.get("voices_needed"), scope=st.get("scope"), projects=st.get("projects"), reason=st.get("reason_id"))
+    if code != 200:
+        # Recorded, not fatal: the later stages say whether the grant stands.
+        ctx.step.fail(f"registry:grant_status_NOT:{label}", "the node could not read the grant's state", [n], PATTERNS,
+                      status=code, body=str(st)[:300])
+        return None
+    return st.get("state")
+
+
 def stage_grant(ctx: Ctx) -> None:
+    """The pipeline-grant steps in the order of the real sitting (0.7.7): the
+    grant is drafted from the AGREED PLAN (CIRISServer#1051: the route
+    refuses a request without one, or anything the plan does not say), and
+    `grant-status` is read after each voice, as the runbook does."""
     n = _serve(ctx)[0]
     owner, pipe, a1, b1 = (_pub(ctx, w) for w in ("owner", "pipeline", "A1", "B1"))
+    # The plan agreed before the sitting: the pipeline, its one project, the
+    # scope (bare `infra:attest`, as the grants of 2026-12-20; a sub-scope
+    # such as `infra:attest:provenance:file_manifest` is also a pipeline
+    # scope), and the node that keeps the rows. The bundle is left out: the
+    # node names the bundle in force in its answer, and the plan's digest is
+    # what the holders compare.
+    plan = {"name": "registry-harness", "scope": "infra:attest", "keeper": n.identity().get("node_key_id") or n.node_key_id,
+            "pipelines": [{"pipeline": pipe["identity_ref"], "project": PROJECT}]}
 
     def draft(what: str, body: Dict[str, Any]) -> Any:
         return n.must("POST", f"{CER}/{what}-draft", body, token=None)["draft"]
@@ -199,12 +225,25 @@ def stage_grant(ctx: Ctx) -> None:
     binding = _sign(ctx, "owner", draft("binding", {"pipeline": pipe["identity_ref"], "owner": owner["identity_ref"]}), "binding")
     _keep(ctx, n, binding, "owner_binding")
     _keep(ctx, n, _sign(ctx, "pipeline", draft("voice", {"statement": binding.read_text().strip(), "voicer": pipe["identity_ref"]}), "voice"), "voice")
-    grant = _sign(ctx, "A1", draft("grant", {"pipeline": pipe["identity_ref"], "project": PROJECT, "holder": a1["identity_ref"]}), "grant")
+    answer = n.must("POST", f"{CER}/grant-draft", {"plan": plan, "pipeline": pipe["identity_ref"], "project": PROJECT,
+                                                   "holder": a1["identity_ref"]}, token=None)
+    off = [r for r in answer.get("plan_check") or [] if not r.get("same")]
+    ctx.step("registry:grant_draft", on=n.name, plan_digest=(answer.get("plan_digest") or "")[:16],
+             bundle=(answer.get("bundle") or "")[:12], off_plan=off, proves="the grant is drafted from the agreed plan")
+    if off or not answer.get("plan_check"):
+        raise MeshError(f"the grant draft does not say what the plan says: {answer.get('plan_check')}")
+    grant = _sign(ctx, "A1", answer["draft"], "grant")
     row = _keep(ctx, n, grant, "put")
+    if _grant_status(ctx, n, row, "one_voice") not in (None, "short"):
+        ctx.step.fail("registry:grant_short_NOT", "one holder's voice should leave the grant short of its count", [n], PATTERNS)
     second = _sign(ctx, "B1", draft("voice", {"statement": grant.read_text().strip(), "voicer": b1["identity_ref"]}), "grantvoice")
     _keep(ctx, n, second, "put")
+    if _grant_status(ctx, n, row, "two_voices") not in (None, "awaiting_acceptance"):
+        ctx.step.fail("registry:grant_awaits_NOT", "with the count met the grant should wait for the owner's acceptance", [n], PATTERNS)
     acc = _sign(ctx, "owner", draft("acceptance", {"owner": owner["identity_ref"], "grant_row": row}), "acceptance")
     _keep(ctx, n, acc, "voice")
+    if _grant_status(ctx, n, row, "accepted") not in (None, "granted"):
+        ctx.step.fail("registry:granted_NOT", "the accepted grant does not confer", [n], PATTERNS)
     ctx.step("registry:granted", proves="the pipeline holds a two-holder grant for the project, accepted by its owner",
              on=n.name, grant=(row or "")[:12])
 
