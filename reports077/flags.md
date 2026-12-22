@@ -185,3 +185,148 @@ Verify v25.2.0: `namespace_match::family_id`, `src/ciris-verify-core/src/namespa
 - Should a held file's download be a refusal (for example 403 `moderation.withheld`) rather than the file row with no bytes? I followed the app's model, which puts `moderation` on the file row.
 - Does the app want `hide` under that name? It has no call for taking a reveal back yet; CC 4.5.13 gives the reader that act.
 - Persist and the Kernel: the read in 5, preferably taking many items of one room in one call, as the seam does.
+
+---
+
+# Round 3 (branch `wip/077/flags-2`): the hold, on persist 63.4.0 `items_view`
+
+Not compiled, not run. **This round needs the persist pin at 63.4.0** (`ask::moderation::items_view`, `PageItem`). `Cargo.toml` is not touched: it still pins v63.3.0, and the repin is the integrator's.
+
+## Flicker, said first
+
+A page of ordinary messages cannot become Undecided. Persist's `items_view` (moderation.rs, from line 2175) answers `Shown` from one index look (`Scan::naming`) for any item no `content_class` flag names. Only a flagged item goes to `page_item`, which can be Undecided.
+
+The one exception is a failed page read (a storage failure). `held_for_viewer` then answers every item of that page `Undecided`, so the whole page shows withheld (`moderation_undecided`) until a read succeeds. That is fail closed, as asked. The same storage failure would most likely already have failed `RoomsHost::messages` on that request.
+
+## What was done, per point of the ruling
+
+1. **`held_for_viewer`** (`src/room_moderation.rs`) asks `items_view` once per page and maps the answer. The server composes no verdict.
+   - `Shown` maps to `Hold::Shown`.
+   - `ShownByChoice{classes}` maps to `Hold::ShownByChoice{classes}`.
+   - `Held{flags, classes}` maps to `Hold::Held{flags: [HeldBy{flag, flagged_by, class, asserted_at_ms}], classes}`. The instant is one `rows::load_row` per standing flag of a held item only.
+   - `Undecided{rows}` maps to `Hold::Undecided{waits}`.
+   - The viewer passed is the key that signs the reader's consent in the room: the reader's room key in a private room, the person in a public one (`viewer_in`, which calls `RoomsHost::speaker`). See "Not verified".
+2. **Fail closed.** `withholds()` is true for `Held` and `Undecided`. Both lose their content; Undecided gets its own reason (`moderation_undecided`, `held_reason: "undecided"`) and shows by itself once a later page read decides it. A failed page gives every item Undecided, and the node logs one WARN for that page.
+3. **`Held` with empty `flags`.** The app's `RoomModeration` object is filled as:
+   - `flag`: the first standing withhold's class, else the first of `classes`, else null;
+   - `flag_attestation_id`, `flagged_by`, `flagged_at_ms`: null when no withhold stands;
+   - `item_attestation_id`, `withheld: true`, `revealed: false`.
+   - Added for the Client to agree:
+     - `flags`: every standing withhold;
+     - `classes`: what a reveal consents to;
+     - `may_reveal`: `withheld && classes non-empty`;
+     - `held_reason`: one of `flag` (a moderator's withhold stands), `gated` (none stands and a consent opens it: lifted or voted against), `removed` (no consent opens it: a report that closed undefended), `undecided`.
+   - `ShownByChoice` carries `moderation{withheld:false, revealed:true, flag: first class, classes}`.
+4. **The flag names the roster head.** `flag_item` already drafts with `RoomAct.head` set to the room's current roster head (`RoomsHost::head`, which is `seats::roster_heads(..).heads.first()`). Persist's `RoomAct::refs` writes it as `refs.head` (moderation.rs, the `refs` fn near line 150). No change was needed.
+   - The founder holds `moderate` from the founding, which is in every later head's past.
+   - With several concurrent heads, the first is named.
+5. **`room:moderation` is named** in `src/conformance.rs`'s features (3 lines). `HOLD_IN_FORCE = true`. The start-up WARN and the "not served" notes and tests are removed, and the unit test now asserts the word is named.
+6. **Every way an item leaves the node**, `src/communities.rs`:
+
+   | route | function | how it asks |
+   |---|---|---|
+   | `POST /v1/chat/{id}/messages` (the echo of the sent message) | `send_message` :935 | `hold_items` :1022 |
+   | `GET /v1/chat/{id}/messages` | `list_messages` :1125 | `hold_items` :1144 |
+   | `GET /v1/chat/{id}/files` | `list_files` :1424 | `hold_items` :1435 |
+   | `GET /v1/chat/{id}/files/{row}` (also `GET /v1/files/{row}` through `read_file_by_row` :1772) | `download_file` :1442 | `holds_of` :1471, asked BEFORE the bytes are read |
+   | `GET /v1/drive` | `read_drive` :1603 | `hold_items` per self room :1620 |
+   | `GET /v1/notes` | `read_notes` :1634 | `hold_items` per self room :1653 |
+   | `GET /v1/files/{row}/meta` | `file_meta_by_row` :1784 | `hold_items` :1792 |
+
+   - A withheld file's bytes are never read or served: `download_file` answers the row with `data_base64: null`, `unopened_reason` and `moderation`.
+   - `apply_hold` also nulls a file row's `name`, `sha256`, `digest`, `size` and `format`.
+   - Checked, with no item content leaving:
+     - `GET …/files/{row}/custody` (receipts only);
+     - the room list and the single room read (`room_json`: no last message, no preview);
+     - invitations, pending changes, calls;
+     - `GET …/items/{item}/moderation` and `GET …/flags` (flags, not content);
+     - the write routes (they echo ids, except `send_message`, which asks).
+   - The server has no search, export, timeline of chat, notification or last-message preview route; `memory_api` is the agent's graph, not room items.
+   - A second device does not sync through this node's read path. Its own node replicates the rows and applies the hold on its own reads. Node-to-node replication of rows and blobs is not a reader and is not held.
+7. **The author and the moderator** get whatever persist answers for them. That is `Held` for both ("from everyone at once") until their own consent or the flag's withdrawal. The ignored test is now on and asserts the moderator's own read holds.
+8. **Harness** (`harness/scenarios_077/flags_scenarios.py`): `flags2` and `flags3` now FAIL (not skip) when a node does not name the word. They assert:
+   - withheld at every reader at once, the founder and the author included, and the no-duty flag holds nothing;
+   - one reader's reveal opens it for them and for nobody else;
+   - `hide` holds it again;
+   - the signer's clear releases it for all.
+9. **One read per page.** Each page asks `items_view` once:
+   - one `Scan::shared` (persist keeps a scan per store generation and carries it forward over changed rows; a new generation can cost a scan advance);
+   - one index look per item;
+   - the full reading only for flagged items;
+   - plus one `RoomsHost::speaker` per page (the sealed voices store, already opened by `messages()` on the same request; no TPM or owner key is opened);
+   - plus one row load per standing flag of a held item.
+
+   Drive and notes ask once per self room.
+
+## Also this round
+
+- `/hide` (round 3 of the last ruling) stands. The reveal consent is written with the class of each standing flag.
+
+## Files changed this round
+
+- `src/room_moderation.rs`: the seam rewritten around `items_view`; `WITHHELD`, `UNDECIDED`, `withholds`, `viewer_in`, `holds_of`; the WARN removed; module docs; unit tests.
+- `src/communities.rs`: holds in `send_message`, `read_drive`, `read_notes`, `download_file` (before the bytes).
+- `src/conformance.rs`: names `room_moderation::FEATURE`.
+- `src/rooms/flags.rs`: header comment only.
+- `tests/room_moderation_v62.rs`: the HTTP test asserts held / opened by reveal / held after hide / shown after clear; the hold contract test is no longer ignored and uses the reader's room key, with the moderator's own read held.
+- `harness/scenarios_077/flags_scenarios.py`: as in 8.
+
+## Tests changed
+
+- Unit:
+  - `a_held_item_is_answered_as_held_not_with_its_content`;
+  - `held_with_no_standing_flag_names_its_reason_and_no_flag` (`gated` / `removed`, null flag ids);
+  - `an_undecided_item_is_withheld_with_its_own_reason`;
+  - `only_a_withheld_item_loses_its_content`;
+  - `the_hold_is_in_force_on_this_build`;
+  - `the_word_is_named_while_the_hold_is_in_force`;
+  - `the_feature_word_is_the_apps`.
+- Integration:
+  - `the_apps_paths_flag_read_and_clear` now asserts the hold end to end over HTTP on one node, the moderator being the reader;
+  - `a_member_s_read_holds_a_moderator_s_flag_until_they_choose_to_see_it` is on.
+
+## Reason ids and sentences for the Client
+
+Unopened tokens on a message or file row (`unopened_reason`):
+
+| token | status | sentence |
+|---|---|---|
+| `withheld_by_moderation` | the app has it | — |
+| `moderation_undecided` | new | "This message is held while this device checks a moderator's flag on it. It will show once that's settled." |
+
+Proposed sentences per `held_reason` on the interstitial:
+
+| `held_reason` | sentence |
+|---|---|
+| `flag` | "A moderator of this room flagged this as {class}. You can choose to see it." |
+| `gated` | "The room's members lifted a moderator's hold on this, and it stays behind this notice. You can choose to see it." |
+| `removed` | "This was reported and nobody kept it within 48 hours, so it can't be shown." |
+| `undecided` | as `moderation_undecided` |
+
+Refusals (ids unchanged from earlier rounds; sentences proposed):
+
+| reason id | sentence |
+|---|---|
+| `moderation.class_unknown` | "That kind of flag isn't one this room uses." |
+| `moderation.malformed` | "That request wasn't understood." |
+| `moderation.item_not_found` | "That message or file isn't in this room." |
+| `moderation.nothing_to_clear` | "You have no flag on this to clear." |
+| `moderation.nothing_to_reveal` | "Nothing on this is held." |
+| `moderation.nothing_to_hide` | "You haven't chosen to see this, so there's nothing to take back." |
+| `moderation.undecided` | "This room's flags can't be read right now. Try again in a moment." |
+| `moderation.delegate_may_not_act` | "A delegated sign-in can't flag or reveal." |
+| `moderation.delegation_denied` | "This sign-in can't read this room." |
+
+## Not verified
+
+- **The viewer key in a private room.** Persist's tests of `items_view` use a public room with the person as viewer (`tests/ask_moderation.rs`, `withhold_body`). In a private room the consent is signed by the reader's room key, so I pass the room key. The Kernel counts a consent only where signer and `sub` are the viewer.
+  - I did not verify that `consent_seed`'s `person_keys_read` / `devices_of` over a room key answer without a wait.
+  - If they wait, a flagged item in a private room reads Undecided for that reader (still withheld) and a reveal would not open it.
+  - The two-node test (`a_member_s_read_holds…`, private room) is the check; Persist should confirm.
+- Whether persist's `act_standing` and the members' window reads called inside `page_item` cost more than one page read on a room with many reported items.
+- Everything else as in the earlier rounds.
+
+## Questions
+
+- The Client: the `held_reason`, `classes`, `may_reveal` and `flags` members, and `moderation_undecided`.
+- Persist: the private-room viewer above.

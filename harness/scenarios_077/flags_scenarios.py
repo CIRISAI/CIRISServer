@@ -11,16 +11,13 @@ second person holds no duty.
    as a moderator's (`GET …/items/{item}/moderation`: `by_moderator`).
 2. The second person writes a message and flags it, class `reported`. Every
    member's node must read that flag as NO moderator's: it holds nothing.
-3. The hold: where a node names `room:moderation` in `features` of
-   `GET /v1/federation/conformance`, the other members' reads of the
-   founder's flagged message must answer it held (`moderation.withheld`,
-   no body, `unopened_reason: withheld_by_moderation`) and the second
-   person's flagged message not held; the second person's reveal shows it
-   to them and to nobody else, taking it back (`…/hide`) holds it again,
-   and the founder's clear releases it for all.
-   A node that does not name the word does not hold items yet (persist
-   v63.3.0 has no reading of a moderator's withhold for one reader): the
-   hold is skipped there, by name, never passed.
+3. The hold (every node must name `room:moderation` in `features` of
+   `GET /v1/federation/conformance`, else the step FAILS): the founder's
+   flagged message is withheld at every reader at once, the founder and the
+   author included (`moderation.withheld`, no body, `unopened_reason:
+   withheld_by_moderation`), and the second person's flagged message is not;
+   the second person's reveal opens it for them and for nobody else; taking it
+   back (`…/hide`) holds it again; the founder's clear releases it for all.
 
     ciris-harness server flags2 --scenarios harness/scenarios_077
     ciris-harness server flags3 --scenarios harness/scenarios_077
@@ -120,7 +117,6 @@ def stage_flags(ctx: Ctx) -> None:
         raise MeshError("flags follows codes_chat or codes_room3 (a room its members read)")
     nodes = _people(ctx, 3 if ctx.values.get("room3") else 2)
     founder, member = nodes[0], nodes[1]
-    others = [n for n in nodes if n is not founder]
     wait = max(ctx.args.arrive_wait, 90)
 
     # 1. The founder (moderate at founding) flags.
@@ -136,17 +132,19 @@ def stage_flags(ctx: Ctx) -> None:
     # 3. The hold on the read path, where the node serves it.
     if not (mod and lay):
         return
-    if not all(_serves_hold(n) for n in nodes):
-        ctx.step.skip("flags:hold", f"not every node names {FEATURE}: the read path holds nothing yet "
-                      "(CIRISServer#1035, the reading of a moderator's withhold for one reader)")
+    missing = [n.name for n in nodes if not _serves_hold(n)]
+    if missing:
+        ctx.step.fail("flags:feature_NOT", f"a node does not name {FEATURE}: its read path does not hold flagged "
+                      "items", [n for n in nodes if n.name in missing], PATTERNS, nodes=missing)
         return
     item, lay_item = mod[0], lay[0]
-    for n in others:
+    # Withheld from every reader at once: the moderator and the author included.
+    for n in nodes:
         try:
             wait_for(f"{n.name} to hold the flagged item", lambda n=n: _held(_message(n, room, item)), wait)
-            ctx.step(f"flags:hold:{n.name}", proves="a member's read holds the moderator's flagged item")
+            ctx.step(f"flags:hold:{n.name}", proves="a reader's read holds the moderator's flagged item")
         except MeshError:
-            ctx.step.fail(f"flags:hold_NOT:{n.name}", "a member's read shows an item a moderator flagged",
+            ctx.step.fail(f"flags:hold_NOT:{n.name}", "a reader's read shows an item a moderator flagged",
                           [n], PATTERNS, message=str(_message(n, room, item))[:300])
         if _held(_message(n, room, lay_item)):
             ctx.step.fail(f"flags:no_duty_holds:{n.name}", "a flag by a member with no duty held an item", [n],
@@ -161,7 +159,7 @@ def stage_flags(ctx: Ctx) -> None:
     except MeshError:
         ctx.step.fail(f"flags:revealed_NOT:{member.name}", "the member chose to see the item and it stayed held",
                       [member], PATTERNS, message=str(_message(member, room, item))[:300])
-    for n in others:
+    for n in nodes:
         if n is not member and not _held(_message(n, room, item)):
             ctx.step.fail(f"flags:reveal_spread:{n.name}", "one member's reveal showed the item to another",
                           [n], PATTERNS)
@@ -178,7 +176,7 @@ def stage_flags(ctx: Ctx) -> None:
     # The moderator's clear releases it for every member.
     st, body = founder.api("POST", f"/v1/chat/{room}/items/{item}/clear", {})
     ctx.step("flags:clear", proves="the moderator clears the flag", status=st, answer=str(body)[:200])
-    for n in others:
+    for n in nodes:
         try:
             wait_for(f"{n.name} to show the item", lambda n=n: _held(_message(n, room, item)) is False, wait)
             ctx.step(f"flags:released:{n.name}", proves="a cleared flag holds nothing")
@@ -193,5 +191,6 @@ SCENARIOS: Dict[str, Tuple[str, List[str]]] = {
     "flags3": ("trio-codes-only", ["boot", "claim", "codes", "codes_room3", "flags"]),
 }
 PLANS = {"flags": "a moderator's flag counts on every member's node and a flag by a member with no duty does not; "
-                  "where the node serves room:moderation, a member's read holds the flagged item until that "
-                  "member chooses to see it, and a clear releases it"}
+                  "the flagged item is withheld at every reader at once, opened by one reader's own consent and "
+                  "not for another, held again when that reader takes it back, and released by its signer's "
+                  "withdrawal"}

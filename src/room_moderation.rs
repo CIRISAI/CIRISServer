@@ -21,17 +21,13 @@
 //! (`content_class_flags`: per flag, whether its signer held `moderate` over
 //! the room at the head the flag names).
 //!
-//! THE HOLD (a member's read answering a flagged item as held until that
-//! member chooses to see it) is wired and NOT IN FORCE: every read that
-//! returns a room item's content (`GET /v1/chat/{id}/messages`, `…/files`,
-//! `…/files/{row}`, `/v1/files/{row}` and `/meta`) asks [`hold_items`] once
-//! per list, which asks [`held_for_viewer`]. That one function waits on a
-//! persist reading of a moderator's withhold for one reader (see its
-//! comment); until it lands [`HOLD_IN_FORCE`] is false, every item is shown
-//! as before, the node warns once at start, and it does not name [`FEATURE`]
-//! in `features` of `GET /v1/federation/conformance` (the app keeps the
-//! moderation ladder off, CIRISClient#512). The drive and notes read only the
-//! person's self rooms of one seat, where nobody else flags, and do not ask.
+//! THE HOLD (CC 4.5.13, "A moderator's withhold"): every read that returns
+//! a room item's content asks [`hold_items`] (or [`holds_of`]) once per
+//! page, which asks persist's `ask::moderation::items_view` (63.4.0) through
+//! [`held_for_viewer`]. A withheld item keeps its envelope and loses its
+//! content; an undecided one is withheld too (fail closed) and shows by itself
+//! once it can be decided. The node names [`FEATURE`] in `features` of
+//! `GET /v1/federation/conformance`.
 #![allow(clippy::result_large_err)]
 
 use axum::extract::{Path, State};
@@ -49,18 +45,25 @@ use std::collections::BTreeMap;
 use crate::rooms::{self, ItemFlagsView, Refusal, RoomView, RoomsHost, Writer};
 
 /// The word a node names in `features` of `GET /v1/federation/conformance`
-/// when flags HOLD items on its read path (CIRISServer#911, 2026-12-18). Not
-/// named yet: see the module.
+/// when flags HOLD items on its read path (CIRISServer#911, 2026-12-18).
 pub const FEATURE: &str = "room:moderation";
 
-// ─── The hold on the read path (the seam) ───────────────────────────────────
+// ─── The hold on the read path ──────────────────────────────────────────────
 
-/// Whether this build holds flagged items on its read path. False until
-/// persist presents the reading [`held_for_viewer`] waits for; the word
-/// [`FEATURE`] is named only when this is true.
-pub const HOLD_IN_FORCE: bool = false;
+/// Whether this build holds flagged items on its read path (persist 63.4.0
+/// `ask::moderation::items_view`). The word [`FEATURE`] is named with it.
+pub const HOLD_IN_FORCE: bool = true;
 
-/// The flag a held item rests on (what the reader needs to decide).
+/// The `unopened_reason` of an item a moderator's flag withholds (the app's
+/// token, CIRISClient `UNOPENED_TOKENS`).
+pub const WITHHELD: &str = "withheld_by_moderation";
+
+/// The `unopened_reason` of an item the node cannot decide yet (a flag names
+/// it and a row the reading needs is not held, or the page could not be
+/// read). It is withheld until it can be decided, and shows by itself then.
+pub const UNDECIDED: &str = "moderation_undecided";
+
+/// A flag a held item rests on (what the reader needs to decide).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldBy {
     /// The flag row, hex.
@@ -69,111 +72,199 @@ pub struct HeldBy {
     pub flagged_by: String,
     /// Its class (`content_class:{class}`).
     pub class: String,
-    /// Its signed instant, ms.
+    /// Its signed instant, ms (0 where the row is not read here).
     pub asserted_at_ms: u64,
 }
 
-/// What one reader is shown of one item (CC 4.5.13 with 3.1.9.2).
+/// What one reader is shown of one item (CC 4.5.13 with 3.1.9.2), as persist
+/// answers it ([`held_for_viewer`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hold {
     /// In plain view.
     Shown,
+    /// Withheld, and this reader's own consent of each of `classes` opens it.
+    ShownByChoice {
+        /// The classes consented to.
+        classes: Vec<String>,
+    },
     /// Withheld from this reader: answered as held, not with its content.
-    Held(HeldBy),
-    /// Withheld, and this reader's own consent to see it stands.
-    ShownByChoice(HeldBy),
-    /// Not decided yet: the rows the reading waits on, hex. Shown as today.
+    Held {
+        /// The withholds that stand. Empty where it is held with none
+        /// standing: lifted by the members, voted against, or a report that
+        /// closed undefended.
+        flags: Vec<HeldBy>,
+        /// The classes this reader's own consent must answer to see it.
+        /// Empty: no consent opens it (a report that closed undefended).
+        classes: Vec<String>,
+    },
+    /// Cannot be told yet (fail closed: withheld until it can): the rows the
+    /// reading waits on, hex. Empty where the whole page could not be read.
     Undecided {
         /// The rows waited on.
         waits: Vec<String>,
     },
-    /// This build has no reading to ask (see [`HOLD_IN_FORCE`]). Shown as today.
-    NotServed,
 }
 
-/// **What `viewer` (a person) is shown of each of `items` of `room`**: the
-/// one place the read paths ask, once per list.
+/// **What `viewer` is shown of each of `items` of `room`**: persist's
+/// `ask::moderation::items_view` (63.4.0; CC 4.5.13 "A moderator's
+/// withhold"), asked ONCE for the page and mapped. The server composes no
+/// verdict: a moderator's flag (any class) hides the item from every reader
+/// at once, the author and the moderator included, until its signer
+/// withdraws it; a reader's own `view_consent` of the classes asked opens it
+/// for that reader alone; a flag by a member with no duty hides nothing by
+/// itself. An item no flag names costs persist one index look and is never
+/// undecided, so a page of ordinary messages cannot flicker.
 ///
-/// PERSIST-PENDING(item-withheld-for-viewer, CIRISServer#1035): this waits
-/// for persist to present the Kernel's reading of a moderator's withhold for
-/// one reader, over many items of one room in one call, of the form
-/// `(dir, room, items, viewer person, now_ms) -> per item: Shown | Held {
-/// flag, signer, class, asserted_at } | ShownByChoice { … } | Undecided {
-/// waits }`, the flag row's id in each held answer. The rule (CC 4.5.13, the
-/// Constitution's ruling of 2026-12-22): a `content_class:{class}` row
-/// against the item at the room's scope, signed by a holder of `moderate`
-/// over the room at the head the row names (`content_class_flags`'s
-/// `by_moderator`), is a withhold, of EVERY class, `reported` included:
-/// immediate, with no window. The same row by a member with no such duty is a
-/// proposal and holds nothing here. A withhold ends only by its own signer's
-/// withdrawal or by the members' lift, and after a lift the item stays gated;
-/// a second moderator's row is a second withhold, not an end. While a
-/// withhold stands the item is shown to a reader only where that reader's own
-/// `view_consent:{class}` of the flag's class naming the item stands (the
-/// Kernel's `moderation::held_for`); its withdrawal withholds it again.
-/// Persist v63.3.0 has neither: `item_view` reads a flag only as a
-/// members' report (`report_state` passes no withhold), `view_of` is
-/// private, and the Kernel's `seat::act_in_force` reads a content_class row
-/// as concluded only (0.8.3 and 0.8.4). The server composes no verdict of
-/// its own here (a second implementation of the rule): until the reading
-/// exists every item answers [`Hold::NotServed`] and is shown as before.
+/// `viewer` is the key that signs the reader's consent in this room: the
+/// reader's room key in a private room, the person in a public one
+/// ([`RoomsHost::speaker`]); the Kernel counts a consent only where its
+/// signer is the viewer.
+///
+/// A failed page read (a storage failure) answers every item
+/// [`Hold::Undecided`]: withheld, never shown on a guess.
 pub async fn held_for_viewer(rooms: &RoomsHost, room: &RoomView, items: &[RowId], viewer: &str) -> BTreeMap<RowId, Hold> {
-    let _ = (rooms, room, viewer);
-    items.iter().map(|i| (*i, Hold::NotServed)).collect()
+    use ciris_persist::ask::moderation::{items_view, PageItem};
+    let undecided_all = |why: String| -> BTreeMap<RowId, Hold> {
+        tracing::warn!(room = %room.group, items = items.len(), error = %why, "moderation: the page's hold could not be read; its items are withheld until it can");
+        items.iter().map(|i| (*i, Hold::Undecided { waits: Vec::new() })).collect()
+    };
+    let Some(gid) = ciris_persist::ask::seats::group_id32(&room.group) else {
+        return undecided_all(format!("{} is no group id", room.group));
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let dir = rooms.engine.federation_directory();
+    let page = match items_view(dir.as_ref(), &gid, items, &viewer.to_owned(), now).await {
+        Ok(p) => p,
+        Err(e) => return undecided_all(e.to_string()),
+    };
+    let mut out = BTreeMap::new();
+    for (id, item) in page {
+        let hold = match item {
+            PageItem::Shown => Hold::Shown,
+            PageItem::ShownByChoice { classes } => Hold::ShownByChoice { classes },
+            PageItem::Held { flags, classes } => {
+                let mut by = Vec::with_capacity(flags.len());
+                for f in flags {
+                    // The instant is read only for a held item's flags.
+                    let at = match ciris_persist::ask::rows::load_row(dir.as_ref(), &f.id).await {
+                        Ok(ciris_persist::ask::rows::Loaded::Row(r)) => r
+                            .payload
+                            .as_ref()
+                            .and_then(|p| p.get_text("asserted_at"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        _ => 0,
+                    };
+                    by.push(HeldBy {
+                        flag: rooms::hex_of(&f.id),
+                        flagged_by: f.signer,
+                        class: f.class,
+                        asserted_at_ms: at,
+                    });
+                }
+                Hold::Held { flags: by, classes }
+            }
+            PageItem::Undecided { rows } => Hold::Undecided {
+                waits: rows.iter().map(rooms::hex_of).collect(),
+            },
+        };
+        out.insert(id, hold);
+    }
+    out
 }
 
-/// The app's shape for a flagged item (CIRISClient `RoomModeration`).
-fn moderation_json(item: &str, by: &HeldBy, withheld: bool) -> serde_json::Value {
+/// The app's object for a moderated item (CIRISClient `RoomModeration`):
+/// `flag` the class (the first standing withhold's, else the first class a
+/// consent must answer, else null), `flag_attestation_id` and `flagged_by`
+/// the first standing withhold's (null where none stands), plus `flags` (every
+/// standing withhold), `classes` (what a reveal consents to; empty: no
+/// consent opens it), `may_reveal` and `held_reason` (`flag`: a moderator's
+/// withhold stands; `gated`: none stands and a consent opens it, after a lift
+/// or a vote against; `removed`: no consent opens it; `undecided`).
+fn moderation_json(item: &str, flags: &[HeldBy], classes: &[String], withheld: bool, reason: Option<&str>) -> serde_json::Value {
+    let first = flags.first();
     serde_json::json!({
-        "flag": by.class,
+        "flag": first.map(|f| f.class.clone()).or_else(|| classes.first().cloned()),
         "item_attestation_id": item,
-        "flag_attestation_id": by.flag,
-        "flagged_by": by.flagged_by,
-        "flagged_at_ms": by.asserted_at_ms,
+        "flag_attestation_id": first.map(|f| f.flag.clone()),
+        "flagged_by": first.map(|f| f.flagged_by.clone()),
+        "flagged_at_ms": first.map(|f| f.asserted_at_ms),
+        "flags": flags.iter().map(|f| serde_json::json!({
+            "flag_attestation_id": f.flag, "flagged_by": f.flagged_by, "class": f.class, "flagged_at_ms": f.asserted_at_ms,
+        })).collect::<Vec<_>>(),
+        "classes": classes,
+        "may_reveal": withheld && !classes.is_empty(),
         "withheld": withheld,
         "revealed": !withheld,
+        "held_reason": reason,
     })
 }
 
+/// Whether `hold` keeps an item's content from the reader.
+#[must_use]
+pub fn withholds(hold: &Hold) -> bool {
+    matches!(hold, Hold::Held { .. } | Hold::Undecided { .. })
+}
+
 /// Answer one read item (a message's or a file's JSON, keyed by its
-/// `attestation_id`) as `hold` says: a held item keeps its envelope and
-/// loses its content (`body`, `reaction`, `file`, `data_base64`), with
-/// `unopened_reason: withheld_by_moderation` and the flag it rests on; an
-/// item shown by choice carries the flag and its content.
+/// `attestation_id`) as `hold` says: a withheld item keeps its envelope and
+/// loses its content (`body`, `reaction`, `file`, `data_base64`, `name`,
+/// `sha256`, `size`), with its `unopened_reason` and `moderation`; an item
+/// shown by choice keeps its content and carries `moderation`.
 pub(crate) fn apply_hold(v: &mut serde_json::Value, hold: &Hold) {
     let Some(o) = v.as_object_mut() else { return };
     let item = o.get("attestation_id").and_then(|x| x.as_str()).unwrap_or_default().to_owned();
-    match hold {
-        Hold::Held(by) => {
-            for k in ["body", "reaction", "file", "data_base64"] {
-                if o.contains_key(k) {
-                    o.insert(k.into(), serde_json::Value::Null);
-                }
-            }
-            o.insert("unopened_reason".into(), serde_json::json!("withheld_by_moderation"));
-            o.insert("moderation".into(), moderation_json(&item, by, true));
+    let (m, reason) = match hold {
+        Hold::Shown => return,
+        Hold::ShownByChoice { classes } => {
+            o.insert("moderation".into(), moderation_json(&item, &[], classes, false, None));
+            return;
         }
-        Hold::ShownByChoice(by) => {
-            o.insert("moderation".into(), moderation_json(&item, by, false));
+        Hold::Held { flags, classes } => {
+            let why = if !flags.is_empty() {
+                "flag"
+            } else if classes.is_empty() {
+                "removed"
+            } else {
+                "gated"
+            };
+            (moderation_json(&item, flags, classes, true, Some(why)), WITHHELD)
         }
-        Hold::Shown | Hold::Undecided { .. } | Hold::NotServed => {}
+        Hold::Undecided { .. } => (moderation_json(&item, &[], &[], true, Some("undecided")), UNDECIDED),
+    };
+    for k in ["body", "reaction", "file", "data_base64", "name", "sha256", "digest", "size", "format"] {
+        if o.contains_key(k) {
+            o.insert(k.into(), serde_json::Value::Null);
+        }
     }
+    o.insert("unopened_reason".into(), serde_json::json!(reason));
+    o.insert("moderation".into(), m);
+}
+
+/// The reader's key in `room` for [`held_for_viewer`], or the person where
+/// the room key is not held here (that reader's read then waits as persist
+/// says).
+pub(crate) async fn viewer_in(rooms: &RoomsHost, room: &RoomView, person: &str) -> String {
+    rooms.speaker(room, person).await.ok().flatten().unwrap_or_else(|| person.to_owned())
+}
+
+/// The holds of `ids` for `person` in `room`: one page read.
+pub(crate) async fn holds_of(rooms: &RoomsHost, room: &RoomView, person: &str, ids: &[RowId]) -> BTreeMap<RowId, Hold> {
+    if ids.is_empty() {
+        return BTreeMap::new();
+    }
+    let viewer = viewer_in(rooms, room, person).await;
+    held_for_viewer(rooms, room, ids, &viewer).await
 }
 
 /// The read paths' one call: ask [`held_for_viewer`] once for every item of
 /// the list (by its `attestation_id`) and answer each as held or not.
-pub(crate) async fn hold_items(rooms: &RoomsHost, room: &RoomView, viewer: &str, items: &mut [serde_json::Value]) {
-    if !HOLD_IN_FORCE {
-        return;
-    }
+pub(crate) async fn hold_items(rooms: &RoomsHost, room: &RoomView, person: &str, items: &mut [serde_json::Value]) {
     let ids: Vec<RowId> = items
         .iter()
         .filter_map(|v| v.get("attestation_id").and_then(|x| x.as_str()).and_then(rooms::row_of_hex))
         .collect();
-    if ids.is_empty() {
-        return;
-    }
-    let holds = held_for_viewer(rooms, room, &ids, viewer).await;
+    let holds = holds_of(rooms, room, person, &ids).await;
     for v in items.iter_mut() {
         let id = v.get("attestation_id").and_then(|x| x.as_str()).and_then(rooms::row_of_hex);
         if let Some(h) = id.and_then(|i| holds.get(&i)) {
@@ -335,7 +426,7 @@ async fn read(State(st): State<ChatState>, headers: HeaderMap, Path((id, item)):
 
 /// `GET /v1/chat/{id}/flags`: every flagged item of the room, with its flags
 /// (who flagged what, the class, when, cleared or not), so the app can show
-/// a moderator's flag while nothing is held.
+/// who flagged what, for a moderator's own list.
 async fn room_flags(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let owner = match require_owner(&st, &headers).await {
         Ok(o) => o,
@@ -362,12 +453,6 @@ async fn room_flags(State(st): State<ChatState>, headers: HeaderMap, Path(id): P
 /// The routes, merged into the chat router (they share its state).
 pub(crate) fn routes() -> Router<ChatState> {
     use axum::routing::{get, post};
-    if !HOLD_IN_FORCE {
-        tracing::warn!(
-            "room moderation: flags are written and read, and hold nothing on the read path: persist has no \
-             reading of a moderator's withhold for one reader yet (CIRISServer#1035); room:moderation is not named"
-        );
-    }
     Router::new()
         .route("/v1/chat/{community_id}/flags", get(room_flags))
         .route("/v1/chat/{community_id}/items/{item_id}/flag", post(flag))
@@ -379,7 +464,7 @@ pub(crate) fn routes() -> Router<ChatState> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_hold, HeldBy, Hold, FEATURE, HOLD_IN_FORCE};
+    use super::{apply_hold, withholds, HeldBy, Hold, FEATURE, HOLD_IN_FORCE, UNDECIDED, WITHHELD};
 
     fn by() -> HeldBy {
         HeldBy {
@@ -390,51 +475,92 @@ mod tests {
         }
     }
 
+    fn msg() -> serde_json::Value {
+        serde_json::json!({
+            "attestation_id": "a".repeat(64), "body": "hello", "reaction": null,
+            "file": {"name": "x"}, "unopened_reason": null, "status": "live",
+        })
+    }
+
     /// A held message keeps its envelope, loses its words, and says why in the
     /// app's words (`withheld_by_moderation`, `RoomModeration`).
     #[test]
     fn a_held_item_is_answered_as_held_not_with_its_content() {
-        let mut m = serde_json::json!({
-            "attestation_id": "a".repeat(64), "body": "hello", "reaction": null,
-            "file": {"name": "x"}, "unopened_reason": null, "status": "live",
-        });
-        apply_hold(&mut m, &Hold::Held(by()));
+        let mut m = msg();
+        apply_hold(&mut m, &Hold::Held { flags: vec![by()], classes: vec!["infohazard".into()] });
         assert_eq!(m["body"], serde_json::Value::Null);
         assert_eq!(m["file"], serde_json::Value::Null);
         assert_eq!(m["status"], "live");
-        assert_eq!(m["unopened_reason"], "withheld_by_moderation");
+        assert_eq!(m["unopened_reason"], WITHHELD);
         assert_eq!(m["moderation"]["withheld"], true);
         assert_eq!(m["moderation"]["revealed"], false);
         assert_eq!(m["moderation"]["flag"], "infohazard");
         assert_eq!(m["moderation"]["flagged_by"], "carol-room-key");
+        assert_eq!(m["moderation"]["flag_attestation_id"], "f".repeat(64));
+        assert_eq!(m["moderation"]["held_reason"], "flag");
+        assert_eq!(m["moderation"]["may_reveal"], true);
         assert_eq!(m["moderation"]["item_attestation_id"], "a".repeat(64));
-        // A file read: its bytes go too.
+        // A file read: its bytes and its name go too.
         let mut f = serde_json::json!({"attestation_id": "b".repeat(64), "data_base64": "AAAA", "name": "n"});
-        apply_hold(&mut f, &Hold::Held(by()));
+        apply_hold(&mut f, &Hold::Held { flags: vec![by()], classes: vec!["infohazard".into()] });
         assert_eq!(f["data_base64"], serde_json::Value::Null);
+        assert_eq!(f["name"], serde_json::Value::Null);
     }
 
-    /// Shown by the reader's own choice: the content stays, the flag is named.
-    /// Shown, undecided and not served change nothing.
+    /// Held with no standing withhold: after a lift or a vote against
+    /// (`gated`, a consent opens it), or a report closed undefended
+    /// (`removed`, nothing opens it). No flag is named.
     #[test]
-    fn only_a_held_item_loses_its_content() {
-        let orig = serde_json::json!({"attestation_id": "a".repeat(64), "body": "hello"});
+    fn held_with_no_standing_flag_names_its_reason_and_no_flag() {
+        let mut g = msg();
+        apply_hold(&mut g, &Hold::Held { flags: vec![], classes: vec!["infohazard".into()] });
+        assert_eq!(g["moderation"]["held_reason"], "gated");
+        assert_eq!(g["moderation"]["flag"], "infohazard");
+        assert_eq!(g["moderation"]["flag_attestation_id"], serde_json::Value::Null);
+        assert_eq!(g["moderation"]["flagged_by"], serde_json::Value::Null);
+        assert_eq!(g["moderation"]["may_reveal"], true);
+        let mut r = msg();
+        apply_hold(&mut r, &Hold::Held { flags: vec![], classes: vec![] });
+        assert_eq!(r["moderation"]["held_reason"], "removed");
+        assert_eq!(r["moderation"]["flag"], serde_json::Value::Null);
+        assert_eq!(r["moderation"]["may_reveal"], false);
+        assert_eq!(r["body"], serde_json::Value::Null);
+    }
+
+    /// Undecided fails closed: withheld with its own reason.
+    #[test]
+    fn an_undecided_item_is_withheld_with_its_own_reason() {
+        let mut m = msg();
+        let h = Hold::Undecided { waits: vec!["c".repeat(64)] };
+        assert!(withholds(&h));
+        apply_hold(&mut m, &h);
+        assert_eq!(m["body"], serde_json::Value::Null);
+        assert_eq!(m["unopened_reason"], UNDECIDED);
+        assert_eq!(m["moderation"]["held_reason"], "undecided");
+        assert_eq!(m["moderation"]["may_reveal"], false);
+    }
+
+    /// Shown by the reader's own choice: the content stays and the class is
+    /// named. Shown changes nothing.
+    #[test]
+    fn only_a_withheld_item_loses_its_content() {
+        let orig = msg();
         let mut m = orig.clone();
-        apply_hold(&mut m, &Hold::ShownByChoice(by()));
+        apply_hold(&mut m, &Hold::ShownByChoice { classes: vec!["infohazard".into()] });
         assert_eq!(m["body"], "hello");
         assert_eq!(m["moderation"]["revealed"], true);
         assert_eq!(m["moderation"]["withheld"], false);
-        for h in [Hold::Shown, Hold::Undecided { waits: vec!["c".repeat(64)] }, Hold::NotServed] {
-            let mut m = orig.clone();
-            apply_hold(&mut m, &h);
-            assert_eq!(m, orig, "{h:?}");
-        }
+        assert_eq!(m["moderation"]["flag"], "infohazard");
+        let mut m = orig.clone();
+        apply_hold(&mut m, &Hold::Shown);
+        assert_eq!(m, orig);
+        assert!(!withholds(&Hold::Shown));
     }
 
-    /// The word is named only with the hold in force.
+    /// The hold is in force on this build (persist 63.4.0 `items_view`).
     #[test]
-    fn the_hold_is_not_in_force_on_this_build() {
-        assert!(!HOLD_IN_FORCE, "turn this test over with the persist reading (CIRISServer#1035)");
+    fn the_hold_is_in_force_on_this_build() {
+        assert!(HOLD_IN_FORCE);
     }
 
     /// The word the app turns moderation back on from (CIRISServer#911,
@@ -444,14 +570,11 @@ mod tests {
         assert_eq!(FEATURE, "room:moderation");
     }
 
-    /// Until flags hold items on the read path the node does not name the
-    /// word (CIRISClient#512 turns the ladder on from it).
+    /// The node names the word while the read path holds (CIRISClient#512
+    /// turns the moderation ladder on from it).
     #[test]
-    fn the_word_is_not_named_while_the_hold_is_not_served() {
+    fn the_word_is_named_while_the_hold_is_in_force() {
         let src = include_str!("conformance.rs");
-        assert!(
-            !src.contains("room_moderation::FEATURE"),
-            "conformance names room:moderation while the read path holds nothing"
-        );
+        assert_eq!(src.contains("room_moderation::FEATURE"), HOLD_IN_FORCE);
     }
 }
