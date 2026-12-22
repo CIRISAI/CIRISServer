@@ -1,0 +1,13 @@
+CIRIS and your privacy
+
+CIRIS keeps your chats, memory and keys on this computer.
+
+What leaves it:
+- What you write to CIRIS goes to the AI provider you choose. If you sign in to use the hosted CIRIS model, it goes through CIRIS servers, which don't store your conversations. CIRIS billing then also checks your account and credits.
+- CIRIS contacts the CIRIS registry to check that its own files and key are genuine, and connects to CIRIS server nodes to join the network.
+- Setup starts on "Visible to the network". If you keep it, other nodes can see your public ID, which includes the name you enter in setup, and that this device is yours, so people can find you. Choose "Only people I add" in setup if you don't want that.
+- Messages, calls and files you share in CIRIS go to the people you share them with.
+- If you turn on H.264 video for calls, CIRIS downloads Cisco's video library from Cisco.
+- Reasoning records are shared with CIRIS only if you turn that on. It is off unless you choose it, and you can turn it off again under Data & Privacy.
+
+Full policy: https://ciris.ai/privacy/
