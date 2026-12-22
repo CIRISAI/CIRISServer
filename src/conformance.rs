@@ -667,6 +667,10 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 // and the logs (and Wipe its secrets); the app words its
                 // dialogs by this.
                 crate::system_data::FEATURE_RESET_CLEARS_ASSISTANT_FILES.to_owned(),
+                // 0.7.7 (CIRISServer#1092): Start over and Erase everything end
+                // the owner's bindings of the node first, and remove nothing
+                // when that fails (but for the owner's key not being here).
+                crate::system_data::FEATURE_RESET_ENDS_OWNERSHIP.to_owned(),
                 // 0.7.7: what waits on someone and the accord's history
                 // (#1050). The device drill and halt (#1049) are not named
                 // until the owner decides their shape.

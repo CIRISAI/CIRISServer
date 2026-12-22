@@ -518,7 +518,7 @@ fn finish_pending_reset(home: Option<String>) -> PyResult<bool> {
         Ok(done) => {
             if done {
                 // No log is open this early: the console is the only place.
-                eprintln!("ciris-server: finished the reset the last process could not; starting as first run");
+                eprintln!("ciris-server: finished the Start over or Erase everything the last process could not; starting as first run");
             }
             Ok(done)
         }

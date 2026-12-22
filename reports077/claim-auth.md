@@ -198,3 +198,296 @@ None. No changes to `lib.rs`, `compose.rs`, `Cargo.toml` or workflows.
   - Is `registry_integrity.rs` in this package's scope?
 - **Q2 (#1079):** ruled: add the route. Built; see "Update after the rulings".
 - **Q3 (new):** the withdraw and accept routes are loopback only, with no session. Should both also require the owner's session?
+
+## Round 2 (CIRISServer#1092, second half): after a Reset the device stays unclaimed until somebody claims it
+
+### New reason ids (for the Client to translate)
+
+- `system_data.ownership_not_ended`: "Your data here was erased, but your ownership of this device could not be ended, because your key isn't on it. Until you end it, this device may still show as yours. To end it, open the app on a device that has your key and release this device from your devices."
+  - It is given in the answer of Start over and of Erase everything, under `ownership_not_ended` as `{error, reason_id, detail}`, and the act itself still succeeds.
+  - It replaces `system_data.reset.ownership_not_ended` from the first draft of round 2, which was never merged.
+- `system_data.ownership_end_failed`: "Nothing was erased. This device could not end your ownership of it, and erasing it now would leave it showing as yours. Try again. If it keeps failing, this device's log says why."
+  - It is a 409 refusal. Nothing is removed.
+
+New feature word: `node:reset-ends-ownership`.
+
+Names a person reads: **Start over** (route `reset-account`) and **Erase everything** (route `wipe-signing-key`).
+
+### What was built (on `wip/077/claim-auth-3` at 0cef7e4a; nothing compiled here)
+
+**1. The reset ends the owner's bindings.** `POST /v1/system/data/reset-account` (owner session, never delegated, as before) now does the following before anything is removed:
+- reads this node's owner;
+- opens the owner's key for the request through `owner_signer_capsule::for_owned_node_in` with the home's seed folder, which also checks that the key is the owner's;
+- signs one end of each owner binding of this node by that owner, using persist's `ask::produce::revoke_owner_binding` with `revoked_after_ms: None`, placed at `Federation` as persist's own tests place it, naming the binding in `refs.head`.
+
+This is `owner_binding_ends::sign_ends` in the new module `src/owner_binding_ends.rs`. It also keeps the owner's own `key:record`, so the door can check the ends in a cleared store.
+
+**2. The ends are kept across the reset.** They go in `<home>/owner_binding_ends.json`, written whole (temp file, sync, rename).
+- A reset does not remove the file; a wipe does (new `Item::OwnerBindingEnds`, in `WIPE` only).
+- At every start, `compose` calls `owner_binding_ends::apply_at_start` right after `register_self_key`, before anything below it reads who owns the node. It loads the file, puts the owner's key record and the ends through the door, and keeps doing so every 60 s in the background until they conclude.
+- "Concluded" means every end is held, and either a claim made here stands (the node has a ROOT again), or every binding the ends name is held and persist's own owner reading over exactly those bindings (`ownership::owner_reading_of`, new) names no owner. The file is removed then.
+- A file that does not read is kept; nothing is guessed.
+
+**3. They reach other nodes.** They are put in the store at the reset itself, in the 800 ms before the process exits, and again at the start.
+- They are `key:revocation` rows, key-plane in persist (`StatementOutcome::KeyPlane`).
+- Edge's driver treats every revocation family as one a node never refuses. Its test `a_device_never_refuses_a_revocation_from_an_automatic_have` (`src/mesh/driver.rs:3718`) shows them carried from any holder.
+- I did not trace edge's offer path end to end for this exact row; see "Not verified".
+
+**4. The owner's key does not open here** (a hosted node whose owner's key is elsewhere, or a store read failing). The reset goes on and answers:
+- `ownership: "not_ended"`;
+- `owner_bindings_ended: 0`;
+- `ownership_not_ended: {error, reason_id: "system_data.reset.ownership_not_ended", detail}`.
+
+The other two values of `ownership` are `"ended"` and `"unowned"`. A delegate never reaches this: the reset already refuses a delegated session.
+
+**5. A reset cut off half way.** The order is:
+1. sign the ends (nothing on disk yet);
+2. write `reset_pending.json` naming every reset item;
+3. keep the ends file and put the ends in the store;
+4. clear.
+
+So a stop after step 2 is finished at the next start (`finish_pending` clears the store before anything opens it), and the ends file is not among the items it removes. When the clear removes everything, the route deletes its own record, so a normal reset leaves no record behind, as before. A stop between steps 2 and 3 ends as a whole reset without ends; that is the 0.7.6 behaviour, not worse.
+
+**6. No flash as "owned".** `ownership::node_owner_in`, the one owner reading behind `node_owner`, leaves out every binding a reset of this home ended (`owner_binding_ends::is_ended`, an in-process set loaded from the file and kept for the life of the process). So from the start, and before the end concludes at the door, the old binding coming back does not make this node read as owned. Every place I found reads through it:
+- `GET /v1/setup/owned-nodes`: `is_steward_bound`, then `node_owner`.
+- The ROOT made for an owner: `auto_mint_root_if_needed`, reached only from add-device after `node_owner`.
+- The mail loop's pen and the session and background pens (`owner_signer_capsule`): all `node_owner`.
+- `nodes_owned_by`, which uses `node_owner_in`.
+- `owner_last_confirmed.json`: a reset removes it, and `node_owner` re-remembers what it reads.
+
+Exceptions, all on other persons' or other nodes' reads:
+- `rooms.rs:5297` reads persist's `audience::owned_nodes` directly for a person, which the in-process filter does not cover. It is right once persist holds the end.
+- The Python binding `ciris_server.node_owner()`, if a host calls it before the node's compose has run, does not have the set loaded yet.
+
+### Wipe
+- A wipe removes the ends file. Everything else in the home was already covered in 0.7.6.
+- **Imported skills are NOT in the node's home.** The assistant installs them under `Path.home()/.ciris/adapters/` and keeps drafts in `Path.home()/.ciris/skill_drafts/` (CIRISAgent `skill_import/converter.py` and `builder.py`). Those are the user's own home folder, not `CIRIS_HOME`, so neither a reset nor a wipe reaches them.
+- I did not add `<home>/adapters`: on a hosted agent that path can be the assistant's own shipped code. Removing the person's skills needs the assistant to do it, or a ruling on deleting under `~/.ciris`.
+- A wipe does not end the owner's bindings. The node key is destroyed, so the person's other nodes keep counting a node that no longer exists. Not asked for; say if it should.
+
+### Tests
+- `tests/reset_ends_ownership.rs` (new binary; real persist stores, invented persons; it needs the 8 MB stack you run with):
+  - `after_a_reset_the_old_binding_coming_back_leaves_the_node_unclaimed`:
+    - alice claims N; her other node U holds every row;
+    - the ends are signed and kept; N starts on a cleared store; settling answers `Waiting` and N reads unowned;
+    - U's rows arrive and N still reads unowned (no flash), with no ROOT;
+    - persist's own reading over the old binding is `None`; settling answers `Done` and the file is gone;
+    - U, given the end, reads the binding ended, and persist's `owned_nodes` for alice no longer lists N.
+  - `the_same_person_claims_again_and_owns_it`.
+  - `another_person_claims_it_and_the_first_ones_other_node_lets_it_go`: bob owns N, the file is dropped on his claim, and alice's U no longer lists N.
+  - `offline_the_claim_after_a_reset_works`: no second store; the start puts the ends and alice claims again.
+  - `a_key_that_is_not_the_owners_signs_no_end`: bob's key cannot end alice's binding, and an unowned node has nothing to end.
+- `src/system_data.rs` unit tests:
+  - `a_reset_keeps_the_owners_binding_ends_and_a_wipe_removes_them`.
+  - `a_reset_cut_off_after_signing_is_finished_at_the_next_start_and_keeps_the_ends`: record plus ends file plus full home; `finish_pending` clears the store, keeps the node key and keeps the ends file.
+  - `a_reset_that_could_not_end_the_ownership_says_so_by_its_own_id`.
+- `src/owner_binding_ends.rs`: `the_file_round_trips_and_a_missing_file_is_none` (also checks `is_ended`).
+- **Harness:** `harness/scenarios_077/claim_auth_scenarios.py`, scenario `reset_stays_unclaimed` on topology `new-device`, stages `boot, claim, add_device, reset_stays_unclaimed`:
+  - the owner resets with her session; the answer must say `ownership: "ended"`;
+  - the node is restarted and sampled every 10 s for 130 s (`CIRIS_HARNESS_RESET_HOLD_S`), with her second device up: `is_first_run` must stay true and `owned-nodes` must answer `owner: null`;
+  - she claims again (`Node.claim()`) and must be the owner.
+- The route itself (session, capsule, the whole answer) is not exercised by a Rust test; the harness scenario is what drives it end to end.
+
+### Files
+- New: `src/owner_binding_ends.rs`, `tests/reset_ends_ownership.rs`, `harness/scenarios_077/claim_auth_scenarios.py`.
+- Changed:
+  - `src/lib.rs`: one line, `pub mod owner_binding_ends;`.
+  - `src/compose.rs`: one call after `register_self_key`.
+  - `src/auth/ownership.rs`: the filter in `node_owner_in`; `owner_reading_of`.
+  - `src/system_data.rs`: the item, the reset route, `ResetOwnership`, `end_ownership_for_reset`, `end_ownership_with_pen`, three tests.
+  - This report.
+
+### Changed route
+`POST /v1/system/data/reset-account`: who may call it is unchanged. The answer adds three fields under `data`:
+- `ownership`: `ended`, `unowned` or `not_ended`;
+- `owner_bindings_ended`: a count;
+- `ownership_not_ended`: an object, or `null`.
+
+### Substrate calls added (persist v63.3.0, ec5b228)
+- `ask::produce::revoke_owner_binding`: `src/ask/produce.rs:2581`, with `KeyRevocation` at `:2530` and `GrantPlacement` at `:2023`.
+- `ask::seats::owner_reading`: `src/ask/seats.rs:5468`, already used in `node_owner_in`.
+- `ask::audience::owned_nodes`: used in tests only, as persist's `tests/owner_revokes_binding.rs` uses it.
+- `Engine::put_edition2_statement` (`src/engine.rs:6028`, returns `StatementOutcome`).
+
+### Not verified
+- Nothing was compiled or run.
+- Whether persist's door keeps an end whose binding is not held yet, or refuses it until the binding arrives. Either way the start puts it again, and the in-process filter covers the gap.
+- That persist's owner reading over the old binding answers `None` once the end with `revoked_after_ms: None` is held. Persist's own test uses `Some(at)`; the producer's docs say `revoked_after` is not read for a binding end.
+- That edge offers a federation-placed `key:revocation` about a node key to the person's other nodes. I read the driver's revocation handling, not the offer path for this row.
+- The harness scenario assumes, without checking, that:
+  - `owned-nodes` answers `owner` at the top level or under `data`;
+  - `Node.stop()` and `Node.start()` work after the process has already exited on its own;
+  - `Node.claim()` works again on a home that already has the identity.
+
+### Questions
+- Should a wipe also end the owner's bindings of the node key it destroys?
+- How are the person's imported skills under `~/.ciris` to be removed: by the assistant, or by the node outside its home?
+
+### Round 2 additions (the Client's six points)
+
+Where this section differs from the text above (the wipe removing the file, the old reason id, the two questions), this section stands: the questions are answered here.
+
+**1. Feature word.**
+- `node:reset-ends-ownership` (`system_data::FEATURE_RESET_ENDS_OWNERSHIP`) is named in `features` of `GET /v1/federation/conformance`, beside `node:reset-clears-assistant-files`.
+- The test `system_data::tests::the_ownership_feature_is_named_only_with_the_ending_wired` ties the word to the code. It checks that:
+  - both handlers call `end_ownership_then_clear` before anything is removed;
+  - the start calls `owner_binding_ends::apply_at_start`;
+  - the owner reading calls `owner_binding_ends::is_ended`;
+  - conformance names the word.
+- The harness scenario checks the word before the press.
+
+**2. Nothing is cleared if the ending fails, except in the hosted case.** Both acts now run through `end_ownership_then_clear`:
+- **The owner's key is not on this device:** the person key is missing (`CapsuleRefusal::NoFedIdentity`), or the one here is not the owner's (`CapsuleRefusal::NotTheOwner`). The act goes on, and the answer carries `ownership: "not_ended"` and `ownership_not_ended`.
+- **Any other failure** refuses with 409 `system_data.ownership_end_failed` and removes nothing:
+  - this node's id cannot be read;
+  - the owner reading fails or waits;
+  - a key that is here will not open (`CapsuleRefusal::Unavailable`);
+  - drafting or signing fails;
+  - the ends cannot be written to the file (the record the route wrote is removed again first).
+- The answer's `ownership` is `ended`, `unowned` or `not_ended`.
+
+**3. Where the person can end it in the hosted case.** `POST /v1/self/nodes/{node_key_id}/release`, with the owner's session, on any node where the owner's key opens.
+- The app shows it as releasing a device from "My things > Devices"; the node is listed by `GET /v1/setup/owned-nodes` on that device.
+- It refuses unless the caller owns the node (`self.not_your_node`).
+- It ends the person's occurrences of the node, then the owner bindings (`self_devices::evict_device`, then `withdraw_bindings`).
+- The English sentence for the hosted case names that.
+
+**4. Erase everything ends the ownership too,** in the same way and before anything is removed, with the key it then destroys.
+- The ends are put in the store at once, so the mesh can carry them in the 800 ms before the process exits.
+- They are also kept in `<home>/owner_binding_ends.json`. Erase everything no longer removes that file (`Item::OwnerBindingEnds` is gone; neither act removes it).
+- The next start, on the NEW node key, puts them in its store, and the mesh carries them from there (`Settle::Kept`).
+- The file is now a list, so ends from an earlier Start over and an Erase everything can both wait in it.
+- Its doc says what it holds: only public signed rows (each end and the owner's own public `key:record`), the rows every node of the person holds anyway; no secret and none of the person's data.
+- An entry about the destroyed key is dropped once this store holds the binding and reads it ended; on a device that never shares rows that may be never, and then it is put at every start.
+- What remains possible: if the device never meets the mesh again after Erase everything, and the ends did not leave in those 800 ms, the person's other devices keep listing a dead device until they release it with the route above.
+
+**5. Imported skills.** They are not in the node's home, so neither act removes them.
+- The assistant installs them in `Path.home()/.ciris/adapters/<name>/` and keeps drafts in `Path.home()/.ciris/skill_drafts/` (CIRISAgent `ciris_engine/logic/services/skill_import/converter.py`, `_USER_ADAPTERS_DIR`; `builder.py`, `_DRAFTS_DIR`).
+- That is the user's own home folder, not `CIRIS_HOME`. It is the node's home only when the node's home is exactly `~/.ciris`, which no default uses.
+- I did not add a removal: `<home>/adapters` in a hosted container can be the assistant's own code. Either the assistant removes them on its side of Erase everything, or the owner rules that the node may delete under `~/.ciris`.
+
+**6. Names.** Every sentence a person reads in `system_data.rs` now says Start over or Erase everything, never "reset" or "wipe":
+- the two `data.message` texts;
+- the delegated and role refusals;
+- the start's refusals (a new `act_name` maps the record's `reset`/`wipe`);
+- the console line when the record does not read;
+- the console line in `python.rs::finish_pending_reset`.
+
+Routes, ids, features, the record's `kind` and log lines keep `reset`/`wipe`. A test checks the hosted-case sentence. I found no other person-readable sentence with these words in `src/`: the rest are log lines or tests.
+
+**Tests added in this round:**
+- `reset_ends_ownership::after_erase_everything_the_kept_ends_leave_from_the_new_key`: a new key and empty store give `Settle::Kept`; the file stays; the new key reads unclaimed; and, carried from the new store, alice's other node reads the old binding ended.
+- `system_data::tests::both_acts_keep_the_owners_binding_ends` (replaces the one that expected Erase everything to remove the file).
+- `system_data::tests::the_ownership_feature_is_named_only_with_the_ending_wired`.
+- The hosted-case answer test now also checks that the sentence names neither act's old word.
+
+**Files changed in this round:**
+- `src/system_data.rs`
+- `src/owner_binding_ends.rs` (the file is a list; `Settle::Kept`; `concluded` takes this node's id)
+- `src/conformance.rs` (one line)
+- `src/python.rs` (one console line)
+- `tests/reset_ends_ownership.rs`
+- `harness/scenarios_077/claim_auth_scenarios.py`
+- this report
+
+**Not verified:** nothing compiled. Whether `GET /v1/federation/conformance` puts `features` at the top level or under `data`: the scenario reads both. The rest is as in round 2.
+
+## Round 2, last pass (on d910e0be)
+
+### All reason ids of this package, and their English
+
+| reason_id | English |
+|---|---|
+| `system_data.ownership_not_ended` | Your data here was erased, but your ownership of this device could not be ended, because your key isn't on it. Until you end it, this device may still show as yours. To end it, open the app on a device that has your key and release this device from your devices. |
+| `system_data.ownership_end_failed` | Nothing was erased. This device could not end your ownership of it, and erasing it now would leave it showing as yours. Try again. If it keeps failing, this device's log says why. |
+| `trust_root.not_held` | This device doesn't hold that trust root, so it can't be accepted here. |
+| `trust_root.not_in_force` | This device holds that trust root's records, but they are not in force here yet, so it can't be accepted. |
+| `trust_root.no_owner` | This device has no owner yet, so there is no one to accept a trust root for. |
+| `trust_root.owner_pen_unavailable` | The owner's key doesn't open on this device, so the trust root can't be accepted here. Accept it on a device that holds the owner's key. |
+| `trust_root.accept_failed` | This device couldn't accept that trust root. |
+| `self_identity.owner_held` | This home already has an owner. A new key here would replace the owner's key as the one this home signs with, so none was made. |
+| `self_identity.owner_unreadable` | This home couldn't read who owns it, so no key was made. |
+| `auth.login.body_invalid` | The sign-in request couldn't be read, so nothing was signed in. |
+| `auth.session.inactive` | unknown or inactive session |
+| `auth.owner_hint.store_unavailable` | This device could not read its identity store, so it cannot say who owns it right now. |
+
+New person-readable texts that carry no id:
+- `data.message` of Start over: "Your data on this device was erased and its key was kept." followed by the existing restart sentence.
+- `data.message` of Erase everything: "Everything on this device was erased, its key included. It cannot be recovered."
+- `kept[].name` of Erase everything:
+  - `imported_skills`: "Skills you imported into the assistant"
+  - `skill_drafts`: "Drafts of skills you were importing"
+
+Feature word: `node:reset-ends-ownership`.
+
+### The crash between the two files: closed with one atomic write
+- The record that finishes an act at the next start (`reset_pending.json`) now carries the signed ends (`Pending.ends`).
+- The route's order:
+  1. sign the ends (nothing on disk);
+  2. COMMIT: one atomic write of the record with the act's items and the ends inside (temp file, sync, rename). An earlier unfinished record is merged into it, not overwritten. If this write fails, or an earlier record cannot be read while there are ends to keep, the act is refused with `system_data.ownership_end_failed` and nothing is removed;
+  3. write the ends file. If this fails, the record still carries the ends and the next start moves them;
+  4. put the ends in the store;
+  5. clear;
+  6. remove our own record, only when nothing is left AND the ends file landed.
+- `clear_now`, when it rewrites a record, keeps the ends that record carries.
+- `finish_pending` moves the record's ends to `owner_binding_ends.json` before it removes the record. If it cannot, the start refuses and the record stays, so the next start tries again.
+- A stop before the commit leaves the device as it was: nothing removed, nothing ended. A stop at any point after it finishes the whole act with the ends.
+- Tests in `system_data::tests`:
+  - `a_stop_at_any_point_of_start_over_leaves_nothing_done_or_all_of_it_with_the_ends`: stops at (0) before the commit, (1) after it, (2) after the ends file, (3) after the clear;
+  - `a_stop_after_the_commit_of_erase_everything_keeps_the_ends_and_takes_the_key`;
+  - `a_record_rewritten_by_the_clear_keeps_its_ends`.
+
+### Erase everything's answer names what it does not reach
+- New field `kept: [{id, name, path}]` with `imported_skills` (`~/.ciris/adapters`) and `skill_drafts` (`~/.ciris/skill_drafts`).
+- The node does not reach outside its home; the assistant removes its own.
+
+### The person's own reads no longer count the device while the ends are held
+- `rooms.rs::contact_ends` read persist's `audience::owned_nodes` directly. It now goes through `owner_binding_ends::without_ended`, which drops a node whose every live binding is ended here.
+- This is a one-line change in `rooms.rs`, a file of the rooms package; you asked for it.
+
+### Persist's two orders, tested
+In `tests/reset_ends_ownership.rs`:
+- `an_end_put_before_its_binding_ends_it_when_the_binding_arrives`;
+- `an_end_put_after_its_binding_ends_it`, where the reading moves from alice to none.
+
+Both read persist's own reading (`owner_reading_of`), not this server's filter.
+
+### Harness
+`reset_stays_unclaimed` now also asserts, after the two-minute hold and before the new claim, that each of her other devices' `GET /v1/setup/owned-nodes` no longer lists the reset device's key.
+
+### The additions message
+Items 1 (feature), 2 (clear nothing), 3 (the release route), 4 (Erase everything ends ownership) and 6 (names) were done in the section "Round 2 additions" above, before this pass.
+
+### Files changed in this pass
+- `src/system_data.rs`
+- `src/owner_binding_ends.rs` (`without_ended`)
+- `src/rooms.rs` (one line)
+- `tests/reset_ends_ownership.rs`
+- `harness/scenarios_077/claim_auth_scenarios.py`
+- this report
+
+### Not verified
+Nothing compiled. The scenario reads `owned-nodes` with its `nodes[].key_id` at the top level or under `data`.
+
+### What Erase everything leaves: listed by id (replaces `kept`)
+The answer of `POST /v1/system/data/wipe-signing-key` carries `data.not_removed_places: [{"id": …}]`.
+- It lists only what is really on this device; it is an empty list when nothing is.
+- It is a different thing from `not_removed`, which lists files that were in use and are removed at the next start. These places stay.
+- A key or a secret has its own id.
+- The places were read in CIRISAgent at `~/CIRISAgent-3011-tag` (git grep, read only).
+
+| id | English | Where the assistant keeps it |
+|---|---|---|
+| `imported_skills` | Skills you imported into the assistant are still on this device. | `~/ciris/adapters` (`ciris_engine/logic/services/skill_import/converter.py`, `_USER_ADAPTERS_DIR`); `~/.ciris/adapters` from older assistants. Listed even when the node's home is `~/ciris`: the node does not remove the assistant's files. |
+| `skill_drafts` | Drafts of skills you were importing are still on this device. | `~/.ciris/skill_drafts` (`skill_import/builder.py`, `_DRAFTS_DIR`) |
+| `assistant_signing_secret` | The secret the assistant signs its sign-ins with is still on this device. | `~/ciris/secrets` on a desktop (`ciris_engine/logic/utils/path_resolution.py::get_secrets_home`): `gateway.secret` / `gateway.secret.enc`. Listed only outside the node's home; inside it (phones, and a desktop whose home is `~/ciris`) Erase everything removes it already. |
+| `assistant_keys` | The key the assistant protects its stored secrets with is still on this device. | `.ciris_keys/` relative to the assistant's working directory (`ciris_engine/schemas/config/essential.py`, `secrets_key_path` default `.ciris_keys`; `secrets_master.key`, audit signing keys). The node looks in the working directory of the process it runs in, which is the assistant's own when the assistant hosts the node. Listed only outside the node's home; `<home>/.ciris_keys` is removed already. |
+
+Correction to the earlier rounds: imported skills are in `~/ciris/adapters`, not `~/.ciris/adapters`. The `.ciris` form is only the converter's out-of-date docstring; drafts are under `.ciris`.
+
+Test: `system_data::tests::the_places_left_are_listed_by_id_and_only_when_there`.
+- Nothing there gives an empty list.
+- With all four present and outside the home, all four ids are listed, each by its own id.
+- With the home at `~/ciris`, the secrets and keys inside it are not listed.
+
+Not verified: an assistant run from a working directory other than the node's process (the node and the assistant as two processes) has its `.ciris_keys` where the node cannot see it, and it is then not listed.
