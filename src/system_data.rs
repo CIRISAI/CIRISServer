@@ -1220,6 +1220,7 @@ async fn wipe_signing_key(
 /// | `imported_skills` | `~/ciris/adapters` (`skill_import/converter.py`, `_USER_ADAPTERS_DIR`); `~/.ciris/adapters` from older assistants |
 /// | `skill_drafts` | `~/.ciris/skill_drafts` (`skill_import/builder.py`, `_DRAFTS_DIR`) |
 /// | `assistant_signing_secret` | `~/ciris/secrets` on a desktop (`path_resolution::get_secrets_home`): the gateway secret that signs the assistant's sessions. Listed only when it is outside this home (inside it, Erase everything removes it) |
+/// | `assistant_debug_recording` | `~/.ciris/llm_capture.jsonl` (`llm_bus.py`, only with its debug capture on): prompts and answers, so it can hold what a person said |
 /// | `assistant_folder_not_checked` | an assistant in a process of its own: its working directory cannot be named from here, and may hold a key |
 /// | `assistant_keys` | `.ciris_keys` in the assistant's working directory (`essential.py` `secrets_key_path`, relative): the secrets master key. Seen from the process the node runs in (the same process when the assistant hosts the node). Listed only outside this home |
 ///
@@ -1269,6 +1270,10 @@ fn places_left(home: &Path, user_home: Option<&Path>, cwd: Option<&Path>) -> Vec
         }
         if there(&u.join(".ciris/skill_drafts")) {
             out.push("skill_drafts");
+        }
+        // Written only where someone switched the assistant's capture on.
+        if there(&u.join(".ciris/llm_capture.jsonl")) {
+            out.push("assistant_debug_recording");
         }
         let secrets = u.join("ciris/secrets");
         if there(&secrets) && outside_home(&secrets) {
@@ -1568,15 +1573,16 @@ mod tests {
             std::fs::create_dir_all(user.join(dir)).expect("dir");
             std::fs::write(user.join(dir).join(file), b"x").expect("file");
         }
+        std::fs::write(user.join(".ciris/llm_capture.jsonl"), b"{}").expect("capture");
         std::fs::create_dir_all(cwd.join(".ciris_keys")).expect("dir");
         std::fs::write(cwd.join(".ciris_keys/secrets_master.key"), b"k").expect("key");
         assert_eq!(
             places_left(&h, Some(&user), Some(&cwd)),
-            vec!["imported_skills", "skill_drafts", "assistant_signing_secret", "assistant_keys"]
+            vec!["imported_skills", "skill_drafts", "assistant_debug_recording", "assistant_signing_secret", "assistant_keys"]
         );
         // Inside the home, Erase everything removes the secrets and the keys
         // itself: they are not listed as left.
-        assert_eq!(places_left(&user.join("ciris"), Some(&user), Some(&user.join("ciris"))), vec!["imported_skills", "skill_drafts"]);
+        assert_eq!(places_left(&user.join("ciris"), Some(&user), Some(&user.join("ciris"))), vec!["imported_skills", "skill_drafts", "assistant_debug_recording"]);
         let _ = std::fs::remove_dir_all(&base);
     }
 
