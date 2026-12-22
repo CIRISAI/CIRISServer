@@ -641,6 +641,34 @@ impl HandoffStore {
         true
     }
 
+    /// Park a refusal `/login` gave at its door for the app polling `nonce`
+    /// (CIRISServer#1062). Bound to the nonce only, never the `recent` slot: a
+    /// stale tab's refusal must not end another attempt that polls with
+    /// `allow_unbound`. It never displaces anything: a nonce that already has
+    /// an outcome, a flow in the exchange, or a flow `/login` issued keeps
+    /// what it has (a second tab refused with the same nonce does not end the
+    /// first tab's sign-in). `/login` is reachable by any browser, so past
+    /// [`ISSUED_NONCE_MAX`] parked outcomes nothing more is parked and the app
+    /// hears `flow_unknown` as before; a real outcome is never evicted for a
+    /// refusal. True when parked.
+    fn park_door_refusal(&mut self, nonce: &str, outcome: HandoffOutcome) -> bool {
+        self.prune();
+        let now = Instant::now();
+        if nonce.is_empty()
+            || self.ready.contains_key(nonce)
+            || self.in_flight.contains_key(nonce)
+            || self.was_issued(nonce, now)
+            || self.ready.len() >= ISSUED_NONCE_MAX
+        {
+            return false;
+        }
+        self.ready.insert(
+            nonce.to_owned(),
+            (outcome, now + Duration::from_secs(300)),
+        );
+        true
+    }
+
     fn prune(&mut self) {
         let now = Instant::now();
         self.ready.retain(|_, (_, d)| *d > now);
@@ -1999,6 +2027,35 @@ struct LoginQuery {
 const INTENT_INVALID: &str =
     "This sign-in link asks for something this node does not offer. Start the sign-in again from the app.";
 
+/// Park a refusal at `/login`'s door for the app that sent `app_nonce`
+/// (CIRISServer#1062). Without it the app's hand-off poll found nothing and
+/// ended two minutes later as `flow_unknown` ("your browser never reached the
+/// sign-in page") about a browser that did reach it and was refused. The
+/// outcome is the poll's `{status: "failed", reason_id}`, which ends the wait
+/// at once with the real reason. `provider` is empty where the path segment
+/// was not a provider name: it is caller text and is not echoed (#424).
+fn park_door_refusal(
+    st: &OAuthState,
+    app_nonce: Option<&str>,
+    reason_id: &'static str,
+    message: &str,
+    provider: &str,
+) {
+    let Some(nonce) = app_nonce.filter(|n| !n.is_empty()) else {
+        return;
+    };
+    if let Ok(mut h) = st.handoff.lock() {
+        h.park_door_refusal(
+            nonce,
+            HandoffOutcome::Failed {
+                reason_id,
+                message: message.to_string(),
+                provider: provider.to_string(),
+            },
+        );
+    }
+}
+
 async fn oauth_login(
     State(st): State<OAuthState>,
     Path(provider): Path<String>,
@@ -2009,6 +2066,13 @@ async fn oauth_login(
     // The provider segment is caller-controlled and flows into refusal text —
     // gate its SHAPE before anything reads it (CIRISServer#424, the XSS half).
     if !provider_name_is_wellformed(&provider) {
+        park_door_refusal(
+            &st,
+            q.app_nonce.as_deref(),
+            "auth.oauth.provider_unavailable",
+            NOT_A_PROVIDER_NAME,
+            "",
+        );
         return browser_refusal(
             &headers,
             StatusCode::NOT_FOUND,
@@ -2067,6 +2131,13 @@ async fn oauth_login(
                 // This is a BROWSER leg — the human just clicked a sign-in
                 // button — so the refusal is a page (CIRISServer#424); JSON
                 // only when explicitly asked for.
+                park_door_refusal(
+                    &st,
+                    q.app_nonce.as_deref(),
+                    "auth.oauth.provider_unavailable",
+                    &e.message(),
+                    &provider,
+                );
                 return browser_refusal(
                     &headers,
                     StatusCode::NOT_FOUND,
@@ -2086,6 +2157,13 @@ async fn oauth_login(
         None | Some("") => false,
         Some("hold") => true,
         Some(_) => {
+            park_door_refusal(
+                &st,
+                q.app_nonce.as_deref(),
+                "auth.oauth.intent_invalid",
+                INTENT_INVALID,
+                &provider,
+            );
             return browser_refusal(
                 &headers,
                 StatusCode::BAD_REQUEST,
@@ -2098,6 +2176,13 @@ async fn oauth_login(
     };
     if hold {
         if !loopback {
+            park_door_refusal(
+                &st,
+                q.app_nonce.as_deref(),
+                "auth.loopback_only",
+                "This can only be done on the device itself, not over the network.",
+                &provider,
+            );
             return browser_refusal(
                 &headers,
                 StatusCode::FORBIDDEN,
@@ -2108,6 +2193,13 @@ async fn oauth_login(
             );
         }
         if q.app_nonce.as_deref().is_none_or(str::is_empty) || !HOLD_PROVIDERS.contains(&provider.as_str()) {
+            park_door_refusal(
+                &st,
+                q.app_nonce.as_deref(),
+                "auth.oauth.intent_invalid",
+                INTENT_INVALID,
+                &provider,
+            );
             return browser_refusal(
                 &headers,
                 StatusCode::BAD_REQUEST,
@@ -2123,6 +2215,13 @@ async fn oauth_login(
     // exact loopback host, and nothing else.
     let redirect_uri = q.redirect_uri.unwrap_or_else(|| "/".to_string());
     if let Some(why) = redirect_refusal(&redirect_uri) {
+        park_door_refusal(
+            &st,
+            q.app_nonce.as_deref(),
+            "auth.oauth.unsafe_redirect",
+            &format!("unsafe redirect_uri: {why}"),
+            &provider,
+        );
         return browser_refusal(
             &headers,
             StatusCode::BAD_REQUEST,
@@ -4576,6 +4675,37 @@ mod tests {
         assert_eq!(h.issued.len(), ISSUED_NONCE_MAX);
         assert!(h.was_issued("newest", t1));
         assert!(!h.was_issued("n0", t1), "the oldest was dropped");
+    }
+
+    /// Door refusals (CIRISServer#1062) are bounded and never displace an
+    /// outcome already parked: `/login` is reachable by any browser.
+    #[test]
+    fn door_refusals_are_bounded_and_displace_nothing() {
+        let failed = |r: &'static str| HandoffOutcome::Failed {
+            reason_id: r,
+            message: String::new(),
+            provider: String::new(),
+        };
+        let mut h = HandoffStore::default();
+        h.park_bound("n-done".to_string(), failed("auth.oauth.exchange_failed"));
+        assert!(
+            !h.park_door_refusal("n-done", failed("auth.oauth.intent_invalid")),
+            "a parked outcome is kept"
+        );
+        assert!(matches!(
+            h.collect("n-done"),
+            Some(HandoffOutcome::Failed { reason_id: "auth.oauth.exchange_failed", .. })
+        ));
+        assert!(!h.park_door_refusal("", failed("auth.oauth.intent_invalid")));
+        for i in 0..ISSUED_NONCE_MAX {
+            assert!(h.park_door_refusal(&format!("n{i}"), failed("auth.oauth.intent_invalid")));
+        }
+        assert!(
+            !h.park_door_refusal("one-more", failed("auth.oauth.intent_invalid")),
+            "past the bound nothing more is parked"
+        );
+        assert_eq!(h.ready.len(), ISSUED_NONCE_MAX);
+        assert!(h.recent.is_none(), "a door refusal never reaches the recent slot");
     }
 
     /// A local client spraying nonces cannot grow the map without limit.

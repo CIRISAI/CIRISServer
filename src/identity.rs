@@ -1501,6 +1501,51 @@ async fn self_identity_handler(
             .into_response();
     }
 
+    // CIRISServer#1066: once the node's owner binding names an owner, a mint
+    // here would move `active_user_alias` (every owner-signer resolution reads
+    // it at request time) off the owner's key to a second person key, and
+    // hand the owner's pen to whichever identity was minted last, the rule
+    // `ActiveAlias` states. Refused by name, nothing written; the answer
+    // names the owner the node reads. A home with no owner binding yet (a
+    // first run, or a legacy ROOT before `POST /v1/self/upgrade-owner`, which
+    // reads the pointer right after this mint) still mints and adopts.
+    let node = match crate::node_key::this_node_id(&st.engine).await {
+        Ok(n) => n,
+        Err(e) => {
+            return crate::auth::refusal::refuse_detail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "self_identity.owner_unreadable",
+                "This home couldn't read who owns it, so no key was made.",
+                format!("{e:#}"),
+            )
+        }
+    };
+    match crate::auth::ownership::node_owner(&st.engine, &node).await {
+        Ok(None) => {}
+        Ok(Some(owner)) => {
+            let text = "This home already has an owner. A new key here would replace the owner's key as the one this home signs with, so none was made.";
+            tracing::info!(alias = %alias, owner = %owner, "self identity: the node is owned; a mint would move the owner's pointer (nothing written)");
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": text,
+                    "reason_id": "self_identity.owner_held",
+                    "detail": alias,
+                    "owner_key_id": owner,
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return crate::auth::refusal::refuse_detail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "self_identity.owner_unreadable",
+                "This home couldn't read who owns it, so no key was made.",
+                e,
+            )
+        }
+    }
+
     if let Err(e) = std::fs::create_dir_all(&st.seed_dir) {
         return http_err(
             StatusCode::INTERNAL_SERVER_ERROR,

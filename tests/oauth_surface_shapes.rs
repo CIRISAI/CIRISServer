@@ -1814,3 +1814,132 @@ async fn linking_the_owners_own_sign_in_again_is_already_linked() {
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["already"], serde_json::json!(true), "{v}");
 }
+
+/// GET `uri` as a browser would (no `Accept: application/json`).
+fn browser_get(uri: &str) -> Request<Body> {
+    Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .expect("request")
+}
+
+/// **A refusal at `/login`'s door reaches the app that polls its nonce**
+/// (CIRISServer#1062). The browser reached `/login` and was refused, but
+/// nothing was parked for its `app_nonce`, so the app's poll waited out the
+/// unseen grace and ended as `flow_unknown` ("your browser never reached the
+/// sign-in page"). Now the poll answers the door's own reason at once.
+#[tokio::test]
+async fn a_refusal_at_the_login_door_is_parked_for_its_nonce() {
+    let app = app_with(None).await;
+
+    // A well-formed provider this node has no client id for.
+    let r = app
+        .clone()
+        .oneshot(browser_get("/v1/auth/oauth/github/login?app_nonce=n-door"))
+        .await
+        .expect("login call");
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let h = app.clone().oneshot(handoff_req("n-door")).await.expect("poll");
+    assert_eq!(
+        h.status(),
+        StatusCode::OK,
+        "the door's refusal must end the wait now, not as 204 then 410 flow_unknown"
+    );
+    let v = body_json(h).await;
+    assert_eq!(v.get("status").and_then(|x| x.as_str()), Some("failed"));
+    assert_eq!(
+        v.get("reason_id").and_then(|x| x.as_str()),
+        Some("auth.oauth.provider_unavailable")
+    );
+    assert_eq!(v.get("provider").and_then(|x| x.as_str()), Some("github"));
+
+    // An unknown intent and an unsafe redirect, the same way.
+    for (uri, nonce, reason) in [
+        (
+            "/v1/auth/oauth/google/login?app_nonce=n-intent&intent=bogus",
+            "n-intent",
+            "auth.oauth.intent_invalid",
+        ),
+        (
+            "/v1/auth/oauth/google/login?app_nonce=n-redir-bad&redirect_uri=https%3A%2F%2Fevil.example%2F",
+            "n-redir-bad",
+            "auth.oauth.unsafe_redirect",
+        ),
+    ] {
+        let r = app.clone().oneshot(browser_get(uri)).await.expect("login call");
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let h = app.clone().oneshot(handoff_req(nonce)).await.expect("poll");
+        assert_eq!(h.status(), StatusCode::OK, "{uri}");
+        let v = body_json(h).await;
+        assert_eq!(v.get("status").and_then(|x| x.as_str()), Some("failed"), "{uri}");
+        assert_eq!(v.get("reason_id").and_then(|x| x.as_str()), Some(reason), "{uri}");
+    }
+
+    // A path segment that is not a provider name is not echoed into the
+    // parked outcome (#424): the provider is left empty.
+    let r = app
+        .clone()
+        .oneshot(browser_get(
+            "/v1/auth/oauth/%3Cscript%3Ealert(1)%3C%2Fscript%3E/login?app_nonce=n-hostile",
+        ))
+        .await
+        .expect("login call");
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let h = app.clone().oneshot(handoff_req("n-hostile")).await.expect("poll");
+    assert_eq!(h.status(), StatusCode::OK);
+    let v = body_json(h).await;
+    assert_eq!(
+        v.get("reason_id").and_then(|x| x.as_str()),
+        Some("auth.oauth.provider_unavailable")
+    );
+    assert_eq!(v.get("provider").and_then(|x| x.as_str()), Some(""));
+    assert!(!v.to_string().contains("script"), "the hostile segment was echoed: {v}");
+}
+
+/// A door refusal is bound to its nonce and displaces nothing
+/// (CIRISServer#1062): a second tab refused with the nonce of a flow already
+/// under way does not end that flow, and a refusal is never handed to an app
+/// polling another nonce with `allow_unbound`.
+#[tokio::test]
+async fn a_door_refusal_never_ends_a_live_flow_or_reaches_another_app() {
+    let app = app_with(None).await;
+
+    let _state = start_flow(&app, "?app_nonce=n-live").await;
+    let r = app
+        .clone()
+        .oneshot(browser_get("/v1/auth/oauth/google/login?app_nonce=n-live&intent=bogus"))
+        .await
+        .expect("login call");
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let h = app.clone().oneshot(handoff_req("n-live")).await.expect("poll");
+    assert_eq!(
+        h.status(),
+        StatusCode::NO_CONTENT,
+        "the live flow is still pending: a stale tab's refusal must not end it"
+    );
+
+    let r = app
+        .clone()
+        .oneshot(browser_get("/v1/auth/oauth/github/login?app_nonce=n-stray"))
+        .await
+        .expect("login call");
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let h = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/auth/oauth/handoff?app_nonce=n-other&allow_unbound=true")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 51423))))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("poll");
+    assert_eq!(
+        h.status(),
+        StatusCode::NO_CONTENT,
+        "a door refusal is never parked in the recent slot"
+    );
+}

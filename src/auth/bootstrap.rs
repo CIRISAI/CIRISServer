@@ -782,6 +782,12 @@ struct SetupRootResponse {
     /// here — `None` when it sent none (CIRISServer#678).
     #[serde(skip_serializing_if = "Option::is_none")]
     claimer_key_admitted: Option<bool>,
+    /// The trust roots in force here whose acceptance was withdrawn
+    /// (CIRISServer#1079). The claim does not write them back: the node does
+    /// not count them until the owner accepts one again, an explicit act.
+    /// Omitted when there is none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    trust_roots_withdrawn: Vec<String>,
 }
 
 // The cohort scopes an owner-binding may carry (all seven, CC 3.2) —
@@ -1125,17 +1131,36 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
     // 0.6 (persist v62): admit the person's key record, then the owner's
     // statement of the binding; persist adds this node's statement
     // (`Engine::submit_owner_binding`). All crypto in the substrate.
-    let applied = match super::ownership::apply_signed_owner_binding(
+    //
+    // CIRISServer#1043: a node that already reads the claimant as its owner
+    // (a claim that seated the binding and stopped before ROOT) is finished
+    // by the owner's claim again WITHOUT a second binding: the claim's
+    // statement is checked against the owner's held key record and nothing
+    // is written; the first run's binding stands and ROOT is made below.
+    let outcome = match super::ownership::owners_repeat_claim(
         &st.engine,
         &st.node_key_id,
-        // CIRISServer#125: stamp the owner-binding with the cohort the node is
-        // claimed under (self by default), not a hardcoded FEDERATION.
-        &cohort_scope,
         st.policy,
         owner_binding,
     )
     .await
     {
+        Ok(Some(held)) => Ok(held),
+        Ok(None) => {
+            super::ownership::apply_signed_owner_binding(
+                &st.engine,
+                &st.node_key_id,
+                // CIRISServer#125: stamp the owner-binding with the cohort the node is
+                // claimed under (self by default), not a hardcoded FEDERATION.
+                &cohort_scope,
+                st.policy,
+                owner_binding,
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
+    let applied = match outcome {
         Ok(a) => a,
         Err(e) => {
             // Map the substrate error to the right HTTP status.
@@ -1396,6 +1421,18 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
                     None,
                 )
             };
+            // CIRISServer#1079: a root whose acceptance was withdrawn is not
+            // written back by the owner's acceptance pass above; say so here.
+            // A read that fails leaves the list empty (logged): the claim
+            // succeeded either way.
+            let trust_roots_withdrawn =
+                match crate::mesh_genesis::roots_the_owner_withdrew(&st.engine, &identity_key_id).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "claim: could not read which trust roots were withdrawn");
+                        Vec::new()
+                    }
+                };
             (
                 StatusCode::CREATED,
                 Json(SetupRootResponse {
@@ -1407,6 +1444,7 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
                     role: super::roles::UserRole::SystemAdmin.as_str().to_string(),
                     owner_binding_attestation_id: applied.attestation_id,
                     claimer_key_admitted,
+                    trust_roots_withdrawn,
                 }),
             )
                 .into_response()

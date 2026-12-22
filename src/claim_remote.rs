@@ -1062,15 +1062,23 @@ async fn record_claimed_target_locally(
     }
 
     // (2) owner-binding delegates_to(owner → target) into the LOCAL corpus.
-    match ownership::apply_signed_owner_binding(
-        &st.engine,
-        &nc.key_id,
-        cohort_scope,
-        st.policy,
-        &owner_binding,
-    )
-    .await
-    {
+    // CIRISServer#1043: a repeat claim of a target this node already reads as
+    // the owner's adds no second binding here either.
+    let recorded = match ownership::owners_repeat_claim(&st.engine, &nc.key_id, st.policy, &owner_binding).await {
+        Ok(Some(held)) => Ok(held),
+        Ok(None) => {
+            ownership::apply_signed_owner_binding(
+                &st.engine,
+                &nc.key_id,
+                cohort_scope,
+                st.policy,
+                &owner_binding,
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
+    match recorded {
         Ok(applied) => {
             // The owner's pen is in hand: heal a pre-#659 registration record
             // now, before this node's first identity round carries it (#606).
@@ -1269,6 +1277,17 @@ async fn upgrade_owner_handler(
                 .await;
             accept_roots_as_owner_with(&st.engine, &user_signer, &applied.responsible_user_key_id)
                 .await;
+            // CIRISServer#1079: the roots whose acceptance was withdrawn stay
+            // withdrawn; the answer names them.
+            let trust_roots_withdrawn = crate::mesh_genesis::roots_the_owner_withdrew(
+                &st.engine,
+                &applied.responsible_user_key_id,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "upgrade-owner: could not read which trust roots were withdrawn");
+                Vec::new()
+            });
             anchor_agent_after_claim(&st.engine).await;
             crate::compose::kick_replication("claim applied");
             tracing::info!(
@@ -1284,6 +1303,7 @@ async fn upgrade_owner_handler(
                     "owner": applied.responsible_user_key_id,
                     "node_key_id": st.node_key_id,
                     "owner_binding_attestation_id": applied.attestation_id,
+                    "trust_roots_withdrawn": trust_roots_withdrawn,
                 })),
             )
                 .into_response()

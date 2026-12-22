@@ -257,3 +257,79 @@ async fn the_oauth_pair_resolves_and_reports_how_it_matched() {
     assert_eq!(hit.1, LoginMatch::Oauth);
     assert_eq!(hit.0.wa_id, "wa-root-g");
 }
+
+/// **Every refusal of the session routes carries a `reason_id`** (CIRISServer#1063).
+/// `session.rs` had a bare `err()` that answered `{error}` alone: a login body
+/// the node cannot read, `me` and `refresh` with no bearer or a session that no
+/// longer stands. The app words a refusal from its id, so those drew as "no
+/// answer came". Each now says its id, and an unreadable body keeps the
+/// parser's words out of `error` (they name fields; they go in `detail`).
+#[tokio::test]
+async fn the_session_routes_refuse_with_a_reason_id() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    let e = engine().await;
+    let app = ciris_server::auth::session::router(e.clone());
+
+    async fn answer(
+        app: &axum::Router,
+        req: Request<Body>,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp = app.clone().oneshot(req).await.expect("call");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        (status, serde_json::from_slice(&bytes).expect("json body"))
+    }
+    let id = |v: &serde_json::Value| v.get("reason_id").and_then(|x| x.as_str()).map(str::to_owned);
+
+    // A login body the node cannot read.
+    let (status, v) = answer(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/auth/login")
+            .header("content-type", "application/json")
+            .body(Body::from("{\"username\": \"alice\"}"))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(id(&v).as_deref(), Some("auth.login.body_invalid"));
+    assert!(
+        !v["error"].as_str().unwrap_or_default().contains("password"),
+        "the parser's words (which name a field) belong in `detail`, not `error`: {v}"
+    );
+    assert!(v.get("detail").is_some(), "the parser's cause is kept in `detail`: {v}");
+
+    // `me` and `refresh` with no bearer: the id logout already gives.
+    for (method, uri) in [("GET", "/v1/auth/me"), ("POST", "/v1/auth/refresh")] {
+        let (status, v) = answer(
+            &app,
+            Request::builder().method(method).uri(uri).body(Body::empty()).expect("request"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        assert_eq!(id(&v).as_deref(), Some("auth.session.missing_bearer"), "{uri}: {v}");
+    }
+
+    // A genuine token whose wa_cert this node does not hold: the session no
+    // longer stands, on both routes, with one id.
+    let token = ciris_server::auth::session::test_support_issue_session_token("wa-2026-01-01-ALICE0");
+    for (method, uri) in [("GET", "/v1/auth/me"), ("POST", "/v1/auth/refresh")] {
+        let (status, v) = answer(
+            &app,
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        assert_eq!(id(&v).as_deref(), Some("auth.session.inactive"), "{uri}: {v}");
+    }
+}

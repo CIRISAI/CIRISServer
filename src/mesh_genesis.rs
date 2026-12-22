@@ -103,6 +103,13 @@ pub fn conferred_scopes(rec: &SignedKeyRecord) -> Vec<String> {
 /// Idempotent: a root the owner already holds a live edge for is skipped.
 /// Each write is read back by the reader's own read before it is reported.
 ///
+/// **A withdrawal stands** (CIRISServer#1079). A root the owner has EVER
+/// signed an acceptance of, and no longer holds live, was un-trusted by the
+/// owner (`DELETE /v1/trust-root/{root}`); it is not written back. This is the
+/// start-up rule ([`accept_roots_as_owner_here`]), and it now holds on every
+/// path that writes for the owner: a claim, a repeat claim, an owner upgrade.
+/// See [`withdrawals_that_stand`] for whose withdrawals count.
+///
 /// Returns the roots newly accepted this call.
 pub async fn accept_trust_roots_as_owner(
     engine: &crate::gone::persist::prelude::Engine,
@@ -120,12 +127,24 @@ pub async fn accept_trust_roots_as_owner(
     let held = live_acceptances(dir.as_ref(), &pen.iss)
         .await
         .map_err(|e| GenesisError::Directory(format!("read the owner's acceptances: {e}")))?;
+    let withdrawn = withdrawals_that_stand(engine, &pen.iss, owner_key_id).await?;
     let mut newly = Vec::new();
     for (root, tip) in roots_in_force(engine).await? {
         // One live edge per lineage: a later bundle of the lineage (an amend,
         // a re-seat, a recovery) needs no new edge.
         if held.iter().any(|a| a.root == root) {
             tracing::debug!(owner = %pen.iss, root = %root, "owner already accepts this root");
+            continue;
+        }
+        // CIRISServer#1079: withdrawn by the owner (or, before the owner
+        // signed any, by this node's own key). Only the owner's explicit act
+        // accepts it again; nothing done on their behalf does.
+        if withdrawn.contains(&root) {
+            tracing::info!(
+                owner = %pen.iss, root = %root,
+                "owner root acceptance: this root's acceptance was WITHDRAWN and is not written back \
+                 (the node does not count it until the owner accepts it again)"
+            );
             continue;
         }
         let draft = accept_root(&pen, &root, Some(&tip), &[], now_ms(), &BindingScope::SelfScope)
@@ -169,6 +188,89 @@ pub async fn accept_trust_roots_as_owner(
         crate::mesh_runtime::wake_store().await;
     }
     Ok(newly)
+}
+
+/// **The roots whose acceptance must not be written for the owner**
+/// (CIRISServer#1079): the roots an acceptance was signed for and since
+/// withdrawn, by any key whose withdrawal is the owner's word here.
+///
+/// - The owner's pen (`pen_iss`) and the owner's identity (`owner_key_id`):
+///   a root either EVER signed an acceptance of. "Ever" is keyed on the
+///   author key (persist `accord_root::acceptances_signed`), so an upgrade
+///   that changes the key the owner signs with would read a withdrawal made
+///   under the earlier key as "never"; both are read so it carries over.
+/// - This node's own keys (the wire identity and the engine's key): a root
+///   they signed an acceptance of and hold none live. Before an owner signs
+///   any acceptance the node's reader counts the node's own edges (CC 3.2),
+///   so a root withdrawn then (`DELETE /v1/trust-root/{root}` on an unowned
+///   or legacy-owned node) was un-trusted, and a first claim or an owner
+///   upgrade must not trust it again on the owner's behalf. A node key that
+///   holds a live acceptance withdrew nothing.
+///
+/// A held row that cannot be presented yet may be such an edge: persist
+/// answers `Waiting` and this is an error, never "none" (reading it as none
+/// would write the root back).
+pub(crate) async fn withdrawals_that_stand(
+    engine: &crate::gone::persist::prelude::Engine,
+    pen_iss: &str,
+    owner_key_id: &str,
+) -> Result<std::collections::BTreeSet<String>, GenesisError> {
+    use ciris_persist::ask::accord_root::acceptances_signed;
+    let dir = engine.federation_directory();
+    let mut out = std::collections::BTreeSet::new();
+    let mut owner_keys = vec![pen_iss.to_owned()];
+    if !owner_key_id.is_empty() && owner_key_id != pen_iss {
+        owner_keys.push(owner_key_id.to_owned());
+    }
+    for author in &owner_keys {
+        let signed = acceptances_signed(dir.as_ref(), author)
+            .await
+            .map_err(|e| GenesisError::Directory(format!("read {author}'s acceptances, live or withdrawn: {e}")))?;
+        out.extend(signed.into_iter().map(|a| a.root));
+    }
+    let mut node_keys: Vec<String> = Vec::new();
+    if let Ok(n) = crate::node_key::this_node_id(engine).await {
+        node_keys.push(n);
+    }
+    if let Ok(k) = engine.local_derived_key_id().await {
+        if !node_keys.contains(&k) {
+            node_keys.push(k);
+        }
+    }
+    for author in node_keys.iter().filter(|k| !owner_keys.contains(k)) {
+        let signed = acceptances_signed(dir.as_ref(), author)
+            .await
+            .map_err(|e| GenesisError::Directory(format!("read this node's acceptances ({author}): {e}")))?;
+        for a in &signed {
+            if a.withdrawn && !signed.iter().any(|b| b.root == a.root && !b.withdrawn) {
+                out.insert(a.root.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The roots in force here that `owner` does not accept because an
+/// acceptance was withdrawn ([`withdrawals_that_stand`]), for a claim's or an
+/// owner upgrade's answer (CIRISServer#1079): the node does not count such a
+/// root until the owner accepts it again, an explicit act, and the person
+/// who just claimed should be told so rather than find it out later.
+///
+/// # Errors
+/// As [`withdrawals_that_stand`]; the genesis in force or the owner's live
+/// acceptances cannot be read.
+pub async fn roots_the_owner_withdrew(
+    engine: &crate::gone::persist::prelude::Engine,
+    owner: &str,
+) -> Result<Vec<String>, GenesisError> {
+    let withdrawn = withdrawals_that_stand(engine, owner, owner).await?;
+    let mut out = Vec::new();
+    for (root, _) in roots_in_force(engine).await? {
+        if withdrawn.contains(&root) && !owner_accepts_root(engine, owner, &root).await? {
+            out.push(root);
+        }
+    }
+    Ok(out)
 }
 
 /// **The roots this node accepts**: the lineage name (`family_key_id`) of each
