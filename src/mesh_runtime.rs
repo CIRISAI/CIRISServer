@@ -64,8 +64,13 @@ pub const ASPECTS: &[&str] = &["federation", "serve"];
 pub const ROW_APP_NAME: &str = "ciris.federation";
 /// See [`ROW_APP_NAME`].
 pub const ROW_ASPECTS: &[&str] = &["serve"];
-/// How long a stop waits for the mesh's tasks before aborting them.
+/// How long a stop's whole mesh step may take: edge's tasks (aborted at
+/// their share of it) and then the Reticulum layer ([`MeshRuntime::shutdown`],
+/// CIRISServer#1085).
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+/// The part of a mesh stop's deadline kept for the Reticulum layer after edge
+/// (it stops in about 30 ms when edge has let go of it).
+pub const LAYER_SHUTDOWN_SHARE: Duration = Duration::from_secs(1);
 
 /// One step of [`MeshRuntime::start`] took this long: logged at INFO, and
 /// at WARN past 2 s, so a slow mesh start names its step (an agent boot after
@@ -1588,13 +1593,40 @@ impl MeshRuntime {
         })
     }
 
-    /// Stop the mesh (bounded by `deadline`), then the Reticulum layer.
+    /// Stop the mesh, then the Reticulum layer, the two together bounded by
+    /// `deadline` (CIRISServer#1085).
+    ///
+    /// Until 0.7.7 edge was given `deadline` and the layer another
+    /// `deadline`, so a stop's mesh step was bounded at twice what the
+    /// constant said. Now edge's tasks get `deadline` less
+    /// [`LAYER_SHUTDOWN_SHARE`] (edge aborts what has not ended by then), the
+    /// layer gets what is left, and the whole step is held to `deadline`. A
+    /// stop in which edge used its whole share says so: a task of edge's did
+    /// not end when told, and was aborted.
     pub async fn shutdown(&self, deadline: Duration) {
+        let began = tokio::time::Instant::now();
         let handle = self.handle.write().await.take();
         if let Some(h) = handle {
-            h.shutdown(deadline).await;
-            let _ = tokio::time::timeout(deadline, self.layer.shutdown()).await;
-            tracing::info!("mesh stopped");
+            let edge_share = deadline.saturating_sub(LAYER_SHUTDOWN_SHARE);
+            // Edge's own wait is `edge_share`; the outer bound only catches
+            // its last write (the strangers' limit, a blocking file write)
+            // if that hangs.
+            let edge_done = tokio::time::timeout(deadline, h.shutdown(edge_share)).await.is_ok();
+            let edge_ms = began.elapsed().as_millis() as u64;
+            let rest = deadline.saturating_sub(began.elapsed());
+            let layer_done = tokio::time::timeout(rest, self.layer.shutdown()).await.is_ok();
+            let took_ms = began.elapsed().as_millis() as u64;
+            if !edge_done || edge_ms >= edge_share.as_millis() as u64 {
+                tracing::warn!(
+                    edge_ms,
+                    edge_share_ms = edge_share.as_millis() as u64,
+                    "mesh: a task of edge's did not end when told to stop; it was aborted at the deadline"
+                );
+            }
+            if !layer_done {
+                tracing::warn!(took_ms, "mesh: the Reticulum layer did not stop within the mesh's deadline; left behind");
+            }
+            tracing::info!(took_ms, edge_ms, deadline_ms = deadline.as_millis() as u64, "mesh stopped");
         }
         if let Ok(mut g) = CURRENT.write() {
             if g.as_ref().is_some_and(|c| std::ptr::eq(Arc::as_ptr(c), self)) {

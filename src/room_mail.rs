@@ -48,8 +48,27 @@ pub const MAX_IDLE_POLL: Duration = Duration::from_secs(30);
 /// A pass that has not finished by then is abandoned (logged); the next pass
 /// starts fresh.
 pub const PASS_DEADLINE: Duration = Duration::from_secs(90);
-/// The owner's pen is re-opened this often (a re-claim changes the owner).
+/// A pen held at least this long is opened again after a pass it signed was
+/// refused (CIRISServer#1084).
+///
+/// It used to be re-opened on this clock whatever happened, "because a
+/// re-claim changes the owner". Every change of whose pen this is already
+/// arrives as an event: a claim, a first sign-in and an add-device join each
+/// call [`poke`], which drops the pen, and a device whose release lands wipes
+/// and restarts. So the clock re-opened a pen that could not have gone stale,
+/// and each open is a use of the owner's key store (a TPM burst every five
+/// minutes on some machines). What is left for a clock is a pen that went
+/// stale some way no event names: its pass is refused, and then the pen is
+/// opened again, never more often than this, so a refusal that has nothing to
+/// do with the pen does not send every pass to the key store.
 const PEN_REFRESH: Duration = Duration::from_secs(300);
+
+/// Whether a pen held for `held_for` is dropped, to be opened again before the
+/// next pass (CIRISServer#1084). Time alone never does it: only a refused pass,
+/// and then only a pen held at least [`PEN_REFRESH`].
+fn pen_reopens(held_for: Duration, pass_refused: bool) -> bool {
+    pass_refused && held_for >= PEN_REFRESH
+}
 
 /// While the loop holds no pen, a read's wake brings the next TRY of the pen
 /// forward, and never sooner than this after the last try. A read is someone
@@ -137,7 +156,7 @@ static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Bring the next mail pass forward: a READ route asks for the mail to be
 /// read now. Unlike [`poke`] it changes nothing else: the loop keeps the pen
-/// it holds (re-opened every [`PEN_REFRESH`]) and its contact-redial timer.
+/// it holds and its contact-redial timer.
 /// A wake inside [`MIN_POLL`] of the last pass waits out the remainder, so a
 /// client that polls every second causes at most one pass per [`MIN_POLL`].
 ///
@@ -251,6 +270,8 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
     let mut last_pen_try = tokio::time::Instant::now();
     let mut last_pen_refusal: Option<String> = None;
     let mut pen_opened_once: Option<()> = None;
+    // Why the pen held was dropped, for the re-open's log line (#1084).
+    let mut reopen_reason: &'static str = "first open";
     // Contacts are re-dialled by their codes at boot and then on a slow
     // tick, apart from the mail (it needs no pen and must not hold the mail
     // up while a dial waits).
@@ -286,16 +307,15 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                 flag.store(false, std::sync::atomic::Ordering::SeqCst);
             });
         }
-        if pen.as_ref().is_some_and(|(_, at)| at.elapsed() >= PEN_REFRESH) {
-            pen = None;
-        }
         if pen.is_none() {
+            let open_started = std::time::Instant::now();
             let opened = pens.open(&host).await;
+            let took_ms = u64::try_from(open_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             last_pen_try = tokio::time::Instant::now();
             match opened {
                 Ok(w) => {
                     if last_pen_refusal.take().is_some() || pen_opened_once.is_none() {
-                        tracing::info!(person = %w.iss(), "room mail loop: the owner's pen opened");
+                        tracing::info!(person = %w.iss(), took_ms, "room mail loop: the owner's pen opened");
                         // An owned node holds mail for others (edge reads
                         // `owned` at mesh start; a node claimed since says so now).
                         if let Some(m) = host.mesh_runtime() {
@@ -305,6 +325,17 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                         }
                         host.note(format!("room mail loop: the owner's pen opened ({})", w.iss()));
                         pen_opened_once = Some(());
+                    } else {
+                        // Every open is a use of the owner's key store, so a
+                        // re-open leaves a line too (CIRISServer#1084): a slow
+                        // or failing key store shows in the field log, and a
+                        // burst on the host can be tied to the loop.
+                        tracing::info!(
+                            person = %w.iss(),
+                            took_ms,
+                            reason = reopen_reason,
+                            "room mail loop: the owner's pen opened again"
+                        );
                     }
                     pen = Some((w, tokio::time::Instant::now()));
                 }
@@ -343,6 +374,11 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                     Ok(Ok(Err(r))) => {
                         tracing::info!(refusal = %r, "room mail loop: the pass was refused");
                         host.note(format!("room mail loop: the pass was refused: {r}"));
+                        // The pen may be what went stale (see PEN_REFRESH).
+                        if pen.as_ref().is_some_and(|(_, at)| pen_reopens(at.elapsed(), true)) {
+                            pen = None;
+                            reopen_reason = "a pass was refused";
+                        }
                     }
                     Ok(Err(_)) => {
                         tracing::warn!(
@@ -379,6 +415,7 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                     // The owner, the announce or the contacts changed: re-open
                     // the pen and name the needed peers now.
                     pen = None;
+                    reopen_reason = "poked: the owner, the announce or the contacts changed";
                     redialled = None;
                     delay = MIN_POLL;
                     break false;
@@ -401,4 +438,22 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
         }
     }
     tracing::info!("room mail loop stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CIRISServer#1084: a held pen is not re-opened on a clock (each open is
+    /// a use of the owner's key store); only a refused pass re-opens it, and
+    /// not sooner than PEN_REFRESH after it was opened.
+    #[test]
+    fn a_held_pen_is_reopened_only_after_a_refused_pass() {
+        for held in [Duration::ZERO, PEN_REFRESH, PEN_REFRESH * 12, Duration::from_secs(86_400)] {
+            assert!(!pen_reopens(held, false), "a pen held {held:?} with no refusal is kept");
+        }
+        assert!(!pen_reopens(Duration::from_secs(60), true), "a refusal soon after an open does not send every pass to the key store");
+        assert!(pen_reopens(PEN_REFRESH, true));
+        assert!(pen_reopens(PEN_REFRESH * 3, true));
+    }
 }

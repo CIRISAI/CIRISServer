@@ -207,8 +207,9 @@ struct WireTimeline {
     end_time: Option<String>,
     total: usize,
     buckets: Option<serde_json::Value>,
-    /// `true` when the window held more rows than [`TIMELINE_ROWS_PER_SCOPE`]
-    /// in some scope and the newest were kept: the answer says it was cut.
+    /// `true` when rows inside the window were left out, by
+    /// [`TIMELINE_ROWS_PER_SCOPE`] in some scope or by the caller's `limit`,
+    /// and the newest were kept: the answer says it was cut.
     truncated: bool,
 }
 
@@ -298,6 +299,10 @@ struct TimelineParams {
     node_type: Option<String>,
     include_edges: Option<bool>,
     include_metrics: Option<bool>,
+    /// The most rows to return, newest first across the scopes read
+    /// (CIRISServer#1083). Never more than [`TIMELINE_ROWS_PER_SCOPE`] from one
+    /// scope; absent, the scope cap is the only bound.
+    limit: Option<i64>,
 }
 
 /// `POST /v1/memory/query` body (served natively only with no brain folded).
@@ -385,6 +390,14 @@ async fn get_timeline(State(st): State<MemState>, Query(p): Query<TimelineParams
         },
         None => ALL_SCOPES.to_vec(),
     };
+    // The caller's `limit` (CIRISServer#1083): the node serves this route in
+    // the assistant's place and the assistant's route takes one, so a caller
+    // that asked for 100 rows got the whole window. Each scope is read newest
+    // first, so the newest `limit` rows of all scopes are among the newest
+    // `limit` of each: no scope is read past that, nor past its own cap.
+    let limit = p.limit.map(|l| usize::try_from(l.max(1)).unwrap_or(usize::MAX));
+    let per_scope = limit.map_or(TIMELINE_ROWS_PER_SCOPE, |l| l.min(TIMELINE_ROWS_PER_SCOPE));
+    let page_rows = TIMELINE_PAGE.min(i64::try_from(per_scope).unwrap_or(TIMELINE_PAGE));
     let mut nodes: Vec<WireNode> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut truncated = false;
@@ -407,7 +420,7 @@ async fn get_timeline(State(st): State<MemState>, Query(p): Query<TimelineParams
         let mut cursor = None;
         let mut taken = 0usize;
         loop {
-            let page = match g.query_nodes_from(f.clone(), cursor.take(), TIMELINE_PAGE).await {
+            let page = match g.query_nodes_from(f.clone(), cursor.take(), page_rows).await {
                 Ok(p) => p,
                 Err(e) => return unreadable(e),
             };
@@ -422,7 +435,7 @@ async fn get_timeline(State(st): State<MemState>, Query(p): Query<TimelineParams
                 }
             }
             match page.next_cursor {
-                Some(next) if taken < TIMELINE_ROWS_PER_SCOPE => cursor = Some(next),
+                Some(next) if taken < per_scope => cursor = Some(next),
                 Some(_) => {
                     truncated = true;
                     break;
@@ -432,6 +445,14 @@ async fn get_timeline(State(st): State<MemState>, Query(p): Query<TimelineParams
         }
     }
     nodes.sort_by(|a, b| b.updated_at.as_deref().unwrap_or("").cmp(a.updated_at.as_deref().unwrap_or("")));
+    if let Some(l) = limit {
+        if nodes.len() > l {
+            nodes.truncate(l);
+            truncated = true;
+            // Edges are kept only between rows that are returned.
+            seen = nodes.iter().map(|n| n.id.clone()).collect();
+        }
+    }
     let mut edges = Vec::new();
     if include_edges {
         let mut seen_edges = HashSet::new();

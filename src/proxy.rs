@@ -164,7 +164,7 @@ async fn proxy(State(st): State<ProxyState>, req: Request) -> Response {
 
     let resp = match upstream_resp {
         Ok(r) => r,
-        Err(e) => return gateway_err(format!("upstream {url}: {e}")),
+        Err(e) => return agent_not_answering(format!("upstream {url}: {e}")),
     };
 
     let status = resp.status();
@@ -203,7 +203,7 @@ async fn proxy(State(st): State<ProxyState>, req: Request) -> Response {
     }
     builder
         .body(Body::from_stream(resp.bytes_stream()))
-        .unwrap_or_else(|e| gateway_err(format!("re-frame upstream response: {e}")))
+        .unwrap_or_else(|e| agent_answer_not_passed(format!("re-frame upstream response: {e}")))
 }
 
 /// A WebSocket upgrade, relayed to the same path on the upstream: each
@@ -226,7 +226,7 @@ async fn proxy_ws(st: ProxyState, req: Request) -> Response {
     };
     let mut up_req = match ws_url.as_str().into_client_request() {
         Ok(r) => r,
-        Err(e) => return gateway_err(format!("websocket upstream {ws_url}: {e}")),
+        Err(e) => return agent_not_answering(format!("websocket upstream {ws_url}: {e}")),
     };
     // The caller's credentials and the app's subprotocol go with it; the
     // handshake's own headers are the client library's to write.
@@ -238,7 +238,7 @@ async fn proxy_ws(st: ProxyState, req: Request) -> Response {
     up_req.headers_mut().insert(FORWARDED_BY, header::HeaderValue::from_static("node"));
     let upstream = match tokio_tungstenite::connect_async(up_req).await {
         Ok((s, _)) => s,
-        Err(e) => return gateway_err(format!("websocket upstream {ws_url}: {e}")),
+        Err(e) => return agent_not_answering(format!("websocket upstream {ws_url}: {e}")),
     };
     upgrade.on_upgrade(move |client| async move {
         use axum::extract::ws::Message as AMsg;
@@ -278,9 +278,31 @@ async fn proxy_ws(st: ProxyState, req: Request) -> Response {
     })
 }
 
-fn gateway_err(msg: String) -> Response {
-    tracing::warn!(error = %msg, "reverse proxy");
-    (StatusCode::BAD_GATEWAY, msg).into_response()
+/// The agent could not be reached (CIRISServer#1055). The body is the node's
+/// refusal shape with fixed English and a stable id: it carries nothing from
+/// the agent's address or the HTTP client's error, because this answer goes
+/// to any caller of the read API while the agent is down, and the app needs
+/// an id to tell "this device is up, its assistant is not" in the reader's
+/// language. The whole cause stays in the node's own log.
+fn agent_not_answering(cause: String) -> Response {
+    tracing::warn!(error = %cause, "reverse proxy");
+    crate::auth::refusal::refuse(
+        StatusCode::BAD_GATEWAY,
+        "proxy.agent_not_answering",
+        "The AI assistant on this device isn't answering right now.",
+    )
+}
+
+/// The agent answered, but the node could not pass the answer on
+/// (CIRISServer#1055): told apart from [`agent_not_answering`] because the
+/// agent is up and a retry may succeed. Same shape, same rule on the body.
+fn agent_answer_not_passed(cause: String) -> Response {
+    tracing::warn!(error = %cause, "reverse proxy");
+    crate::auth::refusal::refuse(
+        StatusCode::BAD_GATEWAY,
+        "proxy.agent_answer_not_passed",
+        "The AI assistant answered, but this device couldn't pass the answer on.",
+    )
 }
 
 #[cfg(test)]
@@ -332,6 +354,38 @@ mod tests {
             r.json::<serde_json::Value>().await.unwrap(),
             serde_json::json!({"k": "v"})
         );
+    }
+
+    /// CIRISServer#1055: with the agent unreachable, the 502 is JSON in the
+    /// refusal shape with a stable id, and the body holds neither the agent's
+    /// address nor the path the caller asked for.
+    #[tokio::test]
+    async fn an_unreachable_agent_answers_a_refusal_without_its_address() {
+        // A port nothing listens on: bind, read the address, drop the listener.
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let brain = BrainProxy::new(&format!("http://{dead_addr}"));
+        let node = Router::new().fallback(move |req: Request| brain.clone().forward(req));
+        let nl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_addr = nl.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(nl, node).await.unwrap() });
+
+        let r = reqwest::Client::new()
+            .get(format!("http://{node_addr}/v1/scheduler/tasks?limit=50"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 502);
+        let ct = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+        assert!(ct.starts_with("application/json"), "content-type {ct}");
+        let text = r.text().await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).expect("the 502 is JSON");
+        assert_eq!(v["reason_id"], "proxy.agent_not_answering");
+        assert!(v["error"].as_str().is_some_and(|e| !e.is_empty()));
+        for leak in [dead_addr.to_string(), "127.0.0.1".to_owned(), "/v1/scheduler".to_owned(), "upstream".to_owned()] {
+            assert!(!text.contains(&leak), "the body carries {leak:?}: {text}");
+        }
     }
 
     /// THE BRAIN FALLBACK, end to end over real sockets: a "node" with two
