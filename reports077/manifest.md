@@ -1,4 +1,4 @@
-# 0.7.7 work package: the node's own manifest check (CIRISServer#1091), round 4
+# 0.7.7 work package: the node's own manifest check (CIRISServer#1091)
 
 Nothing here was compiled or run (RULES.md); Python and YAML only syntax-parsed. Rounds 1 and 2 are committed
 (5e412a39, 95eea169); rounds 3 and 4 are uncommitted on top. **The seam now calls Verify 26's
@@ -265,3 +265,64 @@ the harness genesis holders are real people.
    hint asks and gets nothing.
 2. Should `CIRIS_PIPELINE_HEAD` and `CIRIS_PIPELINE_STANDS_ON` be repository variables (as written)
    or constants in the script, as the Agent has them?
+
+## Round 4: the same check for the assistant's tree, from Python (branch `wip/077/manifest-2`)
+
+Written, not compiled or run.
+
+- **`ciris_server.check_build(project, version, target, root, walk="listed_directories") -> dict`**
+  (`src/python.rs`). Built by the same code as the node's own check:
+  - `self_manifest::check_build(engine, upstream, subject, root, walk, landing)` builds an
+    `InstalledTree` for `root` and calls `check`. There is no second copy; the node's `SelfCheck` uses
+    `check` too.
+  - The dict has the members of verify-status's `manifest` (`Report::to_json_for_host`): the owner's
+    view, plus every path Verify reported in `files_failed` (Verify's own cap of 256 per class, not
+    cut to 20) and the same paths by class in `files_failed_by_class`.
+  - It runs through `block` (persist's runtime, a sized worker thread, GIL released), so it works
+    while the node runs in the same process.
+  - With no node store open it raises `RuntimeError` (the module's usual "no persist Engine is open").
+    With a store and no mesh, a seat cannot be asked, and the answer is `waiting` / `nobody_asked_yet`.
+  - When a seat is asked it may take up to 20 s (`LANDING`).
+  - A bad `walk` raises `ValueError`.
+- **Walk.** New `self_manifest::Walk { ListedDirectories (default), WholeRoot }`, carried on `InstalledTree`
+  and mapped to Verify's `TreeWalk` inside `compare_files` only.
+- **Hints by project.** `PIPELINE_HINTS` has `ciris-server` →
+  `…ggFCZ2gKwZiTpH2VFO2ERpHrlSZQxj8Lk9yc17M6pP4`, and `ciris-agent` →
+  `urn:ietf:params:oauth:ckt:sha-256:fE2ngZUsFNfE2bkmOwhrPZhK11qa2H7He9bqi1qm14Q`. Read it with `hints_for(project)`.
+  - **Where I found the agent's key:** CIRISAgent main, `tools/release/register_builds.py`, constant
+    `PIPELINE_KEY`, documented there as "the pipeline key the grant names (December 2026 ceremony)".
+    I read it on 2026-12-22 with `gh api …/contents` for the release-side work.
+  - Not found in this repository. Neither `src/ceremony_plan.rs` nor `tools/genesis-ceremony` carries
+    the 2026-12-20 pipeline list, and its keys appear in no file here.
+  - Please check it against the ceremony plan, and against the row e19b9e8a… on a serve node: its
+    `pipeline` member in `GET /v1/builds/ciris-agent/3.0.11?target=python-source-tree`.
+  - Discovery from held rows (`pipelines_of`) still runs beside the hints.
+- **`src/registry_legacy.rs`.** Every "no standing build of …" text now ends with
+  " (no project was named; ciris-agent is assumed)" when the request named no project
+  (`ProjectQuery::assumed`; a unit test). Text only.
+- **Exports and docs.**
+  - `check_build` is added to `python/ciris_server/__init__.py`: the `__all__` list and the module doc's
+    list of functions.
+  - `tests/python_module_smoke.py` checks its parameter names.
+  - README gets one line in "A node *and* a client".
+- **Tests (`tests/self_manifest.rs`).** The test pipeline's grant now names `ciris-server` and
+  `ciris-agent`.
+  - `check_build_reads_another_projects_tree_by_the_same_code` covers a `ciris-agent`
+    `python-source-tree` record:
+    - equal reads `verified`, with the row id and `files.checked` of 3;
+    - one changed file reads `mismatch`, with the path in `files_failed` and in
+      `files_failed_by_class.mismatched`;
+    - no record of 9.9.9 reads `not_registered`, after asking about the agent's hint first and then
+      the held tree's signer.
+  - `check_build_walks_an_app_folder_whole_when_asked` covers a tree with a top-level `main.py`:
+    - `WholeRoot` reads `verified`;
+    - `ListedDirectories` reads `not_checkable` / `record_unusable` (Verify's
+      `not_checked:occupied_root_not_walked`);
+    - a file added at the top reads `mismatch` under `WholeRoot`.
+  - Unit tests: every hint is an identity reference and `hints_for` reads the table; `Walk::of_word`.
+- **No new reason id, route or feature word.**
+- **Not verified:**
+  - that the agent's key above is the one the grant names;
+  - that pyo3 0.29's `py.import(...)?.call_method1(...)?.unbind()` gives a `Py<PyAny>`
+    (`src/traces/py.rs` uses the same calls);
+  - that Verify 26's `TreeWalk::WholeRoot` is spelled as in the copy I read.

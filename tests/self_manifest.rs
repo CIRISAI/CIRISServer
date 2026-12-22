@@ -39,6 +39,9 @@ use tower::ServiceExt;
 const PROJECT: &str = "ciris-server";
 const VERSION: &str = "0.7.7";
 const TARGET: &str = "wheel-x86_64-unknown-linux-gnu";
+/// Another project's record, as a host checks it with `check_build`.
+const AGENT: &str = "ciris-agent";
+const AGENT_TARGET: &str = "python-source-tree";
 
 /// What a wheel installs, as the release registers it: the package folder
 /// and the folder of libraries the wheel repair tool put beside it.
@@ -179,7 +182,11 @@ fn subject(version: &str) -> Subject {
 }
 
 fn installed(w: &World) -> InstalledTree {
-    InstalledTree { root: w.site.path().to_path_buf(), loaded_from: w.site.path().join("ciris_server/_native.abi3.so") }
+    InstalledTree {
+        root: w.site.path().to_path_buf(),
+        loaded_from: w.site.path().join("ciris_server/_native.abi3.so"),
+        walk: sm::Walk::ListedDirectories,
+    }
 }
 
 /// One check as a release makes it: the shipped pipeline hint, no wait for
@@ -225,7 +232,9 @@ async fn grant_pipeline(w: &World) {
     let second = node.submit_voice(&sign_with(&w.pipeline, &voice)).await.expect("the pipeline's voice");
     assert!(second.is_seated(), "the owner binding seats: {second:?}");
     let bundle = node.genesis_in_force().await.expect("the genesis").head.expect("one head").object_id;
-    let g = pipeline_grant(&holder_pen(1), &w.pipeline_pen.iss, &["infra:attest"], &[PROJECT], &bundle, base).expect("the grant draft");
+    // The grant names the assistant's project too, for `check_build`'s test.
+    let g = pipeline_grant(&holder_pen(1), &w.pipeline_pen.iss, &["infra:attest"], &[PROJECT, AGENT], &bundle, base)
+        .expect("the grant draft");
     let g1 = sign_with(&test_key(1), &g);
     let g2 = sign_with(&test_key(2), &further_voice(&g1, &holder_pen(2)).expect("holder 2's voice"));
     for st in [&g1, &g2] {
@@ -244,11 +253,15 @@ async fn put_key_record(w: &World, key: &CompositeSigningKey, at: u64) {
 
 /// The tree blob of `files` for `version`.
 fn tree_blob(version: &str, files: &[(&str, &[u8])]) -> (Vec<u8>, [u8; 32]) {
+    tree_blob_of(PROJECT, version, TARGET, files)
+}
+
+fn tree_blob_of(project: &str, version: &str, target: &str, files: &[(&str, &[u8])]) -> (Vec<u8>, [u8; 32]) {
     let entries = files
         .iter()
         .map(|(path, bytes)| fm::FileEntry { path: (*path).to_owned(), size: bytes.len() as u64, sha256: Sha256::digest(bytes).into() })
         .collect();
-    let tree = fm::FileManifest::new(PROJECT, version, TARGET, "ciris-build-sign/test", entries).expect("a tree");
+    let tree = fm::FileManifest::new(project, version, target, "ciris-build-sign/test", entries).expect("a tree");
     let blob = fm::encode(&tree).expect("the tree encodes");
     let hash: [u8; 32] = Sha256::digest(&blob).into();
     (blob, hash)
@@ -309,6 +322,33 @@ async fn approve(w: &World, version: &str, tree_row: &RowId, hash: &[u8; 32]) ->
     )
     .await
     .0
+}
+
+/// Register and approve `files` as `project` `version` `target`, as
+/// `ciris-build-sign register-edition2 --tree --approve` does.
+async fn register_and_approve(w: &World, project: &str, version: &str, target: &str, files: &[(&str, &[u8])]) -> RowId {
+    let (blob, hash) = tree_blob_of(project, version, target, files);
+    let size = blob.len();
+    let (row, _) = register_row(
+        w,
+        &serde_json::json!({
+            "kind": "file_manifest", "project": project, "version": version, "target": target,
+            "manifest_hash": hex::encode(hash), "manifest_size": size,
+            "pipeline_key_id": w.pipeline_pen.iss, "cites": [],
+        }),
+    )
+    .await;
+    assert_eq!(put_blob(w, &row, blob).await, StatusCode::OK, "the tree blob is kept");
+    register_row(
+        w,
+        &serde_json::json!({
+            "kind": "build_approval", "project": project, "version": version, "target": target,
+            "manifest_hash": hex::encode(hash), "manifest_size": size,
+            "pipeline_key_id": w.pipeline_pen.iss, "cites": [row.hex()],
+        }),
+    )
+    .await;
+    row
 }
 
 /// Registered, approved, granted: the whole release side.
@@ -583,4 +623,79 @@ async fn wait_checked(app: &axum::Router, req: Request<Body>) -> serde_json::Val
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     panic!("no check finished within 10 s");
+}
+
+// ─── a host's own tree: `ciris_server.check_build`'s code ───────────────────
+
+/// The assistant's tree, as its release registers it.
+const AGENT_FILES: [(&str, &[u8]); 3] = [
+    ("ciris_engine/__init__.py", b"VERSION = '3.0.11'\n"),
+    ("ciris_engine/logic/run.py", b"def run():\n    pass\n"),
+    ("ciris_adapters/api/adapter.py", b"class Adapter: ...\n"),
+];
+
+async fn check_agent(w: &World, version: &str, root: &std::path::Path, walk: sm::Walk) -> sm::Report {
+    let subject = Subject { project: AGENT.into(), version: version.into(), target: AGENT_TARGET.into() };
+    sm::check_build(&w.node, w.upstream.as_ref(), &subject, root, walk, std::time::Duration::ZERO).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_build_reads_another_projects_tree_by_the_same_code() {
+    let w = world().await;
+    grant_pipeline(&w).await;
+    let row = register_and_approve(&w, AGENT, "3.0.11", AGENT_TARGET, &AGENT_FILES).await;
+    let root = TempDir::new();
+    for (path, bytes) in AGENT_FILES {
+        let at = root.path().join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, bytes).unwrap();
+    }
+
+    // Equal.
+    let r = check_agent(&w, "3.0.11", root.path(), sm::Walk::ListedDirectories).await;
+    assert_eq!((r.state, r.reason_id), (State::Verified, "self_manifest.verified"), "{r:?}");
+    assert_eq!(r.row_id.as_deref(), Some(row.hex().as_str()));
+    let doc = r.to_json_for_host();
+    assert_eq!((doc["project"].as_str(), doc["target"].as_str()), (Some(AGENT), Some(AGENT_TARGET)));
+    assert_eq!(doc["files"]["checked"].as_u64(), Some(3));
+
+    // One changed file: named in full, with its class, for the host.
+    std::fs::write(root.path().join("ciris_engine/logic/run.py"), b"def run():\n    raise SystemExit\n").unwrap();
+    let r = check_agent(&w, "3.0.11", root.path(), sm::Walk::ListedDirectories).await;
+    assert_eq!((r.state, r.reason_id), (State::Mismatch, "self_manifest.files_differ"), "{r:?}");
+    let doc = r.to_json_for_host();
+    assert_eq!(doc["files_failed"], serde_json::json!(["ciris_engine/logic/run.py"]), "{doc}");
+    assert_eq!(doc["files_failed_by_class"]["mismatched"], serde_json::json!(["ciris_engine/logic/run.py"]), "{doc}");
+
+    // No record of that version: a seat is asked about the project's hint.
+    let r = check_agent(&w, "9.9.9", root.path(), sm::Walk::ListedDirectories).await;
+    assert_eq!((r.state, r.reason_id), (State::NotRegistered, "self_manifest.not_registered"), "{r:?}");
+    assert_eq!(r.asked_about.first().map(String::as_str), sm::hints_for(AGENT).first().copied(), "the assistant's hint first");
+    assert!(r.asked_about.contains(&w.pipeline_pen.iss), "and the signer of a held tree of the project");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_build_walks_an_app_folder_whole_when_asked() {
+    let w = world().await;
+    grant_pipeline(&w).await;
+    // An app folder: a file at its own top level beside the package.
+    let files: [(&str, &[u8]); 2] = [("main.py", b"import ciris_engine\n"), ("ciris_engine/__init__.py", b"# engine\n")];
+    register_and_approve(&w, AGENT, "3.0.12", AGENT_TARGET, &files).await;
+    let root = TempDir::new();
+    for (path, bytes) in files {
+        let at = root.path().join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, bytes).unwrap();
+    }
+    let r = check_agent(&w, "3.0.12", root.path(), sm::Walk::WholeRoot).await;
+    assert_eq!((r.state, r.reason_id), (State::Verified, "self_manifest.verified"), "{r:?}");
+    // Walking only the listed folders cannot speak for a loose top-level
+    // file's neighbours: Verify says so, and the node shows it.
+    let r = check_agent(&w, "3.0.12", root.path(), sm::Walk::ListedDirectories).await;
+    assert_eq!((r.state, r.reason_id), (State::NotCheckable, "self_manifest.record_unusable"), "{r:?}");
+    assert_eq!(r.files.as_ref().map(|f| f.token.as_str()), Some("not_checked:occupied_root_not_walked"));
+    // Something added anywhere in a whole-root walk is unlisted.
+    std::fs::write(root.path().join("extra.py"), b"x").unwrap();
+    let r = check_agent(&w, "3.0.12", root.path(), sm::Walk::WholeRoot).await;
+    assert_eq!(r.state, State::Mismatch, "{r:?}");
 }

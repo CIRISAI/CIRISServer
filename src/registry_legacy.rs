@@ -145,6 +145,16 @@ impl ProjectQuery {
     fn target(&self) -> Option<&str> {
         self.target.as_deref().filter(|t| !t.is_empty())
     }
+    /// What a not-found text adds when no project was named, so a reader
+    /// knows which project was looked for (the Agent was misled on
+    /// 2026-12-22 by a 404 naming `ciris-agent` it had not asked for).
+    fn assumed(&self) -> &'static str {
+        if self.project.as_deref().is_some_and(|p| !p.is_empty()) {
+            ""
+        } else {
+            " (no project was named; ciris-agent is assumed)"
+        }
+    }
 }
 
 /// The tree an old client means when it names none: the Python source tree
@@ -476,7 +486,7 @@ pub(crate) async fn binary_manifest(
 ) -> Response {
     match version_shown(&engine, &arrivals, q.project(), &version).await {
         Ok(true) => {}
-        Ok(false) => return not_found(format!("no standing build of {} {version} on this mesh", q.project())),
+        Ok(false) => return not_found(format!("no standing build of {} {version} on this mesh{}", q.project(), q.assumed())),
         Err(r) => return r,
     }
     let builds = match standing_builds(&engine, q.project(), &version, None).await {
@@ -484,7 +494,7 @@ pub(crate) async fn binary_manifest(
         Err(r) => return r,
     };
     if builds.is_empty() {
-        return not_found(format!("no standing build of {} {version} on this mesh", q.project()));
+        return not_found(format!("no standing build of {} {version} on this mesh{}", q.project(), q.assumed()));
     }
     let generated_at = iso_of_ms(builds.iter().filter_map(|(_, s)| s.manifest_asserted_at_ms).max());
     let binaries: BTreeMap<String, String> = builds
@@ -503,7 +513,7 @@ pub(crate) async fn function_manifest(
 ) -> Response {
     match version_shown(&engine, &arrivals, q.project(), &version).await {
         Ok(true) => {}
-        Ok(false) => return not_found(format!("no standing build of {} {version} for {target}", q.project())),
+        Ok(false) => return not_found(format!("no standing build of {} {version} for {target}{}", q.project(), q.assumed())),
         Err(r) => return r,
     }
     let builds = match standing_builds(&engine, q.project(), &version, Some(&target)).await {
@@ -511,7 +521,7 @@ pub(crate) async fn function_manifest(
         Err(r) => return r,
     };
     let Some((m, s)) = builds.into_iter().find(|(m, _)| m.target == target) else {
-        return not_found(format!("no standing build of {} {version} for {target}", q.project()));
+        return not_found(format!("no standing build of {} {version} for {target}{}", q.project(), q.assumed()));
     };
     let Some(functions) = m.functions.as_ref() else {
         // A row whose blob carries only the root: there is no table to serve.
@@ -560,7 +570,7 @@ pub(crate) async fn function_manifest_targets(
 ) -> Response {
     match version_shown(&engine, &arrivals, q.project(), &version).await {
         Ok(true) => {}
-        Ok(false) => return not_found(format!("no standing build of {} {version} on this mesh", q.project())),
+        Ok(false) => return not_found(format!("no standing build of {} {version} on this mesh{}", q.project(), q.assumed())),
         Err(r) => return r,
     }
     let builds = match standing_builds(&engine, q.project(), &version, None).await {
@@ -568,7 +578,7 @@ pub(crate) async fn function_manifest_targets(
         Err(r) => return r,
     };
     if builds.is_empty() {
-        return not_found(format!("no standing build of {} {version} on this mesh", q.project()));
+        return not_found(format!("no standing build of {} {version} on this mesh{}", q.project(), q.assumed()));
     }
     let targets: Vec<String> = builds.into_iter().filter(|(m, _)| m.functions.is_some()).map(|(m, _)| m.target).collect();
     Json(json!({ "version": version, "targets": targets })).into_response()
@@ -662,8 +672,8 @@ pub(crate) async fn build_by_version(
     match chosen {
         Some((t, row, h, at)) => Json(build_record(t, row, h, *at)).into_response(),
         None => not_found(match wanted {
-            Some(t) => format!("no standing build of {} {version} for {t} on this mesh", q.project()),
-            None => format!("no standing build of {} {version} on this mesh", q.project()),
+            Some(t) => format!("no standing build of {} {version} for {t} on this mesh{}", q.project(), q.assumed()),
+            None => format!("no standing build of {} {version} on this mesh{}", q.project(), q.assumed()),
         }),
     }
 }
@@ -958,5 +968,9 @@ mod tests {
     #[test]
     fn a_missing_project_reads_as_the_agent() {
         assert_eq!(ProjectQuery::default().project(), "ciris-agent");
+        // A not-found text says the project was assumed, and only then.
+        assert_eq!(ProjectQuery::default().assumed(), " (no project was named; ciris-agent is assumed)");
+        let named = ProjectQuery { project: Some("ciris-agent".into()), target: None };
+        assert_eq!(named.assumed(), "");
     }
 }
