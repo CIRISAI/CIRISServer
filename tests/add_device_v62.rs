@@ -10,7 +10,11 @@
 //! | `online_join_shows_one_code_and_a_confirm_seats_the_device` | same digits and words on both screens; nothing written while held; confirm → the device key's record (issued by the person) and the `DeviceUnderPerson` occurrence with both voices; persist's `devices_of(person)` lists the device live on A and on B |
 //! | `a_deny_writes_nothing` | deny → B answers `add_device.denied`; neither node holds a row about the device key |
 //! | `the_contact_code_path` | `via: contact_code` → `MeshHandle::dial_contact_code` first; what edge v47.0.0's persist adapter answers is reported by name |
-//! | `a_second_pending_join_is_refused_by_name` | a second `POST` while one is held → `add_device.join_in_flight`; a second join on the wire from the same key → A's door counts `mesh_request_key_pending` and never shows it to the owner |
+//! | `a_second_pending_join_is_refused_by_name` | a second `POST` while one is held → `add_device.join_in_flight`; a second join on the wire from the same key → A's door counts `mesh_request_key_pending` and never shows it to the owner; the owner's deny by the link they were shown still answers 200 (CIRISServer#1080) |
+//! | `a_join_denied_while_the_window_was_closed_seats_when_asked_again` | CIRISServer#996: a join to a closed window ends `denied`; after the owner opens it the same device asks again and is seated |
+//! | `a_join_asked_again_after_the_owners_deny_is_shown_and_seats` | CIRISServer#996: after the owner's deny, the device's next join is shown to the owner as a held request (even on the same link) and a confirm seats it |
+//! | `a_join_whose_answer_was_lost_is_answered_its_seat_again` | CIRISServer#1029: the owner confirmed, the device never took the answer; its next join, confirmed, is answered the same seat (not `add_device.join_pending`) and the device ends seated |
+//! | `a_device_added_to_a_person_with_no_rooms_receives_its_mail` | CIRISServer#1081: with no route read, the new device's mail loop opens the person's pen once the join finishes, and an invitation another person sends to the person reaches the device |
 //!
 //! `timeout 900 cargo test --test add_device_v62 -- --nocapture --test-threads=1`
 
@@ -406,5 +410,174 @@ async fn a_second_pending_join_is_refused_by_name() {
     assert_eq!(st, 200);
     let end = b_ends(&p, 60).await;
     assert_eq!(end["state"], "denied", "{end}");
+    stop(p).await;
+}
+
+/// CIRISServer#996 (the client's dial): the device asked while the owner's
+/// window was closed and was denied; the owner opened the window and the
+/// device asked again. The retry must be held, shown and seat the device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_denied_while_the_window_was_closed_seats_when_asked_again() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
+    let p = pair(0xd1).await;
+    // `pair` opened the window to read the code; the owner closes it again.
+    let (st, _) = call(&p.ra, "DELETE", "/v1/self/add-device", Some(&p.a.token), None).await;
+    assert_eq!(st, 200);
+    let (st, _) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code }))).await;
+    assert_eq!(st, 202);
+    let first = b_ends(&p, 150).await;
+    println!("the join to a closed window ends {first}");
+    assert_eq!(first["state"], "denied", "{first}");
+    assert_eq!(first["reason_id"], "add_device.denied", "{first}");
+
+    let (st, opened) = call(&p.ra, "POST", "/v1/self/add-device", Some(&p.a.token), Some(json!({}))).await;
+    assert_eq!(st, 200, "open: {opened}");
+    let (st, again) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code }))).await;
+    assert_eq!(st, 202, "the device asks again: {again}");
+    let (held, at_b) = both_codes(&p).await;
+    assert_eq!(held["digits"], at_b["digits"]);
+    let link = held["link"].as_u64().unwrap();
+    let (st, c) = call(&p.ra, "POST", &format!("/v1/self/add-device/{link}/confirm"), Some(&p.a.token), Some(json!({}))).await;
+    assert_eq!(st, 200, "confirm: {c}");
+    let end = b_ends(&p, 150).await;
+    assert_eq!(end["state"], "seated", "{end}");
+    stop(p).await;
+}
+
+/// CIRISServer#996: the owner denied the first request; the device's next
+/// join (on the same link or another) is shown as held, and seats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_asked_again_after_the_owners_deny_is_shown_and_seats() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
+    let p = pair(0xd5).await;
+    let (st, _) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code }))).await;
+    assert_eq!(st, 202);
+    let (held, _) = both_codes(&p).await;
+    let first = held["link"].as_u64().unwrap();
+    let (st, d) = call(&p.ra, "POST", &format!("/v1/self/add-device/{first}/deny"), Some(&p.a.token), Some(json!({}))).await;
+    assert_eq!(st, 200, "deny: {d}");
+    let end = b_ends(&p, 60).await;
+    assert_eq!(end["state"], "denied", "{end}");
+
+    let (st, _) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code }))).await;
+    assert_eq!(st, 202);
+    let (held, at_b) = both_codes(&p).await;
+    println!("the second join is held as {held} (the first was on link {first})");
+    assert_eq!(held["digits"], at_b["digits"]);
+    let link = held["link"].as_u64().unwrap();
+    let (st, c) = call(&p.ra, "POST", &format!("/v1/self/add-device/{link}/confirm"), Some(&p.a.token), Some(json!({}))).await;
+    assert_eq!(st, 200, "confirm: {c}");
+    let end = b_ends(&p, 150).await;
+    assert_eq!(end["state"], "seated", "{end}");
+    stop(p).await;
+}
+
+/// CIRISServer#1029: the owner confirmed and the owner's node answered, but
+/// the answer never reached the device (here: the device stopped waiting
+/// first). The device's key is minted once, so its next join names the same
+/// device; once confirmed it is answered the same seat and the device ends
+/// seated, not refused `add_device.join_pending` for fifteen minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_whose_answer_was_lost_is_answered_its_seat_again() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
+    let p = pair(0xd9).await;
+    let (st, _) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code }))).await;
+    assert_eq!(st, 202);
+    let (held, at_b) = both_codes(&p).await;
+    let device = at_b["device_key_id"].as_str().expect("B names its device key").to_owned();
+    let first = held["link"].as_u64().unwrap();
+    // The device stops waiting before the owner decides: the answer that
+    // follows reaches nobody.
+    let (st, cancelled) = call(&p.rb, "DELETE", "/v1/setup/add-device", None, None).await;
+    assert_eq!(st, 200);
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    let (st, c) = call(&p.ra, "POST", &format!("/v1/self/add-device/{first}/confirm"), Some(&p.a.token), Some(json!({}))).await;
+    assert_eq!(st, 200, "confirm: {c}");
+    let awaiting = until(60, || async {
+        let (_, l) = call(&p.ra, "GET", "/v1/self/add-device", Some(&p.a.token), None).await;
+        l["requests"].as_array().and_then(|r| r.iter().find(|x| x["state"] == "awaiting_voice").cloned())
+    })
+    .await
+    .expect("A seated the device's record and waits for its voice");
+    assert_eq!(awaiting["device_key_id"], device.as_str());
+    assert!(!p.a.rooms.device_seated(&p.a.person, &device).await.unwrap(), "not live without the device's voice");
+
+    // The device asks again; the owner confirms again.
+    let (st, _) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code }))).await;
+    assert_eq!(st, 202);
+    let (held, at_b) = both_codes(&p).await;
+    assert_eq!(at_b["device_key_id"], device.as_str(), "the same device key");
+    let link = held["link"].as_u64().unwrap();
+    let (st, c) = call(&p.ra, "POST", &format!("/v1/self/add-device/{link}/confirm"), Some(&p.a.token), Some(json!({}))).await;
+    assert_eq!(st, 200, "confirm again: {c}");
+    let end = b_ends(&p, 150).await;
+    println!("B ends {end}");
+    assert_ne!(end["reason_id"], "add_device.join_pending", "{end}");
+    assert_eq!(end["state"], "seated", "{end}");
+    assert!(p.a.rooms.device_seated(&p.a.person, &device).await.unwrap(), "A reads the device live");
+    assert!(p.b.rooms.device_seated(&p.a.person, &device).await.unwrap(), "B reads the device live");
+    stop(p).await;
+}
+
+/// CIRISServer#1081: a device joins a person who has NO rooms. Nothing reads
+/// a route on it. Its mail loop must open the person's pen once the join
+/// finishes (through the node's owner: the device holds no room key that
+/// would name the person), so the mailbox is told whose mail to take, and
+/// mail sealed to the person reaches the device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_added_to_a_person_with_no_rooms_receives_its_mail() {
+    use ciris_server::room_mail::{self, PenSource};
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
+    let p = pair_with(0xdd, false).await;
+    assert!(p.b.claimed.is_err(), "B starts unclaimed");
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let b_loop = room_mail::spawn(
+        p.b.rooms.clone(),
+        PenSource::OwnedNode { node_key: p.b.node_key.clone(), seed_dir: p.b.home.join("user_seeds") },
+        stop_rx,
+    );
+    let (st, _) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code, "device_class": "phone" }))).await;
+    assert_eq!(st, 202);
+    let (held, _) = both_codes(&p).await;
+    let link = held["link"].as_u64().unwrap();
+    let (st, c) = call(&p.ra, "POST", &format!("/v1/self/add-device/{link}/confirm"), Some(&p.a.token), Some(json!({}))).await;
+    assert_eq!(st, 200, "confirm: {c}");
+    let end = b_ends(&p, 150).await;
+    assert_eq!(end["state"], "seated", "{end}");
+    assert_eq!(end["node_owner"], "bound", "{end}");
+
+    // 1. The loop holds the person's pen with no read (the join pokes it).
+    let opened = format!("the owner's pen opened ({})", p.a.person);
+    let pen = until(40, || async { p.b.rooms.notes().iter().any(|n| n.contains(&opened)).then_some(()) }).await;
+    assert!(pen.is_some(), "B's mail loop never opened the person's pen; B's notes {:?}", p.b.rooms.notes());
+
+    // 2. Mail sealed to the person reaches the device: another person invites
+    // them, introduced by the device's own rows (as a contact holds them).
+    let bl = p.b.mesh.as_ref().unwrap().listen().expect("B listens");
+    let al = p.a.mesh.as_ref().unwrap().listen().expect("A listens");
+    let cl: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let c = rooms_support::node("adm", 0xdf, Some((cl, vec![bl, al]))).await;
+    let (mb, mc) = (p.b.mesh.clone().unwrap(), c.mesh.clone().unwrap());
+    let linked = until(90, || async { (mb.knows_peer(&c.node_key) && mc.knows_peer(&p.b.node_key)).then_some(()) }).await;
+    assert!(linked.is_some(), "C and B never linked");
+    let pen_b = p.b.rooms.seated_device_pen(&p.a.person).await.expect("seat lane").expect("B's seated device pen");
+    let room = c.rooms.found(&c.pen, "mail to a device added later", true).await.expect("found");
+    let intro = p.b.rooms.device_rows(&pen_b).await.expect("B's device rows");
+    if let Err(r) = c.rooms.invite(&room, &c.pen, &p.a.person, &intro).await {
+        panic!("invite: {r:?}; C's notes {:?}", c.rooms.notes());
+    }
+    let got = until(120, || async {
+        p.b.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == room.group)
+    })
+    .await;
+    assert!(
+        got.is_some(),
+        "the invitation sealed to the person never reached B by its mail loop; B's notes {:?}; C's notes {:?}",
+        p.b.rooms.notes(),
+        c.rooms.notes()
+    );
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(30), b_loop).await;
+    c.mesh.as_ref().unwrap().shutdown(Duration::from_secs(5)).await;
     stop(p).await;
 }
