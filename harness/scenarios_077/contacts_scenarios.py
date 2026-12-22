@@ -447,6 +447,119 @@ def stage_c077_remove_then_readd(ctx: Ctx) -> None:
                       "person ended", [phone], r"catch-up|contacts:")
 
 
+# ── c077_remove_on_joined_device ──────────────────────────────────────────
+
+
+def _row_for(n: Node, person: str) -> Optional[Dict[str, Any]]:
+    st, body = n.api("GET", "/v1/contacts")
+    rows = (body or {}).get("contacts") if st == 200 and isinstance(body, dict) else None
+    return next((r for r in (rows or []) if r.get("identity") == person), None)
+
+
+def stage_c077_remove_on_joined_device(ctx: Ctx) -> None:
+    """A removal SIGNED BY A DEVICE THAT JOINED BY CODE, read at the contact
+    (CIRISServer#956; persist 63.3.1 `claim_withdraw_voiced`). The person's
+    first device is stopped, so the phone cannot ask it and signs the
+    withdrawals with its own seated key (`withdrawal_signed_by` =
+    `this_devices_seated_key`). Bob's node must then list Alice neither as
+    `mutual` nor as a request within a minute: it reads a device's withdrawal
+    as the person's only if it reads the device as a key of the person (the
+    phone's occurrence and key record, addressed to Bob when the phone was
+    addressed to him). Alice's first device, back, drops Bob too. Then the
+    phone adds Bob again and all three list each other."""
+    owner, phone = ctx.values.get("device_owner"), ctx.values.get("device_new")
+    bob = next((p for p in ctx.mesh.people if p.token and p is not owner and p is not phone), None)
+    if not owner or not phone or not phone.token or bob is None:
+        ctx.step.fail("c077_joined_remove:setup_NOT", "this stage follows codes and add_device", [])
+        raise MeshError("no joined device or no contact")
+    wait = max(ctx.args.arrive_wait, 120)
+    try:
+        wait_for(f"{phone.name} to list {bob.name}", lambda: True if _lists(phone, bob.person) else None, wait, every=3)
+        # The phone is addressed to Bob before it removes him, so Bob holds
+        # the phone's rows (its occurrence addressed to him).
+        wait_for(f"{phone.name} to be addressed to {bob.name}", lambda: _addressed_lines(phone, bob.person) or None,
+                 wait, every=3)
+        ctx.step("c077_joined_remove:ready", proves="the joined device lists the contact and is addressed to it")
+    except MeshError:
+        ctx.step.fail("c077_joined_remove:ready_NOT", "the joined device never listed, or was never addressed to, "
+                      "the contact", [owner, phone], r"contacts:|catch-up")
+        raise
+    try:
+        wait_for(f"{bob.name} to read {owner.name}'s person as mutual",
+                 lambda: True if (_row_for(bob, owner.person) or {}).get("mutual") is True else None, wait, every=3)
+    except MeshError:
+        ctx.step.fail("c077_joined_remove:mutual_before_NOT", "the contact never read the person as mutual before the "
+                      "removal", [bob], r"contacts:")
+        raise
+    owner.stop()
+    ctx.step("c077_joined_remove:first_away", proves="the first device is stopped, so the phone signs with its own key")
+    st, gone = phone.api("DELETE", f"/v1/contacts/{bob.person}")
+    by = (gone or {}).get("withdrawal_signed_by") if isinstance(gone, dict) else None
+    ctx.step("c077_joined_remove:remove", status=st, signed_by=by,
+             rows_withdrawn=(gone or {}).get("rows_withdrawn") if isinstance(gone, dict) else None,
+             reason=(gone or {}).get("withdrawal_not_signed_reason") if isinstance(gone, dict) else None,
+             proves="the joined device removes the contact, signing the withdrawals with its own seated key")
+    if st != 200 or not (gone or {}).get("rows_withdrawn") or by != ["this_devices_seated_key"]:
+        ctx.step.fail("c077_joined_remove:remove_NOT", "the joined device did not withdraw the rows with its own key",
+                      [phone], r"contacts:|rooms:|withdraw", seen=str(gone)[:400])
+        raise MeshError(f"removal {st}: {gone}")
+    t0 = time.monotonic()
+
+    def ended_at_contact() -> Optional[Dict[str, Any]]:
+        row = _row_for(bob, owner.person)
+        mutual = (row or {}).get("mutual")
+        req = _request_of(bob, owner.person)
+        return {"mutual": mutual, "request": bool(req)} if mutual is not True and req is None else None
+
+    try:
+        seen = wait_for(f"{bob.name} to stop reading {owner.name}'s person as mutual", ended_at_contact, 60, every=2)
+        ctx.step("c077_joined_remove:ended_at_contact", proves="the contact's node reads the device-signed withdrawal "
+                 "as the person's: the person is neither mutual nor a request there", secs=round(time.monotonic() - t0, 1),
+                 seen=seen)
+    except MeshError:
+        ctx.step.fail("c077_joined_remove:ended_at_contact_NOT", "the contact still reads the person as mutual (or as a "
+                      "request) a minute after a removal signed by the person's joined device", [phone, bob],
+                      r"contacts:|rooms:|withdraw|not_recipient|Waiting|device list",
+                      row=_row_for(bob, owner.person), request=_request_of(bob, owner.person))
+    secs = owner.start(health_timeout=ctx.args.ready_wait)
+    ctx.step("c077_joined_remove:first_back", secs=secs)
+    try:
+        wait_for(f"{owner.name} to drop {bob.name}", lambda: None if _lists(owner, bob.person) else True, wait, every=3)
+        ctx.step("c077_joined_remove:first_drops", proves="the first device drops the contact its person's joined "
+                 "device removed")
+    except MeshError:
+        ctx.step.fail("c077_joined_remove:first_drops_NOT", "the first device still lists the contact removed on the "
+                      "joined device", [owner, phone], r"catch-up|contacts:")
+    st, again = phone.api("POST", "/v1/contacts", {"key_id": bob.person}, timeout=40)
+    ctx.step("c077_joined_remove:add_again", status=st,
+             device_rows_addressed=(again or {}).get("device_rows_addressed") if isinstance(again, dict) else None,
+             proves="the joined device adds the contact again")
+    if st not in (200, 201):
+        ctx.step.fail("c077_joined_remove:add_again_NOT", "the add again was refused", [phone], r"contact",
+                      seen=str(again)[:300])
+        return
+    t1 = time.monotonic()
+
+    def all_three() -> Optional[Dict[str, Any]]:
+        got = {
+            "owner_lists_bob": _lists(owner, bob.person),
+            "phone_lists_bob": _lists(phone, bob.person),
+            "bob_mutual": (_row_for(bob, owner.person) or {}).get("mutual") is True,
+        }
+        return got if all(got.values()) else None
+
+    try:
+        seen = wait_for("all three to list each other again", all_three, max(wait, 180), every=3)
+        ctx.step("c077_joined_remove:all_again", proves="after the add again on the joined device, both of the "
+                 "person's devices list the contact and the contact reads the person as mutual",
+                 secs=round(time.monotonic() - t1, 1), seen=seen)
+    except MeshError:
+        ctx.step.fail("c077_joined_remove:all_again_NOT", "not all three list each other after the add again",
+                      [owner, phone, bob], r"contacts:|catch-up",
+                      owner=_lists(owner, bob.person), phone=_lists(phone, bob.person),
+                      bob=_row_for(bob, owner.person))
+
+
 STAGES = {
     "c077_contact_away": stage_c077_contact_away,
     "c077_contact_returns": stage_c077_contact_returns,
@@ -454,6 +567,7 @@ STAGES = {
     "c077_accept_on_second": stage_c077_accept_on_second,
     "c077_remove": stage_c077_remove,
     "c077_remove_then_readd": stage_c077_remove_then_readd,
+    "c077_remove_on_joined_device": stage_c077_remove_on_joined_device,
 }
 
 TOPOLOGIES = {
@@ -477,6 +591,8 @@ SCENARIOS = {
     "c077_remove_contact": ("pair-hidden-via-canonical", ["boot", "claim", "direct_after_accept", "c077_remove"]),
     "c077_remove_then_readd": ("pair-plus-device", ["boot", "claim", "codes", "add_device",
                                                     "c077_remove_then_readd"]),
+    "c077_remove_on_joined_device": ("pair-plus-device", ["boot", "claim", "codes", "add_device",
+                                                          "c077_remove_on_joined_device"]),
 }
 
 PLANS = {
@@ -491,6 +607,9 @@ PLANS = {
     "c077_contact_offline_device": "CIRISServer#1086/#1040: a second device and a contact offline when it starts",
     "c077_accept_while_first_away": "CIRISServer#1020 point 4: a contact accepted on a second device while the "
                                     "first device is offline",
+    "c077_remove_on_joined_device": "CIRISServer#956: a removal signed by a device that joined by code (first device "
+                                    "away) ends the contact at the contact within a minute and on the first device; "
+                                    "added again on the joined device, all three list each other",
     "c077_remove_then_readd": "CIRISServer#956 both ways: removed on the first device, added again on the second, "
                               "listed again on the first; removed again, back on neither",
     "c077_remove_contact": "CIRISServer#956: removing a contact ends its rows and its direct link; adding it "
