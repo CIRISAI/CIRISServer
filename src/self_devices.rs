@@ -1248,7 +1248,10 @@ struct ContactCodeQuery {
 ///
 /// **Only ANNOUNCED nodes may be named** (the maintainer's rulings on #655 /
 /// #673): on 0.6 a node is announced by its first-run choice (`announce`,
-/// default yes). `available_nodes` lists what the person may include,
+/// default yes), which `POST /v1/federation/announce` also keeps, so the
+/// node is offered here from its mesh's next start (CIRISServer#1059; an
+/// unannounced mesh keys only a dialler that holds its route, so it cannot
+/// be reached through a code before then). `available_nodes` lists what the person may include,
 /// `included_nodes` what this code carries; naming any other node refuses
 /// `self.node_not_announced`. On 0.6 a node can embed only ITSELF: another of
 /// the person's nodes' 64-byte transport identities are not held here (the

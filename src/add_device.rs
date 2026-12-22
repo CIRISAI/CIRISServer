@@ -472,6 +472,17 @@ pub fn note_contact_added(contact: &str) {
     adds.insert(contact.to_owned(), Instant::now());
 }
 
+/// The request adding `contact` did not address the rows (the person's pen
+/// is not here and their other node did not answer): the catch-up need not
+/// leave the contact alone, so it is forgotten and the next pass addresses
+/// it (CIRISServer#1020: accepted on a second device while the first is
+/// away).
+pub fn forget_contact_added(contact: &str) {
+    if let Some(adds) = CONTACT_ADDS.get() {
+        adds.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(contact);
+    }
+}
+
 /// The contacts a request on this node began adding within
 /// [`CONTACT_SETTLES`] of `now`. Older notes are dropped.
 fn contacts_settling(now: Instant) -> std::collections::BTreeSet<String> {
@@ -502,6 +513,30 @@ fn contacts_unaddressed(
         out.entry(contact.to_owned()).or_insert_with(|| h.node.clone());
     }
     out.into_iter().collect()
+}
+
+/// When the person ended `contact`, if after `accepted_ms` (this device's
+/// latest acceptance of it): `ends` is `RoomsHost::contact_ends`. An end at
+/// or before the acceptance was answered by it (CIRISServer#956).
+fn contact_ended_after(ends: &BTreeMap<String, u64>, contact: &str, accepted_ms: u64) -> Option<u64> {
+    ends.get(contact).copied().filter(|end| *end > accepted_ms)
+}
+
+/// The accepted contacts this device's owner binding is not addressed to,
+/// as the last catch-up pass found them ([`unaddressed_changes`]).
+static UNADDRESSED: std::sync::OnceLock<Mutex<std::collections::BTreeSet<String>>> = std::sync::OnceLock::new();
+
+/// Keep `now` as the unaddressed set in `last`, and answer what changed:
+/// (contacts that became unaddressed, contacts that no longer are). Logged
+/// once per change, not at every pass (CIRISServer#1020, #1040).
+fn unaddressed_changes(
+    last: &mut std::collections::BTreeSet<String>,
+    now: std::collections::BTreeSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    let came: Vec<String> = now.difference(last).cloned().collect();
+    let went: Vec<String> = last.difference(&now).cloned().collect();
+    *last = now;
+    (came, went)
 }
 
 /// How long after ask number `asked` (from 1) a contact's rows wait.
@@ -1050,7 +1085,7 @@ impl AddDevice {
             "rooms" | "room_key" | "room_key_done" => self.room_op(&op, &person, &device, &p).await,
             // The device a join is still awaited for is the person's node
             // too: its word that its rooms changed is taken the same way.
-            "rooms_changed" | "address_contact" | "occurrence_for" | "binding_for" | "invites" | "invite_part" | "invite_claim" | "voice_proof" => self.on_own_node(&op, &device, &p, &req.sender_key_id).await,
+            "rooms_changed" | "address_contact" | "end_contact" | "occurrence_for" | "binding_for" | "invites" | "invite_part" | "invite_claim" | "voice_proof" => self.on_own_node(&op, &device, &p, &req.sender_key_id).await,
             // 0.6 rev 20: the owner binding of the new device's node.
             "owner_binding" => match owner_binding {
                 Ok(st) => (
@@ -1289,13 +1324,15 @@ impl AddDevice {
         // minutes for its voice's room key).
         self.rooms.catch_up_room_keys().await;
         let Some((_, person)) = self.own_person().await else { return (0, 0, 0) };
+        // First: a contact the person ended is dropped here (CIRISServer#956),
+        // so the contact pass below does not address it again.
+        let contacts = self.accepted_contacts(&person).await;
         // Before what is owed is read: the binding this writes is what makes
         // this device's occurrence for that contact a duty.
         let passed = self.take_held_invitations(&person).await + self.address_owed_contacts(&person).await;
         let my_device = self.rooms.own_device_key(&person).await.ok().flatten();
         let voices = self.rooms.own_voice_keys().await.unwrap_or_default();
         let dir = self.rooms.engine.federation_directory();
-        let contacts = self.accepted_contacts(&person).await;
         let reading = match ciris_persist::ask::owed::owed_by(dir.as_ref(), &person, &voices, &contacts).await {
             Ok(r) => r,
             Err(e) => {
@@ -1358,11 +1395,23 @@ impl AddDevice {
     /// accepted**, as persist's `owed_by` takes them (persist 63.1, CC
     /// 5.4.6, CIRISServer#1020): an acceptance is no signed row, so the
     /// caller states it. A contact is accepted here when its dial hints are
-    /// recorded (the contact add, by code or fed ID) and the person has not
-    /// removed it; the instant is the EARLIEST record of it, so an end the
-    /// owner stated after the contact first came is honoured and never
-    /// re-signed. Hints that can't be read give an empty list, which per
-    /// persist owes no binding this pass (the other duties are still read).
+    /// recorded (the contact add, by code or fed ID, or its adoption from the
+    /// person's rows) and the person has not removed it.
+    ///
+    /// The instant is this device's record of its LATEST acceptance of the
+    /// contact (`RoomsHost::contact_accepted_at`), never the dial hint's
+    /// `recorded_at_ms`: that is when the hint record was last written, and
+    /// edge writes it again at every dial by the code (CIRISServer#1086).
+    /// Persist compares the instant with the instant an end of a binding to
+    /// the contact was stated, so it must not move with dials. A contact held
+    /// from before the record existed is recorded once, at this first read,
+    /// with its hint's current record time.
+    ///
+    /// A contact the person ended after this device accepted it (CC 2.6.8:
+    /// withdrawing the binding ends the contact on every node of the
+    /// person, CIRISServer#956) is dropped here and left out. Hints that
+    /// can't be read give an empty list, which per persist owes no binding
+    /// this pass (the other duties are still read).
     async fn accepted_contacts(&self, person: &str) -> Vec<(String, u64)> {
         use ciris_persist::federation::edition2::contact::list_dial_hints;
         let dir = self.rooms.engine.federation_directory();
@@ -1373,21 +1422,48 @@ impl AddDevice {
                 return Vec::new();
             }
         };
-        let mut first: BTreeMap<String, u64> = BTreeMap::new();
+        // Per contact, its hints' earliest record time: only the one-time
+        // record of a contact held from before 0.7.7 reads it.
+        let mut held: BTreeMap<String, u64> = BTreeMap::new();
         for h in &hints {
             let Some(contact) = h.identity.as_deref() else { continue };
             if contact == person {
                 continue;
             }
             let at = u64::try_from(h.recorded_at_ms).unwrap_or(0);
-            first.entry(contact.to_owned()).and_modify(|t| *t = (*t).min(at)).or_insert(at);
+            held.entry(contact.to_owned()).and_modify(|t| *t = (*t).min(at)).or_insert(at);
         }
-        let mut out = Vec::with_capacity(first.len());
-        for (contact, at) in first {
+        if held.is_empty() {
+            return Vec::new();
+        }
+        // Unread, nothing is dropped this pass.
+        let ends = match self.rooms.contact_ends(person).await {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::debug!(error = %e, "catch-up: the ends of the person's contacts are not read yet");
+                BTreeMap::new()
+            }
+        };
+        let mut out = Vec::with_capacity(held.len());
+        for (contact, held_since) in held {
             if self.rooms.contact_removed(person, &contact).await.unwrap_or(true) {
                 continue;
             }
-            out.push((contact, at));
+            let accepted = match self.rooms.contact_accepted_at(person, &contact, held_since).await {
+                Ok(at) => at,
+                Err(e) => {
+                    tracing::debug!(contact = %contact, error = %e, "catch-up: when a contact was accepted is not read yet");
+                    continue;
+                }
+            };
+            if let Some(ended) = contact_ended_after(&ends, &contact, accepted) {
+                let nodes = self.rooms.drop_ended_contact(person, &contact).await;
+                crate::contact_trace::contact(crate::contact_trace::REMOVED, person, &contact, &format!("ended_by_person nodes={nodes:?}"));
+                tracing::info!(contact = %contact, ended_at_ms = ended, accepted_at_ms = accepted, nodes = ?nodes,
+                    "catch-up: the person ended this contact after this device accepted it, so it is dropped here too (CC 2.6.8)");
+                continue;
+            }
+            out.push((contact, accepted));
         }
         out
     }
@@ -1415,6 +1491,24 @@ impl AddDevice {
             }
         };
         let mut owed = contacts_unaddressed(&hints, &stated, person, &contacts_settling(Instant::now()));
+        // An accepted contact with no binding of this node addressed to it is
+        // refused a direct link by this node (persist `may_show_address`):
+        // said once when that starts and once when it ends.
+        {
+            let now: std::collections::BTreeSet<String> = owed.iter().map(|(c, _)| c.clone()).collect();
+            let mut last = UNADDRESSED
+                .get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (came, went) = unaddressed_changes(&mut last, now);
+            for c in came {
+                tracing::warn!(contact = %c,
+                    "catch-up: an accepted contact has no owner binding of this device addressed to it, so this device refuses its direct-link requests until it has one");
+            }
+            for c in went {
+                tracing::info!(contact = %c, "catch-up: an accepted contact no longer lacks this device's addressed owner binding");
+            }
+        }
         {
             let mut asks = self.contact_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             asks.retain(|c, _| owed.iter().any(|(o, _)| o == c));
@@ -1678,6 +1772,71 @@ impl AddDevice {
         Err(if said_.is_empty() { String::from("no other node of the person") } else { said_.join("; ") })
     }
 
+    /// This node holds no key of its person, and its device key is not
+    /// seated yet: ask the person's other nodes to end `contact` for the
+    /// person (CIRISServer#956, as [`Self::address_via_own_node`] asks them
+    /// to address one). The rows that node signs are the person's at `self`,
+    /// so they reach this node by replication. Answers how many rows it
+    /// wrote.
+    ///
+    /// # Errors
+    /// What each node answered, joined.
+    pub async fn end_via_own_node(&self, contact: &str) -> Result<usize, String> {
+        let Some((person, nodes)) = self.own_other_nodes().await else {
+            return Err(String::from("this node has no person, or no other node of theirs"));
+        };
+        // The seat channel names the asking device (as `address_contact`).
+        let device = match self.rooms.own_device_key(&person).await {
+            Ok(Some(d)) => d,
+            _ => person.clone(),
+        };
+        let body = cde::encode(&crate::rooms::map(vec![
+            ("op", s("end_contact")),
+            ("device", s(&device)),
+            ("contact", s(contact)),
+        ]));
+        let mut said_: Vec<String> = Vec::new();
+        for node in nodes {
+            let Some(kid) = ciris_verify_core::edition2::identity_ref_thumbprint(&node) else { continue };
+            let Some(destination) = self.rooms.route_to(&node).await else {
+                said_.push(format!("{node}: no route"));
+                continue;
+            };
+            let g = self.mesh.handle().await;
+            let Some(h) = g.as_ref() else { return Err(String::from("the mesh stopped")) };
+            let answer = h.request(destination, &kid, SEAT_KIND, body.clone(), SEAT_TIMEOUT).await;
+            drop(g);
+            match answer {
+                Ok((Status::Ok, b)) => {
+                    let ended = cde::decode(&b).ok().as_ref().and_then(|v| v.get_text("ended")).and_then(Value::as_u64).unwrap_or(0);
+                    return Ok(usize::try_from(ended).unwrap_or(0));
+                }
+                Ok((st, b)) => said_.push(format!("{node}: {st:?} {}", String::from_utf8_lossy(&b).chars().take(200).collect::<String>())),
+                Err(e) => said_.push(format!("{node}: {e:?}")),
+            }
+        }
+        Err(if said_.is_empty() { String::from("no other node of the person") } else { said_.join("; ") })
+    }
+
+    /// Another node of the person asked to end a contact for the person
+    /// ([`Self::end_via_own_node`]): signed here, with the person's pen.
+    async fn end_for_own_node(&self, person: &str, p: &Value) -> (Status, Vec<u8>) {
+        let Some(contact) = text_of(p, "contact") else {
+            return said("add_device.malformed_body", String::from("end_contact lacks contact"));
+        };
+        let Some(pen) = self.person_pen_here(person).await else {
+            return said("add_device.owner_binding_unavailable", String::from("the person's pen is not open here"));
+        };
+        match self.rooms.end_contact(&pen, &contact).await {
+            Ok(n) => {
+                tracing::info!(person = %person, contact = %contact, rows = n,
+                    "add-device: the person's contact was ended here for another node of theirs");
+                (Status::Ok, cde::encode(&crate::rooms::map(vec![("ended", Value::Uint(n as u64))])))
+            }
+            Err(r) => said(seat_reason(r.reason), r.detail),
+        }
+    }
+
     /// A seat request from outside a join (CIRISServer#976). It is answered
     /// only for a node this node's own person owns (the person's signed
     /// owner binding of the sender, as this node's store reads it): the
@@ -1685,7 +1844,7 @@ impl AddDevice {
     /// word that the sender's rooms changed. Anything else is refused as a
     /// request no join waits for.
     async fn on_own_node(&self, op: &str, device: &str, p: &Value, sender: &str) -> (Status, Vec<u8>) {
-        if !matches!(op, "rooms" | "room_key" | "room_key_done" | "rooms_changed" | "address_contact" | "occurrence_for" | "binding_for" | "invites" | "invite_part" | "invite_claim" | "voice_proof") {
+        if !matches!(op, "rooms" | "room_key" | "room_key_done" | "rooms_changed" | "address_contact" | "end_contact" | "occurrence_for" | "binding_for" | "invites" | "invite_part" | "invite_claim" | "voice_proof") {
             return said("add_device.not_awaiting", device);
         }
         let Some((person, nodes)) = self.own_other_nodes().await else {
@@ -1700,6 +1859,9 @@ impl AddDevice {
         }
         if op == "address_contact" {
             return self.address_for_own_node(&person, p).await;
+        }
+        if op == "end_contact" {
+            return self.end_for_own_node(&person, p).await;
         }
         if op == "occurrence_for" {
             return self.occurrence_for_own_node(&person, p).await;
@@ -2916,6 +3078,12 @@ mod tests {
         let after = Instant::now() + CONTACT_SETTLES;
         assert!(!contacts_settling(after).contains(me), "after its time the catch-up asks");
         assert!(!contacts_settling(Instant::now()).contains(me), "and the note is gone");
+        // An add that did not address the rows is forgotten at once.
+        let other = "urn:test:1020-not-addressed";
+        note_contact_added(other);
+        assert!(contacts_settling(Instant::now()).contains(other));
+        forget_contact_added(other);
+        assert!(!contacts_settling(Instant::now()).contains(other), "the next catch-up pass addresses it");
     }
 
     #[test]
@@ -2924,6 +3092,37 @@ mod tests {
         assert_eq!(contact_ask_wait(2), CONTACT_ASK_AGAIN * 2);
         assert_eq!(contact_ask_wait(7), CONTACT_ASK_MAX);
         assert_eq!(contact_ask_wait(u32::MAX), CONTACT_ASK_MAX);
+    }
+
+    /// CIRISServer#956: an end the person stated after this device's latest
+    /// acceptance ends the contact here; an end at or before it was answered
+    /// by that acceptance (an add again after a removal); no end, nothing.
+    #[test]
+    fn a_contact_ends_here_only_when_ended_after_this_devices_acceptance() {
+        let ends: BTreeMap<String, u64> = [("urn:bob".to_owned(), 5_000u64)].into_iter().collect();
+        assert_eq!(contact_ended_after(&ends, "urn:bob", 4_000), Some(5_000), "ended after the acceptance");
+        assert_eq!(contact_ended_after(&ends, "urn:bob", 5_000), None, "an end at the acceptance instant is answered by it");
+        assert_eq!(contact_ended_after(&ends, "urn:bob", 6_000), None, "accepted again after the end");
+        assert_eq!(contact_ended_after(&ends, "urn:carol", 1), None, "never ended");
+    }
+
+    /// CIRISServer#1020 point 3, #1040: an accepted contact with no addressed
+    /// binding from this node is said once when that starts and once when it
+    /// ends, never at every pass.
+    #[test]
+    fn an_unaddressed_contact_is_said_once_per_change() {
+        let set = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<std::collections::BTreeSet<String>>();
+        let no = Vec::<String>::new;
+        let mut last = std::collections::BTreeSet::new();
+        assert_eq!(unaddressed_changes(&mut last, set(&["urn:bob"])), (vec!["urn:bob".to_owned()], no()));
+        assert_eq!(unaddressed_changes(&mut last, set(&["urn:bob"])), (no(), no()), "the next pass says nothing");
+        assert_eq!(
+            unaddressed_changes(&mut last, set(&["urn:bob", "urn:carol"])),
+            (vec!["urn:carol".to_owned()], no())
+        );
+        assert_eq!(unaddressed_changes(&mut last, set(&["urn:carol"])), (no(), vec!["urn:bob".to_owned()]), "bob is addressed now");
+        assert_eq!(unaddressed_changes(&mut last, set(&[])), (no(), vec!["urn:carol".to_owned()]));
+        assert_eq!(unaddressed_changes(&mut last, set(&[])), (no(), no()));
     }
 
     #[test]

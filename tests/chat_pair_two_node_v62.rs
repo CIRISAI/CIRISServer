@@ -364,4 +364,25 @@ async fn an_invite_finds_the_invitees_rows_without_an_introduction() {
     assert_eq!(st.as_u16(), 200, "{dry}");
     assert_eq!(dry["state"], json!("already_member"), "B's open chat founds no second room: {dry}");
     assert_eq!(dry["community_id"], json!(room), "{dry}");
+
+    // CIRISServer#956 (CC 2.6.8): B ends A as a contact, as
+    // `DELETE /v1/contacts/{A}` does with B's pen. The binding addressed to A
+    // is no longer live on B's node, the end is read, and adding A again
+    // writes the rows again (the mark that they were addressed is cleared).
+    let dir = b.engine.federation_directory();
+    let to_a = |cs: Vec<ciris_persist::ask::person::Contact>| cs.into_iter().filter(|c| c.contact == a.person).count();
+    let before = ciris_persist::ask::person::contacts_of(dir.as_ref(), &b.person).await.expect("B's contacts");
+    assert_eq!(to_a(before), 1, "B's node holds one live binding addressed to A");
+    let ended = b.rooms.end_contact(&b.pen, &a.person).await.expect("B ends the contact");
+    assert!(ended >= 1, "at least the addressed binding is ended: {ended}");
+    let after = ciris_persist::ask::person::contacts_of(dir.as_ref(), &b.person).await.expect("B's contacts");
+    assert_eq!(to_a(after), 0, "no live binding addressed to A after the end");
+    let ends = b.rooms.contact_ends(&b.person).await.expect("the ends are read");
+    assert!(ends.contains_key(&a.person), "the end of the binding to A is read: {ends:?}");
+    assert!(
+        b.rooms.address_to_contact(&b.pen, &a.person, None).await.expect("again"),
+        "adding A again writes the rows again"
+    );
+    let again = ciris_persist::ask::person::contacts_of(dir.as_ref(), &b.person).await.expect("B's contacts");
+    assert_eq!(to_a(again), 1, "A is B's contact again");
 }

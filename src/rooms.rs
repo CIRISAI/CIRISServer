@@ -232,6 +232,78 @@ fn write_failed(what: &str, e: impl std::fmt::Display) -> Refusal {
     Refusal::new(502, "chat.write_failed", format!("{what}: {e}"))
 }
 
+/// One held `key:revocation` about a node of a person, as
+/// [`RoomsHost::contact_ends`] reads it: its author (the payload `author`,
+/// else the signer), its `asserted_at`, and for each binding its
+/// `refs.head` names, that binding's author and `for_key_id`.
+#[derive(Debug, Clone)]
+pub(crate) struct HeldEnd {
+    pub(crate) by: String,
+    pub(crate) at_ms: u64,
+    pub(crate) heads: Vec<(String, Option<String>)>,
+}
+
+/// The latest end of each contact, by `owners` (the person and the person's
+/// keys), over `held`. Interim copy of persist's rule (see
+/// [`RoomsHost::contact_ends`]): a revocation by anyone else, a head that is
+/// not a binding in the owner's name, and a binding addressed to nobody end
+/// no contact; of several ends the latest stands.
+pub(crate) fn fold_contact_ends(owners: &BTreeSet<String>, held: &[HeldEnd]) -> BTreeMap<String, u64> {
+    let mut ends: BTreeMap<String, u64> = BTreeMap::new();
+    for r in held.iter().filter(|r| owners.contains(&r.by)) {
+        for (bound_by, to) in &r.heads {
+            let (true, Some(to)) = (owners.contains(bound_by), to) else { continue };
+            let e = ends.entry(to.clone()).or_insert(0);
+            *e = (*e).max(r.at_ms);
+        }
+    }
+    ends
+}
+
+#[cfg(test)]
+mod contact_ends_tests {
+    use super::{fold_contact_ends, HeldEnd};
+    use std::collections::BTreeSet;
+
+    fn end(by: &str, at_ms: u64, heads: &[(&str, Option<&str>)]) -> HeldEnd {
+        HeldEnd {
+            by: by.to_owned(),
+            at_ms,
+            heads: heads.iter().map(|(b, t)| ((*b).to_owned(), t.map(str::to_owned))).collect(),
+        }
+    }
+
+    /// Pins the cases taken from persist's `owed.rs` (ec5b228, 524-561), so a
+    /// drift between this interim copy and persist's rule shows.
+    #[test]
+    fn the_ends_follow_persists_rule() {
+        let owners: BTreeSet<String> = ["urn:alice", "urn:alice-phone"].iter().map(|s| (*s).to_owned()).collect();
+        let held = vec![
+            // Ended by the person: counts.
+            end("urn:alice", 1_000, &[("urn:alice", Some("urn:bob"))]),
+            // By a key of the person, later: the latest stands.
+            end("urn:alice-phone", 3_000, &[("urn:alice-phone", Some("urn:bob"))]),
+            // An earlier end does not lower it.
+            end("urn:alice", 2_000, &[("urn:alice", Some("urn:bob"))]),
+            // A revocation by someone else ends nothing (owed.rs 541-543).
+            end("urn:mallory", 9_000, &[("urn:alice", Some("urn:carol"))]),
+            // A binding not in the owner's name ends nothing (524-531).
+            end("urn:alice", 9_000, &[("urn:mallory", Some("urn:dave"))]),
+            // A binding addressed to nobody (the node's own binding) ends no contact.
+            end("urn:alice", 9_000, &[("urn:alice", None)]),
+            // Two heads in one revocation: each ends its contact.
+            end("urn:alice", 4_000, &[("urn:alice", Some("urn:erin")), ("urn:alice", Some("urn:frank"))]),
+        ];
+        let ends = fold_contact_ends(&owners, &held);
+        assert_eq!(ends.get("urn:bob"), Some(&3_000));
+        assert_eq!(ends.get("urn:erin"), Some(&4_000));
+        assert_eq!(ends.get("urn:frank"), Some(&4_000));
+        assert!(!ends.contains_key("urn:carol"), "{ends:?}");
+        assert!(!ends.contains_key("urn:dave"), "{ends:?}");
+        assert_eq!(ends.len(), 3, "{ends:?}");
+    }
+}
+
 // ─── Small helpers ──────────────────────────────────────────────────────────
 
 fn now_ms() -> u64 {
@@ -1016,12 +1088,91 @@ impl Voices {
             .is_some())
     }
 
+    /// When `person` removed `contact` on this node, POSIX ms. A mark kept
+    /// before 0.7.7 (value `1`) states no instant: read as never, so a
+    /// contact removed then is adopted back only by an add here.
+    async fn contact_removed_at(&self, person: &str, contact: &str) -> Result<Option<u64>> {
+        Ok(self
+            .kv
+            .get(format!("contact_removed/{person}/{contact}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .map(|v| {
+                String::from_utf8(v)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|at| *at > 1)
+                    .unwrap_or(u64::MAX)
+            }))
+    }
+
     async fn set_contact_removed(&self, person: &str, contact: &str, removed: bool) -> Result<()> {
         let k = format!("contact_removed/{person}/{contact}");
         if removed {
-            self.kv.put(k.as_bytes(), b"1").await.map_err(|e| anyhow!("{e}"))
+            // The instant of the removal (CIRISServer#956, CC 2.6.8): a later
+            // acceptance on any device of the person brings the contact back.
+            let at = now_ms().to_string();
+            self.kv.put(k.as_bytes(), at.as_bytes()).await.map_err(|e| anyhow!("{e}"))
         } else {
             self.kv.delete(k.as_bytes()).await.map_err(|e| anyhow!("{e}")).map(|_| ())
+        }
+    }
+
+    /// When `person` last accepted `contact` on this device, POSIX ms
+    /// ([`RoomsHost::contact_accepted_at`]).
+    async fn contact_accepted(&self, person: &str, contact: &str) -> Result<Option<u64>> {
+        Ok(self
+            .kv
+            .get(format!("contact_accepted/{person}/{contact}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .and_then(|v| String::from_utf8(v).ok())
+            .and_then(|s| s.trim().parse().ok()))
+    }
+
+    /// Keep (`Some`) or drop (`None`) the instant `person` accepted `contact`.
+    async fn set_contact_accepted(&self, person: &str, contact: &str, at_ms: Option<u64>) -> Result<()> {
+        let k = format!("contact_accepted/{person}/{contact}");
+        match at_ms {
+            Some(at) => {
+                let v = at.to_string();
+                self.kv.put(k.as_bytes(), v.as_bytes()).await.map_err(|e| anyhow!("{e}"))
+            }
+            None => self.kv.delete(k.as_bytes()).await.map_err(|e| anyhow!("{e}")).map(|_| ()),
+        }
+    }
+
+    /// Forget that this person's rows were addressed to `contact`, so adding
+    /// the contact again writes them again ([`RoomsHost::address_to_contact`]).
+    async fn clear_addressed_to(&self, person: &str, contact: &str) -> Result<()> {
+        self.kv
+            .delete(format!("addressed/{person}/{contact}").as_bytes())
+            .await
+            .map_err(|e| anyhow!("{e}"))
+            .map(|_| ())
+    }
+
+    /// The contact requests `owner` ignored on this device: (the request's
+    /// `grant_attestation_id`, the requester).
+    async fn contact_request_ignores(&self, owner: &str) -> Result<Vec<(String, String)>> {
+        let prefix = format!("contact_ignored/{owner}/");
+        let rows = self.kv.list(prefix.as_bytes()).await.map_err(|e| anyhow!("{e}"))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let k = String::from_utf8(k).ok()?;
+                let grant = k.strip_prefix(&prefix)?.to_owned();
+                Some((grant, String::from_utf8_lossy(&v).into_owned()))
+            })
+            .collect())
+    }
+
+    /// Keep (`Some(requester)`) or drop (`None`) an ignore of one request.
+    async fn set_contact_request_ignored(&self, owner: &str, grant: &str, requester: Option<&str>) -> Result<()> {
+        let k = format!("contact_ignored/{owner}/{grant}");
+        match requester {
+            Some(r) => self.kv.put(k.as_bytes(), r.as_bytes()).await.map_err(|e| anyhow!("{e}")),
+            None => self.kv.delete(k.as_bytes()).await.map_err(|e| anyhow!("{e}")).map(|_| ()),
         }
     }
 
@@ -1583,8 +1734,9 @@ impl RoomsHost {
     /// # Errors
     /// The sealed store.
     /// Record that `person` removed (or, `removed` false, added again) each of
-    /// `contacts` on this node: GET /v1/contacts does not adopt a removed
-    /// contact back from the person's other devices.
+    /// `contacts` on this node, with the instant of the removal: GET
+    /// /v1/contacts adopts a removed contact back from the person's rows only
+    /// through a binding stated after it (CC 2.6.8, CIRISServer#956).
     ///
     /// # Errors
     /// The sealed store.
@@ -1592,8 +1744,98 @@ impl RoomsHost {
         let voices = self.voices().await?;
         for c in contacts {
             voices.set_contact_removed(person, c, removed).await.map_err(store)?;
+            // A removed contact is no longer accepted here, and its rows are
+            // written again if it is added again (CIRISServer#956).
+            if removed {
+                voices.set_contact_accepted(person, c, None).await.map_err(store)?;
+                voices.clear_addressed_to(person, c).await.map_err(store)?;
+            }
         }
         Ok(())
+    }
+
+    /// **`person` accepted each of `contacts` on this device, now**: the add
+    /// of the contact here (`POST /v1/contacts`, which also answers a
+    /// contact's request) or its adoption from the person's own rows. Kept
+    /// in the sealed store and set anew on each acceptance.
+    ///
+    /// This is the instant the catch-up hands persist's `owed_by` as "when
+    /// this contact was accepted" (CIRISServer#1020, #1086). Persist compares
+    /// it with the instant an end of one of the person's bindings to the
+    /// contact was stated: an end stated after the latest acceptance on this
+    /// device stands, an acceptance after the end calls for the binding
+    /// again. So it must be the latest acceptance here, and it must not move
+    /// unless the person accepts again. The dial hint's `recorded_at_ms`
+    /// cannot serve: it is when the hint record was last written, and edge
+    /// writes it again at every dial by the code, about once a minute while
+    /// the contact has no link.
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn note_contacts_accepted(&self, person: &str, contacts: &[String]) -> Result<(), Refusal> {
+        let voices = self.voices().await?;
+        let at = now_ms();
+        for c in contacts {
+            voices.set_contact_accepted(person, c, Some(at)).await.map_err(store)?;
+        }
+        Ok(())
+    }
+
+    /// **When `person` accepted `contact` on this device** (see
+    /// [`Self::note_contacts_accepted`]). A contact held from before the
+    /// record was kept (0.7.6 and earlier) has none: it is recorded ONCE,
+    /// here, as `held_since_ms` (the hint's record time at this first read),
+    /// and never moved again.
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn contact_accepted_at(&self, person: &str, contact: &str, held_since_ms: u64) -> Result<u64, Refusal> {
+        let voices = self.voices().await?;
+        if let Some(at) = voices.contact_accepted(person, contact).await.map_err(store)? {
+            return Ok(at);
+        }
+        voices.set_contact_accepted(person, contact, Some(held_since_ms)).await.map_err(store)?;
+        Ok(held_since_ms)
+    }
+
+    /// The contact requests `owner` ignored on this device, by the request's
+    /// `grant_attestation_id`, with the requester (CIRISServer#1060).
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn contact_request_ignores(&self, owner: &str) -> Result<BTreeMap<String, String>, Refusal> {
+        Ok(self
+            .voices()
+            .await?
+            .contact_request_ignores(owner)
+            .await
+            .map_err(store)?
+            .into_iter()
+            .collect())
+    }
+
+    /// Ignore (`Some(requester)`) or un-ignore (`None`) the contact request
+    /// `grant`. Kept on this device only and never signed or sent, so the
+    /// requester learns nothing (as 0.5.237's local row, CIRISServer#820).
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn set_contact_request_ignored(&self, owner: &str, grant: &str, requester: Option<&str>) -> Result<(), Refusal> {
+        self.voices()
+            .await?
+            .set_contact_request_ignored(owner, grant, requester)
+            .await
+            .map_err(store)
+    }
+
+    /// When `person` removed `contact` on this node, POSIX ms (`u64::MAX` for
+    /// a mark kept before 0.7.7, which states no instant). `None`: not
+    /// removed here.
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub async fn contact_removed_at(&self, person: &str, contact: &str) -> Result<Option<u64>, Refusal> {
+        self.voices().await?.contact_removed_at(person, contact).await.map_err(store)
     }
 
     /// Whether `person` removed `contact` on this node.
@@ -4748,6 +4990,196 @@ impl RoomsHost {
         self.put(&nd.assemble(sig), "owner_binding node voice (addressed)").await?;
         self.wake().await;
         Ok(())
+    }
+
+    /// **The person ends a contact** (CIRISServer#956; CC 2.6.8: "Withdrawing
+    /// the binding ends the contact on every node of the signer's self").
+    /// With the person's pen: the owner's revocation of each live owner
+    /// binding, of any node of the person, addressed to `contact` (persist's
+    /// `revoke_owner_binding`, at `self` as the bindings are); then each
+    /// occurrence of the person's devices addressed to `contact`, which no
+    /// binding calls for any more, is withdrawn as persist's occurrence
+    /// planner owes it (CC part 5, "An occurrence follows its bindings").
+    /// The mark that the rows were addressed is cleared, so adding the
+    /// contact again writes them again. Every node of the person then reads
+    /// the contact as ended: its direct-link standing goes (persist
+    /// `may_show_address`), and each device drops the contact
+    /// ([`Self::contact_ends`]). Answers how many rows were written.
+    ///
+    /// # Errors
+    /// The contacts read; a producer's or the door's refusal.
+    pub async fn end_contact(&self, person: &Writer, contact: &str) -> Result<usize, Refusal> {
+        let dir = self.engine.federation_directory();
+        let who = person.iss().to_owned();
+        let live = ciris_persist::ask::person::contacts_of(dir.as_ref(), &who).await.map_err(store)?;
+        let now = now_ms();
+        let mut written = 0;
+        for b in live.iter().filter(|b| b.contact == contact) {
+            let d = pr::revoke_owner_binding(
+                &person.pen,
+                &pr::KeyRevocation {
+                    revoked_key: &b.node,
+                    revoked_after_ms: Some(now),
+                    placement: pr::GrantPlacement::SelfScope,
+                    cites: &[],
+                    trusted_through: &[],
+                    asserted_at_ms: now,
+                },
+                &b.binding.0,
+            )
+            .map_err(|e| write_failed("owner binding revocation (contact ended)", e))?;
+            self.sign_put(person, &d, "key:revocation (an owner binding addressed to a contact)").await?;
+            written += 1;
+            tracing::info!(contact, node = %b.node, binding = %row_hex(&b.binding),
+                "rooms: the person ended an owner binding addressed to a contact");
+        }
+        written += self.withdraw_addressed_occurrences(person, contact).await;
+        self.voices().await?.clear_addressed_to(&who, contact).await.map_err(store)?;
+        self.wake().await;
+        Ok(written)
+    }
+
+    /// The occurrences of the person's devices addressed to `contact` that
+    /// persist's planner (`occurrence_plan::plan_occurrences`) owes a
+    /// withdrawal now, signed with `person` and kept. Answers how many.
+    async fn withdraw_addressed_occurrences(&self, person: &Writer, contact: &str) -> usize {
+        use ciris_persist::ask::occurrence_plan::{plan_occurrences, OwedScope, PlannedDraft};
+        let dir = self.engine.federation_directory();
+        let plan = match plan_occurrences(dir.as_ref(), &person.iss().to_owned(), &[]).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::info!(contact, error = %e, "rooms: the occurrences addressed to an ended contact are not read yet; they are withdrawn later");
+                return 0;
+            }
+        };
+        let Ok(Some(rec)) = self.person_record(person.iss()).await else { return 0 };
+        let Some(rec_row) = RowId::of_statement(&rec) else { return 0 };
+        let now = now_ms();
+        let mut done = 0;
+        for w in plan.withdrawals.iter().filter(|w| matches!(&w.scope, OwedScope::Addressed(c) if c == contact)) {
+            // The head the planner names is in force; with none, the
+            // person's key record, as the addressed occurrence named it.
+            let head = w.heads.first().copied().unwrap_or(rec_row.0);
+            let cites = [rec_row.0];
+            let template = pr::Eviction {
+                placement: pr::GrantPlacement::SelfScope,
+                identity_key_id: person.iss(),
+                occurrence_key_id: &w.device,
+                author: None,
+                for_key_id: None,
+                revoked_at_ms: now,
+                effective_at_ms: now,
+                head: &head,
+                further_heads: &[],
+                cites: &cites,
+                trusted_through: &[],
+                asserted_at_ms: now,
+            };
+            let d = match w.draft(&person.pen, &template) {
+                Ok(PlannedDraft::Addressed { draft, .. } | PlannedDraft::Row(draft)) => draft,
+                Err(e) => {
+                    tracing::warn!(contact, device = %w.device, error = %e, "rooms: an occurrence addressed to an ended contact could not be drafted");
+                    continue;
+                }
+            };
+            match self.sign_put(person, &d, "identity:occurrence_revocation (addressed to an ended contact)").await {
+                Ok(_) => done += 1,
+                Err(r) => tracing::warn!(contact, device = %w.device, refusal = %r, "rooms: an occurrence addressed to an ended contact was not withdrawn"),
+            }
+        }
+        done
+    }
+
+    /// **When the person ended each contact** (CIRISServer#956): for each
+    /// contact, the latest `asserted_at` of the person's revocation (by the
+    /// person or one of the person's keys) of an owner binding in the
+    /// person's name, of any node of theirs, that was addressed to that
+    /// contact. A device compares it with its own acceptance of the contact
+    /// ([`Self::contact_accepted_at`]), as persist's `owed_by` does: an end
+    /// after the acceptance ends the contact here too.
+    ///
+    /// INTERIM COPY OF PERSIST'S RULE, to be replaced by a persist read (asked
+    /// of Persist for 0.7.7): persist 63.3 has no read that answers it. This
+    /// reads persist's held rows and applies the rule of
+    /// `ciris_persist::ask::owed::addressed_binding_duties` (persist ec5b228,
+    /// `src/ask/owed.rs`): a binding counts only in the owner's name with a
+    /// `for_key_id` (lines 524-531); a revocation counts only by the person
+    /// or a person key (541-543), for the bindings its `refs.head` names
+    /// (545-547); the latest end of a binding stands (557-561); an end counts
+    /// against an acceptance only when later (564, here
+    /// `add_device::contact_ended_after`). The fold is [`fold_contact_ends`],
+    /// whose unit test pins these cases so a drift shows.
+    ///
+    /// # Errors
+    /// The reads'.
+    pub async fn contact_ends(&self, person: &str) -> Result<BTreeMap<String, u64>, Refusal> {
+        use ciris_persist::ask::rows::Loaded;
+        let dir = self.engine.federation_directory();
+        let who = person.to_owned();
+        let owned = ciris_persist::ask::audience::owned_nodes(dir.as_ref(), &who).await.map_err(store)?;
+        let mut owners = seats::person_keys(dir.as_ref(), &who).await.map_err(store)?;
+        owners.insert(who.clone());
+        let revocation = ciris_verify_core::namespace_match::family_id("key:revocation");
+        let mut held: Vec<HeldEnd> = Vec::new();
+        for n in &owned {
+            for id in rows::rows_about_in_family(dir.as_ref(), &revocation, &n.node).await.map_err(store)? {
+                let Ok(Loaded::Row(r)) = rows::load_row(dir.as_ref(), &id).await else { continue };
+                let mut heads = Vec::new();
+                for h in r.refs.iter().filter(|m| m.role == "head") {
+                    let Ok(Loaded::Row(b)) = rows::load_row(dir.as_ref(), &h.row).await else { continue };
+                    let to = b.payload.as_ref().and_then(|p| p.get_text("for_key_id")).and_then(Value::as_text).map(str::to_owned);
+                    heads.push((b.author.clone().unwrap_or_else(|| b.signer.clone()), to));
+                }
+                held.push(HeldEnd {
+                    by: r.author.clone().unwrap_or_else(|| r.signer.clone()),
+                    at_ms: u64::try_from(r.asserted_at_ms).unwrap_or(0),
+                    heads,
+                });
+            }
+        }
+        Ok(fold_contact_ends(&owners, &held))
+    }
+
+    /// A held row's `asserted_at`, POSIX ms (`None`: not held or not a row).
+    pub async fn row_asserted_at(&self, row: &RowId) -> Option<u64> {
+        let dir = self.engine.federation_directory();
+        match rows::load_row(dir.as_ref(), row).await {
+            Ok(ciris_persist::ask::rows::Loaded::Row(r)) => u64::try_from(r.asserted_at_ms).ok(),
+            _ => None,
+        }
+    }
+
+    /// **This device drops a contact the person ended** (CC 2.6.8): the
+    /// contact's dial hints, the wish to link to its nodes, the acceptance
+    /// record and the mark that the rows were addressed. No removal mark is
+    /// set: the ended bindings are not live, so the contact is not adopted
+    /// back, and if the person adds the contact again on any device it
+    /// comes back here as a new contact. Answers the nodes dropped.
+    pub async fn drop_ended_contact(&self, person: &str, contact: &str) -> Vec<String> {
+        use ciris_persist::federation::edition2::contact::{list_dial_hints, remove_dial_hints};
+        let dir = self.engine.federation_directory();
+        let nodes: Vec<String> = match list_dial_hints(dir.as_ref()).await {
+            Ok(h) => h.into_iter().filter(|h| h.identity.as_deref() == Some(contact)).map(|h| h.node).collect(),
+            Err(e) => {
+                tracing::info!(contact, error = %e, "rooms: an ended contact's dial hints are not read yet; it is dropped later");
+                return Vec::new();
+            }
+        };
+        let mut dropped = Vec::with_capacity(nodes.len());
+        for n in nodes {
+            match remove_dial_hints(dir.as_ref(), &n).await {
+                Ok(_) => {
+                    self.unwant_peer(&n).await;
+                    dropped.push(n);
+                }
+                Err(e) => tracing::warn!(contact, node = %n, error = %e, "rooms: an ended contact's dial hints were not removed"),
+            }
+        }
+        if let Ok(voices) = self.voices().await {
+            let _ = voices.set_contact_accepted(person, contact, None).await;
+            let _ = voices.clear_addressed_to(person, contact).await;
+        }
+        dropped
     }
 
     /// Every room key this node holds, to every key it has not reached

@@ -337,6 +337,41 @@ async fn post_applies_and_the_mesh_reads_it() {
     );
 }
 
+/// CIRISServer#1059: `POST /v1/federation/announce` keeps `announce: true` in
+/// the first-run choices (the mesh reads only that choice when it starts),
+/// leaving the other choices as they were; a node with anonymous mode kept
+/// is left alone and the announce refuses by the setup id.
+#[test]
+fn the_announce_keeps_the_choice_to_announce() {
+    use setup_options::{keep_announce_in, AnnounceKept, SetupChoices};
+    let home = temp_home("keep-announce");
+    // No choice kept: the default announces already.
+    assert_eq!(keep_announce_in(Some(home.as_path())), AnnounceKept::Already);
+    assert!(setup_options::load(&home).is_none(), "nothing is written where nothing was kept");
+    let unannounced: SetupChoices = serde_json::from_value(
+        json!({"announce": false, "shaping": "shaped_only", "relay": false, "anonymous": false}),
+    )
+    .expect("choices");
+    setup_options::save(&home, &unannounced).expect("kept");
+    assert_eq!(keep_announce_in(Some(home.as_path())), AnnounceKept::Kept);
+    let kept = setup_options::load(&home).expect("kept");
+    assert!(kept.announce, "the next start is announced");
+    assert!(!kept.relay && !kept.anonymous, "the other choices are as they were");
+    assert_eq!(kept.shaping, unannounced.shaping, "the shaping choice is as it was");
+    assert_eq!(keep_announce_in(Some(home.as_path())), AnnounceKept::Already, "a second announce changes nothing");
+    // Anonymous mode kept: nothing changes.
+    let anon = temp_home("keep-announce-anon");
+    let anonymous: SetupChoices = serde_json::from_value(
+        json!({"announce": false, "shaping": "shaped_only", "relay": true, "anonymous": true}),
+    )
+    .expect("choices");
+    setup_options::save(&anon, &anonymous).expect("kept");
+    assert_eq!(keep_announce_in(Some(anon.as_path())), AnnounceKept::Anonymous);
+    assert!(!setup_options::load(&anon).expect("kept").announce);
+    // No home known: said, not guessed.
+    assert!(matches!(keep_announce_in(None), AnnounceKept::NotKept(_)));
+}
+
 // ── prior_mesh ───────────────────────────────────────────────────────────────
 
 /// A 0.5 home: an edition-1 store (persist's V001 history row with its

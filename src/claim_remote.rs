@@ -1791,6 +1791,20 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
     {
         return resp;
     }
+    // CIRISServer#1059: the announce also keeps `announce: true` in the
+    // first-run choices (below), which anonymous mode refuses: said before
+    // anything is signed, by the id setup answers for the same pair.
+    if crate::setup_options::anonymous_kept() {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": crate::setup_options::TEXT_ANON_ANNOUNCED,
+                "reason_id": crate::setup_options::REASON_ANON_ANNOUNCED,
+                "field": "anonymous",
+            })),
+        )
+            .into_response();
+    }
 
     // (1) Promote the owner-binding self → FEDERATION.
     //
@@ -1883,6 +1897,20 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
         );
     }
 
+    // (2b) The mesh reads whether it is announced from the first-run choices
+    // when it starts, and the contact code offers this node only once its
+    // mesh started announced (CIRISServer#1059): keep the choice, so the
+    // next start is announced.
+    let kept = crate::setup_options::keep_announce();
+    let mesh_announced_now = crate::mesh_runtime::current().is_some_and(|m| m.announced());
+    let next_start_announced = matches!(
+        kept,
+        crate::setup_options::AnnounceKept::Kept | crate::setup_options::AnnounceKept::Already
+    );
+    if let crate::setup_options::AnnounceKept::NotKept(why) = &kept {
+        tracing::warn!(error = %why, "announce-self: the first-run choice to announce was not kept; the mesh starts unannounced");
+    }
+
     // The person's device occurrence is now due at `federation` too (the mail
     // pass writes it): run a pass now, not at the next idle poll.
     crate::room_mail::poke();
@@ -1936,6 +1964,12 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
             "promoted_owner_binding_attestation_id": promoted.attestation_id,
             "announce_ownership": true,
             "announce_takes_effect": "next_boot",
+            // CIRISServer#1059: whether the running mesh is announced (a
+            // contact code offers this node only then), and whether the next
+            // start is, as the kept first-run choice now says.
+            "mesh_announced": mesh_announced_now,
+            "next_start_announced": next_start_announced,
+            "announce_choice_kept": matches!(kept, crate::setup_options::AnnounceKept::Kept),
             // The bundle federation discovery walks, row by row, with what a peer
             // can hold: 3 rows for a fabric node, 5 with an agent.
             "bundle": bundle.rows,
