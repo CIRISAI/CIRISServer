@@ -5799,11 +5799,9 @@ impl RoomsHost {
         self.mail_pass_held(person, waited.elapsed()).await
     }
 
-    /// A list route's mail read: read the mail now only when no pass is
-    /// running. A pass already running is reading the same mail, and a read
-    /// route that queued behind it answered in 10 to 30 s on an aged store
-    /// (owner's phone, 2026-12-21): the list answers from what the node holds
-    /// instead, at most one mail-loop tick behind. `false`: a pass was running.
+    /// A read route's mail read when no mail loop runs: read the mail only
+    /// when no pass is running; otherwise answer from what is held.
+    /// `false`: a pass was running.
     pub async fn read_mail_if_idle(&self, person: &Writer) -> Result<bool, Refusal> {
         let Ok(_one) = self.mail_lock.try_lock() else {
             return Ok(false);

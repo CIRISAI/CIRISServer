@@ -181,7 +181,26 @@ async fn file_receipts(host: RoomsHost, mut asked: tokio::sync::mpsc::Receiver<c
     }
 }
 
+/// Mail loops running in this process. A read route leaves the mail to a
+/// running loop (it wakes it); with none running it reads the mail itself.
+static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Is a mail loop running to read the mail a read route leaves to it?
+#[must_use]
+pub fn running() -> bool {
+    RUNNING.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+struct Running;
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) {
+    RUNNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _running = Running;
     tracing::info!("room mail loop started");
     let mut delay = MIN_POLL;
     let mut pen: Option<(Writer, tokio::time::Instant)> = None;

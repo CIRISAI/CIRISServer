@@ -122,20 +122,25 @@ pub(crate) async fn person_pen(st: &ChatState, headers: &HeaderMap, owner: &Owne
     Ok(w)
 }
 
-/// A READ route's mail read: as [`read_mail`], but it never waits behind a
-/// mail pass already running (that pass is reading the same mail); the route
-/// answers from what the node holds. Owner's phone, 2026-12-21: the room
-/// list queued behind the pass for 10 to 30 s on an aged store.
+/// A READ route's mail read: it wakes the mail loop and answers from what the
+/// node holds; it never runs or waits for a mail pass. Owner's phone,
+/// 2026-12-21: the room list queued behind the pass for 10 to 30 s after a
+/// start, and took about 5.5 s on every call after two hours.
 async fn read_mail_unless_busy(st: &ChatState, headers: &HeaderMap, owner: &Owner) {
     if owner.caller.actor.is_some() {
         return;
     }
     if let Ok(w) = chat_pen_of(st, headers, owner).await {
-        match st.rooms.read_mail_if_idle(&w).await {
-            Ok(true) => settle_pair_races(st, &owner.key_id, &w).await,
-            Ok(false) => tracing::debug!("rooms: a mail pass is running; the read answers from what is held"),
-            Err(e) => tracing::info!(error = %e, "rooms: mail not read"),
+        // The mail is read by the mail loop, woken now, never inside a read:
+        // on the owner's phone a pass run in the request held the room list
+        // at about 5.5 s even with nothing else running (2026-12-21).
+        if crate::room_mail::running() {
+            crate::room_mail::poke();
+        } else if let Err(e) = st.rooms.read_mail_if_idle(&w).await {
+            // No mail loop in this process (a bare engine): the read reads.
+            tracing::info!(error = %e, "rooms: mail not read");
         }
+        settle_pair_races(st, &owner.key_id, &w).await;
     }
 }
 
