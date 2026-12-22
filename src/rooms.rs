@@ -306,6 +306,42 @@ fn voice_entries(cites: &[Digest32]) -> pr::VoiceEntries<'_> {
     }
 }
 
+/// The keys a mint is granted to by its holder's sweep ([`RoomsHost::reach_mint`]),
+/// from persist's `unreached` keys of the mint (CC 4.4.3.22):
+/// - never this node's own key (`own`), which holds it;
+/// - a mint of ANOTHER voice (`forward`): only keys of the holder's own voice
+///   (a voice forwards a key it holds to its own other keys, CC 3.3.2);
+/// - this voice's CURRENT epoch: every unreached key;
+/// - an EARLIER epoch of this voice: only keys of a voice that already holds
+///   it through another key (a member's later device), never a new member,
+///   one who came back under a new room key included (CC 4.4.3.16: "no
+///   earlier epoch's"). A voice holds it when one of its keys in the wrap set
+///   is not unreached, or is `own`. The same rule as persist's `owed_by`
+///   (`ask::owed`, `epoch_grants`), there with "current" read as the highest
+///   epoch held, here as the minter's open key.
+pub(crate) fn epoch_recipients(
+    unreached: Vec<seats::WrapTo>,
+    wrap: &[seats::WrapTo],
+    own: &str,
+    writer_voice: &str,
+    forward: bool,
+    is_current: bool,
+) -> Vec<seats::WrapTo> {
+    let unreached_keys: BTreeSet<&str> = unreached.iter().map(|t| t.key.as_str()).collect();
+    let holding: BTreeSet<&str> = wrap
+        .iter()
+        .filter(|t| t.key == own || !unreached_keys.contains(t.key.as_str()))
+        .map(|t| t.voice.as_str())
+        .collect();
+    unreached
+        .iter()
+        .filter(|t| t.key != own)
+        .filter(|t| !forward || t.voice == writer_voice)
+        .filter(|t| forward || is_current || holding.contains(t.voice.as_str()))
+        .cloned()
+        .collect()
+}
+
 fn store(e: impl std::fmt::Display) -> Refusal {
     Refusal::new(503, "chat.store_unavailable", e.to_string())
 }
@@ -4105,6 +4141,9 @@ impl RoomsHost {
     /// new key to every other key of the wrap set. Returns the recipients
     /// excluded (no `kem_xwing_pubkey` held for them).
     async fn ensure_mint(&self, room: &RoomView, w: &Writer, voice: &Voice) -> Result<Vec<String>, Refusal> {
+        // A member who left since the last write here: the keys close first,
+        // so this write mints an epoch they are not granted (#1071).
+        self.close_ends_before_write(room, voice).await;
         let rid = RoomId(room.group.clone());
         let minter = w.iss().to_owned();
         let current = {
@@ -4292,14 +4331,20 @@ impl RoomsHost {
         // device that holds the key forwards it to their new one, so a
         // device added while the other member is away still reads the room.
         let own_voice_only = name.minter != w.iss();
-        let to: Vec<seats::WrapTo> =
+        let unreached =
             ciris_persist::ask::key_grants::unreached(dir.as_ref(), &room.group, &name.minter, name.epoch)
                 .await
-                .map_err(|e| said(503, "community.undecided", "The room has no member list yet.", format!("persist key_grants::unreached({}): {e}", room.group)))?
-                .into_iter()
-                .filter(|t| t.key != own)
-                .filter(|t| !own_voice_only || t.voice == w.iss())
-                .collect();
+                .map_err(|e| said(503, "community.undecided", "The room has no member list yet.", format!("persist key_grants::unreached({}): {e}", room.group)))?;
+        // CC 4.4.3.16: a new member gets the CURRENT epoch only, "and no
+        // earlier epoch's". A mint of this voice that is not its open current
+        // epoch goes only to keys of a voice that already holds it (a
+        // member's later device); the wrap set says which voices hold it.
+        let is_current = own_voice_only || {
+            let g = self.keys().await?;
+            g.k().current_key(&RoomId(room.group.clone()), &name.minter).map(|(n, _)| n.epoch) == Some(name.epoch)
+        };
+        let wrap = if is_current { Vec::new() } else { self.wrap_set(&room.group).await? };
+        let to = epoch_recipients(unreached, &wrap, &own, w.iss(), own_voice_only, is_current);
         if to.is_empty() {
             return Ok(Vec::new());
         }

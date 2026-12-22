@@ -89,9 +89,14 @@ async fn a_room_left_without_the_persons_key_is_gone_here_and_resigned_when_it_o
     let (st, v) = a.get(&format!("/v1/chat/{id}/messages")).await;
     assert_eq!((st.as_u16(), v["reason_id"].clone()), (404, json!("community.left")), "{v}");
 
-    // The mail pass holds the person's pen: the owed resignation is signed.
+    // The mail pass leaves a fresh leave to its route for 30 s (one leave
+    // never signs two resignations): nothing is signed yet.
     a.rooms.finish_leaves(&a.pen).await;
     let l = a.rooms.leave_room(&id, &a.person, None).await.expect("still held");
+    assert_eq!(l.state, "left_here", "{l:?}");
+    // The person's key opens (a leave again with the pen): the owed
+    // resignation is signed.
+    let l = a.rooms.leave_room(&id, &a.person, Some(&a.pen)).await.expect("still held");
     assert_eq!(l.state, "left", "the owed resignation is signed once the key opens: {l:?}; notes {:?}", a.rooms.notes());
     assert!(l.everywhere && l.row.is_some(), "{l:?}");
     let _ = std::fs::remove_dir_all(&a.home);
