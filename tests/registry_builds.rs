@@ -1149,9 +1149,13 @@ async fn a_version_is_shown_to_old_clients_whole_and_only_after_the_hold() {
     let (st, got) = put_manifest(&w, &c_row, &c.blob).await;
     assert_eq!(st, StatusCode::OK, "{got}");
     assert_eq!(shown(&w, VERSION).await, None, "complete, inside the hold of the last arrival");
-    w.advance(hold_ms() - 5_000);
-    assert_eq!(shown(&w, VERSION).await, None, "five seconds before the hold ends");
-    w.advance(6_000);
+    // The registry's clock is the wall clock plus what the test added, so
+    // the margin must exceed the time a slow runner spends between the
+    // arrival and this read (CI took over five seconds once: with a margin
+    // of five the version showed "early").
+    w.advance(hold_ms() - 600_000);
+    assert_eq!(shown(&w, VERSION).await, None, "ten minutes before the hold ends");
+    w.advance(601_000);
     let mut all = vec![OTHER.to_owned(), TARGET.to_owned(), THIRD.to_owned()];
     all.sort();
     assert_eq!(shown(&w, VERSION).await, Some(all), "all three, together");
