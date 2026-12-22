@@ -1011,13 +1011,16 @@ async fn send_message(
     match st.rooms.send(&room, &pen, &inner, answers).await {
         Ok(sent) => {
             let id_hex = rooms::hex_of(&sent.id);
-            let message = match st.rooms.messages(&room, &owner.key_id).await {
+            let mut message = match st.rooms.messages(&room, &owner.key_id).await {
                 Ok(ms) => ms
                     .iter()
                     .find(|m| m.id == sent.id)
                     .map(|m| message_json(&st.rooms, &room, &owner, m)),
                 Err(_) => None,
             };
+            if let Some(m) = message.as_mut() {
+                crate::room_moderation::hold_items(&st.rooms, &room, &owner.key_id, std::slice::from_mut(m)).await;
+            }
             Json(serde_json::json!({
                 "attestation_id": id_hex,
                 "community_id": room.group,
@@ -1463,6 +1466,19 @@ async fn download_file(
     // A file sent IN a message: its bytes are in the message's own (sealed)
     // body, so they are here whenever the message opened here.
     let in_message = m.dimension != rooms::FILE_DIMENSION;
+    // CC 4.5.13: a withheld (or undecided) file's bytes are not read, and not
+    // served (CIRISServer#911).
+    let holds = crate::room_moderation::holds_of(&st.rooms, &room, &owner.key_id, &[m.id]).await;
+    if let Some(h) = holds.get(&m.id).filter(|h| crate::room_moderation::withholds(h)) {
+        let mut out = serde_json::json!({
+            "attestation_id": rooms::hex_of(&m.id),
+            "community_id": room.group,
+            "in_message": in_message,
+            "data_base64": null,
+        });
+        crate::room_moderation::apply_hold(&mut out, h);
+        return Json(out).into_response();
+    }
     let bytes = if in_message {
         match m.inner.as_ref().and_then(|v| v.get_text("data")).and_then(Value::as_bytes) {
             Some(b) => Ok(b.to_vec()),
@@ -1484,7 +1500,10 @@ async fn download_file(
                 "sha256": hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)),
                 "data_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),
             })];
-            crate::room_moderation::hold_items(&st.rooms, &room, &owner.key_id, &mut out).await;
+            // The holds were asked above: one page read.
+            if let Some(h) = holds.get(&m.id) {
+                crate::room_moderation::apply_hold(&mut out[0], h);
+            }
             let [out] = out;
             Json(out).into_response()
         }
@@ -1594,9 +1613,12 @@ async fn read_drive(State(st): State<ChatState>, headers: HeaderMap) -> Response
     for room in &rooms_ {
         match st.rooms.messages(room, &owner.key_id).await {
             Ok(ms) => {
+                let mut here = Vec::new();
                 for m in ms.iter().filter(|m| m.dimension == rooms::FILE_DIMENSION && m.status == "live") {
-                    files_.push(file_json_full(&st, room, m).await);
+                    here.push(file_json_full(&st, room, m).await);
                 }
+                crate::room_moderation::hold_items(&st.rooms, room, &owner.key_id, &mut here).await;
+                files_.extend(here);
             }
             Err(r) => return answer(r),
         }
@@ -1621,12 +1643,16 @@ async fn read_notes(State(st): State<ChatState>, headers: HeaderMap) -> Response
     let mut notes = Vec::new();
     for room in &rooms_ {
         match st.rooms.messages(room, &owner.key_id).await {
-            Ok(ms) => notes.extend(
-                ms.iter()
+            Ok(ms) => {
+                let mut here: Vec<serde_json::Value> = ms
+                    .iter()
                     .filter(|m| m.dimension != rooms::FILE_DIMENSION && m.status == "live")
                     .filter(|m| m.inner.as_ref().and_then(|v| inner_text(v, "t")).as_deref() == Some("text"))
-                    .map(|m| message_json(&st.rooms, room, &owner, m)),
-            ),
+                    .map(|m| message_json(&st.rooms, room, &owner, m))
+                    .collect();
+                crate::room_moderation::hold_items(&st.rooms, room, &owner.key_id, &mut here).await;
+                notes.extend(here);
+            }
             Err(r) => return answer(r),
         }
     }

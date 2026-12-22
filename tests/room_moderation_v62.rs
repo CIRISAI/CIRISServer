@@ -11,11 +11,10 @@
 //!    older roster head, where A held the duty) still reads as a moderator's
 //!    on both nodes; B's flag (B holds no duty) reads as no moderator's.
 //!
-//! 4. The hold's contract over `room_moderation::held_for_viewer` (held for
-//!    a member, shown by their own choice, released by a clear, nothing held
-//!    by a non-holder's flag): `#[ignore]`d until persist presents the
-//!    reading of a moderator's withhold for one reader (CIRISServer#1035).
-//!    Until then test 2 asserts the read shows a flagged item as before.
+//! 4. The hold's contract over `room_moderation::held_for_viewer` (persist
+//!    63.4.0 `items_view`): held for a member, shown by their own choice,
+//!    held again when they take it back, released by a clear, nothing held by
+//!    a non-holder's flag.
 //!
 //! `timeout 1500 cargo test --test room_moderation_v62 -- --nocapture --test-threads=1`
 
@@ -153,7 +152,7 @@ async fn the_apps_paths_flag_read_and_clear() {
     assert_eq!(r["flags"][0]["class"], json!("reported"), "{r}");
     assert_eq!(r["flags"][0]["by_moderator"], json!(true), "{r}");
     assert_eq!(r["written"].as_array().map(Vec::len), Some(1), "{r}");
-    assert_eq!(r["hold_served"], json!(false), "{r}");
+    assert_eq!(r["hold_served"], json!(true), "{r}");
 
     let (st, g) = a.get(&format!("{item}/moderation")).await;
     assert_eq!(st.as_u16(), 200, "read: {g}");
@@ -167,13 +166,19 @@ async fn the_apps_paths_flag_read_and_clear() {
     assert_eq!(rf["items"].as_array().map(Vec::len), Some(1), "{rf}");
     assert_eq!(rf["items"][0]["item_attestation_id"], json!(m), "{rf}");
 
-    // The hold is not in force on this build: the read shows the item as
-    // before (CIRISServer#1035).
+    // The hold (CC 4.5.13): the moderator's flag hides the item from every
+    // reader at once, the moderator included.
+    let read_m = |t: &serde_json::Value| -> serde_json::Value {
+        t["messages"].as_array().unwrap().iter().find(|x| x["attestation_id"] == json!(m)).cloned().expect("the message")
+    };
     let (st, t) = a.get(&format!("/v1/chat/{id}/messages")).await;
     assert_eq!(st.as_u16(), 200, "{t}");
-    let read = t["messages"].as_array().unwrap().iter().find(|x| x["attestation_id"] == json!(m)).cloned().expect("the message");
-    assert_eq!(read["body"], json!("flag me"), "{read}");
-    assert!(read.get("moderation").is_none(), "{read}");
+    let held = read_m(&t);
+    assert_eq!(held["body"], serde_json::Value::Null, "{held}");
+    assert_eq!(held["unopened_reason"], json!("withheld_by_moderation"), "{held}");
+    assert_eq!(held["moderation"]["withheld"], json!(true), "{held}");
+    assert_eq!(held["moderation"]["flag"], json!("reported"), "{held}");
+    assert_eq!(held["moderation"]["held_reason"], json!("flag"), "{held}");
 
     let (st, b) = a.post(&format!("{item}/flag"), json!({"klass": "reported"})).await;
     assert_eq!(st.as_u16(), 400, "{b}");
@@ -183,10 +188,20 @@ async fn the_apps_paths_flag_read_and_clear() {
 
     let (st, rv) = a.post(&format!("{item}/reveal"), json!({})).await;
     assert_eq!(st.as_u16(), 200, "reveal: {rv}");
+    let (_, t) = a.get(&format!("/v1/chat/{id}/messages")).await;
+    let shown = read_m(&t);
+    assert_eq!(shown["body"], json!("flag me"), "the reader's own consent opens it: {shown}");
+    assert_eq!(shown["moderation"]["revealed"], json!(true), "{shown}");
     let (st, hd) = a.post(&format!("{item}/hide"), json!({})).await;
     assert_eq!(st.as_u16(), 200, "hide: {hd}");
+    let (_, t) = a.get(&format!("/v1/chat/{id}/messages")).await;
+    assert_eq!(read_m(&t)["body"], serde_json::Value::Null, "a withdrawn consent withholds it again: {t}");
     let (st, c) = a.post(&format!("{item}/clear"), json!({})).await;
     assert_eq!(st.as_u16(), 200, "clear: {c}");
+    let (_, t) = a.get(&format!("/v1/chat/{id}/messages")).await;
+    let back = read_m(&t);
+    assert_eq!(back["body"], json!("flag me"), "a cleared flag holds nothing: {back}");
+    assert!(back.get("moderation").is_none(), "{back}");
     assert_eq!(c["flags"][0]["retractions"].as_array().map(Vec::len), Some(1), "{c}");
     let (st, c) = a.post(&format!("{item}/clear"), json!({})).await;
     assert_eq!(st.as_u16(), 409, "{c}");
@@ -272,10 +287,9 @@ async fn a_flag_counts_only_by_a_holder_at_the_head_it_names() {
 }
 
 /// The hold's contract (CIRISServer#1035 step 2), over the one function every
-/// read path asks. Ignored until persist presents the reading
-/// `held_for_viewer` waits for; turn it on with `HOLD_IN_FORCE`.
+/// read path asks (persist 63.4.0 `items_view`). The viewer is the key
+/// that signs the reader's consent in the room: B's room key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "the hold waits on persist's reading of a moderator's withhold for one reader (CIRISServer#1035); not in persist 63.3.1 / kernel 0.8.4"]
 async fn a_member_s_read_holds_a_moderator_s_flag_until_they_choose_to_see_it() {
     use ciris_server::room_moderation::{held_for_viewer, Hold};
     let ad = addrs(2);
@@ -290,43 +304,54 @@ async fn a_member_s_read_holds_a_moderator_s_flag_until_they_choose_to_see_it() 
 
     // B's node, once it holds the flag: the flagged item is held for B, with
     // the flag it rests on; the other item is shown.
+    let a_key = a.rooms.speaker(&room, a.pen.iss()).await.unwrap().expect("A's room key");
+    let b_key = room.roster.iter().find(|k| **k != a_key).cloned().expect("B's room key");
     let b_room = rooms_support::until(120, || async {
         let _ = b.rooms.read_mail(&b.pen).await;
         let v = b.rooms.view(&room.group).await.ok()??;
-        let h = held_for_viewer(&b.rooms, &v, &[flagged, plain], b.pen.iss()).await;
-        matches!(h.get(&flagged), Some(Hold::Held(_))).then_some((v, h))
+        let h = held_for_viewer(&b.rooms, &v, &[flagged, plain], &b_key).await;
+        matches!(h.get(&flagged), Some(Hold::Held { .. })).then_some((v, h))
     })
     .await;
     let (b_room, h) = b_room.expect("B's read never held the moderator's flagged item");
     match h.get(&flagged) {
-        Some(Hold::Held(by)) => {
-            assert_eq!(by.flag, rooms::hex_of(&flag));
-            assert_eq!(by.class, "infohazard");
+        Some(Hold::Held { flags, classes }) => {
+            assert_eq!(flags.len(), 1, "{flags:?}");
+            assert_eq!(flags[0].flag, rooms::hex_of(&flag));
+            assert_eq!(flags[0].class, "infohazard");
+            assert_eq!(flags[0].flagged_by, a_key, "the flag is A's room key's");
+            assert_eq!(classes, &vec!["infohazard".to_owned()]);
         }
         other => panic!("held: {other:?}"),
     }
+    // The moderator's own read: held too ("from everyone at once").
+    let on_a = held_for_viewer(&a.rooms, &room, &[flagged], &a_key).await;
+    assert!(matches!(on_a.get(&flagged), Some(Hold::Held { .. })), "held for the moderator too: {:?}", on_a.get(&flagged));
     assert_eq!(h.get(&plain), Some(&Hold::Shown), "an unflagged item is shown");
 
     // A flag by B (no duty) holds nothing, for A or for B.
     let b_msg = b.rooms.send(&b_room, &b.pen, &rooms::text_inner("b's"), None).await.expect("B sends").id;
     b.rooms.flag_item(&b_room, &b.pen, &b_msg, "reported").await.expect("B flags");
-    let h = held_for_viewer(&b.rooms, &b_room, &[b_msg], b.pen.iss()).await;
+    let h = held_for_viewer(&b.rooms, &b_room, &[b_msg], &b_key).await;
     assert_eq!(h.get(&b_msg), Some(&Hold::Shown), "a non-holder's flag holds nothing");
 
     // B chooses to see it: shown to B by choice.
     b.rooms.reveal_item(&b_room, &b.pen, &flagged).await.expect("B reveals");
-    let h = held_for_viewer(&b.rooms, &b_room, &[flagged], b.pen.iss()).await;
-    assert!(matches!(h.get(&flagged), Some(Hold::ShownByChoice(_))), "B's own choice shows it to B: {:?}", h.get(&flagged));
+    let h = held_for_viewer(&b.rooms, &b_room, &[flagged], &b_key).await;
+    assert!(matches!(h.get(&flagged), Some(Hold::ShownByChoice { .. })), "B's own choice shows it to B: {:?}", h.get(&flagged));
+    // ... and to nobody else: A's read on A still holds it.
+    let on_a = held_for_viewer(&a.rooms, &room, &[flagged], &a_key).await;
+    assert!(matches!(on_a.get(&flagged), Some(Hold::Held { .. })), "B's choice is B's: {:?}", on_a.get(&flagged));
     // B takes the choice back: held again.
     b.rooms.hide_item(&b_room, &b.pen, &flagged).await.expect("B hides");
-    let h = held_for_viewer(&b.rooms, &b_room, &[flagged], b.pen.iss()).await;
-    assert!(matches!(h.get(&flagged), Some(Hold::Held(_))), "a withdrawn consent withholds it again: {:?}", h.get(&flagged));
+    let h = held_for_viewer(&b.rooms, &b_room, &[flagged], &b_key).await;
+    assert!(matches!(h.get(&flagged), Some(Hold::Held { .. })), "a withdrawn consent withholds it again: {:?}", h.get(&flagged));
 
     // A clears: shown for every member.
     a.rooms.clear_item(&room, &a.pen, &flagged).await.expect("A clears");
     let shown = rooms_support::until(120, || async {
         let _ = b.rooms.read_mail(&b.pen).await;
-        let h = held_for_viewer(&b.rooms, &b_room, &[flagged], b.pen.iss()).await;
+        let h = held_for_viewer(&b.rooms, &b_room, &[flagged], &b_key).await;
         (h.get(&flagged) == Some(&Hold::Shown)).then_some(())
     })
     .await;

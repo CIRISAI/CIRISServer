@@ -12,11 +12,9 @@
 //! item, whether its signer held `moderate` over the room at the head the
 //! flag names. The server writes no verdict over it.
 //!
-//! NOT HERE: whether the item is withheld from a given reader. Persist
-//! v63.3.0 reads every flag as a members' report (`item_view` passes no
-//! moderator's withhold to the Kernel's `report_state`) and keeps the one
-//! reading of a reader's own consent private (`view_of`), so the hold on the
-//! read path waits on a persist reading (reported on CIRISServer#1035).
+//! Whether an item is withheld from a given reader is persist's
+//! `items_view` (63.4.0), asked on the read path by
+//! `crate::room_moderation::held_for_viewer`.
 
 use super::{first_statement, pr, rows, seats, store, Digest32, Refusal, Retraction, RoomView, RoomVoice, RoomsHost, RowId, Voice, Writer};
 use ciris_persist::ask::moderation::{self as pm, Flag, FlagReading, RoomAct};
