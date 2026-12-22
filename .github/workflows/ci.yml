@@ -321,21 +321,7 @@ jobs:
       # ceremony_pipeline and ceremony_seat, are in the step above since 0.7.5.)
       - name: genesis-ceremony pins the server's Persist and Verify
         if: runner.os == 'Linux'
-        run: |
-          python3 - <<'PY'
-          import re, sys
-          def tags(path, repo):
-              return set(re.findall(r'github\.com/CIRISAI/%s", tag = "([^"]+)"' % repo, open(path).read()))
-          bad = []
-          for repo in ("CIRISPersist", "CIRISVerify"):
-              server, tool = tags("Cargo.toml", repo), tags("tools/genesis-ceremony/Cargo.toml", repo)
-              if not tool or tool != server:
-                  bad.append(f"{repo}: server {sorted(server)}, genesis-ceremony {sorted(tool)}")
-          if bad:
-              print("::error::genesis-ceremony and the server pin different substrate tags: " + "; ".join(bad))
-              sys.exit(1)
-          print("genesis-ceremony pins the server's tags")
-          PY
+        run: python3 tools/check_genesis_ceremony_pins.py
       - name: test (genesis-ceremony's own tests)
         if: runner.os == 'Linux'
         run: cargo test --manifest-path tools/genesis-ceremony/Cargo.toml

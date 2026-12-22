@@ -149,6 +149,9 @@ if [ "$FAST" = "0" ]; then
   # unit tests and the named suites that pass against persist 62.
   L3+=( "named-suites" \
         "cargo test --features test-anchor --lib --test oauth_surface_shapes --test claimed_node_restarts --test owner_is_the_identity --test registry_builds" )
+  # The ceremony tool's own tests, in its own workspace (CIRISServer#1045).
+  L3+=( "genesis-ceremony" \
+        "cargo test --manifest-path tools/genesis-ceremony/Cargo.toml" )
   L3+=( "trace-round" \
         "cargo test --features test-anchor --test trace_round_e2e --test final_genesis_dry_run --test contact_key_pull_e2e --test anchor_block_verifies" )
   # The 0.6 native mesh on a PRODUCTION binary (FSD/SERVER_0_6_HARNESS.md):
@@ -182,6 +185,7 @@ L4=( "rustfmt"             "cargo fmt --all --check"
      "csd4-deps"           "python3 -m pip install --quiet pyyaml pytest"
      "csd4-evaluate"       "python3 -m harness.csd4 evaluate"
      "csd4-model"          "python3 -m pytest -q harness/csd4/test_model.py"
+     "ceremony-pins"       "python3 tools/check_genesis_ceremony_pins.py"
      "release-gates"       "CARGO_TARGET_DIR=target/pf-default cargo test --test release_gates -- --skip gate_no_substrate_rev_pin_at_release"
      # Red by design while a pin is a commit, not a tag: run on its own, as CI does.
      "release-no-rev-pin"  "CARGO_TARGET_DIR=target/pf-default cargo test --test release_gates gate_no_substrate_rev_pin_at_release"

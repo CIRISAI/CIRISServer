@@ -772,7 +772,8 @@ async fn submit_route(kind: InvokeKind, st: St, req: axum::extract::Request) -> 
                             return refusal(
                                 StatusCode::BAD_REQUEST,
                                 "accord.device.second_half_unreadable",
-                                "mldsa_seed_file_base64 is not base64. Nothing was signed.",
+                                "The second half of the key is not a seed file this node can read (32 bytes, or 64 hex characters). \
+                                 Nothing was signed.",
                             )
                             .into_response()
                         }
