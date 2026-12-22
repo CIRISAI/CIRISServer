@@ -399,3 +399,52 @@ workflow.
    nodes be required to set one, or should the seed form be off on them?
 6. **While a read waits,** the history routes answer 409 `accord.history_waiting` and `/waiting` answers 200
    `answered: false`. Should they match?
+
+## Round 3 (on wip/077/accord-reads-2 at 0e2c0406)
+
+**The failure.** In 0.7.7, `POST /v1/ceremony/pipeline/grant-draft` requires the agreed plan (`ceremony.no_plan`,
+`src/ceremony_pipeline.rs:201`). The grant step in `genesis::bindings_grants_and_acceptances_wait_on_their_own_parties`
+now sends one. It is the shape `tests/ceremony_pipeline.rs::plan_for` sends:
+
+```json
+{"name": "rehearsal", "scope": "infra:attest", "pipelines": [{"pipeline": <pipe_iss>, "project": "ciris-verify"}]}
+```
+
+- It has no `bundle` and no `keeper`, so `check_node` passes.
+- `project` is restated and equals the plan's value.
+- The scope is the same bare `infra:attest` the grant carried before, so what the test proves is unchanged.
+- The only edit is in `tests/accord_reads.rs`.
+
+**Other ceremony routes the test calls, each checked against its handler at 0e2c0406:**
+
+| Route | Body the test sends | Handler | Result |
+|---|---|---|---|
+| `key-record-draft` | `{ed25519_pub_hex, mldsa65_pub_hex, identity_type?}` | `KeyRecordBody`, `:90` | unchanged |
+| `binding-draft` | `{pipeline, owner}` | `BindingBody`, `:128` | unchanged |
+| `voice-draft` | `{statement, voicer}` | `VoiceBody`, `:300` | unchanged |
+| `acceptance-draft` | `{owner, grant_row}` | `AcceptBody`, `:321` | unchanged |
+| `statements` | `{statements, door: put \| voice \| owner_binding}` | `StatementsBody`, `:342` | unchanged; doors at `:363-367` |
+
+The test does not call `seat-drafts`, `grant-status`, or any cosign or import route. The later trust root test imports
+through Persist's `put_genesis_bundle` directly, not through a route.
+
+**Where the test could meet the plan again, reading on from the grant step:**
+
+- Holder 2's voice goes through `voice-draft`, which takes no plan.
+- The acceptance goes through `acceptance-draft`, which takes no plan.
+- There is no second project or second grant in this test.
+- So the grant draft is the only place the plan applies. Everything after it is unchanged.
+
+The ceremony package's own refusals (another project, another scope) are covered by its test
+`a_grant_is_drafted_from_the_plan_and_nothing_else`, not by mine.
+
+**Does the plan change my reading of a short grant? No.**
+
+- The plan is checked on the node before the draft is shown (`compare_grant`). The signed grant row keeps the same
+  shape (`scope`, `projects`, `refs.head`).
+- Who a short grant waits on is still Persist's `pending_for` (the holders who have not voiced).
+- Who a counted grant waits on is still the grantee's owner, through `grant_confers_accepted` and `owner_of`.
+- A narrower plan scope (for example `infra:attest:provenance:build_manifest`) is still read correctly: I pass the
+  grant's own duty as the scope asked for (`grant_confers_accepted(.., &g.duty, ..)`), which always covers itself.
+- The only overlap remains the one already noted: the ceremony package's owner request for the same acceptance and my
+  `grant_acceptance` kind (question 1).

@@ -614,11 +614,19 @@ mod genesis {
             "the bound key's voice seats it"
         );
 
-        // The grant, holder 1's voice: it waits on holders 2 and 3.
+        // The grant, holder 1's voice: it waits on holders 2 and 3. Since
+        // 0.7.7 a grant is drafted from the agreed plan (#1051,
+        // `crate::ceremony_plan`); the plan is the one `tests/ceremony_pipeline.rs`
+        // sends (`plan_for`): this pipeline, this project, `infra:attest`.
+        let plan = json!({
+            "name": "rehearsal",
+            "scope": "infra:attest",
+            "pipelines": [{ "pipeline": pipe_iss, "project": "ciris-verify" }],
+        });
         let g1 = draft_and_sign(
             &app,
             "/v1/ceremony/pipeline/grant-draft",
-            json!({ "pipeline": pipe_iss, "project": "ciris-verify", "holder": identity_ref_of(1) }),
+            json!({ "plan": plan, "pipeline": pipe_iss, "project": "ciris-verify", "holder": identity_ref_of(1) }),
             &h1,
         )
         .await;
