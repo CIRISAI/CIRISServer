@@ -2027,7 +2027,9 @@ async fn send(host: &RoomsHost, key: &Key, pen: &Writer, room: &RoomView, presse
         p.rec.proposal = Some(sent.proposal);
         p.rec.envelopes = sent.envelopes;
         p.rec.sent_at_ms = Some(now);
-        p.rec.next_try_at_ms = Some(now + life);
+        // No time is named while it is on its way: it leaves the moment there is
+        // a way, and not at the end of its life.
+        p.rec.next_try_at_ms = None;
         p.rec.waits_on.clear();
     })
     .await;
@@ -2050,6 +2052,8 @@ async fn note_sent(host: &RoomsHost, key: &Key, state: EnvelopeState, why: Optio
         EnvelopeState::Held if p.rec.stage != Stage::Delivered => {
             p.rec.stage = Stage::HeldForThem;
             p.rec.reason = None;
+            // A mail node keeps it that long; then it is sealed again.
+            p.rec.next_try_at_ms = p.rec.sent_at_ms.map(|at| at + u64::from(INVITE_TTL_S) * 1000);
         }
         // The reason stays until something better is known: the outbox hands
         // the envelope over again and again, and each time would be a line.

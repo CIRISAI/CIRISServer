@@ -370,6 +370,9 @@ next_try_at, tries, community_id, waits_on: [{who, id, answer, reason?}]`.
   they rest on, are not here; otherwise persist's own word for why it refuses to
   read what is (`undecided`, `unreadable_row`, `store_error`).
 
+`sending` names no `next_try_at`: with nobody to hand it to, the invitation waits
+(`connect.no_route_yet`) and leaves the moment their node or a mail node is linked.
+
 A try is made when rows land, when a node links, when the app comes to the front,
 and on a timer from 30 s growing to 10 min; at most two ask other nodes at once.
 "A node offered the rows" is never read as "they are here": the search ends when an

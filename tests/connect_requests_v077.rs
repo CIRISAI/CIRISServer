@@ -150,6 +150,22 @@ async fn comes_to(n: &Node, person: &str, stage: &str, secs: u64) -> Value {
     }
 }
 
+/// [`comes_to`] while `other` reads its mail too. A node in this process has no
+/// mail loop: it tells the mesh whose mail it takes only when its mail is read,
+/// and until then nothing addressed to its person has anywhere to go.
+async fn comes_to_with(n: &Node, other: &Node, stage: &str, secs: u64) -> Value {
+    let got = until(secs, || async {
+        let _ = (n.get("/v1/self/invites").await, other.get("/v1/self/invites").await);
+        let e = out_entry(n, &other.person).await;
+        (e["stage"] == json!(stage)).then_some(e)
+    })
+    .await;
+    match got {
+        Some(e) => e,
+        None => panic!("{}'s request never came to {stage}: {}; notes {:?}", n.name, out_entry(n, &other.person).await, n.rooms.notes()),
+    }
+}
+
 async fn invitation_from(n: &Node, person: &str) -> Option<Value> {
     let (_, v) = n.get("/v1/self/invites").await;
     v["invites"].as_array().and_then(|l| l.iter().find(|i| i["claims_to_be"] == json!(person)).cloned())
@@ -773,24 +789,24 @@ async fn an_add_without_the_flag_sends_the_rows_and_lists_nothing() {
     let _one = ONE_AT_A_TIME.lock().await;
     keep_the_log();
     let (a, b) = pair(["creq-add-a", "creq-add-b"], 0xb3).await;
-    // B asked first: A knows B's node from B's sealed rows, and can add B by ID.
-    hand_over(&a, &b).await;
+    // B asked first: A holds B's binding addressed to A, and can add B by ID. (Not
+    // by B's sealed rows: they name the node by this PROCESS's wire identity, and
+    // two nodes in one process have none. The harness covers them.)
+    announced(&[&a, &b], &[&a, &b]).await;
     b.rooms.address_to_contact(&b.pen, &a.person, None).await.expect("B addresses its rows to A");
-    let sealed = b.rooms.send_contact_rows_sealed(&b.pen, &a.person).await.expect("B's sealed rows");
-    assert!(sealed > 0, "B holds no key of A's to seal to");
-    let asked = until(90, || async {
-        let _ = a.get("/v1/self/invites").await;
+    let asked = until(120, || async {
+        let _ = a.rooms.fetch_person_rows(&b.person).await;
         let held = a.rooms.inbound_contact_bindings(&a.person).await.unwrap_or_default();
         held.iter().any(|(who, ..)| *who == b.person).then_some(())
     })
     .await;
-    assert!(asked.is_some(), "B's sealed rows never reached A; A's notes {:?}", a.rooms.notes());
+    assert!(asked.is_some(), "A never held B's binding addressed to A; A's notes {:?}", a.rooms.notes());
 
     for id in ["addrow01", "addrow02"] {
         let (st, v) = ask(&a.chat, &a.token, "POST", "/v1/contacts", Some(id), Some(json!({ "key_id": b.person }))).await;
         assert_eq!(st, 200, "{v}");
         assert!(v.get("request").is_none(), "a request nobody asked for: {v}");
-        let went = until(60, || async { a_line_with(&format!("contact rows {id}"), ": done").map(|_| ()) }).await;
+        let went = until(90, || async { a_line_with(&format!("contact rows {id}"), ": done").map(|_| ()) }).await;
         assert!(went.is_some(), "the rows never went:\n{}", lines_of(id).join("\n"));
         assert_said(id, &format!("this person's rows went to {} sealed", short(&b.person)));
         assert!(entries(&a.chat, &a.token, &b.person, "out").await.is_empty(), "the rows are listed as a request");
@@ -853,7 +869,18 @@ async fn a_block_there_looks_delivered_here_and_never_leaves_that_node() {
     )
     .await;
     assert_eq!(st, 200, "{v}");
-    comes_to(&a, &b.person, "delivered", 120).await;
+    // B's node takes no mail yet, and there is no mail node: the entry says so and
+    // names no time, since the invitation leaves when there is a way.
+    let waits = until(30, || async {
+        let e = out_entry(&a, &b.person).await;
+        (e["stage"] == json!("sending") && e["reason_id"] == json!("connect.no_route_yet")).then_some(e)
+    })
+    .await;
+    let waits = waits.unwrap_or_else(|| panic!("a request nobody takes must say so: {:?}", lines_of("hidden01")));
+    assert!(waits["next_try_at"].is_null(), "{waits}");
+    let began = std::time::Instant::now();
+    comes_to_with(&a, &b, "delivered", 120).await;
+    println!("it left {:.1} s after B's node took mail", began.elapsed().as_secs_f32());
     let there = until(60, || async {
         let _ = b.get("/v1/self/invites").await;
         entries(&b.chat, &b.token, &a.person, "in").await.into_iter().next()
@@ -966,9 +993,20 @@ async fn somebody_blocked_who_says_yes_is_not_let_in() {
     nobody_comes(&a, &[&a, &b, &c], &room, 2).await;
     assert_eq!(members(&c, &room).await, Some(2), "Carol's room changed");
 
-    // Invited anew, his yes counts.
+    // Invited anew, his yes counts. Two are in the room, so it takes both: Alice's
+    // node writes him in, and Carol agrees.
     invite(&b, introduction(&b).await).await;
-    comes_to_count(&a, &[&a, &b, &c], &room, 3).await;
+    let agreed = until(180, || async {
+        for n in [&a, &b, &c] {
+            let _ = n.get("/v1/self/invites").await;
+        }
+        for row in written_in(&c, &room).await {
+            let _ = c.post(&format!("/v1/chat/{room}/pending/{row}/voice"), json!({})).await;
+        }
+        (members(&a, &room).await == Some(3)).then_some(())
+    })
+    .await;
+    assert!(agreed.is_some(), "Bob was never let in after a new invitation; Alice's notes {:?}", a.rooms.notes());
     for n in [&a, &b, &c] {
         let _ = std::fs::remove_dir_all(&n.home);
     }
@@ -1001,13 +1039,26 @@ async fn comes_to_count(at: &Node, all: &[&Node], room: &str, count: u64) {
     assert!(got.is_some(), "{} reads {:?} people, not {count}; notes {:?}", at.name, members(at, room).await, at.rooms.notes());
 }
 
-/// For twenty seconds `at` reads `count` people in `room` and no more.
+/// The rows that would let somebody into `room` and wait for `n`'s voice or
+/// another's. In a room of two a wrong one would sit here, and the count of people
+/// would not show it.
+async fn written_in(n: &Node, room: &str) -> Vec<String> {
+    let (_, v) = n.get(&format!("/v1/chat/{room}/pending")).await;
+    v["pending"]
+        .as_array()
+        .map(|l| l.iter().filter(|p| p["leaf"] == json!("widening")).filter_map(|p| p["row"].as_str().map(str::to_owned)).collect())
+        .unwrap_or_default()
+}
+
+/// For twenty seconds `at` reads `count` people in `room` and no more, and nobody
+/// is about to be let in.
 async fn nobody_comes(at: &Node, all: &[&Node], room: &str, count: u64) {
     for _ in 0..20 {
         for n in all {
             let _ = n.get("/v1/self/invites").await;
         }
         assert_eq!(members(at, room).await, Some(count), "somebody was let in; notes {:?}", at.rooms.notes());
+        assert!(written_in(at, room).await.is_empty(), "{} wrote somebody in; notes {:?}", at.name, at.rooms.notes());
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }

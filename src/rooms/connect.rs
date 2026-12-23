@@ -878,6 +878,15 @@ impl RoomsHost {
         if any(ENVELOPE_INVALID) && said.iter().all(|s| s.as_deref() == Some(ENVELOPE_INVALID)) {
             return (EnvelopeState::Gone, None);
         }
+        // Nobody answers for them yet, and no mail node is linked. Edge sends it
+        // the moment one is.
+        let waits = envelopes.iter().any(|e| {
+            let mut id = [0u8; 16];
+            hex::decode_to_slice(e, &mut id).is_ok() && self.inbox.waits_for_a_link(&id)
+        });
+        if waits {
+            return (EnvelopeState::UnderWay, Some(reason::NO_ROUTE_YET));
+        }
         // Nothing said yet: edge has it, or an earlier process sent it and the
         // outbox still holds it.
         let kept = match self.voices().await {
@@ -1300,6 +1309,22 @@ mod tests {
         }
         assert!(!may_ask(Some((ago(30), false)), now, true));
         assert!(may_ask(Some((ago(3), false)), now, false), "somebody waits, and it may know them by now");
+    }
+
+    /// Edge keeps an envelope until somebody answers for its recipient: that is
+    /// no outcome, and it is over with the first one.
+    #[test]
+    fn a_waiting_envelope_is_known_as_one() {
+        use ciris_edge::mesh::mailbox::SendOutcome;
+        use ciris_edge::mesh::wire::mailbox::MailHost;
+        let inbox = super::super::Inbox::new();
+        let id = [7u8; 16];
+        assert!(!inbox.waits_for_a_link(&id));
+        MailHost::outcome(&*inbox, id, SendOutcome::Waiting);
+        assert!(inbox.waits_for_a_link(&id) && inbox.outcome(&id).is_none());
+        MailHost::outcome(&*inbox, id, SendOutcome::Delivered);
+        assert!(!inbox.waits_for_a_link(&id));
+        assert_eq!(inbox.outcome(&id).as_deref(), Some("delivered"));
     }
 
     /// Edge's answer in a node's place is no answer of that node.

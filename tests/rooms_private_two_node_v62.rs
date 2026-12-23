@@ -858,6 +858,10 @@ async fn lets_nobody_in(a: &rooms_support::Node, others: &[&rooms_support::Node]
         now.sort();
         want.sort();
         assert_eq!(now, want, "{step}: somebody was let in; notes {:?}", a.rooms.notes());
+        // Two are in the room: a wrong row would wait for the second voice, and
+        // the roster would not show it.
+        let waits = pending(a, room).await;
+        assert!(!waits.contains("leaf: \"widening\""), "{step}: A wrote somebody in: {waits}; notes {:?}", a.rooms.notes());
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
