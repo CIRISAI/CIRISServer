@@ -376,7 +376,7 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for CallerLoopback {
         parts: &mut axum::http::request::Parts,
         _: &S,
     ) -> Result<Self, Self::Rejection> {
-        Ok(Self(super::loopback::caller_is_loopback(&parts.extensions)))
+        Ok(Self(super::loopback::caller_is_loopback(&parts.extensions, &parts.headers)))
     }
 }
 
@@ -3171,7 +3171,7 @@ async fn signin_state(State(st): State<OAuthState>, req: axum::extract::Request)
     // how a session reaches them, and collapsing the two is how the
     // loopback-only hand-off became invisible to browsers. Same predicate the
     // gate enforces — never a second copy of the rule.
-    let loopback = super::loopback::caller_is_loopback(req.extensions());
+    let loopback = super::loopback::caller_is_loopback(req.extensions(), req.headers());
     let first_run = super::bootstrap::is_first_run(&st.engine).await;
     let managed = crate::deployment::is_managed();
     let callback_base = st.callback_base().await;

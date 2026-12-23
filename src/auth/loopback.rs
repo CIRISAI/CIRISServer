@@ -35,16 +35,19 @@ use axum::{extract::Request, middleware::Next};
 ///
 /// Missing `ConnectInfo` reads NOT loopback: the permissive direction here
 /// would hand a bearer to a caller whose address we could not establish.
-pub fn caller_is_loopback(ext: &axum::http::Extensions) -> bool {
-    ext.get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip().is_loopback())
-        .unwrap_or(false)
+///
+/// `headers` are asked for on purpose (0.7.8): a program on this machine that
+/// passes a request on is a loopback peer too, so the peer alone does not say
+/// that the CALLER is here. A request that carries a forwarding header is
+/// never one of this device's own.
+pub fn caller_is_loopback(ext: &axum::http::Extensions, headers: &axum::http::HeaderMap) -> bool {
+    crate::caller_address::is_own_device(headers, ext.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip()))
 }
 
 pub async fn require_loopback(req: Request, next: Next) -> Response {
     // `ConnectInfo` is injected by `into_make_service_with_connect_info`. Pull it
     // from extensions so a missing value fails closed rather than 500-ing.
-    let is_loopback = caller_is_loopback(req.extensions());
+    let is_loopback = caller_is_loopback(req.extensions(), req.headers());
 
     if is_loopback {
         next.run(req).await
@@ -54,5 +57,41 @@ pub async fn require_loopback(req: Request, next: Next) -> Response {
             "auth.loopback_only",
             "This can only be done on the device itself, not over the network.",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt as _;
+
+    async fn asked(peer: Option<&str>, headers: &[(&str, &str)]) -> StatusCode {
+        let app = axum::Router::new()
+            .route("/x", axum::routing::get(|| async { "in" }))
+            .layer(axum::middleware::from_fn(require_loopback));
+        let mut req = axum::http::Request::builder().uri("/x");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let mut req = req.body(Body::empty()).expect("request");
+        if let Some(p) = peer {
+            req.extensions_mut().insert(ConnectInfo(p.parse::<SocketAddr>().expect("peer")));
+        }
+        app.oneshot(req).await.expect("answer").status()
+    }
+
+    /// Only a caller on this machine that no other program passed on.
+    #[tokio::test]
+    async fn a_request_that_was_passed_on_is_not_this_devices_own() {
+        let here = Some("127.0.0.1:5000");
+        assert_eq!(asked(here, &[]).await, StatusCode::OK);
+        assert_eq!(asked(Some("[::1]:5000"), &[]).await, StatusCode::OK);
+        for h in ["x-forwarded-for", "x-real-ip", "forwarded", "via"] {
+            assert_eq!(asked(here, &[(h, "203.0.113.9")]).await, StatusCode::FORBIDDEN, "{h}");
+        }
+        assert_eq!(asked(here, &[("x-forwarded-for", "127.0.0.1")]).await, StatusCode::FORBIDDEN, "whatever it claims");
+        assert_eq!(asked(Some("203.0.113.9:5000"), &[]).await, StatusCode::FORBIDDEN);
+        assert_eq!(asked(None, &[]).await, StatusCode::FORBIDDEN, "no peer known");
     }
 }

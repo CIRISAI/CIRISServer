@@ -266,7 +266,7 @@ async fn owner_password(
 struct LoopbackFlag(bool);
 
 async fn with_loopback(mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let lb = super::loopback::caller_is_loopback(req.extensions());
+    let lb = super::loopback::caller_is_loopback(req.extensions(), req.headers());
     req.extensions_mut().insert(LoopbackFlag(lb));
     next.run(req).await
 }

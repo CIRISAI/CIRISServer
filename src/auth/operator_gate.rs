@@ -25,7 +25,7 @@ pub async fn is_operator(
     extensions: &axum::http::Extensions,
     headers: &axum::http::HeaderMap,
 ) -> bool {
-    super::loopback::caller_is_loopback(extensions)
+    super::loopback::caller_is_loopback(extensions, headers)
         || crate::federation_peers::require_owner_session(engine, headers)
             .await
             .is_ok()
@@ -37,7 +37,7 @@ pub async fn require_operator(
     req: Request,
     next: Next,
 ) -> Response {
-    if super::loopback::caller_is_loopback(req.extensions()) {
+    if super::loopback::caller_is_loopback(req.extensions(), req.headers()) {
         return next.run(req).await;
     }
     match crate::federation_peers::require_owner_session(&engine, req.headers()).await {

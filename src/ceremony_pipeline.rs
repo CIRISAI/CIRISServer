@@ -561,7 +561,7 @@ pub(crate) async fn owner_or_loopback(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if crate::auth::loopback::caller_is_loopback(req.extensions()) {
+    if crate::auth::loopback::caller_is_loopback(req.extensions(), req.headers()) {
         return next.run(req).await;
     }
     match crate::owner_gate::owner_caller(&e, req.headers(), false).await {

@@ -20,7 +20,7 @@ use axum::http::HeaderMap;
 
 /// Headers a proxy adds. A request carrying any of them did not come straight
 /// from this device.
-const FORWARDING: [&str; 4] = ["x-forwarded-for", "x-real-ip", "forwarded", "via"];
+pub(crate) const FORWARDING: [&str; 4] = ["x-forwarded-for", "x-real-ip", "forwarded", "via"];
 
 /// Loopback, RFC 1918 and IPv6 unique-local: where a node's own proxy is.
 pub(crate) fn is_trusted_proxy(ip: IpAddr) -> bool {

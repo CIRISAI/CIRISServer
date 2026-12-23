@@ -764,9 +764,6 @@ async fn reads() -> axum::Json<crate::gone::persist::observe::TelemetrySnapshot>
     axum::Json(crate::gone::persist::observe::snapshot())
 }
 
-/// Headers a reverse proxy adds when it relays a request.
-const FORWARDING_HEADERS: &[&str] = &["forwarded", "x-forwarded-for", "x-real-ip"];
-
 /// The always-on read answers only callers that reached this socket directly.
 /// A same-host reverse proxy connects from loopback, so behind one the
 /// loopback guard alone would admit every remote request it forwards
@@ -778,10 +775,7 @@ pub(crate) async fn require_direct(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
-    if FORWARDING_HEADERS
-        .iter()
-        .any(|h| req.headers().contains_key(*h))
-    {
+    if crate::caller_address::FORWARDING.iter().any(|h| req.headers().contains_key(*h)) {
         return (
             axum::http::StatusCode::FORBIDDEN,
             "diagnostics are served to direct loopback callers only, not through a proxy",

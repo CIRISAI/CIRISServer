@@ -80,8 +80,8 @@ async fn plain_health() -> Json<serde_json::Value> {
 /// node reports `status: "ok"` with no `cognitive_state` — that field appears only
 /// when an agent enriches this endpoint (optional). `services` is the server's own
 /// (empty at this layer; the agent adds its service map).
-async fn server_health(extensions: axum::http::Extensions) -> Json<serde_json::Value> {
-    Json(for_caller(node_health(), &extensions))
+async fn server_health(headers: axum::http::HeaderMap, extensions: axum::http::Extensions) -> Json<serde_json::Value> {
+    Json(for_caller(node_health(), &extensions, &headers))
 }
 
 /// Health is public: status, version and the conformance fingerprint stay
@@ -90,8 +90,9 @@ async fn server_health(extensions: axum::http::Extensions) -> Json<serde_json::V
 fn for_caller(
     mut health: serde_json::Value,
     extensions: &axum::http::Extensions,
+    headers: &axum::http::HeaderMap,
 ) -> serde_json::Value {
-    if !crate::auth::loopback::caller_is_loopback(extensions) {
+    if !crate::auth::loopback::caller_is_loopback(extensions, headers) {
         if let Some(data) = health["data"].as_object_mut() {
             data.remove("resources");
         }
@@ -219,7 +220,7 @@ async fn folded_health(
     extensions: axum::http::Extensions,
     headers: axum::http::HeaderMap,
 ) -> Json<serde_json::Value> {
-    let mut out = for_caller(node_health(), &extensions);
+    let mut out = for_caller(node_health(), &extensions, &headers);
     let Some(upstream) = st.upstream.as_deref() else {
         out["data"]["agent"] = serde_json::json!({ "folded": false, "reachable": false });
         return Json(out);

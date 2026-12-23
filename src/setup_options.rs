@@ -532,7 +532,7 @@ async fn gate(
     post: bool,
 ) -> Result<(), Response> {
     if crate::auth::bootstrap::is_first_run(&st.engine).await {
-        if !post || crate::auth::loopback::caller_is_loopback(ext) {
+        if !post || crate::auth::loopback::caller_is_loopback(ext, headers) {
             return Ok(());
         }
         return Err(crate::auth::refusal::refuse(
