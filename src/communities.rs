@@ -277,13 +277,19 @@ fn rfc3339(ms: u64) -> String {
 /// label for it; else, for a two-person chat, the name of the person it is
 /// with; else the name its founding states; `None` when none of those.
 pub(crate) async fn room_display_name(st: &ChatState, room: &RoomView, owner: &Owner) -> Option<String> {
+    let other = st.rooms.pair_with(&room.group).await;
+    room_display_name_of(st, room, owner, other.as_deref()).await
+}
+
+/// [`room_display_name`] where the caller knows whom the room is a chat with.
+async fn room_display_name_of(st: &ChatState, room: &RoomView, owner: &Owner, pair_with: Option<&str>) -> Option<String> {
     st.rooms.names_ready().await;
     if let Some(l) = st.rooms.room_label(&owner.key_id, &room.group) {
         return Some(l);
     }
-    if let Some(other) = st.rooms.pair_with(&room.group).await {
+    if let Some(other) = pair_with {
         // A two-person chat's founding name is not a name anyone chose.
-        return st.rooms.display_name(&owner.key_id, &other);
+        return st.rooms.display_name(&owner.key_id, other);
     }
     room.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned)
 }
@@ -295,6 +301,11 @@ async fn room_json(st: &ChatState, room: &RoomView, owner: &Owner) -> serde_json
         .await
         .ok()
         .flatten();
+    room_json_as(st, room, owner, me).await
+}
+
+/// [`room_json`] where the caller knows the key that speaks for the owner.
+async fn room_json_as(st: &ChatState, room: &RoomView, owner: &Owner, me: Option<String>) -> serde_json::Value {
     let role_of = |k: &str| {
         if room.founders.iter().any(|f| f == k) {
             "founder"
@@ -307,7 +318,7 @@ async fn room_json(st: &ChatState, room: &RoomView, owner: &Owner) -> serde_json
         roles.entry(role_of(k)).or_default().push(k);
     }
     let pair_with = st.rooms.pair_with(&room.group).await;
-    let display_name = room_display_name(st, room, owner).await;
+    let display_name = room_display_name_of(st, room, owner, pair_with.as_deref()).await;
     serde_json::json!({
         "community_id": room.group,
         "name": room.name,
@@ -471,18 +482,24 @@ async fn list_communities(State(st): State<ChatState>, headers: HeaderMap) -> Re
         Err(r) => return r,
     };
     read_mail_unless_busy(&st, &headers, &owner).await;
-    let rooms = match st.rooms.rooms_of(&owner.key_id).await {
+    // An app that waits long for the list asks again meanwhile: all who ask
+    // now are answered by one reading (0.7.7; a phone had 31 of them open).
+    st.list_once(&owner, "communities", "", |st, owner| async move { communities(&st, &owner).await }).await
+}
+
+async fn communities(st: &ChatState, owner: &Owner) -> Response {
+    let rooms = match st.rooms.seated_rooms(&owner.key_id).await {
         Ok(r) => r,
         Err(r) => return answer(r),
     };
     let mut out = Vec::new();
-    for r in &rooms {
+    for (r, me) in rooms {
         // A pair room of ours that lost a both-opened race is left out: the
         // pair lives in the room that won (`settle_pair_races`).
         if st.rooms.superseded_by(&r.group).await.is_some() {
             continue;
         }
-        out.push(room_json(&st, r, &owner).await);
+        out.push(room_json_as(st, &r, owner, Some(me)).await);
     }
     let total = out.len();
     Json(serde_json::json!({ "communities": out, "total": total, "resume": null })).into_response()
@@ -1233,7 +1250,12 @@ async fn list_messages(State(st): State<ChatState>, headers: HeaderMap, Path(id)
         Err(r) => return r,
     };
     read_mail_unless_busy(&st, &headers, &owner).await;
-    let room = match room_as_chat_member(&st, &owner, &id).await {
+    let room = id.clone();
+    st.list_once(&owner, "chat/messages", &id, |st, owner| async move { messages(&st, &owner, &room).await }).await
+}
+
+async fn messages(st: &ChatState, owner: &Owner, id: &str) -> Response {
+    let room = match room_as_chat_member(st, owner, id).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1244,7 +1266,7 @@ async fn list_messages(State(st): State<ChatState>, headers: HeaderMap, Path(id)
     let mut messages: Vec<serde_json::Value> = ms
         .iter()
         .filter(|m| m.dimension != rooms::FILE_DIMENSION)
-        .map(|m| message_json(&st.rooms, &room, &owner, m))
+        .map(|m| message_json(&st.rooms, &room, owner, m))
         .collect();
     crate::room_moderation::hold_items(&st.rooms, &room, &owner.key_id, &mut messages).await;
     Json(serde_json::json!({
@@ -1710,7 +1732,11 @@ async fn read_drive(State(st): State<ChatState>, headers: HeaderMap) -> Response
         Ok(o) => o,
         Err(r) => return r,
     };
-    let rooms_ = match self_rooms(&st, &owner).await {
+    st.list_once(&owner, "drive", "", |st, owner| async move { drive(&st, &owner).await }).await
+}
+
+async fn drive(st: &ChatState, owner: &Owner) -> Response {
+    let rooms_ = match self_rooms(st, owner).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1720,7 +1746,7 @@ async fn read_drive(State(st): State<ChatState>, headers: HeaderMap) -> Response
             Ok(ms) => {
                 let mut here = Vec::new();
                 for m in ms.iter().filter(|m| m.dimension == rooms::FILE_DIMENSION && m.status == "live") {
-                    here.push(file_json_full(&st, room, m).await);
+                    here.push(file_json_full(st, room, m).await);
                 }
                 crate::room_moderation::hold_items(&st.rooms, room, &owner.key_id, &mut here).await;
                 files_.extend(here);
@@ -1741,7 +1767,11 @@ async fn read_notes(State(st): State<ChatState>, headers: HeaderMap) -> Response
         Ok(o) => o,
         Err(r) => return r,
     };
-    let rooms_ = match self_rooms(&st, &owner).await {
+    st.list_once(&owner, "notes", "", |st, owner| async move { notes(&st, &owner).await }).await
+}
+
+async fn notes(st: &ChatState, owner: &Owner) -> Response {
+    let rooms_ = match self_rooms(st, owner).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1753,7 +1783,7 @@ async fn read_notes(State(st): State<ChatState>, headers: HeaderMap) -> Response
                     .iter()
                     .filter(|m| m.dimension != rooms::FILE_DIMENSION && m.status == "live")
                     .filter(|m| m.inner.as_ref().and_then(|v| inner_text(v, "t")).as_deref() == Some("text"))
-                    .map(|m| message_json(&st.rooms, room, &owner, m))
+                    .map(|m| message_json(&st.rooms, room, owner, m))
                     .collect();
                 crate::room_moderation::hold_items(&st.rooms, room, &owner.key_id, &mut here).await;
                 notes.extend(here);

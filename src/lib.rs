@@ -403,6 +403,8 @@ pub mod room_binding;
 pub mod room_moderation;
 /// 0.6 rev 11: the room mail loop (binding flows and answers with no route read).
 pub mod room_mail;
+/// 0.7.7: identical reads open together are computed once; readings kept while the store stands still.
+pub mod shared_read;
 pub mod scrub;
 /// **This node's own signing identity, resolved from the engine rather than
 /// accepted as a parameter** (CIRISServer#372 Level 2). The `--key-id` CLI flag

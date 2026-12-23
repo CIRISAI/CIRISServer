@@ -1124,19 +1124,17 @@ where
 {
     use crate::gone::persist::federation::Error as FedError;
     let family = ciris_verify_core::namespace_match::family_id(OWNERSHIP_FAMILY);
-    // The SHARED scan (persist 62.5.0: one per store change, for every
-    // reader). `Scan::of` here built a whole-store scan of its own on every
-    // needed-peer pass, once a minute on every node, a seat included.
-    let scan = ciris_persist::ask::rows::Scan::shared(dir)
+    // By the store's index of who signed what (persist 62.7.0). Until 0.7.7
+    // this read a scan of the whole store, strangers' public rows included:
+    // every row read and decoded at the first ask after a start, and the scan
+    // carried forward at every change, for a person's handful of bindings.
+    let signed = ciris_persist::ask::rows::rows_by_signer(dir, person)
         .await
-        .map_err(|e| FedError::Backend(format!("scan: {e}")))?;
-    let subs: std::collections::BTreeSet<String> = scan
-        .rows
-        .values()
-        .filter(|r| r.family == family && r.keys.iter().any(|k| k.as_str() == person))
-        .map(|r| r.sub.clone())
-        .collect();
-    Ok(subs)
+        .map_err(|e| FedError::Backend(format!("rows_by_signer: {e}")))?;
+    let heads = ciris_persist::ask::rows::heads(dir, &signed)
+        .await
+        .map_err(|e| FedError::Backend(format!("heads: {e}")))?;
+    Ok(heads.values().filter(|h| h.family == family).map(|h| h.sub.clone()).collect())
 }
 
 async fn node_owner_in<D>(dir: &D, node: &str) -> Result<Option<String>, String>
@@ -1193,10 +1191,22 @@ where
     if ids.is_empty() {
         return Ok(None);
     }
-    let reading = ciris_persist::ask::seats::owner_reading(dir, &node.to_owned(), &ids, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref()))
-        .await
-        .map_err(|e| format!("owner_reading: {e}"))?;
-    Ok(reading.owner)
+    // Every request of the owner asks who owns this node, and the reading
+    // gathers and concludes the owner's whole key lane. It is a function of
+    // the held statements, of the bindings asked about and of this device's
+    // own keys: read again when one of those changed, and never otherwise.
+    static KEPT: std::sync::LazyLock<crate::shared_read::KeptReadings<Option<String>>> =
+        std::sync::LazyLock::new(crate::shared_read::KeptReadings::default);
+    let own = crate::rooms::own_keys();
+    let of = format!("{node} {} {own:?}", ids.iter().map(|i| i.hex()).collect::<Vec<_>>().join(","));
+    let whom = node.to_owned();
+    let read = async {
+        ciris_persist::ask::seats::owner_reading(dir, &whom, &ids, ciris_persist::ask::seats::Reader::of_keys(own.as_ref()))
+            .await
+            .map(|r| r.owner)
+            .map_err(|e| format!("owner_reading: {e}"))
+    };
+    KEPT.get(dir, &of, read).await
 }
 
 /// Persist's owner reading of `node` over exactly `bindings`, with nothing

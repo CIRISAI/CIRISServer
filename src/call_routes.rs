@@ -881,6 +881,8 @@ impl Calls {
     fn forget(&self, room: &str, why: &str) -> Option<Arc<Joined>> {
         let j = lock(&self.joined).remove(room);
         if let Some(j) = &j {
+            // The room list says whether a room's call is joined here.
+            crate::shared_read::changed();
             let others = j.others_present();
             if left_call_is_over(why, !others.is_empty()) {
                 mark_call_over(j.call_id);
@@ -985,7 +987,8 @@ impl Calls {
                 return Vec::new();
             }
         };
-        for at in crate::room_binding::nodes_in_room(&self.engine, room).await {
+        let voices: BTreeSet<String> = keys.iter().map(|(voice, _)| voice.clone()).collect();
+        for at in crate::room_binding::nodes_in_room_by(&self.engine, room, &voices).await {
             if at.node != self.node && keys.contains(&(at.voice.clone(), at.key.clone())) {
                 book.seat(room, &at.node, &at.voice, &at.key);
             }
@@ -1464,6 +1467,7 @@ impl Calls {
             j.events.put(Some("waiting".into()), json!({ "type": "call_waiting", "cause": cause }));
         }
         lock(&self.joined).insert(room.to_owned(), Arc::clone(&j));
+        crate::shared_read::changed();
         self.ensure_pump(wire.clone());
         if !waits {
             // In the call's group at once (this node founded it, or was in it).
@@ -1645,6 +1649,7 @@ impl Calls {
                 map.remove(room);
             }
         }
+        crate::shared_read::changed();
         tracing::info!(room, cause = summary.cause, "call: ended by the wire");
         j.events.put(
             None,
@@ -2262,8 +2267,10 @@ impl Calls {
     /// cannot count it); the client shows "Call live" without a number.
     pub async fn call_summary(&self, view: &crate::rooms::RoomView) -> serde_json::Value {
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
-        let rows = self.rooms.call_rows(view).await;
         let here = self.current(&view.group);
+        // Outside a call only a row of the last minute counts; no other is read.
+        let since_ms = if here.is_some() { 0 } else { now.saturating_sub(LIVE_WINDOW_MS) };
+        let rows = self.rooms.call_rows_since(view, since_ms).await;
         // The row of the call this node is in, else the newest live row.
         let row = match &here {
             Some(j) => rows

@@ -103,18 +103,23 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
         crate::communities::settle_pair_races(&st, &owner.key_id, &w).await;
         owner
     };
+    // Worked out once for everybody who asks now (`crate::shared_read`).
+    st.list_once(&owner, "self/invites", "", |st, owner| async move { invites_held(&st, &owner).await }).await
+}
+
+async fn invites_held(st: &ChatState, owner: &crate::contacts_chat::Owner) -> Response {
+    let held = match st.rooms.invitations().await {
+        Ok(h) => h,
+        Err(r) => return refuse(StatusCode::SERVICE_UNAVAILABLE, r.reason, "The inbox is not readable.", r.detail),
+    };
     let mut pairs = std::collections::HashMap::new();
-    for i in st.rooms.invitations().await.unwrap_or_default() {
+    for i in &held {
         if let Some(o) = i.pair_with.as_deref() {
             if let Ok(Some(r)) = st.rooms.pair_room(&owner.key_id, o).await {
                 pairs.insert(o.to_owned(), r.group);
             }
         }
     }
-    let held = match st.rooms.invitations().await {
-        Ok(h) => h,
-        Err(r) => return refuse(StatusCode::SERVICE_UNAVAILABLE, r.reason, "The inbox is not readable.", r.detail),
-    };
     // When each invitation's proposal closes: the held proposal row's own
     // `expires_at`; when the row is not held, the latest it can be (the
     // proposal lifetime from arrival).
@@ -165,7 +170,7 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
     Json(serde_json::json!({
         "invitee_key_id": owner.key_id,
         "invites": invites,
-        "contact_requests": crate::contacts_chat::contact_requests_of(&st, &owner).await.unwrap_or_default(),
+        "contact_requests": crate::contacts_chat::contact_requests_of(st, owner).await.unwrap_or_default(),
     }))
     .into_response()
 }

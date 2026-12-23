@@ -246,6 +246,11 @@ impl OpenedBindings {
         lock(&self.nodes).get(&(room.to_owned(), room_key.to_owned())).cloned()
     }
 
+    /// The room keys of `room` whose node a carried row named.
+    pub(crate) fn noted_in(&self, room: &str) -> Vec<String> {
+        lock(&self.nodes).keys().filter(|(r, _)| r == room).map(|(_, k)| k.clone()).collect()
+    }
+
     /// Every binding opened here: `(room, room key, binding)`.
     #[must_use]
     pub fn all(&self) -> Vec<(String, String, OpenedBinding)> {
@@ -328,20 +333,77 @@ pub struct InRoom {
 /// `key` is what a held statement says: a caller checks it against the keys
 /// the room seats (`seats::wrap_set_to`), since a row can also hold a
 /// statement that proves nothing.
+///
+/// It reads every owner binding held, strangers' included:
+/// [`nodes_in_room_by`] where the room's voices are known.
 pub async fn nodes_in_room(engine: &Engine, room: &str) -> Vec<InRoom> {
     let dir = engine.federation_directory();
     let family = ciris_verify_core::namespace_match::family_id(crate::auth::ownership::OWNERSHIP_FAMILY);
-    let Ok(ids) = ciris_persist::ask::rows::rows_by_family(dir.as_ref(), &family).await else {
-        return Vec::new();
+    let read = async {
+        match ciris_persist::ask::rows::rows_by_family(dir.as_ref(), &family).await {
+            Ok(ids) => in_room_among(engine, room, ids).await,
+            Err(_) => Err(Vec::new()),
+        }
     };
-    let mut out = Vec::new();
+    IN_ROOM.get(dir.as_ref(), room, read).await.unwrap_or_else(|in_part| in_part)
+}
+
+/// Who is where in each room, as last read: a function of the held statements
+/// alone, asked for every room at every redial of the contacts.
+static IN_ROOM: std::sync::LazyLock<crate::shared_read::KeptReadings<Vec<InRoom>>> =
+    std::sync::LazyLock::new(crate::shared_read::KeptReadings::default);
+
+/// [`nodes_in_room`], kept to the bindings that one of `voices` wrote (an
+/// in-room binding's author is the voice its room key signs as), found by
+/// persist's index of a family by author.
+pub async fn nodes_in_room_by(engine: &Engine, room: &str, voices: &std::collections::BTreeSet<String>) -> Vec<InRoom> {
+    let dir = engine.federation_directory();
+    let family = ciris_verify_core::namespace_match::family_id(crate::auth::ownership::OWNERSHIP_FAMILY);
+    let read = async {
+        let mut ids = std::collections::BTreeSet::new();
+        for voice in voices {
+            match dir.edition2_rows_authored_in_family(&family, voice).await {
+                Ok(of_voice) => ids.extend(of_voice),
+                // A store with no such index answers by the walk.
+                Err(e) => {
+                    tracing::debug!(room, error = %e, "binding: a voice's owner bindings are not read by their author");
+                    return Err(nodes_in_room(engine, room).await);
+                }
+            }
+        }
+        in_room_among(engine, room, ids).await
+    };
+    IN_ROOM.get(dir.as_ref(), &format!("{room} {voices:?}"), read).await.unwrap_or_else(|in_part| in_part)
+}
+
+/// The bindings of `room` among the rows `ids`. `Err`: what could be read, where
+/// the store failed on a row.
+async fn in_room_among(
+    engine: &Engine,
+    room: &str,
+    ids: impl IntoIterator<Item = ciris_persist::federation::edition2::names::RowId>,
+) -> Result<Vec<InRoom>, Vec<InRoom>> {
+    let dir = engine.federation_directory();
+    let (mut out, mut whole) = (Vec::new(), true);
     for id in ids {
-        let Ok(voices) = dir.edition2_voices(&id).await else { continue };
+        let Ok(voices) = dir.edition2_voices(&id).await else {
+            whole = false;
+            continue;
+        };
         let Some((author, node, r)) = voices.iter().find_map(|st| in_room_binding_of(st)) else {
             continue;
         };
-        if r != room || !seats::row_concluded(dir.as_ref(), &id).await.unwrap_or(false) {
+        if r != room {
             continue;
+        }
+        match seats::row_concluded(dir.as_ref(), &id).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            // One that waits for a row waits for a change of the store.
+            Err(e) => {
+                whole &= !matches!(e, seats::AskError::Directory(_) | seats::AskError::Gather(_));
+                continue;
+            }
         }
         for st in &voices {
             let Ok(said) = ciris_persist::ask::rows::decode_statement(st) else { continue };
@@ -354,7 +416,7 @@ pub async fn nodes_in_room(engine: &Engine, room: &str) -> Vec<InRoom> {
             }
         }
     }
-    out
+    if whole { Ok(out) } else { Err(out) }
 }
 
 /// The node `room_key` reaches in `room`, by the chain above; `None` when any
