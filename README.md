@@ -323,7 +323,9 @@ target, root)`, the same check the node runs on itself.
 
 **A server opens a port on your router.** A node you install this way, with no
 setup wizard, asks the router (PCP, NAT-PMP or UPnP) to open its mesh port, so
-that other nodes reach it directly. It never opens the API's port, and a host with
+that other nodes reach it directly. Strangers on the internet can then find the port
+and learn the node's public ID, and possibly its owner's, but can't read messages or
+files. It never opens the API's port, and a host with
 a public address of its own asks nobody. A cloud host behind its provider's own
 address translation looks like a home and asks; switch it off there. That works
 before the first start too:
