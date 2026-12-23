@@ -8133,6 +8133,9 @@ impl RoomsHost {
                 }
             }
             if !ends_here.is_empty() {
+                // The person's own leave, signed on another of their devices
+                // (CIRISServer#1071): this device follows it.
+                self.follow_leave_elsewhere(&v, &ends_here).await;
                 self.close_ended(&room, &v, &ends_here).await?;
             }
         }
@@ -8203,6 +8206,9 @@ impl RoomsHost {
             if let Err(e) = self.reach_room(&room, &v).await {
                 tracing::debug!(refusal = %e, room = %room.group, "rooms: mints not reached on admission");
             }
+            // At start: a leave signed on another device while this one was
+            // off (CIRISServer#1071).
+            self.follow_leave_elsewhere(&v, &ends).await;
             self.close_ended(&room, &v, &ends).await?;
         }
         Ok(())
