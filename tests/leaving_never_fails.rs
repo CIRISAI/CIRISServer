@@ -2,7 +2,7 @@
 //! refusals the app's cards key on (CIRISServer#1072), on ONE node in
 //! process (no mesh). The leaves that need more than one node are in
 //! `rooms_private_two_node_v62.rs` and the harness
-//! (`harness/scenarios_077/rooms_scenarios.py`).
+//! (CIRISHarness).
 //!
 //! - The last member of a private room, its founder and only duty holder,
 //!   leaves: the resignation is signed by the room key this node holds (no

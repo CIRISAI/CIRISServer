@@ -552,7 +552,7 @@ async fn check_and_assemble(
                 StatusCode::NOT_IMPLEMENTED,
                 "accord.device.wrapped_not_served",
                 "This node cannot open a wrapped second half without writing it to disk, which it never does. \
-                 Use the plain seed on your stick.",
+                 Nothing was signed.",
             )))
         }
     };

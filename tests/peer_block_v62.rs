@@ -19,7 +19,7 @@
 //! On `rooms_support` (a claimed node with its owner session and the chat
 //! router, where `peer_block::routes` is mounted), no mesh: what crosses
 //! nodes is `peer_block_gate_v62` and the harness scenario
-//! (`harness/scenarios_077/block_scenarios.py`). The peer is a second node's
+//! (CIRISHarness). The peer is a second node's
 //! person, whose record is given to the first node as a contact's would be.
 //!
 //! The unblocks run persist's withdrawal door (about 1 MB of stack in a debug
