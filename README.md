@@ -323,8 +323,10 @@ target, root)`, the same check the node runs on itself.
 
 **A server opens a port on your router.** A node you install this way, with no
 setup wizard, asks the router (PCP, NAT-PMP or UPnP) to open its mesh port, so
-that other nodes reach it directly. It never opens the API's port. To switch it
-off, before or after the first start:
+that other nodes reach it directly. It never opens the API's port, and a host with
+a public address of its own asks nobody. A cloud host behind its provider's own
+address translation looks like a home and asks; switch it off there. That works
+before the first start too:
 
 ```bash
 ciris-server config set transport.port_mapping false --home <the node's home>

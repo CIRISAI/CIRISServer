@@ -834,6 +834,17 @@ fn spawn_path_log(mut rx: tokio::sync::mpsc::Receiver<ciris_edge::mesh::path_eve
     });
 }
 
+/// Whose word it is that this node may ask the router: the operator's who
+/// installed a server, or the owner's own yes.
+fn router_consent() -> ciris_edge::mesh::rns::ConsentReason {
+    use ciris_edge::mesh::rns::ConsentReason;
+    if crate::host_kind::is_server_install() {
+        ConsentReason::ServerInstall
+    } else {
+        ConsentReason::PortMappingOptIn
+    }
+}
+
 /// The bootstrap peers edge reads as LAN peers (RFC 1918, link-local,
 /// unique-local), by edge's own classifier, so this host and edge cannot
 /// disagree about which address needs the user's consent.
@@ -864,9 +875,9 @@ impl MeshRuntime {
     /// # Errors
     /// Edge's, as text.
     pub async fn set_port_mapping(&self, on: bool) -> std::result::Result<(), String> {
-        use ciris_edge::mesh::rns::{ConsentReason, LocalNetworkConsent};
+        use ciris_edge::mesh::rns::LocalNetworkConsent;
         let consent = if on {
-            LocalNetworkConsent::Given { reason: ConsentReason::PortMappingOptIn }
+            LocalNetworkConsent::Given { reason: router_consent() }
         } else {
             LocalNetworkConsent::NotGiven
         };
@@ -932,7 +943,7 @@ impl MeshRuntime {
                 "mesh: router port mapping is on (the owner's yes, or a server's default); edge asks the router for the \
                  mesh listener's TCP port and the facilitator's UDP port (never the HTTP API)"
             );
-            rns = rns.with_local_network_consent(ciris_edge::mesh::rns::ConsentReason::PortMappingOptIn);
+            rns = rns.with_local_network_consent(router_consent());
         }
         rns.interfaces.extend(s.interfaces.iter().cloned());
         rns.enable_transport = s.transport;
