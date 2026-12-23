@@ -628,6 +628,7 @@ fn start_mesh(
             listen,
             bootstrap,
             ws: crate::mesh_runtime::WebSocketMesh::default(),
+            serve_nodes: Vec::new(),
             announced,
             owned,
             mail_host: None,

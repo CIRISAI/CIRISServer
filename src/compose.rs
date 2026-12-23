@@ -766,6 +766,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // now config:* objects with baked defaults. A malformed listen_addr falls back
     // to the value `from_home` already baked in (never wedge boot on a bad row).
     let mut cfg = cfg;
+    let mut serve_nodes: Vec<std::net::SocketAddr> = Vec::new();
     match LISTEN_OVERRIDE
         .get()
         .copied()
@@ -795,6 +796,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         // node's first peer and direct-link helper.
         let mut peers = canonical_bootstrap_addrs(&engine, &this_node).await;
         let n_canonical = peers.len();
+        serve_nodes.clone_from(&peers);
         for a in crate::config::parse_bootstrap_peers(initial_config.bootstrap_peers.iter().cloned()) {
             if !peers.contains(&a) {
                 peers.push(a);
@@ -1036,6 +1038,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 .collect(),
                 bootstrap: crate::config::parse_bootstrap_ws(initial_config.bootstrap_ws.iter().cloned()),
             },
+            serve_nodes: serve_nodes.clone(),
             // The headless server serves its route to any dialler, unless
             // its owner chose an unannounced node at first run.
             announced: setup_choices.map_or(true, |c| c.announce),

@@ -429,10 +429,10 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
- "sha1",
+ "sha1 0.10.7",
  "sync_wrapper",
  "tokio",
- "tokio-tungstenite",
+ "tokio-tungstenite 0.29.0",
  "tower",
  "tower-layer",
  "tower-service",
@@ -975,8 +975,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-edge"
-version = "47.6.3"
-source = "git+https://github.com/CIRISAI/CIRISEdge?rev=b8a4b8f3c77c3722b0ef3b6d16356773dc38ab75#b8a4b8f3c77c3722b0ef3b6d16356773dc38ab75"
+version = "47.7.0"
+source = "git+https://github.com/CIRISAI/CIRISEdge?rev=a1210aa955fede9a6f542d56021fc02e1c38682f#a1210aa955fede9a6f542d56021fc02e1c38682f"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1145,7 +1145,7 @@ dependencies = [
  "subtle",
  "thumbhash",
  "tokio",
- "tokio-tungstenite",
+ "tokio-tungstenite 0.29.0",
  "tower",
  "tracing",
  "tracing-appender",
@@ -3879,7 +3879,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 [[package]]
 name = "leviculum-announce-policy"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.7#3f682c265aa8a91a1645339e31634307709edf84"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d225ae92cc15900e4f0b74eb43de685479eb4e2#2d225ae92cc15900e4f0b74eb43de685479eb4e2"
 dependencies = [
  "leviculum-telemetry-policy",
 ]
@@ -3887,7 +3887,7 @@ dependencies = [
 [[package]]
 name = "leviculum-ble-tx"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.7#3f682c265aa8a91a1645339e31634307709edf84"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d225ae92cc15900e4f0b74eb43de685479eb4e2#2d225ae92cc15900e4f0b74eb43de685479eb4e2"
 dependencies = [
  "embassy-sync",
  "leviculum-core",
@@ -3896,15 +3896,15 @@ dependencies = [
 [[package]]
 name = "leviculum-channel-access"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.7#3f682c265aa8a91a1645339e31634307709edf84"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d225ae92cc15900e4f0b74eb43de685479eb4e2#2d225ae92cc15900e4f0b74eb43de685479eb4e2"
 dependencies = [
  "leviculum-core",
 ]
 
 [[package]]
 name = "leviculum-core"
-version = "0.34.0+ciris.7"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.7#3f682c265aa8a91a1645339e31634307709edf84"
+version = "0.35.0+ciris.4"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d225ae92cc15900e4f0b74eb43de685479eb4e2#2d225ae92cc15900e4f0b74eb43de685479eb4e2"
 dependencies = [
  "aes 0.8.4",
  "cbc",
@@ -3921,8 +3921,8 @@ dependencies = [
 
 [[package]]
 name = "leviculum-lxmf"
-version = "0.34.0+ciris.7"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.7#3f682c265aa8a91a1645339e31634307709edf84"
+version = "0.35.0+ciris.4"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d225ae92cc15900e4f0b74eb43de685479eb4e2#2d225ae92cc15900e4f0b74eb43de685479eb4e2"
 dependencies = [
  "leviculum-core",
  "rand_core 0.6.4",
@@ -3934,12 +3934,20 @@ dependencies = [
 [[package]]
 name = "leviculum-queue-budget"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.7#3f682c265aa8a91a1645339e31634307709edf84"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d225ae92cc15900e4f0b74eb43de685479eb4e2#2d225ae92cc15900e4f0b74eb43de685479eb4e2"
+
+[[package]]
+name = "leviculum-serial-mux"
+version = "0.1.0"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d225ae92cc15900e4f0b74eb43de685479eb4e2#2d225ae92cc15900e4f0b74eb43de685479eb4e2"
+dependencies = [
+ "leviculum-core",
+]
 
 [[package]]
 name = "leviculum-std"
-version = "0.34.0+ciris.7"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.7#3f682c265aa8a91a1645339e31634307709edf84"
+version = "0.35.0+ciris.4"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d225ae92cc15900e4f0b74eb43de685479eb4e2#2d225ae92cc15900e4f0b74eb43de685479eb4e2"
 dependencies = [
  "bluer",
  "clap 4.6.6",
@@ -3956,12 +3964,15 @@ dependencies = [
  "leviculum-core",
  "leviculum-lxmf",
  "leviculum-queue-budget",
+ "leviculum-serial-mux",
  "libc",
  "md-5 0.10.6",
  "metrics",
  "rand_core 0.6.4",
+ "rmp",
  "rmp-serde",
  "rmpv",
+ "rustls",
  "serde",
  "serde-pickle",
  "serde_json",
@@ -3970,15 +3981,17 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tokio-serial",
+ "tokio-tungstenite 0.30.0",
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
 name = "leviculum-telemetry-policy"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.7#3f682c265aa8a91a1645339e31634307709edf84"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d225ae92cc15900e4f0b74eb43de685479eb4e2#2d225ae92cc15900e4f0b74eb43de685479eb4e2"
 
 [[package]]
 name = "libbz2-rs-sys"
@@ -6804,6 +6817,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.0",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7579,7 +7603,23 @@ dependencies = [
  "futures-util",
  "log",
  "tokio",
- "tungstenite",
+ "tungstenite 0.29.0",
+]
+
+[[package]]
+name = "tokio-tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
+dependencies = [
+ "futures-util",
+ "log",
+ "rustls",
+ "rustls-pki-types",
+ "tokio",
+ "tokio-rustls",
+ "tungstenite 0.30.0",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -7809,7 +7849,25 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
- "sha1",
+ "sha1 0.10.7",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.10.2",
+ "rustls",
+ "rustls-pki-types",
+ "sha1 0.11.0",
  "thiserror 2.0.20",
 ]
 
@@ -8802,7 +8860,7 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_repr",
- "sha1",
+ "sha1 0.10.7",
  "static_assertions",
  "tokio",
  "tracing",

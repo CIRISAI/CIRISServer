@@ -240,6 +240,7 @@ fn mesh_start(home: &std::path::Path, key: &str, listen: SocketAddr, bootstrap: 
         listen: Some(listen),
         bootstrap,
         ws: Default::default(),
+        serve_nodes: Vec::new(),
         announced: true,
         owned,
         mail_host: None,

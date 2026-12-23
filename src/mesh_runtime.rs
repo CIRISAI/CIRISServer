@@ -115,6 +115,9 @@ pub struct MeshStart {
     pub bootstrap: Vec<SocketAddr>,
     /// The WebSocket listeners and peers the owner named, if any.
     pub ws: WebSocketMesh,
+    /// The addresses of the trust root's serve nodes, this node's own left out:
+    /// who may be asked to help with a direct link ([`direct_settings`]).
+    pub serve_nodes: Vec<SocketAddr>,
     /// An announced node hands its hello set to any dialler.
     pub announced: bool,
     /// The host holds an owner binding for this node.
@@ -748,6 +751,11 @@ pub struct DirectSettings {
 ///   (`port_override`, `CIRIS_DIRECT_LINK_FACILITATOR_PORT`, moves it; 0 turns
 ///   serving off) and answers on the next port too.
 ///
+/// * The other serve nodes of the trust root (`serve_nodes`) are asked in turn
+///   when the first says nothing (0.7.7): until then one silent host ended
+///   every new direct link. Only they: whoever is asked sees this node's
+///   address. A facilitator named by hand stays the only one.
+///
 /// Whether an address may be shown to a given peer is edge's question of the
 /// store (CC 5.4.6), asked per proposal; nothing here decides it.
 #[must_use]
@@ -757,6 +765,7 @@ pub fn direct_settings(
     bootstrap: &[SocketAddr],
     facilitator: Option<&str>,
     port_override: Option<&str>,
+    serve_nodes: &[SocketAddr],
 ) -> DirectSettings {
     let chosen = facilitator.map(str::trim);
     let proposing = !chosen.is_some_and(|v| v.is_empty() || v.eq_ignore_ascii_case("off"));
@@ -779,6 +788,14 @@ pub fn direct_settings(
             first.and_then(|a| a.port().checked_add(1).map(|p| SocketAddr::new(a.ip(), p).to_string())),
         )
     };
+    let mut facilitators: Vec<String> = Vec::new();
+    if proposing && !by_hand {
+        for a in serve_nodes.iter().filter(|a| a.is_ipv4()).map(ToString::to_string) {
+            if facilitators.len() < MORE_FACILITATORS && facilitator.as_deref() != Some(a.as_str()) && !facilitators.contains(&a) {
+                facilitators.push(a);
+            }
+        }
+    }
     let serve_facilitator = match (transport, listen) {
         (true, Some(l)) => match port_override.map(str::trim) {
             Some(v) => match v.parse::<u16>() {
@@ -794,6 +811,7 @@ pub fn direct_settings(
     let rns = (has_facilitator || serve_facilitator.is_some()).then(|| RnsDirectConfig {
         facilitator,
         facilitator2,
+        facilitators,
         serve_facilitator,
         serve_second_port: serve_facilitator.is_some(),
         accept: true,
@@ -833,6 +851,9 @@ fn spawn_path_log(mut rx: tokio::sync::mpsc::Receiver<ciris_edge::mesh::path_eve
         }
     });
 }
+
+/// Most facilitators asked after the first: leviculum asks four in all.
+const MORE_FACILITATORS: usize = 3;
 
 /// Whose word it is that this node may ask the router: the operator's who
 /// installed a server, or the owner's own yes.
@@ -957,12 +978,14 @@ impl MeshRuntime {
             &s.bootstrap,
             std::env::var("CIRIS_DIRECT_LINK_FACILITATOR").ok().as_deref(),
             std::env::var("CIRIS_DIRECT_LINK_FACILITATOR_PORT").ok().as_deref(),
+            &s.serve_nodes,
         );
         tracing::info!(
             // A node proposes only when it is allowed to AND has someone to ask.
             proposing = direct.proposing && direct.has_facilitator,
             facilitator = ?direct.rns.as_ref().and_then(|d| d.facilitator.clone()),
             second_observer = ?direct.rns.as_ref().and_then(|d| d.facilitator2.clone()),
+            then_asked = ?direct.rns.as_ref().map(|d| d.facilitators.clone()).unwrap_or_default(),
             serve_facilitator = ?direct.rns.as_ref().and_then(|d| d.serve_facilitator),
             "direct links: NAT traversal settings handed to edge (a node proposes through its \
              facilitator; a transport node serves one on UDP beside its listener)"
@@ -1886,7 +1909,7 @@ mod direct_settings_tests {
 
     #[test]
     fn a_node_with_a_bootstrap_peer_proposes_through_it() {
-        let d = direct_settings(false, None, &[a("203.0.113.9:4242")], None, None);
+        let d = direct_settings(false, None, &[a("203.0.113.9:4242")], None, None, &[]);
         let r = d.rns.unwrap();
         assert!(d.proposing && d.has_facilitator);
         assert_eq!(r.facilitator.as_deref(), Some("203.0.113.9:4242"));
@@ -1897,48 +1920,48 @@ mod direct_settings_tests {
 
     #[test]
     fn a_transport_node_serves_a_facilitator_beside_its_listener() {
-        let d = direct_settings(true, Some(a("0.0.0.0:4242")), &[], None, None);
+        let d = direct_settings(true, Some(a("0.0.0.0:4242")), &[], None, None, &[]);
         let r = d.rns.unwrap();
         assert_eq!(r.serve_facilitator, Some(4242));
         assert!(r.serve_second_port);
         assert!(!d.has_facilitator, "no bootstrap peer: it serves and proposes through nobody");
-        let moved = direct_settings(true, Some(a("0.0.0.0:4242")), &[], None, Some("5301"));
+        let moved = direct_settings(true, Some(a("0.0.0.0:4242")), &[], None, Some("5301"), &[]);
         assert_eq!(moved.rns.unwrap().serve_facilitator, Some(5301));
-        let none = direct_settings(true, Some(a("0.0.0.0:4242")), &[], None, Some("0"));
+        let none = direct_settings(true, Some(a("0.0.0.0:4242")), &[], None, Some("0"), &[]);
         assert!(none.rns.is_none());
     }
 
     #[test]
     fn off_turns_proposing_off_and_a_transport_node_still_serves() {
-        let d = direct_settings(true, Some(a("0.0.0.0:4242")), &[a("203.0.113.9:4242")], Some("off"), None);
+        let d = direct_settings(true, Some(a("0.0.0.0:4242")), &[a("203.0.113.9:4242")], Some("off"), None, &[]);
         assert!(!d.proposing && !d.has_facilitator);
         let r = d.rns.unwrap();
         assert_eq!((r.facilitator, r.serve_facilitator), (None, Some(4242)));
-        assert!(direct_settings(false, None, &[a("203.0.113.9:4242")], Some(""), None).rns.is_none());
+        assert!(direct_settings(false, None, &[a("203.0.113.9:4242")], Some(""), None, &[]).rns.is_none());
     }
 
     #[test]
     fn a_facilitator_named_by_hand_has_no_second_observer() {
-        let d = direct_settings(false, None, &[a("203.0.113.9:4242")], Some("198.51.100.7:5000"), None);
+        let d = direct_settings(false, None, &[a("203.0.113.9:4242")], Some("198.51.100.7:5000"), None, &[]);
         let r = d.rns.unwrap();
         assert_eq!(r.facilitator.as_deref(), Some("198.51.100.7:5000"));
         assert_eq!(r.facilitator2, None);
-        let b = direct_settings(false, None, &[a("203.0.113.9:4242")], Some("bootstrap"), None);
+        let b = direct_settings(false, None, &[a("203.0.113.9:4242")], Some("bootstrap"), None, &[]);
         assert_eq!(b.rns.unwrap().facilitator.as_deref(), Some("203.0.113.9:4242"));
     }
 
     #[test]
     fn the_facilitator_is_the_first_ipv4_bootstrap_peer_whatever_the_order() {
         // A seat signed with its IPv6 literal first.
-        let d = direct_settings(false, None, &[a("[2001:db8::1]:4242"), a("203.0.113.9:4242")], None, None);
+        let d = direct_settings(false, None, &[a("[2001:db8::1]:4242"), a("203.0.113.9:4242")], None, None, &[]);
         let r = d.rns.unwrap();
         assert_eq!(r.facilitator.as_deref(), Some("203.0.113.9:4242"));
         assert_eq!(r.facilitator2.as_deref(), Some("203.0.113.9:4243"));
         // `bootstrap` named by hand reads the same list.
-        let b = direct_settings(false, None, &[a("[2001:db8::1]:4242"), a("203.0.113.9:4242")], Some("bootstrap"), None);
+        let b = direct_settings(false, None, &[a("[2001:db8::1]:4242"), a("203.0.113.9:4242")], Some("bootstrap"), None, &[]);
         assert_eq!(b.rns.unwrap().facilitator.as_deref(), Some("203.0.113.9:4242"));
         // No IPv4 peer at all: the IPv6 one, as before.
-        let v6 = direct_settings(false, None, &[a("[2001:db8::1]:4242")], None, None).rns.unwrap();
+        let v6 = direct_settings(false, None, &[a("[2001:db8::1]:4242")], None, None, &[]).rns.unwrap();
         assert_eq!(v6.facilitator.as_deref(), Some("[2001:db8::1]:4242"));
         assert_eq!(v6.facilitator2.as_deref(), Some("[2001:db8::1]:4243"));
     }
@@ -1959,6 +1982,17 @@ mod direct_settings_tests {
 
     #[test]
     fn a_node_with_no_bootstrap_and_no_listener_leaves_the_layer_off() {
-        assert!(direct_settings(false, None, &[], None, None).rns.is_none());
+        assert!(direct_settings(false, None, &[], None, None, &[]).rns.is_none());
+        // 0.7.7: the other serve nodes are asked when the first is silent; the
+        // first is not asked twice, nor an IPv6 one, and no more than four in all.
+        let seats = ["203.0.113.9:4242", "198.51.100.1:4242", "[2001:db8::2]:4242", "198.51.100.2:4242", "198.51.100.1:4242"].map(a);
+        let more = direct_settings(false, None, &seats, None, None, &seats).rns.unwrap();
+        assert_eq!(more.facilitator.as_deref(), Some("203.0.113.9:4242"));
+        assert_eq!(more.facilitators, ["198.51.100.1:4242", "198.51.100.2:4242"]);
+        let many: Vec<SocketAddr> = (1..9).map(|i| SocketAddr::from(([198, 51, 100, i], 4242))).collect();
+        assert_eq!(direct_settings(false, None, &many, None, None, &many).rns.unwrap().facilitators.len(), 3);
+        let named = direct_settings(false, None, &seats, Some("192.0.2.5:5000"), None, &seats).rns.unwrap();
+        assert!(named.facilitators.is_empty(), "one named by hand stays the only one");
+        assert!(direct_settings(false, None, &seats, Some("off"), None, &seats).rns.is_none());
     }
 }
