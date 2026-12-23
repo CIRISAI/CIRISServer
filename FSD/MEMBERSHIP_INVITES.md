@@ -401,4 +401,28 @@ while they are blocked, the inviting node seats nobody: it neither proposes the 
 key they offer nor signs the row that lets them in (`src/rooms/blocked_answer.rs`).
 It sends them nothing, drops the proposal it kept, and says one line in its own log.
 An unblock alone does not seat them. A new invitation does, and the yes they gave is
-its answer: their node holds a key for the room and shows no further invitation.
+its answer: their node holds a key for the room and shows no further invitation while
+that yes has its time.
+
+### Who a yes lets into a private room
+
+`src/rooms/let_in.rs`. A yes seats somebody only where
+
+1. the person is in the room already and this is a further key of theirs, or an
+   invitation to them STANDS: a held proposal signed by somebody in the room now, open
+   (persist `proposal_reading`: not declined, withdrawn or expired), not answered
+   before, and newer than the last time they were let in, left or were removed; and
+2. the key is PROVEN to be theirs: the node that vouches for it is theirs, or it
+   answered this node's challenge to their device.
+
+A member's later device does not come this way: the person's first device places its
+key, on the person's own seat. The same acceptance again seats nobody.
+
+What cannot be told yet waits, for two hours at most: the answer is kept, asked again
+with every mail pass, and nobody is seated. The invitation is a row of the room, so
+every member's node is served it; a joiner from 0.7.7 also brings it (`invitation` in
+the answer, read by name only). The challenge goes out before the seat, to the joiner's
+person too, so a joiner on 0.7.6 answers it.
+
+A room key that was never seated is no seat: two hours after a yes that came to
+nothing, the invitee's node shows a new invitation again.

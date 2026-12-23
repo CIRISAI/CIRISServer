@@ -13,9 +13,9 @@
 //! blocked, so neither a second copy of it nor an unblock seats them.
 //!
 //! A new invitation does. Their node holds a key for the room by then and shows
-//! no further invitation into it (`leave::invitation_held`: a key held is read
-//! as a seat), so they could not say yes again: the yes they gave, kept here,
-//! answers the new invitation.
+//! no further invitation into it while that yes has its time
+//! (`leave::invitation_held`), so they could not say yes again: the yes they
+//! gave, kept here, answers the new invitation.
 
 use std::collections::BTreeSet;
 
@@ -27,7 +27,7 @@ use crate::peer_block::ClaimGate;
 
 /// Who an answer that offers a room key says stands behind it: the person of its
 /// claim, and the node of its in-room owner binding.
-fn behind(v: &Value) -> (Option<String>, Option<String>) {
+pub(super) fn behind(v: &Value) -> (Option<String>, Option<String>) {
     let person = bytes_of(v, "sealed").and_then(|b| RoomSealed::decode(&b).ok()).and_then(|r| r.claim).map(|c| c.person);
     let node = match v.get_text("owner_binding") {
         Some(Value::Array(sts)) => sts
@@ -41,22 +41,22 @@ fn behind(v: &Value) -> (Option<String>, Option<String>) {
 }
 
 impl Voices {
-    /// The answer in which `key` asked into `room`, from when it came until its
-    /// acceptance is acted on. The acceptance names neither the person nor the
+    /// The answer in which `key` asked into `room`, from when it came until the
+    /// key is let in (`let_in::was_let_in`). The acceptance names neither the person nor the
     /// node, and may be read after a restart.
-    async fn put_offer(&self, room: &str, key: &str, v: &Value) -> Result<()> {
+    pub(super) async fn put_offer(&self, room: &str, key: &str, v: &Value) -> Result<()> {
         self.kv
             .put(format!("answer_offer/{room}/{key}").as_bytes(), &cde::encode(v))
             .await
             .map_err(|e| anyhow!("{e}"))
     }
 
-    async fn offer(&self, room: &str, key: &str) -> Result<Option<Value>> {
+    pub(super) async fn offer(&self, room: &str, key: &str) -> Result<Option<Value>> {
         let v = self.kv.get(format!("answer_offer/{room}/{key}").as_bytes()).await.map_err(|e| anyhow!("{e}"))?;
         Ok(v.and_then(|v| cde::decode(&v).ok()))
     }
 
-    async fn drop_offer(&self, room: &str, key: &str) -> Result<()> {
+    pub(super) async fn drop_offer(&self, room: &str, key: &str) -> Result<()> {
         self.kv.delete(format!("answer_offer/{room}/{key}").as_bytes()).await.map_err(|e| anyhow!("{e}"))
     }
 
@@ -146,10 +146,6 @@ impl RoomsHost {
                     reason::BLOCKED,
                     format!("{room}: {joiner} answered while blocked here; only a new invitation lets them in"),
                 ));
-            }
-            if offer.is_none() {
-                // Nothing asks for it again.
-                let _ = voices.drop_offer(room, joiner).await;
             }
             return Ok(());
         }

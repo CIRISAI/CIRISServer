@@ -259,6 +259,8 @@ pub use leave::{LeftRoom, Leaving};
 mod connect;
 // 0.7.7: somebody blocked here who says yes to an older invitation.
 mod blocked_answer;
+// 0.7.7: who a yes lets into a private room.
+mod let_in;
 // 0.7.7: who an invitation is from; the claim is proven first.
 mod inviter_proof;
 pub(crate) use inviter_proof::{InviterProof, Theirs};
@@ -6825,6 +6827,7 @@ impl RoomsHost {
         let mail = self.inbox.take();
         let read = mail.len();
         if mail.is_empty() {
+            self.settle_waiting_answers(person).await;
             self.advance_bindings(person).await;
             return Ok(0);
         }
@@ -6921,6 +6924,8 @@ impl RoomsHost {
                 _ => {}
             }
         }
+        // Before the challenges: a claim heard again now is challenged now.
+        self.settle_waiting_answers(person).await;
         self.advance_bindings(person).await;
         // The mail just read may have seated a room key of this node: its
         // claim is made again now, not on the next pass.
@@ -7425,6 +7430,16 @@ impl RoomsHost {
             .encode()
             .map_err(|e| write_failed("binding claim", format!("{e:?}")))?;
             members.push(("sealed", Value::Bytes(claim)));
+            // The invitation it answers: the node that reads the answer may be
+            // another device of the inviter's, and seats nobody without it.
+            // Left out where it would make the envelope too large; an inviter
+            // before 0.7.7 reads its members by name and never looks at it.
+            if let Some(st) = first_statement(&self.engine, &RowId(h32(&inv.proposal_row).map_err(store)?)).await? {
+                let size: usize = members.iter().map(|(_, v)| cde::encode(v).len()).sum();
+                if size + st.len() + 2_048 < ciris_edge::mesh::frame::MAX_SEALED_LEN {
+                    members.push(("invitation", Value::Bytes(st)));
+                }
+            }
             voices
                 .put_accepted(room, &inv.inviter, &inv.inviter_kem)
                 .await
@@ -7695,8 +7710,14 @@ impl RoomsHost {
                 format!("the acceptance {} is asserted at or after the proposal's expiry", row_hex(&acc.row_id)),
             ));
         }
+        // The same acceptance again seats nobody (`let_in`).
+        self.is_first_acceptance(&room, &joiner, &answered).await?;
         // Blocked since they were invited: not seated, and told nothing.
         self.let_in_unless_blocked(&room.group, &joiner, None).await?;
+        if room.private {
+            // What let their key be proposed still holds.
+            self.still_let_in(&room, &joiner).await?;
+        }
         let (w, voice) = self.writer_in(&room, person).await?;
         let head = self.head(&room.group).await?;
         let at = now_ms();
@@ -7725,6 +7746,7 @@ impl RoomsHost {
         let d = pr::counted_widening(&w.pen, &change, &acc.row_id.0, None, at)
             .map_err(|e| write_failed("counted_widening", e))?;
         let (wrow, wst) = self.sign_put(&w, &d, "counted_widening").await?;
+        self.was_let_in(&room.group, &joiner, &answered).await;
         // Rev 14: the other members' nodes present the room only once they
         // hold every row the widening names, and the joiner's room-key
         // record and the proposal of it (both with the joiner as `sub`) are
@@ -8259,6 +8281,13 @@ impl RoomsHost {
     async fn on_key_offer(&self, person: &Writer, room: &RoomView, joiner: &str, v: &Value) -> Result<(), Refusal> {
         let mut claimed_person: Option<String> = None;
         let room_id = room.group.clone();
+        if room.roster.iter().any(|k| k == joiner) {
+            self.note(format!("the room key {joiner} is in {room_id} already; its answer changes nothing"));
+            return Ok(());
+        }
+        // The invitation it answers (a joiner from 0.7.7 brings it): a row of
+        // the room, signed by who invited them.
+        self.admit_carried(&bytes_of(v, "invitation").unwrap_or_default(), "the invitation the joiner answers").await;
         self.admit_carried(&bytes_of(v, "person_record").unwrap_or_default(), "the joiner's person record").await;
         let record = bytes_of(v, "record").unwrap_or_default();
         self.admit_carried(&record, "the joiner's room-key record").await;
@@ -8281,7 +8310,6 @@ impl RoomsHost {
             match RoomSealed::decode(&sealed) {
                 Ok(rs) => {
                     if let Some(c) = rs.claim {
-                        self.bindings.claim(&room_id, joiner, &c.person);
                         for st in &c.occurrence {
                             self.admit_carried(st, "the joiner's claimed occurrence").await;
                         }
@@ -8296,6 +8324,9 @@ impl RoomsHost {
         // Blocked since they were invited: their key is not proposed, and
         // they are told nothing.
         self.let_in_unless_blocked(&room_id, joiner, Some(v)).await?;
+        // A yes alone lets nobody in (`let_in`): a member's further key, or an
+        // invitation that stands; and the key is proven to be that person's.
+        self.let_in_or_keep(room, joiner, v).await?;
         let (w, voice) = self.writer_in(room, person).await?;
         let Some(voice) = voice else {
             return Err(said(409, "community.private_room", "This is a private room. You join it when a member invites you and you accept.", "a private room's proposal is made by a room key"));
@@ -8655,8 +8686,17 @@ impl RoomsHost {
     /// Send binding flows (`RoomSealed`) from this node's voice to a room key
     /// (also to its node while it is not seated, [`Self::rcpts_for_key`]).
     /// Answers the first envelope's id; refused only when no copy was sent.
-    async fn send_flows(&self, room: &str, from: &str, to: &str, sealed: &RoomSealed) -> Result<String, Refusal> {
-        let rcpts = self.rcpts_for_key(room, to).await;
+    /// `person`: who is behind `to`, for a key that is not seated yet: a joiner
+    /// before 0.7.7 reads neither of those addresses until it is, and is reached
+    /// by its person's (as `on_key_offer`'s third copy, and for as long).
+    async fn send_flows(&self, room: &str, from: &str, to: &str, sealed: &RoomSealed, person: Option<&str>) -> Result<String, Refusal> {
+        let mut rcpts = self.rcpts_for_key(room, to).await;
+        if let Some(p) = person.and_then(identity_ref_thumbprint) {
+            let seated = matches!(self.view(room).await, Ok(Some(v)) if v.roster.iter().any(|k| k == to));
+            if !seated && !rcpts.contains(&p) {
+                rcpts.push(p);
+            }
+        }
         if rcpts.is_empty() {
             return Err(store("a room key that is no identity reference"));
         }
@@ -8770,7 +8810,7 @@ impl RoomsHost {
                 challenge: Some(ct),
                 ..RoomSealed::default()
             };
-            match self.send_flows(&room, w.iss(), &key, &flows).await {
+            match self.send_flows(&room, w.iss(), &key, &flows, Some(claimed.as_str())).await {
                 Ok(id) => self.note(format!("binding: claim + challenge sent to {key} in {room} (envelope {id})")),
                 Err(e) => {
                     self.note(format!("binding: challenge to {key} not sent: {e}"));
@@ -8878,7 +8918,7 @@ impl RoomsHost {
                 let rows_ = self.binding_rows(person, &voice).await?;
                 self.send_rows(&room, rcpt, &kem, &rows_).await?;
             }
-            let id = self.send_flows(&room, w.iss(), &from, &reply).await?;
+            let id = self.send_flows(&room, w.iss(), &from, &reply, None).await?;
             self.note(format!("binding: confirmation sent to {from} in {room} (envelope {id})"));
         }
         Ok(())

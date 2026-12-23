@@ -2,7 +2,7 @@
 
 Connect requests that outlive their caller and can be followed from either side's log. Nothing here was compiled or run
 (RULES); types and signatures were read at `edge-26` (47.6.3) and `persist-26` (63.3.1; `Cargo.toml` pins 63.3.0).
-Commit efaf6b17 was taken in the middle of round 2 and is not a state to build. Round 2 is section 9.
+Commit efaf6b17 was taken in the middle of round 2 and is not a state to build. Round 2 is section 9, round 4 section 10.
 
 ## 1. What was built
 
@@ -61,7 +61,7 @@ While a request to remove this device is open, a try nobody pressed for signs no
 
 ## 3. Files
 
-New: `src/connect_requests.rs`, `src/rooms/connect.rs`, `src/rooms/blocked_answer.rs`, `src/rooms/inviter_proof.rs`, `tests/connect_requests_v077.rs`,
+New: `src/connect_requests.rs`, `src/rooms/connect.rs`, `src/rooms/blocked_answer.rs`, `src/rooms/inviter_proof.rs`, `src/rooms/let_in.rs`, `tests/connect_requests_v077.rs`,
 `harness/scenarios_077/connect_scenarios.py`.
 Shared, small edits: `src/rooms.rs` (module lines, `Inbox::{settled, has_unread, forwarder_nodes}`, the `connect` field,
 `found_with`, the pair in `new_voice_of`, typed answers in `fetch_invitee_rows`, `invite_with` split into
@@ -194,10 +194,8 @@ waits, `refused_here` and the held owner bindings of the refused persons decide,
 an answer that is read once. One log line, nothing sent, the kept proposal and invitation dropped, and a mark, so that neither
 a second copy nor an unblock seats them.
 - **Found while doing it:** after they said yes, their node holds a key for the room and shows no further invitation into it
-  (`leave::invitation_held`, "a live seat here": a key held counts as a seat). So "a new invitation" would never have been
-  seen. I did not change that rule. Instead their yes is kept here, and a new invitation takes it up: they are then let in
-  without pressing again. The same rule still hides a new invitation from anybody whose yes was lost on the way (its envelope
-  ran out, say); that is older than this package and needs a decision.
+  (`leave::invitation_held`, "a live seat here": a key held counts as a seat). So their yes is kept here, and a new invitation
+  takes it up: they are then let in without pressing again. The rule itself changed in round 4 (section 10).
 - An invitation they had not answered while blocked stays good after an unblock.
 - No request is kept for group rooms, so a block has none to stop there.
 
@@ -207,3 +205,41 @@ a second copy nor an unblock seats them.
 **Not verified:** that a second SQLite writer holding the database for a minute leaves edge's session able to go on (the test
 of the offered rows rests on it), and that a blocked person's node can still deliver its answer in the three-node test; if it
 cannot, that test fails by saying so.
+
+## 10. Round 4: a yes alone lets nobody in
+
+**The rule** (`src/rooms/let_in.rs`; FSD section 9). In code, "a further key of a person who is in the room" is asked first, else
+"does an invitation to them stand"; both need the key proven to be that person's. Asked before their key is proposed and again
+before the row that seats it.
+
+**The second device.** A member's later device never sends a yes. It mints its key and the person's first device places it
+(`place_device_room_key`, over the add-device channel), so that path does not touch this code at all. The first question is for
+two devices of one person that both answered the same invitation. An invitee who answers on their second device FIRST is an
+ordinary invitee (`public_invite_on_a_second_device`): their key is proven by the challenge to that device.
+
+**The proof.** Where the node's owner is not known here (an invitation made with rows handed over by hand), the key is proven by
+the challenge the room already had. It is sent before the seat now, which costs one more exchange of mail. Releases 0.7.0 and
+0.7.6 answer it without a seat (read in their `on_binding`), and are reached at their person's address as the proposal's copy is.
+
+**Another member, or the inviter's other device, reads the yes.** The proposal is placed in the room, and persist's
+`may_receive` serves a room row to every key of the room. I read that and did not see it run; the older comment at the widening
+says such rows were not replicated. So a joiner from 0.7.7 brings the invitation along, and without it the node waits and seats
+nobody.
+
+**"Answered already"** is a mark on the node that let them in, and for every node the person's own rows in the room: an
+invitation older than the last time they were let in, left or were removed counts for nothing. An invitation that names the
+leave is newer whatever the clocks say.
+
+**The lost yes.** Fixed, small (`leave.rs`): a key that was never seated, with no seat on its way for two hours, no longer hides
+a new invitation. Within the two hours it still does.
+
+**Also changed:** the same signed acceptance is acted on once, in public rooms too. A person's rows go to a new key only after an
+invitation stands for whom it claims.
+
+**What gets stricter:** a join under way while the inviter's node is updated (its key proposed by the old build, the acceptance
+read by the new one) is not seated; the invitation has to be answered again.
+
+**Tests:** `rooms_private_two_node_v62`: `a_removed_member_does_not_come_back_by_an_old_yes`,
+`somebody_who_only_knows_the_room_is_not_let_in` (each first waits until the inviter's node has READ the yes). Harness:
+`connect_inviter_away`. Unit: `let_in::tests` (1), one case more in `leave::tests`. The second device rests on the existing
+`add_device_v62` and `public_invite_on_a_second_device`. None run.

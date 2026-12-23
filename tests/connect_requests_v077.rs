@@ -594,7 +594,13 @@ async fn the_key_arrives_late_and_the_invitation_goes_by_itself() {
     // B says yes: the request is accepted, and the entry at B is over.
     let (st, v) = b.post(&format!("/v1/self/invites/{room}/accept"), json!({})).await;
     assert_eq!(st.as_u16(), 200, "{v}");
-    comes_to(&a, &b.person, "accepted", 120).await;
+    // Both sides read their mail: A's node asks B's device to prove the key.
+    let yes = until(120, || async {
+        let _ = (a.get("/v1/self/invites").await, b.get("/v1/self/invites").await);
+        (out_entry(&a, &b.person).await["stage"] == json!("accepted")).then_some(())
+    })
+    .await;
+    assert!(yes.is_some(), "B's yes never counted: {}; A's notes {:?}", out_entry(&a, &b.person).await, a.rooms.notes());
     assert!(entries(&b.chat, &b.token, &a.person, "in").await.is_empty(), "an answered invitation is still listed as arrived");
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
 }

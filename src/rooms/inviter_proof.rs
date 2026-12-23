@@ -75,7 +75,7 @@ pub(crate) enum Theirs {
 
 /// What a node named by an invitation says of the inviting key.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Vouch {
+pub(super) enum Vouch {
     /// It vouches for it; its owner as known here.
     Yes(Option<String>),
     /// Its word, or its owner, does not read yet.
@@ -86,7 +86,7 @@ enum Vouch {
 
 /// Whether a held statement is signed as it says.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Signed {
+pub(super) enum Signed {
     Yes,
     Waits,
     No,
@@ -277,7 +277,7 @@ impl RoomsHost {
 
     /// Whether the held statement `id` of `row` is signed by the key it says
     /// (persist `voice_readings`). One that is not held is a wait.
-    async fn signed(&self, row: &RowId, id: &Digest32) -> Signed {
+    pub(super) async fn signed(&self, row: &RowId, id: &Digest32) -> Signed {
         let Ok(all) = self.engine.voice_readings(&row.0).await else { return Signed::Waits };
         match all.into_iter().find(|(s, _)| s == id) {
             Some((_, VoiceReading::Proven)) => Signed::Yes,
@@ -288,7 +288,7 @@ impl RoomsHost {
 
     /// What `node` says of the room key `voice` in `room`: its own signature on
     /// the in-room owner binding, which persist concludes only with both.
-    async fn vouch(&self, node: &str, room: &str, voice: &str) -> Vouch {
+    pub(super) async fn vouch(&self, node: &str, room: &str, voice: &str) -> Vouch {
         let dir = self.engine.federation_directory();
         let own = family_id(crate::auth::ownership::OWNERSHIP_FAMILY);
         let Ok(ids) = rows::rows_about_in_family(dir.as_ref(), &own, node).await else { return Vouch::Waits };
