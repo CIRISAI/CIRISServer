@@ -253,6 +253,21 @@ impl RoomsHost {
         for g in groups {
             rooms.push(self.pair_room_read(owner, g, &mut undecided).await?);
         }
+        // Somebody with no live key left in a room does not sit in it (agreed
+        // with the Kernel). Asked only where there is something to choose.
+        if rooms.iter().filter(|r| r.facts.mine && r.facts.theirs).count() > 1 {
+            for r in rooms.iter_mut().filter(|r| r.facts.mine && r.facts.theirs) {
+                let Some(v) = r.view.as_ref().filter(|v| v.private) else { continue };
+                let live: std::collections::BTreeSet<String> = match self.seated_keys(&v.group).await {
+                    Ok(k) => k.into_iter().map(|(voice, _)| voice).collect(),
+                    Err(e) => {
+                        tracing::debug!(refusal = %e, room = %short(&v.group), "one chat: the live keys do not read yet");
+                        continue; // By its member list, then.
+                    }
+                };
+                r.facts.theirs = live.iter().filter(|k| v.roster.contains(k)).count() > 1;
+            }
+        }
         let facts: Vec<Room> = rooms.iter().map(|r| r.facts.clone()).collect();
         let choice = one_chat::choose(&facts);
         self.say_choice(other, &choice, &facts);
@@ -264,6 +279,7 @@ impl RoomsHost {
         let mut facts = Room {
             id: group.to_owned(),
             founded_at_ms: None,
+            founding: String::new(),
             mine: false,
             theirs: false,
             own_device_says_both: false,
@@ -285,6 +301,7 @@ impl RoomsHost {
         };
         if let Some(v) = &view {
             facts.founded_at_ms = (v.founded_at_ms != 0).then_some(v.founded_at_ms);
+            facts.founding = v.founding.hex();
             let me = match (&voice, v.private) {
                 (_, false) => Some(owner.to_owned()),
                 (Some(k), true) => Some(k.iss().await.map_err(store)?),

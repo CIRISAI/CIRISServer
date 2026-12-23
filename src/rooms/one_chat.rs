@@ -19,7 +19,7 @@
 //! missing) heals with the next row.
 //!
 //! - [`choose`]: the chat. Among the rooms both persons sit in now, the one
-//!   FOUNDED LAST (then the greater id). Founded last and not the lowest id:
+//!   FOUNDED LAST (then the greater id of the founding row). Founded last and not the lowest id:
 //!   after Start over the old room shows both seated for ever, while one of
 //!   them no longer has its key; every second time the lowest id would be
 //!   that dead room (CIRISServer#1100).
@@ -42,9 +42,12 @@ pub struct Room {
     /// The founding row's own `founded_at`, ms. `None`: the founding is not
     /// held here yet.
     pub founded_at_ms: Option<u64>,
-    /// This person's voice is on the held roster.
+    /// The founding row's id, hex; empty while it is not held. It breaks a
+    /// tie of `founded_at` (agreed with the Kernel and Persist, 2026-12-23).
+    pub founding: String,
+    /// This person's voice is on the held roster, with a live key.
     pub mine: bool,
-    /// Somebody else's voice is on the held roster.
+    /// Somebody else's voice is on the held roster, with a live key.
     pub theirs: bool,
     /// Another device of this person says both sit in it: its rows are on
     /// their way here.
@@ -97,9 +100,10 @@ impl Choice {
 }
 
 /// The order of the rooms both sit in: founded last wins, then the greater
-/// id. A founding not held here yet counts as founded first.
-fn rank(r: &Room) -> (u64, &str) {
-    (r.founded_at_ms.unwrap_or(0), r.id.as_str())
+/// id of the founding ROW (every device reads the same one). A founding not
+/// held here yet counts as founded first; between two of those, the group id.
+fn rank(r: &Room) -> (u64, &str, &str) {
+    (r.founded_at_ms.unwrap_or(0), r.founding.as_str(), r.id.as_str())
 }
 
 /// **The chat with a person**: a function of `rooms` alone, whatever their
@@ -194,7 +198,7 @@ mod tests {
     use super::*;
 
     fn room(id: &str, at: u64) -> Room {
-        Room { id: id.into(), founded_at_ms: Some(at), mine: true, theirs: true, own_device_says_both: false, gives_way: false }
+        Room { id: id.into(), founded_at_ms: Some(at), founding: format!("row-{id}"), mine: true, theirs: true, own_device_says_both: false, gives_way: false }
     }
     fn half(id: &str, at: u64) -> Room {
         Room { theirs: false, ..room(id, at) }
@@ -204,6 +208,18 @@ mod tests {
     }
 
     /// Every order of the same facts gives the same room.
+    /// Two rooms founded in the same millisecond: the greater id of the
+    /// founding ROW wins, not the group id people see.
+    #[test]
+    fn a_tie_is_broken_by_the_founding_row() {
+        let mut a = room("a", 7);
+        let mut z = room("z", 7);
+        a.founding = "ff".into();
+        z.founding = "01".into();
+        assert_eq!(choose(&[a.clone(), z.clone()]).id(), Some("a"));
+        assert_eq!(choose(&[z, a]).id(), Some("a"));
+    }
+
     #[test]
     fn the_order_of_arrival_never_matters() {
         let all = [room("c", 10), room("a", 30), half("b", 90), room("d", 30)];
