@@ -258,6 +258,7 @@ mod leave;
 pub use leave::{LeftRoom, Leaving};
 // 0.7.7: what a connect request does in the rooms (`crate::connect_requests`).
 mod connect;
+pub mod one_chat;
 // 0.7.7: somebody blocked here who says yes to an older invitation.
 mod blocked_answer;
 // 0.7.7: who a yes lets into a private room.
