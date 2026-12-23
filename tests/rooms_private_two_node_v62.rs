@@ -882,6 +882,57 @@ async fn a_removed_member_does_not_come_back_by_an_old_yes() {
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
 }
 
+/// B's yes reaches A twice, in two envelopes: it is one answer. A proposes B's
+/// key once and lets it in once. (A yes that a mail node held is sent again
+/// until something comes of it, `rooms/held.rs`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_yes_twice_is_one_answer() {
+    let [a, b] = two_nodes(["twa", "twb"], 0x99).await;
+    let room = a.rooms.found(&a.pen, "twice", true).await.expect("found");
+    let id = room.group.clone();
+    let a_voice = voice_of(&a, &id).await;
+    let intro = b.rooms.device_rows(&b.pen).await.expect("B's device rows");
+    a.rooms.invite(&room, &a.pen, b.pen.iss(), &intro).await.expect("invite");
+    let held = rooms_support::until(90, || async {
+        b.rooms.read_mail(&b.pen).await.ok()?;
+        b.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == id)
+    })
+    .await;
+    assert!(held.is_some(), "B never held the invitation");
+    b.rooms.answer(&b.pen, &id, true).await.expect("B says yes");
+    b.rooms.say_yes_for_test(&b.pen, &id, &a_voice).await.expect("the same yes in a second envelope");
+
+    // A's notes are kept as they come (the host keeps only its last 64).
+    let mut seen: Vec<String> = Vec::new();
+    let mut seated_for = 0;
+    for _ in 0..150 {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        let _ = a.rooms.read_mail(&a.pen).await;
+        for n in a.rooms.notes() {
+            if !seen.contains(&n) {
+                seen.push(n);
+            }
+        }
+        // A while longer after the seat: a late copy must change nothing.
+        seated_for += usize::from(roster_on(&a, &id).await.len() == 2);
+        if seated_for > 20 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    assert!(seated_for > 0, "A never let B in; notes {seen:?}");
+    let b_voice = voice_of(&b, &id).await;
+    let proposed: std::collections::BTreeSet<&str> = seen
+        .iter()
+        .filter_map(|n| n.strip_prefix("proposal ")?.split_once(&format!(" of room key {b_voice} ")).map(|(row, _)| row))
+        .collect();
+    assert_eq!(proposed.len(), 1, "one yes, one proposal: {proposed:?}");
+    let widened = seen.iter().filter(|n| n.starts_with("widening ") && n.contains(" put (cites acceptance ")).count();
+    assert_eq!(widened, 1, "B is let in once: {seen:?}");
+    assert_eq!(roster_on(&a, &id).await.len(), 2);
+    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
+}
+
 /// C was never invited and knows the room: its id, its founding and A's key in
 /// it. C's yes lets nobody in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]

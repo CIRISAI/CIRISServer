@@ -122,7 +122,7 @@ pub const INVITE_WAIT: Duration = Duration::from_secs(25);
 /// Of that, how long it goes on waiting for the invitation once the room is
 /// known (CIRISServer#1094): a slow or missing contact never holds the chat
 /// back, and the work goes on after the answer.
-pub const INVITE_WAIT_WITH_A_ROOM: Duration = Duration::from_secs(5);
+pub const INVITE_WAIT_WITH_A_ROOM: Duration = Duration::from_secs(10);
 
 // ─── The words ──────────────────────────────────────────────────────────────
 
