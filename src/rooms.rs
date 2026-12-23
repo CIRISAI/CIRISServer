@@ -275,6 +275,12 @@ mod content;
 mod opened;
 // 0.7.7: rows that change nothing in the rooms of this device.
 mod strangers;
+// 0.7.8: the rooms whose names are still to be read, and a name read by the
+// rows held (a person's second device showed no contact's name).
+mod names_owed;
+// 0.7.8: how a contact first came to this device (`source` on a contact).
+mod contact_source;
+pub use contact_source::{ContactHow, ContactSource};
 pub(crate) use strangers::Mark as ArrivalsMark;
 pub(crate) use inviter_proof::{InviterProof, Theirs};
 pub(crate) use connect::{EnvelopeState, PairState};
@@ -1785,9 +1791,11 @@ pub struct RoomsHost {
     /// The display names kept here ([`Names`]).
     names: Arc<Mutex<Names>>,
     names_loaded: Arc<tokio::sync::OnceCell<()>>,
-    /// Rooms whose `chat:name:v1` rows are to be read, with the passes left
-    /// to try (a row whose key or author is not known yet is read again).
-    names_pending: Arc<Mutex<BTreeMap<String, u8>>>,
+    /// Rooms whose `chat:name:v1` rows are to be read (`names_owed`): on
+    /// their passes (a row whose key or author is not known yet is read
+    /// again), or waiting for a row. Until 0.7.8 a room was dropped after
+    /// its passes.
+    names_pending: Arc<Mutex<names_owed::NamesOwed>>,
     /// The owner's own name is to be written into rooms that lack it.
     names_dirty: Arc<std::sync::atomic::AtomicBool>,
     /// Whether a public room may be founded, invited into or joined here:
@@ -2083,6 +2091,9 @@ impl RoomsHost {
             if removed {
                 voices.set_contact_accepted(person, c, None).await.map_err(store)?;
                 voices.clear_addressed_to(person, c).await.map_err(store)?;
+                // 0.7.8: and how it came is forgotten. Added again, it is a
+                // new contact with its own way.
+                voices.drop_contact_source(person, c).await.map_err(store)?;
                 let _ = crate::connect_requests::stop(self, person, c, crate::connect_requests::reason::CONTACT_REMOVED).await;
             }
         }
@@ -3004,31 +3015,37 @@ impl RoomsHost {
     /// each author's latest as what that person calls themselves. A row is
     /// attributed only to the person a binding THIS node opened names for
     /// the room key that signed it (a public room's key is the person).
+    ///
+    /// 0.7.8: a room whose names cannot be read yet is not given up after 12
+    /// passes. It waits, and is read again when a row lands that names what
+    /// it waits for (`rooms/names_owed.rs`). And the first pass after a
+    /// start reads the rooms with a member whose person is not known here.
     pub async fn learn_names(&self) {
-        let pending: Vec<(String, u8)> = {
-            let p = self.names_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            p.iter().map(|(g, n)| (g.clone(), *n)).collect()
-        };
-        if pending.is_empty() {
+        let first = self.names_owed().start();
+        if first {
+            self.names_owed_at_start().await;
+        }
+        let due = self.names_owed().due();
+        if due.is_empty() {
             return;
         }
         self.names_ready().await;
-        for (group, left) in pending {
-            let unresolved = self.learn_names_in(&group).await.unwrap_or(true);
-            let mut p = self.names_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if unresolved && left > 1 {
-                p.insert(group, left - 1);
-            } else {
-                p.remove(&group);
+        for group in due {
+            // Where the store did not answer, the room is read again.
+            let unread = self.learn_names_in(&group).await.unwrap_or_else(|_| names_owed::Unread::room(&group));
+            let mark = self.names_owed().read(&group, unread);
+            // A room that waits is marked, so it still waits after a restart.
+            if let Some(owed) = mark {
+                self.keep_names_owed(&group, owed).await;
             }
         }
     }
 
-    /// `Ok(true)` when a name row in `group` could not be read or attributed
-    /// yet.
-    async fn learn_names_in(&self, group: &str) -> Result<bool, Refusal> {
+    /// What the name rows of `group` still wait for: nothing when each was
+    /// read and given to its person.
+    async fn learn_names_in(&self, group: &str) -> Result<names_owed::Unread, Refusal> {
         let Some(view) = self.view(group).await? else {
-            return Ok(true);
+            return Ok(names_owed::Unread::room(group));
         };
         let voices = self.voices().await?;
         // This node's own voice in the room, skipped only when this node
@@ -3045,7 +3062,7 @@ impl RoomsHost {
             .filter(|(_, person)| self.names().own.get(person).is_some_and(|n| !n.is_empty()))
             .map(|(iss, _)| iss.clone());
         let held = self.held_where(group, NAME_DIMENSION, |f| f.is(NAME_DIMENSION)).await?;
-        let mut unresolved = false;
+        let mut unread = names_owed::Unread::default();
         let mut latest: BTreeMap<String, (u64, String)> = BTreeMap::new();
         for h in held.iter().filter(|h| h.row.row_type == "scores") {
             let dim = text_of(&h.row.payload, ciris_persist::federation::envelope::paths::DIMENSION);
@@ -3057,7 +3074,7 @@ impl RoomsHost {
                 continue;
             }
             let Some(inner) = self.open(&view, h).await.ok().and_then(|o| o.0) else {
-                unresolved = true;
+                unread.key = true;
                 continue;
             };
             if text_of(&inner, "t").as_deref() != Some("name") {
@@ -3084,15 +3101,28 @@ impl RoomsHost {
                     // exchange is inviter <-> joiner only). The key's in-room
                     // owner binding names its node, a row every member holds,
                     // and the node's owner is the person (CIRISServer#991).
-                    None => match self.bindings.noted_node(group, &author) {
-                        Some(node) => crate::auth::ownership::node_owner(&self.engine, &node).await.ok().flatten(),
-                        None => None,
+                    //
+                    // 0.7.8: read from the ROWS held, in a room this person
+                    // has a voice in. Through 0.7.7 the node was taken only
+                    // from the note an envelope leaves, and a later device
+                    // gets the binding as a row: on a person's second
+                    // device no contact had a name (field, 2026-12-23).
+                    None if own_voice.is_some() => match self.person_by_held_binding(group, &author).await {
+                        Ok(p) => Some(p),
+                        // A node whose owner does not read here yet.
+                        Err(nodes) => {
+                            unread.names.extend(nodes);
+                            None
+                        }
                     },
+                    None => None,
                 },
                 _ => Some(author.clone()),
             };
             let Some(person) = person else {
-                unresolved = true;
+                // A row that names the room or this room key may tell.
+                unread.names.insert(group.to_owned());
+                unread.names.insert(author);
                 continue;
             };
             let newer = self.names().given.get(&person).is_none_or(|(t0, _)| at > *t0);
@@ -3106,16 +3136,13 @@ impl RoomsHost {
                 tracing::info!(person = %person, room = %group, "names: a person's display name was read from their signed row");
             }
         }
-        Ok(unresolved)
+        Ok(unread)
     }
 
     /// A `chat:name:v1` row was admitted in `group`, or a binding opened
     /// there: its name rows are read on the next pass.
     fn names_seen_in(&self, group: &str) {
-        self.names_pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(group.to_owned(), 12);
+        self.names_owed().seen(group);
     }
 
     pub fn person_behind(&self, room: &str, room_key: &str) -> Option<String> {
@@ -3321,7 +3348,7 @@ impl RoomsHost {
             claimed_unseated: Arc::new(Mutex::new(BTreeSet::new())),
             names: Arc::new(Mutex::new(Names::default())),
             names_loaded: Arc::new(tokio::sync::OnceCell::new()),
-            names_pending: Arc::new(Mutex::new(BTreeMap::new())),
+            names_pending: Arc::default(),
             names_dirty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             public_rooms: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             rooms_changed: Arc::new(tokio::sync::Notify::new()),
@@ -5807,6 +5834,8 @@ impl RoomsHost {
         if let Ok(voices) = self.voices().await {
             let _ = voices.set_contact_accepted(person, contact, None).await;
             let _ = voices.clear_addressed_to(person, contact).await;
+            // 0.7.8: it "comes back here as a new contact", with its own way.
+            let _ = voices.drop_contact_source(person, contact).await;
         }
         let _ = crate::connect_requests::stop(self, person, contact, crate::connect_requests::reason::CONTACT_REMOVED).await;
         dropped
@@ -8431,6 +8460,10 @@ impl RoomsHost {
                 if let Err(e) = self.install_grants(&room, &v).await {
                     tracing::debug!(refusal = %e, room = %room.group, "rooms: grants not installed on admission");
                 }
+                // 0.7.8: a name row that waited for a key of this room may
+                // open now. Until 0.7.8 its room was read on 12 passes and
+                // then never again.
+                self.names_owed().key_installed(&room.group);
             }
             if !ends_here.is_empty() {
                 // The person's own leave, signed on another of their devices
@@ -8560,6 +8593,11 @@ impl RoomsHost {
                 let came = strangers::arrived(page.iter().map(|s| &s.bytes[..]), names, strangers::Grants::ChangeNothing);
                 arrived = arrived.max(came);
             }
+            // 0.7.8: a room whose names could not be read is read again when
+            // a row lands that names what it waits for (a member's in-room
+            // binding, the owner of a member's node, a seat). Until 0.7.8
+            // such a room was read on 12 passes and then never again.
+            self.names_rows_landed(page.iter().map(|s| &s.bytes[..]));
             items.extend(page.iter().filter_map(|s| ciris_persist::ask::reads::feed_item(&s.bytes).ok()));
             if !full {
                 break;

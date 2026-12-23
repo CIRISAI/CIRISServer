@@ -16,6 +16,7 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+use ciris_persist::federation::edition2::door::AdmittedRow;
 use ciris_verify_core::cde::Value;
 
 use super::{family_of_dimension, rows, RoomsHost, StatementCursor, CHAT_DIMENSION, FILE_DIMENSION, KEY_GRANT_DIMENSION};
@@ -79,6 +80,20 @@ fn says(v: &Value, names: &BTreeSet<String>) -> bool {
         Value::Tag(_, x) => says(x, names),
         _ => false,
     }
+}
+
+/// A statement that arrived, read as a row, when it is neither room content
+/// nor a key grant (0.7.8: what the names of a room may wait for,
+/// `names_owed`). Bytes that do not read as a row are none.
+pub(super) fn not_content(statement: &[u8]) -> Option<AdmittedRow> {
+    let r = rows::decode_statement(statement).ok()?;
+    (!content().contains(&r.family) && key_grants() != Some(r.family.as_str())).then_some(r)
+}
+
+/// Whether the row names one of `names`: as who signed it, as who it is
+/// about, or anywhere in what it says.
+pub(super) fn names_one(r: &AdmittedRow, names: &BTreeSet<String>) -> bool {
+    names.contains(&r.iss) || names.contains(&r.sub) || says(&r.payload, names)
 }
 
 /// What one statement that arrived means for rooms that go by `names`.

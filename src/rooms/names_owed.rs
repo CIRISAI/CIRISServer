@@ -1,0 +1,568 @@
+//! 0.7.8: the rooms whose name rows are still to be read, and the person
+//! behind a room key that this device never exchanged a binding with.
+//!
+//! WHAT WAS WRONG (0.7.7, found in the field on 2026-12-23). On a person's
+//! second device, minutes after it joined, every contact had no name. The
+//! person tapped around to find somebody and invited a wrong person that
+//! way. The contact's name row and the room's key were on the device. What
+//! it lacked was the person behind the contact's room key:
+//!
+//! * A later device exchanges no binding with the other members (that is
+//!   between an inviter and a joiner only). So since 0.6.11 the name reader
+//!   went from the room key to its node, by the key's in-room owner binding,
+//!   and from the node to its owner. But the node was taken only from a note
+//!   that an ENVELOPE leaves (`note_in_room_binding`). A later device gets
+//!   that binding as a ROW, by replication from the person's other device,
+//!   and a row left no note. The reader found no node, on every pass.
+//! * It gave up. A room was read on 12 passes after its name row came in,
+//!   and then never again, whatever arrived later.
+//! * It began with nothing after a restart: which rooms still lacked a name
+//!   was kept in memory only, and a phone's node restarts every day.
+//!
+//! SINCE 0.7.8:
+//!
+//! * The person is read from the rows this device holds
+//!   ([`RoomsHost::person_by_held_binding`]). Only a binding that the room
+//!   key and the node both signed counts, and the node is noted as an
+//!   envelope would have noted it.
+//! * A room whose names cannot be read yet stays on the list ([`NamesOwed`])
+//!   with what its reading waits for ([`Unread`]). When its passes are used
+//!   up it waits. It is read again at once when a row lands that names the
+//!   room, the room key or the node it waits for, or when a key of the room
+//!   is installed. Other rows that land get it one slow look, at most every
+//!   [`SLOW_LOOK`]: what it waits for is not always a row that names it.
+//!   While no row lands, a room that waits costs nothing.
+//! * A room that waits is marked in the sealed store (`names_owed/{room}`),
+//!   so it still waits after a restart. At the first pass after a start the
+//!   marked rooms are read once, and so is every private room with a member
+//!   whose person is not known here ([`RoomsHost::names_owed_at_start`]). A
+//!   device that came to 0.7.8 with nameless contacts gets their names that
+//!   way.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Result};
+
+use super::{strangers, RoomsHost, Voices};
+
+/// How many passes in a row a room's name rows are read after a name row
+/// came in, a binding opened there, or a row landed that it waited for (as
+/// before 0.7.8). What a reading waits for is often on its way within the
+/// same minute, and it comes in several rows.
+const PASSES: u8 = 12;
+
+/// How often, at most, every room that waits is read once more while rows
+/// keep landing that name nothing it waits for. What a reading waits for is
+/// not always a row that names the room: the key record of a member's node,
+/// say, or of the person who owns that node. A slow look misses none of
+/// them. Twenty rooms that never read cost twenty readings in five minutes.
+const SLOW_LOOK: Duration = Duration::from_secs(300);
+
+/// What a reading of a room's name rows still waits for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Unread {
+    /// The room, a room key whose person is not known here, a node whose
+    /// owner does not read here: a row that names one of them may bring
+    /// what is missing.
+    pub(super) names: BTreeSet<String>,
+    /// A name row did not open: a key of the room is not held.
+    pub(super) key: bool,
+}
+
+impl Unread {
+    /// Every name row was read and given to its person.
+    pub(super) fn nothing(&self) -> bool {
+        self.names.is_empty() && !self.key
+    }
+
+    /// The room itself does not read here.
+    pub(super) fn room(group: &str) -> Self {
+        Self { names: BTreeSet::from([group.to_owned()]), key: false }
+    }
+}
+
+/// One room that is owed a reading.
+#[derive(Debug, Default)]
+struct Owed {
+    /// The passes left. 0: it waits for a row.
+    left: u8,
+    /// Asked for since the last pass took the list: a row that came in
+    /// while the room was being read is not lost with that reading.
+    fresh: bool,
+    /// What its last reading waited for.
+    unread: Unread,
+    /// It is marked in the sealed store as a room that waits.
+    kept: bool,
+}
+
+impl Owed {
+    /// At least `passes` more readings. A reading under way does not use
+    /// them up.
+    fn again(&mut self, passes: u8) {
+        self.left = self.left.max(passes);
+        self.fresh = true;
+    }
+}
+
+/// The rooms whose `chat:name:v1` rows are still to be read. The list is in
+/// memory; a room that waits is also marked in the sealed store, and is put
+/// back on the list at a start.
+#[derive(Default)]
+pub(super) struct NamesOwed {
+    rooms: BTreeMap<String, Owed>,
+    started: bool,
+    /// When the rooms that wait last got their slow look.
+    looked: Option<Instant>,
+}
+
+impl NamesOwed {
+    /// `true` once: the first names pass after a start.
+    pub(super) fn start(&mut self) -> bool {
+        !std::mem::replace(&mut self.started, true)
+    }
+
+    /// A name row was admitted in `group`, or a binding opened there: its
+    /// name rows are read on the next passes.
+    pub(super) fn seen(&mut self, group: &str) {
+        self.rooms.entry(group.to_owned()).or_default().again(PASSES);
+    }
+
+    /// `group` is looked at once at a start. Its rows are here already:
+    /// what is not read then waits for a row. `kept`: it is marked in the
+    /// sealed store as a room that waited when this node stopped.
+    pub(super) fn at_start(&mut self, group: &str, kept: bool) {
+        let o = self.rooms.entry(group.to_owned()).or_default();
+        o.kept |= kept;
+        o.again(1);
+    }
+
+    /// A key of `group` was installed: a room that waited for a key is read
+    /// again.
+    pub(super) fn key_installed(&mut self, group: &str) {
+        if let Some(o) = self.rooms.get_mut(group).filter(|o| o.unread.key) {
+            o.again(PASSES);
+        }
+    }
+
+    /// Every name the rooms on the list wait for.
+    pub(super) fn waited_for(&self) -> BTreeSet<String> {
+        self.rooms.values().flat_map(|o| o.unread.names.iter().cloned()).collect()
+    }
+
+    /// A row landed. `names_one` says whether it names one of a set of
+    /// names: each room that waits for a name it names is read again.
+    pub(super) fn row_landed(&mut self, names_one: impl Fn(&BTreeSet<String>) -> bool) {
+        for o in self.rooms.values_mut() {
+            if names_one(&o.unread.names) {
+                o.again(PASSES);
+            }
+        }
+    }
+
+    /// Rows landed that are no room content, at `now`: the rooms that wait
+    /// get one reading, unless they got one less than [`SLOW_LOOK`] ago.
+    pub(super) fn rows_landed(&mut self, now: Instant) {
+        if self.looked.is_some_and(|at| now.duration_since(at) < SLOW_LOOK) {
+            return;
+        }
+        let mut any = false;
+        for o in self.rooms.values_mut().filter(|o| o.left == 0) {
+            o.again(1);
+            any = true;
+        }
+        if any {
+            self.looked = Some(now);
+        }
+    }
+
+    /// No room is owed a reading.
+    pub(super) fn is_empty(&self) -> bool {
+        self.rooms.is_empty()
+    }
+
+    /// The rooms to read on this pass.
+    pub(super) fn due(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (group, o) in &mut self.rooms {
+            if o.left > 0 {
+                o.fresh = false;
+                out.push(group.clone());
+            }
+        }
+        out
+    }
+
+    /// `group` was read, and `unread` is what the reading still waits for.
+    /// With nothing unread it leaves the list. Otherwise it has one pass
+    /// less, and with none left it waits for a row: it is never dropped. A
+    /// room asked for again while it was read keeps what that asked for.
+    ///
+    /// Answers what to do with the room's mark in the sealed store:
+    /// `Some(true)` to set it (the room waits, and is not marked yet),
+    /// `Some(false)` to take it away (the room left the list and was
+    /// marked), `None` to leave it.
+    pub(super) fn read(&mut self, group: &str, unread: Unread) -> Option<bool> {
+        let o = self.rooms.get_mut(group)?;
+        let nothing = unread.nothing();
+        let done = nothing && !o.fresh;
+        if !o.fresh {
+            o.left = o.left.saturating_sub(1);
+        }
+        o.unread = unread;
+        let mark = if done {
+            o.kept.then_some(false)
+        } else if !nothing && !o.kept {
+            o.kept = true;
+            Some(true)
+        } else {
+            None
+        };
+        if done {
+            self.rooms.remove(group);
+        }
+        mark
+    }
+}
+
+impl Voices {
+    /// The rooms marked as waiting for their names.
+    async fn names_owed_kept(&self) -> Result<Vec<String>> {
+        let rows = self.kv.list(b"names_owed/").await.map_err(|e| anyhow!("{e}"))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(k, _)| String::from_utf8(k).ok()?.strip_prefix("names_owed/").map(str::to_owned))
+            .collect())
+    }
+
+    /// Mark `group` as waiting for its names, or take the mark away.
+    async fn keep_names_owed(&self, group: &str, owed: bool) -> Result<()> {
+        let k = format!("names_owed/{group}");
+        if owed {
+            self.kv.put(k.as_bytes(), b"1").await.map_err(|e| anyhow!("{e}"))
+        } else {
+            self.kv.delete(k.as_bytes()).await.map_err(|e| anyhow!("{e}"))
+        }
+    }
+}
+
+impl RoomsHost {
+    /// The list of rooms that are owed a reading of their names.
+    pub(super) fn names_owed(&self) -> std::sync::MutexGuard<'_, NamesOwed> {
+        self.names_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Statements that this node took in: a room on the list is read again
+    /// when one of them names what its reading waited for, and the rooms
+    /// that wait get their slow look ([`NamesOwed::rows_landed`]). Room
+    /// content and key grants are not looked at (a name row and a key say
+    /// so themselves: `names_seen_in`, [`NamesOwed::key_installed`]).
+    ///
+    /// With no room on the list nothing is read. Otherwise each statement
+    /// is decoded once. No row of the store is read.
+    pub(super) fn names_rows_landed<'a>(&self, statements: impl IntoIterator<Item = &'a [u8]>) {
+        let mut owed = self.names_owed();
+        if owed.is_empty() {
+            return;
+        }
+        let all = owed.waited_for();
+        let mut landed = false;
+        for st in statements {
+            let Some(row) = strangers::not_content(st) else { continue };
+            landed = true;
+            if strangers::names_one(&row, &all) {
+                owed.row_landed(|names| strangers::names_one(&row, names));
+            }
+        }
+        if landed {
+            owed.rows_landed(Instant::now());
+        }
+    }
+
+    /// Set (`owed`) or take away the mark that `group` waits for its names
+    /// ([`NamesOwed::read`] says when). Not kept: the room is read at the
+    /// next start only if a member's person is still not known then.
+    pub(super) async fn keep_names_owed(&self, group: &str, owed: bool) {
+        let Ok(voices) = self.voices().await else { return };
+        if let Err(e) = voices.keep_names_owed(group, owed).await {
+            tracing::debug!(room = %group, owed, error = %e, "names: the mark of a room that waits for its names was not written");
+        }
+    }
+
+    /// The first names pass after a start. Read once, each:
+    ///
+    /// * the rooms marked as waiting when this node stopped;
+    /// * every private room this person has a voice in, with a member whose
+    ///   person is not known here (no binding of the member's room key was
+    ///   opened on this device and no node is noted for it);
+    /// * a room that does not read now: it then waits on the list for a row
+    ///   that names it.
+    ///
+    /// Before 0.7.8 nothing was read at a start. A name that could not be
+    /// read before the restart stayed unread until that person wrote a new
+    /// name row.
+    pub(super) async fn names_owed_at_start(&self) {
+        let Ok(voices) = self.voices().await else { return };
+        let Ok(all) = voices.all().await else { return };
+        let here: BTreeSet<&str> = all.iter().map(|v| v.group.as_str()).collect();
+        for group in voices.names_owed_kept().await.unwrap_or_default() {
+            if here.contains(group.as_str()) {
+                self.names_owed().at_start(&group, true);
+                continue;
+            }
+            // A room this person left since: nothing is read for it again.
+            if let Err(e) = voices.keep_names_owed(&group, false).await {
+                tracing::debug!(room = %group, error = %e, "names: the mark of a room that was left was not taken away");
+            }
+        }
+        for v in &all {
+            if v.group.is_empty() {
+                continue;
+            }
+            let owed = match self.view(&v.group).await {
+                Ok(Some(room)) if !room.private => false,
+                Ok(Some(room)) => {
+                    let own = v.iss().await.ok();
+                    room.roster.iter().any(|k| {
+                        own.as_deref() != Some(k.as_str())
+                            && self.person_behind(&room.group, k).is_none()
+                            && self.bindings.noted_node(&room.group, k).is_none()
+                    })
+                }
+                _ => true,
+            };
+            if owed {
+                self.names_owed().at_start(&v.group, false);
+            }
+        }
+    }
+
+    /// **The person behind the room key `voice` in `room`, by the room's own
+    /// rows**: the owner of a node that a held in-room owner binding of the
+    /// room key names ([`crate::room_binding::held_bindings_of`]: persist
+    /// concludes the row, and both the room key's and the node's statements
+    /// are read as signed by them).
+    ///
+    /// The node is noted where none is, with the function an envelope's
+    /// binding is noted with, so a call and the mail find it as they do
+    /// after an envelope. A node that is noted already is left as it is.
+    ///
+    /// A note alone names nobody here. It is made from what a carried
+    /// statement says, whatever the door answered to it, so through 0.7.7 a
+    /// name row could be given to the owner of any node that somebody named
+    /// in an envelope.
+    ///
+    /// # Errors
+    /// The person is not known: the nodes the held bindings name, none of
+    /// whose owner reads here yet. Empty: no such binding is held.
+    pub(super) async fn person_by_held_binding(&self, room: &str, voice: &str) -> Result<String, Vec<String>> {
+        let held = crate::room_binding::held_bindings_of(&self.engine, room, voice).await;
+        let Some((node, statement)) = held.first() else { return Err(Vec::new()) };
+        if self.bindings.noted_node(room, voice).is_none() {
+            self.note_in_room_binding(statement);
+            // Said once a room key: from then on its node is noted.
+            self.note(format!(
+                "names: the node of room key {voice} in {room} is {node}, read from its in-room owner binding held here as a row (no envelope carried it)"
+            ));
+        }
+        for (node, _) in &held {
+            match crate::auth::ownership::node_owner(&self.engine, node).await {
+                Ok(Some(person)) => return Ok(person),
+                Ok(None) => {}
+                Err(e) => tracing::debug!(room = %room, node = %node, error = %e,
+                    "names: the owner of a room key's node does not read yet"),
+            }
+        }
+        Err(held.into_iter().map(|(node, _)| node).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ciris_persist::ask::produce::{self as pr, BindingScope, Pen};
+    use ciris_verify_core::edition2::identity_ref;
+
+    const ROOM: &str = "room-a";
+
+    /// A reading that could not tell whose a name row is.
+    fn unknown(key: &str) -> Unread {
+        Unread { names: BTreeSet::from([ROOM.to_owned(), key.to_owned()]), key: false }
+    }
+
+    /// A reading that could not open a name row.
+    fn no_key() -> Unread {
+        Unread { names: BTreeSet::new(), key: true }
+    }
+
+    fn names(all: &[&str]) -> impl Fn(&BTreeSet<String>) -> bool {
+        let all: Vec<String> = all.iter().map(|s| (*s).to_owned()).collect();
+        move |waited: &BTreeSet<String>| all.iter().any(|n| waited.contains(n))
+    }
+
+    /// A room whose names cannot be read is read on its passes, and then
+    /// waits. It is never dropped: a row that names what it waits for gets
+    /// it read again. (Before 0.7.8 it was dropped after 12 passes.)
+    #[test]
+    fn a_room_that_cannot_be_read_waits_for_a_row_about_it() {
+        let mut owed = NamesOwed::default();
+        assert!(owed.due().is_empty());
+        owed.seen(ROOM);
+        for pass in 0..PASSES {
+            assert_eq!(owed.due(), vec![ROOM.to_owned()], "pass {pass}");
+            // It is marked in the sealed store once, at the first reading
+            // that leaves something unread.
+            assert_eq!(owed.read(ROOM, unknown("bo-key")), (pass == 0).then_some(true), "pass {pass}");
+        }
+        assert!(owed.due().is_empty(), "its passes are used up: it waits");
+        assert!(owed.due().is_empty(), "and no pass reads it while nothing lands");
+        assert_eq!(owed.waited_for(), BTreeSet::from([ROOM.to_owned(), "bo-key".to_owned()]));
+
+        // A stranger's row lands: not a reading.
+        owed.row_landed(names(&["a-stranger", "another-room"]));
+        assert!(owed.due().is_empty());
+        // A key of the room is installed, and no key was missing.
+        owed.key_installed(ROOM);
+        assert!(owed.due().is_empty());
+
+        // A row that names the room key lands (its in-room binding, say).
+        owed.row_landed(names(&["bo-key"]));
+        assert_eq!(owed.due(), vec![ROOM.to_owned()]);
+        // Now the node is known and its owner is not: it waits for the node.
+        owed.read(ROOM, unknown("bo-node"));
+        for _ in 1..PASSES {
+            assert_eq!(owed.due().len(), 1);
+            owed.read(ROOM, unknown("bo-node"));
+        }
+        assert!(owed.due().is_empty());
+        owed.row_landed(names(&["bo-key"]));
+        assert!(owed.due().is_empty(), "what it waited for before is not what it waits for now");
+        owed.row_landed(names(&["bo-node"]));
+        assert_eq!(owed.due(), vec![ROOM.to_owned()]);
+
+        // Every name is read: the room leaves the list for good, and its
+        // mark is taken away.
+        assert_eq!(owed.read(ROOM, Unread::default()), Some(false));
+        owed.row_landed(names(&["bo-node", ROOM]));
+        owed.key_installed(ROOM);
+        assert!(owed.due().is_empty());
+        assert!(owed.waited_for().is_empty());
+    }
+
+    /// A name row that did not open waits for a key of its room, and for
+    /// nothing else.
+    #[test]
+    fn a_room_that_lacks_a_key_is_read_when_one_is_installed() {
+        let mut owed = NamesOwed::default();
+        owed.seen(ROOM);
+        for _ in 0..PASSES {
+            owed.due();
+            owed.read(ROOM, no_key());
+        }
+        assert!(owed.due().is_empty());
+        owed.key_installed("another-room");
+        owed.row_landed(names(&[ROOM]));
+        assert!(owed.due().is_empty());
+        owed.key_installed(ROOM);
+        assert_eq!(owed.due(), vec![ROOM.to_owned()]);
+    }
+
+    /// At a start a room is read once, not twelve times: its rows are here.
+    #[test]
+    fn a_room_is_read_once_at_a_start() {
+        let mut owed = NamesOwed::default();
+        assert!(owed.start(), "the first pass after a start");
+        assert!(!owed.start(), "and no other");
+        owed.at_start(ROOM, false);
+        assert_eq!(owed.due(), vec![ROOM.to_owned()]);
+        assert_eq!(owed.read(ROOM, unknown("bo-key")), Some(true), "it waits from now on: marked");
+        assert!(owed.due().is_empty(), "one reading");
+        owed.row_landed(names(&[ROOM]));
+        assert_eq!(owed.due(), vec![ROOM.to_owned()], "and it waits like any other");
+
+        // A room that was marked when the node stopped is read once too.
+        // Its mark is not written again, and it goes when the names are read.
+        let mut owed = NamesOwed::default();
+        owed.at_start("room-b", true);
+        assert_eq!(owed.due(), vec!["room-b".to_owned()]);
+        assert_eq!(owed.read("room-b", unknown("cy-key")), None, "marked already");
+        owed.row_landed(names(&["cy-key"]));
+        assert_eq!(owed.due(), vec!["room-b".to_owned()]);
+        assert_eq!(owed.read("room-b", Unread::default()), Some(false));
+
+        // A room that reads at once was never marked: nothing to take away.
+        owed.at_start("room-c", false);
+        owed.due();
+        assert_eq!(owed.read("room-c", Unread::default()), None);
+        assert!(owed.due().is_empty());
+    }
+
+    /// What a room waits for is not always a row that names it. While rows
+    /// land, the rooms that wait get one reading, at most every
+    /// [`SLOW_LOOK`]; a room on its passes gets none more.
+    #[test]
+    fn rows_that_name_nothing_get_a_waiting_room_a_slow_look() {
+        let t0 = Instant::now();
+        let mut owed = NamesOwed::default();
+        owed.seen(ROOM);
+        assert_eq!(owed.due().len(), 1);
+        owed.read(ROOM, unknown("bo-key"));
+        owed.rows_landed(t0);
+        for _ in 1..PASSES {
+            assert_eq!(owed.due().len(), 1);
+            owed.read(ROOM, unknown("bo-key"));
+        }
+        assert!(owed.due().is_empty(), "twelve passes in all: rows that landed gave it none more");
+
+        owed.rows_landed(t0);
+        assert_eq!(owed.due(), vec![ROOM.to_owned()], "the first slow look");
+        owed.read(ROOM, unknown("bo-key"));
+        assert!(owed.due().is_empty(), "one reading");
+        owed.rows_landed(t0 + SLOW_LOOK / 2);
+        assert!(owed.due().is_empty(), "rows keep landing: no reading yet");
+        owed.rows_landed(t0 + SLOW_LOOK);
+        assert_eq!(owed.due(), vec![ROOM.to_owned()]);
+        owed.read(ROOM, Unread::default());
+        owed.rows_landed(t0 + SLOW_LOOK * 3);
+        assert!(owed.due().is_empty() && owed.is_empty(), "a room that was read is on no list");
+    }
+
+    /// A name row that comes in while its room is being read is read by the
+    /// next pass, even where the reading under way read everything.
+    #[test]
+    fn a_row_that_comes_in_during_a_reading_is_not_lost() {
+        let mut owed = NamesOwed::default();
+        owed.seen(ROOM);
+        assert_eq!(owed.due(), vec![ROOM.to_owned()]);
+        owed.seen(ROOM);
+        owed.read(ROOM, Unread::default());
+        assert_eq!(owed.due(), vec![ROOM.to_owned()]);
+        owed.read(ROOM, Unread::default());
+        assert!(owed.due().is_empty());
+    }
+
+    /// The rows that arrive are told apart as they stand: a member's in-room
+    /// owner binding names the room and the room key, a stranger's names
+    /// neither.
+    #[test]
+    fn a_binding_that_lands_names_its_room_and_its_room_key() {
+        let pen = |n: u8| Pen { kid: [n; 32], iss: identity_ref(&[n; 32]) };
+        let scopes: Vec<String> =
+            crate::auth::ownership::OWNER_BINDING_INFRA_SCOPES.iter().map(|s| (*s).to_owned()).collect();
+        let binding = |key: &Pen, node: &Pen, room: &str| {
+            pr::owner_binding(key, &node.iss, &scopes, &BindingScope::Community(room), 1_000)
+                .expect("an in-room owner binding")
+                .assemble(vec![0; 64])
+        };
+        let (bo_key, bo_node) = (pen(1), pen(2));
+        let landed = strangers::not_content(&binding(&bo_key, &bo_node, ROOM)).expect("no room content");
+        assert!(strangers::names_one(&landed, &BTreeSet::from([ROOM.to_owned()])), "the room");
+        assert!(strangers::names_one(&landed, &BTreeSet::from([bo_key.iss.clone()])), "the room key");
+        assert!(strangers::names_one(&landed, &BTreeSet::from([bo_node.iss.clone()])), "the node");
+        let other = strangers::not_content(&binding(&pen(7), &pen(8), "another-room")).expect("no room content");
+        let waited = BTreeSet::from([ROOM.to_owned(), bo_key.iss.clone(), bo_node.iss.clone()]);
+        assert!(!strangers::names_one(&other, &waited));
+        assert!(!strangers::names_one(&landed, &BTreeSet::new()), "a room that waits for no name");
+        assert!(strangers::not_content(b"no statement").is_none());
+    }
+}

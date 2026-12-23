@@ -40,6 +40,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use ciris_persist::ask::admit::VoiceReading;
 use ciris_persist::ask::seats;
 use ciris_persist::prelude::Engine;
 use ciris_verify_core::edition2::room::{
@@ -421,6 +422,136 @@ async fn in_room_among(
     if whole { Ok(out) } else { Err(out) }
 }
 
+/// One row of the ownership family as this node holds it: what
+/// [`bindings_among`] reads.
+#[derive(Clone, Debug, Default)]
+pub struct HeldRow {
+    /// Every statement held for the row.
+    pub statements: Vec<Vec<u8>>,
+    /// Persist concludes the row (`seats::row_concluded`).
+    pub concluded: bool,
+    /// The ids of the held statements that persist reads as signed by a key
+    /// of the identity each one names (`VoiceReading::Proven`).
+    pub proven: std::collections::BTreeSet<Digest32>,
+}
+
+/// **The nodes the room key `voice` runs on in `room`, by rows alone** (0.7.8):
+/// each as `(node, the room key's own statement of the binding)`, in the
+/// order of the node ids.
+///
+/// Why this is here: [`OpenedBindings::note_node`] was fed only by statements
+/// that came in an ENVELOPE. A person's later device gets a member's in-room
+/// owner binding as a ROW, from the person's other device, and so never had
+/// the node of anybody's room key. And a note says only what a statement
+/// claims: nothing is checked when it is made.
+///
+/// A held row counts only when all of this is so:
+///
+/// 1. persist concludes it;
+/// 2. one of its statements is signed AS the room key (`iss` is `voice`),
+///    says that the room key binds a node in this room, and persist reads
+///    that statement as proven: a key of the voice did sign it;
+/// 3. another of its statements is the node's own (`iss` is the node), and
+///    that one is read as proven too.
+///
+/// So a binding that somebody else signed for the room key names nobody. A
+/// statement can SAY that its author is the room key (the payload's
+/// `author`, which is all [`in_room_binding_of`] reads) and be signed by any
+/// key at all.
+#[must_use]
+pub fn bindings_among(rows: &[HeldRow], room: &str, voice: &str) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    for row in rows.iter().filter(|r| r.concluded) {
+        // Who signed each statement that persist reads as proven.
+        let proven: Vec<(String, &Vec<u8>)> = row
+            .statements
+            .iter()
+            .filter_map(|st| {
+                let said = ciris_persist::ask::rows::decode_statement(st).ok()?;
+                row.proven.contains(&said.statement_id).then_some((said.iss, st))
+            })
+            .collect();
+        // The room key's own word.
+        let named = proven.iter().find_map(|(iss, st)| {
+            let (author, node, at) = in_room_binding_of(st.as_slice())?;
+            (iss.as_str() == voice && author == voice && at == room).then_some((node, *st))
+        });
+        let Some((node, st)) = named else { continue };
+        // The node's own word.
+        if !proven.iter().any(|(iss, _)| *iss == node) {
+            continue;
+        }
+        if !out.iter().any(|(n, _)| *n == node) {
+            out.push((node, st.clone()));
+        }
+    }
+    // One order, whatever order the store hands the rows in.
+    out.sort();
+    out
+}
+
+/// [`bindings_among`] over this node's store, for one room key.
+///
+/// The rows are found by persist's index of a family by its author, so only
+/// the bindings this room key wrote are read, never every owner binding held
+/// (a phone holds thousands of strangers'). A store with no such index
+/// answers nothing here. The reading is kept until a statement of the store
+/// changes, so it costs one reading per room key and change.
+pub async fn held_bindings_of(engine: &Engine, room: &str, voice: &str) -> Vec<(String, Vec<u8>)> {
+    static KEPT: std::sync::LazyLock<crate::shared_read::KeptReadings<Vec<(String, Vec<u8>)>>> =
+        std::sync::LazyLock::new(crate::shared_read::KeptReadings::default);
+    let dir = engine.federation_directory();
+    let family = ciris_verify_core::namespace_match::family_id(crate::auth::ownership::OWNERSHIP_FAMILY);
+    let read = async {
+        let ids = match dir.edition2_rows_authored_in_family(&family, voice).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::debug!(room, error = %e, "binding: a room key's owner bindings are not read by their author");
+                return Err(Vec::new());
+            }
+        };
+        let (mut held, mut whole) = (Vec::new(), true);
+        for id in ids {
+            let Ok(statements) = dir.edition2_voices(&id).await else {
+                whole = false;
+                continue;
+            };
+            let of_room = statements
+                .iter()
+                .any(|st| in_room_binding_of(st).is_some_and(|(a, _, r)| a == voice && r == room));
+            if !of_room {
+                continue;
+            }
+            let concluded = match seats::row_concluded(dir.as_ref(), &id).await {
+                Ok(c) => c,
+                // One that waits for a row waits for a change of the store.
+                Err(e) => {
+                    whole &= !matches!(e, seats::AskError::Directory(_) | seats::AskError::Gather(_));
+                    false
+                }
+            };
+            let mut proven = std::collections::BTreeSet::new();
+            if concluded {
+                match engine.voice_readings(&id.0).await {
+                    Ok(all) => proven.extend(all.into_iter().filter(|(_, r)| *r == VoiceReading::Proven).map(|(s, _)| s)),
+                    Err(_) => whole = false,
+                }
+            }
+            held.push(HeldRow { statements, concluded, proven });
+        }
+        let found = bindings_among(&held, room, voice);
+        if found.is_empty() && held.iter().any(|r| r.concluded) {
+            // Persist concludes a row only over statements it reads as
+            // proven, so this is not expected. Said, so that a name which
+            // stays away can be traced to it.
+            tracing::debug!(room, room_key = %voice,
+                "binding: an in-room owner binding of this room key is concluded, and its statements do not both read as signed by the room key and by the node");
+        }
+        if whole { Ok(found) } else { Err(found) }
+    };
+    KEPT.get(dir.as_ref(), &format!("{room} {voice}"), read).await.unwrap_or_else(|in_part| in_part)
+}
+
 /// The node `room_key` reaches in `room`, by the chain above; `None` when any
 /// link is missing (no binding opened here, no live occurrence of the person
 /// carrying the binding key, or no concluded in-room owner binding by the
@@ -448,4 +579,130 @@ pub async fn node_of_room_key(engine: &Engine, bindings: &OpenedBindings, room: 
     }
     let node = bindings.noted_node(room, room_key)?;
     owned_in_room(engine, room, room_key, &node).await.then_some(node)
+}
+
+#[cfg(test)]
+mod held_binding_tests {
+    use super::*;
+    use ciris_persist::ask::produce::{self as pr, BindingScope, Pen};
+    use ciris_verify_core::edition2::identity_ref;
+
+    const ROOM: &str = "a-room-of-two";
+
+    /// A key that signs as itself.
+    fn pen(n: u8) -> Pen {
+        Pen { kid: [n; 32], iss: identity_ref(&[n; 32]) }
+    }
+
+    /// A statement of the in-room owner binding of `node` in `room`, drafted
+    /// by `author`. The signature is never read here: whether a statement is
+    /// signed as it says is persist's reading, and a test hands that in.
+    fn binding(author: &Pen, node: &str, room: &str) -> Vec<u8> {
+        let scopes: Vec<String> =
+            crate::auth::ownership::OWNER_BINDING_INFRA_SCOPES.iter().map(|s| (*s).to_owned()).collect();
+        pr::owner_binding(author, node, &scopes, &BindingScope::Community(room), 1_000)
+            .expect("an in-room owner binding")
+            .assemble(vec![0; 64])
+    }
+
+    /// `signer`'s own statement over the row of `statement`.
+    fn also(statement: &[u8], signer: &Pen) -> Vec<u8> {
+        pr::further_voice(statement, signer).expect("a further voice").assemble(vec![0; 64])
+    }
+
+    fn id(statement: &[u8]) -> Digest32 {
+        ciris_persist::ask::rows::decode_statement(statement).expect("a statement").statement_id
+    }
+
+    fn row(statements: &[&Vec<u8>], concluded: bool, proven: &[&Vec<u8>]) -> HeldRow {
+        HeldRow {
+            statements: statements.iter().map(|s| s.to_vec()).collect(),
+            concluded,
+            proven: proven.iter().map(|s| id(s.as_slice())).collect(),
+        }
+    }
+
+    /// What a person's second device holds of a contact: the contact's
+    /// in-room owner binding as a row, in both voices, and no envelope. The
+    /// rows alone name the node of the contact's room key.
+    #[test]
+    fn a_binding_held_only_as_rows_names_the_room_keys_node() {
+        let (bo_key, bo_node) = (pen(1), pen(2));
+        let by_key = binding(&bo_key, &bo_node.iss, ROOM);
+        let by_node = also(&by_key, &bo_node);
+        assert_eq!(in_room_binding_of(&by_key), Some((bo_key.iss.clone(), bo_node.iss.clone(), ROOM.to_owned())));
+        let held = [row(&[&by_node, &by_key], true, &[&by_key, &by_node])];
+        assert_eq!(bindings_among(&held, ROOM, &bo_key.iss), vec![(bo_node.iss.clone(), by_key.clone())]);
+        // It is the binding of that room key in that room, and of no other.
+        assert!(bindings_among(&held, "another-room", &bo_key.iss).is_empty());
+        assert!(bindings_among(&held, ROOM, &pen(9).iss).is_empty());
+        assert!(bindings_among(&[], ROOM, &bo_key.iss).is_empty());
+    }
+
+    /// A binding that somebody else signed for the room key names nobody.
+    #[test]
+    fn a_binding_somebody_else_signed_for_the_room_key_names_nobody() {
+        let (bo_key, eve, eve_node) = (pen(1), pen(3), pen(4));
+
+        // Eve signs with her own key and says she is Bo's room key. Persist
+        // does not read that statement as proven: her key is no key of his.
+        let as_bo = Pen { kid: eve.kid, iss: bo_key.iss.clone() };
+        let forged = binding(&as_bo, &eve_node.iss, ROOM);
+        let her_node = also(&forged, &eve_node);
+        assert_eq!(
+            in_room_binding_of(&forged),
+            Some((bo_key.iss.clone(), eve_node.iss.clone(), ROOM.to_owned())),
+            "the statement says it is his, which is why saying it is not enough"
+        );
+        let held = [row(&[&forged, &her_node], false, &[&her_node])];
+        assert!(bindings_among(&held, ROOM, &bo_key.iss).is_empty());
+        // Not even if the row were read as concluded.
+        let held = [row(&[&forged, &her_node], true, &[&her_node])];
+        assert!(bindings_among(&held, ROOM, &bo_key.iss).is_empty());
+
+        // Eve signs as herself over a row whose payload names Bo's room key
+        // as its author. Her statement is truly hers, and is not his word.
+        let as_eve = also(&forged, &eve);
+        assert_eq!(in_room_binding_of(&as_eve).map(|(author, ..)| author), Some(bo_key.iss.clone()));
+        let held = [row(&[&as_eve, &her_node], true, &[&as_eve, &her_node])];
+        assert!(bindings_among(&held, ROOM, &bo_key.iss).is_empty());
+    }
+
+    /// The room key's word alone is not enough either: the node signs too,
+    /// and persist concludes the row.
+    #[test]
+    fn a_binding_counts_only_with_both_signatures_and_concluded() {
+        let (bo_key, bo_node) = (pen(1), pen(2));
+        let by_key = binding(&bo_key, &bo_node.iss, ROOM);
+        let by_node = also(&by_key, &bo_node);
+        // The node's statement is not held.
+        assert!(bindings_among(&[row(&[&by_key], true, &[&by_key])], ROOM, &bo_key.iss).is_empty());
+        // It is held, and persist does not read it as the node's.
+        assert!(bindings_among(&[row(&[&by_key, &by_node], true, &[&by_key])], ROOM, &bo_key.iss).is_empty());
+        // Both are proven, and persist does not conclude the row.
+        assert!(bindings_among(&[row(&[&by_key, &by_node], false, &[&by_key, &by_node])], ROOM, &bo_key.iss).is_empty());
+    }
+
+    /// A person with two devices in the room has one voice and two bindings:
+    /// both nodes are named, each once, in one order.
+    #[test]
+    fn a_room_key_of_two_devices_names_both_nodes_once() {
+        let (voice, phone_node, laptop_node) = (pen(1), pen(2), pen(5));
+        // The later device signs as the voice with its own key.
+        let laptop_key = Pen { kid: [6; 32], iss: voice.iss.clone() };
+        let phone = binding(&voice, &phone_node.iss, ROOM);
+        let phone_also = also(&phone, &phone_node);
+        let laptop = binding(&laptop_key, &laptop_node.iss, ROOM);
+        let laptop_also = also(&laptop, &laptop_node);
+        let one = row(&[&phone, &phone_also], true, &[&phone, &phone_also]);
+        let two = row(&[&laptop, &laptop_also], true, &[&laptop, &laptop_also]);
+        let forwards = bindings_among(&[one.clone(), two.clone(), one.clone()], ROOM, &voice.iss);
+        let backwards = bindings_among(&[two, one], ROOM, &voice.iss);
+        assert_eq!(forwards, backwards);
+        let mut nodes: Vec<&str> = forwards.iter().map(|(n, _)| n.as_str()).collect();
+        nodes.sort_unstable();
+        let mut both = vec![phone_node.iss.as_str(), laptop_node.iss.as_str()];
+        both.sort_unstable();
+        assert_eq!(nodes, both);
+    }
 }

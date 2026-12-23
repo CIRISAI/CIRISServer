@@ -1923,6 +1923,9 @@ impl AddDevice {
         // (formal/held_invitation: this door answers only for a node the
         // person owns; only unanswered invitations are listed).
         if op == "invites" {
+            // 0.7.8: one that is over is not handed on; the other device would
+            // show it, and could say yes to it.
+            self.rooms.drop_dead_invitations().await;
             return match self.rooms.passable_invitations().await {
                 Ok(list) => (
                     Status::Ok,

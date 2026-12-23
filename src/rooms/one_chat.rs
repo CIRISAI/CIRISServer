@@ -170,6 +170,14 @@ pub enum Accept {
     NotYet,
 }
 
+impl Accept {
+    /// It can never become the chat: a room of the two was kept, or won.
+    #[must_use]
+    pub fn is_overtaken(self) -> bool {
+        matches!(self, Self::LostTheRace | Self::OursIsKept)
+    }
+}
+
 /// Whether to accept the other's invitation into `id` (founded at
 /// `founded_at_ms`), given the rooms of two with them. It must be proven and
 /// STANDING (persist `proposal_reading`): a dead one is never asked about.

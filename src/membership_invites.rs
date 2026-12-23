@@ -114,12 +114,16 @@ async fn invites_held(st: &ChatState, owner: &crate::contacts_chat::Owner) -> Re
         Ok(h) => h,
         Err(r) => return refuse(StatusCode::SERVICE_UNAVAILABLE, r.reason, "The inbox is not readable.", r.detail),
     };
-    let mut pairs = std::collections::HashMap::new();
+    // Which of them can become the chat with their person at all, by the one
+    // rule (`rooms::one_chat::may_accept`). Until 0.7.7 this compared the room
+    // with the one remembered, so the invitation of somebody who had started
+    // over, which IS the way back to them, was marked as overtaken.
+    let mut overtaken = std::collections::HashSet::new();
     for i in &held {
-        if let Some(o) = i.pair_with.as_deref() {
-            if let Ok(Some(r)) = st.rooms.pair_room(&owner.key_id, o).await {
-                pairs.insert(o.to_owned(), r.group);
-            }
+        let Some(o) = i.pair_with.as_deref() else { continue };
+        let Ok(pair) = st.rooms.pair(&owner.key_id, o).await else { continue };
+        if st.rooms.may_accept(&pair, i).await.is_overtaken() {
+            overtaken.insert(i.room.clone());
         }
     }
     // When each invitation's proposal closes: the held proposal row's own
@@ -157,10 +161,8 @@ async fn invites_held(st: &ChatState, owner: &crate::contacts_chat::Owner) -> Re
                 "claims_to_be": i.pair_with,
                 // `null`: not known yet.
                 "inviter_proven": is_proven(&i.room),
-                // A pair invitation for a room other than the one this person
-                // keeps with them (the lower id won a both-opened race).
-                "superseded": is_proven(&i.room) == Some(true)
-                    && i.pair_with.as_ref().and_then(|o| pairs.get(o)).is_some_and(|g| *g != i.room),
+                // It cannot become the chat with them: a room of the two won.
+                "superseded": is_proven(&i.room) == Some(true) && overtaken.contains(&i.room),
                 "private": i.private,
                 "role": serde_json::Value::Null,
                 "proposer_key_id": i.inviter,
