@@ -33,6 +33,18 @@ on:
         description: "Platform legs to build: all, or a comma list of linux,macos,windows,android,sdist (a preview for one platform). Publishing needs all."
         type: string
         default: all
+      mac_runner:
+        description: "The machine for the macOS legs of this build (another image is another queue)"
+        type: string
+        default: macos-15
+      mac_targets:
+        description: "Which macOS legs to build, a JSON list"
+        type: string
+        default: '["aarch64","x86_64"]'
+      of_tag:
+        description: "With from_run, when that run is not the tag's own: the tag whose code it built"
+        type: string
+        default: ""
       from_run:
         description: "The id of a TAG's own run of this workflow: publish the wheels it has finished (see `only`), build nothing"
         type: string
@@ -65,6 +77,8 @@ jobs:
     # A tag push carries no inputs, so it builds everything.
     with:
       platforms: ${{ inputs.platforms || 'all' }}
+      mac_runner: ${{ inputs.mac_runner || 'macos-15' }}
+      mac_targets: ${{ inputs.mac_targets || '["aarch64","x86_64"]' }}
     # secrets: inherit is LOAD-BEARING, not boilerplate. build-wheels.yml is a
     # reusable workflow, and a called workflow receives NO secrets from its
     # caller unless they are inherited or mapped explicitly. Without this line
@@ -166,17 +180,30 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RUN: ${{ inputs.from_run }}
       ONLY: ${{ inputs.only }}
+      OF_TAG: ${{ inputs.of_tag }}
     steps:
-      - name: The run is a tag's own run of this workflow
+      - name: The run built the tag's code
         run: |
           set -euo pipefail
           [[ "$RUN" =~ ^[0-9]+$ ]] || { echo "::error::from_run is not a run id"; exit 1; }
           [[ "$ONLY" =~ ^[a-z0-9_,-]+$ ]] || { echo "::error::only is not a list of legs"; exit 1; }
           read -r event path tag sha < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" --jq '"\(.event) \(.path) \(.head_branch) \(.head_sha)"')
           echo "run $RUN: $event $path $tag $sha"
-          [ "$event" = push ] && [ "$path" = .github/workflows/publish-pypi.yml ] && [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a tag's run of publish-pypi.yml"; exit 1; }
-          at="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)"
-          [ "$at" = "$sha" ] || { echo "::error::$tag is at $at, the run built $sha"; exit 1; }
+          [ "$path" = .github/workflows/publish-pypi.yml ] || { echo "::error::not a run of publish-pypi.yml"; exit 1; }
+          if [ -n "$OF_TAG" ]; then
+            # A run on another machine, started by hand: only the workflows may
+            # differ from the tag, so the wheel is the tag's code.
+            [ "$event" = workflow_dispatch ] || { echo "::error::of_tag is for a run started by hand"; exit 1; }
+            tag="$OF_TAG"
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$tag...$sha" --jq .status)" = ahead ] || { echo "::error::$sha does not come after $tag"; exit 1; }
+            other="$(gh api "repos/$GITHUB_REPOSITORY/compare/$tag...$sha" --jq '.files[].filename' | grep -v '^\.github/workflows/' || true)"
+            [ -z "$other" ] || { echo "::error::the run's code is not $tag's: $other"; exit 1; }
+          else
+            [ "$event" = push ] || { echo "::error::not a tag's own run"; exit 1; }
+            at="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)"
+            [ "$at" = "$sha" ] || { echo "::error::$tag is at $at, the run built $sha"; exit 1; }
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$tag is no release tag"; exit 1; }
           echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
       - name: Take the named legs
         run: |

@@ -46,6 +46,15 @@ on:
       platforms:
         type: string
         default: all
+      # The machine and the legs of the macOS build. Another image is another
+      # queue at GitHub: 0.7.7's Apple-silicon leg was dropped five times on
+      # macos-15 without ever getting a machine (2026-12-23).
+      mac_runner:
+        type: string
+        default: macos-15
+      mac_targets:
+        type: string
+        default: '["aarch64","x86_64"]'
 
 permissions:
   contents: read
@@ -493,7 +502,7 @@ jobs:
   macos:
     name: wheel macos-${{ matrix.target }}
     if: inputs.platforms == 'all' || contains(format(',{0},', inputs.platforms), ',macos,')
-    runs-on: macos-15
+    runs-on: ${{ inputs.mac_runner || 'macos-15' }}
     # KNOWN LIMITATION (macos x86_64 leg): the macos-15 runner is Apple Silicon,
     # so `packageUberJarForCurrentOS` produces the arm64 macOS JAR for BOTH
     # matrix legs. The x86_64 *wheel* (the Rust .so) is a proper cross-compile,
@@ -506,7 +515,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [aarch64, x86_64]
+        target: ${{ fromJSON(inputs.mac_targets || '["aarch64","x86_64"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
