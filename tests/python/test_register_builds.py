@@ -110,8 +110,8 @@ def test_stage_makes_both_records_per_server_wheel_and_none_for_a_phone(pypi, tm
     assert kinds(index) == [
         ("build_manifest", "x86_64-pc-windows-msvc"),
         ("build_manifest", "x86_64-unknown-linux-gnu"),
-        ("file_manifest", LINUX),
         ("file_manifest", WINDOWS),
+        ("file_manifest", LINUX),
     ]
     assert index["failed"] == []
     assert json.loads((tmp_path / "index.json").read_text()) == index
