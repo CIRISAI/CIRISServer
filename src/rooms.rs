@@ -1912,6 +1912,29 @@ pub enum DeviceRoomKey {
     Held,
 }
 
+/// The `cohort_subkind` of a room of two (CC 3.2, 2026-12-23).
+pub const PAIR_SUBKIND: &str = "pair";
+
+/// `draft`, a founding row, with `cohort_subkind: pair` among its members.
+/// The group id does not cover it (it is made from the founders' keys, the
+/// instant and the nonce).
+fn states_a_pair(pen: &Pen, group: &str, draft: &Draft) -> Result<Draft, String> {
+    let Value::Map(mut m) = cde::decode(&draft.payload).map_err(|e| e.to_string())? else {
+        return Err("the founding row's payload is no map".into());
+    };
+    m.push((Value::Text("cohort_subkind".into()), Value::Text(PAIR_SUBKIND.into())));
+    m.sort_by_key(|(k, _)| cde::encode(k));
+    ciris_persist::federation::edition2::emit::draft_row(
+        &pen.kid,
+        &pen.iss,
+        group,
+        ciris_persist::federation::types::attestation_type::SCORES,
+        "group:roster",
+        &Value::Map(m),
+    )
+    .map_err(|e| e.to_string())
+}
+
 impl RoomsHost {
     /// **Whom a row speaks as** (persist 63.1): a room key in a private room
     /// names its voice roster's head (`vhead`); a key of a person's device
@@ -3703,6 +3726,18 @@ impl RoomsHost {
             .as_ref()
             .and_then(|p| p.get_text("founded_at").and_then(Value::as_u64))
             .unwrap_or(0);
+        // What the first version states about itself, and when (CC 3.2: the
+        // chat with a person is the room of two whose first version states the
+        // latest `asserted_at`).
+        let of_two = fpay
+            .as_ref()
+            .and_then(|p| text_of(p, "cohort_subkind"))
+            .as_deref()
+            == Some(PAIR_SUBKIND);
+        let asserted_at_ms = fpay
+            .as_ref()
+            .and_then(|p| p.get_text("asserted_at").and_then(Value::as_u64))
+            .unwrap_or(founded_at_ms);
         let duty_holders: BTreeMap<String, Vec<String>> = fpay
             .as_ref()
             .and_then(|p| p.get_text("duty_holders"))
@@ -3730,6 +3765,8 @@ impl RoomsHost {
             consensus_protocol: gv.consensus_protocol,
             roster: gv.roster.into_iter().collect(),
             founded_at_ms,
+            asserted_at_ms,
+            of_two,
             duty_holders,
         }))
     }
@@ -3967,13 +4004,22 @@ impl RoomsHost {
                 },
             )
             .map_err(|e| write_failed("found_room", e))?;
+            // CC 3.2 (2026-12-23): a room of two says so in its first version,
+            // the only one that is read for it, so that every device tells it
+            // from a group with two members. Persist's producer has no input
+            // for the member yet; its table admits it.
+            let draft = if pair.is_some() {
+                states_a_pair(&w.pen, &f.group, &f.draft).map_err(|e| write_failed("found_room", e))?
+            } else {
+                f.draft
+            };
             if f.group != voice.group {
                 return Err(write_failed(
                     "found_room",
                     format!("the group derived ({}) is not the one the room key names ({})", f.group, voice.group),
                 ));
             }
-            self.sign_put(&w, &f.draft, "found_room (private)").await?;
+            self.sign_put(&w, &draft, "found_room (private)").await?;
             // The founder's room key owns this node in-room (rev 10): the
             // row that places the room's rows on this node for the others.
             if let Err(r) = self.ensure_in_room_binding(&voice).await {
@@ -10153,6 +10199,11 @@ pub struct RoomView {
     pub roster: Vec<String>,
     /// `founded_at`, ms.
     pub founded_at_ms: u64,
+    /// The first version's own `asserted_at`, ms.
+    pub asserted_at_ms: u64,
+    /// The first version states `cohort_subkind: pair` (CC 3.2). A room of two
+    /// founded before 0.7.8 does not, and never will.
+    pub of_two: bool,
     /// The founding's duty holders.
     pub duty_holders: BTreeMap<String, Vec<String>>,
 }

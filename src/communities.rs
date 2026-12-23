@@ -2476,6 +2476,8 @@ mod opened_tests {
             consensus_protocol: None,
             roster: roster.iter().map(|r| (*r).to_owned()).collect(),
             founded_at_ms: 1,
+            asserted_at_ms: 1,
+            of_two: false,
             duty_holders: Default::default(),
         }
     }

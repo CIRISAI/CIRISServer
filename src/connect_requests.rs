@@ -197,7 +197,7 @@ pub const REASONS: &[(&str, &str)] = &[
     ("connect.cannot_sign", "This device can't sign for you right now. The request goes on when it can."),
     ("connect.device_on_hold", "One of your devices asked to remove this one, so it sends nothing by itself until you answer that."),
     ("connect.getting_chats", "This device is still getting your chats from your other device."),
-    ("connect.someone_unproven", "This device doesn't know yet who one member of your chat with this person is. It waits for that before it opens another chat."),
+    ("connect.someone_unproven", "This device is still checking who is in your chat with this person. Until then, it won't open another one."),
     ("connect.cancelled", "You cancelled this request."),
     ("connect.contact_removed", "You removed this person from your contacts, so the request stopped."),
     ("connect.blocked", "You blocked this person, so the request stopped."),

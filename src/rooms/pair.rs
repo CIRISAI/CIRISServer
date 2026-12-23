@@ -124,7 +124,8 @@ pub(crate) enum Standing {
 /// The founding's own time, out of the invitation that carries it.
 fn founded_at_of(inv: &Invitation) -> Option<u64> {
     let st = hex::decode(inv.founding_hex()).ok()?;
-    rows::decode_statement(&st).ok()?.payload.get_text("founded_at").and_then(Value::as_u64)
+    let p = rows::decode_statement(&st).ok()?.payload;
+    ["asserted_at", "founded_at"].iter().find_map(|k| p.get_text(k).and_then(Value::as_u64))
 }
 
 impl Voices {
@@ -240,6 +241,7 @@ impl RoomsHost {
     /// # Errors
     /// As [`Self::pair`].
     pub(crate) async fn pairs(&self, owner: &str) -> Result<Vec<Pair>, Refusal> {
+        self.note_rooms_that_say_so(owner).await;
         let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (g, o) in self.voices().await?.pair_rooms().await.map_err(store)? {
             by.entry(o).or_default().push(g);
@@ -249,6 +251,28 @@ impl RoomsHost {
             out.push(self.pair_over(owner, &other, &groups).await?);
         }
         Ok(out)
+    }
+
+    /// A room whose first version says it is one of two (CC 3.2), and whose
+    /// other person is proven here, is noted as a room of two with them: a
+    /// device that holds the rows needs nobody's word for it. Every device of
+    /// both persons reads the same.
+    async fn note_rooms_that_say_so(&self, owner: &str) {
+        let Ok(voices) = self.voices().await else { return };
+        let (Ok(known), Ok(all)) = (voices.pair_rooms().await, voices.all().await) else { return };
+        for v in all.iter().filter(|v| v.person == owner && !v.group.is_empty() && !known.contains_key(&v.group)) {
+            let Ok(Some(room)) = self.view(&v.group).await else { continue };
+            if !(room.of_two && room.private) {
+                continue;
+            }
+            let others: std::collections::BTreeSet<String> =
+                room.roster.iter().filter_map(|k| self.person_behind(&room.group, k)).filter(|p| p != owner).collect();
+            if let (1, Some(other)) = (others.len(), others.first()) {
+                if let Err(e) = voices.note_pair_room(&room.group, other).await {
+                    tracing::debug!(error = %e, room = %short(&room.group), "one chat: a room of two is not noted yet");
+                }
+            }
+        }
     }
 
     async fn pair_over(&self, owner: &str, other: &str, groups: &[String]) -> Result<Pair, Refusal> {
@@ -322,7 +346,7 @@ impl RoomsHost {
             }
         };
         if let Some(v) = &view {
-            facts.founded_at_ms = (v.founded_at_ms != 0).then_some(v.founded_at_ms);
+            facts.founded_at_ms = (v.asserted_at_ms != 0).then_some(v.asserted_at_ms);
             facts.founding = v.founding.hex();
             let me = match (&voice, v.private) {
                 (_, false) => Some(owner.to_owned()),
@@ -586,6 +610,15 @@ impl RoomsHost {
         let Ok(v) = self.voices().await else { return };
         let _ = v.kv.delete(format!("own_rooms_heard/{person}").as_bytes()).await;
         let _ = v.kv.put(format!("catching_up/{person}").as_bytes(), now_ms().to_string().as_bytes()).await;
+    }
+
+    /// THIS device let another one of `person` join: it is the older one and
+    /// waits for nobody's chats, unless it is itself still waiting for them.
+    pub(crate) async fn lets_another_join(&self, person: &str) {
+        let Ok(v) = self.voices().await else { return };
+        if matches!(v.kv.get(format!("catching_up/{person}").as_bytes()).await, Ok(None)) {
+            let _ = v.kv.put(format!("own_rooms_heard/{person}").as_bytes(), b"1").await;
+        }
     }
 
     /// Another device named the person's rooms, or the person decided to go on

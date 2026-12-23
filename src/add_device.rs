@@ -985,6 +985,9 @@ impl AddDevice {
         }
         match self.rooms.seat_device(&pen, &record, &binding, &class).await {
             Ok(seat) => {
+                // 0.7.8: before the new node is the person's: this device is
+                // the older one and waits for no chats from it.
+                self.rooms.lets_another_join(&person).await;
                 // 0.6 rev 20: the new device's NODE is the person's too (0.5
                 // claimed it through `setup/root` during add-device): the
                 // person's statement of the owner binding of the sending node,
