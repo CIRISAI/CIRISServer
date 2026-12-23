@@ -33,6 +33,14 @@ on:
         description: "Platform legs to build: all, or a comma list of linux,macos,windows,android,sdist (a preview for one platform). Publishing needs all."
         type: string
         default: all
+      from_run:
+        description: "The id of a TAG's own run of this workflow: publish the wheels it has finished (see `only`), build nothing"
+        type: string
+        default: ""
+      only:
+        description: "With from_run: which finished legs, a comma list of artifact names without `wheels-`"
+        type: string
+        default: "linux-x86_64,linux-aarch64,windows-x64,android-arm64-v8a,android-armeabi-v7a,android-x86_64"
 
 permissions:
   contents: read
@@ -52,6 +60,7 @@ jobs:
   # On a tag, github.ref is refs/tags/v* → the substrate cache layers restore
   # (upstream + CI saves); the server layer compiles + saves on this tag.
   build:
+    if: ${{ !inputs.from_run }}
     uses: ./.github/workflows/build-wheels.yml
     # A tag push carries no inputs, so it builds everything.
     with:
@@ -135,4 +144,55 @@ jobs:
           # Idempotent re-cuts: if a tag is re-cut onto a new commit, the wheels
           # for any platform already on PyPI are skipped instead of 400-ing the
           # whole upload — a clean re-cut publishes only the newly-built files.
+          skip-existing: true
+
+  # ── The finished platforms of a tag's run, before its last legs ────────────
+  # GitHub can keep the Mac legs waiting for hours, and `publish` needs them
+  # all (2026-12-23, 0.7.7: Eric's release waited on two Mac wheels). This
+  # uploads the SAME files the tag's run built, never a second build of them,
+  # and never the sdist: with no sdist there, pip on a Mac takes the version
+  # before this one instead of compiling. The tag's own `publish` adds the Mac
+  # wheels and the sdist when its run is through (skip-existing).
+  publish-finished:
+    name: publish the finished legs of a tag's run
+    if: ${{ inputs.from_run != '' }}
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      actions: read
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ inputs.from_run }}
+      ONLY: ${{ inputs.only }}
+    steps:
+      - name: The run is a tag's own run of this workflow
+        run: |
+          set -euo pipefail
+          [[ "$RUN" =~ ^[0-9]+$ ]] || { echo "::error::from_run is not a run id"; exit 1; }
+          [[ "$ONLY" =~ ^[a-z0-9_,-]+$ ]] || { echo "::error::only is not a list of legs"; exit 1; }
+          read -r event path tag sha < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" --jq '"\(.event) \(.path) \(.head_branch) \(.head_sha)"')
+          echo "run $RUN: $event $path $tag $sha"
+          [ "$event" = push ] && [ "$path" = .github/workflows/publish-pypi.yml ] && [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a tag's run of publish-pypi.yml"; exit 1; }
+          at="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)"
+          [ "$at" = "$sha" ] || { echo "::error::$tag is at $at, the run built $sha"; exit 1; }
+          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+      - name: Take the named legs
+        run: |
+          set -euo pipefail
+          mkdir -p dist part
+          IFS=, read -ra legs <<< "$ONLY"
+          for l in "${legs[@]}"; do
+            case "$l" in *sdist*) echo "::error::the sdist waits for the last leg"; exit 1;; esac
+            gh run download "$RUN" --repo "$GITHUB_REPOSITORY" -n "wheels-$l" -D "part/$l"
+            mapfile -t w < <(find "part/$l" -type f)
+            [ "${#w[@]}" = 1 ] && [[ "$(basename "${w[0]}")" == ciris_server-"$VERSION"-*.whl ]] || { echo "::error::wheels-$l holds ${w[*]}"; exit 1; }
+            mv "${w[0]}" dist/
+          done
+          ls -l dist; (cd dist && sha256sum -- *)
+      - name: Publish
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
           skip-existing: true
