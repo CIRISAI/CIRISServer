@@ -89,6 +89,11 @@ faster and dependency-free.
 ## Other targets
 
 - **aarch64 host**: same command on an arm64 box → `linux_aarch64`.
+- **A Mac**: `RUSTFLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup" maturin
+  build --release --out dist`. Without the flags the link ends on missing Python
+  symbols, because ciris-persist is a cdylib too. Add `--remap-path-prefix
+  "$HOME=~"` before you give the wheel to anybody, or it carries your folders'
+  names. Such a wheel has no built-in Google sign-in: its secret is only in CI.
 - **Android** (KMP client): CI cross-compiles with
   `maturin build --release --strip --out dist --target <android-target>` plus the
   Android NDK env (`build-wheels.yml`, the `android` job). Not needed for the
