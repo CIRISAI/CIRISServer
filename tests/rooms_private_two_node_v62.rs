@@ -831,6 +831,82 @@ async fn a_removal_concludes_on_a_second_voice_and_the_epoch_turns() {
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
 }
 
+// ─── 0.7.7: a yes alone lets nobody in (`rooms/let_in.rs`) ──────────────────
+
+/// A's node read a yes for the room and let nobody in by it; for half a minute
+/// more its roster is `roster`.
+async fn lets_nobody_in(a: &rooms_support::Node, others: &[&rooms_support::Node], room: &str, roster: &[String], step: &str) {
+    let mut notes: Vec<String> = Vec::new();
+    let read = rooms_support::until(120, || async {
+        for n in others {
+            let _ = n.rooms.read_mail(&n.pen).await;
+        }
+        let _ = a.rooms.read_mail(&a.pen).await;
+        a.rooms.notes().into_iter().find(|n| n.starts_with("answer not acted on") && n.contains("is not let in"))
+    })
+    .await;
+    notes.extend(a.rooms.notes());
+    assert!(read.is_some(), "{step}: A's node never read the yes, so this proves nothing; notes {notes:?}");
+    println!("{step}: {}", read.unwrap());
+    let t0 = std::time::Instant::now();
+    while t0.elapsed().as_secs() < 30 {
+        for n in others {
+            let _ = n.rooms.read_mail(&n.pen).await;
+        }
+        let mut now = roster_on(a, room).await;
+        let mut want = roster.to_vec();
+        now.sort();
+        want.sort();
+        assert_eq!(now, want, "{step}: somebody was let in; notes {:?}", a.rooms.notes());
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+/// C is removed by A and B, and says the yes it was let in by once more: the
+/// invitation was answered, and is older than the removal. C stays out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_removed_member_does_not_come_back_by_an_old_yes() {
+    let ([a, b, c], id, [a_voice, b_voice, c_voice]) = three_seated(["oa", "ob", "oc"], 0x91).await;
+    let (st, rm) = a.delete(&format!("/v1/communities/{id}/members/{c_voice}")).await;
+    assert_eq!(st.as_u16(), 409, "step 7: A's removal of C waits on B: {rm}");
+    let p = pending_on(&b, &id, "removal", &c_voice, 120).await.expect("step 7: B never listed the removal of C");
+    let row = p["row"].as_str().unwrap().to_owned();
+    let (st, v) = b.post(&format!("/v1/chat/{id}/pending/{row}/voice"), json!({})).await;
+    assert_eq!((st.as_u16(), v["concluded"].clone()), (200, json!(true)), "step 7: {v}");
+    let gone = rooms_support::until(120, || async { (!roster_on(&a, &id).await.contains(&c_voice)).then_some(()) }).await;
+    assert!(gone.is_some(), "step 7: A never read C removed");
+    println!("step 7: C is removed");
+
+    c.rooms.say_yes_for_test(&c.pen, &id, &a_voice).await.expect("step 8: C says yes again");
+    lets_nobody_in(&a, &[&b, &c], &id, &[a_voice, b_voice], "step 8").await;
+    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
+}
+
+/// C was never invited and knows the room: its id, its founding and A's key in
+/// it. C's yes lets nobody in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn somebody_who_only_knows_the_room_is_not_let_in() {
+    let [a, b, c] = three_nodes(["ka", "kb", "kc"], 0x95).await;
+    let room = a.rooms.found(&a.pen, "not for C", true).await.expect("found");
+    let id = room.group.clone();
+    let a_voice = voice_of(&a, &id).await;
+    assert!(seat(&a, &b, &id, 2, 90).await.is_some(), "A never seated B; notes {:?}", a.rooms.notes());
+    let b_voice = voice_of(&b, &id).await;
+    // Everything A's room key signed, in C's store.
+    let (from, to) = (a.engine.federation_directory(), &c.engine);
+    let ids = ciris_persist::ask::rows::rows_by_signer(from.as_ref(), &a_voice).await.expect("A's rows");
+    for _ in 0..2 {
+        for id in &ids {
+            for st in from.edition2_voices(id).await.expect("the statements") {
+                let _ = to.put_edition2_statement(&st, None).await;
+            }
+        }
+    }
+    c.rooms.say_yes_for_test(&c.pen, &id, &a_voice).await.expect("C says yes");
+    lets_nobody_in(&a, &[&b, &c], &id, &[a_voice, b_voice], "C's yes").await;
+    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
+}
+
 // ─── 0.7.7: a person can always leave a room (CIRISServer#1071, #1072) ──────
 
 /// Two linked nodes (B bootstraps to A), each claimed.

@@ -814,7 +814,10 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
             tracing::info!(error = %e, "chat: mail not read");
         }
         let held = st.rooms.pair_room(&owner.key_id, other).await.ok().flatten();
-        let asked = st.rooms.their_invitation(other, held.as_ref()).await;
+        let asked = match st.rooms.their_invitation(other, held.as_ref()).await {
+            rooms::Theirs::Proven(inv) => Some(inv),
+            rooms::Theirs::None | rooms::Theirs::Waits => None,
+        };
         let seated = held.as_ref().is_some_and(|r| r.roster.len() >= 2);
         let (state, community) = match (&asked, &held) {
             (Some(inv), _) => ("would_accept", Some(inv.room.clone())),
@@ -859,8 +862,13 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
     let p = if req.connect_request {
         crate::connect_requests::wait(&mut joined, began + crate::connect_requests::ROOM_WAIT, crate::connect_requests::has_a_room).await
     } else {
+        // First the room, then a few seconds more for the invitation: an app
+        // up to 0.7.0 gets its chat even where the contact cannot be found yet.
+        let last = began + crate::connect_requests::INVITE_WAIT;
+        crate::connect_requests::wait(&mut joined, last, crate::connect_requests::has_a_room).await;
         let settled = crate::connect_requests::invitation_settled(joined.want());
-        crate::connect_requests::wait(&mut joined, began + crate::connect_requests::INVITE_WAIT, settled).await
+        let until = last.min(tokio::time::Instant::now() + crate::connect_requests::INVITE_WAIT_WITH_A_ROOM);
+        crate::connect_requests::wait(&mut joined, until, settled).await
     };
     let room = match p.rec.community_id.as_deref() {
         Some(id) => st.rooms.view(id).await.ok().flatten(),

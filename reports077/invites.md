@@ -1,14 +1,16 @@
 # 0.7.7 package "invites": report
 
 Connect requests that outlive their caller and can be followed from either side's log. Nothing here was compiled or run
-(RULES); types and signatures were read at `edge-26` (47.6.3) and `persist-26`.
+(RULES); types and signatures were read at `edge-26` (47.6.3) and `persist-26` (63.3.1; `Cargo.toml` pins 63.3.0).
+Commit efaf6b17 was taken in the middle of round 2 and is not a state to build. Round 2 is section 9, round 4 section 10.
 
 ## 1. What was built
 
 - **The record and the worker** (`src/connect_requests.rs`, new). One record per person in the sealed store
   (`connect/{owner}/{person}`), written before any work. One loop per node works on the open ones: at most two tries ask
   other nodes at once, one try per person at a time. A try is made when rows land (a look at this node's own store only,
-  at least 5 s apart, longer when the store is slow), when a node links, on `enter_foreground`, and on a timer 30 s to 10 min.
+  at least 5 s apart, longer when the store is slow), when a node links, on `enter_foreground`, and on a timer 30 s to 10 min
+  (the first repeat is a minute later where every node asked had answered: section 9).
   Open requests go on after a restart. With nothing open the loop waits on a notice.
 - **The rooms' part** (`src/rooms/connect.rs`, new): the room of two, the search for a key, the invitation, what became of
   it, the receiving side, `unfinished_chat`.
@@ -18,8 +20,8 @@ Connect requests that outlive their caller and can be followed from either side'
   25 s in all, the 0.7.6 answers, never a 202. With it: the room at once, or 202 after 20 s.
 - **`POST /v1/contacts`** runs in a task of its own too, and with the flag starts the request once the contact is
   recorded.
-- **"Offered" is no longer read as "here"** in the contact add (`INVITE-WHY.md`): it goes on until a key of the contact's
-  reads, and the worker sends this person's sealed rows with the invitation if the add could not.
+- **"Offered" is no longer read as "here"** (`INVITE-WHY.md`): a search ends when a key of the contact's reads. The add's own
+  retries are gone; the worker does that job (section 9).
 - **Resending.** A mail node keeps an envelope two hours. After that the same signed proposal is sealed again (at the other
   side it is the same invitation, once, with the time it first came), a new one when it has closed. `delivered` is not sent
   again by itself.
@@ -34,9 +36,9 @@ While a request to remove this device is open, a try nobody pressed for signs no
 
 ## 2. The contract, where it is not true as written, or needed a choice
 
-1. `rows_not_kept`: persist often gave no reason, because the offered rows never reached it. `reason` is then
-   `not_arrived`; otherwise persist's (`waiting_on_rows`, `undecided`, `unreadable_row`, `store_error`, `not_decided`).
-   The member is named `reason`.
+1. `rows_not_kept`: persist often gives no reason, because the offered rows never reached it. `reason` is then
+   `not_landed_yet`, also where persist waits on rows that are not here; otherwise persist's refusal to read what is here
+   (`undecided`, `unreadable_row`, `store_error`, `not_decided`). The member is named `reason`.
 2. `held_for_them`: edge says "a forwarder holds it or passed it on" and no more. `delivered`: their node took it. Both
    words are true and both are used.
 3. `declined` is real: a decline sends a signed row. It counts only when that row is held here, is signed by the person
@@ -59,13 +61,13 @@ While a request to remove this device is open, a try nobody pressed for signs no
 
 ## 3. Files
 
-New: `src/connect_requests.rs`, `src/rooms/connect.rs`, `tests/connect_requests_v077.rs`,
+New: `src/connect_requests.rs`, `src/rooms/connect.rs`, `src/rooms/blocked_answer.rs`, `src/rooms/inviter_proof.rs`, `src/rooms/let_in.rs`, `tests/connect_requests_v077.rs`,
 `harness/scenarios_077/connect_scenarios.py`.
 Shared, small edits: `src/rooms.rs` (module lines, `Inbox::{settled, has_unread, forwarder_nodes}`, the `connect` field,
 `found_with`, the pair in `new_voice_of`, typed answers in `fetch_invitee_rows`, `invite_with` split into
 `send_invitation`, `hold_invitation_checked`, hooks in `set_contacts_removed`, `drop_ended_contact` and the answer arm),
 `src/rooms/leave.rs` (one visibility), `src/communities.rs` (`start_chat`, `opened`, `unfinished_chat`),
-`src/contacts_chat.rs` (the add, `router`), `src/peer_block.rs` (two hooks), `src/http_log.rs`, `src/log_dedup.rs`,
+`src/room_binding.rs` (`person_claimed`), `src/contacts_chat.rs` (the add, `router`), `src/peer_block.rs` (two hooks), `src/http_log.rs`, `src/log_dedup.rs`,
 `src/field_log.rs`, `src/mesh_runtime.rs` (`fetch_person_answer`, `FetchFailed`), `src/node_lifecycle.rs`
 (`watch_phase`), `src/room_mail.rs` (`PenSource::open` is `pub(crate)`), `src/conformance.rs`, `src/lib.rs`,
 `src/workload.rs` (test table), `tools/check_server_localization.py`, `python/ciris_server/routes.tsv` (by hand, not
@@ -116,26 +118,34 @@ Feature: `contacts:connect-request`. No settings.
 - `POST /v1/chat (call ab12cd34): started`, `...: the caller went away before the answer, after 1234 ms; connect request
   ab12cd34 at finding_keys, and it goes on` (every route has the second line; other routes' may be collapsed).
 - `connect request ab12cd34 to BobKey: finding_keys, 42 s; <why> (<id>); serve nodes SrvOne, Srv-Tw: rows not kept
-  (not_arrived); their device BobDev: no route; next try in 30 s`.
-- `connect request ab12cd34: asked for the rows of BobKey: 9 offered, 2 held already; held here now: key record no, owner
-  bindings 0, devices 0, invite key NO; 12.0 s; this node's mesh meanwhile: 4 dropped because the queue was full`.
+  (not_landed_yet); their device BobDev: no route; next try in 30 s`.
+- `connect request ab12cd34: rows of BobKey, 10 s after they were offered: offered 7 (1 more were here), landed 0, an invite
+  key reads: NO; meanwhile in this node's mesh: mesh_person_rows_offered +7, mesh_want_ids_sent +0, mesh_node_repl_backlog +0,
+  mesh_want_timeout_retry +0, mesh_driver_store_unavailable +0, mesh_row_refused +0`.
+- `connect request ab12cd34: row 0123456789 (identity:occurrence) is here and does not count yet: waits_on_rows; it names row
+  abcdef0123, which is not here` (at most 10, then a count).
+- `contact rows ab12cd34 to BobKey: ...`: this person's rows for a contact just added.
 - `connect request ab12cd34 from AlicKy: an invitation arrived ...`, then `it is shown ...` or `it is NOT shown: <why>`.
 - `a node linked and was refused: node BobDev: mesh_peer_no_route_after_hello`.
 
 ## 6. Tests written, none run
 
-- Unit: `connect_requests::tests` (9), `communities::opened_tests` (4: no 202 without the flag at any stage),
-  `http_log::tests` (2), `log_dedup` (1), `field_log` (1).
-- `tests/connect_requests_v077.rs` (7): kept, joined, restarted, cancelled, tried, removed; dropped at every await; a block
-  stops it; the key arrives late; the caller goes away; a block there looks delivered here; three nodes at once.
+- Unit: `connect_requests::tests` (14), `rooms::connect::tests` (3), `rooms::inviter_proof::tests` (2), `communities::opened_tests` (4: no 202 without the flag
+  at any stage), `http_log::tests` (2), `log_dedup` (1), `field_log` (1).
+- `tests/connect_requests_v077.rs` (13): kept, joined, restarted, cancelled, tried, removed; dropped at every await; a
+  half-made room is finished and used; a block stops it; the key arrives late; the rows are offered and land a minute later;
+  the add without the flag; the caller goes away; a block there looks delivered here; three nodes at once; somebody blocked
+  who says yes is not let in; an older sender's invitation; the claim is proven first. `chat_pair_two_node_v62.rs`: two tests
+  now announce both nodes first.
 - Harness: `connect_caller_leaves`, `connect_key_late`, `connect_restart_midway`, `connect_blocked`. Only parsed.
 
 ## 7. Substrate calls added
 
 Edge: `MeshHandle::fetch_person` node.rs:6726 (typed now), `admitted` :7216, `peers` :7242, `PersonFetch`
-person_rows.rs:404, `SendOutcome` mailbox.rs:107, counters replicate.rs:155, 158, 163, 261, 336, node.rs:154,
-driver.rs:48. Persist: `seats::devices_of` seats.rs:4810, `AskError` :252, `group_id32` :233, `rows::rows_by_signer`
-rows.rs:2315, `Engine::may_sign_by_itself`.
+person_rows.rs:404, `PERSON_ROWS_REASK_MS` :74, `SendOutcome` mailbox.rs:107, counters person_rows.rs:93,
+replicate.rs:163, 261, 336, node.rs:154, driver.rs:48. Persist: `seats::devices_of` seats.rs:4810, `AskError` :252, `group_id32` :233, `rows::rows_by_signer`
+rows.rs:2315, `rows_about` :2252, `rows_about_in_family` :2266, `admit::lacks` admit.rs:2112, `verdict::row_state`
+verdict.rs:101, `Engine::may_sign_by_itself`.
 
 ## 8. Not verified, and not done
 
@@ -148,6 +158,88 @@ rows.rs:2315, `Engine::may_sign_by_itself`.
 - A three-node case with a mail node holding the envelope is in the harness only (`rooms_support` cannot name forwarders
   before the mesh starts).
 - `openapi.json` does not list these routes, as it does not list `/v1/contacts/requests`.
-- Not mine, from `INVITE-WHY.md`: the mesh's wall clock that falls behind while a phone sleeps (server side,
-  `mesh_runtime.rs`), and edge's session that leaves offers unread for over 60 s. With the clock behind, a brand-new
-  contact's node still reads `no_route` until the app restarts. The request survives that and says so; it does not cure it.
+- Not mine, from `INVITE-WHY.md`: the mesh's date (fixed on another branch), and edge's session that leaves offers unread for
+  over 60 s. A request survives that and says so; it does not cure it.
+
+## 9. Round 2
+
+**The remembered room.** `prepare` uses the room remembered for the pair. If this node's in-room owner binding was never
+written, it is written first (`complete_pair_room`) and the log says so. `unfinished_chat` is false from the moment the
+request is open, before it has come to its room, and after a restart (the kept requests are read first). A half-made room that
+no pair remembers (0.7.6 and earlier) names no person, so nothing can tell whose it was: it stays `unfinished_chat`.
+
+**One line per row not held.** Half of it cannot be had here. A row that came and does not count yet has its line: family, 10
+hex, persist's token (`verdict::row_state`), and the first row it names that is missing. A row that never came has none: edge
+gives the host the number of ids it offered, never the ids, and the door's answer to one stays in edge. It could be had at
+edge `mesh/replicate.rs` (about 3856 to 3935, where each `PutOutcome` is read) and, for ids dropped before they were asked
+for, at `mesh/person_rows.rs:598` (`OfferBook::take`). The counts in the line above separate those causes meanwhile.
+
+**The owner's bearer.** Any ordinary owner session is enough for the list; only a delegate's session is refused
+(`connect.owner_only`).
+
+**The add's retries.** Removed from `contacts_chat.rs`. `send_rows_to` gives the job to the same loop, with or without
+`connect_request`: ask until a key READS, send this person's rows sealed, once per add. It survives the call and a restart,
+stops on removal and block, and is never in the list (a second record kind, `connect_rows/{owner}/{person}`). While a connect
+request to the same person looks for the key, only that one asks. It has no end of its own: for a contact whose key never
+comes it asks every 10 minutes. The log lines "asked the linked nodes for the contact's rows" and "went sealed through the
+mailbox" are replaced by the `contact rows` lines.
+
+**The minute.** No node is asked about one person twice within 60 s by the worker. A self-answered `offered 0` changes no
+node's answer. Two exceptions: a node that has just linked is asked at once unless it had named rows, and the add by ID alone
+(12 s, somebody waiting) still repeats to a node that knew nothing, as before.
+
+**A blocked person's yes** (`src/rooms/blocked_answer.rs`). Asked at both steps of a private room: before their room key is
+proposed, and before the widening. Person, room key and node are each checked with `gate_claims`; where persist's reading
+waits, `refused_here` and the held owner bindings of the refused persons decide, so that somebody nobody blocked does not lose
+an answer that is read once. One log line, nothing sent, the kept proposal and invitation dropped, and a mark, so that neither
+a second copy nor an unblock seats them.
+- **Found while doing it:** after they said yes, their node holds a key for the room and shows no further invitation into it
+  (`leave::invitation_held`, "a live seat here": a key held counts as a seat). So their yes is kept here, and a new invitation
+  takes it up: they are then let in without pressing again. The rule itself changed in round 4 (section 10).
+- An invitation they had not answered while blocked stays good after an unblock.
+- No request is kept for group rooms, so a block has none to stop there.
+
+**The claim is proven first** (`src/rooms/inviter_proof.rs`): the invites list and the `in` entries carry `inviter_proven`
+(`true`, `false`, `null` while it is not known).
+
+**Not verified:** that a second SQLite writer holding the database for a minute leaves edge's session able to go on (the test
+of the offered rows rests on it), and that a blocked person's node can still deliver its answer in the three-node test; if it
+cannot, that test fails by saying so.
+
+## 10. Round 4: a yes alone lets nobody in
+
+**The rule** (`src/rooms/let_in.rs`; FSD section 9). In code, "a further key of a person who is in the room" is asked first, else
+"does an invitation to them stand"; both need the key proven to be that person's. Asked before their key is proposed and again
+before the row that seats it.
+
+**The second device.** A member's later device never sends a yes. It mints its key and the person's first device places it
+(`place_device_room_key`, over the add-device channel), so that path does not touch this code at all. The first question is for
+two devices of one person that both answered the same invitation. An invitee who answers on their second device FIRST is an
+ordinary invitee (`public_invite_on_a_second_device`): their key is proven by the challenge to that device.
+
+**The proof.** Where the node's owner is not known here (an invitation made with rows handed over by hand), the key is proven by
+the challenge the room already had. It is sent before the seat now, which costs one more exchange of mail. Releases 0.7.0 and
+0.7.6 answer it without a seat (read in their `on_binding`), and are reached at their person's address as the proposal's copy is.
+
+**Another member, or the inviter's other device, reads the yes.** The proposal is placed in the room, and persist's
+`may_receive` serves a room row to every key of the room. I read that and did not see it run; the older comment at the widening
+says such rows were not replicated. So a joiner from 0.7.7 brings the invitation along, and without it the node waits and seats
+nobody.
+
+**"Answered already"** is a mark on the node that let them in, and for every node the person's own rows in the room: an
+invitation older than the last time they were let in, left or were removed counts for nothing. An invitation that names the
+leave is newer whatever the clocks say.
+
+**The lost yes.** Fixed, small (`leave.rs`): a key that was never seated, with no seat on its way for two hours, no longer hides
+a new invitation. Within the two hours it still does.
+
+**Also changed:** the same signed acceptance is acted on once, in public rooms too. A person's rows go to a new key only after an
+invitation stands for whom it claims.
+
+**What gets stricter:** a join under way while the inviter's node is updated (its key proposed by the old build, the acceptance
+read by the new one) is not seated; the invitation has to be answered again.
+
+**Tests:** `rooms_private_two_node_v62`: `a_removed_member_does_not_come_back_by_an_old_yes`,
+`somebody_who_only_knows_the_room_is_not_let_in` (each first waits until the inviter's node has READ the yes). Harness:
+`connect_inviter_away`. Unit: `let_in::tests` (1), one case more in `leave::tests`. The second device rests on the existing
+`add_device_v62` and `public_invite_on_a_second_device`. None run.

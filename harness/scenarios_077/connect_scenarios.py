@@ -16,13 +16,17 @@ would have to: the stage by its word and the reason by its id.
   Bob announced. Nobody presses anything again.
 - `connect_restart_midway`: the same, and Alice's node is killed while it looks.
   After the start the same request goes on and the invitation arrives.
+- `connect_inviter_away`: Bob's invitation from Alice is there; her node is down
+  when he says yes. The mail node keeps his answer, and he is let in after her
+  node is back.
 - `connect_blocked`: Bob blocked Alice (`"refuse": true`). To Alice her request
   looks delivered (or held for him); Bob's owner reads that it came and why it
   is not shown; neither Alice's answers nor her log hold a word of it.
 
 What this cannot see: a store so busy that offered rows are dropped on the way
-(the field case's own cause); see `connect_key_late` for the part the server
-has in it (a missing key never ends a request).
+(the field case's own cause). `tests/connect_requests_v077.rs` holds the store
+itself for a minute after the offer
+(`the_rows_are_offered_and_land_a_minute_later`).
 """
 from __future__ import annotations
 
@@ -37,8 +41,9 @@ from ciris_harness.server.mesh import MeshError, Node, wait_for
 from ciris_harness.server.scenarios import Ctx, _invited, _people
 
 LINES = r"connect request|POST /v1/chat|a node linked and was refused"
-# A missing key is looked for again after 30 s, then 60, then 120: long enough
-# for two of those after the other side has announced.
+# A serve node that answered is asked again after a minute at the earliest, then
+# 60, 120 and 240 s later: long enough for two of those after the other side has
+# announced.
 LATE_WAIT = 300.0
 
 
@@ -231,6 +236,40 @@ def stage_connect_restart_midway(ctx: Ctx) -> None:
                       r"chat|room|found", rooms=pairs)
 
 
+# ── connect_inviter_away ────────────────────────────────────────────────────
+
+
+def _two_in(n: Node, room: str) -> Optional[bool]:
+    st, v = n.api("GET", f"/v1/communities/{room}")
+    row = v if isinstance(v, dict) and "community_id" in v else ((v or {}).get("data") or {})
+    return True if st == 200 and row.get("member_count") == 2 else None
+
+
+def stage_connect_inviter_away(ctx: Ctx) -> None:
+    a, b = _people(ctx, 2)
+    wait = max(ctx.args.arrive_wait, 120)
+    st, v = _answer(_send(a, "/v1/chat", {"key_id": b.person, "connect_request": True}, "away0001"))
+    room = (v or {}).get("community_id") or wait_for("the room", lambda: (_out(a, b.person) or {}).get("community_id"), 60, every=1)
+    ctx.step("connect_away:asked", status=st, room=room)
+    _arrives(ctx, "connect_away", a, b, room, "away0001", wait)
+    a.kill()
+    ctx.step("connect_away:down", proves=f"{a.name}'s node is down when the yes is said")
+    st, body = b.api("POST", f"/v1/self/invites/{room}/accept", {})
+    ctx.step("connect_away:accept", proves="Bob says yes", status=st)
+    if st != 200:
+        raise MeshError(f"accept {st}: {body}")
+    time.sleep(20)
+    secs = a.start(health_timeout=ctx.args.ready_wait)
+    try:
+        wait_for("Bob to be let in", lambda: _two_in(a, room), max(wait, 240), every=2)
+        wait_for("Bob to read himself in", lambda: _two_in(b, room), wait, every=2)
+        ctx.step("connect_away:in", proves="he is let in once her node is back; nobody presses anything", start_secs=secs)
+    except MeshError:
+        ctx.step.fail("connect_away:in_NOT", "a yes said while the inviter was away must still count", [a, b],
+                      LINES + r"|a yes from|answer not acted on|binding", entry=_out(a, b.person))
+        raise
+
+
 # ── connect_blocked ─────────────────────────────────────────────────────────
 
 
@@ -274,6 +313,7 @@ STAGES = {
     "connect_caller_leaves": stage_connect_caller_leaves,
     "connect_key_late": stage_connect_key_late,
     "connect_restart_midway": stage_connect_restart_midway,
+    "connect_inviter_away": stage_connect_inviter_away,
     "connect_blocked": stage_connect_blocked,
 }
 
@@ -283,6 +323,7 @@ SCENARIOS = {
     "connect_caller_leaves": ("pair-hidden-via-canonical", ["boot", "claim", "contact_request", "connect_caller_leaves"]),
     "connect_key_late": ("pair-hidden-via-canonical", ["boot", "claim", "connect_key_late"]),
     "connect_restart_midway": ("pair-hidden-via-canonical", ["boot", "claim", "connect_restart_midway"]),
+    "connect_inviter_away": ("pair-hidden-via-canonical", ["boot", "claim", "contact_request", "connect_inviter_away"]),
     "connect_blocked": ("pair-hidden-via-canonical", ["boot", "claim", "contact_request", "connect_blocked"]),
 }
 
@@ -292,6 +333,8 @@ PLANS = {
     "connect_key_late": "Alice asks for Bob before any serve node holds a key of his; the request stays open, says why, "
                         "and goes by itself once he announced; he accepts",
     "connect_restart_midway": "the same, with Alice's node killed while it looks: the same request goes on after the start",
+    "connect_inviter_away": "Bob says yes while Alice's node is down: the mail node keeps his answer, and he is let in after "
+                            "her node is back",
     "connect_blocked": "Bob blocked Alice: to her the request looks delivered; his owner reads that it came and why it is "
                        "not shown; nothing of it is in her answers or her log",
 }

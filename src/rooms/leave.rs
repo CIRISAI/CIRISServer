@@ -197,6 +197,9 @@ struct HeldAbout<'a> {
     done: bool,
     /// A room key of the person's is held here for the room.
     key_held: bool,
+    /// That key was never seated and no seat is on its way: the person said
+    /// yes, and nothing came of it.
+    never_seated: bool,
 }
 
 /// THE RULE for whether an invitation reaching this device is held (listed
@@ -215,6 +218,9 @@ struct HeldAbout<'a> {
 /// - A NEW proposal is held after a leave, after the person's seat ended
 ///   otherwise (another device's leave, a removal), and after an invitation
 ///   that was never answered and ran out.
+/// - A key that was never seated is no seat (0.7.7): once a yes had its time
+///   (`RoomsHost::seating`) and nothing came of it, a NEW proposal is held. Until
+///   then it is not: the seat may be on its way.
 /// - A new proposal from an inviter this person DECLINED in the room is not
 ///   held.
 ///
@@ -232,7 +238,7 @@ fn invitation_held(h: &HeldAbout<'_>) -> bool {
         // ended, or a proposal signed after the leave, is a new ask.
         None => h.ended || h.left_at.is_some_and(|at| h.proposed_at > at),
     };
-    let live_seat = h.key_held && h.left_at.is_none() && !h.ended;
+    let live_seat = h.key_held && h.left_at.is_none() && !h.ended && !h.never_seated;
     !(h.done && !new_ask) && !live_seat
 }
 
@@ -254,6 +260,7 @@ impl RoomsHost {
         let ended = left.is_none() && self.seat_ended_here(room, person).await;
         let answered = voices.answered_proposal(room).await.map_err(store)?;
         let declined = voices.declined_inviter(room).await.map_err(store)?;
+        let key_held = voices.get(room).await.map_err(store)?.is_some();
         let h = HeldAbout {
             declined_this_inviter: !inviter.is_empty() && declined.as_deref() == Some(inviter),
             answered: answered.as_deref(),
@@ -262,13 +269,25 @@ impl RoomsHost {
             left_at: left.map(|l| l.at_ms),
             ended,
             done: voices.flag(&format!("inv_done/{room}")).await.map_err(store)?,
-            key_held: voices.get(room).await.map_err(store)?.is_some(),
+            key_held,
+            never_seated: key_held && self.was_never_seated(room, person).await,
         };
         let held = invitation_held(&h);
         if !held {
             tracing::info!(room, proposal, ?h, "rooms: an invitation is not held (answered here already, a live seat, or a declined inviter)");
         }
         Ok(held)
+    }
+
+    /// Whether `person`'s key held here for `group` is not in the room, with no
+    /// seat on its way. Anything that does not read is a no: the key counts as
+    /// seated.
+    async fn was_never_seated(&self, group: &str, person: &str) -> bool {
+        if !matches!(self.seating(group, person).await, Ok(false)) {
+            return false;
+        }
+        let Some(key) = self.own_key_in(group, person).await else { return false };
+        matches!(self.view(group).await, Ok(Some(r)) if !r.roster.contains(&key))
     }
 
     /// Whether `person` left `group` on this device (CIRISServer#1071).
@@ -784,6 +803,11 @@ mod tests {
         assert!(invitation_held(&HeldAbout { answered: Some("p1"), done: true, key_held: true, ended: true, ..about("p2") }));
         // A live seat here: nothing is held.
         assert!(!invitation_held(&HeldAbout { key_held: true, ..about("p2") }));
+        // Said yes, and never seated: a new proposal is held, the same one not.
+        let lost = HeldAbout { answered: Some("p1"), done: true, key_held: true, never_seated: true, ..about("p2") };
+        assert!(invitation_held(&lost));
+        assert!(!invitation_held(&HeldAbout { proposal: "p1", ..lost.clone() }));
+        assert!(!invitation_held(&HeldAbout { never_seated: false, ..lost }), "its seat may be on its way");
         // Answered by an older build (no proposal kept), left at 50: a
         // proposal signed after the leave is held, one signed before is not.
         let old = HeldAbout { done: true, key_held: true, left_at: Some(50), ..about("p9") };

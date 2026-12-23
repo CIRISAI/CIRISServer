@@ -22,11 +22,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use ciris_edge::mesh::person_rows::{PersonFetch, PERSON_ROWS_REASK_MS};
+use ciris_persist::federation::edition2::verdict::{row_state, RowState};
 use ciris_verify_core::namespace_match::family_id;
 
 use super::{
-    bytes_of, first_statement, identity_ref_thumbprint, kem_mark, now_ms, own_keys, ref_of, row_hex, rows, seats, store,
-    text_of, Invitation, MailHost as _, PeerRef, Refusal, RoomView, RoomsHost, RowId, Value, Voices, Writer,
+    bytes_of, first_statement, InviterProof, identity_ref_thumbprint, kem_mark, now_ms, own_keys, ref_of, row_hex, rows, seats, store,
+    text_of, MailHost as _, PeerRef, Refusal, RoomView, RoomsHost, RowId, Value, Voices, Writer,
     CHAT_DIMENSION, ENVELOPE_INVALID, ENVELOPE_RATE_LIMITED, FILE_DIMENSION, INVITEE_ROWS_WAIT, INVITE_FETCH_WAIT,
     INVITE_TTL_S, PROPOSAL_TTL_MS,
 };
@@ -246,7 +247,7 @@ impl Voices {
 
     /// Whether this node ever signed a proposal into `group`: an invitation
     /// into it may be with the other person.
-    async fn proposed_into(&self, group: &str) -> Result<bool> {
+    pub(super) async fn proposed_into(&self, group: &str) -> Result<bool> {
         let rows = self.kv.list(b"proposal/").await.map_err(|e| anyhow!("{e}"))?;
         Ok(rows
             .into_iter()
@@ -354,33 +355,6 @@ impl RoomsHost {
                 &format!("room {}, begun earlier, is used, and could not be finished yet: {r}", requests::short(&room.group)),
             ),
         }
-    }
-
-    /// The other's own invitation to a room of two, when connecting means
-    /// accepting it. With no room of this person's own it is; with one, the
-    /// LOWER room id is kept on both sides (`settle_pair_races`). One case more
-    /// than that rule: a room of ours that is the lower, into which no
-    /// invitation ever left (their key was never found), is not known to them,
-    /// so theirs is taken instead of both waiting for ever.
-    pub(crate) async fn their_invitation(&self, other: &str, own: Option<&RoomView>) -> Option<Invitation> {
-        let inv = self
-            .invitations()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .find(|i| i.pair_with.as_deref() == Some(other))?;
-        let Some(mine) = own else { return Some(inv) };
-        if mine.group == inv.room || mine.roster.len() >= 2 {
-            return None;
-        }
-        if inv.room.as_str() < mine.group.as_str() {
-            return Some(inv);
-        }
-        let known_to_them = match self.voices().await {
-            Ok(v) => v.proposed_into(&mine.group).await.unwrap_or(true),
-            Err(_) => true,
-        };
-        (!known_to_them).then_some(inv)
     }
 
     /// Read the mail before a room is founded, when there is some: the other's
@@ -803,9 +777,12 @@ impl RoomsHost {
         let dir = self.engine.federation_directory();
         let mut waits = Vec::new();
         for (id, (family, _)) in &here.rows {
-            let why = match self.engine.edition2_held_reason(id.0).await {
-                Ok(None) => continue,
-                Ok(Some(h)) => h.reason,
+            let why = match row_state(dir.as_ref(), id).await {
+                Ok(RowState::Concluded | RowState::Absent) => continue,
+                Ok(RowState::Held(h)) => h.reason,
+                // Persist names no reason: one signature of a row that needs
+                // two, for example.
+                Ok(RowState::KeptUnconcluded) => "kept_unconcluded".to_owned(),
                 Err(_) => "store_error".to_owned(),
             };
             let lacks = ciris_persist::ask::admit::lacks(dir.as_ref(), id).await.unwrap_or_default();
@@ -1013,6 +990,19 @@ impl RoomsHost {
             requests::say_in(&id, &from, &format!("an invitation arrived (by {by}), room {}", requests::short(&room)));
         }
         let got = self.hold_invitation_checked(person, v, pt, by).await;
+        // The claim is proven first, against the rows here, those it brought
+        // included; a line of its own says where it is not.
+        let proof = match &got {
+            Ok(Shown::Yes | Shown::Waits(_)) if !from.is_empty() => {
+                let held = self.invitations().await.unwrap_or_default();
+                match held.into_iter().find(|i| i.room == room && i.proposal_row == proposal) {
+                    Some(inv) => Some(self.inviter_proven(&inv).await),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        let proven = proof.as_ref().and_then(InviterProof::told);
         let (stage, why) = match &got {
             Ok(Shown::Yes) => (Stage::Arrived, None),
             Ok(Shown::Waits(w)) => (Stage::Waiting, Some(*w)),
@@ -1022,8 +1012,11 @@ impl RoomsHost {
             Ok(Shown::No(w)) => (Stage::NotShown, Some(*w)),
             Err(_) => (Stage::NotShown, Some(reason::IN_NOT_SAVED)),
         };
-        let same = before.as_ref().is_some_and(|a| a.stage == stage && a.reason.as_deref() == why);
+        let same = before.as_ref().is_some_and(|a| a.stage == stage && a.reason.as_deref() == why && a.proven == proven);
         if !same {
+            if let Some(InviterProof::Unproven(w) | InviterProof::Waiting(w)) = &proof {
+                requests::say_in(&id, &from, &format!("that it is from {} is NOT proven: {w}", requests::short(&from)));
+            }
             let what = match (stage, why) {
                 (Stage::Arrived, _) => "it is shown in the list of invitations".to_owned(),
                 (Stage::Waiting, w) => format!("it is held and can't be answered yet: {}", requests::words(w.unwrap_or_default())),
@@ -1046,11 +1039,16 @@ impl RoomsHost {
                     reason: why.map(str::to_owned),
                     since_ms: now,
                     started_at_ms: before.as_ref().map_or(now, |a| a.started_at_ms),
+                    proven,
                 })
                 .await;
             }
         }
-        if stage == Stage::Arrived && !from.is_empty() {
+        // A chat of two only: an open request to that person accepts it when it
+        // is proven, and asks for the rows that prove it while they are not
+        // here.
+        let concerns_them = matches!(proof, Some(InviterProof::Proven | InviterProof::Waiting(_)));
+        if stage == Stage::Arrived && v.get_text("pair_with").is_some() && concerns_them {
             requests::they_asked(self, person, &from);
         }
         got.map(|s| !matches!(s, Shown::No(_)))
@@ -1090,6 +1088,8 @@ impl RoomsHost {
                         let _ = voices.drop_arrival(&a).await;
                         continue;
                     };
+                    // Read again: the rows that prove it may have come since.
+                    a.proven = self.inviter_proven_lately(inv).await.told();
                     if a.stage == Stage::Waiting {
                         let claims = self.invitation_claims(inv).await;
                         if crate::peer_block::gate_claims(&self.engine, &claims).await == crate::peer_block::ClaimGate::Take {
@@ -1110,7 +1110,7 @@ impl RoomsHost {
         let ignored = self.contact_request_ignores(owner).await?;
         if !ignored.is_empty() {
             for (who, _, row, at) in self.inbound_contact_bindings(owner).await.unwrap_or_default() {
-                let answered = out.iter().any(|a| a.key_id == who) || self.is_contact(owner, &who).await == Some(true);
+                let answered = out.iter().any(|a| a.key_id == who && a.proven == Some(true)) || self.is_contact(owner, &who).await == Some(true);
                 if ignored.contains_key(&row) && !answered {
                     out.push(Arrival {
                         request_id: requests::id_from(&row),
@@ -1122,6 +1122,8 @@ impl RoomsHost {
                         reason: Some(reason::IN_IGNORED.to_owned()),
                         since_ms: at,
                         started_at_ms: at,
+                        // Read from the binding they signed.
+                        proven: Some(true),
                     });
                 }
             }

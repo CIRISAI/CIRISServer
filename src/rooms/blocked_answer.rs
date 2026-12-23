@@ -8,35 +8,56 @@
 //! refuse, proven or not"), at both of its steps in a private room: before this
 //! node proposes the room key they offer, and before the row that seats it.
 //!
-//! They are told nothing: to them the invitation stays unanswered. What was kept
-//! of it here goes, and the room remembers that their yes came while they were
-//! blocked, so neither a second copy of it nor an unblock seats them. A new
-//! invitation does.
+//! They are told nothing: to them the invitation stays unanswered. The proposal
+//! kept here goes, and the room remembers that their yes came while they were
+//! blocked, so neither a second copy of it nor an unblock seats them.
+//!
+//! A new invitation does. Their node holds a key for the room by then and shows
+//! no further invitation into it while that yes has its time
+//! (`leave::invitation_held`), so they could not say yes again: the yes they
+//! gave, kept here, answers the new invitation.
 
 use std::collections::BTreeSet;
 
 use anyhow::{anyhow, Result};
 
-use super::{cde, said, store, text_of, Proposed, Refusal, RoomsHost, Voices};
+use super::{bytes_of, cde, said, store, text_of, Proposed, Refusal, RoomSealed, RoomView, RoomsHost, Value, Voices, Writer};
 use crate::connect_requests::{self as requests, reason};
 use crate::peer_block::ClaimGate;
 
-/// Who stands behind a room key that wants in: the person and the node its
-/// answer named. The acceptance that follows names neither, and may be read
-/// after a restart.
-type Behind = (Option<String>, Option<String>);
+/// Who an answer that offers a room key says stands behind it: the person of its
+/// claim, and the node of its in-room owner binding.
+pub(super) fn behind(v: &Value) -> (Option<String>, Option<String>) {
+    let person = bytes_of(v, "sealed").and_then(|b| RoomSealed::decode(&b).ok()).and_then(|r| r.claim).map(|c| c.person);
+    let node = match v.get_text("owner_binding") {
+        Some(Value::Array(sts)) => sts
+            .iter()
+            .filter_map(Value::as_bytes)
+            .find_map(crate::room_binding::in_room_binding_of)
+            .map(|(_, node, _)| node),
+        _ => None,
+    };
+    (person, node)
+}
 
 impl Voices {
-    async fn put_behind(&self, room: &str, key: &str, b: &Behind) -> Result<()> {
+    /// The answer in which `key` asked into `room`, from when it came until the
+    /// key is let in (`let_in::was_let_in`). The acceptance names neither the person nor the
+    /// node, and may be read after a restart.
+    pub(super) async fn put_offer(&self, room: &str, key: &str, v: &Value) -> Result<()> {
         self.kv
-            .put(format!("answer_by/{room}/{key}").as_bytes(), &serde_json::to_vec(b)?)
+            .put(format!("answer_offer/{room}/{key}").as_bytes(), &cde::encode(v))
             .await
             .map_err(|e| anyhow!("{e}"))
     }
 
-    async fn behind(&self, room: &str, key: &str) -> Result<Behind> {
-        let v = self.kv.get(format!("answer_by/{room}/{key}").as_bytes()).await.map_err(|e| anyhow!("{e}"))?;
-        Ok(v.and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default())
+    pub(super) async fn offer(&self, room: &str, key: &str) -> Result<Option<Value>> {
+        let v = self.kv.get(format!("answer_offer/{room}/{key}").as_bytes()).await.map_err(|e| anyhow!("{e}"))?;
+        Ok(v.and_then(|v| cde::decode(&v).ok()))
+    }
+
+    pub(super) async fn drop_offer(&self, room: &str, key: &str) -> Result<()> {
+        self.kv.delete(format!("answer_offer/{room}/{key}").as_bytes()).await.map_err(|e| anyhow!("{e}"))
     }
 
     /// The answers to `room` read while their sender was blocked: (the id it
@@ -97,22 +118,27 @@ impl Voices {
 
 impl RoomsHost {
     /// Whether `joiner`, who answered an invitation into `room`, may be let in.
-    /// Asked before each of the two writes that let them in.
+    /// Asked before each of the two writes that let them in: with the answer
+    /// that offers their key (`offer`), and with the acceptance.
     ///
     /// # Errors
     /// `connect.blocked`: this node refuses them, or did when they answered. The
     /// refusal ends in this node's log; no caller sends it.
     /// `block.refusal_unreadable`: the store did not answer (fail closed).
-    pub(super) async fn let_in_unless_blocked(&self, room: &str, joiner: &str) -> Result<(), Refusal> {
+    pub(super) async fn let_in_unless_blocked(&self, room: &str, joiner: &str, offer: Option<&Value>) -> Result<(), Refusal> {
         let voices = self.voices().await?;
-        let (person, node) = voices.behind(room, joiner).await.map_err(store)?;
-        let person = self.bindings.person_claimed(room, joiner).or(person);
-        let node = self.bindings.noted_node(room, joiner).or(node);
+        if let Some(v) = offer {
+            voices.put_offer(room, joiner, v).await.map_err(store)?;
+        }
+        let kept = match offer {
+            Some(v) => behind(v),
+            None => voices.offer(room, joiner).await.map_err(store)?.as_ref().map(behind).unwrap_or_default(),
+        };
+        let person = self.bindings.person_claimed(room, joiner).or(kept.0);
         let mut who: BTreeSet<String> = BTreeSet::from([joiner.to_owned()]);
         who.extend(person.clone());
-        who.extend(node.clone());
-        let blocked = self.refuses_one_of(&who).await?;
-        if !blocked {
+        who.extend(self.bindings.noted_node(room, joiner).or(kept.1));
+        if !self.refuses_one_of(&who).await? {
             let before = voices.refused_answers(room).await.map_err(store)?;
             if before.iter().any(|(id, _)| who.contains(id)) {
                 return Err(Refusal::new(
@@ -121,8 +147,6 @@ impl RoomsHost {
                     format!("{room}: {joiner} answered while blocked here; only a new invitation lets them in"),
                 ));
             }
-            // Read again with the acceptance, after a restart too.
-            voices.put_behind(room, joiner, &(person, node)).await.map_err(store)?;
             return Ok(());
         }
         let named = person.clone().unwrap_or_else(|| joiner.to_owned());
@@ -150,15 +174,28 @@ impl RoomsHost {
         Err(Refusal::new(409, reason::BLOCKED, format!("{room}: {joiner} is blocked here and is not let in")))
     }
 
-    /// `invitee` is invited into `room` anew: an earlier yes that came while
-    /// they were blocked no longer stands against them.
-    pub(super) async fn invited_anew(&self, room: &str, invitee: &str) {
+    /// `invitee` was invited into `room` anew: a yes of theirs that came while
+    /// they were blocked no longer stands against them, and answers this
+    /// invitation (see the module). Asked again whether they are blocked.
+    pub(super) async fn invited_anew(&self, person: &Writer, room: &RoomView, invitee: &str) {
         let Ok(voices) = self.voices().await else { return };
-        for (id, person) in voices.refused_answers(room).await.unwrap_or_default() {
-            if person == invitee || id == invitee {
-                if let Err(e) = voices.kv.delete(format!("answer_refused/{room}/{id}").as_bytes()).await {
-                    tracing::warn!(error = %e, "rooms: an answer refused during a block is still marked; the new invitation's yes may be refused too");
-                }
+        let mut theirs: Vec<String> = voices.refused_answers(&room.group).await.unwrap_or_default().into_iter()
+            .filter(|(id, named)| named == invitee || id == invitee)
+            .map(|(id, _)| id)
+            .collect();
+        // Every mark first: one that is left refuses the yes below.
+        for id in &theirs {
+            if let Err(e) = voices.kv.delete(format!("answer_refused/{}/{id}", room.group).as_bytes()).await {
+                tracing::warn!(error = %e, "rooms: an answer refused during a block is still marked; the new invitation's yes may be refused too");
+            }
+        }
+        // An answer is kept under the room key it offers, never under a person.
+        theirs.retain(|id| id != invitee);
+        for key in theirs {
+            let Ok(Some(offer)) = voices.offer(&room.group, &key).await else { continue };
+            match self.on_key_offer(person, room, &key, &offer).await {
+                Ok(()) => self.note(format!("{invitee} is invited into {} again: the yes they gave earlier is taken up", room.group)),
+                Err(r) => self.note(format!("{invitee} is invited into {} again: the yes they gave earlier is not acted on: {r}", room.group)),
             }
         }
     }

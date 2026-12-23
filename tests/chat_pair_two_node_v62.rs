@@ -34,6 +34,25 @@ fn free_port() -> u16 {
     panic!("no free port");
 }
 
+/// Both announce their nodes, as the first-run wizard does, and each comes to
+/// read whose the other's is (0.7.7: an invitation's claim is proven first).
+async fn both_announced(a: &rooms_support::Node, b: &rooms_support::Node) {
+    for n in [a, b] {
+        ciris_server::auth::ownership::promote_owner_binding_to_federation(&n.engine, n.pen.signer(), &n.node_key)
+            .await
+            .unwrap_or_else(|e| panic!("{} announces its node: {e}", n.name));
+    }
+    for (at, of) in [(a, b), (b, a)] {
+        let known = rooms_support::until(90, || async {
+            let dir = at.engine.federation_directory();
+            let owner = ciris_server::auth::ownership::owner_of(dir.as_ref(), &of.node_key).await.ok().flatten();
+            (owner.as_deref() == Some(of.person.as_str())).then_some(())
+        })
+        .await;
+        assert!(known.is_some(), "{} never read whose node {}'s is", at.name, of.name);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_pair_room_per_person() {
     let _serial = ONE_AT_A_TIME.lock().await;
@@ -58,6 +77,7 @@ async fn one_pair_room_per_person() {
     })
     .await;
     assert!(linked.is_some(), "step 0: no attributed link between A and B within 120 s");
+    both_announced(&a, &b).await;
 
     // 0. A chat with oneself is refused, dry or not.
     for dry in [true, false] {
@@ -238,6 +258,7 @@ async fn both_open_at_once_settle_on_one_room() {
     })
     .await;
     assert!(linked.is_some(), "no attributed link between A and B within 120 s");
+    both_announced(&a, &b).await;
     let (_, ka) = a.get("/v1/self/device-rows").await;
     let (_, kb) = b.get("/v1/self/device-rows").await;
 

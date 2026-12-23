@@ -126,6 +126,12 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
         };
         closes.insert(i.room.clone(), at);
     }
+    // The claim is proven first (`RoomsHost::inviter_proven`).
+    let mut proven = std::collections::HashMap::new();
+    for i in &held {
+        proven.insert(i.room.clone(), st.rooms.inviter_proven_lately(i).await.told());
+    }
+    let is_proven = |room: &str| proven.get(room).copied().flatten();
     let invites: Vec<serde_json::Value> = held
         .iter()
         .map(|i| {
@@ -136,9 +142,12 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
                 "group_name": i.name,
                 "is_pair_room": i.pair_with.is_some(),
                 "chat_with": i.pair_with,
+                // `null`: not known yet.
+                "inviter_proven": is_proven(&i.room),
                 // A pair invitation for a room other than the one this person
                 // keeps with them (the lower id won a both-opened race).
-                "superseded": i.pair_with.as_ref().and_then(|o| pairs.get(o)).is_some_and(|g| *g != i.room),
+                "superseded": is_proven(&i.room) == Some(true)
+                    && i.pair_with.as_ref().and_then(|o| pairs.get(o)).is_some_and(|g| *g != i.room),
                 "private": i.private,
                 "role": serde_json::Value::Null,
                 "proposer_key_id": i.inviter,
