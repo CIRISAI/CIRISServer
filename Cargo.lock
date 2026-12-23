@@ -976,7 +976,7 @@ dependencies = [
 [[package]]
 name = "ciris-edge"
 version = "47.7.0"
-source = "git+https://github.com/CIRISAI/CIRISEdge?rev=d6e1587c3961b8ef5bcadb8b5afb2c97d490518f#d6e1587c3961b8ef5bcadb8b5afb2c97d490518f"
+source = "git+https://github.com/CIRISAI/CIRISEdge?tag=v47.7.0#c1ba362c3815feb848fcde24e5c21805c1b1079a"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1056,7 +1056,7 @@ dependencies = [
 [[package]]
 name = "ciris-persist"
 version = "63.4.2"
-source = "git+https://github.com/CIRISAI/CIRISPersist?rev=9832cee69316f9aa9a4b51216bab81a91e729517#9832cee69316f9aa9a4b51216bab81a91e729517"
+source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v63.4.2#e43d5a782e6b9135dc3bbee946cfbdadaf2ba147"
 dependencies = [
  "anyhow",
  "async-trait",
