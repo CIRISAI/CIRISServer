@@ -173,6 +173,24 @@ pub(crate) struct ChatState {
     /// 0.6 rev 6: the room verbs (persist's producers, edge's room keys and
     /// mailbox).
     pub(crate) rooms: crate::rooms::RoomsHost,
+    /// 0.7.7: the lists asked for now, each worked out once for all who ask
+    /// (`crate::shared_read`).
+    pub(crate) answers: Arc<crate::shared_read::SharedAnswers>,
+}
+
+impl ChatState {
+    /// Answer the list `route` (of `of`, where it is one room's) with what
+    /// `compute` answers, worked out once for everybody who asks the same with
+    /// the same rights at the same time. The caller's right was checked.
+    pub(crate) async fn list_once<C, F>(&self, owner: &Owner, route: &'static str, of: &str, compute: C) -> Response
+    where
+        C: FnOnce(ChatState, Owner) -> F + Send + 'static,
+        F: std::future::Future<Output = Response> + Send + 'static,
+    {
+        let question = crate::shared_read::Question::by(owner, route, of);
+        let (st, who) = (self.clone(), owner.clone());
+        self.answers.answer(&self.engine, question, move || compute(st, who)).await
+    }
 }
 
 /// Advance this room's MLS handshake as far as the rows on disk allow, and
@@ -555,7 +573,11 @@ async fn list_contact_requests(State(st): State<ChatState>, headers: HeaderMap) 
     ) {
         return resp;
     }
-    match contact_requests_split_of(&st, &owner).await {
+    st.list_once(&owner, "contacts/requests", "", |st, owner| async move { contact_requests(&st, &owner).await }).await
+}
+
+async fn contact_requests(st: &ChatState, owner: &Owner) -> Response {
+    match contact_requests_split_of(st, owner).await {
         Ok((requests, ignored)) => {
             let total = requests.len();
             (
@@ -718,10 +740,14 @@ async fn list_contacts(State(st): State<ChatState>, headers: HeaderMap) -> Respo
     ) {
         return resp;
     }
+    st.list_once(&owner, "contacts", "", |st, owner| async move { contacts(&st, &owner).await }).await
+}
+
+async fn contacts(st: &ChatState, owner: &Owner) -> Response {
     let dir = st.engine.federation_directory();
     // A contact added on ANOTHER node of this person (a device added later,
     // CIRISServer#942) is recorded here from its addressed owner binding.
-    adopt_contacts_of_owner(&st, &owner).await;
+    adopt_contacts_of_owner(st, owner).await;
     // `mutual`: the person has addressed an owner binding to this owner (they
     // added this owner too). Unreadable: `null`, never `false`.
     let added_me: Option<std::collections::BTreeSet<String>> = st
@@ -812,7 +838,7 @@ async fn list_contacts(State(st): State<ChatState>, headers: HeaderMap) -> Respo
 /// decode is skipped (logged), and nothing is refused.
 pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> usize {
     let dir = st.engine.federation_directory();
-    let contacts = match ciris_persist::ask::person::contacts_of(dir.as_ref(), &owner.key_id).await {
+    let contacts = match crate::shared_read::contacts_of(dir.as_ref(), &owner.key_id).await {
         Ok(c) => c,
         Err(e) => {
             tracing::info!(owner = %owner.key_id, error = %e, "contacts: the person's contacts are not read yet");
@@ -832,7 +858,7 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
     // person made is one whose own end has not reached this node yet, and
     // its contact is not adopted (the person removed it).
     let mut ends: Option<std::collections::BTreeMap<String, u64>> = None;
-    for c in contacts {
+    for c in contacts.iter() {
         if held.contains(&c.contact) || seen.contains(&c.contact) {
             continue;
         }
@@ -1901,6 +1927,7 @@ pub fn router(
         user_seed_dir,
         node_signer,
         rooms,
+        answers: Arc::default(),
     };
     // 0.7.2: this device's open removal requests renew and land by themselves.
     if tokio::runtime::Handle::try_current().is_ok() {
@@ -1942,6 +1969,9 @@ pub fn router(
         .merge(crate::self_network::routes())
         .merge(crate::names::routes())
         .with_state(state)
+        // A list asked for after one of these is done is never answered from
+        // before it (`crate::shared_read`).
+        .layer(axum::middleware::from_fn(crate::shared_read::count_writes))
 }
 
 

@@ -452,6 +452,10 @@ pub struct AddDevice {
     /// When a contact's rows may be asked for again, and how often they were
     /// ([`Self::address_owed_contacts`]). In memory: a restart asks once more.
     contact_asks: Mutex<HashMap<String, (Instant, u32)>>,
+    /// What the catch-up pass has seen of the rows that arrive (0.7.7).
+    arrivals: tokio::sync::Mutex<crate::rooms::ArrivalsMark>,
+    /// What the person owes, as last read, while no statement changes.
+    owes: crate::shared_read::KeptReadings<Arc<ciris_persist::ask::owed::OwedReading>>,
 }
 
 /// The contacts a request on this node began adding, and when
@@ -581,6 +585,8 @@ impl AddDevice {
             follow_again: std::sync::atomic::AtomicBool::new(false),
             seed_dir: std::sync::OnceLock::new(),
             contact_asks: Mutex::new(HashMap::new()),
+            arrivals: tokio::sync::Mutex::default(),
+            owes: crate::shared_read::KeptReadings::default(),
         });
         let _ = CURRENT.set(Arc::downgrade(&me));
         {
@@ -1338,7 +1344,22 @@ impl AddDevice {
         // behind `owed_by`, and a node whose owed reading did not answer
         // never ran it (harness 12-12: a later device's key waited three
         // minutes for its voice's room key).
-        self.rooms.catch_up_room_keys().await;
+        //
+        // 0.7.7: only when a row arrived that names one of the rooms, somebody
+        // in one or a contact (a stranger's: within half a minute), and every
+        // five minutes when nothing arrived. Every
+        // pass read every room again for every key held in it, once each 20
+        // seconds for as long as the node ran.
+        let known: std::collections::BTreeSet<String> =
+            ciris_persist::federation::edition2::contact::list_dial_hints(self.rooms.engine.federation_directory().as_ref())
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|h| h.identity.into_iter().chain([h.node]))
+                .collect();
+        if self.rooms.calls_for_a_look(&mut *self.arrivals.lock().await, &known).await {
+            self.rooms.catch_up_room_keys().await;
+        }
         let Some((_, person)) = self.own_person().await else { return (0, 0, 0) };
         // First: a contact the person ended is dropped here (CIRISServer#956),
         // so the contact pass below does not address it again.
@@ -1349,7 +1370,11 @@ impl AddDevice {
         let my_device = self.rooms.own_device_key(&person).await.ok().flatten();
         let voices = self.rooms.own_voice_keys().await.unwrap_or_default();
         let dir = self.rooms.engine.federation_directory();
-        let reading = match ciris_persist::ask::owed::owed_by(dir.as_ref(), &person, &voices, &contacts).await {
+        // Persist reads it from the held rows alone, so it is read again only
+        // when one changed, or a contact or a voice of ours did.
+        let of = format!("{person} {voices:?} {contacts:?}");
+        let read = async { ciris_persist::ask::owed::owed_by(dir.as_ref(), &person, &voices, &contacts).await.map(Arc::new) };
+        let reading = match self.owes.get(dir.as_ref(), &of, read).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::info!(error = %e, "catch-up: what this person owes could not be read this pass");
@@ -1359,7 +1384,7 @@ impl AddDevice {
         let (owed, waiting) = (reading.owed.len(), reading.waiting.len());
         let mut done = 0;
         let mut pen: Option<Option<crate::rooms::Writer>> = None;
-        for o in reading.owed {
+        for o in &reading.owed {
             match &o.act {
                 ciris_persist::ask::owed::OwedAct::AddressedOccurrence { device, contact, .. } => {
                     if my_device.as_deref() != Some(device.as_str()) {
@@ -1501,8 +1526,8 @@ impl AddDevice {
         let dir = self.rooms.engine.federation_directory();
         let Ok(hints) = list_dial_hints(dir.as_ref()).await else { return 0 };
         // The rows decide. Unread, nothing is asked: an ask signs new rows.
-        let stated = match ciris_persist::ask::person::contacts_of(dir.as_ref(), &person.to_owned()).await {
-            Ok(c) => c.into_iter().filter(|c| c.node == me).map(|c| c.contact).collect(),
+        let stated = match crate::shared_read::contacts_of(dir.as_ref(), person).await {
+            Ok(c) => c.iter().filter(|c| c.node == me).map(|c| c.contact.clone()).collect(),
             Err(e) => {
                 tracing::debug!(error = %e, "catch-up: the person's contacts are not read yet");
                 return 0;
@@ -3009,6 +3034,7 @@ pub fn router(engine: Arc<Engine>, user_seed_dir: std::path::PathBuf, rooms: Roo
             user_seed_dir,
             node_signer: Arc::new(crate::gone::edge::identity::LocalSigner),
             rooms,
+            answers: Arc::default(),
         },
         add,
     };

@@ -611,6 +611,9 @@ struct SetupState {
     /// The durable claim-PIN file (`<home>/claim_pin`), if one was written. Deleted
     /// on the first successful claim so the one-time secret does not linger on disk.
     claim_pin_file: Option<std::path::PathBuf>,
+    /// 0.7.7: the owned nodes, worked out once for all who ask at the same time
+    /// (`crate::shared_read`).
+    answers: Arc<crate::shared_read::SharedAnswers>,
 }
 
 /// The 1-phase first-run ROOT-claim request body — the NodeCode identity-pin
@@ -1789,6 +1792,14 @@ pub async fn owned_nodes_view(engine: &Engine, this_node: &str) -> serde_json::V
 }
 
 async fn owned_nodes(State(st): State<SetupState>) -> Response {
+    // Every caller this route takes is answered the same (loopback, no
+    // session), so all who ask now share one reading.
+    let question = crate::shared_read::Question::of_the_node("setup/owned-nodes", &st.node_key_id);
+    let asked = st.clone();
+    st.answers.answer(&st.engine, question, move || async move { owned_nodes_now(&asked).await }).await
+}
+
+async fn owned_nodes_now(st: &SetupState) -> Response {
     let (owner, nodes) = owned_nodes_of(&st.engine, &st.node_key_id).await;
     // "Stupid-clear" diagnostic: the owned-nodes projection is the source of truth
     // for the client's node switcher. Log WHO owns this node + EXACTLY which nodes
@@ -1888,6 +1899,7 @@ pub fn router(
         node_pubkey_ed25519_base64,
         claim_pin: Arc::new(Mutex::new(claim_pin)),
         claim_pin_file,
+        answers: Arc::default(),
     };
     // The first-run ROOT claim is NOT loopback-bound (v0.5.37). It is gated by the
     // one-time claim PIN — itself a host-access secret (a 0600 file on the node) —

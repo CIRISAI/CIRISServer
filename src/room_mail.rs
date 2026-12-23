@@ -153,14 +153,29 @@ pub fn next_delay(prev: Duration, pass: Option<crate::rooms::MailPass>) -> Durat
     }
 }
 
+/// How many times its own length the loop rests after a pass before a READ
+/// brings the next one.
+const REST_PER_PASS: u32 = 8;
+
+/// The rest after a pass of `took` before a read brings the next one: never
+/// under [`MIN_POLL`], never over [`MAX_IDLE_POLL`]. An app that polls its
+/// lists woke the loop at once each time, so on a phone where a pass takes
+/// seconds the loop ran nearly without a break, on the cores the lists were
+/// waiting for. An envelope that arrives still runs a pass at once.
+#[must_use]
+pub fn rest_after(took: Duration) -> Duration {
+    (took * REST_PER_PASS).clamp(MIN_POLL, MAX_IDLE_POLL)
+}
+
 static POKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Bring the next mail pass forward: a READ route asks for the mail to be
 /// read now. Unlike [`poke`] it changes nothing else: the loop keeps the pen
 /// it holds and its contact-redial timer.
-/// A wake inside [`MIN_POLL`] of the last pass waits out the remainder, so a
-/// client that polls every second causes at most one pass per [`MIN_POLL`].
+/// A wake inside the rest after the last pass ([`rest_after`]) waits out the
+/// remainder, so a client that polls every second causes at most one pass per
+/// [`MIN_POLL`], and fewer where a pass takes long.
 ///
 /// 0.7.6's first candidate woke the loop with [`poke`]: every polled read
 /// then made the next pass open the owner's key again in the background and
@@ -265,6 +280,7 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
     // MIN_POLL after it; counted from its start, a pass longer than MIN_POLL
     // was followed by the next at once for as long as a client polled).
     let mut last_pass = tokio::time::Instant::now() - MIN_POLL;
+    let mut rest = MIN_POLL;
     let mut pen: Option<(Writer, tokio::time::Instant)> = None;
     let mut receipts_taken = false;
     // When the last try of the pen ENDED (see NO_PEN_RETRY; from its start,
@@ -355,6 +371,7 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
         }
         let mut pass = None;
         if let Some((w, _)) = pen.clone() {
+            let began = tokio::time::Instant::now();
             let guarded = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
                 tokio::time::timeout(PASS_DEADLINE, host.mail_pass(&w)),
             ));
@@ -394,8 +411,14 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                 },
             }
             last_pass = tokio::time::Instant::now();
+            rest = rest_after(last_pass.duration_since(began));
         }
         delay = if pen.is_some() { next_delay(delay, pass) } else { MAX_IDLE_POLL };
+        // A pass that found nothing, read or waiting, is not followed sooner
+        // than its rest either.
+        if pass.is_some_and(|p| p.read == 0 && p.waiting == 0) {
+            delay = delay.max(rest);
+        }
         // The wait for the next pass. A read's wake brings its END forward
         // and stays in the wait, so a stop, an arrival and a poke are heard
         // meanwhile. (The wake slept out its floor on its own, up to
@@ -423,12 +446,12 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                     break false;
                 }
                 // A read asked for the mail. With a pen: the next pass, as
-                // soon as MIN_POLL has passed since the last one ended, with
+                // soon as the rest after the last one is over, with
                 // the pen and the redial timer as they are. Without one: the
                 // next try of the pen, as soon as NO_PEN_RETRY has passed
                 // since the last try (never at once on every read).
                 () = WAKE.notified() => {
-                    let floor = if pen.is_some() { last_pass + MIN_POLL } else { last_pen_try + NO_PEN_RETRY };
+                    let floor = if pen.is_some() { last_pass + rest } else { last_pen_try + NO_PEN_RETRY };
                     until = until.min(floor);
                     delay = MIN_POLL;
                 }
@@ -445,6 +468,13 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_pass_is_followed_by_a_rest_and_a_quick_one_is_as_before() {
+        assert_eq!(rest_after(Duration::from_millis(40)), MIN_POLL);
+        assert_eq!(rest_after(Duration::from_secs(2)), Duration::from_secs(16));
+        assert_eq!(rest_after(PASS_DEADLINE), MAX_IDLE_POLL, "never longer than an idle loop waits");
+    }
 
     /// CIRISServer#1084: a held pen is not re-opened on a clock (each open is
     /// a use of the owner's key store); only a refused pass re-opens it, and

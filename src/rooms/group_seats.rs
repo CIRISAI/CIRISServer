@@ -28,9 +28,10 @@ use ciris_edge::rooms::mls::rows::MlsRowSigner;
 use ciris_edge::store_port::mls::{MlsPen, MlsRoomKind, MlsVoice};
 use ciris_edge::store_port::RowId as EdgeRow;
 
+use super::strangers;
 use super::{
-    family_of_dimension, h32, identity_ref, rows, seats, store, text_of, Digest32, LocalSigner, Refusal, RoomsHost,
-    RowId, StatementCursor, Voice, CHAT_DIMENSION, FILE_DIMENSION, KEY_GRANT_DIMENSION,
+    h32, identity_ref, rows, seats, text_of, Digest32, LocalSigner, Refusal, RoomsHost, RowId, StatementCursor,
+    Voice,
 };
 
 /// After rows arrived, how long more of them are waited for.
@@ -130,6 +131,9 @@ pub(super) struct GroupSeats {
     told: tokio::sync::Mutex<BTreeMap<String, Told>>,
     /// A row was written here that may change a roster.
     pub(super) changed: tokio::sync::Notify,
+    /// Everybody read in a room since the start, by voice and by key
+    /// (`RoomsHost::room_names`).
+    pub(super) names: std::sync::Mutex<BTreeSet<String>>,
 }
 
 fn now_us() -> i64 {
@@ -211,6 +215,9 @@ impl RoomsHost {
             roster: room.roster.iter().cloned().collect(),
             keys: wraps.iter().map(|t| (t.voice.clone(), t.key.clone())).collect(),
         };
+        self.group_seats.names.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(
+            now.roster.iter().cloned().chain(now.keys.iter().flat_map(|(voice, key)| [voice.clone(), key.clone()])),
+        );
         let what = changed(told.get(&v.group), &now);
         if !what.seat && !what.note {
             if what.call {
@@ -309,29 +316,6 @@ impl RoomsHost {
         out
     }
 
-    /// Whether a row that may change a roster (any but room content and key
-    /// grants) was taken in since `cursor`, which moves on.
-    async fn roster_rows_since(&self, cursor: &mut StatementCursor) -> bool {
-        let content: BTreeSet<String> = [CHAT_DIMENSION, FILE_DIMENSION, KEY_GRANT_DIMENSION]
-            .iter()
-            .filter_map(|d| family_of_dimension(d))
-            .collect();
-        let dir = self.engine.federation_directory();
-        let mut hit = false;
-        for _ in 0..MAX_PAGES {
-            let Ok(page) = dir.edition2_statements_since(Some(cursor), PAGE).await else { return true };
-            let Some(last) = page.last() else { break };
-            *cursor = last.cursor;
-            hit |= page.iter().any(|s| {
-                ciris_persist::ask::reads::feed_item(&s.bytes).is_ok_and(|it| !content.contains(&it.family))
-            });
-            if page.len() < PAGE as usize {
-                break;
-            }
-        }
-        hit
-    }
-
     /// Start telling edge the seats: at once, and after every row that may
     /// change a room's roster. Ends when `stop` turns `true`.
     pub fn spawn_group_seats(&self, stop: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
@@ -351,6 +335,7 @@ async fn run(host: RoomsHost, mut stop: tokio::sync::watch::Receiver<bool>) {
     }
     let mut cursor = StatementCursor { admitted_us: now_us(), statement_id: [0; 32] };
     let mut due = true;
+    let mut owed: Option<std::time::Instant> = None;
     loop {
         if due {
             due = !host.tell_group_seats().await;
@@ -373,7 +358,8 @@ async fn run(host: RoomsHost, mut stop: tokio::sync::watch::Receiver<bool>) {
         }
         tokio::time::sleep(SETTLE).await;
         arrived.borrow_and_update();
-        due |= host.roster_rows_since(&mut cursor).await;
+        let came = host.arrived_since(&mut cursor, &BTreeSet::new(), strangers::Grants::ChangeNothing).await;
+        due |= strangers::look(came, &mut owed, std::time::Instant::now());
     }
 }
 

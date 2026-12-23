@@ -1669,6 +1669,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     .layer(axum::middleware::from_fn(
                         crate::workload::attribute_request,
                     ))
+                    // 0.7.7: a request that may have changed something is
+                    // counted before its answer leaves, so no list read after
+                    // it is answered from before it (`shared_read`). Here for
+                    // every router: the lists show what the others change.
+                    .layer(axum::middleware::from_fn(crate::shared_read::count_writes))
                     .layer(axum::middleware::from_fn(
                         crate::http_log::log_error_responses,
                     ))

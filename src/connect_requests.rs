@@ -1047,6 +1047,8 @@ async fn change(host: &RoomsHost, key: &Key, f: impl FnOnce(&mut Progress)) -> O
         if !changed {
             return Some(rec);
         }
+        // The room list says which chat a request works on.
+        crate::shared_read::changed();
         rec
     };
     keep(host, key).await;
@@ -1332,6 +1334,7 @@ async fn press(host: &RoomsHost, key: &Key) -> Option<Record> {
                 p.refusal = None;
                 tracing::info!("{}; the person pressed try", line(&p.rec, now_ms()));
                 l.tell.send_replace(p);
+                crate::shared_read::changed();
             }
             _ => say_out(&was.rec.request_id, &was.rec.key_id, "the person pressed try"),
         }

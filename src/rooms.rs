@@ -265,6 +265,11 @@ mod let_in;
 mod held;
 // 0.7.7: who an invitation is from; the claim is proven first.
 mod inviter_proof;
+// 0.7.7: which held content row is of which room.
+mod content;
+// 0.7.7: rows that change nothing in the rooms of this device.
+mod strangers;
+pub(crate) use strangers::Mark as ArrivalsMark;
 pub(crate) use inviter_proof::{InviterProof, Theirs};
 pub(crate) use connect::{EnvelopeState, PairState};
 pub use connect::{person_id_reads, PAIR_ROOM_NAME};
@@ -630,6 +635,26 @@ impl Voice {
             w.pen.iss = v.clone();
         }
         Ok(w)
+    }
+
+    /// The identity this room key signs as ([`Self::writer`]'s `iss`). It is
+    /// the thumbprint of a key derived from the seeds (an ML-DSA key pair each
+    /// time), it never changes, and the room list asks it several times a
+    /// room: it is derived once per process, by the key's own record row.
+    async fn iss(&self) -> Result<String> {
+        if let Some(v) = &self.of_voice {
+            return Ok(v.clone());
+        }
+        static KNOWN: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+        let known = || KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(iss) = known().get(&self.record_row).cloned() {
+            return Ok(iss);
+        }
+        let iss = self.writer().await?.pen.iss;
+        if !self.record_row.is_empty() {
+            known().insert(self.record_row.clone(), iss.clone());
+        }
+        Ok(iss)
     }
 
     fn xwing(&self) -> Result<XWingSecretKey> {
@@ -1749,6 +1774,20 @@ pub struct RoomsHost {
     group_seats: Arc<group_seats::GroupSeats>,
     /// The connect requests of this node (`crate::connect_requests`).
     pub(crate) connect: Arc<crate::connect_requests::Board>,
+    /// Each room as last read, kept while no statement of the store changes
+    /// ([`Self::view`]).
+    views: Arc<crate::shared_read::KeptReadings<Option<RoomView>>>,
+    /// Which content row is of which room ([`content`]).
+    content: Arc<content::Content>,
+    /// Since when a look at the reach of every room key is owed
+    /// ([`strangers::look`]).
+    reach_owed: Arc<Mutex<Option<std::time::Instant>>>,
+    /// The rooms whose held grants were installed, by the state of the store
+    /// they were read in ([`Self::install_grants`]).
+    installed: Arc<crate::shared_read::KeptReadings<()>>,
+    /// Whether the person's device occurrence stands as it should, by the
+    /// state of the store it was read in ([`Self::ensure_device_occurrence`]).
+    device_placed: Arc<crate::shared_read::KeptReadings<bool>>,
 }
 
 /// What [`RoomsHost::sign_owed_receipts`] did.
@@ -2156,9 +2195,9 @@ impl RoomsHost {
         }
         let mut out = Vec::with_capacity(by.len());
         for (who, mut bindings) in by {
-            match ciris_persist::ask::person::contacts_of(dir.as_ref(), &who).await {
+            match crate::shared_read::contacts_of(dir.as_ref(), &who).await {
                 Ok(live) => {
-                    let live: BTreeSet<RowId> = live.into_iter().filter(|c| c.contact == owner).map(|c| c.binding).collect();
+                    let live: BTreeSet<RowId> = live.iter().filter(|c| c.contact == owner).map(|c| c.binding).collect();
                     bindings.retain(|(id, ..)| live.contains(id) || !ended.contains(id));
                 }
                 Err(e) => tracing::debug!(requester = %who, error = %e,
@@ -2192,9 +2231,21 @@ impl RoomsHost {
                     people.insert(v.person.clone());
                 }
                 if !v.group.is_empty() {
-                    for at in crate::room_binding::nodes_in_room(&self.engine, &v.group).await {
-                        nodes.insert(at.node);
-                    }
+                    // By who writes in the room, never by a walk over every
+                    // owner binding held: those are mostly strangers' (3,200 on
+                    // a person's phone), and this runs for every room at the
+                    // start, at every redial and after every mail. A room that
+                    // does not read yet is looked for in all of them: it may
+                    // wait for the very rows one of its members would bring.
+                    let at = match self.view(&v.group).await {
+                        Ok(Some(room)) => {
+                            let mut by: BTreeSet<String> = room.roster.into_iter().collect();
+                            by.extend(self.bindings.noted_in(&v.group));
+                            crate::room_binding::nodes_in_room_by(&self.engine, &v.group, &by).await
+                        }
+                        _ => crate::room_binding::nodes_in_room(&self.engine, &v.group).await,
+                    };
+                    nodes.extend(at.into_iter().map(|i| i.node));
                 }
             }
         }
@@ -2933,7 +2984,7 @@ impl RoomsHost {
             .as_ref()
             .filter(|(_, person)| self.names().own.get(person).is_some_and(|n| !n.is_empty()))
             .map(|(iss, _)| iss.clone());
-        let held = self.held_in(group, NAME_DIMENSION).await?;
+        let held = self.held_where(group, NAME_DIMENSION, |f| f.is(NAME_DIMENSION)).await?;
         let mut unresolved = false;
         let mut latest: BTreeMap<String, (u64, String)> = BTreeMap::new();
         for h in held.iter().filter(|h| h.row.row_type == "scores") {
@@ -3125,23 +3176,26 @@ impl RoomsHost {
     /// The room's call rows (`chat:call:v1`) held here, each opened when
     /// this node holds its key.
     pub async fn call_rows(&self, room: &RoomView) -> Vec<CallRow> {
-        let Ok(held) = self.held_in(&room.group, crate::call_routes::CALL_DIMENSION).await else {
+        self.call_rows_since(room, 0).await
+    }
+
+    /// [`Self::call_rows`] stated at `since_ms` or later. Only those are read:
+    /// the room list asks every room for its live call, and until 0.7.7 each
+    /// time every message of every room was read for it (a person's 1,000
+    /// messages in four rooms made the list 80 times slower).
+    pub async fn call_rows_since(&self, room: &RoomView, since_ms: u64) -> Vec<CallRow> {
+        const CALL: &str = crate::call_routes::CALL_DIMENSION;
+        let Some(fam) = family_of_dimension(CALL) else { return Vec::new() };
+        let Ok(of_rooms) = self.content_of(&fam).await else {
             return Vec::new();
         };
-        let mut withdrawn: BTreeSet<RowId> = BTreeSet::new();
-        for h in &held {
-            if h.row.row_type == "withdraws" {
-                if let Some(t) = ref_of(&h.row.payload, "target") {
-                    withdrawn.insert(t);
-                }
-            }
-        }
+        let Some(here) = of_rooms.get(room.group.as_str()) else { return Vec::new() };
+        let withdrawn: BTreeSet<RowId> = here.iter().filter_map(|(_, f)| f.withdraws()).collect();
+        let Ok(held) = self.held_where(&room.group, CALL, |f| f.is(CALL) && f.at_ms >= since_ms).await else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
-        for h in held.iter().filter(|h| h.row.row_type == "scores") {
-            let dim = text_of(&h.row.payload, ciris_persist::federation::envelope::paths::DIMENSION);
-            if dim.as_deref() != Some(crate::call_routes::CALL_DIMENSION) {
-                continue;
-            }
+        for h in &held {
             let inner = self.open(room, h).await.ok().and_then(|o| o.0);
             let inner = inner.filter(|v| text_of(v, "t").as_deref() == Some("call"));
             out.push(CallRow {
@@ -3219,6 +3273,11 @@ impl RoomsHost {
             file_withdrawn: Arc::default(),
             group_seats: Arc::default(),
             connect: Arc::default(),
+            views: Arc::default(),
+            content: Arc::default(),
+            reach_owed: Arc::default(),
+            installed: Arc::default(),
+            device_placed: Arc::default(),
         }
     }
 
@@ -3514,8 +3573,16 @@ impl RoomsHost {
     // ─── Reads ──────────────────────────────────────────────────────────────
 
     /// The room as persist's seat lane reads it, or `None` when no founding
-    /// row is held.
+    /// row is held. It is a function of the held statements alone, so it is
+    /// read again only when one changed: the room list, the mail pass and the
+    /// calls ask for the same rooms every few seconds, and each reading
+    /// gathers and concludes the room's whole past.
     pub async fn view(&self, group: &str) -> Result<Option<RoomView>, Refusal> {
+        let dir = self.engine.federation_directory();
+        self.views.get(dir.as_ref(), group, self.read_view(group)).await
+    }
+
+    async fn read_view(&self, group: &str) -> Result<Option<RoomView>, Refusal> {
         let Some(gid) = seats::group_id32(group) else {
             return Ok(None);
         };
@@ -3607,7 +3674,7 @@ impl RoomsHost {
             .map_err(store)?
             .filter(|v| v.person == person)
         {
-            Some(v) => Ok(Some(v.writer().await.map_err(store)?.pen.iss)),
+            Some(v) => Ok(Some(v.iss().await.map_err(store)?)),
             None => Ok(None),
         }
     }
@@ -3699,15 +3766,23 @@ impl RoomsHost {
     /// The rooms `person` is seated in, by persist (public: the person;
     /// private: the person's room keys held here).
     pub async fn rooms_of(&self, person: &str) -> Result<Vec<RoomView>, Refusal> {
+        Ok(self.seated_rooms(person).await?.into_iter().map(|(room, _)| room).collect())
+    }
+
+    /// [`Self::rooms_of`], each room with the key that speaks for `person` in
+    /// it ([`Self::speaker`]).
+    pub(crate) async fn seated_rooms(&self, person: &str) -> Result<Vec<(RoomView, String)>, Refusal> {
         let dir = self.engine.federation_directory();
         let mut groups: BTreeSet<String> = BTreeSet::new();
-        match seats::rooms_of(dir.as_ref(), &person.to_owned()).await {
-            Ok(r) => groups.extend(r.rooms.iter().map(|x| seats::group_text(&x.group))),
+        match crate::shared_read::public_rooms_of(dir.as_ref(), person).await {
+            Ok(r) => groups.extend(r.iter().cloned()),
             Err(e) => tracing::debug!(error = %e, "rooms: rooms_of(person) undecided"),
         }
+        let mut voices: BTreeMap<String, Voice> = BTreeMap::new();
         for v in self.voices().await?.all().await.map_err(store)? {
             if v.person == person {
                 groups.insert(v.group.clone());
+                voices.insert(v.group.clone(), v);
             }
         }
         let mut out = Vec::new();
@@ -3718,9 +3793,16 @@ impl RoomsHost {
                 continue;
             }
             if let Some(view) = self.view(&g).await? {
-                let me = self.speaker(&view, person).await?;
-                if me.is_some_and(|k| view.roster.contains(&k)) {
-                    out.push(view);
+                let me = if view.private {
+                    match voices.get(&g) {
+                        Some(v) => v.iss().await.map_err(store)?,
+                        None => continue,
+                    }
+                } else {
+                    person.to_owned()
+                };
+                if view.roster.contains(&me) {
+                    out.push((view, me));
                 }
             }
         }
@@ -4785,7 +4867,29 @@ impl RoomsHost {
     }
 
     /// Install every held grant addressed to `person`'s voice in the room.
+    /// Each grant costs a decapsulation, also one that is installed already,
+    /// and every read of the room's messages asks: while no statement changed
+    /// since all of them went in, there is none to install.
     async fn install_grants(&self, room: &RoomView, voice: &Voice) -> Result<(), Refusal> {
+        let dir = self.engine.federation_directory();
+        let of = format!("{} {}", room.group, voice.record_row);
+        let install = async {
+            match self.install_held(room, voice).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(None),
+                Err(refusal) => Err(Some(refusal)),
+            }
+        };
+        match self.installed.get(dir.as_ref(), &of, install).await {
+            Err(Some(refusal)) => Err(refusal),
+            // One did not go in (said in the log): tried again at the next read.
+            Ok(()) | Err(None) => Ok(()),
+        }
+    }
+
+    /// Whether every grant held for `voice` in the room went in.
+    async fn install_held(&self, room: &RoomView, voice: &Voice) -> Result<bool, Refusal> {
+        let mut all = true;
         let w = voice.writer().await.map_err(store)?;
         let fam = family_of_dimension(KEY_GRANT_DIMENSION)
             .ok_or_else(|| store("no key_grant family"))?;
@@ -4833,10 +4937,11 @@ impl RoomsHost {
                     .map_err(keys_err)
             };
             if let Err(e) = out {
+                all = false;
                 tracing::debug!(error = %e, "rooms: a grant did not install");
             }
         }
-        Ok(())
+        Ok(all)
     }
 
     /// The room's content as the client reads it, oldest first.
@@ -4975,12 +5080,25 @@ impl RoomsHost {
         Ok(out.into_iter().map(|(_, m)| m).collect())
     }
 
+    /// The held rows of `dimension`'s family placed in the room `group`.
     async fn held_in(&self, group: &str, dimension: &str) -> Result<Vec<Held>, Refusal> {
+        self.held_where(group, dimension, |_| true).await
+    }
+
+    /// [`Self::held_in`], kept to the rows `pick` takes by what they say about
+    /// themselves. Only the rows it answers are read: until 0.7.7 every row of
+    /// the family was, so reading one room read the messages of all of them.
+    async fn held_where(
+        &self,
+        group: &str,
+        dimension: &str,
+        pick: impl Fn(&content::Facts) -> bool,
+    ) -> Result<Vec<Held>, Refusal> {
         let Some(fam) = family_of_dimension(dimension) else {
             return Ok(Vec::new());
         };
-        let dir = self.engine.federation_directory();
-        let ids = rows::rows_by_family(dir.as_ref(), &fam).await.map_err(store)?;
+        let of_rooms = self.content_of(&fam).await?;
+        let ids: Vec<RowId> = of_rooms.get(group).into_iter().flatten().filter(|(_, f)| pick(f)).map(|(id, _)| *id).collect();
         let mut out = Vec::new();
         for id in ids {
             let Some(st) = first_statement(&self.engine, &id).await? else {
@@ -4989,10 +5107,8 @@ impl RoomsHost {
             let Ok(mut row) = rows::decode_statement(&st) else {
                 continue;
             };
-            if text_of(&row.payload, "community_id").as_deref() == Some(group) {
-                self.disclosed(&id, &mut row.payload).await;
-                out.push(Held { row });
-            }
+            self.disclosed(&id, &mut row.payload).await;
+            out.push(Held { row });
         }
         Ok(out)
     }
@@ -5071,14 +5187,20 @@ impl RoomsHost {
         let bkey = voices.binding(person.iss()).await.map_err(store)?;
         let bpub = bkey.public_key().as_bytes().to_vec();
         let dir = self.engine.federation_directory();
-        let held = seats::devices_of(dir.as_ref(), &person.iss().to_owned(), false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref()))
-            .await
-            .map(|ds| {
+        // Every mail pass asks this. The answer is a function of the held
+        // statements and of the keys named here, so it is read again only
+        // when one of those changed.
+        let own = crate::rooms::own_keys();
+        let whom = person.iss().to_owned();
+        let of = format!("{whom} {} {} {own:?}", dw.pen.iss, kem_mark(&bpub));
+        let read = async {
+            seats::devices_of(dir.as_ref(), &whom, false, ciris_persist::ask::seats::Reader::of_keys(own.as_ref())).await.map(|ds| {
                 ds.into_iter().any(|d| {
                     d.key == dw.pen.iss && d.room_binding_xwing_pubkey.as_deref() == Some(bpub.as_slice())
                 })
             })
-            .unwrap_or(false);
+        };
+        let held = self.device_placed.get(dir.as_ref(), &of, read).await.unwrap_or(false);
         if held {
             return Ok(dw.pen.iss.clone());
         }
@@ -5485,7 +5607,7 @@ impl RoomsHost {
     /// # Errors
     /// The read's.
     pub async fn contact_ends(&self, person: &str) -> Result<ContactEndsRead, Refusal> {
-        let r = self.engine.contact_ends(&person.to_owned()).await.map_err(store)?;
+        let r = crate::shared_read::contact_ends_of(&self.engine, person).await.map_err(store)?;
         if !r.waiting.is_empty() || !r.failed.is_empty() {
             tracing::debug!(person, waiting = r.waiting.len(), failed = ?r.failed,
                 "rooms: the ends of the person's contacts are read in part; looked at again on the next pass");
@@ -5512,8 +5634,8 @@ impl RoomsHost {
             }
             reset_at.insert(node, at);
         }
-        let live = match ciris_persist::ask::person::contacts_of(dir.as_ref(), &person.to_owned()).await {
-            Ok(l) => l.into_iter().map(|c| (c.contact, c.node)).collect::<Vec<_>>(),
+        let live = match crate::shared_read::contacts_of(dir.as_ref(), person).await {
+            Ok(l) => l.iter().map(|c| (c.contact.clone(), c.node.clone())).collect::<Vec<_>>(),
             Err(e) => {
                 tracing::debug!(person, error = %e, "rooms: the person's live contacts are not read; ends that may be a reset's wait");
                 complete = false;
@@ -6060,7 +6182,7 @@ impl RoomsHost {
         }
         let dir = self.engine.federation_directory();
         let mut read = false;
-        match ciris_persist::ask::person::contacts_of(dir.as_ref(), &owner.to_owned()).await {
+        match crate::shared_read::contacts_of(dir.as_ref(), owner).await {
             Ok(cs) if cs.iter().any(|c| c.contact == other) => return Some(true),
             Ok(_) => read = true,
             Err(e) => tracing::debug!(error = %e, "rooms: the person's contacts are not readable"),
@@ -6920,6 +7042,11 @@ impl RoomsHost {
         // `mail_lock` is held by this pass; `answer` takes its own locks,
         // never the mail lock.
         self.settle_pair_races(person.iss(), person).await;
+        if read > 0 || admitted > 0 {
+            // An invitation kept, a name learned, a room marked: none of them
+            // is a statement, and the lists show them.
+            crate::shared_read::changed();
+        }
         let total = t0.elapsed();
         // A slow pass names where its time went (owner's phone 2026-12-21:
         // list routes waited 10 to 30 s and no log line said on what).
@@ -8371,11 +8498,20 @@ impl RoomsHost {
         let mut cursor = voices.admitted_cursor().await.map_err(store)?;
         let dir = self.engine.federation_directory();
         let mut items = Vec::new();
+        let mut arrived = strangers::Arrived::Nothing;
+        let mut names: Option<BTreeSet<String>> = None;
         for _ in 0..MAX_PAGES {
             let page = dir.edition2_statements_since(cursor.as_ref(), PAGE).await.map_err(store)?;
             let Some(last) = page.last() else { break };
             cursor = Some(last.cursor);
             let full = page.len() >= PAGE as usize;
+            if names.is_none() {
+                names = Some(self.room_names().await);
+            }
+            if let Some(names) = &names {
+                let came = strangers::arrived(page.iter().map(|s| &s.bytes[..]), names, strangers::Grants::ChangeNothing);
+                arrived = arrived.max(came);
+            }
             items.extend(page.iter().filter_map(|s| ciris_persist::ask::reads::feed_item(&s.bytes).ok()));
             if !full {
                 break;
@@ -8388,12 +8524,14 @@ impl RoomsHost {
             self.on_admitted(&items).await?;
             // A seating, a later device's key or a roster change can arrive
             // under several families; any row that is not room content may
-            // leave a mint unreached.
-            let content: BTreeSet<String> = [CHAT_DIMENSION, FILE_DIMENSION, KEY_GRANT_DIMENSION]
-                .iter()
-                .filter_map(|d| family_of_dimension(d))
-                .collect();
-            if items.iter().any(|it| !content.contains(&it.family)) {
+            // leave a mint unreached. A stranger's introduction is looked at
+            // later (`strangers`).
+            let look = strangers::look(
+                arrived,
+                &mut self.reach_owed.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                std::time::Instant::now(),
+            );
+            if look {
                 self.reach_all().await;
             }
         }
