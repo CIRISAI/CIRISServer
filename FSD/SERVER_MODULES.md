@@ -471,7 +471,7 @@ whether the module or the standard should move.
 | **integrity** (in the tree now) | six under `/v1/integrity` | Google | none | the attested iOS keys | one | no | yes (§9.1) |
 | **status** | thirteen under no one prefix, and one more with diagnostics on | many | writes `observation:reachability` | `status.db` | not read for this | yes | yes, after §9.2 |
 | **study** | `/study/v1` | none | four `study:*` families | `<home>/study/` | none | yes | yes; the cleanest (§9.3) |
-| **depot** | `/r/<root>/...`, the site | one: a canonical | none | a rollback pin, a cache | none | freshness | no, by its own definition (§9.4) |
+| **depot** | a package index and downloads | none | reads build rows | the files it serves | none | no | the function yes; the separate program goes (§9.4) |
 | **proxy** | `/v1/chat/completions`, search | LLM and search providers | credits | none | many | no | the shape yes, the code no (§9.5) |
 
 ### 9.1 notify
@@ -558,46 +558,74 @@ honours shutdown. What the standard changes:
 
 ### 9.4 depot
 
-CIRISDepot is a specification with no code (`SPEC.md`, draft 0.2), and it defines
-itself against being part of a node:
+CIRISDepot is a specification with no code (`SPEC.md`, draft 0.2). It describes a
+separate program: "a thin, stateless, read-only shim" at the web edge, which fetches
+over HTTP from a canonical and serves a file only if its signature chains to a root
+compiled into the shim.
 
-> **Depot is not a mesh node.** It does not speak Reticulum, does not participate in
-> anti-entropy, has no fed-ID, no owner-binding, and no rows about it in the graph.
-> This is a defining property, not an omission.
+**Its function is a module. The separate program is not needed.**
 
-Its reason is its trust model (`SPEC.md` §4, §5.3): trust is a root compiled into
-Depot, and "the canonical is an untrusted carrier either way". Depot fetches over
-HTTP from a canonical's read API and serves a byte only after checking it against
-that root itself. A person who installs from Depot need not trust the canonical.
+The specification's trust model is the node's own. Nothing trusts a host: "A seized
+canonical yields denial or staleness — never a forged blessing" (§4), and a
+canonical's key is no authority on what a build is (§3.2 refuses `is_trust_root`
+because it "makes every canonical server an artifact-signing authority"). The owner,
+2026-12-23: "it does not trust the canonical, it trusts the record and kernel." That
+holds for whatever process reads the record through the Kernel, a module inside a
+canonical as much as a shim in front of one. Being linked into a node takes nothing
+from it. (The first draft of this section answered no. It read "untrusted carrier"
+as a reason to keep the check out of the canonical's process, which it is not.)
 
-**So Depot should not be a module, and this is the one candidate where the answer is
-no.** A module is linked into the node. Linked into a canonical, the thing that
-checks and the thing it was built to distrust are one process, and the property the
-specification calls defining is gone. All three of its profiles (`depot-worker`,
-`depot-container`, `depot-cli`) are the same shim in front of a canonical; the
-Worker could not be a module in any case, since no `ciris-server` builds for it (the
-specification records that a wasm32 build is not established).
+Why the specification made a separate program has nothing to do with trust:
 
-What the node owes Depot is not a module either:
+* **It was to run where a node cannot.** "Cloudflare Workers cannot speak Reticulum"
+  (§5.3).
+* **It has no identity on the mesh** ("Depot has no subject. No fed-ID, no
+  owner-binding, no rows about it", §5.2), so it must fetch what it needs from a
+  node. Two of its three blockers are that fetch: CIRISPersist#662 ("remote form of
+  `is_load_bearing`, evaluated for a caller-supplied root policy") and CIRISEdge#469
+  (its carriage). Its open item on compiling `ciris-server` thin, or for wasm32
+  (§2.1), has the same cause.
+* **It predates the build registry.** It is written against persist 30, and the
+  reads it names (`is_infra_attest_effective`, `canonical_seed.json`) are that
+  era's. On persist 63 its question, whether a pipeline's key holds `infra:attest`,
+  is a grant (`src/ceremony_pipeline.rs`), every node serves the registry (0.7.0),
+  and every serve node holds every build's blob (0.7.7, `src/registry_blobs.rs`).
 
-* **the read it fetches from**, on a canonical's read API. A canonical always serves
-  it, so it is the node, not something an owner turns on;
-* **the verification code compiled thin**, which the specification asks of this
-  repository ("feature gates, a thinner default feature set, or a dedicated
-  verification-only crate"). That is a packaging question for this crate and is
-  independent of modules.
+A node needs none of that. It holds the rows, it reads the verdict on them the way
+its own registry routes do (`src/registry_builds.rs`: "Verify's verdict", through
+persist), and it is a seat the record names, where the record says nothing about a
+shim. The specification's first requirement, "Build on ciris-server; do not
+re-implement it" (§2), is met by being in it.
 
-**A different thing that would be a module:** a node that itself answers
-`pip --index-url` from its own store, for someone who self-hosts and trusts their own
-node. Its manifest is routes in, no host out, no secret. It is not Depot, it gives no
-independent check, and nobody has asked for it.
+**The module:** a package index and downloads (`who: anyone`), no host out, no
+secret, no row written, no loop. A file is served only while the row that names its
+digest stands. Of the candidates it has the fewest doors.
 
-Depot's manifest can still be written (routes in; one host out, the canonical; a
-rollback pin and a cache as files; no secret), and writing it is a fair description
-of it. It describes a separate program, not something a node loads.
+**What is not established:**
 
-The specification's three blockers (CIRISPersist#662, CIRISEdge#469, CEWP#5) were
-not read.
+1. **Where the installable files are.** The registry holds what a build's files hash
+   to: build manifests, file trees and approvals. No wheel or installer was found in
+   it (`src/registry_builds.rs`, `src/registry_legacy.rs`), nor a row that names a
+   wheel's digest. A package index needs both. That is the work, and it is not
+   designed here.
+2. **Which of the specification's freshness rules a node still needs** (the
+   anti-rollback pin, §6.2; the staleness ceiling, §6.3). They are written for a
+   shim that holds a snapshot. A node holds the record as it stands.
+3. **Another root.** The specification lets a person run Depot against a root of
+   their own (§3.3). A node is built on one root.
+4. **The public site**, which the specification also has Depot serve (§1.1). Not
+   looked at.
+
+**What a module cannot give, and the shim could not either.** `pip` has no Kernel
+and reads no record. It believes the program that answered its URL, whichever
+program that is; the specification sets this aside for itself ("Out of scope: a
+compromised Depot binary", §4). A caller has what the record and the Kernel give
+only if the check runs on the machine that installs, which is the specification's
+`depot-cli` profile. That is a client, not a module, and whether to build it is
+§12, 12.
+
+The specification's blockers were read only as it describes them. The issues
+themselves were not opened.
 
 ### 9.5 proxy
 
@@ -648,7 +676,7 @@ Cargo fetched them; CIRISConstitution at `6fb9daef`.
 Nothing proposed here is built. No manifest here has been read by a reader, because
 there is none. Two things were run: the card's draft, by the client's own walker
 (`check_csd5_drafts.py`: 817 states, and eight planted breaks each caught), and the
-harness stage, against a stand-in (§8). The five evaluations are from each
+harness stage, against a stand-in (§8). The evaluations of §9 are from each
 repository's source and its own documents; CIRISStatus and CIRISStudy were not
 compiled, and CIRISStatus was read least.
 
@@ -680,6 +708,10 @@ compiled, and CIRISStatus was read least.
 11. **Who allocates request kinds.** This crate's are constants (`SEAT_KIND`,
     `0x0A02`, in `src/add_device.rs`; `0x0A03` on the gateway branch) and nothing
     lists them. **Decides: CIRISEdge.**
+12. **Depot** (§9.4): whether CIRISDepot's separate program is retired for a
+    module; where the installable files are held and which row names each one's
+    digest; and whether a checking client is built for a caller that has no Kernel.
+    **Decides: the owner.**
 
 ## 13. Order of work
 
