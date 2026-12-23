@@ -42,6 +42,8 @@ DefaultDirName={localappdata}\Programs\CIRIS
 DisableDirPage=auto
 DefaultGroupName=CIRIS
 DisableProgramGroupPage=yes
+; Shown before installing: what CIRIS sends, and to whom.
+InfoBeforeFile=privacy.txt
 OutputDir={#OutputDir}
 OutputBaseFilename=CIRIS-Setup-{#CirisVersion}-x64
 ArchitecturesAllowed=x64compatible
