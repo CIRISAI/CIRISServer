@@ -154,6 +154,9 @@ pub mod reason {
     /// This device joined the person's others and has not heard from one of
     /// them yet which chats there are (0.7.8).
     pub const GETTING_CHATS: &str = "connect.getting_chats";
+    /// Somebody in the chat with this person is not known here yet: no other
+    /// chat is opened until they are (0.7.8).
+    pub const SOMEONE_UNPROVEN: &str = "connect.someone_unproven";
     /// Stopped: the person cancelled it.
     pub const CANCELLED: &str = "connect.cancelled";
     /// Stopped: the contact was removed.
@@ -194,6 +197,7 @@ pub const REASONS: &[(&str, &str)] = &[
     ("connect.cannot_sign", "This device can't sign for you right now. The request goes on when it can."),
     ("connect.device_on_hold", "One of your devices asked to remove this one, so it sends nothing by itself until you answer that."),
     ("connect.getting_chats", "This device is still getting your chats from your other device."),
+    ("connect.someone_unproven", "This device doesn't know yet who one member of your chat with this person is. It waits for that before it opens another chat."),
     ("connect.cancelled", "You cancelled this request."),
     ("connect.contact_removed", "You removed this person from your contacts, so the request stopped."),
     ("connect.blocked", "You blocked this person, so the request stopped."),
@@ -1566,6 +1570,7 @@ fn reason_of(r: &Refusal) -> &'static str {
         "membership.no_mesh" | "membership.mailbox_unavailable" => reason::NOT_CONNECTED,
         "membership.invitee_has_no_binding_key" => reason::KEY_NOT_FOUND,
         "community.author_signer_unavailable" => reason::CANNOT_SIGN,
+        reason::SOMEONE_UNPROVEN => reason::SOMEONE_UNPROVEN,
         _ => reason::DEVICE_NOT_READY,
     }
 }
@@ -2353,7 +2358,7 @@ mod tests {
         use reason::*;
         let all = [
             LOOKING, NOBODY_TO_ASK, KEY_NOT_FOUND, ROWS_NOT_KEPT, NO_ANSWER, NOT_CONNECTED, NO_ROUTE_YET, BUSY_THERE,
-            DEVICE_NOT_READY, CANNOT_SIGN, DEVICE_ON_HOLD, GETTING_CHATS, CANCELLED, CONTACT_REMOVED, BLOCKED, ID_UNREADABLE, IN_BLOCKED,
+            DEVICE_NOT_READY, CANNOT_SIGN, DEVICE_ON_HOLD, GETTING_CHATS, SOMEONE_UNPROVEN, CANCELLED, CONTACT_REMOVED, BLOCKED, ID_UNREADABLE, IN_BLOCKED,
             IN_IGNORED, IN_DECLINED_BEFORE, IN_ANSWERED_BEFORE, IN_WAITS_ON_DETAILS, IN_NOT_READABLE, IN_FOR_SOMEONE_ELSE,
             IN_NOT_SAVED,
         ];

@@ -297,6 +297,12 @@ impl RoomsHost {
             (Choice::Chat { .. }, Some(room)) => return Ok(PairState::Seated(room.clone())),
             // An own device sits in it with them; the rows are on their way.
             (Choice::Chat { id, .. }, None) => return Ok(PairState::Seating(id.clone())),
+            // Somebody in a room of the two is not known here yet: no other
+            // room is founded or invited into, or it would stay the chat.
+            _ if pair.unproven.is_some() => {
+                let why = crate::connect_requests::reason::SOMEONE_UNPROVEN;
+                return Err(super::said(503, why, crate::connect_requests::words(why), "a voice in a room of two is not proven yet"));
+            }
             (Choice::Half { .. }, Some(room)) => return Ok(PairState::Open(room.clone())),
             (Choice::Half { .. }, None) | (Choice::None, _) => {}
         }

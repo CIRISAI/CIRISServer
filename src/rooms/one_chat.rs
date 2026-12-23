@@ -73,6 +73,37 @@ impl Room {
     }
 }
 
+/// Who sits in a room of two besides the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Besides {
+    /// Nobody.
+    Nobody,
+    /// A voice nobody is proven behind YET: a further voice of one of the two,
+    /// or a third person. Until it is proven or gone nothing is written there,
+    /// and no room is founded or accepted for the pair: one founded meanwhile
+    /// would be founded last, and stay the chat for good (the Kernel,
+    /// 2026-12-23).
+    Unproven,
+    /// Somebody proven to be neither. The room is no chat with one.
+    Third,
+}
+
+/// Who sits in a room besides `me` and `other`, given the person proven behind
+/// each voice of its member list. Two voices are the two, proven yet or not.
+#[must_use]
+pub fn besides(voices: impl Iterator<Item = Option<String>>, me: &str, other: &str) -> Besides {
+    let behind: Vec<Option<String>> = voices.collect();
+    if behind.len() <= 2 {
+        Besides::Nobody
+    } else if behind.iter().flatten().any(|p| p != me && p != other) {
+        Besides::Third
+    } else if behind.iter().any(Option::is_none) {
+        Besides::Unproven
+    } else {
+        Besides::Nobody
+    }
+}
+
 /// Which room is the chat with a person.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice {
@@ -208,6 +239,19 @@ mod tests {
     }
 
     /// Every order of the same facts gives the same room.
+    /// A third person in a room of two: never the chat. A voice nobody is
+    /// proven behind yet is told apart from one: nothing is founded meanwhile.
+    #[test]
+    fn a_third_person_is_seen_and_a_slow_proof_is_no_third() {
+        let v = |x: &[&str]| x.iter().map(|p| (!p.is_empty()).then(|| (*p).to_owned())).collect::<Vec<_>>().into_iter();
+        assert_eq!(besides(v(&["me", "you"]), "me", "you"), Besides::Nobody);
+        assert_eq!(besides(v(&["me", ""]), "me", "you"), Besides::Nobody, "two voices are the two, proven yet or not");
+        assert_eq!(besides(v(&["me", "you", "you"]), "me", "you"), Besides::Nobody, "the other's second voice, after a new start");
+        assert_eq!(besides(v(&["me", "you", ""]), "me", "you"), Besides::Unproven);
+        assert_eq!(besides(v(&["me", "you", "eve"]), "me", "you"), Besides::Third);
+        assert_eq!(besides(v(&["me", "", "eve"]), "me", "you"), Besides::Third, "a proven third settles it");
+    }
+
     /// Two rooms founded in the same millisecond: the greater id of the
     /// founding ROW wins, not the group id people see.
     #[test]

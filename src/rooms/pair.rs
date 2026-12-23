@@ -23,7 +23,7 @@ use ciris_persist::ask::replies::ProposalState;
 use ciris_persist::ask::seats;
 use ciris_verify_core::cde::Value;
 
-use super::one_chat::{self, Accept, Choice, Room};
+use super::one_chat::{self, Accept, Besides, Choice, Room};
 use super::{h32, now_ms, rows, store, Invitation, Refusal, RoomView, RoomsHost, RowId, Voices, Writer};
 use crate::connect_requests::{self as requests, short};
 
@@ -61,6 +61,9 @@ pub(crate) struct Pair {
     pub(crate) rooms: Vec<PairRoom>,
     /// A room's member list did not read: "there is none" is not known.
     pub(crate) undecided: bool,
+    /// A room of two in which somebody sits nobody is proven behind yet. While
+    /// it is so, nothing is founded, sent or accepted for the pair.
+    pub(crate) unproven: Option<String>,
 }
 
 impl Pair {
@@ -226,7 +229,8 @@ impl RoomsHost {
     /// As [`Self::pair`].
     pub(crate) async fn pair_of(&self, owner: &str, group: &str) -> Result<Option<Pair>, Refusal> {
         match self.voices().await?.pair_with(group).await.map_err(store)? {
-            Some(other) => self.pair(owner, &other).await.map(Some),
+            // Not among the pair's rooms: somebody besides the two sits in it.
+            Some(other) => self.pair(owner, &other).await.map(|p| p.rooms.iter().any(|r| r.facts.id == group).then_some(p)),
             None => Ok(None),
         }
     }
@@ -250,8 +254,26 @@ impl RoomsHost {
     async fn pair_over(&self, owner: &str, other: &str, groups: &[String]) -> Result<Pair, Refusal> {
         let mut rooms = Vec::with_capacity(groups.len());
         let mut undecided = false;
+        let mut unproven = None;
         for g in groups {
-            rooms.push(self.pair_room_read(owner, g, &mut undecided).await?);
+            let r = self.pair_room_read(owner, g, &mut undecided).await?;
+            // Somebody besides the two in a room of two: what is meant for one
+            // would be read by another. The room is a group of its own in the
+            // list, and counts again when they are gone (or proven one of the
+            // two). `Besides` says why the two cases are kept apart.
+            let who = r.view.as_ref().filter(|v| v.private).map_or(Besides::Nobody, |v| {
+                one_chat::besides(v.roster.iter().map(|k| self.person_behind(&v.group, k)), owner, other)
+            });
+            match who {
+                Besides::Nobody => rooms.push(r),
+                Besides::Third => tracing::warn!(room = %short(g),
+                    "one chat: a third person sits in a room of two; it is shown as a group and never used as the chat"),
+                Besides::Unproven => {
+                    tracing::info!(room = %short(g),
+                        "one chat: somebody in a room of two is not known here yet; nothing is written into it and no other chat is opened until they are");
+                    unproven = Some(g.clone());
+                }
+            }
         }
         // Somebody with no live key left in a room does not sit in it (agreed
         // with the Kernel). Asked only where there is something to choose.
@@ -271,7 +293,7 @@ impl RoomsHost {
         let facts: Vec<Room> = rooms.iter().map(|r| r.facts.clone()).collect();
         let choice = one_chat::choose(&facts);
         self.say_choice(other, &choice, &facts);
-        Ok(Pair { other: other.to_owned(), choice, rooms, undecided })
+        Ok(Pair { other: other.to_owned(), choice, rooms, undecided, unproven })
     }
 
     async fn pair_room_read(&self, owner: &str, group: &str, undecided: &mut bool) -> Result<PairRoom, Refusal> {
@@ -468,6 +490,9 @@ impl RoomsHost {
     pub(crate) async fn acceptable_invitation(&self, owner: &str, other: &str) -> Result<super::Theirs, Refusal> {
         use super::{InviterProof, Theirs};
         let pair = self.pair(owner, other).await?;
+        if pair.unproven.is_some() {
+            return Ok(Theirs::Waits);
+        }
         let mut waits = false;
         for inv in self.invitations().await? {
             if inv.pair_with.as_deref() != Some(other) {

@@ -1112,6 +1112,8 @@ async fn getting_chats(st: &ChatState, owner: &Owner, other: &str, create: Optio
 /// - `invited_by_them`: their invitation waits for an answer (`community_id` is
 ///   its room, `proven`);
 /// - `accepted`: this person said yes; the seat is on its way;
+/// - `waiting_for_details`: somebody in their chat is not known here yet;
+///   nothing is sent or opened until they are;
 /// - `getting_chats`: this device is still getting them (`catching_up`);
 /// - `none`.
 /// A store that does not answer is an error, never `none`.
@@ -1133,6 +1135,9 @@ async fn find_chat(st: &ChatState, owner: &Owner, other: &str) -> Response {
         v["community_name"] = serde_json::json!(room.and_then(|r| r.name.clone()));
         v["member_key_ids"] = serde_json::json!(me.into_iter().collect::<Vec<_>>());
         return Json(v).into_response();
+    }
+    if let Some(room) = &pair.unproven {
+        return Json(found("waiting_for_details", Some(room))).into_response();
     }
     let getting = matches!(pair.choice, rooms::one_chat::Choice::Chat { .. });
     if !getting {
