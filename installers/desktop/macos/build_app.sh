@@ -51,7 +51,7 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>CIRIS uses the microphone for calls.</string>
   <key>NSCameraUsageDescription</key><string>CIRIS uses the camera for video calls.</string>
-  <key>NSLocalNetworkUsageDescription</key><string>CIRIS uses your local network to look for an AI model running on another device in your home, and, only if you switch it on, to ask your router to let people reach this device directly.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>CIRIS uses your local network to connect directly to people you're connected with when they are on the same network, to find an AI model on another device in your home, and, only if you switch it on, to ask your router to open a port.</string>
 </dict>
 </plist>
 EOF
