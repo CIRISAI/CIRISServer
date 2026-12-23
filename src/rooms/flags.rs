@@ -82,7 +82,7 @@ fn view_of(f: &FlagReading, asserted_at_ms: u64) -> FlagView {
 
 /// The flag family as the door files it (`content_class:{class}`), the one
 /// persist's `content_class_flags` reads.
-fn flag_family() -> String {
+pub(crate) fn flag_family() -> String {
     ciris_verify_core::namespace_match::family_id("content_class:{class}")
 }
 

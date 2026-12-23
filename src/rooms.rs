@@ -252,6 +252,7 @@ pub use group_seats::CallSeat;
 // 0.7.7: a moderator's flag, its clear, a member's reveal (CIRISServer#911).
 mod flags;
 pub use flags::{FlagView, ItemFlagsView, FLAG_CLASSES};
+pub(crate) use flags::flag_family;
 // 0.7.7: leaving a room never fails (CIRISServer#1071).
 mod leave;
 pub use leave::{LeftRoom, Leaving};
@@ -267,6 +268,8 @@ mod held;
 mod inviter_proof;
 // 0.7.7: which held content row is of which room.
 mod content;
+// 0.7.7: the rows of a room as last read and opened here.
+mod opened;
 // 0.7.7: rows that change nothing in the rooms of this device.
 mod strangers;
 pub(crate) use strangers::Mark as ArrivalsMark;
@@ -1779,6 +1782,10 @@ pub struct RoomsHost {
     views: Arc<crate::shared_read::KeptReadings<Option<RoomView>>>,
     /// Which content row is of which room ([`content`]).
     content: Arc<content::Content>,
+    /// The rows of the rooms last read, with their words ([`opened`]).
+    opened: Arc<opened::Opened>,
+    /// The key each grant row brought that was installed here.
+    grants_in: Arc<Mutex<BTreeMap<RowId, KeyName>>>,
     /// Since when a look at the reach of every room key is owed
     /// ([`strangers::look`]).
     reach_owed: Arc<Mutex<Option<std::time::Instant>>>,
@@ -3042,6 +3049,7 @@ impl RoomsHost {
                     .await
                     .map_err(store)?;
                 self.names().given.insert(person.clone(), (at, name));
+                crate::shared_read::changed();
                 tracing::info!(person = %person, room = %group, "names: a person's display name was read from their signed row");
             }
         }
@@ -3275,6 +3283,8 @@ impl RoomsHost {
             connect: Arc::default(),
             views: Arc::default(),
             content: Arc::default(),
+            opened: Arc::default(),
+            grants_in: Arc::default(),
             reach_owed: Arc::default(),
             installed: Arc::default(),
             device_placed: Arc::default(),
@@ -4907,7 +4917,15 @@ impl RoomsHost {
             .map(|(row, _)| row)
             .collect();
         let sk = voice.xwing().map_err(store)?;
+        // A grant that went in before is not decapsulated again while its key
+        // is still held (edge lets the oldest go past 256 a room).
+        let held = self.keys_held(room).await;
+        let went_in = self.grants_in.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         for id in ids {
+            // Of this room: a key is held by the name it has in its room.
+            if went_in.get(&id).is_some_and(|n| n.room.0 != room.group || held.contains(&(n.minter.clone(), n.epoch))) {
+                continue;
+            }
             let Some(st) = first_statement(&self.engine, &id).await? else {
                 continue;
             };
@@ -4936,9 +4954,14 @@ impl RoomsHost {
                     .await
                     .map_err(keys_err)
             };
-            if let Err(e) = out {
-                all = false;
-                tracing::debug!(error = %e, "rooms: a grant did not install");
+            match out {
+                Ok(_) => {
+                    self.grants_in.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, name);
+                }
+                Err(e) => {
+                    all = false;
+                    tracing::debug!(error = %e, "rooms: a grant did not install");
+                }
             }
         }
         Ok(all)
@@ -4999,20 +5022,17 @@ impl RoomsHost {
             None
         };
         let me = match &my_voice {
-            Some(v) => v.writer().await.map_err(store)?.pen.iss,
+            Some(v) => v.iss().await.map_err(store)?,
             None => person.to_owned(),
         };
-        let mut all: Vec<Held> = Vec::new();
-        for dim in [CHAT_DIMENSION, FILE_DIMENSION] {
-            all.extend(self.held_in(&room.group, dim).await?);
-        }
-        // Replication delivers a SET, not a sequence: the order is each row's
-        // own signed instant, then its row id, never arrival (0.6 rev 11).
-        all.sort_by_key(|h| (h.row.asserted_at_ms, h.row.row_id));
+        // The oldest first. What was read and opened of the room before is not
+        // read and opened again (`opened`).
+        let all = self.rows_of_room(&room.group).await?;
+        let keys = self.keys_held(room).await;
         // Composers (supersedes / withdraws / recants) by their target, from
         // the target's own author only.
-        let by_id: BTreeMap<RowId, &Held> = all.iter().map(|h| (h.row.row_id, h)).collect();
-        let mut edited_by: BTreeMap<RowId, &Held> = BTreeMap::new();
+        let by_id: BTreeMap<RowId, &opened::Kept> = all.iter().map(|h| (h.row.row_id, &**h)).collect();
+        let mut edited_by: BTreeMap<RowId, &opened::Kept> = BTreeMap::new();
         let mut retracted: BTreeMap<RowId, (&'static str, RowId)> = BTreeMap::new();
         for h in &all {
             let Some(target) = ref_of(&h.row.payload, "target") else {
@@ -5044,7 +5064,7 @@ impl RoomsHost {
                 continue;
             }
             // Walk the author's edit chain to its head.
-            let mut cur: &Held = h;
+            let mut cur: &opened::Kept = h;
             let mut prev: Option<RowId> = None;
             let mut seen = BTreeSet::new();
             while let Some(next) = edited_by.get(&cur.row.row_id) {
@@ -5058,7 +5078,7 @@ impl RoomsHost {
                 .chain(seen.iter().copied())
                 .find_map(|id| retracted.get(&id).copied())
                 .map_or(("live", None), |(s, r)| (s, Some(r)));
-            let opened = self.open(room, cur).await?;
+            let opened = self.open_once(room, cur, &keys).await?;
             out.push(((h.row.asserted_at_ms, h.row.row_id), Message {
                 id: cur.row.row_id,
                 original: h.row.row_id,
@@ -6252,6 +6272,7 @@ impl RoomsHost {
             }
         }
         self.names().given.insert(person.to_owned(), (at, name));
+        crate::shared_read::changed();
         self.names_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         tracing::info!(person = %person, "names: this device took its person's name from their other device");
     }
