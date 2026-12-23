@@ -529,7 +529,7 @@ impl RoomsHost {
         // member who left is read gone by every member it can reach.
         let others: Vec<String> = room.roster.iter().filter(|k| k.as_str() != w.iss()).cloned().collect();
         self.carry_to(group, &others, &[st.clone()]).await;
-        self.carry_to_own_devices(group, &siblings, &st).await;
+        self.carry_to_own_devices(group, person, &siblings, &st).await;
         Ok(Owed::Signed(row))
     }
 
@@ -539,26 +539,67 @@ impl RoomsHost {
     /// it again until it comes back (the outbox hands an undelivered envelope
     /// over again at every mail pass and after a restart), and follows the
     /// leave when it reads it (`follow_leave_elsewhere`).
-    async fn carry_to_own_devices(&self, group: &str, keys: &[String], st: &[u8]) {
+    async fn carry_to_own_devices(&self, group: &str, person: &str, keys: &[String], st: &[u8]) {
         let mut keys: Vec<&String> = keys.iter().collect();
         keys.sort();
         keys.dedup();
+        if keys.is_empty() {
+            return;
+        }
+        // The person's other nodes (persist `audience::owned_nodes`), less
+        // this one.
+        let own_node = self.mesh().map(|m| m.key_id().to_owned());
+        let dir = self.engine.federation_directory();
+        let nodes: Vec<[u8; 32]> = match ciris_persist::ask::audience::owned_nodes(dir.as_ref(), &person.to_owned()).await {
+            Ok(owned) => owned
+                .into_iter()
+                .filter(|o| own_node.as_deref() != Some(o.node.as_str()))
+                .filter_map(|o| identity_ref_thumbprint(&o.node))
+                .collect(),
+            Err(e) => {
+                tracing::info!(room = %group, error = %e, "rooms: the person's other nodes are not readable; the leave goes to the device keys alone");
+                Vec::new()
+            }
+        };
         let pt = cde::encode(&super::map(vec![
             ("t", super::t("rows")),
             ("room", super::t(group)),
             ("rows", Value::Array(vec![Value::Bytes(st.to_vec())])),
         ]));
         for k in keys {
-            let (Some(rcpt), Ok(Some(kem))) = (identity_ref_thumbprint(k), self.kem_of(k).await) else {
+            let (Some(key_id), Ok(Some(kem))) = (identity_ref_thumbprint(k), self.kem_of(k).await) else {
                 self.note(format!("carry: no record held for the person's device key {k}; the leave is not sent to it"));
                 continue;
             };
-            match self.send_envelope(rcpt, &kem, &pt).await {
-                Ok(id) => {
-                    self.keep_long(&id).await;
-                    self.note(format!("carry: the leave of {group} to the person's device key {k} (envelope {id})"));
+            // Addressed to the device's NODE first, then to its room key
+            // (sealed to the room key either way: only its holder opens it).
+            // After the leave the voice is ended, so a mailbox no longer
+            // places that device's node in the room by the room key: its
+            // claim to the key is refused (edge `mail_claim`), and mail to the
+            // key never routes to a device that was off and comes back
+            // (harness `leave_device_first_off`, run h637: "a peer's claim to
+            // answer for a recipient was refused" for the key at 01:12:35,
+            // after the first device's return). A node's own key routes at
+            // once (`node_answers_for`, CIRISServer#1073), and the node opens
+            // node-addressed mail with its room keys (`read_mail_locked`).
+            // Which node holds which key is not known here, so each of the
+            // person's other nodes is sent it; one that does not hold the key
+            // does not open it.
+            let mut rcpts: Vec<[u8; 32]> = nodes.clone();
+            if !rcpts.contains(&key_id) {
+                rcpts.push(key_id);
+            }
+            for rcpt in rcpts {
+                match self.send_envelope(rcpt, &kem, &pt).await {
+                    Ok(id) => {
+                        self.keep_long(&id).await;
+                        self.note(format!(
+                            "carry: the leave of {group} to the person's device key {k} at {} (envelope {id})",
+                            hex::encode(&rcpt[..6])
+                        ));
+                    }
+                    Err(r) => self.note(format!("carry: the leave of {group} to {k} not sent: {r}")),
                 }
-                Err(r) => self.note(format!("carry: the leave of {group} to {k} not sent: {r}")),
             }
         }
     }
