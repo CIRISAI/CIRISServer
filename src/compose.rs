@@ -3058,6 +3058,10 @@ async fn open_on_test_genesis(
     g: TestGenesis,
 ) -> Result<Engine> {
     ciris_persist::federation::edition2::genesis::add_test_attestation_root(g.attestation_root);
+    // The owner's acceptance is read from the anchor. Without this the reader
+    // of a claimed node was at the baked one, which its lineage does not hold:
+    // every seat, route and link of it read undecided, a restart had no mesh.
+    ciris_persist::federation::edition2::genesis::set_test_reader_anchor(g.object_id);
     let engine = Engine::with_signer_pre_genesis(local, dsn)
         .await
         .context("build shared persist Engine (composite signer, test genesis)")?;
