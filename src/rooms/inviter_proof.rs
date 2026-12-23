@@ -340,39 +340,19 @@ impl RoomsHost {
     pub(super) async fn accepted_a_chat(&self, owner: &str, inv: &Invitation) -> Result<(), Refusal> {
         let Some(other) = inv.pair_with.as_deref() else { return Ok(()) };
         if self.inviter_proven(inv).await == InviterProof::Proven
-            && matches!(self.chat_is_with(owner, other, &inv.room).await, Ok(true))
+            && matches!(self.chat_is_with(other, &inv.room).await, Ok(true))
         {
             return Ok(());
         }
         self.voices().await?.put_unsettled_pair(owner, inv).await.map_err(store)
     }
 
-    /// `room`, which this person accepted, is their chat with `other`, proven.
-    /// Where this person has begun a room for the two as well, the rule of
-    /// `settle_pair_races` stands: the lower id is kept, unless no invitation
-    /// into theirs ever left. The higher one is kept only once both are in it
-    /// and nobody came to the other. `false`: not to be told yet.
-    async fn chat_is_with(&self, owner: &str, other: &str, room: &str) -> Result<bool, Refusal> {
-        let voices = self.voices().await?;
-        let Some(mine) = voices.pair(owner, other).await.map_err(store)? else {
-            voices.put_pair(owner, other, room).await.map_err(store)?;
-            return Ok(true);
-        };
-        if mine == room {
-            return Ok(true);
-        }
-        let people = |v: Option<super::RoomView>| v.map_or(0, |r| r.roster.len());
-        if people(self.view(&mine).await?) >= 2 {
-            return Ok(true);
-        }
-        let theirs_wins = room < mine.as_str()
-            || !voices.proposed_into(&mine).await.map_err(store)?
-            || people(self.view(room).await.unwrap_or(None)) >= 2;
-        if theirs_wins {
-            voices.put_pair(owner, other, room).await.map_err(store)?;
-            voices.put_superseded(&mine, room).await.map_err(store)?;
-        }
-        Ok(theirs_wins)
+    /// `room`, which this person accepted, is a room of two with `other`,
+    /// proven: the one fact that is kept (0.7.8, `pair`). Which of their rooms
+    /// is the chat is read from the rows.
+    async fn chat_is_with(&self, other: &str, room: &str) -> Result<bool, Refusal> {
+        self.note_pair_room(room, other).await?;
+        Ok(true)
     }
 
     /// The chats this person accepted and that were not settled then: read again
@@ -383,7 +363,7 @@ impl RoomsHost {
             let other = inv.pair_with.as_deref().unwrap_or_default();
             let settled = match self.inviter_proven_lately(&inv).await {
                 InviterProof::Proven => {
-                    let done = matches!(self.chat_is_with(owner, other, &inv.room).await, Ok(true));
+                    let done = matches!(self.chat_is_with(other, &inv.room).await, Ok(true));
                     if done {
                         tracing::info!(target: requests::LOG_TARGET, "room {}, accepted earlier, is proven to be a chat with {}", short(&inv.room), short(other));
                     }
@@ -402,46 +382,6 @@ impl RoomsHost {
     }
 
     // ─── Accepting by itself ────────────────────────────────────────────────
-
-    /// The other's own invitation to a room of two, when connecting means
-    /// accepting it: PROVEN to be theirs. Every invitation that names them is
-    /// looked at. With no room of this person's own it is accepted; with one, the
-    /// LOWER room id is kept on both sides (`settle_pair_races`). One case more
-    /// than that rule: a room of ours that is the lower, into which no
-    /// invitation ever left (their key was never found), is not known to them,
-    /// so theirs is taken instead of both waiting for ever.
-    pub(crate) async fn their_invitation(&self, other: &str, own: Option<&super::RoomView>) -> Theirs {
-        let mut waits = false;
-        for inv in self.invitations().await.unwrap_or_default() {
-            if inv.pair_with.as_deref() != Some(other) {
-                continue;
-            }
-            if let Some(mine) = own {
-                if mine.group == inv.room || mine.roster.len() >= 2 {
-                    continue;
-                }
-                if inv.room.as_str() >= mine.group.as_str() {
-                    let known_to_them = match self.voices().await {
-                        Ok(v) => v.proposed_into(&mine.group).await.unwrap_or(true),
-                        Err(_) => true,
-                    };
-                    if known_to_them {
-                        continue;
-                    }
-                }
-            }
-            match self.inviter_proven(&inv).await {
-                InviterProof::Proven => return Theirs::Proven(Box::new(inv)),
-                InviterProof::Waiting(_) => waits = true,
-                InviterProof::Unproven(_) => {}
-            }
-        }
-        if waits {
-            Theirs::Waits
-        } else {
-            Theirs::None
-        }
-    }
 
     /// Whether an invitation still says it is from `other` with the proof not
     /// here.

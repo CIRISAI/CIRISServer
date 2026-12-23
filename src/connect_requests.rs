@@ -151,6 +151,9 @@ pub mod reason {
     pub const CANNOT_SIGN: &str = "connect.cannot_sign";
     /// A request to remove this device is open: it signs nothing by itself.
     pub const DEVICE_ON_HOLD: &str = "connect.device_on_hold";
+    /// This device joined the person's others and has not heard from one of
+    /// them yet which chats there are (0.7.8).
+    pub const GETTING_CHATS: &str = "connect.getting_chats";
     /// Stopped: the person cancelled it.
     pub const CANCELLED: &str = "connect.cancelled";
     /// Stopped: the contact was removed.
@@ -190,6 +193,7 @@ pub const REASONS: &[(&str, &str)] = &[
     ("connect.device_not_ready", "This device couldn't do its part yet. It tries again by itself."),
     ("connect.cannot_sign", "This device can't sign for you right now. The request goes on when it can."),
     ("connect.device_on_hold", "One of your devices asked to remove this one, so it sends nothing by itself until you answer that."),
+    ("connect.getting_chats", "This device is still getting your chats from your other device."),
     ("connect.cancelled", "You cancelled this request."),
     ("connect.contact_removed", "You removed this person from your contacts, so the request stopped."),
     ("connect.blocked", "You blocked this person, so the request stopped."),
@@ -1723,8 +1727,9 @@ async fn ask_for_the_proof(host: &RoomsHost, key: &Key) {
 /// person's own yet the proof is waited for a short while, so that two people who
 /// asked each other at once share one room; then the request goes on.
 async fn theirs_or_none(host: &RoomsHost, key: &Key, own: Option<&RoomView>) -> Option<crate::rooms::Invitation> {
-    let other = key.1.as_str();
-    let mut theirs = host.their_invitation(other, own).await;
+    let (owner, other) = (key.0.as_str(), key.1.as_str());
+    let look = || async { host.acceptable_invitation(owner, other).await.unwrap_or(Theirs::Waits) };
+    let mut theirs = look().await;
     if matches!(theirs, Theirs::Waits) && own.is_none() {
         // Only when a slot is free: it is a courtesy, never a queue.
         if let Ok(_slot) = host.connect.asking.try_acquire() {
@@ -1734,7 +1739,7 @@ async fn theirs_or_none(host: &RoomsHost, key: &Key, own: Option<&RoomView>) -> 
             let until = Instant::now() + PROOF_WAIT;
             while matches!(theirs, Theirs::Waits) && Instant::now() < until {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                theirs = host.their_invitation(other, own).await;
+                theirs = look().await;
             }
         }
     }
@@ -1847,6 +1852,14 @@ async fn prepare(host: &RoomsHost, key: &Key, pressed: bool) -> Option<(Writer, 
             return None;
         }
         Ok(PairState::Open(room)) => Some(room),
+        Ok(PairState::None) if host.catching_up(owner).await.is_some() => {
+            // "There is none" is not known here yet: nothing is founded. Asked
+            // again soon; the other device's answer takes a second or two.
+            let r = Refusal::new(503, reason::GETTING_CHATS, words(reason::GETTING_CHATS));
+            failed(host, key, reason::GETTING_CHATS, Some(r), None).await;
+            host.connect.due_by(key, Instant::now() + Duration::from_secs(2));
+            return None;
+        }
         Ok(PairState::None) => None,
         Err(r) => {
             failed(host, key, reason_of(&r), Some(r), None).await;
@@ -1854,7 +1867,7 @@ async fn prepare(host: &RoomsHost, key: &Key, pressed: bool) -> Option<(Writer, 
         }
     };
     if let Some(inv) = theirs_or_none(host, key, own.as_ref()).await {
-        accept_theirs(host, key, &pen, &inv, own.as_ref()).await;
+        accept_theirs(host, key, &pen, &inv).await;
         return None;
     }
     let room = match own {
@@ -1906,18 +1919,13 @@ async fn prepare(host: &RoomsHost, key: &Key, pressed: bool) -> Option<(Writer, 
 
 /// They asked first: connecting is accepting their invitation, so the two
 /// share one room whoever pressed first.
-async fn accept_theirs(host: &RoomsHost, key: &Key, pen: &Writer, inv: &crate::rooms::Invitation, own: Option<&RoomView>) {
+async fn accept_theirs(host: &RoomsHost, key: &Key, pen: &Writer, inv: &crate::rooms::Invitation) {
     let room = inv.room.as_str();
     match host.accept_proven(pen, inv).await {
         Ok(reply) => {
             change(host, key, |p| p.name = inv.name.clone()).await;
-            if let Err(e) = host.remember_pair(&key.0, &key.1, room).await {
-                tracing::warn!(refusal = %e, "chat: the accepted pair room is not remembered");
-            }
-            if let Some(mine) = own.filter(|r| r.group != room) {
-                if let Err(e) = host.mark_superseded(&mine.group, room).await {
-                    tracing::warn!(refusal = %e, "chat: the losing pair room is not marked");
-                }
+            if let Err(e) = host.note_pair_room(room, &key.1).await {
+                tracing::warn!(refusal = %e, "one chat: the accepted room is not noted");
             }
             connected(host, key, room.to_owned(), Some(reply)).await;
         }
@@ -2345,7 +2353,7 @@ mod tests {
         use reason::*;
         let all = [
             LOOKING, NOBODY_TO_ASK, KEY_NOT_FOUND, ROWS_NOT_KEPT, NO_ANSWER, NOT_CONNECTED, NO_ROUTE_YET, BUSY_THERE,
-            DEVICE_NOT_READY, CANNOT_SIGN, DEVICE_ON_HOLD, CANCELLED, CONTACT_REMOVED, BLOCKED, ID_UNREADABLE, IN_BLOCKED,
+            DEVICE_NOT_READY, CANNOT_SIGN, DEVICE_ON_HOLD, GETTING_CHATS, CANCELLED, CONTACT_REMOVED, BLOCKED, ID_UNREADABLE, IN_BLOCKED,
             IN_IGNORED, IN_DECLINED_BEFORE, IN_ANSWERED_BEFORE, IN_WAITS_ON_DETAILS, IN_NOT_READABLE, IN_FOR_SOMEONE_ELSE,
             IN_NOT_SAVED,
         ];

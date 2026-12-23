@@ -170,14 +170,9 @@ async fn read_mail(st: &ChatState, owner: &Owner, pen: &Writer) {
     settle_pair_races(st, &owner.key_id, pen).await;
 }
 
-/// Two people who both open the chat before either's invitation arrives
-/// found two rooms. Each side then holds the other's invitation beside its
-/// own unseated room. The LOWER room id wins on both sides: the side whose
-/// own room is the higher accepts the held invitation and remembers that
-/// room as the pair; the other side keeps its own and waits for the
-/// acceptance. Nothing is declined (an invitation that never arrived would
-/// otherwise leave the pair with no room); the losing invitation is shown
-/// `superseded` in the inbox.
+/// The other's invitation into a room of two is accepted by itself where the
+/// rule says so (`rooms::one_chat::may_accept`): both opened a chat at once, or
+/// they came back after starting over.
 pub(crate) async fn settle_pair_races(st: &ChatState, owner: &str, w: &Writer) {
     st.rooms.settle_pair_races(owner, w).await;
 }
@@ -208,7 +203,61 @@ fn left_room(id: &str) -> Response {
     refuse(StatusCode::NOT_FOUND, "community.left", format!("you left room {id:?}"))
 }
 
+/// **The one chat with a person, by any of its rooms' ids** (0.7.8). `Ok(None)`:
+/// `id` is no room of two, or no room with that person can be used now.
+async fn one_chat_of(st: &ChatState, owner: &Owner, id: &str) -> Result<Option<rooms::Pair>, Response> {
+    st.rooms.pair_of(&owner.key_id, id).await.map_err(answer)
+}
+
+/// The room to work in for `id`, and every room whose content is shown with it:
+/// for a chat with a person all their rooms of two, else the room itself.
+async fn chat_and_rooms(st: &ChatState, owner: &Owner, id: &str) -> Result<(RoomView, Vec<RoomView>), Response> {
+    let room = room_as_chat_member(st, owner, id).await?;
+    let mut all: Vec<RoomView> = match one_chat_of(st, owner, &room.group).await? {
+        Some(p) => p.readable().into_iter().cloned().collect(),
+        None => Vec::new(),
+    };
+    if !all.iter().any(|r| r.group == room.group) {
+        all.insert(0, room.clone());
+    }
+    Ok((room, all))
+}
+
+/// The room of `id`'s chat that holds the item `row`: every action on a message
+/// finds the message's own room, whichever of the chat's ids it came with. The
+/// chat's own room when no room holds it (what follows then says so).
+pub(crate) async fn room_of_item(st: &ChatState, owner: &Owner, id: &str, row: &ciris_persist::federation::edition2::names::RowId) -> Result<RoomView, Response> {
+    let (room, all) = chat_and_rooms(st, owner, id).await?;
+    if all.len() > 1 {
+        for r in &all {
+            let held = st.rooms.messages(r, &owner.key_id).await.map_err(answer)?;
+            if held.iter().any(|m| m.id == *row || m.original == *row) {
+                return Ok(r.clone());
+            }
+        }
+    }
+    Ok(room)
+}
+
+/// Every room of `id`'s chat, the chat itself first.
+pub(crate) async fn rooms_of_chat(st: &ChatState, owner: &Owner, id: &str) -> Result<(RoomView, Vec<RoomView>), Response> {
+    chat_and_rooms(st, owner, id).await
+}
+
 async fn member_of(st: &ChatState, owner: &Owner, id: &str, chat: bool) -> Result<RoomView, Response> {
+    // 0.7.8: any id of a chat with a person is that one chat, also the id of a
+    // room this person left, while there is another one with them.
+    if let Some(p) = one_chat_of(st, owner, id).await? {
+        if let Some(room) = p.write_room() {
+            st.rooms.names_ready().await;
+            return Ok(room.clone());
+        }
+        if matches!(p.choice, rooms::one_chat::Choice::Chat { .. }) {
+            // Another device of this person sits in it with them; the rows are
+            // on their way here.
+            return Err(seating(id));
+        }
+    }
     // A room left on this device answers so at once, before any read of the
     // room, and whether or not its resignation is signed yet
     // (CIRISServer#1071).
@@ -318,7 +367,8 @@ async fn room_json_as(st: &ChatState, room: &RoomView, owner: &Owner, me: Option
     for k in &room.roster {
         roles.entry(role_of(k)).or_default().push(k);
     }
-    let pair_with = st.rooms.pair_with(&room.group).await;
+    let pair = st.rooms.pair_of(&owner.key_id, &room.group).await.ok().flatten();
+    let pair_with = pair.as_ref().map(|p| p.other.clone());
     let display_name = room_display_name_of(st, room, owner, pair_with.as_deref()).await;
     serde_json::json!({
         "community_id": room.group,
@@ -332,6 +382,11 @@ async fn room_json_as(st: &ChatState, room: &RoomView, owner: &Owner, me: Option
         // A two-person chat: the contact it is with (its roster is fixed).
         "is_pair_room": pair_with.is_some(),
         "chat_with": pair_with,
+        // 0.7.8: the ids of every room of two with that person; each of them
+        // answers as this one chat. `state`: `chat` (both are in it) or
+        // `waiting_for_them`. Null for any other room.
+        "chat_ids": pair.as_ref().map(|p| p.rooms.iter().map(|r| r.facts.id.clone()).collect::<Vec<_>>()),
+        "state": pair.as_ref().map(|p| if p.usable() { "chat" } else { "waiting_for_them" }),
         // 0.7.7: a chat begun on this device that nobody ever came to, and no
         // request works on: the app offers to go on or to leave. The node
         // never removes it.
@@ -381,8 +436,27 @@ async fn room_json_as(st: &ChatState, room: &RoomView, owner: &Owner, me: Option
             "floor": ciris_persist::present::k5::seat::COMMUNITY_FLOOR,
             "counted_over": room.roster.len().saturating_sub(1),
         }),
-        "call": st.rooms.calls().call_summary(room).await,
+        "call": call_of_chat(st, room, pair.as_ref()).await,
     })
+}
+
+/// The live call of a chat: of its room, else of another room of two with that
+/// person (a call can ring out of an older one).
+async fn call_of_chat(st: &ChatState, room: &RoomView, pair: Option<&rooms::Pair>) -> serde_json::Value {
+    let calls = st.rooms.calls();
+    let own = calls.call_summary(room).await;
+    if !own.is_null() {
+        return own;
+    }
+    for r in pair.map(rooms::Pair::readable).unwrap_or_default() {
+        if r.group != room.group {
+            let c = calls.call_summary(r).await;
+            if !c.is_null() {
+                return c;
+            }
+        }
+    }
+    serde_json::Value::Null
 }
 
 /// The fewest voices (members other than the one removed) that conclude a
@@ -493,17 +567,51 @@ async fn communities(st: &ChatState, owner: &Owner) -> Response {
         Ok(r) => r,
         Err(r) => return answer(r),
     };
+    // 0.7.8: one row per person. Which room it is, is read from the rows now,
+    // never remembered (`rooms::one_chat`).
+    let pairs = match st.rooms.pairs(&owner.key_id).await {
+        Ok(p) => p,
+        Err(r) => return answer(r),
+    };
+    let shown: std::collections::HashMap<String, Option<String>> = pairs
+        .iter()
+        .flat_map(|p| {
+            let row = p.write_room().map(|r| r.group.clone());
+            p.rooms.iter().map(move |r| (r.facts.id.clone(), row.clone()))
+        })
+        .collect();
     let mut out = Vec::new();
+    let mut folded = 0usize;
     for (r, me) in rooms {
-        // A pair room of ours that lost a both-opened race is left out: the
-        // pair lives in the room that won (`settle_pair_races`).
-        if st.rooms.superseded_by(&r.group).await.is_some() {
+        if shown.get(&r.group).is_some_and(|row| row.as_deref() != Some(r.group.as_str())) {
+            folded += 1;
             continue;
         }
         out.push(room_json_as(st, &r, owner, Some(me)).await);
     }
     let total = out.len();
-    Json(serde_json::json!({ "communities": out, "total": total, "resume": null })).into_response()
+    if folded > 0 {
+        tracing::debug!(rows = total, folded, "one chat: rooms of two with a person who has another one are shown under the one chat");
+    }
+    let mut v = serde_json::json!({ "communities": out, "total": total, "resume": null });
+    if let (Some(c), Some(o)) = (catching_up_json(st, owner).await, v.as_object_mut()) {
+        o.insert("catching_up".into(), c);
+    }
+    Json(v).into_response()
+}
+
+/// `catching_up`: this device joined the person's others a moment ago and is
+/// getting their chats. `still_receiving`: rows came within the last seconds.
+/// `reachable`: a link to another device of the person stands now. `None` when
+/// it is not catching up. No time is promised: none is known.
+pub(crate) async fn catching_up_json(st: &ChatState, owner: &Owner) -> Option<serde_json::Value> {
+    let (since, receiving) = st.rooms.catching_up(&owner.key_id).await?;
+    Some(serde_json::json!({
+        "from": "other_device",
+        "since": rfc3339(since),
+        "still_receiving": receiving,
+        "reachable": st.rooms.own_device_in_reach(&owner.key_id).await,
+    }))
 }
 
 async fn read_community(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
@@ -676,6 +784,32 @@ async fn remove_member(
 /// changes). 404 `community.not_found` only when nothing of
 /// the room is held here for the caller.
 async fn leave_as(st: &ChatState, headers: &HeaderMap, owner: &Owner, id: &str) -> Response {
+    // 0.7.8: a chat with a person is left as one: every room of two with them,
+    // or an older one would be the chat again a moment later.
+    let mut others: Vec<String> = Vec::new();
+    let mut id = id.to_owned();
+    if let Ok(Some(p)) = st.rooms.pair_of(&owner.key_id, &id).await {
+        for r in &p.rooms {
+            let in_it = r.facts.mine || r.facts.own_device_says_both || st.rooms.seating(&r.facts.id, &owner.key_id).await.unwrap_or(false);
+            if in_it && r.facts.id != id {
+                others.push(r.facts.id.clone());
+            }
+        }
+        // Asked by the id of a room left before: the chat they are in now.
+        if st.rooms.left_here(&id, &owner.key_id).await {
+            if let Some(now) = p.id().filter(|_| !others.is_empty()) {
+                id = now.to_owned();
+                others.retain(|o| *o != id);
+            }
+        }
+    }
+    for o in &others {
+        let pen = if st.rooms.holds_room_key(o, &owner.key_id).await { None } else { chat_pen_of(st, headers, owner).await.ok() };
+        if let Some(l) = st.rooms.leave_room(o, &owner.key_id, pen.as_ref()).await {
+            tracing::info!(room = %o, state = l.state, everywhere = l.everywhere, detail = %l.detail, "chat: left another room of two with the same person");
+        }
+    }
+    let id = id.as_str();
     // The person's own notes room (a room of one the node founded for their
     // notes and files): there is nobody to leave, and hiding a person's notes
     // because a client sent a leave is a loss they did not ask for (the lead's
@@ -790,6 +924,12 @@ struct StartChatRequest {
     /// confirm sheet: the preview is the execution's own decision).
     #[serde(default)]
     dry_run: bool,
+    /// 0.7.8, `false`: find the chat with this person, never begin one
+    /// ([`find_chat`]): nothing is read from the mail, signed, sent or kept.
+    /// `true`: the person was asked and wants a new one. Absent: an app from
+    /// before 0.7.8.
+    #[serde(default)]
+    create: Option<bool>,
     /// 0.7.7: the caller follows the request
     /// (`GET /v1/contacts/connect-requests`): answered as soon as the room is
     /// there, with `request`; 202 with `community_id: null` when it is not
@@ -807,6 +947,15 @@ struct StartChatRequest {
 /// invitation. Until 0.7.6 the work was the call's own and ended with it.
 async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let began = tokio::time::Instant::now();
+    if let Ok(q) = serde_json::from_slice::<StartChatRequest>(&body) {
+        if q.create == Some(false) {
+            let owner = match reader(&st, &headers).await {
+                Ok(o) => o,
+                Err(r) => return r,
+            };
+            return find_chat(&st, &owner, q.key_id.trim()).await;
+        }
+    }
     let (owner, pen) = match writer(&st, &headers).await {
         Ok(x) => x,
         Err(r) => return r,
@@ -832,9 +981,9 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
             tracing::info!(error = %e, "chat: mail not read");
         }
         let held = st.rooms.pair_room(&owner.key_id, other).await.ok().flatten();
-        let asked = match st.rooms.their_invitation(other, held.as_ref()).await {
-            rooms::Theirs::Proven(inv) => Some(inv),
-            rooms::Theirs::None | rooms::Theirs::Waits => None,
+        let asked = match st.rooms.acceptable_invitation(&owner.key_id, other).await {
+            Ok(rooms::Theirs::Proven(inv)) => Some(inv),
+            Ok(rooms::Theirs::None | rooms::Theirs::Waits) | Err(_) => None,
         };
         let seated = held.as_ref().is_some_and(|r| r.roster.len() >= 2);
         let (state, community) = match (&asked, &held) {
@@ -865,6 +1014,11 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
             o.insert("request".into(), serde_json::Value::Null);
         }
         return Json(v).into_response();
+    }
+    // 0.7.8: a device that joined the person's others and has not heard from one
+    // of them yet does not know that there is no chat: it founds none.
+    if let Some(resp) = getting_chats(&st, &owner, other, req.create, req.connect_request).await {
+        return resp;
     }
     let ask = crate::connect_requests::Ask {
         owner: owner.key_id.clone(),
@@ -910,6 +1064,112 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
             "This chat is still being prepared on this device. Try again in a moment.",
         ),
     }
+}
+
+/// How long an app from before 0.7.8, which cannot ask its person, is held off
+/// founding a chat while no other device of theirs is in reach.
+const HELD_OFF_MS: u64 = 2 * 60 * 1000;
+
+/// The answer while this device is getting its person's chats from another one of
+/// theirs and holds none with `other`; `None`: go on.
+async fn getting_chats(st: &ChatState, owner: &Owner, other: &str, create: Option<bool>, connect: bool) -> Option<Response> {
+    let (since, _) = st.rooms.catching_up(&owner.key_id).await?;
+    match st.rooms.pair(&owner.key_id, other).await {
+        Ok(p) if p.id().is_some() => return None,
+        _ => {}
+    }
+    if !st.rooms.own_device_in_reach(&owner.key_id).await {
+        // Nobody answers. The person said yes to a new one all the same, or
+        // cannot be asked and has waited: two rooms are one chat later anyway.
+        if create == Some(true) || now_ms().saturating_sub(since) > HELD_OFF_MS {
+            st.rooms.catch_up_ended(&owner.key_id).await;
+            return None;
+        }
+    }
+    let why = crate::connect_requests::reason::GETTING_CHATS;
+    if connect {
+        return Some(
+            (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({
+                    "community_id": serde_json::Value::Null,
+                    "state": "getting_chats",
+                    "catching_up": catching_up_json(st, owner).await,
+                })),
+            )
+                .into_response(),
+        );
+    }
+    Some(refuse(StatusCode::SERVICE_UNAVAILABLE, why, crate::connect_requests::words(why)))
+}
+
+/// `POST /v1/chat {"create": false}`: the chat with this person, if there is one.
+/// A tap finds; it never begins (0.7.7: a tap on a nameless contact invited
+/// somebody). `state`:
+/// - `chat`: both are in it (`community_id`);
+/// - `waiting_for_them`: this person's own invitation, or their own room, waits
+///   for the other; `invitation_stands`;
+/// - `invited_by_them`: their invitation waits for an answer (`community_id` is
+///   its room, `proven`);
+/// - `accepted`: this person said yes; the seat is on its way;
+/// - `getting_chats`: this device is still getting them (`catching_up`);
+/// - `none`.
+/// A store that does not answer is an error, never `none`.
+async fn find_chat(st: &ChatState, owner: &Owner, other: &str) -> Response {
+    let pair = match st.rooms.pair(&owner.key_id, other).await {
+        Ok(p) => p,
+        Err(r) => return answer(r),
+    };
+    let found = |state: &str, id: Option<&str>| {
+        serde_json::json!({ "state": state, "community_id": id, "already_member": state == "chat", "freshly_created": false, "cohort_scope": "community" })
+    };
+    if pair.usable() {
+        let room = pair.write_room();
+        let me = match room {
+            Some(r) => st.rooms.speaker(r, &owner.key_id).await.ok().flatten(),
+            None => None,
+        };
+        let mut v = found("chat", room.map(|r| r.group.as_str()));
+        v["community_name"] = serde_json::json!(room.and_then(|r| r.name.clone()));
+        v["member_key_ids"] = serde_json::json!(me.into_iter().collect::<Vec<_>>());
+        return Json(v).into_response();
+    }
+    let getting = matches!(pair.choice, rooms::one_chat::Choice::Chat { .. });
+    if !getting {
+        let invited = match st.rooms.invitations().await {
+            Ok(i) => i,
+            Err(r) => return answer(r),
+        };
+        for inv in invited.iter().filter(|i| i.pair_with.as_deref() == Some(other)) {
+            if st.rooms.standing(inv).await == rooms::Standing::Yes {
+                let mut v = found("invited_by_them", Some(&inv.room));
+                v["proven"] = serde_json::json!(st.rooms.inviter_proven_lately(inv).await.told() == Some(true));
+                return Json(v).into_response();
+            }
+        }
+        for r in &pair.rooms {
+            if st.rooms.seating(&r.facts.id, &owner.key_id).await.unwrap_or(false) {
+                return Json(found("accepted", Some(&r.facts.id))).into_response();
+            }
+        }
+        if let rooms::one_chat::Choice::Half { id } = &pair.choice {
+            let mut v = found("waiting_for_them", Some(id));
+            let gives_way = pair.rooms.iter().any(|r| r.facts.id == *id && r.facts.gives_way);
+            v["invitation_stands"] = serde_json::json!(!gives_way);
+            return Json(v).into_response();
+        }
+    }
+    if getting || st.rooms.catching_up(&owner.key_id).await.is_some() {
+        let mut v = found("getting_chats", None);
+        if let Some(c) = catching_up_json(st, owner).await {
+            v["catching_up"] = c;
+        }
+        return Json(v).into_response();
+    }
+    if pair.undecided {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "community.undecided", "The room has no member list yet.");
+    }
+    Json(found("none", None)).into_response()
 }
 
 /// What `POST /v1/chat` answers.
@@ -1260,20 +1520,32 @@ async fn list_messages(State(st): State<ChatState>, headers: HeaderMap, Path(id)
 }
 
 async fn messages(st: &ChatState, owner: &Owner, id: &str) -> Response {
-    let room = match room_as_chat_member(st, owner, id).await {
-        Ok(r) => r,
+    // 0.7.8: every room of two with the person, in one order: the message's own
+    // time, then its id. A room read alone keeps the order it has.
+    let (room, all) = match chat_and_rooms(st, owner, id).await {
+        Ok(x) => x,
         Err(r) => return r,
     };
-    let ms = match st.rooms.messages(&room, &owner.key_id).await {
-        Ok(m) => m,
-        Err(r) => return answer(r),
-    };
-    let mut messages: Vec<serde_json::Value> = ms
-        .iter()
-        .filter(|m| m.dimension != rooms::FILE_DIMENSION)
-        .map(|m| message_json(&st.rooms, &room, owner, m))
-        .collect();
-    crate::room_moderation::hold_items(&st.rooms, &room, &owner.key_id, &mut messages).await;
+    let mut ordered: Vec<(u64, String, serde_json::Value)> = Vec::new();
+    for r in &all {
+        let ms = match st.rooms.messages(r, &owner.key_id).await {
+            Ok(m) => m,
+            Err(e) if r.group == room.group => return answer(e),
+            Err(e) => {
+                // An older room that does not read keeps nobody from the chat.
+                tracing::warn!(refusal = %e, room = %r.group, "one chat: an older room of the two does not read now; its messages are missing from this answer");
+                continue;
+            }
+        };
+        let shown: Vec<&Message> = ms.iter().filter(|m| m.dimension != rooms::FILE_DIMENSION).collect();
+        let mut json: Vec<serde_json::Value> = shown.iter().map(|m| message_json(&st.rooms, r, owner, m)).collect();
+        crate::room_moderation::hold_items(&st.rooms, r, &owner.key_id, &mut json).await;
+        ordered.extend(shown.iter().zip(json).map(|(m, j)| (m.asserted_at_ms, rooms::hex_of(&m.id), j)));
+    }
+    if all.len() > 1 {
+        ordered.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    }
+    let messages: Vec<serde_json::Value> = ordered.into_iter().map(|(_, _, j)| j).collect();
     Json(serde_json::json!({
         "community_id": room.group,
         "cohort_scope": "community",
@@ -1307,6 +1579,10 @@ fn withdraw_effect() -> serde_json::Value {
 /// is 404 `community.not_a_member`.
 async fn pending_gate(st: &ChatState, headers: &HeaderMap, id: &str) -> Result<(Owner, Writer, RoomView), Response> {
     let (owner, pen) = writer(st, headers).await?;
+    if let Some(room) = one_chat_of(st, &owner, id).await?.and_then(|p| p.write_room().cloned()) {
+        read_mail(st, &owner, &pen).await;
+        return Ok((owner, pen, room));
+    }
     // A room left here voices nothing, even while its resignation is owed.
     if st.rooms.left_here(id, &owner.key_id).await {
         return Err(left_room(id));
@@ -1389,12 +1665,12 @@ async fn revise_message(
         Ok(x) => x,
         Err(r) => return r,
     };
-    let room = match room_as_chat_member(&st, &owner, &id).await {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
     let Some(target) = rooms::row_of_hex(&row) else {
         return malformed("the message id is a row id (64 hex)");
+    };
+    let room = match room_of_item(&st, &owner, &id, &target).await {
+        Ok(r) => r,
+        Err(r) => return r,
     };
     let req: ReviseRequest = serde_json::from_slice(&body).unwrap_or_default();
     let (op, out) = match action.as_str() {
@@ -1496,16 +1772,25 @@ async fn upload_file(
     }
 }
 
-async fn files(st: &ChatState, owner: &Owner, id: &str) -> Result<(RoomView, Vec<Message>), Response> {
-    let room = room_as_chat_member(st, owner, id).await?;
-    let ms = st.rooms.messages(&room, &owner.key_id).await.map_err(answer)?;
-    Ok((room, ms.into_iter().filter(|m| m.dimension == rooms::FILE_DIMENSION).collect()))
+/// The file rows of `id`'s chat, each with its own room.
+async fn files(st: &ChatState, owner: &Owner, id: &str) -> Result<(RoomView, Vec<(RoomView, Vec<Message>)>), Response> {
+    let (room, all) = chat_and_rooms(st, owner, id).await?;
+    let mut out = Vec::with_capacity(all.len());
+    for r in all {
+        let ms = st.rooms.messages(&r, &owner.key_id).await.map_err(answer)?;
+        out.push((r, ms.into_iter().filter(|m| m.dimension == rooms::FILE_DIMENSION).collect()));
+    }
+    Ok((room, out))
 }
 
-/// The room's file rows AND its messages that carry a file (`{"t":"file"}`):
-/// what `GET …/files/{id}` reads bytes for.
-async fn files_and_messages_with_a_file(st: &ChatState, owner: &Owner, id: &str) -> Result<(RoomView, Vec<Message>), Response> {
-    let room = room_as_chat_member(st, owner, id).await?;
+/// The room of `id`'s chat that holds the file `row`, with its file rows AND
+/// its messages that carry a file (`{"t":"file"}`): what `GET …/files/{id}`
+/// reads bytes for.
+async fn files_and_messages_with_a_file(st: &ChatState, owner: &Owner, id: &str, row: &str) -> Result<(RoomView, Vec<Message>), Response> {
+    let room = match rooms::row_of_hex(row) {
+        Some(r) => room_of_item(st, owner, id, &r).await?,
+        None => room_as_chat_member(st, owner, id).await?,
+    };
     let ms = st.rooms.messages(&room, &owner.key_id).await.map_err(answer)?;
     let has_file = |m: &Message| {
         m.dimension == rooms::FILE_DIMENSION || m.inner.as_ref().and_then(|v| inner_text(v, "t")).as_deref() == Some("file")
@@ -1565,12 +1850,16 @@ async fn list_files(State(st): State<ChatState>, headers: HeaderMap, Path(id): P
 
 async fn room_files(st: &ChatState, owner: &Owner, id: &str) -> Response {
     match files(st, owner, id).await {
-        Ok((room, fs)) => {
-            let mut out = Vec::with_capacity(fs.len());
-            for m in &fs {
-                out.push(file_json_full(st, &room, m).await);
+        Ok((room, by_room)) => {
+            let mut out = Vec::new();
+            for (r, fs) in &by_room {
+                let mut of_room = Vec::with_capacity(fs.len());
+                for m in fs {
+                    of_room.push(file_json_full(st, r, m).await);
+                }
+                crate::room_moderation::hold_items(&st.rooms, r, &owner.key_id, &mut of_room).await;
+                out.extend(of_room);
             }
-            crate::room_moderation::hold_items(&st.rooms, &room, &owner.key_id, &mut out).await;
             Json(serde_json::json!({ "community_id": room.group, "files": out })).into_response()
         }
         Err(r) => r,
@@ -1586,7 +1875,7 @@ async fn download_file(
         Ok(o) => o,
         Err(r) => return r,
     };
-    let (room, fs) = match files_and_messages_with_a_file(&st, &owner, &id).await {
+    let (room, fs) = match files_and_messages_with_a_file(&st, &owner, &id, &row).await {
         Ok(x) => x,
         Err(r) => return r,
     };

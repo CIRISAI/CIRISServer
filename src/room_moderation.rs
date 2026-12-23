@@ -302,7 +302,8 @@ async fn room_and_item(st: &ChatState, owner: &Owner, id: &str, item: &str) -> R
     let Some(row) = rooms::row_of_hex(item) else {
         return Err(malformed(format!("{item:?} is not a row id (64 hex)")));
     };
-    let room = crate::communities::room_as_member(st, owner, id).await?;
+    // 0.7.8: the item's own room, whichever id of the chat it came with.
+    let room = crate::communities::room_of_item(st, owner, id, &row).await?;
     Ok((room, row))
 }
 
@@ -450,19 +451,23 @@ async fn room_flags(State(st): State<ChatState>, headers: HeaderMap, Path(id): P
     if let Some(r) = require_verb(&owner, CapabilityVerb::ChatRead, "moderation.delegation_denied") {
         return r;
     }
-    let room = match crate::communities::room_as_member(&st, &owner, &id).await {
-        Ok(r) => r,
+    let (room, all) = match crate::communities::rooms_of_chat(&st, &owner, &id).await {
+        Ok(x) => x,
         Err(r) => return r,
     };
-    match st.rooms.room_flags(&room).await {
-        Ok(items) => Json(serde_json::json!({
-            "community_id": room.group,
-            "items": items,
-            "hold_served": HOLD_IN_FORCE,
-        }))
-        .into_response(),
-        Err(r) => answer(r),
+    let mut items = Vec::new();
+    for r in &all {
+        match st.rooms.room_flags(r).await {
+            Ok(i) => items.extend(i),
+            Err(e) => return answer(e),
+        }
     }
+    Json(serde_json::json!({
+        "community_id": room.group,
+        "items": items,
+        "hold_served": HOLD_IN_FORCE,
+    }))
+    .into_response()
 }
 
 /// The routes, merged into the chat router (they share its state).

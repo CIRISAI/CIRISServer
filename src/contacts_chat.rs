@@ -1661,6 +1661,13 @@ async fn withdrawal_pen(
 /// the person's other devices and to the contact's (0.7.7, CIRISServer#956).
 pub const FEATURE_REMOVE_ENDS_CONTACT: &str = "contacts:remove-ends-contact";
 
+/// 0.7.8: one chat per person, computed and never remembered: one row in the
+/// list, the messages of every room of two with that person under it, any of
+/// their ids on every chat route, and a leave that leaves all of them.
+pub const FEATURE_ONE_CHAT: &str = "chat:one-per-person";
+/// 0.7.8: `POST /v1/chat` takes `"create": false` and only finds.
+pub const FEATURE_CHAT_FIND: &str = "chat:find";
+
 /// `DELETE /v1/contacts/{key_id}` — remove a contact (0.6 rev 18): every
 /// dial-hint record whose node or named identity is `key_id` (a person's
 /// identity removes each of their nodes). A removed contact keeps none.
@@ -1922,7 +1929,11 @@ pub fn router(
     // owner before anyone has signed in.
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         let r = rooms.clone();
-        rt.spawn(async move { r.names_ready().await });
+        rt.spawn(async move {
+            // 0.7.8, before anything asks which room is the chat.
+            r.forget_old_pair_notes().await;
+            r.names_ready().await;
+        });
     }
     // 0.7.7: the connect requests an earlier run left open go on.
     crate::connect_requests::configure(&rooms, user_seed_dir.clone());

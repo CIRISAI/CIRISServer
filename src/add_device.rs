@@ -1151,7 +1151,14 @@ impl AddDevice {
                                 for (g, v) in &list {
                                     let mut m = vec![("group", s(g)), ("voice", s(v))];
                                     if let Some(other) = self.rooms.pair_of_room(g).await {
+                                        // 0.7.8: and whether both sit in it, so that
+                                        // a device whose rows are on their way opens
+                                        // nothing else with that person meanwhile.
+                                        let both = self.rooms.pair_of(person, g).await.ok().flatten().is_some_and(|p| {
+                                            p.rooms.iter().any(|r| r.facts.id == *g && r.facts.usable())
+                                        });
                                         m.push(("pair_with", s(&other)));
+                                        m.push(("both", Value::Bool(both)));
                                     }
                                     rows.push(crate::rooms::map(m));
                                 }
@@ -2362,13 +2369,19 @@ impl AddDevice {
                 v.get_text("rooms").cloned()
             }) {
                 Some(Value::Array(a)) => {
-                    // A pair room the other device names is recorded here
-                    // as this person's pair room with that person.
+                    // A pair room the other device names is a room of two
+                    // here as well (0.7.8: every one, as a union; which of
+                    // them is the chat is read from the rows).
                     for r in &a {
                         if let (Some(g), Some(other)) = (text_of(r, "group"), text_of(r, "pair_with")) {
-                            self.rooms.remember_pair_from_own_device(person, &other, &g).await;
+                            let both = r.get_text("both").and_then(|v| match v {
+                                Value::Bool(x) => Some(*x),
+                                _ => None,
+                            });
+                            self.rooms.take_word_of_own_device(&other, &g, both).await;
                         }
                     }
+                    self.rooms.catch_up_ended(person).await;
                     a.iter()
                         .filter_map(|r| Some((text_of(r, "group")?, text_of(r, "voice")?)))
                         .collect::<Vec<_>>()
@@ -2592,6 +2605,9 @@ impl AddDevice {
             Ok(None) => {}
             Err(e) => return NodeOwner::refused("add_device.node_owner_refused", e),
         }
+        // Before the binding is here, and so before any contact is: until
+        // another device has named the person's rooms, this one founds none.
+        self.rooms.catch_up_began(person).await;
         let statement = match answer {
             Ok((Status::Ok, body)) => match cde::decode(&body).ok().and_then(|v| bytes_of(&v, "statement")) {
                 Some(st) => st,

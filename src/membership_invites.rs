@@ -108,6 +108,8 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
 }
 
 async fn invites_held(st: &ChatState, owner: &crate::contacts_chat::Owner) -> Response {
+    // 0.7.8: one that is over is not shown (it was, and could be accepted).
+    st.rooms.drop_dead_invitations().await;
     let held = match st.rooms.invitations().await {
         Ok(h) => h,
         Err(r) => return refuse(StatusCode::SERVICE_UNAVAILABLE, r.reason, "The inbox is not readable.", r.detail),

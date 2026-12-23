@@ -691,6 +691,9 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 // other devices and tells the contact's. The app says so
                 // before the act; up to 0.7.6 nothing was sent.
                 crate::contacts_chat::FEATURE_REMOVE_ENDS_CONTACT.to_owned(),
+                // 0.7.8: one person, one chat.
+                crate::contacts_chat::FEATURE_ONE_CHAT.to_owned(),
+                crate::contacts_chat::FEATURE_CHAT_FIND.to_owned(),
             ];
             // 0.7.4: the routes this node does not serve reach its folded
             // agent through it (`crate::proxy::BrainProxy`).

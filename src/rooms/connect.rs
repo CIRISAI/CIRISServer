@@ -31,6 +31,7 @@ use super::{
     CHAT_DIMENSION, ENVELOPE_INVALID, ENVELOPE_RATE_LIMITED, FILE_DIMENSION, INVITEE_ROWS_WAIT, INVITE_FETCH_WAIT,
     INVITE_TTL_S, PROPOSAL_TTL_MS,
 };
+use super::one_chat::Choice;
 use crate::connect_requests::{self as requests, reason, Answer, Arrival, Kind, NodeAnswer, Record, Stage, Who};
 use crate::mesh_runtime::FetchFailed;
 
@@ -245,15 +246,6 @@ impl Voices {
             .map(|_| ())
     }
 
-    /// Whether this node ever signed a proposal into `group`: an invitation
-    /// into it may be with the other person.
-    pub(super) async fn proposed_into(&self, group: &str) -> Result<bool> {
-        let rows = self.kv.list(b"proposal/").await.map_err(|e| anyhow!("{e}"))?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(_, v)| serde_json::from_slice::<super::Proposed>(&v).ok())
-            .any(|p| p.room == group))
-    }
 }
 
 impl RoomsHost {
@@ -300,29 +292,28 @@ impl RoomsHost {
     /// The sealed store, or the room's rows cannot be decided yet: not the same
     /// as "there is none", which would found a second room.
     pub(crate) async fn pair_state(&self, owner: &str, other: &str) -> Result<PairState, Refusal> {
-        let Some(group) = self.voices().await?.pair(owner, other).await.map_err(store)? else {
-            return Ok(PairState::None);
-        };
-        let seating = |r: Result<bool, Refusal>| r.unwrap_or(false);
-        let room = match self.view(&group).await {
-            Ok(Some(r)) => r,
-            Ok(None) => {
-                return Ok(if seating(self.seating(&group, owner).await) { PairState::Seating(group) } else { PairState::None });
-            }
-            Err(r) => {
-                if seating(self.seating(&group, owner).await) {
-                    return Ok(PairState::Seating(group));
-                }
-                return Err(r);
-            }
-        };
-        let me = self.speaker(&room, owner).await?;
-        if me.is_some_and(|k| room.roster.contains(&k)) {
-            return Ok(if room.roster.len() >= 2 { PairState::Seated(room) } else { PairState::Open(room) });
+        let pair = self.pair(owner, other).await?;
+        match (&pair.choice, pair.write_room()) {
+            (Choice::Chat { .. }, Some(room)) => return Ok(PairState::Seated(room.clone())),
+            // An own device sits in it with them; the rows are on their way.
+            (Choice::Chat { id, .. }, None) => return Ok(PairState::Seating(id.clone())),
+            (Choice::Half { .. }, Some(room)) => return Ok(PairState::Open(room.clone())),
+            (Choice::Half { .. }, None) | (Choice::None, _) => {}
         }
-        // Not in it: the seat is on its way, or this person left, or was
-        // removed. Only the first still is their chat.
-        Ok(if seating(self.seating(&group, owner).await) { PairState::Seating(group) } else { PairState::None })
+        // Theirs, accepted here: this person's seat is on its way.
+        for r in &pair.rooms {
+            if self.seating(&r.facts.id, owner).await.unwrap_or(false) {
+                return Ok(PairState::Seating(r.facts.id.clone()));
+            }
+        }
+        if pair.undecided {
+            return Err(super::said(
+                503,
+                "community.undecided", "The room has no member list yet.",
+                "a room of two with this person does not read yet; no other is opened meanwhile",
+            ));
+        }
+        Ok(PairState::None)
     }
 
     /// **Give a room of two founded earlier what its founding left out** when

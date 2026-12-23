@@ -899,6 +899,37 @@ impl Calls {
         self.ring.subscribe()
     }
 
+    /// The rooms a call rings in on this node now.
+    pub(crate) fn ringing_rooms(&self) -> std::collections::BTreeSet<String> {
+        let live = self.ring.live();
+        live.get("ringing")
+            .and_then(|l| l.as_array())
+            .map(|l| l.iter().filter_map(|e| e.get("room").and_then(|r| r.as_str()).map(str::to_owned)).collect())
+            .unwrap_or_default()
+    }
+
+    /// A ring shown under the one chat's id (0.7.8), its own room beside it:
+    /// a call can ring out of an older room of the two.
+    async fn under_the_chat(&self, v: &mut serde_json::Value) {
+        let Some(room) = v.get("room").and_then(|r| r.as_str()).map(str::to_owned) else { return };
+        let shown = self.rooms.shown_as(&room).await;
+        if shown != room {
+            v["own_room"] = json!(room);
+            v["room"] = json!(shown);
+        }
+    }
+
+    /// [`Self::ringing_now`] as an app is told it.
+    pub(crate) async fn ringing_shown(&self) -> serde_json::Value {
+        let mut v = self.ringing_now();
+        if let Some(list) = v.get_mut("ringing").and_then(|l| l.as_array_mut()) {
+            for e in list {
+                self.under_the_chat(e).await;
+            }
+        }
+        v
+    }
+
     /// The rings live on this node now.
     #[must_use]
     pub fn ringing_now(&self) -> serde_json::Value {
@@ -2509,6 +2540,7 @@ async fn join(
     Path(room): Path<String>,
     body: Option<Json<JoinBody>>,
 ) -> Response {
+    let room = st.rooms.call_room(&room).await;
     let pen = match owner_pen(&st, &headers).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -2555,6 +2587,7 @@ async fn client_stats(
     Path(room): Path<String>,
     Json(b): Json<crate::field_log::ClientFacts>,
 ) -> Response {
+    let room = st.rooms.call_room(&room).await;
     if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
@@ -2579,6 +2612,7 @@ async fn leave(
     Path(room): Path<String>,
     axum::extract::Query(q): axum::extract::Query<LeaveQuery>,
 ) -> Response {
+    let room = st.rooms.call_room(&room).await;
     if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
@@ -2619,6 +2653,7 @@ async fn leave(
 }
 
 async fn state(State(st): State<ChatState>, headers: HeaderMap, Path(room): Path<String>) -> Response {
+    let room = st.rooms.call_room(&room).await;
     if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
@@ -2636,6 +2671,7 @@ async fn set_relay(
     Path(room): Path<String>,
     Json(body): Json<RelayBody>,
 ) -> Response {
+    let room = st.rooms.call_room(&room).await;
     if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
@@ -2682,6 +2718,7 @@ async fn layers(
     Path(room): Path<String>,
     Json(b): Json<LayersBody>,
 ) -> Response {
+    let room = st.rooms.call_room(&room).await;
     if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
@@ -2742,6 +2779,7 @@ async fn frames_socket(
     axum::extract::Query(q): axum::extract::Query<SocketQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let room = st.rooms.call_room(&room).await;
     if !origin_ok(&headers) {
         return refuse_with(
             StatusCode::FORBIDDEN,
@@ -2985,6 +3023,7 @@ fn share_ticket_room(room: &str) -> String {
 }
 
 async fn share(State(st): State<ChatState>, headers: HeaderMap, Path(room): Path<String>) -> Response {
+    let room = st.rooms.call_room(&room).await;
     if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
@@ -3050,6 +3089,7 @@ async fn stop_share(calls: &Calls, j: &Joined) -> Option<StreamId> {
 }
 
 async fn unshare(State(st): State<ChatState>, headers: HeaderMap, Path(room): Path<String>) -> Response {
+    let room = st.rooms.call_room(&room).await;
     if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
@@ -3075,6 +3115,7 @@ async fn share_socket(
     axum::extract::Query(q): axum::extract::Query<SocketQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let room = st.rooms.call_room(&room).await;
     if !origin_ok(&headers) {
         return refuse_with(
             StatusCode::FORBIDDEN,
@@ -3155,6 +3196,7 @@ async fn decline(
     Path(room): Path<String>,
     body: Option<Json<DeclineBody>>,
 ) -> Response {
+    let room = st.rooms.call_room(&room).await;
     let pen = match owner_pen(&st, &headers).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -3184,10 +3226,14 @@ async fn joined_now(State(st): State<ChatState>, headers: HeaderMap) -> Response
         return r;
     }
     let calls = st.rooms.calls();
+    let mut joined = Vec::new();
+    for r in calls.joined_rooms() {
+        joined.push(st.rooms.shown_as(&r).await);
+    }
     (
         StatusCode::OK,
         Json(json!({
-            "joined": calls.joined_rooms(),
+            "joined": joined,
             "joining": calls.joining.load(Ordering::SeqCst),
             "ringing": calls.ring.live_count(),
         })),
@@ -3199,7 +3245,7 @@ async fn ringing_now(State(st): State<ChatState>, headers: HeaderMap) -> Respons
     if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
         return r;
     }
-    (StatusCode::OK, Json(st.rooms.calls().ringing_now())).into_response()
+    (StatusCode::OK, Json(st.rooms.calls().ringing_shown().await)).into_response()
 }
 
 /// `GET /v1/calls/events`: SSE of `call_ringing`, `call_notice`,
@@ -3214,7 +3260,7 @@ async fn ring_events(State(st): State<ChatState>, headers: HeaderMap) -> Respons
         Err(r) => return r,
     };
     let calls = st.rooms.calls();
-    let now = calls.ringing_now();
+    let now = calls.ringing_shown().await;
     let first = futures_util::stream::once(async move { Event::default().event("ringing_now").data(now.to_string()) });
     let rx = calls.ring_events();
     let namer = Arc::clone(&calls);
@@ -3222,6 +3268,7 @@ async fn ring_events(State(st): State<ChatState>, headers: HeaderMap) -> Respons
         let e = match rx.recv().await {
             Ok(mut v) => {
                 namer.name_ring(&mut v);
+                namer.under_the_chat(&mut v).await;
                 let ty = v["type"].as_str().unwrap_or("call").to_owned();
                 Event::default().event(ty).data(v.to_string())
             }
@@ -3275,7 +3322,8 @@ fn call_room_watch(
             for r in &rooms {
                 let c = calls.call_summary(r).await;
                 if !c.is_null() {
-                    now.insert(r.group.clone(), c);
+                    // Under the one chat with that person (0.7.8).
+                    now.entry(st.rooms.shown_as(&r.group).await).or_insert(c);
                 }
             }
             if seeded {

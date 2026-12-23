@@ -400,21 +400,17 @@ impl RoomsHost {
     }
 
     /// What a leave does on this device at once, before (and whatever comes
-    /// of) the resignation: the seat being confirmed is dropped, the pair is
-    /// forgotten (opening a chat with that person again is a new start), and
-    /// the call this device is in there ends. Each step is best effort.
+    /// of) the resignation: the seat being confirmed is dropped, and the call
+    /// this device is in there ends. Each step is best effort.
     async fn leave_here(&self, group: &str, person: &str) {
         self.opened.forget(group);
         if let Ok(voices) = self.voices().await {
             if let Err(e) = voices.drop_accepted(group).await {
                 tracing::debug!(error = %e, room = %group, "rooms: the accepted invitation of a room left is not dropped");
             }
-            if let Ok(Some(other)) = voices.pair_with(group).await {
-                if voices.pair(person, &other).await.ok().flatten().as_deref() == Some(group) {
-                    let _ = voices.kv.delete(format!("pair/{person}/{other}").as_bytes()).await;
-                }
-                let _ = voices.kv.delete(format!("pairgroup/{group}").as_bytes()).await;
-            }
+            // The fact that it was a room of two stays; the mark of the leave
+            // is what takes it out of the chat (`pair`), and a later room with
+            // that person is a new start.
         }
         // Mail for the voice is no longer this device's: a later device's key
         // answers for its voice (`answer_for`), so until the mailbox is told

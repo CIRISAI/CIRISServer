@@ -259,6 +259,8 @@ pub use leave::{LeftRoom, Leaving};
 // 0.7.7: what a connect request does in the rooms (`crate::connect_requests`).
 mod connect;
 pub mod one_chat;
+mod pair;
+pub(crate) use pair::{Pair, Standing};
 // 0.7.7: somebody blocked here who says yes to an older invitation.
 mod blocked_answer;
 // 0.7.7: who a yes lets into a private room.
@@ -937,50 +939,10 @@ impl Voices {
             .collect()
     }
 
-    /// The two-person room `owner` opened with `other` (POST /v1/chat).
-    async fn put_pair(&self, owner: &str, other: &str, group: &str) -> Result<()> {
-        self.kv
-            .put(format!("pair/{owner}/{other}").as_bytes(), group.as_bytes())
-            .await
-            .map_err(|e| anyhow!("{e}"))?;
-        // The reverse: which person a pair room is with (room list, and the
-        // refusal to widen it).
-        self.kv
-            .put(format!("pairgroup/{group}").as_bytes(), other.as_bytes())
-            .await
-            .map_err(|e| anyhow!("{e}"))
-    }
-
     async fn pair_with(&self, group: &str) -> Result<Option<String>> {
         Ok(self
             .kv
             .get(format!("pairgroup/{group}").as_bytes())
-            .await
-            .map_err(|e| anyhow!("{e}"))?
-            .map(|v| String::from_utf8_lossy(&v).into_owned()))
-    }
-
-    async fn pair(&self, owner: &str, other: &str) -> Result<Option<String>> {
-        Ok(self
-            .kv
-            .get(format!("pair/{owner}/{other}").as_bytes())
-            .await
-            .map_err(|e| anyhow!("{e}"))?
-            .map(|v| String::from_utf8_lossy(&v).into_owned()))
-    }
-
-    /// A pair room this owner founded that lost a both-opened race.
-    async fn put_superseded(&self, group: &str, kept: &str) -> Result<()> {
-        self.kv
-            .put(format!("superseded/{group}").as_bytes(), kept.as_bytes())
-            .await
-            .map_err(|e| anyhow!("{e}"))
-    }
-
-    async fn superseded(&self, group: &str) -> Result<Option<String>> {
-        Ok(self
-            .kv
-            .get(format!("superseded/{group}").as_bytes())
             .await
             .map_err(|e| anyhow!("{e}"))?
             .map(|v| String::from_utf8_lossy(&v).into_owned()))
@@ -1012,6 +974,18 @@ impl Voices {
             .put(format!("proposal/{row}").as_bytes(), &serde_json::to_vec(p)?)
             .await
             .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Every proposal this node made, by its row id.
+    async fn proposals(&self) -> Result<Vec<(String, Proposed)>> {
+        let kept = self.kv.list(b"proposal/").await.map_err(|e| anyhow!("{e}"))?;
+        Ok(kept
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let row = String::from_utf8(k).ok()?.strip_prefix("proposal/")?.to_owned();
+                Some((row, serde_json::from_slice(&v).ok()?))
+            })
+            .collect())
     }
 
     async fn proposal(&self, row: &str) -> Result<Option<Proposed>> {
@@ -1649,6 +1623,13 @@ pub struct Invitation {
     /// ([`RoomsHost::invitation_claims`] reads its stored fields then).
     #[serde(default)]
     pub claims: Vec<String>,
+}
+
+impl Invitation {
+    /// The founding statement it carries, hex.
+    pub(crate) fn founding_hex(&self) -> &str {
+        &self.founding
+    }
 }
 
 /// What a sealed invitation `v` claims about its inviter (CC 3.4 rc24): the
@@ -3923,7 +3904,16 @@ impl RoomsHost {
     /// ([`Self::found_for_pair`]).
     async fn found_with(&self, person: &Writer, name: &str, private: bool, pair: Option<&str>) -> Result<RoomView, Refusal> {
         self.public_rooms_gate(private, "found a public room")?;
-        let at = now_ms();
+        let mut at = now_ms();
+        if let Some(other) = pair {
+            // Dated after every room of the two that is held here: the one
+            // founded last is the chat (`one_chat`), and a clock that is
+            // behind must not found a room that is never chosen.
+            let held = self.pair(person.iss(), other).await?;
+            if let Some(last) = held.rooms.iter().filter_map(|r| r.facts.founded_at_ms).max() {
+                at = at.max(last.saturating_add(1));
+            }
+        }
         let nonce = rand32().map_err(store)?;
         let group = if private {
             let (voice, w) = self.new_voice_of(person.iss(), None, at, &nonce, None, pair).await?;
@@ -4067,7 +4057,7 @@ impl RoomsHost {
             // BEFORE the first row that names the room: work that ends between
             // here and the founding leaves a pair naming a room that is not
             // there (read as none), never a room no pair names (0.7.7).
-            self.voices().await?.put_pair(person, other, &group).await.map_err(store)?;
+            self.voices().await?.note_pair_room(&group, other).await.map_err(store)?;
         }
         let commitment = ciris_verify_core::edition2::room::seat_commitment(
             &group,
@@ -4120,9 +4110,6 @@ impl RoomsHost {
         let mut out = Vec::new();
         for v in self.voices().await?.all().await.map_err(store)? {
             if v.person != person || v.group.is_empty() {
-                continue;
-            }
-            if self.voices().await?.superseded(&v.group).await.map_err(store)?.is_some() {
                 continue;
             }
             let w = v.writer().await.map_err(store)?;
@@ -6269,13 +6256,10 @@ impl RoomsHost {
         self.invite_with(room, person, invitee, introduction, false).await
     }
 
-    /// The two-person room `owner` opened with `other`, when one is held
-    /// here and still readable.
+    /// The room to write into for the chat of `owner` with `other`
+    /// ([`pair::Pair::write_room`]), when there is one.
     pub async fn pair_room(&self, owner: &str, other: &str) -> Result<Option<RoomView>, Refusal> {
-        let Some(group) = self.voices().await?.pair(owner, other).await.map_err(store)? else {
-            return Ok(None);
-        };
-        self.view(&group).await
+        Ok(self.pair(owner, other).await?.write_room().cloned())
     }
 
     /// The other person of a two-person room this node holds, when `group`
@@ -6353,33 +6337,6 @@ impl RoomsHost {
     /// Who the pair room `group` is with, by this device's record.
     pub async fn pair_of_room(&self, group: &str) -> Option<String> {
         self.voices().await.ok()?.pair_with(group).await.ok().flatten()
-    }
-
-    /// A pair room another device of `person` names: recorded here unless
-    /// this device already keeps a pair room with that person (a race
-    /// between two rooms is settled by `settle_pair_races`, not here).
-    pub async fn remember_pair_from_own_device(&self, person: &str, other: &str, group: &str) {
-        let Ok(voices) = self.voices().await else { return };
-        if matches!(voices.pair(person, other).await, Ok(None)) && matches!(voices.pair_with(group).await, Ok(None)) {
-            if let Err(e) = voices.put_pair(person, other, group).await {
-                tracing::debug!(error = %e, room = %group, "rooms: a pair room named by the person's other device was not recorded");
-            }
-        }
-    }
-
-    pub async fn remember_pair(&self, owner: &str, other: &str, group: &str) -> Result<(), Refusal> {
-        self.voices().await?.put_pair(owner, other, group).await.map_err(store)
-    }
-
-    /// Mark `group` (this owner's own pair room) as having lost a
-    /// both-opened race to `kept`: the room list leaves it out.
-    pub async fn mark_superseded(&self, group: &str, kept: &str) -> Result<(), Refusal> {
-        self.voices().await?.put_superseded(group, kept).await.map_err(store)
-    }
-
-    /// The room that replaced `group`, when it lost a both-opened race.
-    pub async fn superseded_by(&self, group: &str) -> Option<String> {
-        self.voices().await.ok()?.superseded(group).await.ok().flatten()
     }
 
     /// [`Self::fetch_invitee_rows`] for a caller with no request of its own
@@ -7087,48 +7044,6 @@ impl RoomsHost {
         let waited = std::time::Instant::now();
         let _one = self.mail_lock.lock().await;
         self.mail_pass_held(person, waited.elapsed()).await
-    }
-
-    /// Two people who both open the chat before either's invitation arrives
-    /// found two rooms; each side then holds the other's invitation beside
-    /// its own room. The lower room id is kept on both sides: this side
-    /// accepts the other's invitation and marks its own room superseded.
-    /// The claim is proven first (0.7.7).
-    /// Run after mail arrives (the mail pass) and by the write routes; it
-    /// needs the person's pen, so a read route never runs it.
-    pub async fn settle_pair_races(&self, owner: &str, w: &Writer) {
-        self.settle_accepted_pairs(owner).await;
-        let Ok(held) = self.invitations().await else {
-            return;
-        };
-        for inv in held {
-            let Some(other) = inv.pair_with.as_deref() else {
-                continue;
-            };
-            let Ok(Some(mine)) = self.pair_room(owner, other).await else {
-                continue;
-            };
-            if mine.group == inv.room || mine.roster.len() >= 2 || inv.room.as_str() >= mine.group.as_str() {
-                continue;
-            }
-            // The claim is proven first: the kept reading spares the store at
-            // every pass, and what is acted on is read now.
-            if self.inviter_proven_lately(&inv).await != InviterProof::Proven || self.inviter_proven(&inv).await != InviterProof::Proven {
-                continue;
-            }
-            match self.accept_proven(w, &inv).await {
-                Ok(_) => {
-                    if let Err(e) = self.remember_pair(owner, other, &inv.room).await {
-                        tracing::warn!(refusal = %e, "chat: the settled pair room is not remembered");
-                    }
-                    if let Err(e) = self.mark_superseded(&mine.group, &inv.room).await {
-                        tracing::warn!(refusal = %e, "chat: the losing pair room is not marked");
-                    }
-                    tracing::info!(kept = %inv.room, left = %mine.group, "chat: two rooms for one pair; the lower id is kept");
-                }
-                Err(r) => tracing::info!(refusal = %r, "chat: the pair race is not settled yet"),
-            }
-        }
     }
 
     /// A read route's mail read when no mail loop runs: read the mail only
