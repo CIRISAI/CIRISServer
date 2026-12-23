@@ -140,8 +140,9 @@ pub struct MeshStart {
 /// A running mesh, its store and its layer.
 pub struct MeshRuntime {
     handle: Arc<tokio::sync::RwLock<Option<MeshHandle>>>,
+    engine: Arc<Engine>,
     store: Arc<PersistStore>,
-    clock: Arc<SystemClock>,
+    clock: Arc<MeshClock>,
     layer: Arc<RnsLink>,
     key_id: String,
     destination: [u8; 16],
@@ -288,6 +289,84 @@ fn wall_now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// **The mesh's clock: deadlines on the monotonic timer, dates on the
+/// device's own clock, read each time.**
+///
+/// Edge's `SystemClock` takes the wall time once, at the start, and adds the
+/// monotonic timer. On Android, iOS, Linux and macOS that timer stops while
+/// the device sleeps, so the mesh's date falls behind by every minute slept.
+/// A key counts only from its own date (CC 2.4.1.1), so a person who set up
+/// after that late date had no route here: every direct link to a new contact
+/// failed (`mesh_peer_no_route_after_hello`) until the app was started again
+/// (a person's phone, December 2026).
+#[derive(Debug)]
+pub struct MeshClock {
+    timer: SystemClock,
+    wall: fn() -> i64,
+}
+
+impl MeshClock {
+    fn new() -> Self {
+        Self::reading(wall_now_ms)
+    }
+
+    fn reading(wall: fn() -> i64) -> Self {
+        Self { timer: SystemClock::new(), wall }
+    }
+}
+
+impl Clock for MeshClock {
+    fn now_ms(&self) -> u64 {
+        self.timer.now_ms()
+    }
+
+    fn wall_ms(&self) -> i64 {
+        (self.wall)()
+    }
+}
+
+/// The words for a key dated `key_ms` where this device's clock reads
+/// `now_ms` (both POSIX ms); `None` where the key is not dated ahead.
+fn dated_ahead(key_ms: i64, now_ms: i64) -> Option<String> {
+    if key_ms <= now_ms {
+        return None;
+    }
+    let t = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms).map_or_else(|| format!("{ms} ms"), |d| d.format("%Y-%m-%d %H:%M:%SZ").to_string())
+    };
+    Some(format!(
+        "their key is dated {} and this device's clock reads {}: a key counts only from its own date, so one of the two clocks is wrong",
+        t(key_ms),
+        t(now_ms)
+    ))
+}
+
+#[cfg(test)]
+mod mesh_clock_tests {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use super::{Clock, MeshClock};
+
+    static DEVICE: AtomicI64 = AtomicI64::new(1_000_000);
+
+    /// The device sleeps an hour: its clock moves on and the timer does not.
+    #[test]
+    fn the_mesh_date_follows_the_device_through_sleep() {
+        let c = MeshClock::reading(|| DEVICE.load(Ordering::SeqCst));
+        let (timer, date) = (c.now_ms(), c.wall_ms());
+        DEVICE.fetch_add(3_600_000, Ordering::SeqCst);
+        assert_eq!(c.wall_ms() - date, 3_600_000, "the date moved on with the device");
+        assert!(c.now_ms() - timer < 60_000, "deadlines count only the time awake");
+    }
+
+    #[test]
+    fn a_key_dated_ahead_is_said_with_both_times() {
+        assert_eq!(super::dated_ahead(1_000, 1_000), None);
+        let said = super::dated_ahead(1_800_003_600_000, 1_800_000_000_000).expect("ahead");
+        assert!(said.contains("2027-01-15 09:00:00Z") && said.contains("2027-01-15 08:00:00Z"), "{said}");
+    }
 }
 
 /// Signs a request's proof with the engine's composite key.
@@ -973,7 +1052,7 @@ impl MeshRuntime {
             .next()
             .ok_or_else(|| anyhow!("own key:record is not held"))?;
         mesh_start_step("own_key_record", step_t0);
-        let clock = Arc::new(SystemClock::with_wall_base(wall_now_ms()));
+        let clock = Arc::new(MeshClock::new());
         let seat_dial = seat_dial_settings(
             std::env::var("CIRIS_MESH_REASK_MIN_INTERVAL_MS").ok().as_deref(),
             std::env::var("CIRIS_MESH_DIAL_ANNOUNCED").ok().as_deref(),
@@ -1162,6 +1241,7 @@ impl MeshRuntime {
                 }
                 let rt = Arc::new(Self {
                     handle: handle_cell,
+                    engine: Arc::clone(&engine),
                     store,
                     clock,
                     layer,
@@ -1496,7 +1576,10 @@ impl MeshRuntime {
             .ok_or_else(|| FetchFailed::NoRoute(format!("{node} is not an identity reference")))?;
         let destination = match self.route_of(node).await {
             Ok(RouteAnswer::Usable { route, .. }) => route.destination_hash,
-            Ok(other) => return Err(FetchFailed::NoRoute(format!("no route in force to {node}: {other:?}"))),
+            Ok(other) => {
+                let ahead = self.key_dated_ahead(node).await.map(|w| format!("; {w}")).unwrap_or_default();
+                return Err(FetchFailed::NoRoute(format!("no route in force to {node}: {other:?}{ahead}")));
+            }
             Err(e) => return Err(FetchFailed::NoRoute(format!("{e:#}"))),
         };
         let g = self.handle().await;
@@ -1565,6 +1648,16 @@ impl MeshRuntime {
     /// started): it holds mail for recipients that are away from then on.
     pub fn set_owned(&self, owned: bool) -> bool {
         self.with_handle(|h| h.set_owned(owned).is_ok()).unwrap_or(false)
+    }
+
+    /// Where the key held for `node` is dated later than this device's clock:
+    /// both times, in words. A key counts only from its own date, so one of
+    /// the two devices has its clock set wrong, and either person's log can
+    /// show which. `None`: no key is held, or it is not dated ahead.
+    async fn key_dated_ahead(&self, node: &str) -> Option<String> {
+        let dir = self.engine.federation_directory();
+        let held = crate::held_key::held(dir.as_ref(), node).await.ok()??;
+        dated_ahead(i64::try_from(held.asserted_at).ok()?, self.clock.wall_ms())
     }
 
     /// The route in force for `peer`, read from the store now.

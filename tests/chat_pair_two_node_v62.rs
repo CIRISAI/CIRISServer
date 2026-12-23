@@ -546,8 +546,10 @@ async fn a_removed_contact_ends_at_the_contact_and_no_stranger_gets_it() {
         .collect();
     assert_eq!(live.len(), 1, "A is B's contact again: {live:?}");
 
-    // An end written the old way, the owner's revocation of the binding (a
-    // test build of 0.7.7), is still an end.
+    // The owner's revocation of a binding ends a DEVICE (Start over signs it,
+    // `owner_binding_ends`), not a contact: persist lists it among the ends,
+    // and this server leaves it out of "when did the person remove them", or
+    // resetting one device would drop the contacts on every other.
     let bound = &live[0];
     let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
     let d = ciris_persist::ask::produce::revoke_owner_binding(
@@ -569,9 +571,13 @@ async fn a_removed_contact_ends_at_the_contact_and_no_stranger_gets_it() {
     let kinds: Vec<EndedBy> = ends.ends.iter().filter(|e| e.contact == a.person).map(|e| e.how).collect();
     assert!(kinds.contains(&EndedBy::Withdrawal) && kinds.contains(&EndedBy::Revocation), "both kinds are ends: {ends:?}");
     let read = b.rooms.contact_ends(&b.person).await.expect("read");
-    assert_eq!(read.latest.get(&a.person).copied(), Some(now), "the latest end is the revocation's instant");
-    // And adding again still works after an end of the old kind (the
-    // removal route clears the addressed mark; done here as it does).
+    assert!(
+        read.latest.get(&a.person).is_some_and(|t| *t < now),
+        "the latest removal is the withdrawal before it, not the device's end at {now}: {:?}",
+        read.latest
+    );
+    // And adding again still works after such an end (the removal route
+    // clears the addressed mark; done here as it does).
     b.rooms.set_contacts_removed(&b.person, std::slice::from_ref(&a.person), true).await.expect("removed");
     b.rooms.set_contacts_removed(&b.person, std::slice::from_ref(&a.person), false).await.expect("added again");
     assert!(b.rooms.address_to_contact(&b.pen, &a.person, None).await.expect("again"), "adding A again after a revocation");

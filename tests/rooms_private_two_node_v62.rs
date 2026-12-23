@@ -859,6 +859,28 @@ async fn two_nodes(tag: [&'static str; 2], seed: u8) -> [rooms_support::Node; 2]
     [a, b]
 }
 
+/// The epochs of `minter`'s mints that `n` holds a concluding grant of to
+/// `voice` (persist `key_grants::concluded_grants_to`).
+async fn grant_epochs(n: &rooms_support::Node, voice: &str, minter: &str) -> Vec<u64> {
+    let dir = n.engine.federation_directory();
+    let held = ciris_persist::ask::key_grants::concluded_grants_to(dir.as_ref(), &voice.to_owned()).await.unwrap_or_default();
+    let mut out = Vec::new();
+    for (row, _) in held {
+        let Ok(ciris_persist::ask::rows::Loaded::Row(r)) = ciris_persist::ask::rows::load_row(dir.as_ref(), &row).await else {
+            continue;
+        };
+        let Some(p) = r.payload.as_ref() else { continue };
+        if p.get_text("minter").and_then(|v| v.as_text()) == Some(minter) {
+            if let Some(e) = p.get_text("epoch").and_then(|v| v.as_u64()) {
+                out.push(e);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Whether `n`'s own room list (GET /v1/communities) shows the room.
 async fn lists(n: &rooms_support::Node, room: &str) -> bool {
     let (_, v) = n.get("/v1/communities").await;
@@ -904,7 +926,13 @@ async fn left_on(n: &rooms_support::Node, room: &str, step: &str) -> Value {
 /// a NEW room key only once they accept it (CC 3.1.3.2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_member_of_three_leaves_and_is_invited_back() {
-    let ([a, b, c], id, [_, b_voice, _]) = three_seated(["la", "lb", "lc"], 0x79).await;
+    let ([a, b, c], id, [a_voice, b_voice, _]) = three_seated(["la", "lb", "lc"], 0x79).await;
+    // An epoch of A's that B holds and that rotates out at B's leave.
+    let (st, s) = a.post(&format!("/v1/chat/{id}/messages"), json!({"body": "before B left"})).await;
+    assert_eq!(st.as_u16(), 200, "step 6b send: {s}");
+    assert!(reads(&b, &id, "before B left", 120).await, "step 6b: B never read A's message before leaving");
+    let (_, t) = a.get(&format!("/v1/chat/{id}/messages")).await;
+    let e_before = t["epoch"].as_u64().expect("A's epoch before the leave");
     let l = left_on(&b, &id, "step 7").await;
     assert_eq!(l["state"], json!("left"), "step 7: B's room key signs the resignation at once: {l}");
     assert!(l["attestation_id"].is_string(), "step 7: {l}");
@@ -958,8 +986,23 @@ async fn a_member_of_three_leaves_and_is_invited_back() {
     assert!(!r.contains(&b_voice), "step 11: the room key that left is never seated again (CC 3.1.3.2): {r:?}");
     let seen = rooms_support::until(120, || async { lists(&b, &id).await.then_some(()) }).await;
     assert!(seen.is_some(), "step 11: B's list never showed the room again after accepting");
-    assert_ne!(voice_of(&b, &id).await, b_voice, "step 11: B is back under a new room key");
+    let b_new = voice_of(&b, &id).await;
+    assert_ne!(b_new, b_voice, "step 11: B is back under a new room key");
     println!("step 11: B is back under a new room key");
+
+    // Round 4, CC 4.4.3.16: one who comes back is a new member, granted the
+    // current epoch only. B reads what is written after the return; B's new
+    // key is never granted the epoch of A's that rotated out at the leave.
+    let (st, s) = a.post(&format!("/v1/chat/{id}/messages"), json!({"body": "after B came back"})).await;
+    assert_eq!(st.as_u16(), 200, "step 12 send: {s}");
+    assert!(reads(&b, &id, "after B came back", 120).await, "step 12: B never read A's message after the return");
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    let granted = grant_epochs(&a, &b_new, &a_voice).await;
+    assert!(
+        !granted.contains(&e_before),
+        "step 12: A granted B's new key its epoch {e_before}, which rotated out when B left (granted: {granted:?})"
+    );
+    println!("step 12: B reads after the return; A's grants of its own epochs to B's new key: {granted:?} (not {e_before})");
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
 }
 

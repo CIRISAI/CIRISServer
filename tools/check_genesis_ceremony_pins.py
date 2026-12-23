@@ -17,7 +17,9 @@ REPOS = ("CIRISPersist", "CIRISVerify")
 
 def tags(path: str, repo: str) -> set[str]:
     text = (ROOT / path).read_text(encoding="utf-8")
-    return set(re.findall(rf'github\.com/CIRISAI/{repo}", tag = "([^"]+)"', text))
+    # A tag, or a rev while a branch adopts an unreleased part: either way
+    # the tool must name the same one as the server.
+    return set(re.findall(rf'github\.com/CIRISAI/{repo}",\s*(?:tag|rev)\s*=\s*"([^"]+)"', text))
 
 
 def main() -> int:

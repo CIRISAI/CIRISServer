@@ -29,15 +29,20 @@
 //! admission"): [`RoomsHost::rejoin_after_leave`] retires the key that left
 //! before the acceptance mints a new one.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use anyhow::{anyhow, Result};
 
 use super::{
-    now_ms, row_hex, row_of_hex, store, Invitation, Refusal, RoomsHost, RowId, Voices, Writer, PROPOSAL_TTL_MS,
+    identity_ref, now_ms, row_hex, row_of_hex, seats, store, Invitation, Refusal, RoomView, RoomsHost, RowId, Voice,
+    Voices, Writer, PROPOSAL_TTL_MS,
 };
+
+/// How long a new leave is left to the route that made it before the mail
+/// pass tries its owed resignation.
+const FRESH_LEAVE_MS: u64 = 30_000;
 
 /// A room the person left on this device (`left/{room}` in the sealed store).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -86,6 +91,14 @@ enum Owed {
 /// readable): still gone from the person's list until a restart, so a store
 /// failure never keeps a person in a room. Keyed by (data dir, room, person),
 /// so two hosts in one process (the tests) never share one.
+/// The roster each room had at this host's last write into it, by (data
+/// dir, room): a write that finds a key gone since closes the room's keys for
+/// the end first ([`RoomsHost::close_ends_before_write`]).
+fn rosters_at_last_write() -> &'static Mutex<BTreeMap<(PathBuf, String), BTreeSet<String>>> {
+    static R: std::sync::OnceLock<Mutex<BTreeMap<(PathBuf, String), BTreeSet<String>>>> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
 fn unstored_leaves() -> &'static Mutex<BTreeSet<(PathBuf, String, String)>> {
     static L: std::sync::OnceLock<Mutex<BTreeSet<(PathBuf, String, String)>>> = std::sync::OnceLock::new();
     L.get_or_init(Default::default)
@@ -465,10 +478,24 @@ impl RoomsHost {
             }
             return Err("your room key is not seated in the room yet".into());
         }
+        // The person's OTHER devices' keys in this voice, read before the
+        // resignation (after it the wrap set leaves the whole voice out). The
+        // resignation ends the voice, so every device of the person follows
+        // the leave; but those devices are out of the wrap set from that row
+        // on, so replication never serves it to them: it is carried (harness
+        // `leave_device`, run hv26b: the first device never read the second
+        // device's leave and kept listing the room).
+        let own = identity_ref(&w.pen.kid);
+        let siblings: Vec<String> = self
+            .wrap_set(group)
+            .await
+            .map(|ws| ws.into_iter().filter(|t| t.voice == w.iss() && t.key != own).map(|t| t.key).collect())
+            .unwrap_or_default();
         let (row, st) = self.resign_as(&room, &w, Some(&v)).await.map_err(|r| r.to_string())?;
         // Carried to the others as well as replicated, as a removal is: a
         // member who left is read gone by every member it can reach.
-        let others: Vec<String> = room.roster.iter().filter(|k| k.as_str() != w.iss()).cloned().collect();
+        let mut others: Vec<String> = room.roster.iter().filter(|k| k.as_str() != w.iss()).cloned().collect();
+        others.extend(siblings);
         self.carry_to(group, &others, &[st]).await;
         Ok(Owed::Signed(row))
     }
@@ -535,6 +562,80 @@ impl RoomsHost {
             .is_ok_and(|ends| ends.iter().any(|(_, g, m)| g == group && *m == key))
     }
 
+    /// Before a write into a private room: when a key left the roster since
+    /// this host last wrote there (or at the first write since a start),
+    /// close the room's keys for every concluded end held and not acted on
+    /// yet, so the write mints a new epoch the one who left is not granted.
+    ///
+    /// The admitted-row hook closes them too, but only on the mail pass: a
+    /// message written between the resignation's arrival and that pass went
+    /// out under the old epoch, a key the leaver holds (harness `leave_call`,
+    /// run hv26b: the other member read the leaver gone at +2.1 s and wrote
+    /// under epoch 1 at +2.7 s; its mail loop, busy with the call, had not
+    /// passed yet).
+    pub(super) async fn close_ends_before_write(&self, room: &RoomView, voice: &Voice) {
+        let now: BTreeSet<String> = room.roster.iter().cloned().collect();
+        let lost = {
+            let mut m = rosters_at_last_write().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            m.insert((self.data_dir.clone(), room.group.clone()), now.clone())
+                .is_none_or(|prev| !prev.is_subset(&now))
+        };
+        if !lost {
+            return;
+        }
+        let Ok(ends) = self.held_ends().await else { return };
+        let ends: Vec<_> = ends.into_iter().filter(|(_, g, _)| *g == room.group).collect();
+        if ends.is_empty() {
+            return;
+        }
+        if let Err(e) = self.close_ended(room, voice, &ends).await {
+            tracing::debug!(refusal = %e, room = %room.group, "rooms: the ends held for the room were not acted on before a write");
+        }
+    }
+
+    /// Before a write: rotate when the room holds a removal the writer's
+    /// current epoch does not cover (round 5). CC 4.4.3.22, Kernel
+    /// `epoch::seal_under`: the writer seals under its own current mint only
+    /// where that mint covers every row of `seats::room_removals` (removals,
+    /// resignations, and a device evicted from a member who stays: "A device
+    /// revoked from a member who stays is a removal for this purpose");
+    /// otherwise it mints first. The end-of-seat hooks close the keys for
+    /// removals and resignations; nothing closed them for an evicted device,
+    /// which kept holding the current epoch. The removals each mint here
+    /// covered are kept (`mint_covers/{room}`); one not among them closes
+    /// the keys, and the mint that follows cites it (`grant`).
+    ///
+    /// TO BE REPLACED by Persist's `ask::key_grants::mint_is_open` once the
+    /// server builds on the revision that has it.
+    pub(super) async fn rotate_for_uncovered_removals(&self, room: &RoomView) {
+        let Some(gid) = seats::group_id32(&room.group) else { return };
+        let dir = self.engine.federation_directory();
+        let Ok(removals) = seats::room_removals(dir.as_ref(), &gid).await else { return };
+        let Ok(voices) = self.voices().await else { return };
+        let k = format!("mint_covers/{}", room.group);
+        let covered: BTreeSet<String> = voices
+            .kv
+            .get(k.as_bytes())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or_default();
+        let all: BTreeSet<String> = removals.iter().map(row_hex).collect();
+        if all.is_subset(&covered) {
+            return;
+        }
+        let uncovered = all.difference(&covered).count();
+        if let Err(e) = self.note_removal(&room.group).await {
+            tracing::debug!(refusal = %e, room = %room.group, "rooms: the keys did not close for an uncovered removal");
+            return;
+        }
+        if let Ok(bytes) = serde_json::to_vec(&all) {
+            let _ = voices.kv.put(k.as_bytes(), &bytes).await;
+        }
+        tracing::info!(room = %room.group, uncovered, "rooms: a removal the current epoch does not cover; the keys rotate before this write");
+    }
+
     /// Sign every resignation still owed that can be signed now (the mail
     /// pass, with the person's pen when it is theirs).
     pub async fn finish_leaves(&self, person: &Writer) {
@@ -542,6 +643,12 @@ impl RoomsHost {
         let Ok(all) = voices.lefts().await else { return };
         for (group, mark) in all {
             if mark.settled || mark.resigned.is_some() {
+                continue;
+            }
+            // A leave the route is still signing (it keeps the mark first):
+            // left to it, or one leave signs two resignations (harness
+            // `leave_call`, run hv26b: two within 1 ms).
+            if now_ms().saturating_sub(mark.at_ms) < FRESH_LEAVE_MS {
                 continue;
             }
             let pen = (mark.person == person.iss()).then_some(person);
@@ -599,6 +706,51 @@ impl RoomsHost {
 #[cfg(test)]
 mod tests {
     use super::{invitation_held, HeldAbout, LeftRoom};
+    use crate::rooms::epoch_recipients;
+    use ciris_persist::ask::seats::WrapTo;
+
+    fn wt(voice: &str, key: &str) -> WrapTo {
+        WrapTo { voice: voice.into(), key: key.into(), roster_heads: Vec::new() }
+    }
+
+    fn keys(v: &[WrapTo]) -> Vec<&str> {
+        v.iter().map(|t| t.key.as_str()).collect()
+    }
+
+    /// CC 4.4.3.16 (round 4): who a mint of A's voice is granted to by the
+    /// sweep. A = alice's voice (her key a1 is this node's, `own`).
+    #[test]
+    fn an_earlier_epoch_goes_only_to_a_voice_that_holds_it() {
+        // (b) Carol joined after A's epoch 1 rotated out (A is on epoch 2):
+        // epoch 1 is not hers; A's current epoch 2 is.
+        let wrap = vec![wt("A", "a1"), wt("B", "b1"), wt("C", "c1")];
+        let e1_unreached = vec![wt("A", "a1"), wt("C", "c1")];
+        assert!(epoch_recipients(e1_unreached.clone(), &wrap, "a1", "A", false, false).is_empty(),
+            "a new member gets no earlier epoch");
+        assert_eq!(keys(&epoch_recipients(e1_unreached, &wrap, "a1", "A", false, true)), vec!["c1"],
+            "the current epoch goes to every key it has not reached");
+
+        // (a) Bob left (key b1 ended) and came back under a NEW room key b2,
+        // a new voice B2: none of A's earlier epochs reaches it.
+        let wrap = vec![wt("A", "a1"), wt("B2", "b2")];
+        assert!(epoch_recipients(vec![wt("B2", "b2")], &wrap, "a1", "A", false, false).is_empty(),
+            "one who came back is a new member: no earlier epoch");
+
+        // (c) Bob's later device b3 (a further key of his voice B, which holds
+        // epoch 1 through b1): epoch 1 reaches b3.
+        let wrap = vec![wt("A", "a1"), wt("B", "b1"), wt("B", "b3")];
+        assert_eq!(keys(&epoch_recipients(vec![wt("A", "a1"), wt("B", "b3")], &wrap, "a1", "A", false, false)), vec!["b3"],
+            "a member's new device gets the epochs its voice holds");
+
+        // The minter's own later device (a2, voice A): A holds its own mint.
+        let wrap = vec![wt("A", "a1"), wt("A", "a2"), wt("B", "b1")];
+        assert_eq!(keys(&epoch_recipients(vec![wt("A", "a1"), wt("A", "a2")], &wrap, "a1", "A", false, false)), vec!["a2"]);
+
+        // A forward (another voice's mint this node holds): own voice only.
+        let wrap = vec![wt("A", "a1"), wt("A", "a2"), wt("B", "b1"), wt("C", "c1")];
+        assert_eq!(keys(&epoch_recipients(vec![wt("A", "a2"), wt("C", "c1")], &wrap, "a1", "A", true, false)), vec!["a2"],
+            "a holder forwards only to its own voice's keys");
+    }
 
     fn about<'a>(proposal: &'a str) -> HeldAbout<'a> {
         HeldAbout { proposal, proposed_at: 100, ..HeldAbout::default() }

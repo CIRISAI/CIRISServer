@@ -1460,6 +1460,7 @@ mod tests {
             owner: "urn:alice".into(),
             bindings: vec!["ab".repeat(32)],
             statements: vec!["cd".repeat(8)],
+            past: Vec::new(),
             owner_key_record: None,
             at_ms: 1,
         }

@@ -496,8 +496,19 @@ pub(crate) async fn contact_requests_split_of(
             .into_iter()
             .filter_map(|h| h.identity)
             .collect();
+    // A person this node refuses (a block with `"refuse": true`) is shown
+    // nothing, whatever its kind (CIRISServer#1023, CC 3.4). Persist's door
+    // takes no new request from them (63.3.1, `taken_anyway`), but a binding
+    // held from before the block stays held (a refusal drops nothing held),
+    // and it would otherwise be listed here as a request. Nothing tells the
+    // sender. After an unblock it is listed again.
+    let refused = crate::peer_block::refused_here(&st.engine).await;
     let (mut pending, mut ignored) = (Vec::new(), Vec::new());
-    for (who, node, row, at) in inbound.into_iter().filter(|(who, ..)| !mine.contains(who)) {
+    for (who, node, row, at) in inbound
+        .into_iter()
+        .filter(|(who, ..)| !mine.contains(who))
+        .filter(|(who, node, ..)| !refused.contains(who) && !refused.contains(node))
+    {
         let path = format!("/v1/contacts/requests/{row}/ignore");
         let mut entry = serde_json::json!({
             "kind": "contact",
@@ -856,15 +867,50 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
             }
         }
         seen.insert(c.contact.clone());
-        let Some(code) = c.contact_code.as_deref() else {
-            tracing::info!(contact = %c.contact, "contacts: a contact of this person states no code; it is not dialled from here");
-            continue;
-        };
-        let records = match dial_hints_of_code(code, owner, now_ms()) {
-            Ok(r) => r,
-            Err(_) => {
-                tracing::warn!(contact = %c.contact, "contacts: a contact's code did not decode; skipped");
-                continue;
+        // A contact accepted by their fed ID (the answer to their request,
+        // `accept` = `POST /v1/contacts {key_id}`) states no code. It is
+        // recorded here as that add records it: the contact's nodes from
+        // their binding addressed to this person, else the nodes this store
+        // reads as theirs, with no hint (edge dials the route the store
+        // holds). Until 0.7.7 such a contact was never adopted, so a contact
+        // accepted on one device never reached the person's others (round 4:
+        // a contact removed on the first device and accepted again on the
+        // second by request never came back on the first).
+        let records = match c.contact_code.as_deref() {
+            Some(code) => match dial_hints_of_code(code, owner, now_ms()) {
+                Ok(r) => r,
+                Err(_) => {
+                    tracing::warn!(contact = %c.contact, "contacts: a contact's code did not decode; skipped");
+                    continue;
+                }
+            },
+            None => {
+                let mut nodes: Vec<String> = match st.rooms.inbound_contact_bindings(&owner.key_id).await {
+                    Ok(v) => v.into_iter().filter(|(who, ..)| *who == c.contact).map(|(_, node, ..)| node).collect(),
+                    Err(_) => Vec::new(),
+                };
+                if nodes.is_empty() {
+                    nodes = crate::auth::ownership::nodes_owned_by(dir.as_ref(), &c.contact).await.unwrap_or_default();
+                }
+                nodes.retain(|n| *n != owner.node_key_id);
+                nodes.sort();
+                nodes.dedup();
+                if nodes.is_empty() {
+                    tracing::info!(contact = %c.contact, "contacts: a contact of this person states no code and none of their nodes is known here yet; adopted later");
+                    seen.remove(&c.contact);
+                    continue;
+                }
+                nodes
+                    .into_iter()
+                    .map(|node| ciris_persist::federation::edition2::contact::DialHints {
+                        node,
+                        transport_identity: vec![0u8; 64],
+                        hints: Vec::new(),
+                        identity: Some(c.contact.clone()),
+                        kind: Some(ciris_persist::federation::edition2::contact::ContactKind::User),
+                        recorded_at_ms: now_ms(),
+                    })
+                    .collect()
             }
         };
         let mut ok = true;
@@ -879,8 +925,10 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
             continue;
         }
         let named: Vec<String> = records.iter().map(|h| h.node.clone()).collect();
-        if let Err(e) = st.rooms.remember_contact_code(&named, code).await {
-            tracing::warn!(error = %e, "contacts: an adopted contact's code is not kept");
+        if let Some(code) = c.contact_code.as_deref() {
+            if let Err(e) = st.rooms.remember_contact_code(&named, code).await {
+                tracing::warn!(error = %e, "contacts: an adopted contact's code is not kept");
+            }
         }
         // Accepted again after this device removed it: no longer removed here.
         if removed_at.is_some() {

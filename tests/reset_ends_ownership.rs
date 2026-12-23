@@ -103,6 +103,12 @@ async fn store_for(signer: &Arc<LocalSigner>) -> (Arc<Engine>, String) {
 /// The claim, as the command line makes it: drafted in an empty store with
 /// the record carried beside the key, applied on the node.
 async fn claim(t: &Engine, node: &str, dir: &TempDir, who: &LocalSigner, record: &[u8]) {
+    claim_at(t, node, dir, who, record, "federation").await;
+}
+
+/// [`claim`] at a placement: `self` as a first claim makes it, `federation`
+/// as announcing adds (an announced node has both).
+async fn claim_at(t: &Engine, node: &str, dir: &TempDir, who: &LocalSigner, record: &[u8], scope: &str) {
     let drafting = Engine::with_signer_pre_genesis(
         Arc::new(hardware_user_local_signer(UserIdentityBackend::Software, ALIAS, dir.path()).await.expect("pen")),
         "sqlite::memory:",
@@ -110,8 +116,8 @@ async fn claim(t: &Engine, node: &str, dir: &TempDir, who: &LocalSigner, record:
     .await
     .expect("scratch");
     person_key_record(&drafting, who, Some(record)).await.expect("carried record");
-    let binding = build_signed_owner_binding(&drafting, who, node, &scopes(), "federation").await.expect("binding");
-    apply_signed_owner_binding(t, node, "federation", Default::default(), &binding).await.expect("the claim");
+    let binding = build_signed_owner_binding(&drafting, who, node, &scopes(), scope).await.expect("binding");
+    apply_signed_owner_binding(t, node, scope, Default::default(), &binding).await.expect("the claim");
 }
 
 /// Every statement `from` holds, put into `to` (twice, so one that waits on
@@ -184,10 +190,10 @@ async fn reset_world() -> (World, Arc<Engine>) {
 async fn after_a_reset_the_old_binding_coming_back_leaves_the_node_unclaimed() {
     let (w, t2) = reset_world().await;
     let home = w.home.home();
-    // The start, before the mesh: the ends are put and the node is unowned.
-    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Waiting, "the binding is not held yet");
+    // The start, before the mesh: the binding and its end are put together,
+    // so the end concludes at once and the node is unowned (round 5).
+    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Done, "the end concludes at the first start");
     assert_eq!(node_owner(&t2, &w.node).await.expect("reading"), None);
-    assert!(home.join(ends::FILE).exists(), "the file stays while the ends wait");
 
     // The old binding comes back over the mesh.
     carry(&w.other, &t2).await;
@@ -195,7 +201,6 @@ async fn after_a_reset_the_old_binding_coming_back_leaves_the_node_unclaimed() {
     assert!(ciris_server::auth::bootstrap::is_first_run(&t2).await, "no ROOT: first-time setup");
     // Persist's own reading over the old binding names no owner: the end stands.
     assert_eq!(owner_reading_of(t2.federation_directory().as_ref(), &w.node, &binding_ids(&w.ends)).await, Ok(None));
-    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Done, "the ends concluded");
     assert!(!home.join(ends::FILE).exists(), "the file is dropped once they have");
     assert_eq!(node_owner(&t2, &w.node).await.expect("reading"), None);
 
@@ -232,12 +237,13 @@ async fn the_same_person_claims_again_and_owns_it() {
 async fn another_person_claims_it_and_the_first_ones_other_node_lets_it_go() {
     let (w, t2) = reset_world().await;
     let home = w.home.home();
-    ends::settle_once(&t2, &home).await;
+    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Done, "the end concludes at the first start");
     carry(&w.other, &t2).await;
     let (bob_dir, bob, bob_record, b) = person().await;
     claim(&t2, &w.node, &bob_dir, &bob, &bob_record).await;
     assert_eq!(node_owner(&t2, &w.node).await.expect("reading"), Some(b.clone()), "bob owns N");
-    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Done, "the ends concluded: the file goes");
+    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Nothing, "nothing is left to settle");
+    assert!(!home.join(ends::FILE).exists(), "the file went when the ends concluded");
     carry(&t2, &w.other).await;
     let owned = format!(
         "{:?}",
@@ -252,7 +258,7 @@ async fn another_person_claims_it_and_the_first_ones_other_node_lets_it_go() {
 async fn offline_the_claim_after_a_reset_works() {
     let (w, t2) = reset_world().await;
     let home = w.home.home();
-    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Waiting);
+    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Done, "alone, the end concludes at the first start");
     assert_eq!(node_owner(&t2, &w.node).await.expect("reading"), None);
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     claim(&t2, &w.node, &w.alice_dir, &w.alice, &w.alice_record).await;
@@ -276,7 +282,7 @@ async fn a_key_that_is_not_the_owners_signs_no_end() {
 
 /// Erase everything: the ends are signed with the key about to be destroyed
 /// and kept in the home; the next start runs on a NEW node key, puts them in
-/// its store (`Settle::Kept`: they are about a key that is gone), and from
+/// its store with the bindings they end (concluding there at once), and from
 /// there they reach alice's other node, which then no longer counts the old
 /// device as hers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -286,8 +292,9 @@ async fn after_erase_everything_the_kept_ends_leave_from_the_new_key() {
     // The erased device starts on a new key and an empty store.
     let (t3, new_node) = store_for(&node_signer()).await;
     assert_ne!(new_node, w.node);
-    assert_eq!(ends::settle_once(&t3, &home).await, Settle::Kept, "ends about a key that is gone are kept, not waited on");
-    assert!(home.join(ends::FILE).exists(), "the file stays: this device can never sign them again");
+    // Round 5: the bindings are kept with their ends, so the ends conclude in
+    // the new store at once; from there the mesh carries them.
+    assert_eq!(ends::settle_once(&t3, &home).await, Settle::Done, "the ends conclude in the new store");
     assert_eq!(node_owner(&t3, &new_node).await.expect("reading"), None, "the new key is unclaimed");
     carry(&t3, &w.other).await;
     assert_eq!(
@@ -303,7 +310,11 @@ async fn after_erase_everything_the_kept_ends_leave_from_the_new_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_end_put_before_its_binding_ends_it_when_the_binding_arrives() {
     let (w, t2) = reset_world().await;
-    ends::put_all(&t2, &w.ends).await;
+    // A file written before round 5: no binding kept with the end.
+    let mut bare = w.ends.clone();
+    bare.past.clear();
+    assert!(!w.ends.past.is_empty(), "premise: round 5 keeps the binding with its end");
+    ends::put_all(&t2, &bare).await;
     carry(&w.other, &t2).await;
     let dir = t2.federation_directory();
     for id in binding_ids(&w.ends) {
@@ -311,7 +322,7 @@ async fn an_end_put_before_its_binding_ends_it_when_the_binding_arrives() {
     }
     // Put again, as the start's settling does, in case the door kept nothing
     // while the binding was missing.
-    ends::put_all(&t2, &w.ends).await;
+    ends::put_all(&t2, &bare).await;
     assert_eq!(owner_reading_of(dir.as_ref(), &w.node, &binding_ids(&w.ends)).await, Ok(None));
 }
 
@@ -329,4 +340,139 @@ async fn an_end_put_after_its_binding_ends_it() {
     );
     assert!(ends::put_all(&t2, &w.ends).await >= 1, "the door takes the end");
     assert_eq!(owner_reading_of(dir.as_ref(), &w.node, &binding_ids(&w.ends)).await, Ok(None));
+}
+
+fn ms_now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// THE MISSING TEST (round 5): after Start over the node, alone on its
+/// cleared store, reads its own key `Live`. On round 4 the end named a
+/// binding the store did not hold and persist's key lane answered Waiting:
+/// the node could not read its own route and its mesh never started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_reset_the_node_alone_reads_its_own_key_live() {
+    let (w, t2) = reset_world().await;
+    let home = w.home.home();
+    assert_eq!(ends::settle_once(&t2, &home).await, Settle::Done);
+    let state = ciris_persist::ask::route_read::key_state_of(t2.federation_directory().as_ref(), &w.node, ms_now()).await;
+    assert!(
+        matches!(&state, Ok(s) if format!("{s:?}").starts_with("Live")),
+        "the node's own key must read Live, never Waiting: {state:?}"
+    );
+}
+
+/// The rows a stranger (a canonical, a node of nobody's) may receive: key
+/// records, and rows placed at `federation` that address no one.
+async fn carry_public(from: &Engine, to: &Engine) {
+    let dir = from.federation_directory();
+    let ids = dir.edition2_statement_ids_since(None, 100_000).await.expect("statement index");
+    for _ in 0..2 {
+        for id in &ids {
+            let raw: [u8; 32] = hex::decode(id).expect("hex").try_into().expect("32 bytes");
+            let Some(s) = dir.edition2_statement(&raw).await.expect("read") else { continue };
+            let Ok(r) = ciris_persist::ask::rows::decode_statement(&s) else { continue };
+            let text = |k: &str| r.payload.get_text(k).and_then(ciris_verify_core::cde::Value::as_text).map(str::to_owned);
+            let public = r.family == "key:record"
+                || (text("cohort_scope").as_deref() == Some("federation") && text("for_key_id").is_none());
+            if !public {
+                continue;
+            }
+            if to.put_edition2_statement(&s, None).await.is_err() {
+                let _ = to.submit_voice(&s).await;
+            }
+        }
+    }
+}
+
+/// A third node holding N's key record and only what a stranger receives
+/// reads N's key `Live` after the reset, for a node never announced (its
+/// binding and its end both at `self`, so neither reaches the stranger) and
+/// for an announced one (the `federation` binding and its `federation` end
+/// both reach it). Each end has its binding's audience (round 5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stranger_reads_a_reset_nodes_key_live_announced_or_not() {
+    for announced in [false, true] {
+        let (alice_dir, alice, alice_record, _a) = person().await;
+        let n_signer = node_signer();
+        let (t, node) = store_for(&n_signer).await;
+        claim_at(&t, &node, &alice_dir, &alice, &alice_record, "self").await;
+        if announced {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            claim_at(&t, &node, &alice_dir, &alice, &alice_record, "federation").await;
+        }
+        let signed = ends::sign_ends(&t, &alice, &node).await.expect("sign").expect("owned");
+        assert_eq!(signed.bindings.len(), if announced { 2 } else { 1 }, "announced={announced}");
+        ends::put_all(&t, &signed).await;
+        let (stranger, _s) = store_for(&node_signer()).await;
+        carry_public(&t, &stranger).await;
+        let state = ciris_persist::ask::route_read::key_state_of(stranger.federation_directory().as_ref(), &node, ms_now()).await;
+        assert!(
+            matches!(&state, Ok(s) if format!("{s:?}").starts_with("Live")),
+            "announced={announced}: a stranger must read the reset node's key Live: {state:?}"
+        );
+    }
+}
+
+/// A binding of N addressed to bob (a contact) is withdrawn by the reset, not
+/// revoked, and bob's node, given that withdrawal, no longer counts the
+/// binding as alice's contact (round 5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_contacts_node_given_the_withdrawal_lets_the_binding_go() {
+    use ciris_persist::ask::produce::{further_voice, owner_binding_for, Addressed, BindingScope, Pen};
+    let (alice_dir, alice, alice_record, a) = person().await;
+    let (bob_dir, bob, bob_record, b) = person().await;
+    let n_signer = node_signer();
+    let (t, node) = store_for(&n_signer).await;
+    claim_at(&t, &node, &alice_dir, &alice, &alice_record, "self").await;
+    t.put_edition2_statement(&bob_record, None).await.expect("bob's key record");
+    // alice's binding of N addressed to bob: her statement and N's voice.
+    let (akid, aiss) = ciris_persist::federation::edition2::produce::signer_identity(&alice).await.expect("pen");
+    let (nkid, niss) = ciris_persist::federation::edition2::produce::signer_identity(&n_signer).await.expect("pen");
+    let d = owner_binding_for(
+        &Pen { kid: akid, iss: aiss },
+        &node,
+        &scopes(),
+        &BindingScope::SelfScope,
+        Some(&Addressed { contact: &b, contact_code: None }),
+        u64::try_from(ms_now()).unwrap_or(0),
+    )
+    .expect("addressed binding");
+    let own = d.assemble(alice.sign_composite(&d.sig_structure).await.expect("sign"));
+    let v = further_voice(&own, &Pen { kid: nkid, iss: niss }).expect("voice");
+    let voice = v.assemble(n_signer.sign_composite(&v.sig_structure).await.expect("sign"));
+    t.put_edition2_statement(&own, None).await.expect("alice's statement");
+    if t.put_edition2_statement(&voice, None).await.is_err() {
+        t.submit_voice(&voice).await.expect("N's voice");
+    }
+    let addressed = ciris_persist::federation::edition2::names::RowId::of_statement(&own).expect("row id");
+
+    // Bob's node holds what it was sent before the reset.
+    // It is bob's: the door takes a row addressed to a person only on a node
+    // of that person.
+    let (bob_node, bn) = store_for(&node_signer()).await;
+    claim_at(&bob_node, &bn, &bob_dir, &bob, &bob_record, "self").await;
+    carry(&t, &bob_node).await;
+    assert_eq!(contacts_count(&bob_node, &a).await, 1, "premise: bob's node counts the binding as alice's contact");
+
+    let signed = ends::sign_ends(&t, &alice, &node).await.expect("sign").expect("owned");
+    assert!(signed.bindings.contains(&addressed.hex()), "the addressed binding is ended too");
+    // Bob's node receives the withdrawal (and nothing at `self` of alice's
+    // own: the revocation of her self binding is not addressed to him).
+    let withdrawal = signed
+        .statements
+        .iter()
+        .filter_map(|h| hex::decode(h).ok())
+        .find(|st| ciris_persist::ask::rows::decode_statement(st).is_ok_and(|r| r.row_type == "withdraws"))
+        .expect("the addressed binding is withdrawn, not revoked");
+    bob_node.put_edition2_statement(&withdrawal, None).await.expect("bob's node takes the withdrawal");
+    assert_eq!(contacts_count(&bob_node, &a).await, 0, "bob's node no longer counts the binding as alice's");
+}
+
+/// How many live contacts `who` has, as `e` reads them.
+async fn contacts_count(e: &Engine, who: &str) -> usize {
+    ciris_persist::ask::person::contacts_of(e.federation_directory().as_ref(), &who.to_owned())
+        .await
+        .expect("contacts")
+        .len()
 }

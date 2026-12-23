@@ -491,3 +491,87 @@ Test: `system_data::tests::the_places_left_are_listed_by_id_and_only_when_there`
 - With the home at `~/ciris`, the secrets and keys inside it are not listed.
 
 Not verified: an assistant run from a working directory other than the node's process (the node and the assistant as two processes) has its `.ciris_keys` where the node cannot see it, and it is then not listed.
+
+## Round 5 (on `wip/077/claim-auth-5`): after Start over the node restarts with no mesh
+
+No new reason id, route, setting or feature word.
+
+### Fix 1: the binding is kept with its end
+- `Ends.past` is a new serde-default field, so a file written before it still loads. It holds the hex statements of every binding the ends name (all voices) and of the rows those name, transitively, as far as the store held them (at most 256 rows), deepest first.
+- `put_all` now puts, in this order:
+  1. the owner's key record;
+  2. the past, twice, with a further voice going in through `submit_voice`;
+  3. the ends.
+- So the end concludes at the first start with nobody else there. `settle_once` answers `Done` at the first start, and persist's key lane of the node (`ask::route_read::key_state_of`) no longer waits on a binding the cleared store lacks.
+- An Erase everything entry now also concludes at once in the new store (`Done`, no longer `Kept`): the binding is with it, and the mesh carries the rows from there.
+- The module docs are corrected, including what the file holds: each end, each binding with the rows it names, and the owner's key record; all public signed rows, no secret.
+
+### Fix 2: each end has its binding's audience
+- `sign_ends` reads the owner's bindings of the node as `delegates_to` rows authored by the owner. It leaves out:
+  - `withdraws` rows. I checked this: a withdrawal copies its target's family and `sub` (`withdraw_of` in persist `ask/produce.rs`), so `edition2_statements_about(OWNERSHIP_FAMILY, node)` does return withdrawals beside the bindings.
+  - in-room bindings;
+  - bindings already ended, meaning named as `refs.target` by a held withdrawal, or as `refs.head` by a held `key:revocation` of the owner's about the node.
+- How each binding is ended:
+  - at `self`: `revoke_owner_binding` at `GrantPlacement::SelfScope`;
+  - at `federation`: at `Federation` (an announced node has both rows, and both are ended);
+  - at `species` / `biosphere`: at that placement;
+  - addressed to a contact (`for_key_id`): `claim_withdraw` of the owner's statement of it, with `refs.head` set to the binding's own id, as persist's own test of ending a contact does (`tests/owner_ends_contacts.rs`).
+- The pen is now persist's `signer_pen(dir, signer, false)`. A key bound under the person (a joined device) signs as the person; the round-4 code used the bare key's own reference.
+- `concluded()` looks for each end among the `key:revocation` rows and among the ownership-family rows, where a withdrawal is kept.
+
+**Two things found while doing Fix 2. Both need a decision or a persist bump; I changed neither.**
+- **Withdrawal audience.** In the pinned persist v63.3.0 (`ec5b228`), `withdraw_of` copies `cohort_scope` and a room id but NOT `for_key_id`. Only 63.3.1 (the copy at `~/CIRISServer-mls/persist-26`) carries `for_key_id` onto the withdrawal.
+  - On 63.3.0 a withdrawal of an addressed binding sits at `self` without the contact, so the contact never learns it. That is true for this reset and for `RoomsHost::end_contact` alike.
+  - The rooms code already calls `Engine::contact_ends`, which exists only in 63.3.1. So the integration must already build on 63.3.1, though `Cargo.toml` and `Cargo.lock` in this worktree still say v63.3.0 at ec5b228. Please confirm which persist the integration builds.
+- **`claim_withdraw` for a joined device's pen.** Persist's docs (`ask/produce.rs:4846-4911` in 63.3.1) say `claim_withdraw_voiced` names the signer's voice head "so the party it is read as is the person, not the bare key".
+  - In `sign_ends` I use `claim_withdraw` when the pen's own key IS the person's identity key.
+  - Where it is a bound device key, I use `claim_withdraw_voiced` with the voice and voice cites from persist's `ask::consent::consent_refs(dir, device_key, node)`. That is not verified: `consent_refs` is the consent producers' reading, and I assumed its `voice` is the right voice head for a withdrawal.
+  - `RoomsHost::end_contact` (rooms package) uses `claim_withdraw(.., None, ..)` with the Writer's pen for every pen, a joined device's included. By the same docs, a withdrawal from a joined device may be read as the bare key and end nothing. It also passes `head: None` where persist's test passes the binding. Not changed here.
+
+### Fix 3: a reset is not "contact removed"
+- **Verified by reading.** Persist 63.3.1's `contact_ends` (`ask/person.rs:1110`) lists every end of an addressed binding on a node the person owns, by withdrawal or revocation. Its docs say "Ends on a node the person no longer owns are not listed", so once the same person claims the node again, the reset's ends ARE listed. `RoomsHost::contact_ends` fed `latest()` to the drop logic, so every other device of hers would drop every contact. The lead's reading is right.
+- **The fix is in two parts:**
+  - `owner_binding_ends::contact_ends_latest(ends, reset_at, live, now)` is a pure fold with unit tests.
+  - `RoomsHost::contact_ends` (`src/rooms.rs`, a file of the rooms package; one function) now works from `r.ends`. It reads, per node, the instants of the person's own `key:revocation` rows about it, and the person's live addressed bindings (`person::contacts_of`), then folds.
+- **What the fold does:**
+  - An end on N at the instant of the person's own revocation about N is a reset's and is left out. `sign_ends` dates every row with one instant (`Ends.at_ms`); the docs say so and the code keeps it.
+  - An end younger than 120 s (`RESET_RACE_MS`) while the contact still has a live binding on another of the person's nodes is held back, and the reading answers `complete: false`. Past that it counts.
+  - No row is dated falsely.
+
+### Tests
+- **`tests/reset_ends_ownership.rs`, adapted:**
+  - the first start now answers `Done`;
+  - `an_end_put_before_its_binding...` uses a copy of the ends with `past` cleared, as a file from before this round;
+  - the Erase everything test answers `Done`.
+- **`tests/reset_ends_ownership.rs`, new:**
+  - `after_a_reset_the_node_alone_reads_its_own_key_live`: after `settle_once` on the cleared store with no other node, `route_read::key_state_of(dir, node, now)` is `Ok(Live)`. This is the missing test.
+  - `a_stranger_reads_a_reset_nodes_key_live_announced_or_not`: a third node given only key records and rows placed at `federation` that address no one reads N's key `Live`, for a node claimed at `self` only and for one also bound at `federation`.
+  - `the_contacts_node_given_the_withdrawal_lets_the_binding_go`: alice's binding of N addressed to bob is withdrawn (not revoked) by the reset. Bob's node, given only that withdrawal, goes from 1 to 0 contacts for alice, by persist's `contacts_of`.
+- **`owner_binding_ends::tests::a_reset_of_one_device_is_not_a_contact_removed_and_a_real_removal_is`** (unit, on the fold; one person, two devices, contact bob):
+  - a reset end with its revocation is left out;
+  - a withdrawal before its revocation is held back and incomplete;
+  - the same end past the window counts;
+  - a real removal on both devices counts at once.
+- **Harness:** `reset_keeps_contacts_elsewhere` on `pair-plus-device`, with stages `boot, claim, codes, codes_chat, add_device, reset_keeps_contacts_elsewhere`:
+  - alice's phone lists bob;
+  - she starts over on her first device, which stays unclaimed for 30 s;
+  - she claims it again as herself, and the owner is her;
+  - for 150 s her phone must still list bob;
+  - then her phone posts in the pair room and bob reads it.
+  - `reset_alone` and `reset_alone_announced` are kept unchanged. `Node.start()` already fails when the mesh does not start, so they cover the deadlock.
+
+### Files
+- `src/owner_binding_ends.rs`: `Ends.past`; `sign_ends` with placements, withdrawals, skipping, persist's pen and the voice; `put_all` order; `concluded`; `contact_ends_latest`; `RESET_RACE_MS`; docs; a unit test.
+- `src/rooms.rs`: `RoomsHost::contact_ends` only.
+- `src/system_data.rs`: the test literal gains `past`.
+- `tests/reset_ends_ownership.rs`.
+- `harness/scenarios_077/claim_auth_scenarios.py`.
+
+### Could not check
+- Nothing compiled or ran.
+- That `KeyState` prints as `Live…` with `{:?}`: the tests match on the Debug text because the type is generated in persist's `present::k5` and I could not find its definition.
+- That a stranger in the real mesh receives exactly what `carry_public` gives it (key records plus `federation` rows with no `for_key_id`).
+- That the door keeps an old owner binding put back with `put_edition2_statement` into a store that never had it. The existing tests' `carry` did the same and read the owner afterwards, so I expect it does.
+- The voice for a joined device's withdrawal (above).
+- Whether `contacts_of` on bob's node reads alice's contact from the rows carried. The test's premise asserts it is 1 before the withdrawal, so a wrong premise fails loudly instead of passing vacuously.
+- The harness scenario assumes `codes_chat` leaves `ctx.values["room"]` and `add_device` leaves `device_owner` / `device_new` with a token, as the built-in `later_chat` reads them.

@@ -362,3 +362,53 @@ async fn the_label_only_block_changes_nothing() {
     let (st, v) = accept(&a, &room).await;
     assert_eq!(st, 200, "accept after a label-only block: {v}");
 }
+
+/// Whether `n`'s contact requests (`GET /v1/contacts/requests`, pending or
+/// ignored) name `who`.
+async fn requested_by(n: &Node, who: &Node) -> bool {
+    let (_, v) = n.get("/v1/contacts/requests").await;
+    ["requests", "ignored"].iter().any(|k| {
+        v[*k]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|r| r["requester_key_id"] == json!(who.person)))
+    })
+}
+
+/// A blocked person's contact request is not shown (CIRISServer#1023: with
+/// `"refuse": true` nothing from them is shown, whatever its kind). B takes A
+/// as a contact BEFORE the block, so A holds B's addressed binding (a refusal
+/// drops nothing held): A's list shows the request, the block hides it, and
+/// the unblock shows it again. New requests are persist's door's (63.3.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_persons_contact_request_is_not_shown() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (a, b) = pair().await;
+    // Both nodes are announced, as the first-run wizard does: B's node serves
+    // the row addressed to A only to a node it reads as A's, from A's owner
+    // binding at `federation`.
+    for n in [&a, &b] {
+        ciris_server::auth::ownership::promote_owner_binding_to_federation(&n.engine, n.pen.signer(), &n.node_key)
+            .await
+            .unwrap_or_else(|e| panic!("{} announces its node: {e}", n.name));
+    }
+    let shown = rooms_support::until(120, || async {
+        let _ = b.rooms.address_to_contact(&b.pen, &a.person, None).await;
+        let _ = a.rooms.fetch_person_rows(&b.person).await;
+        requested_by(&a, &b).await.then_some(())
+    })
+    .await;
+    assert!(shown.is_some(), "B's contact request never reached A before the block (the precondition)");
+
+    block(&a, &b).await;
+    assert!(!requested_by(&a, &b).await, "A's list shows a blocked person's contact request");
+    let (_, inbox) = a.get("/v1/self/invites").await;
+    assert!(
+        !inbox["contact_requests"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|r| r["requester_key_id"] == json!(b.person))),
+        "A's inbox shows a blocked person's contact request: {inbox}"
+    );
+
+    unblock(&a, &b).await;
+    assert!(requested_by(&a, &b).await, "after the unblock the held request is shown again");
+}
