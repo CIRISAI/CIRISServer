@@ -321,6 +321,19 @@ registry, one shared engine, one edge runtime. A host checks its own installed f
 against its build's record with `ciris_server.check_build(project, version,
 target, root)`, the same check the node runs on itself.
 
+**A server opens a port on your router.** A node you install this way, with no
+setup wizard, asks the router (PCP, NAT-PMP or UPnP) to open its mesh port, so
+that other nodes reach it directly. It never opens the API's port. To switch it
+off, before or after the first start:
+
+```bash
+ciris-server config set transport.port_mapping false --home <the node's home>
+```
+
+A node that an app starts, on a desktop or a phone, opens nothing until its owner
+says yes in the app. From 0.7.7 on a server install also takes WebSocket links on
+port 4244; `net.listen_ws` set to `[]` switches that off.
+
 ### Stopping: give the node 30 seconds or more
 
 A node stops cleanly on SIGTERM or SIGINT: the read API drains (up to 5 s, then

@@ -997,6 +997,15 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 false
             }
         };
+        // Whoever installs a server reads once per start that it asks for a
+        // port, and how to say no: nobody was asked (0.7.7).
+        if initial_config.port_mapping.is_none() && crate::host_kind::is_server_install() && !bootstrap_is_overridden() {
+            tracing::info!(
+                "This server asks your router to open a port, so that other nodes reach it directly. To switch \
+                 that off: ciris-server config set {} false, with the --home it runs on; it holds from the next start",
+                crate::config_reconcile::KEY_PORT_MAPPING
+            );
+        }
         let start = crate::mesh_runtime::MeshStart {
             identity_dir: cfg.identity_dir.clone(),
             data_dir: cfg.data_dir.clone(),
