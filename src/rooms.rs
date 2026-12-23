@@ -1707,6 +1707,70 @@ struct Proposed {
     expires_at_ms: u64,
 }
 
+/// **One dial to a node at a time.** An add starts two (the add's own, and the
+/// search for the contact's key). Edge gives each its own connection to the
+/// address in the code and keeps the later one only; the earlier one closes under
+/// the link just opened, and nothing passed between the two nodes for 12 s.
+#[derive(Default)]
+struct DialTurn(tokio::sync::Mutex<Option<(std::time::Instant, Result<(), String>)>>);
+
+impl DialTurn {
+    /// Dial, or take the outcome of the dial that was under way when this was
+    /// asked for. The second value: this call dialled.
+    async fn dial(
+        &self,
+        wait: std::time::Duration,
+        dial: impl std::future::Future<Output = Result<(), String>>,
+    ) -> (Result<(), String>, bool) {
+        let asked = std::time::Instant::now();
+        let Ok(mut last) = tokio::time::timeout(wait, self.0.lock()).await else {
+            return (Err("another dial to it is still under way".to_owned()), false);
+        };
+        // A caller who goes away mid-dial leaves no outcome: the next one dials.
+        if let Some((_, out)) = last.as_ref().filter(|(ended, _)| *ended >= asked) {
+            return (out.clone(), false);
+        }
+        let out = dial.await;
+        *last = Some((std::time::Instant::now(), out.clone()));
+        (out, true)
+    }
+}
+
+#[cfg(test)]
+mod dial_turn_tests {
+    use super::DialTurn;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    /// Two who ask at once share one dial and its outcome; a later one dials
+    /// anew, and so does one whose predecessor went away in the middle.
+    #[tokio::test]
+    async fn two_at_once_share_one_dial() {
+        let (turn, dials) = (DialTurn::default(), AtomicU32::new(0));
+        let once = |says: Result<(), String>| {
+            let dials = &dials;
+            async move {
+                dials.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                says
+            }
+        };
+        let long = Duration::from_secs(20);
+        let (a, b) = tokio::join!(turn.dial(long, once(Ok(()))), turn.dial(long, once(Err("a second dial".into()))));
+        assert_eq!((a, b), ((Ok(()), true), (Ok(()), false)));
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+        assert_eq!(turn.dial(long, once(Err("no way".into()))).await, (Err("no way".into()), true));
+        let gone = tokio::time::timeout(Duration::from_millis(10), turn.dial(long, once(Ok(())))).await;
+        assert!(gone.is_err());
+        assert_eq!(turn.dial(long, once(Ok(()))).await, (Ok(()), true));
+        assert_eq!(dials.load(Ordering::SeqCst), 4);
+
+        let (_, late) = tokio::join!(turn.dial(long, once(Ok(()))), turn.dial(Duration::from_millis(5), once(Ok(()))));
+        assert!(late.0.is_err() && !late.1, "it waits no longer than it was told to: {late:?}");
+    }
+}
+
 // ─── The host ───────────────────────────────────────────────────────────────
 
 /// Everything the room verbs need: the engine, the running mesh (its room
@@ -1788,6 +1852,8 @@ pub struct RoomsHost {
     /// Whether the person's device occurrence stands as it should, by the
     /// state of the store it was read in ([`Self::ensure_device_occurrence`]).
     device_placed: Arc<crate::shared_read::KeptReadings<bool>>,
+    /// The dials by code, by node ([`DialTurn`]).
+    dials: Arc<Mutex<BTreeMap<String, Arc<DialTurn>>>>,
 }
 
 /// What [`RoomsHost::sign_owed_receipts`] did.
@@ -2338,11 +2404,16 @@ impl RoomsHost {
             return None;
         }
         let code = self.voices().await.ok()?.contact_code(node).await.ok().flatten()?;
-        let out = mesh.dial_contact_code(&code, wait).await;
-        self.note(match &out {
-            Ok(()) => format!("contact {node}: dialled by its code, a link is open"),
-            Err(e) => format!("contact {node}: the dial by its code did not open a link: {e}"),
-        });
+        let turn = Arc::clone(
+            self.dials.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(node.to_owned()).or_default(),
+        );
+        let (out, dialled) = turn.dial(wait, mesh.dial_contact_code(&code, wait)).await;
+        if dialled {
+            self.note(match &out {
+                Ok(()) => format!("contact {node}: dialled by its code, a link is open"),
+                Err(e) => format!("contact {node}: the dial by its code did not open a link: {e}"),
+            });
+        }
         Some(out)
     }
 
@@ -3278,6 +3349,7 @@ impl RoomsHost {
             reach_owed: Arc::default(),
             installed: Arc::default(),
             device_placed: Arc::default(),
+            dials: Arc::default(),
         }
     }
 
@@ -6446,7 +6518,9 @@ impl RoomsHost {
                             break format!("{node}: {a:?}");
                         }
                         Err(_) if std::time::Instant::now() < until => {
-                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            // The route lands within a second or two of the
+                            // link, and a person waits for this answer.
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                         }
                         Err(e) => {
                             self.note_node_answer(person, &node, is_theirs, Err(&e));
