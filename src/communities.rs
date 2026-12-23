@@ -36,6 +36,7 @@ use crate::auth::gate::CapabilityVerb;
 use crate::auth::refusal::refuse;
 use crate::contacts_chat::{bearer_of, require_owner, require_verb, ChatState, Owner};
 use crate::rooms::{self, Message, Refusal, RoomView, Writer};
+use crate::shared_read::{tagged, unless_held};
 
 /// Longest room name accepted.
 const MAX_NAME_CHARS: usize = 200;
@@ -1254,7 +1255,8 @@ async fn list_messages(State(st): State<ChatState>, headers: HeaderMap, Path(id)
     };
     read_mail_unless_busy(&st, &headers, &owner).await;
     let room = id.clone();
-    st.list_once(&owner, "chat/messages", &id, |st, owner| async move { messages(&st, &owner, &room).await }).await
+    let read = |st: ChatState, owner: Owner| async move { tagged(messages(&st, &owner, &room).await).await };
+    unless_held(&headers, st.list_once(&owner, "chat/messages", &id, read).await)
 }
 
 async fn messages(st: &ChatState, owner: &Owner, id: &str) -> Response {
@@ -1556,11 +1558,17 @@ async fn list_files(State(st): State<ChatState>, headers: HeaderMap, Path(id): P
         Ok(o) => o,
         Err(r) => return r,
     };
-    match files(&st, &owner, &id).await {
+    let room = id.clone();
+    let read = |st: ChatState, owner: Owner| async move { tagged(room_files(&st, &owner, &room).await).await };
+    unless_held(&headers, st.list_once(&owner, "chat/files", &id, read).await)
+}
+
+async fn room_files(st: &ChatState, owner: &Owner, id: &str) -> Response {
+    match files(st, owner, id).await {
         Ok((room, fs)) => {
             let mut out = Vec::with_capacity(fs.len());
             for m in &fs {
-                out.push(file_json_full(&st, &room, m).await);
+                out.push(file_json_full(st, &room, m).await);
             }
             crate::room_moderation::hold_items(&st.rooms, &room, &owner.key_id, &mut out).await;
             Json(serde_json::json!({ "community_id": room.group, "files": out })).into_response()

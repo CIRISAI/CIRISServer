@@ -143,6 +143,8 @@ impl OpenedBindings {
             binding_key: binding_key_name(context.binding_key)?,
         };
         lock(&self.held).insert((context.room.to_owned(), room_key.to_owned()), b.clone());
+        // Who wrote a message is known now.
+        crate::shared_read::changed();
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
         Ok(b)
     }

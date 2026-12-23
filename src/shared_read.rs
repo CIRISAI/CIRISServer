@@ -39,6 +39,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use axum::body::Bytes;
 use axum::extract::Request;
 use axum::http::response::Parts;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use ciris_persist::ask::person::{Contact, ContactEnds};
@@ -311,6 +312,47 @@ impl SharedAnswers {
             .await;
         Response::from_parts(told.0.clone(), axum::body::Body::from(told.1.clone()))
     }
+}
+
+/// `answer` with an `ETag`: the hash of the very bytes it answers. An answer
+/// that differs in anything (a name, a hold, a word opened since) has another,
+/// so a client that holds the bytes may be told so without them. Only a
+/// success is tagged.
+pub(crate) async fn tagged(answer: Response) -> Response {
+    use sha2::Digest as _;
+    if answer.status() != StatusCode::OK {
+        return answer;
+    }
+    let (mut parts, body) = answer.into_parts();
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(b) => b,
+        Err(e) => panic!("the answer's body: {e}"),
+    };
+    let tag = format!("\"{}\"", hex::encode(&sha2::Sha256::digest(&bytes)[..16]));
+    if let Ok(tag) = HeaderValue::from_str(&tag) {
+        parts.headers.insert(header::ETAG, tag);
+    }
+    Response::from_parts(parts, axum::body::Body::from(bytes))
+}
+
+/// `answer`, or a bare 304 where the request says (`If-None-Match`) that its
+/// caller holds just that answer.
+pub(crate) fn unless_held(asked: &HeaderMap, answer: Response) -> Response {
+    let Some(tag) = answer.headers().get(header::ETAG).cloned() else { return answer };
+    let is_it = |t: &str| t == "*" || tag.to_str().is_ok_and(|tag| t.strip_prefix("W/").unwrap_or(t) == tag);
+    let held = asked
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| is_it(t.trim()));
+    if !held {
+        return answer;
+    }
+    let mut same = Response::new(axum::body::Body::empty());
+    *same.status_mut() = StatusCode::NOT_MODIFIED;
+    same.headers_mut().insert(header::ETAG, tag);
+    same
 }
 
 /// How many readings are kept at most (one per node, person or room asked
@@ -652,6 +694,27 @@ mod tests {
             Question::by(&owner("alice", None), "messages", "a room"),
             Question::by(&owner("alice", None), "messages", "another room")
         );
+    }
+
+    #[tokio::test]
+    async fn who_holds_the_answer_is_told_so_and_who_holds_another_is_answered() {
+        use axum::response::IntoResponse as _;
+        let answer = |words: &'static str| tagged(axum::Json(serde_json::json!({ "messages": [words] })).into_response());
+        let asking = |tag: &str| HeaderMap::from_iter([(header::IF_NONE_MATCH, HeaderValue::from_str(tag).expect("a tag"))]);
+        let first = answer("hello").await;
+        let tag = first.headers()[header::ETAG].to_str().expect("text").to_owned();
+        assert_eq!(unless_held(&HeaderMap::new(), first).status(), StatusCode::OK, "nobody said they hold it");
+        for says in [tag.clone(), format!("W/{tag}"), format!("\"other\", {tag}"), "*".to_owned()] {
+            let same = unless_held(&asking(&says), answer("hello").await);
+            assert_eq!(same.status(), StatusCode::NOT_MODIFIED, "{says}");
+            assert_eq!(same.headers()[header::ETAG].to_str().expect("text"), tag);
+            assert!(axum::body::to_bytes(same.into_body(), 1).await.expect("a body").is_empty());
+        }
+        let other = unless_held(&asking(&tag), answer("hello, you").await);
+        assert_eq!(other.status(), StatusCode::OK, "a new word is another answer");
+        assert_ne!(other.headers()[header::ETAG].to_str().expect("text"), tag);
+        let refused = unless_held(&asking("*"), tagged((StatusCode::NOT_FOUND, "no").into_response()).await);
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND, "a refusal is never held");
     }
 
     #[tokio::test]

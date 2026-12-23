@@ -404,6 +404,7 @@ impl RoomsHost {
     /// forgotten (opening a chat with that person again is a new start), and
     /// the call this device is in there ends. Each step is best effort.
     async fn leave_here(&self, group: &str, person: &str) {
+        self.opened.forget(group);
         if let Ok(voices) = self.voices().await {
             if let Err(e) = voices.drop_accepted(group).await {
                 tracing::debug!(error = %e, room = %group, "rooms: the accepted invitation of a room left is not dropped");

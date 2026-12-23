@@ -140,6 +140,14 @@ pub async fn held_for_viewer(rooms: &RoomsHost, room: &RoomView, items: &[RowId]
     };
     let now = chrono::Utc::now().timestamp_millis();
     let dir = rooms.engine.federation_directory();
+    // An item no flag names is shown, and with no flag held here no flag names
+    // one. Persist looks for them in a scan of the whole store, which it carries
+    // on at every change: an open chat asks this every few seconds.
+    if let Ok(flags) = ciris_persist::ask::rows::rows_by_family(dir.as_ref(), &rooms::flag_family()).await {
+        if flags.is_empty() {
+            return items.iter().map(|i| (*i, Hold::Shown)).collect();
+        }
+    }
     let page = match items_view(dir.as_ref(), &gid, items, &viewer.to_owned(), now).await {
         Ok(p) => p,
         Err(e) => return undecided_all(e.to_string()),
