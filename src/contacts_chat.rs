@@ -760,6 +760,9 @@ async fn contacts(st: &ChatState, owner: &Owner) -> Response {
     match ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await {
         Ok(rows) => {
             let mut contacts: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
+            // 0.7.8 (`FEATURE_SOURCE`): how each contact first came to this
+            // device, read once a contact (a person lists once per node).
+            let mut sources: std::collections::BTreeMap<String, Option<serde_json::Value>> = std::collections::BTreeMap::new();
             for h in &rows {
                 // The person themselves is never their own contact: a device
                 // joined by the add-device code records the dial hint of the
@@ -788,6 +791,15 @@ async fn contacts(st: &ChatState, owner: &Owner) -> Response {
                     Some(person) => st.rooms.names_for(&owner.key_id, person),
                     None => (None, None),
                 };
+                let key = h.identity.clone().unwrap_or_else(|| h.node.clone());
+                let source = match sources.get(&key) {
+                    Some(s) => s.clone(),
+                    None => {
+                        let s = st.rooms.contact_source(&owner.key_id, &key).await.map(|s| s.json());
+                        sources.insert(key, s.clone());
+                        s
+                    }
+                };
                 contacts.push(serde_json::json!({
                     "display_name": alias.clone().or_else(|| given.clone()),
                     "alias": alias,
@@ -815,6 +827,11 @@ async fn contacts(st: &ChatState, owner: &Owner) -> Response {
                     }
                     if let Some(started) = chat_started {
                         o.insert("chat_started".into(), serde_json::json!(started));
+                    }
+                    // Left out for a contact recorded before 0.7.8: how it
+                    // came was not kept then, and it is not guessed.
+                    if let Some(source) = source {
+                        o.insert("source".into(), source);
                     }
                 }
             }
@@ -858,6 +875,8 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
     // person made is one whose own end has not reached this node yet, and
     // its contact is not adopted (the person removed it).
     let mut ends: Option<std::collections::BTreeMap<String, u64>> = None;
+    // The names of this person's devices, read when a contact is adopted.
+    let mut device_names: Option<std::collections::HashMap<String, String>> = None;
     for c in contacts.iter() {
         if held.contains(&c.contact) || seen.contains(&c.contact) {
             continue;
@@ -967,6 +986,29 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
         if let Err(e) = st.rooms.note_contacts_accepted(&owner.key_id, std::slice::from_ref(&c.contact)).await {
             tracing::warn!(error = %e, "contacts: when an adopted contact was accepted is not kept on this device");
         }
+        // 0.7.8 (`FEATURE_SOURCE`): it came from another device of this
+        // person, and from which one, where that can be told and this node
+        // knows that device's name.
+        let mut stated = Vec::new();
+        for b in contacts.iter().filter(|b| b.contact == c.contact) {
+            stated.push((b.node.clone(), st.rooms.row_asserted_at(&b.binding).await));
+        }
+        let device = match first_stated_elsewhere(&stated, &owner.node_key_id) {
+            Some(node) => {
+                if device_names.is_none() {
+                    device_names = Some(crate::self_devices::labels_for(&st.engine, &owner.key_id).await);
+                }
+                device_names.as_ref().and_then(|names| names.get(&node).cloned())
+            }
+            None => None,
+        };
+        if let Err(e) = st
+            .rooms
+            .note_contact_source(&owner.key_id, &c.contact, crate::rooms::ContactHow::OtherDevice, device)
+            .await
+        {
+            tracing::warn!(error = %e, "contacts: how an adopted contact came is not kept on this device");
+        }
         tracing::info!(contact = %c.contact, nodes = named.len(), "contacts: recorded a contact added on another device of this person");
         adopted += 1;
     }
@@ -984,6 +1026,113 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
 /// latest end of it (`RoomsHost::contact_ends`).
 pub(crate) fn adopt_after(removed_at: Option<u64>, ended_at: Option<u64>, stated_ms: u64) -> bool {
     removed_at.is_none_or(|r| stated_ms > r) && ended_at.is_none_or(|e| stated_ms > e)
+}
+
+/// 0.7.8 (`FEATURE_SOURCE`): **which other device of the person a contact
+/// came from**: the node whose binding addressed to the contact was stated
+/// first. `bindings` is every binding of the person addressed to the
+/// contact, as `(the node it binds, when it was stated)`.
+///
+/// `None` where it cannot be told, and no device is named then: a binding
+/// whose instant does not read (it may be the first), two nodes that stated
+/// it in the same instant, or this node's own binding first (this node
+/// signed it for a device of the person that holds no key of theirs, and no
+/// row says which).
+///
+/// What it names is the device that first SIGNED the contact. For a contact
+/// added on a device that holds no key of the person, that is the device
+/// that signed for it.
+pub(crate) fn first_stated_elsewhere(bindings: &[(String, Option<u64>)], this_node: &str) -> Option<String> {
+    let mut first: Option<(&str, u64)> = None;
+    let mut tie = false;
+    for (node, at) in bindings {
+        let at = (*at)?;
+        match first {
+            Some((n, t)) if at > t || (at == t && n == node.as_str()) => {}
+            Some((_, t)) if at == t => tie = true,
+            _ => {
+                first = Some((node.as_str(), at));
+                tie = false;
+            }
+        }
+    }
+    let (node, _) = first?;
+    (!tie && node != this_node).then(|| node.to_owned())
+}
+
+/// 0.7.8 (`FEATURE_SOURCE`): **the contacts an add records on this device
+/// for the first time**, each by the key the list states (the person, or the
+/// node of a code that names no person). A contact that `held` names
+/// already was recorded before, by some way that may not have been kept: it
+/// gets no source from this add.
+fn first_recorded(
+    records: &[ciris_persist::federation::edition2::contact::DialHints],
+    held: &[ciris_persist::federation::edition2::contact::DialHints],
+) -> Vec<String> {
+    let mut out: Vec<String> = records
+        .iter()
+        .filter(|r| match r.identity.as_deref() {
+            Some(person) => !held.iter().any(|h| h.identity.as_deref() == Some(person)),
+            None => !held.iter().any(|h| h.node == r.node),
+        })
+        .map(|r| r.identity.clone().unwrap_or_else(|| r.node.clone()))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::{first_recorded, first_stated_elsewhere};
+    use ciris_persist::federation::edition2::contact::DialHints;
+
+    fn hint(node: &str, identity: Option<&str>) -> DialHints {
+        DialHints {
+            node: node.into(),
+            transport_identity: vec![0; 64],
+            hints: Vec::new(),
+            identity: identity.map(str::to_owned),
+            kind: None,
+            recorded_at_ms: 0,
+        }
+    }
+
+    /// A contact gets a source only when this add is the first record of it
+    /// here. One held from before (0.7.7, say) is not given the way of a
+    /// later add: its `source` stays absent.
+    #[test]
+    fn only_a_contact_new_to_this_device_gets_a_source() {
+        let held = [hint("bo-phone", Some("bo")), hint("a-bare-node", None)];
+        // Bo again, by a code that names another node of his: not new.
+        assert!(first_recorded(&[hint("bo-laptop", Some("bo"))], &held).is_empty());
+        // The bare node again: not new.
+        assert!(first_recorded(&[hint("a-bare-node", None)], &held).is_empty());
+        // Cy, by a code that names two nodes: new, once.
+        let cy = [hint("cy-phone", Some("cy")), hint("cy-laptop", Some("cy"))];
+        assert_eq!(first_recorded(&cy, &held), vec!["cy".to_owned()]);
+        // A node held bare, now named as a person's: the person is new.
+        assert_eq!(first_recorded(&[hint("a-bare-node", Some("di"))], &held), vec!["di".to_owned()]);
+        assert_eq!(first_recorded(&[hint("another-node", None)], &held), vec!["another-node".to_owned()]);
+    }
+
+    /// The device a contact came from is named only when the rows tell.
+    #[test]
+    fn the_other_device_is_the_one_that_stated_the_contact_first() {
+        let b = |node: &str, at: Option<u64>| (node.to_owned(), at);
+        let both = [b("laptop", Some(10)), b("phone", Some(20))];
+        assert_eq!(first_stated_elsewhere(&both, "phone"), Some("laptop".to_owned()));
+        assert_eq!(first_stated_elsewhere(&[b("phone", Some(20)), b("laptop", Some(10))], "phone"), Some("laptop".to_owned()));
+        // This node signed it first (for a device that holds no key): not told.
+        assert_eq!(first_stated_elsewhere(&both, "laptop"), None);
+        // One whose instant does not read may be the first: not told.
+        assert_eq!(first_stated_elsewhere(&[b("laptop", Some(10)), b("tablet", None)], "phone"), None);
+        // Two nodes in one instant: not told. The same node twice is one.
+        assert_eq!(first_stated_elsewhere(&[b("laptop", Some(10)), b("tablet", Some(10))], "phone"), None);
+        assert_eq!(first_stated_elsewhere(&[b("laptop", Some(10)), b("laptop", Some(10))], "phone"), Some("laptop".to_owned()));
+        assert_eq!(first_stated_elsewhere(&[b("tablet", Some(10)), b("laptop", Some(10)), b("phone", Some(5))], "desk"), Some("phone".to_owned()));
+        assert_eq!(first_stated_elsewhere(&[], "phone"), None);
+    }
 }
 
 #[cfg(test)]
@@ -1024,6 +1173,13 @@ struct AddContactRequest {
     /// devices. Read with `connect_request` only.
     #[serde(default)]
     introduction: Vec<String>,
+    /// 0.7.8 (`FEATURE_SOURCE`): the group (`community_id`) the person was
+    /// picked from, when the app's add came from a group's members. The
+    /// server cannot tell such an add from an ID typed in, so the app says
+    /// it. It is kept as the contact's way only where that group is one of
+    /// this owner's on this device.
+    #[serde(default)]
+    from_group: Option<String>,
 }
 
 /// What the node goes on with by itself once the contact is recorded
@@ -1034,6 +1190,8 @@ struct AddWork {
     /// Also ask to connect; with the signed rows (hex) that introduce the
     /// person's devices.
     connect: Option<Vec<String>>,
+    /// The group the app says the person was picked from (0.7.8).
+    from_group: Option<String>,
 }
 
 /// `POST /v1/contacts` — add a contact by fedID.
@@ -1087,7 +1245,8 @@ async fn add_contact(
     } else {
         None
     };
-    let work = AddWork { request_id: crate::connect_requests::id_of(&headers), connect };
+    let from_group = req.from_group.map(|g| g.trim().to_owned()).filter(|g| !g.is_empty());
+    let work = AddWork { request_id: crate::connect_requests::id_of(&headers), connect, from_group };
     // In a task of its own (0.7.7): an app that gives up while the person is
     // looked up (up to 12 s) must not leave the contact half recorded, and a
     // request that was asked for must be made.
@@ -1159,6 +1318,12 @@ async fn add_contact_for_owner(
     // resolves through the federation directory like their bare ID (CC 2.6.8:
     // "A code that carries none resolves through the federation directory").
     // 0.6.9 refused it ("the code names no node").
+    //
+    // 0.7.8 (`FEATURE_SOURCE`): what was handed in is a code or an ID. Read
+    // here, before a short code is turned into the ID it stands for.
+    let by_code = !key_id.trim().starts_with("urn:ietf:params:oauth:ckt:sha-256:");
+    // Whether the person had asked first: read below, for an add by ID.
+    let mut they_asked = false;
     let key_id = match ciris_verify_core::edition2::fedcode::FedCodeE2::decode(key_id.trim()) {
         Ok(c) if c.kind == ciris_verify_core::edition2::fedcode::Kind::User && c.nodes.is_empty() => {
             ciris_verify_core::edition2::identity_ref(&c.kid)
@@ -1171,6 +1336,8 @@ async fn add_contact_for_owner(
             Ok(v) => v.into_iter().filter(|(who, ..)| *who == key_id).map(|(_, node, ..)| node).collect(),
             Err(_) => Vec::new(),
         };
+        // Their owner binding addressed to this owner is held: they asked.
+        they_asked = !nodes.is_empty();
         if key_id == owner.key_id || nodes.iter().any(|n| *n == owner.node_key_id) {
             return refuse(
                 StatusCode::BAD_REQUEST,
@@ -1240,15 +1407,22 @@ async fn add_contact_for_owner(
     let dir = st.engine.federation_directory();
     // New vs already held: any node this code names that wasn't recorded
     // makes it a fresh add (0.5's freshly_emitted).
-    let held: std::collections::BTreeSet<String> =
-        match ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await {
-            Ok(l) => l.into_iter().map(|h| h.node).collect(),
-            Err(e) => {
-                tracing::debug!(error = %e, "contacts: held dial hints unreadable; the add reads as fresh");
-                Default::default()
-            }
-        };
+    let before = ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await;
+    let held: std::collections::BTreeSet<String> = match &before {
+        Ok(l) => l.iter().map(|h| h.node.clone()).collect(),
+        Err(e) => {
+            tracing::debug!(error = %e, "contacts: held dial hints unreadable; the add reads as fresh");
+            Default::default()
+        }
+    };
     let freshly_added = records.iter().any(|h| !held.contains(&h.node));
+    // 0.7.8 (`FEATURE_SOURCE`): the contacts this add records here for the
+    // first time. Where what was held does not read, none is taken to be
+    // new: a way is kept only for a contact known to be new.
+    let first_here: Vec<String> = match &before {
+        Ok(l) => first_recorded(&records, l),
+        Err(_) => Vec::new(),
+    };
     for h in &records {
         if let Err(e) = dir.put_dial_hints(h).await {
             return crate::auth::refusal::refuse_detail(
@@ -1285,6 +1459,20 @@ async fn add_contact_for_owner(
     };
     if let Err(e) = st.rooms.note_contacts_accepted(&owner.key_id, &accepted).await {
         tracing::warn!(error = %e, "contacts: when the contact was accepted is not kept on this device");
+    }
+    // 0.7.8 (`FEATURE_SOURCE`): how each contact new to this device came,
+    // kept once. `GET /v1/contacts` states it as `source`.
+    if !first_here.is_empty() {
+        let from_group = match work.from_group.as_deref() {
+            Some(group) => st.rooms.is_group_of(&owner.key_id, group).await,
+            None => false,
+        };
+        let how = crate::rooms::ContactHow::of_add(by_code, they_asked, from_group);
+        for contact in &first_here {
+            if let Err(e) = st.rooms.note_contact_source(&owner.key_id, contact, how, None).await {
+                tracing::warn!(error = %e, "contacts: how the contact came is not kept on this device");
+            }
+        }
     }
     let first = &records[0];
     // This request addresses the rows itself (below): the catch-up leaves the
@@ -1333,7 +1521,7 @@ async fn add_contact_for_owner(
     // The connect request, once the contact and its addressed rows are written
     // (0.7.7). From here it is the node's own work: this call only names it. A
     // code that names a node and no person has nobody to connect with.
-    let AddWork { request_id, connect } = work;
+    let AddWork { request_id, connect, .. } = work;
     let ask_for = |person: &str, introduction: Vec<String>| crate::connect_requests::Ask {
         owner: owner.key_id.clone(),
         person: person.to_owned(),
@@ -1660,6 +1848,27 @@ async fn withdrawal_pen(
 /// `DELETE /v1/contacts/{key_id}` signs the end of the contact and sends it: to
 /// the person's other devices and to the contact's (0.7.7, CIRISServer#956).
 pub const FEATURE_REMOVE_ENDS_CONTACT: &str = "contacts:remove-ends-contact";
+
+/// Each contact of `GET /v1/contacts` says how it first came to this device
+/// (0.7.8): `source: {"how", "at", "device"}`.
+///
+/// * `how`: `contact_request` (this person said yes to their request),
+///   `other_device` (added on another device of this person), `code`,
+///   `group` (picked from the members of a group; the app says so with
+///   `from_group` on `POST /v1/contacts`), or `id`.
+/// * `at`: when this device first recorded the contact, RFC 3339.
+/// * `device`: for `other_device`, the name of the device that first signed
+///   the contact, where the rows tell which it was and this node knows its
+///   name; else `null`.
+///
+/// It is kept once and a later way never replaces it. A contact recorded
+/// before 0.7.8 has no `source`: the member is left out, never guessed. A
+/// contact removed and added again is a new contact with its own way.
+///
+/// Why: on a person's second device every contact was nameless for a while
+/// (0.7.7, 2026-12-23), the list said nothing else about them, and the
+/// person invited a wrong one.
+pub const FEATURE_SOURCE: &str = "contacts:source";
 
 /// `DELETE /v1/contacts/{key_id}` — remove a contact (0.6 rev 18): every
 /// dial-hint record whose node or named identity is `key_id` (a person's
