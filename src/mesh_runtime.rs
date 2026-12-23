@@ -1989,7 +1989,7 @@ mod direct_settings_tests {
         let more = direct_settings(false, None, &seats, None, None, &seats).rns.unwrap();
         assert_eq!(more.facilitator.as_deref(), Some("203.0.113.9:4242"));
         assert_eq!(more.facilitators, ["198.51.100.1:4242", "198.51.100.2:4242"]);
-        let many: Vec<SocketAddr> = (1..9).map(|i| SocketAddr::from(([198, 51, 100, i], 4242))).collect();
+        let many: Vec<std::net::SocketAddr> = (1..9).map(|i| std::net::SocketAddr::from(([198, 51, 100, i], 4242))).collect();
         assert_eq!(direct_settings(false, None, &many, None, None, &many).rns.unwrap().facilitators.len(), 3);
         let named = direct_settings(false, None, &seats, Some("192.0.2.5:5000"), None, &seats).rns.unwrap();
         assert!(named.facilitators.is_empty(), "one named by hand stays the only one");
