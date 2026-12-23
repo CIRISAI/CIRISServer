@@ -687,6 +687,10 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 // tried again by itself, and can be followed
                 // (`GET /v1/contacts/connect-requests`).
                 crate::connect_requests::FEATURE.to_owned(),
+                // 0.7.7 (#956): removing a contact ends it on the person's
+                // other devices and tells the contact's. The app says so
+                // before the act; up to 0.7.6 nothing was sent.
+                crate::contacts_chat::FEATURE_REMOVE_ENDS_CONTACT.to_owned(),
             ];
             // 0.7.4: the routes this node does not serve reach its folded
             // agent through it (`crate::proxy::BrainProxy`).

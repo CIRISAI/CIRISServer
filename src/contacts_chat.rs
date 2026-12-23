@@ -1657,6 +1657,10 @@ async fn withdrawal_pen(
     })
 }
 
+/// `DELETE /v1/contacts/{key_id}` signs the end of the contact and sends it: to
+/// the person's other devices and to the contact's (0.7.7, CIRISServer#956).
+pub const FEATURE_REMOVE_ENDS_CONTACT: &str = "contacts:remove-ends-contact";
+
 /// `DELETE /v1/contacts/{key_id}` — remove a contact (0.6 rev 18): every
 /// dial-hint record whose node or named identity is `key_id` (a person's
 /// identity removes each of their nodes). A removed contact keeps none.
