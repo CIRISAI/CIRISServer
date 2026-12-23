@@ -330,3 +330,42 @@ Refusals (ids unchanged from earlier rounds; sentences proposed):
 
 - The Client: the `held_reason`, `classes`, `may_reveal` and `flags` members, and `moderation_undecided`.
 - Persist: the private-room viewer above.
+
+---
+
+# Round 4 (branch `wip/077/flags-2`, on 38fad54b)
+
+Not compiled, not run. The worktree did not need moving.
+
+1. **`room:moderation` is not named.**
+   - `src/conformance.rs`: the 3 lines from round 3 are removed.
+   - `src/room_moderation.rs` gains `FEATURE_NAMED: bool = false`. Its comment says the word is named once moderation is proven on a real node and blocking a person holds (Eric's ruling via the Client, CIRISClient#512), and that the hold is in force without it.
+   - `HOLD_IN_FORCE` stays true and every read path still holds.
+   - The unit test `the_word_is_named_while_the_hold_is_in_force` became `the_word_is_named_only_when_ruled`, which asserts that `conformance.rs` names `room_moderation::FEATURE` exactly when `FEATURE_NAMED` is true.
+   - The module doc is updated.
+   - Harness: `flags2`/`flags3` no longer fail on a missing word. They record each node's answer in a `flags:feature` step and assert the hold regardless.
+2. **A reveal that cannot open anything is refused.**
+   - `RoomsHost::reveal_item` (`src/rooms/flags.rs`) first asks `room_moderation::held_for_viewer` for the item, with the reader's key in the room (`w.pen.iss`).
+   - `Held` with empty `classes` answers 409 `moderation.cannot_be_shown`, and no consent row is written.
+   - `Held` with classes writes one consent per class persist names.
+   - Otherwise (`Shown`, `Undecided`, `ShownByChoice`) it falls back to the classes of the standing flags, with `moderation.nothing_to_reveal` where none stand.
+   - This adds one page read (one item) to a reveal. No test reaches `cannot_be_shown`: it needs a report whose 48-hour window has closed undefended, and the suite has no clock for that.
+3. **Words.**
+   - `moderation_undecided`: "This message is held while this device checks a moderator's flag on it. It shows if the flag doesn't stand."
+   - `moderation.delegate_may_not_act`: "This sign-in acts for the owner, and that doesn't include flagging or choosing to see held messages."
+   - `moderation.cannot_be_shown`: the `removed` sentence, as worded in 5.
+   - `classes`, `flag` and `flags[].class` carry the class ids from the rows (`reported`, `infohazard`), never words.
+4. **The viewer's consent: placement and cite, checked.**
+   - `view_consent` (persist `src/ask/moderation.rs:578`) is drafted from the same `RoomAct` as the flag. Its members are `cohort_scope: "community"` and `community_id: <room group>` (`RoomAct::members`, `room_parts(GroupKind::Community)`), the same placement a room message or file has (`ContentFacts{kind: GroupKind::Community, group}`).
+   - It names the item under `refs.also.cites` and no other row.
+   - Persist's `placed_beside` / `placement_of` compares exactly `(cohort_scope, community_id)` of item and consent, so ours is counted.
+   - The reader's key is the room key in a private room (`viewer_in`, and in reveal the room-key writer), matching Persist's answer.
+5. **The 48 hours.** Persist does not tell the liftable state from the final one.
+   - `page_item` returns `Held { flags: [], classes: [] }` as soon as `members_report_removed(dir, room, flag, now)` reads `Removed`.
+   - That function calls `report_state(.., lifted_act: None, ..)` (`moderation.rs:1307-1322`), so no lift by the members within the `CommunityStandards` window of CC 4.5.3 is read there. The answer is the same before and after that window ends.
+   - Neither the server nor the app can tell "can still be lifted" from "removed for good". The sentence should therefore not say "for good". Proposed for `removed` and for `moderation.cannot_be_shown`: "This was reported and nobody kept it within 48 hours, so it isn't shown."
+   - To ask Persist: a field on `Held` (or a separate state) for a report that closed undefended while the members' lift window is still open.
+
+Files this round: `src/conformance.rs` (3 lines removed), `src/room_moderation.rs` (`FEATURE_NAMED`, doc, one unit test), `src/rooms/flags.rs` (`reveal_item`), `harness/scenarios_077/flags_scenarios.py` (the hold no longer gated on the word).
+
+New reason id: `moderation.cannot_be_shown` (409). Feature words: none named.

@@ -26,8 +26,8 @@
 //! page, which asks persist's `ask::moderation::items_view` (63.4.0) through
 //! [`held_for_viewer`]. A withheld item keeps its envelope and loses its
 //! content; an undecided one is withheld too (fail closed) and shows by itself
-//! once it can be decided. The node names [`FEATURE`] in `features` of
-//! `GET /v1/federation/conformance`.
+//! once it can be decided. The node does not name [`FEATURE`] yet (see
+//! [`FEATURE_NAMED`]).
 #![allow(clippy::result_large_err)]
 
 use axum::extract::{Path, State};
@@ -47,6 +47,13 @@ use crate::rooms::{self, ItemFlagsView, Refusal, RoomView, RoomsHost, Writer};
 /// The word a node names in `features` of `GET /v1/federation/conformance`
 /// when flags HOLD items on its read path (CIRISServer#911, 2026-12-18).
 pub const FEATURE: &str = "room:moderation";
+
+/// Whether the node names [`FEATURE`]. Not yet (the Client, on Eric's ruling,
+/// 2026-12-22): the app's moderation screens stay off until moderation is
+/// proven on a real node and blocking a person holds first (CIRISClient#512).
+/// The hold itself is in force without the word: every app reads the hiding.
+/// Name it (push it in `conformance.rs`) when both are true.
+pub const FEATURE_NAMED: bool = false;
 
 // ─── The hold on the read path ──────────────────────────────────────────────
 
@@ -464,7 +471,7 @@ pub(crate) fn routes() -> Router<ChatState> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_hold, withholds, HeldBy, Hold, FEATURE, HOLD_IN_FORCE, UNDECIDED, WITHHELD};
+    use super::{apply_hold, withholds, HeldBy, Hold, FEATURE, FEATURE_NAMED, HOLD_IN_FORCE, UNDECIDED, WITHHELD};
 
     fn by() -> HeldBy {
         HeldBy {
@@ -570,11 +577,11 @@ mod tests {
         assert_eq!(FEATURE, "room:moderation");
     }
 
-    /// The node names the word while the read path holds (CIRISClient#512
-    /// turns the moderation ladder on from it).
+    /// The node names the word only once [`FEATURE_NAMED`] says so; the hold
+    /// is in force either way (CIRISClient#512 turns the ladder on from it).
     #[test]
-    fn the_word_is_named_while_the_hold_is_in_force() {
+    fn the_word_is_named_only_when_ruled() {
         let src = include_str!("conformance.rs");
-        assert_eq!(src.contains("room_moderation::FEATURE"), HOLD_IN_FORCE);
+        assert_eq!(src.contains("room_moderation::FEATURE"), FEATURE_NAMED);
     }
 }
