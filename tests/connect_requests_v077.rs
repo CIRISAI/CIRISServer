@@ -442,7 +442,15 @@ async fn work_dropped_at_any_moment_leaves_no_room_without_its_pair() {
     // The founding itself, dropped after one poll, after two, and so on until
     // it gets through.
     let mut through = None;
-    for polls in 1..2_000 {
+    // Every poll at first, then in growing steps: each try founds a room of its
+    // own, and every one of some hundred points took over 25 minutes.
+    let mut points = Vec::new();
+    let mut at = 1usize;
+    while at < 4_000 {
+        points.push(at);
+        at += 1 + at / 6;
+    }
+    for polls in points {
         let other = nobody(10_000 + polls);
         let f = AtMost { f: Some(Box::pin(n.rooms.found_for_pair(&n.pen, &other))), left: polls };
         if let Some(r) = f.await {

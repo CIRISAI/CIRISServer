@@ -64,6 +64,16 @@ struct WaitingAnswer {
     since_ms: u64,
     /// When its key was last challenged.
     asked_ms: u64,
+    /// How often it was challenged again.
+    #[serde(default)]
+    asks: u32,
+}
+
+/// How long after a challenge the next one goes, given how many went again: the
+/// first may have been lost with its envelope (`held`). Few: each comes with this
+/// person's rows, and a mail node keeps 256 KiB for one recipient.
+fn next_challenge_ms(asks: u32) -> Option<u64> {
+    [120_000, 1_800_000].get(usize::try_from(asks).ok()?).copied()
 }
 
 /// `row` changed who is in `room` for the key `member`: let in, left, removed.
@@ -297,10 +307,14 @@ impl RoomsHost {
             LetIn::No(why) => {
                 let _ = voices.drop_waiting_answer(&room.group, joiner).await;
                 let _ = voices.drop_offer(&room.group, joiner).await;
+                let _ = voices.drop_sent_proposal(&room.group, joiner).await;
                 tracing::info!(target: requests::LOG_TARGET, "room {}: a yes from {} lets nobody in: {why}", short(&room.group), short(&from));
                 Err(refused(&room.group, joiner, &why))
             }
             LetIn::Waits(why) | LetIn::WaitsForProof(why) => {
+                // Once it can be told, the key is proposed anew: its holder
+                // accepts one proposal once.
+                let _ = voices.drop_sent_proposal(&room.group, joiner).await;
                 let mut all = voices.waiting_answers().await.map_err(store)?;
                 if !all.iter().any(|w| w.room == room.group && w.key == joiner) {
                     all.sort_by_key(|w| w.since_ms);
@@ -309,7 +323,7 @@ impl RoomsHost {
                         let _ = voices.drop_offer(&old.room, &old.key).await;
                     }
                     let now = now_ms();
-                    let w = WaitingAnswer { room: room.group.clone(), key: joiner.to_owned(), since_ms: now, asked_ms: now };
+                    let w = WaitingAnswer { room: room.group.clone(), key: joiner.to_owned(), since_ms: now, asked_ms: now, asks: 0 };
                     voices.put_waiting_answer(&w).await.map_err(store)?;
                     tracing::info!(target: requests::LOG_TARGET, "room {}: a yes from {} waits, and nobody is let in: {why}", short(&room.group), short(&from));
                     if for_proof {
@@ -329,6 +343,7 @@ impl RoomsHost {
         let Ok(voices) = self.voices().await else { return };
         let _ = voices.drop_waiting_answer(&w.room, &w.key).await;
         let _ = voices.drop_offer(&w.room, &w.key).await;
+        let _ = voices.drop_sent_proposal(&w.room, &w.key).await;
         tracing::info!(target: requests::LOG_TARGET, "room {}: a yes that waited is let go: {why}", short(&w.room));
     }
 
@@ -365,9 +380,10 @@ impl RoomsHost {
                     self.let_go(&w, "it is not the invited person's").await;
                 }
                 // The challenge may have been lost with its envelope: once more.
-                LetIn::WaitsForProof(_) if now.saturating_sub(w.asked_ms) > ANSWER_WAITS_MS / 8 => {
+                LetIn::WaitsForProof(_) if next_challenge_ms(w.asks).is_some_and(|ms| now.saturating_sub(w.asked_ms) > ms) => {
                     self.bindings.drop_pending(&w.room, &w.key);
                     w.asked_ms = now;
+                    w.asks += 1;
                     let _ = voices.put_waiting_answer(&w).await;
                 }
                 LetIn::Waits(_) | LetIn::WaitsForProof(_) => {}
@@ -391,6 +407,8 @@ impl RoomsHost {
         }
         let _ = voices.drop_offer(room, joiner).await;
         let _ = voices.drop_waiting_answer(room, joiner).await;
+        let _ = voices.drop_sent_proposal(room, joiner).await;
+        voices.forget_sent("propose", room, Some(joiner)).await;
     }
 }
 

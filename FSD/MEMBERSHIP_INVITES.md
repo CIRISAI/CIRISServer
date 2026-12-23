@@ -426,3 +426,14 @@ person too, so a joiner on 0.7.6 answers it.
 
 A room key that was never seated is no seat: two hours after a yes that came to
 nothing, the invitee's node shows a new invitation again.
+
+### Mail that a mail node holds
+
+`held` is not `delivered` (`src/rooms/held.rs`). A mail node passes an envelope on to
+a link that answers for its recipient, says `held`, and keeps no copy; the link of a
+node that was just killed still stands for some 17 seconds. So a held yes, proposal,
+invitation or a contact's rows goes again in a fresh envelope after 30 seconds, a yes
+and a proposal once more after 30 minutes, and stops when its effect is seen: the
+proposal came, the key is let in, the person reads themselves in the room. A leave to
+the person's own device goes again every two hours for as long as it lives. The same
+yes twice is one answer, with one proposal.

@@ -261,6 +261,8 @@ mod connect;
 mod blocked_answer;
 // 0.7.7: who a yes lets into a private room.
 mod let_in;
+// 0.7.7: mail that a mail node holds goes again until something comes of it.
+mod held;
 // 0.7.7: who an invitation is from; the claim is proven first.
 mod inviter_proof;
 pub(crate) use inviter_proof::{InviterProof, Theirs};
@@ -668,6 +670,23 @@ struct Outgoing {
     kind: String,
     /// When its life ends (ms).
     expires_ms: u64,
+    /// The room it is about, and the room key it is from or for (`held::about`).
+    #[serde(default)]
+    room: String,
+    #[serde(default)]
+    key: String,
+    /// An answer that says yes.
+    #[serde(default)]
+    yes: bool,
+    /// When a mail node was read to hold it; it may go again (`held`).
+    #[serde(default)]
+    held_ms: Option<u64>,
+    /// How often it went again.
+    #[serde(default)]
+    repeats: u32,
+    /// The envelope id it went under last, when not `id`.
+    #[serde(default)]
+    sent_as: Option<String>,
 }
 
 pub struct Voices {
@@ -1460,6 +1479,15 @@ impl Inbox {
 }
 
 impl Inbox {
+    /// What became of `id`, which went again under another id.
+    fn it_was(&self, id: [u8; 16], outcome: &str) {
+        self.outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, outcome.to_owned());
+        self.settled.notify_one();
+    }
+
     /// Forget what became of `id`: it is being sent again.
     fn forget_outcome(&self, id: &[u8; 16]) {
         self.outcomes
@@ -6576,7 +6604,9 @@ impl RoomsHost {
             .as_ref()
             .ok_or_else(|| Refusal::new(503, "membership.no_mesh", "The mesh isn't running on this device, so nothing can be sent."))?;
         let len = sealed.len();
-        let kind = cde::decode(pt).ok().and_then(|v| text_of(&v, "t")).unwrap_or_default();
+        let said_in_it = cde::decode(pt).ok();
+        let kind = said_in_it.as_ref().and_then(|v| text_of(v, "t")).unwrap_or_default();
+        let (room, key, yes) = said_in_it.as_ref().map(held::about).unwrap_or_default();
         // Kept before it is handed over: edge holds an outstanding envelope
         // in memory only (CIRISServer#962).
         let kept = Outgoing {
@@ -6585,6 +6615,12 @@ impl RoomsHost {
             sealed: hex::encode(&sealed),
             kind: kind.clone(),
             expires_ms: now_ms().saturating_add(u64::from(INVITE_TTL_S) * 1000),
+            room,
+            key,
+            yes,
+            held_ms: None,
+            repeats: 0,
+            sent_as: None,
         };
         match self.voices().await {
             Ok(vs) => {
@@ -6610,11 +6646,12 @@ impl RoomsHost {
         Ok(hex::encode(id))
     }
 
-    /// Settle the outbox: an envelope edge delivered, or a forwarder holds,
-    /// is done; one whose life ended is dropped; one edge could not route,
-    /// let expire, or never heard of in this process (the node restarted
-    /// with it outstanding) is handed over again, the same bytes under the
-    /// same id.
+    /// Settle the outbox: an envelope edge delivered is done; one a forwarder
+    /// holds goes again in a fresh envelope while nothing came of it
+    /// (`held`), and is done otherwise; one whose life ended is dropped; one
+    /// edge could not route, let expire, or never heard of in this process
+    /// (the node restarted with it outstanding) is handed over again, the same
+    /// bytes under the same id.
     async fn settle_outbox(&self) {
         let Ok(voices) = self.voices().await else { return };
         let entries = match voices.outbox().await {
@@ -6625,21 +6662,59 @@ impl RoomsHost {
             }
         };
         let now = now_ms();
-        for e in entries {
+        for mut e in entries {
             let mut id = [0u8; 16];
             let mut rcpt = [0u8; 32];
             let sealed = hex::decode(&e.sealed).unwrap_or_default();
-            if hex::decode_to_slice(&e.id, &mut id).is_err()
+            if hex::decode_to_slice(e.sent_as.as_ref().unwrap_or(&e.id), &mut id).is_err()
                 || hex::decode_to_slice(&e.rcpt, &mut rcpt).is_err()
                 || sealed.is_empty()
             {
                 let _ = voices.drop_outbox(&e.id).await;
                 continue;
             }
-            let outcome = self.inbox.outcome(&id);
-            let done = matches!(outcome.as_deref(), Some("delivered" | "held"))
-                || outcome.as_deref() == Some(ENVELOPE_INVALID);
+            let mut outcome = self.inbox.outcome(&id);
             let left_s = e.expires_ms.saturating_sub(now) / 1000;
+            let handed = self.handed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&id);
+            // What edge said is in memory only: held before a restart is held.
+            if outcome.is_none() && !handed && e.held_ms.is_some() {
+                outcome = Some("held".to_owned());
+            }
+            let mut held_over = false;
+            if outcome.as_deref() == Some("held") {
+                let mut next = held::next_repeat(&e, left_s);
+                if next.is_some() && !self.still_wanted(&e).await {
+                    next = None;
+                }
+                match next {
+                    Some(wait) => {
+                        let since = match e.held_ms {
+                            Some(at) => at,
+                            None => {
+                                e.held_ms = Some(now);
+                                if let Err(err) = voices.put_outbox(&e).await {
+                                    tracing::debug!(envelope = %e.id, error = %err, "rooms: that an envelope is held is not kept");
+                                }
+                                now
+                            }
+                        };
+                        if now.saturating_sub(since) < u64::try_from(wait.as_millis()).unwrap_or(u64::MAX) {
+                            continue;
+                        }
+                        self.send_held_again(voices, e, rcpt, sealed, left_s).await;
+                        continue;
+                    }
+                    None => held_over = true,
+                }
+            }
+            if outcome.as_deref() == Some("delivered") && e.sent_as.is_some() {
+                // Whoever asks about it knows it by its first id.
+                let mut first = [0u8; 16];
+                if hex::decode_to_slice(&e.id, &mut first).is_ok() {
+                    self.inbox.it_was(first, "delivered");
+                }
+            }
+            let done = held_over || matches!(outcome.as_deref(), Some("delivered" | ENVELOPE_INVALID));
             if done || left_s == 0 {
                 if !done {
                     tracing::info!(envelope = %e.id, kind = %e.kind, last = ?outcome, "rooms: a sealed envelope's life ended undelivered; it is dropped from the outbox");
@@ -6649,7 +6724,6 @@ impl RoomsHost {
                 self.rate_waits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
                 continue;
             }
-            let handed = self.handed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&id);
             let again = match outcome.as_deref() {
                 Some("no_route" | "expired") => true,
                 // The receiving node's budget for this link is spent: the
@@ -6690,6 +6764,45 @@ impl RoomsHost {
                 }
                 Err(err) => tracing::info!(envelope = %e.id, error = %err, "rooms: an outbox envelope was not handed over; tried again on the next pass"),
             }
+        }
+    }
+
+    /// Send a held envelope again: the same sealed bytes in a fresh envelope (a
+    /// mail node passes one id on once). See `held`.
+    async fn send_held_again(&self, voices: &Voices, mut e: Outgoing, rcpt: [u8; 32], sealed: Vec<u8>, left_s: u64) {
+        let Some(m) = self.mesh() else { return };
+        let g = m.handle().await;
+        let Some(h) = g.as_ref() else { return };
+        let Ok(fresh) = rand32() else { return };
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&fresh[..16]);
+        let last = e.sent_as.replace(hex::encode(id)).unwrap_or_else(|| e.id.clone());
+        e.repeats += 1;
+        e.held_ms = None;
+        // Kept first: after a restart it is this one that is handed over.
+        if let Err(err) = voices.put_outbox(&e).await {
+            tracing::info!(envelope = %e.id, error = %err, "rooms: a held envelope is not sent again now; tried on the next pass");
+            return;
+        }
+        let ttl = u32::try_from(left_s).unwrap_or(INVITE_TTL_S).clamp(1, INVITE_TTL_S);
+        match h.send_sealed(id, rcpt, ttl, SealedScope::Stranger, Arc::from(sealed)) {
+            Ok(()) => {
+                self.handed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
+                let mut old = [0u8; 16];
+                if hex::decode_to_slice(&last, &mut old).is_ok() {
+                    self.handed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&old);
+                }
+                tracing::info!(
+                    envelope = %e.id,
+                    again_as = %hex::encode(id),
+                    kind = %e.kind,
+                    recipient = %hex::encode(&rcpt[..6]),
+                    time = e.repeats,
+                    "rooms: a mail node held this envelope and nothing came of it; it goes again in a fresh one"
+                );
+            }
+            // Not handed: the next pass hands it over, as after a restart.
+            Err(err) => tracing::info!(envelope = %e.id, error = %err, "rooms: a held envelope was not handed over again; tried on the next pass"),
         }
     }
 
@@ -8354,15 +8467,27 @@ impl RoomsHost {
         if rcpts.is_empty() {
             return Err(said(400, "membership.invitee_malformed", "That person's identity couldn't be read.", joiner));
         }
-        let (proposal, prow) = self.propose(room, &w, Some(&voice), joiner).await?;
-        let pt = cde::encode(&map(vec![
-            ("t", t("propose")),
-            ("room", t(&room_id)),
-            ("proposal", Value::Bytes(proposal)),
-            ("inviter", t(w.iss())),
-            ("inviter_kem", Value::Bytes(voice.kem_pub().map_err(store)?)),
-            ("inviter_record", Value::Bytes(hex::decode(&voice.record_statement).map_err(store)?)),
-        ]));
+        // A yes that comes twice is one answer (`held`): one proposal.
+        let (prow, pt) = match self.proposed_before(&room_id, joiner).await {
+            held::ProposedBefore::JustNow => {
+                self.note(format!("a second copy of the yes of {joiner} in {room_id}: its key was proposed a moment ago"));
+                return Ok(());
+            }
+            held::ProposedBefore::Again(row, text) => (row, text),
+            held::ProposedBefore::No => {
+                let (proposal, prow) = self.propose(room, &w, Some(&voice), joiner).await?;
+                let text = cde::encode(&map(vec![
+                    ("t", t("propose")),
+                    ("room", t(&room_id)),
+                    ("proposal", Value::Bytes(proposal)),
+                    ("inviter", t(w.iss())),
+                    ("inviter_kem", Value::Bytes(voice.kem_pub().map_err(store)?)),
+                    ("inviter_record", Value::Bytes(hex::decode(&voice.record_statement).map_err(store)?)),
+                ]));
+                (prow, text)
+            }
+        };
+        self.proposing(&room_id, joiner, &pt).await;
         let mut refused: Option<Refusal> = None;
         let mut sent = false;
         for rcpt in rcpts {
@@ -8502,6 +8627,8 @@ impl RoomsHost {
         ]));
         let rcpt = identity_ref_thumbprint(&inviter).ok_or_else(|| store("the inviter is not an identity reference"))?;
         let kem = hex::decode(&inviter_kem).map_err(store)?;
+        // The proposal is what the yes was for: only the acceptance may go again.
+        voices.forget_sent("answer", &room, None).await;
         self.send_envelope(rcpt, &kem, &pt).await?;
         voices.put_answered(&room, &pid).await.map_err(store)?;
         Ok(())
