@@ -152,7 +152,7 @@ async fn comes_to(n: &Node, person: &str, stage: &str, secs: u64) -> Value {
 
 async fn invitation_from(n: &Node, person: &str) -> Option<Value> {
     let (_, v) = n.get("/v1/self/invites").await;
-    v["invites"].as_array().and_then(|l| l.iter().find(|i| i["chat_with"] == json!(person)).cloned())
+    v["invites"].as_array().and_then(|l| l.iter().find(|i| i["claims_to_be"] == json!(person)).cloned())
 }
 
 /// A person nobody is: an id that reads, whose rows no node holds.
@@ -674,7 +674,8 @@ async fn an_older_senders_invitation_is_accepted_once_it_is_proven() {
 
     let listed = invited_into(&a, &theirs.group).await.expect("listed");
     assert!(listed["inviter_proven"].is_null() && listed.get("inviter_proven").is_some(), "B's node is not known here: {listed}");
-    assert_eq!(listed["chat_with"], json!(b.person), "{listed}");
+    assert_eq!(listed["claims_to_be"], json!(b.person), "{listed}");
+    assert!(listed["chat_with"].is_null(), "an app that knows no inviter_proven must not draw it as B's: {listed}");
     assert!(a_line_with(&format!("from {}", short(&b.person)), "is NOT proven").is_some(), "the log does not say it is unproven");
 
     let (st, v) =

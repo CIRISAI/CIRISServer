@@ -131,7 +131,7 @@ async fn one_pair_room_per_person() {
     .await
     .expect("step 3: B's inbox never held the invitation");
     assert_eq!(got["is_pair_room"], json!(true), "step 3: {got}");
-    assert_eq!(got["chat_with"], json!(a.person), "step 3: {got}");
+    assert_eq!(got["claims_to_be"], json!(a.person), "step 3: {got}");
     println!("step 3: B holds a pair invitation from A");
 
     // 4. B presses "open chat" on A: that accepts A's invitation (no second

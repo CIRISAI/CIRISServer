@@ -141,7 +141,13 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
                 "group_id": i.room,
                 "group_name": i.name,
                 "is_pair_room": i.pair_with.is_some(),
-                "chat_with": i.pair_with,
+                // The person's name goes on it only once it is proven to be
+                // from them: an app up to 0.7.0 knows nothing of
+                // `inviter_proven` and would draw a stranger's claim as an
+                // invitation by that person. What it says of itself is in
+                // `claims_to_be`, for an app that shows it as a claim.
+                "chat_with": i.pair_with.as_ref().filter(|_| is_proven(&i.room) == Some(true)),
+                "claims_to_be": i.pair_with,
                 // `null`: not known yet.
                 "inviter_proven": is_proven(&i.room),
                 // A pair invitation for a room other than the one this person
