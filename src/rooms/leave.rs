@@ -36,13 +36,18 @@ use std::sync::Mutex;
 use anyhow::{anyhow, Result};
 
 use super::{
-    identity_ref, now_ms, row_hex, row_of_hex, seats, store, Invitation, Refusal, RoomView, RoomsHost, RowId, Voice,
-    Voices, Writer, PROPOSAL_TTL_MS,
+    first_statement, identity_ref, identity_ref_thumbprint, now_ms, row_hex, row_of_hex, rows, seats, store, text_of,
+    Invitation, Refusal, RoomView, RoomsHost, RowId, Voice, Voices, Writer, PROPOSAL_TTL_MS, RESIGNATION_DIMENSION,
 };
+use ciris_verify_core::cde::{self, Value};
 
 /// How long a new leave is left to the route that made it before the mail
 /// pass tries its owed resignation.
 const FRESH_LEAVE_MS: u64 = 30_000;
+
+/// How long a leave is sent again to the person's own other devices that do
+/// not take it (off, or out of reach): 30 days.
+const OWN_DEVICE_CARRY_MS: u64 = 30 * 24 * 3600 * 1000;
 
 /// A room the person left on this device (`left/{room}` in the sealed store).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -410,6 +415,15 @@ impl RoomsHost {
                 let _ = voices.kv.delete(format!("pairgroup/{group}").as_bytes()).await;
             }
         }
+        // Mail for the voice is no longer this device's: a later device's key
+        // answers for its voice (`answer_for`), so until the mailbox is told
+        // again, the resignation carried to the person's OTHER devices was
+        // delivered back to this node, which no longer opens it (harness
+        // `leave_device`, run h634: "sealed envelope delivered" on the phone
+        // itself, then "an envelope for a key this node no longer holds").
+        if let Err(r) = self.answer_for(person).await {
+            tracing::info!(refusal = %r, room = %group, "rooms: the mailbox was not told this device's keys after the leave");
+        }
         if self.calls().leave_room(group, "left").await.is_some() {
             tracing::info!(room = %group, "rooms: the call in a room left on this device ended here");
         }
@@ -513,10 +527,90 @@ impl RoomsHost {
         let (row, st) = self.resign_as(&room, &w, Some(&v)).await.map_err(|r| r.to_string())?;
         // Carried to the others as well as replicated, as a removal is: a
         // member who left is read gone by every member it can reach.
-        let mut others: Vec<String> = room.roster.iter().filter(|k| k.as_str() != w.iss()).cloned().collect();
-        others.extend(siblings);
-        self.carry_to(group, &others, &[st]).await;
+        let others: Vec<String> = room.roster.iter().filter(|k| k.as_str() != w.iss()).cloned().collect();
+        self.carry_to(group, &others, &[st.clone()]).await;
+        self.carry_to_own_devices(group, &siblings, &st).await;
         Ok(Owed::Signed(row))
+    }
+
+    /// The resignation to the person's OTHER devices in the room (their keys
+    /// of the voice). Kept in the outbox for [`OWN_DEVICE_CARRY_MS`], not the
+    /// two hours of an invitation: a device that is off at the time is sent
+    /// it again until it comes back (the outbox hands an undelivered envelope
+    /// over again at every mail pass and after a restart), and follows the
+    /// leave when it reads it (`follow_leave_elsewhere`).
+    async fn carry_to_own_devices(&self, group: &str, keys: &[String], st: &[u8]) {
+        let mut keys: Vec<&String> = keys.iter().collect();
+        keys.sort();
+        keys.dedup();
+        let pt = cde::encode(&super::map(vec![
+            ("t", super::t("rows")),
+            ("room", super::t(group)),
+            ("rows", Value::Array(vec![Value::Bytes(st.to_vec())])),
+        ]));
+        for k in keys {
+            let (Some(rcpt), Ok(Some(kem))) = (identity_ref_thumbprint(k), self.kem_of(k).await) else {
+                self.note(format!("carry: no record held for the person's device key {k}; the leave is not sent to it"));
+                continue;
+            };
+            match self.send_envelope(rcpt, &kem, &pt).await {
+                Ok(id) => {
+                    self.keep_long(&id).await;
+                    self.note(format!("carry: the leave of {group} to the person's device key {k} (envelope {id})"));
+                }
+                Err(r) => self.note(format!("carry: the leave of {group} to {k} not sent: {r}")),
+            }
+        }
+    }
+
+    /// Lengthen an outbox envelope's life to [`OWN_DEVICE_CARRY_MS`].
+    async fn keep_long(&self, id: &str) {
+        let Ok(voices) = self.voices().await else { return };
+        let Ok(all) = voices.outbox().await else { return };
+        if let Some(mut e) = all.into_iter().find(|e| e.id == id) {
+            e.expires_ms = now_ms().saturating_add(OWN_DEVICE_CARRY_MS);
+            if let Err(err) = voices.put_outbox(&e).await {
+                tracing::info!(envelope = %id, error = %err, "rooms: the leave's envelope keeps its first life");
+            }
+        }
+    }
+
+    /// This device follows a leave the person signed on ANOTHER of their
+    /// devices: a held resignation of this node's own voice in the room, with
+    /// no leave of its own here. The resignation ends the voice (its `member`
+    /// is the voice, and every key of the voice speaks for it), so the seat
+    /// already reads ended and the room is out of the list; this keeps the
+    /// leave here as well (the routes answer `community.left`, an invitation
+    /// back mints a new key) and does what a leave does on a device: the
+    /// seat being confirmed, the pair and the call end.
+    pub(super) async fn follow_leave_elsewhere(&self, v: &Voice, ends: &[(RowId, String, String)]) {
+        let Ok(w) = v.writer().await else { return };
+        let Ok(voices) = self.voices().await else { return };
+        if voices.left(&v.group).await.ok().flatten().is_some() {
+            return;
+        }
+        for (row, g, member) in ends {
+            if *g != v.group || *member != w.pen.iss {
+                continue;
+            }
+            let Ok(Some(st)) = first_statement(&self.engine, row).await else { continue };
+            let resigned = rows::decode_statement(&st)
+                .is_ok_and(|r| text_of(&r.payload, "dimension").as_deref() == Some(RESIGNATION_DIMENSION));
+            if !resigned {
+                continue;
+            }
+            let mark = LeftRoom {
+                person: v.person.clone(),
+                at_ms: now_ms(),
+                resigned: Some(row_hex(row)),
+                settled: true,
+                waiting: None,
+            };
+            self.keep_left(&v.group, &mark).await;
+            self.leave_here(&v.group, &v.person).await;
+            tracing::info!(room = %v.group, row = %row_hex(row), "rooms: this person left the room on another device; this device follows");
+            return;
+        }
     }
 
     /// An invitation the person has not accepted, left: declined with the
