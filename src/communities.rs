@@ -1133,12 +1133,15 @@ async fn send_message(
     match st.rooms.send(&room, &pen, &inner, answers).await {
         Ok(sent) => {
             let id_hex = rooms::hex_of(&sent.id);
-            let mut message = match st.rooms.messages(&room, &owner.key_id).await {
-                Ok(ms) => ms
-                    .iter()
-                    .find(|m| m.id == sent.id)
-                    .map(|m| message_json(&st.rooms, &room, &owner, m)),
-                Err(_) => None,
+            let mut message = match st.rooms.just_sent(&room, &sent.id).await {
+                Ok(Some(m)) => Some(message_json(&st.rooms, &room, &owner, &m)),
+                _ => match st.rooms.messages(&room, &owner.key_id).await {
+                    Ok(ms) => ms
+                        .iter()
+                        .find(|m| m.id == sent.id)
+                        .map(|m| message_json(&st.rooms, &room, &owner, m)),
+                    Err(_) => None,
+                },
             };
             if let Some(m) = message.as_mut() {
                 crate::room_moderation::hold_items(&st.rooms, &room, &owner.key_id, std::slice::from_mut(m)).await;

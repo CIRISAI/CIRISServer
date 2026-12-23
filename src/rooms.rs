@@ -4944,6 +4944,43 @@ impl RoomsHost {
         Ok(all)
     }
 
+    /// The message this device just wrote in `room`, as [`Self::messages`]
+    /// shows it, without reading the room: a send is answered with it, and
+    /// read every message of the room again to find it (until 0.7.7; a send
+    /// slowed down with each message there was). `None`: it is not held or
+    /// does not open here; the caller reads the room then.
+    ///
+    /// # Errors
+    /// The store's.
+    pub async fn just_sent(&self, room: &RoomView, id: &RowId) -> Result<Option<Message>, Refusal> {
+        let Some(st) = first_statement(&self.engine, id).await? else { return Ok(None) };
+        let Ok(mut row) = rows::decode_statement(&st) else { return Ok(None) };
+        if row.row_type != "scores" {
+            return Ok(None);
+        }
+        self.disclosed(id, &mut row.payload).await;
+        let h = Held { row };
+        let (inner, unopened) = self.open(room, &h).await?;
+        if unopened.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(Message {
+            id: h.row.row_id,
+            original: h.row.row_id,
+            edits: None,
+            author: h.row.author.clone().unwrap_or_default(),
+            mine: true,
+            asserted_at_ms: h.row.asserted_at_ms,
+            answers: ref_of(&h.row.payload, "answers"),
+            dimension: text_of(&h.row.payload, ciris_persist::federation::envelope::paths::DIMENSION).unwrap_or_default(),
+            status: "live",
+            status_row: None,
+            inner,
+            unopened,
+            clear: if room.private { None } else { h.row.payload.get_text("body").cloned() },
+        }))
+    }
+
     /// The room's content as the client reads it, oldest first.
     pub async fn messages(&self, room: &RoomView, person: &str) -> Result<Vec<Message>, Refusal> {
         let my_voice = if room.private {
