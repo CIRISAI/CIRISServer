@@ -1739,6 +1739,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 // The desktop app stops the node before it wipes the home
                 // (loopback, direct, never on a server; `local_shutdown`).
                 let r = r.merge(crate::local_shutdown::router());
+                // 0.7.7: a small body is read before the route runs, or an answer
+                // can be lost with the connection (`crate::request_body`).
+                let r = r.layer(axum::middleware::from_fn(crate::request_body::layer));
                 // 0.6 rev 16: no route panics (`crate::panic_refusal`).
                 let r = r.layer(axum::middleware::from_fn(crate::panic_refusal::layer));
                 crate::compose_status::mark("router_built");
