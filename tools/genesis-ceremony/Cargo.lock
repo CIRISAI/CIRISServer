@@ -482,8 +482,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-crypto"
-version = "25.0.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v25.0.0#3bc350f90b508286ad7b4be6fdc6c49e42103919"
+version = "26.1.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v26.1.0#d3aec0f115b39c4b7417563c2cc2186cc6ce5c86"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -514,6 +514,7 @@ dependencies = [
  "ciris-keyring",
  "ciris-persist",
  "ciris-verify-core",
+ "cryptoki",
  "ed25519-dalek",
  "hex",
  "rand_core 0.6.4",
@@ -527,13 +528,13 @@ dependencies = [
 
 [[package]]
 name = "ciris-kernel"
-version = "0.7.14"
-source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.7.14#d9463bd3ca4035a957c05f5f1d22fb5aff30bb81"
+version = "0.9.0"
+source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.9.0#54c3d5139fc5274ad23b19a7b8629d1a264f3baa"
 
 [[package]]
 name = "ciris-keyring"
-version = "25.0.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v25.0.0#3bc350f90b508286ad7b4be6fdc6c49e42103919"
+version = "26.1.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v26.1.0#d3aec0f115b39c4b7417563c2cc2186cc6ce5c86"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -570,8 +571,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-persist"
-version = "63.2.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v63.2.0#d66dca457b87f25181a49890a8683d8f61dc6633"
+version = "63.4.0"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=cbd59f5959ba9ff474cfb5991f1e050b16351392#cbd59f5959ba9ff474cfb5991f1e050b16351392"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -605,8 +606,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-verify-core"
-version = "25.0.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v25.0.0#3bc350f90b508286ad7b4be6fdc6c49e42103919"
+version = "26.1.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v26.1.0#d3aec0f115b39c4b7417563c2cc2186cc6ce5c86"
 dependencies = [
  "base64 0.21.7",
  "ciborium",
