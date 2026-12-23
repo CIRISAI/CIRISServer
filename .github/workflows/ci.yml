@@ -168,6 +168,12 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
+      # An UNOPTIMISED test build needs more than tokio's 2 MiB per worker for a
+      # device added to rooms (add_device_v62 overflowed here on 0.7.7). The
+      # shipped build does not: measured on 2026-12-23, the real binary adds a
+      # device, holds a call and leaves a room with 512 KiB per thread
+      # (RUST_MIN_STACK=524288), and overflows at 256 KiB. It ships with 2 MiB.
+      RUST_MIN_STACK: "8388608"
     steps:
       # 0.5.255 (edge 45.3.1): the job builds every test binary twice (plain, then
       # --features test-anchor) and ran the ubuntu runner out of disk mid-link
