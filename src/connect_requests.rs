@@ -499,6 +499,12 @@ impl Record {
         (self.owner.clone(), self.key_id.clone(), self.kind)
     }
 
+    /// Whether `other` is this same request, and not one made later (or before)
+    /// for the same person.
+    fn is(&self, other: &Self) -> bool {
+        self.request_id == other.request_id && self.started_at_ms == other.started_at_ms
+    }
+
     /// What its lines begin with.
     fn label(&self) -> String {
         match self.kind {
@@ -1295,21 +1301,29 @@ pub(crate) async fn stop(host: &RoomsHost, owner: &str, person: &str, why: &'sta
     if matches!(why, reason::BLOCKED | reason::CONTACT_REMOVED) {
         // Nor do this person's rows go to them. A cancelled request leaves
         // the contact a contact.
-        stop_one(host, &(owner.to_owned(), person.to_owned(), Kind::Rows), why).await;
+        stop_one(host, &(owner.to_owned(), person.to_owned(), Kind::Rows), why, None).await;
     }
-    stop_one(host, &(owner.to_owned(), person.to_owned(), Kind::Connect), why).await
+    stop_one(host, &(owner.to_owned(), person.to_owned(), Kind::Connect), why, None).await
 }
 
-async fn stop_one(host: &RoomsHost, key: &Key, why: &'static str) -> Option<Record> {
+/// `read`: only that request. A try reads its request and then asks the store
+/// whether it must stop; by the time of the answer that one may be over and
+/// another begun in its place, which the answer is not about.
+async fn stop_one(host: &RoomsHost, key: &Key, why: &'static str, read: Option<&Record>) -> Option<Record> {
     let was = host.connect.record(key)?;
     if was.stage.over() {
         return Some(was);
     }
     let rec = change(host, key, |p| {
-        p.rec.stage = Stage::Stopped;
-        p.rec.reason = Some(why.to_owned());
+        if read.is_none_or(|r| r.is(&p.rec)) {
+            p.rec.stage = Stage::Stopped;
+            p.rec.reason = Some(why.to_owned());
+        }
     })
     .await?;
+    if !rec.stage.over() {
+        return Some(rec);
+    }
     host.drop_connect_envelopes(&rec.envelopes).await;
     host.connect.wake.notify_one();
     Some(rec)
@@ -1666,7 +1680,7 @@ async fn attempt(host: &RoomsHost, key: &Key) {
     let board = &host.connect;
     let Some(rec) = board.record(key).filter(|r| !r.stage.over()) else { return };
     if let Some(why) = why_stop(host, &rec).await {
-        stop_one(host, key, why).await;
+        stop_one(host, key, why, Some(&rec)).await;
         return;
     }
     if key.2 == Kind::Rows {
@@ -1740,7 +1754,7 @@ async fn send_rows(host: &RoomsHost, key: &Key, rec: &Record) {
     let board = &host.connect;
     let other = key.1.as_str();
     if !crate::rooms::person_id_reads(other) {
-        stop_one(host, key, reason::ID_UNREADABLE).await;
+        stop_one(host, key, reason::ID_UNREADABLE, None).await;
         return;
     }
     // A request to the same person looks for the same key: one of the two asks.
@@ -1769,7 +1783,7 @@ async fn send_rows(host: &RoomsHost, key: &Key, rec: &Record) {
     // Removed or blocked while it looked.
     let Some(rec) = board.record(key).filter(|r| !r.stage.over()) else { return };
     if let Some(why) = why_stop(host, &rec).await {
-        stop_one(host, key, why).await;
+        stop_one(host, key, why, Some(&rec)).await;
         return;
     }
     if rec.own_rows {
@@ -1977,7 +1991,8 @@ async fn send(host: &RoomsHost, key: &Key, pen: &Writer, room: &RoomView, presse
     // Cancelled, blocked or removed while it looked.
     let Some(rec) = host.connect.record(key).filter(|r| !r.stage.over()) else { return };
     if let Some(why) = why_stop(host, &rec).await {
-        stop(host, owner, other, why).await;
+        // This person's rows for the contact ask the same before they go.
+        stop_one(host, key, why, Some(&rec)).await;
         return;
     }
     if !pressed {
@@ -2252,6 +2267,22 @@ mod tests {
         assert_eq!(id_of(&h), "ab12cd34");
         h.insert(HEADER, "not an id".parse().unwrap());
         assert!(read_id(&id_of(&h)).is_some());
+    }
+
+    /// The answer to "must it stop" is about the request it was asked for, and
+    /// not about one made for the same person meanwhile.
+    #[test]
+    fn a_later_request_is_not_the_one_that_was_read() {
+        let read = record();
+        let mut now = read.clone();
+        now.tries += 1;
+        now.stage = Stage::Sending;
+        assert!(read.is(&now), "the same request, further on");
+        now.started_at_ms += 1;
+        assert!(!read.is(&now), "begun later under the same call id");
+        let mut other = read.clone();
+        other.request_id = "zz99zz99".into();
+        assert!(!read.is(&other));
     }
 
     /// The line the two sides are read by: the id, the person and the nodes as
