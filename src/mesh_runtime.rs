@@ -1308,6 +1308,12 @@ impl MeshRuntime {
                     ciris_edge::mesh::person_rows::PERSON_ROWS_KIND,
                     handle.person_rows_handler(),
                 );
+                // Push-to-wake (CIRISEdge#1193): a node whose environment names a
+                // push key answers wake requests. Every other node has no
+                // handler, and edge refuses the kind by name.
+                if let Some(gateway) = crate::wake::Gateway::from_env(&s.data_dir) {
+                    handle.on_request(crate::wake::WAKE_KIND, Arc::new(crate::wake::Handler(gateway)));
+                }
                 let arrived = handle.admitted();
                 *handle_cell.write().await = Some(handle);
                 // A canonical holds no files and sees every row: not there.

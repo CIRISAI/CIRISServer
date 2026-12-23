@@ -407,6 +407,8 @@ pub mod room_moderation;
 pub mod room_mail;
 /// 0.7.7: identical reads open together are computed once; readings kept while the store stands still.
 pub mod shared_read;
+/// Push-to-wake: the gateway a canonical runs (CIRISEdge#1193, CIRISClient#675).
+pub mod wake;
 pub mod scrub;
 /// **This node's own signing identity, resolved from the engine rather than
 /// accepted as a parameter** (CIRISServer#372 Level 2). The `--key-id` CLI flag
