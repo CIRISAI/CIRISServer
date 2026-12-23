@@ -1409,6 +1409,9 @@ pub fn clean_name(raw: &str) -> Result<Option<String>, &'static str> {
 pub struct Inbox {
     held: Mutex<Vec<([u8; 32], Vec<u8>)>>,
     outcomes: Mutex<BTreeMap<[u8; 16], String>>,
+    /// Envelopes edge keeps because nothing answers for their recipient yet: they
+    /// leave the moment a link or a mail node does.
+    waiting: Mutex<BTreeSet<[u8; 16]>>,
     /// 0.6 rev 7: every delivered envelope is also offered to the call
     /// ringer, which opens only a ring (`CEG-room-wrap/2`, a map with no `dek`).
     ring_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<([u8; 32], Vec<u8>)>>>,
@@ -1479,6 +1482,11 @@ impl Inbox {
 }
 
 impl Inbox {
+    /// Whether edge keeps `id` until something answers for its recipient.
+    pub(crate) fn waits_for_a_link(&self, id: &[u8; 16]) -> bool {
+        self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(id)
+    }
+
     /// What became of `id`, which went again under another id.
     fn it_was(&self, id: [u8; 16], outcome: &str) {
         self.outcomes
@@ -1529,15 +1537,19 @@ impl MailHost for Inbox {
             SendOutcome::Invalid => ENVELOPE_INVALID,
             // Edge 47.6: NOT FINAL. No link answers for the recipient yet, so
             // edge keeps the envelope and sends it when one appears; a final
-            // outcome follows, at the latest when its life ends. Nothing is
-            // recorded: every reader takes "no outcome yet" as still under
+            // outcome follows, at the latest when its life ends. No outcome
+            // is recorded: every reader takes "no outcome yet" as still under
             // way (`call_ring::word_again`, the outbox pass), so a ring or a
-            // word is not sent a second time beside the one that waits.
+            // word is not sent a second time beside the one that waits. That
+            // it waits is kept beside them, for who asks why nothing came yet.
             SendOutcome::Waiting => {
                 tracing::info!(envelope = %hex::encode(id), "rooms: sealed envelope waits for a link (not final)");
+                self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
+                self.settled.notify_one();
                 return;
             }
         };
+        self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
         if outcome == SendOutcome::Invalid {
             tracing::warn!(envelope = %hex::encode(id), outcome = o, "rooms: edge refused the sealed envelope as invalid");
         } else {
