@@ -141,6 +141,35 @@ pub fn is_personal_install() -> bool {
     cfg!(any(target_os = "android", target_os = "ios")) || is_desktop()
 }
 
+/// The home this process serves as `ciris-server` itself, set at its start.
+static SERVED_BY_ITSELF: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The program `ciris-server` serves this home: from its command line and not
+/// inside an agent or an app (first call wins).
+pub fn note_served_by_itself(home: &std::path::Path) {
+    let _ = SERVED_BY_ITSELF.set(home.to_path_buf());
+}
+
+/// Is this a SERVER INSTALL (Eric, 2026-12-23: "installed via ciris-server
+/// without a wizard, not just qualified for the tier")? The program serves by
+/// itself, no app started it (one that does declares `CIRIS_DEVICE_CLASS`),
+/// and nobody answered a setup wizard on this home. Neither the tier nor the
+/// machine says it: an agent in a container is none, and `ciris-server serve`
+/// on a machine with a screen is one.
+#[must_use]
+pub fn is_server_install() -> bool {
+    SERVED_BY_ITSELF.get().is_some_and(|home| {
+        server_install(std::env::var("CIRIS_DEVICE_CLASS").ok().as_deref(), crate::setup_options::were_chosen(home))
+    })
+}
+
+/// [`is_server_install`] for a program that serves by itself.
+fn server_install(declared_class: Option<&str>, wizard_answered: bool) -> bool {
+    let personal = cfg!(any(target_os = "android", target_os = "ios"))
+        || matches!(declared_class.map(str::trim), Some("laptop" | "desktop" | "home" | "phone" | "phone_wifi" | "phone_cellular"));
+    !personal && !wizard_answered
+}
+
 /// Server tier needs a data disk of at least this many bytes: 1 TB (decimal).
 pub const SERVER_TIER_MIN_DISK_BYTES: u64 = 1_000_000_000_000;
 
@@ -190,6 +219,29 @@ impl ServerTier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Eric, 2026-12-23: a server is one "installed via ciris-server without a
+    /// wizard, not just qualified for the tier".
+    #[test]
+    fn a_server_install_is_the_program_by_itself_and_no_wizard() {
+        assert!(server_install(None, false), "`ciris-server serve`, on whatever machine");
+        assert!(server_install(Some("server"), false));
+        assert!(!server_install(None, true), "somebody went through the wizard for it");
+        for app in ["laptop", "desktop", "home", "phone", " laptop "] {
+            assert!(!server_install(Some(app), false), "{app}: an app started it");
+        }
+        assert!(!is_server_install(), "a process that serves nothing by itself (an agent, a test) is none");
+        let home = std::env::temp_dir().join(format!("ciris-wizard-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(!crate::setup_options::were_chosen(&home));
+        let all: crate::setup_options::SetupChoices = serde_json::from_value(
+            serde_json::json!({ "announce": true, "shaping": "off", "relay": false, "anonymous": false }),
+        )
+        .unwrap();
+        crate::setup_options::save(&home, &all).unwrap();
+        assert!(crate::setup_options::were_chosen(&home));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn a_slug_is_plain_and_never_a_role_word() {

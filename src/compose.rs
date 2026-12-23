@@ -142,6 +142,13 @@ pub fn set_bootstrap_override(peers: Vec<std::net::SocketAddr>) {
     let _ = BOOTSTRAP_OVERRIDE.set(peers);
 }
 
+/// Whether this node was told its whole dial set (`--bootstrap`): a mesh of its
+/// own, which asks nothing of the network around it by itself.
+#[must_use]
+pub(crate) fn bootstrap_is_overridden() -> bool {
+    BOOTSTRAP_OVERRIDE.get().is_some()
+}
+
 pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) -> Result<()> {
     // A folded brain's proxy prefixes must sit under no route the node serves
     // itself (CIRISServer#917): checked before anything is opened, so a
@@ -1007,7 +1014,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 listen: crate::config::ws_listen(
                     initial_config.listen_ws.as_deref(),
                     cfg.listen_addr,
-                    crate::host_kind::is_personal_install(),
+                    crate::host_kind::is_server_install(),
                 )
                 .into_iter()
                 .filter(|a| match std::net::TcpListener::bind(a) {
@@ -1036,7 +1043,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 && !crate::setup_options::NodeClass::of_host().is_phone(),
             // The owner's answer to "open a port on my router" (unset: never
             // asked, off). Read at start: edge 47.x has no runtime switch.
-            port_mapping: initial_config.port_mapping == Some(true),
+            port_mapping: crate::self_network::mapping_on(
+                initial_config.port_mapping,
+                crate::host_kind::is_server_install(),
+                bootstrap_is_overridden(),
+            ),
         };
         match crate::mesh_runtime::MeshRuntime::start(Arc::clone(&mesh_engine), start).await {
             Ok(m) => {

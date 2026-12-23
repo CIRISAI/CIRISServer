@@ -196,8 +196,10 @@ pub const KEY_TRANSPORT_NODE: &str = "transport.node";
 /// `transport.store_and_forward` — store-and-forward propagation toggle.
 pub const KEY_STORE_AND_FORWARD: &str = "transport.store_and_forward";
 /// `transport.port_mapping` — the owner's answer to "open a port on my
-/// router" (PCP, NAT-PMP or UPnP-IGD, edge/leviculum). Unset: never asked,
-/// and off. Read at mesh start (edge 47.x has no runtime switch).
+/// router" (PCP, NAT-PMP or UPnP-IGD, edge/leviculum). Unset: never asked;
+/// then it is on for a server install and off everywhere else
+/// ([`crate::self_network::mapping_on`]). Read at mesh start, and an answer
+/// given later acts at once (0.7.7).
 pub const KEY_PORT_MAPPING: &str = "transport.port_mapping";
 /// `scorer.cadence_secs` — how often the capacity scorer runs.
 pub const KEY_SCORER_CADENCE_SECS: &str = "scorer.cadence_secs";
@@ -236,8 +238,8 @@ pub const KEY_LISTEN_ADDR: &str = "net.listen_addr";
 /// `net.bootstrap_peers` — Reticulum mesh entry addresses (boot-structural, list).
 pub const KEY_BOOTSTRAP_PEERS: &str = "net.bootstrap_peers";
 /// `net.listen_ws` — addresses the Reticulum node listens on for WebSocket
-/// links (boot-structural, list; 0.7.7). Never set: a server listens beside
-/// its TCP port and a person's own device does not
+/// links (boot-structural, list; 0.7.7). Never set: a server install listens
+/// beside its TCP port and nothing else does
 /// ([`crate::config::ws_listen`]). Set to an empty list: nothing listens.
 pub const KEY_LISTEN_WS: &str = "net.listen_ws";
 /// `net.bootstrap_ws` — `ws://` and `wss://` URLs the node dials beside its

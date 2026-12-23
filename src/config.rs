@@ -340,17 +340,18 @@ pub fn parse_bootstrap_peers(entries: impl IntoIterator<Item = String>) -> Vec<S
 }
 
 /// Where this node listens for WebSocket links: what its owner set
-/// (`net.listen_ws`, an empty list for nowhere), else, on a server on its
-/// default mesh port, two ports above it (4242 is the mesh, 4243 the read
-/// API). Never by itself on a person's own device, and not on a node whose
-/// ports were named for it: the neighbouring one may be another node's.
+/// (`net.listen_ws`, an empty list for nowhere), else, on a server install
+/// ([`crate::host_kind::is_server_install`]) on its default mesh port, two
+/// ports above it (4242 is the mesh, 4243 the read API). Never by itself
+/// anywhere else, and not on a node whose ports were named for it: the
+/// neighbouring one may be another node's.
 #[must_use]
-pub fn ws_listen(set: Option<&[String]>, tcp: SocketAddr, personal: bool) -> Vec<SocketAddr> {
+pub fn ws_listen(set: Option<&[String]>, tcp: SocketAddr, server_install: bool) -> Vec<SocketAddr> {
     if let Some(named) = set {
         return parse_bootstrap_peers(named.iter().cloned());
     }
     let default_port = crate::config_reconcile::DEFAULT_LISTEN_ADDR.rsplit(':').next().and_then(|p| p.parse().ok());
-    if personal || Some(tcp.port()) != default_port {
+    if !server_install || Some(tcp.port()) != default_port {
         return Vec::new();
     }
     tcp.port().checked_add(2).map(|p| SocketAddr::new(tcp.ip(), p)).into_iter().collect()

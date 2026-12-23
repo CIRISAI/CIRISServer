@@ -858,6 +858,21 @@ impl MeshRuntime {
         self.layer.port_mapping()
     }
 
+    /// The owner's answer about the router, for the mesh running now: on asks
+    /// for the ports, off closes them at once.
+    ///
+    /// # Errors
+    /// Edge's, as text.
+    pub async fn set_port_mapping(&self, on: bool) -> std::result::Result<(), String> {
+        use ciris_edge::mesh::rns::{ConsentReason, LocalNetworkConsent};
+        let consent = if on {
+            LocalNetworkConsent::Given { reason: ConsentReason::PortMappingOptIn }
+        } else {
+            LocalNetworkConsent::NotGiven
+        };
+        self.layer.set_port_mapping(on, consent).await.map_err(|e| e.to_string())
+    }
+
     /// Start the mesh. `Ok(None)`: edge refused the start (logged by token);
     /// the node runs on without a mesh. `Err`: a host-side step failed.
     ///
@@ -914,7 +929,7 @@ impl MeshRuntime {
         rns = rns.with_port_mapping(s.port_mapping);
         if s.port_mapping {
             tracing::info!(
-                "mesh: the owner opted in to router port mapping; edge asks the router for the \
+                "mesh: router port mapping is on (the owner's yes, or a server's default); edge asks the router for the \
                  mesh listener's TCP port and the facilitator's UDP port (never the HTTP API)"
             );
             rns = rns.with_local_network_consent(ciris_edge::mesh::rns::ConsentReason::PortMappingOptIn);

@@ -616,7 +616,11 @@ fn start_mesh(
         // linked to it (#944/#926).
         let transport = listen.is_some() && !crate::setup_options::NodeClass::of_host().is_phone();
         // The owner's router port-mapping answer, as at the server's boot.
-        let port_mapping = crate::config_reconcile::resolve(&engine).await.port_mapping == Some(true);
+        let port_mapping = crate::self_network::mapping_on(
+            crate::config_reconcile::resolve(&engine).await.port_mapping,
+            crate::host_kind::is_server_install(),
+            crate::compose::bootstrap_is_overridden(),
+        );
         let start = crate::mesh_runtime::MeshStart {
             identity_dir: home.join("identity"),
             data_dir: home.join("data"),

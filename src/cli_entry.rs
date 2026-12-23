@@ -185,6 +185,7 @@ pub async fn run_cli(argv: Vec<String>, worker_threads: usize) -> Result<()> {
             // serve path with a leading flag, None for a bare `ciris-server`).
             let leading = first.map(|s| s.to_string());
             let (home, key_id, diagnostics) = crate::parse_serve_flags(leading, args)?;
+            crate::host_kind::note_served_by_itself(&home);
             crate::run(home, key_id, diagnostics).await
         }
     }

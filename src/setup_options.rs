@@ -450,6 +450,12 @@ fn options_path(home: &Path) -> PathBuf {
     home.join(OPTIONS_FILE)
 }
 
+/// Whether somebody answered the setup wizard on this home, readable or not.
+#[must_use]
+pub fn were_chosen(home: &Path) -> bool {
+    options_path(home).exists()
+}
+
 /// The kept choices, or `None` when setup has not set them.
 #[must_use]
 pub fn load(home: &Path) -> Option<SetupChoices> {
