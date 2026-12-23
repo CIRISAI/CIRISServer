@@ -571,8 +571,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-persist"
-version = "63.4.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v63.4.0#9467cc9693ec4200bb3529502bb8be0f8d529335"
+version = "63.4.1"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=93404db9fabc07c4da838032488525d4dc19c588#93404db9fabc07c4da838032488525d4dc19c588"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1737,6 +1737,7 @@ dependencies = [
  "idna",
  "itoa",
  "jsonschema-regex",
+ "num-bigint",
  "num-cmp",
  "num-traits",
  "percent-encoding",
