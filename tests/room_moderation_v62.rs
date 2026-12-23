@@ -254,8 +254,9 @@ async fn a_flag_counts_only_by_a_holder_at_the_head_it_names() {
     assert_eq!(mine.flagged_by, b_voice, "step 4: B's flag is signed by B's room key");
     assert!(!mine.by_moderator, "step 4: B holds no moderate seat: {v:?}");
     // B did not flag the early message: nothing of B's to clear there.
+    // It was written before B was seated, so B may not hold it (yet) either.
     let e = b.rooms.clear_item(&b_room, &b.pen, &early).await.err().expect("not B's flag");
-    assert_eq!(e.reason, "moderation.nothing_to_clear", "{e:?}");
+    assert!(matches!(e.reason, "moderation.nothing_to_clear" | "moderation.item_not_found"), "{e:?}");
 
     // 5. On A, once it holds B's flag: the same answer.
     let on_a = rooms_support::until(120, || async {
