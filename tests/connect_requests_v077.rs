@@ -12,10 +12,16 @@
 //! - a founding dropped at every await, and a call dropped at any moment, leave
 //!   no room without its pair;
 //! - two nodes: the invitee's key arrives late and the invitation goes by
-//!   itself; the caller goes away at once and the invitation still arrives; the
+//!   itself; the same where a node offered the rows and they land a minute
+//!   later; the caller goes away at once and the invitation still arrives; the
 //!   receiver's log line carries the sender's id; a block at the receiver looks
 //!   like `delivered` to the sender and is told to the receiver's owner only;
-//! - three nodes: two people are asked at the same time.
+//!   an add without the flag sends this person's rows and lists no request;
+//! - a room an earlier try left half made is finished and used;
+//! - an open request accepts the other's own invitation, from an older sender
+//!   too; the claim is proven first;
+//! - three nodes: two people are asked at the same time; somebody blocked after
+//!   they were invited says yes and is not let in.
 //!
 //! `timeout 2400 cargo test --test connect_requests_v077 -- --nocapture --test-threads 1`
 
@@ -78,6 +84,11 @@ fn keep_the_log() {
             .with(Keep.with_filter(tracing_subscriber::filter::LevelFilter::INFO))
             .try_init();
     });
+}
+
+/// A line that says both `a` and `b`.
+fn a_line_with(a: &str, b: &str) -> Option<String> {
+    LINES.lock().unwrap().iter().find(|l| l.contains(a) && l.contains(b)).cloned()
 }
 
 fn lines_of(id: &str) -> Vec<String> {
@@ -221,6 +232,60 @@ async fn block(on: &Node, who: &Node) {
     .await;
     assert_eq!(st.as_u16(), 200, "block: {v}");
     assert_eq!(v["block"]["refused"], json!(true), "{v}");
+}
+
+async fn unblock(on: &Node, who: &Node) {
+    let path = format!("/v1/federation/peers/{}/trust", who.person);
+    let (st, v) = rooms_support::call(&on.chat, "PUT", &path, Some(on.token.as_str()), Some(json!({ "trust": "trusted" }))).await;
+    assert_eq!(st.as_u16(), 200, "unblock: {v}");
+}
+
+/// `of`'s device rows go through `to`'s door by hand (twice, since a row may
+/// wait on one behind it).
+async fn hand_over(of: &Node, to: &Node) {
+    let rows = of.rooms.device_rows(&of.pen).await.expect("the device rows");
+    for _ in 0..2 {
+        for st in &rows {
+            let _ = to.engine.put_edition2_statement(st, None).await;
+        }
+    }
+}
+
+/// How many are in `room`, as `n` reads it.
+async fn members(n: &Node, room: &str) -> Option<u64> {
+    let (st, row) = n.get(&format!("/v1/communities/{room}")).await;
+    if st.as_u16() != 200 {
+        return None;
+    }
+    let row = if row.get("community_id").is_some() { row } else { row["data"].clone() };
+    row["member_count"].as_u64()
+}
+
+/// `who` announce their nodes, as the first-run wizard does, and each of `all`
+/// comes to read whose they are.
+async fn announced(who: &[&Node], all: &[&Node]) {
+    for n in who {
+        ciris_server::auth::ownership::promote_owner_binding_to_federation(&n.engine, n.pen.signer(), &n.node_key)
+            .await
+            .unwrap_or_else(|e| panic!("{} announces its node: {e}", n.name));
+    }
+    for n in who {
+        for at in all {
+            let known = until(90, || async {
+                let dir = at.engine.federation_directory();
+                let owner = ciris_server::auth::ownership::owner_of(dir.as_ref(), &n.node_key).await.ok().flatten();
+                (owner.as_deref() == Some(n.person.as_str())).then_some(())
+            })
+            .await;
+            assert!(known.is_some(), "{} never read whose node {}'s is", at.name, n.name);
+        }
+    }
+}
+
+/// The invitation into `room` in `n`'s list.
+async fn invited_into(n: &Node, room: &str) -> Option<Value> {
+    let (_, v) = n.get("/v1/self/invites").await;
+    v["invites"].as_array().and_then(|l| l.iter().find(|i| i["group_id"] == json!(room)).cloned())
 }
 
 async fn introduction(of: &Node) -> Value {
@@ -412,6 +477,55 @@ async fn work_dropped_at_any_moment_leaves_no_room_without_its_pair() {
     let _ = std::fs::remove_dir_all(&n.home);
 }
 
+/// A room an earlier try left half made (founded, and this node never placed in
+/// it) is remembered for the two: the next request finishes it and uses it. No
+/// further room, and it is not called unfinished while the request is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_half_made_room_is_finished_and_used() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    keep_the_log();
+    let n = alone("creq-half", 0xaf).await;
+    // A founding dropped after one poll, two, and so on, until one was dropped
+    // between the room and this node's binding in it.
+    let mut half = None;
+    for polls in 1..2_000 {
+        let other = nobody(30_000 + polls);
+        let whole = AtMost { f: Some(Box::pin(n.rooms.found_for_pair(&n.pen, &other))), left: polls }.await.is_some();
+        // A write that was under way when it was dropped still ends.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if let Ok(Some(r)) = n.rooms.pair_room(&n.person, &other).await {
+            if ciris_server::room_binding::nodes_in_room(&n.engine, &r.group).await.is_empty() {
+                half = Some((other, r.group));
+                break;
+            }
+        }
+        assert!(!whole, "the founding got through and was never dropped half way");
+    }
+    let (other, room) = half.expect("no founding was dropped between the room and the binding");
+    let flag = |v: Value| {
+        v["communities"].as_array().and_then(|l| l.iter().find(|c| c["community_id"] == json!(room)).cloned()).expect("the room is listed")
+            ["unfinished_chat"]
+            .clone()
+    };
+    let (_, v) = ask(&n.chat, &n.token, "GET", "/v1/communities", None, None).await;
+    assert_eq!(flag(v), json!(true), "nothing works on it yet");
+
+    let (st, v) =
+        ask(&n.chat, &n.token, "POST", "/v1/chat", Some("finish01"), Some(json!({ "key_id": other, "connect_request": true }))).await;
+    assert_eq!((st, v["community_id"].as_str()), (200, Some(room.as_str())), "another room was founded: {v}");
+    assert_eq!(v["freshly_created"], json!(false), "{v}");
+    assert!(!ciris_server::room_binding::nodes_in_room(&n.engine, &room).await.is_empty(), "the room is still half made");
+    assert_said("finish01", "is finished now and used");
+    let (_, v) = ask(&n.chat, &n.token, "GET", "/v1/communities", None, None).await;
+    assert_eq!(flag(v), json!(false), "a request works on it");
+    let mut theirs = 0;
+    for r in n.rooms.rooms_of(&n.person).await.expect("the rooms") {
+        theirs += usize::from(n.rooms.pair_with(&r.group).await.as_deref() == Some(other.as_str()));
+    }
+    assert_eq!(theirs, 1, "one room for the two");
+    let _ = std::fs::remove_dir_all(&n.home);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_block_stops_the_request_and_the_next_one_is_refused() {
     let _one = ONE_AT_A_TIME.lock().await;
@@ -452,16 +566,15 @@ async fn the_key_arrives_late_and_the_invitation_goes_by_itself() {
     .await
     .expect("it was never tried");
     assert_eq!(tried["stage"], json!("finding_keys"), "no key of B's is here: {tried}");
-    assert_said("late0001", "invite key NO");
+    // What the node that was asked answered is in the line.
+    assert!(
+        lines_of("late0001").iter().any(|l| l.contains("linked node") || l.contains("their device")),
+        "{:?}",
+        lines_of("late0001")
+    );
 
-    // B's rows reach A's store (here by hand, through the store's own door;
-    // twice, since a row may wait on one behind it).
-    let rows = b.rooms.device_rows(&b.pen).await.expect("B's rows");
-    for _ in 0..2 {
-        for st in &rows {
-            let _ = a.engine.put_edition2_statement(st, None).await;
-        }
-    }
+    // B's rows reach A's store.
+    hand_over(&b, &a).await;
     let got = until(150, || async { invitation_from(&b, &a.person).await }).await;
     let got = got.unwrap_or_else(|| panic!("the invitation never went by itself:\n{}\nA's notes {:?}", lines_of("late0001").join("\n"), a.rooms.notes()));
     assert_eq!(got["group_id"], json!(room), "{got}");
@@ -483,6 +596,190 @@ async fn the_key_arrives_late_and_the_invitation_goes_by_itself() {
     assert_eq!(st.as_u16(), 200, "{v}");
     comes_to(&a, &b.person, "accepted", 120).await;
     assert!(entries(&b.chat, &b.token, &a.person, "in").await.is_empty(), "an answered invitation is still listed as arrived");
+    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
+}
+
+/// The field case itself (a person's phone, December 2026): the other's node
+/// OFFERS their rows, and the store does not take them for a minute. "Offered"
+/// is not "here": the request stays open, says so, and goes by itself once they
+/// land. The store is kept from taking them by a second writer that holds the
+/// database; reads go on meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rows_are_offered_and_land_a_minute_later() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    keep_the_log();
+    let (a, b) = pair(["creq-held-a", "creq-held-b"], 0xb1).await;
+    // Both announced: each node reads the other as its person's, so B's node
+    // may name to A's the rows B addresses to A.
+    announced(&[&a, &b], &[&a, &b]).await;
+
+    let body = json!({ "key_id": b.person, "connect_request": true });
+    let (st, v) = ask(&a.chat, &a.token, "POST", "/v1/chat", Some("heldup01"), Some(body)).await;
+    assert_eq!(st, 200, "{v}");
+    let room = v["community_id"].as_str().expect("community_id").to_owned();
+    let tried = until(60, || async { (out_entry(&a, &b.person).await["tries"].as_u64() >= Some(1)).then_some(()) }).await;
+    assert!(tried.is_some(), "it was never tried");
+
+    // From here A's store takes nothing. A's routes are left alone meanwhile
+    // (a session may be written to); the log tells.
+    let writer = rusqlite::Connection::open(a.home.join("ciris.db")).expect("a second connection");
+    writer.busy_timeout(Duration::from_secs(30)).expect("busy_timeout");
+    writer.execute_batch("BEGIN IMMEDIATE").expect("hold the database");
+    b.rooms.address_to_contact(&b.pen, &a.person, None).await.expect("B addresses its rows to A");
+    let offered = until(180, || async {
+        (a_line_with("heldup01: rows of", "landed 0, an invite key reads: NO; meanwhile").is_some()
+            && a_line_with("heldup01", "connect.rows_not_kept").is_some())
+        .then_some(())
+    })
+    .await;
+    writer.execute_batch("ROLLBACK").expect("let go");
+    drop(writer);
+    assert!(offered.is_some(), "B's rows were never offered, or the log does not say what became of them:\n{}", lines_of("heldup01").join("\n"));
+    assert_said("heldup01", "rows not kept (not_landed_yet)");
+    assert_said("heldup01", "mesh_want_ids_sent +");
+    assert!(a_line_with("heldup01", ": sending").is_none(), "an invitation went with no key here");
+
+    // The rows land, and nobody presses anything.
+    let got = until(180, || async { invitation_from(&b, &a.person).await }).await;
+    let got = got.unwrap_or_else(|| panic!("the invitation never went by itself:\n{}", lines_of("heldup01").join("\n")));
+    assert_eq!(got["group_id"], json!(room), "{got}");
+    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
+}
+
+/// The claim is proven first: an invitation from a sender before 0.7.7 waits
+/// until that person's node is known here, and the open request then accepts it
+/// by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_senders_invitation_is_accepted_once_it_is_proven() {
+    use ciris_verify_core::cde;
+    let _one = ONE_AT_A_TIME.lock().await;
+    keep_the_log();
+    let (a, b) = pair(["creq-old-a", "creq-old-b"], 0xb9).await;
+    hand_over(&a, &b).await;
+    let theirs = b.rooms.found_for_pair(&b.pen, &a.person).await.expect("B's room");
+    b.rooms.invite_with(&theirs, &b.pen, &a.person, &[], true).await.expect("B invites A");
+    assert!(until(90, || async { invited_into(&a, &theirs.group).await }).await.is_some(), "B's invitation never arrived");
+    // As the older sender writes it: the same signed rows, fewer words.
+    let text = a.rooms.invitation_part(&theirs.group, 0, usize::MAX).await.expect("the store").expect("the kept text");
+    let cde::Value::Map(mut words) = cde::decode(&text).expect("decodes") else { panic!("not a map") };
+    words.retain(|(k, _)| !matches!(k.as_text(), Some("inviter_person" | "request_id")));
+    assert!(words.iter().any(|(k, _)| k.as_text() == Some("inviter_binding")), "the proof is in it");
+    assert!(a.rooms.take_passed_invitation(&a.person, &cde::encode(&cde::Value::Map(words))).await.expect("held"));
+
+    let listed = invited_into(&a, &theirs.group).await.expect("listed");
+    assert!(listed["inviter_proven"].is_null() && listed.get("inviter_proven").is_some(), "B's node is not known here: {listed}");
+    assert_eq!(listed["chat_with"], json!(b.person), "{listed}");
+    assert!(a_line_with(&format!("from {}", short(&b.person)), "is NOT proven").is_some(), "the log does not say it is unproven");
+
+    let (st, v) =
+        ask(&a.chat, &a.token, "POST", "/v1/chat", Some("older001"), Some(json!({ "key_id": b.person, "connect_request": true }))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_ne!(v["community_id"], json!(theirs.group), "accepted before it was proven: {v}");
+    let e = out_entry(&a, &b.person).await;
+    assert!(!["accepted", "stopped", "declined"].contains(&e["stage"].as_str().unwrap_or("")), "{e}");
+
+    announced(&[&b], &[&a]).await;
+    let e = comes_to(&a, &b.person, "accepted", 150).await;
+    assert_eq!(e["community_id"], json!(theirs.group), "the two share B's room: {e}");
+    assert_eq!(a.rooms.pair_with(&theirs.group).await.as_deref(), Some(b.person.as_str()));
+    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
+}
+
+/// The claim is proven first, with an open request: one that is not proven is
+/// listed as that and moves nothing; the person's own is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_claim_is_proven_first() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    keep_the_log();
+    let p = free_ports(3);
+    let a = rooms_support::node("creq-say-a", 0xbb, Some((addr(p[0]), Vec::new()))).await;
+    let b = rooms_support::node("creq-say-b", 0xbc, Some((addr(p[1]), vec![addr(p[0])]))).await;
+    let eve = rooms_support::node("creq-say-e", 0xbd, Some((addr(p[2]), vec![addr(p[0])]))).await;
+    for n in [&a, &b, &eve] {
+        claimed(n);
+    }
+    linked(&a, &b).await;
+    linked(&a, &eve).await;
+    announced(&[&b, &eve], &[&a]).await;
+    let (st, v) =
+        ask(&a.chat, &a.token, "POST", "/v1/chat", Some("claims01"), Some(json!({ "key_id": b.person, "connect_request": true }))).await;
+    assert_eq!(st, 200, "{v}");
+    let mine = v["community_id"].as_str().expect("community_id").to_owned();
+    let before = out_entry(&a, &b.person).await;
+
+    hand_over(&a, &eve).await;
+    let mut as_bob = eve.pen.clone();
+    as_bob.pen.iss = b.person.clone();
+    let hers = eve.rooms.found_for_pair(&as_bob, &a.person).await.expect("Eve's room");
+    eve.rooms.invite_with(&hers, &as_bob, &a.person, &[], true).await.expect("Eve's invitation");
+    let listed = until(90, || async { invited_into(&a, &hers.group).await }).await.expect("it is not hidden");
+    assert_eq!(listed["inviter_proven"], json!(false), "{listed}");
+    assert_eq!(listed["superseded"], json!(false), "an app would hide it: {listed}");
+    let there = entries(&a.chat, &a.token, &b.person, "in").await;
+    assert!(there.iter().any(|e| e["community_id"] == json!(hers.group) && e["inviter_proven"] == json!(false)), "{there:?}");
+    assert!(a_line_with(&format!("from {}", short(&b.person)), "is somebody else's").is_some(), "the log does not say why");
+
+    let (st, _) = ask(&a.chat, &a.token, "POST", "/v1/contacts/connect-requests/claims01/try", None, None).await;
+    assert_eq!(st, 200);
+    for _ in 0..15 {
+        let _ = a.get("/v1/self/invites").await;
+        let e = out_entry(&a, &b.person).await;
+        assert_eq!((&e["request_id"], &e["community_id"]), (&json!("claims01"), &json!(mine)), "{e}");
+        assert_eq!(e["stage"], before["stage"], "her request was moved by it: {e}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(invited_into(&a, &hers.group).await.is_some(), "it was answered by itself");
+
+    // Accepted by hand it is a room like any other.
+    let (st, v) = a.post(&format!("/v1/self/invites/{}/accept", hers.group), json!({})).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+    assert_eq!(a.rooms.pair_with(&hers.group).await, None, "it is listed as the chat with Bob");
+    let e = out_entry(&a, &b.person).await;
+    assert_eq!((e["stage"].clone(), e["community_id"].clone()), (before["stage"].clone(), json!(mine)), "{e}");
+
+    // Bob asks for himself.
+    let body = json!({ "key_id": a.person, "introduction": introduction(&a).await });
+    let (st, v) = b.post("/v1/chat", body).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+    let bobs = v["community_id"].as_str().expect("community_id").to_owned();
+    let e = comes_to(&a, &b.person, "accepted", 180).await;
+    assert_eq!(e["community_id"], json!(bobs), "{e}");
+    assert_eq!(a.rooms.pair_with(&bobs).await.as_deref(), Some(b.person.as_str()));
+    for n in [&a, &b, &eve] {
+        let _ = std::fs::remove_dir_all(&n.home);
+    }
+}
+
+/// `POST /v1/contacts` without the flag: the node sends this person's rows to
+/// the contact by itself and says so in the log; the owner's list names no
+/// request. An add again sends them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_add_without_the_flag_sends_the_rows_and_lists_nothing() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    keep_the_log();
+    let (a, b) = pair(["creq-add-a", "creq-add-b"], 0xb3).await;
+    // B asked first: A knows B's node from B's sealed rows, and can add B by ID.
+    hand_over(&a, &b).await;
+    b.rooms.address_to_contact(&b.pen, &a.person, None).await.expect("B addresses its rows to A");
+    let sealed = b.rooms.send_contact_rows_sealed(&b.pen, &a.person).await.expect("B's sealed rows");
+    assert!(sealed > 0, "B holds no key of A's to seal to");
+    let asked = until(90, || async {
+        let _ = a.get("/v1/self/invites").await;
+        let held = a.rooms.inbound_contact_bindings(&a.person).await.unwrap_or_default();
+        held.iter().any(|(who, ..)| *who == b.person).then_some(())
+    })
+    .await;
+    assert!(asked.is_some(), "B's sealed rows never reached A; A's notes {:?}", a.rooms.notes());
+
+    for id in ["addrow01", "addrow02"] {
+        let (st, v) = ask(&a.chat, &a.token, "POST", "/v1/contacts", Some(id), Some(json!({ "key_id": b.person }))).await;
+        assert_eq!(st, 200, "{v}");
+        assert!(v.get("request").is_none(), "a request nobody asked for: {v}");
+        let went = until(60, || async { a_line_with(&format!("contact rows {id}"), ": done").map(|_| ()) }).await;
+        assert!(went.is_some(), "the rows never went:\n{}", lines_of(id).join("\n"));
+        assert_said(id, &format!("this person's rows went to {} sealed", short(&b.person)));
+        assert!(entries(&a.chat, &a.token, &b.person, "out").await.is_empty(), "the rows are listed as a request");
+    }
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
 }
 
@@ -596,5 +893,106 @@ async fn two_people_are_asked_at_the_same_time() {
     }
     for n in [&a, &b, &c] {
         let _ = std::fs::remove_dir_all(&n.home);
+    }
+}
+
+/// Alice invites Bob into a room she shares with Carol, then blocks him. His yes
+/// comes after that: he is not let in, nobody else's seat moves, he is told
+/// nothing, and an unblock alone changes nothing. A new invitation does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn somebody_blocked_who_says_yes_is_not_let_in() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    keep_the_log();
+    let p = free_ports(3);
+    let a = rooms_support::node("creq-yes-a", 0xb5, Some((addr(p[0]), Vec::new()))).await;
+    let b = rooms_support::node("creq-yes-b", 0xb6, Some((addr(p[1]), vec![addr(p[0])]))).await;
+    let c = rooms_support::node("creq-yes-c", 0xb7, Some((addr(p[2]), vec![addr(p[0])]))).await;
+    for n in [&a, &b, &c] {
+        claimed(n);
+    }
+    linked(&a, &b).await;
+    linked(&a, &c).await;
+    knows(&a, &b).await;
+    // A room takes in the adder's contacts only.
+    for who in [&b, &c] {
+        a.rooms.address_to_contact(&a.pen, &who.person, None).await.unwrap_or_else(|r| panic!("a contact: {r}"));
+    }
+    let (st, made) = a.post("/v1/communities", json!({ "name": "the walkers", "private": true })).await;
+    assert!(st.is_success(), "{made}");
+    let room = made["community_id"].as_str().expect("community_id").to_owned();
+    let invite = |who: &Node, intro: Value| {
+        let (path, body) = (format!("/v1/communities/{room}/invites"), json!({ "key_id": who.person, "introduction": intro }));
+        let a = &a;
+        async move {
+            let (st, v) = a.post(&path, body).await;
+            assert!(st.is_success(), "the invitation: {v}");
+        }
+    };
+    invite(&c, introduction(&c).await).await;
+    waits_there(&c, &room).await;
+    accept(&c, &room).await;
+    comes_to_count(&a, &[&a, &c], &room, 2).await;
+
+    invite(&b, introduction(&b).await).await;
+    waits_there(&b, &room).await;
+    block(&a, &b).await;
+    // To Bob it is a yes like any other.
+    accept(&b, &room).await;
+    let said = until(120, || async {
+        let _ = (a.get("/v1/self/invites").await, b.get("/v1/self/invites").await);
+        a_line_with("they said yes to the invitation", &short(&b.person))
+    })
+    .await;
+    let said = said.unwrap_or_else(|| panic!("Alice's log does not say that Bob's yes came; her notes {:?}", a.rooms.notes()));
+    assert!(said.starts_with("connect request ") && said.contains("they are not let in"), "{said}");
+    nobody_comes(&a, &[&a, &b, &c], &room, 2).await;
+
+    unblock(&a, &b).await;
+    nobody_comes(&a, &[&a, &b, &c], &room, 2).await;
+    assert_eq!(members(&c, &room).await, Some(2), "Carol's room changed");
+
+    // Invited anew, his yes counts.
+    invite(&b, introduction(&b).await).await;
+    comes_to_count(&a, &[&a, &b, &c], &room, 3).await;
+    for n in [&a, &b, &c] {
+        let _ = std::fs::remove_dir_all(&n.home);
+    }
+}
+
+/// `n` holds the invitation into `room`.
+async fn waits_there(n: &Node, room: &str) {
+    let got = until(120, || async {
+        let (_, v) = n.get("/v1/self/invites").await;
+        v["invites"].as_array().is_some_and(|l| l.iter().any(|i| i["group_id"] == json!(room))).then_some(())
+    })
+    .await;
+    assert!(got.is_some(), "{} never held the invitation into {room}", n.name);
+}
+
+async fn accept(n: &Node, room: &str) {
+    let (st, v) = n.post(&format!("/v1/self/invites/{room}/accept"), json!({})).await;
+    assert_eq!(st.as_u16(), 200, "{} says yes: {v}", n.name);
+}
+
+/// `at` comes to read `count` people in `room` while the mail of `all` is read.
+async fn comes_to_count(at: &Node, all: &[&Node], room: &str, count: u64) {
+    let got = until(180, || async {
+        for n in all {
+            let _ = n.get("/v1/self/invites").await;
+        }
+        (members(at, room).await == Some(count)).then_some(())
+    })
+    .await;
+    assert!(got.is_some(), "{} reads {:?} people, not {count}; notes {:?}", at.name, members(at, room).await, at.rooms.notes());
+}
+
+/// For twenty seconds `at` reads `count` people in `room` and no more.
+async fn nobody_comes(at: &Node, all: &[&Node], room: &str, count: u64) {
+    for _ in 0..20 {
+        for n in all {
+            let _ = n.get("/v1/self/invites").await;
+        }
+        assert_eq!(members(at, room).await, Some(count), "somebody was let in; notes {:?}", at.rooms.notes());
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }

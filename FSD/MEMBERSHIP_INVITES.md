@@ -366,13 +366,39 @@ next_try_at, tries, community_id, waits_on: [{who, id, answer, reason?}]`.
 - `in`: `arrived`, `waiting`, `not_shown`, each with why. Kept on the receiving node
   and answered to its owner's session; nothing about it is sent, so to a sender a
   block looks like `delivered`.
-- `rows_not_kept` carries `reason`: persist's own word for why the rows held do not
-  read (`waiting_on_rows`, `undecided`, `unreadable_row`, `store_error`), or
-  `not_arrived` where the offered rows never reached the store.
+- `rows_not_kept` carries `reason`: `not_landed_yet` where the offered rows, or rows
+  they rest on, are not here; otherwise persist's own word for why it refuses to
+  read what is (`undecided`, `unreadable_row`, `store_error`).
 
 A try is made when rows land, when a node links, when the app comes to the front,
 and on a timer from 30 s growing to 10 min; at most two ask other nodes at once.
+"A node offered the rows" is never read as "they are here": the search ends when an
+invite key reads. No node is asked about one person twice within a minute (edge
+answers such a repeat itself, with nothing), so where every node was asked the
+first repeat is a minute later. A node that links is asked at once.
 An invitation a mail node held for its two hours is sealed again, with the same
 signed proposal, until that proposal closes. The room list says
 `unfinished_chat: true` on a chat this device began, with nobody else in it, no
 message, and no request working on it; the node never removes it.
+
+The same worker sends this person's own rows to a contact just added
+(`POST /v1/contacts`), sealed, once a key of theirs reads; it goes on after the call
+and after a restart. The list of requests does not show it, the log does
+(`contact rows <id> to <person>`).
+
+A room of two remembered for the person is always the one used. What an earlier try
+left unfinished in it is finished first, and it is not `unfinished_chat` while a
+request is open.
+
+The claim is proven first (`src/rooms/inviter_proof.rs`): `GET /v1/self/invites` and
+the `in` entries carry `inviter_proven`, `true`, `false`, or `null` while it is not
+known. A request, a pair race and "open a chat" accept an invitation only at `true`.
+
+### A yes from somebody blocked meanwhile
+
+An invitation sent before a block stays with the other person. When they accept it
+while they are blocked, the inviting node seats nobody: it neither proposes the room
+key they offer nor signs the row that lets them in (`src/rooms/blocked_answer.rs`).
+It sends them nothing, drops the proposal it kept, and says one line in its own log.
+An unblock alone does not seat them. A new invitation does, and the yes they gave is
+its answer: their node holds a key for the room and shows no further invitation.

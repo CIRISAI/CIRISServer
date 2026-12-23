@@ -259,6 +259,9 @@ pub use leave::{LeftRoom, Leaving};
 mod connect;
 // 0.7.7: somebody blocked here who says yes to an older invitation.
 mod blocked_answer;
+// 0.7.7: who an invitation is from; the claim is proven first.
+mod inviter_proof;
+pub(crate) use inviter_proof::{InviterProof, Theirs};
 pub(crate) use connect::{EnvelopeState, PairState};
 pub use connect::{person_id_reads, PAIR_ROOM_NAME};
 use connect::Shown;
@@ -1486,6 +1489,10 @@ pub struct Invitation {
     /// A two-person chat (POST /v1/chat): the person who opened it.
     #[serde(default)]
     pub pair_with: Option<String>,
+    /// The person it says it is from (sent from 0.7.7). See
+    /// `RoomsHost::inviter_proven`.
+    #[serde(default)]
+    pub inviter_person: Option<String>,
     /// What the sealed invitation claims about its inviter, read when it was
     /// opened (CC 3.4 rc24, CIRISServer#1023): its person
     /// (`inviter_person`), the person of a chat of two, the inviting voice,
@@ -6210,7 +6217,6 @@ impl RoomsHost {
             .await?
             .unwrap_or_default();
         let (proposal, prow) = self.propose(room, w, voice, invitee).await?;
-        self.invited_anew(&room.group, invitee).await;
         let mut members = vec![
             ("t", t("invite")),
             ("room", t(&room.group)),
@@ -6286,6 +6292,7 @@ impl RoomsHost {
             row_hex(&prow),
             kems.len()
         ));
+        self.invited_anew(person, room, invitee).await;
         Ok((prow, ids))
     }
 
@@ -6508,9 +6515,11 @@ impl RoomsHost {
     /// found two rooms; each side then holds the other's invitation beside
     /// its own room. The lower room id is kept on both sides: this side
     /// accepts the other's invitation and marks its own room superseded.
+    /// The claim is proven first (0.7.7).
     /// Run after mail arrives (the mail pass) and by the write routes; it
     /// needs the person's pen, so a read route never runs it.
     pub async fn settle_pair_races(&self, owner: &str, w: &Writer) {
+        self.settle_accepted_pairs(owner).await;
         let Ok(held) = self.invitations().await else {
             return;
         };
@@ -6524,7 +6533,12 @@ impl RoomsHost {
             if mine.group == inv.room || mine.roster.len() >= 2 || inv.room.as_str() >= mine.group.as_str() {
                 continue;
             }
-            match self.answer(w, &inv.room, true).await {
+            // The claim is proven first: the kept reading spares the store at
+            // every pass, and what is acted on is read now.
+            if self.inviter_proven_lately(&inv).await != InviterProof::Proven || self.inviter_proven(&inv).await != InviterProof::Proven {
+                continue;
+            }
+            match self.accept_proven(w, &inv).await {
                 Ok(_) => {
                     if let Err(e) = self.remember_pair(owner, other, &inv.room).await {
                         tracing::warn!(refusal = %e, "chat: the settled pair room is not remembered");
@@ -6826,6 +6840,7 @@ impl RoomsHost {
             proposal_row: row_hex(&proposal_row),
             received_at_ms,
             pair_with: text_of(v, "pair_with"),
+            inviter_person: text_of(v, "inviter_person"),
             claims,
         };
         tracing::info!(room = %inv.room, by, "rooms: an invitation arrived");
@@ -7119,6 +7134,13 @@ impl RoomsHost {
             .into_iter()
             .find(|i| i.room == room)
             .ok_or_else(|| Refusal::new(404, "membership.invite_not_found", room.to_owned()))?;
+        self.answer_as(person, inv, accept).await
+    }
+
+    /// [`Self::answer`] to exactly `inv`.
+    async fn answer_as(&self, person: &Writer, inv: Invitation, accept: bool) -> Result<String, Refusal> {
+        let voices = self.voices().await?;
+        let room = inv.room.as_str();
         if accept {
             // CC 3.4 rc24 (CIRISServer#1023): no room key, no acceptance, to an
             // invitation that claims a refused peer. Every accept passes here:
@@ -7296,12 +7318,9 @@ impl RoomsHost {
         // is_pair_room false, and their own "open chat" founded a second
         // room). A pair room this person already keeps with them is left to
         // `settle_pair_races` (the lower room id wins on both sides).
+        // The claim is proven first (0.7.7, `accepted_a_chat`).
         if accept {
-            if let Some(other) = inv.pair_with.as_deref() {
-                if voices.pair(person.iss(), other).await.map_err(store)?.is_none() {
-                    voices.put_pair(person.iss(), other, room).await.map_err(store)?;
-                }
-            }
+            self.accepted_a_chat(person.iss(), &inv).await?;
         }
         voices.drop_invite(room).await.map_err(store)?;
         // Answered here: not listed again when another device passes it.
@@ -7481,7 +7500,7 @@ impl RoomsHost {
             ));
         }
         // Blocked since they were invited: not seated, and told nothing.
-        self.let_in_unless_blocked(&room.group, &joiner).await?;
+        self.let_in_unless_blocked(&room.group, &joiner, None).await?;
         let (w, voice) = self.writer_in(&room, person).await?;
         let head = self.head(&room.group).await?;
         let at = now_ms();
@@ -8080,7 +8099,7 @@ impl RoomsHost {
         }
         // Blocked since they were invited: their key is not proposed, and
         // they are told nothing.
-        self.let_in_unless_blocked(&room_id, joiner).await?;
+        self.let_in_unless_blocked(&room_id, joiner, Some(v)).await?;
         let (w, voice) = self.writer_in(room, person).await?;
         let Some(voice) = voice else {
             return Err(said(409, "community.private_room", "This is a private room. You join it when a member invites you and you accept.", "a private room's proposal is made by a room key"));

@@ -69,7 +69,9 @@ use tokio::time::Instant;
 use crate::auth::refusal::{refuse, refuse_detail};
 use crate::contacts_chat::{require_owner, ChatState, Owner};
 use crate::node_lifecycle::Phase;
-use crate::rooms::{EnvelopeState, PairState, Refusal, RoomView, RoomsHost, Writer, INVITE_TTL_S, PROPOSAL_TTL_MS};
+use crate::rooms::{
+    EnvelopeState, InviterProof, PairState, Refusal, RoomView, RoomsHost, Theirs, Writer, INVITE_TTL_S, PROPOSAL_TTL_MS,
+};
 
 /// The word in `features` of `GET /v1/federation/conformance`: this node keeps
 /// connect requests, answers `connect_request: true` and serves the routes
@@ -101,6 +103,11 @@ const ROWS_SETTLE: Duration = Duration::from_secs(1);
 /// arrived. A look that took long is followed by a longer rest
 /// ([`rest_after_look`]): the store is then busy taking those rows.
 const LEAST_BETWEEN_LOOKS: Duration = Duration::from_secs(5);
+/// How long a first try waits for the proof of the other person's invitation,
+/// before it begins a room of its own.
+const PROOF_WAIT: Duration = Duration::from_secs(8);
+/// The least time between two rounds of asking for them.
+const LEAST_BETWEEN_PROOFS: Duration = Duration::from_secs(60);
 /// Before the kept requests are read again, when the store did not open.
 const LOAD_AGAIN: Duration = Duration::from_secs(30);
 /// A press on a request whose invitation already left sends it again only when
@@ -530,7 +537,7 @@ pub struct Arrival {
     pub request_id: String,
     /// Whom it is for.
     pub owner: String,
-    /// The person it claims to be from.
+    /// The person it says it is from; see `proven`.
     pub key_id: String,
     /// The room it invites to.
     pub room: String,
@@ -546,13 +553,18 @@ pub struct Arrival {
     pub since_ms: u64,
     /// When it arrived.
     pub started_at_ms: u64,
+    /// Whether it is proven to be from `key_id`
+    /// (`RoomsHost::inviter_proven`); `None`: not known.
+    #[serde(default)]
+    pub proven: Option<bool>,
 }
 
 impl Arrival {
-    /// The entry the app reads (`direction: in`).
+    /// The entry the app reads (`direction: in`): that of a request, and
+    /// `inviter_proven`, as in the list of invitations.
     #[must_use]
     pub fn json(&self) -> serde_json::Value {
-        entry(
+        let mut e = entry(
             &self.request_id,
             &self.key_id,
             "in",
@@ -564,7 +576,11 @@ impl Arrival {
             0,
             Some(self.room.as_str()).filter(|r| !r.is_empty()),
             &[],
-        )
+        );
+        if let Some(o) = e.as_object_mut() {
+            o.insert("inviter_proven".into(), serde_json::json!(self.proven));
+        }
+        e
     }
 }
 
@@ -715,6 +731,9 @@ struct Live {
     again: bool,
     /// The person pressed since the last try ended.
     pressed: bool,
+    /// An invitation of the person asked for waits for its proof: the wait
+    /// before the rows that prove it are asked for again.
+    proof: Option<Duration>,
 }
 
 impl Live {
@@ -733,7 +752,13 @@ impl Live {
             only_look: false,
             again: false,
             pressed,
+            proof: None,
         }
+    }
+
+    /// Whether rows that land may bring what it waits for: a key, or a proof.
+    fn wants_rows(&self) -> bool {
+        self.stage() == Stage::FindingKeys || self.proof.is_some()
     }
 
     fn stage(&self) -> Stage {
@@ -766,6 +791,8 @@ pub struct Board {
     /// (person, node) to when that node was last asked about them, and whether
     /// it then named rows.
     pub(crate) asks: Mutex<HashMap<(String, String), (std::time::Instant, bool)>>,
+    /// The last reading of who each held invitation is from, for the lists.
+    pub(crate) proofs: Mutex<HashMap<String, (std::time::Instant, InviterProof)>>,
     /// Whether a room of one holds a message, and when that was read.
     pub(crate) words_in: Mutex<HashMap<String, (std::time::Instant, bool)>>,
 }
@@ -784,6 +811,7 @@ impl Default for Board {
             seed_dir: Mutex::default(),
             answers: Mutex::default(),
             asks: Mutex::default(),
+            proofs: Mutex::default(),
             words_in: Mutex::default(),
         }
     }
@@ -797,7 +825,7 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What the loop has to listen for.
 struct Need {
-    /// A request looks for keys.
+    /// A request waits for rows: a key, or a proof.
     finding: bool,
     /// An invitation is on its way.
     sending: bool,
@@ -932,11 +960,11 @@ impl Board {
         }
     }
 
-    /// Rows landed: whoever looks for keys looks here.
+    /// Rows landed: whoever looks for keys, or for a proof, looks here.
     fn rows_landed(&self) {
         let now = Instant::now();
         for l in lock(&self.live).values_mut() {
-            if !l.trying && l.stage() == Stage::FindingKeys && l.look_due.is_none() {
+            if !l.trying && !l.stage().over() && l.wants_rows() && l.look_due.is_none() {
                 l.look_due = Some(now.max(l.look_from));
             }
         }
@@ -949,7 +977,7 @@ impl Board {
             if stage.over() {
                 continue;
             }
-            n.finding |= stage == Stage::FindingKeys;
+            n.finding |= l.wants_rows();
             n.sending |= matches!(stage, Stage::Sending | Stage::HeldForThem);
             if !l.trying {
                 for d in [l.due, l.look_due].into_iter().flatten() {
@@ -1338,8 +1366,8 @@ pub(crate) fn asked_in(host: &RoomsHost, room: &str) -> Option<String> {
     host.connect.of_room(room).map(|k| k.1)
 }
 
-/// An invitation from `person` is held here now: an open request to them is
-/// tried at once, and accepts it.
+/// An invitation from `person` is held here now: an open request to them is tried
+/// at once, and accepts it once it is proven.
 pub(crate) fn they_asked(host: &RoomsHost, owner: &str, person: &str) {
     let key: Key = (owner.to_owned(), person.to_owned(), Kind::Connect);
     if host.connect.record(&key).is_some_and(|r| !r.stage.over()) {
@@ -1488,11 +1516,16 @@ fn spawn_try(host: &RoomsHost, tries: &mut tokio::task::JoinSet<Key>, key: Key, 
     });
 }
 
-/// Rows landed: is one of them the key a request waits for? A look at this
-/// node's own store; nobody is asked, and it does not count as a try.
+/// Rows landed: is one of them the key a request waits for, or the proof of who
+/// an invitation is from? A look at this node's own store; nobody is asked, and
+/// it does not count as a try.
 async fn look_here(host: &RoomsHost, key: &Key) {
     let began = Instant::now();
-    let found = host.has_invite_key(&key.1).await;
+    let (for_key, for_proof) = match lock(&host.connect.live).get(key) {
+        Some(l) => (l.stage() == Stage::FindingKeys, l.proof.is_some()),
+        None => return,
+    };
+    let found = (for_key && host.has_invite_key(&key.1).await) || (for_proof && !host.waits_for_proof(&key.1).await);
     let rest = rest_after_look(began.elapsed());
     if let Some(l) = lock(&host.connect.live).get_mut(key) {
         l.look_from = Instant::now() + rest;
@@ -1643,6 +1676,55 @@ async fn attempt(host: &RoomsHost, key: &Key) {
     // follows may ask other nodes and wait on them: at most two at a time.
     let Ok(_slot) = board.asking.acquire().await else { return };
     send(host, key, &pen, &room, pressed).await;
+    ask_for_the_proof(host, key).await;
+}
+
+/// An invitation of the person asked for waits for its proof: the rows that
+/// prove it are asked for, and looked at again when they land and on a timer.
+/// The request itself goes on.
+async fn ask_for_the_proof(host: &RoomsHost, key: &Key) {
+    let Some(rec) = host.connect.record(key).filter(|r| !r.stage.over()) else { return };
+    if lock(&host.connect.live).get(key).is_none_or(|l| l.proof.is_none()) {
+        return;
+    }
+    host.ask_for_rows(&key.1, &rec.label()).await;
+    let wait = {
+        let mut live = lock(&host.connect.live);
+        let Some(l) = live.get_mut(key) else { return };
+        let wait = next_wait(l.proof.unwrap_or_default()).max(LEAST_BETWEEN_PROOFS);
+        l.proof = Some(wait);
+        wait
+    };
+    host.connect.due_by(key, Instant::now() + wait);
+}
+
+/// The other's own invitation; the claim is proven first. With no room of this
+/// person's own yet the proof is waited for a short while, so that two people who
+/// asked each other at once share one room; then the request goes on.
+async fn theirs_or_none(host: &RoomsHost, key: &Key, own: Option<&RoomView>) -> Option<crate::rooms::Invitation> {
+    let other = key.1.as_str();
+    let mut theirs = host.their_invitation(other, own).await;
+    if matches!(theirs, Theirs::Waits) && own.is_none() {
+        // Only when a slot is free: it is a courtesy, never a queue.
+        if let Ok(_slot) = host.connect.asking.try_acquire() {
+            let (h, who) = (host.clone(), other.to_owned());
+            let label = host.connect.record(key).map(|r| r.label()).unwrap_or_default();
+            crate::workload::spawn_carried(async move { h.ask_for_rows(&who, &label).await });
+            let until = Instant::now() + PROOF_WAIT;
+            while matches!(theirs, Theirs::Waits) && Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                theirs = host.their_invitation(other, own).await;
+            }
+        }
+    }
+    let waits = matches!(theirs, Theirs::Waits);
+    if let Some(l) = lock(&host.connect.live).get_mut(key) {
+        l.proof = if waits { Some(l.proof.unwrap_or_default()) } else { None };
+    }
+    match theirs {
+        Theirs::Proven(inv) => Some(*inv),
+        Theirs::None | Theirs::Waits => None,
+    }
 }
 
 /// One try of [`Kind::Rows`]: a key of the contact's, then this person's rows
@@ -1720,7 +1802,7 @@ async fn send_rows(host: &RoomsHost, key: &Key, rec: &Record) {
 }
 
 /// The room of two: the one already held, the other's own (their invitation
-/// waits here: it is accepted), or a new one, written down as this pair's
+/// waits here, proven to be theirs: it is accepted), or a new one, written down as this pair's
 /// before anything can see it. `None`: the try ended here, and said so.
 async fn prepare(host: &RoomsHost, key: &Key, pressed: bool) -> Option<(Writer, RoomView)> {
     let (owner, other) = (key.0.as_str(), key.1.as_str());
@@ -1750,7 +1832,7 @@ async fn prepare(host: &RoomsHost, key: &Key, pressed: bool) -> Option<(Writer, 
             return None;
         }
     };
-    if let Some(inv) = host.their_invitation(other, own.as_ref()).await {
+    if let Some(inv) = theirs_or_none(host, key, own.as_ref()).await {
         accept_theirs(host, key, &pen, &inv, own.as_ref()).await;
         return None;
     }
@@ -1805,7 +1887,7 @@ async fn prepare(host: &RoomsHost, key: &Key, pressed: bool) -> Option<(Writer, 
 /// share one room whoever pressed first.
 async fn accept_theirs(host: &RoomsHost, key: &Key, pen: &Writer, inv: &crate::rooms::Invitation, own: Option<&RoomView>) {
     let room = inv.room.as_str();
-    match host.answer(pen, room, true).await {
+    match host.accept_proven(pen, inv).await {
         Ok(reply) => {
             change(host, key, |p| p.name = inv.name.clone()).await;
             if let Err(e) = host.remember_pair(&key.0, &key.1, room).await {
@@ -1924,6 +2006,8 @@ async fn send(host: &RoomsHost, key: &Key, pen: &Writer, room: &RoomView, presse
             tracing::info!("{}: this person's rows for the contact did not go with the invitation: {r}", rec.label());
         }
     }
+    // The rows an add left on their way wait for the same key.
+    host.connect.due_now(&(key.0.clone(), key.1.clone(), Kind::Rows));
     let now = now_ms();
     let envelopes = sent.envelopes.clone();
     if let Some(l) = lock(&host.connect.live).get_mut(key) {
@@ -2346,6 +2430,48 @@ mod tests {
         assert_eq!(line(&r, 43_000), "contact rows ab12cd34 to BobKey: done, 42 s");
         r.reason = Some(reason::BLOCKED.into());
         assert!(line(&r, 43_000).starts_with("contact rows ab12cd34 to BobKey: stopped, 42 s"));
+    }
+
+    /// A request whose invitation is on its way looks at the rows that land only
+    /// while an invitation of that person waits for its proof.
+    #[test]
+    fn a_proof_is_waited_for_at_any_stage() {
+        let b = Board::default();
+        let mut r = record();
+        r.stage = Stage::Delivered;
+        let key = r.key();
+        lock(&b.live).insert(key.clone(), Live::new(r, None, false));
+        let _ = b.take_due(Instant::now());
+        b.ended(&key);
+        b.rows_landed();
+        assert!(!b.need().finding && b.take_due(Instant::now()).is_empty());
+        if let Some(l) = lock(&b.live).get_mut(&key) {
+            l.proof = Some(Duration::ZERO);
+        }
+        b.rows_landed();
+        assert!(b.need().finding);
+        assert_eq!(b.take_due(Instant::now()), vec![(key, true)], "a look, not a try");
+    }
+
+    /// Only an entry about something that arrived carries `inviter_proven`.
+    #[test]
+    fn an_arrival_says_whether_it_is_proven() {
+        let mut a = Arrival {
+            request_id: "ab12cd34".into(),
+            owner: "urn:alice".into(),
+            key_id: BOB.into(),
+            room: "room-1".into(),
+            proposal: "00".into(),
+            stage: Stage::Arrived,
+            reason: None,
+            since_ms: 1,
+            started_at_ms: 1,
+            proven: None,
+        };
+        assert!(a.json()["inviter_proven"].is_null() && a.json().get("inviter_proven").is_some());
+        a.proven = Some(false);
+        assert_eq!(a.json()["inviter_proven"], false);
+        assert!(record().json().get("inviter_proven").is_none());
     }
 
     /// A node that links is asked within the minute too, unless it had named

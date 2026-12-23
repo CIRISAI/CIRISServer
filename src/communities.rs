@@ -814,7 +814,10 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
             tracing::info!(error = %e, "chat: mail not read");
         }
         let held = st.rooms.pair_room(&owner.key_id, other).await.ok().flatten();
-        let asked = st.rooms.their_invitation(other, held.as_ref()).await;
+        let asked = match st.rooms.their_invitation(other, held.as_ref()).await {
+            rooms::Theirs::Proven(inv) => Some(inv),
+            rooms::Theirs::None | rooms::Theirs::Waits => None,
+        };
         let seated = held.as_ref().is_some_and(|r| r.roster.len() >= 2);
         let (state, community) = match (&asked, &held) {
             (Some(inv), _) => ("would_accept", Some(inv.room.clone())),

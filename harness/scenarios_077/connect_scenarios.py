@@ -21,8 +21,9 @@ would have to: the stage by its word and the reason by its id.
   is not shown; neither Alice's answers nor her log hold a word of it.
 
 What this cannot see: a store so busy that offered rows are dropped on the way
-(the field case's own cause); see `connect_key_late` for the part the server
-has in it (a missing key never ends a request).
+(the field case's own cause). `tests/connect_requests_v077.rs` holds the store
+itself for a minute after the offer
+(`the_rows_are_offered_and_land_a_minute_later`).
 """
 from __future__ import annotations
 
@@ -37,8 +38,9 @@ from ciris_harness.server.mesh import MeshError, Node, wait_for
 from ciris_harness.server.scenarios import Ctx, _invited, _people
 
 LINES = r"connect request|POST /v1/chat|a node linked and was refused"
-# A missing key is looked for again after 30 s, then 60, then 120: long enough
-# for two of those after the other side has announced.
+# A serve node that answered is asked again after a minute at the earliest, then
+# 60, 120 and 240 s later: long enough for two of those after the other side has
+# announced.
 LATE_WAIT = 300.0
 
 
