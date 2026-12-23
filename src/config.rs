@@ -339,6 +339,44 @@ pub fn parse_bootstrap_peers(entries: impl IntoIterator<Item = String>) -> Vec<S
         .collect()
 }
 
+/// Where this node listens for WebSocket links: what its owner set
+/// (`net.listen_ws`, an empty list for nowhere), else, on a server on its
+/// default mesh port, two ports above it (4242 is the mesh, 4243 the read
+/// API). Never by itself on a person's own device, and not on a node whose
+/// ports were named for it: the neighbouring one may be another node's.
+#[must_use]
+pub fn ws_listen(set: Option<&[String]>, tcp: SocketAddr, personal: bool) -> Vec<SocketAddr> {
+    if let Some(named) = set {
+        return parse_bootstrap_peers(named.iter().cloned());
+    }
+    let default_port = crate::config_reconcile::DEFAULT_LISTEN_ADDR.rsplit(':').next().and_then(|p| p.parse().ok());
+    if personal || Some(tcp.port()) != default_port {
+        return Vec::new();
+    }
+    tcp.port().checked_add(2).map(|p| SocketAddr::new(tcp.ip(), p)).into_iter().collect()
+}
+
+/// The `ws://` and `wss://` URLs among `entries` (`net.bootstrap_ws`), each
+/// once; anything else is skipped with a warning, so one bad line does not
+/// keep a node off the mesh.
+pub fn parse_bootstrap_ws(entries: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in entries {
+        let url = e.trim();
+        let host = url.strip_prefix("wss://").or_else(|| url.strip_prefix("ws://"));
+        match host {
+            _ if url.is_empty() => {}
+            Some(h) if !h.is_empty() && !h.starts_with('/') => {
+                if !out.iter().any(|o| o == url) {
+                    out.push(url.to_owned());
+                }
+            }
+            _ => tracing::warn!(peer = %url, "skipping invalid WebSocket peer (must be ws://host or wss://host)"),
+        }
+    }
+    out
+}
+
 /// The host the read API binds, when it is not the mesh listen address's
 /// (2026-12-14, Eric: a personal install keeps its HTTP API off the LAN). An
 /// app that embeds the node (the agent on a phone or desktop, the desktop

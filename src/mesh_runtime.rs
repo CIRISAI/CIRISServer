@@ -88,6 +88,18 @@ const TRANSIT_SEED_FILE: &str = "transit.xwing.seed";
 /// The sealed store edge keeps room keys in.
 const ROOM_STATE_FILE: &str = "edge-room-state.db";
 
+/// The WebSocket side of the mesh (0.7.7), for a client that has no TCP (a
+/// browser). Empty: nothing listens and nothing is dialled.
+/// [`crate::config::ws_listen`] says which node listens by itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WebSocketMesh {
+    /// Where to listen (`net.listen_ws`). Plain `ws://`: for `wss://` a proxy
+    /// with a certificate stands in front, and this is a loopback address.
+    pub listen: Vec<SocketAddr>,
+    /// What to dial (`net.bootstrap_ws`): `ws://` and `wss://` URLs.
+    pub bootstrap: Vec<String>,
+}
+
 /// What the mesh is started with.
 #[derive(Clone)]
 pub struct MeshStart {
@@ -101,6 +113,8 @@ pub struct MeshStart {
     pub listen: Option<SocketAddr>,
     /// TCP bootstrap peers.
     pub bootstrap: Vec<SocketAddr>,
+    /// The WebSocket listeners and peers the owner named, if any.
+    pub ws: WebSocketMesh,
     /// An announced node hands its hello set to any dialler.
     pub announced: bool,
     /// The host holds an owner binding for this node.
@@ -783,6 +797,7 @@ pub fn direct_settings(
         serve_facilitator,
         serve_second_port: serve_facilitator.is_some(),
         accept: true,
+        ..Default::default()
     });
     DirectSettings { rns, proposing, has_facilitator }
 }
@@ -866,6 +881,17 @@ impl MeshRuntime {
         );
         rns.listen = s.listen.into_iter().collect();
         rns.bootstrap = s.bootstrap.clone();
+        rns.listen_ws.clone_from(&s.ws.listen);
+        rns.bootstrap_ws.clone_from(&s.ws.bootstrap);
+        if !s.ws.listen.is_empty() || !s.ws.bootstrap.is_empty() {
+            tracing::info!(listen = ?s.ws.listen, peers = s.ws.bootstrap.len(), "mesh: WebSocket links, as the owner set them");
+        }
+        if !s.ws.listen.is_empty() {
+            tracing::info!(
+                "mesh: the WebSocket listener speaks plain ws://; a browser on an https page needs wss://, from a \
+                 proxy with a certificate in front of it"
+            );
+        }
         // Edge v47.3.0 builds nothing that touches the local network unless
         // the host records the user's consent. The one such thing this host
         // configures is a bootstrap peer at a LAN address, and that address is
@@ -883,14 +909,15 @@ impl MeshRuntime {
             );
             rns = rns.with_local_network_consent(ciris_edge::mesh::rns::ConsentReason::UserStartedDiscovery);
         }
+        // Said either way (0.7.7): edge turns port mapping on by itself from
+        // its leviculum 0.35 release, and an owner's "no" stays a no.
+        rns = rns.with_port_mapping(s.port_mapping);
         if s.port_mapping {
             tracing::info!(
                 "mesh: the owner opted in to router port mapping; edge asks the router for the \
                  mesh listener's TCP port and the facilitator's UDP port (never the HTTP API)"
             );
-            rns = rns
-                .with_local_network_consent(ciris_edge::mesh::rns::ConsentReason::PortMappingOptIn)
-                .with_port_mapping(true);
+            rns = rns.with_local_network_consent(ciris_edge::mesh::rns::ConsentReason::PortMappingOptIn);
         }
         rns.interfaces.extend(s.interfaces.iter().cloned());
         rns.enable_transport = s.transport;

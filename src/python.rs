@@ -623,6 +623,7 @@ fn start_mesh(
             key_id,
             listen,
             bootstrap,
+            ws: crate::mesh_runtime::WebSocketMesh::default(),
             announced,
             owned,
             mail_host: None,

@@ -1001,6 +1001,25 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 .copied()
                 .filter(|a| *a != cfg.listen_addr)
                 .collect(),
+            ws: crate::mesh_runtime::WebSocketMesh {
+                // A port somebody else holds is left out: the mesh starts
+                // without this listener, rather than not at all.
+                listen: crate::config::ws_listen(
+                    initial_config.listen_ws.as_deref(),
+                    cfg.listen_addr,
+                    crate::host_kind::is_personal_install(),
+                )
+                .into_iter()
+                .filter(|a| match std::net::TcpListener::bind(a) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        tracing::warn!(addr = %a, error = %e, "mesh: no WebSocket listener there; the port is taken or not ours");
+                        false
+                    }
+                })
+                .collect(),
+                bootstrap: crate::config::parse_bootstrap_ws(initial_config.bootstrap_ws.iter().cloned()),
+            },
             // The headless server serves its route to any dialler, unless
             // its owner chose an unannounced node at first run.
             announced: setup_choices.map_or(true, |c| c.announce),

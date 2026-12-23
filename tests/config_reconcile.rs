@@ -281,3 +281,25 @@ async fn a_floor_at_or_above_the_target_falls_back_to_both_defaults() {
         )
     );
 }
+
+/// 0.7.7: a server listens for WebSocket links beside its own port, a person's
+/// device never by itself, and an owner's empty list means nowhere.
+#[test]
+fn who_listens_for_websocket_links() {
+    use ciris_server::config::{parse_bootstrap_ws, ws_listen};
+    let d = ciris_server::config_reconcile::ResolvedConfig::default();
+    assert!(d.listen_ws.is_none() && d.bootstrap_ws.is_empty(), "never set, and nothing is dialled by itself");
+    let mesh: std::net::SocketAddr = config_reconcile::DEFAULT_LISTEN_ADDR.parse().unwrap();
+    let beside: std::net::SocketAddr = (mesh.ip(), 4244).into();
+    assert_eq!(ws_listen(None, mesh, false), [beside], "a server; 4243 is the read API");
+    assert!(ws_listen(None, mesh, true).is_empty(), "a person's own device");
+    assert!(ws_listen(None, "127.0.0.1:7200".parse().unwrap(), false).is_empty(), "a node whose ports were named");
+    assert!(ws_listen(Some(&[]), mesh, false).is_empty(), "its owner said nowhere");
+    let named = ["127.0.0.1:9001".to_owned(), "nonsense".to_owned()];
+    assert_eq!(ws_listen(Some(&named), mesh, true), ["127.0.0.1:9001".parse().unwrap()], "its owner said where");
+    let read = parse_bootstrap_ws(
+        [" wss://mesh.example/rns ", "ws://127.0.0.1:4245", "https://mesh.example", "wss://", "ws:///rns", "", "ws://127.0.0.1:4245"]
+            .map(str::to_owned),
+    );
+    assert_eq!(read, ["wss://mesh.example/rns", "ws://127.0.0.1:4245"], "one bad line does not take the good ones with it");
+}

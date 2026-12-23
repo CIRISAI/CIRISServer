@@ -284,6 +284,7 @@ async fn node_inner(
                 key_id: node_key.clone(),
                 listen: Some(listen),
                 bootstrap,
+                ws: Default::default(),
                 announced: true,
                 owned: claim,
                 mail_host: Some(Arc::clone(&inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),

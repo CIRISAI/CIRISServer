@@ -239,6 +239,7 @@ fn mesh_start(home: &std::path::Path, key: &str, listen: SocketAddr, bootstrap: 
         key_id: key.to_owned(),
         listen: Some(listen),
         bootstrap,
+        ws: Default::default(),
         announced: true,
         owned,
         mail_host: None,

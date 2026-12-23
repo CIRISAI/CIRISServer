@@ -235,6 +235,14 @@ pub const KEY_MODE: &str = "mode";
 pub const KEY_LISTEN_ADDR: &str = "net.listen_addr";
 /// `net.bootstrap_peers` — Reticulum mesh entry addresses (boot-structural, list).
 pub const KEY_BOOTSTRAP_PEERS: &str = "net.bootstrap_peers";
+/// `net.listen_ws` — addresses the Reticulum node listens on for WebSocket
+/// links (boot-structural, list; 0.7.7). Never set: a server listens beside
+/// its TCP port and a person's own device does not
+/// ([`crate::config::ws_listen`]). Set to an empty list: nothing listens.
+pub const KEY_LISTEN_WS: &str = "net.listen_ws";
+/// `net.bootstrap_ws` — `ws://` and `wss://` URLs the node dials beside its
+/// TCP bootstrap peers (boot-structural, list; 0.7.7). Empty by default.
+pub const KEY_BOOTSTRAP_WS: &str = "net.bootstrap_ws";
 /// `federation.canonical_read_urls` (read at call time, string list). Where the
 /// producer's delivery receipt asks each canonical for what it holds
 /// ([`crate::trace_receipt`]). Unset, the URL is DERIVED from the baked
@@ -330,6 +338,13 @@ pub struct ResolvedConfig {
     /// strings; parsed to `SocketAddr` at the build site (invalid entries skipped
     /// + warned).
     pub bootstrap_peers: Vec<String>,
+    /// `net.listen_ws` (boot-structural). `host:port` strings for WebSocket
+    /// links, for a client that has no TCP (a browser). The listener speaks
+    /// plain `ws://`; for `wss://` a proxy with a certificate stands in front
+    /// and this stays on loopback. `None`: never set.
+    pub listen_ws: Option<Vec<String>>,
+    /// `net.bootstrap_ws` (boot-structural). `ws://` or `wss://` URLs to dial.
+    pub bootstrap_ws: Vec<String>,
     /// `net.announce_ownership` (boot-structural). The "announce yourself to the
     /// federation" opt-in (CIRISServer#125). DEFAULT FALSE — a self-scoped node
     /// does not advertise its federation identity. When true, the build site wires
@@ -388,6 +403,8 @@ impl Default for ResolvedConfig {
             // records' envelope transport hints (CIRISPersist#381) + optional
             // `net.bootstrap_peers` override. The retired const shipped no IPs anyway.
             bootstrap_peers: Vec::new(),
+            listen_ws: None,
+            bootstrap_ws: Vec::new(),
             announce_ownership: false,
             node_alias: String::new(),
             admin_key_ids: Vec::new(),
@@ -562,6 +579,9 @@ pub async fn resolve(engine: &Arc<Engine>) -> ResolvedConfig {
         .ok()
         .flatten()
         .unwrap_or(d.bootstrap_peers);
+    let listen_ws = graph_config::get_str_list(engine, KEY_LISTEN_WS).await.ok().flatten().or(d.listen_ws);
+    let bootstrap_ws =
+        graph_config::get_str_list(engine, KEY_BOOTSTRAP_WS).await.ok().flatten().unwrap_or(d.bootstrap_ws);
     let announce_ownership = snap
         .and_then(|s| s.bool(KEY_ANNOUNCE_OWNERSHIP))
         .unwrap_or(d.announce_ownership);
@@ -633,6 +653,8 @@ pub async fn resolve(engine: &Arc<Engine>) -> ResolvedConfig {
         mode,
         listen_addr,
         bootstrap_peers,
+        listen_ws,
+        bootstrap_ws,
         announce_ownership,
         radio_enabled,
         radio_serial_port,
