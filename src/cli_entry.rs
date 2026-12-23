@@ -186,6 +186,20 @@ pub async fn run_cli(argv: Vec<String>, worker_threads: usize) -> Result<()> {
             let leading = first.map(|s| s.to_string());
             let (home, key_id, diagnostics) = crate::parse_serve_flags(leading, args)?;
             crate::host_kind::note_served_by_itself(&home);
+            let _ours = match crate::home_lock::take(&home, crate::home_lock::WAIT) {
+                crate::home_lock::Home::Ours(f) => Some(f),
+                crate::home_lock::Home::InUse => {
+                    eprintln!(
+                        "ciris-server: another ciris-server is already running on {}. This one stops and changed nothing.",
+                        home.display()
+                    );
+                    std::process::exit(crate::home_lock::EXIT_HOME_IN_USE);
+                }
+                crate::home_lock::Home::NoLock(e) => {
+                    tracing::warn!(error = %e, "this home could not be locked; a second node on it would not be noticed");
+                    None
+                }
+            };
             crate::run(home, key_id, diagnostics).await
         }
     }

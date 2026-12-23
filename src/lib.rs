@@ -233,6 +233,7 @@ pub mod federation_surface;
 pub mod graph_config;
 pub mod halt_gate;
 pub mod health;
+pub mod home_lock;
 pub mod host_kind;
 /// HTTP error-response logging middleware (the "never guess" layer).
 pub mod http_log;
