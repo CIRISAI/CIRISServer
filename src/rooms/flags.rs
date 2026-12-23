@@ -271,17 +271,38 @@ impl RoomsHost {
     ///
     /// # Errors
     /// `moderation.nothing_to_reveal` (409) when no flag stands on the item;
-    /// as [`Self::flag_item`] otherwise.
+    /// `moderation.cannot_be_shown` (409) when persist holds it with no class
+    /// a consent can answer; as [`Self::flag_item`] otherwise.
     pub async fn reveal_item(&self, room: &RoomView, person: &Writer, item: &RowId) -> Result<Vec<RowId>, Refusal> {
         let (w, voice) = self.writer_in(room, person).await?;
         self.room_item(room, item).await?;
+        // What persist answers this reader (`items_view`, the reader's key in
+        // the room): held with no class a consent can answer (a report that
+        // closed undefended) is refused, and no consent row is written (an app
+        // that does not read `may_reveal` still offers the choice).
+        let hold = crate::room_moderation::held_for_viewer(self, room, &[*item], &w.pen.iss).await;
+        let asked = match hold.get(item) {
+            Some(crate::room_moderation::Hold::Held { classes, .. }) if classes.is_empty() => {
+                return Err(Refusal::new(
+                    409,
+                    "moderation.cannot_be_shown",
+                    format!("{} in room {} is held and no consent opens it", hex_id(item), room.group),
+                ));
+            }
+            Some(crate::room_moderation::Hold::Held { classes, .. }) => Some(classes.clone()),
+            _ => None,
+        };
         let readings = self.flag_readings(room, item).await?;
-        let mut classes: Vec<String> = readings
-            .flags
-            .iter()
-            .filter(|f| f.retractions.is_empty())
-            .map(|f| f.class.clone())
-            .collect();
+        // The classes persist says a consent must answer; else those of the
+        // flags that stand (an undecided read).
+        let mut classes: Vec<String> = asked.unwrap_or_else(|| {
+            readings
+                .flags
+                .iter()
+                .filter(|f| f.retractions.is_empty())
+                .map(|f| f.class.clone())
+                .collect()
+        });
         classes.sort();
         classes.dedup();
         if classes.is_empty() {

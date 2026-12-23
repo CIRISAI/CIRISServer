@@ -11,8 +11,8 @@ second person holds no duty.
    as a moderator's (`GET …/items/{item}/moderation`: `by_moderator`).
 2. The second person writes a message and flags it, class `reported`. Every
    member's node must read that flag as NO moderator's: it holds nothing.
-3. The hold (every node must name `room:moderation` in `features` of
-   `GET /v1/federation/conformance`, else the step FAILS): the founder's
+3. The hold (asserted whether or not a node names `room:moderation`; the
+   word is not named until moderation is proven and block holds): the founder's
    flagged message is withheld at every reader at once, the founder and the
    author included (`moderation.withheld`, no body, `unopened_reason:
    withheld_by_moderation`), and the second person's flagged message is not;
@@ -132,11 +132,10 @@ def stage_flags(ctx: Ctx) -> None:
     # 3. The hold on the read path, where the node serves it.
     if not (mod and lay):
         return
-    missing = [n.name for n in nodes if not _serves_hold(n)]
-    if missing:
-        ctx.step.fail("flags:feature_NOT", f"a node does not name {FEATURE}: its read path does not hold flagged "
-                      "items", [n for n in nodes if n.name in missing], PATTERNS, nodes=missing)
-        return
+    # The hold is asserted without the feature word: the node holds on every
+    # read path and does not name `room:moderation` until Eric rules it on.
+    ctx.step("flags:feature", proves="what the node says of the word (not required)",
+             named={n.name: _serves_hold(n) for n in nodes})
     item, lay_item = mod[0], lay[0]
     # Withheld from every reader at once: the moderator and the author included.
     for n in nodes:
