@@ -1080,13 +1080,28 @@ async fn start_chat(State(st): State<ChatState>, headers: HeaderMap, body: axum:
 /// founding a chat while no other device of theirs is in reach.
 const HELD_OFF_MS: u64 = 2 * 60 * 1000;
 
+/// How long a press waits by itself for another device of the person to name
+/// their chats.
+const OWN_DEVICE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// The answer while this device is getting its person's chats from another one of
 /// theirs and holds none with `other`; `None`: go on.
 async fn getting_chats(st: &ChatState, owner: &Owner, other: &str, create: Option<bool>, connect: bool) -> Option<Response> {
-    let (since, _) = st.rooms.catching_up_with(&owner.key_id, other).await?;
-    match st.rooms.pair(&owner.key_id, other).await {
-        Ok(p) if p.id().is_some() => return None,
-        _ => {}
+    let (mut since, _) = st.rooms.catching_up_with(&owner.key_id, other).await?;
+    // A device that is linked answers within a second or two (it was asked just
+    // now): waited for here, so that an app from before 0.7.8 is not told no for
+    // a moment's work.
+    let until = tokio::time::Instant::now() + OWN_DEVICE_WAIT;
+    loop {
+        match st.rooms.pair(&owner.key_id, other).await {
+            Ok(p) if p.id().is_some() => return None,
+            _ => {}
+        }
+        if tokio::time::Instant::now() >= until || !st.rooms.own_device_in_reach(&owner.key_id).await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        since = st.rooms.catching_up_with(&owner.key_id, other).await?.0;
     }
     if !st.rooms.own_device_in_reach(&owner.key_id).await {
         // Nobody answers. The person said yes to a new one all the same, or
