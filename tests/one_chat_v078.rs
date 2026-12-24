@@ -163,3 +163,44 @@ async fn finding_founds_nothing_and_a_room_of_two_says_so() {
     .await;
     assert!(read.is_some(), "what he wrote before she came in never reached her");
 }
+
+/// The chat list grows with the number of people, never with its square
+/// (2026-12-24: every row read the whole list of pairs again: 20 people 206 ms,
+/// 40 people 742 ms, where 0.7.7 took 10 and 20). Judged by the slope, not by a
+/// time: four times the people may take at most eight times as long.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_list_grows_with_the_people_not_with_their_square() {
+    use base64::Engine as _;
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let a = rooms_support::node("list078", 0x7a, None).await;
+    if let Err(e) = &a.claimed {
+        panic!("claim: {e}");
+    }
+    let person = |i: usize| {
+        let mut b = [0u8; 32];
+        b[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+        format!("urn:ietf:params:oauth:ckt:sha-256:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b))
+    };
+    let mut have = 0;
+    let mut took = Vec::new();
+    for want in [15usize, 60] {
+        while have < want {
+            a.rooms.found_for_pair(&a.pen, &person(have)).await.expect("a room of two");
+            have += 1;
+        }
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..5 {
+            // Another question each time, or a kept answer is measured.
+            let t = std::time::Instant::now();
+            let pairs = a.rooms.rooms_of(&a.person).await.expect("rooms");
+            assert_eq!(pairs.len(), want);
+            let (st, l) = a.get("/v1/communities").await;
+            assert_eq!(st.as_u16(), 200, "{l}");
+            assert_eq!(l["communities"].as_array().map(Vec::len), Some(want));
+            best = best.min(t.elapsed());
+        }
+        took.push(best);
+    }
+    println!("15 people {:?}, 60 people {:?}", took[0], took[1]);
+    assert!(took[1] <= took[0] * 8, "four times the people took {:?}, from {:?}", took[1], took[0]);
+}

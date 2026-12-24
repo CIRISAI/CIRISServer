@@ -728,6 +728,10 @@ struct Outgoing {
 
 pub struct Voices {
     kv: SealedKv,
+    /// The `pairgroup/` facts (room of two → person), read from the store once
+    /// and kept: they are asked for with every row of the chat list, and each
+    /// reading of them opens every one. Written only by `note_pair_room`.
+    pairs: tokio::sync::Mutex<Option<Arc<BTreeMap<String, String>>>>,
 }
 
 impl Voices {
@@ -737,7 +741,7 @@ impl Voices {
         let kv = SealedKv::open(&store, data_dir.join(VOICES_FILE))
             .await
             .map_err(|e| anyhow!("sealed voices store: {e}"))?;
-        Ok(Self { kv })
+        Ok(Self { kv, pairs: tokio::sync::Mutex::new(None) })
     }
 
     async fn get(&self, group: &str) -> Result<Option<Voice>> {
@@ -946,12 +950,7 @@ impl Voices {
     }
 
     async fn pair_with(&self, group: &str) -> Result<Option<String>> {
-        Ok(self
-            .kv
-            .get(format!("pairgroup/{group}").as_bytes())
-            .await
-            .map_err(|e| anyhow!("{e}"))?
-            .map(|v| String::from_utf8_lossy(&v).into_owned()))
+        Ok(self.pair_rooms().await?.get(group).cloned())
     }
 
     /// The invitation sent for proposal `row`: its recipient and plaintext,

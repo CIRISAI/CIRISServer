@@ -121,7 +121,7 @@ async fn invites_held(st: &ChatState, owner: &crate::contacts_chat::Owner) -> Re
     let mut overtaken = std::collections::HashSet::new();
     for i in &held {
         let Some(o) = i.pair_with.as_deref() else { continue };
-        let Ok(pair) = st.rooms.pair(&owner.key_id, o).await else { continue };
+        let Ok(pair) = st.rooms.pair_weighed(&owner.key_id, o).await else { continue };
         if st.rooms.may_accept(&pair, i).await.is_overtaken() {
             overtaken.insert(i.room.clone());
         }

@@ -94,6 +94,9 @@ const ANSWER_BUDGET: usize = 7_600;
 /// telling that was missed (a node that was away).
 pub const FOLLOW_FIRST: Duration = Duration::from_secs(5);
 pub const FOLLOW_EVERY: Duration = Duration::from_secs(300);
+/// The same while another device of the person has not named its rooms since
+/// this node came up.
+pub const FOLLOW_WHILE_OWED: Duration = Duration::from_secs(30);
 /// A follow pass another node refused or did not answer is run again after
 /// this long, at most [`FOLLOW_QUICK_TRIES`] times in a row.
 pub const FOLLOW_QUICK: Duration = Duration::from_secs(10);
@@ -2435,6 +2438,9 @@ impl AddDevice {
             if matches!(self.rooms.device_room_key(group).await, Ok(crate::rooms::DeviceRoomKey::Held)) {
                 match self.rooms.give_up_a_key_never_let_in(person, group, voice).await {
                     Some(true) => {}
+                    Some(false) if self.rooms.a_key_was_half_taken(person, group).await => {
+                        tracing::info!(room = %group, "add-device: this device's key in a room of the person was never finished; it is taken again");
+                    }
                     Some(false) => continue,
                     None => {
                         // Counted as tried: this is asked again in seconds.
@@ -2593,7 +2599,11 @@ impl AddDevice {
             tokio::select! {
                 () = tokio::time::sleep_until(next) => {
                     self.follow_person_rooms().await;
-                    next = tokio::time::Instant::now() + FOLLOW_EVERY;
+                    let owed = match self.own_person().await {
+                        Some((_, person)) => self.rooms.own_devices_owe_their_rooms(&person).await,
+                        None => false,
+                    };
+                    next = tokio::time::Instant::now() + if owed { FOLLOW_WHILE_OWED } else { FOLLOW_EVERY };
                 }
                 () = self.follow.notified() => self.follow_person_rooms().await,
                 () = self.rooms.own_devices_to_be_asked() => {

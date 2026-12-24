@@ -16,7 +16,7 @@
 //! wrong room.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, Result};
 use ciris_persist::ask::replies::ProposalState;
@@ -141,23 +141,36 @@ impl Voices {
             }
             return Ok(false);
         }
+        // Held over the write: a reading under way must not keep a list
+        // without it.
+        let mut kept = self.pairs.lock().await;
         self.kv.put(format!("pairgroup/{group}").as_bytes(), other.as_bytes()).await.map_err(|e| anyhow!("{e}"))?;
+        if let Some(m) = kept.as_mut() {
+            Arc::make_mut(m).insert(group.to_owned(), other.to_owned());
+        }
         Ok(true)
     }
 
-    /// Every room of two kept here, with its person.
+    /// Every room of two kept here, with its person. Read from the store once.
     ///
     /// # Errors
     /// The sealed store.
-    pub(super) async fn pair_rooms(&self) -> Result<BTreeMap<String, String>> {
-        let kept = self.kv.list(b"pairgroup/").await.map_err(|e| anyhow!("{e}"))?;
-        Ok(kept
-            .into_iter()
-            .filter_map(|(k, v)| {
-                let k = String::from_utf8(k).ok()?;
-                Some((k.strip_prefix("pairgroup/")?.to_owned(), String::from_utf8_lossy(&v).into_owned()))
-            })
-            .collect())
+    pub(super) async fn pair_rooms(&self) -> Result<Arc<BTreeMap<String, String>>> {
+        let mut kept = self.pairs.lock().await;
+        if let Some(m) = kept.as_ref() {
+            return Ok(Arc::clone(m));
+        }
+        let rows = self.kv.list(b"pairgroup/").await.map_err(|e| anyhow!("{e}"))?;
+        let m: Arc<BTreeMap<String, String>> = Arc::new(
+            rows.into_iter()
+                .filter_map(|(k, v)| {
+                    let k = String::from_utf8(k).ok()?;
+                    Some((k.strip_prefix("pairgroup/")?.to_owned(), String::from_utf8_lossy(&v).into_owned()))
+                })
+                .collect(),
+        );
+        *kept = Some(Arc::clone(&m));
+        Ok(m)
     }
 
     async fn put_word(&self, group: &str, w: Word) -> Result<()> {
@@ -210,6 +223,9 @@ impl Voices {
 /// 0.7.7 would keep both.
 const ASK_FIRST_MS: u64 = 2 * 60 * 1000;
 
+/// The same while that device is linked and has not answered yet.
+const LINKED_AT_MOST_MS: u64 = 10 * 60 * 1000;
+
 /// The person's own nodes that answered as a server. In memory: asked again
 /// after a start.
 fn own_servers() -> &'static Mutex<std::collections::BTreeSet<String>> {
@@ -233,8 +249,20 @@ impl RoomsHost {
     /// it is told by [`Pair::undecided`].
     pub(crate) async fn pair(&self, owner: &str, other: &str) -> Result<Pair, Refusal> {
         let kept = self.voices().await?.pair_rooms().await.map_err(store)?;
-        let groups: Vec<String> = kept.into_iter().filter(|(_, o)| o == other).map(|(g, _)| g).collect();
-        self.pair_over(owner, other, &groups).await
+        let groups: Vec<&str> = kept.iter().filter(|(_, o)| *o == other).map(|(g, _)| g.as_str()).collect();
+        self.pair_over(owner, other, &groups, false).await
+    }
+
+    /// [`Self::pair`], and whether a half-open room of this person's own gives
+    /// way ([`Room::gives_way`]). Asked where an invitation is judged, never for
+    /// the list: it reads every invitation this device ever signed.
+    ///
+    /// # Errors
+    /// As [`Self::pair`].
+    pub(crate) async fn pair_weighed(&self, owner: &str, other: &str) -> Result<Pair, Refusal> {
+        let kept = self.voices().await?.pair_rooms().await.map_err(store)?;
+        let groups: Vec<&str> = kept.iter().filter(|(_, o)| *o == other).map(|(g, _)| g.as_str()).collect();
+        self.pair_over(owner, other, &groups, true).await
     }
 
     /// The pair `group` belongs to; `None` when it is no room of two.
@@ -255,13 +283,14 @@ impl RoomsHost {
     /// As [`Self::pair`].
     pub(crate) async fn pairs(&self, owner: &str) -> Result<Vec<Pair>, Refusal> {
         self.note_rooms_that_say_so(owner).await;
-        let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (g, o) in self.voices().await?.pair_rooms().await.map_err(store)? {
+        let kept = self.voices().await?.pair_rooms().await.map_err(store)?;
+        let mut by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (g, o) in kept.iter() {
             by.entry(o).or_default().push(g);
         }
         let mut out = Vec::with_capacity(by.len());
         for (other, groups) in by {
-            out.push(self.pair_over(owner, &other, &groups).await?);
+            out.push(self.pair_over(owner, other, &groups, false).await?);
         }
         Ok(out)
     }
@@ -288,12 +317,12 @@ impl RoomsHost {
         }
     }
 
-    async fn pair_over(&self, owner: &str, other: &str, groups: &[String]) -> Result<Pair, Refusal> {
+    async fn pair_over(&self, owner: &str, other: &str, groups: &[&str], weigh: bool) -> Result<Pair, Refusal> {
         let mut rooms = Vec::with_capacity(groups.len());
         let mut undecided = false;
         let mut unproven = None;
         for g in groups {
-            let r = self.pair_room_read(owner, g, &mut undecided).await?;
+            let r = self.pair_room_read(owner, g, &mut undecided, weigh).await?;
             // Somebody besides the two in a room of two: what is meant for one
             // would be read by another. The room is a group of its own in the
             // list, and counts again when they are gone (or proven one of the
@@ -308,7 +337,7 @@ impl RoomsHost {
                 Besides::Unproven => {
                     tracing::info!(room = %short(g),
                         "one chat: somebody in a room of two is not known here yet; nothing is written into it and no other chat is opened until they are");
-                    unproven = Some(g.clone());
+                    unproven = Some((*g).to_owned());
                 }
             }
         }
@@ -327,13 +356,15 @@ impl RoomsHost {
                 r.facts.theirs = live.iter().filter(|k| v.roster.contains(k)).count() > 1;
             }
         }
-        let facts: Vec<Room> = rooms.iter().map(|r| r.facts.clone()).collect();
+        let mut facts: Vec<Room> = rooms.iter().map(|r| r.facts.clone()).collect();
         let choice = one_chat::choose(&facts);
+        // Not every reading asks for it, and a line is said when it changes.
+        facts.iter_mut().for_each(|r| r.gives_way = false);
         self.say_choice(other, &choice, &facts);
         Ok(Pair { other: other.to_owned(), choice, rooms, undecided, unproven })
     }
 
-    async fn pair_room_read(&self, owner: &str, group: &str, undecided: &mut bool) -> Result<PairRoom, Refusal> {
+    async fn pair_room_read(&self, owner: &str, group: &str, undecided: &mut bool, weigh: bool) -> Result<PairRoom, Refusal> {
         let voices = self.voices().await?;
         let mut facts = Room {
             id: group.to_owned(),
@@ -371,7 +402,7 @@ impl RoomsHost {
             // Founded by THIS device: its own key is the voice's first one (a
             // later device's key is a further key of the voice).
             let here = voice.as_ref().is_some_and(|k| k.of_voice.is_none()) && me.as_ref().is_some_and(|k| v.founders.contains(k));
-            facts.gives_way = here && facts.mine && !facts.theirs && !self.an_invitation_of_ours_stands(group).await?;
+            facts.gives_way = weigh && here && facts.mine && !facts.theirs && !self.an_invitation_of_ours_stands(group).await?;
         }
         if facts.mine && facts.theirs {
             // The rows are here: no word is needed any more. Read before it is
@@ -561,7 +592,7 @@ impl RoomsHost {
     /// that is over, or lost a race, is dropped on the way.
     pub(crate) async fn acceptable_invitation(&self, owner: &str, other: &str) -> Result<super::Theirs, Refusal> {
         use super::{InviterProof, Theirs};
-        let pair = self.pair(owner, other).await?;
+        let pair = self.pair_weighed(owner, other).await?;
         if pair.unproven.is_some() {
             return Ok(Theirs::Waits);
         }
@@ -759,6 +790,28 @@ impl RoomsHost {
         Some(true)
     }
 
+    /// **A key this device was taking in `room` when it was stopped.** It is made
+    /// and kept here, and its statements never all reached the other device, so
+    /// nobody sends this one the room's rows and it never learns that anything is
+    /// missing (Agent, 2026-12-24: stopped for an update 300 ms into it). Told by
+    /// the room not reading here at all. Then the taking is run again with the
+    /// same key, once in a run of the program.
+    pub(crate) async fn a_key_was_half_taken(&self, person: &str, room: &str) -> bool {
+        let Ok(voices) = self.voices().await else { return false };
+        if !matches!(voices.get(room).await, Ok(Some(v)) if v.person == person && v.of_voice.is_some()) {
+            return false;
+        }
+        if !matches!(self.view(room).await, Ok(None)) {
+            return false;
+        }
+        static AGAIN: OnceLock<Mutex<std::collections::BTreeSet<(std::path::PathBuf, String)>>> = OnceLock::new();
+        AGAIN
+            .get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((self.data_dir.clone(), room.to_owned()))
+    }
+
     // ─── Who is behind a room key ───────────────────────────────────────────
 
     /// Read, from the rows held here, the person behind each voice of `room`
@@ -794,12 +847,7 @@ impl RoomsHost {
     /// own is none: it can name no chat.
     pub(crate) async fn own_device_in_reach(&self, person: &str) -> bool {
         let linked = self.linked_nodes();
-        let mut others = self.own_other_nodes(person).await;
-        {
-            let servers = own_servers().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            others.retain(|n| !servers.contains(n));
-        }
-        others.iter().any(|n| linked.contains(n))
+        self.own_other_devices(person).await.iter().any(|n| linked.contains(n))
     }
 
     /// What `node`, one of the person's own, answered: that it is a server
@@ -826,6 +874,8 @@ impl RoomsHost {
     /// THIS device let another one of `person` join: it is the older one and
     /// waits for nobody's chats, unless it is itself still waiting for them.
     pub(crate) async fn lets_another_join(&self, person: &str) {
+        // A device that joins now has no chat this one does not know.
+        self.own_named_ms.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
         let Ok(v) = self.voices().await else { return };
         if matches!(v.kv.get(format!("catching_up/{person}").as_bytes()).await, Ok(None)) {
             let _ = v.kv.put(format!("own_rooms_heard/{person}").as_bytes(), b"1").await;
@@ -862,19 +912,38 @@ impl RoomsHost {
                 since = since.max(s.at_ms);
             }
         }
-        if named >= since || now_ms().saturating_sub(since) > ASK_FIRST_MS {
+        let waited = now_ms().saturating_sub(since);
+        if named >= since || waited > LINKED_AT_MOST_MS {
             return None;
         }
-        let mut others = self.own_other_nodes(person).await;
-        {
-            let servers = own_servers().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            others.retain(|n| !servers.contains(n));
-        }
+        let others = self.own_other_devices(person).await;
         if others.is_empty() {
+            return None;
+        }
+        // One that is linked now is about to say so, however long it was away.
+        if waited > ASK_FIRST_MS && !others.iter().any(|n| self.linked_nodes().contains(n)) {
             return None;
         }
         self.ask_own_devices_now();
         Some((since, true))
+    }
+
+    /// The person's other nodes but the servers among them.
+    async fn own_other_devices(&self, person: &str) -> Vec<String> {
+        let mut others = self.own_other_nodes(person).await;
+        let servers = own_servers().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        others.retain(|n| !servers.contains(n));
+        others
+    }
+
+    /// Another device of the person has not named its rooms since this one came
+    /// up: it is asked again soon, not at the five-minute timer. (Agent,
+    /// 2026-12-24: the phone opened while the laptop slept; the laptop came three
+    /// minutes later, and the phone knew nothing for five more.)
+    pub(crate) async fn own_devices_owe_their_rooms(&self, person: &str) -> bool {
+        let named = self.own_named_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let since = self.up_since_ms.max(crate::node_lifecycle::back_since_ms());
+        named < since && !self.own_other_devices(person).await.is_empty()
     }
 
     /// Ask the person's other devices for their rooms now, not at the timer.

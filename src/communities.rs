@@ -1129,7 +1129,7 @@ async fn getting_chats(st: &ChatState, owner: &Owner, other: &str, create: Optio
 /// - `none`.
 /// A store that does not answer is an error, never `none`.
 async fn find_chat(st: &ChatState, owner: &Owner, other: &str) -> Response {
-    let pair = match st.rooms.pair(&owner.key_id, other).await {
+    let pair = match st.rooms.pair_weighed(&owner.key_id, other).await {
         Ok(p) => p,
         Err(r) => return answer(r),
     };
