@@ -158,7 +158,11 @@ async fn invites_held(st: &ChatState, owner: &crate::contacts_chat::Owner) -> Re
                 // invitation by that person. What it says of itself is in
                 // `claims_to_be`, for an app that shows it as a claim.
                 "chat_with": i.pair_with.as_ref().filter(|_| is_proven(&i.room) == Some(true)),
-                "claims_to_be": i.pair_with,
+                "claims_to_be": i.pair_with.as_ref().or(i.inviter_person.as_ref()),
+                // 0.7.9: the person who invites, to a group too, once it is
+                // proven to be from them. In a private group
+                // `proposer_key_id` is their key in that room alone.
+                "inviter_person": i.inviter_person.as_ref().or(i.pair_with.as_ref()).filter(|_| is_proven(&i.room) == Some(true)),
                 // `null`: not known yet.
                 "inviter_proven": is_proven(&i.room),
                 // It cannot become the chat with them: a room of the two won.

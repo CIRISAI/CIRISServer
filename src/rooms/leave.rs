@@ -185,6 +185,8 @@ impl Voices {
 /// ([`invitation_held`]).
 #[derive(Clone, Debug, Default)]
 struct HeldAbout<'a> {
+    /// It is an invitation to a chat of two.
+    pair: bool,
     /// The inviter of this invitation is one this person declined in the room.
     declined_this_inviter: bool,
     /// The proposal (row id, hex) this device last answered or yielded.
@@ -226,15 +228,14 @@ struct HeldAbout<'a> {
 /// - A key that was never seated is no seat (0.7.7): once a yes had its time
 ///   (`RoomsHost::seating`) and nothing came of it, a NEW proposal is held. Until
 ///   then it is not: the seat may be on its way.
-/// - A new proposal from an inviter this person DECLINED in the room is not
-///   held.
-///
-/// TO REVISIT WHEN BLOCK IS SERVED (CIRISServer#1035): CC 3.1.3.2 says
-/// "Asking again is a new proposal", which would show it. Until a person can
-/// block, a declined inviter whose app re-asks every 15 s would come back
-/// with no way to stop it, so a decline holds for that inviter in that room.
+/// - A NEW proposal is held after a no, too, in a group (0.7.9): CC 3.1.3.2,
+///   "Asking again is a new proposal", and a person who asks too often can be
+///   blocked (CIRISServer#1023).
+/// - In a chat of two, a new proposal from an inviter this person DECLINED is
+///   not held. Apps before 0.7.7 ask again by themselves every 15 s, so a no
+///   would last for 15 s. From 0.7.7 on, a no ends the request at its sender.
 fn invitation_held(h: &HeldAbout<'_>) -> bool {
-    if h.declined_this_inviter && h.left_at.is_none() && !h.ended {
+    if h.pair && h.declined_this_inviter && h.left_at.is_none() && !h.ended {
         return false;
     }
     let new_ask = match h.answered {
@@ -252,6 +253,7 @@ impl RoomsHost {
     ///
     /// # Errors
     /// The sealed store.
+    #[allow(clippy::too_many_arguments)] // one caller, each a fact of the invitation
     pub(super) async fn invitation_is_held(
         &self,
         voices: &Voices,
@@ -260,6 +262,7 @@ impl RoomsHost {
         proposal: &str,
         inviter: &str,
         proposed_at: u64,
+        pair: bool,
     ) -> Result<bool, Refusal> {
         let left = voices.left(room).await.map_err(store)?.filter(|l| l.person == person);
         let ended = left.is_none() && self.seat_ended_here(room, person).await;
@@ -267,6 +270,7 @@ impl RoomsHost {
         let declined = voices.declined_inviter(room).await.map_err(store)?;
         let key_held = voices.get(room).await.map_err(store)?.is_some();
         let h = HeldAbout {
+            pair,
             declined_this_inviter: !inviter.is_empty() && declined.as_deref() == Some(inviter),
             answered: answered.as_deref(),
             proposal,
@@ -907,21 +911,22 @@ mod tests {
         HeldAbout { proposal, proposed_at: 100, ..HeldAbout::default() }
     }
 
-    /// The rule's two sides (the lead's ruling, 2026-12-22): a new proposal
-    /// is held after a leave, an ended seat, or one that ran out unanswered;
-    /// never from an inviter the person declined; the same proposal never twice.
+    /// A new proposal is held after a leave, an ended seat, one that ran out
+    /// unanswered, and, in a group, a no; the same proposal never twice.
     #[test]
-    fn a_new_proposal_is_held_except_from_a_declined_inviter() {
+    fn a_new_proposal_is_held_and_the_same_one_never_twice() {
         // First invitation: held.
         assert!(invitation_held(&about("p1")));
         // Ran out unanswered (nothing answered here): a new one is held.
         assert!(invitation_held(&HeldAbout { answered: None, ..about("p2") }));
         // The same proposal again, after it was answered here: not held.
         assert!(!invitation_held(&HeldAbout { answered: Some("p1"), done: true, ..about("p1") }));
-        // Declined, then the same inviter asks again (a new proposal): not held.
-        assert!(!invitation_held(&HeldAbout {
-            declined_this_inviter: true, answered: Some("p1"), done: true, ..about("p2")
-        }));
+        // Declined, then the same inviter asks again (a new proposal): held in
+        // a group, not in a chat of two; the declined one itself in neither.
+        let no = HeldAbout { declined_this_inviter: true, answered: Some("p1"), done: true, ..about("p2") };
+        assert!(invitation_held(&no));
+        assert!(!invitation_held(&HeldAbout { pair: true, ..no.clone() }));
+        assert!(!invitation_held(&HeldAbout { proposal: "p1", ..no }));
         // Declined one inviter; another member of the room invites: held.
         assert!(invitation_held(&HeldAbout { answered: Some("p1"), done: true, ..about("p2") }));
         // Left the room (the old key still held): a new proposal is held,

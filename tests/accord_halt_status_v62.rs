@@ -134,3 +134,33 @@ async fn halt_status_reads_the_held_row_and_the_disk_latch_fail_closed() {
     assert_eq!(v["halted"], serde_json::json!(false), "{v}");
     assert!(v["latch_path"].is_null(), "{v}");
 }
+
+/// 0.7.9 (CSD-003): whether the emergency stop is armed is its own fact. It is
+/// `null` until it was read, then says whether holders are in force here; a
+/// node that is not halted is not called disarmed for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_status_says_whether_the_stop_is_armed() {
+    let engine = engine().await;
+    let want = engine.accord_holders().await.expect("the holders in force read").len();
+    let app = ciris_server::accord::router_with_halt(
+        Arc::clone(&engine),
+        ciris_server::accord::AccordHalt { home: None, peers: Vec::new(), node_id: None },
+    );
+    let mut last = serde_json::Value::Null;
+    for _ in 0..100 {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/v1/accord/halt-status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let b = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        last = serde_json::from_slice(&b).unwrap();
+        if !last["armed"].is_null() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(last["halted"], serde_json::json!(false), "{last}");
+    assert_eq!(last["holders"], serde_json::json!(want), "{last}");
+    assert_eq!(last["armed"], serde_json::json!(want > 0), "{last}");
+}

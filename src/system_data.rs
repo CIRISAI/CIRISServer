@@ -84,10 +84,7 @@ async fn require_owner(
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::trim);
     let Some(token) = token else {
-        return Err(err(
-            StatusCode::UNAUTHORIZED,
-            "missing bearer session token",
-        ));
+        return Err(crate::auth::refusal::owner_gate::missing_bearer());
     };
     match resolve_bearer(engine, token).await {
         Ok(Some(caller))
@@ -102,12 +99,11 @@ async fn require_owner(
             "erasing this device's data or its key is the owner's own act and is never \
              delegatable — a delegated session cannot do it, whatever its grant permits",
         )),
-        Ok(Some(_)) => Err(err(
-            StatusCode::FORBIDDEN,
+        Ok(Some(_)) => Err(crate::auth::refusal::owner_gate::not_owner(
             "only the device's owner can erase its data",
         )),
-        Ok(None) => Err(err(StatusCode::UNAUTHORIZED, "invalid or expired session")),
-        Err(e) => Err(err(StatusCode::SERVICE_UNAVAILABLE, format!("store: {e}"))),
+        Ok(None) => Err(crate::auth::refusal::owner_gate::invalid_session()),
+        Err(e) => Err(crate::auth::refusal::owner_gate::store_unavailable(e)),
     }
 }
 

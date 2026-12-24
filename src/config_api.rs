@@ -118,10 +118,7 @@ async fn require_owner(
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::trim);
     let Some(token) = token else {
-        return Err(err(
-            StatusCode::UNAUTHORIZED,
-            "missing bearer session token",
-        ));
+        return Err(crate::auth::refusal::owner_gate::missing_bearer());
     };
     match resolve_bearer(&st.engine, token).await {
         Ok(Some(caller))
@@ -130,12 +127,11 @@ async fn require_owner(
         {
             Ok(caller)
         }
-        Ok(Some(_)) => Err(err(
-            StatusCode::FORBIDDEN,
+        Ok(Some(_)) => Err(crate::auth::refusal::owner_gate::not_owner(
             "config management requires the owner (SYSTEM_ADMIN) role",
         )),
-        Ok(None) => Err(err(StatusCode::UNAUTHORIZED, "invalid or expired session")),
-        Err(e) => Err(err(StatusCode::SERVICE_UNAVAILABLE, format!("store: {e}"))),
+        Ok(None) => Err(crate::auth::refusal::owner_gate::invalid_session()),
+        Err(e) => Err(crate::auth::refusal::owner_gate::store_unavailable(e)),
     }
 }
 

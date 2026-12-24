@@ -574,7 +574,15 @@ async fn run_claim(mut args: impl Iterator<Item = String>) -> Result<()> {
     )
     .await?;
     println!("✅ claim accepted by {target_url}");
-    println!("{}", serde_json::to_string_pretty(&result)?);
+    // The answer carries the owner's live session on the claimed node, good for
+    // a day. A terminal is scrolled back, recorded and copied, so it is left out
+    // there (CIRISServer#1042). A program that reads this output still gets it.
+    let shown = if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        crate::claim_remote::without_session(result)
+    } else {
+        result
+    };
+    println!("{}", serde_json::to_string_pretty(&shown)?);
     Ok(())
 }
 

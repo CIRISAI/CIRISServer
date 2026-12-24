@@ -946,29 +946,27 @@ impl RoomsHost {
         Ok(n)
     }
 
-    /// An answer to an invitation of ours was read and acted on: the request it
-    /// answers is told. A decline counts only by its signed row, held here,
-    /// signed by the person asked, answering a proposal of ours in that room
-    /// (the envelope itself is signed by nobody).
+    /// An answer to an invitation of ours was read and acted on: the list of
+    /// sent invitations and the request it answers are told. A decline counts
+    /// only by its signed row, held here, signed by the person asked, answering
+    /// a proposal of ours in that room (the envelope itself is signed by nobody).
     pub(super) async fn connect_answered(&self, v: &Value) {
         let room = text_of(v, "room").unwrap_or_default();
         if matches!(v.get_text("accept"), Some(Value::Bool(true))) {
             requests::answered(self, &room, true).await;
             return;
         }
-        let Some(asked) = requests::asked_in(self, &room) else { return };
         let Some(Ok(row)) = bytes_of(v, "decline").map(|d| rows::decode_statement(&d)) else { return };
         let by = row.author.clone().unwrap_or_else(|| row.iss.clone());
-        if by != asked || !matches!(first_statement(&self.engine, &row.row_id).await, Ok(Some(_))) {
+        if !matches!(first_statement(&self.engine, &row.row_id).await, Ok(Some(_))) {
             return;
         }
-        let ours = match (self.voices().await, ref_of(&row.payload, "answers")) {
-            (Ok(voices), Some(p)) => {
-                matches!(voices.proposal(&row_hex(&p)).await, Ok(Some(p)) if p.room == room && p.invitee == asked)
-            }
-            _ => false,
-        };
-        if ours {
+        let (Ok(voices), Some(to)) = (self.voices().await, ref_of(&row.payload, "answers")) else { return };
+        if !matches!(voices.proposal(&row_hex(&to)).await, Ok(Some(p)) if p.room == room && p.invitee == by) {
+            return;
+        }
+        self.sent_invitation_declined(&room, &by, &to).await;
+        if requests::asked_in(self, &room).as_deref() == Some(by.as_str()) {
             requests::answered(self, &room, false).await;
         }
     }

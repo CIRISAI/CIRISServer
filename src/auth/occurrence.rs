@@ -50,7 +50,6 @@ use crate::gone::persist::federation::types::IdentityOccurrence;
 use crate::gone::persist::prelude::{Engine, HybridPolicy};
 use serde::{Deserialize, Serialize};
 
-use super::verify::{self, VerifyError};
 
 #[derive(Clone)]
 struct OccurrenceState {
@@ -71,10 +70,10 @@ async fn add_occurrence(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    match verify::verify_request(&st.engine, &headers, &body, st.policy).await {
-        Err(VerifyError::MissingHeader(h)) => err(StatusCode::UNAUTHORIZED, format!("missing {h}")),
-        _ => crate::auth::verify::awaits_persist(),
-    }
+    // The same named answer with and without the signature headers: no 0.6 node
+    // checks such a request, whatever it carries (CIRISServer#1065).
+    let _ = (st, headers, body);
+    crate::auth::verify::awaits_persist()
 }
 
 // ─── POST /v1/self/occurrence/revoke — MOVED (0.5.218) ───────────────────────

@@ -278,6 +278,7 @@ mod strangers;
 // 0.7.8: the rooms whose names are still to be read, and a name read by the
 // rows held (a person's second device showed no contact's name).
 mod names_owed;
+mod sent_invitations;
 mod texts_owed;
 // 0.7.8: how a contact first came to this device (`source` on a contact).
 mod contact_source;
@@ -6898,6 +6899,7 @@ impl RoomsHost {
             row_hex(&prow),
             kems.len()
         ));
+        self.note_sent_invitation(&room.group, person.iss(), invitee, &prow).await;
         self.invited_anew(person, room, invitee).await;
         Ok((prow, ids))
     }
@@ -7452,10 +7454,10 @@ impl RoomsHost {
             }
         }
         // Held or not: one rule, in one place (`invitation_is_held`,
-        // CIRISServer#1071; to be revisited when block is served, #1035).
+        // CIRISServer#1071).
         let inviter = text_of(v, "inviter").unwrap_or_default();
         if !self
-            .invitation_is_held(voices, &room, person, &row_hex(&proposal_row), &inviter, proposed_at)
+            .invitation_is_held(voices, &room, person, &row_hex(&proposal_row), &inviter, proposed_at, v.get_text("pair_with").is_some())
             .await?
         {
             let declined = voices.declined_inviter(&room).await.map_err(store)?.is_some_and(|d| d == inviter);

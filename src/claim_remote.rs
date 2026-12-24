@@ -442,10 +442,7 @@ async fn require_owner(
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::trim);
     let Some(token) = token else {
-        return Err(err(
-            StatusCode::UNAUTHORIZED,
-            "missing bearer session token",
-        ));
+        return Err(crate::auth::refusal::owner_gate::missing_bearer());
     };
     match resolve_bearer(&st.engine, token).await {
         Ok(Some(caller))
@@ -454,12 +451,11 @@ async fn require_owner(
         {
             Ok(caller)
         }
-        Ok(Some(_)) => Err(err(
-            StatusCode::FORBIDDEN,
+        Ok(Some(_)) => Err(crate::auth::refusal::owner_gate::not_owner(
             "claim-remote requires the owner (SYSTEM_ADMIN) role",
         )),
-        Ok(None) => Err(err(StatusCode::UNAUTHORIZED, "invalid or expired session")),
-        Err(e) => Err(err(StatusCode::SERVICE_UNAVAILABLE, format!("store: {e}"))),
+        Ok(None) => Err(crate::auth::refusal::owner_gate::invalid_session()),
+        Err(e) => Err(crate::auth::refusal::owner_gate::store_unavailable(e)),
     }
 }
 
@@ -701,7 +697,7 @@ async fn node_code_names_this_node(st: &ClaimRemoteState, key_id: &str) -> bool 
 }
 
 /// Drop the owner-session members from a target's claim result (CIRISServer#678).
-fn without_session(mut v: serde_json::Value) -> serde_json::Value {
+pub(crate) fn without_session(mut v: serde_json::Value) -> serde_json::Value {
     if let Some(obj) = v.as_object_mut() {
         for k in ["access_token", "token_type", "expires_in", "user_id"] {
             obj.remove(k);

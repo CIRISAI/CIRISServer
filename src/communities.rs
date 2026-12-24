@@ -9,7 +9,7 @@
 //! | `GET /v1/communities` | the rooms the caller is seated in |
 //! | `GET /v1/communities/{id}` | one room |
 //! | `POST /v1/communities/{id}/invites` (`…/members` alias) | invite: a sealed envelope |
-//! | `GET /v1/communities/{id}/invites` | invitations this node sent (none kept: `[]`) |
+//! | `GET /v1/communities/{id}/invites` | the invitations sent from this device, each with what became of it |
 //! | `DELETE /v1/communities/{id}/members/{key_id}` | counted removal (the room's keys rotate) |
 //! | `POST /v1/communities/{id}/leave` | resignation; never refused for the room's state or the person's key (CIRISServer#1071) |
 //! | `POST /v1/communities/{id}/join` | a public room's open door |
@@ -752,11 +752,32 @@ async fn list_invites(State(st): State<ChatState>, headers: HeaderMap, Path(id):
         Err(r) => return r,
     };
     read_mail_unless_busy(&st, &headers, &owner).await;
-    if let Err(r) = room_as_member(&st, &owner, &id).await {
-        return r;
+    let room = match room_as_member(&st, &owner, &id).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    // 0.7.9: the ones this device sent. No `viewer_key_id`: the app offers
+    // "take back" by it, and a sent invitation can't be taken back yet.
+    match st.rooms.sent_invitations(&room, &owner.key_id).await {
+        Ok(sent) => {
+            let invites: Vec<serde_json::Value> = sent
+                .into_iter()
+                .map(|(i, state)| {
+                    serde_json::json!({
+                        "proposal_id": i.proposal,
+                        "invitee_key_id": i.invitee,
+                        "role": serde_json::Value::Null,
+                        "proposer_key_id": i.by,
+                        "proposed_at": rfc3339(i.sent_ms),
+                        "expires_at": rfc3339(i.expires_ms),
+                        "state": state,
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "community_id": id, "invites": invites })).into_response()
+        }
+        Err(r) => answer(r),
     }
-    // An invitation is an envelope, not a row: nothing is held to list.
-    Json(serde_json::json!({ "community_id": id, "invites": [] })).into_response()
 }
 
 async fn remove_member(

@@ -49,6 +49,37 @@ pub fn refuse_with(
     (code, Json(body)).into_response()
 }
 
+/// **The owner gate's four refusals**, for every route that asks for the
+/// owner's session (0.7.9; CIRISServer#1053, #1058). Five copies of the gate
+/// answered `{error}` alone, so an app could only show their English.
+pub mod owner_gate {
+    use super::{refuse, Response, StatusCode};
+
+    /// No session was sent.
+    #[must_use]
+    pub fn missing_bearer() -> Response {
+        refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.missing_bearer", "missing bearer session token")
+    }
+
+    /// The session is unknown here, or over.
+    #[must_use]
+    pub fn invalid_session() -> Response {
+        refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.invalid_session", "invalid or expired session")
+    }
+
+    /// Somebody's session, and not the owner's. `why`: what the route is.
+    #[must_use]
+    pub fn not_owner(why: &str) -> Response {
+        refuse(StatusCode::FORBIDDEN, "auth.owner_gate.not_owner", why)
+    }
+
+    /// The sessions could not be read.
+    #[must_use]
+    pub fn store_unavailable(e: impl std::fmt::Display) -> Response {
+        refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_gate.store_unavailable", format!("session store: {e}"))
+    }
+}
+
 /// 0.6 rev 18: [`refuse`] whose `error` is the fixed English the client's
 /// en.json carries for `reason_id` (`text`, a literal beside the id so the
 /// localization guard reads the pair), with the run-time cause in `detail`

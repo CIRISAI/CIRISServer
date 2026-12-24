@@ -23,6 +23,9 @@
 //!
 //! Public, as in 0.5: the halt state is what every party needs to know, and
 //! the reading carries no secret.
+//!
+//! **Armed and halted are two facts** (0.7.9, CSD-003): `armed` says whether a
+//! holder's halt would be obeyed here, `halted` whether one is in force.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -57,7 +60,24 @@ struct HaltStatusState {
 #[derive(Default)]
 pub(crate) struct HeldReading {
     last: std::sync::Mutex<Option<(std::time::Instant, Result<Option<Value>, String>)>>,
+    /// The holders whose halt this node obeys, as last counted; `None` where
+    /// that could not be read.
+    holders: std::sync::Mutex<Option<usize>>,
     poke: tokio::sync::Notify,
+}
+
+/// How often the reader thread counts the holders in force: they change only
+/// with a later trust root.
+const HOLDERS_READ_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+/// The same while they could not be read.
+const HOLDERS_READ_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the emergency stop is ARMED here (0.7.9, CSD-003): a trust root is
+/// in force for this node and seats holders, so a holder's halt that reaches it
+/// is obeyed. Another fact than `halted`: a node that is not halted is armed
+/// all the same. `None`: it could not be read, which is never "not armed".
+fn armed(holders: Option<usize>) -> Option<bool> {
+    holders.map(|n| n > 0)
 }
 
 /// How often the reader thread looks at edge's accord-traffic counters (in
@@ -98,6 +118,12 @@ impl HeldReading {
     fn set(&self, r: Result<Option<Value>, String>) {
         *self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((std::time::Instant::now(), r));
     }
+    fn holders(&self) -> Option<usize> {
+        *self.holders.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn set_holders(&self, n: Option<usize>) {
+        *self.holders.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = n;
+    }
 }
 
 /// The reader thread: its own OS thread and runtime, so nothing that fills
@@ -115,12 +141,25 @@ fn spawn_held_reader(engine: &Arc<Engine>, held: &Arc<HeldReading>) {
             // Read again shortly after accord traffic arrives, as well as at
             // once: a row is counted on arrival and admitted a moment later.
             let mut again_at: Option<tokio::time::Instant> = None;
+            let mut holders_at = tokio::time::Instant::now();
             loop {
                 let (Some(engine), Some(held)) = (engine.upgrade(), held.upgrade()) else {
                     return;
                 };
                 let r = held_halt(&engine).await;
                 held.set(r);
+                // After the halt, never before it.
+                if tokio::time::Instant::now() >= holders_at {
+                    let n = match engine.accord_holders().await {
+                        Ok(h) => Some(h.len()),
+                        Err(e) => {
+                            tracing::debug!(error = %e, "accord: the holders in force do not read yet; halt-status says armed: null");
+                            None
+                        }
+                    };
+                    held.set_holders(n);
+                    holders_at = tokio::time::Instant::now() + if n.is_some() { HOLDERS_READ_EVERY } else { HOLDERS_READ_AGAIN };
+                }
                 drop(engine);
                 let next_regular = tokio::time::Instant::now() + HELD_READ_EVERY;
                 loop {
@@ -388,6 +427,10 @@ async fn halt_status(State(st): State<HaltStatusState>) -> Response {
         Json(json!({
             "halted": halted,
             "lapsed": lapsed,
+            // 0.7.9: whether a holder's halt would be obeyed here, and how many
+            // holders there are. `null`: not read (yet).
+            "armed": armed(st.held.holders()),
+            "holders": st.held.holders(),
             "halt": halt,
             "latch_path": latch_path.map(|p| p.display().to_string()),
             "record": record,
