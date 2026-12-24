@@ -2748,6 +2748,7 @@ impl AddDevice {
         .await
         {
             Ok(a) => {
+                crate::graph_config::note_owner_just_bound();
                 tracing::info!(node = %node, owner = %a.responsible_user_key_id, row = %a.attestation_id,
                     "add-device: this node is now the person's (owner binding held with both statements)");
                 NodeOwner { state: "bound".into(), reason_id: None, detail: Some(a.attestation_id) }

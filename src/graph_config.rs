@@ -599,10 +599,9 @@ pub async fn author_capture_from_setting(engine: &Arc<Engine>) {
 /// `updated_by` is the owner's, not the node's), or `None` when no row
 /// stands. Errors as [`value_strict`].
 pub async fn author_in_force(engine: &Arc<Engine>, key: &str) -> Result<Option<&'static str>> {
-    use ciris_persist::ask::claims::{live_config, ConfigLive};
+    use ciris_persist::ask::claims::ConfigLive;
     let node = self_key_id(engine).await?;
-    let dir = engine.federation_directory();
-    let live = live_config(dir.as_ref(), &node).await.map_err(|e| anyhow!("live_config: {e}"))?;
+    let live = live_config_settled(engine, &node).await?;
     match live.live.get(key) {
         None | Some(ConfigLive::Unset) => Ok(None),
         Some(ConfigLive::InForce { author, .. }) if *author != node => Ok(Some("owner")),
@@ -635,10 +634,9 @@ pub(crate) fn plane_engine(engine: &Engine) -> Result<Engine> {
 /// the read's own failure. A caller that must tell "off" from "cannot tell"
 /// uses this, never the snapshot (which answers a default for both).
 pub async fn value_strict(engine: &Arc<Engine>, key: &str) -> Result<Option<ConfigValue>> {
-    use ciris_persist::ask::claims::{live_config, ConfigLive};
+    use ciris_persist::ask::claims::ConfigLive;
     let node = self_key_id(engine).await?;
-    let dir = engine.federation_directory();
-    let live = live_config(dir.as_ref(), &node).await.map_err(|e| anyhow!("live_config: {e}"))?;
+    let live = live_config_settled(engine, &node).await?;
     match live.live.get(key) {
         None | Some(ConfigLive::Unset) => Ok(None),
         Some(ConfigLive::InForce { row, .. }) => match config_row_62(engine, row).await {
@@ -754,17 +752,51 @@ async fn config_row_62(
     Some((st, entry, at))
 }
 
+/// When this node became a person's by a join, in this run of the program.
+static OWNER_JUST_BOUND: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// This node was made a person's a moment ago ([`live_config_settled`]).
+pub(crate) fn note_owner_just_bound() {
+    *OWNER_JUST_BOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+}
+
+/// Persist's reading of this node's config rows. Right after a device joined, the
+/// row that proves its owner is held and not proven yet, for up to 14 s, and
+/// every write of a setting answered 500 meanwhile (Client, 2026-12-24: the setup
+/// step "visible to people you know" read as failed). In that half minute the
+/// reading is waited for, at most [`SETTLES_WITHIN`]; at any other time it answers
+/// at once, as it always did.
+async fn live_config_settled(engine: &Arc<Engine>, node: &str) -> Result<ciris_persist::ask::claims::LiveConfig> {
+    use ciris_persist::ask::seats::AskError;
+    const JUST_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+    const SETTLES_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+    let began = std::time::Instant::now();
+    let dir = engine.federation_directory();
+    loop {
+        match ciris_persist::ask::claims::live_config(dir.as_ref(), node).await {
+            Ok(l) => return Ok(l),
+            Err(AskError::Waiting { .. })
+                if began.elapsed() < SETTLES_WITHIN
+                    && OWNER_JUST_BOUND
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_some_and(|t| t.elapsed() < JUST_BOUND) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            Err(e) => return Err(anyhow!("live_config: {e}")),
+        }
+    }
+}
+
 /// **The config plane on persist 62** (CIRISServer#899): persist's claim
 /// reading (`ask::claims::live_config`) says, per key, the ONE row in force
 /// among the rows the node or its owner signed. A key with no single answer
 /// (a split claim, or the node and its owner each standing) reads as not set
 /// and is named in the log; a baked default applies.
 async fn live_rows_62(engine: &Arc<Engine>, node_key_id: &str, scan: u64) -> Result<ConfigSnapshot> {
-    use ciris_persist::ask::claims::{live_config, ConfigLive};
-    let dir = engine.federation_directory();
-    let live = live_config(dir.as_ref(), node_key_id)
-        .await
-        .map_err(|e| anyhow!("live_config: {e}"))?;
+    use ciris_persist::ask::claims::ConfigLive;
+    let live = live_config_settled(engine, node_key_id).await?;
     let mut rows = Vec::new();
     let mut heads = std::collections::HashMap::new();
     for (key, state) in &live.live {

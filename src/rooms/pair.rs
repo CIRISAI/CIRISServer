@@ -15,7 +15,7 @@
 //! them at the first start, which alone heals a device 0.7.7 left with the
 //! wrong room.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, Result};
@@ -33,6 +33,9 @@ use crate::connect_requests::{self as requests, short};
 const WORD_WITHOUT_BOTH_STANDS_MS: u64 = 10 * 60 * 1000;
 /// How long a device that just joined says that it is getting its chats.
 const CATCHING_UP_AT_MOST_MS: u64 = 60 * 60 * 1000;
+/// How long after this device joined the people it has chats with are still
+/// expected among the contacts. Later they may have been removed there.
+const PERSON_COMES_WITHIN_MS: u64 = 10 * 60 * 1000;
 /// Rows came within this time: "still receiving".
 const STILL_RECEIVING_MS: u64 = 20_000;
 
@@ -182,6 +185,15 @@ impl Voices {
         Ok(v.and_then(|v| serde_json::from_slice(&v).ok()))
     }
 
+    /// Every word another device of the person gave about a room of two.
+    async fn words(&self) -> Result<Vec<(String, Word)>> {
+        let rows = self.kv.list(b"pairword/").await.map_err(|e| anyhow!("{e}"))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(k, v)| Some((String::from_utf8(k).ok()?.strip_prefix("pairword/")?.to_owned(), serde_json::from_slice(&v).ok()?)))
+            .collect())
+    }
+
     async fn drop_word(&self, group: &str) {
         let _ = self.kv.delete(format!("pairword/{group}").as_bytes()).await;
     }
@@ -237,6 +249,21 @@ const TAKE_AGAIN_TIMES: u32 = 20;
 fn taken_keys() -> &'static Mutex<BTreeMap<(std::path::PathBuf, String), (u32, u64)>> {
     static T: OnceLock<Mutex<BTreeMap<(std::path::PathBuf, String), (u32, u64)>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// What a list shows ([`RoomsHost::list_catching_up`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Listed<'a> {
+    /// The rooms this person sits in, by their ids.
+    Rooms(&'a BTreeSet<String>),
+    /// The people among the contacts.
+    People(&'a BTreeSet<String>),
+}
+
+/// Another device of the person said that both sit in the room, not longer ago
+/// than a device says at all that its chats are coming.
+fn on_its_way(w: &Word, now: u64) -> bool {
+    w.both == Some(true) && now.saturating_sub(w.at_ms) <= CATCHING_UP_AT_MOST_MS
 }
 
 /// The person's own nodes that answered as a server. In memory: asked again
@@ -938,6 +965,10 @@ impl RoomsHost {
     pub(crate) async fn catch_up_ended(&self, person: &str) {
         self.own_named_ms.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
         let Ok(v) = self.voices().await else { return };
+        // The first word after a join: since when that was, for the list of people.
+        if let Ok(Some(since)) = v.kv.get(format!("catching_up/{person}").as_bytes()).await {
+            let _ = v.kv.put(format!("joined_at/{person}").as_bytes(), &since).await;
+        }
         let _ = v.kv.put(format!("own_rooms_heard/{person}").as_bytes(), b"1").await;
         let _ = v.kv.delete(format!("catching_up/{person}").as_bytes()).await;
     }
@@ -1036,6 +1067,43 @@ impl RoomsHost {
         Some((since, now_ms().saturating_sub(seen.1) < STILL_RECEIVING_MS))
     }
 
+    /// [`Self::catching_up`], for a list: also while a chat that another device of
+    /// the person named does not read here yet. The first word of that device ended
+    /// the wait, and where it went silent right after it the lists came empty and
+    /// said nothing, so the app read "No chats yet" (Client, 2026-12-24: 2 of 4
+    /// rounds), while a press on the contact answered `getting_chats`.
+    ///
+    /// `shown` is what the list shows. A chat that was named and is not in the list of
+    /// chats is on its way. In the list of people, in the first minutes after this
+    /// device joined, so is somebody a chat is known with: the chat's rows and the
+    /// contact's come apart.
+    pub(crate) async fn list_catching_up(&self, person: &str, shown: Listed<'_>) -> Option<(u64, bool)> {
+        if let Some(c) = self.catching_up(person).await {
+            return Some(c);
+        }
+        let voices = self.voices().await.ok()?;
+        for (group, w) in voices.words().await.ok()?.into_iter().filter(|(_, w)| on_its_way(w, now_ms())) {
+            let missing = match shown {
+                Listed::Rooms(rooms) => !rooms.contains(&group),
+                Listed::People(_) => matches!(self.view(&group).await, Ok(None)),
+            };
+            if missing && !matches!(voices.left(&group).await, Ok(Some(_))) {
+                return Some((w.at_ms, true));
+            }
+        }
+        let Listed::People(shown) = shown else { return None };
+        let joined: u64 = String::from_utf8(voices.kv.get(format!("joined_at/{person}").as_bytes()).await.ok()??).ok()?.parse().ok()?;
+        if now_ms().saturating_sub(joined) > PERSON_COMES_WITHIN_MS {
+            return None;
+        }
+        for (group, other) in voices.pair_rooms().await.ok()?.iter() {
+            if !shown.contains(other) && !matches!(voices.left(group).await, Ok(Some(_))) {
+                return Some((joined, true));
+            }
+        }
+        None
+    }
+
     /// The room a call route is about when it is asked for `group`: for a chat
     /// with a person the room of theirs a call is joined, rings or runs in, else
     /// the chat's own. A call that rang under one of the ids is joined, left and
@@ -1077,5 +1145,22 @@ impl RoomsHost {
             },
             None => group.to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A list says that chats are coming only while a device said so lately: a
+    /// laptop that never comes back does not keep it saying so.
+    #[test]
+    fn a_named_chat_is_on_its_way_for_an_hour() {
+        let w = |both, at_ms| Word { both, at_ms };
+        assert!(on_its_way(&w(Some(true), 1_000), 1_000 + CATCHING_UP_AT_MOST_MS));
+        assert!(!on_its_way(&w(Some(true), 1_000), 1_001 + CATCHING_UP_AT_MOST_MS));
+        assert!(!on_its_way(&w(Some(false), 1_000), 1_000), "only one of the two sits there: nothing comes");
+        assert!(!on_its_way(&w(None, 1_000), 1_000), "a device before 0.7.8 does not say");
+        assert!(on_its_way(&w(Some(true), 2_000), 1_000), "a clock set back");
     }
 }

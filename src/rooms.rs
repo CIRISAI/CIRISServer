@@ -285,6 +285,7 @@ pub use contact_source::{ContactHow, ContactSource};
 pub(crate) use strangers::Mark as ArrivalsMark;
 pub(crate) use inviter_proof::{InviterProof, Theirs};
 pub(crate) use connect::{EnvelopeState, PairState};
+pub(crate) use pair::Listed;
 pub use connect::{person_id_reads, PAIR_ROOM_NAME};
 use connect::Shown;
 

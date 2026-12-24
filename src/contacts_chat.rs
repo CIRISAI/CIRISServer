@@ -744,6 +744,8 @@ async fn list_contacts(State(st): State<ChatState>, headers: HeaderMap) -> Respo
 }
 
 async fn contacts(st: &ChatState, owner: &Owner) -> Response {
+    // As in `communities`: what comes while the list is read is in neither.
+    let before = crate::communities::catching_up_json(st, owner, crate::rooms::Listed::People(&Default::default())).await;
     let dir = st.engine.federation_directory();
     // A contact added on ANOTHER node of this person (a device added later,
     // CIRISServer#942) is recorded here from its addressed owner binding.
@@ -838,7 +840,9 @@ async fn contacts(st: &ChatState, owner: &Owner) -> Response {
             let mut v = serde_json::json!({"contacts": contacts, "total": contacts.len()});
             // 0.7.8: this device joined the person's others a moment ago and
             // is still getting their chats, names among them.
-            if let (Some(c), Some(o)) = (crate::communities::catching_up_json(st, owner).await, v.as_object_mut()) {
+            let shown = contacts.iter().filter_map(|c| c.get("key_id")?.as_str().map(str::to_owned)).collect();
+            let now = crate::communities::catching_up_json(st, owner, crate::rooms::Listed::People(&shown)).await.or(before.filter(|_| contacts.is_empty()));
+            if let (Some(c), Some(o)) = (now, v.as_object_mut()) {
                 o.insert("catching_up".into(), c);
             }
             Json(v).into_response()

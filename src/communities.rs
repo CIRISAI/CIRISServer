@@ -569,10 +569,14 @@ async fn list_communities(State(st): State<ChatState>, headers: HeaderMap) -> Re
 }
 
 async fn communities(st: &ChatState, owner: &Owner) -> Response {
+    // Asked before the rooms are read as well: a chat that comes in between is
+    // neither in this answer nor on its way any more.
+    let before = catching_up_json(st, owner, crate::rooms::Listed::Rooms(&Default::default())).await;
     let rooms = match st.rooms.seated_rooms(&owner.key_id).await {
         Ok(r) => r,
         Err(r) => return answer(r),
     };
+    let sits_in: std::collections::BTreeSet<String> = rooms.iter().map(|r| r.0.group.clone()).collect();
     // 0.7.8: one row per person. Which room it is, is read from the rows now,
     // never remembered (`rooms::one_chat`).
     let pairs = match st.rooms.pairs(&owner.key_id).await {
@@ -600,7 +604,8 @@ async fn communities(st: &ChatState, owner: &Owner) -> Response {
         tracing::debug!(rows = total, folded, "one chat: rooms of two with a person who has another one are shown under the one chat");
     }
     let mut v = serde_json::json!({ "communities": out, "total": total, "resume": null });
-    if let (Some(c), Some(o)) = (catching_up_json(st, owner).await, v.as_object_mut()) {
+    let now = catching_up_json(st, owner, crate::rooms::Listed::Rooms(&sits_in)).await.or(before.filter(|_| total == 0));
+    if let (Some(c), Some(o)) = (now, v.as_object_mut()) {
         o.insert("catching_up".into(), c);
     }
     Json(v).into_response()
@@ -610,8 +615,12 @@ async fn communities(st: &ChatState, owner: &Owner) -> Response {
 /// getting their chats. `still_receiving`: rows came within the last seconds.
 /// `reachable`: a link to another device of the person stands now. `None` when
 /// it is not catching up. No time is promised: none is known.
-pub(crate) async fn catching_up_json(st: &ChatState, owner: &Owner) -> Option<serde_json::Value> {
-    let c = st.rooms.catching_up(&owner.key_id).await?;
+pub(crate) async fn catching_up_json(
+    st: &ChatState,
+    owner: &Owner,
+    shown: crate::rooms::Listed<'_>,
+) -> Option<serde_json::Value> {
+    let c = st.rooms.list_catching_up(&owner.key_id, shown).await?;
     Some(catching_up_of(st, owner, c).await)
 }
 
