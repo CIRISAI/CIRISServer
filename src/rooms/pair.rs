@@ -204,6 +204,13 @@ impl Voices {
     }
 }
 
+/// The person's own nodes that answered as a server. In memory: asked again
+/// after a start.
+fn own_servers() -> &'static Mutex<std::collections::BTreeSet<String>> {
+    static S: OnceLock<Mutex<std::collections::BTreeSet<String>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
+}
+
 /// What was last said in the log about a pair, so that only a change is said.
 fn said_before() -> &'static Mutex<BTreeMap<(std::path::PathBuf, String), String>> {
     static S: OnceLock<Mutex<BTreeMap<(std::path::PathBuf, String), String>>> = OnceLock::new();
@@ -705,10 +712,27 @@ impl RoomsHost {
         nodes
     }
 
-    /// Whether a link to another device of `person` stands now.
+    /// Whether a link to another device of `person` stands now. A server they
+    /// own is none: it can name no chat.
     pub(crate) async fn own_device_in_reach(&self, person: &str) -> bool {
         let linked = self.linked_nodes();
-        self.own_other_nodes(person).await.iter().any(|n| linked.contains(n))
+        let mut others = self.own_other_nodes(person).await;
+        {
+            let servers = own_servers().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            others.retain(|n| !servers.contains(n));
+        }
+        others.iter().any(|n| linked.contains(n))
+    }
+
+    /// What `node`, one of the person's own, answered: that it is a server
+    /// which takes part in no room (`server`), or a device of theirs.
+    pub(crate) fn note_own_server(&self, node: &str, server: bool) {
+        let mut servers = own_servers().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if server {
+            servers.insert(node.to_owned());
+        } else {
+            servers.remove(node);
+        }
     }
 
     /// This node is becoming one of `person`'s devices: said BEFORE it is, so

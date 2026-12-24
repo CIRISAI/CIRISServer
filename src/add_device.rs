@@ -1136,6 +1136,10 @@ impl AddDevice {
                     Status::Ok,
                     cde::encode(&crate::rooms::map(vec![
                         ("name", s(&self.rooms.own_name(person).await.map(|(n, _)| n).unwrap_or_default())),
+                        // 0.7.8: whether this node is a device of the person's
+                        // that takes part in rooms. A server they own is asked
+                        // like any other node of theirs and knows of none.
+                        ("speaks", Value::Bool(self.person_pen_here(person).await.is_some())),
                         (
                         "rooms",
                         Value::Array(
@@ -2366,8 +2370,13 @@ impl AddDevice {
             }
         };
         let mut name_seen: Option<String> = None;
+        let mut speaks: Option<bool> = None;
         let list = match ask(crate::rooms::map(vec![("op", s("rooms")), ("device", s(device))])).await {
             Ok((Status::Ok, body)) => match cde::decode(&body).ok().and_then(|v| {
+                speaks = v.get_text("speaks").and_then(|x| match x {
+                    Value::Bool(b) => Some(*b),
+                    _ => None,
+                });
                 // The person's name, as their other device holds it.
                 if let Some(name) = text_of(&v, "name").filter(|n| !n.is_empty()) {
                     name_seen = Some(name);
@@ -2387,7 +2396,16 @@ impl AddDevice {
                             self.rooms.take_word_of_own_device(&other, &g, both).await;
                         }
                     }
-                    self.rooms.catch_up_ended(person).await;
+                    // "There is no chat" is known once a DEVICE of the person
+                    // has said which there are. A server they own names none,
+                    // and answering first it would have ended the wait. Up to
+                    // 0.7.7 a node does not say what it is: a device knows its
+                    // person's name.
+                    let device_of_theirs = speaks.unwrap_or(name_seen.is_some()) || !a.is_empty();
+                    self.rooms.note_own_server(&ciris_verify_core::edition2::identity_ref(node_kid), !device_of_theirs);
+                    if device_of_theirs {
+                        self.rooms.catch_up_ended(person).await;
+                    }
                     a.iter()
                         .filter_map(|r| Some((text_of(r, "group")?, text_of(r, "voice")?)))
                         .collect::<Vec<_>>()
