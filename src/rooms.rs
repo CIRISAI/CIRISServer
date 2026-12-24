@@ -1698,6 +1698,16 @@ struct Proposed {
     expires_at_ms: u64,
 }
 
+impl Proposed {
+    /// The member list changed after it was signed (`changed_ms`: when it last
+    /// did): in a room of two somebody came by it, though its row reads as open
+    /// until it expires ([`pair`]).
+    fn was_used(&self, changed_ms: Option<u64>) -> bool {
+        let signed_ms = self.expires_at_ms.saturating_sub(PROPOSAL_TTL_MS);
+        changed_ms.is_some_and(|at| at >= signed_ms)
+    }
+}
+
 /// **One dial to a node at a time.** An add starts two (the add's own, and the
 /// search for the contact's key). Edge gives each its own connection to the
 /// address in the code and keeps the later one only; the earlier one closes under
@@ -6055,6 +6065,9 @@ impl RoomsHost {
         let Some((rcpt, pt)) = voices.invitation(&row_hex(proposal)).await.map_err(store)? else {
             return Ok(false);
         };
+        if self.used_pair_invitation(&row_hex(proposal)).await {
+            return Ok(false);
+        }
         let dir = self.engine.federation_directory();
         let Some(kem) = seats::devices_of(dir.as_ref(), &invitee.to_owned(), false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref()))
             .await

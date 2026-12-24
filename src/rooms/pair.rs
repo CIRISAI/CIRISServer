@@ -382,22 +382,34 @@ impl RoomsHost {
     /// alone in the room she had founded, and his next invitation was never
     /// accepted because her first one still "stood".)
     async fn an_invitation_of_ours_stands(&self, group: &str) -> Result<bool, Refusal> {
-        let changed_ms = match seats::group_id32(group) {
-            Some(gid) => seats::roster_heads(self.engine.federation_directory().as_ref(), &gid)
-                .await
-                .ok()
-                .and_then(|h| h.latest_change)
-                .and_then(|(_, at)| u64::try_from(at).ok()),
-            None => None,
-        };
+        let changed_ms = self.members_changed_ms(group).await;
         for (row, p) in self.voices().await?.proposals().await.map_err(store)? {
-            let signed_ms = p.expires_at_ms.saturating_sub(super::PROPOSAL_TTL_MS);
-            let used = changed_ms.is_some_and(|at| at >= signed_ms);
-            if p.room == group && !used && self.standing_of(&row).await != Standing::Dead {
+            if p.room == group && !p.was_used(changed_ms) && self.standing_of(&row).await != Standing::Dead {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// When the member list of `group` last changed.
+    async fn members_changed_ms(&self, group: &str) -> Option<u64> {
+        let gid = seats::group_id32(group)?;
+        let h = seats::roster_heads(self.engine.federation_directory().as_ref(), &gid).await.ok()?;
+        u64::try_from(h.latest_change?.1).ok()
+    }
+
+    /// Whether the invitation of `proposal` into a room of two was used:
+    /// somebody came by it. It is not sent again to a new device of theirs: a
+    /// person who started over would be led back into the room their former key
+    /// sits in, where nobody can count them in any more (2026-12-23).
+    pub(super) async fn used_pair_invitation(&self, proposal: &str) -> bool {
+        let Ok(voices) = self.voices().await else { return false };
+        let Ok(Some(p)) = voices.proposal(proposal).await else { return false };
+        if !matches!(voices.pair_with(&p.room).await, Ok(Some(_))) {
+            return false;
+        }
+        let changed = self.members_changed_ms(&p.room).await;
+        p.was_used(changed)
     }
 
     fn say_choice(&self, other: &str, choice: &Choice, facts: &[Room]) {
@@ -625,8 +637,15 @@ impl RoomsHost {
     /// once, what was written was heard.
     async fn say_again_what_nobody_heard(&self, owner: &str, w: &Writer) {
         let Ok(voices) = self.voices().await else { return };
-        let Ok(pairs) = self.pairs(owner).await else { return };
-        for pair in pairs {
+        // Only a person there is more than one room with: this runs with every
+        // mail pass.
+        let Ok(kept) = voices.pair_rooms().await else { return };
+        let mut rooms_with: BTreeMap<&str, usize> = BTreeMap::new();
+        for other in kept.values() {
+            *rooms_with.entry(other.as_str()).or_default() += 1;
+        }
+        for other in rooms_with.into_iter().filter(|(_, n)| *n > 1).map(|(o, _)| o) {
+            let Ok(pair) = self.pair(owner, other).await else { continue };
             let Choice::Chat { write: Some(chat), .. } = &pair.choice else { continue };
             let Some(to) = pair.view_of(chat) else { continue };
             for from in pair.rooms.iter().filter(|r| r.facts.mine && !r.facts.theirs && r.facts.id != *chat) {

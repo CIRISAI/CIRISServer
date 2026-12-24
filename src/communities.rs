@@ -230,7 +230,13 @@ pub(crate) async fn room_of_item(st: &ChatState, owner: &Owner, id: &str, row: &
     let (room, all) = chat_and_rooms(st, owner, id).await?;
     if all.len() > 1 {
         for r in &all {
-            let held = st.rooms.messages(r, &owner.key_id).await.map_err(answer)?;
+            let held = match st.rooms.messages(r, &owner.key_id).await {
+                Ok(h) => h,
+                Err(e) if r.group == room.group => return Err(answer(e)),
+                // An older room that does not read keeps nobody from acting in
+                // the chat.
+                Err(_) => continue,
+            };
             if held.iter().any(|m| m.id == *row || m.original == *row) {
                 return Ok(r.clone());
             }
