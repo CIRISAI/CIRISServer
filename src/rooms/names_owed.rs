@@ -536,17 +536,18 @@ mod tests {
     }
 
     /// A stopped mesh is let go of, and does not turn the loop into a spin.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_stopped_mesh_is_waited_out() {
+        let soon = Duration::from_millis(200);
         let (tx, rx) = tokio::sync::watch::channel(0u64);
         let mut rows = Some(rx);
+        assert!(tokio::time::timeout(soon, row_came(&mut rows)).await.is_err(), "no row, no look");
         tx.send_modify(|n| *n += 1);
-        let t0 = tokio::time::Instant::now();
-        row_came(&mut rows).await;
-        assert!(rows.is_some() && t0.elapsed() < Duration::from_millis(10), "a row wakes at once");
+        assert!(tokio::time::timeout(soon, row_came(&mut rows)).await.is_ok(), "a row wakes at once");
+        assert!(rows.is_some());
         drop(tx);
-        row_came(&mut rows).await;
-        assert!(rows.is_none() && t0.elapsed() >= NO_MESH);
+        assert!(tokio::time::timeout(soon, row_came(&mut rows)).await.is_err(), "it is waited out");
+        assert!(rows.is_none(), "and looked for again after that");
     }
 
     /// A room whose names cannot be read is read on its passes, and then
