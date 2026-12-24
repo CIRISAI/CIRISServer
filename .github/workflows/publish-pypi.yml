@@ -195,7 +195,7 @@ jobs:
             # differ from the tag, so the wheel is the tag's code.
             [ "$event" = workflow_dispatch ] || { echo "::error::of_tag is for a run started by hand"; exit 1; }
             tag="$OF_TAG"
-            [ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$tag...$sha" --jq .status)" = ahead ] || { echo "::error::$sha does not come after $tag"; exit 1; }
+            case "$(gh api "repos/$GITHUB_REPOSITORY/compare/$tag...$sha" --jq .status)" in ahead|identical) ;; *) echo "::error::$sha does not come after $tag"; exit 1;; esac
             other="$(gh api "repos/$GITHUB_REPOSITORY/compare/$tag...$sha" --jq '.files[].filename' | grep -v '^\.github/workflows/' || true)"
             [ -z "$other" ] || { echo "::error::the run's code is not $tag's: $other"; exit 1; }
           else
