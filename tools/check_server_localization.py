@@ -775,6 +775,9 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     "connect.busy_there",
     "connect.cancelled",
     "connect.cannot_sign",
+    # 0.7.8, in the client's 0.7.2 in every language.
+    "connect.getting_chats",
+    "connect.someone_unproven",
     "connect.contact_removed",
     "connect.device_not_ready",
     "connect.device_on_hold",
