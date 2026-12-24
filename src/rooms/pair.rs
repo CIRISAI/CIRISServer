@@ -361,8 +361,11 @@ impl RoomsHost {
             facts.gives_way = here && facts.mine && !facts.theirs && !self.an_invitation_of_ours_stands(group).await?;
         }
         if facts.mine && facts.theirs {
-            // The rows are here: no word is needed any more.
-            voices.drop_word(group).await;
+            // The rows are here: no word is needed any more. Read before it is
+            // deleted: this runs for every chat with every look at the list.
+            if matches!(voices.word(group).await, Ok(Some(_))) {
+                voices.drop_word(group).await;
+            }
         } else if let Some(w) = voices.word(group).await.map_err(store)? {
             facts.own_device_says_both = match w.both {
                 Some(b) => b,
@@ -510,6 +513,9 @@ impl RoomsHost {
         let Ok(voices) = self.voices().await else { return };
         // Known as dealt with, or every pass would fetch it again from the
         // person's other device.
+        // WHICH one is said as well: a new invitation into the same room, after
+        // this one ran out, is a new ask and is held (`leave::invitation_held`).
+        let _ = voices.put_answered_proposal(&inv.room, &inv.proposal_row).await;
         let _ = voices.set_flag(&format!("inv_done/{}", inv.room)).await;
         if let Err(e) = voices.drop_invite(&inv.room).await {
             tracing::debug!(error = %e, room = %short(&inv.room), "one chat: an invitation is not dropped");
