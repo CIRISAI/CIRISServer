@@ -3555,7 +3555,7 @@ impl RoomsHost {
                         // minutes (Agent, 2026-12-24: two people began at the same
                         // moment, and one of them was nameless for 4 min 12 s).
                         self.names_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-                        crate::room_mail::poke();
+                        crate::room_mail::wake();
                     } else {
                         cu.extend(of_voice.iter().copied());
                     }
