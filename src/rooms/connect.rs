@@ -303,14 +303,18 @@ impl RoomsHost {
                 let why = crate::connect_requests::reason::SOMEONE_UNPROVEN;
                 return Err(super::said(503, why, crate::connect_requests::words(why), "a voice in a room of two is not proven yet"));
             }
-            (Choice::Half { .. }, Some(room)) => return Ok(PairState::Open(room.clone())),
-            (Choice::Half { .. }, None) | (Choice::None, _) => {}
+            (Choice::Half { .. } | Choice::None, _) => {}
         }
-        // Theirs, accepted here: this person's seat is on its way.
+        // Theirs, accepted here: this person's seat is on its way. Before a
+        // half-open room of this person's own, or the request went on inviting
+        // them into that one.
         for r in &pair.rooms {
             if self.seating(&r.facts.id, owner).await.unwrap_or(false) {
                 return Ok(PairState::Seating(r.facts.id.clone()));
             }
+        }
+        if let (Choice::Half { .. }, Some(room)) = (&pair.choice, pair.write_room()) {
+            return Ok(PairState::Open(room.clone()));
         }
         if pair.undecided {
             return Err(super::said(

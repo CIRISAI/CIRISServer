@@ -374,9 +374,26 @@ impl RoomsHost {
 
     /// Whether an invitation this node signed into `group` may still be
     /// answered. One that cannot be told counts as standing.
+    ///
+    /// AN INVITATION SOMEBODY CAME BY IS OVER, though its row reads as open for
+    /// its seven days: it names the person, and what is accepted is a second
+    /// proposal, of the room key they come with. So one signed before the
+    /// member list last changed was used. (2026-12-23: he left, she sat on
+    /// alone in the room she had founded, and his next invitation was never
+    /// accepted because her first one still "stood".)
     async fn an_invitation_of_ours_stands(&self, group: &str) -> Result<bool, Refusal> {
+        let changed_ms = match seats::group_id32(group) {
+            Some(gid) => seats::roster_heads(self.engine.federation_directory().as_ref(), &gid)
+                .await
+                .ok()
+                .and_then(|h| h.latest_change)
+                .and_then(|(_, at)| u64::try_from(at).ok()),
+            None => None,
+        };
         for (row, p) in self.voices().await?.proposals().await.map_err(store)? {
-            if p.room == group && self.standing_of(&row).await != Standing::Dead {
+            let signed_ms = p.expires_at_ms.saturating_sub(super::PROPOSAL_TTL_MS);
+            let used = changed_ms.is_some_and(|at| at >= signed_ms);
+            if p.room == group && !used && self.standing_of(&row).await != Standing::Dead {
                 return Ok(true);
             }
         }
@@ -535,7 +552,11 @@ impl RoomsHost {
             }
             match self.may_accept(&pair, &inv).await {
                 Accept::Yes => {}
-                Accept::OursIsKept => continue,
+                Accept::OursIsKept => {
+                    tracing::debug!(room = %short(&inv.room), rooms = %one_chat::said(&pair.rooms.iter().map(|r| r.facts.clone()).collect::<Vec<_>>()),
+                        "one chat: their invitation is not accepted, this person's own room is kept");
+                    continue;
+                }
                 Accept::LostTheRace => {
                     self.drop_invitation(&inv, "both sat in another room already when its room was founded").await;
                     continue;
@@ -547,8 +568,13 @@ impl RoomsHost {
             }
             match self.inviter_proven(&inv).await {
                 InviterProof::Proven => return Ok(Theirs::Proven(Box::new(inv))),
-                InviterProof::Waiting(_) => waits = true,
-                InviterProof::Unproven(_) => {}
+                InviterProof::Waiting(why) => {
+                    tracing::debug!(room = %short(&inv.room), why, "one chat: their invitation waits for its proof");
+                    waits = true;
+                }
+                InviterProof::Unproven(why) => {
+                    tracing::debug!(room = %short(&inv.room), why, "one chat: their invitation is not proven to be theirs");
+                }
             }
         }
         Ok(if waits { Theirs::Waits } else { Theirs::None })
@@ -562,6 +588,7 @@ impl RoomsHost {
     /// the write routes; it needs the person's pen.
     pub async fn settle_pair_races(&self, owner: &str, w: &Writer) {
         self.settle_accepted_pairs(owner).await;
+        self.say_again_what_nobody_heard(owner, w).await;
         let Ok(held) = self.invitations().await else { return };
         let mut asked = std::collections::BTreeSet::new();
         for other in held.iter().filter_map(|i| i.pair_with.clone()) {
@@ -583,6 +610,63 @@ impl RoomsHost {
                 Err(r) => tracing::info!(refusal = %r, "one chat: their invitation is not accepted yet"),
             }
         }
+    }
+
+    // ─── What was written into a room nobody came into ──────────────────────
+
+    /// **A message written while waiting is not lost.** Two people begin a chat
+    /// at about the same time, each writes into the room they founded, and one
+    /// of the two rooms becomes the chat. What was written into the other one
+    /// was read by nobody, and its writer saw it as sent (up to 0.7.7 it was
+    /// gone for both). It is said again in the chat, by the device that founded
+    /// the room, and taken back where nobody heard it.
+    ///
+    /// Only a room whose member list never changed: where somebody else sat
+    /// once, what was written was heard.
+    async fn say_again_what_nobody_heard(&self, owner: &str, w: &Writer) {
+        let Ok(voices) = self.voices().await else { return };
+        let Ok(pairs) = self.pairs(owner).await else { return };
+        for pair in pairs {
+            let Choice::Chat { write: Some(chat), .. } = &pair.choice else { continue };
+            let Some(to) = pair.view_of(chat) else { continue };
+            for from in pair.rooms.iter().filter(|r| r.facts.mine && !r.facts.theirs && r.facts.id != *chat) {
+                let Some(room) = from.view.as_ref().filter(|v| v.private) else { continue };
+                // The device that founded it speaks: its key is the voice's first.
+                let here = matches!(voices.get(&room.group).await, Ok(Some(v)) if v.person == owner && v.of_voice.is_none());
+                if !here || self.somebody_came(&room.group).await {
+                    continue;
+                }
+                let Ok(said) = self.messages(room, owner).await else { continue };
+                for m in said.iter().filter(|m| m.mine && m.status == "live" && m.dimension == super::CHAT_DIMENSION) {
+                    let Some(inner) = m.inner.as_ref() else { continue };
+                    if !matches!(super::text_of(inner, "t").as_deref(), Some("text" | "file")) {
+                        continue;
+                    }
+                    let flag = format!("said_again/{}", super::row_hex(&m.original));
+                    let again = matches!(voices.kv.get(flag.as_bytes()).await, Ok(Some(_)));
+                    if !again {
+                        if let Err(e) = self.send(to, w, inner, None).await {
+                            tracing::info!(refusal = %e, room = %short(chat), "one chat: a message nobody heard is not said again yet");
+                            break;
+                        }
+                        // Before it is taken back: a stop in between must not
+                        // say it twice.
+                        let _ = voices.kv.put(flag.as_bytes(), b"1").await;
+                        tracing::info!("one chat with {}: a message written into room {} before they came is said again in {}", short(&pair.other), short(&room.group), short(chat));
+                    }
+                    if let Err(e) = self.retract(room, w, &m.id, false).await {
+                        tracing::info!(refusal = %e, room = %short(&room.group), "one chat: a message said again is not taken back where nobody heard it yet");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the member list of `group` ever changed. Unreadable: it may have.
+    async fn somebody_came(&self, group: &str) -> bool {
+        let Some(gid) = seats::group_id32(group) else { return true };
+        let dir = self.engine.federation_directory();
+        seats::roster_heads(dir.as_ref(), &gid).await.map_or(true, |h| h.latest_change.is_some())
     }
 
     // ─── A device that joined the person's others ───────────────────────────

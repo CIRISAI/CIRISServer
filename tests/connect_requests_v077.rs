@@ -71,6 +71,18 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Keep {
             e.record(&mut m);
             LINES.lock().unwrap().push(m.0);
         }
+        // Why an invitation is not accepted: every field, for a failing run.
+        if e.metadata().target() == "ciris_server::rooms::pair" {
+            struct All(String);
+            impl tracing::field::Visit for All {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    self.0 += &format!(" {}={v:?}", f.name());
+                }
+            }
+            let mut m = All("one chat:".to_owned());
+            e.record(&mut m);
+            LINES.lock().unwrap().push(m.0);
+        }
     }
 }
 
@@ -81,7 +93,11 @@ fn keep_the_log() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let _ = tracing_subscriber::registry()
-            .with(Keep.with_filter(tracing_subscriber::filter::LevelFilter::INFO))
+            .with(Keep.with_filter(
+                tracing_subscriber::filter::Targets::new()
+                    .with_default(tracing_subscriber::filter::LevelFilter::INFO)
+                    .with_target("ciris_server::rooms::pair", tracing_subscriber::filter::LevelFilter::DEBUG),
+            ))
             .try_init();
     });
 }
@@ -146,7 +162,16 @@ async fn comes_to(n: &Node, person: &str, stage: &str, secs: u64) -> Value {
     .await;
     match got {
         Some(e) => e,
-        None => panic!("{}'s request never came to {stage}: {}; notes {:?}", n.name, out_entry(n, person).await, n.rooms.notes()),
+        None => panic!(
+            "{}'s request never came to {stage}: {}; notes {:?}\n{}",
+            n.name,
+            out_entry(n, person).await,
+            n.rooms.notes(),
+            {
+                let l = lines_of("one chat");
+                l[l.len().saturating_sub(12)..].join("\n")
+            }
+        ),
     }
 }
 

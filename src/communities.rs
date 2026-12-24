@@ -1542,7 +1542,12 @@ async fn messages(st: &ChatState, owner: &Owner, id: &str) -> Response {
                 continue;
             }
         };
-        let shown: Vec<&Message> = ms.iter().filter(|m| m.dimension != rooms::FILE_DIMENSION).collect();
+        // What was taken back in a room nobody else ever came into is shown to
+        // nobody, not even as taken back: it is said again in the chat
+        // (`RoomsHost::say_again_what_nobody_heard`).
+        let alone = all.len() > 1 && r.group != room.group && r.roster.len() < 2;
+        let shown: Vec<&Message> =
+            ms.iter().filter(|m| m.dimension != rooms::FILE_DIMENSION && !(alone && m.status != "live")).collect();
         let mut json: Vec<serde_json::Value> = shown.iter().map(|m| message_json(&st.rooms, r, owner, m)).collect();
         crate::room_moderation::hold_items(&st.rooms, r, &owner.key_id, &mut json).await;
         ordered.extend(shown.iter().zip(json).map(|(m, j)| (m.asserted_at_ms, rooms::hex_of(&m.id), j)));
