@@ -1389,6 +1389,30 @@ pub(crate) async fn answered(host: &RoomsHost, room: &str, accepted: bool) {
     .await;
 }
 
+/// **A request ends where there is a chat already.** Another device of the
+/// person named the chat with them, or its rows arrived, while the request was
+/// looking for a key or waiting for a way: what still waits here does not go,
+/// and the request is answered with that chat. (Agent, 2026-12-24: an invitation
+/// into a new room left two seconds after the real chat was known, and moved
+/// the chat for nothing.) Asked after every mail pass and after another own
+/// device named its rooms.
+pub(crate) async fn end_where_a_chat_is(host: &RoomsHost, owner: &str) {
+    for rec in host.connect.records(owner).into_iter().filter(|r| !r.stage.over()) {
+        let there = match host.pair_state(owner, &rec.key_id).await {
+            Ok(PairState::Seated(room)) => room.group,
+            Ok(PairState::Seating(group)) => group,
+            _ => continue,
+        };
+        if rec.community_id.as_deref() == Some(there.as_str()) {
+            continue; // Its own room: its answer ends it.
+        }
+        let key: Key = (owner.to_owned(), rec.key_id.clone(), Kind::Connect);
+        host.drop_connect_envelopes(&rec.envelopes).await;
+        tracing::info!(target: LOG_TARGET, "{}: there is a chat with {} already, in room {}; nothing is sent into another one", rec.label(), short(&rec.key_id), short(&there));
+        connected(host, &key, there, None).await;
+    }
+}
+
 /// The person the open request of `room` is for: a decline read there counts
 /// only when it is theirs.
 pub(crate) fn asked_in(host: &RoomsHost, room: &str) -> Option<String> {
@@ -1857,7 +1881,7 @@ async fn prepare(host: &RoomsHost, key: &Key, pressed: bool) -> Option<(Writer, 
             return None;
         }
         Ok(PairState::Open(room)) => Some(room),
-        Ok(PairState::None) if host.catching_up(owner).await.is_some() => {
+        Ok(PairState::None) if host.catching_up_with(owner, other).await.is_some() => {
             // "There is none" is not known here yet: nothing is founded. Asked
             // again soon; the other device's answer takes a second or two.
             let r = Refusal::new(503, reason::GETTING_CHATS, words(reason::GETTING_CHATS));
@@ -2006,6 +2030,11 @@ async fn send(host: &RoomsHost, key: &Key, pen: &Writer, room: &RoomView, presse
     if let Some(why) = why_stop(host, &rec).await {
         // This person's rows for the contact ask the same before they go.
         stop_one(host, key, why, Some(&rec)).await;
+        return;
+    }
+    // A chat with them became known while it looked.
+    end_where_a_chat_is(host, owner).await;
+    if host.connect.record(key).is_none_or(|r| r.stage.over()) {
         return;
     }
     if !pressed {

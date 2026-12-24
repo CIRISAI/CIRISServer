@@ -1816,6 +1816,14 @@ pub struct RoomsHost {
     /// person's other nodes are then told to take their own key in it
     /// (CIRISServer#976).
     rooms_changed: Arc<tokio::sync::Notify>,
+    /// When another device of this person last named their rooms to this one
+    /// (ms), in this run of the program: `pair::RoomsHost::catching_up_with`.
+    own_named_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// Since when this device has been up (ms). A return from the background
+    /// counts too (`node_lifecycle::back_since_ms`).
+    up_since_ms: u64,
+    /// The person's other devices are to be asked for their rooms now.
+    ask_own_devices: Arc<tokio::sync::Notify>,
     /// The last of edge's file waits a pull of each row was parked on (a
     /// repeat pull of a parked row joins it and is told nothing new).
     parked_on: Arc<Mutex<BTreeMap<RowId, Option<&'static str>>>>,
@@ -3385,6 +3393,9 @@ impl RoomsHost {
             names_dirty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             public_rooms: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             rooms_changed: Arc::new(tokio::sync::Notify::new()),
+            own_named_ms: Arc::default(),
+            up_since_ms: now_ms(),
+            ask_own_devices: Arc::new(tokio::sync::Notify::new()),
             parked_on: Arc::new(Mutex::new(BTreeMap::new())),
             mail_lock: Arc::new(tokio::sync::Mutex::new(())),
             admitted_primed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -4267,6 +4278,12 @@ impl RoomsHost {
     /// Resolves when this node's key in a room is next read as seated.
     pub async fn rooms_changed(&self) {
         self.rooms_changed.notified().await;
+    }
+
+    /// Resolves when the person's other devices are to be asked for their
+    /// rooms at once ([`Self::ask_own_devices_now`]).
+    pub(crate) async fn own_devices_to_be_asked(&self) {
+        self.ask_own_devices.notified().await;
     }
 
     /// This node's route to `node` (edge's read of the store): its

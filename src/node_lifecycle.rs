@@ -269,9 +269,21 @@ pub fn enter_background(deadline: Duration) -> BackgroundReport {
     report
 }
 
+/// When this node last came back from the background (ms); 0: never.
+static BACK_SINCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`BACK_SINCE_MS`].
+pub(crate) fn back_since_ms() -> u64 {
+    BACK_SINCE_MS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Foreground the node: every paused loop resumes and runs its overdue pass at
 /// once. Idempotent.
 pub fn enter_foreground() {
+    BACK_SINCE_MS.store(
+        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     // The transport first, so the loops' catch-up passes have a link to use.
     if let Some(t) = transport() {
         t.resume();

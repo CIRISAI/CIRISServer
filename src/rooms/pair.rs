@@ -204,6 +204,12 @@ impl Voices {
     }
 }
 
+/// How long, after this device came up or learned of a contact from another
+/// device of its person, "there is no chat with them" waits for that device to
+/// say so. Two rooms are one chat later anyway, but a contact who still runs
+/// 0.7.7 would keep both.
+const ASK_FIRST_MS: u64 = 2 * 60 * 1000;
+
 /// The person's own nodes that answered as a server. In memory: asked again
 /// after a start.
 fn own_servers() -> &'static Mutex<std::collections::BTreeSet<String>> {
@@ -613,6 +619,7 @@ impl RoomsHost {
     /// the write routes; it needs the person's pen.
     pub async fn settle_pair_races(&self, owner: &str, w: &Writer) {
         self.settle_accepted_pairs(owner).await;
+        crate::connect_requests::end_where_a_chat_is(self, owner).await;
         self.say_again_what_nobody_heard(owner, w).await;
         let Ok(held) = self.invitations().await else { return };
         let mut asked = std::collections::BTreeSet::new();
@@ -757,9 +764,51 @@ impl RoomsHost {
     /// Another device named the person's rooms, or the person decided to go on
     /// without it.
     pub(crate) async fn catch_up_ended(&self, person: &str) {
+        self.own_named_ms.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
         let Ok(v) = self.voices().await else { return };
         let _ = v.kv.put(format!("own_rooms_heard/{person}").as_bytes(), b"1").await;
         let _ = v.kv.delete(format!("catching_up/{person}").as_bytes()).await;
+    }
+
+    /// Whether "there is no chat with `other`" is known on this device. `Some`:
+    /// it is not, since then; and whether rows still come.
+    ///
+    /// Besides a device that has just joined ([`Self::catching_up`]): one that
+    /// was switched off or away has missed what the person did on the others,
+    /// and a contact that came from another device may have come with a chat.
+    /// Until that device has named its rooms again nothing is founded, for
+    /// [`ASK_FIRST_MS`] at most (Agent, 2026-12-24: a second device came back,
+    /// learned of a contact while the first was silent, and founded a second
+    /// room at the tap).
+    pub(crate) async fn catching_up_with(&self, person: &str, other: &str) -> Option<(u64, bool)> {
+        if let Some(c) = self.catching_up(person).await {
+            return Some(c);
+        }
+        let named = self.own_named_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let mut since = self.up_since_ms.max(crate::node_lifecycle::back_since_ms());
+        if let Some(s) = self.contact_source(person, other).await {
+            if s.how == super::ContactHow::OtherDevice {
+                since = since.max(s.at_ms);
+            }
+        }
+        if named >= since || now_ms().saturating_sub(since) > ASK_FIRST_MS {
+            return None;
+        }
+        let mut others = self.own_other_nodes(person).await;
+        {
+            let servers = own_servers().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            others.retain(|n| !servers.contains(n));
+        }
+        if others.is_empty() {
+            return None;
+        }
+        self.ask_own_devices_now();
+        Some((since, true))
+    }
+
+    /// Ask the person's other devices for their rooms now, not at the timer.
+    pub(crate) fn ask_own_devices_now(&self) {
+        self.ask_own_devices.notify_one();
     }
 
     /// Since when this device is getting `person`'s chats from another one of

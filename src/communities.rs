@@ -611,13 +611,17 @@ async fn communities(st: &ChatState, owner: &Owner) -> Response {
 /// `reachable`: a link to another device of the person stands now. `None` when
 /// it is not catching up. No time is promised: none is known.
 pub(crate) async fn catching_up_json(st: &ChatState, owner: &Owner) -> Option<serde_json::Value> {
-    let (since, receiving) = st.rooms.catching_up(&owner.key_id).await?;
-    Some(serde_json::json!({
+    let c = st.rooms.catching_up(&owner.key_id).await?;
+    Some(catching_up_of(st, owner, c).await)
+}
+
+async fn catching_up_of(st: &ChatState, owner: &Owner, (since, receiving): (u64, bool)) -> serde_json::Value {
+    serde_json::json!({
         "from": "other_device",
         "since": rfc3339(since),
         "still_receiving": receiving,
         "reachable": st.rooms.own_device_in_reach(&owner.key_id).await,
-    }))
+    })
 }
 
 async fn read_community(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
@@ -1079,7 +1083,7 @@ const HELD_OFF_MS: u64 = 2 * 60 * 1000;
 /// The answer while this device is getting its person's chats from another one of
 /// theirs and holds none with `other`; `None`: go on.
 async fn getting_chats(st: &ChatState, owner: &Owner, other: &str, create: Option<bool>, connect: bool) -> Option<Response> {
-    let (since, _) = st.rooms.catching_up(&owner.key_id).await?;
+    let (since, _) = st.rooms.catching_up_with(&owner.key_id, other).await?;
     match st.rooms.pair(&owner.key_id, other).await {
         Ok(p) if p.id().is_some() => return None,
         _ => {}
@@ -1092,6 +1096,7 @@ async fn getting_chats(st: &ChatState, owner: &Owner, other: &str, create: Optio
             return None;
         }
     }
+    let waits = st.rooms.catching_up_with(&owner.key_id, other).await.unwrap_or((since, true));
     let why = crate::connect_requests::reason::GETTING_CHATS;
     if connect {
         return Some(
@@ -1100,7 +1105,7 @@ async fn getting_chats(st: &ChatState, owner: &Owner, other: &str, create: Optio
                 Json(serde_json::json!({
                     "community_id": serde_json::Value::Null,
                     "state": "getting_chats",
-                    "catching_up": catching_up_json(st, owner).await,
+                    "catching_up": catching_up_of(st, owner, waits).await,
                 })),
             )
                 .into_response(),
@@ -1170,10 +1175,11 @@ async fn find_chat(st: &ChatState, owner: &Owner, other: &str) -> Response {
             return Json(v).into_response();
         }
     }
-    if getting || st.rooms.catching_up(&owner.key_id).await.is_some() {
+    let waits = st.rooms.catching_up_with(&owner.key_id, other).await;
+    if getting || waits.is_some() {
         let mut v = found("getting_chats", None);
-        if let Some(c) = catching_up_json(st, owner).await {
-            v["catching_up"] = c;
+        if let Some(w) = waits {
+            v["catching_up"] = catching_up_of(st, owner, w).await;
         }
         return Json(v).into_response();
     }

@@ -92,7 +92,7 @@ const ANSWER_BUDGET: usize = 7_600;
 /// after it starts, then this often (CIRISServer#976). A node whose key in a
 /// room becomes seated also tells them at once, so the timer is only for a
 /// telling that was missed (a node that was away).
-pub const FOLLOW_FIRST: Duration = Duration::from_secs(20);
+pub const FOLLOW_FIRST: Duration = Duration::from_secs(5);
 pub const FOLLOW_EVERY: Duration = Duration::from_secs(300);
 /// A follow pass another node refused or did not answer is run again after
 /// this long, at most [`FOLLOW_QUICK_TRIES`] times in a row.
@@ -2406,6 +2406,7 @@ impl AddDevice {
                     if device_of_theirs {
                         self.rooms.catch_up_ended(person).await;
                     }
+                    crate::connect_requests::end_where_a_chat_is(&self.rooms, person).await;
                     a.iter()
                         .filter_map(|r| Some((text_of(r, "group")?, text_of(r, "voice")?)))
                         .collect::<Vec<_>>()
@@ -2587,6 +2588,12 @@ impl AddDevice {
                     next = tokio::time::Instant::now() + FOLLOW_EVERY;
                 }
                 () = self.follow.notified() => self.follow_person_rooms().await,
+                () = self.rooms.own_devices_to_be_asked() => {
+                    self.follow_person_rooms().await;
+                    // Asked for with every look at a contact while it waits:
+                    // one pass in two seconds is enough.
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
                 () = self.rooms.rooms_changed() => self.tell_own_nodes().await,
             }
             // A pass another node refused or did not answer is run again
