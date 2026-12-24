@@ -3551,6 +3551,11 @@ impl RoomsHost {
                         // the first time since it started: the person's
                         // other nodes take their own key in it (#976).
                         self.rooms_changed.notify_one();
+                        // Its name is owed there now, not at the next turn of five
+                        // minutes (Agent, 2026-12-24: two people began at the same
+                        // moment, and one of them was nameless for 4 min 12 s).
+                        self.names_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                        crate::room_mail::poke();
                     } else {
                         cu.extend(of_voice.iter().copied());
                     }

@@ -2625,14 +2625,37 @@ impl AddDevice {
         if owed { FOLLOW_WHILE_OWED } else { FOLLOW_EVERY }
     }
 
+    /// Waits until another node of the person that was not linked at the last
+    /// look is linked. `seen` moves only once a look is through, so a look that
+    /// was cut short is made again.
+    async fn own_node_came(&self, seen: &mut std::collections::BTreeSet<String>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let now = self.rooms.linked_nodes();
+            let came = !now.is_subset(seen)
+                && self.own_other_nodes().await.is_some_and(|(_, nodes)| nodes.iter().any(|n| now.contains(n) && !seen.contains(n)));
+            *seen = now;
+            if came {
+                return;
+            }
+        }
+    }
+
     async fn follow_loop(self: Arc<Self>) {
         let mut next = tokio::time::Instant::now() + FOLLOW_FIRST;
+        let mut seen = std::collections::BTreeSet::new();
         let mut quick = 0u32;
         loop {
             tokio::select! {
                 () = tokio::time::sleep_until(next) => {
                     self.follow_person_rooms().await;
                     next = tokio::time::Instant::now() + self.follow_wait().await;
+                }
+                // The laptop woke up: it is asked now, not up to half a minute
+                // later (Agent, 2026-12-24: 48 to 55 s after its link stood).
+                () = self.own_node_came(&mut seen) => {
+                    self.follow_person_rooms().await;
+                    next = next.min(tokio::time::Instant::now() + self.follow_wait().await);
                 }
                 () = self.follow.notified() => {
                     self.follow_person_rooms().await;
