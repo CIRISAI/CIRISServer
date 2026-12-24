@@ -169,6 +169,7 @@ pub fn rest_after(took: Duration) -> Duration {
 
 static POKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static NOW: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Bring the next mail pass forward: a READ route asks for the mail to be
 /// read now. Unlike [`poke`] it changes nothing else: the loop keeps the pen
@@ -200,6 +201,20 @@ const RECEIPTS_EVERY: Duration = Duration::from_secs(86_400);
 const RECEIPTS_RETRY: Duration = Duration::from_secs(300);
 /// The same, after a file was withdrawn: its bytes are cut by then.
 const RECEIPTS_AFTER_CUT: Duration = Duration::from_secs(2);
+
+/// Run a pass now, without the rest [`wake`] waits out, and with the pen and
+/// the redial timer as they are (unlike [`poke`]). For what happens once, not
+/// for what a client can repeat: this device was seated in a room, and its
+/// owner's name is owed there.
+pub(crate) fn now() {
+    NOW.notify_one();
+}
+
+/// A pass is about to do what [`now`] asked for until here: a seat that the
+/// pass itself made brings no second one.
+pub(crate) fn now_is_met() {
+    let _ = futures_util::FutureExt::now_or_never(NOW.notified());
+}
 
 /// Start the loop. It ends when `stop` turns `true` (or its sender drops).
 pub fn spawn(host: RoomsHost, pens: PenSource, stop: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
@@ -277,6 +292,8 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
     tracing::info!("room mail loop started");
     // Rows that came without their text (0.7.8).
     tokio::spawn(host.clone().texts_loop(stop.clone()));
+    // Names, between two passes (0.7.9).
+    tokio::spawn(host.clone().names_loop(stop.clone()));
     let mut delay = MIN_POLL;
     // When the last pass ENDED (a read's wake never brings one sooner than
     // MIN_POLL after it; counted from its start, a pass longer than MIN_POLL
@@ -435,6 +452,10 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                     break r.is_err() || *stop.borrow();
                 }
                 () = host.inbox().arrived() => {
+                    delay = MIN_POLL;
+                    break false;
+                }
+                () = NOW.notified() => {
                     delay = MIN_POLL;
                     break false;
                 }

@@ -39,6 +39,13 @@
 //!   whose person is not known here ([`RoomsHost::names_owed_at_start`]). A
 //!   device that came to 0.7.8 with nameless contacts gets their names that
 //!   way.
+//!
+//! SINCE 0.7.9 a name does not wait for the next mail pass
+//! ([`RoomsHost::names_loop`]). The mail loop rests eight times as long as its
+//! last pass took. On a new device the row that says whose node a contact's
+//! room key is arrives a moment after the name, inside that rest, and the name
+//! was read up to 23 s after everything was here (Agent's rounds, 2026-12-24;
+//! longer where a pass is slow).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -65,6 +72,23 @@ const SLOW_LOOK: Duration = Duration::from_secs(300);
 /// its way, and a name that takes minutes makes people press on somebody
 /// nameless (Agent, 2026-12-24: 98 s, with everything in the store long before).
 const FIRST_SLOW_LOOK: Duration = Duration::from_secs(5);
+
+/// The shortest time between two looks of [`RoomsHost::names_loop`].
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+
+/// A look is followed by a rest this many times as long as it took: the loop
+/// works a fifth of the time at most, also on a slow phone.
+const LOOK_REST: u32 = 4;
+
+/// How long the loop waits for a mesh where none runs.
+const NO_MESH: Duration = Duration::from_secs(3);
+
+/// What wakes the names loop, and what keeps two readings apart.
+#[derive(Debug, Default)]
+pub(super) struct NamesLook {
+    wake: tokio::sync::Notify,
+    pub(super) reading: tokio::sync::Mutex<()>,
+}
 
 /// What a reading of a room's name rows still waits for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -203,6 +227,23 @@ impl NamesOwed {
         out
     }
 
+    /// A room on the list has passes left.
+    pub(super) fn any_due(&self) -> bool {
+        self.rooms.values().any(|o| o.left > 0)
+    }
+
+    /// `group` was read by the names loop, between two passes. As
+    /// [`Self::read`], but it uses up no pass: how long a room stays due is
+    /// counted in mail passes, however many rows arrive meanwhile.
+    pub(super) fn looked(&mut self, group: &str, unread: Unread) -> Option<bool> {
+        let left = self.rooms.get(group)?.left;
+        let mark = self.read(group, unread);
+        if let Some(o) = self.rooms.get_mut(group) {
+            o.left = left;
+        }
+        mark
+    }
+
     /// `group` was read, and `unread` is what the reading still waits for.
     /// With nothing unread it leaves the list. Otherwise it has one pass
     /// less, and with none left it waits for a row: it is never dropped. A
@@ -260,6 +301,44 @@ impl RoomsHost {
     /// The list of rooms that are owed a reading of their names.
     pub(super) fn names_owed(&self) -> std::sync::MutexGuard<'_, NamesOwed> {
         self.names_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A name row was admitted in `group`, its text came, or a binding opened
+    /// there: its name rows are read now, and on the next passes.
+    pub(super) fn names_seen_in(&self, group: &str) {
+        self.names_owed().seen(group);
+        self.names_look.wake.notify_one();
+    }
+
+    /// Reads the names that are owed as soon as something came they may have
+    /// waited for: a name row or its text, a binding, or any row by
+    /// replication. Between two mail passes nothing else reads them. With
+    /// nothing owed, a row that arrives costs one look at a list in memory.
+    /// It ends with the mail loop.
+    pub(crate) async fn names_loop(self, mut stop: tokio::sync::watch::Receiver<bool>) {
+        let mut rows = None;
+        loop {
+            if rows.is_none() {
+                if let Some(mesh) = self.mesh() {
+                    rows = mesh.rows_admitted().await;
+                }
+            }
+            tokio::select! {
+                r = stop.changed() => if r.is_err() || *stop.borrow() { return },
+                () = self.names_look.wake.notified() => {}
+                () = row_came(&mut rows) => {}
+            }
+            if !self.names_owed().any_due() {
+                continue;
+            }
+            let began = Instant::now();
+            self.read_names_owed(NamesOwed::looked).await;
+            let rest = (began.elapsed() * LOOK_REST).max(LOOK_EVERY);
+            tokio::select! {
+                r = stop.changed() => if r.is_err() || *stop.borrow() { return },
+                () = tokio::time::sleep(rest) => {}
+            }
+        }
     }
 
     /// Statements that this node took in: a room on the list is read again
@@ -387,6 +466,18 @@ impl RoomsHost {
     }
 }
 
+/// Resolves when rows arrived. Without a mesh, or when it has stopped, after
+/// [`NO_MESH`], and then it is looked for again.
+async fn row_came(rows: &mut Option<tokio::sync::watch::Receiver<u64>>) {
+    if let Some(rx) = rows.as_mut() {
+        if rx.changed().await.is_ok() {
+            return;
+        }
+        *rows = None;
+    }
+    tokio::time::sleep(NO_MESH).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +499,54 @@ mod tests {
     fn names(all: &[&str]) -> impl Fn(&BTreeSet<String>) -> bool {
         let all: Vec<String> = all.iter().map(|s| (*s).to_owned()).collect();
         move |waited: &BTreeSet<String>| all.iter().any(|n| waited.contains(n))
+    }
+
+    /// The names loop reads between two passes and uses none of them up.
+    #[test]
+    fn a_look_between_two_passes_uses_up_no_pass() {
+        let mut owed = NamesOwed::default();
+        assert!(!owed.any_due());
+        owed.seen(ROOM);
+        for _ in 0..3 * PASSES {
+            assert!(owed.any_due());
+            assert_eq!(owed.due(), [ROOM]);
+            owed.looked(ROOM, unknown("k"));
+        }
+        for _ in 0..PASSES {
+            assert_eq!(owed.due(), [ROOM], "every pass is still there");
+            owed.read(ROOM, unknown("k"));
+        }
+        assert!(!owed.any_due(), "now it waits for a row");
+        owed.row_landed(names(&["k"]));
+        assert!(owed.any_due());
+        assert_eq!(owed.due(), [ROOM]);
+        assert_eq!(owed.looked(ROOM, Unread::default()), Some(false), "read: off the list, and its mark goes");
+        assert!(owed.is_empty());
+    }
+
+    /// Something came while the loop was reading: the room stays on the list.
+    #[test]
+    fn what_comes_during_a_look_is_not_lost() {
+        let mut owed = NamesOwed::default();
+        owed.seen(ROOM);
+        assert_eq!(owed.due(), [ROOM]);
+        owed.seen(ROOM);
+        owed.looked(ROOM, Unread::default());
+        assert_eq!(owed.due(), [ROOM]);
+    }
+
+    /// A stopped mesh is let go of, and does not turn the loop into a spin.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_mesh_is_waited_out() {
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        let mut rows = Some(rx);
+        tx.send_modify(|n| *n += 1);
+        let t0 = tokio::time::Instant::now();
+        row_came(&mut rows).await;
+        assert!(rows.is_some() && t0.elapsed() < Duration::from_millis(10), "a row wakes at once");
+        drop(tx);
+        row_came(&mut rows).await;
+        assert!(rows.is_none() && t0.elapsed() >= NO_MESH);
     }
 
     /// A room whose names cannot be read is read on its passes, and then
