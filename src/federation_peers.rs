@@ -27,7 +27,7 @@
 //!     0.7.7 by [`crate::peer_block`] on the chat state: `blocked` with
 //!     `"refuse": true` refuses the peer and leaves the rooms of two
 //!     (CIRISServer#1023); a plain `blocked` and the other words are the label
-//!     written here ([`write_trust_label`]) until `peer:block` is named.
+//!     written here ([`write_trust_label`]).
 //!   - `PUT /v1/federation/peers/{key_id}/appearance` (OWNER) — body
 //!     `{ "appearance": { "icon"?, "fg_color"?, "bg_color"? } }` → same envelope.
 //!   - `GET /v1/federation/peers/{key_id}/sas` → `{ "data": { "key_id",
@@ -655,8 +655,7 @@ async fn sideband_put_prologue(
 }
 
 /// The trust LABEL of a peer (#261), `blocked` included: a plain block is the
-/// label until [`crate::peer_block::BLOCK_REFUSES_BY_DEFAULT`] (the route's
-/// handler is [`crate::peer_block`]). An id
+/// label (the route's handler is [`crate::peer_block`]). An id
 /// that cannot name a config leaf keeps no label and answers `Ok(false)`: a
 /// person's identity reference holds `:` and the store refused it with a 500
 /// (CIRISServer#1023, the 0.7.3 run), which turned an unblock into a failure.

@@ -696,6 +696,9 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 crate::contacts_chat::FEATURE_CHAT_FIND.to_owned(),
                 // 0.7.8: how each contact first came to this device.
                 crate::contacts_chat::FEATURE_SOURCE.to_owned(),
+                // 0.7.9 (CIRISServer#1023): a block asked for with
+                // `"refuse": true` stops the person.
+                crate::peer_block::FEATURE.to_owned(),
             ];
             // 0.7.4: the routes this node does not serve reach its folded
             // agent through it (`crate::proxy::BrainProxy`).

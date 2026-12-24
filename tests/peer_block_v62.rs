@@ -9,12 +9,12 @@
 //! 2. the person leaves every room of exactly two they share with the peer;
 //!    a larger room is not left.
 //!
-//! Until `peer:block` is named the two acts run only when the request asks
-//! (`"refuse": true`); the app's plain `{"trust": "blocked"}` saves the label
-//! only, as in 0.7.6 (the lead's ruling, 2026-12-22). A second block writes
-//! nothing new; any other word withdraws the refusal and rejoins nothing; a
-//! delegate may do neither; the answer says what a block does not refuse
-//! yet, and the node does not name `peer:block` until it does.
+//! The two acts run only when the request asks (`"refuse": true`); a plain
+//! `{"trust": "blocked"}`, which the apps up to 0.7.2 send, saves the label
+//! only. A second block writes nothing new; any other word withdraws the
+//! refusal and rejoins nothing; a delegate may do neither; the answer names
+//! what a block does not refuse (nothing since Persist 63.4.0), and the node
+//! names `peer:block`.
 //!
 //! On `rooms_support` (a claimed node with its owner session and the chat
 //! router, where `peer_block::routes` is mounted), no mesh: what crosses
@@ -107,7 +107,7 @@ async fn refused(n: &Node) -> std::collections::BTreeMap<String, Vec<String>> {
 }
 
 /// `PUT …/trust`. A `blocked` here asks for the real block explicitly
-/// (`"refuse": true`): until `peer:block` is named a plain `blocked` is the
+/// (`"refuse": true`): a plain `blocked` is the
 /// label only ([`put_body`] sends one).
 async fn put_trust(n: &Node, peer: &str, trust: &str, bearer: &str) -> (axum::http::StatusCode, Value) {
     let body = if trust == "blocked" {
@@ -175,21 +175,7 @@ async fn a_block_refuses_the_peer_and_leaves_the_room_of_two_only() {
     assert_eq!(got["data"]["refused"], json!(true), "{got}");
     assert_eq!(got["block"]["refused"], json!(true), "{got}");
     assert_eq!(got["block"]["already_refused"], json!(false), "{got}");
-    let not_yet: Vec<&str> = got["block"]["not_yet"]
-        .as_array()
-        .expect("not_yet")
-        .iter()
-        .filter_map(|g| g["what"].as_str())
-        .collect();
-    assert_eq!(
-        not_yet,
-        ["contact_request", "direct_link"],
-        "the answer says what a block does not refuse yet: {got}"
-    );
-    assert!(
-        got["block"]["not_yet"][0]["why"].as_str().is_some_and(|w| w.contains("CC 3.4")),
-        "the contact request's gap cites CC 3.4: {got}"
-    );
+    assert_eq!(got["block"]["not_yet"], json!([]), "a block that asks refuses all of it: {got}");
     assert_eq!(got["block"]["held_invitations"], json!([]), "no invitation is held here: {got}");
     let rows = got["block"]["refusal_rows"].as_array().expect("refusal_rows").clone();
     assert_eq!(rows.len(), 1, "one refusal row: {got}");
@@ -215,8 +201,7 @@ async fn a_block_refuses_the_peer_and_leaves_the_room_of_two_only() {
     assert!(listed.contains(&other_room), "the other room is gone: {list}");
 }
 
-/// The app's plain request, while `peer:block` is not named: the label only,
-/// as in 0.7.6. No refusal, no room left; the state says the label is no
+/// The plain request of the apps up to 0.7.2: the label only, as in 0.7.6. No refusal, no room left; the state says the label is no
 /// refusal (`refused: false`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_plain_block_is_the_label_only() {
@@ -331,17 +316,12 @@ async fn a_block_names_a_known_peer_and_not_oneself() {
     assert!(refused(&alice).await.is_empty());
 }
 
-/// Not named while a block still lets a contact request or a direct link
-/// through (`peer_block::NOT_YET`): the app's text would promise more than the
-/// node does (CIRISServer#1023).
+/// The node names `peer:block`, so that an app can ask for a block that
+/// refuses and say what it stops (CIRISServer#1023).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_node_does_not_name_peer_block_yet() {
+async fn the_node_names_peer_block() {
     let _one = ONE_AT_A_TIME.lock().await;
     let alice = rooms_support::node("pb-word-alice", 0x4c, None).await;
     let declared = ciris_server::conformance::declared(&alice.engine).await;
-    assert!(
-        !declared.features.iter().any(|f| f == "peer:block"),
-        "features: {:?}",
-        declared.features
-    );
+    assert!(declared.features.iter().any(|f| f == "peer:block"), "features: {:?}", declared.features);
 }

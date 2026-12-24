@@ -21,12 +21,11 @@
 //!    rings and a re-founding. Larger shared rooms are not left; hiding the
 //!    peer's posts there is the client's.
 //!
-//! **Opt-in until the word is named** (the lead's ruling, 2026-12-22). The
-//! released app tells the person a block "only marks the person on this
-//! device" while `peer:block` is not named. So the app's plain request
+//! **Asked for, never assumed.** The apps released up to 0.7.2 tell the person
+//! that a block "only marks the person on this device". So a plain request
 //! (`{"trust": "blocked"}`) saves the #261 label only, as in 0.7.6, and the two
-//! acts above run when the request asks for them (`"refuse": true`), or by
-//! default once [`BLOCK_REFUSES_BY_DEFAULT`] is turned on with the word.
+//! acts above run when the request asks for them (`"refuse": true`). An app
+//! that reads the word `peer:block` in `features` asks for them.
 //!
 //! Any other trust word, while a refusal of the peer stands, is the unblock:
 //! every standing refusal row of the peer is withdrawn (CC 3.4: "lifted by its
@@ -63,51 +62,37 @@ use crate::contacts_chat::{require_owner, require_verb, ChatState, Owner};
 use crate::gone::persist::prelude::Engine;
 use crate::rooms::{RoomView, Writer};
 
-/// The word in `features` of `GET /v1/federation/conformance` that will say
-/// this node serves a block that refuses (CIRISServer#1023): the app turns its
-/// "all traffic will be refused" text back on from it, never from a version
-/// (CIRISClient#512).
+/// The word in `features` of `GET /v1/federation/conformance` that says this
+/// node serves a block that refuses (CIRISServer#1023). An app reads it, never
+/// a version (CIRISClient#512): with the word it says what a block stops and
+/// sends `"refuse": true`.
 ///
-/// **Not named yet.** It is named only once everything in [`NOT_YET`] is
-/// refused; until then the word would promise what the node does not do,
-/// which is #1023's own defect. `tests::the_word_is_not_named_while_gaps_stand`
-/// holds that.
+/// Named since 0.7.9, with nothing left in [`NOT_YET`].
+/// `tests::the_word_is_named_only_with_no_gap_open` holds the two together.
 pub const FEATURE: &str = "peer:block";
 
 /// Whether a plain `{"trust": "blocked"}` refuses the peer and leaves the
-/// rooms of two. `false` while [`NOT_YET`] is non-empty: a plain block then
-/// saves the label only, as the released app says it does. This and the
-/// [`FEATURE`] word in `conformance.rs` are turned on together, in one change,
-/// when the gaps of [`NOT_YET`] close
-/// (`tests::the_default_and_the_word_turn_on_together`).
+/// rooms of two. It stays `false` with [`FEATURE`] named: the apps released up
+/// to 0.7.2 know no feature word, send the plain request, and tell the person
+/// that a block "doesn't stop their messages or calls yet". A chat that is
+/// left cannot be rejoined without a new invitation, so nothing of that
+/// happens on a request that did not ask for it.
 pub const BLOCK_REFUSES_BY_DEFAULT: bool = false;
 
-/// What still reaches this node from a blocked person at persist 63.3.1 /
-/// edge 47.6, each with why, stated in every block answer (`block.not_yet`,
-/// `[{what, why}]`) so a caller is not told more than happens. Each is a gap
-/// below the server, with a ruling, both coming in a Persist 63.3.x commit.
-/// (A new invitation is no longer one: the server's own gate,
-/// [`gate_claims`], holds none that claims a refused peer and returns it no
-/// room key, CC 3.4 rc24.)
+/// What still reaches this node from a blocked person, each with why, stated
+/// in every block answer (`block.not_yet`, `[{what, why}]`) so a caller is not
+/// told more than happens. Empty since Persist 63.4.0, which closed the last
+/// two (0.7.7 ships it, and the list was only emptied in 0.7.9):
 ///
-/// - `contact_request`: a contact request. CC 3.4 (rc24): "A row addressed to
-///   the node's person as a request is none of the three, whatever its family,
-///   and it is not taken." Persist's `taken_anyway` does not exclude it yet.
-/// - `direct_link`: the direct link. CC 5.4.6: "A yes also ends when its
-///   giver's node refuses the peer"; persist's `may_show_address` reads no
-///   refusal yet.
-pub const NOT_YET: &[(&str, &str)] = &[
-    (
-        "contact_request",
-        "CC 3.4: \"A row addressed to the node's person as a request is none of the three, whatever its family, \
-         and it is not taken\"; persist's taken_anyway does not exclude it yet",
-    ),
-    (
-        "direct_link",
-        "CC 5.4.6: \"A yes also ends when its giver's node refuses the peer\"; persist's may_show_address reads no \
-         refusal yet",
-    ),
-];
+/// - the contact request: CC 3.4 (rc24), "A row addressed to the node's person
+///   as a request is none of the three, whatever its family, and it is not
+///   taken" (`ask::refusal_door`);
+/// - the direct link: CC 5.4.6, "A yes also ends when its giver's node refuses
+///   the peer" (`ask::reads::may_show_address`).
+///
+/// A new invitation is stopped by the server's own gate ([`gate_claims`]).
+/// Name a gap here again if one is found, and the word goes with it.
+pub const NOT_YET: &[(&str, &str)] = &[];
 
 /// Sealed invitations not held because they claim a refused peer (CC 3.4),
 /// since this process started.
@@ -679,14 +664,12 @@ mod tests {
         assert_eq!(FEATURE, "peer:block");
     }
 
-    /// The default and the conformance word go on together: a plain block
-    /// that refuses while the word is unnamed does more than the app says; a
-    /// named word while a plain block only labels promises what is not done.
+    /// The word is named, and a plain block still does no more than the
+    /// released apps say.
     #[test]
-    fn the_default_and_the_word_turn_on_together() {
-        let named = include_str!("conformance.rs").contains("peer_block::FEATURE");
-        assert_eq!(BLOCK_REFUSES_BY_DEFAULT, named, "BLOCK_REFUSES_BY_DEFAULT and the conformance word disagree");
-        assert_eq!(BLOCK_REFUSES_BY_DEFAULT, NOT_YET.is_empty(), "the default may go on only when NOT_YET is empty");
+    fn a_plain_block_stays_a_label_with_the_word_named() {
+        assert!(include_str!("conformance.rs").contains("peer_block::FEATURE"), "the word is not named");
+        assert!(!BLOCK_REFUSES_BY_DEFAULT, "an app that knows no feature word would leave a chat unasked");
     }
 
     /// A plain block is the label; `refuse` asks for the two acts.
@@ -698,28 +681,13 @@ mod tests {
         assert_eq!(asked.refuse, Some(true));
     }
 
-    /// **The node does not name `peer:block` while a block lets things through.**
-    /// The app's text says all traffic will be refused. Two gaps, both
-    /// persist's, must close first (CIRISServer#1023, #1035 step 1):
-    /// 1. the direct link is not ended: CC 5.4.6 "A yes also ends when its
-    ///    giver's node refuses the peer", and persist's
-    ///    `ask::reads::may_show_address` reads no refusal;
-    /// 2. a contact request still arrives: CC 3.4 (rc24) rules "A row addressed
-    ///    to the node's person as a request is none of the three, whatever its
-    ///    family, and it is not taken", and persist's `taken_anyway` does not
-    ///    exclude it yet.
-    /// (A new invitation from the blocked person was a third gap; the
-    /// server's own gate closes it, CC 3.4 rc24: `gate_claims`.)
-    /// When they close, empty [`NOT_YET`], name the word in `conformance.rs`,
-    /// and turn this test around.
+    /// **`peer:block` is named only while nothing of a blocked person's gets
+    /// through** (CIRISServer#1023): with the word, the app says that a block
+    /// stops them.
     #[test]
-    fn the_word_is_not_named_while_gaps_stand() {
-        let conformance = include_str!("conformance.rs");
-        assert!(!NOT_YET.is_empty(), "NOT_YET is empty: name the word and turn this test around");
-        assert!(
-            !conformance.contains("peer_block::FEATURE") && !conformance.contains(FEATURE),
-            "conformance.rs names the block's feature word while {NOT_YET:?} still reach the node"
-        );
+    fn the_word_is_named_only_with_no_gap_open() {
+        let named = include_str!("conformance.rs").contains("peer_block::FEATURE");
+        assert_eq!(named, NOT_YET.is_empty(), "the word and the open gaps disagree: {NOT_YET:?}");
     }
 
     /// The body is the agent's shape, strictly.
