@@ -30,7 +30,8 @@
 //!   up it waits. It is read again at once when a row lands that names the
 //!   room, the room key or the node it waits for, or when a key of the room
 //!   is installed. Other rows that land get it one slow look, at most every
-//!   [`SLOW_LOOK`]: what it waits for is not always a row that names it.
+//!   [`SLOW_LOOK`] and sooner at first: what it waits for is not always a row
+//!   that names it.
 //!   While no row lands, a room that waits costs nothing.
 //! * A room that waits is marked in the sealed store (`names_owed/{room}`),
 //!   so it still waits after a restart. At the first pass after a start the
@@ -58,6 +59,12 @@ const PASSES: u8 = 12;
 /// say, or of the person who owns that node. A slow look misses none of
 /// them. Twenty rooms that never read cost twenty readings in five minutes.
 const SLOW_LOOK: Duration = Duration::from_secs(300);
+
+/// The first of a room's slow looks; each further one waits twice as long, up
+/// to [`SLOW_LOOK`]. What is missing right after a contact arrived is mostly on
+/// its way, and a name that takes minutes makes people press on somebody
+/// nameless (Agent, 2026-12-24: 98 s, with everything in the store long before).
+const FIRST_SLOW_LOOK: Duration = Duration::from_secs(5);
 
 /// What a reading of a room's name rows still waits for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -94,6 +101,8 @@ struct Owed {
     unread: Unread,
     /// It is marked in the sealed store as a room that waits.
     kept: bool,
+    /// When it last got a slow look, and how long the next one waits.
+    slow: Option<(Instant, Duration)>,
 }
 
 impl Owed {
@@ -102,6 +111,10 @@ impl Owed {
     fn again(&mut self, passes: u8) {
         self.left = self.left.max(passes);
         self.fresh = true;
+        if passes > 1 {
+            // Something came that it may have waited for: soon again.
+            self.slow = None;
+        }
     }
 }
 
@@ -112,8 +125,6 @@ impl Owed {
 pub(super) struct NamesOwed {
     rooms: BTreeMap<String, Owed>,
     started: bool,
-    /// When the rooms that wait last got their slow look.
-    looked: Option<Instant>,
 }
 
 impl NamesOwed {
@@ -160,19 +171,18 @@ impl NamesOwed {
         }
     }
 
-    /// Rows landed that are no room content, at `now`: the rooms that wait
-    /// get one reading, unless they got one less than [`SLOW_LOOK`] ago.
+    /// Rows landed that are no room content, at `now`: each room that waits
+    /// gets one reading, unless its last one was too short a time ago
+    /// ([`FIRST_SLOW_LOOK`], growing to [`SLOW_LOOK`]).
     pub(super) fn rows_landed(&mut self, now: Instant) {
-        if self.looked.is_some_and(|at| now.duration_since(at) < SLOW_LOOK) {
-            return;
-        }
-        let mut any = false;
         for o in self.rooms.values_mut().filter(|o| o.left == 0) {
+            let next = match o.slow {
+                Some((at, wait)) if now.duration_since(at) < wait => continue,
+                Some((_, wait)) => (wait * 2).min(SLOW_LOOK),
+                None => FIRST_SLOW_LOOK,
+            };
             o.again(1);
-            any = true;
-        }
-        if any {
-            self.looked = Some(now);
+            o.slow = Some((now, next));
         }
     }
 
@@ -498,8 +508,8 @@ mod tests {
     }
 
     /// What a room waits for is not always a row that names it. While rows
-    /// land, the rooms that wait get one reading, at most every
-    /// [`SLOW_LOOK`]; a room on its passes gets none more.
+    /// land, a room that waits gets one reading, soon at first and at last
+    /// every [`SLOW_LOOK`]; a room on its passes gets none more.
     #[test]
     fn rows_that_name_nothing_get_a_waiting_room_a_slow_look() {
         let t0 = Instant::now();
@@ -518,9 +528,23 @@ mod tests {
         assert_eq!(owed.due(), vec![ROOM.to_owned()], "the first slow look");
         owed.read(ROOM, unknown("bo-key"));
         assert!(owed.due().is_empty(), "one reading");
-        owed.rows_landed(t0 + SLOW_LOOK / 2);
+        owed.rows_landed(t0 + FIRST_SLOW_LOOK / 2);
         assert!(owed.due().is_empty(), "rows keep landing: no reading yet");
-        owed.rows_landed(t0 + SLOW_LOOK);
+        // The next ones after 5 s, 10 s, 20 s and so on, at last every five
+        // minutes.
+        let (mut now, mut wait, mut looks) = (t0, FIRST_SLOW_LOOK, 0);
+        while now < t0 + SLOW_LOOK * 4 {
+            now += wait;
+            wait = (wait * 2).min(SLOW_LOOK);
+            owed.rows_landed(now);
+            assert_eq!(owed.due(), vec![ROOM.to_owned()]);
+            owed.read(ROOM, unknown("bo-key"));
+            owed.rows_landed(now + wait / 2);
+            assert!(owed.due().is_empty(), "not before its time");
+            looks += 1;
+        }
+        assert!(looks <= 10, "a room that never reads costs little: {looks}");
+        owed.rows_landed(now + SLOW_LOOK);
         assert_eq!(owed.due(), vec![ROOM.to_owned()]);
         owed.read(ROOM, Unread::default());
         owed.rows_landed(t0 + SLOW_LOOK * 3);
