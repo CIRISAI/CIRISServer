@@ -581,3 +581,54 @@ async fn a_device_added_to_a_person_with_no_rooms_receives_its_mail() {
     c.mesh.as_ref().unwrap().shutdown(Duration::from_secs(5)).await;
     stop(p).await;
 }
+
+/// **A key that was half taken is finished.** A later device made its key in a
+/// room of its person and was stopped before the first device had its answer (a
+/// phone put away 300 ms into it, 2026-12-24). The first device then holds a
+/// placement nobody cosigned; whatever is placed after it builds on that one,
+/// so nothing concludes there, and the room's rows are never offered: the
+/// device knew of the chat and never got into it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_half_taken_is_finished() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,ciris_server::add_device=debug,ciris_server::rooms=info")
+        .with_ansi(false)
+        .try_init();
+    let p = pair_with(0xe5, false).await;
+    let (st, _) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code, "device_class": "phone" }))).await;
+    assert_eq!(st, 202);
+    let (held, _) = both_codes(&p).await;
+    let link = held["link"].as_u64().unwrap();
+    let (st, c) = call(&p.ra, "POST", &format!("/v1/self/add-device/{link}/confirm"), Some(&p.a.token), Some(json!({}))).await;
+    assert_eq!(st, 200, "confirm: {c}");
+    let end = b_ends(&p, 150).await;
+    assert_eq!((end["state"].as_str(), end["node_owner"].as_str()), (Some("seated"), Some("bound")), "{end}");
+
+    // The first device's room, and the second one's key in it: made, placed and
+    // cosigned, and the answer never leaves.
+    let person = p.a.person.clone();
+    let room = p.a.rooms.found(&p.a.pen, "taken twice", true).await.expect("found").group;
+    let voice = p.a.rooms.person_room_voices(&person).await.expect("voices").into_iter().find(|(g, _)| *g == room).expect("A sits in it").1;
+    let record = p.b.rooms.mint_device_room_key(&person, &room, &voice).await.expect("B's key");
+    for st in p.a.rooms.voice_proofs(&room).await {
+        p.b.rooms.take_voice_proof(&st).await;
+    }
+    let placed = p.a.rooms.place_device_room_key(&room, &record).await.expect("A places it");
+    let lost = p.b.rooms.finish_device_room_key(&room, &placed).await.expect("B's answer");
+    assert!(lost.len() >= 2, "a cosign and a binding: {}", lost.len());
+    assert!(p.b.rooms.view(&room).await.expect("read").is_none(), "premise: B holds nothing of the room");
+
+    // Nobody does anything: B asks A for its rooms, sees that this one never
+    // read, and finishes.
+    let t0 = std::time::Instant::now();
+    let read = until(150, || async {
+        // With no mail loop in this process a read is what makes A tell B.
+        let _ = p.a.get("/v1/self/invites").await;
+        p.b.rooms.view(&room).await.ok().flatten().map(|_| ())
+    })
+    .await;
+    println!("B reads the room after {:?}", t0.elapsed());
+    assert!(read.is_some(), "B never got into the room; B's notes {:?}; A's notes {:?}", p.b.rooms.notes(), p.a.rooms.notes());
+    stop(p).await;
+}

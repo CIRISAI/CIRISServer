@@ -1223,7 +1223,10 @@ impl AddDevice {
 
     /// This node, and the person who owns it.
     async fn own_person(&self) -> Option<(String, String)> {
-        let me = crate::node_key::wire_identity()?.to_owned();
+        // The key this node's mesh runs as, which is the node's wire identity
+        // (`compose`): asked of the mesh, so that two nodes in one process each
+        // know themselves.
+        let me = self.mesh.key_id().to_owned();
         let person = crate::auth::ownership::node_owner(&self.rooms.engine, &me).await.ok().flatten()?;
         Some((me, person))
     }
@@ -1539,7 +1542,7 @@ impl AddDevice {
     /// node. Answers how many were addressed now.
     async fn address_owed_contacts(&self, person: &str) -> usize {
         use ciris_persist::federation::edition2::contact::list_dial_hints;
-        let Some(me) = crate::node_key::wire_identity().map(str::to_owned) else { return 0 };
+        let me = self.mesh.key_id().to_owned();
         let dir = self.rooms.engine.federation_directory();
         let Ok(hints) = list_dial_hints(dir.as_ref()).await else { return 0 };
         // The rows decide. Unread, nothing is asked: an ask signs new rows.
@@ -2434,12 +2437,15 @@ impl AddDevice {
         }
         let (mut seated, mut tried) = (0, 0);
         for (group, voice) in &list {
+            // The key was made here before and never came through: see below.
+            let mut again = false;
             // A room this node already holds a standing key in is done.
             if matches!(self.rooms.device_room_key(group).await, Ok(crate::rooms::DeviceRoomKey::Held)) {
                 match self.rooms.give_up_a_key_never_let_in(person, group, voice).await {
                     Some(true) => {}
                     Some(false) if self.rooms.a_key_was_half_taken(person, group).await => {
                         tracing::info!(room = %group, "add-device: this device's key in a room of the person was never finished; it is taken again");
+                        again = true;
                     }
                     Some(false) => continue,
                     None => {
@@ -2497,7 +2503,19 @@ impl AddDevice {
             };
             let Some(placed) = placed else { continue };
             match self.rooms.finish_device_room_key(group, &placed).await {
-                Ok(back) => {
+                Ok(mut back) => {
+                    if again {
+                        // The other device builds each placement on the one
+                        // before. This device's own signature under the first
+                        // was made here and never reached it (stopped in
+                        // between), and so nothing after it concludes there,
+                        // whatever new statements come: all this device can
+                        // prove its key with goes along.
+                        let mut all = self.rooms.voice_proofs(group).await;
+                        back.retain(|st| !all.contains(st));
+                        all.append(&mut back);
+                        back = all;
+                    }
                     // One statement per request: a composite-signed statement
                     // is several KB, and the request payload is bounded.
                     for st in &back {
@@ -2593,6 +2611,20 @@ impl AddDevice {
         }
     }
 
+    /// How long until the next timed pass.
+    async fn follow_wait(&self) -> Duration {
+        let owed = match self.own_person().await {
+            Some((_, person)) => {
+                self.rooms.own_devices_owe_their_rooms(&person).await || self.rooms.a_key_waits_for_its_room(&person).await
+            }
+            // Nobody's yet: a join can make it a person's device any moment,
+            // and the other device's word that its rooms changed can come
+            // before this node reads that device as its person's.
+            None => true,
+        };
+        if owed { FOLLOW_WHILE_OWED } else { FOLLOW_EVERY }
+    }
+
     async fn follow_loop(self: Arc<Self>) {
         let mut next = tokio::time::Instant::now() + FOLLOW_FIRST;
         let mut quick = 0u32;
@@ -2600,17 +2632,15 @@ impl AddDevice {
             tokio::select! {
                 () = tokio::time::sleep_until(next) => {
                     self.follow_person_rooms().await;
-                    let owed = match self.own_person().await {
-                        Some((_, person)) => {
-                            self.rooms.own_devices_owe_their_rooms(&person).await || self.rooms.a_key_waits_for_its_room(&person).await
-                        }
-                        None => false,
-                    };
-                    next = tokio::time::Instant::now() + if owed { FOLLOW_WHILE_OWED } else { FOLLOW_EVERY };
+                    next = tokio::time::Instant::now() + self.follow_wait().await;
                 }
-                () = self.follow.notified() => self.follow_person_rooms().await,
+                () = self.follow.notified() => {
+                    self.follow_person_rooms().await;
+                    next = next.min(tokio::time::Instant::now() + self.follow_wait().await);
+                }
                 () = self.rooms.own_devices_to_be_asked() => {
                     self.follow_person_rooms().await;
+                    next = next.min(tokio::time::Instant::now() + self.follow_wait().await);
                     // Asked for with every look at a contact while it waits:
                     // one pass in two seconds is enough.
                     tokio::time::sleep(Duration::from_secs(2)).await;
