@@ -209,7 +209,6 @@ impl RoomsHost {
                 if text_of(&p, ciris_persist::federation::envelope::paths::DIMENSION).as_deref() == Some(NAME_DIMENSION) {
                     if let Some(room) = text_of(&p, "community_id") {
                         self.names_seen_in(&room);
-                        crate::room_mail::wake();
                     }
                 }
                 return Look::Done;

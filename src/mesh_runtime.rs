@@ -296,6 +296,14 @@ fn spawn_arrivals(
     });
 }
 
+impl MeshRuntime {
+    /// Counts the rows this node took in by replication: it changes when some
+    /// arrive. `None` before the mesh runs and after it stopped.
+    pub(crate) async fn rows_admitted(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.handle.read().await.as_ref().map(MeshHandle::admitted)
+    }
+}
+
 fn set_current(rt: Option<Arc<MeshRuntime>>) {
     if let Ok(mut g) = CURRENT.write() {
         *g = rt;

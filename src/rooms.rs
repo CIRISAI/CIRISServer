@@ -1807,6 +1807,8 @@ pub struct RoomsHost {
     /// again), or waiting for a row. Until 0.7.8 a room was dropped after
     /// its passes.
     names_pending: Arc<Mutex<names_owed::NamesOwed>>,
+    /// The loop that reads them between two mail passes (0.7.9).
+    names_look: Arc<names_owed::NamesLook>,
     /// Rows of rooms that are here without their text (`texts_owed`).
     texts_owed: Arc<texts_owed::Texts>,
     /// The owner's own name is to be written into rooms that lack it.
@@ -3072,6 +3074,14 @@ impl RoomsHost {
         if first {
             self.names_owed_at_start().await;
         }
+        self.read_names_owed(names_owed::NamesOwed::read).await;
+    }
+
+    /// Read the rooms that are due. `done` tells the list what came of each: a
+    /// pass ([`names_owed::NamesOwed::read`]) or a look between two passes
+    /// ([`names_owed::NamesOwed::looked`]). One reading at a time.
+    async fn read_names_owed(&self, done: fn(&mut names_owed::NamesOwed, &str, names_owed::Unread) -> Option<bool>) {
+        let _one = self.names_look.reading.lock().await;
         let due = self.names_owed().due();
         if due.is_empty() {
             return;
@@ -3081,7 +3091,7 @@ impl RoomsHost {
             self.know_the_people_in(&group).await;
             // Where the store did not answer, the room is read again.
             let unread = self.learn_names_in(&group).await.unwrap_or_else(|_| names_owed::Unread::room(&group));
-            let mark = self.names_owed().read(&group, unread);
+            let mark = done(&mut self.names_owed(), &group, unread);
             // A room that waits is marked, so it still waits after a restart.
             if let Some(owed) = mark {
                 self.keep_names_owed(&group, owed).await;
@@ -3185,12 +3195,6 @@ impl RoomsHost {
             }
         }
         Ok(unread)
-    }
-
-    /// A `chat:name:v1` row was admitted in `group`, or a binding opened
-    /// there: its name rows are read on the next pass.
-    fn names_seen_in(&self, group: &str) {
-        self.names_owed().seen(group);
     }
 
     pub fn person_behind(&self, room: &str, room_key: &str) -> Option<String> {
@@ -3400,6 +3404,7 @@ impl RoomsHost {
             names: Arc::new(Mutex::new(Names::default())),
             names_loaded: Arc::new(tokio::sync::OnceCell::new()),
             names_pending: Arc::default(),
+            names_look: Arc::default(),
             texts_owed: Arc::default(),
             names_dirty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             public_rooms: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3556,7 +3561,7 @@ impl RoomsHost {
                         // minutes (Agent, 2026-12-24: two people began at the same
                         // moment, and one of them was nameless for 4 min 12 s).
                         self.names_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-                        crate::room_mail::wake();
+                        crate::room_mail::now();
                     } else {
                         cu.extend(of_voice.iter().copied());
                     }
@@ -7368,6 +7373,7 @@ impl RoomsHost {
         }
         // The owner's display name goes into rooms that lack it: after a
         // name was stated, at boot, and when mail may have seated them.
+        crate::room_mail::now_is_met();
         if self.names_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) || read > 0 {
             self.publish_name(person).await;
         }
