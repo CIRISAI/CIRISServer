@@ -673,6 +673,12 @@ impl RoomsHost {
                 Ok(p) if p.id().is_some() => {}
                 _ => continue,
             }
+            // Another device of the person may have said yes already, and has
+            // not been heard since this one came up: it is asked first. (Agent,
+            // 2026-12-24: the yes left 32 ms before the other device's word.)
+            if self.catching_up_with(owner, &other).await.is_some() {
+                continue;
+            }
             let Ok(super::Theirs::Proven(inv)) = self.acceptable_invitation(owner, &other).await else { continue };
             match self.accept_proven(w, &inv).await {
                 Ok(_) => {
@@ -760,10 +766,13 @@ impl RoomsHost {
     /// what was written there never reached it (Agent, 2026-12-24).
     ///
     /// Answers whether the key was given up; `None`: it may be soon. A yes of
-    /// the last minute changes nothing, its seat may be on its way: asked again
-    /// shortly. A room that does not read changes nothing either.
+    /// the last half minute changes nothing, its seat may be on its way: asked
+    /// again shortly. A room that does not read changes nothing either.
     pub(crate) async fn give_up_a_key_never_let_in(&self, person: &str, room: &str, voice: &str) -> Option<bool> {
-        const ITS_TIME_MS: u64 = 60_000;
+        // Well inside the quick looks that follow (six, ten seconds apart): at
+        // sixty seconds the last of them came a moment too early, and the next
+        // one was five minutes away.
+        const ITS_TIME_MS: u64 = 30_000;
         let Ok(voices) = self.voices().await else { return Some(false) };
         let Ok(Some(v)) = voices.get(room).await else { return Some(false) };
         if v.person != person || v.of_voice.is_some() {

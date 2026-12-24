@@ -7523,6 +7523,13 @@ impl RoomsHost {
         if voices.flag(&format!("inv_claim/{room}")).await.map_err(store)? {
             return Ok(false);
         }
+        // It said yes before 0.7.8, which kept no such mark for a yes it gave by
+        // itself: it holds a key in the room, and did not leave it.
+        if let Some(v) = voices.get(room).await.map_err(store)? {
+            if !self.left_here(room, &v.person).await && !self.seat_ended_here(room, &v.person).await {
+                return Ok(false);
+            }
+        }
         voices.set_flag(&format!("inv_done/{room}")).await.map_err(store)?;
         if let Some(inv) = voices.invites().await.map_err(store)?.into_iter().find(|i| i.room == room) {
             voices.put_answered_proposal(room, &inv.proposal_row).await.map_err(store)?;
