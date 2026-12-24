@@ -226,6 +226,19 @@ const ASK_FIRST_MS: u64 = 2 * 60 * 1000;
 /// The same while that device is linked and has not answered yet.
 const LINKED_AT_MOST_MS: u64 = 10 * 60 * 1000;
 
+/// How long the rooms of a key just taken are waited for before the taking is run
+/// again, and how often at most in a run of the program: each time signs the
+/// placement anew.
+const TAKE_AGAIN_MS: u64 = 25_000;
+const TAKE_AGAIN_TIMES: u32 = 20;
+
+/// (home, room) → how often a key was taken there in this run, and when last.
+#[allow(clippy::type_complexity)]
+fn taken_keys() -> &'static Mutex<BTreeMap<(std::path::PathBuf, String), (u32, u64)>> {
+    static T: OnceLock<Mutex<BTreeMap<(std::path::PathBuf, String), (u32, u64)>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
 /// The person's own nodes that answered as a server. In memory: asked again
 /// after a start.
 fn own_servers() -> &'static Mutex<std::collections::BTreeSet<String>> {
@@ -799,26 +812,55 @@ impl RoomsHost {
         Some(true)
     }
 
-    /// **A key this device was taking in `room` when it was stopped.** It is made
-    /// and kept here, and its statements never all reached the other device, so
-    /// nobody sends this one the room's rows and it never learns that anything is
-    /// missing (Agent, 2026-12-24: stopped for an update 300 ms into it). Told by
-    /// the room not reading here at all. Then the taking is run again with the
-    /// same key, once in a run of the program.
+    /// **A key this device took in `room`, and the room does not read here.** The
+    /// key is made and kept here, but its statements never all reached the other
+    /// device: the program was stopped while it took it, or a message was lost.
+    /// Nobody sends this one the room's rows then, and it never learns that
+    /// anything is missing (Agent, 2026-12-24: stopped for an update 300 ms into
+    /// it; and once more, when the repair's own last message was lost). So the
+    /// taking is run again with the same key until the room reads here.
+    ///
+    /// `true` when it is due: at once after a start, then every
+    /// [`TAKE_AGAIN_MS`], [`TAKE_AGAIN_TIMES`] times in a run of the program.
     pub(crate) async fn a_key_was_half_taken(&self, person: &str, room: &str) -> bool {
+        self.never_read_with_a_key(person, room).await
+            && match taken_keys().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(self.data_dir.clone(), room.to_owned())) {
+                None => true,
+                Some((times, last)) => *times < TAKE_AGAIN_TIMES && now_ms().saturating_sub(*last) >= TAKE_AGAIN_MS,
+            }
+    }
+
+    /// This device takes a key in `room` now, or takes it again.
+    pub(crate) fn note_key_taken(&self, room: &str) {
+        let mut taken = taken_keys().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let t = taken.entry((self.data_dir.clone(), room.to_owned())).or_insert((0, 0));
+        *t = (t.0.saturating_add(1), now_ms());
+    }
+
+    /// Some room this device took a key in still does not read here, and it is
+    /// not tried out yet.
+    pub(crate) async fn a_key_waits_for_its_room(&self, person: &str) -> bool {
         let Ok(voices) = self.voices().await else { return false };
-        if !matches!(voices.get(room).await, Ok(Some(v)) if v.person == person && v.of_voice.is_some()) {
-            return false;
+        let Ok(all) = voices.all().await else { return false };
+        for v in all.iter().filter(|v| v.person == person && v.of_voice.is_some() && !v.group.is_empty()) {
+            let times = taken_keys()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(self.data_dir.clone(), v.group.clone()))
+                .map_or(0, |t| t.0);
+            if times < TAKE_AGAIN_TIMES && self.never_read_with_a_key(person, &v.group).await {
+                return true;
+            }
         }
-        if !matches!(self.view(room).await, Ok(None)) {
-            return false;
-        }
-        static AGAIN: OnceLock<Mutex<std::collections::BTreeSet<(std::path::PathBuf, String)>>> = OnceLock::new();
-        AGAIN
-            .get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert((self.data_dir.clone(), room.to_owned()))
+        false
+    }
+
+    /// A further key of the person's voice is held for `room`, and the room does
+    /// not read here at all: not even its founding is held.
+    async fn never_read_with_a_key(&self, person: &str, room: &str) -> bool {
+        let Ok(voices) = self.voices().await else { return false };
+        matches!(voices.get(room).await, Ok(Some(v)) if v.person == person && v.of_voice.is_some())
+            && matches!(self.view(room).await, Ok(None))
     }
 
     // ─── Who is behind a room key ───────────────────────────────────────────

@@ -95,7 +95,7 @@ const ANSWER_BUDGET: usize = 7_600;
 pub const FOLLOW_FIRST: Duration = Duration::from_secs(5);
 pub const FOLLOW_EVERY: Duration = Duration::from_secs(300);
 /// The same while another device of the person has not named its rooms since
-/// this node came up.
+/// this node came up, or a room this node took a key in does not read here yet.
 pub const FOLLOW_WHILE_OWED: Duration = Duration::from_secs(30);
 /// A follow pass another node refused or did not answer is run again after
 /// this long, at most [`FOLLOW_QUICK_TRIES`] times in a row.
@@ -2450,6 +2450,7 @@ impl AddDevice {
                 }
             }
             tried += 1;
+            self.rooms.note_key_taken(group);
             let record = match self.rooms.mint_device_room_key(person, group, voice).await {
                 Ok(r) => r,
                 Err(r) => {
@@ -2600,7 +2601,9 @@ impl AddDevice {
                 () = tokio::time::sleep_until(next) => {
                     self.follow_person_rooms().await;
                     let owed = match self.own_person().await {
-                        Some((_, person)) => self.rooms.own_devices_owe_their_rooms(&person).await,
+                        Some((_, person)) => {
+                            self.rooms.own_devices_owe_their_rooms(&person).await || self.rooms.a_key_waits_for_its_room(&person).await
+                        }
                         None => false,
                     };
                     next = tokio::time::Instant::now() + if owed { FOLLOW_WHILE_OWED } else { FOLLOW_EVERY };
