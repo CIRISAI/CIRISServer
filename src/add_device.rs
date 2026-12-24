@@ -2432,10 +2432,16 @@ impl AddDevice {
         let (mut seated, mut tried) = (0, 0);
         for (group, voice) in &list {
             // A room this node already holds a standing key in is done.
-            if matches!(self.rooms.device_room_key(group).await, Ok(crate::rooms::DeviceRoomKey::Held))
-                && !self.rooms.give_up_a_key_never_let_in(person, group, voice).await
-            {
-                continue;
+            if matches!(self.rooms.device_room_key(group).await, Ok(crate::rooms::DeviceRoomKey::Held)) {
+                match self.rooms.give_up_a_key_never_let_in(person, group, voice).await {
+                    Some(true) => {}
+                    Some(false) => continue,
+                    None => {
+                        // Counted as tried: this is asked again in seconds.
+                        tried += 1;
+                        continue;
+                    }
+                }
             }
             tried += 1;
             let record = match self.rooms.mint_device_room_key(person, group, voice).await {

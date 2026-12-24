@@ -406,6 +406,20 @@ impl RoomsHost {
         if !same {
             return Err(Refusal::new(404, "membership.invite_not_found", inv.room.clone()));
         }
+        // One device of the person answers (CC 3.1.3.1), also where nobody
+        // pressed: the others yield first. Two that said yes by themselves within
+        // seconds left the first with a key that was never let in (Agent,
+        // 2026-12-24).
+        if let Some(add) = crate::add_device::current() {
+            if let Err(node) = add.claim_invitation_answer(&inv.room).await {
+                return Err(super::said(
+                    409,
+                    "membership.answered_on_another_device",
+                    "Another of your devices is answering this invitation.",
+                    node,
+                ));
+            }
+        }
         self.answer_as(person, inv.clone(), true).await
     }
 }

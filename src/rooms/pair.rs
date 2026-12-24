@@ -570,6 +570,17 @@ impl RoomsHost {
             if inv.pair_with.as_deref() != Some(other) {
                 continue;
             }
+            // Its room is one this person sits in already, by a yes of theirs on
+            // this device or another one.
+            if let Some(r) = pair.rooms.iter().find(|r| r.facts.id == inv.room) {
+                if r.facts.usable() {
+                    self.drop_invitation(&inv, "this person sits in its room").await;
+                    continue;
+                }
+                if r.facts.own_device_says_both {
+                    continue;
+                }
+            }
             match self.standing(&inv).await {
                 Standing::Yes => {}
                 Standing::Dead => {
@@ -717,34 +728,35 @@ impl RoomsHost {
     /// counted as holding one, and was never seated: it knew of the room, and
     /// what was written there never reached it (Agent, 2026-12-24).
     ///
-    /// Answers whether the key was given up. A room that does not read, or a
-    /// yes of the last minute, changes nothing: the seat may be on its way.
-    pub(crate) async fn give_up_a_key_never_let_in(&self, person: &str, room: &str, voice: &str) -> bool {
+    /// Answers whether the key was given up; `None`: it may be soon. A yes of
+    /// the last minute changes nothing, its seat may be on its way: asked again
+    /// shortly. A room that does not read changes nothing either.
+    pub(crate) async fn give_up_a_key_never_let_in(&self, person: &str, room: &str, voice: &str) -> Option<bool> {
         const ITS_TIME_MS: u64 = 60_000;
-        let Ok(voices) = self.voices().await else { return false };
-        let Ok(Some(v)) = voices.get(room).await else { return false };
+        let Ok(voices) = self.voices().await else { return Some(false) };
+        let Ok(Some(v)) = voices.get(room).await else { return Some(false) };
         if v.person != person || v.of_voice.is_some() {
-            return false;
+            return Some(false);
         }
-        let Ok(own) = v.writer().await.map(|w| w.pen.iss) else { return false };
+        let Ok(own) = v.writer().await.map(|w| w.pen.iss) else { return Some(false) };
         if own == voice || !matches!(self.view(room).await, Ok(Some(r)) if !r.roster.contains(&own)) {
-            return false;
+            return Some(false);
         }
         if matches!(voices.accepted_at(room).await, Ok(Some(at)) if now_ms().saturating_sub(at) < ITS_TIME_MS) {
-            return false;
+            return None;
         }
-        let Ok(kept) = serde_json::to_vec(&v) else { return false };
+        let Ok(kept) = serde_json::to_vec(&v) else { return Some(false) };
         // Kept beside the keys that left, never thrown away.
         if voices.kv.put(format!("left-voice/{room}/{own}").as_bytes(), &kept).await.is_err()
             || voices.kv.delete(format!("voice/{room}").as_bytes()).await.is_err()
         {
-            return false;
+            return Some(false);
         }
         for k in ["inroom", "answered", "accepted", "accepted_at"] {
             let _ = voices.kv.delete(format!("{k}/{room}").as_bytes()).await;
         }
         tracing::info!(room = %short(room), "one chat: this device's own key for a room was never let in; it takes a further key of the person's voice there");
-        true
+        Some(true)
     }
 
     // ─── Who is behind a room key ───────────────────────────────────────────
