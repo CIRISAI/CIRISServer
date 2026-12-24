@@ -706,3 +706,111 @@ async fn a_chat_that_came_without_its_words_gets_them() {
     let _ = tokio::time::timeout(Duration::from_secs(30), b_loop).await;
     stop(p).await;
 }
+
+/// **A text that is missing is asked for when somebody who has it comes back.**
+/// The phone holds a message without its text; another node is linked, so edge's
+/// first try is spent on that one and its next is two minutes away. Then the
+/// laptop wakes up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_is_asked_for_when_its_holder_comes_back() {
+    use ciris_server::mesh_runtime::{MeshRuntime, MeshStart};
+    use ciris_server::room_mail::{self, PenSource};
+    use ciris_server::rooms::text_inner;
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,ciris_server::add_device=debug,ciris_server::rooms=info")
+        .with_ansi(false)
+        .try_init();
+    let p = pair_with(0xec, false).await;
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let b_loop = room_mail::spawn(
+        p.b.rooms.clone(),
+        PenSource::OwnedNode { node_key: p.b.node_key.clone(), seed_dir: p.b.home.join("user_seeds") },
+        stop_rx,
+    );
+    let room = p.a.rooms.found(&p.a.pen, "two devices", true).await.expect("found");
+    let first = p.a.rooms.send(&room, &p.a.pen, &text_inner("awake"), None).await.expect("send").id;
+    let (st, _) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code, "device_class": "phone" }))).await;
+    assert_eq!(st, 202);
+    let (held, _) = both_codes(&p).await;
+    let link = held["link"].as_u64().unwrap();
+    let (st, c) = call(&p.ra, "POST", &format!("/v1/self/add-device/{link}/confirm"), Some(&p.a.token), Some(json!({}))).await;
+    assert_eq!(st, 200, "confirm: {c}");
+    let end = b_ends(&p, 150).await;
+    assert_eq!((end["state"].as_str(), end["node_owner"].as_str()), (Some("seated"), Some("bound")), "{end}");
+    let person = p.a.person.clone();
+    // What B says of one message: `Some(None)`: its text is read.
+    let says = |id| {
+        let (rooms, group, person) = (p.b.rooms.clone(), room.group.clone(), person.clone());
+        async move {
+            let view = rooms.view(&group).await.ok().flatten()?;
+            rooms.messages(&view, &person).await.ok()?.into_iter().find(|m| m.id == id).map(|m| m.unopened)
+        }
+    };
+    let ok = until(150, || async { (says(first).await == Some(None)).then_some(()) }).await;
+    assert!(ok.is_some(), "premise: B reads the chat; it says {:?}", says(first).await);
+
+    // Somebody else who is linked and has nothing of the room.
+    let (al, bl) = (p.a.mesh.as_ref().unwrap().listen().expect("A listens"), p.b.mesh.as_ref().unwrap().listen().expect("B listens"));
+    let cl: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let c = rooms_support::node("adq", 0xee, Some((cl, vec![bl]))).await;
+    let (ma, mb) = (p.a.mesh.clone().unwrap(), p.b.mesh.clone().unwrap());
+    let linked = |n: &str| mb.attributed_peers().iter().any(|p| p == n);
+    assert!(until(90, || async { linked(&c.node_key).then_some(()) }).await.is_some(), "C and B never linked");
+
+    // The laptop sleeps; a message of it reaches the phone without its text.
+    ma.shutdown(Duration::from_secs(5)).await;
+    assert!(until(90, || async { (!linked(&p.a.node_key)).then_some(()) }).await.is_some(), "B still sees A");
+    assert!(linked(&c.node_key), "premise: somebody else is linked");
+    // It writes where nobody hears it, then it is gone.
+    let start_a = |listen: SocketAddr, bootstrap: Vec<SocketAddr>| {
+        let start = MeshStart {
+            identity_dir: p.a.home.join("identity"),
+            data_dir: p.a.home.join("data"),
+            key_id: p.a.node_key.clone(),
+            listen: Some(listen),
+            bootstrap,
+            ws: Default::default(),
+            serve_nodes: Vec::new(),
+            announced: true,
+            owned: true,
+            mail_host: None,
+            call_ports: Default::default(),
+            choices: Default::default(),
+            interfaces: Vec::new(),
+            transport: false,
+            port_mapping: false,
+        };
+        let engine = Arc::clone(&p.a.engine);
+        async move { MeshRuntime::start(engine, start).await.expect("mesh start step").expect("edge starts") }
+    };
+    let alone = start_a(format!("127.0.0.1:{}", free_port()).parse().unwrap(), Vec::new()).await;
+    let rooms_alone = ciris_server::rooms::RoomsHost::new(
+        Arc::clone(&p.a.engine),
+        p.a.home.join("data"),
+        Some(Arc::clone(&alone)),
+        ciris_server::rooms::Inbox::new(),
+    );
+    let late = rooms_alone.send(&room, &p.a.pen, &text_inner("from before it slept"), None).await.expect("send").id;
+    alone.shutdown(Duration::from_secs(5)).await;
+    assert!(p.b.engine.federation_directory().edition2_voices(&late).await.expect("read").is_empty(), "premise: B has not heard of it");
+    for st in p.a.engine.federation_directory().edition2_voices(&late).await.expect("read") {
+        p.b.engine.apply_replicated_statement(&st, &late.0).await.expect("the row comes in");
+    }
+    mb.store_changed().await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(says(late).await, Some(Some("not_fetched")), "it says that the text has not come yet");
+
+    // It wakes up.
+    let again = start_a(al, vec![bl]).await;
+    assert!(until(90, || async { linked(&p.a.node_key).then_some(()) }).await.is_some(), "A never came back");
+    let t0 = std::time::Instant::now();
+    let read = until(30, || async { (says(late).await == Some(None)).then_some(()) }).await;
+    println!("B reads it {:?} after A came back: {}", t0.elapsed(), read.is_some());
+    assert!(read.is_some(), "the text never came; it says {:?}", says(late).await);
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(30), b_loop).await;
+    again.shutdown(Duration::from_secs(5)).await;
+    c.mesh.as_ref().unwrap().shutdown(Duration::from_secs(5)).await;
+    p.b.mesh.as_ref().unwrap().shutdown(Duration::from_secs(5)).await;
+}

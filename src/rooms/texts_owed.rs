@@ -22,7 +22,10 @@
 //!   that a linked node may have the row; and for the first
 //!   [`OWN_DEVICES_FIRST`] every linked device of the person's own must be read
 //!   so, because it is the one that has the old chat.
-//! * Edge has at most four requests out on a link. An answer of zero is no try.
+//! * Edge has at most four requests out on a link: the rows that found no place
+//!   beside others that did are next in a moment. Where nobody can be asked at
+//!   all, that counts as a try: a phone whose other device is off asks less and
+//!   less often, and rests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -80,11 +83,31 @@ impl Owed {
         AFTER[tries.min(AFTER.len() - 1)]
     }
 
+    fn after(&mut self, turn: Turn, now: Instant) {
+        match turn {
+            Turn::Tried => self.step(now),
+            Turn::NoPlace => self.next = Some(now + LOOK_AFTER),
+            Turn::OwnDeviceSoon => self.next = Some(now + Duration::from_secs(1)),
+        }
+    }
+
     /// A try was made, or could not help: when the next one is due.
     fn step(&mut self, now: Instant) {
         self.tries += 1;
         self.next = (self.tries < TRIES).then(|| now + Self::wait_after(self.tries));
     }
+}
+
+/// How a row's turn ended.
+#[derive(Clone, Copy)]
+enum Turn {
+    /// It was asked for, or nobody can be asked.
+    Tried,
+    /// Others took the places there are: in a moment.
+    NoPlace,
+    /// The person's own device is linked and its proof is on its way: at most
+    /// for [`OWN_DEVICES_FIRST`].
+    OwnDeviceSoon,
 }
 
 #[derive(Debug, Default)]
@@ -255,24 +278,23 @@ impl RoomsHost {
         }
         let (mut asked, mut full) = (0u32, false);
         for row in open {
-            let n = {
+            let waits_for_own = {
                 let list = self.texts();
                 let Some(o) = list.rows.get(&row) else { continue };
-                known.contains(&row) && (!held_back.contains(&row) || o.since.elapsed() >= OWN_DEVICES_FIRST)
+                held_back.contains(&row) && o.since.elapsed() < OWN_DEVICES_FIRST
             };
-            let sent = if n && !full { mesh.fetch_text(row.0).await } else { 0 };
-            full |= n && sent == 0;
+            let may_ask = known.contains(&row) && !waits_for_own;
+            let sent = if may_ask && !full { mesh.fetch_text(row.0).await } else { 0 };
+            full |= may_ask && sent == 0;
             asked += u32::from(sent > 0);
-            let now = Instant::now();
+            let turn = match (sent > 0, may_ask) {
+                (true, _) => Turn::Tried,
+                (false, _) if waits_for_own => Turn::OwnDeviceSoon,
+                (false, true) if asked > 0 => Turn::NoPlace,
+                (false, _) => Turn::Tried,
+            };
             if let Some(o) = self.texts().rows.get_mut(&row) {
-                if sent > 0 {
-                    // Looked at soon: whether it came. The next request waits
-                    // its turn.
-                    o.step(now);
-                } else {
-                    // Nobody to ask yet, or no place free: no try.
-                    o.next = Some(now + if n { LOOK_AFTER } else { Duration::from_secs(1) });
-                }
+                o.after(turn, Instant::now());
             }
         }
         if asked > 0 {
@@ -374,6 +396,24 @@ mod tests {
         }
         l.links(&BTreeSet::from(["a".to_owned()]), day);
         assert!(l.due(day + AFTER[0]).is_empty(), "the same link is no news");
+    }
+
+    /// A phone whose other device is off all day must not ask all day.
+    #[test]
+    fn where_nobody_can_be_asked_it_gets_rarer_and_then_rests() {
+        let t0 = Instant::now();
+        let mut l = List::default();
+        l.note(row(1), 10, t0);
+        let (mut now, mut turns) = (t0, 0);
+        while let Some(next) = l.rows[&row(1)].next {
+            now = next;
+            turns += 1;
+            assert!(turns <= TRIES);
+            l.rows.get_mut(&row(1)).expect("held").after(Turn::Tried, now);
+        }
+        assert_eq!(turns, TRIES);
+        assert!(now - t0 < Duration::from_secs(12 * 60), "{:?}", now - t0);
+        assert_eq!(l.wait(now), Some(Duration::from_secs(3)), "only the links are looked at");
     }
 
     #[test]
