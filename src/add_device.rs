@@ -107,6 +107,10 @@ pub const OWED_FIRST: Duration = Duration::from_secs(15);
 /// Catch-up passes after that: what a person owes is read from the rows and
 /// the duties this node can sign or seal are done.
 pub const OWED_EVERY: Duration = Duration::from_secs(20);
+/// The shortest rest between two catch-up passes, and how many times as long
+/// as the last pass took the rest is ([`owed_rest`]).
+const OWED_REST: Duration = Duration::from_secs(1);
+const OWED_REST_TIMES: u32 = 4;
 /// A contact a request on this node began adding this recently is left to that
 /// request: it addresses the rows itself, and a second ask would sign them
 /// twice ([`note_contact_added`]).
@@ -551,6 +555,12 @@ fn unaddressed_changes(
     let went: Vec<String> = last.difference(&now).cloned().collect();
     *last = now;
     (came, went)
+}
+
+/// How long the catch-up rests after a pass that took `took`, also when a
+/// contact asks for the next one ([`RoomsHost::contact_came`]).
+fn owed_rest(took: Duration) -> Duration {
+    took.saturating_mul(OWED_REST_TIMES).clamp(OWED_REST, OWED_EVERY)
 }
 
 /// How long after ask number `asked` (from 1) a contact's rows wait.
@@ -1594,6 +1604,7 @@ impl AddDevice {
             }
         }
         let mut done = 0;
+        let more = pen.is_some() && owed.len() > CONTACTS_A_PASS;
         for (contact, node) in owed.into_iter().take(CONTACTS_A_PASS) {
             if self.rooms.contact_removed(person, &contact).await.unwrap_or(true) {
                 continue;
@@ -1618,6 +1629,11 @@ impl AddDevice {
                 Ok(false) => tracing::debug!(contact = %contact, "catch-up: this device was addressed to a contact before"),
                 Err(e) => tracing::info!(contact = %contact, asked, error = %e, "catch-up: this device is not addressed to a contact yet"),
             }
+        }
+        // The next few after a rest, not after the timer: a new device of
+        // somebody with thirty contacts took over three minutes.
+        if more && done > 0 {
+            self.rooms.contact_came();
         }
         done
     }
@@ -2603,11 +2619,25 @@ impl AddDevice {
     /// The catch-up passes, in their own task: a pass waits on mesh
     /// requests, and inside the follow loop it held up the word that the
     /// person's rooms changed (a notification not waited on is lost).
+    ///
+    /// Since 0.7.9 a contact that came to this device from another one of the
+    /// person's brings a pass at once. On a device that had just joined, the
+    /// contact was known within a second and this device addressed to it up
+    /// to 20 s later, at the timer; until then its node sent nothing that says
+    /// who it is, and the contact stood there without a name (2026-12-24: 9 to
+    /// 13 s on 17 of 42 devices).
     async fn owed_loop(self: Arc<Self>) {
-        tokio::time::sleep(OWED_FIRST).await;
+        let mut next = tokio::time::Instant::now() + OWED_FIRST;
         loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(next) => {}
+                () = self.rooms.contact_to_address() => {}
+            }
+            let began = tokio::time::Instant::now();
             let _ = self.owed_pass().await;
-            tokio::time::sleep(OWED_EVERY).await;
+            let ended = tokio::time::Instant::now();
+            next = ended + OWED_EVERY;
+            tokio::time::sleep(owed_rest(ended - began)).await;
         }
     }
 
@@ -3274,6 +3304,15 @@ mod tests {
         assert!(contacts_settling(Instant::now()).contains(other));
         forget_contact_added(other);
         assert!(!contacts_settling(Instant::now()).contains(other), "the next catch-up pass addresses it");
+    }
+
+    /// A contact brings the next pass at once, and the catch-up still works a
+    /// fifth of the time at most; a long pass does not put off the timer's.
+    #[test]
+    fn the_catch_up_rests_after_every_pass() {
+        assert_eq!(owed_rest(Duration::ZERO), OWED_REST);
+        assert_eq!(owed_rest(Duration::from_millis(500)), Duration::from_secs(2));
+        assert_eq!(owed_rest(Duration::from_secs(60)), OWED_EVERY);
     }
 
     #[test]

@@ -1024,6 +1024,7 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
     }
     if adopted > 0 {
         crate::mesh_runtime::wake_store().await;
+        st.rooms.contact_came();
     }
     adopted
 }
