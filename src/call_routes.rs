@@ -912,6 +912,10 @@ impl Calls {
     /// a call can ring out of an older room of the two.
     async fn under_the_chat(&self, v: &mut serde_json::Value) {
         let Some(room) = v.get("room").and_then(|r| r.as_str()).map(str::to_owned) else { return };
+        // Who rings: read from the rows held here where this device never
+        // exchanged a binding with them.
+        self.rooms.know_the_people_in(&room).await;
+        self.name_people(&room, v);
         let shown = self.rooms.shown_as(&room).await;
         if shown != room {
             v["own_room"] = json!(room);

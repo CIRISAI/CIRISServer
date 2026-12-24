@@ -1205,7 +1205,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 let r = identity_router(identity_json)
                     // The mesh's status (0.6 rev 5): links, and each peer's route
                     // read in force.
-                    .merge(crate::mesh_runtime::router())
+                    .merge(crate::mesh_runtime::router(Arc::clone(&engine)))
                     // Server health — the node's OWN liveness (/health, /v1/health,
                     // /v1/system/health). Mandatory base; the agent enriches the
                     // /v1/system/health endpoint with optional cognitive health.
@@ -1336,8 +1336,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                             // device that claimed it is known there (#678).
                             Some(self_key_record_json.clone()),
                         )
-                        .layer(axum::middleware::from_fn(
-                            crate::auth::loopback::require_loopback,
+                        .layer(axum::middleware::from_fn_with_state(
+                            Arc::clone(&engine),
+                            crate::auth::loopback::require_loopback_or_owner_read,
                         )),
                     )
                     // ADD A DEVICE (0.6 rev 19, FSD/SERVER_0_6_REV19_ADD_DEVICE.md):
@@ -1363,8 +1364,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                             cfg.keystore_alias.clone(),
                             crate::user_seed_dir(&cfg),
                         )
-                        .layer(axum::middleware::from_fn(
-                            crate::auth::loopback::require_loopback,
+                        .layer(axum::middleware::from_fn_with_state(
+                            Arc::clone(&engine),
+                            crate::auth::loopback::require_loopback_or_owner_read,
                         )),
                     )
                     // The portable software keyset of 0.5 was bound as a 0.5

@@ -1304,7 +1304,8 @@ pub async fn owner_record(
     })))
 }
 
-async fn owner_hint(State(st): State<SessionState>) -> Response {
+async fn owner_hint(State(st): State<SessionState>, ext: axum::http::Extensions, headers: HeaderMap) -> Response {
+    let here = super::loopback::caller_is_loopback(&ext, &headers);
     // The founding owner is the earliest ROOT (SYSTEM_ADMIN) WA cert. We list
     // ROOT-role active certs (ordered created DESC) and take the oldest.
     let founder = match store::list_by_role(&st.engine, WaRole::Root, 1000).await {
@@ -1321,6 +1322,9 @@ async fn owner_hint(State(st): State<SessionState>) -> Response {
         }
     };
     let hint = founder.map(|c| {
+        if !here {
+            return OwnerHint { masked_email: None, first_name: None, auth_type: Some(c.token_type.as_sql_str().to_string()), oauth_provider: None };
+        }
         // The agent surfaces a masked email + first name only (GDPR). The email
         // lives in oauth_links / name; we mask whatever's available.
         let email = c

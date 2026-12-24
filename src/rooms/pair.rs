@@ -708,6 +708,65 @@ impl RoomsHost {
         seats::roster_heads(dir.as_ref(), &gid).await.map_or(true, |h| h.latest_change.is_some())
     }
 
+    // ─── A key that was never let in ────────────────────────────────────────
+
+    /// **A key this device made for `room` by saying yes itself, and that was
+    /// never let in, gives way to a further key of the person's voice there.**
+    /// Another device of theirs sits in the room under `voice`. Up to 0.7.7 two
+    /// devices could each answer an invitation; the one that lost kept its key,
+    /// counted as holding one, and was never seated: it knew of the room, and
+    /// what was written there never reached it (Agent, 2026-12-24).
+    ///
+    /// Answers whether the key was given up. A room that does not read, or a
+    /// yes of the last minute, changes nothing: the seat may be on its way.
+    pub(crate) async fn give_up_a_key_never_let_in(&self, person: &str, room: &str, voice: &str) -> bool {
+        const ITS_TIME_MS: u64 = 60_000;
+        let Ok(voices) = self.voices().await else { return false };
+        let Ok(Some(v)) = voices.get(room).await else { return false };
+        if v.person != person || v.of_voice.is_some() {
+            return false;
+        }
+        let Ok(own) = v.writer().await.map(|w| w.pen.iss) else { return false };
+        if own == voice || !matches!(self.view(room).await, Ok(Some(r)) if !r.roster.contains(&own)) {
+            return false;
+        }
+        if matches!(voices.accepted_at(room).await, Ok(Some(at)) if now_ms().saturating_sub(at) < ITS_TIME_MS) {
+            return false;
+        }
+        let Ok(kept) = serde_json::to_vec(&v) else { return false };
+        // Kept beside the keys that left, never thrown away.
+        if voices.kv.put(format!("left-voice/{room}/{own}").as_bytes(), &kept).await.is_err()
+            || voices.kv.delete(format!("voice/{room}").as_bytes()).await.is_err()
+        {
+            return false;
+        }
+        for k in ["inroom", "answered", "accepted", "accepted_at"] {
+            let _ = voices.kv.delete(format!("{k}/{room}").as_bytes()).await;
+        }
+        tracing::info!(room = %short(room), "one chat: this device's own key for a room was never let in; it takes a further key of the person's voice there");
+        true
+    }
+
+    // ─── Who is behind a room key ───────────────────────────────────────────
+
+    /// Read, from the rows held here, the person behind each voice of `room`
+    /// this device does not know yet, so that a ring, a member list or a chat
+    /// names them ([`Self::person_behind`]).
+    pub(crate) async fn know_the_people_in(&self, room: &str) {
+        let Ok(Some(v)) = self.view(room).await else { return };
+        if !v.private {
+            return;
+        }
+        for voice in v.roster.iter().filter(|k| self.person_behind(room, k).is_none()) {
+            if let Ok(person) = self.person_by_held_binding(room, voice).await {
+                self.held_people
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert((room.to_owned(), voice.clone()), person);
+            }
+        }
+    }
+
     // ─── A device that joined the person's others ───────────────────────────
 
     /// The person's other nodes, by the rows held here.

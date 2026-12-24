@@ -1822,6 +1822,9 @@ pub struct RoomsHost {
     /// Since when this device has been up (ms). A return from the background
     /// counts too (`node_lifecycle::back_since_ms`).
     up_since_ms: u64,
+    /// (room, room key) → the person, where the rows held here say so and no
+    /// binding was exchanged (`pair::RoomsHost::know_the_people_in`).
+    held_people: Arc<Mutex<BTreeMap<(String, String), String>>>,
     /// The person's other devices are to be asked for their rooms now.
     ask_own_devices: Arc<tokio::sync::Notify>,
     /// The last of edge's file waits a pull of each row was parked on (a
@@ -3072,6 +3075,7 @@ impl RoomsHost {
         }
         self.names_ready().await;
         for group in due {
+            self.know_the_people_in(&group).await;
             // Where the store did not answer, the room is read again.
             let unread = self.learn_names_in(&group).await.unwrap_or_else(|_| names_owed::Unread::room(&group));
             let mark = self.names_owed().read(&group, unread);
@@ -3187,7 +3191,10 @@ impl RoomsHost {
     }
 
     pub fn person_behind(&self, room: &str, room_key: &str) -> Option<String> {
-        self.bindings.get(room, room_key).map(|b| b.person)
+        self.bindings.get(room, room_key).map(|b| b.person).or_else(|| {
+            let held = self.held_people.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            held.get(&(room.to_owned(), room_key.to_owned())).cloned()
+        })
     }
 
     pub fn calls(&self) -> Arc<crate::call_routes::Calls> {
@@ -3395,6 +3402,7 @@ impl RoomsHost {
             rooms_changed: Arc::new(tokio::sync::Notify::new()),
             own_named_ms: Arc::default(),
             up_since_ms: now_ms(),
+            held_people: Arc::default(),
             ask_own_devices: Arc::new(tokio::sync::Notify::new()),
             parked_on: Arc::new(Mutex::new(BTreeMap::new())),
             mail_lock: Arc::new(tokio::sync::Mutex::new(())),

@@ -1839,13 +1839,24 @@ impl MeshRuntime {
 }
 
 /// `GET /v1/mesh/node`: the running mesh, or `{"started": false}`.
-pub fn router() -> axum::Router {
+///
+/// Whom the node is linked with, and over which routes, is for the device
+/// itself and its owner.
+pub fn router(engine: Arc<Engine>) -> axum::Router {
     axum::Router::new().route(
         "/v1/mesh/node",
-        axum::routing::get(|| async {
-            match current() {
-                Some(rt) => axum::Json(rt.status_json().await),
-                None => axum::Json(serde_json::json!({"started": false})),
+        axum::routing::get(move |ext: axum::http::Extensions, headers: axum::http::HeaderMap| {
+            let engine = Arc::clone(&engine);
+            async move {
+                let Some(rt) = current() else { return axum::Json(serde_json::json!({"started": false})) };
+                let mut v = rt.status_json().await;
+                if !crate::auth::operator_gate::is_operator(&engine, &ext, &headers).await {
+                    if let Some(o) = v.as_object_mut() {
+                        o.remove("peers");
+                        o.remove("routes");
+                    }
+                }
+                axum::Json(v)
             }
         }),
     )

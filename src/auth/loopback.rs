@@ -60,6 +60,22 @@ pub async fn require_loopback(req: Request, next: Next) -> Response {
     }
 }
 
+/// As [`require_loopback`], and a GET also with the owner's session from
+/// another machine: what the owner may read about their own node.
+pub async fn require_loopback_or_owner_read(
+    axum::extract::State(engine): axum::extract::State<std::sync::Arc<ciris_persist::prelude::Engine>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let owner_reads = req.method() == axum::http::Method::GET
+        && !caller_is_loopback(req.extensions(), req.headers())
+        && crate::federation_peers::require_owner_session(&engine, req.headers()).await.is_ok();
+    if owner_reads {
+        return next.run(req).await;
+    }
+    require_loopback(req, next).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
