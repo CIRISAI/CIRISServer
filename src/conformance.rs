@@ -699,6 +699,9 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 // 0.7.9 (CIRISServer#1023): a block asked for with
                 // `"refuse": true` stops the person.
                 crate::peer_block::FEATURE.to_owned(),
+                // 0.7.9 (CIRISServer#1035, step 2): a moderator's flag on a
+                // message holds it back for the room.
+                crate::room_moderation::FEATURE.to_owned(),
             ];
             // 0.7.4: the routes this node does not serve reach its folded
             // agent through it (`crate::proxy::BrainProxy`).

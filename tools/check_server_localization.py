@@ -824,6 +824,7 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     "accord.device.wrong_slot_key",
     "moderation.cannot_be_shown",
     "moderation.class_unknown",
+    "moderation.report_not_served",
     "moderation.item_not_found",
     "moderation.malformed",
     "moderation.nothing_to_hide",

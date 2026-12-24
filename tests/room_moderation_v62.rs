@@ -247,7 +247,7 @@ async fn a_flag_counts_only_by_a_holder_at_the_head_it_names() {
     })
     .await
     .unwrap_or_else(|| panic!("step 4: B never held the late message; B's notes {:?}", b.rooms.notes()));
-    let b_flag = b.rooms.flag_item(&b_room, &b.pen, &late, "reported").await.expect("B flags late");
+    let b_flag = b.rooms.flag_item(&b_room, &b.pen, &late, "infohazard").await.expect("B flags late");
     let v = b.rooms.item_flags(&b_room, &late).await.expect("B reads the late flags");
     println!("step 4: on B {v:?}");
     let mine = v.flags.iter().find(|f| f.flag_attestation_id == rooms::hex_of(&b_flag)).expect("B's flag is read");
@@ -332,9 +332,15 @@ async fn a_member_s_read_holds_a_moderator_s_flag_until_they_choose_to_see_it() 
 
     // A flag by B (no duty) holds nothing, for A or for B.
     let b_msg = b.rooms.send(&b_room, &b.pen, &rooms::text_inner("b's"), None).await.expect("B sends").id;
-    b.rooms.flag_item(&b_room, &b.pen, &b_msg, "reported").await.expect("B flags");
+    b.rooms.flag_item(&b_room, &b.pen, &b_msg, "infohazard").await.expect("B flags");
     let h = held_for_viewer(&b.rooms, &b_room, &[b_msg], &b_key).await;
     assert_eq!(h.get(&b_msg), Some(&Hold::Shown), "a non-holder's flag holds nothing");
+    // A report by B would remove the message after 48 hours, with no vote to
+    // stop it: refused, and nothing of it is written.
+    let before = b.rooms.item_flags(&b_room, &plain).await.expect("the flags").flags.len();
+    let no = b.rooms.flag_item(&b_room, &b.pen, &plain, "reported").await.err().expect("a member's report is refused");
+    assert_eq!((no.status, no.reason), (501, "moderation.report_not_served"), "{no:?}");
+    assert_eq!(b.rooms.item_flags(&b_room, &plain).await.expect("the flags").flags.len(), before, "a row was written");
 
     // B chooses to see it: shown to B by choice.
     b.rooms.reveal_item(&b_room, &b.pen, &flagged).await.expect("B reveals");

@@ -23,7 +23,11 @@ use ciris_persist::ask::produce::GroupKind;
 /// The flag classes a client may send (`content_class:{class}`; Server 0.5's
 /// two words, the app's `moderateRoomItem`). The vocabulary is open at the
 /// door (CC 3.3.12); the server takes these two so a typo is not a new class.
-pub const FLAG_CLASSES: [&str; 2] = ["reported", "infohazard"];
+pub const FLAG_CLASSES: [&str; 2] = [REPORTED, "infohazard"];
+
+/// The class that is a proposal to the room when a member with no `moderate`
+/// seat signs it ([`RoomsHost::flag_item`]).
+const REPORTED: &str = "reported";
 
 /// One flag naming an item, as persist reads it.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -196,8 +200,18 @@ impl RoomsHost {
     /// reading of the signer's `moderate` seat at that head: a flag by a
     /// member with no such duty is written and holds nothing.
     ///
+    /// **`reported` is a moderator's word here until the room can vote**
+    /// (0.7.9). By a member with no `moderate` seat it is not a flag but a
+    /// proposal: it opens the members' 48-hour window (CC 4.5.13), and where
+    /// nobody's vote carries the item is removed for everyone. This server has
+    /// no door for a vote yet, nor for a moderator's keep (CIRISServer#665,
+    /// #873), so one member could take away anybody's message and nobody could
+    /// say no. It is refused before anything is signed.
+    ///
     /// # Errors
     /// `moderation.class_unknown` for a class outside [`FLAG_CLASSES`];
+    /// `moderation.report_not_served` (501) for `reported` by a member who
+    /// holds no `moderate` seat;
     /// `moderation.item_not_found`; `community.not_found` for a person not
     /// seated in the room; `chat.write_failed` when the door refuses the row.
     pub async fn flag_item(&self, room: &RoomView, person: &Writer, item: &RowId, class: &str) -> Result<RowId, Refusal> {
@@ -210,6 +224,19 @@ impl RoomsHost {
         }
         let (w, voice) = self.writer_in(room, person).await?;
         let r = self.room_item(room, item).await?;
+        if class == REPORTED {
+            let dir = self.engine.federation_directory();
+            let holds = ciris_persist::ask::in_force::holds_duty(dir.as_ref(), &room.group, &w.pen.iss, super::FOUNDING_DUTY)
+                .await
+                .map_err(|e| undecided("persist ask::in_force::holds_duty", e))?;
+            if !holds {
+                return Err(Refusal::new(
+                    501,
+                    "moderation.report_not_served",
+                    "a member's report removes the message after 48 hours unless the room votes, and this server has no vote yet",
+                ));
+            }
+        }
         let (head, speaks) = self.act_facts(room, &w, voice.as_ref()).await?;
         let act = RoomAct {
             kind: GroupKind::Community,

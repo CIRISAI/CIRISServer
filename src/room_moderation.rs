@@ -26,7 +26,7 @@
 //! page, which asks persist's `ask::moderation::items_view` (63.4.0) through
 //! [`held_for_viewer`]. A withheld item keeps its envelope and loses its
 //! content; an undecided one is withheld too (fail closed) and shows by itself
-//! once it can be decided. The node does not name [`FEATURE`] yet (see
+//! once it can be decided. The node names [`FEATURE`] since 0.7.9 (see
 //! [`FEATURE_NAMED`]).
 #![allow(clippy::result_large_err)]
 
@@ -48,12 +48,15 @@ use crate::rooms::{self, ItemFlagsView, Refusal, RoomView, RoomsHost, Writer};
 /// when flags HOLD items on its read path (CIRISServer#911, 2026-12-18).
 pub const FEATURE: &str = "room:moderation";
 
-/// Whether the node names [`FEATURE`]. Not yet (the Client, on Eric's ruling,
-/// 2026-12-22): the app's moderation screens stay off until moderation is
-/// proven on a real node and blocking a person holds first (CIRISClient#512).
-/// The hold itself is in force without the word: every app reads the hiding.
-/// Name it (push it in `conformance.rs`) when both are true.
-pub const FEATURE_NAMED: bool = false;
+/// Whether the node names [`FEATURE`]. Since 0.7.9. The ruling (Eric, through
+/// the Client, 2026-12-22, CIRISClient#512): the app's moderation screens stay
+/// off until moderation is proven on a real node and blocking a person holds
+/// first. A block holds since `peer:block` is named, and `flags2` and `flags3`
+/// ran on installed builds. The word covers the flag, its clear, the member's
+/// own look and the hold. A member's REPORT to the room is not in it: `flag`
+/// refuses `reported` by anybody but a moderator (`moderation.report_not_served`)
+/// until the room can vote on it (CIRISServer#665, #873).
+pub const FEATURE_NAMED: bool = true;
 
 // ─── The hold on the read path ──────────────────────────────────────────────
 
