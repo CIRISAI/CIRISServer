@@ -1,5 +1,9 @@
 //! **Is the caller this node's owner?** The one gate the self-device,
 //! session-claim and occurrence routes ask, and the node key they act as.
+//!
+//! Public for a module that runs in this process (an `Adapter` with routes of its
+//! own, CIRISServer#1105): it asks the same gate instead of keeping a second copy
+//! of the rule.
 
 use axum::http::HeaderMap;
 
@@ -10,7 +14,7 @@ use crate::gone::persist::prelude::Engine;
 /// Why the owner gate refused. Each surface renders these under its OWN ids, so
 /// the gate decides only WHAT is true and never how a refusal is worded.
 #[derive(Debug)]
-pub(crate) enum GateRefusal {
+pub enum GateRefusal {
     /// No bearer, or a bearer that does not resolve.
     NoSession,
     /// A live session that is not the owner's (role / permissions).
@@ -24,7 +28,7 @@ pub(crate) enum GateRefusal {
 }
 
 /// The caller, proved to be this node's owner.
-pub(crate) struct OwnerCaller {
+pub struct OwnerCaller {
     /// The owner's federation identity key — the family member key.
     pub owner_key_id: String,
     /// This node's key (the wire identity on a split install).
@@ -40,7 +44,10 @@ pub(crate) struct OwnerCaller {
 /// `admit_delegate` is `true` for reads only: a delegation is bounded by its
 /// own lifetime, so reading under it is fine; writing is not, because the row
 /// would be signed with the owner's key and outlive it.
-pub(crate) async fn owner_caller(
+///
+/// # Errors
+/// [`GateRefusal`]: why the caller is not taken for the owner.
+pub async fn owner_caller(
     engine: &Engine,
     headers: &HeaderMap,
     admit_delegate: bool,

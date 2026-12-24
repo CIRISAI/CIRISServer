@@ -358,6 +358,7 @@ async fn run(host: RoomsHost, mut stop: tokio::sync::watch::Receiver<bool>) {
         }
         tokio::time::sleep(SETTLE).await;
         arrived.borrow_and_update();
+        host.calls().a_device_may_have_come().await;
         let came = host.arrived_since(&mut cursor, &BTreeSet::new(), strangers::Grants::ChangeNothing).await;
         due |= strangers::look(came, &mut owed, std::time::Instant::now());
     }

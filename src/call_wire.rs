@@ -167,6 +167,11 @@ pub async fn verifying_key(engine: &Engine, key: &str) -> Option<ciris_crypto::c
     })
 }
 
+/// The devices a roster names.
+pub(crate) fn devices_of(r: &Roster) -> std::collections::BTreeSet<String> {
+    r.members.iter().map(|m| m.peer.to_string()).collect()
+}
+
 /// The call's roster for `room` from the book: one entry per device, with
 /// its node's thumbprint and the room key it signs its streams with. A device
 /// whose room key's record is not held is left out (named in the log).

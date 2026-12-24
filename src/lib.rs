@@ -559,6 +559,10 @@ pub use crate::gone::persist::prelude::Engine;
 /// than requesting its own. A consumer that needs a feature the server does not
 /// enable should add it HERE, so every consumer agrees.
 pub use ciris_persist;
+/// The same for the crate a row's payload is built with (`cde::Value`): a module
+/// reaches it as `ciris_server::ciris_verify_core::…` and pins nothing beside the
+/// server (CIRISServer#1105).
+pub use ciris_verify_core;
 /// 0.6 rev1: placeholders for substrate names that are gone (FSD/SERVER_0_6_REV1_PARKED.md).
 pub mod gone;
 

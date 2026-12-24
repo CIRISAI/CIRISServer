@@ -217,6 +217,8 @@ pub struct Joined {
     streams: StdMutex<HashMap<[u8; 32], (String, StreamKind)>>,
     /// The members this node has a link to now (edge `Reach`).
     linked: StdMutex<Vec<String>>,
+    /// The members' devices edge was last told for this call.
+    told: StdMutex<BTreeSet<String>>,
     /// Who has joined, as this node knows it (nodes).
     attendees: StdMutex<BTreeSet<String>>,
     /// Nodes whose last track ended with a leave. A media link to one can
@@ -1022,13 +1024,19 @@ impl Calls {
                 return Vec::new();
             }
         };
+        self.seat_devices(book, room, &keys).await;
+        book.retain(room, |s| keys.contains(&(s.voice.clone(), s.key.clone())))
+    }
+
+    /// The devices of the voices and keys the room seats, as far as they are known
+    /// here, into the book.
+    async fn seat_devices(&self, book: &crate::call_wire::CallBook, room: &str, keys: &BTreeSet<(String, String)>) {
         let voices: BTreeSet<String> = keys.iter().map(|(voice, _)| voice.clone()).collect();
         for at in crate::room_binding::nodes_in_room_by(&self.engine, room, &voices).await {
             if at.node != self.node && keys.contains(&(at.voice.clone(), at.key.clone())) {
                 book.seat(room, &at.node, &at.voice, &at.key);
             }
         }
-        book.retain(room, |s| keys.contains(&(s.voice.clone(), s.key.clone())))
     }
 
     /// The node of the device that sent a ring message, by the room's own
@@ -1044,6 +1052,39 @@ impl Calls {
         }
     }
 
+    /// Tell edge who the room seats now.
+    async fn tell_roster(&self, book: &crate::call_wire::CallBook, room: &str, j: &Joined, wire: &CallWire) {
+        let roster = crate::call_wire::roster(&self.engine, book, room).await;
+        let nodes = crate::call_wire::devices_of(&roster);
+        match wire.call_roster_changed(roster) {
+            Ok(_) => *lock(&j.told) = nodes,
+            Err(e) => tracing::info!(room, error = %e, "call: roster change not taken"),
+        }
+    }
+
+    /// Rows came in: where a call runs and a member's DEVICE is known now that was
+    /// not when edge was last told, it is told again. Somebody is let into a room
+    /// by a row that names their voice, and the row that names their device can
+    /// come later: until 0.7.9 the call then never heard of it, and who joined it
+    /// from there was not heard by this member (Edge, 2026-12-24).
+    pub(crate) async fn a_device_may_have_come(&self) {
+        let Some(book) = self.book() else { return };
+        for room in self.joined_rooms() {
+            let Some(j) = self.current(&room) else { continue };
+            // Only taken in here: whoever is no member any more is taken off by
+            // `roster_may_have_changed`, which also says that they left.
+            let Ok(keys) = self.rooms.seated_keys(&room).await else { continue };
+            self.seat_devices(&book, &room, &keys).await;
+            let nodes = crate::call_wire::devices_of(&crate::call_wire::roster(&self.engine, &book, &room).await);
+            if nodes.is_subset(&lock(&j.told)) {
+                continue;
+            }
+            let Some(wire) = self.wire().await else { return };
+            tracing::info!(room, devices = nodes.len(), "call: a member's device is known now; the call is told");
+            self.tell_roster(&book, &room, &j, &wire).await;
+        }
+    }
+
     /// The room's members, or the keys of one of them, changed since the call
     /// was joined: read who is seated now and tell edge the roster. Whoever
     /// was taken off the room leaves the call here.
@@ -1053,10 +1094,7 @@ impl Calls {
         let voices: HashMap<String, String> = book.seats(room).0.into_iter().map(|(n, s)| (n, s.voice)).collect();
         let gone = self.seat_room(&book, room).await;
         let Some(wire) = self.wire().await else { return };
-        let roster = crate::call_wire::roster(&self.engine, &book, room).await;
-        if let Err(e) = wire.call_roster_changed(roster) {
-            tracing::info!(room, error = %e, "call: roster change not taken");
-        }
+        self.tell_roster(&book, room, &j, &wire).await;
         let was_in: Vec<String> = {
             let mut att = lock(&j.attendees);
             gone.into_iter().filter(|n| att.remove(n)).collect()
@@ -1122,10 +1160,7 @@ impl Calls {
             && j.attendees().iter().any(|n| n != node && self.voice_of(room, n) == voice);
         let fresh = lock(&j.attendees).insert(node.to_owned());
         let Some(wire) = self.wire().await else { return };
-        let roster = crate::call_wire::roster(&self.engine, &book, room).await;
-        if let Err(e) = wire.call_roster_changed(roster) {
-            tracing::info!(room, error = %e, "call: roster change not taken");
-        }
+        self.tell_roster(&book, room, &j, &wire).await;
         if fresh {
             tracing::info!(room, attendees = ?j.attendees(), "call: attendees set");
             self.tell_attendees(room, &j, &wire);
@@ -1478,6 +1513,7 @@ impl Calls {
             caps: StdMutex::new(HashMap::new()),
             streams: StdMutex::new(HashMap::new()),
             linked: StdMutex::new(Vec::new()),
+            told: StdMutex::default(),
             attendees: StdMutex::new(attendees),
             left: StdMutex::new(BTreeSet::new()),
             lost: StdMutex::new(BTreeSet::new()),
