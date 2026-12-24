@@ -275,6 +275,8 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
     RUNNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _running = Running;
     tracing::info!("room mail loop started");
+    // Rows that came without their text (0.7.8).
+    tokio::spawn(host.clone().texts_loop(stop.clone()));
     let mut delay = MIN_POLL;
     // When the last pass ENDED (a read's wake never brings one sooner than
     // MIN_POLL after it; counted from its start, a pass longer than MIN_POLL

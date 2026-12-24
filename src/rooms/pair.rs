@@ -980,7 +980,7 @@ impl RoomsHost {
     }
 
     /// The person's other nodes but the servers among them.
-    async fn own_other_devices(&self, person: &str) -> Vec<String> {
+    pub(super) async fn own_other_devices(&self, person: &str) -> Vec<String> {
         let mut others = self.own_other_nodes(person).await;
         let servers = own_servers().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         others.retain(|n| !servers.contains(n));

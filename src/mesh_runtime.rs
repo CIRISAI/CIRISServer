@@ -1442,6 +1442,17 @@ impl MeshRuntime {
         Arc::clone(&self.handle).read_owned().await
     }
 
+    /// Ask up to three linked nodes for the text of a row held without it
+    /// (`rooms::texts_owed`). How many were asked: none where no unshaped link
+    /// stands or every one has its four requests out.
+    pub async fn fetch_text(&self, row: [u8; 32]) -> u32 {
+        let g = self.handle().await;
+        match g.as_ref() {
+            Some(h) => h.fetch_disclosures(ciris_edge::store_port::RowId(row)).await,
+            None => 0,
+        }
+    }
+
     /// Wake edge's links: the local store changed (a row this server put).
     pub async fn store_changed(&self) {
         let g = self.handle().await;

@@ -165,7 +165,7 @@ impl RoomsHost {
         let Some(st) = first_statement(&self.engine, id).await? else { return Ok(None) };
         let Ok(mut row) = rows::decode_statement(&st) else { return Ok(None) };
         let digests = erasable::digests(&row.payload);
-        self.disclosed(id, &mut row.payload).await;
+        self.disclosed(id, row.asserted_at_ms, &mut row.payload).await;
         Ok(Some(Kept::of(Held { row }, digests)))
     }
 

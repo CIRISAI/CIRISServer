@@ -632,3 +632,77 @@ async fn a_key_half_taken_is_finished() {
     assert!(read.is_some(), "B never got into the room; B's notes {:?}; A's notes {:?}", p.b.rooms.notes(), p.a.rooms.notes());
     stop(p).await;
 }
+
+/// **An old chat whose rows came without a word of it gets its words.** On a
+/// device just let into a room the chat's rows can come before the first
+/// device's proof that it sits there; persist then drops the text handed over
+/// with them, and edge asked again after two minutes at the earliest. The whole
+/// chat read "malformed", from somebody without a name (Agent, 2026-12-24).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chat_that_came_without_its_words_gets_them() {
+    use ciris_server::room_mail::{self, PenSource};
+    use ciris_server::rooms::{text_inner, CHAT_DIMENSION};
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,ciris_server::add_device=debug,ciris_server::rooms=info")
+        .with_ansi(false)
+        .try_init();
+    let p = pair_with(0xe9, false).await;
+    let room = p.a.rooms.found(&p.a.pen, "written long ago", true).await.expect("found");
+    let mut said = Vec::new();
+    for n in 0..12 {
+        said.push(p.a.rooms.send(&room, &p.a.pen, &text_inner(&format!("line {n}")), None).await.expect("send").id);
+    }
+    // The rows as they come where nobody can say yet who handed them over.
+    let (da, eb) = (p.a.engine.federation_directory(), &p.b.engine);
+    for id in &said {
+        for st in da.edition2_voices(id).await.expect("read") {
+            eb.apply_replicated_statement(&st, &id.0).await.expect("the row comes in");
+        }
+        let bare = eb.row_payload_opened(id).await.expect("read");
+        assert!(bare.is_none_or(|b| ciris_persist::federation::erasable::is_erasable(&b)), "premise: here without its text");
+        assert!(!p.b.engine.federation_directory().edition2_voices(id).await.expect("read").is_empty(), "premise: the row is here");
+    }
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let b_loop = room_mail::spawn(
+        p.b.rooms.clone(),
+        PenSource::OwnedNode { node_key: p.b.node_key.clone(), seed_dir: p.b.home.join("user_seeds") },
+        stop_rx,
+    );
+    let (st, _) = call(&p.rb, "POST", "/v1/setup/add-device", None, Some(json!({ "code": p.code, "device_class": "phone" }))).await;
+    assert_eq!(st, 202);
+    let (held, _) = both_codes(&p).await;
+    let link = held["link"].as_u64().unwrap();
+    let (st, c) = call(&p.ra, "POST", &format!("/v1/self/add-device/{link}/confirm"), Some(&p.a.token), Some(json!({}))).await;
+    assert_eq!(st, 200, "confirm: {c}");
+    let end = b_ends(&p, 150).await;
+    assert_eq!((end["state"].as_str(), end["node_owner"].as_str()), (Some("seated"), Some("bound")), "{end}");
+
+    let person = p.a.person.clone();
+    let view = until(60, || async { p.b.rooms.view(&room.group).await.ok().flatten().filter(|v| v.roster.len() > 0) }).await.expect("B reads the room");
+    let t0 = std::time::Instant::now();
+    let mut why: Vec<Option<&'static str>> = Vec::new();
+    let mut read = 0;
+    while t0.elapsed() < Duration::from_secs(40) {
+        // The app's look at an open chat, every second.
+        let ms = p.b.rooms.messages(&view, &person).await.expect("messages");
+        let lines: Vec<_> = ms.iter().filter(|m| m.dimension == CHAT_DIMENSION).collect();
+        for m in &lines {
+            if !why.contains(&m.unopened) {
+                why.push(m.unopened);
+            }
+        }
+        read = lines.iter().filter(|m| m.inner.is_some()).count();
+        if read == said.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    println!("B reads {read} of {} after {:?}; what it said meanwhile: {why:?}", said.len(), t0.elapsed());
+    assert_eq!(read, said.len(), "the words never came; it said {why:?}");
+    assert!(!why.contains(&Some("malformed_body")), "a text on its way is not a broken one: {why:?}");
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(30), b_loop).await;
+    stop(p).await;
+}

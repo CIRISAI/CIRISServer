@@ -278,6 +278,7 @@ mod strangers;
 // 0.7.8: the rooms whose names are still to be read, and a name read by the
 // rows held (a person's second device showed no contact's name).
 mod names_owed;
+mod texts_owed;
 // 0.7.8: how a contact first came to this device (`source` on a contact).
 mod contact_source;
 pub use contact_source::{ContactHow, ContactSource};
@@ -1805,6 +1806,8 @@ pub struct RoomsHost {
     /// again), or waiting for a row. Until 0.7.8 a room was dropped after
     /// its passes.
     names_pending: Arc<Mutex<names_owed::NamesOwed>>,
+    /// Rows of rooms that are here without their text (`texts_owed`).
+    texts_owed: Arc<texts_owed::Texts>,
     /// The owner's own name is to be written into rooms that lack it.
     names_dirty: Arc<std::sync::atomic::AtomicBool>,
     /// Whether a public room may be founded, invited into or joined here:
@@ -3396,6 +3399,7 @@ impl RoomsHost {
             names: Arc::new(Mutex::new(Names::default())),
             names_loaded: Arc::new(tokio::sync::OnceCell::new()),
             names_pending: Arc::default(),
+            texts_owed: Arc::default(),
             names_dirty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             public_rooms: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             rooms_changed: Arc::new(tokio::sync::Notify::new()),
@@ -4994,13 +4998,22 @@ impl RoomsHost {
     /// 62.0.4 `Engine::row_payload_opened` gives the payload with every
     /// disclosure this node holds put back, at every scope. Nothing held:
     /// `payload` is left as stored.
-    async fn disclosed(&self, id: &RowId, payload: &mut Value) {
+    /// A part that is not here is looked for (`texts_owed`).
+    async fn disclosed(&self, id: &RowId, at_ms: u64, payload: &mut Value) {
         if !ciris_persist::federation::erasable::is_erasable(payload) {
             return;
         }
         match self.engine.row_payload_opened(id).await {
-            Ok(Some(opened)) => *payload = opened,
-            Ok(None) => tracing::debug!(row = %row_hex(id), "rooms: no opened payload here"),
+            Ok(Some(opened)) => {
+                *payload = opened;
+                if ciris_persist::federation::erasable::is_erasable(payload) {
+                    self.text_is_owed(id, at_ms);
+                }
+            }
+            Ok(None) => {
+                self.text_is_owed(id, at_ms);
+                tracing::debug!(row = %row_hex(id), "rooms: no opened payload here");
+            }
             Err(e) => tracing::warn!(row = %row_hex(id), error = %e, "rooms: opening a row's disclosures failed"),
         }
     }
@@ -5148,7 +5161,7 @@ impl RoomsHost {
         if row.row_type != "scores" {
             return Ok(None);
         }
-        self.disclosed(id, &mut row.payload).await;
+        self.disclosed(id, row.asserted_at_ms, &mut row.payload).await;
         let h = Held { row };
         let (inner, unopened) = self.open(room, &h).await?;
         if unopened.is_some() {
@@ -5331,7 +5344,7 @@ impl RoomsHost {
             let Ok(mut row) = rows::decode_statement(&st) else {
                 continue;
             };
-            self.disclosed(&id, &mut row.payload).await;
+            self.disclosed(&id, row.asserted_at_ms, &mut row.payload).await;
             out.push(Held { row });
         }
         Ok(out)
@@ -5355,7 +5368,10 @@ impl RoomsHost {
             body.get_text("epoch").and_then(Value::as_u64),
             bytes_of(body, "sealed"),
         ) else {
-            return Ok((None, Some("malformed_body")));
+            // 0.7.8: the row is here and what opens it is on its way
+            // (`texts_owed`); until now that read "malformed".
+            let on_its_way = ciris_persist::federation::erasable::is_erasable(&h.row.payload);
+            return Ok((None, Some(if on_its_way { "not_fetched" } else { "malformed_body" })));
         };
         let author = h.row.author.clone().unwrap_or_default();
         let aad = chat_aad(&RoomId(room.group.clone()), &author, &minter, epoch, &h.row.family);
@@ -8475,6 +8491,9 @@ impl RoomsHost {
             }
             let Some(st) = first_statement(&self.engine, &it.row).await? else { continue };
             let Ok(r) = rows::decode_statement(&st) else { continue };
+            if (file || chat) && ciris_persist::federation::erasable::is_erasable(&r.payload) {
+                self.text_is_owed(&it.row, r.asserted_at_ms);
+            }
             if file {
                 if matches!(r.row_type.as_str(), "withdraws" | "recants") {
                     self.file_withdrawn.notify_one();
