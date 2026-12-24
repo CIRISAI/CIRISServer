@@ -1832,6 +1832,9 @@ pub struct RoomsHost {
     held_people: Arc<Mutex<BTreeMap<(String, String), String>>>,
     /// The person's other devices are to be asked for their rooms now.
     ask_own_devices: Arc<tokio::sync::Notify>,
+    /// A contact came to this device from another one of the person's
+    /// ([`Self::contact_came`]).
+    contact_came: Arc<tokio::sync::Notify>,
     /// The last of edge's file waits a pull of each row was parked on (a
     /// repeat pull of a parked row joins it and is told nothing new).
     parked_on: Arc<Mutex<BTreeMap<RowId, Option<&'static str>>>>,
@@ -3413,6 +3416,7 @@ impl RoomsHost {
             up_since_ms: now_ms(),
             held_people: Arc::default(),
             ask_own_devices: Arc::new(tokio::sync::Notify::new()),
+            contact_came: Arc::new(tokio::sync::Notify::new()),
             parked_on: Arc::new(Mutex::new(BTreeMap::new())),
             mail_lock: Arc::new(tokio::sync::Mutex::new(())),
             admitted_primed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -4306,6 +4310,19 @@ impl RoomsHost {
     /// rooms at once ([`Self::ask_own_devices_now`]).
     pub(crate) async fn own_devices_to_be_asked(&self) {
         self.ask_own_devices.notified().await;
+    }
+
+    /// A contact was recorded on this device that it is not addressed to yet:
+    /// the catch-up addresses it now, not at its next timed pass. Until it
+    /// does, the contact's node does not serve this device the rows that say
+    /// who the contact is.
+    pub(crate) fn contact_came(&self) {
+        self.contact_came.notify_one();
+    }
+
+    /// Resolves when a contact is to be addressed ([`Self::contact_came`]).
+    pub(crate) async fn contact_to_address(&self) {
+        self.contact_came.notified().await;
     }
 
     /// This node's route to `node` (edge's read of the store): its
