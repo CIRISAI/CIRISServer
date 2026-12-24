@@ -1303,39 +1303,92 @@ async fn an_add_names_its_refusals_and_a_non_member_is_told() {
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
 }
 
-/// The lead's ruling, 2026-12-22 (to revisit when block is served,
-/// CIRISServer#1035): a person who DECLINED an inviter in a room is not shown
-/// that inviter's new proposal to the room (the app re-asks every 15 s). The
-/// other side, a new proposal after a LEAVE is shown, is
-/// `a_member_of_three_leaves_and_is_invited_back` and
-/// `one_side_of_a_pair_leaves_and_is_invited_back`; the rule itself is
-/// unit-tested in `rooms::leave::tests`.
+/// The one invitation `a` lists as sent for `room`, with its state.
+async fn sent_on(a: &rooms_support::Node, room: &str) -> Value {
+    let (st, v) = a.get(&format!("/v1/communities/{room}/invites")).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+    let l = v["invites"].as_array().expect("invites").clone();
+    assert!(l.len() <= 1, "one person was invited, so one row: {v}");
+    l.into_iter().next().unwrap_or(Value::Null)
+}
+
+/// `sent_on` until its state is `want`, both nodes reading their mail.
+async fn sent_becomes(a: &rooms_support::Node, b: &rooms_support::Node, room: &str, want: &str) -> Value {
+    let got = rooms_support::until(120, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        let _ = a.rooms.read_mail(&a.pen).await;
+        let v = sent_on(a, room).await;
+        (v["state"] == json!(want)).then_some(v)
+    })
+    .await;
+    match got {
+        Some(v) => v,
+        None => panic!("A's invitation never became {want}: {}; A's notes {:?}", sent_on(a, room).await, a.rooms.notes()),
+    }
+}
+
+/// 0.7.9 (CIRISServer#1109, CSD-106): whoever invites sees what became of it,
+/// the invited person sees who invites, and after a no a NEW invitation to the
+/// group is shown (CC 3.1.3.2: "Asking again is a new proposal"). Through 0.7.8
+/// the list was empty, a group's invitation named only a room key, and a
+/// declined inviter's later proposals were dropped unseen. In a chat of two
+/// they still are (`rooms::leave::tests`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_declined_inviter_is_not_shown_again() {
+async fn a_no_is_told_and_a_new_invitation_is_shown() {
     let [a, b] = two_nodes(["da", "db"], 0x6a).await;
     let room = a.rooms.found(&a.pen, "declined", true).await.expect("found");
     let id = room.group.clone();
+    assert!(sent_on(&a, &id).await.is_null(), "nobody is invited yet");
     let intro = b.rooms.device_rows(&b.pen).await.expect("B's device rows");
     a.rooms.invite(&room, &a.pen, b.pen.iss(), &intro).await.expect("invite");
-    let got = rooms_support::until(90, || async {
-        b.rooms.read_mail(&b.pen).await.ok()?;
-        b.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == id)
+    let first = sent_on(&a, &id).await;
+    assert_eq!(first["state"], json!("pending"), "{first}");
+    assert_eq!(first["invitee_key_id"], json!(b.person), "{first}");
+    assert_eq!(first["proposer_key_id"], json!(a.person), "{first}");
+    assert!(first["expires_at"].as_str() > first["proposed_at"].as_str(), "{first}");
+
+    // B is told who invites once it is proven to be from them: it takes a node
+    // that is known to be A's. Before that it is a claim, said apart.
+    let listed = || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        let _ = a.rooms.read_mail(&a.pen).await;
+        let (_, v) = b.get("/v1/self/invites").await;
+        v["invites"].as_array()?.iter().find(|i| i["group_id"] == json!(id)).cloned()
+    };
+    let claim = rooms_support::until(90, &listed).await.expect("B lists the invitation");
+    assert_eq!(claim["claims_to_be"], json!(a.person), "{claim}");
+    assert!(claim["inviter_proven"].is_null() && claim["inviter_person"].is_null(), "named before the proof: {claim}");
+    ciris_server::auth::ownership::promote_owner_binding_to_federation(&a.engine, a.pen.signer(), &a.node_key)
+        .await
+        .expect("A announces its node");
+    let named = rooms_support::until(120, || async {
+        let row = listed().await?;
+        (row["inviter_proven"] == json!(true)).then_some(row)
     })
     .await;
-    assert!(got.is_some(), "B never held the first invitation");
+    assert!(named.is_some(), "never proven to be from A: {:?}; B's notes {:?}", listed().await, b.rooms.notes());
+    assert_eq!(named.unwrap()["inviter_person"], json!(a.person));
+
     let (st, d) = b.post(&format!("/v1/self/invites/{id}/decline"), json!({})).await;
     assert_eq!(st.as_u16(), 200, "decline: {d}");
     assert!(b.rooms.invitations().await.unwrap().iter().all(|i| i.room != id), "the declined invitation is gone");
+    let no = sent_becomes(&a, &b, &id, "declined").await;
+    assert_eq!(no["proposal_id"], first["proposal_id"], "{no}");
 
-    // A asks again: a NEW proposal row, from the inviter B declined.
+    // A asks again: a NEW proposal, and it takes the place of the first.
     let view = a.rooms.view(&id).await.unwrap().expect("A holds the room");
     a.rooms.invite(&view, &a.pen, b.pen.iss(), &intro).await.expect("the second invitation leaves");
-    let again = rooms_support::until(45, || async {
+    let second = sent_on(&a, &id).await;
+    assert_eq!(second["state"], json!("pending"), "{second}");
+    assert_ne!(second["proposal_id"], first["proposal_id"], "{second}");
+    let again = rooms_support::until(90, || async {
         let _ = b.rooms.read_mail(&b.pen).await;
         b.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == id)
     })
     .await;
-    assert!(again.is_none(), "a declined inviter's new invitation was shown again: {again:?}");
-    assert!(!lists(&b, &id).await, "and no room");
+    assert!(again.is_some(), "a new invitation after a no was not shown; B's notes {:?}", b.rooms.notes());
+    let (st, acc) = b.post(&format!("/v1/self/invites/{id}/accept"), json!({})).await;
+    assert_eq!(st.as_u16(), 200, "{acc}");
+    sent_becomes(&a, &b, &id, "joined").await;
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
 }
