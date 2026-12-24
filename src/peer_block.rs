@@ -90,7 +90,11 @@ pub const BLOCK_REFUSES_BY_DEFAULT: bool = false;
 /// - the direct link: CC 5.4.6, "A yes also ends when its giver's node refuses
 ///   the peer" (`ask::reads::may_show_address`).
 ///
-/// A new invitation is stopped by the server's own gate ([`gate_claims`]).
+/// A new invitation is stopped by the server's own gate ([`gate_claims`]), by
+/// the person it names. What no gate here can know: an invitation of a blocked
+/// person that names nobody, or somebody else, under a room key nobody has
+/// seen (Persist, 2026-12-24). It is listed as unproven (`inviter_person` is
+/// `null`), and nothing in it says it is theirs.
 /// Name a gap here again if one is found, and the word goes with it.
 pub const NOT_YET: &[(&str, &str)] = &[];
 
