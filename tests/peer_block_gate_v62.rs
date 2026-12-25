@@ -325,6 +325,19 @@ async fn in_a_room_of_three_only_the_refused_persons_claim_is_refused() {
     contact(&c, &b).await;
     contact(&c, &a).await;
     contact(&b, &a).await;
+    // Their nodes are announced, as the first-run wizard does it: whose node a
+    // member's room key is on is read from the owner's public row.
+    for n in [&a, &b, &c] {
+        ciris_server::auth::ownership::promote_owner_binding_to_federation(&n.engine, n.pen.signer(), &n.node_key)
+            .await
+            .unwrap_or_else(|e| panic!("{} announces its node: {e}", n.name));
+    }
+    let read = rooms_support::until(90, || async {
+        let owner = ciris_server::auth::ownership::owner_of(a.engine.federation_directory().as_ref(), &b.node_key).await.ok().flatten();
+        (owner.as_deref() == Some(b.person.as_str())).then_some(())
+    })
+    .await;
+    assert!(read.is_some(), "A never read whose node B's is");
 
     // C's room with B in it.
     let shared = room_with_invite(&c, &b, "c and b").await;
@@ -368,9 +381,8 @@ async fn in_a_room_of_three_only_the_refused_persons_claim_is_refused() {
     assert!(three.is_some(), "A never came into the room of the person it refuses: {:?}", members(&a, &shared).await);
 
     // A block made inside the room names it: the app hides B's words there
-    // (CIRISClient#736). B is known there by the binding of B's room key, which
-    // the unblocked A learns first.
-    unblock(&a, &b).await;
+    // (CIRISClient#736). A learns which member B is with the block standing: a
+    // row of a room both are in is taken (CC 3.4), and nobody here has a name.
     let known = rooms_support::until(180, || async {
         for n in [&a, &b, &c] {
             let _ = n.get("/v1/self/invites").await;
