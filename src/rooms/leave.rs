@@ -763,7 +763,7 @@ impl RoomsHost {
     pub(super) async fn close_a_key_that_reaches_nobody_new(&self, room: &RoomView, voice: &Voice) {
         use ciris_persist::ask::key_grants as kg;
         let Ok(w) = voice.writer().await else { return };
-        let rid = RoomId(room.group.clone());
+        let rid = ciris_edge::rooms::keys::RoomId(room.group.clone());
         let held: Vec<(String, u64)> = {
             let Ok(g) = self.keys().await else { return };
             if g.k().ensure_loaded(&rid).await.is_err() {
