@@ -1,0 +1,119 @@
+# TEST ONLY (never for main).
+name: once-run
+'on':
+  push:
+    branches:
+    - test/0710-once
+permissions:
+  contents: read
+  packages: read
+env:
+  EDGE: c170d11339be9b21543fc474aac6891dbd01865c
+  PERSIST: c03b2531f6d593023566deb78edb781a140fdb82
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/harness-build-setup
+    - run: '.github/edge-copy.sh "$EDGE" "$PERSIST"
+
+        cargo update -p ciris-persist -p ciris-edge -p ciris-verify-core -p ciris-crypto -p ciris-keyring 2>&1 | tail -20
+
+        cargo build --profile harness --bin ciris-server --message-format short
+
+        target/harness/ciris-server --version
+
+        mkdir -p out && cp target/harness/ciris-server out/new && strip --strip-debug out/new
+
+        '
+    - uses: actions/upload-artifact@v4
+      with:
+        name: server-new
+        path: out/new
+        retention-days: 14
+  scenarios:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: all at once 1
+          kind: once
+        - name: all at once 2
+          kind: once
+        - name: all at once 3
+          kind: once
+        - name: all at once 4
+          kind: once
+        - name: all at once 5
+          kind: once
+        - name: after each other 1
+          kind: after
+        - name: two at once
+          kind: two
+    name: ${{ matrix.name }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-new
+        path: bin
+    - env:
+        GH_TOKEN: ${{ github.token }}
+      run: 'sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
+
+        if [ "${{ matrix.kind }}" = groups ]; then B=main; else B=test/call-scale; fi
+
+        pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@$B"
+
+        curl -fsSL --retry 8 --retry-all-errors -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
+
+        gh release download v0.7.9 -R "$GITHUB_REPOSITORY" -p ''ciris-server-v0.7.9-x86_64-unknown-linux-gnu.tar.gz'' -O - | tar xzf - -C bin && mv bin/ciris-server bin/old
+
+        chmod +x bin/new bin/old; bin/old --version; bin/new --version
+
+        '
+    - name: calls
+      if: matrix.kind != 'groups'
+      env:
+        HARNESS_SCALE_IDLE: '4'
+        HARNESS_SCALE_SOURCE: ${{ github.workspace }}/vtest.avi
+      run: "case \"${{ matrix.kind }}\" in\n  two) export HARNESS_SCALE_CELLS=\"2:audio,2:audio,2:audio,2:audio,2:audio,2:audio\" HARNESS_SCALE_SECS=5 HARNESS_SCALE_WARM=3 HARNESS_SCALE_SETTLE=60 HARNESS_SCALE_PACED=1 HARNESS_SCALE_TOGETHER=1;;\n  once) export HARNESS_SCALE_CELLS=\"4:audio,4:audio,4:audio,4:audio\" HARNESS_SCALE_SECS=10 HARNESS_SCALE_WARM=6 HARNESS_SCALE_SETTLE=60 HARNESS_SCALE_PACED=1 HARNESS_SCALE_TOGETHER=1;;\n  after) export HARNESS_SCALE_CELLS=\"4:audio,4:audio,4:audio,4:audio\" HARNESS_SCALE_SECS=10 HARNESS_SCALE_WARM=15 HARNESS_SCALE_SETTLE=120;;\n  room) export HARNESS_SCALE_NODES=6 HARNESS_SCALE_CELLS=\"2:audio,2:audio,2:audio\" HARNESS_SCALE_SECS=5 HARNESS_SCALE_WARM=2 HARNESS_SCALE_PACED=1 HARNESS_SCALE_SETTLE=120;;\nesac\necho \"VERSION c\"; ciris-harness server call_scale --binary bin/new --work \"$RUNNER_TEMP/w\" --rust-log \"info,ciris_edge::mesh=debug\"\n"
+    - name: groups in a row, and rooms of 0.7.9
+      if: matrix.kind == 'groups'
+      run: "for round in 1 2 3; do for v in old new; do\n  echo \"ROUND $round VERSION $v\"\n  CIRIS_HARNESS_TIMES=6 ciris-harness server groups_in_a_row --binary bin/$v --scenarios .github/scen0710 --work \"$RUNNER_TEMP/w/$v$round\" --arrive-wait 300 2>&1 | grep -E '\"step\": \"groups:in_a_row\"|Error' | cut -c1-600 || true\ndone; done\necho \"ROOMS FROM BEFORE\"\nCIRIS_HARNESS_NEWER_BIN=$PWD/bin/new ciris-harness server rooms_from_before --binary bin/old --scenarios .github/scen0710 --work \"$RUNNER_TEMP/w/before\" 2>&1 | grep -E '\"step\": \"rooms:|Error|_NOT' | cut -c1-700\n"
+    - name: keep the logs
+      if: always()
+      run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/node.log "$RUNNER_TEMP"/w/*/*/node.log; do [ -f "$f" ] && cp "$f" "logs/c-$(basename "$(dirname "$(dirname "$f")")")-$(basename "$(dirname "$f")").log"; done; ls logs | wc -l
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: logs ${{ matrix.name }}
+        path: logs
+        retention-days: 14
+  state:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/harness-build-setup
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - run: 'pip install -q "ciris-client[node]>=0.7,<0.9" || pip install -q ciris-client
+
+        .github/edge-copy.sh "$EDGE" "$PERSIST"
+
+        cargo update -p ciris-persist -p ciris-edge -p ciris-verify-core -p ciris-crypto -p ciris-keyring 2>&1 | tail -4
+
+        '
+    - env:
+        RUST_MIN_STACK: '8388608'
+      run: cargo test --no-fail-fast --features test-anchor --message-format short --test claim_split_home_v62 --test calls_two_node_v62 --test server_only_rev20
