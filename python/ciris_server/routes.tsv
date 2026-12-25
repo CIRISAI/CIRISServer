@@ -111,6 +111,7 @@ POST	/v1/chat/{room}/call/relay
 DELETE	/v1/chat/{room}/call/share
 POST	/v1/chat/{room}/call/share
 GET	/v1/chat/{room}/call/share/frames
+POST	/v1/chat/{room}/call/shows
 POST	/v1/chat/{room}/call/stats
 GET	/v1/communities
 POST	/v1/communities

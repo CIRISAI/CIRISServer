@@ -10,7 +10,7 @@
 //! |---|---|
 //! | `large_frames` | every device in the call takes them; false until that is known |
 //! | `frame_budget_bytes` | the largest single frame, a keyframe included, that everybody can take |
-//! | `target_bps` | the line's limit; null: none |
+//! | `target_bps` | what to send at most: the line's limit, and with somebody on an older wire in the call no more than arrives there; null: no limit |
 //! | `path` | the worst among those in the call: `local` (nothing in between), `direct` (a direct link between two networks), `relayed`, `unknown` (the link does not tell; the two ends of one link can differ in it); null: nobody is linked |
 //! | `shows` | what all the OTHER devices in the call can show, `[{codec, max_height}]`, each codec with the smallest height among them; null: nobody else is there |
 //! | `silent` | how many of them have not said what they can show |
@@ -35,9 +35,12 @@ use serde_json::{json, Value};
 /// From this size on a call is one of large frames (Edge 47.9.0: 8 MiB when
 /// everybody is on it).
 const LARGE_FROM: u64 = 4 << 20;
-/// What arrives whole where somebody is on an older wire: measured, 2026-12-25:
-/// 200 KB always, 300 KB never, whatever that wire's own rule (1 MiB) says.
-const SMALL: u64 = 200_000;
+/// What arrives whole where somebody is on an older wire, whatever that wire's
+/// own rule (1 MiB) says. Measured with one node on 0.7.9, 2026-12-25: frames of
+/// 60 and 100 KB all, of 150 KB nine in ten, of 200 KB few.
+const SMALL: u64 = 100_000;
+/// And how much of it: 1.5 Mbit/s all, 3 Mbit/s 87 %, 20 Mbit/s 6 %.
+const SMALL_BPS: u64 = 1_500_000;
 
 /// How a member is reached. The order is from best to worst.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -159,6 +162,16 @@ impl VideoLimits {
         if self.large() { most } else { most.min(SMALL) }
     }
 
+    /// What to send at most, bits a second. While nobody else is linked there is
+    /// nothing to say about anybody's wire.
+    fn target_bps(&self) -> Option<u64> {
+        let old = (!self.large() && self.others.iter().any(|n| self.legs.contains_key(n))).then_some(SMALL_BPS);
+        match (self.bps, old) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// How many others are silent, and what all of them can show.
     fn shared(&self) -> (usize, Value) {
         let said: Vec<&Vec<Show>> = self.others.iter().filter_map(|n| self.shows.get(n)).map(|(_, s)| s).collect();
@@ -187,7 +200,7 @@ impl VideoLimits {
             "type": "video_limits",
             "large_frames": self.large(),
             "frame_budget_bytes": self.frame_budget(),
-            "target_bps": self.bps,
+            "target_bps": self.target_bps(),
             "path": self.legs.iter().filter(|(n, _)| self.others.contains(*n)).map(|(_, p)| *p).max().map(Path::as_str),
             "shows": shows,
             "silent": silent,
@@ -215,7 +228,7 @@ mod tests {
         let v = l.news().expect("the first");
         assert_eq!(
             v,
-            json!({ "type": "video_limits", "large_frames": false, "frame_budget_bytes": 200_000, "target_bps": null, "path": null,
+            json!({ "type": "video_limits", "large_frames": false, "frame_budget_bytes": 100_000, "target_bps": null, "path": null,
                     "shows": null, "silent": 0 })
         );
         assert!(l.news().is_none(), "nothing changed");
@@ -234,8 +247,16 @@ mod tests {
         assert_eq!(l.now()["path"], "unknown", "no claim that a server is in between");
         l.leg_down("b");
         assert_eq!(l.news().expect("gone")["path"], "local");
+        assert_eq!(l.now()["target_bps"], SMALL_BPS, "linked, and nobody says that all are new");
+        l.frame(8 << 20);
+        assert!(l.news().expect("all are new")["target_bps"].is_null());
         l.bitrate(Some(12_000_000));
         assert_eq!(l.news().expect("a limit")["target_bps"], 12_000_000);
+        l.frame(970_752);
+        assert_eq!(l.news().expect("an older one came")["target_bps"], SMALL_BPS, "the lower of the two");
+        l.bitrate(Some(900_000));
+        assert_eq!(l.news().expect("a line slower still")["target_bps"], 900_000);
+        l.frame(8 << 20);
         l.bitrate(None);
         assert!(l.news().expect("no limit")["target_bps"].is_null());
     }
@@ -250,7 +271,7 @@ mod tests {
         assert_eq!((v["large_frames"].as_bool(), v["frame_budget_bytes"].as_u64()), (Some(true), Some(8 << 20)), "{v}");
         l.frame(970_752);
         let v = l.news().expect("an older one joined");
-        assert_eq!((v["large_frames"].as_bool(), v["frame_budget_bytes"].as_u64()), (Some(false), Some(200_000)), "{v}");
+        assert_eq!((v["large_frames"].as_bool(), v["frame_budget_bytes"].as_u64()), (Some(false), Some(SMALL)), "{v}");
         l.frame(50_000);
         assert_eq!(l.news().expect("smaller still")["frame_budget_bytes"], 50_000);
     }
