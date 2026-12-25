@@ -69,7 +69,7 @@ pub(crate) struct HeldReading {
 /// How often the reader thread counts the holders in force: they change only
 /// with a later trust root.
 const HOLDERS_READ_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-/// The same while they could not be read.
+/// The same while they could not be read, or none are in force.
 const HOLDERS_READ_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether the emergency stop is ARMED here (0.7.9, CSD-003): a trust root is
@@ -158,7 +158,11 @@ fn spawn_held_reader(engine: &Arc<Engine>, held: &Arc<HeldReading>) {
                         }
                     };
                     held.set_holders(n);
-                    holders_at = tokio::time::Instant::now() + if n.is_some() { HOLDERS_READ_EVERY } else { HOLDERS_READ_AGAIN };
+                    // No holders is read again soon as well: right after a
+                    // start the trust root may not be in the store yet, and
+                    // "not armed" must not stand for a minute because of it.
+                    let found = n.is_some_and(|n| n > 0);
+                    holders_at = tokio::time::Instant::now() + if found { HOLDERS_READ_EVERY } else { HOLDERS_READ_AGAIN };
                 }
                 drop(engine);
                 let next_regular = tokio::time::Instant::now() + HELD_READ_EVERY;

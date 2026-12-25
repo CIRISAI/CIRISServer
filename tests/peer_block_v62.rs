@@ -187,6 +187,7 @@ async fn a_block_refuses_the_peer_and_leaves_the_room_of_two_only() {
         .collect();
     assert!(left.contains(&pair_room), "the chat of two is left: {got}");
     assert!(!left.contains(&other_room), "a room that is not of two is not left: {got}");
+    assert_eq!(got["block"]["still_together"], json!([]), "Bob is in no larger room of Alice's: {got}");
 
     // Persist reads one refusal of Bob, the row the route named.
     let held = refused(&alice).await;

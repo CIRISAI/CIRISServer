@@ -349,6 +349,24 @@ async fn in_a_room_of_three_only_the_refused_persons_claim_is_refused() {
     wait_held(&a, &shared).await;
     let (st, v) = accept(&a, &shared).await;
     assert_eq!(st, 200, "A accepts C's invitation to a room B is in: {v}");
+
+    // The block names the larger room both are in: the app hides B's words
+    // there (CIRISClient#736). B is known there by the binding of B's room key.
+    let mut last = Value::Null;
+    let mut named = false;
+    for _ in 0..60 {
+        for n in [&a, &b, &c] {
+            let _ = n.get("/v1/self/invites").await;
+        }
+        last = trust(&a, &b, json!({ "trust": "blocked", "refuse": true })).await;
+        named = last["block"]["still_together"].as_array().is_some_and(|l| l.contains(&json!(shared)));
+        if named {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    assert!(named, "the room of three is not named: {last}");
+    assert!(!last["block"]["left_rooms"].as_array().expect("left_rooms").contains(&json!(shared)), "{last}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

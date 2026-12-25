@@ -453,6 +453,39 @@ async fn leave_rooms_of_two(
     (left, not_left)
 }
 
+/// **The larger rooms the owner still shares with `peer`** (0.7.9,
+/// CIRISClient#736): a block does not leave them, and hiding what the peer
+/// writes there is the app's, which has to know which rooms they are. In a
+/// private room a member is told by the binding this node opened for their
+/// room key: a member whose binding it does not hold is not known, so a room
+/// can be missing here and is never named wrongly.
+async fn larger_rooms_shared(
+    st: &ChatState,
+    owner: &Owner,
+    peer: &str,
+    peer_nodes: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for room in st.rooms.rooms_of(&owner.key_id).await.unwrap_or_default() {
+        if room.roster.len() < 3 {
+            continue;
+        }
+        let mut there = st.rooms.person_in_room(&room, peer).await;
+        if !there && room.private {
+            for key in &room.roster {
+                if st.rooms.node_of_room_key(&room.group, key).await.is_some_and(|n| peer_nodes.contains(&n)) {
+                    there = true;
+                    break;
+                }
+            }
+        }
+        if there {
+            out.push(room.group);
+        }
+    }
+    out
+}
+
 /// The peer and the nodes they own (an owner reading that fails reads none).
 async fn peer_nodes_of(st: &ChatState, peer: &str) -> BTreeSet<String> {
     let dir = st.engine.federation_directory();
@@ -587,6 +620,7 @@ async fn block(
     let _ = crate::connect_requests::stop(&st.rooms, &owner.key_id, peer, crate::connect_requests::reason::BLOCKED).await;
     let peer_nodes = peer_nodes_of(st, peer).await;
     let (left, not_left) = leave_rooms_of_two(st, owner, &pen, peer, &peer_nodes).await;
+    let still_together = larger_rooms_shared(st, owner, peer, &peer_nodes).await;
     let held = held_invitations_from(st, peer, &peer_nodes).await;
     let data = crate::federation_peers::peer_state(&st.engine, rec, true).await;
     (
@@ -599,6 +633,7 @@ async fn block(
                 "already_refused": already,
                 "left_rooms": left,
                 "rooms_not_left": not_left,
+                "still_together": still_together,
                 "refuses": REFUSES,
                 "not_yet": not_yet_json(),
                 "held_invitations": held,
