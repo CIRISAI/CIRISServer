@@ -243,6 +243,8 @@ pub struct Joined {
     ended: StdMutex<Option<(&'static str, &'static str)>>,
     waiting: StdMutex<Option<&'static str>>,
     bitrate: StdMutex<Option<u64>>,
+    /// What the app may send, said as one message ([`crate::video_limits`]).
+    limits: StdMutex<crate::video_limits::VideoLimits>,
     /// Edge's `mesh_media_refused_not_on_roster` count when this call was
     /// joined: a rise is a media link refused at open because its peer is not
     /// on the call's roster (edge reads persist's `room_member`).
@@ -315,6 +317,19 @@ impl Joined {
     #[must_use]
     pub fn was_answered(&self) -> bool {
         self.answered.load(Ordering::Acquire)
+    }
+
+    /// What the app may send has changed, perhaps: it hears of it when it has.
+    fn limits_changed(&self, change: impl FnOnce(&mut crate::video_limits::VideoLimits)) {
+        let news = {
+            let mut l = lock(&self.limits);
+            change(&mut l);
+            l.news()
+        };
+        if let Some(v) = news {
+            tracing::info!(target: "ciris_field", room = %crate::field_log::short(&self.room), limits = %v, "call video limits");
+            self.events.put(Some("video_limits".into()), v);
+        }
     }
 
     /// How this device stands in its call, for the choice between two calls of
@@ -1549,12 +1564,14 @@ impl Calls {
             ended: StdMutex::new(None),
             waiting: StdMutex::new(None),
             bitrate: StdMutex::new(None),
+            limits: StdMutex::default(),
             media_refused_at_join,
             field: StdMutex::new(crate::field_log::CallLog::joined(room, &call_id, body.video, opened)),
             answered: AtomicBool::new(false),
             probing: AtomicBool::new(false),
             stranded: StdMutex::new(StrandedState::new(std::time::Instant::now())),
         });
+        j.limits_changed(|_| ());
         // No key to publish under before this device is in the call's group:
         // the stream waits for `Started` (`on_wire_event`).
         let waits = matches!(outcome, JoinOutcome::Waiting { .. });
@@ -1840,8 +1857,10 @@ impl Calls {
                 );
             }
             CallEvent::TargetBitrate { bps } => {
-                *lock(&j.bitrate) = (bps != u64::MAX).then_some(bps);
+                let limit = (bps != u64::MAX).then_some(bps);
+                *lock(&j.bitrate) = limit;
                 j.events.put(Some("bitrate".into()), target_bitrate(bps));
+                j.limits_changed(|l| l.bitrate(limit));
             }
             CallEvent::Reach { linked } => {
                 let now: Vec<String> = linked.iter().map(|p| p.0.to_string()).collect();
@@ -1914,6 +1933,7 @@ impl Calls {
                     Some(format!("leg:{p}")),
                     json!({ "type": "leg_up", "member": voice, "node": p, "path": path.as_str(), "opened_ms": opened_ms }),
                 );
+                j.limits_changed(|l| l.leg_up(&p, path.as_str()));
             }
             CallEvent::LegDown { peer, cause, up_for_ms, .. } => {
                 let p = peer.0.to_string();
@@ -1923,6 +1943,7 @@ impl Calls {
                     json!({ "type": "leg_down", "member": voice, "node": p, "cause": cause, "up_for_ms": up_for_ms,
                             "member_linked": self.other_device_linked(room, j, &p, voice.as_deref()) }),
                 );
+                j.limits_changed(|l| l.leg_down(&p));
             }
             // Once per member and attendee list; they can still join later.
             CallEvent::PeerMustUpdate { peer } => {

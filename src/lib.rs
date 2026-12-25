@@ -270,6 +270,7 @@ pub mod error_chain;
 pub mod media_gate;
 /// Image canonicalize / render (0.5.255, restored at 0.6 rev 7; not wired to a route yet).
 pub mod media_render;
+pub(crate) mod video_limits;
 pub(crate) mod which_call;
 pub mod renditions;
 /// The call frames socket's binary layout, v1 (0.5.246, restored at 0.6 rev 7).
