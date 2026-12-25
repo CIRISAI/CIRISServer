@@ -102,6 +102,12 @@ const WORD_RETRY_EVERY: Duration = Duration::from_secs(2);
 /// spent budget is refused each time.
 const WORD_RATE_WAIT: Duration = Duration::from_secs(10);
 const WORD_RETRY_FOR: Duration = RING_TIMEOUT;
+/// How many more copies of a word go out, [`WORD_RETRY_EVERY`] apart, when
+/// "delivered" may mean another device took it ([`taken_by_another`]).
+const WORD_COPIES: u8 = 4;
+/// A ring for a call that ended here this long ago or less is a copy that was
+/// still under way, not a new ring.
+const LATE_COPY: Duration = Duration::from_secs(5);
 /// At most this many rings from one voice per [`RATE_WINDOW`].
 pub const RATE_MAX: usize = 6;
 /// The receiver rate's window.
@@ -424,6 +430,29 @@ fn by_person<'a>(targets: impl Iterator<Item = &'a Target>) -> BTreeMap<String, 
     out
 }
 
+/// **Whether mail for the room key `key` can be taken by another device than
+/// the one it is sealed to**, so that "delivered" does not say who has it.
+///
+/// A person's FIRST device's room key is also the person's voice in the room,
+/// and mail for the voice is every device's: a later device answers for that
+/// id at the mailbox as well. A ring sealed to the first device reached only
+/// the second while the first had no link; the second could not open it, its
+/// mailbox had acknowledged it, and the caller never sent it again (Agent's
+/// slow line, 2026-12-25: 3 of 6 calls never rang). In short: a phone briefly
+/// out of reach never rang while the person's laptop was on.
+fn taken_by_another(key: &str, seated: &[SeatedDevice]) -> bool {
+    seated.iter().any(|d| d.voice == key && d.key != key)
+}
+
+/// What this node knows of a call it was rung for and is not rung for again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Past {
+    /// Declined here, with the reason: the caller is told again.
+    Declined(String),
+    /// Its ring ended (stopped, or answered elsewhere).
+    Ended,
+}
+
 /// One voice's rings in the window: when each call was first rung, and its id.
 type RingLog = VecDeque<(Instant, [u8; 32])>;
 
@@ -432,6 +461,8 @@ pub(crate) struct RingState {
     incoming: StdMutex<HashMap<String, Incoming>>,
     outgoing: StdMutex<HashMap<String, Outgoing>>,
     rate: StdMutex<HashMap<String, RingLog>>,
+    /// The last calls that rang here and are over ([`Past`]), newest last.
+    past: StdMutex<VecDeque<([u8; 32], Instant, Past)>>,
     bus: tokio::sync::broadcast::Sender<serde_json::Value>,
 }
 
@@ -441,6 +472,7 @@ impl Default for RingState {
             incoming: StdMutex::new(HashMap::new()),
             outgoing: StdMutex::new(HashMap::new()),
             rate: StdMutex::new(HashMap::new()),
+            past: StdMutex::new(VecDeque::new()),
             bus: tokio::sync::broadcast::channel(64).0,
         }
     }
@@ -499,6 +531,26 @@ impl RingState {
         }
         q.push_back((now, *call_id));
         true
+    }
+
+    /// Keep what became of a call's ring here (the last 32).
+    fn note_past(&self, call_id: [u8; 32], past: Past) {
+        let mut q = lock(&self.past);
+        q.retain(|(c, _, _)| *c != call_id);
+        q.push_back((call_id, Instant::now(), past));
+        while q.len() > 32 {
+            q.pop_front();
+        }
+    }
+
+    /// What a ring for `call_id` finds here: a call declined on this device
+    /// stays declined, and one whose ring just ended does not ring again from
+    /// a copy that was still under way ([`LATE_COPY`]).
+    fn past_of(&self, call_id: &[u8; 32], now: Instant) -> Option<Past> {
+        lock(&self.past)
+            .iter()
+            .find(|(c, at, p)| c == call_id && (matches!(p, Past::Declined(_)) || now.duration_since(*at) < LATE_COPY))
+            .map(|(_, _, p)| p.clone())
     }
 
     /// End this node's incoming ring in `room` (if it is `call_id`, or any
@@ -590,16 +642,24 @@ impl Calls {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        if matches!(word_again(Some(&out)), Again::Wait | Again::Send | Again::Later) {
+        let copies = if taken_by_another(key, &self.rooms.seated_devices(msg.room()).await) { WORD_COPIES } else { 0 };
+        let again = match word_again(Some(&out)) {
+            Again::Wait | Again::Send | Again::Later => true,
+            Again::Arrived => copies > 0,
+            Again::Never => false,
+        };
+        if again {
             if let Some(me) = self.self_arc() {
                 let (key, kem, from) = (key.to_owned(), kem.to_vec(), from.clone());
-                tokio::spawn(async move { me.repeat_word(&key, &kem, &msg, &from, id).await });
+                tokio::spawn(async move { me.repeat_word(&key, &kem, &msg, &from, id, copies).await });
             }
         }
         Ok(out)
     }
 
-    async fn repeat_word(&self, key: &str, kem: &[u8], msg: &Wire, from: &From, mut id: [u8; 16]) {
+    /// Until it is delivered; with `copies`, that many times more after that
+    /// ([`taken_by_another`]). A word heard twice changes nothing.
+    async fn repeat_word(&self, key: &str, kem: &[u8], msg: &Wire, from: &From, mut id: [u8; 16], mut copies: u8) {
         let until = Instant::now() + WORD_RETRY_FOR;
         let mut again = 0u32;
         while Instant::now() < until {
@@ -608,6 +668,13 @@ impl Calls {
                 () = crate::node_control::stopping() => return,
             }
             match word_again(self.rooms.envelope_outcome(&id).as_deref()) {
+                Again::Arrived if copies > 0 => {
+                    copies -= 1;
+                    match self.send_ring(key, kem, msg, from).await {
+                        Ok(next) => id = next,
+                        Err(_) => return,
+                    }
+                }
                 Again::Arrived => {
                     if again > 0 {
                         tracing::info!(room = %msg.room(), again, "call: an answer, decline or end arrived after it was sent again");
@@ -804,6 +871,25 @@ impl Calls {
                     }
                     return;
                 }
+                match self.ring.past_of(&call_id, Instant::now()) {
+                    // The caller rings on after a no: it never heard it. It is
+                    // told again, and nothing rings here.
+                    Some(Past::Declined(reason)) => {
+                        let me = From {
+                            voice: my_voice.clone(),
+                            key: Some(my_key.clone()),
+                            kem: self.rooms.voice_kem_of(&my_key).await.unwrap_or_default(),
+                        };
+                        let no = Wire::Decline { room: room.clone(), call_id, reason, live_call: None };
+                        match self.send_word(from.address(), &from.kem, no, &me, Duration::ZERO).await {
+                            Ok(_) => tracing::info!(room = %room, "call: rung again for a call declined here; the caller is told again"),
+                            Err(e) => tracing::info!(room = %room, error = %e, "call: could not tell the caller again that this was declined"),
+                        }
+                        return;
+                    }
+                    Some(Past::Ended) => return,
+                    None => {}
+                }
                 let i = Incoming {
                     call_id,
                     caller: from,
@@ -877,6 +963,7 @@ impl Calls {
                 if !matches!(why, "answered" | "answered_elsewhere") {
                     crate::call_routes::mark_call_over(call_id);
                 }
+                self.ring.note_past(call_id, Past::Ended);
                 let _ = self.ring.end_incoming(&room, Some(&call_id), why);
             }
             Wire::Decline {
@@ -1077,6 +1164,9 @@ impl Calls {
         // whose ring was delivered at least once.
         let mut sent_at: HashMap<String, Instant> = to.iter().map(|d| (d.key.clone(), started)).collect();
         let mut reached: HashSet<String> = HashSet::new();
+        // The targets whose "delivered" may be another device's: rung again
+        // for as long as the ring lasts.
+        let unsure: HashSet<String> = to.iter().filter(|d| taken_by_another(&d.key, &to)).map(|d| d.key.clone()).collect();
         // When each linked member's leg was first seen up during this ring.
         let mut leg_since: HashMap<String, Instant> = HashMap::new();
         let (why, joined) = loop {
@@ -1139,7 +1229,7 @@ impl Calls {
                     .iter()
                     .filter(|(k, t)| {
                         let since = sent_at.get(*k).map_or(RING_RETRY_EVERY, |at| at.elapsed());
-                        ring_again(t.state, since, started.elapsed())
+                        ring_again(t.state, unsure.contains(*k), since, started.elapsed())
                     })
                     .map(|(k, _)| k.clone())
                     .collect()
@@ -1149,7 +1239,11 @@ impl Calls {
                 sent_at.insert(k.clone(), Instant::now());
                 match self.send_ring(&k, &d.kem, &ring, &from).await {
                     Ok(id) => {
-                        tracing::info!(room = %room, "call: a ring that was not delivered is sent again");
+                        if unsure.contains(&k) {
+                            tracing::debug!(room = %room, "call: a ring another device of this person may have taken is sent again");
+                        } else {
+                            tracing::info!(room = %room, "call: a ring that was not delivered is sent again");
+                        }
                         if let Some(o) = lock(&self.ring.outgoing).get_mut(&room) {
                             if let Some(t) = o.targets.get_mut(&k) {
                                 (t.state, t.id) = ("ringing", id);
@@ -1288,6 +1382,7 @@ impl Calls {
         // Declined here: pressing call afterwards starts a call, it does not
         // walk into the one just declined.
         crate::call_routes::mark_call_over(i.call_id);
+        self.ring.note_past(i.call_id, Past::Declined(reason.to_owned()));
         let told = match from {
             Some(from) => {
                 let msg = Wire::Decline {
@@ -1390,12 +1485,14 @@ pub(crate) fn switches_to_live_call(_opened: bool, answered: bool, own: &[u8; 32
     !answered && own == rung && live != own
 }
 
-/// Whether a rung member is rung again now: its ring was not delivered
-/// (`unreachable`), the last ring went out at least [`RING_RETRY_EVERY`] ago,
-/// and a retry still has time to be answered before [`RING_TIMEOUT`].
+/// Whether a rung device is rung again now: its ring was not delivered
+/// (`unreachable`), or "delivered" may be another device's word (`unsure`,
+/// [`taken_by_another`]); the last ring went out at least
+/// [`RING_RETRY_EVERY`] ago, and a retry still has time to be answered before
+/// [`RING_TIMEOUT`]. A device that rings already does not ring twice.
 #[must_use]
-pub(crate) fn ring_again(state: &str, since_sent: Duration, elapsed: Duration) -> bool {
-    state == "unreachable" && since_sent >= RING_RETRY_EVERY && elapsed + Duration::from_secs(3) < RING_TIMEOUT
+pub(crate) fn ring_again(state: &str, unsure: bool, since_sent: Duration, elapsed: Duration) -> bool {
+    (state == "unreachable" || (unsure && state == "ringing")) && since_sent >= RING_RETRY_EVERY && elapsed + Duration::from_secs(3) < RING_TIMEOUT
 }
 
 /// The caller's `no_answer {why}` when the ring ran out: `unreachable` if a
@@ -1447,15 +1544,48 @@ mod tests {
     #[test]
     fn an_undelivered_ring_is_sent_again_spaced_within_the_receivers_rate() {
         let s = Duration::from_secs;
-        assert!(ring_again("unreachable", RING_RETRY_EVERY, s(10)));
-        assert!(!ring_again("unreachable", s(2), s(10)), "too soon after the last ring");
-        assert!(!ring_again("ringing", RING_RETRY_EVERY, s(10)), "delivered or pending: no second ring");
-        assert!(!ring_again("declined", RING_RETRY_EVERY, s(10)));
-        assert!(!ring_again("unreachable", RING_RETRY_EVERY, RING_TIMEOUT - s(1)), "no time left to answer");
+        assert!(ring_again("unreachable", false, RING_RETRY_EVERY, s(10)));
+        assert!(!ring_again("unreachable", false, s(2), s(10)), "too soon after the last ring");
+        assert!(!ring_again("ringing", false, RING_RETRY_EVERY, s(10)), "delivered or pending: no second ring");
+        assert!(ring_again("ringing", true, RING_RETRY_EVERY, s(10)), "another device may have taken it");
+        assert!(!ring_again("ringing", true, s(2), s(10)), "too soon after the last ring");
+        assert!(!ring_again("declined", true, RING_RETRY_EVERY, s(10)), "a no is a no, whoever took the ring");
+        assert!(!ring_again("busy", true, RING_RETRY_EVERY, s(10)));
+        assert!(!ring_again("unreachable", false, RING_RETRY_EVERY, RING_TIMEOUT - s(1)), "no time left to answer");
         // The first ring and every retry in one ring fit the receiver's limit.
         let rings = 1 + RING_TIMEOUT.as_secs() / RING_RETRY_EVERY.as_secs();
         assert!(usize::try_from(rings).unwrap() <= RATE_MAX, "{rings} rings in one ring > RATE_MAX");
         assert!(RING_TIMEOUT <= RATE_WINDOW);
+    }
+
+    /// The person's first device has the voice as its key, and a later device
+    /// answers for the voice too; a later device's own key is its alone.
+    #[test]
+    fn only_a_first_device_with_a_later_one_beside_it_is_unsure() {
+        let d = |voice: &str, key: &str| SeatedDevice { voice: voice.into(), key: key.into(), kem: Vec::new() };
+        let seated = [d("bob", "bob"), d("bob", "bob-laptop"), d("ann", "ann")];
+        assert!(taken_by_another("bob", &seated), "the laptop answers for bob as well");
+        assert!(!taken_by_another("bob-laptop", &seated));
+        assert!(!taken_by_another("ann", &seated), "one device: delivered is delivered");
+    }
+
+    /// A copy of a ring does not ring again after a no, nor just after the
+    /// ring ended; a later ring of a call that only ended does.
+    #[test]
+    fn a_ring_that_is_over_here_does_not_start_again_from_a_copy() {
+        let r = RingState::default();
+        let now = Instant::now();
+        assert_eq!(r.past_of(&[1; 32], now), None);
+        r.note_past([1; 32], Past::Declined("busy".into()));
+        r.note_past([2; 32], Past::Ended);
+        let later = Instant::now() + LATE_COPY + Duration::from_secs(1);
+        assert_eq!(r.past_of(&[1; 32], later), Some(Past::Declined("busy".into())), "a no stands");
+        assert_eq!(r.past_of(&[2; 32], Instant::now()), Some(Past::Ended));
+        assert_eq!(r.past_of(&[2; 32], later), None, "rung again in the same call, later");
+        for n in 3..60 {
+            r.note_past([n; 32], Past::Ended);
+        }
+        assert_eq!(r.past_of(&[1; 32], later), None, "only the last ones are kept");
     }
 
     #[test]
