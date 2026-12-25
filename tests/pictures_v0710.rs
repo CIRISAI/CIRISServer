@@ -90,7 +90,8 @@ async fn send(n: &rooms_support::Node, room: &str, name: &str, mime: &str, bytes
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_picture_is_shown_as_a_copy_and_only_to_who_may_see_it() {
     let _serial = ONE_AT_A_TIME.lock().await;
-    let a = rooms_support::node("pics", 0x91, None).await;
+    // With a mesh: a private room's keys are kept by its service.
+    let a = rooms_support::node("pics", 0x91, Some((([127, 0, 0, 1], free_port()).into(), Vec::new()))).await;
     if let Err(e) = &a.claimed {
         panic!("claim: {e}");
     }
@@ -262,7 +263,9 @@ async fn a_picture_taken_back_is_gone_on_both_sides() {
             .unwrap_or_else(|| panic!("{} never heard that {name} was taken back", n.name));
             assert!(gone["file"].is_null() && gone["picture"].is_null(), "{}: the row of a picture that was taken back still names it: {gone}", n.name);
             let (st, _, body) = ask(n, &at, true).await;
-            assert!(matches!(st.as_u16(), 404 | 410), "{}: {name} was handed out after it was taken back: {st} {}", n.name, String::from_utf8_lossy(&body));
+            assert_eq!((st.as_u16(), reason(&body).as_str()), (410, "files.withdrawn"), "{}: {name} after it was taken back: {}", n.name, String::from_utf8_lossy(&body));
+            let (st, v) = n.get(&format!("/v1/chat/{room}/files/{row}")).await;
+            assert_eq!((st.as_u16(), v["reason_id"].as_str()), (410, Some("files.withdrawn")), "{}: the original of {name}: {v}", n.name);
         }
     }
     for n in [&a, &b] {

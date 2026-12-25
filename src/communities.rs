@@ -1994,13 +1994,15 @@ pub(crate) async fn open_file(st: &ChatState, headers: &HeaderMap, id: &str, row
             row,
         ));
     };
+    // Taken back first: such a row does not open on its author's own devices
+    // either, and "not here yet" would be waited for without end.
+    if m.status != "live" {
+        return Err(refuse(StatusCode::GONE, "files.withdrawn", format!("the file row is {}", m.status)));
+    }
     // A `file:v1` row carries no bytes (CC): they are one blob on persist's
     // blob plane, addressed by the row's `digest`.
     if let Some(why) = m.unopened {
         return Err(refuse(StatusCode::CONFLICT, "files.bytes_not_held", format!("the file's row did not open: {why}")));
-    }
-    if m.status != "live" {
-        return Err(refuse(StatusCode::GONE, "files.withdrawn", format!("the file row is {}", m.status)));
     }
     // A file sent IN a message: its bytes are in the message's own (sealed)
     // body, so they are here whenever the message opened here.
