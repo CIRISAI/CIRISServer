@@ -4497,9 +4497,9 @@ impl RoomsHost {
         // A member who left since the last write here: the keys close first,
         // so this write mints an epoch they are not granted (#1071).
         self.close_ends_before_write(room, voice).await;
-        // And for any removal the current epoch does not cover, an evicted
-        // device of a member who stays included (round 5).
-        self.rotate_for_uncovered_removals(room).await;
+        // And where this voice's key does not cover a removal, or none of its
+        // grants concluded.
+        self.close_a_key_that_reaches_nobody_new(room, voice).await;
         let rid = RoomId(room.group.clone());
         let minter = w.iss().to_owned();
         let current = {
@@ -4553,9 +4553,14 @@ impl RoomsHost {
             }
         }
         let at = now_ms();
+        // The number: one more than the greatest this device's key store holds,
+        // and than any its voice's grant rows name. The rows count for a home
+        // that was put back from an older copy: two keys under one number read
+        // as one, and somebody could not open what is sealed.
+        let by_rows = self.newest_epoch_by_rows(room, w).await;
         let (name, handle) = {
             let g = self.keys().await?;
-            let e = g.k().next_epoch(&rid, &minter);
+            let e = g.k().next_epoch(&rid, &minter).max(by_rows.map_or(1, |n| n.saturating_add(1)));
             g.k().mint(&rid, &minter, e, at).await.map_err(keys_err)?
         };
         tracing::info!(room = %room.group, epoch = name.epoch, "rooms: minted an epoch key");
