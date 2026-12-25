@@ -350,32 +350,28 @@ async fn in_a_room_of_three_only_the_refused_persons_claim_is_refused() {
     let (st, v) = accept(&a, &shared).await;
     assert_eq!(st, 200, "A accepts C's invitation to a room B is in: {v}");
 
-    // The block names the larger room both are in: the app hides B's words
-    // there (CIRISClient#736). B is known there by the binding of B's room key.
+    // Past the founder alone an admission waits for the members' voices: B says
+    // yes to A. (A's block of B asks nothing of B.)
     let three = rooms_support::until(120, || async {
-        for n in [&a, &b, &c] {
+        for n in [&c, &b] {
             let _ = n.get("/v1/self/invites").await;
+            let (_, v) = n.get(&format!("/v1/chat/{shared}/pending")).await;
+            for p in v["pending"].as_array().into_iter().flatten().filter(|p| p["may_voice"] == json!(true)) {
+                let Some(id) = ["attestation_id", "row", "id"].iter().find_map(|k| p[*k].as_str()) else { continue };
+                let _ = n.post(&format!("/v1/chat/{shared}/pending/{id}/voice"), json!({})).await;
+            }
         }
+        let _ = a.get("/v1/self/invites").await;
         (members(&a, &shared).await == Some(3)).then_some(())
     })
     .await;
-    assert!(three.is_some(), "A never saw the three in the room: {:?}", members(&a, &shared).await);
-    let still_together = || async {
-        for n in [&a, &b, &c] {
-            let _ = n.get("/v1/self/invites").await;
-        }
-        let got = trust(&a, &b, json!({ "trust": "blocked", "refuse": true })).await;
-        let l = got["block"]["still_together"].as_array().expect("still_together").contains(&json!(shared));
-        assert!(!got["block"]["left_rooms"].as_array().expect("left_rooms").contains(&json!(shared)), "{got}");
-        l.then_some(())
-    };
-    // 1. Blocked before they met in the room.
-    let t0 = std::time::Instant::now();
-    let before = rooms_support::until(45, &still_together).await.is_some();
-    println!("blocked before the room: named {before} after {} s", t0.elapsed().as_secs());
-    // 2. Blocked when both were in it and A knew who B is there.
+    assert!(three.is_some(), "A never came into the room of the person it refuses: {:?}", members(&a, &shared).await);
+
+    // A block made inside the room names it: the app hides B's words there
+    // (CIRISClient#736). B is known there by the binding of B's room key, which
+    // the unblocked A learns first.
     unblock(&a, &b).await;
-    let known = rooms_support::until(120, || async {
+    let known = rooms_support::until(180, || async {
         for n in [&a, &b, &c] {
             let _ = n.get("/v1/self/invites").await;
         }
@@ -384,10 +380,10 @@ async fn in_a_room_of_three_only_the_refused_persons_claim_is_refused() {
         room["members"].as_array()?.iter().any(|m| m["person"] == json!(b.person)).then_some(())
     })
     .await;
-    println!("unblocked: A knows B in the room {} after {} s", known.is_some(), t0.elapsed().as_secs());
-    let after = rooms_support::until(20, &still_together).await.is_some();
-    println!("blocked in the room: named {after}");
-    assert!(known.is_some() && after, "the room of three is not named: known {} named {after}", known.is_some());
+    assert!(known.is_some(), "A never learned which member B is; A's notes {:?}", a.rooms.notes());
+    let got = trust(&a, &b, json!({ "trust": "blocked", "refuse": true })).await;
+    assert!(got["block"]["still_together"].as_array().expect("still_together").contains(&json!(shared)), "the room is not named: {got}");
+    assert!(!got["block"]["left_rooms"].as_array().expect("left_rooms").contains(&json!(shared)), "{got}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
