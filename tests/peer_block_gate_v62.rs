@@ -135,20 +135,30 @@ async fn wait_held(n: &Node, room: &str) {
     assert!(got.is_some(), "{} never held the invitation to {room}", n.name);
 }
 
-/// `n` never holds `room`: the gate refuses it (its counter moves) and the
-/// inbox stays without it.
+/// How often `n`'s mesh dropped the mail of a refused peer unread: from Edge
+/// 47.9.0 on, where the store can tell whose node the mail came from (that node
+/// is announced). Mail that came by way of another node, or from a node nobody
+/// knows the owner of, still reaches the gate.
+fn dropped_by_the_mesh(n: &Node) -> u64 {
+    n.mesh.as_ref().and_then(|m| m.metrics_totals().get("mesh_mail_refused_peer").copied()).unwrap_or(0)
+}
+
+/// `n` never holds `room`: the gate refuses it, or the mesh before it (a
+/// counter moves), and the inbox stays without it.
 async fn never_held(n: &Node, room: &str, refused_before: u64) {
     let deadline = std::time::Instant::now() + Duration::from_secs(QUIET_S.max(60));
     let mut seen_refused = false;
     while std::time::Instant::now() < deadline {
         assert!(!holds(n, room).await, "{} holds the invitation to {room} from a refused peer", n.name);
-        if ciris_server::peer_block::invitations_refused() > refused_before {
+        let (gate, mesh) = (ciris_server::peer_block::invitations_refused() - refused_before, dropped_by_the_mesh(n));
+        if gate + mesh > 0 {
+            println!("{}: refused by the gate {gate}, dropped by the mesh {mesh}", n.name);
             seen_refused = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    assert!(seen_refused, "the gate never refused an invitation to {room} (did it arrive?)");
+    assert!(seen_refused, "neither the gate nor the mesh refused an invitation to {room} (did it arrive?)");
     // A further quiet window: nothing is held later either.
     for _ in 0..(QUIET_S * 2) {
         assert!(!holds(n, room).await, "{} held the invitation to {room} later", n.name);
