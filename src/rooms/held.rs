@@ -30,6 +30,10 @@ use super::{bytes_of, cde, now_ms, row_hex, text_of, Outgoing, RoomsHost, RowId,
 
 /// The first repeat: past the time a killed node's links still stand.
 const FIRST_REPEAT: Duration = Duration::from_secs(30);
+/// The next: past the minute in which a recipient before 0.7.10 takes no more
+/// than 20 letters. What a mail node passed on to it above that is gone, and the
+/// first repeat falls into the same minute (CIRISServer#1130).
+const NEXT_REPEAT: Duration = Duration::from_secs(75);
 /// A later one, for a mail node that restarted meanwhile.
 const LATER_REPEAT: Duration = Duration::from_secs(1_800);
 /// As long as a mail node keeps an envelope: one that lives longer (a leave to
@@ -44,9 +48,11 @@ const SECOND_COPY_MS: u64 = 20_000;
 pub(super) fn next_repeat(e: &Outgoing, left_s: u64) -> Option<Duration> {
     let wait = match (e.kind.as_str(), e.repeats) {
         ("answer" | "propose" | "invite", 0) => FIRST_REPEAT,
-        ("propose", 1) => LATER_REPEAT,
-        // A no has no effect to wait for: once more, as an invitation.
-        ("answer", 1) if e.yes => LATER_REPEAT,
+        ("propose" | "invite", 1) => NEXT_REPEAT,
+        ("propose", 2) => LATER_REPEAT,
+        // A no has no effect to wait for: once more, and that is all.
+        ("answer", 1) if e.yes => NEXT_REPEAT,
+        ("answer", 2) if e.yes => LATER_REPEAT,
         // This person's rows for a contact they added; no room is named.
         ("rows", 0) if e.room.is_empty() => FIRST_REPEAT,
         // Kept for days on purpose.
@@ -199,13 +205,13 @@ mod tests {
             (0..6).map_while(|n| next_repeat(&Outgoing { yes, ..sent(kind, room, n) }, life)).map(|d| d.as_secs()).collect()
         };
         let waits = |kind: &str, room: &str| of(kind, room, false);
-        assert_eq!(of("answer", "room-1", true), [30, 1_800]);
+        assert_eq!(of("answer", "room-1", true), [30, 75, 1_800]);
         assert_eq!(waits("answer", "room-1"), [30], "a no");
-        assert_eq!(waits("propose", "room-1"), [30, 1_800]);
-        assert_eq!(waits("invite", "room-1"), [30]);
+        assert_eq!(waits("propose", "room-1"), [30, 75, 1_800]);
+        assert_eq!(waits("invite", "room-1"), [30, 75]);
         assert_eq!(waits("rows", ""), [30], "a contact's rows");
         assert!(waits("rows", "room-1").is_empty() && waits("binding", "room-1").is_empty());
-        assert_eq!(next_repeat(&sent("propose", "room-1", 1), 1_000), None, "its life ends before");
+        assert_eq!(next_repeat(&sent("propose", "room-1", 2), 1_000), None, "its life ends before");
         // A leave to an own device lives for days: again whenever a mail node
         // has let go of it.
         let days = 14 * 86_400;
