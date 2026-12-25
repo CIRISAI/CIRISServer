@@ -1,0 +1,49 @@
+# TEST ONLY (branch test/0710-call-joins, never for main): four people join one audio call at once, again and again,
+# with Edge's mesh log in full. For CIRISServer#1120 and CIRISEdge#1245: where does the first Commit spend its time?
+name: call-joins-run
+on:
+  push:
+    branches: [test/0710-call-joins]
+permissions: {contents: read}
+jobs:
+  joins:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix: {round: [1, 2, 3]}
+    name: joins (${{ matrix.round }})
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: tools and the tested file of 0.7.9
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
+          pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@test/call-scale"
+          curl -fsSL -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
+          mkdir -p bin && gh release download test-0.7.9-991ba05e -R "$GITHUB_REPOSITORY" -p '*manylinux*x86_64.whl' -D bin
+          sha256sum bin/*.whl
+          pip install -q bin/*.whl && cp "$(command -v ciris-server)" bin/server
+          bin/server --version; nproc
+      - name: four people join at once
+        env:
+          HARNESS_SCALE_CELLS: "4:audio,4:audio,4:audio,4:audio"
+          HARNESS_SCALE_SECS: "10"
+          HARNESS_SCALE_WARM: "15"
+          HARNESS_SCALE_SETTLE: "120"
+          HARNESS_SCALE_IDLE: "4"
+          HARNESS_SCALE_SOURCE: ${{ github.workspace }}/vtest.avi
+        run: ciris-harness server call_scale --binary bin/server --work "$RUNNER_TEMP/w" --rust-log "info,ciris_edge::mesh=debug"
+      - name: what the logs say of forks
+        if: always()
+        run: |
+          mkdir -p logs
+          for f in "$RUNNER_TEMP"/w/*/node.log "$RUNNER_TEMP"/w/*/*/node.log; do
+            [ -f "$f" ] || continue
+            n=$(basename "$(dirname "$f")"); cp "$f" "logs/$n.log"
+            echo "== $n: $(wc -l < "$f") lines, forks $(grep -c StartsForked "$f"), slow mail passes $(grep -c 'slow mail pass' "$f")"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "joins-logs-${{ matrix.round }}", path: logs, retention-days: 14}
