@@ -1,0 +1,43 @@
+# TEST ONLY, never merged: one test, many times, with the server's own log and all its threads when it hangs.
+name: restart-loop
+on:
+  push:
+    branches: ["test/079-restart-loop*"]
+jobs:
+  loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2]
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: deps
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/azure-cli.list
+          sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' /etc/apt/apt-mirrors.txt /etc/apt/sources.list 2>/dev/null || true
+          sudo apt-get update && sudo apt-get install -y libtss2-dev libsqlite3-dev pkg-config libssl-dev libudev-dev gdb
+      - name: build
+        run: cargo test --locked --features test-anchor --test claimed_node_restarts --no-run
+      - name: loop
+        run: |
+          T=$(ls -t target/debug/deps/claimed_node_restarts-* | grep -v '\.d$' | head -1); echo "$T"; mkdir -p out; bad=0
+          for i in $(seq 1 90); do
+            ( sleep 16; for p in $(pgrep -x ciris-server); do sudo gdb -p $p -batch -ex 'thread apply all bt 14' > out/$i-$p.gdb 2>&1; done ) & W=$!
+            s=$(date +%s); timeout 170 $T --nocapture > out/$i.log 2>&1; rc=$?; e=$(( $(date +%s)-s )); kill $W 2>/dev/null || true
+            echo "round $i rc=$rc ${e}s"
+            if [ $rc != 0 ]; then bad=$((bad+1)); tail -15 out/$i.log; for d in /tmp/ciris-restart-*; do echo "== $d"; tail -60 $d/boot3.log; tail -25 $d/boot2.log; cp -r $d/*.log out/ 2>/dev/null || true; done; fi
+            pkill -x ciris-server || true; rm -rf /tmp/ciris-restart-*
+          done
+          echo "BAD ROUNDS: $bad of 90"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "loop-${{ matrix.n }}", path: out}
