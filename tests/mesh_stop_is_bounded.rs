@@ -63,6 +63,29 @@ async fn a_short_deadline_bounds_the_whole_mesh_step() {
     );
 }
 
+/// A stop that runs out of time is let go half way. The layer's own runtime
+/// went down with it, in the middle of an async context, and that panics: the
+/// rest of the node's stop was skipped (seen in 12 of 60 stops of 0.7.8). It
+/// must end quietly, and what was begun must still be carried out: the port is
+/// free again soon after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_without_enough_time_does_not_panic_and_still_ends() {
+    for (name, seed, deadline) in [("stop-none", 0x74, Duration::ZERO), ("stop-little", 0x75, Duration::from_millis(3))] {
+        let listen: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+        let a = rooms_support::node(name, seed, Some((listen, Vec::new()))).await;
+        let mesh = a.mesh.clone().expect("the mesh started");
+        assert!(TcpListener::bind(listen).is_err(), "premise: the mesh holds its port");
+        mesh.shutdown(deadline).await;
+        let t0 = Instant::now();
+        while TcpListener::bind(listen).is_err() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "{name}: the port is still held; the stop was not carried out");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        println!("{name}: the port was free after {:?}", t0.elapsed());
+        let _ = std::fs::remove_dir_all(&a.home);
+    }
+}
+
 /// What the issue asks for once edge's tasks end when told (edge's next
 /// release): an idle node's mesh stops in well under a second, never at the
 /// abort. Ignored until the server pins that edge; run it with `--ignored`
