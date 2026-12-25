@@ -1,0 +1,66 @@
+# TEST ONLY (branch test/0710-limits, never for main): how many people a call carries, with the limits taken off.
+name: limits-run
+on:
+  push:
+    branches: [test/0710-limits]
+permissions: {contents: read, packages: read}
+env:
+  EDGE: c170d11339be9b21543fc474aac6891dbd01865c
+  PERSIST: c03b2531f6d593023566deb78edb781a140fdb82
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/harness-build-setup
+      - run: |
+          .github/edge-copy.sh "$EDGE" "$PERSIST"
+          cargo update -p ciris-persist -p ciris-edge -p ciris-verify-core -p ciris-crypto -p ciris-keyring 2>&1 | tail -20
+          cargo build --profile harness --bin ciris-server --message-format short
+          target/harness/ciris-server --version
+          mkdir -p out && cp target/harness/ciris-server out/new && strip --strip-debug out/new
+      - uses: actions/upload-artifact@v4
+        with: {name: server-limits, path: out/new, retention-days: 14}
+  calls:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: "sound 5", nodes: 5, cells: "5:audio,5:audio,5:audio"}
+          - {name: "sound 6", nodes: 6, cells: "6:audio,6:audio,6:audio"}
+          - {name: "sound 8", nodes: 8, cells: "8:audio,8:audio,8:audio"}
+          - {name: "video 3", nodes: 3, cells: "3:360p,3:720p,3:1080p"}
+          - {name: "video 4", nodes: 4, cells: "4:360p,4:720p,4:1080p"}
+          - {name: "sound 5 at once", nodes: 5, cells: "5:audio,5:audio,5:audio", once: "1"}
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - uses: actions/download-artifact@v4
+        with: {name: server-limits, path: bin}
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
+          pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@test/call-scale"
+          curl -fsSL --retry 8 --retry-all-errors -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
+          chmod +x bin/new; bin/new --version; nproc
+      - env:
+          HARNESS_SCALE_NODES: ${{ matrix.nodes }}
+          HARNESS_SCALE_CELLS: ${{ matrix.cells }}
+          HARNESS_SCALE_SECS: "30"
+          HARNESS_SCALE_WARM: "5"
+          HARNESS_SCALE_PACED: "1"
+          HARNESS_SCALE_SETTLE: "120"
+          HARNESS_SCALE_IDLE: "4"
+          HARNESS_SCALE_SOURCE: ${{ github.workspace }}/vtest.avi
+        run: |
+          [ -n "${{ matrix.once }}" ] && export HARNESS_SCALE_TOGETHER=1
+          echo "VERSION new"; ciris-harness server call_scale --binary bin/new --work "$RUNNER_TEMP/w" --rust-log info || echo "RUN FAILED"
+      - if: always()
+        run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$f")").log"; done; ls logs | wc -l
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "logs ${{ matrix.name }}", path: logs, retention-days: 14}
