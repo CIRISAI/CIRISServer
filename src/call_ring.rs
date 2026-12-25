@@ -67,6 +67,7 @@ use serde_json::json;
 
 use crate::call_routes::Calls;
 use crate::rooms::SeatedDevice;
+use crate::video_limits::Show;
 use crate::which_call::{which, Does, Heard, Here, LET_IN_WITHIN};
 
 /// A ring envelope's ttl, seconds.
@@ -109,6 +110,8 @@ const WORD_COPIES: u8 = 4;
 /// A ring for a call that ended here this long ago or less is a copy that was
 /// still under way, not a new ring.
 const LATE_COPY: Duration = Duration::from_secs(5);
+/// So many entries of another device's `shows` are read.
+const SHOWS_READ: usize = 16;
 /// At most this many rings from one voice per [`RATE_WINDOW`].
 pub const RATE_MAX: usize = 6;
 /// The receiver rate's window.
@@ -212,6 +215,15 @@ pub enum Wire {
         reason: String,
         live_call: Option<[u8; 32]>,
     },
+    /// To every other device in the call: what the app of this one can show
+    /// ([`crate::video_limits`]), and when it said so by this device's clock. A
+    /// node before 0.7.10 does not know the word and drops it.
+    Shows {
+        room: String,
+        call_id: [u8; 32],
+        at_ms: u64,
+        shows: Vec<Show>,
+    },
 }
 
 /// Who a ring message says sent it: a voice in the room, the room key of the
@@ -250,7 +262,7 @@ impl Wire {
     #[must_use]
     pub fn room(&self) -> &str {
         match self {
-            Self::Ring { room, .. } | Self::End { room, .. } | Self::Decline { room, .. } => room,
+            Self::Ring { room, .. } | Self::End { room, .. } | Self::Decline { room, .. } | Self::Shows { room, .. } => room,
         }
     }
 
@@ -316,6 +328,16 @@ impl Wire {
                     m.push(("live_call", Value::Bytes(l.to_vec())));
                 }
             }
+            Self::Shows { room, call_id, at_ms, shows } => {
+                let each = |s: &Show| crate::rooms::map(vec![("codec", t(s.codec)), ("max_height", Value::Uint(s.max_height.into()))]);
+                m.extend([
+                    ("op", t("shows")),
+                    ("room", t(room)),
+                    ("call_id", Value::Bytes(call_id.to_vec())),
+                    ("at_ms", Value::Uint(*at_ms)),
+                    ("shows", Value::Array(shows.iter().map(each).collect())),
+                ]);
+            }
         }
         cde::encode(&crate::rooms::map(m))
     }
@@ -366,6 +388,16 @@ impl Wire {
                     .and_then(Value::as_bytes)
                     .and_then(|b| b.try_into().ok()),
             },
+            "shows" => {
+                let Some(Value::Array(said)) = v.get_text("shows") else { return None };
+                let each = |s: &Value| Show::new(&text_of(s, "codec")?, s.get_text("max_height")?.as_u64()?);
+                Self::Shows {
+                    room,
+                    call_id,
+                    at_ms: v.get_text("at_ms").and_then(Value::as_u64)?,
+                    shows: Show::tidy(said.iter().take(SHOWS_READ).filter_map(each)),
+                }
+            }
             _ => return None,
         };
         Some((w, from))
@@ -460,6 +492,7 @@ fn still_true(msg: &Wire, own_key: Option<&str>, now_in: Option<&[u8; 32]>, join
         // Told by the caller about a third device, it only ends that device's ring.
         Wire::End { call_id, why, joined_key, .. } if why == "answered" && joined_key.as_deref() == own_key => is_in(call_id),
         Wire::Decline { live_call: Some(live), .. } => is_in(live),
+        Wire::Shows { call_id, .. } => now_in == Some(call_id),
         _ => true,
     }
 }
@@ -769,6 +802,16 @@ impl Calls {
         // Which of this person's devices this is.
         let my_key = ciris_verify_core::edition2::identity_ref(&rcpt);
         match msg {
+            Wire::Shows { room, call_id, at_ms, shows } => {
+                // Only from a device the room's own rows name, about this call.
+                let (Some(j), Some(node)) = (self.current(&room).filter(|j| j.call_id() == call_id), node) else {
+                    tracing::info!(room = %room, "call: a word on what a device can show, from none this one knows in its call");
+                    return;
+                };
+                j.limits_changed(|l| l.heard(&node, at_ms, shows));
+                // Whoever says it wants to know it too.
+                self.say_what_this_shows(&j);
+            }
             Wire::Ring {
                 room,
                 call_id,
@@ -1348,6 +1391,40 @@ impl Calls {
         tracing::info!(room = %room, why, "call: ringing over");
     }
 
+    /// Tell every other device in the call that has not heard it yet what the app
+    /// of this one can show. An app that has not said it: nothing is sent, and
+    /// this device counts as silent there.
+    pub(crate) fn say_what_this_shows(&self, j: &Arc<crate::call_routes::Joined>) {
+        let Some(me) = self.self_arc() else { return };
+        if j.shows_untold().is_none() {
+            return;
+        }
+        let j = j.clone();
+        tokio::spawn(async move {
+            // The rows that name a newcomer's device can come after its leg.
+            for wait in [0u64, 2, 4, 8, 16] {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                let room = j.room().to_owned();
+                if me.current(&room).is_none_or(|c| !Arc::ptr_eq(&c, &j)) {
+                    return;
+                }
+                let Some(book) = me.book() else { return };
+                for d in me.ring_targets(&room, j.me(), true).await {
+                    let Some(node) = book.node_of_key(&room, &d.voice, &d.key) else { continue };
+                    let Some((at_ms, shows)) = j.shows_for(&node) else { continue };
+                    let word = Wire::Shows { room: room.clone(), call_id: j.call_id(), at_ms, shows };
+                    if let Err(e) = me.send_word(&d.key, &d.kem, word, j.me(), Duration::ZERO).await {
+                        tracing::info!(room = %room, error = %e, "call: could not tell a device what this one can show");
+                        j.shows_not_told(&node);
+                    }
+                }
+                if j.shows_untold().is_none() {
+                    return;
+                }
+            }
+        });
+    }
+
     /// Say "busy, I am in this one" about `call_id` to whoever named it.
     async fn tell_live_call(&self, room: &str, j: &crate::call_routes::Joined, call_id: [u8; 32], to: &From) {
         let busy = Wire::Decline { room: room.to_owned(), call_id, reason: "busy".into(), live_call: Some(j.call_id()) };
@@ -1759,6 +1836,34 @@ mod tests {
         m.push(("zz_unknown", Value::Bytes(vec![1; 32])));
         let (w, _) = Wire::decode(&cde::encode(&crate::rooms::map(m))).unwrap();
         assert_eq!(w, plain);
+    }
+
+    /// What a device can show goes to the others as a word of its own. It says
+    /// no more than codec and height, is about one call, and only while this
+    /// device is in it.
+    #[test]
+    fn what_a_device_can_show_is_a_word_of_its_own() {
+        let from = From { voice: "v".into(), key: Some("k".into()), kem: vec![1, 2] };
+        let shows = vec![Show { codec: "h264", max_height: 2160 }, Show { codec: "av1", max_height: 720 }];
+        let w = Wire::Shows { room: "r".into(), call_id: [7; 32], at_ms: 9, shows };
+        let (back, f) = Wire::decode(&w.encode(&from)).unwrap();
+        assert_eq!((&back, f.address(), back.room()), (&w, "k", "r"));
+        assert!(still_true(&w, Some("k"), Some(&[7; 32]), false));
+        assert!(!still_true(&w, Some("k"), Some(&[8; 32]), false) && !still_true(&w, Some("k"), None, true), "said again in no other call");
+        let none = Wire::Shows { room: "r".into(), call_id: [7; 32], at_ms: 9, shows: vec![] };
+        assert_eq!(Wire::decode(&none.encode(&from)).unwrap().0, none, "it can show nothing: said, not silent");
+        // From somebody else: more than one node would send, and what this one
+        // has no word for.
+        let entry = |c: &str, h: u64| crate::rooms::map(vec![("codec", t(c)), ("max_height", Value::Uint(h))]);
+        let mut many: Vec<Value> = (0..40).map(|h| entry("h264", 100 + h)).collect();
+        many.insert(0, entry("h999", 1));
+        let m = |shows: Value| cde::encode(&crate::rooms::map(vec![
+            ("v", Value::Uint(1)), ("op", t("shows")), ("room", t("r")), ("call_id", Value::Bytes(vec![7; 32])), ("at_ms", Value::Uint(1)),
+            ("from_voice", t("v")), ("from_kem", Value::Bytes(vec![1])), ("shows", shows),
+        ]));
+        let Some((Wire::Shows { shows, .. }, _)) = Wire::decode(&m(Value::Array(many))) else { panic!("it is read") };
+        assert_eq!(shows, vec![Show { codec: "h264", max_height: 114 }], "only the first ones are read");
+        assert!(Wire::decode(&m(t("h264"))).is_none(), "no list");
     }
 
     #[test]

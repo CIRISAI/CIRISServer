@@ -144,6 +144,7 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
                 video: true,
                 relay: Some(false),
                 alert: Some("ring".into()),
+                shows: None,
             },
             Vec::new(),
         )
@@ -196,6 +197,7 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
                 video: true,
                 relay: Some(false),
                 alert: None,
+                shows: Some(serde_json::json!([{ "codec": "h264", "max_height": 2160 }, { "codec": "av1", "max_height": 720 }])),
             },
             Vec::new(),
         )
@@ -254,6 +256,37 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
     assert_eq!(f.payload.len(), 3000);
     println!("step 5: B received a {}-byte video frame from A", f.payload.len());
 
+    // 5a. What everybody can show (CIRISServer#1127). A's app said nothing, as
+    // one before 0.8.1; B's said it at joining. Then A's says it, too.
+    async fn limits(c: &ciris_server::call_routes::Calls, room: &str, silent: u64, shows: serde_json::Value) -> serde_json::Value {
+        let mut last = serde_json::Value::Null;
+        let found = tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(v) = c.next_event(room).await {
+                if v["type"] == "video_limits" {
+                    last = v;
+                    if last["silent"] == silent && last["shows"] == shows {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(found, Ok(true), "step 5a: awaited silent {silent}, shows {shows}; the last one said {last}");
+        last
+    }
+    let both = serde_json::json!([{ "codec": "h264", "max_height": 2160 }, { "codec": "av1", "max_height": 720 }]);
+    let on_a = limits(&ca, &room.group, 0, both).await;
+    assert!(on_a["path"].is_string() && on_a["frame_budget_bytes"].is_u64(), "step 5a: {on_a}");
+    println!("step 5a: A reads {on_a}");
+    let jb = cb.current(&room.group).expect("B's call");
+    assert!(!ca.app_shows_now(&ja, &serde_json::json!("h264")), "no list");
+    assert!(ca.app_shows_now(&ja, &serde_json::json!([{ "codec": "av1", "max_height": 360 }])));
+    let on_b = limits(&cb, &room.group, 0, serde_json::json!([{ "codec": "av1", "max_height": 360 }])).await;
+    println!("step 5a: B reads {on_b}");
+    assert!(cb.app_shows_now(&jb, &serde_json::json!([])), "B's app can show nothing any more");
+    limits(&ca, &room.group, 0, serde_json::json!([])).await;
+
     // 5b (0.6 rev 20). The call's counters reach the OTLP export the client's
     // call "?" panel reads (`GET /v1/node/telemetry/otlp/metrics`). Read on
     // B, the receiver: a healthy sender counts almost nothing in the call's
@@ -302,7 +335,7 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
     // (0.5's shape), and A's call events carry a `declined` naming B's person.
     let mut b_ring = cb.ring_events();
     let again = ca
-        .join(&room.group, &a.pen, &JoinBody { video: false, relay: Some(false), alert: Some("ring".into()) }, Vec::new())
+        .join(&room.group, &a.pen, &JoinBody { video: false, relay: Some(false), alert: Some("ring".into()), shows: None }, Vec::new())
         .await
         .unwrap_or_else(|e| panic!("step 7: A could not open the second call: {e}"));
     let rang = tokio::time::timeout(Duration::from_secs(60), async {

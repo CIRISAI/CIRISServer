@@ -356,7 +356,7 @@ async fn a_private_room_seats_the_joiners_node_by_the_in_room_owner_binding() {
     let mut b_ring = b.rooms.calls().ring_events();
     let ca = a.rooms.calls();
     let joined = ca
-        .join(&room.group, &a.pen, &JoinBody { video: true, relay: Some(false), alert: Some("ring".into()) }, Vec::new())
+        .join(&room.group, &a.pen, &JoinBody { video: true, relay: Some(false), alert: Some("ring".into()), shows: None }, Vec::new())
         .await
         .unwrap_or_else(|e| panic!("step 7: A could not open the call: {e}"));
     let ja = ca.current(&room.group).expect("A's call");
@@ -378,7 +378,7 @@ async fn a_private_room_seats_the_joiners_node_by_the_in_room_owner_binding() {
     println!("step 7: B hears {heard}");
     let cb = b.rooms.calls();
     let bj = cb
-        .join(&room.group, &b.pen, &JoinBody { video: true, relay: Some(false), alert: None }, Vec::new())
+        .join(&room.group, &b.pen, &JoinBody { video: true, relay: Some(false), alert: None, shows: None }, Vec::new())
         .await
         .unwrap_or_else(|e| panic!("step 7: B could not join: {e}"));
     assert_eq!(bj["call_id"], joined["call_id"]);

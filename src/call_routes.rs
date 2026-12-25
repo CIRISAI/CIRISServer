@@ -61,6 +61,7 @@ use crate::call_frames::{self, Incoming};
 use crate::call_ring::{Alert, From, RingState};
 use crate::contacts_chat::ChatState;
 use crate::rooms::{RoomsHost, Writer};
+use crate::video_limits::Show;
 
 /// The capability word the client's Call action waits for (`chat:call`).
 pub const FEATURE: &str = "chat:call";
@@ -200,6 +201,10 @@ impl EventBox {
     }
 }
 
+fn now_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
+}
+
 // ─── One joined call ─────────────────────────────────────────────────────────
 
 /// This node's call in one room.
@@ -245,6 +250,9 @@ pub struct Joined {
     bitrate: StdMutex<Option<u64>>,
     /// What the app may send, said as one message ([`crate::video_limits`]).
     limits: StdMutex<crate::video_limits::VideoLimits>,
+    /// What this device's app can show and when it said so (`None`: it has not),
+    /// and the nodes that were told this newest word.
+    shows: StdMutex<(Option<(u64, Vec<Show>)>, BTreeSet<String>)>,
     /// Edge's `mesh_media_refused_not_on_roster` count when this call was
     /// joined: a rise is a media link refused at open because its peer is not
     /// on the call's roster (edge reads persist's `room_member`).
@@ -319,10 +327,52 @@ impl Joined {
         self.answered.load(Ordering::Acquire)
     }
 
+    /// The other devices in this call, by node.
+    fn other_devices(&self) -> BTreeSet<String> {
+        lock(&self.attendees).iter().filter(|n| **n != self.node).cloned().collect()
+    }
+
+    pub(crate) fn room(&self) -> &str {
+        &self.room
+    }
+
+    /// The app says what it can show: everybody hears it again.
+    fn app_shows(&self, shows: Vec<Show>, now_ms: u64) {
+        let mut s = lock(&self.shows);
+        let at = s.0.as_ref().map_or(now_ms, |(t, _)| now_ms.max(t + 1));
+        *s = (Some((at, shows)), BTreeSet::new());
+    }
+
+    /// The other devices that have not heard what this one can show; `None`:
+    /// all have, or there is nothing to tell.
+    pub(crate) fn shows_untold(&self) -> Option<BTreeSet<String>> {
+        let others = self.other_devices();
+        let s = lock(&self.shows);
+        s.0.as_ref()?;
+        let left: BTreeSet<String> = others.difference(&s.1).cloned().collect();
+        (!left.is_empty()).then_some(left)
+    }
+
+    /// The word for `node`, once: it counts as told from here on.
+    pub(crate) fn shows_for(&self, node: &str) -> Option<(u64, Vec<Show>)> {
+        if !self.other_devices().contains(node) {
+            return None;
+        }
+        let mut s = lock(&self.shows);
+        let word = s.0.clone()?;
+        s.1.insert(node.to_owned()).then_some(word)
+    }
+
+    /// It was not sent, or `node` was away: it is to hear it (again).
+    pub(crate) fn shows_not_told(&self, node: &str) {
+        lock(&self.shows).1.remove(node);
+    }
+
     /// What the app may send has changed, perhaps: it hears of it when it has.
-    fn limits_changed(&self, change: impl FnOnce(&mut crate::video_limits::VideoLimits)) {
+    pub(crate) fn limits_changed(&self, change: impl FnOnce(&mut crate::video_limits::VideoLimits)) {
         let news = {
             let mut l = lock(&self.limits);
+            l.others(self.other_devices());
             change(&mut l);
             l.news()
         };
@@ -363,6 +413,7 @@ impl Joined {
                 video: self.video,
                 relay: Some(self.relay),
                 alert: None,
+                shows: lock(&self.shows).0.as_ref().map(|(_, s)| s.iter().map(|s| json!({ "codec": s.codec, "max_height": s.max_height })).collect()),
             },
         )
     }
@@ -486,6 +537,9 @@ pub struct JoinBody {
     pub relay: Option<bool>,
     #[serde(default)]
     pub alert: Option<String>,
+    /// What the app can show, `[{codec, max_height}]` ([`crate::video_limits`]).
+    #[serde(default)]
+    pub shows: Option<serde_json::Value>,
 }
 
 /// The calls of the node this process serves, and the runtime they run on
@@ -1147,11 +1201,34 @@ impl Calls {
         }
     }
 
-    fn tell_attendees(&self, room: &str, j: &Joined, wire: &CallWire) {
+    fn tell_attendees(&self, room: &str, j: &Arc<Joined>, wire: &CallWire) {
         let att: Vec<PeerRef> = j.attendees().iter().map(|n| PeerRef::new(n)).collect();
         if let Err(e) = wire.set_call_attendees(att) {
             tracing::info!(room, error = %e, "call: attendees not taken");
         }
+        // Somebody came or went: what everybody can show may be another now,
+        // and one who came hears what this device can. One who left and comes
+        // back hears it again.
+        let here = j.other_devices();
+        lock(&j.shows).1.retain(|n| here.contains(n));
+        j.limits_changed(|_| ());
+        self.say_what_this_shows(j);
+    }
+
+    /// The app of this device says what it can show in the call it is in, as
+    /// `[{codec, max_height}]`; false: that was no list.
+    pub fn app_shows_now(&self, j: &Arc<Joined>, said: &serde_json::Value) -> bool {
+        let shows = Show::list(said);
+        let read = shows.is_some();
+        if let Some(shows) = shows {
+            self.app_shows(j, shows);
+        }
+        read
+    }
+
+    fn app_shows(&self, j: &Arc<Joined>, shows: Vec<Show>) {
+        j.app_shows(shows, now_ms());
+        self.say_what_this_shows(j);
     }
 
     /// A person has left only when none of their devices is in the call:
@@ -1381,6 +1458,9 @@ impl Calls {
         may_join_row: bool,
     ) -> Result<(serde_json::Value, Option<String>), CallRefusal> {
         if let Some(j) = self.current(room) {
+            if let Some(said) = &body.shows {
+                self.app_shows_now(&j, said);
+            }
             return Ok((self.join_view(&j, true).await, None));
         }
         // From here until this returns the join is in flight: counted by
@@ -1458,7 +1538,7 @@ impl Calls {
             // nobody is in any more is the same as opening one, and everyone
             // who presses call in the window meets on the same id.
             None => {
-                let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+                let now = now_ms();
                 let rows = if may_join_row { slow_step(room, "call_rows", self.rooms.call_rows(&view)).await } else { Vec::new() };
                 let live = rows
                     .into_iter()
@@ -1565,6 +1645,7 @@ impl Calls {
             waiting: StdMutex::new(None),
             bitrate: StdMutex::new(None),
             limits: StdMutex::default(),
+            shows: StdMutex::new((body.shows.as_ref().and_then(Show::list).map(|s| (now_ms(), s)), BTreeSet::new())),
             media_refused_at_join,
             field: StdMutex::new(crate::field_log::CallLog::joined(room, &call_id, body.video, opened)),
             answered: AtomicBool::new(false),
@@ -1572,6 +1653,7 @@ impl Calls {
             stranded: StdMutex::new(StrandedState::new(std::time::Instant::now())),
         });
         j.limits_changed(|_| ());
+        self.say_what_this_shows(&j);
         // No key to publish under before this device is in the call's group:
         // the stream waits for `Started` (`on_wire_event`).
         let waits = matches!(outcome, JoinOutcome::Waiting { .. });
@@ -1934,6 +2016,9 @@ impl Calls {
                     json!({ "type": "leg_up", "member": voice, "node": p, "path": path.as_str(), "opened_ms": opened_ms }),
                 );
                 j.limits_changed(|l| l.leg_up(&p, path.as_str()));
+                // One that was away may have started afresh.
+                j.shows_not_told(&p);
+                self.say_what_this_shows(j);
             }
             CallEvent::LegDown { peer, cause, up_for_ms, .. } => {
                 let p = peer.0.to_string();
@@ -2359,7 +2444,7 @@ impl Calls {
         let Ok(Some(view)) = self.rooms.view(room).await else {
             return Vec::new();
         };
-        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let now = now_ms();
         self.rooms
             .call_rows(&view)
             .await
@@ -2384,7 +2469,7 @@ impl Calls {
     /// `people` is `null` until presence rows exist (a node outside a call
     /// cannot count it); the client shows "Call live" without a number.
     pub async fn call_summary(&self, view: &crate::rooms::RoomView) -> serde_json::Value {
-        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let now = now_ms();
         let here = self.current(&view.group);
         // Outside a call only a row of the last minute counts; no other is read.
         let since_ms = if here.is_some() { 0 } else { now.saturating_sub(LIVE_WINDOW_MS) };
@@ -2797,6 +2882,34 @@ fn policy_of(v: &serde_json::Value) -> Option<LayerPolicy> {
         max_temporal: n("max_temporal")?,
         max_quality: n("max_quality")?,
     })
+}
+
+#[derive(Deserialize)]
+struct ShowsBody {
+    shows: serde_json::Value,
+}
+
+/// `POST /v1/chat/{room}/call/shows`: what this device's app can show now, the
+/// whole list. The others in the call hear it, and their `video_limits` says
+/// what all can.
+async fn shows(State(st): State<ChatState>, headers: HeaderMap, Path(room): Path<String>, Json(b): Json<ShowsBody>) -> Response {
+    let room = st.rooms.call_room(&room).await;
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
+        return r;
+    }
+    let calls = st.rooms.calls();
+    let Some(j) = calls.current(&room) else {
+        return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
+    };
+    if !calls.app_shows_now(&j, &b.shows) {
+        return refuse_with(
+            StatusCode::BAD_REQUEST,
+            "call.bad_shows",
+            "This device couldn't read what the app can show.",
+            json!({ "expected": "[{\"codec\": \"h264\" or \"av1\", \"max_height\": pixels}]" }),
+        );
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn layers(
@@ -3442,6 +3555,7 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/v1/chat/{room}/call", axum::routing::post(join).delete(leave).get(state))
         .route("/v1/chat/{room}/call/frames", axum::routing::get(frames_socket))
         .route("/v1/chat/{room}/call/layers", axum::routing::post(layers))
+        .route("/v1/chat/{room}/call/shows", axum::routing::post(shows))
         .route("/v1/chat/{room}/call/stats", axum::routing::post(client_stats))
         .route("/v1/chat/{room}/call/relay", axum::routing::post(set_relay))
         .route("/v1/chat/{room}/call/share", axum::routing::post(share).delete(unshare))

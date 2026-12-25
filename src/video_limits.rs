@@ -11,11 +11,24 @@
 //! | `large_frames` | every device in the call takes them; false until that is known |
 //! | `frame_budget_bytes` | the largest single frame, a keyframe included, that everybody can take |
 //! | `target_bps` | the line's limit; null: none |
-//! | `path` | the worst among the members: `local` (nothing in between), `direct` (a direct link between two networks), `relayed`; null: nobody is linked |
+//! | `path` | the worst among those in the call: `local` (nothing in between), `direct` (a direct link between two networks), `relayed`; null: nobody is linked |
+//! | `shows` | what all the OTHER devices in the call can show, `[{codec, max_height}]`, each codec with the smallest height among them; null: nobody else is there |
+//! | `silent` | how many of them have not said what they can show |
+//!
+//! Sending 4K means H.264 by the machine's hardware, and not every device can
+//! show that. So each device says what its app can show ([`Show`]), to every
+//! other one in the call, and the sender takes the best that all of them can.
+//! It is what a device says of itself: a wish, nothing anybody checked.
+//!
+//! An app before 0.8.1 says nothing, and neither does one whose word is still
+//! on its way. Such a silent one shows AV1; in which sizes, this node does not
+//! know (`max_height` null when nobody named one). The app does, and `silent`
+//! tells it to go by that. An app that overlooks `silent` still sends nobody a
+//! codec they cannot show.
 //!
 //! `ready` and `target_bitrate` stay as they are for an app that does not read it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
@@ -52,9 +65,50 @@ impl Path {
     }
 }
 
+/// A codec an app can show, and up to which height (the picture's shorter side,
+/// so one held upright counts the same).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Show {
+    pub(crate) codec: &'static str,
+    pub(crate) max_height: u32,
+}
+
+impl Show {
+    /// The codecs there is a word for, best first.
+    const CODECS: [&'static str; 2] = ["h264", "av1"];
+
+    /// `None` for a codec this node has no word for, and for no height.
+    pub(crate) fn new(codec: &str, max_height: u64) -> Option<Self> {
+        let codec = Self::CODECS.into_iter().find(|c| *c == codec)?;
+        let max_height = u32::try_from(max_height).unwrap_or(u32::MAX);
+        (max_height > 0).then_some(Self { codec, max_height })
+    }
+
+    /// The list an app sends. One it names twice counts with the larger height;
+    /// what is not known is left out. `None`: no list at all.
+    pub(crate) fn list(v: &Value) -> Option<Vec<Self>> {
+        let said = v.as_array()?.iter().filter_map(|s| Self::new(s["codec"].as_str()?, s["max_height"].as_u64()?));
+        Some(Self::tidy(said))
+    }
+
+    /// One entry for each codec, best first.
+    pub(crate) fn tidy(said: impl Iterator<Item = Self>) -> Vec<Self> {
+        let mut by: BTreeMap<&'static str, u32> = BTreeMap::new();
+        for s in said {
+            let h = by.entry(s.codec).or_default();
+            *h = s.max_height.max(*h);
+        }
+        Self::CODECS.into_iter().filter_map(|codec| by.get(codec).map(|h| Self { codec, max_height: *h })).collect()
+    }
+}
+
 /// The limits of one call, as this device knows them now.
 #[derive(Debug, Default)]
 pub(crate) struct VideoLimits {
+    /// The other devices in the call, by node.
+    others: BTreeSet<String>,
+    /// What each said it can show, and when it said so by its own clock.
+    shows: BTreeMap<String, (u64, Vec<Show>)>,
     /// The largest frame everybody in the call takes, as Edge says it.
     most: Option<u64>,
     bps: Option<u64>,
@@ -79,14 +133,52 @@ impl VideoLimits {
         self.legs.remove(node);
     }
 
+    /// Who else is in the call now. A link alone says nothing: there is one to
+    /// every device of the room.
+    pub(crate) fn others(&mut self, others: BTreeSet<String>) {
+        self.others = others;
+    }
+    /// A device said what it can show. Words can overtake each other: the
+    /// newest counts. Kept for one that is not in the call yet, too.
+    pub(crate) fn heard(&mut self, node: &str, at_ms: u64, shows: Vec<Show>) {
+        if self.shows.get(node).is_none_or(|(t, _)| *t < at_ms) {
+            self.shows.insert(node.to_owned(), (at_ms, shows));
+        }
+    }
+
+    /// How many others are silent, and what all of them can show.
+    fn shared(&self) -> (usize, Value) {
+        let said: Vec<&Vec<Show>> = self.others.iter().filter_map(|n| self.shows.get(n)).map(|(_, s)| s).collect();
+        let silent = self.others.len() - said.len();
+        if self.others.is_empty() {
+            return (0, Value::Null);
+        }
+        let all: Vec<Value> = Show::CODECS
+            .into_iter()
+            .filter(|c| silent == 0 || *c == "av1")
+            .filter_map(|codec| {
+                let mut least: Option<u32> = None;
+                for s in &said {
+                    let h = s.iter().find(|s| s.codec == codec)?.max_height;
+                    least = Some(least.map_or(h, |l| l.min(h)));
+                }
+                Some(json!({ "codec": codec, "max_height": least }))
+            })
+            .collect();
+        (silent, Value::Array(all))
+    }
+
     fn now(&self) -> Value {
         let large = self.most.is_some_and(|m| m >= LARGE_FROM);
+        let (silent, shows) = self.shared();
         json!({
             "type": "video_limits",
             "large_frames": large,
             "frame_budget_bytes": if large { self.most.unwrap_or(SMALL) } else { SMALL.min(self.most.unwrap_or(SMALL)) },
             "target_bps": self.bps,
-            "path": self.legs.values().max().map(|p| p.as_str()),
+            "path": self.legs.iter().filter(|(n, _)| self.others.contains(*n)).map(|(_, p)| *p).max().map(Path::as_str),
+            "shows": shows,
+            "silent": silent,
         })
     }
 
@@ -111,9 +203,14 @@ mod tests {
         let v = l.news().expect("the first");
         assert_eq!(
             v,
-            json!({ "type": "video_limits", "large_frames": false, "frame_budget_bytes": 200_000, "target_bps": null, "path": null })
+            json!({ "type": "video_limits", "large_frames": false, "frame_budget_bytes": 200_000, "target_bps": null, "path": null,
+                    "shows": null, "silent": 0 })
         );
         assert!(l.news().is_none(), "nothing changed");
+        l.leg_up("c", "forwarded");
+        assert!(l.news().is_none(), "a link to one of the room who is not in the call");
+        l.others(set(&["a", "b"]));
+        assert_eq!(l.news().expect("two came")["silent"], 2);
         l.leg_up("a", "neighbour");
         assert_eq!(l.news().expect("a member")["path"], "local");
         l.leg_up("a", "neighbour");
@@ -141,5 +238,54 @@ mod tests {
         assert_eq!((v["large_frames"].as_bool(), v["frame_budget_bytes"].as_u64()), (Some(false), Some(200_000)), "{v}");
         l.frame(50_000);
         assert_eq!(l.news().expect("smaller still")["frame_budget_bytes"], 50_000);
+    }
+
+    fn set(n: &[&str]) -> BTreeSet<String> {
+        n.iter().map(|s| (*s).to_owned()).collect()
+    }
+    fn list(v: Value) -> Vec<Show> {
+        Show::list(&v).expect("a list")
+    }
+
+    #[test]
+    fn an_apps_list_is_read_and_what_is_not_known_left_out() {
+        let l = list(json!([
+            { "codec": "av1", "max_height": 720 }, { "codec": "h264", "max_height": 1080 }, { "codec": "h264", "max_height": 2160 },
+            { "codec": "h267", "max_height": 4320 }, { "codec": "av1" }, { "max_height": 3 }, 7, { "codec": "av1", "max_height": 0 }
+        ]));
+        assert_eq!(l, vec![Show { codec: "h264", max_height: 2160 }, Show { codec: "av1", max_height: 720 }]);
+        assert_eq!(list(json!([])), vec![], "it can show nothing");
+        assert!(Show::list(&json!({ "codec": "av1" })).is_none() && Show::list(&json!(null)).is_none());
+    }
+
+    /// The four cases as agreed with the app (2026-12-25).
+    #[test]
+    fn the_sender_hears_what_everybody_else_can_show() {
+        let strong = || list(json!([{ "codec": "h264", "max_height": 2160 }, { "codec": "av1", "max_height": 720 }]));
+        let weak = || list(json!([{ "codec": "av1", "max_height": 360 }]));
+        let said = |l: &VideoLimits| {
+            let v = l.now();
+            (v["silent"].as_u64().unwrap_or(99), v["shows"].clone())
+        };
+        let mut l = VideoLimits::default();
+        l.heard("new", 5, strong());
+        assert_eq!(said(&l), (0, Value::Null), "nobody else is there yet");
+        l.others(set(&["new"]));
+        assert_eq!(said(&l), (0, json!([{ "codec": "h264", "max_height": 2160 }, { "codec": "av1", "max_height": 720 }])));
+        l.others(set(&["old"]));
+        assert_eq!(said(&l), (1, json!([{ "codec": "av1", "max_height": null }])), "AV1, in a size it did not name");
+        l.others(set(&["old", "new"]));
+        assert_eq!(said(&l), (1, json!([{ "codec": "av1", "max_height": 720 }])), "no H.264 with a silent one");
+        l.others(set(&["old", "weak"]));
+        l.heard("weak", 1, weak());
+        assert_eq!(said(&l), (1, json!([{ "codec": "av1", "max_height": 360 }])));
+        l.others(set(&["new", "weak"]));
+        assert_eq!(said(&l), (0, json!([{ "codec": "av1", "max_height": 360 }])), "the smallest, and no codec one lacks");
+        l.heard("weak", 2, list(json!([{ "codec": "h264", "max_height": 1080 }])));
+        assert_eq!(said(&l), (0, json!([{ "codec": "h264", "max_height": 1080 }])), "its newest word");
+        l.heard("weak", 1, weak());
+        assert_eq!(said(&l), (0, json!([{ "codec": "h264", "max_height": 1080 }])), "an older one that came later");
+        l.heard("new", 6, weak());
+        assert_eq!(said(&l), (0, json!([])), "nothing fits everybody");
     }
 }
