@@ -8,15 +8,33 @@ on:
 permissions: {contents: read, packages: read}
 jobs:
   build:
+    strategy:
+      fail-fast: false
+      matrix: {variant: [joinwait, joinwait-wide]}
+    name: ${{ matrix.variant }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/harness-build-setup
+      # DIAGNOSTIC: change constants in the fetched dependencies, to prove what a limit is caused by.
+      - name: patch the fetched dependencies
+        run: |
+          cargo fetch --locked
+          E=$(ls -d ~/.cargo/git/checkouts/cirisedge-*/17e3aef); L=$(ls -d ~/.cargo/git/checkouts/leviculum-*/6bff41e)
+          sub() { grep -qF "$2" "$1" || { echo "not found: $2"; exit 1; }; sed -i "s/$2/$3/" "$1"; grep -nF "$3" "$1"; }
+          sub $E/src/mesh/wire/mls_calls.rs 'step.saturating_mul(turn)).max(floor)' '8_000u64.saturating_mul(turn)).max(floor)'
+          if [ "${{ matrix.variant }}" = joinwait-wide ]; then
+            sub $L/leviculum-std/src/driver/mod.rs 'const ACTION_DISPATCH_CAPACITY: usize = 256;' 'const ACTION_DISPATCH_CAPACITY: usize = 16384;'
+            sub $E/src/mesh/media.rs 'pub const MEDIA_IN_CAPACITY: usize = 256;' 'pub const MEDIA_IN_CAPACITY: usize = 8192;'
+            sub $E/src/call/recv.rs 'pub const MAX_BUFFER_PER_STREAM: usize = 256;' 'pub const MAX_BUFFER_PER_STREAM: usize = 4096;'
+            sub $E/src/mesh/rns.rs 'pub const RNS_DATAGRAM_QUEUE: usize = 1024;' 'pub const RNS_DATAGRAM_QUEUE: usize = 8192;'
+            sub $E/src/mesh/rns.rs 'data_channel_capacity: 1_024,' 'data_channel_capacity: 8_192,'
+          fi
       - run: cargo build --profile harness --bin ciris-server
       - run: |
           target/harness/ciris-server --version
           sha256sum target/harness/ciris-server
           mkdir -p out && cp target/harness/ciris-server out/ && strip --strip-debug out/ciris-server
       - uses: actions/upload-artifact@v4
-        with: {name: ciris-server-caps16, path: out/ciris-server, retention-days: 5}
+        with: {name: "ciris-server-${{ matrix.variant }}", path: out/ciris-server, retention-days: 5}
