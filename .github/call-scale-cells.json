@@ -1,9 +1,56 @@
-{"build_run": "51729051611", "groups": [
- {"name": "stock-two", "binary": "stock", "cells": "2:360p,2:720p,2:1080p,2:1080p5", "secs": 15},
- {"name": "caps-360p", "binary": "caps16", "cells": "2:360p,3:360p,4:360p,6:360p,8:360p", "secs": 15},
- {"name": "caps-360p-large", "binary": "caps16", "cells": "10:360p,12:360p,16:360p", "secs": 15},
- {"name": "caps-720p", "binary": "caps16", "cells": "2:720p,3:720p,4:720p,5:720p,6:720p", "secs": 15},
- {"name": "caps-thumb", "binary": "caps16", "cells": "4:thumb,8:thumb,12:thumb,16:thumb", "secs": 15},
- {"name": "caps-audio", "binary": "caps16", "cells": "4:audio,8:audio,12:audio,16:audio", "secs": 15},
- {"name": "caps-one-sender", "binary": "caps16", "cells": "4:720p:1,8:720p:1,12:720p:1,16:720p:1", "secs": 15}
-]}
+{
+ "groups": [
+  {
+   "name": "forks-3",
+   "artifact": "ciris-server-caps16",
+   "run": "51729051611",
+   "cells": "3:audio,3:audio,3:audio,3:audio,3:audio,3:audio",
+   "secs": 8,
+   "warm": "15"
+  },
+  {
+   "name": "forks-4",
+   "artifact": "ciris-server-caps16",
+   "run": "51729051611",
+   "cells": "4:audio,4:audio,4:audio,4:audio,4:audio",
+   "secs": 8,
+   "warm": "15"
+  },
+  {
+   "name": "forks-3-paced",
+   "artifact": "ciris-server-caps16",
+   "run": "51729051611",
+   "cells": "3:audio,3:audio,3:audio,3:audio,3:audio",
+   "secs": 8,
+   "warm": "5",
+   "paced": "3"
+  },
+  {
+   "name": "jw-4",
+   "artifact": "ciris-server-joinwait-wide",
+   "run": "51735543266",
+   "cells": "3:360p,4:360p,4:540p,4:720p,4:audio",
+   "secs": 15,
+   "warm": "5",
+   "paced": "1"
+  },
+  {
+   "name": "jw-6",
+   "artifact": "ciris-server-joinwait-wide",
+   "run": "51735543266",
+   "cells": "5:360p,6:360p,6:thumb,6:audio,6:360p:1",
+   "secs": 15,
+   "warm": "5",
+   "paced": "1"
+  },
+  {
+   "name": "jw-8",
+   "artifact": "ciris-server-joinwait-wide",
+   "run": "51735543266",
+   "cells": "7:360p,8:360p,8:thumb,8:audio,8:360p:1",
+   "secs": 15,
+   "warm": "5",
+   "paced": "1"
+  }
+ ]
+}

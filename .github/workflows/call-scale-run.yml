@@ -11,17 +11,15 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       groups: ${{ steps.p.outputs.groups }}
-      build_run: ${{ steps.p.outputs.build_run }}
     steps:
       - uses: actions/checkout@v4
       - id: p
         run: |
           echo "groups=$(jq -c .groups .github/call-scale-cells.json)" >> "$GITHUB_OUTPUT"
-          echo "build_run=$(jq -r .build_run .github/call-scale-cells.json)" >> "$GITHUB_OUTPUT"
   cells:
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix: {group: "${{ fromJSON(needs.plan.outputs.groups) }}"}
@@ -36,11 +34,11 @@ jobs:
           pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@test/call-scale"
           curl -fsSL -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
           mkdir -p bin
-          if [ "${{ matrix.group.binary }}" = stock ]; then
+          if [ "${{ matrix.group.artifact }}" = "" ]; then
             gh release download test-0.7.9-de213a88 -R "$GITHUB_REPOSITORY" -p '*manylinux*x86_64.whl' -D bin
             pip install -q bin/*.whl && cp "$(command -v ciris-server)" bin/server
           else
-            gh run download ${{ needs.plan.outputs.build_run }} -R "$GITHUB_REPOSITORY" -n ciris-server-caps16 -D bin
+            gh run download ${{ matrix.group.run }} -R "$GITHUB_REPOSITORY" -n ${{ matrix.group.artifact }} -D bin
             cp bin/ciris-server bin/server && chmod +x bin/server
           fi
           bin/server --version; nproc; grep -m1 "model name" /proc/cpuinfo
@@ -49,7 +47,8 @@ jobs:
           HARNESS_SCALE_CELLS: ${{ matrix.group.cells }}
           HARNESS_SCALE_SECS: ${{ matrix.group.secs }}
           HARNESS_SCALE_TOGETHER: ${{ matrix.group.together }}
-          HARNESS_SCALE_WARM: "25"
+          HARNESS_SCALE_WARM: ${{ matrix.group.warm }}
+          HARNESS_SCALE_PACED: ${{ matrix.group.paced }}
           HARNESS_SCALE_IDLE: "4"
           HARNESS_SCALE_SOURCE: ${{ github.workspace }}/vtest.avi
         run: ciris-harness server call_scale --binary bin/server --work "$RUNNER_TEMP/w" --rust-log info
