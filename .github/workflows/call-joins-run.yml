@@ -4,27 +4,42 @@ name: call-joins-run
 on:
   push:
     branches: [test/0710-call-joins]
-permissions: {contents: read}
+permissions: {contents: read, actions: read, packages: read}
 jobs:
+  # 0.7.9 with nothing changed but Edge's next state (the pin in Cargo.toml).
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/harness-build-setup
+      - run: cargo build --locked --profile harness --bin ciris-server
+      - run: |
+          target/harness/ciris-server --version
+          mkdir -p out && cp target/harness/ciris-server out/ && strip --strip-debug out/ciris-server
+          sha256sum out/ciris-server
+      - uses: actions/upload-artifact@v4
+        with: {name: ciris-server-joins, path: out/ciris-server, retention-days: 5}
   joins:
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 50
     strategy:
       fail-fast: false
-      matrix: {round: [1, 2, 3]}
+      matrix: {round: [1, 2, 3, 4, 5]}
     name: joins (${{ matrix.round }})
     steps:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - name: tools and the tested file of 0.7.9
+      - uses: actions/download-artifact@v4
+        with: {name: ciris-server-joins, path: bin}
+      - name: tools
         env: {GH_TOKEN: "${{ github.token }}"}
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
           pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@test/call-scale"
           curl -fsSL -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
-          mkdir -p bin && gh release download test-0.7.9-991ba05e -R "$GITHUB_REPOSITORY" -p '*manylinux*x86_64.whl' -D bin
-          sha256sum bin/*.whl
-          pip install -q bin/*.whl && cp "$(command -v ciris-server)" bin/server
+          mv bin/ciris-server bin/server && chmod +x bin/server
           bin/server --version; nproc
       - name: four people join at once
         env:
