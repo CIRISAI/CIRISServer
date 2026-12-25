@@ -68,13 +68,10 @@ use serde_json::json;
 use crate::call_routes::Calls;
 use crate::rooms::SeatedDevice;
 use crate::video_limits::Show;
-use crate::which_call::{which, Does, Heard, Here, LET_IN_WITHIN};
+use crate::which_call::{which, Does, Heard, Here, LET_IN_ASKS, LET_IN_WITHIN};
 
 /// A ring envelope's ttl, seconds.
 pub const RING_TTL_S: u32 = 45;
-/// How long a join waits for another member's media before deciding the call
-/// was not live and alerting the room.
-pub const ALERT_SETTLE: Duration = Duration::from_millis(2500);
 /// How long a call rings before the caller is told `no_answer` and the call
 /// is left.
 pub const RING_TIMEOUT: Duration = Duration::from_secs(45);
@@ -415,6 +412,16 @@ pub(crate) struct Incoming {
     video: bool,
     since_ms: i64,
     heard: Instant,
+}
+
+/// Another call of the room than the one this node waits at, and who named it.
+#[derive(Debug, Clone)]
+pub(crate) struct Instead {
+    pub(crate) to: [u8; 32],
+    from: From,
+    node: Option<String>,
+    video: bool,
+    since_ms: i64,
 }
 
 /// A ring this node is making: who it rang and how each answered.
@@ -872,15 +879,20 @@ impl Calls {
                             // row asks who is in it (`Calls::join`): this node
                             // is. A ring for the call a node is in is
                             // otherwise nothing to it.
-                            let here = Wire::End {
+                            // One that asks and one that still waits to be let
+                            // in would keep each other waiting before an empty
+                            // call: only a device that is in it answers.
+                            let here_too = Wire::End {
                                 room: room.clone(),
                                 call_id,
                                 why: "answered".into(),
                                 joined_by: Some(j.me().voice.clone()),
                                 joined_key: j.me().key.clone(),
                             };
-                            if let Err(e) = self.send_word(from.address(), &from.kem, here, j.me(), Duration::ZERO).await {
-                                tracing::info!(room = %room, error = %e, "call: could not tell a member this node is in the call");
+                            if !(notify && here == Here::Waiting) {
+                                if let Err(e) = self.send_word(from.address(), &from.kem, here_too, j.me(), Duration::ZERO).await {
+                                    tracing::info!(room = %room, error = %e, "call: could not tell a member this node is in the call");
+                                }
                             }
                             if let Some(n) = &node {
                                 self.member_joined(&room, n).await;
@@ -1008,7 +1020,10 @@ impl Calls {
                 }
                 if why == "answered" {
                     match self.current(&room) {
-                        Some(j) if j.call_id() == call_id => j.mark_answered(),
+                        Some(j) if j.call_id() == call_id => {
+                            j.mark_answered();
+                            j.heard_inside();
+                        }
                         // They came to a call this node has given up: they hear
                         // where it went, or they wait there for nobody.
                         Some(j) if from.voice != my_voice && j.here() != Here::Waiting && crate::call_routes::call_is_over(&call_id) => {
@@ -1140,22 +1155,12 @@ impl Calls {
         }
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            // Was the call live already? Another member that joined it within
-            // ALERT_SETTLE (its `end {answered}`) says so; then this join
-            // alerts nobody. A leg alone does not: edge links the members of
-            // the ROOM, and a member in another call of the room must hear
-            // this ring to say which call is live (`decline {busy,
-            // live_call}`).
-            let settle = Instant::now();
-            while settle.elapsed() < ALERT_SETTLE {
-                match me.current(&room) {
-                    None => return,
-                    Some(j) if j.was_answered() => {
-                        me.notify_caller(&room, json!({ "type": "not_alerted", "why": "call_live" }));
-                        return;
-                    }
-                    Some(_) => tokio::time::sleep(Duration::from_millis(250)).await,
-                }
+            // At once: this device opened the call a moment ago, so nobody can
+            // have answered it yet. (Until 0.7.10 a ring waited 2.5 s for one
+            // that had: 0.5's rule for a call that was joined.) A member in
+            // another call of the room hears it too, and says which.
+            if me.current(&room).is_none_or(|j| j.call_id() != call_id) {
+                return;
             }
             let mut to = me.ring_targets(&room, &from, false).await;
             for (v, kem) in extra {
@@ -1452,18 +1457,34 @@ impl Calls {
     }
 
     /// This node waits to be let into `j`, the better of two calls, and heard of
-    /// `to`: if nobody let it in within [`LET_IN_WITHIN`], nobody is in `j`, and
-    /// it goes to `to`.
+    /// `to`. It asks who is in `j`, every [`LET_IN_WITHIN`], and waits on while
+    /// somebody says that they are; when nobody does, it goes to `to`. One watch
+    /// for each call, for the best other one it heard of.
     #[allow(clippy::too_many_arguments)]
     fn go_unless_let_in(&self, room: &str, j: &Arc<crate::call_routes::Joined>, to: [u8; 32], from: From, node: Option<String>, video: bool, since_ms: i64) {
         let Some(me) = self.self_arc() else { return };
-        let (room, own) = (room.to_owned(), j.call_id());
+        let other = Instead { to, from, node, video, since_ms };
+        if !j.instead_of_it(other) {
+            return;
+        }
+        let (room, j) = (room.to_owned(), Arc::clone(j));
         tokio::spawn(async move {
-            tokio::time::sleep(LET_IN_WITHIN).await;
-            let Some(j) = me.current(&room).filter(|j| j.call_id() == own && j.here() == Here::Waiting) else { return };
-            tracing::info!(room = %room, "call: nobody let this device into the older call; it goes to the other one");
-            crate::call_routes::mark_call_over(own);
-            me.give_way(&room, &j, to, from, node, video, since_ms, "live_call").await;
+            let still = || me.current(&room).is_some_and(|c| Arc::ptr_eq(&c, &j)) && j.here() == Here::Waiting;
+            for asked in 0..LET_IN_ASKS {
+                if asked > 0 && !j.take_inside() {
+                    break;
+                }
+                me.ask_who_is_in(&room, &j).await;
+                tokio::time::sleep(LET_IN_WITHIN).await;
+                if !still() {
+                    j.no_other();
+                    return;
+                }
+            }
+            let Some(i) = j.no_other() else { return };
+            tracing::info!(room = %room, "call: nobody says that they are in the older call; this device goes to the other one");
+            crate::call_routes::mark_call_over(j.call_id());
+            me.give_way(&room, &j, i.to, i.from, i.node, i.video, i.since_ms, "live_call").await;
         });
     }
 

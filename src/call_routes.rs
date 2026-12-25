@@ -266,6 +266,10 @@ pub struct Joined {
     /// Joined from the room's call row and still asking who is in it
     /// ([`Calls::join`]): until a member answers, nobody is known to be in it.
     probing: AtomicBool,
+    /// While this node waits to be let in: the best other call it heard of, and
+    /// whether somebody said that they are in this one since it last asked.
+    instead: StdMutex<Option<crate::call_ring::Instead>>,
+    inside: AtomicBool,
     /// What the socket was told about being stranded ([`stranded_step`]).
     stranded: StdMutex<StrandedState>,
 }
@@ -389,6 +393,27 @@ impl Joined {
             return crate::which_call::Here::Waiting;
         }
         crate::which_call::Here::In { alone: self.others_linked().is_empty() && self.attendees().len() <= 1 }
+    }
+
+    /// Keep the better of the other calls heard of; true: this is the first.
+    pub(crate) fn instead_of_it(&self, other: crate::call_ring::Instead) -> bool {
+        let mut i = lock(&self.instead);
+        let first = i.is_none();
+        if i.as_ref().is_none_or(|had| other.to < had.to) {
+            *i = Some(other);
+        }
+        first
+    }
+    /// The watch is over: the other call, if there is one.
+    pub(crate) fn no_other(&self) -> Option<crate::call_ring::Instead> {
+        lock(&self.instead).take()
+    }
+    /// Somebody says that they are in this call.
+    pub(crate) fn heard_inside(&self) {
+        self.inside.store(true, Ordering::Release);
+    }
+    pub(crate) fn take_inside(&self) -> bool {
+        self.inside.swap(false, Ordering::AcqRel)
     }
 
     /// Joined from the room's row, and nobody said yet that they are in it.
@@ -1650,6 +1675,8 @@ impl Calls {
             field: StdMutex::new(crate::field_log::CallLog::joined(room, &call_id, body.video, opened)),
             answered: AtomicBool::new(false),
             probing: AtomicBool::new(false),
+            instead: StdMutex::new(None),
+            inside: AtomicBool::new(false),
             stranded: StdMutex::new(StrandedState::new(std::time::Instant::now())),
         });
         j.limits_changed(|_| ());

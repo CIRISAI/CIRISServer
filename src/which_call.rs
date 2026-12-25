@@ -18,13 +18,24 @@
 //! "the lower id stays", decides the same.
 //!
 //! Only a call this device was LET INTO has a rank here. One it is still
-//! waiting at may have been given up by everybody.
+//! waiting at may have been given up by everybody. It asks who is in it, and
+//! goes elsewhere only when nobody is: being let in takes seconds, one after
+//! the other, and a device that lost patience came back to the end of the line
+//! (measured 2026-12-25: four who pressed at once took 10 to 19 s).
+//!
+//! A device hears of several calls one after the other and goes to each better
+//! one at once. Listening first, to go only once, saves nothing (simulated: 0.4
+//! or 0.8 s of it cost what the shorter way brought).
+
+use std::time::Duration;
 
 /// Calls opened within one span count as opened together.
 pub(crate) const SPAN_S: u64 = 15;
-/// How long a device waits to be let into the better call before it takes the
-/// other one it heard of.
-pub(crate) const LET_IN_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+/// A device that waits to be let into the better call asks this often who is in
+/// it, and takes the other one it heard of when nobody has answered.
+pub(crate) const LET_IN_WITHIN: Duration = Duration::from_secs(5);
+/// It asks so many times: whoever answers for so long and lets nobody in, can't.
+pub(crate) const LET_IN_ASKS: u32 = 6;
 /// An id whose first bytes name a time further from now than this names none:
 /// it was drawn by a device before 0.7.10.
 const NEAR_SPANS: u64 = 2 * 86_400 / SPAN_S;
@@ -69,8 +80,8 @@ pub(crate) enum Does {
     Stays,
     /// It goes to the other one.
     Goes,
-    /// It waits for its own, the better one, for [`LET_IN_WITHIN`], and goes to
-    /// the other when nobody has let it in by then.
+    /// It waits for its own, the better one, for as long as somebody says that
+    /// they are in it ([`LET_IN_WITHIN`]), and goes to the other when nobody does.
     GoesUnlessLetIn,
 }
 
@@ -150,7 +161,10 @@ mod tests {
         Busy { from: usize, to: usize, live: [u8; 32] },
         Arrive { who: usize, call: [u8; 32] },
         Joined { from: usize, to: usize, call: [u8; 32] },
-        NotLetIn { who: usize, call: [u8; 32], to: [u8; 32] },
+        LetIn { who: usize, call: [u8; 32] },
+        Ask { from: usize, to: usize, call: [u8; 32] },
+        Inside { to: usize, call: [u8; 32] },
+        Doubt { who: usize, call: [u8; 32], asked: u32 },
     }
 
     #[derive(Clone, Default)]
@@ -158,6 +172,10 @@ mod tests {
         call: Option<[u8; 32]>,
         let_in: bool,
         moves: usize,
+        /// The other call, for when nobody is in the one it waits at.
+        instead: Option<[u8; 32]>,
+        /// Somebody said that they are in the call it waits at.
+        inside: bool,
         /// Who this one heard is in, or on the way into, a call.
         seen: BTreeMap<[u8; 32], BTreeSet<usize>>,
     }
@@ -170,10 +188,14 @@ mod tests {
         queue: BinaryHeap<Reverse<(u64, u64, Ev)>>,
         n: u64,
         words: usize,
+        /// When each call lets the next one in: one after the other.
+        door: BTreeMap<[u8; 32], u64>,
+        /// How long letting one in takes, up to.
+        slow: u64,
     }
 
     impl World {
-        fn new(devices: usize, seed: u64, lag: u64, spread: u64) -> Self {
+        fn new(devices: usize, seed: u64, lag: u64, spread: u64, slow: u64) -> Self {
             let mut w = Self {
                 now: 0,
                 lag,
@@ -182,6 +204,8 @@ mod tests {
                 queue: BinaryHeap::new(),
                 n: 0,
                 words: 0,
+                door: BTreeMap::new(),
+                slow,
             };
             for i in 0..devices {
                 let at = w.draw.between(0, spread);
@@ -212,7 +236,13 @@ mod tests {
             match which(&own, &other, self.here(i), heard, T0 + self.now) {
                 Does::Stays => self.say(Ev::Busy { from: i, to: from, live: own }),
                 Does::Goes => self.go(i, other),
-                Does::GoesUnlessLetIn => self.at(LET_IN_WITHIN.as_millis() as u64, Ev::NotLetIn { who: i, call: own, to: other }),
+                Does::GoesUnlessLetIn => {
+                    let first = self.dev[i].instead.is_none();
+                    self.dev[i].instead = Some(self.dev[i].instead.map_or(other, |o| o.min(other)));
+                    if first {
+                        self.step(Ev::Doubt { who: i, call: own, asked: 0 });
+                    }
+                }
             }
         }
         fn go(&mut self, i: usize, to: [u8; 32]) {
@@ -223,7 +253,7 @@ mod tests {
                 self.say(Ev::Busy { from: i, to: j, live: to });
             }
             let d = &mut self.dev[i];
-            (d.call, d.let_in, d.moves) = (Some(to), false, d.moves + 1);
+            (d.call, d.let_in, d.moves, d.instead, d.inside) = (Some(to), false, d.moves + 1, None, false);
             let t = self.draw.between(400, 2_000);
             self.at(t, Ev::Arrive { who: i, call: to });
             for j in (0..self.dev.len()).filter(|j| *j != i) {
@@ -252,7 +282,10 @@ mod tests {
                 Ev::Arrive { who, call } => {
                     if self.dev[who].call == Some(call) && !self.dev[who].let_in {
                         if self.dev.iter().any(|d| d.let_in && d.call == Some(call)) {
-                            self.dev[who].let_in = true;
+                            let takes = self.draw.between(self.slow / 3, self.slow);
+                            let at = self.door.get(&call).copied().unwrap_or(0).max(self.now) + takes;
+                            self.door.insert(call, at);
+                            self.at(at - self.now, Ev::LetIn { who, call });
                         } else {
                             self.at(500, Ev::Arrive { who, call });
                         }
@@ -265,10 +298,36 @@ mod tests {
                         self.say(Ev::Busy { from: to, to: from, live: own });
                     }
                 }
-                Ev::NotLetIn { who, call, to } => {
+                Ev::LetIn { who, call } => {
                     if self.dev[who].call == Some(call) && !self.dev[who].let_in {
-                        self.go(who, to);
+                        if self.dev.iter().any(|d| d.let_in && d.call == Some(call)) {
+                            self.dev[who].let_in = true;
+                        } else {
+                            self.at(500, Ev::Arrive { who, call });
+                        }
                     }
+                }
+                Ev::Ask { from, to, call } => {
+                    if self.dev[to].let_in && self.dev[to].call == Some(call) {
+                        self.say(Ev::Inside { to: from, call });
+                    }
+                }
+                Ev::Inside { to, call } => self.dev[to].inside |= self.dev[to].call == Some(call),
+                Ev::Doubt { who, call, asked } => {
+                    if self.dev[who].call != Some(call) || self.dev[who].let_in {
+                        return;
+                    }
+                    if asked == LET_IN_ASKS || (asked > 0 && !self.dev[who].inside) {
+                        if let Some(to) = self.dev[who].instead {
+                            self.go(who, to);
+                        }
+                        return;
+                    }
+                    self.dev[who].inside = false;
+                    for to in (0..self.dev.len()).filter(|j| *j != who) {
+                        self.say(Ev::Ask { from: who, to, call });
+                    }
+                    self.at(LET_IN_WITHIN.as_millis() as u64, Ev::Doubt { who, call, asked: asked + 1 });
                 }
             }
         }
@@ -289,23 +348,34 @@ mod tests {
     }
 
     /// 2 to 8 devices, 3,000 draws each: always one call at the end, soon, with
-    /// few moves and few words.
+    /// few moves and few words. Letting one in takes up to 0.5 s on a fast
+    /// machine and up to 3 s on a slow one, one after the other.
     #[test]
     fn any_number_of_calls_becomes_one() {
-        for (devices, lag, spread, within) in
-            [(2, 2_000, 300, 6_000), (3, 2_000, 300, 7_000), (4, 2_000, 300, 7_000), (4, 6_000, 300, 16_000), (4, 2_000, 14_000, 21_000), (6, 2_000, 300, 7_000), (8, 2_000, 300, 8_000)]
-        {
-            let (mut worst, mut moves, mut words) = (0, 0, 0);
+        for (devices, lag, spread, slow, within) in [
+            (2, 2_000, 300, 500, 6_000),
+            (3, 2_000, 300, 500, 8_000),
+            (4, 2_000, 300, 500, 8_000),
+            (4, 600, 300, 3_000, 13_000),
+            (4, 6_000, 300, 500, 20_000),
+            (4, 2_000, 14_000, 500, 22_000),
+            (6, 2_000, 300, 500, 9_000),
+            (8, 2_000, 300, 500, 10_000),
+            (8, 600, 300, 3_000, 26_000),
+        ] {
+            let (mut all, mut moves, mut words) = (vec![], 0, 0);
             for seed in 1..=3_000 {
-                let mut w = World::new(devices, seed, lag, spread);
+                let mut w = World::new(devices, seed, lag, spread, slow);
                 let done = w.run();
                 assert!(done.is_some(), "{devices} devices, lag {lag}, draw {seed}: never one call: {:?}", w.dev.iter().map(|d| d.call.map(|c| hex(&c))).collect::<Vec<_>>());
-                worst = worst.max(done.unwrap_or(0));
+                all.push(done.unwrap_or(0));
                 moves = moves.max(w.dev.iter().map(|d| d.moves).max().unwrap_or(0));
                 words = words.max(w.words);
             }
-            println!("{devices} devices, a word takes up to {lag} ms, pressed within {spread} ms: one call after {worst} ms at the latest, {moves} moves of one, {words} words");
-            assert!(worst <= within && moves <= devices && words <= 14 * devices * devices, "{devices} devices: {worst} ms, {moves} moves, {words} words");
+            all.sort_unstable();
+            let (middle, worst) = (all[all.len() / 2], all[all.len() - 1]);
+            println!("{devices} devices, a word up to {lag} ms, pressed within {spread} ms, one let in in up to {slow} ms: one call after {middle} ms, {worst} at the latest; {moves} moves of one, {words} words");
+            assert!(worst <= within && moves <= devices && words <= 20 * devices * devices, "{devices} devices: {worst} ms, {moves} moves, {words} words");
         }
     }
 
