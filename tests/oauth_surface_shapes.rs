@@ -198,6 +198,7 @@ async fn app_with_callback_base(
             Request::builder()
                 .method("POST")
                 .uri("/v1/auth/oauth/providers")
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 51423))))
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::json!({
@@ -1673,6 +1674,7 @@ async fn app_over(e: Arc<Engine>) -> axum::Router {
             Request::builder()
                 .method("POST")
                 .uri("/v1/auth/oauth/providers")
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 51423))))
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::json!({ "provider": "google", "client_id": "cid", "client_secret": "sec" }).to_string(),
@@ -1942,4 +1944,61 @@ async fn a_door_refusal_never_ends_a_live_flow_or_reaches_another_app() {
         StatusCode::NO_CONTENT,
         "a door refusal is never parked in the recent slot"
     );
+}
+
+/// **Only this device or its owner says where people are sent to sign in.**
+/// Until 0.7.9 the POST asked for nothing. Whoever configures a provider also
+/// decides whose tokens the node takes, so this is the owner's.
+#[tokio::test]
+async fn only_this_device_or_its_owner_configures_a_provider() {
+    let e = engine().await;
+    let app = app_over(Arc::clone(&e)).await;
+    let ask = |from: [u8; 4], headers: Vec<(&'static str, String)>| {
+        let mut r = Request::builder()
+            .method("POST")
+            .uri("/v1/auth/oauth/providers")
+            .extension(ConnectInfo(SocketAddr::from((from, 51423))));
+        for (k, v) in headers {
+            r = r.header(k, v);
+        }
+        let body = serde_json::json!({ "provider": "google", "client_id": "another", "client_secret": "s" }).to_string();
+        app.clone().oneshot(r.body(Body::from(body)).expect("request"))
+    };
+    let json = || ("content-type", "application/json".to_owned());
+    let client_id = || async {
+        let r = app
+            .clone()
+            .oneshot(Request::builder().uri("/v1/auth/oauth/providers").body(Body::empty()).expect("request"))
+            .await
+            .expect("list");
+        body_json(r).await["providers"][0]["client_id"].as_str().map(str::to_owned)
+    };
+    assert_eq!(client_id().await.as_deref(), Some("cid"), "premise: the configured one");
+
+    for (who, from, headers) in [
+        ("another machine", [192, 0, 2, 7], vec![json()]),
+        ("a caller a proxy passed on", [127, 0, 0, 1], vec![json(), ("x-forwarded-for", "192.0.2.7".to_owned())]),
+        ("a page elsewhere", [127, 0, 0, 1], vec![("content-type", "text/plain".to_owned()), ("origin", "https://page.example".to_owned())]),
+        ("a name that was pointed here", [127, 0, 0, 1], vec![json(), ("host", "page.example:4243".to_owned())]),
+        ("a made-up session", [192, 0, 2, 7], vec![json(), ("authorization", "Bearer sess:wa-root-x:made.up".to_owned())]),
+    ] {
+        let r = ask(from, headers).await.expect("answer");
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{who}");
+        assert_eq!(client_id().await.as_deref(), Some("cid"), "{who} changed nothing");
+    }
+
+    // The agent on this device, at every start.
+    let r = ask([127, 0, 0, 1], vec![json(), ("host", "127.0.0.1:4243".to_owned())]).await.expect("answer");
+    assert_eq!(r.status(), StatusCode::OK, "this device itself");
+    assert_eq!(client_id().await.as_deref(), Some("another"));
+
+    // From elsewhere it takes the owner's session, and another account's is not enough.
+    let now = chrono::Utc::now();
+    store::upsert(&e, account("wa-root-configures", WaRole::Root, None, now)).await.expect("owner");
+    store::upsert(&e, account("wa-observer-configures", WaRole::Observer, None, now)).await.expect("observer");
+    for (wa, want) in [("wa-observer-configures", StatusCode::FORBIDDEN), ("wa-root-configures", StatusCode::OK)] {
+        let token = ciris_server::auth::session::test_support_issue_session_token(wa);
+        let r = ask([192, 0, 2, 7], vec![json(), ("authorization", format!("Bearer {token}"))]).await.expect("answer");
+        assert_eq!(r.status(), want, "{wa}");
+    }
 }

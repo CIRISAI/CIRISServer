@@ -19,7 +19,7 @@
 //!
 //! Routes (port of `routes/auth.py`):
 //! - `GET  /v1/auth/oauth/providers`            — list configured providers.
-//! - `POST /v1/auth/oauth/providers`            — configure a provider.
+//! - `POST /v1/auth/oauth/providers`            — configure a provider (this device itself, or the owner's session).
 //! - `GET  /v1/auth/oauth/{provider}/login`     — start the flow (CSRF state).
 //! - `GET  /v1/auth/oauth/{provider}/callback`  — exchange + resolve + session.
 //! - `POST /v1/auth/native/google`              — native Google id_token login.
@@ -3889,9 +3889,16 @@ pub fn router_with_client(
         boot_callback_base: callback_base,
     };
     Router::new()
+        // Who configures a provider decides where this node's people are sent to
+        // sign in and whose tokens it takes. So the POST answers this device
+        // itself (the agent beside it does it at every start) or the owner's
+        // session. The list stays open: the sign-in screen needs it before
+        // anybody has a session.
         .route(
             "/v1/auth/oauth/providers",
-            axum::routing::get(list_providers).post(configure_provider),
+            axum::routing::get(list_providers).merge(axum::routing::post(configure_provider).route_layer(
+                axum::middleware::from_fn_with_state(Arc::clone(&st.engine), super::operator_gate::require_operator),
+            )),
         )
         .route(
             "/v1/auth/oauth/{provider}/login",

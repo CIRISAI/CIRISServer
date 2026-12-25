@@ -253,6 +253,7 @@ async fn sign_in(e: &Arc<Engine>, code: &str) -> Outcome {
             Request::builder()
                 .method("POST")
                 .uri("/v1/auth/oauth/providers")
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 51423))))
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::json!({
