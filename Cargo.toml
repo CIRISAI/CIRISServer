@@ -566,3 +566,6 @@ debug = "line-tables-only"
 # TEST ONLY: Edge v47.8.0 with nothing changed but its Persist and Verify pins (.github/edge-copy.sh makes the copy).
 [patch."https://github.com/CIRISAI/CIRISEdge"]
 ciris-edge = { path = "../edge-copy" }
+
+[patch."https://github.com/CIRISAI/CIRISPersist"]
+ciris-persist = { path = "../persist-copy" }
