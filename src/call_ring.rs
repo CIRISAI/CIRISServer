@@ -777,6 +777,27 @@ impl Calls {
         tracing::info!(room = %msg.room(), again, "call: an answer, decline or end never reached the other device");
     }
 
+    /// This device is in no call of `room` yet, and is opening or joining one,
+    /// or going from one to another.
+    fn on_the_way_in(&self, room: &str) -> bool {
+        self.current(room).is_none() && (self.joining_in.in_flight(room) || self.give_ways.in_flight(room))
+    }
+
+    /// A ring that came while this device was joining a call in `room`: again,
+    /// when it is in it, or could not join.
+    fn after_joining(self: Arc<Self>, room: String, rcpt: [u8; 32], bytes: Vec<u8>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let until = Instant::now() + RING_STALE_AFTER;
+            while self.on_the_way_in(&room) {
+                if Instant::now() >= until {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            self.on_envelope(rcpt, &bytes).await;
+        })
+    }
+
     /// One delivered envelope: open it as a ring under a voice held here, or
     /// leave it (an invitation is the rooms code's).
     pub(crate) async fn on_envelope(&self, rcpt: [u8; 32], bytes: &[u8]) {
@@ -826,6 +847,18 @@ impl Calls {
                 since_ms,
                 alert,
             } => {
+                // This device is opening or joining a call in this room at this
+                // moment. The ring is looked at when that is through, as one
+                // that comes to a device in a call. Taken as an ordinary ring
+                // it stayed noted beside the call: the next press answered it,
+                // and stood before a call everybody had left for 20 s
+                // (measured 2026-12-25, #1129).
+                if self.on_the_way_in(&room) {
+                    if let Some(me) = self.self_arc() {
+                        tokio::spawn(me.after_joining(room, rcpt, bytes.to_vec()));
+                        return;
+                    }
+                }
                 // An ask about the call this node is in rings nobody here:
                 // it is answered, never limited.
                 let in_it = self.current(&room).is_some_and(|j| j.call_id() == call_id);
@@ -856,7 +889,11 @@ impl Calls {
                     // ([`crate::which_call`]; #955, CIRISServer#1129). One this
                     // device was not let into yet may have nobody in it.
                     let here = j.here();
-                    let does = if notify {
+                    let does = if notify && j.not_let_in() && call_id < j.call_id() {
+                        // Nobody has let this device in yet, and somebody asks
+                        // about an older call: it may be the one they are in.
+                        Does::GoesUnlessLetIn
+                    } else if notify {
                         Does::Stays
                     } else {
                         which(&j.call_id(), &call_id, here, Heard::Ring, now_ms())

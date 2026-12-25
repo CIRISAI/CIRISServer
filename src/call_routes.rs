@@ -662,6 +662,9 @@ pub struct Calls {
     joining: std::sync::atomic::AtomicUsize,
     /// Give-ways in flight, by room (CIRISServer#1082).
     pub(crate) give_ways: GiveWays,
+    /// The rooms this node is joining a call in at this moment, or opening one:
+    /// it takes up to a second or so, and [`Self::current`] says nothing yet.
+    pub(crate) joining_in: GiveWays,
     pub(crate) ring: RingState,
     pump: AtomicBool,
 }
@@ -936,6 +939,7 @@ impl Calls {
             joined: StdMutex::new(HashMap::new()),
             joining: std::sync::atomic::AtomicUsize::new(0),
             give_ways: GiveWays::default(),
+            joining_in: GiveWays::default(),
             ring: RingState::default(),
             pump: AtomicBool::new(false),
         });
@@ -1522,6 +1526,7 @@ impl Calls {
         // `calls_joined_now`, so a host does not sleep between the accept
         // and the call landing in `joined`.
         let _joining = Joining::begin(&self.joining);
+        let _here = self.joining_in.begin(room);
         let asked_alert = match body.alert.as_deref().map(str::trim) {
             None | Some("") => None,
             Some(w) => Some(Alert::parse(w).ok_or_else(|| {
