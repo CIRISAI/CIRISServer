@@ -1,0 +1,23 @@
+# TEST ONLY (branch test/0710-suites, never for main): the suites of the ordinary CI that found, seat, leave, come back,
+# add a device and call, on Edge a95fbb58, Persist c03b2531 and one question per room for all its keys.
+name: suites-636-run
+on:
+  push:
+    branches: [test/0710-suites]
+permissions: {contents: read, packages: read}
+jobs:
+  suites:
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/harness-build-setup
+      - run: |
+          .github/edge-copy.sh a95fbb58a58187a206036ca65d935c0e06ba4bb3 c03b2531f6d593023566deb78edb781a140fdb82
+          cargo update -p ciris-persist -p ciris-edge -p ciris-verify-core -p ciris-crypto -p ciris-keyring 2>&1 | tail -4
+      - env: {RUST_MIN_STACK: "8388608"}
+        run: >-
+          cargo test --no-fail-fast --features test-anchor --message-format short --lib
+          --test rooms_private_two_node_v62 --test chat_pair_two_node_v62 --test one_chat_v078 --test leaving_never_fails
+          --test connect_requests_v077 --test add_device_v62 --test room_moderation_v62 --test contact_acceptance_v077
+          --test public_invite_on_a_second_device --test routes_897_v62 --test lists_are_read_once --test peer_block_held_invitation_v62
