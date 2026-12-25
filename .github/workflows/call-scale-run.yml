@@ -49,6 +49,8 @@ jobs:
           HARNESS_SCALE_CELLS: ${{ matrix.group.cells }}
           HARNESS_SCALE_SECS: ${{ matrix.group.secs }}
           HARNESS_SCALE_TOGETHER: ${{ matrix.group.together }}
+          HARNESS_SCALE_WARM: "25"
+          HARNESS_SCALE_IDLE: "4"
           HARNESS_SCALE_SOURCE: ${{ github.workspace }}/vtest.avi
         run: ciris-harness server call_scale --binary bin/server --work "$RUNNER_TEMP/w" --rust-log info
       - if: failure()

@@ -1,17 +1,9 @@
-{
- "build_run": "51729051611",
- "groups": [
-  {
-   "name": "stock-two",
-   "binary": "stock",
-   "cells": "2:360p,2:720p,2:1080p,2:1080p5",
-   "secs": 15
-  },
-  {
-   "name": "stock-key-sweep",
-   "binary": "stock",
-   "cells": "2:key60000x3000,2:key90000x3000,2:key110000x3000,2:key130000x3000,2:key150000x3000,2:key200000x3000",
-   "secs": 15
-  }
- ]
-}
+{"build_run": "51729051611", "groups": [
+ {"name": "stock-two", "binary": "stock", "cells": "2:360p,2:720p,2:1080p,2:1080p5", "secs": 15},
+ {"name": "caps-360p", "binary": "caps16", "cells": "2:360p,3:360p,4:360p,6:360p,8:360p", "secs": 15},
+ {"name": "caps-360p-large", "binary": "caps16", "cells": "10:360p,12:360p,16:360p", "secs": 15},
+ {"name": "caps-720p", "binary": "caps16", "cells": "2:720p,3:720p,4:720p,5:720p,6:720p", "secs": 15},
+ {"name": "caps-thumb", "binary": "caps16", "cells": "4:thumb,8:thumb,12:thumb,16:thumb", "secs": 15},
+ {"name": "caps-audio", "binary": "caps16", "cells": "4:audio,8:audio,12:audio,16:audio", "secs": 15},
+ {"name": "caps-one-sender", "binary": "caps16", "cells": "4:720p:1,8:720p:1,12:720p:1,16:720p:1", "secs": 15}
+]}
