@@ -879,9 +879,13 @@ impl Calls {
                             // row asks who is in it (`Calls::join`): this node
                             // is. A ring for the call a node is in is
                             // otherwise nothing to it.
-                            // One that asks and one that still waits to be let
-                            // in would keep each other waiting before an empty
-                            // call: only a device that is in it answers.
+                            // One that still waits to be let in does not
+                            // answer an ask: two of them would keep each other
+                            // waiting before an empty call. One that is in it
+                            // and has heard of nobody yet does: friends who
+                            // come back to their last call in the same moment
+                            // find each other by it, and with all of them
+                            // silent each opened a new call (2026-12-25).
                             let here_too = Wire::End {
                                 room: room.clone(),
                                 call_id,
@@ -889,7 +893,7 @@ impl Calls {
                                 joined_by: Some(j.me().voice.clone()),
                                 joined_key: j.me().key.clone(),
                             };
-                            if !(notify && here == Here::Waiting) {
+                            if !(notify && j.not_let_in()) {
                                 if let Err(e) = self.send_word(from.address(), &from.kem, here_too, j.me(), Duration::ZERO).await {
                                     tracing::info!(room = %room, error = %e, "call: could not tell a member this node is in the call");
                                 }

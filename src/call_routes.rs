@@ -386,10 +386,15 @@ impl Joined {
         }
     }
 
+    /// This device has no key of the call yet: nobody has let it in.
+    pub(crate) fn not_let_in(&self) -> bool {
+        lock(&self.waiting).is_some()
+    }
+
     /// How this device stands in its call, for the choice between two calls of
     /// the room: only one it was let into counts ([`crate::which_call`]).
     pub(crate) fn here(&self) -> crate::which_call::Here {
-        if lock(&self.waiting).is_some() || self.unconfirmed() {
+        if self.not_let_in() || self.unconfirmed() {
             return crate::which_call::Here::Waiting;
         }
         crate::which_call::Here::In { alone: self.others_linked().is_empty() && self.attendees().len() <= 1 }

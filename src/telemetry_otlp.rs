@@ -52,7 +52,7 @@ pub fn router(engine: Arc<ciris_persist::prelude::Engine>) -> Router {
 
 async fn get_metrics(State(engine): State<Arc<ciris_persist::prelude::Engine>>, RawQuery(q): RawQuery) -> Response {
     let filter = parse_filter(q.as_deref().unwrap_or(""));
-    let node = engine.local_derived_key_id().await.unwrap_or_default();
+    let node = crate::self_identity::resolve(&engine, "telemetry_otlp").await.unwrap_or_default();
     let mesh = crate::mesh_runtime::current();
     Json(export(mesh.as_deref(), &node, &filter)).into_response()
 }

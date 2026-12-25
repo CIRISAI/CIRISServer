@@ -68,7 +68,10 @@ pub async fn state(
     rooms: Option<&RoomsHost>,
     mesh: Option<&crate::mesh_runtime::MeshRuntime>,
 ) -> Value {
-    let node_key = engine.local_derived_key_id().await;
+    // The NODE's key. The engine's own is the agent's where a home has one, and
+    // nobody owns an agent's key as a node: every device with an AI answered
+    // "no owner, no rooms" until 0.7.10 (Agent, 2026-12-25).
+    let node_key = crate::self_identity::resolve(engine, "node_state").await;
     let owner = match &node_key {
         Ok(k) => match crate::auth::ownership::node_owner(engine, k).await {
             Ok(Some(o)) => json!({ "owned": true, "owner": o }),

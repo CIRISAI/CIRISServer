@@ -246,6 +246,11 @@ async fn a_split_home_is_claimed_and_owned_on_v62() {
         vec![node.clone()],
         "the person owns exactly this node"
     );
+    // What the app's System page reads: the node's key and its owner, not the
+    // agent's key, which nobody owns as a node (Agent, 2026-12-25).
+    let state = ciris_server::operator_surface::state(&engine, &home, None, None).await;
+    assert_eq!(state["node"]["key_id"], node.as_str(), "GET /v1/node/state names the node: {state}");
+    assert_eq!(state["owner"], serde_json::json!({ "owned": true, "owner": person }), "and its owner");
     let rid = ciris_persist::federation::edition2::names::RowId(
         hex::decode(&row_id).unwrap().try_into().unwrap(),
     );
