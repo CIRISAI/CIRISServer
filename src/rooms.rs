@@ -3092,9 +3092,12 @@ impl RoomsHost {
         }
         self.names_ready().await;
         for group in due {
-            self.know_the_people_in(&group).await;
+            // 0.7.9: a member whose person is not known here is waited for as
+            // a name is, also one who has no name.
+            let people = self.know_the_people_in(&group).await;
             // Where the store did not answer, the room is read again.
-            let unread = self.learn_names_in(&group).await.unwrap_or_else(|_| names_owed::Unread::room(&group));
+            let mut unread = self.learn_names_in(&group).await.unwrap_or_else(|_| names_owed::Unread::room(&group));
+            unread.names.extend(people);
             let mark = done(&mut self.names_owed(), &group, unread);
             // A room that waits is marked, so it still waits after a restart.
             if let Some(owed) = mark {
@@ -8737,7 +8740,10 @@ impl RoomsHost {
             // a row lands that names what it waits for (a member's in-room
             // binding, the owner of a member's node, a seat). Until 0.7.8
             // such a room was read on 12 passes and then never again.
-            self.names_rows_landed(page.iter().map(|s| &s.bytes[..]));
+            // The first reading of the feed after a start goes over rows that
+            // were here already: `names_owed_at_start` looks at those rooms.
+            let new = self.admitted_primed.load(std::sync::atomic::Ordering::SeqCst);
+            self.names_rows_landed(page.iter().map(|s| &s.bytes[..]), names.as_ref().filter(|_| new));
             items.extend(page.iter().filter_map(|s| ciris_persist::ask::reads::feed_item(&s.bytes).ok()));
             if !full {
                 break;

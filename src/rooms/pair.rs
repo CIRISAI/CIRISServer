@@ -895,19 +895,41 @@ impl RoomsHost {
     /// Read, from the rows held here, the person behind each voice of `room`
     /// this device does not know yet, so that a ring, a member list or a chat
     /// names them ([`Self::person_behind`]).
-    pub(crate) async fn know_the_people_in(&self, room: &str) {
-        let Ok(Some(v)) = self.view(room).await else { return };
+    ///
+    /// Answers what the ones it could not read wait for: the voice (its in-room
+    /// owner binding is not here) or the nodes a held binding names (their
+    /// owner does not read yet). This person's own voice waits for nothing.
+    pub(crate) async fn know_the_people_in(&self, room: &str) -> BTreeSet<String> {
+        let mut waits = BTreeSet::new();
+        let Ok(Some(v)) = self.view(room).await else { return waits };
         if !v.private {
-            return;
+            return waits;
         }
-        for voice in v.roster.iter().filter(|k| self.person_behind(room, k).is_none()) {
-            if let Ok(person) = self.person_by_held_binding(room, voice).await {
-                self.held_people
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert((room.to_owned(), voice.clone()), person);
+        let own = match self.voices().await {
+            Ok(vs) => match vs.get(room).await {
+                Ok(Some(mine)) => mine.iss().await.ok(),
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        // A room this device has no voice in is not read for its people: it
+        // could wait for ever.
+        let Some(own) = own else { return waits };
+        for voice in v.roster.iter().filter(|k| **k != own && self.person_behind(room, k).is_none()) {
+            match self.person_by_held_binding(room, voice).await {
+                Ok(person) => {
+                    self.held_people
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert((room.to_owned(), voice.clone()), person);
+                }
+                Err(nodes) if nodes.is_empty() => {
+                    waits.insert(voice.clone());
+                }
+                Err(nodes) => waits.extend(nodes),
             }
         }
+        waits
     }
 
     // ─── A device that joined the person's others ───────────────────────────

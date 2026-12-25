@@ -96,6 +96,12 @@ pub(super) fn names_one(r: &AdmittedRow, names: &BTreeSet<String>) -> bool {
     names.contains(&r.iss) || names.contains(&r.sub) || says(&r.payload, names)
 }
 
+/// The room of `rooms` the row is placed in, when it is in one of them.
+pub(super) fn placed_in(r: &AdmittedRow, rooms: &BTreeSet<String>) -> Option<String> {
+    let room = r.payload.get_text("community_id").and_then(|v| v.as_text())?;
+    rooms.contains(room).then(|| room.to_owned())
+}
+
 /// What one statement that arrived means for rooms that go by `names`.
 fn read(statement: &[u8], names: &BTreeSet<String>, grants: Grants) -> Arrived {
     // A signed object that is no row, and bytes that do not read, are not told

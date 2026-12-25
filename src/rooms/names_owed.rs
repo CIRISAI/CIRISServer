@@ -210,6 +210,20 @@ impl NamesOwed {
         }
     }
 
+    /// Rows landed that are placed in `rooms` and are no content: each of them
+    /// that is not on the list is looked at once. One that is waits for what it
+    /// named ([`Self::row_landed`]). Answers whether a room was put on it.
+    pub(super) fn rows_landed_in(&mut self, rooms: &BTreeSet<String>) -> bool {
+        let mut new = false;
+        for group in rooms {
+            if !self.rooms.contains_key(group) {
+                self.rooms.entry(group.clone()).or_default().again(1);
+                new = true;
+            }
+        }
+        new
+    }
+
     /// No room is owed a reading.
     pub(super) fn is_empty(&self) -> bool {
         self.rooms.is_empty()
@@ -347,24 +361,39 @@ impl RoomsHost {
     /// content and key grants are not looked at (a name row and a key say
     /// so themselves: `names_seen_in`, [`NamesOwed::key_installed`]).
     ///
-    /// With no room on the list nothing is read. Otherwise each statement
-    /// is decoded once. No row of the store is read.
-    pub(super) fn names_rows_landed<'a>(&self, statements: impl IntoIterator<Item = &'a [u8]>) {
+    /// 0.7.9: a room of `rooms` that such a statement is placed in (somebody's
+    /// seat, their in-room binding) is looked at once, so that an earlier
+    /// member learns who a later one is. Until then only a name row or a
+    /// binding opened here led to a look: a newcomer with no name stayed a
+    /// piece of a key for everybody but the member who let them in, and a block
+    /// could not be applied to them there (Client, 2026-12-25).
+    ///
+    /// With no room on the list and none in `rooms` nothing is read. Otherwise
+    /// each statement is decoded once. No row of the store is read.
+    pub(super) fn names_rows_landed<'a>(&self, statements: impl IntoIterator<Item = &'a [u8]>, rooms: Option<&BTreeSet<String>>) {
+        let rooms = rooms.filter(|r| !r.is_empty());
         let mut owed = self.names_owed();
-        if owed.is_empty() {
+        if owed.is_empty() && rooms.is_none() {
             return;
         }
         let all = owed.waited_for();
         let mut landed = false;
+        let mut placed_in: BTreeSet<String> = BTreeSet::new();
         for st in statements {
             let Some(row) = strangers::not_content(st) else { continue };
             landed = true;
             if strangers::names_one(&row, &all) {
                 owed.row_landed(|names| strangers::names_one(&row, names));
             }
+            if let Some(room) = rooms.and_then(|rooms| strangers::placed_in(&row, rooms)) {
+                placed_in.insert(room);
+            }
         }
         if landed {
             owed.rows_landed(Instant::now());
+        }
+        if owed.rows_landed_in(&placed_in) {
+            self.names_look.wake.notify_one();
         }
     }
 
@@ -481,6 +510,32 @@ async fn row_came(rows: &mut Option<tokio::sync::watch::Receiver<u64>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A seat or a binding that lands in a room gets it one look; a room that
+    /// waits already is left to what it waits for, and a room read with
+    /// nothing missing leaves the list.
+    #[test]
+    fn a_row_placed_in_a_room_gets_it_one_look() {
+        let mut o = NamesOwed::default();
+        let here = |r: &[&str]| r.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>();
+        assert!(!o.rows_landed_in(&here(&[])));
+        assert!(o.rows_landed_in(&here(&["room-a"])));
+        assert_eq!(o.due(), ["room-a"]);
+        // Read while nobody was missing: it leaves the list, and the seat that
+        // lands a moment later brings it back.
+        assert_eq!(o.read("room-a", Unread::default()), None);
+        assert!(o.is_empty());
+        assert!(o.rows_landed_in(&here(&["room-a"])));
+        assert_eq!(o.due(), ["room-a"]);
+        // A member is not known yet: the room waits for the member's key.
+        let waits = Unread { names: here(&["a-room-key"]), key: false };
+        assert_eq!(o.read("room-a", waits), Some(true));
+        assert!(!o.any_due(), "one look, not twelve");
+        assert!(!o.rows_landed_in(&here(&["room-a"])), "it waits already");
+        assert!(!o.any_due());
+        o.row_landed(|names| names.contains("a-room-key"));
+        assert_eq!(o.due(), ["room-a"], "the member's binding came");
+    }
     use ciris_persist::ask::produce::{self as pr, BindingScope, Pen};
     use ciris_verify_core::edition2::identity_ref;
 
