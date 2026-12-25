@@ -2054,6 +2054,7 @@ impl Calls {
                     Some(format!("leg:{p}")),
                     json!({ "type": "leg_path_changed", "member": voice, "node": p, "from": from.as_str(), "to": to.as_str() }),
                 );
+                j.limits_changed(|l| l.leg_up(&p, to.as_str()));
             }
         }
     }
@@ -2625,9 +2626,14 @@ fn end_of(cause: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// The largest frame as `ready` and the call's answers have always named it. An
+/// app that goes by it does not read `video_limits`, so it cannot hear that an
+/// older device in the call takes less: it stays what every one of them takes.
+const READY_FRAME_BYTES: usize = 1 << 20;
+
 fn frame_budget(video: bool) -> serde_json::Value {
     if video {
-        json!(ciris_edge::call::fragment::MAX_FRAME_BYTES)
+        json!(READY_FRAME_BYTES.min(ciris_edge::call::fragment::MAX_FRAME_BYTES))
     } else {
         serde_json::Value::Null
     }
@@ -3196,7 +3202,7 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
                     "reason_id": "call.video_two_people_only", "max_people": VIDEO_MAX_PEOPLE })),
                 Err(r) if r == "call_frame_too_large" || r.contains("too_large") => Some(json!({
                     "type": "publish_refused", "reason": "over_budget",
-                    "budget": frame_budget(j.video) })),
+                    "budget": lock(&j.limits).frame_budget() })),
                 Err(r) => Some(json!({ "type": "publish_refused", "reason": "call_error", "detail": r })),
             },
         };

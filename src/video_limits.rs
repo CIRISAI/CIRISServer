@@ -146,6 +146,16 @@ impl VideoLimits {
         }
     }
 
+    /// Every device in the call takes large frames.
+    fn large(&self) -> bool {
+        self.most.is_some_and(|m| m >= LARGE_FROM)
+    }
+    /// The largest frame that arrives with everybody, bytes.
+    pub(crate) fn frame_budget(&self) -> u64 {
+        let most = self.most.unwrap_or(SMALL);
+        if self.large() { most } else { most.min(SMALL) }
+    }
+
     /// How many others are silent, and what all of them can show.
     fn shared(&self) -> (usize, Value) {
         let said: Vec<&Vec<Show>> = self.others.iter().filter_map(|n| self.shows.get(n)).map(|(_, s)| s).collect();
@@ -169,12 +179,11 @@ impl VideoLimits {
     }
 
     fn now(&self) -> Value {
-        let large = self.most.is_some_and(|m| m >= LARGE_FROM);
         let (silent, shows) = self.shared();
         json!({
             "type": "video_limits",
-            "large_frames": large,
-            "frame_budget_bytes": if large { self.most.unwrap_or(SMALL) } else { SMALL.min(self.most.unwrap_or(SMALL)) },
+            "large_frames": self.large(),
+            "frame_budget_bytes": self.frame_budget(),
             "target_bps": self.bps,
             "path": self.legs.iter().filter(|(n, _)| self.others.contains(*n)).map(|(_, p)| *p).max().map(Path::as_str),
             "shows": shows,
