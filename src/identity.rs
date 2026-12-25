@@ -1340,11 +1340,10 @@ async fn require_owner(engine: &Engine, headers: &HeaderMap) -> Result<SessionCa
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::trim);
+    // 0.7.9: with a reason id, so the app can say it in the person's language
+    // (CIRISServer#1109, CSD-086).
     let Some(token) = token else {
-        return Err(http_err(
-            StatusCode::UNAUTHORIZED,
-            "missing bearer session token",
-        ));
+        return Err(crate::auth::refusal::owner_gate::missing_bearer());
     };
     match resolve_bearer(engine, token).await {
         Ok(Some(caller))
@@ -1353,18 +1352,11 @@ async fn require_owner(engine: &Engine, headers: &HeaderMap) -> Result<SessionCa
         {
             Ok(caller)
         }
-        Ok(Some(_)) => Err(http_err(
-            StatusCode::FORBIDDEN,
+        Ok(Some(_)) => Err(crate::auth::refusal::owner_gate::not_owner(
             "provisioning the user identity requires the owner (SYSTEM_ADMIN) role",
         )),
-        Ok(None) => Err(http_err(
-            StatusCode::UNAUTHORIZED,
-            "invalid or expired session",
-        )),
-        Err(e) => Err(http_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("store: {e}"),
-        )),
+        Ok(None) => Err(crate::auth::refusal::owner_gate::invalid_session()),
+        Err(e) => Err(crate::auth::refusal::owner_gate::store_unavailable(e)),
     }
 }
 
