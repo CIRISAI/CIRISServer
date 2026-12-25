@@ -371,7 +371,8 @@ async fn the_897_routes_are_retired_or_answer() {
                 c => concrete.push(c),
             }
         }
-        let r = http.request(probe.clone(), format!("{base}{concrete}")).send().await.unwrap();
+        // As the owner: some routes ask who is there before anything else.
+        let r = http.request(probe.clone(), format!("{base}{concrete}")).bearer_auth(&token).send().await.unwrap();
         let status = r.status().as_u16();
         let allow = r.headers().get("allow").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
         let has_verb = allow.split(',').any(|a| a.trim().eq_ignore_ascii_case(verb));

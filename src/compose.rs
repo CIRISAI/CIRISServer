@@ -1687,8 +1687,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 // read-API listener, AFTER all built-in routers. NoopAdapter
                 // contributes none, so the default merged Router is unchanged.
                 let mut r = r;
+                let until_owned = crate::proxy::UntilOwned::new(Arc::clone(&engine), cfg.read_api_addr());
                 for ar in adapter.routers(&adapter_ctx) {
-                    r = r.merge(ar);
+                    r = r.merge(ar.layer(axum::middleware::from_fn_with_state(until_owned.clone(), crate::proxy::UntilOwned::layer)));
                 }
                 // THE BRAIN FALLBACK (0.7.4): a folded node passes every request
                 // it does not serve itself to its brain: no route, or a route
@@ -1701,8 +1702,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     Some(up) => {
                         tracing::info!(upstream = %up, "read API: every route the node does not serve is passed to the brain");
                         let (a, b) = (crate::proxy::BrainProxy::new(&up), crate::proxy::BrainProxy::new(&up));
-                        r.fallback(move |req: axum::extract::Request| a.clone().forward(req))
-                            .method_not_allowed_fallback(move |req: axum::extract::Request| b.clone().forward(req))
+                        let (ga, gb) = (until_owned.clone(), until_owned.clone());
+                        r.fallback(move |req: axum::extract::Request| a.clone().forward_once_owned(ga.clone(), req))
+                            .method_not_allowed_fallback(move |req: axum::extract::Request| b.clone().forward_once_owned(gb.clone(), req))
                     }
                     None => r,
                 };

@@ -761,6 +761,11 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # room.
     # QUEUED 0.7.2, read by ceremony tools and test builds only (no client
     # screen shows them):
+    # QUEUED 0.7.10 (#1064, #981): in the client's 0.8.2, in every language.
+    "auth.oauth.cancelled",
+    "auth.oauth.link_last_way_in",
+    "auth.oauth.link_unknown",
+    "auth.remember.no_such_account",
     # QUEUED 0.7.0 (CIRISServer#867, the build registry; its routes are on
     # every node since 0.7.7 (#1046) and its readers are CI pipelines and
     # tools, which print the `refusal` token; no client words them yet;

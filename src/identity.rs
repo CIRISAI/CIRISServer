@@ -1733,7 +1733,10 @@ pub fn router(engine: Arc<Engine>, keystore_alias: String, seed_dir: PathBuf) ->
         // this node's identity).
         .route(
             "/v1/self/identity/inspect",
-            axum::routing::post(inspect_handler),
+            axum::routing::post(inspect_handler).route_layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&state.engine),
+                crate::auth::operator_gate::owner_once_there_is_one,
+            )),
         )
         .with_state(state)
 }

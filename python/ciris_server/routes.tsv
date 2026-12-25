@@ -50,8 +50,10 @@ POST	/v1/auth/native/google
 POST	/v1/auth/oauth/exchange
 GET	/v1/auth/oauth/handoff
 POST	/v1/auth/oauth/link
+GET	/v1/auth/oauth/links
 GET	/v1/auth/oauth/providers
 POST	/v1/auth/oauth/providers
+POST	/v1/auth/oauth/unlink
 GET	/v1/auth/oauth/{agent_id}/{provider}/callback
 GET	/v1/auth/oauth/{agent_id}/{provider}/login
 GET	/v1/auth/oauth/{provider}/callback
@@ -66,6 +68,7 @@ POST	/v1/auth/remember
 POST	/v1/auth/remember/forget
 POST	/v1/auth/remember/session
 POST	/v1/auth/service-token/revoke
+POST	/v1/auth/sessions/end
 POST	/v1/auth/sessions/end-all
 GET	/v1/auth/signin-state
 POST	/v1/builds

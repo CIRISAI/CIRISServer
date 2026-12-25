@@ -113,18 +113,126 @@ impl BrainProxy {
     pub fn new(upstream: &str) -> Self {
         Self(ProxyState {
             upstream: upstream.trim_end_matches('/').to_string(),
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .redirect(agent_only_redirects(upstream))
+                .build()
+                .unwrap_or_default(),
         })
     }
 
-    /// Forward one request (the fallback's handler).
+    /// Forward one request.
     pub async fn forward(self, req: Request) -> Response {
         proxy(State(self.0), req).await
     }
+
+    /// Forward one request (the fallback's handler), unless `gate` refuses it.
+    pub async fn forward_once_owned(self, gate: Option<UntilOwned>, req: Request) -> Response {
+        if let Some(g) = &gate {
+            if let Some(no) = g.refuses(&req).await {
+                return no;
+            }
+        }
+        self.forward(req).await
+    }
+}
+
+/// **Before anybody owns it, a node that listens on this device only hands its
+/// agent nothing but what this device asks itself.** An agent nobody owns yet
+/// answers its setup to whoever comes, and the node puts its own `Host` in, so
+/// the agent cannot see that a page asked by a name that was turned to
+/// 127.0.0.1. The node sees it: [`crate::caller_address::is_own_device`], the
+/// rule of its own setup doors.
+///
+/// Not where the node listens for others too (a server set up from another
+/// machine), and not once it is owned: then the owner's session decides.
+#[derive(Clone)]
+pub struct UntilOwned {
+    engine: std::sync::Arc<ciris_persist::prelude::Engine>,
+    /// Seen once, true for this run: a reset ends the process.
+    owned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl UntilOwned {
+    /// `None` where the node listens for others too.
+    #[must_use]
+    pub fn new(engine: std::sync::Arc<ciris_persist::prelude::Engine>, listens_on: std::net::SocketAddr) -> Option<Self> {
+        listens_on.ip().to_canonical().is_loopback().then(|| Self { engine, owned: std::sync::Arc::default() })
+    }
+
+    /// The refusal, when this request must not reach the agent now. The request
+    /// is looked at before the store is asked, so the answer borrows nothing of
+    /// it (a body is not `Sync`).
+    ///
+    /// A request this node or its agent passed on before is not this rule's: it
+    /// goes to no agent again, [`proxy`] answers that nobody has the page. (The
+    /// agent hands what it does not serve back to its node and says for whom, so
+    /// this device's own question read as a stranger's.)
+    pub fn refuses(&self, req: &Request) -> impl std::future::Future<Output = Option<Response>> + Send + 'static {
+        let goes_on = req.headers().contains_key(FORWARDED_BY) || crate::auth::loopback::caller_is_loopback(req.extensions(), req.headers());
+        let gate = self.clone();
+        async move { gate.refuses_a_caller(goes_on).await }
+    }
+
+    async fn refuses_a_caller(&self, goes_on: bool) -> Option<Response> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if goes_on || self.owned.load(Relaxed) {
+            return None;
+        }
+        if matches!(crate::auth::bootstrap::is_owned(&self.engine).await, Ok(true)) {
+            self.owned.store(true, Relaxed);
+            return None;
+        }
+        Some(crate::auth::refusal::refuse(
+            StatusCode::FORBIDDEN,
+            "auth.loopback_only",
+            "This can only be done on the device itself, not over the network.",
+        ))
+    }
+
+    /// The same before a router that passes declared prefixes to the agent.
+    pub async fn layer(State(gate): State<Option<Self>>, req: Request, next: axum::middleware::Next) -> Response {
+        if let Some(g) = &gate {
+            if let Some(no) = g.refuses(&req).await {
+                return no;
+            }
+        }
+        next.run(req).await
+    }
+}
+
+/// Headers with which a proxy in front of the AGENT says who signed in there
+/// (Home Assistant's ingress). Such a proxy talks to the agent's own port and
+/// never to this one, so one that comes through here is the caller's own claim.
+const CLAIMED_IDENTITY: [&str; 4] = ["x-remote-user-id", "x-remote-user-name", "x-remote-user-display-name", "x-ingress-path"];
+
+/// Whether `path` hides a letter, a digit, `-`, `.` or `_` behind a percent
+/// sign. None of them ever needs it (RFC 3986, 2.3), and the agent decodes the
+/// path before it looks for its route while this node's routes match it as
+/// sent: `/v1/x%2Dy` would pass by the node's own `/v1/x-y` and the check on it.
+/// `~` is let through: some libraries do write `%7E`.
+fn hides_plain_characters(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.iter().enumerate().filter(|(_, c)| **c == b'%').any(|(i, _)| {
+        let hex = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        hex.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_'))
+    })
+}
+
+/// A redirect of the agent's is followed on the agent alone: to another host it
+/// would carry the caller's session along (CIRISServer#1113, 10).
+fn agent_only_redirects(upstream: &str) -> reqwest::redirect::Policy {
+    let agent = reqwest::Url::parse(upstream).ok().map(|u| u.origin());
+    reqwest::redirect::Policy::custom(move |a| {
+        if a.previous().len() < 5 && agent.as_ref() == Some(&a.url().origin()) {
+            a.follow()
+        } else {
+            a.stop()
+        }
+    })
 }
 
 async fn proxy(State(st): State<ProxyState>, req: Request) -> Response {
-    if req.headers().contains_key(FORWARDED_BY) {
+    if req.headers().contains_key(FORWARDED_BY) || hides_plain_characters(req.uri().path()) {
         return (StatusCode::NOT_FOUND, "no such route on this node or its brain").into_response();
     }
     let is_ws = req
@@ -147,6 +255,9 @@ async fn proxy(State(st): State<ProxyState>, req: Request) -> Response {
     // Forward all request headers except Host (reqwest sets the upstream Host).
     let mut fwd_headers = req.headers().clone();
     fwd_headers.remove(header::HOST);
+    for name in CLAIMED_IDENTITY {
+        fwd_headers.remove(name);
+    }
     fwd_headers.insert(FORWARDED_BY, header::HeaderValue::from_static("node"));
 
     // Streamed both ways: a request body is passed on as it arrives, and the
@@ -384,6 +495,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_path_that_hides_plain_characters_is_told() {
+        for hidden in ["/v1/system/local%2Dshutdown", "/v1/%6cocal", "/a%2Eb", "/a%5fb", "/a/%30"] {
+            assert!(hides_plain_characters(hidden), "{hidden}");
+        }
+        for plain in ["/v1/system/status", "/v1/chat/urn%3Aietf%3Aparams", "/a%20b", "/a%2Fb", "/a%7Eb", "/a%C3%A4", "/a%", "/a%2", "/a%zz"] {
+            assert!(!hides_plain_characters(plain), "{plain}");
+        }
+    }
+
+    /// What a caller claims about who they are at the agent's own proxy never
+    /// goes through, a hidden spelling is no route, and a redirect stays with
+    /// the agent.
+    #[tokio::test]
+    async fn a_strangers_claims_and_spellings_do_not_reach_the_agent() {
+        use axum::routing::{get, post};
+        let brain = Router::new()
+            .route("/v1/who", get(|h: HeaderMap| async move { h.keys().map(|k| k.as_str().to_owned()).collect::<Vec<_>>().join(",") }))
+            .route("/v1/stop-it", post(|| async { "stopped" }))
+            .route("/v1/away", get(|| async { (StatusCode::TEMPORARY_REDIRECT, [("location", "http://other.invalid/x")]) }));
+        let bl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = bl.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(bl, brain).await.unwrap() });
+        let p = BrainProxy::new(&format!("http://{addr}"));
+        let node = Router::new().fallback(move |req: Request| p.clone().forward(req));
+        let nl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", nl.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(nl, node).await.unwrap() });
+        let c = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+
+        let seen = c
+            .get(format!("{base}/v1/who"))
+            .header("X-Remote-User-Id", "u")
+            .header("X-Remote-User-Name", "n")
+            .header("X-Remote-User-Display-Name", "d")
+            .header("X-Ingress-Path", "/i")
+            .header("X-Other", "stays")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(seen.contains("x-other") && seen.contains(FORWARDED_BY), "{seen}");
+        for claimed in CLAIMED_IDENTITY {
+            assert!(!seen.contains(claimed), "{claimed} went through: {seen}");
+        }
+        assert_eq!(c.post(format!("{base}/v1/stop-it")).send().await.unwrap().status(), 200, "premise: the agent's route");
+        assert_eq!(c.post(format!("{base}/v1/stop%2Dit")).send().await.unwrap().status(), 404);
+        assert_eq!(c.get(format!("{base}/v1/away")).send().await.unwrap().status(), 307, "handed back, not followed");
+    }
+
     /// CIRISServer#1055: with the agent unreachable, the 502 is JSON in the
     /// refusal shape with a stable id, and the body holds neither the agent's
     /// address nor the path the caller asked for.
@@ -515,5 +678,71 @@ mod tests {
         //    answers 404 instead of forwarding it again.
         let r = http.get(format!("{node_url}/v1/nowhere")).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 404);
+    }
+
+    /// A page whose name was turned to 127.0.0.1 asks an agent nobody owns yet:
+    /// it is told no, whatever it writes into its headers. The device itself is
+    /// let through, and so is everybody once the node has an owner, for then the
+    /// session decides. A node that listens for others too is not touched.
+    #[tokio::test]
+    async fn before_anybody_owns_it_only_this_device_reaches_the_agent() {
+        use axum::extract::ConnectInfo;
+        use std::sync::Arc;
+        use tower::ServiceExt as _;
+        let brain = Router::new().route("/v1/setup/llm", get(|| async { "the agent's setup" }).post(|| async { "set" }));
+        let bl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = format!("http://{}", bl.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(bl, brain).await.unwrap() });
+        let signer = Arc::new(ciris_persist::prelude::LocalSigner::from_parts(
+            ed25519_dalek::SigningKey::from_bytes(&[0x5D; 32]),
+            "until-owned-test".to_string(),
+            None,
+            None,
+        ));
+        let engine = Arc::new(ciris_persist::prelude::Engine::with_signer(signer, "sqlite::memory:").await.expect("engine"));
+        assert!(UntilOwned::new(Arc::clone(&engine), "0.0.0.0:4243".parse().unwrap()).is_none(), "listens for others too");
+        let gate = UntilOwned::new(Arc::clone(&engine), "127.0.0.1:4243".parse().unwrap());
+        assert!(gate.is_some());
+        let p = BrainProxy::new(&up);
+        let g = gate.clone();
+        let node = Router::new()
+            .fallback(move |req: Request| p.clone().forward_once_owned(g.clone(), req))
+            .merge(reverse_proxy_router("/v1/setup", &up).layer(axum::middleware::from_fn_with_state(gate, UntilOwned::layer)));
+        let ask = |method: &'static str, headers: &'static [(&'static str, &'static str)]| {
+            let node = node.clone();
+            async move {
+                let mut b = axum::http::Request::builder().method(method).uri("/v1/setup/llm");
+                for (k, v) in headers {
+                    b = b.header(*k, *v);
+                }
+                let mut req = b.body(Body::empty()).unwrap();
+                req.extensions_mut().insert(ConnectInfo("127.0.0.1:5000".parse::<std::net::SocketAddr>().unwrap()));
+                node.oneshot(req).await.unwrap().status().as_u16()
+            }
+        };
+        let page: &[(&str, &str)] = &[("host", "page.example:4243")];
+        let page_in_disguise: &[(&str, &str)] = &[("host", "page.example:4243"), ("x-forwarded-for", "127.0.0.1")];
+        let other_page: &[(&str, &str)] = &[("host", "127.0.0.1:4243"), ("origin", "https://page.example")];
+        let own: &[(&str, &str)] = &[("host", "127.0.0.1:4243")];
+        let back_from_the_agent: &[(&str, &str)] = &[("host", "127.0.0.1:4243"), ("x-forwarded-for", "127.0.0.1"), (FORWARDED_BY, "node")];
+        let page_that_says_so: &[(&str, &str)] = &[("host", "page.example:4243"), (FORWARDED_BY, "node")];
+        for m in ["GET", "POST"] {
+            for (who, h) in [("a page", page), ("the same in disguise", page_in_disguise), ("another page", other_page)] {
+                assert_eq!(ask(m, h).await, 403, "{m} by {who}");
+            }
+            assert_eq!(ask(m, own).await, 200, "{m} by the device itself");
+            // What the agent does not serve comes back from it, with the word that
+            // it was passed on: nobody has it. A page that writes the word itself
+            // reaches nothing by it.
+            for h in [back_from_the_agent, page_that_says_so] {
+                assert_eq!(ask(m, h).await, 404, "{m}, passed on before");
+            }
+        }
+
+        let root = crate::auth::bootstrap::root_cert_from_seed(&serde_json::from_value(serde_json::json!({
+            "wa_id": "wa-until-owned", "name": "owner", "pubkey": "AAAA",
+        })).unwrap()).unwrap();
+        crate::auth::store::upsert(&engine, root).await.expect("an owner");
+        assert_eq!(ask("GET", page).await, 200, "owned: the session decides, not the name");
     }
 }

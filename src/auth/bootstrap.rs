@@ -347,11 +347,18 @@ pub async fn bootstrap_if_needed(
 /// exists. This mirrors the agent's `require_setup_mode` (setup routes available
 /// ONLY during first-run). A store error fails CLOSED (`false` ⇒ keep the gate).
 pub async fn is_first_run(engine: &Engine) -> bool {
+    !is_owned(engine).await.unwrap_or(true)
+}
+
+/// Whether somebody owns this node (a ROOT is on it). `Err`: the store did not
+/// answer, which each caller reads for its own side: [`is_first_run`] keeps the
+/// setup routes shut, [`crate::proxy::UntilOwned`] keeps the agent's shut.
+pub async fn is_owned(engine: &Engine) -> anyhow::Result<bool> {
     match store::list_by_role(engine, WaRole::Root, 1).await {
-        Ok(roots) => roots.is_empty(),
+        Ok(roots) => Ok(!roots.is_empty()),
         Err(e) => {
-            tracing::warn!(error = %e, "is_first_run: ROOT probe failed — treating as NOT first-run (fail-closed)");
-            false
+            tracing::warn!(error = %e, "whether this node has an owner could not be read; setup and the agent's own routes stay shut");
+            Err(anyhow::anyhow!("list_by_role(Root): {e}"))
         }
     }
 }

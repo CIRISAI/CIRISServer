@@ -455,17 +455,20 @@ pub fn router(engine: Arc<Engine>, node_key_id: String) -> Router {
         engine,
         node_key_id,
     };
+    // Whom this node trusts is its owner's word, and it is signed with the
+    // owner's key: their session is asked for, not only their device.
+    let owners = Router::new()
+        .route("/v1/trust-root/{root_key_id}", axum::routing::delete(delete_root))
+        .route("/v1/trust-root/{root_key_id}/accept", axum::routing::post(accept_root))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state.engine),
+            crate::auth::operator_gate::owner_once_there_is_one,
+        ));
     Router::new()
         .route("/v1/trust-root", axum::routing::get(list_roots))
+        // Takes only what the holders of the lineage in force have signed.
         .route("/v1/trust-root/import", axum::routing::post(import_root))
-        .route(
-            "/v1/trust-root/{root_key_id}",
-            axum::routing::delete(delete_root),
-        )
-        .route(
-            "/v1/trust-root/{root_key_id}/accept",
-            axum::routing::post(accept_root),
-        )
+        .merge(owners)
         .with_state(state)
         .layer(axum::middleware::from_fn(
             crate::auth::loopback::require_loopback,

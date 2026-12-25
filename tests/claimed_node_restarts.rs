@@ -238,17 +238,37 @@ async fn a_claimed_node_restarts_and_serves_health_and_rooms() {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 200, "owner password");
+    // The new password ended the account's other sessions and every kept
+    // sign-in; the session it was set with goes on and asks for a new one.
+    let me = http.get(format!("{base}/v1/auth/me")).bearer_auth(&claim_token).send().await.unwrap();
+    assert_eq!(me.status().as_u16(), 401, "the claim's session ends with the new password");
+    let r = http.post(format!("{base}/v1/auth/remember/session")).json(&serde_json::json!({ "remember_token": remember })).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 401, "a sign-in kept before the new password opens nothing");
+    let r = http.post(format!("{base}/v1/auth/remember")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "remember, again");
+    let kept: serde_json::Value = r.json().await.unwrap();
+    let remember = kept["remember_token"].as_str().expect("remember_token").to_owned();
 
     // 4. A logout is kept across a restart too.
-    let r = http.post(format!("{base}/v1/auth/logout")).bearer_auth(&claim_token).send().await.unwrap();
+    let r = http
+        .post(format!("{base}/v1/auth/login"))
+        .json(&serde_json::json!({ "username": "owner-992", "password": "a-long-enough-password" }))
+        .send()
+        .await
+        .unwrap();
+    let l: serde_json::Value = r.json().await.unwrap();
+    let logged_out = l["access_token"].as_str().expect("a session of its own to log out").to_owned();
+    let r = http.post(format!("{base}/v1/auth/logout")).bearer_auth(&logged_out).send().await.unwrap();
     println!("logout -> {}", r.status());
     assert!(r.status().is_success(), "logout: {}", r.status());
     tokio::time::sleep(Duration::from_millis(500)).await;
     stop(&mut node);
     let mut node = start(&node_home, port, "boot3.log");
     wait_health(&http, &base, &mut node).await;
-    let me = http.get(format!("{base}/v1/auth/me")).bearer_auth(&claim_token).send().await.unwrap();
+    let me = http.get(format!("{base}/v1/auth/me")).bearer_auth(&logged_out).send().await.unwrap();
     println!("logged-out session after a restart -> {}", me.status());
+    let of_claim = http.get(format!("{base}/v1/auth/me")).bearer_auth(&claim_token).send().await.unwrap();
+    assert_eq!(of_claim.status().as_u16(), 401, "what the new password ended stays ended, too");
     assert_eq!(me.status().as_u16(), 401, "a logged-out session stays ended across a restart");
     let me = http.get(format!("{base}/v1/auth/me")).bearer_auth(&token).send().await.unwrap();
     assert_eq!(me.status().as_u16(), 200, "the login's session survives the third start");

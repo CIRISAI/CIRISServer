@@ -2078,11 +2078,50 @@ struct ConfigureProviderRequest {
     callback_url: Option<String>,
 }
 
-async fn configure_provider(State(st): State<OAuthState>, body: axum::body::Bytes) -> Response {
+/// The audience of CIRIS's own app with Apple. Public, in every ID token.
+const APPLE_APP_ID: &str = "ai.ciris.mobile";
+
+/// Whether somebody on this device may name this sign-in provider without the
+/// owner's session. On a computer the agent beside this node does, at every
+/// start. On a phone every other app is on this device too, and one that names
+/// its own client here has its users' tokens taken for the owner's: only
+/// CIRIS's own app is named there, which the agent in it does.
+fn may_name_a_provider(phone: bool, req: &ConfigureProviderRequest) -> bool {
+    if !phone {
+        return true;
+    }
+    let ours = |v: &serde_json::Value| v == APPLE_APP_ID;
+    req.provider == "apple"
+        && req.client_id == APPLE_APP_ID
+        && req.callback_url.is_none()
+        && match &req.metadata {
+            serde_json::Value::Null => true,
+            serde_json::Value::Object(m) => m.values().all(ours),
+            _ => false,
+        }
+}
+
+async fn configure_provider(
+    State(st): State<OAuthState>,
+    CallerLoopback(local): CallerLoopback,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let owners = crate::federation_peers::require_owner_session(&st.engine, &headers).await;
+    if !local {
+        if let Err(refused) = owners {
+            return refused;
+        }
+    }
     let req: ConfigureProviderRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("bad request: {e}")),
     };
+    if let Err(refused) = owners {
+        if !may_name_a_provider(crate::call_routes::PHONE, &req) {
+            return refused;
+        }
+    }
     let mut store = st.providers.lock().unwrap();
     store.by_provider.insert(
         req.provider.clone(),
@@ -2746,6 +2785,7 @@ async fn oauth_form_callback(
             h.begin_flight(n);
         }
     }
+    let cancelled = form.error.as_deref() == Some("user_cancelled_authorize");
     let answer = match (form.id_token.as_deref().filter(|t| !t.is_empty()), form.error.as_deref()) {
         (Some(token), None) => st.client.verify_browser_token("apple", token, APPLE_WEB_CLIENT_ID, &nonce).await,
         (_, Some(e)) => Err(format!("Apple answered: {}", e.chars().filter(|c| !c.is_control()).take(80).collect::<String>())),
@@ -2760,14 +2800,15 @@ async fn oauth_form_callback(
         }
         Err(e) => {
             tracing::warn!(upstream = %e, "apple browser sign-in not completed; the reason stays in this log");
-            let message = "the Apple sign-in could not be completed. Start it again from the app.";
+            let (code, reason_id, message) = if cancelled {
+                (StatusCode::BAD_REQUEST, "auth.oauth.cancelled", "the Apple sign-in was cancelled. Start it again from the app if you want to.")
+            } else {
+                (StatusCode::BAD_GATEWAY, "auth.oauth.exchange_failed", "The provider rejected the sign-in exchange, so sign-in could not be completed. Try again; if it keeps failing, this device's log has the provider's answer.")
+            };
             if let Ok(mut h) = st.handoff.lock() {
-                h.park(
-                    app_nonce,
-                    HandoffOutcome::Failed { reason_id: "auth.oauth.exchange_failed", message: message.to_owned(), provider: "apple".to_owned() },
-                );
+                h.park(app_nonce, HandoffOutcome::Failed { reason_id, message: message.to_owned(), provider: "apple".to_owned() });
             }
-            refuse(StatusCode::BAD_GATEWAY, "auth.oauth.exchange_failed", message, "Sign-in didn't complete", post_login_redirect.as_deref())
+            refuse(code, reason_id, message, "Sign-in didn't complete", post_login_redirect.as_deref())
         }
     }
 }
@@ -3154,16 +3195,100 @@ async fn link_held(
         Err(_) => return super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable",
             "This device couldn't use its accounts right now."),
     }
-    match store::bind_oauth_identity(&st.engine, &owner.wa_id, &ident.provider, &ident.external_id).await {
+    match store::add_sign_in(&st.engine, &owner.wa_id, &ident.provider, &ident.external_id, ident.email.as_deref()).await {
         Ok(true) => {
             tracing::info!(owner = %owner.wa_id, provider = %ident.provider, "oauth link: the owner's sign-in now includes this provider account");
             (StatusCode::OK, Json(serde_json::json!({ "linked": true, "wa_id": owner.wa_id, "provider": ident.provider }))).into_response()
         }
-        Ok(false) => super::refusal::refuse(StatusCode::CONFLICT, "auth.oauth.link_owner_has_one",
-            "The owner account already carries a different sign-in."),
-        Err(_) => super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable",
-            "This device couldn't use its accounts right now."),
+        Ok(false) | Err(_) => link_store_unavailable(),
     }
+}
+
+fn link_store_unavailable() -> Response {
+    super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable", "This device couldn't use its accounts right now.")
+}
+
+/// The owner, on this device, with their own session: who may see and change
+/// the ways in ([`link_held`] asks the same). Also the token it was asked with.
+async fn owner_here(st: &OAuthState, loopback: bool, headers: &HeaderMap) -> Result<(String, String), Response> {
+    if !loopback {
+        return Err(super::refusal::refuse(StatusCode::FORBIDDEN, "auth.loopback_only", "This can only be done on the device itself, not over the network."));
+    }
+    let token = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|s| s.strip_prefix("Bearer ")).map(str::trim);
+    let Some(token) = token else {
+        return Err(super::refusal::refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.missing_bearer", "You are not signed in. Sign in as this device's owner, then try again."));
+    };
+    match session::resolve_bearer(&st.engine, token).await {
+        Ok(Some(c)) if c.role == super::roles::UserRole::SystemAdmin && c.wa_id.starts_with("wa-root-") && c.actor.is_none() => Ok((c.wa_id, token.to_owned())),
+        Ok(Some(_)) => Err(super::refusal::refuse(StatusCode::FORBIDDEN, "auth.oauth.link_not_owner", "Only the owner can link a sign-in to the owner account.")),
+        Ok(None) => Err(super::refusal::refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.invalid_session", "Your session is no longer valid. Sign in again to continue.")),
+        Err(_) => Err(link_store_unavailable()),
+    }
+}
+
+/// An address so that its owner knows which one it is: `e…c@example.com`. The
+/// list is for the owner alone, on the device itself; the hint on
+/// a sign-in page shows less, and two accounts look the same in it.
+fn account_label(email: &str) -> String {
+    let (name, domain) = email.rsplit_once('@').unwrap_or((email, ""));
+    let mut c = name.chars();
+    let short = match (c.next(), c.next_back()) {
+        (Some(a), Some(z)) if name.chars().count() > 2 => format!("{a}…{z}"),
+        (Some(a), _) => format!("{a}…"),
+        _ => "…".to_owned(),
+    };
+    if domain.is_empty() { short } else { format!("{short}@{domain}") }
+}
+
+/// `GET /v1/auth/oauth/links` (CIRISServer#1064): the provider accounts that open
+/// the owner's account, and whether a password does. Addresses are masked; the
+/// provider's own number for a person is never shown.
+async fn list_links(State(st): State<OAuthState>, CallerLoopback(loopback): CallerLoopback, headers: HeaderMap) -> Response {
+    let (owner, _) = match owner_here(&st, loopback, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let Ok(Some(cert)) = store::get(&st.engine, &owner).await else { return link_store_unavailable() };
+    let links: Vec<serde_json::Value> = store::sign_ins(&cert)
+        .into_iter()
+        .map(|s| serde_json::json!({ "id": s.id, "provider": s.provider, "account": s.email.as_deref().map(account_label), "linked_at": s.linked_at }))
+        .collect();
+    (StatusCode::OK, Json(serde_json::json!({ "links": links, "password": cert.password_hash.is_some() }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct UnlinkBody {
+    id: String,
+}
+
+/// `POST /v1/auth/oauth/unlink {id}` (CIRISServer#1064): this provider account
+/// opens the owner's account no more. The last way in stays. Whoever was signed
+/// in by it is signed out: every other session of the account ends.
+async fn unlink(State(st): State<OAuthState>, CallerLoopback(loopback): CallerLoopback, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let (owner, token) = match owner_here(&st, loopback, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let Ok(b) = serde_json::from_slice::<UnlinkBody>(&body) else {
+        return super::refusal::refuse(StatusCode::BAD_REQUEST, "auth.oauth.link_bad_request", "The link request couldn't be read.");
+    };
+    match store::remove_sign_in(&st.engine, &owner, b.id.trim()).await {
+        Ok(store::Removed::Done) => {}
+        Ok(store::Removed::LastWayIn) => {
+            return super::refusal::refuse(StatusCode::CONFLICT, "auth.oauth.link_last_way_in",
+                "This is the only way to sign in to this account. Add another one or set a password first.")
+        }
+        Ok(store::Removed::Unknown) => {
+            return super::refusal::refuse(StatusCode::NOT_FOUND, "auth.oauth.link_unknown", "That sign-in isn't linked to this account.")
+        }
+        Err(_) => return link_store_unavailable(),
+    }
+    let others_ended = super::remember::end_account(&owner, Some(&token)).await;
+    if let Err(e) = &others_ended {
+        tracing::warn!(error = %e, "a sign-in was unlinked, but the account's other sessions could not be ended");
+    }
+    tracing::info!(%owner, "oauth unlink: a provider account opens the owner's account no more");
+    (StatusCode::OK, Json(serde_json::json!({ "unlinked": true, "others_ended": others_ended.is_ok() }))).into_response()
 }
 
 /// The native token-exchange response body — the shape
@@ -3486,6 +3611,9 @@ async fn signin_state(State(st): State<OAuthState>, req: axum::extract::Request)
             "owner_signin": {
                 "remember": loopback,
                 "link": loopback,
+                // Several of them (CIRISServer#1064): GET /v1/auth/oauth/links
+                // lists, POST …/link adds, POST …/unlink takes one away.
+                "links": loopback,
                 "owner_password": loopback,
             },
             "new_identity": {
@@ -4116,12 +4244,7 @@ pub fn router_with_client(
         // itself (the agent beside it does it at every start) or the owner's
         // session. The list stays open: the sign-in screen needs it before
         // anybody has a session.
-        .route(
-            "/v1/auth/oauth/providers",
-            axum::routing::get(list_providers).merge(axum::routing::post(configure_provider).route_layer(
-                axum::middleware::from_fn_with_state(Arc::clone(&st.engine), super::operator_gate::require_operator),
-            )),
-        )
+        .route("/v1/auth/oauth/providers", axum::routing::get(list_providers).post(configure_provider))
         .route(
             "/v1/auth/oauth/{provider}/login",
             axum::routing::get(oauth_login),
@@ -4153,6 +4276,8 @@ pub fn router_with_client(
             axum::routing::get(oauth_callback_with_agent),
         )
         .route("/v1/auth/oauth/link", axum::routing::post(link_held))
+        .route("/v1/auth/oauth/links", axum::routing::get(list_links))
+        .route("/v1/auth/oauth/unlink", axum::routing::post(unlink))
         .route("/v1/auth/native/google", axum::routing::post(native_google))
         .route("/v1/auth/native/apple", axum::routing::post(native_apple))
         // The web redemption route is NOT inside the loopback layer below —
@@ -4252,6 +4377,38 @@ mod tests {
         assert_eq!(c.consume(&t1).unwrap().oidc_nonce, Some(n1));
         let (google, _) = c.issue(None, None);
         assert_eq!(c.consume(&google).unwrap().oidc_nonce, None, "a code flow has none, so Apple's form cannot use its state");
+    }
+
+    #[test]
+    fn another_app_on_a_phone_names_no_provider() {
+        let req = |p: &str, id: &str, more: serde_json::Value| -> ConfigureProviderRequest {
+            let mut b = serde_json::json!({ "provider": p, "client_id": id, "client_secret": "x" });
+            for (k, v) in more.as_object().unwrap() {
+                b[k] = v.clone();
+            }
+            serde_json::from_value(b).unwrap()
+        };
+        let ours = serde_json::json!({ "metadata": { "ios_client_id": APPLE_APP_ID, "bundle_id": APPLE_APP_ID } });
+        assert!(may_name_a_provider(true, &req("apple", APPLE_APP_ID, ours.clone())), "what the agent in the app sends");
+        assert!(may_name_a_provider(true, &req("apple", APPLE_APP_ID, serde_json::json!({}))));
+        for r in [
+            req("google", "theirs", serde_json::json!({})),
+            req("google", APPLE_APP_ID, serde_json::json!({})),
+            req("apple", "com.example.other", ours),
+            req("apple", APPLE_APP_ID, serde_json::json!({ "metadata": { "bundle_id": "com.example.other" } })),
+            req("apple", APPLE_APP_ID, serde_json::json!({ "metadata": "com.example.other" })),
+            req("apple", APPLE_APP_ID, serde_json::json!({ "callback_url": "https://example.org/cb" })),
+        ] {
+            assert!(!may_name_a_provider(true, &r), "{r:?}");
+            assert!(may_name_a_provider(false, &r), "on a computer the agent beside the node names any");
+        }
+    }
+
+    #[test]
+    fn an_owner_recognizes_an_account_in_the_list() {
+        for (email, shown) in [("eric@example.com", "e…c@example.com"), ("ab@example.com", "a…@example.com"), ("ä@x.org", "ä…@x.org"), ("@x.org", "…@x.org"), ("no address", "n…s")] {
+            assert_eq!(account_label(email), shown);
+        }
     }
 
     #[test]

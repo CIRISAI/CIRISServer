@@ -213,7 +213,58 @@ static SESSION_SECRET: LazyLock<RwLock<[u8; 32]>> = LazyLock::new(|| {
     RwLock::new(k)
 });
 
-/// `HMAC-SHA256(secret, wa_id || 0x1f || nonce)`, base64url.
+/// What the sessions of an account are sealed with beside the secret, once its
+/// sessions were ended ([`end_sessions_of`]). An account that never had that
+/// has none, and its tokens are what they always were.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct AccountSeal {
+    salt: String,
+    /// The one session that went on, and the salt it was made under.
+    #[serde(default)]
+    kept: Option<(String, String)>,
+}
+
+impl AccountSeal {
+    fn salt_of(&self, nonce: &str) -> &str {
+        match &self.kept {
+            Some((n, salt)) if n == nonce => salt,
+            _ => &self.salt,
+        }
+    }
+}
+
+static ACCOUNT_SEALS: LazyLock<RwLock<std::collections::HashMap<String, AccountSeal>>> = LazyLock::new(RwLock::default);
+
+/// **Every session of one account ends**, wherever it is held and however it
+/// was come by: its seal changes, so no token made before verifies, nor one
+/// renewed from such a token. `keep`: the token of the one who asks, which goes
+/// on. As in [`end_every_session`] the new seal is kept first.
+///
+/// # Errors
+/// The new seal could not be kept. Then nothing has ended.
+pub(crate) async fn end_sessions_of(wa_id: &str, keep: Option<&str>) -> Result<(), String> {
+    use ciris_persist::encrypted_kv::EncryptedKVStore as _;
+    let mut raw = [0u8; 16];
+    ciris_crypto::random::fill(&mut raw).map_err(|e| format!("random: {e}"))?;
+    let seal = {
+        let seals = ACCOUNT_SEALS.read().expect("account seals lock");
+        let now = seals.get(wa_id).cloned().unwrap_or_default();
+        let kept = keep
+            .filter(|t| session_token_is_authentic(t) && t.strip_prefix("sess:").and_then(|t| t.rsplit_once(':')).is_some_and(|(w, _)| w == wa_id))
+            .and_then(session_nonce)
+            .map(|n| (n.to_owned(), now.salt_of(n).to_owned()));
+        AccountSeal { salt: hex::encode(raw), kept }
+    };
+    if let Some(kv) = session_kv() {
+        let v = serde_json::to_vec(&seal).map_err(|e| e.to_string())?;
+        kv.put(SESSION_KV_NS, &[SESSION_KV_SEAL, wa_id.as_bytes()].concat(), &v).await.map_err(|e| e.to_string())?;
+    }
+    ACCOUNT_SEALS.write().expect("account seals lock").insert(wa_id.to_owned(), seal);
+    Ok(())
+}
+
+/// `HMAC-SHA256(secret, wa_id || 0x1f || nonce)`, base64url; with an account's
+/// seal, `|| 0x1f || salt` as well.
 fn session_mac(wa_id: &str, nonce: &str) -> String {
     use base64::Engine as _;
     use hmac::Mac as _;
@@ -223,6 +274,11 @@ fn session_mac(wa_id: &str, nonce: &str) -> String {
     mac.update(wa_id.as_bytes());
     mac.update(&[0x1f]);
     mac.update(nonce.as_bytes());
+    let salt = ACCOUNT_SEALS.read().expect("account seals lock").get(wa_id).map(|s| s.salt_of(nonce).to_owned()).unwrap_or_default();
+    if !salt.is_empty() {
+        mac.update(&[0x1f]);
+        mac.update(salt.as_bytes());
+    }
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
 }
 
@@ -388,6 +444,7 @@ fn session_expired(token: &str) -> bool {
 pub(crate) const SESSION_KV_NS: &str = "server_sessions";
 const SESSION_KV_SECRET: &[u8] = b"secret";
 const SESSION_KV_REVOKED: &[u8] = b"revoked:";
+const SESSION_KV_SEAL: &[u8] = b"seal:";
 
 static SESSION_KV: std::sync::OnceLock<Arc<ciris_persist::encrypted_kv::XChaChaKvStore>> =
     std::sync::OnceLock::new();
@@ -414,6 +471,30 @@ pub async fn load_persistent_sessions(engine: &Engine, data_dir: &std::path::Pat
             return;
         }
     };
+    // Before the secret: without the seals the sessions that were ended would be
+    // back with it. Then rather all end.
+    match kv.scan(SESSION_KV_NS, SESSION_KV_SEAL).await {
+        Ok(rows) => {
+            let mut read = std::collections::HashMap::new();
+            for (key, v) in rows {
+                let wa_id = key.strip_prefix(SESSION_KV_SEAL).and_then(|w| std::str::from_utf8(w).ok());
+                match (wa_id, serde_json::from_slice::<AccountSeal>(&v)) {
+                    (Some(w), Ok(seal)) => {
+                        read.insert(w.to_owned(), seal);
+                    }
+                    _ => {
+                        tracing::warn!("sessions: an account's seal could not be read — sessions end with this process");
+                        return;
+                    }
+                }
+            }
+            *ACCOUNT_SEALS.write().expect("account seals lock") = read;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "sessions: the accounts' seals could not be read — sessions end with this process");
+            return;
+        }
+    }
     match kv.get(SESSION_KV_NS, SESSION_KV_SECRET).await {
         Ok(Some(v)) if v.len() == 32 => {
             let mut k = [0u8; 32];
@@ -1414,6 +1495,32 @@ pub fn router(engine: Arc<Engine>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One account's sessions end, nobody else's; a session renewed from a copy
+    /// ends with them; the one that asked goes on, until it is ended itself.
+    #[tokio::test]
+    async fn an_accounts_sessions_end_together() {
+        let (me, friend) = ("wa-end-me", "wa-end-friend");
+        let (mine, copy, hers) = (issue_session_token(me), issue_session_token(me), issue_session_token(friend));
+        let renewed = issue_session_token_ttl(me, 2_592_000);
+        end_sessions_of(me, Some(&mine)).await.unwrap();
+        assert!(session_token_is_authentic(&mine) && session_token_is_authentic(&hers));
+        assert!(!session_token_is_authentic(&copy) && !session_token_is_authentic(&renewed));
+        let new = issue_session_token(me);
+        assert!(session_token_is_authentic(&new), "a new sign-in works");
+        // Again, from the newer one: the first ends as well.
+        end_sessions_of(me, Some(&new)).await.unwrap();
+        assert!(session_token_is_authentic(&new) && !session_token_is_authentic(&mine));
+        // Neither a stranger's token nor an ended one is kept.
+        end_sessions_of(me, Some(&hers)).await.unwrap();
+        assert!(!session_token_is_authentic(&new) && session_token_is_authentic(&hers));
+        end_sessions_of(me, Some(&mine)).await.unwrap();
+        assert!(!session_token_is_authentic(&mine), "what has ended does not come back");
+        // Signed out by itself, a kept one stays signed out.
+        let last = issue_session_token(me);
+        end_sessions_of(me, Some(&last)).await.unwrap();
+        assert!(revoke_session_token(&last) && !session_token_is_authentic(&last));
+    }
 
     #[test]
     fn session_token_round_trips_wa_id() {

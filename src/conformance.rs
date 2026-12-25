@@ -704,6 +704,7 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 crate::room_moderation::FEATURE.to_owned(),
                 // Sign out everywhere: `POST /v1/auth/sessions/end-all`.
                 crate::auth::remember::FEATURE_END_ALL.to_owned(),
+                crate::auth::remember::FEATURE_OWN_SIGN_INS.to_owned(),
             ];
             // 0.7.4: the routes this node does not serve reach its folded
             // agent through it (`crate::proxy::BrainProxy`).

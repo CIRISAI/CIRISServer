@@ -333,11 +333,7 @@ pub async fn live_oauth_holders(
             list_by_role(engine, role, 128)
                 .await?
                 .into_iter()
-                .filter(|c| {
-                    c.active
-                        && c.oauth_provider.as_deref() == Some(provider)
-                        && c.oauth_external_id.as_deref() == Some(external_id)
-                }),
+                .filter(|c| c.active && signs_in_with(c, provider, external_id)),
         );
     }
     Ok(live)
@@ -696,6 +692,144 @@ pub async fn bind_oauth_identity(
     Ok(true)
 }
 
+// ─── Several ways to sign in (CIRISServer#1064) ──────────────────────────────
+//
+// An account may be opened by more than one provider account (Eric, 2026-12-13).
+// The first is where it always was, in the certificate's own pair, which every
+// older version reads. The others stand in `oauth_links`, marked `signin`: a
+// link without that mark says whose an account is and opens nothing, and those
+// written before 0.7.10 have none.
+
+/// One provider account that opens an account here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignIn {
+    /// Names it in the list and at its removal; says nothing of the account.
+    pub id: String,
+    pub provider: String,
+    pub external_id: String,
+    /// Its e-mail address, where the provider told it.
+    pub email: Option<String>,
+    pub linked_at: Option<String>,
+}
+
+fn sign_in_id(provider: &str, external_id: &str) -> String {
+    use sha2::Digest as _;
+    hex::encode(&sha2::Sha256::digest(format!("ciris:sign-in:v1\0{provider}\0{external_id}"))[..8])
+}
+
+/// The links of a certificate as a list; the older shape is one object.
+fn link_list(cert: &WaCert) -> Vec<serde_json::Value> {
+    match &cert.oauth_links {
+        Some(serde_json::Value::Array(a)) => a.clone(),
+        Some(o @ serde_json::Value::Object(_)) => vec![o.clone()],
+        _ => Vec::new(),
+    }
+}
+
+/// Every provider account that opens `cert`, the first one first.
+#[must_use]
+pub fn sign_ins(cert: &WaCert) -> Vec<SignIn> {
+    let links = link_list(cert);
+    let text = |v: &serde_json::Value, k: &str| v[k].as_str().map(str::to_owned).filter(|s| !s.is_empty());
+    let mut out: Vec<SignIn> = Vec::new();
+    if let (Some(p), Some(x)) = (&cert.oauth_provider, &cert.oauth_external_id) {
+        // What is known of it stands in a link that names it, or in the one
+        // object an account made by its first sign-in has.
+        let of = links.iter().find(|l| l["provider"] == p.as_str() && l["external_id"] == x.as_str());
+        let of = of.or_else(|| links.iter().find(|l| l["provider"].is_null() && l["external_id"].is_null()));
+        out.push(SignIn {
+            id: sign_in_id(p, x),
+            provider: p.clone(),
+            external_id: x.clone(),
+            email: of.and_then(|l| text(l, "email")),
+            linked_at: of.and_then(|l| text(l, "linked_at")),
+        });
+    }
+    for l in links.iter().filter(|l| l["signin"] == true) {
+        let (Some(p), Some(x)) = (text(l, "provider"), text(l, "external_id")) else { continue };
+        let id = sign_in_id(&p, &x);
+        if !out.iter().any(|s| s.id == id) {
+            out.push(SignIn { id, provider: p, external_id: x, email: text(l, "email"), linked_at: text(l, "linked_at") });
+        }
+    }
+    out
+}
+
+/// Whether this provider account opens `cert`.
+#[must_use]
+pub fn signs_in_with(cert: &WaCert, provider: &str, external_id: &str) -> bool {
+    sign_ins(cert).iter().any(|s| s.provider == provider && s.external_id == external_id)
+}
+
+/// `cert` opened by one more provider account. The first there is takes the
+/// certificate's own pair.
+fn with_sign_in(mut cert: WaCert, provider: &str, external_id: &str, email: Option<&str>, now: &str) -> WaCert {
+    if signs_in_with(&cert, provider, external_id) {
+        return cert;
+    }
+    if cert.oauth_provider.is_none() && cert.oauth_external_id.is_none() {
+        cert.oauth_provider = Some(provider.to_owned());
+        cert.oauth_external_id = Some(external_id.to_owned());
+    }
+    let mut links = link_list(&cert);
+    links.retain(|l| !(l["provider"] == provider && l["external_id"] == external_id));
+    links.push(serde_json::json!({ "provider": provider, "external_id": external_id, "email": email, "linked_at": now, "signin": true }));
+    cert.oauth_links = Some(serde_json::Value::Array(links));
+    cert
+}
+
+/// `cert` without the sign-in `id`; another one moves up into the certificate's
+/// own pair, so that an older version of this node still has a way in.
+fn without_sign_in(mut cert: WaCert, id: &str) -> WaCert {
+    let Some(gone) = sign_ins(&cert).into_iter().find(|s| s.id == id) else { return cert };
+    let mut links = link_list(&cert);
+    links.retain(|l| !(l["provider"] == gone.provider.as_str() && l["external_id"] == gone.external_id.as_str()));
+    if cert.oauth_provider.as_deref() == Some(&gone.provider) && cert.oauth_external_id.as_deref() == Some(&gone.external_id) {
+        // What the one object said was about this account.
+        links.retain(|l| !(l["provider"].is_null() && l["external_id"].is_null()));
+        (cert.oauth_provider, cert.oauth_external_id) = (None, None);
+        cert.oauth_links = Some(serde_json::Value::Array(links.clone()));
+        if let Some(next) = sign_ins(&cert).into_iter().next() {
+            (cert.oauth_provider, cert.oauth_external_id) = (Some(next.provider), Some(next.external_id));
+        }
+    }
+    cert.oauth_links = Some(serde_json::Value::Array(links));
+    cert
+}
+
+/// The provider account opens `wa_id` from now on, beside those that do.
+/// `false`: there is no such account.
+///
+/// Whether it already opens ANOTHER account is the caller's to ask first.
+pub async fn add_sign_in(engine: &Engine, wa_id: &str, provider: &str, external_id: &str, email: Option<&str>) -> Result<bool, StoreError> {
+    let Some(cert) = get(engine, wa_id).await? else { return Ok(false) };
+    upsert(engine, with_sign_in(cert, provider, external_id, email, &chrono::Utc::now().to_rfc3339())).await?;
+    Ok(true)
+}
+
+/// What became of a removal.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Removed {
+    Done,
+    /// Nothing else opens the account: no other sign-in and no password.
+    LastWayIn,
+    Unknown,
+}
+
+/// The sign-in `id` opens `wa_id` no more.
+pub async fn remove_sign_in(engine: &Engine, wa_id: &str, id: &str) -> Result<Removed, StoreError> {
+    let Some(cert) = get(engine, wa_id).await? else { return Ok(Removed::Unknown) };
+    let all = sign_ins(&cert);
+    if !all.iter().any(|s| s.id == id) {
+        return Ok(Removed::Unknown);
+    }
+    if all.len() == 1 && cert.password_hash.is_none() {
+        return Ok(Removed::LastWayIn);
+    }
+    upsert(engine, without_sign_in(cert, id)).await?;
+    Ok(Removed::Done)
+}
+
 /// Clear the provider pair from `wa_id` (the link path moves a pair from a
 /// first-run observer account to the owner's: CIRISServer#992).
 pub async fn release_oauth_identity(engine: &Engine, wa_id: &str) -> Result<bool, StoreError> {
@@ -721,4 +855,53 @@ pub async fn list_by_role(
     limit: i64,
 ) -> Result<Vec<WaCert>, StoreError> {
     Ok(wa_cert_backend(engine)?.list_by_role(role, limit).await?)
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+
+    /// Several provider accounts open one account; a link that is no sign-in
+    /// opens nothing; an older node always finds one in the certificate's pair.
+    #[test]
+    fn sign_ins_are_added_and_taken_away() {
+        let now = chrono::Utc::now();
+        let mut c = WaCert {
+            wa_id: "wa-root-x".into(), name: "root:x".into(), role: WaRole::Root, pubkey: "p".into(), jwt_kid: "k".into(),
+            password_hash: None, api_key_hash: None, oauth_provider: Some("google".into()), oauth_external_id: Some("g1".into()),
+            oauth_links: Some(serde_json::json!({ "email": "ada@example.com", "name": "Ada" })), veilid_id: None, auto_minted: false,
+            adapter_id: None, adapter_name: None, adapter_metadata: None, scopes: serde_json::json!([]), custom_permissions: None,
+            token_type: crate::gone::persist::wa_cert::TokenType::Standard, parent_wa_id: None, parent_signature: None, created: now, last_login: None, active: true,
+        };
+        let who = |c: &WaCert| sign_ins(c).into_iter().map(|s| (s.provider, s.external_id, s.email)).collect::<Vec<_>>();
+        let g = |e: Option<&str>| ("google".to_owned(), "g1".to_owned(), e.map(str::to_owned));
+        let a = ("apple".to_owned(), "a1".to_owned(), Some("ada@icloud.example".to_owned()));
+        assert_eq!(who(&c), [g(Some("ada@example.com"))], "an owner of before");
+
+        c = with_sign_in(c, "apple", "a1", Some("ada@icloud.example"), "2026-12-26T00:00:00Z");
+        assert_eq!(who(&c), [g(Some("ada@example.com")), a.clone()]);
+        assert_eq!((c.oauth_provider.as_deref(), c.oauth_external_id.as_deref()), (Some("google"), Some("g1")), "the first stays where older nodes look");
+        assert!(signs_in_with(&c, "apple", "a1") && !signs_in_with(&c, "google", "a1") && !signs_in_with(&c, "apple", "g1"));
+        assert_eq!(who(&with_sign_in(c.clone(), "apple", "a1", None, "later")), who(&c), "twice is once");
+
+        // The first goes: the other one moves up.
+        let id = |c: &WaCert, p: &str| sign_ins(c).into_iter().find(|s| s.provider == p).unwrap().id;
+        let d = without_sign_in(c.clone(), &id(&c, "google"));
+        assert_eq!(who(&d), [a]);
+        assert_eq!((d.oauth_provider.as_deref(), d.oauth_external_id.as_deref()), (Some("apple"), Some("a1")));
+        assert!(!signs_in_with(&d, "google", "g1"));
+        // The other goes: the first is as it was.
+        assert_eq!(who(&without_sign_in(c.clone(), &id(&c, "apple"))), [g(Some("ada@example.com"))]);
+        assert_eq!(who(&without_sign_in(c.clone(), "no such id")), who(&c));
+        let none = without_sign_in(d.clone(), &id(&d, "apple"));
+        assert!(who(&none).is_empty() && none.oauth_provider.is_none());
+
+        // A link of before 0.7.10 says whose an account is. It opens nothing.
+        c.oauth_links = Some(serde_json::json!([{ "provider": "github", "external_id": "h1", "account_name": "ada", "is_primary": false }]));
+        assert!(!signs_in_with(&c, "github", "h1"));
+        assert_eq!(who(&c), [g(None)]);
+        let c = with_sign_in(c, "github", "h1", None, "now");
+        assert!(signs_in_with(&c, "github", "h1"), "linked as one by the owner, it does");
+        assert_eq!(link_list(&c).len(), 1);
+    }
 }

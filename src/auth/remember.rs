@@ -207,6 +207,10 @@ async fn forget(axum::Extension(loopback): axum::Extension<LoopbackFlag>, body: 
 
 /// The word an app looks for in `features` before it offers this.
 pub const FEATURE_END_ALL: &str = "auth:end-all-sessions";
+/// And this one before it offers what one account does with its own ways to sign
+/// in: `POST /v1/auth/sessions/end`, `GET /v1/auth/oauth/links`,
+/// `POST /v1/auth/oauth/unlink`.
+pub const FEATURE_OWN_SIGN_INS: &str = "auth:own-sign-ins";
 
 /// Remove every kept sign-in ("stay signed in") of this device.
 async fn forget_every() -> Result<(), String> {
@@ -217,6 +221,83 @@ async fn forget_every() -> Result<(), String> {
         kv.delete(session::SESSION_KV_NS, &key).await.map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Remove every kept sign-in of one account. One that can't be read goes, too.
+async fn forget_of(wa_id: &str) -> Result<(), String> {
+    use ciris_persist::encrypted_kv::EncryptedKVStore as _;
+    let Some(kv) = session::session_kv() else { return Ok(()) };
+    let rows = kv.scan(session::SESSION_KV_NS, KV_PREFIX).await.map_err(|e| e.to_string())?;
+    for (key, v) in rows {
+        if serde_json::from_slice::<Kept>(&v).map_or(true, |k| k.wa_id == wa_id) {
+            kv.delete(session::SESSION_KV_NS, &key).await.map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Every session and every kept sign-in of one account ends; `keep` is the token
+/// that goes on. In the order of [`end_all`], for its reason.
+///
+/// # Errors
+/// Something could not be kept or removed; a sign-in may still stand.
+pub(crate) async fn end_account(wa_id: &str, keep: Option<&str>) -> Result<(), String> {
+    forget_of(wa_id).await?;
+    session::end_sessions_of(wa_id, keep).await?;
+    forget_of(wa_id).await?;
+    tracing::info!(%wa_id, kept_the_asker = keep.is_some(), "every session and every kept sign-in of this account has ended");
+    Ok(())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EndBody {
+    /// Whose; absent: the caller's own.
+    #[serde(default)]
+    wa_id: Option<String>,
+    /// The session it is asked with goes on (one's own only).
+    #[serde(default)]
+    keep_this: bool,
+}
+
+/// `POST /v1/auth/sessions/end {wa_id?, keep_this?}`: every session and every
+/// kept sign-in of ONE account ends. One's own with any session of it; another
+/// account's with the owner's.
+async fn end_one(State(st): State<RememberState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let Some(token) = bearer(&headers) else { return owner_gate::missing_bearer() };
+    let caller = match session::resolve_bearer(&st.engine, token).await {
+        Ok(Some(c)) if c.actor.is_none() => c,
+        Ok(Some(_)) => return owner_gate::not_owner("A delegated grant can't end anybody's sessions."),
+        Ok(None) => return owner_gate::invalid_session(),
+        Err(e) => return owner_gate::store_unavailable(e),
+    };
+    let asked = if body.iter().all(u8::is_ascii_whitespace) {
+        EndBody::default()
+    } else {
+        match serde_json::from_slice::<EndBody>(&body) {
+            Ok(b) => b,
+            Err(_) => return refuse(StatusCode::BAD_REQUEST, "auth.remember.bad_request", "The request couldn't be read."),
+        }
+    };
+    let wa_id = asked.wa_id.as_deref().map(str::trim).filter(|w| !w.is_empty()).unwrap_or(&caller.wa_id);
+    let own = wa_id == caller.wa_id;
+    if !own && caller.role != UserRole::SystemAdmin {
+        return owner_gate::not_owner("Only the owner can sign somebody else out of this device.");
+    }
+    if !own {
+        match store::get(&st.engine, wa_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return refuse(StatusCode::NOT_FOUND, "auth.remember.no_such_account", "There is no such account on this device."),
+            Err(_) => return store_unavailable(),
+        }
+    }
+    match end_account(wa_id, (own && asked.keep_this).then_some(token)).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ended": true, "wa_id": wa_id }))).into_response(),
+        Err(e) => {
+            tracing::warn!(error = %e, "the sessions of an account could not be ended");
+            store_unavailable()
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -323,7 +404,13 @@ async fn owner_password(
         return store_unavailable();
     }
     tracing::info!(wa_id = %owner.wa_id, "owner password set: the owner can sign in here with a local password");
-    (StatusCode::OK, Json(serde_json::json!({ "password_set": true, "wa_id": owner.wa_id }))).into_response()
+    // A new password is for whoever knows it: what was signed in before ends,
+    // but for the session it was set with.
+    let others_ended = end_account(&owner.wa_id, Some(token)).await;
+    if let Err(e) = &others_ended {
+        tracing::warn!(error = %e, "owner password set, but the account's other sessions could not be ended");
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "password_set": true, "wa_id": owner.wa_id, "others_ended": others_ended.is_ok() }))).into_response()
 }
 
 /// Whether the caller came over loopback, put on the request by
@@ -345,6 +432,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/auth/remember/session", axum::routing::post(remembered_session))
         .route("/v1/auth/remember/forget", axum::routing::post(forget))
         .route("/v1/auth/sessions/end-all", axum::routing::post(end_all))
+        .route("/v1/auth/sessions/end", axum::routing::post(end_one))
         .route("/v1/auth/owner/password", axum::routing::post(owner_password))
         .layer(axum::middleware::from_fn(with_loopback))
         .with_state(RememberState { engine })

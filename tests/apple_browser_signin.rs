@@ -192,8 +192,9 @@ async fn apple_signs_in_by_way_of_the_return_page_and_nobody_else_does() {
     let (state, nonce) = begin(&app, "?app_nonce=stopped&intent=hold").await;
     let t = format!("sub-new|ai.ciris.node.web|{nonce}");
     let r = form(&app, "apple", &[("state", &state), ("error", "user_cancelled_authorize"), ("id_token", &t)]).await;
-    assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(handed_over(&app, "stopped").await.1["status"], "failed");
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let (_, f) = handed_over(&app, "stopped").await;
+    assert_eq!((&f["status"], &f["reason_id"]), (&"failed".into(), &"auth.oauth.cancelled".into()), "{f}");
     // A state this node never drew, in every shape; a form for another provider.
     let drawn = format!("4263.{}", "A".repeat(43));
     for state in ["", "4263", ".", "4263.short", "x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", &drawn] {

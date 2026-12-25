@@ -330,7 +330,11 @@ async fn held_halt(engine: &Engine) -> Result<Option<Value>, String> {
     }
 }
 
-async fn halt_status(State(st): State<HaltStatusState>) -> Response {
+async fn halt_status(
+    State(st): State<HaltStatusState>,
+    ext: axum::http::Extensions,
+    headers: axum::http::HeaderMap,
+) -> Response {
     let now = chrono::Utc::now();
     let mut errors: Vec<String> = Vec::new();
 
@@ -436,7 +440,12 @@ async fn halt_status(State(st): State<HaltStatusState>) -> Response {
             "armed": armed(st.held.holders()),
             "holders": st.held.holders(),
             "halt": halt,
-            "latch_path": latch_path.map(|p| p.display().to_string()),
+            // For this machine only: the path names the account the node runs
+            // under. Everybody else reads `null`, and so does a phone, where
+            // every other app is on this machine too.
+            "latch_path": latch_path
+                .filter(|_| !crate::call_routes::PHONE && crate::auth::loopback::caller_is_loopback(&ext, &headers))
+                .map(|p| p.display().to_string()),
             "record": record,
             "releases": releases,
             // 0.5's offline release token is gone: a halt ends by a majority

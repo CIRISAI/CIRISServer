@@ -46,13 +46,19 @@ fn home(tag: &str) -> PathBuf {
 }
 
 async fn read(engine: Arc<Engine>, home: Option<&Path>) -> serde_json::Value {
+    read_from(engine, home, [127, 0, 0, 1]).await
+}
+
+/// As somebody at `ip` reads it.
+async fn read_from(engine: Arc<Engine>, home: Option<&Path>, ip: [u8; 4]) -> serde_json::Value {
     let halt = ciris_server::accord::AccordHalt {
         home: home.map(Path::to_path_buf),
         peers: Vec::new(),
         node_id: None,
     };
+    let from = axum::extract::ConnectInfo(std::net::SocketAddr::from((ip, 40000)));
     let resp = ciris_server::accord::router_with_halt(engine, halt)
-        .oneshot(Request::builder().uri("/v1/accord/halt-status").body(Body::empty()).unwrap())
+        .oneshot(Request::builder().uri("/v1/accord/halt-status").extension(from).body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK, "the route answers, with no session");
@@ -86,6 +92,9 @@ async fn halt_status_reads_the_held_row_and_the_disk_latch_fail_closed() {
     for k in ["record", "releases", "release_token_path"] {
         assert!(v.get(k).is_some(), "0.5's key {k} is present: {v}");
     }
+    // The path names the account the node runs under: only for this machine.
+    let far = read_from(engine().await, Some(&h), [203, 0, 113, 7]).await;
+    assert_eq!((far["halted"].as_bool(), far["latch_path"].is_null()), (Some(false), true), "{far}");
 
     // A disk latch in effect.
     let h = home("latched");

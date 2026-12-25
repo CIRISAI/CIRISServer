@@ -377,6 +377,13 @@ pub fn router(engine: Arc<Engine>, home: PathBuf) -> Router {
             "/v1/setup/reset-device-auth",
             axum::routing::post(reset_device_auth),
         )
+        // This device itself or the owner's session: a stranger could stop
+        // somebody's pairing half way, or have the node knock at a port of its
+        // own machine.
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&engine),
+            super::operator_gate::require_this_device,
+        ))
         .with_state(DeviceAuthState {
             engine,
             http,

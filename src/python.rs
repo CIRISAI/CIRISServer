@@ -202,6 +202,29 @@ fn enter_foreground(py: Python<'_>) {
     py.detach(crate::node_lifecycle::enter_foreground);
 }
 
+/// `end_sessions(wa_id)` — every session of this account ends, and every kept
+/// sign-in of it is removed, for a host that changed its password, switched it
+/// off or took a role from it. After a restart too. Raises `ValueError` when no
+/// account here has that id, `RuntimeError` when it could not be kept.
+///
+/// ON THIS HOME ONLY. Sessions are sealed and kept per home (`session_state.kv`),
+/// not beside the account: where several copies of an agent share one database
+/// but not their home, call it in each of them.
+#[pyfunction]
+fn end_sessions(py: Python<'_>, wa_id: String) -> PyResult<()> {
+    let engine = engine()?;
+    block(py, async move {
+        match crate::auth::store::get(&engine, &wa_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(PyValueError::new_err(format!("end_sessions: no account {wa_id} here"))),
+            Err(e) => return Err(PyRuntimeError::new_err(format!("end_sessions: the accounts could not be read: {e}"))),
+        }
+        crate::auth::remember::end_account(&wa_id, None)
+            .await
+            .map_err(|e| PyRuntimeError::new_err(format!("end_sessions: {e}")))
+    })
+}
+
 /// `lifecycle_phase() -> str` — `foreground` or `background`.
 #[pyfunction]
 fn lifecycle_phase() -> &'static str {
@@ -1367,6 +1390,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(emit_identity_amendment, m)?)?;
     m.add_function(wrap_pyfunction!(deferrals_of, m)?)?;
     m.add_function(wrap_pyfunction!(deferral_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(end_sessions, m)?)?;
     #[cfg(feature = "test-anchor")]
     m.add_function(wrap_pyfunction!(py_test_claim, m)?)?;
     // Whether this build carries the test-only surface (a release wheel: False).
