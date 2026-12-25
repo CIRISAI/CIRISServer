@@ -1,0 +1,66 @@
+# TEST ONLY (branch test/0710-at-once, never for main): four people press call in the same instant, and nobody else is in
+# a call: four calls become one. The sound is measured once everybody is in the same call, as the app does it (it opens
+# its frames socket anew when its call was replaced). And the room of five that failed for a download.
+name: at-once-run
+on:
+  push:
+    branches: [test/0710-at-once]
+permissions: {contents: read, actions: read}
+jobs:
+  calls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: all at once 1, kind: once}
+          - {name: all at once 2, kind: once}
+          - {name: all at once 3, kind: once}
+          - {name: all at once 4, kind: once}
+          - {name: all at once 5, kind: once}
+          - {name: room of 5, kind: room}
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: tools and the two programs of run 51838752233
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
+          pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@test/call-scale"
+          curl -fsSL --retry 8 --retry-all-errors -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
+          for v in b c; do gh run download 51838752233 -R "$GITHUB_REPOSITORY" -n server-$v -D bin; done; chmod +x bin/b bin/c; bin/c --version
+      - name: all at once
+        if: matrix.kind == 'once'
+        env:
+          HARNESS_SCALE_CELLS: "4:audio,4:audio,4:audio,4:audio"
+          HARNESS_SCALE_SECS: "10"
+          HARNESS_SCALE_WARM: "6"
+          HARNESS_SCALE_SETTLE: "60"
+          HARNESS_SCALE_PACED: "1"
+          HARNESS_SCALE_IDLE: "4"
+          HARNESS_SCALE_TOGETHER: "1"
+          HARNESS_SCALE_SOURCE: ${{ github.workspace }}/vtest.avi
+        run: ciris-harness server call_scale --binary bin/c --work "$RUNNER_TEMP/w-c" --rust-log "info,ciris_edge::mesh=debug"
+      - name: room of five
+        if: matrix.kind == 'room'
+        env:
+          HARNESS_SCALE_NODES: "5"
+          HARNESS_SCALE_CELLS: "2:audio,2:audio,2:audio"
+          HARNESS_SCALE_SECS: "5"
+          HARNESS_SCALE_WARM: "2"
+          HARNESS_SCALE_PACED: "1"
+          HARNESS_SCALE_SETTLE: "120"
+          HARNESS_SCALE_IDLE: "4"
+          HARNESS_SCALE_SOURCE: ${{ github.workspace }}/vtest.avi
+        run: |
+          for v in b c; do echo "VERSION $v"; ciris-harness server call_scale --binary bin/$v --work "$RUNNER_TEMP/w-$v" --rust-log info || echo "RUN $v FAILED"; done
+      - name: keep the logs
+        if: always()
+        run: |
+          mkdir -p logs
+          for v in b c; do for f in "$RUNNER_TEMP"/w-$v/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$v-$(basename "$(dirname "$f")").log"; done; done; ls logs | wc -l
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "logs ${{ matrix.name }}", path: logs, retention-days: 14}
