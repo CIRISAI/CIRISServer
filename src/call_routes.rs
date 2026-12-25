@@ -1976,6 +1976,7 @@ impl Calls {
                 j.events.put(Some("bitrate".into()), target_bitrate(bps));
                 j.limits_changed(|l| l.bitrate(limit));
             }
+            CallEvent::FrameLimit { most_bytes } => j.limits_changed(|l| l.frame(u64::try_from(most_bytes).unwrap_or(u64::MAX))),
             CallEvent::Reach { linked } => {
                 let now: Vec<String> = linked.iter().map(|p| p.0.to_string()).collect();
                 let new: Vec<String> = {
