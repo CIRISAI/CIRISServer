@@ -31,6 +31,8 @@ jobs:
             sub $E/src/mesh/rns.rs 'pub const RNS_DATAGRAM_QUEUE: usize = 1024;' 'pub const RNS_DATAGRAM_QUEUE: usize = 8192;'
             sub $E/src/mesh/rns.rs 'data_channel_capacity: 1_024,' 'data_channel_capacity: 8_192,'
           fi
+          # A restored target holds these built from the unpatched source, and cargo does not look at a git checkout again.
+          cargo clean --profile harness -p ciris-edge -p leviculum-std -p ciris-server
       - run: cargo build --profile harness --bin ciris-server
       - run: |
           target/harness/ciris-server --version
