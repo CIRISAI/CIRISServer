@@ -10,7 +10,7 @@ jobs:
   build:
     strategy:
       fail-fast: false
-      matrix: {variant: [joinwait, joinwait-wide]}
+      matrix: {variant: [joinwait-wide3]}
     name: ${{ matrix.variant }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -22,14 +22,18 @@ jobs:
         run: |
           cargo fetch --locked
           E=$(ls -d ~/.cargo/git/checkouts/cirisedge-*/17e3aef); L=$(ls -d ~/.cargo/git/checkouts/leviculum-*/6bff41e)
-          sub() { grep -qF "$2" "$1" || { echo "not found: $2"; exit 1; }; sed -i "s/$2/$3/" "$1"; grep -nF "$3" "$1"; }
+          sub() { grep -q "$2" "$1" || { echo "not found: $2"; exit 1; }; sed -i "s/$2/$3/" "$1"; grep -nF "$3" "$1"; }
           sub $E/src/mesh/wire/mls_calls.rs 'step.saturating_mul(turn)).max(floor)' '8_000u64.saturating_mul(turn)).max(floor)'
-          if [ "${{ matrix.variant }}" = joinwait-wide ]; then
+          if [ "${{ matrix.variant }}" = joinwait-wide3 ]; then
             sub $L/leviculum-std/src/driver/mod.rs 'const ACTION_DISPATCH_CAPACITY: usize = 256;' 'const ACTION_DISPATCH_CAPACITY: usize = 16384;'
             sub $E/src/mesh/media.rs 'pub const MEDIA_IN_CAPACITY: usize = 256;' 'pub const MEDIA_IN_CAPACITY: usize = 8192;'
             sub $E/src/call/recv.rs 'pub const MAX_BUFFER_PER_STREAM: usize = 256;' 'pub const MAX_BUFFER_PER_STREAM: usize = 4096;'
             sub $E/src/mesh/rns.rs 'pub const RNS_DATAGRAM_QUEUE: usize = 1024;' 'pub const RNS_DATAGRAM_QUEUE: usize = 8192;'
             sub $E/src/mesh/rns.rs 'data_channel_capacity: 1_024,' 'data_channel_capacity: 8_192,'
+            sub $L/leviculum-std/src/egress.rs 'EgressClass::Audio | EgressClass::Video => 128 \* 1024,' 'EgressClass::Audio | EgressClass::Video => 8 * 1024 * 1024,'
+            sub $L/leviculum-std/src/interfaces/tcp.rs 'const TCP_DEFAULT_BUFFER_SIZE: usize = 256;' 'const TCP_DEFAULT_BUFFER_SIZE: usize = 8192;'
+            sub $E/src/call/api.rs 'pub const COMMAND_QUEUE: usize = 1024;' 'pub const COMMAND_QUEUE: usize = 32768;'
+            sub $E/src/mesh/pace.rs 'pub const VIDEO_QUEUE: usize = 1_024;' 'pub const VIDEO_QUEUE: usize = 16_384;'
           fi
           # A restored target holds these built from the unpatched source, and cargo does not look at a git checkout again.
           cargo clean --profile harness -p ciris-edge -p leviculum-std -p ciris-server
