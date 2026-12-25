@@ -9,6 +9,7 @@
 //! | query | what |
 //! |---|---|
 //! | `size=thumb` | at most 320 px on the long edge |
+//! | `size=chat` | at most 1080 px |
 //! | `size=display` (default) | at most 2048 px |
 //! | `size=info` | `{width, height, placeholder, animation}`: room for the picture before it is here |
 //! | `play=loop` (default), `once`, `still` | how an animation plays |
@@ -88,7 +89,7 @@ fn unknown(what: String) -> Response {
 fn asked(q: &Asked) -> Result<(Option<Size>, Play), Response> {
     let size = match q.size.as_deref().unwrap_or("display") {
         "info" => None,
-        s => Some(Size::parse(s).ok_or_else(|| unknown(format!("size={s:?}: a rendition is display, thumb or info")))?),
+        s => Some(Size::parse(s).ok_or_else(|| unknown(format!("size={s:?}: a rendition is display, chat, thumb or info")))?),
     };
     let play = match q.play.as_deref() {
         None => Play::Loop,
@@ -297,7 +298,7 @@ mod tests {
     #[tokio::test]
     async fn every_copy_carries_the_digest_of_its_bytes() {
         let p = png(600, 300);
-        for size in [Size::Thumb, Size::Display] {
+        for size in [Size::Thumb, Size::Chat, Size::Display] {
             let e = copy_of(&p, "image/png", size, Play::Loop, COPY_MAX).expect("a copy");
             let r = handed(&e, Play::Loop);
             let said = r.headers()["x-ciris-rendition-sha256"].to_str().expect("text").to_owned();

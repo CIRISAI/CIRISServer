@@ -359,6 +359,9 @@ pub fn policy() -> serde_json::Value {
         // CIRISServer#1004: the reader's own node makes the copy an app may
         // draw (`crate::renditions`).
         "renditions": true,
+        // What `size` takes, so that an app asks an older node for nothing it
+        // doesn't make.
+        "rendition_sizes": ["info", "thumb", "chat", "display"],
     })
 }
 

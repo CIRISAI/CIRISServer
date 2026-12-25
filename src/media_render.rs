@@ -37,6 +37,9 @@ use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageRead
 
 /// The long edge of a display rendition.
 pub const DISPLAY_MAX_EDGE: u32 = 2048;
+/// The long edge of a picture in a chat: as wide as a phone's screen, at a
+/// quarter of a display rendition's memory (asked by the Client, 0.7.10).
+pub const CHAT_MAX_EDGE: u32 = 1080;
 /// The long edge of a thumbnail.
 pub const THUMB_MAX_EDGE: u32 = 320;
 /// JPEG quality of a rendition, and of a canonical JPEG.
@@ -144,6 +147,7 @@ pub struct Encoded {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Size {
     Display,
+    Chat,
     Thumb,
 }
 
@@ -151,6 +155,7 @@ impl Size {
     pub fn parse(s: &str) -> Option<Size> {
         match s {
             "display" => Some(Size::Display),
+            "chat" => Some(Size::Chat),
             "thumb" => Some(Size::Thumb),
             _ => None,
         }
@@ -158,12 +163,14 @@ impl Size {
     pub fn as_str(self) -> &'static str {
         match self {
             Size::Display => "display",
+            Size::Chat => "chat",
             Size::Thumb => "thumb",
         }
     }
     fn max_edge(self) -> u32 {
         match self {
             Size::Display => DISPLAY_MAX_EDGE,
+            Size::Chat => CHAT_MAX_EDGE,
             Size::Thumb => THUMB_MAX_EDGE,
         }
     }

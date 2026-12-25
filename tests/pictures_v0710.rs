@@ -121,6 +121,9 @@ async fn a_picture_is_shown_as_a_copy_and_only_to_who_may_see_it() {
     let (st, h, b) = ask(&a, &format!("{at}?size=thumb&play=still"), true).await;
     assert_eq!(st.as_u16(), 200, "{}", String::from_utf8_lossy(&b));
     is_a_copy_of(&h, &b, &png, 320, 160);
+    let (st, h, b) = ask(&a, &format!("{at}?size=chat"), true).await;
+    assert_eq!(st.as_u16(), 200, "{}", String::from_utf8_lossy(&b));
+    is_a_copy_of(&h, &b, &png, 1080, 540);
     let (st, h, b) = ask(&a, &at, true).await;
     assert_eq!(st.as_u16(), 200);
     is_a_copy_of(&h, &b, &png, 1200, 600);
