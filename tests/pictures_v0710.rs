@@ -67,10 +67,14 @@ async fn row_of(n: &rooms_support::Node, room: &str, row: &str) -> Value {
     t["messages"].as_array().into_iter().flatten().find(|m| m["attestation_id"] == json!(row)).cloned().unwrap_or(Value::Null)
 }
 
+/// As the app sends it: in the message itself up to 12 KB, and a photo, which is
+/// larger, as a file of the room.
 async fn send(n: &rooms_support::Node, room: &str, name: &str, mime: &str, bytes: &[u8]) -> String {
-    let (st, r) = n
-        .post(&format!("/v1/chat/{room}/messages"), json!({ "file": { "name": name, "mime": mime, "data_base64": b64(bytes) } }))
-        .await;
+    let (st, r) = if bytes.len() <= 12_288 {
+        n.post(&format!("/v1/chat/{room}/messages"), json!({ "file": { "name": name, "mime": mime, "data_base64": b64(bytes) } })).await
+    } else {
+        n.post(&format!("/v1/chat/{room}/files"), json!({ "name": name, "format": mime, "data_base64": b64(bytes) })).await
+    };
     assert_eq!(st.as_u16(), 200, "send {name}: {r}");
     r["attestation_id"].as_str().expect("the row").to_owned()
 }
@@ -115,6 +119,17 @@ async fn a_picture_is_shown_as_a_copy_and_only_to_who_may_see_it() {
     // Now the list knows how large it is, in both lists.
     let m = row_of(&a, &id, &row).await;
     assert_eq!((m["file"]["picture"]["width"].as_u64(), m["file"]["picture"]["height"].as_u64()), (Some(1200), Some(600)), "{m}");
+    let (_, l) = a.get(&format!("/v1/chat/{id}/files")).await;
+    let f = l["files"].as_array().into_iter().flatten().find(|f| f["attestation_id"] == json!(row)).cloned().unwrap_or(Value::Null);
+    assert_eq!((f["picture"]["width"].as_u64(), f["picture"]["height"].as_u64()), (Some(1200), Some(600)), "{f}");
+
+    // A small one that rides in the message itself is shown the same way.
+    let small = picture(60, 40, image::ImageFormat::Png);
+    assert!(small.len() <= 12_288, "premise: it fits into a message");
+    let r = send(&a, &id, "small.png", "image/png", &small).await;
+    let (st, h, b) = ask(&a, &format!("/v1/chat/{id}/files/{r}/rendition?size=thumb"), true).await;
+    assert_eq!(st.as_u16(), 200, "{}", String::from_utf8_lossy(&b));
+    is_a_copy_of(&h, &b, &small, 60, 40);
 
     // The original stays what was sent.
     let (_, f) = a.get(&format!("/v1/chat/{id}/files/{row}")).await;
@@ -200,7 +215,17 @@ async fn a_picture_taken_back_is_gone_on_both_sides() {
     let jpeg = picture(900, 1200, image::ImageFormat::Jpeg);
     let row = send(&a, &room, "photo.jpg", "image/jpeg", &jpeg).await;
     let at = format!("/v1/chat/{room}/files/{row}/rendition?size=thumb");
-    let came = rooms_support::until(120, || async { (!row_of(&b, &room, &row).await["file"].is_null()).then_some(()) }).await;
+    // The row comes first and its bytes after it: until then the app is told
+    // so, never handed something else.
+    let came = rooms_support::until(120, || async {
+        if row_of(&b, &room, &row).await["file"].is_null() {
+            return None;
+        }
+        let (st, _, body) = ask(&b, &at, true).await;
+        assert!(st.as_u16() == 200 || !reason(&body).is_empty(), "{st}: {}", String::from_utf8_lossy(&body));
+        (st.as_u16() == 200).then_some(())
+    })
+    .await;
     assert!(came.is_some(), "the photo never reached B");
     for n in [&a, &b] {
         let (st, h, copy) = ask(n, &at, true).await;

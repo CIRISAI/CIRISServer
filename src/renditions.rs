@@ -101,18 +101,22 @@ fn asked(q: &Asked) -> Result<(Option<Size>, Play), Response> {
 /// (the app of 0.8: 16 MB). Only a long animation comes near it.
 const COPY_MAX: usize = 16 << 20;
 
-/// What is known of a picture without looking at it: the same members as
-/// `size=info`, or null. `sha` is what the row says of the file, so this is a
-/// hint for the layout and nothing more.
-pub(crate) fn known(sha: Option<&str>, declared: Option<&str>) -> serde_json::Value {
-    let (Some(sha), Some(kind)) = (sha, declared.filter(|d| mr::Kind::of(d).is_some())) else {
+/// What is known of the picture in the row `row` (its id, hex) without looking
+/// at it: the same members as `size=info`, or null while nobody has looked at it
+/// on this device. Kept under the ROW: a room file's digest is of its sealed
+/// bytes, and whatever a row says of itself is its sender's word.
+pub(crate) fn known(row: &str, declared: Option<&str>) -> serde_json::Value {
+    let Some(kind) = declared.filter(|d| mr::Kind::of(d).is_some()) else {
         return serde_json::Value::Null;
     };
-    match mr::CACHE.get(sha, "info") {
+    match mr::CACHE.get(row, OF_ROW) {
         Some(Cached::Info(i)) => info_json(&i, kind),
         _ => serde_json::Value::Null,
     }
 }
+
+/// Under which name [`known`] finds what `size=info` made for a row.
+const OF_ROW: &str = "info of the row";
 
 fn info_json(i: &mr::Info, kind: &str) -> serde_json::Value {
     serde_json::json!({
@@ -205,8 +209,10 @@ async fn rendition(
     match made(file.bytes, kind.clone(), &sha, size, play).await {
         Err(r) => refused(&r),
         Ok(Cached::Info(i)) => {
+            let row = crate::rooms::hex_of(&file.id);
+            mr::CACHE.put(&row, OF_ROW, Cached::Info(Arc::clone(&i)));
             let mut v = info_json(&i, &kind);
-            v["attestation_id"] = serde_json::json!(crate::rooms::hex_of(&file.id));
+            v["attestation_id"] = serde_json::json!(row);
             Json(v).into_response()
         }
         Ok(Cached::Image(e)) => handed(&e, play),
@@ -323,15 +329,16 @@ mod tests {
         assert!(!still.animated && (still.width, still.height) == (40, 40));
     }
 
-    /// A list says what is known and makes nothing.
+    /// A list says what is known of a row and makes nothing.
     #[tokio::test]
     async fn a_list_knows_a_picture_only_after_somebody_looked() {
         let p = png(90, 30);
-        let sha = digest(&p);
-        assert!(known(Some(&sha), Some("image/png")).is_null(), "nobody has looked");
-        made(p, "image/png".into(), &sha, None, Play::Loop).await.expect("info");
-        let k = known(Some(&sha), Some("image/png"));
+        let (sha, row) = (digest(&p), "ab".repeat(32));
+        let Ok(Cached::Info(i)) = made(p, "image/png".into(), &sha, None, Play::Loop).await else { panic!("info") };
+        assert!(known(&row, Some("image/png")).is_null() && known(&sha, Some("image/png")).is_null(), "nobody has looked at that row");
+        mr::CACHE.put(&row, OF_ROW, Cached::Info(i));
+        let k = known(&row, Some("image/png"));
         assert_eq!((k["width"].as_u64(), k["height"].as_u64()), (Some(90), Some(30)), "{k}");
-        assert!(known(Some(&sha), Some("application/pdf")).is_null() && known(None, Some("image/png")).is_null());
+        assert!(known(&row, Some("application/pdf")).is_null() && known(&row, None).is_null());
     }
 }

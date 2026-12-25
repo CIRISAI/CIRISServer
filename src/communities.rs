@@ -1538,7 +1538,7 @@ fn message_json(rooms: &rooms::RoomsHost, room: &RoomView, owner: &Owner, m: &Me
                 // here. Null where this node has made no copy of it yet: a list
                 // never makes one.
                 "picture": crate::renditions::known(
-                    inner_text(v, "sha256").or_else(|| inner_text(v, "digest")).as_deref(),
+                    &rooms::hex_of(&m.id),
                     inner_text(v, "mime").or_else(|| inner_text(v, "format")).as_deref(),
                 ),
             })
@@ -1920,7 +1920,7 @@ fn file_json(room: &RoomView, m: &Message) -> serde_json::Value {
         "sha256": get("sha256"),
         "digest": get("digest"),
         "picture": if m.status == "live" {
-            crate::renditions::known(get("sha256").or_else(|| get("digest")).as_deref(), get("format").as_deref())
+            crate::renditions::known(&rooms::hex_of(&m.id), get("format").or_else(|| get("mime")).as_deref())
         } else {
             serde_json::Value::Null
         },
