@@ -1211,7 +1211,14 @@ impl Calls {
                 me.notify_caller(&room, json!({ "type": "notified", "members": view }));
                 return;
             }
-            me.notify_caller(&room, json!({ "type": "ringing", "members": view }));
+            // Somebody can have answered while the rings were being sent: then
+            // `attendee_joined` is out already, and "ringing" after it left the
+            // caller's page ringing through the whole call (Client 12-25).
+            let answered = lock(&me.ring.outgoing).get(&room).is_some_and(|o| o.call_id == call_id && o.answered_by.is_some())
+                || me.current(&room).is_some_and(|j| j.call_id() == call_id && j.was_answered());
+            if !answered {
+                me.notify_caller(&room, json!({ "type": "ringing", "members": view }));
+            }
             me.watch_ring(room, call_id, from, to, ring).await;
         });
     }
