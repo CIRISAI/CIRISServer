@@ -1,4 +1,4 @@
-# TEST ONLY (never for main): the special lines of the 4K measurement again.
+# TEST ONLY (never for main): 4K over lines like real ones, and what a node on 0.7.9 takes.
 name: video-4kb-run
 'on':
   push:
@@ -15,24 +15,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
-        - name: 1 % lost
-          cells: 2:audio,2:key350000x85000,2:key1000000x85000,2:key530000x165000
+        - name: 10 Mbit up
+          cells: 2:audio,2:key120000x20000,2:key120000x30000,2:key350000x85000
           secs: 40
-          line: loss 1% delay 10ms
-        - name: 3 % lost, 40 ms
+          line: rate 10mbit delay 10ms limit 120
+        - name: 25 Mbit up, 1 % lost
           cells: 2:audio,2:key350000x85000
           secs: 40
-          line: loss 3% delay 20ms 5ms
-        - name: 50 Mbit/s, 10 ms
-          cells: 2:audio,2:key350000x85000
+          line: rate 25mbit delay 10ms loss 1% limit 250
+        - name: 100 Mbit up, 0.5 % lost
+          cells: 2:key350000x85000,2:key530000x165000
           secs: 40
-          line: rate 50mbit delay 5ms
-        - name: 10 Mbit/s
-          cells: 2:audio,2:key120000x30000,2:key350000x85000
-          secs: 40
-          line: rate 10mbit delay 10ms
-        - name: one is on 0.7.9
-          cells: 2:key180000x85000,2:key350000x85000
+          line: rate 100mbit delay 5ms loss 0.5% limit 1000
+        - name: one on 0.7.9, a
+          cells: 2:720p,2:key60000x5000,2:key100000x5000,2:key150000x5000,2:1080p
+          secs: 30
+          mixed: '1'
+        - name: one on 0.7.9, b
+          cells: 2:key150000x5000,2:key100000x5000,2:key60000x5000,2:540p,2:720p
           secs: 30
           mixed: '1'
     name: video ${{ matrix.name }}
@@ -90,6 +90,6 @@ jobs:
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: logs ${{ matrix.name }}
+        name: logs-${{ strategy.job-index }}
         path: logs
         retention-days: 14
