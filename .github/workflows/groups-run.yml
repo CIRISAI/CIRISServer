@@ -1,0 +1,31 @@
+# TEST ONLY (branch test/0710-groups, never for main): groups with the same person one after the other, how long until
+# each is complete (CIRISServer#1128); 0.7.9, the new one, and the two with each other, on the same machine.
+name: groups-run
+on:
+  push:
+    branches: [test/0710-groups]
+permissions: {contents: read, packages: read}
+jobs:
+  groups:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/harness-build-setup
+      - run: |
+          cargo build --locked --profile harness --bin ciris-server --message-format short
+          mkdir -p bin && cp target/harness/ciris-server bin/new
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: |
+          pip install -q "ciris-harness @ git+https://github.com/CIRISAI/CIRISHarness@main"
+          pip install -q --only-binary :all: ciris-server==0.7.9 && cp "$(command -v ciris-server)" bin/old
+          bin/old --version; bin/new --version
+          for round in 1 2 3; do for v in old new; do
+            echo "ROUND $round VERSION $v"
+            CIRIS_HARNESS_TIMES=6 ciris-harness server groups_in_a_row --binary bin/$v --scenarios .github/scen0710 --work "$RUNNER_TEMP/$v$round" --arrive-wait 300 2>&1 | grep -E '"step": "groups:in_a_row"|Error|error' | cut -c1-600 || true
+          done; done
+      - run: >-
+          RUST_MIN_STACK=8388608 cargo test --locked --features test-anchor --message-format short
+          --test pictures_v0710 --test chat_pair_two_node_v62 --test rooms_private_two_node_v62 -- --nocapture 2>&1
+          | grep -E "^test |test result|large.png|panicked at (src|tests)|error" | cut -c1-400
