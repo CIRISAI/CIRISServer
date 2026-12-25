@@ -1,0 +1,65 @@
+# TEST ONLY (branch test/0710-video, never for main): video between two people, 0.7.9 as released and the same with
+# Edge's next state, one after the other on the same machine. For CIRISServer#1123 and CIRISEdge#1247.
+name: call-video-run
+on:
+  push:
+    branches: [test/0710-video]
+permissions: {contents: read, actions: read, packages: read}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/harness-build-setup
+      - run: |
+          cargo update -p ciris-edge 2>&1 | tail -8
+          cargo build --profile harness --bin ciris-server
+          target/harness/ciris-server --version
+          mkdir -p out && cp target/harness/ciris-server out/ && strip --strip-debug out/ciris-server
+      - uses: actions/upload-artifact@v4
+        with: {name: ciris-server-video, path: out/ciris-server, retention-days: 5}
+  video:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: {machine: [1, 2, 3, 4]}
+    name: video (${{ matrix.machine }})
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - uses: actions/download-artifact@v4
+        with: {name: ciris-server-video, path: bin}
+      - name: tools and 0.7.9
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
+          pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@test/call-scale"
+          curl -fsSL -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
+          mv bin/ciris-server bin/new && chmod +x bin/new
+          pip install -q --only-binary :all: ciris-server==0.7.9 && cp "$(command -v ciris-server)" bin/old
+          bin/old --version; bin/new --version; nproc
+      - name: the same calls with both
+        env:
+          HARNESS_SCALE_CELLS: "2:720p,2:1080p,2:1080p5,2:key200000x3000,2:key300000x3000,2:key500000x3000"
+          HARNESS_SCALE_SECS: "20"
+          HARNESS_SCALE_WARM: "5"
+          HARNESS_SCALE_PACED: "1"
+          HARNESS_SCALE_SETTLE: "120"
+          HARNESS_SCALE_IDLE: "4"
+          HARNESS_SCALE_SOURCE: ${{ github.workspace }}/vtest.avi
+        run: |
+          order="old new"; [ $(( ${{ matrix.machine }} % 2 )) = 0 ] && order="new old"
+          for v in $order; do
+            echo "VERSION $v"
+            ciris-harness server call_scale --binary bin/$v --work "$RUNNER_TEMP/w-$v" --rust-log info || echo "RUN $v FAILED"
+          done
+      - name: keep the logs
+        if: always()
+        run: |
+          mkdir -p logs
+          for v in old new; do for f in "$RUNNER_TEMP"/w-$v/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$v-$(basename "$(dirname "$f")").log"; done; done; ls -l logs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "video-logs-${{ matrix.machine }}", path: logs, retention-days: 14}
