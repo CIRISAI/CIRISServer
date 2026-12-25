@@ -55,7 +55,7 @@
 //! `POST /v1/chat/{room}/call/decline {reason}` declines. The caller's frames
 //! socket gets `ringing {members}`, `declined`, `no_answer`.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,7 @@ use serde_json::json;
 
 use crate::call_routes::Calls;
 use crate::rooms::SeatedDevice;
+use crate::which_call::{which, Does, Heard, Here, LET_IN_WITHIN};
 
 /// A ring envelope's ttl, seconds.
 pub const RING_TTL_S: u32 = 45;
@@ -794,22 +795,24 @@ impl Calls {
                     return;
                 }
                 if let Some(j) = self.current(&room) {
-                    // Already in this room's call: nothing to ring. Unless
-                    // both members pressed call at once (#955): each opened a
-                    // call before the other's ring arrived, and each would sit
-                    // alone in its own until the ring ran out. The opener of
-                    // the HIGHER call id leaves its call and answers this one.
-                    // A member alone in a call it did not open (the others
-                    // left it) answers the ring too.
-                    // Joined from the room's row and nobody said they are in
-                    // it: nobody is known to be in it (Client 12-18).
-                    let alone = (j.others_linked().is_empty() && j.attendees().len() <= 1) || j.unconfirmed();
-                    if !answers_other_ring(j.opened(), alone, &j.call_id(), &call_id)
-                        || Alert::parse(&alert) == Some(Alert::Notify)
-                    {
+                    // Already in a call of this room: nothing to ring. Of two
+                    // calls the older stays, on every device alike
+                    // ([`crate::which_call`]; #955, CIRISServer#1129). One this
+                    // device was not let into yet may have nobody in it.
+                    let here = j.here();
+                    let does = if notify {
+                        Does::Stays
+                    } else {
+                        which(&j.call_id(), &call_id, here, Heard::Ring, now_ms())
+                    };
+                    if does == Does::GoesUnlessLetIn {
+                        self.go_unless_let_in(&room, &j, call_id, from, node, video, since_ms);
+                        return;
+                    }
+                    if does == Does::Stays {
                         // This node's call stays. In a room of two the other
                         // call, when its id is the higher, is the one that
-                        // gives way (`yields_to_other_call`): it is over, and
+                        // gives way (`which_call`): it is over, and
                         // pressing call later must not walk into it (its row
                         // is recent, and its withdrawal may not have landed).
                         let pair = matches!(self.rooms.view(&room).await, Ok(Some(v)) if v.roster.len() <= 2);
@@ -839,17 +842,8 @@ impl Calls {
                             if let Some(n) = &node {
                                 self.member_joined(&room, n).await;
                             }
-                        } else {
-                            let busy = Wire::Decline {
-                                room: room.clone(),
-                                call_id,
-                                reason: "busy".into(),
-                                live_call: Some(j.call_id()),
-                            };
-                            match self.send_word(from.address(), &from.kem, busy, j.me(), Duration::ZERO).await {
-                                Ok(_) => tracing::info!(room = %room, "call: rung for another call while in a live call; told the caller the live call"),
-                                Err(e) => tracing::info!(room = %room, error = %e, "call: could not tell the caller the live call"),
-                            }
+                        } else if here != Here::Waiting {
+                            self.tell_live_call(&room, &j, call_id, &from).await;
                         }
                         return;
                     }
@@ -970,8 +964,14 @@ impl Calls {
                     }
                 }
                 if why == "answered" {
-                    if let Some(j) = self.current(&room).filter(|j| j.call_id() == call_id) {
-                        j.mark_answered();
+                    match self.current(&room) {
+                        Some(j) if j.call_id() == call_id => j.mark_answered(),
+                        // They came to a call this node has given up: they hear
+                        // where it went, or they wait there for nobody.
+                        Some(j) if from.voice != my_voice && j.here() != Here::Waiting && crate::call_routes::call_is_over(&call_id) => {
+                            self.tell_live_call(&room, &j, call_id, &from).await;
+                        }
+                        _ => {}
                     }
                     if let Some(n) = &node {
                         self.member_joined(&room, n).await;
@@ -1042,15 +1042,28 @@ impl Calls {
                         let _ = self.send_word(&k, &kem, end.clone(), j.me(), Duration::ZERO).await;
                     }
                 }
-                // The member is in another call of the room. This node opened
-                // the rung call and nobody answered it: it leaves it and joins
-                // the live one (whether or not its ring is still running).
+                // The member is in another call of the room: this node goes
+                // there, or stays and says where it is, by the same rule as for
+                // a ring (CIRISServer#1129). What was heard of an own call that
+                // is over by now counts for the one this node is in.
                 let switch = live_call.and_then(|live| {
-                    self.current(&room)
-                        .filter(|j| switches_to_live_call(j.opened(), j.was_answered(), &j.call_id(), &call_id, &live))
-                        .map(|j| (j, live))
+                    let j = self.current(&room).filter(|j| j.call_id() != live)?;
+                    Some((which(&j.call_id(), &live, j.here(), Heard::Busy, now_ms()), j, live))
                 });
-                if let Some((j, live)) = switch {
+                match &switch {
+                    Some((Does::GoesUnlessLetIn, j, live)) => {
+                        let since_ms = chrono::Utc::now().timestamp_millis();
+                        self.go_unless_let_in(&room, j, *live, from, node, j.video(), since_ms);
+                        return;
+                    }
+                    // Their word was about an older call of this node's, or they
+                    // don't know of this one: told once, and by the rule they
+                    // come. A device before 0.7.10 reads it as the answer to
+                    // its own ring, or not at all.
+                    Some((Does::Stays, j, live)) if j.here() != Here::Waiting => self.tell_live_call(&room, j, *live, &from).await,
+                    _ => {}
+                }
+                if let Some((Does::Goes, j, live)) = switch {
                     tracing::info!(room = %room, "call: a member is in the room's live call; this node's call gives way and it joins that one");
                     let (video, since_ms) = (j.video(), chrono::Utc::now().timestamp_millis());
                     self.give_way(&room, &j, live, from, node, video, since_ms, "live_call").await;
@@ -1335,6 +1348,48 @@ impl Calls {
         tracing::info!(room = %room, why, "call: ringing over");
     }
 
+    /// Say "busy, I am in this one" about `call_id` to whoever named it.
+    async fn tell_live_call(&self, room: &str, j: &crate::call_routes::Joined, call_id: [u8; 32], to: &From) {
+        let busy = Wire::Decline { room: room.to_owned(), call_id, reason: "busy".into(), live_call: Some(j.call_id()) };
+        match self.send_word(to.address(), &to.kem, busy, j.me(), Duration::ZERO).await {
+            Ok(_) => tracing::info!(room = %room, "call: another call of the room was named; told them the one this device is in"),
+            Err(e) => tracing::info!(room = %room, error = %e, "call: could not tell the live call"),
+        }
+    }
+
+    /// This node leaves `j` for the call `to`: the others in `j`, or on their way
+    /// into it, hear where it goes, and by the same rule they come along. Not
+    /// `caller`, who is there.
+    async fn tell_where_this_goes(&self, room: &str, j: &crate::call_routes::Joined, to: [u8; 32], caller: &str) {
+        let Some(book) = self.book() else { return };
+        let there: BTreeSet<String> = j.attendees().into_iter().collect();
+        for d in self.ring_targets(room, j.me(), true).await {
+            if d.key == caller || !book.node_of_key(room, &d.voice, &d.key).is_some_and(|n| there.contains(&n)) {
+                continue;
+            }
+            let busy = Wire::Decline { room: room.to_owned(), call_id: j.call_id(), reason: "busy".into(), live_call: Some(to) };
+            if let Err(e) = self.send_word(&d.key, &d.kem, busy, j.me(), Duration::ZERO).await {
+                tracing::info!(room = %room, error = %e, "call: could not tell a member of the call where this device goes");
+            }
+        }
+    }
+
+    /// This node waits to be let into `j`, the better of two calls, and heard of
+    /// `to`: if nobody let it in within [`LET_IN_WITHIN`], nobody is in `j`, and
+    /// it goes to `to`.
+    #[allow(clippy::too_many_arguments)]
+    fn go_unless_let_in(&self, room: &str, j: &Arc<crate::call_routes::Joined>, to: [u8; 32], from: From, node: Option<String>, video: bool, since_ms: i64) {
+        let Some(me) = self.self_arc() else { return };
+        let (room, own) = (room.to_owned(), j.call_id());
+        tokio::spawn(async move {
+            tokio::time::sleep(LET_IN_WITHIN).await;
+            let Some(j) = me.current(&room).filter(|j| j.call_id() == own && j.here() == Here::Waiting) else { return };
+            tracing::info!(room = %room, "call: nobody let this device into the older call; it goes to the other one");
+            crate::call_routes::mark_call_over(own);
+            me.give_way(&room, &j, to, from, node, video, since_ms, "live_call").await;
+        });
+    }
+
     /// Leave this node's call `j` in `room` and join call `to` as an answer to
     /// `caller` (its node only through a binding this node opened). `why`:
     /// `both_called` (#955), `rung` (alone in a call it did not open), or
@@ -1358,6 +1413,7 @@ impl Calls {
         // be): a join answered and a frames socket opened in between wait it
         // out (CIRISServer#1082).
         let moving = self.give_ways.begin(room);
+        let caller_key = caller.address().to_owned();
         lock(&self.ring.incoming).insert(
             room.to_owned(),
             Incoming {
@@ -1376,6 +1432,7 @@ impl Calls {
             lock(&self.ring.outgoing).remove(room);
         }
         j.replaced_by(&to, why);
+        self.tell_where_this_goes(room, j, to, &caller_key).await;
         let (pen, body) = j.rejoin_terms();
         let own_row = j.call_row();
         let _ = self.leave_room(room, "replaced").await;
@@ -1391,11 +1448,10 @@ impl Calls {
                 // The member who named the live call may be one this node has
                 // no binding for, and then nobody is on its attendee list and
                 // no link is asked for. Every member of the call answers for
-                // itself, so whoever this node can name is listed.
-                if why == "live_call" {
-                    if let Some(now) = self.current(room).filter(|n| n.call_id() == to) {
-                        self.ask_who_is_in(room, &now).await;
-                    }
+                // itself, so whoever this node can name is listed. And one who
+                // is in an older call by now says so.
+                if let Some(now) = self.current(room).filter(|n| n.call_id() == to) {
+                    self.ask_who_is_in(room, &now).await;
                 }
             }
             Err(e) => {
@@ -1485,34 +1541,8 @@ fn somebody_unreached(targets: &HashMap<String, Target>, reached: &HashSet<Strin
     people.values().any(|r| !r)
 }
 
-/// Both members opened a call in one room (#955): whether THIS node's call
-/// gives way to the one it just heard a ring for. Only a call this node
-/// opened and is still alone in; the lower call id stays, so the two nodes
-/// decide the same way without a further message.
-#[must_use]
-pub(crate) fn yields_to_other_call(opened: bool, alone: bool, own: &[u8; 32], other: &[u8; 32]) -> bool {
-    opened && alone && other < own
-}
-
-/// A ring for `other` reaches a node in call `own` of the same room: whether
-/// it leaves its call and answers. The #955 rule for a call this node opened;
-/// a call it did NOT open and is alone in (everyone else left it) is a dead
-/// call, and it answers the ring.
-#[must_use]
-pub(crate) fn answers_other_ring(opened: bool, alone: bool, own: &[u8; 32], other: &[u8; 32]) -> bool {
-    own != other && (yields_to_other_call(opened, alone, own, other) || (!opened && alone))
-}
-
-/// A rung member answered `busy` naming `live`, the call it is in: whether
-/// this node, in call `own`, leaves it and joins `live`. Only when the busy
-/// is about this node's call `own` (`rung`) and nobody answered it. A busy
-/// comes only as the answer to this node's own ring or to its question who
-/// is in the call it joined from the room's row (`Calls::ask_who_is_in`): in
-/// both, a member in another call means that call is the room's live one
-/// (Client 12-18: a member who joined the row's call stayed alone in it).
-#[must_use]
-pub(crate) fn switches_to_live_call(_opened: bool, answered: bool, own: &[u8; 32], rung: &[u8; 32], live: &[u8; 32]) -> bool {
-    !answered && own == rung && live != own
+fn now_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
 }
 
 /// Whether a rung device is rung again now: its ring was not delivered
@@ -1559,16 +1589,6 @@ mod tests {
         assert!(!r.rate_ok("v", &[200; 32], now), "one call more than RATE_MAX in the window is dropped");
         assert!(r.rate_ok("w", &[200; 32], now), "another voice has its own allowance");
         assert!(r.rate_ok("v", &[200; 32], now + RATE_WINDOW), "the window moves on");
-    }
-
-    #[test]
-    fn of_two_calls_opened_at_once_exactly_one_gives_way() {
-        let (lo, hi) = ([1u8; 32], [2u8; 32]);
-        assert!(yields_to_other_call(true, true, &hi, &lo), "the higher id's opener answers the other");
-        assert!(!yields_to_other_call(true, true, &lo, &hi), "the lower id's opener stays");
-        assert!(!yields_to_other_call(false, true, &hi, &lo), "a member who joined a call is not its opener");
-        assert!(!yields_to_other_call(true, false, &hi, &lo), "a call somebody already joined stays");
-        assert!(!yields_to_other_call(true, true, &lo, &lo), "the same call is no second call");
     }
 
     #[test]
@@ -1664,29 +1684,6 @@ mod tests {
         for w in ["declined", "timeout", "unreachable"] {
             assert!(NO_ANSWER_WHYS.contains(&w));
         }
-    }
-
-    #[test]
-    fn a_member_alone_in_a_call_it_did_not_open_answers_a_ring_for_another() {
-        let (lo, hi) = ([1u8; 32], [2u8; 32]);
-        assert!(answers_other_ring(false, true, &lo, &hi), "joined, everyone else left: a dead call");
-        assert!(answers_other_ring(false, true, &hi, &lo));
-        assert!(!answers_other_ring(false, false, &lo, &hi), "joined, with others in it: stays");
-        assert!(!answers_other_ring(false, true, &lo, &lo), "the same call is no other call");
-        // The #955 rule is unchanged for a call this node opened.
-        assert!(answers_other_ring(true, true, &hi, &lo));
-        assert!(!answers_other_ring(true, true, &lo, &hi));
-        assert!(!answers_other_ring(true, false, &hi, &lo));
-    }
-
-    #[test]
-    fn a_caller_joins_the_live_call_only_for_its_own_unanswered_call() {
-        let (own, live, other) = ([1u8; 32], [2u8; 32], [3u8; 32]);
-        assert!(switches_to_live_call(true, false, &own, &own, &live));
-        assert!(!switches_to_live_call(true, true, &own, &own, &live), "somebody answered: the call stays");
-        assert!(switches_to_live_call(false, false, &own, &own, &live), "a member alone in the row's call asked who is in it");
-        assert!(!switches_to_live_call(true, false, &own, &other, &live), "a busy about another call");
-        assert!(!switches_to_live_call(true, false, &own, &own, &own), "already in the live call");
     }
 
     fn target(voice: &str, state: &'static str) -> Target {

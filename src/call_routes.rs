@@ -317,6 +317,15 @@ impl Joined {
         self.answered.load(Ordering::Acquire)
     }
 
+    /// How this device stands in its call, for the choice between two calls of
+    /// the room: only one it was let into counts ([`crate::which_call`]).
+    pub(crate) fn here(&self) -> crate::which_call::Here {
+        if lock(&self.waiting).is_some() || self.unconfirmed() {
+            return crate::which_call::Here::Waiting;
+        }
+        crate::which_call::Here::In { alone: self.others_linked().is_empty() && self.attendees().len() <= 1 }
+    }
+
     /// Joined from the room's row, and nobody said yet that they are in it.
     pub(crate) fn unconfirmed(&self) -> bool {
         self.probing.load(Ordering::Acquire) && !self.was_answered()
@@ -1457,10 +1466,12 @@ impl Calls {
                         (id, false)
                     }
                     None => {
-                        let mut id = [0u8; 32];
-                        ciris_crypto::random::fill(&mut id)
+                        let mut fresh = [0u8; 32];
+                        ciris_crypto::random::fill(&mut fresh)
                             .map_err(|e| refusal(503, "call.plumbing", "Calls aren't available on this device right now.", e.to_string()))?;
-                        (id, true)
+                        // The id says when it was opened: of several calls of
+                        // the room the older one stays (`which_call`).
+                        (crate::which_call::call_id_at(now, fresh), true)
                     }
                 }
             }
@@ -2468,7 +2479,7 @@ fn with_over<R>(f: impl FnOnce(&mut std::collections::VecDeque<[u8; 32]>) -> R) 
 }
 
 /// Is call `id` over as far as this node knows?
-fn call_is_over(id: &[u8; 32]) -> bool {
+pub(crate) fn call_is_over(id: &[u8; 32]) -> bool {
     with_over(|q| q.contains(id))
 }
 
