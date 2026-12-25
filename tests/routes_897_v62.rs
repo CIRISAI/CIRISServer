@@ -157,6 +157,19 @@ async fn the_897_routes_are_retired_or_answer() {
     assert_eq!(v["total"], serde_json::json!(1), "{v}");
     assert_eq!(v["files"][0]["community_id"].as_str(), Some(room_id.as_str()), "the upload with no room landed in the self room: {v}");
     assert_eq!(v["self_rooms"].as_array().map(Vec::len), Some(1), "still one self room: {v}");
+    // 0.7.9: what taking a file back does is said beside the files, as beside
+    // messages, and the notes room is marked among the groups.
+    assert_eq!(v["withdraw_effect"]["file"], "bytes_removed_except_signer", "{v}");
+    let (st, _, v) = reason(get("/v1/communities", true).send().await.unwrap()).await;
+    assert_eq!(st, 200, "{v}");
+    let marked: Vec<&str> = v["communities"]
+        .as_array()
+        .expect("communities")
+        .iter()
+        .filter(|c| c["is_notes_room"] == true)
+        .filter_map(|c| c["community_id"].as_str())
+        .collect();
+    assert_eq!(marked, [room_id.as_str()], "the notes room, and only it: {v}");
     let (st, _, v) = reason(get(&format!("/v1/files/{file}"), true).send().await.unwrap()).await;
     println!("GET /v1/files/{{id}} -> {st} size {}", v["size"]);
     assert_eq!(st, 200, "{v}");

@@ -1328,10 +1328,6 @@ struct SelfIdentityRequest {
     piv_slot: Option<String>,
 }
 
-fn http_err(code: StatusCode, msg: impl Into<String>) -> Response {
-    (code, Json(serde_json::json!({ "error": msg.into() }))).into_response()
-}
-
 /// Owner/operator gate — provisioning the responsible-user identity on a node is
 /// an apex act, gated on SYSTEM_ADMIN + FullAccess (same as claim-remote).
 async fn require_owner(engine: &Engine, headers: &HeaderMap) -> Result<SessionCaller, Response> {
@@ -1378,8 +1374,10 @@ fn parse_backend(req: &SelfIdentityRequest) -> Result<UserIdentityBackend, Respo
             }
             Ok(UserIdentityBackend::Pkcs11(opts))
         }
-        other => Err(http_err(
+        other => Err(crate::auth::refusal::refuse_detail(
             StatusCode::BAD_REQUEST,
+            "self_identity.backend_unknown",
+            "This device doesn't know that way of keeping a key.",
             format!("unknown backend {other:?} — use pkcs11 | platform-sealed | software"),
         )),
     }
@@ -1426,7 +1424,14 @@ async fn self_identity_handler(
     } else {
         match serde_json::from_slice(&body) {
             Ok(r) => r,
-            Err(e) => return http_err(StatusCode::BAD_REQUEST, format!("bad request: {e}")),
+            Err(e) => {
+                return crate::auth::refusal::refuse_detail(
+                    StatusCode::BAD_REQUEST,
+                    "self_identity.malformed",
+                    "The request couldn't be read.",
+                    e,
+                )
+            }
         }
     };
 
@@ -1539,8 +1544,10 @@ async fn self_identity_handler(
     }
 
     if let Err(e) = std::fs::create_dir_all(&st.seed_dir) {
-        return http_err(
+        return crate::auth::refusal::refuse_detail(
             StatusCode::INTERNAL_SERVER_ERROR,
+            "self_identity.no_place",
+            "This device couldn't make a folder for the new key.",
             format!("create user seed dir: {e}"),
         );
     }
@@ -1577,8 +1584,10 @@ async fn self_identity_handler(
                 {
                     Ok(s) => s,
                     Err(e) => {
-                        return http_err(
+                        return crate::auth::refusal::refuse_detail(
                             StatusCode::INTERNAL_SERVER_ERROR,
+                            "self_identity.not_finished",
+                            "The CIRIS ID was made, but this device couldn't finish setting it up.",
                             format!("re-open the minted identity: {e:#}"),
                         )
                     }
@@ -1589,8 +1598,10 @@ async fn self_identity_handler(
                 match crate::auth::ownership::person_key_record(&st.engine, &person, carried.as_deref()).await {
                     Ok((iref, _)) => minted.key_id = iref,
                     Err(e) => {
-                        return http_err(
+                        return crate::auth::refusal::refuse_detail(
                             StatusCode::INTERNAL_SERVER_ERROR,
+                            "self_identity.not_finished",
+                            "The CIRIS ID was made, but this device couldn't finish setting it up.",
                             format!("the person's key:record: {e}"),
                         )
                     }
@@ -1626,8 +1637,10 @@ async fn self_identity_handler(
             }
         }
     }
-    http_err(
+    crate::auth::refusal::refuse_detail(
         StatusCode::INTERNAL_SERVER_ERROR,
+        "self_identity.mint_failed",
+        "This device couldn't make a CIRIS ID.",
         format!(
             "mint user identity (every custody rung failed): {}",
             last_err

@@ -397,6 +397,9 @@ async fn room_json_as(st: &ChatState, room: &RoomView, owner: &Owner, me: Option
         // request works on: the app offers to go on or to leave. The node
         // never removes it.
         "unfinished_chat": st.rooms.unfinished_chat(room, &owner.key_id).await,
+        // 0.7.9: the person's own notes room (`GET /v1/notes`), which the app
+        // does not list as a group.
+        "is_notes_room": is_self_room(room),
         "tier": "community",
         "cohort_scope": "community",
         "private": room.private,
@@ -1927,7 +1930,8 @@ async fn room_files(st: &ChatState, owner: &Owner, id: &str) -> Response {
                 crate::room_moderation::hold_items(&st.rooms, r, &owner.key_id, &mut of_room).await;
                 out.extend(of_room);
             }
-            Json(serde_json::json!({ "community_id": room.group, "files": out })).into_response()
+            Json(serde_json::json!({ "community_id": room.group, "files": out, "withdraw_effect": withdraw_effect() }))
+                .into_response()
         }
         Err(r) => r,
     }
@@ -2125,6 +2129,7 @@ async fn drive(st: &ChatState, owner: &Owner) -> Response {
         "self_rooms": rooms_.iter().map(|r| r.group.clone()).collect::<Vec<_>>(),
         "files": files_,
         "total": files_.len(),
+        "withdraw_effect": withdraw_effect(),
     }))
     .into_response()
 }
