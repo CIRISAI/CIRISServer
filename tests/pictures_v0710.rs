@@ -227,8 +227,26 @@ async fn a_picture_taken_back_is_gone_on_both_sides() {
 
     let jpeg = picture(900, 1200, image::ImageFormat::Jpeg);
     let small = picture(48, 64, image::ImageFormat::Png);
+    // As a phone takes it: larger than one blob, so it comes in pieces.
+    let large = {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let img = image::RgbImage::from_fn(1280, 960, |_, _| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            image::Rgb([x as u8, (x >> 8) as u8, (x >> 16) as u8])
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img).write_to(&mut out, image::ImageFormat::Png).expect("a picture");
+        out.into_inner()
+    };
+    assert!(large.len() > 2 << 20, "premise: it comes in pieces");
     assert!(jpeg.len() > 12_288 && small.len() <= 12_288, "premise: a photo of the room and one that rides in a message");
-    for (bytes, name, mime, w, h, in_message) in [(&jpeg, "photo.jpg", "image/jpeg", 240, 320, false), (&small, "small.png", "image/png", 48, 64, true)] {
+    for (bytes, name, mime, w, h, in_message) in [
+        (&jpeg, "photo.jpg", "image/jpeg", 240, 320, false),
+        (&small, "small.png", "image/png", 48, 64, true),
+        (&large, "large.png", "image/png", 320, 240, false),
+    ] {
         let row = send(&a, &room, name, mime, bytes).await;
         let at = format!("/v1/chat/{room}/files/{row}/rendition?size=thumb");
         // The row comes first and its bytes after it: until then the app is
@@ -236,6 +254,12 @@ async fn a_picture_taken_back_is_gone_on_both_sides() {
         let came = rooms_support::until(120, || async {
             let (st, _, body) = ask(&b, &at, true).await;
             assert!(st.as_u16() == 200 || !reason(&body).is_empty(), "{name}: {st}: {}", String::from_utf8_lossy(&body));
+            let said: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            if let Some(received) = said["received"].as_u64() {
+                println!("{name}: {} {received} of {}", reason(&body), said["size"]);
+                assert_eq!(said["size"].as_u64(), Some(bytes.len() as u64), "{name}: {said}");
+                assert!(received < bytes.len() as u64, "{name}: all of it is here, and it is not shown: {said}");
+            }
             (st.as_u16() == 200).then_some(())
         })
         .await;

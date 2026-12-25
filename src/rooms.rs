@@ -145,9 +145,33 @@ pub const ENVELOPE_INVALID: &str = "mailbox.envelope_invalid";
 /// (edge 47.5: its own outcome, no longer `no_route`). Edge names no end
 /// time; its window is 60 s.
 pub const ENVELOPE_RATE_LIMITED: &str = "rate_limited";
-/// How long an outbox envelope refused for the rate waits before it is
-/// handed over again: one window of edge's mail budget.
-const RATE_LIMITED_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long an outbox envelope refused for the rate waits before it is handed
+/// over again, given how often it was refused. A refused one is not charged, so
+/// asking again costs the budget nothing, and the window may end at any moment:
+/// it began with the first envelope of the last minute, not with the refusal.
+/// (Until 0.7.10 each waited a whole window from its refusal. A group being
+/// made sends more than the 20 a link may in a minute; 73 of 77 refused ones
+/// in the rounds of 2026-12-25 went 60 to 88 s later, twice in a row where a
+/// yes and then its answer were hit, and whoever had said yes saw nothing.)
+fn rate_limited_wait(refused: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(match refused {
+        0 => 2,
+        1 => 4,
+        _ => 8,
+    })
+}
+
+/// Which mail goes first where several wait for the same budget: what somebody
+/// waits for (an invitation, a yes and what answers it) before the rows and
+/// claims that go along.
+fn mail_rank(kind: &str) -> u8 {
+    match kind {
+        "propose" | "answer" | "acceptance" => 0,
+        "invite" | "leave" => 1,
+        "binding" => 2,
+        _ => 3,
+    }
+}
 /// How long a `membership:proposal:v1` stays open (`expires_at`; persist
 /// allows at most 30 days).
 pub const PROPOSAL_TTL_MS: u64 = 7 * 24 * 3600 * 1000;
@@ -183,6 +207,24 @@ pub fn mailbox_ids(person: Option<[u8; 32]>, node: Option<[u8; 32]>, voices: &[V
     let rest: BTreeSet<[u8; 32]> = voices.iter().flatten().copied().filter(|i| !out.contains(i)).collect();
     out.extend(rest);
     out
+}
+
+#[cfg(test)]
+mod refused_mail_tests {
+    use super::{mail_rank, rate_limited_wait};
+
+    /// A refused letter is there again within seconds of the other side having
+    /// room, however often it was refused, and what somebody waits for goes
+    /// before what goes along.
+    #[test]
+    fn a_refused_letter_goes_again_soon_and_in_the_right_order() {
+        let waits: Vec<u64> = (0..12).map(|n| rate_limited_wait(n).as_secs()).collect();
+        assert_eq!(waits[..3], [2, 4, 8]);
+        assert!(waits.iter().all(|w| *w <= 8), "{waits:?}");
+        let mut sent = ["rows", "binding", "invite", "answer", "rows", "propose"];
+        sent.sort_by_key(|k| mail_rank(k));
+        assert_eq!(sent, ["answer", "propose", "invite", "binding", "rows", "rows"]);
+    }
 }
 
 #[cfg(test)]
@@ -301,6 +343,10 @@ pub struct Refusal {
     pub reason: &'static str,
     /// Words for a log or a person.
     pub detail: String,
+    /// For a file that is on its way: how many bytes of it are here, and how
+    /// many it has. `None` where that is not known: before its list of pieces
+    /// is here, and for a file that comes in one piece.
+    pub arriving: Option<(u64, u64)>,
 }
 
 impl Refusal {
@@ -309,7 +355,13 @@ impl Refusal {
             status,
             reason,
             detail: detail.into(),
+            arriving: None,
         }
+    }
+
+    fn arriving(mut self, here: Option<(u64, u64)>) -> Self {
+        self.arriving = here;
+        self
     }
 }
 
@@ -1592,7 +1644,8 @@ impl MailHost for Inbox {
 pub struct MailPass {
     /// Envelopes read this pass.
     pub read: usize,
-    /// Binding claims heard and not yet opened (unchallenged or challenged).
+    /// Binding claims heard and not yet opened (unchallenged or challenged),
+    /// and mail the other side refused for its rate.
     pub waiting: usize,
 }
 
@@ -1794,8 +1847,9 @@ pub struct RoomsHost {
     /// was sent by an earlier process: edge no longer knows it.
     handed: Arc<Mutex<BTreeSet<[u8; 16]>>>,
     /// Outbox envelopes a node refused for its rate, and when that was first
-    /// read: each waits [`RATE_LIMITED_WAIT`] before it is handed over again.
-    rate_waits: Arc<Mutex<BTreeMap<[u8; 16], std::time::Instant>>>,
+    /// read, and how often it was: each waits [`rate_limited_wait`] before it is
+    /// handed over again.
+    rate_waits: Arc<Mutex<BTreeMap<[u8; 16], (std::time::Instant, u32)>>>,
     /// Room-key ids this node claimed at the mailbox while the key was not
     /// seated yet. When the key is seated the claim is made again
     /// ([`Self::answer_for`]).
@@ -7073,6 +7127,8 @@ impl RoomsHost {
             }
         };
         let now = now_ms();
+        let mut entries = entries;
+        entries.sort_by_key(|e| mail_rank(&e.kind));
         for mut e in entries {
             let mut id = [0u8; 16];
             let mut rcpt = [0u8; 32];
@@ -7085,6 +7141,9 @@ impl RoomsHost {
                 continue;
             }
             let mut outcome = self.inbox.outcome(&id);
+            if outcome.as_deref().is_some_and(|o| o != ENVELOPE_RATE_LIMITED) {
+                self.rate_waits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
+            }
             let left_s = e.expires_ms.saturating_sub(now) / 1000;
             let handed = self.handed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&id);
             // What edge said is in memory only: held before a restart is held.
@@ -7137,15 +7196,14 @@ impl RoomsHost {
             }
             let again = match outcome.as_deref() {
                 Some("no_route" | "expired") => true,
-                // The receiving node's budget for this link is spent: the
-                // same envelope a pass later is refused again. It waits one
-                // window from when the refusal was first read.
+                // The receiving node's budget for this link is spent for now.
                 Some(ENVELOPE_RATE_LIMITED) => {
                     let mut w = self.rate_waits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let since = *w.entry(id).or_insert_with(std::time::Instant::now);
-                    let due = since.elapsed() >= RATE_LIMITED_WAIT;
+                    let (since, refused) = w.entry(id).or_insert_with(|| (std::time::Instant::now(), 0));
+                    let due = since.elapsed() >= rate_limited_wait(*refused);
                     if due {
-                        w.remove(&id);
+                        *since = std::time::Instant::now();
+                        *refused = refused.saturating_add(1);
                     }
                     due
                 }
@@ -7297,7 +7355,10 @@ impl RoomsHost {
                 "rooms: a slow mail pass"
             );
         }
-        Ok(MailPass { read, waiting: self.bindings.unchallenged().len() + self.bindings.pending_count() })
+        // Mail that waits for the other side's budget counts as waiting: the
+        // next pass is what hands it over again.
+        let refused = self.rate_waits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+        Ok(MailPass { read, waiting: self.bindings.unchallenged().len() + self.bindings.pending_count() + refused })
     }
 
     async fn read_mail_locked(&self, person: &Writer) -> Result<usize, Refusal> {
@@ -9910,6 +9971,18 @@ impl RoomsHost {
         Ok(Some(out))
     }
 
+    /// How much of the chunked file `row` is here, and how much it has, in
+    /// bytes of the file itself. Nothing of it is read. `None` until its list
+    /// of pieces is here.
+    async fn chunks_here(&self, row: &RowId) -> Option<(u64, u64)> {
+        let list = self.engine.file_chunks(row, 0, 1 << 20).await.ok()??;
+        let missing: BTreeSet<u64> = self.engine.file_holdings(row).await.ok()??.missing().into_iter().map(|(seq, _)| seq).collect();
+        let sum = |held_only: bool| -> u64 {
+            list.iter().filter(|c| !held_only || !missing.contains(&c.seq)).map(|c| u64::from(c.plain_len)).sum()
+        };
+        (!list.is_empty()).then(|| (sum(true), sum(false)))
+    }
+
     /// The plaintext of the chunked file `row` (stream `stream_id`): its
     /// chunks as held, or pulled over edge's blob plane (47.1.0 pulls a
     /// chunked file from every holder), each opened in a private room with
@@ -9932,10 +10005,11 @@ impl RoomsHost {
             waits_on = parked;
             got = self.held_chunks(row).await?;
         }
-        let chunks = got.ok_or_else(|| match waits_on {
-            Some(token) => Refusal::new(409, token, format!("the chunks of file row {} are not all here yet: the pull waits ({token})", row_hex(row))),
-            None => Refusal::new(409, "files.chunks_pending", format!("the chunks of file row {} are not all here yet", row_hex(row))),
-        })?;
+        let Some(chunks) = got else {
+            let token = waits_on.unwrap_or("files.chunks_pending");
+            return Err(Refusal::new(409, token, format!("the chunks of file row {} are not all here yet ({token})", row_hex(row)))
+                .arriving(self.chunks_here(row).await));
+        };
         let n = chunks.len();
         let keys: Vec<ciris_persist::ask::chunks::StreamKey> = if room.private {
             let st = first_statement(&self.engine, row)

@@ -43,7 +43,16 @@ const MAX_NAME_CHARS: usize = 200;
 
 fn answer(r: Refusal) -> Response {
     let code = StatusCode::from_u16(r.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    refuse(code, r.reason, r.detail)
+    match r.arriving {
+        // A file on its way: how much of it is here, so that an app can say so.
+        Some((received, size)) => crate::auth::refusal::refuse_with(
+            code,
+            r.reason,
+            r.detail,
+            serde_json::json!({ "received": received, "size": size }),
+        ),
+        None => refuse(code, r.reason, r.detail),
+    }
 }
 
 fn malformed(detail: impl Into<String>) -> Response {
