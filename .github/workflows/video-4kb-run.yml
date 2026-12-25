@@ -1,0 +1,95 @@
+# TEST ONLY (never for main): the special lines of the 4K measurement again.
+name: video-4kb-run
+'on':
+  push:
+    branches:
+    - test/0710-4kb
+permissions:
+  contents: read
+  actions: read
+jobs:
+  video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: 1 % lost
+          cells: 2:audio,2:key350000x85000,2:key1000000x85000,2:key530000x165000
+          secs: 40
+          line: loss 1% delay 10ms
+        - name: 3 % lost, 40 ms
+          cells: 2:audio,2:key350000x85000
+          secs: 40
+          line: loss 3% delay 20ms 5ms
+        - name: 50 Mbit/s, 10 ms
+          cells: 2:audio,2:key350000x85000
+          secs: 40
+          line: rate 50mbit delay 5ms
+        - name: 10 Mbit/s
+          cells: 2:audio,2:key120000x30000,2:key350000x85000
+          secs: 40
+          line: rate 10mbit delay 10ms
+        - name: one is on 0.7.9
+          cells: 2:key180000x85000,2:key350000x85000
+          secs: 30
+          mixed: '1'
+    name: video ${{ matrix.name }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh run download 51857173368 -R "$GITHUB_REPOSITORY" -n server-4k -D bin
+    - env:
+        GH_TOKEN: ${{ github.token }}
+      run: 'sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
+
+        pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@test/call-scale"
+
+        curl -fsSL --retry 8 --retry-all-errors -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
+
+        gh release download v0.7.9 -R "$GITHUB_REPOSITORY" -p ''ciris-server-v0.7.9-x86_64-unknown-linux-gnu.tar.gz'' -O - | tar xzf - -C bin && mv bin/ciris-server bin/old
+
+        chmod +x bin/new bin/old; bin/old --version; bin/new --version; nproc
+
+        '
+    - name: the calls
+      env:
+        HARNESS_SCALE_CELLS: ${{ matrix.cells }}
+        HARNESS_SCALE_SECS: ${{ matrix.secs }}
+        HARNESS_SCALE_WARM: '5'
+        HARNESS_SCALE_PACED: '1'
+        HARNESS_SCALE_SETTLE: '120'
+        HARNESS_SCALE_IDLE: '4'
+        HARNESS_SCALE_SOURCE: ${{ github.workspace }}/vtest.avi
+        LINE: ${{ matrix.line }}
+      run: '[ -n "$LINE" ] && { .github/lossy.sh "$LINE" > lossy.log 2>&1 & }
+
+        printf ''#!/bin/bash\nD=%s\ncase "$*" in */p01/*) exec $D/old "$@";; *) exec $D/new "$@";; esac\n'' "$PWD/bin" > bin/mix; chmod +x bin/mix
+
+        B=new; [ -n "${{ matrix.mixed }}" ] && B=mix
+
+        echo "VERSION new"
+
+        ciris-harness server call_scale --binary bin/$B --work "$RUNNER_TEMP/w" --rust-log info || echo "RUN FAILED"
+
+        pgrep -af -- --listen || true
+
+        for f in "$RUNNER_TEMP"/w/*/node.log; do echo "NODE $f $(grep -aoE ''(version|server_version)[= ":]+0\.7\.[0-9]+'' "$f" | sort | uniq -c | head -3 | tr ''\n'' '' '')"; done
+
+        [ -n "$LINE" ] && { cat lossy.log; sudo tc -s qdisc show dev lo; } || true
+
+        '
+    - name: keep the logs
+      if: always()
+      run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$f")").log"; done; ls -l logs
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: logs ${{ matrix.name }}
+        path: logs
+        retention-days: 14
