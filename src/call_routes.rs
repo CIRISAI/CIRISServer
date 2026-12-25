@@ -1292,6 +1292,11 @@ impl Calls {
         Ok(self.join_once(room, person, body, extra_ring, false).await?.0)
     }
 
+    /// A join is under way on this node (in some room).
+    pub(crate) fn join_under_way(&self) -> bool {
+        self.joining.load(Ordering::SeqCst) > 0
+    }
+
     /// Ask the room's other members whether they are in `j`'s call: a
     /// `ring {alert: notify}` for its call id. A member in it answers
     /// `end {answered}` ([`crate::call_ring`]); a member in no call sees a

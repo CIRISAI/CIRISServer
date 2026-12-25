@@ -444,6 +444,25 @@ fn taken_by_another(key: &str, seated: &[SeatedDevice]) -> bool {
     seated.iter().any(|d| d.voice == key && d.key != key)
 }
 
+/// **Whether a word of a call is still true**, so that it may go out again.
+/// `now_in`: the call this node is in; `joining`: a join is under way.
+///
+/// "I answered" and "I am in another call" say where this node is. Sent again
+/// after it left, such a word put the other into a dead call: both hung up,
+/// one pressed call again at once, a copy of the other's old answer came in,
+/// and the caller waited alone in the call that was over, ringing nobody
+/// (Agent, 2026-12-25: 1 of 6). Every other word is about a call that is over
+/// and stays true.
+fn still_true(msg: &Wire, own_key: Option<&str>, now_in: Option<&[u8; 32]>, joining: bool) -> bool {
+    let is_in = |call: &[u8; 32]| joining || now_in == Some(call);
+    match msg {
+        // Told by the caller about a third device, it only ends that device's ring.
+        Wire::End { call_id, why, joined_key, .. } if why == "answered" && joined_key.as_deref() == own_key => is_in(call_id),
+        Wire::Decline { live_call: Some(live), .. } => is_in(live),
+        _ => true,
+    }
+}
+
 /// What this node knows of a call it was rung for and is not rung for again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Past {
@@ -657,6 +676,11 @@ impl Calls {
         Ok(out)
     }
 
+    fn word_still_true(&self, msg: &Wire, from: &From) -> bool {
+        let now_in = self.current(msg.room()).map(|j| j.call_id());
+        still_true(msg, from.key.as_deref(), now_in.as_ref(), self.join_under_way())
+    }
+
     /// Until it is delivered; with `copies`, that many times more after that
     /// ([`taken_by_another`]). A word heard twice changes nothing.
     async fn repeat_word(&self, key: &str, kem: &[u8], msg: &Wire, from: &From, mut id: [u8; 16], mut copies: u8) {
@@ -666,6 +690,9 @@ impl Calls {
             tokio::select! {
                 () = tokio::time::sleep(WORD_RETRY_EVERY) => {}
                 () = crate::node_control::stopping() => return,
+            }
+            if !self.word_still_true(msg, from) {
+                return;
             }
             match word_again(self.rooms.envelope_outcome(&id).as_deref()) {
                 Again::Arrived if copies > 0 => {
@@ -688,6 +715,9 @@ impl Calls {
                         tokio::select! {
                             () = tokio::time::sleep(WORD_RATE_WAIT.saturating_sub(WORD_RETRY_EVERY)) => {}
                             () = crate::node_control::stopping() => return,
+                        }
+                        if !self.word_still_true(msg, from) {
+                            return;
                         }
                     }
                     match self.send_ring(key, kem, msg, from).await {
@@ -1556,6 +1586,31 @@ mod tests {
         let rings = 1 + RING_TIMEOUT.as_secs() / RING_RETRY_EVERY.as_secs();
         assert!(usize::try_from(rings).unwrap() <= RATE_MAX, "{rings} rings in one ring > RATE_MAX");
         assert!(RING_TIMEOUT <= RATE_WINDOW);
+    }
+
+    /// An answer goes out again only while this node is in that call, and "busy"
+    /// only while it is in the call it names. A plain no and an end stay true.
+    #[test]
+    fn a_word_that_is_no_longer_true_is_not_sent_again() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let end = |why: &str, key: Option<&str>| Wire::End {
+            room: "r".into(),
+            call_id: a,
+            why: why.into(),
+            joined_by: Some("bob".into()),
+            joined_key: key.map(str::to_owned),
+        };
+        let mine = Some("bob-phone");
+        assert!(still_true(&end("answered", mine), mine, Some(&a), false), "in the call it answered");
+        assert!(still_true(&end("answered", mine), mine, None, true), "it is joining it");
+        assert!(!still_true(&end("answered", mine), mine, None, false), "it hung up: the answer is over");
+        assert!(!still_true(&end("answered", mine), mine, Some(&b), false), "it is in another call");
+        assert!(still_true(&end("answered", Some("ann-phone")), mine, None, false), "somebody else answered: the ring is over");
+        assert!(still_true(&end("cancelled", None), mine, None, false));
+        let no = |live| Wire::Decline { room: "r".into(), call_id: a, reason: "busy".into(), live_call: live };
+        assert!(still_true(&no(None), mine, None, false), "a no is a no");
+        assert!(still_true(&no(Some(b)), mine, Some(&b), false));
+        assert!(!still_true(&no(Some(b)), mine, None, false), "the call it names as live is over for it");
     }
 
     /// The person's first device has the voice as its key, and a later device
