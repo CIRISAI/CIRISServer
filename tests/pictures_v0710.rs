@@ -164,6 +164,18 @@ async fn a_picture_is_shown_as_a_copy_and_only_to_who_may_see_it() {
             assert_eq!((st.as_u16(), reason(&b).as_str()), (status, why), "{name} {q}: {}", String::from_utf8_lossy(&b));
         }
     }
+    // Named wrongly, or not at all, by the app that sends it: written down as
+    // what it is by the sender's own device, and so shown to everybody.
+    let jpeg = picture(500, 400, image::ImageFormat::Jpeg);
+    for (name, declared) in [("wrong.png", json!("image/png")), ("none.jpg", Value::Null)] {
+        let (st, r) = a.post(&format!("/v1/chat/{id}/files"), json!({ "name": name, "format": declared, "data_base64": b64(&jpeg) })).await;
+        assert!(st.is_success(), "{name}: {st} {r}");
+        let r = r["attestation_id"].as_str().expect("the row").to_owned();
+        assert_eq!(photo_of(&a, &id, &r).await["format"], json!("image/jpeg"), "{name}");
+        let (st, h, b) = ask(&a, &format!("/v1/chat/{id}/files/{r}/rendition?size=thumb"), true).await;
+        assert_eq!(st.as_u16(), 200, "{name}: {}", String::from_utf8_lossy(&b));
+        is_a_copy_of(&h, &b, &jpeg, 320, 256);
+    }
     let (st, _, b) = ask(&a, &format!("{at}?size=huge"), true).await;
     assert_eq!((st.as_u16(), reason(&b).as_str()), (400, "drive.unknown_rendition"));
     let (st, _, _) = ask(&a, &format!("/v1/chat/{id}/files/{}/rendition", "0".repeat(64)), true).await;

@@ -1461,7 +1461,7 @@ async fn send_message(
                 ),
             );
         }
-        rooms::file_inner(&f.name, f.mime.as_deref().or(f.format.as_deref()).unwrap_or("application/octet-stream"), &data, &req.body)
+        rooms::file_inner(&f.name, &crate::media_gate::type_as_sent(f.mime.as_deref().or(f.format.as_deref()), &data), &data, &req.body)
     } else {
         if req.body.is_empty() || req.body.len() > rooms::MAX_TEXT_BYTES {
             return refuse(
@@ -1851,7 +1851,7 @@ async fn upload_file(
         Ok(r) => r,
         Err(r) => return r,
     };
-    let format = req.format.unwrap_or_else(|| "application/octet-stream".into());
+    let format = crate::media_gate::type_as_sent(req.format.as_deref(), &data);
     match st.rooms.put_file(&room, &pen, &req.name, &format, &data).await {
         Ok(row) => (
             StatusCode::CREATED,
@@ -1997,7 +1997,16 @@ pub(crate) enum FileRead {
 /// **The one gate of a file's bytes**: a session, a seat in the room, the row
 /// live and opened here, and no moderator's withhold. The original
 /// ([`download_file`]) and its preview ([`crate::renditions`]) both pass it.
-pub(crate) async fn open_file(st: &ChatState, headers: &HeaderMap, id: &str, row: &str) -> Result<FileRead, Response> {
+///
+/// `patience`: how long a file that is not here is waited for while it is
+/// fetched; the fetch goes on behind the answer. `None`: until it ended.
+pub(crate) async fn open_file(
+    st: &ChatState,
+    headers: &HeaderMap,
+    id: &str,
+    row: &str,
+    patience: Option<std::time::Duration>,
+) -> Result<FileRead, Response> {
     let owner = reader(st, headers).await?;
     let (room, fs) = files_and_messages_with_a_file(st, &owner, id, row).await?;
     let Some(m) = fs.iter().find(|m| rooms::hex_of(&m.id) == row || rooms::hex_of(&m.original) == row) else {
@@ -2036,7 +2045,11 @@ pub(crate) async fn open_file(st: &ChatState, headers: &HeaderMap, id: &str, row
             None => return Err(refuse(StatusCode::NOT_FOUND, "files.bytes_not_held", "This file's contents didn't come with it, so it can't be opened on this device.")),
         }
     } else {
-        st.rooms.file_bytes(&room, &m.id).await.map_err(answer)?
+        match patience {
+            None => st.rooms.file_bytes(&room, &m.id).await,
+            Some(p) => st.rooms.file_bytes_soon(&room, &m.id, p).await,
+        }
+        .map_err(answer)?
     };
     let get = |k: &str| m.inner.as_ref().and_then(|v| inner_text(v, k));
     Ok(FileRead::Open(OpenedFile {
@@ -2055,7 +2068,7 @@ async fn download_file(
     headers: HeaderMap,
     Path((id, row)): Path<(String, String)>,
 ) -> Response {
-    match open_file(&st, &headers, &id, &row).await {
+    match open_file(&st, &headers, &id, &row, None).await {
         Ok(FileRead::Withheld { id, room, in_message, hold }) => {
             let mut out = serde_json::json!({
                 "attestation_id": rooms::hex_of(&id),

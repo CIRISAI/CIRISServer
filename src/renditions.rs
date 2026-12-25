@@ -98,6 +98,11 @@ fn asked(q: &Asked) -> Result<(Option<Size>, Play), Response> {
     Ok((size, play))
 }
 
+/// How long a request for a copy waits for a picture that is not here yet. A
+/// page shows many, and one whose sender is away kept each of them for 20 s
+/// (Client, 2026-12-25). The picture is fetched on behind the answer.
+const PATIENCE: std::time::Duration = std::time::Duration::from_millis(1_200);
+
 /// The largest copy handed out. An app holds it in memory, and takes no more
 /// (the app of 0.8: 16 MB). Only a long animation comes near it.
 const COPY_MAX: usize = 16 << 20;
@@ -186,7 +191,7 @@ async fn rendition(
     Query(q): Query<Asked>,
 ) -> Response {
     // The gate first, before even the query is read.
-    let file = match open_file(&st, &headers, &id, &row).await {
+    let file = match open_file(&st, &headers, &id, &row, Some(PATIENCE)).await {
         Ok(FileRead::Open(f)) => f,
         Ok(FileRead::Withheld { hold, .. }) => {
             return refuse_detail(
@@ -260,6 +265,24 @@ mod tests {
         assert_eq!(asked(&q(Some("info"), None)).ok(), Some((None, Play::Loop)));
         assert_eq!(asked(&q(Some("huge"), None)).expect_err("no such size").status(), 400);
         assert_eq!(asked(&q(None, Some("backwards"))).expect_err("no such play").status(), 400);
+    }
+
+    /// A side longer than is ever decoded is "too large", not "unreadable".
+    #[test]
+    fn a_picture_with_a_very_long_side_is_too_large() {
+        let mut p = png(4, 4);
+        p[16..20].copy_from_slice(&40_000u32.to_be_bytes());
+        // The header's own check sum, over its name and its 13 bytes.
+        let mut c = 0xFFFF_FFFFu32;
+        for b in &p[12..29] {
+            c ^= u32::from(*b);
+            for _ in 0..8 {
+                c = if c & 1 == 1 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            }
+        }
+        p[29..33].copy_from_slice(&(!c).to_be_bytes());
+        let r = mr::info(&p, "image/png").expect_err("too long a side");
+        assert_eq!(refused(&r).status(), 413, "{r:?}");
     }
 
     /// What a file says it is counts only where its bytes agree.

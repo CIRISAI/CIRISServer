@@ -10056,6 +10056,50 @@ impl RoomsHost {
         Ok(out)
     }
 
+    /// [`Self::file_bytes`] for whoever shows many files: what is here comes at
+    /// once; what is not is answered after `patience` with a 409, and its fetch
+    /// goes on behind the answer. One fetch a file at a time. The reason is the
+    /// last one a fetch of it ended with, so that "nobody can be asked for it"
+    /// is told from "it is coming".
+    pub(crate) async fn file_bytes_soon(&self, room: &RoomView, row: &RowId, patience: std::time::Duration) -> Result<Vec<u8>, Refusal> {
+        static FETCHES: std::sync::OnceLock<Mutex<BTreeMap<RowId, (bool, &'static str)>>> = std::sync::OnceLock::new();
+        fn fetches() -> std::sync::MutexGuard<'static, BTreeMap<RowId, (bool, &'static str)>> {
+            FETCHES.get_or_init(Mutex::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+        const PENDING: &str = "files.chunks_pending";
+        const KEPT: usize = 512;
+        let (under_way, last) = fetches().get(row).copied().unwrap_or((false, PENDING));
+        if !under_way {
+            {
+                let mut f = fetches();
+                if f.len() >= KEPT {
+                    f.retain(|_, (going, _)| *going);
+                }
+                f.insert(*row, (true, last));
+            }
+            let (host, room, id) = (self.clone(), room.clone(), *row);
+            let mut fetch = tokio::spawn(async move {
+                let got = host.file_bytes(&room, &id).await;
+                match &got {
+                    Err(r) if r.status == 409 || r.reason == "files.bytes_not_held" => {
+                        fetches().insert(id, (false, r.reason));
+                    }
+                    _ => {
+                        fetches().remove(&id);
+                    }
+                }
+                got
+            });
+            if let Ok(done) = tokio::time::timeout(patience, &mut fetch).await {
+                return done.unwrap_or_else(|e| {
+                    fetches().remove(row);
+                    Err(store(format!("the fetch of a file ended early: {e}")))
+                });
+            }
+        }
+        Err(Refusal::new(409, last, format!("file row {} is being fetched ({last})", row_hex(row))).arriving(self.chunks_here(row).await))
+    }
+
     pub async fn file_bytes(&self, room: &RoomView, row: &RowId) -> Result<Vec<u8>, Refusal> {
         use ciris_persist::ask::blobs::{self, FileAddress};
         let dir = self.engine.federation_directory();

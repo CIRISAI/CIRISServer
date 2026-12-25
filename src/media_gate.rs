@@ -200,6 +200,23 @@ pub const FORMAT_HEAD_BYTES: usize = 64 * 1024;
 /// upload (0.5.218, `drive::multipart`) runs the SAME gate by handing it only
 /// the leading window it peeked, and the verdict is identical to the one a
 /// whole buffer would get.
+/// The type a file of this device's own is sent with. A picture is written down as
+/// what its bytes are: phones and apps do name one wrongly, or not at all, and
+/// whoever receives it must refuse a type its bytes are not (CC 5.3.2.12: "a
+/// mismatch is a refusal, not a correction"). So it is set right here, where the
+/// statement is made, and never where it is read. Any other file keeps its word.
+#[must_use]
+pub fn type_as_sent(declared: Option<&str>, bytes: &[u8]) -> String {
+    const NO_WORD: &str = "application/octet-stream";
+    let said = declared.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(NO_WORD);
+    let of_a_picture = said == NO_WORD || said.to_ascii_lowercase().starts_with("image/");
+    match sniff(bytes) {
+        Some(is) if of_a_picture && is.starts_with("image/") && !matches!(check_format(said, bytes), Ok(e) if e == said) => is.to_owned(),
+        _ => said.to_owned(),
+    }
+}
+
+/// A declared type against the bytes.
 pub fn check_format(declared: &str, bytes: &[u8]) -> Result<String, TypeRefusal> {
     let essence = parse_essence(declared)?;
     let sniffed = sniff(bytes);
@@ -368,6 +385,28 @@ pub fn policy() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sender's own device writes a picture down as what it is, and leaves
+    /// every other word alone: also one that calls a page a picture.
+    #[test]
+    fn a_picture_is_sent_as_what_its_bytes_are() {
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10, b'J', b'F', b'I', b'F'];
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        for (declared, bytes, sent) in [
+            (Some("image/png"), &jpeg[..], "image/jpeg"),
+            (Some("image/jpg"), &jpeg[..], "image/jpeg"),
+            (Some("image/jpeg"), &jpeg[..], "image/jpeg"),
+            (None, &png[..], "image/png"),
+            (Some(""), &png[..], "image/png"),
+            (Some("application/octet-stream"), &png[..], "image/png"),
+            (Some("image/png"), &b"<svg onload=alert(1)>"[..], "image/png"),
+            (Some("application/pdf"), &png[..], "application/pdf"),
+            (Some("text/plain"), &b"words"[..], "text/plain"),
+            (None, &b"words"[..], "application/octet-stream"),
+        ] {
+            assert_eq!(super::type_as_sent(declared, bytes), sent, "{declared:?}");
+        }
+    }
 
     #[test]
     fn essence_parses_and_normalises() {

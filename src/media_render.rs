@@ -48,6 +48,8 @@ const CANONICAL_QUALITY: u8 = 90;
 /// The decoder's allocation ceiling, behind the per-type pixel caps:
 /// 33 MP × 4 bytes is 132 MB, so this is headroom, not the limit.
 const MAX_ALLOC: u64 = 256 * 1024 * 1024;
+/// The longest side of a picture that is decoded.
+const MAX_SIDE: u32 = 16_384;
 /// An animation keeps at most this many frames.
 pub const MAX_ANIMATED_FRAMES: usize = 500;
 
@@ -199,8 +201,8 @@ pub struct Animation {
 fn limits() -> Limits {
     let mut l = Limits::default();
     l.max_alloc = Some(MAX_ALLOC);
-    l.max_image_width = Some(16_384);
-    l.max_image_height = Some(16_384);
+    l.max_image_width = Some(MAX_SIDE);
+    l.max_image_height = Some(MAX_SIDE);
     l
 }
 
@@ -227,9 +229,13 @@ fn admit(bytes: &[u8], essence: &str) -> Result<Kind, RenderRefusal> {
 fn decode_still(bytes: &[u8], kind: Kind) -> Result<DynamicImage, RenderRefusal> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), kind.format());
     reader.limits(limits());
-    let mut decoder = reader.into_decoder().map_err(undecodable)?;
-    let (w, h) = decoder.dimensions();
     let (_, max_pixels) = kind.caps();
+    let mut decoder = reader.into_decoder().map_err(|e| match e {
+        // The header alone: a side over the decoder's own limit.
+        image::ImageError::Limits(_) => RenderRefusal::TooLarge { what: "or more pixels on one side", got: u64::from(MAX_SIDE) + 1, cap: u64::from(MAX_SIDE) },
+        e => undecodable(e),
+    })?;
+    let (w, h) = decoder.dimensions();
     let pixels = u64::from(w) * u64::from(h);
     if pixels > max_pixels {
         return Err(RenderRefusal::TooLarge {
