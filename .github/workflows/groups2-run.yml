@@ -1,0 +1,35 @@
+# TEST ONLY (never for main): six groups in a row, and rooms of 0.7.9, with Edge's larger mail allowance (87e195f2).
+name: groups2-run
+on:
+  push:
+    branches: [test/0710-groups2]
+permissions: {contents: read, actions: read}
+jobs:
+  groups:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
+          pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@main"
+          mkdir -p bin
+          for i in $(seq 1 90); do gh run download 51857173368 -R "$GITHUB_REPOSITORY" -n server-4k -D bin 2>/dev/null && break; sleep 30; done
+          gh release download v0.7.9 -R "$GITHUB_REPOSITORY" -p 'ciris-server-v0.7.9-x86_64-unknown-linux-gnu.tar.gz' -O - | tar xzf - -C bin && mv bin/ciris-server bin/old
+          chmod +x bin/new bin/old; bin/old --version; bin/new --version
+      - run: |
+          for round in 1 2 3; do for v in new mix; do
+            printf '#!/bin/bash\nD=%s\ncase "$*" in */bob/*) exec $D/old "$@";; *) exec $D/new "$@";; esac\n' "$PWD/bin" > bin/mix; chmod +x bin/mix
+            echo "ROUND $round VERSION $v"
+            CIRIS_HARNESS_TIMES=6 ciris-harness server groups_in_a_row --binary bin/$v --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/$v$round" --arrive-wait 300 2>&1 | grep -E '"step": "groups:in_a_row"|Error' | cut -c1-600 || true
+          done; done
+          echo "ROOMS FROM BEFORE"
+          CIRIS_HARNESS_NEWER_BIN=$PWD/bin/new ciris-harness server rooms_from_before --binary bin/old --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/before" 2>&1 | grep -E '"step": "rooms:|Error|_NOT' | cut -c1-700
+      - if: always()
+        run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$(dirname "$f")").log"; done; ls logs | wc -l
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: logs, path: logs, retention-days: 14}
