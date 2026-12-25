@@ -1,0 +1,22 @@
+# TEST ONLY (branch test/call-scale-079, never for main): builds the 0.7.9 candidate with the two call caps raised
+# (CALL_MAX_PEOPLE, VIDEO_MAX_PEOPLE), so a call can be grown until the engine, not the policy, stops it.
+name: call-scale-build
+on:
+  push:
+    branches: [test/call-scale-079]
+    paths: ["src/**", "Cargo.*", ".github/workflows/call-scale-build.yml"]
+permissions: {contents: read, packages: read}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/harness-build-setup
+      - run: cargo build --profile harness --bin ciris-server
+      - run: |
+          target/harness/ciris-server --version
+          sha256sum target/harness/ciris-server
+          mkdir -p out && cp target/harness/ciris-server out/ && strip --strip-debug out/ciris-server
+      - uses: actions/upload-artifact@v4
+        with: {name: ciris-server-caps16, path: out/ciris-server, retention-days: 5}
