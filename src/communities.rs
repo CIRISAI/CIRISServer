@@ -1534,6 +1534,13 @@ fn message_json(rooms: &rooms::RoomsHost, room: &RoomView, owner: &Owner, m: &Me
                 "attestation_id": rooms::hex_of(&m.id),
                 "in_message": kind.as_deref() == Some("file"),
                 "bytes_in_row": (kind.as_deref() == Some("file")).then_some(true),
+                // 0.7.10: how large a picture is, and what to draw until it is
+                // here. Null where this node has made no copy of it yet: a list
+                // never makes one.
+                "picture": crate::renditions::known(
+                    inner_text(v, "sha256").or_else(|| inner_text(v, "digest")).as_deref(),
+                    inner_text(v, "mime").or_else(|| inner_text(v, "format")).as_deref(),
+                ),
             })
         }),
         _ => None,
@@ -1568,7 +1575,10 @@ fn message_json(rooms: &rooms::RoomsHost, room: &RoomView, owner: &Owner, m: &Me
         "author_duties": room.duty_holders.iter().filter(|(_, ks)| ks.contains(&m.author)).map(|(d, _)| d.clone()).collect::<Vec<_>>(),
         "reply_to": m.answers.as_ref().map(rooms::hex_of),
         "reaction": reaction,
-        "file": file,
+        // Nothing of a file that was taken back, also not on its author's own
+        // devices, which keep a copy: an app draws a picture for as long as its
+        // row names one.
+        "file": if m.status == "live" { file } else { None },
         (ciris_persist::federation::envelope::paths::DIMENSION): m.dimension,
     });
     if let (Some(p), Some(o)) = (author_person, out.as_object_mut()) {
@@ -1909,6 +1919,11 @@ fn file_json(room: &RoomView, m: &Message) -> serde_json::Value {
         "size": v.and_then(|v| v.get_text("size")).and_then(Value::as_u64),
         "sha256": get("sha256"),
         "digest": get("digest"),
+        "picture": if m.status == "live" {
+            crate::renditions::known(get("sha256").or_else(|| get("digest")).as_deref(), get("format").as_deref())
+        } else {
+            serde_json::Value::Null
+        },
         "status": m.status,
         "unopened_reason": m.unopened,
         "asserted_at": rfc3339(m.asserted_at_ms),

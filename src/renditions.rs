@@ -97,6 +97,43 @@ fn asked(q: &Asked) -> Result<(Option<Size>, Play), Response> {
     Ok((size, play))
 }
 
+/// The largest copy handed out. An app holds it in memory, and takes no more
+/// (the app of 0.8: 16 MB). Only a long animation comes near it.
+const COPY_MAX: usize = 16 << 20;
+
+/// What is known of a picture without looking at it: the same members as
+/// `size=info`, or null. `sha` is what the row says of the file, so this is a
+/// hint for the layout and nothing more.
+pub(crate) fn known(sha: Option<&str>, declared: Option<&str>) -> serde_json::Value {
+    let (Some(sha), Some(kind)) = (sha, declared.filter(|d| mr::Kind::of(d).is_some())) else {
+        return serde_json::Value::Null;
+    };
+    match mr::CACHE.get(sha, "info") {
+        Some(Cached::Info(i)) => info_json(&i, kind),
+        _ => serde_json::Value::Null,
+    }
+}
+
+fn info_json(i: &mr::Info, kind: &str) -> serde_json::Value {
+    serde_json::json!({
+        "media_type": kind,
+        "width": i.width,
+        "height": i.height,
+        "placeholder": i.placeholder,
+        "placeholder_alg": "thumbhash",
+        "animation": i.animation,
+    })
+}
+
+/// The copy; a moving one that would be too large comes as its first frame.
+fn copy_of(bytes: &[u8], essence: &str, size: Size, play: Play, most: usize) -> Result<mr::Encoded, RenderRefusal> {
+    let e = mr::render(bytes, essence, size, play)?;
+    if e.animated && e.bytes.len() > most {
+        return mr::render(bytes, essence, size, Play::Still);
+    }
+    Ok(e)
+}
+
 /// The image type the bytes ARE. A declared type they are not is no picture
 /// (CC 5.3.2.6); a row that declares none is taken for what its bytes are.
 fn essence(declared: Option<&str>, bytes: &[u8]) -> Result<String, RenderRefusal> {
@@ -121,7 +158,7 @@ async fn made(bytes: Vec<u8>, essence: String, sha: &str, size: Option<Size>, pl
         return Ok(hit);
     }
     let c = mr::decode_bounded(move || match size {
-        Some(s) => mr::render(&bytes, &essence, s, play).map(|e| Cached::Image(Arc::new(e))),
+        Some(s) => copy_of(&bytes, &essence, s, play, COPY_MAX).map(|e| Cached::Image(Arc::new(e))),
         None => mr::info(&bytes, &essence).map(|i| Cached::Info(Arc::new(i))),
     })
     .await?;
@@ -167,32 +204,31 @@ async fn rendition(
     let sha = digest(&file.bytes);
     match made(file.bytes, kind.clone(), &sha, size, play).await {
         Err(r) => refused(&r),
-        Ok(Cached::Info(i)) => Json(serde_json::json!({
-            "attestation_id": crate::rooms::hex_of(&file.id),
-            "media_type": kind,
-            "width": i.width,
-            "height": i.height,
-            "placeholder": i.placeholder,
-            "placeholder_alg": "thumbhash",
-            "animation": i.animation,
-        }))
-        .into_response(),
-        Ok(Cached::Image(e)) => {
-            let mut h = HeaderMap::new();
-            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(e.media_type));
-            // The reader's own device, and not for long: a withdrawn or
-            // flagged picture must not be drawn from a store of the app's.
-            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-            h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-            h.insert("x-ciris-width", HeaderValue::from(e.width));
-            h.insert("x-ciris-height", HeaderValue::from(e.height));
-            h.insert("x-ciris-play", HeaderValue::from_static(if e.animated { play } else { Play::Still }.as_str()));
-            if let Ok(v) = HeaderValue::from_str(&digest(&e.bytes)) {
-                h.insert("x-ciris-rendition-sha256", v);
-            }
-            (StatusCode::OK, h, e.bytes.clone()).into_response()
+        Ok(Cached::Info(i)) => {
+            let mut v = info_json(&i, &kind);
+            v["attestation_id"] = serde_json::json!(crate::rooms::hex_of(&file.id));
+            Json(v).into_response()
         }
+        Ok(Cached::Image(e)) => handed(&e, play),
     }
+}
+
+/// The answer that carries a copy. `x-ciris-rendition-sha256` is the digest of
+/// exactly the bytes in the body: the app draws nothing without it.
+fn handed(e: &mr::Encoded, play: Play) -> Response {
+    let mut h = HeaderMap::new();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(e.media_type));
+    // The reader's own device, and not for long: a withdrawn or flagged picture
+    // must not be drawn from a store of the app's.
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert("x-ciris-width", HeaderValue::from(e.width));
+    h.insert("x-ciris-height", HeaderValue::from(e.height));
+    h.insert("x-ciris-play", HeaderValue::from_static(if e.animated { play } else { Play::Still }.as_str()));
+    if let Ok(v) = HeaderValue::from_str(&digest(&e.bytes)) {
+        h.insert("x-ciris-rendition-sha256", v);
+    }
+    (StatusCode::OK, h, e.bytes.clone()).into_response()
 }
 
 pub(crate) fn routes() -> Router<ChatState> {
@@ -248,5 +284,54 @@ mod tests {
         assert!(Arc::ptr_eq(&t, &s), "made twice");
         let Ok(Cached::Info(i)) = made(p, "image/png".into(), &sha, None, Play::Loop).await else { panic!("info") };
         assert_eq!((i.width, i.height, i.animation.is_none()), (1000, 500, true));
+    }
+
+    /// The app of 0.8 draws a copy only with the digest of exactly its bytes,
+    /// for every size.
+    #[tokio::test]
+    async fn every_copy_carries_the_digest_of_its_bytes() {
+        let p = png(600, 300);
+        for size in [Size::Thumb, Size::Display] {
+            let e = copy_of(&p, "image/png", size, Play::Loop, COPY_MAX).expect("a copy");
+            let r = handed(&e, Play::Loop);
+            let said = r.headers()["x-ciris-rendition-sha256"].to_str().expect("text").to_owned();
+            assert_eq!(r.headers()["cache-control"], "private, no-store");
+            assert_eq!(r.headers()["x-ciris-play"], "still", "one frame doesn't play");
+            let body = axum::body::to_bytes(r.into_body(), COPY_MAX).await.expect("the body");
+            assert_eq!(said, digest(&body));
+        }
+    }
+
+    fn moving(frames: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut g = image::codecs::gif::GifEncoder::new(&mut out);
+            for f in 0..frames {
+                let img = image::RgbaImage::from_fn(40, 40, |x, y| image::Rgba([(x as u8) ^ f, (y as u8).wrapping_mul(f), f, 255]));
+                g.encode_frame(image::Frame::from_parts(img, 0, 0, image::Delay::from_numer_denom_ms(80, 1))).expect("a frame");
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_moving_copy_that_is_too_large_comes_as_its_first_frame() {
+        let g = moving(6);
+        let whole = copy_of(&g, "image/gif", Size::Display, Play::Loop, COPY_MAX).expect("a copy");
+        assert!(whole.animated, "premise: it moves");
+        let still = copy_of(&g, "image/gif", Size::Display, Play::Loop, whole.bytes.len() - 1).expect("a copy");
+        assert!(!still.animated && (still.width, still.height) == (40, 40));
+    }
+
+    /// A list says what is known and makes nothing.
+    #[tokio::test]
+    async fn a_list_knows_a_picture_only_after_somebody_looked() {
+        let p = png(90, 30);
+        let sha = digest(&p);
+        assert!(known(Some(&sha), Some("image/png")).is_null(), "nobody has looked");
+        made(p, "image/png".into(), &sha, None, Play::Loop).await.expect("info");
+        let k = known(Some(&sha), Some("image/png"));
+        assert_eq!((k["width"].as_u64(), k["height"].as_u64()), (Some(90), Some(30)), "{k}");
+        assert!(known(Some(&sha), Some("application/pdf")).is_null() && known(None, Some("image/png")).is_null());
     }
 }
