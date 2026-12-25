@@ -482,6 +482,11 @@ impl RoomsHost {
             self.note(format!(
                 "names: the node of room key {voice} in {room} is {node}, read from its in-room owner binding held here as a row (no envelope carried it)"
             ));
+            // And dialled at once: it is the one that can give this device the
+            // room's keys. The pass that names every needed node runs once a
+            // minute, so a device just switched on waited most of a minute for
+            // the texts of a chat made while it was off (CIRISServer#1113, 17).
+            self.want_member_node(room, voice, node).await;
         }
         for (node, _) in &held {
             match crate::auth::ownership::node_owner(&self.engine, node).await {

@@ -31,7 +31,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use sha2::Digest as _;
 
-use super::refusal::refuse;
+use super::refusal::{owner_gate, refuse};
 use super::roles::UserRole;
 use super::session::{self, SessionGrant};
 use super::store;
@@ -205,6 +205,72 @@ async fn forget(axum::Extension(loopback): axum::Extension<LoopbackFlag>, body: 
     (StatusCode::OK, Json(serde_json::json!({ "forgotten": true }))).into_response()
 }
 
+/// The word an app looks for in `features` before it offers this.
+pub const FEATURE_END_ALL: &str = "auth:end-all-sessions";
+
+/// Remove every kept sign-in ("stay signed in") of this device.
+async fn forget_every() -> Result<(), String> {
+    use ciris_persist::encrypted_kv::EncryptedKVStore as _;
+    let Some(kv) = session::session_kv() else { return Ok(()) };
+    let rows = kv.scan(session::SESSION_KV_NS, KV_PREFIX).await.map_err(|e| e.to_string())?;
+    for (key, _) in rows {
+        kv.delete(session::SESSION_KV_NS, &key).await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EndAllBody {
+    /// The one who asks goes on: the answer carries a new session.
+    #[serde(default)]
+    keep_this: bool,
+}
+
+/// `POST /v1/auth/sessions/end-all {keep_this?}` — **sign out everywhere**: every
+/// session and every kept sign-in of this device ends, of everybody who has an
+/// account on it. The owner's session is needed; it may come over the network.
+///
+/// Kept sign-ins go first: one that stayed would open a session again after the
+/// answer said that all had ended. When they can't be removed nothing has ended
+/// and the answer says so.
+async fn end_all(State(st): State<RememberState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let Some(token) = bearer(&headers) else { return owner_gate::missing_bearer() };
+    let owner = match session::resolve_bearer(&st.engine, token).await {
+        Ok(Some(c)) if c.role == UserRole::SystemAdmin && c.actor.is_none() => c,
+        Ok(Some(_)) => return owner_gate::not_owner("Only the owner can sign everybody out of this device."),
+        Ok(None) => return owner_gate::invalid_session(),
+        Err(e) => return owner_gate::store_unavailable(e),
+    };
+    let asked = if body.iter().all(u8::is_ascii_whitespace) {
+        EndAllBody::default()
+    } else {
+        match serde_json::from_slice::<EndAllBody>(&body) {
+            Ok(b) => b,
+            Err(_) => return refuse(StatusCode::BAD_REQUEST, "auth.remember.bad_request", "The request couldn't be read."),
+        }
+    };
+    if let Err(e) = forget_every().await {
+        tracing::warn!(error = %e, "sign out everywhere: a kept sign-in could not be removed; nothing has ended");
+        return store_unavailable();
+    }
+    if let Err(e) = session::end_every_session().await {
+        tracing::warn!(error = %e, "sign out everywhere: the new secret could not be kept; no session has ended");
+        return store_unavailable();
+    }
+    // One that was made while the first pass ran.
+    if let Err(e) = forget_every().await {
+        tracing::warn!(error = %e, "sign out everywhere: a sign-in kept in the meantime could not be removed");
+        return store_unavailable();
+    }
+    tracing::info!(wa_id = %owner.wa_id, kept_the_asker = asked.keep_this, "every session and every kept sign-in of this device has ended");
+    let mut answer = serde_json::json!({ "ended": true });
+    if asked.keep_this {
+        answer["session"] = serde_json::json!(SessionGrant::issue(&owner.wa_id, &owner.role));
+    }
+    (StatusCode::OK, Json(answer)).into_response()
+}
+
 #[derive(Deserialize)]
 struct PasswordBody {
     password: String,
@@ -272,12 +338,13 @@ async fn with_loopback(mut req: axum::extract::Request, next: axum::middleware::
 }
 
 /// `POST /v1/auth/remember`, `/v1/auth/remember/session`,
-/// `/v1/auth/remember/forget`, `/v1/auth/owner/password`.
+/// `/v1/auth/remember/forget`, `/v1/auth/sessions/end-all`, `/v1/auth/owner/password`.
 pub fn router(engine: Arc<Engine>) -> Router {
     Router::new()
         .route("/v1/auth/remember", axum::routing::post(remember))
         .route("/v1/auth/remember/session", axum::routing::post(remembered_session))
         .route("/v1/auth/remember/forget", axum::routing::post(forget))
+        .route("/v1/auth/sessions/end-all", axum::routing::post(end_all))
         .route("/v1/auth/owner/password", axum::routing::post(owner_password))
         .layer(axum::middleware::from_fn(with_loopback))
         .with_state(RememberState { engine })

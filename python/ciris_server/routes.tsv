@@ -65,6 +65,7 @@ POST	/v1/auth/remember
 POST	/v1/auth/remember/forget
 POST	/v1/auth/remember/session
 POST	/v1/auth/service-token/revoke
+POST	/v1/auth/sessions/end-all
 GET	/v1/auth/signin-state
 POST	/v1/builds
 POST	/v1/builds/draft

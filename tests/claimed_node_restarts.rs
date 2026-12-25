@@ -16,6 +16,9 @@
 //! - CIRISServer#992: a remember token and an owner password set before the
 //!   third start still sign the owner in after it (the token once, then its
 //!   replacement; a forgotten one opens nothing).
+//! - after `POST /v1/auth/sessions/end-all` and a fourth start every session
+//!   from before is refused, the asker's new one answers, and a kept sign-in
+//!   opens nothing.
 //! No boot may log a panic.
 //!
 //! `cargo test --test claimed_node_restarts -- --nocapture`
@@ -274,8 +277,42 @@ async fn a_claimed_node_restarts_and_serves_health_and_rooms() {
     assert_eq!(r.status().as_u16(), 200, "the owner signs in with the local password");
     let l: serde_json::Value = r.json().await.unwrap();
     assert_eq!(l["role"], serde_json::json!("SYSTEM_ADMIN"), "{l}");
+
+    // 5. Sign out everywhere: every session and every kept sign-in ends, the
+    // asker goes on with a new session, and a start brings none of them back
+    // (the old secret would, if the new one were not kept).
+    let second = l["access_token"].as_str().unwrap().to_owned();
+    let r = http.post(format!("{base}/v1/auth/remember")).bearer_auth(&token).send().await.unwrap();
+    let stays: serde_json::Value = r.json().await.unwrap();
+    let stays = stays["remember_token"].as_str().expect("remember_token").to_owned();
+    let all = format!("{base}/v1/auth/sessions/end-all");
+    let r = http.post(&all).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 401, "without a session nobody is signed out");
+    let r = http.post(&all).bearer_auth(&token).body("{\"keep_thsi\":true}").send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 400, "a misspelt request ends nothing");
+    let me = http.get(format!("{base}/v1/auth/me")).bearer_auth(&second).send().await.unwrap();
+    assert_eq!(me.status().as_u16(), 200, "nothing has ended yet");
+    let r = http.post(&all).bearer_auth(&token).json(&serde_json::json!({ "keep_this": true })).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "sign out everywhere");
+    let e: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(e["ended"], serde_json::json!(true), "{e}");
+    let fresh = e["session"]["access_token"].as_str().expect("the asker's new session").to_owned();
     stop(&mut node);
-    let p: Vec<String> = ["boot1.log", "boot2.log", "boot3.log"].iter().flat_map(|l| panics_in(&root.join(l))).collect();
+    let mut node = start(&node_home, port, "boot4.log");
+    wait_health(&http, &base, &mut node).await;
+    for (what, t, want) in [("the asker's old session", &token, 401), ("another session", &second, 401), ("the asker's new session", &fresh, 200)] {
+        let me = http.get(format!("{base}/v1/auth/me")).bearer_auth(t).send().await.unwrap();
+        assert_eq!(me.status().as_u16(), want, "after sign out everywhere and a start: {what}");
+    }
+    let r = http.post(format!("{base}/v1/auth/remember/session")).json(&serde_json::json!({ "remember_token": stays })).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 401, "a kept sign-in is gone too");
+    let r = http.post(&all).bearer_auth(&fresh).send().await.unwrap();
+    let e: serde_json::Value = r.json().await.unwrap();
+    assert!(e.get("session").is_none(), "without `keep_this` the asker is signed out as well: {e}");
+    let me = http.get(format!("{base}/v1/auth/me")).bearer_auth(&fresh).send().await.unwrap();
+    assert_eq!(me.status().as_u16(), 401, "the asker is signed out as well");
+    stop(&mut node);
+    let p: Vec<String> = ["boot1.log", "boot2.log", "boot3.log", "boot4.log"].iter().flat_map(|l| panics_in(&root.join(l))).collect();
     assert!(p.is_empty(), "panics logged: {p:?}");
     let _ = std::fs::remove_dir_all(&root);
 }

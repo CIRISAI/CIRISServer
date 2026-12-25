@@ -359,7 +359,7 @@ async fn sweep(node: &mut Node, http: &reqwest::Client, mut bearer: Option<Strin
     let all = routes();
     let mut s = Sweep::default();
     // The calls that end a session or stop the node go last.
-    let late = |p: &str| p.contains("local-shutdown") || p.ends_with("/auth/logout") || p.contains("/auth/device/revoke");
+    let late = |p: &str| p.contains("local-shutdown") || p.ends_with("/auth/logout") || p.ends_with("/auth/sessions/end-all") || p.contains("/auth/device/revoke");
     let mut order: Vec<(String, &'static str)> = Vec::new();
     for pass in [false, true] {
         for (path, methods) in &all {

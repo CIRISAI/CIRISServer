@@ -484,6 +484,41 @@ fn persist_session_change(revoked_nonce: Option<String>, rotated_secret: Option<
     });
 }
 
+/// **Every session of this device ends**, whoever holds it: the secret that
+/// signs them is replaced, so no token issued before verifies.
+///
+/// The new secret is KEPT FIRST and put in force after. The other way round, a
+/// store that can't be written would end the sessions only until the next
+/// start, which would load the old secret and with it bring them all back.
+///
+/// Nothing is counted: a token is signed and not stored, so this node doesn't
+/// know how many there are.
+///
+/// # Errors
+/// The new secret could not be kept. Then nothing has ended.
+pub(crate) async fn end_every_session() -> Result<(), String> {
+    use ciris_persist::encrypted_kv::EncryptedKVStore as _;
+    let mut k = [0u8; 32];
+    ciris_crypto::random::fill(&mut k).map_err(|e| format!("random: {e}"))?;
+    // Without a sealed store the secret lives in this process alone, and a
+    // start makes a new one anyway.
+    let kv = session_kv();
+    if let Some(kv) = &kv {
+        kv.put(SESSION_KV_NS, SESSION_KV_SECRET, &k).await.map_err(|e| e.to_string())?;
+    }
+    *SESSION_SECRET.write().expect("session secret lock") = k;
+    REVOKED_SESSION_NONCES.lock().expect("session revocation lock").clear();
+    // What was kept about single sign-outs protects nothing any more.
+    if let Some(kv) = &kv {
+        if let Ok(rows) = kv.scan(SESSION_KV_NS, SESSION_KV_REVOKED).await {
+            for (key, _) in rows {
+                let _ = kv.delete(SESSION_KV_NS, &key).await;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// End the session `token` names (CIRISServer#403). Returns `true` iff the
 /// token is one this process minted — including one ALREADY revoked, so a
 /// double logout stays idempotent. `false` means forged/foreign: nothing was

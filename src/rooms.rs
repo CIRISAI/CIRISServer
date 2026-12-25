@@ -2329,6 +2329,38 @@ impl RoomsHost {
         Ok(out)
     }
 
+    /// Name one node to edge as needed. `Some(false)`: no usable route is held
+    /// yet. `None`: edge did not take it.
+    async fn want_node(&self, mesh: &crate::mesh_runtime::MeshRuntime, node: &str, site: &'static str) -> Option<bool> {
+        match mesh.want_peer(node).await {
+            Ok(true) => {
+                // Said once per peer at info: when it was first wanted.
+                if crate::mesh_runtime::first_want(node) {
+                    tracing::info!(site, node = %node, "mesh: a peer this node needs is named to edge (it is dialled, through a relay if need be)");
+                }
+                Some(true)
+            }
+            Ok(false) => Some(false),
+            Err(e) => {
+                tracing::debug!(site, node = %node, error = %e, "mesh: a needed peer was not named to edge");
+                None
+            }
+        }
+    }
+
+    /// The node of one member of `room`, named to edge as soon as it is known
+    /// and not on the next pass of [`Self::want_needed_peers`]. Only a member
+    /// of today: the rows of somebody who has left name their node as well.
+    pub(super) async fn want_member_node(&self, room: &str, voice: &str, node: &str) {
+        if crate::node_key::wire_identity() == Some(node) {
+            return;
+        }
+        let member = matches!(self.view(room).await, Ok(Some(r)) if r.roster.iter().any(|v| v == voice));
+        if let (true, Some(mesh)) = (member, self.mesh()) {
+            let _ = self.want_node(&mesh, node, "names").await;
+        }
+    }
+
     /// **Every node this one needs a link to is named to edge** (edge 47.1.3:
     /// a node heard only through a relay is no longer dialled on its
     /// announce): each contact's node, each other node of the people this node
@@ -2380,16 +2412,10 @@ impl RoomsHost {
         let (named, mut wanted) = (nodes.len(), 0);
         let mut no_route: Vec<String> = Vec::new();
         for n in nodes {
-            match mesh.want_peer(&n).await {
-                Ok(true) => {
-                    wanted += 1;
-                    // Said once per peer at info: when it was first wanted.
-                    if crate::mesh_runtime::first_want(&n) {
-                        tracing::info!(site, node = %n, "mesh: a peer this node needs is named to edge (it is dialled, through a relay if need be)");
-                    }
-                }
-                Ok(false) => no_route.push(n),
-                Err(e) => tracing::debug!(site, node = %n, error = %e, "mesh: a needed peer was not named to edge"),
+            match self.want_node(&mesh, &n, site).await {
+                Some(true) => wanted += 1,
+                Some(false) => no_route.push(n),
+                None => {}
             }
         }
         crate::mesh_runtime::count_want(wanted, no_route.len());
