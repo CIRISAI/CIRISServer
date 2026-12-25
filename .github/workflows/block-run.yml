@@ -1,0 +1,37 @@
+# TEST ONLY (never for main): the one test of 51859351058 that stopped at a list not made again.
+name: block-run
+'on':
+  push:
+    branches:
+    - test/0710-block
+permissions:
+  contents: read
+  packages: read
+env:
+  EDGE: c170d11339be9b21543fc474aac6891dbd01865c
+  PERSIST: c03b2531f6d593023566deb78edb781a140fdb82
+jobs:
+  routes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/harness-build-setup
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - run: 'pip install -q "ciris-client[node]>=0.7,<0.9" || pip install -q ciris-client
+
+        .github/edge-copy.sh "$EDGE" "$PERSIST"
+
+        cargo update -p ciris-persist -p ciris-edge -p ciris-verify-core -p ciris-crypto -p ciris-keyring 2>&1 | tail -4
+
+        '
+    - env:
+        RUST_MIN_STACK: '8388608'
+      run: 'set -o pipefail
+
+        cargo test --no-fail-fast --features test-anchor --message-format short --test routes_897_v62 -- --nocapture 2>&1 | tail -60 | cut -c1-300
+
+        '
+      shell: bash
