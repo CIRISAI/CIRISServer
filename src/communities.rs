@@ -376,8 +376,15 @@ async fn room_json_as(st: &ChatState, room: &RoomView, owner: &Owner, me: Option
     let pair = st.rooms.pair_of(&owner.key_id, &room.group).await.ok().flatten();
     let pair_with = pair.as_ref().map(|p| p.other.clone());
     let display_name = room_display_name_of(st, room, owner, pair_with.as_deref()).await;
+    // One chat may lie in several rooms of two: the newest of them all.
+    let mut lies_in: Vec<&str> = vec![room.group.as_str()];
+    lies_in.extend(pair.iter().flat_map(|p| &p.rooms).map(|r| r.facts.id.as_str()).filter(|id| *id != room.group));
+    let last_message_at = st.rooms.last_message_at(&lies_in).await.map(rfc3339);
     serde_json::json!({
         "community_id": room.group,
+        // When the last message or file came in, for a list with the newest
+        // chat first (CIRISServer#1028). Null: none yet.
+        "last_message_at": last_message_at,
         "name": room.name,
         // The name to show (0.6.7): the reader's own label for the room,
         // else the other person's name in a two-person chat, else `name`.
