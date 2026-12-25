@@ -748,47 +748,57 @@ impl RoomsHost {
         }
     }
 
-    /// Before a write: rotate when the room holds a removal the writer's
-    /// current epoch does not cover (round 5). CC 4.4.3.22, Kernel
-    /// `epoch::seal_under`: the writer seals under its own current mint only
-    /// where that mint covers every row of `seats::room_removals` (removals,
-    /// resignations, and a device evicted from a member who stays: "A device
-    /// revoked from a member who stays is a removal for this purpose");
-    /// otherwise it mints first. The end-of-seat hooks close the keys for
-    /// removals and resignations; nothing closed them for an evicted device,
-    /// which kept holding the current epoch. The removals each mint here
-    /// covered are kept (`mint_covers/{room}`); one not among them closes
-    /// the keys, and the mint that follows cites it (`grant`).
+    /// Before a write: close this voice's own key where Persist says that the
+    /// next one must be made first (`grantable_all`'s `mint_next`). That is
+    /// where its newest mint does not cover a removal of the room (a member who
+    /// left or was removed, and a device evicted from a member who stays: CC
+    /// 4.4.3.22), and where the grants of it were written and none concludes, so
+    /// nobody could read what is sealed under it (two people let in at the same
+    /// moment, up to 0.7.9: CIRISServer#1124). The mint that follows is granted
+    /// anew ([`Self::grant_held`]).
     ///
-    /// TO BE REPLACED by Persist's `ask::key_grants::mint_is_open` once the
-    /// server builds on the revision that has it.
-    pub(super) async fn rotate_for_uncovered_removals(&self, room: &RoomView) {
-        let Some(gid) = seats::group_id32(&room.group) else { return };
+    /// Not while something waits, not for a key that was given to nobody yet,
+    /// and not for somebody alone in a room. A closed key stays in the key store,
+    /// so its number is never used again.
+    pub(super) async fn close_a_key_that_reaches_nobody_new(&self, room: &RoomView, voice: &Voice) {
+        use ciris_persist::ask::key_grants as kg;
+        let Ok(w) = voice.writer().await else { return };
+        let rid = ciris_edge::rooms::keys::RoomId(room.group.clone());
+        let held: Vec<(String, u64)> = {
+            let Ok(g) = self.keys().await else { return };
+            if g.k().ensure_loaded(&rid).await.is_err() {
+                return;
+            }
+            // Every mint of this voice, one without a grant too: the answer
+            // speaks of the newest it is asked about.
+            g.k().keys_of(&rid).into_iter().map(|(n, _)| (n.minter, n.epoch)).filter(|(m, _)| m == w.iss()).collect()
+        };
+        if held.is_empty() {
+            return;
+        }
+        let (iss, key) = (w.iss().to_owned(), identity_ref(&w.pen.kid));
         let dir = self.engine.federation_directory();
-        let Ok(removals) = seats::room_removals(dir.as_ref(), &gid).await else { return };
-        let Ok(voices) = self.voices().await else { return };
-        let k = format!("mint_covers/{}", room.group);
-        let covered: BTreeSet<String> = voices
-            .kv
-            .get(k.as_bytes())
-            .await
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_slice(&v).ok())
-            .unwrap_or_default();
-        let all: BTreeSet<String> = removals.iter().map(row_hex).collect();
-        if all.is_subset(&covered) {
-            return;
+        match kg::grantable_all(dir.as_ref(), &room.group, &held, kg::GrantSigner { voice: &iss, key: &key }).await {
+            Ok(a) if a.mint_next => {}
+            Ok(_) => return,
+            Err(e) => {
+                tracing::debug!(error = %e, room = %room.group, "rooms: whether this voice's key still serves is not decided; it is kept");
+                return;
+            }
         }
-        let uncovered = all.difference(&covered).count();
-        if let Err(e) = self.note_removal(&room.group).await {
-            tracing::debug!(refusal = %e, room = %room.group, "rooms: the keys did not close for an uncovered removal");
-            return;
+        match self.note_removal(&room.group).await {
+            Ok(()) => tracing::info!(room = %room.group, "rooms: this voice's key reaches nobody new any more; the next one is made before this write"),
+            Err(e) => tracing::debug!(refusal = %e, room = %room.group, "rooms: the key did not close"),
         }
-        if let Ok(bytes) = serde_json::to_vec(&all) {
-            let _ = voices.kv.put(k.as_bytes(), &bytes).await;
-        }
-        tracing::info!(room = %room.group, uncovered, "rooms: a removal the current epoch does not cover; the keys rotate before this write");
+    }
+
+    /// The highest epoch any held grant row of this voice names in the room,
+    /// concluded or not.
+    pub(super) async fn newest_epoch_by_rows(&self, room: &RoomView, w: &Writer) -> Option<u64> {
+        use ciris_persist::ask::key_grants as kg;
+        let (iss, key) = (w.iss().to_owned(), identity_ref(&w.pen.kid));
+        let dir = self.engine.federation_directory();
+        kg::grantable_all(dir.as_ref(), &room.group, &[], kg::GrantSigner { voice: &iss, key: &key }).await.ok()?.newest_by_rows
     }
 
     /// Sign every resignation still owed that can be signed now (the mail
