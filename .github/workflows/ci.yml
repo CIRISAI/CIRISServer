@@ -314,7 +314,7 @@ jobs:
       # pull request that adds it.
       - name: test (the library's unit tests and the named suites)
         run: >-
-          cargo test --features test-anchor --lib
+          cargo test --no-fail-fast --features test-anchor --lib
           --test oauth_surface_shapes --test claimed_node_restarts --test owner_is_the_identity
           --test registry_builds --test claim_keeps_one_first_key_record --test routes_897_v62
           --test ceremony_pipeline --test ceremony_seat --test trust_root_shipped
