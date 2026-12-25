@@ -1,0 +1,41 @@
+# TEST ONLY (never for main): six groups in a row between two people and a canonical, each on 0.7.9 (o) or on the next one (n).
+name: mix-run
+on:
+  push:
+    branches: [test/0710-mix]
+permissions: {contents: read, actions: read}
+env: {FROM_RUN: "51857173368"}
+jobs:
+  groups:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        who: [ooo, oon, ono, onn, noo, non, nno, nnn]
+    name: groups ${{ matrix.who }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
+          pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@main"
+          mkdir -p bin; gh run download "$FROM_RUN" -R "$GITHUB_REPOSITORY" -n server-4k -D bin
+          gh release download v0.7.9 -R "$GITHUB_REPOSITORY" -p 'ciris-server-v0.7.9-x86_64-unknown-linux-gnu.tar.gz' -O - | tar xzf - -C bin && mv bin/ciris-server bin/o && mv bin/new bin/n
+          chmod +x bin/n bin/o; bin/o --version; bin/n --version
+      - run: |
+          W=${{ matrix.who }}
+          printf '#!/bin/bash\nD=%s\ncase "$*" in */alice/*) exec $D/%s "$@";; */bob/*) exec $D/%s "$@";; */canonical/*) exec $D/%s "$@";; *) exec $D/n "$@";; esac\n' "$PWD/bin" "${W:0:1}" "${W:1:1}" "${W:2:1}" > bin/mix; chmod +x bin/mix; cat bin/mix
+          for round in 1 2 3; do
+            echo "ALICE ${W:0:1} BOB ${W:1:1} CANONICAL ${W:2:1} ROUND $round"
+            CIRIS_HARNESS_TIMES=6 ciris-harness server groups_in_a_row --binary bin/mix --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/$round" --arrive-wait 150 > out.txt 2>&1 || true
+            grep -E '"step": "groups:in_a_row"' out.txt | cut -c1-600 || { echo "NOT FINISHED"; tail -3 out.txt | cut -c1-400; }
+            for n in alice bob canonical; do f=$(ls "$RUNNER_TEMP"/w/$round/$n/node.log); echo "  $n runs $(grep -aoE 'version[=": ]+0\.7\.[0-9]+' "$f" | sort | uniq -c | sort -rn | head -1) unknown acks: $(grep -acE 'mesh_mail_ack_unknown' "$f")"; done
+          done
+      - if: always()
+        run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$(dirname "$f")").log"; done; ls logs | wc -l
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "logs ${{ matrix.who }}", path: logs, retention-days: 14}
