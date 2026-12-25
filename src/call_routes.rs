@@ -269,6 +269,8 @@ pub struct Joined {
     /// While this node waits to be let in: the best other call it heard of, and
     /// whether somebody said that they are in this one since it last asked.
     instead: StdMutex<Option<crate::call_ring::Instead>>,
+    /// The devices that said they are not in this call, and when the first did.
+    not_in: StdMutex<(Option<std::time::Instant>, BTreeSet<String>)>,
     inside: AtomicBool,
     /// What the socket was told about being stranded ([`stranded_step`]).
     stranded: StdMutex<StrandedState>,
@@ -419,6 +421,20 @@ impl Joined {
     }
     pub(crate) fn take_inside(&self) -> bool {
         self.inside.swap(false, Ordering::AcqRel)
+    }
+
+    /// A device (by its room key) said that it is not in this call.
+    pub(crate) fn said_not_in(&self, key: &str) {
+        let mut n = lock(&self.not_in);
+        n.0.get_or_insert_with(std::time::Instant::now);
+        n.1.insert(key.to_owned());
+    }
+    /// Whether nobody is in this call, by what the `others` said: all of them
+    /// that they are not, or some and then nobody the contrary for
+    /// [`NOT_IN_SETTLES`] (a device that is off says nothing).
+    fn nobody_in_it(&self, others: &BTreeSet<String>) -> bool {
+        let n = lock(&self.not_in);
+        nobody_in_it(&n.1, others, n.0.map(|t| t.elapsed()))
     }
 
     /// Joined from the room's row, and nobody said yet that they are in it.
@@ -1397,6 +1413,11 @@ impl Calls {
             j.probing.store(true, Ordering::Release);
             self.ask_who_is_in(room, &j).await;
         }
+        // Everybody who could be in it, this person's other devices too.
+        let others: BTreeSet<String> = match self.current(room) {
+            Some(j) => self.ring_targets(room, j.me(), true).await.into_iter().map(|d| d.key).collect(),
+            None => BTreeSet::new(),
+        };
         let deadline = tokio::time::Instant::now() + ROW_JOIN_PROBE;
         let present = loop {
             // A give-way in flight moves this node to another call: that is
@@ -1415,8 +1436,12 @@ impl Calls {
                 // two people in two calls).
                 Some(j) if j.call_id != probed => return Ok(self.join_view(&j, true).await),
                 Some(j) if j.was_answered() => break Some(j),
-                // The room's other member said it is in no call
-                // (`call_ring::NOT_IN`): nobody is in this one.
+                // They said that they are in no call (`call_ring::NOT_IN`):
+                // nobody is in this one.
+                Some(j) if j.nobody_in_it(&others) => {
+                    mark_call_over(probed);
+                    break None;
+                }
                 Some(_) if call_is_over(&probed) => break None,
                 Some(_) if tokio::time::Instant::now() >= deadline => break None,
                 Some(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
@@ -1681,6 +1706,7 @@ impl Calls {
             answered: AtomicBool::new(false),
             probing: AtomicBool::new(false),
             instead: StdMutex::new(None),
+            not_in: StdMutex::default(),
             inside: AtomicBool::new(false),
             stranded: StdMutex::new(StrandedState::new(std::time::Instant::now())),
         });
@@ -2558,6 +2584,16 @@ async fn slow_step<T>(room: &str, step: &'static str, f: impl std::future::Futur
         tracing::info!(room, step, took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX), "call: a step of the join was slow");
     }
     out
+}
+
+/// So long after the first "I am not in that call" somebody who is in it can
+/// still say so.
+const NOT_IN_SETTLES: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Whether nobody is in a call: `said` who are not in it, of `others` who could
+/// be; `since` the first said so.
+fn nobody_in_it(said: &BTreeSet<String>, others: &BTreeSet<String>, since: Option<std::time::Duration>) -> bool {
+    since.is_some_and(|s| others.is_subset(said) || s >= NOT_IN_SETTLES)
 }
 
 /// How long a join through the room's call row waits for a leg to another
@@ -3643,6 +3679,20 @@ fn name_people_with(v: &mut serde_json::Value, person_of: &dyn Fn(&str) -> Optio
 #[cfg(test)]
 mod tests {
     /// A limit that is gone is told so, in a number an older app can read.
+    /// "I am not in it" counts for the device that says it: a call this person's
+    /// other device is in is not over because the friend is not in it.
+    #[test]
+    fn a_call_is_empty_when_all_said_so_or_nobody_objects() {
+        let set = |k: &[&str]| k.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<String>>();
+        let ms = std::time::Duration::from_millis;
+        let both = set(&["friend", "own other"]);
+        assert!(!nobody_in_it(&set(&[]), &both, None), "nobody has said anything");
+        assert!(!nobody_in_it(&set(&["friend"]), &both, Some(ms(200))), "the own other device may be in it");
+        assert!(nobody_in_it(&both, &both, Some(ms(200))), "all have said so");
+        assert!(nobody_in_it(&set(&["friend"]), &both, Some(NOT_IN_SETTLES)), "the other one is off");
+        assert!(nobody_in_it(&set(&["friend"]), &set(&["friend"]), Some(ms(0))), "a chat with one device each: at once, as before");
+    }
+
     #[test]
     fn a_bitrate_limit_comes_and_goes() {
         let v = super::target_bitrate(10_000_000);

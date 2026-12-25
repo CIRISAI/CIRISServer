@@ -839,9 +839,15 @@ impl Calls {
                     return;
                 }
                 // Another device of this person asks whether this one is in
-                // the call (`Calls::ask_who_is_in`): only a device in it has
-                // something to say.
+                // the call (`Calls::ask_who_is_in`). It rings nobody here: this
+                // one says which call it is in, or that it is in none.
                 if from.voice == my_voice && self.current(&room).is_none_or(|j| j.call_id() != call_id) {
+                    match self.current(&room) {
+                        Some(j) if j.here() != Here::Waiting => self.tell_live_call(&room, &j, call_id, &from).await,
+                        Some(_) => {}
+                        None if notify => self.say_not_in(&room, call_id, &from, &my_voice, &my_key).await,
+                        None => {}
+                    }
                     return;
                 }
                 if let Some(j) = self.current(&room) {
@@ -933,24 +939,8 @@ impl Calls {
                     // leave answered just before the next press left the
                     // presser 4 s in the old call, every call from the third).
                     let pair = matches!(self.rooms.view(&room).await, Ok(Some(v)) if v.roster.len() <= 2);
-                    if pair && from.voice != my_voice {
-                        let not_in = Wire::End {
-                            room: room.clone(),
-                            call_id,
-                            why: NOT_IN.into(),
-                            joined_by: None,
-                            joined_key: None,
-                        };
-                        // Signed off as the room key the ask was sealed to; the asker
-                        // only reads the word, it answers nothing back.
-                        let me = From {
-                            voice: my_voice.clone(),
-                            key: Some(my_key.clone()),
-                            kem: self.rooms.voice_kem_of(&my_voice).await.unwrap_or_default(),
-                        };
-                        if let Err(e) = self.send_ring(from.address(), &from.kem, &not_in, &me).await {
-                            tracing::info!(room = %room, error = %e, "call: could not tell the asker this node is in no call");
-                        }
+                    if pair {
+                        self.say_not_in(&room, call_id, &from, &my_voice, &my_key).await;
                     }
                     return;
                 }
@@ -1008,6 +998,17 @@ impl Calls {
                 joined_by,
                 joined_key,
             } => {
+                // Only the device that says it is not in the call. In a chat of
+                // two the other person said so while this person's own other
+                // device was in it, and this one opened a second call beside it
+                // (Client, 2026-12-25). Whoever asked counts the answers
+                // (`Calls::join_now`).
+                if why == NOT_IN {
+                    if let Some(j) = self.current(&room).filter(|j| j.call_id() == call_id) {
+                        j.said_not_in(from.address());
+                    }
+                    return;
+                }
                 // A callee's answer to this node's ring: its voice and room
                 // key are `answered_by`; its node is on the call's roster only
                 // by the room's own rows (above).
@@ -1439,6 +1440,21 @@ impl Calls {
                 }
             }
         });
+    }
+
+    /// Tell a device that asked about `call_id` that this one is in no call.
+    async fn say_not_in(&self, room: &str, call_id: [u8; 32], to: &From, my_voice: &str, my_key: &str) {
+        let not_in = Wire::End { room: room.to_owned(), call_id, why: NOT_IN.into(), joined_by: None, joined_key: None };
+        // Signed off as the room key the ask was sealed to: that is the device
+        // it speaks for. The asker only reads the word, it answers nothing back.
+        let me = From {
+            voice: my_voice.to_owned(),
+            key: Some(my_key.to_owned()),
+            kem: self.rooms.voice_kem_of(my_voice).await.unwrap_or_default(),
+        };
+        if let Err(e) = self.send_ring(to.address(), &to.kem, &not_in, &me).await {
+            tracing::info!(room = %room, error = %e, "call: could not tell the asker this node is in no call");
+        }
     }
 
     /// Say "busy, I am in this one" about `call_id` to whoever named it.

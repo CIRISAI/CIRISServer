@@ -11,7 +11,7 @@
 //! | `large_frames` | every device in the call takes them; false until that is known |
 //! | `frame_budget_bytes` | the largest single frame, a keyframe included, that everybody can take |
 //! | `target_bps` | the line's limit; null: none |
-//! | `path` | the worst among those in the call: `local` (nothing in between), `direct` (a direct link between two networks), `relayed`; null: nobody is linked |
+//! | `path` | the worst among those in the call: `local` (nothing in between), `direct` (a direct link between two networks), `relayed`, `unknown` (the link does not tell; the two ends of one link can differ in it); null: nobody is linked |
 //! | `shows` | what all the OTHER devices in the call can show, `[{codec, max_height}]`, each codec with the smallest height among them; null: nobody else is there |
 //! | `silent` | how many of them have not said what they can show |
 //!
@@ -44,22 +44,25 @@ const SMALL: u64 = 200_000;
 enum Path {
     Local,
     Direct,
+    Unknown,
     Relayed,
 }
 
 impl Path {
-    /// Edge's word (`LegPath::as_str`); one it does not have today is the worst.
+    /// Edge's word (`LegPath::as_str`); one it does not have today is unknown.
     fn of(edge: &str) -> Self {
         match edge {
             "neighbour" => Self::Local,
             "direct" => Self::Direct,
-            _ => Self::Relayed,
+            "forwarded" => Self::Relayed,
+            _ => Self::Unknown,
         }
     }
     const fn as_str(self) -> &'static str {
         match self {
             Self::Local => "local",
             Self::Direct => "direct",
+            Self::Unknown => "unknown",
             Self::Relayed => "relayed",
         }
     }
@@ -226,6 +229,9 @@ mod tests {
         assert!(l.news().is_none(), "the same again");
         l.leg_up("b", "forwarded");
         assert_eq!(l.news().expect("another")["path"], "relayed", "the worst counts");
+        l.leg_down("b");
+        l.leg_up("b", "unknown");
+        assert_eq!(l.now()["path"], "unknown", "no claim that a server is in between");
         l.leg_down("b");
         assert_eq!(l.news().expect("gone")["path"], "local");
         l.bitrate(Some(12_000_000));
