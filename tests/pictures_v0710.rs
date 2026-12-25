@@ -67,6 +67,14 @@ async fn row_of(n: &rooms_support::Node, room: &str, row: &str) -> Value {
     t["messages"].as_array().into_iter().flatten().find(|m| m["attestation_id"] == json!(row)).cloned().unwrap_or(Value::Null)
 }
 
+/// The row of a photo: a file of the room is in the room's file list, not among
+/// the messages. The app shows both in one chat.
+async fn photo_of(n: &rooms_support::Node, room: &str, row: &str) -> Value {
+    let (st, l) = n.get(&format!("/v1/chat/{room}/files")).await;
+    assert_eq!(st.as_u16(), 200, "{l}");
+    l["files"].as_array().into_iter().flatten().find(|f| f["attestation_id"] == json!(row)).cloned().unwrap_or(Value::Null)
+}
+
 /// As the app sends it: in the message itself up to 12 KB, and a photo, which is
 /// larger, as a file of the room.
 async fn send(n: &rooms_support::Node, room: &str, name: &str, mime: &str, bytes: &[u8]) -> String {
@@ -75,7 +83,7 @@ async fn send(n: &rooms_support::Node, room: &str, name: &str, mime: &str, bytes
     } else {
         n.post(&format!("/v1/chat/{room}/files"), json!({ "name": name, "format": mime, "data_base64": b64(bytes) })).await
     };
-    assert_eq!(st.as_u16(), 200, "send {name}: {r}");
+    assert!(st.is_success(), "send {name}: {st} {r}");
     r["attestation_id"].as_str().expect("the row").to_owned()
 }
 
@@ -94,8 +102,8 @@ async fn a_picture_is_shown_as_a_copy_and_only_to_who_may_see_it() {
     let at = format!("/v1/chat/{id}/files/{row}/rendition");
 
     // Nobody has looked: the list says nothing, and makes nothing.
-    let m = row_of(&a, &id, &row).await;
-    assert_eq!((m["file"]["name"].as_str(), m["file"]["picture"].is_null()), (Some("p.png"), true), "{m}");
+    let f = photo_of(&a, &id, &row).await;
+    assert_eq!((f["name"].as_str(), f["picture"].is_null()), (Some("p.png"), true), "{f}");
 
     // Who may look: the same gate as the original's, before the query is read.
     for q in ["", "?size=info", "?size=nonsense"] {
@@ -116,20 +124,24 @@ async fn a_picture_is_shown_as_a_copy_and_only_to_who_may_see_it() {
     assert_eq!(st.as_u16(), 200);
     is_a_copy_of(&h, &b, &png, 1200, 600);
 
-    // Now the list knows how large it is, in both lists.
-    let m = row_of(&a, &id, &row).await;
-    assert_eq!((m["file"]["picture"]["width"].as_u64(), m["file"]["picture"]["height"].as_u64()), (Some(1200), Some(600)), "{m}");
-    let (_, l) = a.get(&format!("/v1/chat/{id}/files")).await;
-    let f = l["files"].as_array().into_iter().flatten().find(|f| f["attestation_id"] == json!(row)).cloned().unwrap_or(Value::Null);
+    // Now the list knows how large it is.
+    let f = photo_of(&a, &id, &row).await;
     assert_eq!((f["picture"]["width"].as_u64(), f["picture"]["height"].as_u64()), (Some(1200), Some(600)), "{f}");
 
-    // A small one that rides in the message itself is shown the same way.
+    // A small one that rides in a message is shown the same way, and its
+    // message says how large it is.
     let small = picture(60, 40, image::ImageFormat::Png);
     assert!(small.len() <= 12_288, "premise: it fits into a message");
     let r = send(&a, &id, "small.png", "image/png", &small).await;
+    let m = row_of(&a, &id, &r).await;
+    assert_eq!((m["file"]["name"].as_str(), m["file"]["picture"].is_null()), (Some("small.png"), true), "{m}");
     let (st, h, b) = ask(&a, &format!("/v1/chat/{id}/files/{r}/rendition?size=thumb"), true).await;
     assert_eq!(st.as_u16(), 200, "{}", String::from_utf8_lossy(&b));
     is_a_copy_of(&h, &b, &small, 60, 40);
+    let (st, _, _) = ask(&a, &format!("/v1/chat/{id}/files/{r}/rendition?size=info"), true).await;
+    assert_eq!(st.as_u16(), 200);
+    let m = row_of(&a, &id, &r).await;
+    assert_eq!((m["file"]["picture"]["width"].as_u64(), m["file"]["picture"]["height"].as_u64()), (Some(60), Some(40)), "{m}");
 
     // The original stays what was sent.
     let (_, f) = a.get(&format!("/v1/chat/{id}/files/{row}")).await;
@@ -213,38 +225,45 @@ async fn a_picture_taken_back_is_gone_on_both_sides() {
     .expect("both sit in the chat");
 
     let jpeg = picture(900, 1200, image::ImageFormat::Jpeg);
-    let row = send(&a, &room, "photo.jpg", "image/jpeg", &jpeg).await;
-    let at = format!("/v1/chat/{room}/files/{row}/rendition?size=thumb");
-    // The row comes first and its bytes after it: until then the app is told
-    // so, never handed something else.
-    let came = rooms_support::until(120, || async {
-        if row_of(&b, &room, &row).await["file"].is_null() {
-            return None;
-        }
-        let (st, _, body) = ask(&b, &at, true).await;
-        assert!(st.as_u16() == 200 || !reason(&body).is_empty(), "{st}: {}", String::from_utf8_lossy(&body));
-        (st.as_u16() == 200).then_some(())
-    })
-    .await;
-    assert!(came.is_some(), "the photo never reached B");
-    for n in [&a, &b] {
-        let (st, h, copy) = ask(n, &at, true).await;
-        assert_eq!(st.as_u16(), 200, "{}: {}", n.name, String::from_utf8_lossy(&copy));
-        is_a_copy_of(&h, &copy, &jpeg, 240, 320);
-    }
-
-    let (st, w) = a.post(&format!("/v1/chat/{room}/messages/{row}/withdraw"), json!({})).await;
-    assert_eq!(st.as_u16(), 200, "{w}");
-    for n in [&a, &b] {
-        let gone = rooms_support::until(120, || async {
-            let m = row_of(n, &room, &row).await;
-            (m.is_null() || m["status"] != json!("live")).then_some(m)
+    let small = picture(48, 64, image::ImageFormat::Png);
+    assert!(jpeg.len() > 12_288 && small.len() <= 12_288, "premise: a photo of the room and one that rides in a message");
+    for (bytes, name, mime, w, h, in_message) in [(&jpeg, "photo.jpg", "image/jpeg", 240, 320, false), (&small, "small.png", "image/png", 48, 64, true)] {
+        let row = send(&a, &room, name, mime, bytes).await;
+        let at = format!("/v1/chat/{room}/files/{row}/rendition?size=thumb");
+        // The row comes first and its bytes after it: until then the app is
+        // told so, never handed something else.
+        let came = rooms_support::until(120, || async {
+            let (st, _, body) = ask(&b, &at, true).await;
+            assert!(st.as_u16() == 200 || !reason(&body).is_empty(), "{name}: {st}: {}", String::from_utf8_lossy(&body));
+            (st.as_u16() == 200).then_some(())
         })
-        .await
-        .unwrap_or_else(|| panic!("{} never heard that it was taken back", n.name));
-        assert!(gone["file"].is_null(), "{}: the row of a picture that was taken back still names it: {gone}", n.name);
-        let (st, _, b) = ask(n, &at, true).await;
-        assert!(matches!(st.as_u16(), 404 | 410), "{}: a copy was handed out after it was taken back: {st} {}", n.name, String::from_utf8_lossy(&b));
+        .await;
+        assert!(came.is_some(), "{name} never reached B");
+        for n in [&a, &b] {
+            let (st, hd, copy) = ask(n, &at, true).await;
+            assert_eq!(st.as_u16(), 200, "{} {name}: {}", n.name, String::from_utf8_lossy(&copy));
+            is_a_copy_of(&hd, &copy, bytes, w, h);
+            let (st, _, _) = ask(n, &format!("/v1/chat/{room}/files/{row}/rendition?size=info"), true).await;
+            assert_eq!(st.as_u16(), 200, "{} {name}: info", n.name);
+        }
+
+        let (st, w) = if in_message {
+            a.post(&format!("/v1/chat/{room}/messages/{row}/withdraw"), json!({})).await
+        } else {
+            a.delete(&format!("/v1/files/{row}")).await
+        };
+        assert!(st.is_success(), "{name}: {st} {w}");
+        for n in [&a, &b] {
+            let gone = rooms_support::until(120, || async {
+                let m = if in_message { row_of(n, &room, &row).await } else { photo_of(n, &room, &row).await };
+                (m.is_null() || m["status"] != json!("live")).then_some(m)
+            })
+            .await
+            .unwrap_or_else(|| panic!("{} never heard that {name} was taken back", n.name));
+            assert!(gone["file"].is_null() && gone["picture"].is_null(), "{}: the row of a picture that was taken back still names it: {gone}", n.name);
+            let (st, _, body) = ask(n, &at, true).await;
+            assert!(matches!(st.as_u16(), 404 | 410), "{}: {name} was handed out after it was taken back: {st} {}", n.name, String::from_utf8_lossy(&body));
+        }
     }
     for n in [&a, &b] {
         let _ = std::fs::remove_dir_all(&n.home);
