@@ -107,6 +107,16 @@ pub const fn relay_default(phone: bool) -> bool {
     !phone && RELAY_DEFAULT_MEMBER
 }
 
+/// What an app that reads only the number is told where there is no limit: more
+/// than any encoder makes, and within every app's kind of number.
+const NO_LIMIT_BPS: u64 = 1_000_000_000;
+
+/// The line's word to the app's encoder. A call begins without a limit and
+/// without this message; Edge says `u64::MAX` (47.9.0) once a limit is gone.
+fn target_bitrate(bps: u64) -> serde_json::Value {
+    json!({ "type": "target_bitrate", "bps": bps.min(NO_LIMIT_BPS), "limited": bps != u64::MAX })
+}
+
 /// Whether video may be published in a call of `people` people.
 #[must_use]
 pub const fn video_allowed(people: usize) -> bool {
@@ -1819,8 +1829,8 @@ impl Calls {
                 );
             }
             CallEvent::TargetBitrate { bps } => {
-                *lock(&j.bitrate) = Some(bps);
-                j.events.put(Some("bitrate".into()), json!({ "type": "target_bitrate", "bps": bps }));
+                *lock(&j.bitrate) = (bps != u64::MAX).then_some(bps);
+                j.events.put(Some("bitrate".into()), target_bitrate(bps));
             }
             CallEvent::Reach { linked } => {
                 let now: Vec<String> = linked.iter().map(|p| p.0.to_string()).collect();
@@ -3448,6 +3458,15 @@ fn name_people_with(v: &mut serde_json::Value, person_of: &dyn Fn(&str) -> Optio
 
 #[cfg(test)]
 mod tests {
+    /// A limit that is gone is told so, in a number an older app can read.
+    #[test]
+    fn a_bitrate_limit_comes_and_goes() {
+        let v = super::target_bitrate(10_000_000);
+        assert_eq!((v["bps"].as_i64(), v["limited"].as_bool()), (Some(10_000_000), Some(true)), "{v}");
+        let v = super::target_bitrate(u64::MAX);
+        assert_eq!((v["bps"].as_i64(), v["limited"].as_bool()), (Some(1_000_000_000), Some(false)), "{v}");
+    }
+
     #[test]
     fn an_end_by_the_wire_is_told_by_name() {
         assert_eq!(super::end_of("call_not_let_in").0, "not_let_in");
