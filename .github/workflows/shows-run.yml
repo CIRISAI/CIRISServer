@@ -1,0 +1,45 @@
+# TEST ONLY (never for main).
+name: shows-run
+'on':
+  push:
+    branches:
+    - test/0710-shows
+permissions:
+  contents: read
+  packages: read
+env:
+  EDGE: a95fbb58a58187a206036ca65d935c0e06ba4bb3
+  PERSIST: c03b2531f6d593023566deb78edb781a140fdb82
+jobs:
+  shows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/harness-build-setup
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - run: 'pip install -q "ciris-client[node]>=0.7,<0.9" || pip install -q ciris-client
+
+        .github/edge-copy.sh "$EDGE" "$PERSIST"
+
+        cargo update -p ciris-persist -p ciris-edge -p ciris-verify-core -p ciris-crypto -p ciris-keyring 2>&1 | tail -4
+
+        '
+    - env:
+        RUST_MIN_STACK: '8388608'
+      run: 'set +e
+
+        cargo test --no-fail-fast --features test-anchor --message-format short --lib -- video_limits:: call_ring:: call_routes:: which_call:: > lib.log 2>&1; A=$?
+
+        grep -E "^test |test result|panicked|error" lib.log | cut -c1-300 | tail -90
+
+        cargo test --no-fail-fast --features test-anchor --message-format short --test calls_two_node_v62 --test rooms_private_binding_v62 -- --nocapture --test-threads=1 > two.log 2>&1; B=$?
+
+        grep -E "^test |test result|^step|panicked|error|can show" two.log | cut -c1-500 | tail -90
+
+        echo "library $A, two nodes $B"; [ $A = 0 ] && [ $B = 0 ]
+
+        '
+      shell: bash
