@@ -16,6 +16,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
+use axum::http::header::{HOST, ORIGIN};
 use axum::http::HeaderMap;
 
 /// Headers a proxy adds. A request carrying any of them did not come straight
@@ -55,10 +56,59 @@ pub(crate) fn caller_address(headers: &HeaderMap, peer: Option<IpAddr>) -> IpAdd
         .unwrap_or(peer)
 }
 
-/// Whether the request came straight from this device: a loopback peer, and
-/// no proxy in between.
+/// Whether the request came straight from this device: a loopback peer, no
+/// proxy in between, and a request that means this device by the name it uses.
 pub(crate) fn is_own_device(headers: &HeaderMap, peer: Option<IpAddr>) -> bool {
-    peer.is_some_and(|p| p.to_canonical().is_loopback()) && !FORWARDING.iter().any(|n| headers.contains_key(*n))
+    peer.is_some_and(|p| p.to_canonical().is_loopback())
+        && !FORWARDING.iter().any(|n| headers.contains_key(*n))
+        && headers.get_all(HOST).iter().all(|h| h.to_str().is_ok_and(names_this_device))
+        && headers.get_all(ORIGIN).iter().all(|o| o.to_str().is_ok_and(is_a_page_of_this_device))
+}
+
+/// Whether `host` (a `Host` header, with or without a port) can only mean the
+/// machine it is asked on: an address, `localhost`, or a name without a dot. A
+/// name with a dot belongs to whoever runs its zone, wherever it points today.
+fn names_this_device(host: &str) -> bool {
+    let host = host.trim();
+    // `[::1]:4243`, `[::1]`
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split_once(']').is_some_and(|(ip, port)| {
+            ip.parse::<std::net::Ipv6Addr>().is_ok() && (port.is_empty() || is_port(port))
+        });
+    }
+    let name = match host.split_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        Some(_) => return false,
+        None => host,
+    };
+    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    if name.is_empty() {
+        return false;
+    }
+    name.parse::<Ipv4Addr>().is_ok()
+        || name.ends_with(".localhost")
+        || (!name.contains('.') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+}
+
+fn is_port(s: &str) -> bool {
+    s.strip_prefix(':').is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `origin` (an `Origin` header, which a browser writes for a page and
+/// a program does not) is a page served by this device itself.
+fn is_a_page_of_this_device(origin: &str) -> bool {
+    let Some(host) = origin.trim().strip_prefix("http://").or_else(|| origin.trim().strip_prefix("https://")) else {
+        return false;
+    };
+    if !names_this_device(host) {
+        return false;
+    }
+    // An address in the network is another machine's page.
+    let bare = host.strip_prefix('[').and_then(|r| r.split_once(']')).map_or_else(
+        || host.split_once(':').map_or(host, |(n, _)| n),
+        |(ip, _)| ip,
+    );
+    bare.parse::<IpAddr>().map_or(true, |ip| ip.to_canonical().is_loopback())
 }
 
 #[cfg(test)]
@@ -116,5 +166,17 @@ mod tests {
         assert!(!is_own_device(&with(&[("via", "2.0 Caddy")]), lo));
         assert!(!is_own_device(&HeaderMap::new(), Some(ip("172.18.0.1"))));
         assert!(!is_own_device(&HeaderMap::new(), None));
+        for mine in ["127.0.0.1:4243", "localhost:4243", "LOCALHOST", "[::1]:4243", "[::1]", "0.0.0.0:4243", "app.localhost:4243", "laptop:4243", "10.0.2.2:4243"] {
+            assert!(is_own_device(&with(&[("host", mine)]), lo), "{mine}");
+        }
+        for not_mine in ["node.example:4243", "node.example.", "127.0.0.1.example", "", ":4243", "a b", "127.0.0.1:4243@x", "[::1", "[::1]x", "x:y:z"] {
+            assert!(!is_own_device(&with(&[("host", not_mine)]), lo), "{not_mine:?}");
+        }
+        for page in ["http://127.0.0.1:8080", "http://localhost:8080", "https://localhost", "http://[::1]:8080"] {
+            assert!(is_own_device(&with(&[("host", "127.0.0.1:4243"), ("origin", page)]), lo), "{page}");
+        }
+        for page in ["https://page.example", "null", "", "http://192.0.2.7:8080", "http://localhost.example", "file://"] {
+            assert!(!is_own_device(&with(&[("host", "127.0.0.1:4243"), ("origin", page)]), lo), "{page:?}");
+        }
     }
 }
