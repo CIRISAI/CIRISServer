@@ -21,6 +21,8 @@ jobs:
       - uses: ./.github/actions/harness-build-setup
       - name: Edge's copy on the preview
         run: .github/edge-copy.sh c3214ab6083fda71d2bd7cc8c5d12d1f7222a146 8b2c3e24ee673f654bbe68bb4e4e89337f18730c v27.0.0
+      - name: Persist's copy (only where the branch names one)
+        run: if grep -q persist-copy Cargo.toml; then .github/persist-copy.sh 8b2c3e24ee673f654bbe68bb4e4e89337f18730c; fi
       - run: |
           cargo update -p ciris-persist -p ciris-edge -p ciris-verify-core -p ciris-crypto -p ciris-keyring 2>&1 | tail -20
           cargo build --profile harness --bin ciris-server --message-format short
@@ -28,13 +30,31 @@ jobs:
           mkdir -p out && cp target/harness/ciris-server out/${{ matrix.v }} && strip --strip-debug out/${{ matrix.v }}
       - uses: actions/upload-artifact@v4
         with: {name: "server-${{ matrix.v }}", path: "out/${{ matrix.v }}", retention-days: 14}
+  # The suites that found, seat, leave and come back, on the version with one question per room.
+  suites:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: test/0710-persist-636c}
+      - uses: ./.github/actions/harness-build-setup
+      - run: |
+          .github/edge-copy.sh c3214ab6083fda71d2bd7cc8c5d12d1f7222a146 8b2c3e24ee673f654bbe68bb4e4e89337f18730c v27.0.0
+          .github/persist-copy.sh 8b2c3e24ee673f654bbe68bb4e4e89337f18730c
+          cargo update -p ciris-persist -p ciris-edge -p ciris-verify-core -p ciris-crypto -p ciris-keyring 2>&1 | tail -4
+      - env: {RUST_MIN_STACK: "8388608"}
+        run: >-
+          cargo test --no-fail-fast --features test-anchor --message-format short
+          --test rooms_private_two_node_v62 --test chat_pair_two_node_v62 --test one_chat_v078 --test leaving_never_fails
+          --test connect_requests_v077 --test add_device_v62 --test a_second_device_joins --test room_moderation_v62
+          --test rooms_v62_rev9 --test public_invite_on_a_second_device --test one_device_handles_each_exchange
   rooms:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix: {people: [4, 5, 6, 7], round: [1, 2]}
+      matrix: {people: [4, 5, 6, 7], round: [1]}
     name: room of ${{ matrix.people }} (${{ matrix.round }})
     steps:
       - uses: actions/setup-python@v5
@@ -47,8 +67,7 @@ jobs:
           pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@test/call-scale"
           curl -fsSL -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
           chmod +x bin/b bin/c
-          pip install -q --only-binary :all: ciris-server==0.7.9 && cp "$(command -v ciris-server)" bin/a
-          for v in a b c; do bin/$v --version; done; nproc
+          for v in b c; do bin/$v --version; done; nproc
       - name: the same room with all three
         env:
           HARNESS_SCALE_NODES: ${{ matrix.people }}
@@ -60,7 +79,7 @@ jobs:
           HARNESS_SCALE_IDLE: "4"
           HARNESS_SCALE_SOURCE: ${{ github.workspace }}/vtest.avi
         run: |
-          order="a b c"; [ "${{ matrix.round }}" = 2 ] && order="c b a"
+          order="b c"; [ $(( ${{ matrix.people }} % 2 )) = 0 ] && order="c b"
           for v in $order; do
             echo "VERSION $v"
             timeout 1500 ciris-harness server call_scale --binary bin/$v --work "$RUNNER_TEMP/w-$v" --rust-log info || echo "RUN $v FAILED"
