@@ -1961,7 +1961,7 @@ async fn room_files(st: &ChatState, owner: &Owner, id: &str) -> Response {
 
 /// A file of a room, opened for its reader.
 pub(crate) struct OpenedFile {
-    pub(crate) id: RowId,
+    pub(crate) id: ciris_persist::federation::edition2::names::RowId,
     pub(crate) room: String,
     /// Sent IN a message (its bytes are in the message's own body).
     pub(crate) in_message: bool,
@@ -1977,7 +1977,7 @@ pub(crate) struct OpenedFile {
 pub(crate) enum FileRead {
     Open(OpenedFile),
     /// Withheld (or not to be decided yet): its bytes were not read.
-    Withheld { id: RowId, room: String, in_message: bool, hold: crate::room_moderation::Hold },
+    Withheld { id: ciris_persist::federation::edition2::names::RowId, room: String, in_message: bool, hold: crate::room_moderation::Hold },
 }
 
 /// **The one gate of a file's bytes**: a session, a seat in the room, the row
