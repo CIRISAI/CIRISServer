@@ -356,8 +356,9 @@ pub fn policy() -> serde_json::Value {
         // `drive.too_large` above it). Published so a client sizes its picker
         // from the node, not from a number it hardcoded (0.5.245).
         "streamed_max_bytes": crate::drive::STREAMED_FILE_CEILING,
-        // 0.6 rev1: image renditions are deleted (not day one).
-        "renditions": false,
+        // CIRISServer#1004: the reader's own node makes the copy an app may
+        // draw (`crate::renditions`).
+        "renditions": true,
     })
 }
 

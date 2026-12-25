@@ -1937,75 +1937,115 @@ async fn room_files(st: &ChatState, owner: &Owner, id: &str) -> Response {
     }
 }
 
-async fn download_file(
-    State(st): State<ChatState>,
-    headers: HeaderMap,
-    Path((id, row)): Path<(String, String)>,
-) -> Response {
-    let owner = match reader(&st, &headers).await {
-        Ok(o) => o,
-        Err(r) => return r,
-    };
-    let (room, fs) = match files_and_messages_with_a_file(&st, &owner, &id, &row).await {
-        Ok(x) => x,
-        Err(r) => return r,
-    };
+/// A file of a room, opened for its reader.
+pub(crate) struct OpenedFile {
+    pub(crate) id: RowId,
+    pub(crate) room: String,
+    /// Sent IN a message (its bytes are in the message's own body).
+    pub(crate) in_message: bool,
+    pub(crate) name: Option<String>,
+    /// The type its row declares.
+    pub(crate) declared: Option<String>,
+    pub(crate) bytes: Vec<u8>,
+    /// What moderation says of it for this reader; nothing that withholds it.
+    pub(crate) hold: Option<crate::room_moderation::Hold>,
+}
+
+/// What a reader gets of a file.
+pub(crate) enum FileRead {
+    Open(OpenedFile),
+    /// Withheld (or not to be decided yet): its bytes were not read.
+    Withheld { id: RowId, room: String, in_message: bool, hold: crate::room_moderation::Hold },
+}
+
+/// **The one gate of a file's bytes**: a session, a seat in the room, the row
+/// live and opened here, and no moderator's withhold. The original
+/// ([`download_file`]) and its preview ([`crate::renditions`]) both pass it.
+pub(crate) async fn open_file(st: &ChatState, headers: &HeaderMap, id: &str, row: &str) -> Result<FileRead, Response> {
+    let owner = reader(st, headers).await?;
+    let (room, fs) = files_and_messages_with_a_file(st, &owner, id, row).await?;
     let Some(m) = fs.iter().find(|m| rooms::hex_of(&m.id) == row || rooms::hex_of(&m.original) == row) else {
-        return crate::auth::refusal::refuse_detail(StatusCode::NOT_FOUND, "files.not_found", "That file isn't in any of your rooms.", row);
+        return Err(crate::auth::refusal::refuse_detail(
+            StatusCode::NOT_FOUND,
+            "files.not_found",
+            "That file isn't in any of your rooms.",
+            row,
+        ));
     };
     // A `file:v1` row carries no bytes (CC): they are one blob on persist's
     // blob plane, addressed by the row's `digest`.
     if let Some(why) = m.unopened {
-        return refuse(StatusCode::CONFLICT, "files.bytes_not_held", format!("the file's row did not open: {why}"));
+        return Err(refuse(StatusCode::CONFLICT, "files.bytes_not_held", format!("the file's row did not open: {why}")));
     }
     if m.status != "live" {
-        return refuse(StatusCode::GONE, "files.withdrawn", format!("the file row is {}", m.status));
+        return Err(refuse(StatusCode::GONE, "files.withdrawn", format!("the file row is {}", m.status)));
     }
     // A file sent IN a message: its bytes are in the message's own (sealed)
     // body, so they are here whenever the message opened here.
     let in_message = m.dimension != rooms::FILE_DIMENSION;
     // CC 4.5.13: a withheld (or undecided) file's bytes are not read, and not
     // served (CIRISServer#911).
-    let holds = crate::room_moderation::holds_of(&st.rooms, &room, &owner.key_id, &[m.id]).await;
-    if let Some(h) = holds.get(&m.id).filter(|h| crate::room_moderation::withholds(h)) {
-        let mut out = serde_json::json!({
-            "attestation_id": rooms::hex_of(&m.id),
-            "community_id": room.group,
-            "in_message": in_message,
-            "data_base64": null,
-        });
-        crate::room_moderation::apply_hold(&mut out, h);
-        return Json(out).into_response();
-    }
+    let hold = crate::room_moderation::holds_of(&st.rooms, &room, &owner.key_id, &[m.id]).await.remove(&m.id);
+    let hold = match hold {
+        Some(h) if crate::room_moderation::withholds(&h) => {
+            return Ok(FileRead::Withheld { id: m.id, room: room.group, in_message, hold: h })
+        }
+        h => h,
+    };
     let bytes = if in_message {
         match m.inner.as_ref().and_then(|v| v.get_text("data")).and_then(Value::as_bytes) {
-            Some(b) => Ok(b.to_vec()),
-            None => return refuse(StatusCode::NOT_FOUND, "files.bytes_not_held", "This file's contents didn't come with it, so it can't be opened on this device."),
+            Some(b) => b.to_vec(),
+            None => return Err(refuse(StatusCode::NOT_FOUND, "files.bytes_not_held", "This file's contents didn't come with it, so it can't be opened on this device.")),
         }
     } else {
-        st.rooms.file_bytes(&room, &m.id).await
+        st.rooms.file_bytes(&room, &m.id).await.map_err(answer)?
     };
-    match bytes {
-        Ok(bytes) => {
-            let get = |k: &str| m.inner.as_ref().and_then(|v| inner_text(v, k));
-            let mut out = [serde_json::json!({
-                "attestation_id": rooms::hex_of(&m.id),
-                "community_id": room.group,
-                "name": get("name"),
-                "format": get("format").or_else(|| get("mime")),
+    let get = |k: &str| m.inner.as_ref().and_then(|v| inner_text(v, k));
+    Ok(FileRead::Open(OpenedFile {
+        id: m.id,
+        room: room.group,
+        in_message,
+        name: get("name"),
+        declared: get("format").or_else(|| get("mime")),
+        bytes,
+        hold,
+    }))
+}
+
+async fn download_file(
+    State(st): State<ChatState>,
+    headers: HeaderMap,
+    Path((id, row)): Path<(String, String)>,
+) -> Response {
+    match open_file(&st, &headers, &id, &row).await {
+        Ok(FileRead::Withheld { id, room, in_message, hold }) => {
+            let mut out = serde_json::json!({
+                "attestation_id": rooms::hex_of(&id),
+                "community_id": room,
                 "in_message": in_message,
-                "size": bytes.len(),
-                "sha256": hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)),
-                "data_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),
-            })];
-            // The holds were asked above: one page read.
-            if let Some(h) = holds.get(&m.id) {
-                crate::room_moderation::apply_hold(&mut out[0], h);
-            }
-            let [out] = out;
+                "data_base64": null,
+            });
+            crate::room_moderation::apply_hold(&mut out, &hold);
             Json(out).into_response()
         }
-        Err(r) => answer(r),
+        Ok(FileRead::Open(f)) => {
+            let mut out = serde_json::json!({
+                "attestation_id": rooms::hex_of(&f.id),
+                "community_id": f.room,
+                "name": f.name,
+                "format": f.declared,
+                "in_message": f.in_message,
+                "size": f.bytes.len(),
+                "sha256": hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&f.bytes)),
+                "data_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &f.bytes),
+            });
+            // The hold was asked with the file: one page read.
+            if let Some(h) = &f.hold {
+                crate::room_moderation::apply_hold(&mut out, h);
+            }
+            Json(out).into_response()
+        }
+        Err(r) => r,
     }
 }
 
@@ -2486,6 +2526,7 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/v1/files/{attestation_id}/rename", post(file_revision_not_in_62))
         .route("/v1/files/{attestation_id}/move", post(file_revision_not_in_62))
         .merge(crate::membership_invites::routes())
+        .merge(crate::renditions::routes())
 }
 
 
