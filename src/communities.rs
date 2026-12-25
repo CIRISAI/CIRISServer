@@ -1880,7 +1880,12 @@ async fn files_and_messages_with_a_file(st: &ChatState, owner: &Owner, id: &str,
     };
     let ms = st.rooms.messages(&room, &owner.key_id).await.map_err(answer)?;
     let has_file = |m: &Message| {
-        m.dimension == rooms::FILE_DIMENSION || m.inner.as_ref().and_then(|v| inner_text(v, "t")).as_deref() == Some("file")
+        m.dimension == rooms::FILE_DIMENSION
+            || m.inner.as_ref().and_then(|v| inner_text(v, "t")).as_deref() == Some("file")
+            // A message that was taken back has no words left that say it was a
+            // file. The one asked for is kept, so that its reader hears "taken
+            // back" and not "there is none".
+            || (m.status != "live" && (rooms::hex_of(&m.id) == row || rooms::hex_of(&m.original) == row))
     };
     Ok((room, ms.into_iter().filter(has_file).collect()))
 }
