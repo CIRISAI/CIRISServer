@@ -200,6 +200,7 @@ POST	/v1/self/add-device/{link}/deny
 GET	/v1/self/age
 POST	/v1/self/age
 POST	/v1/self/associate
+GET	/v1/self/blocked
 DELETE	/v1/self/consent/capacity-analysis
 GET	/v1/self/consent/capacity-analysis
 POST	/v1/self/consent/capacity-analysis

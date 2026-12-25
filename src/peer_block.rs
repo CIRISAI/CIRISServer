@@ -687,9 +687,63 @@ async fn unblock_and_label(
     (StatusCode::OK, Json(serde_json::json!({ "data": data, "block": block }))).into_response()
 }
 
-/// The block route, on the chat state (it leaves rooms with the person's pen).
+/// `GET /v1/self/blocked` (0.7.9, asked by the Client): **whom this device
+/// refuses**, newest first: `{ "blocked": [{ key_id, display_name, since,
+/// refusal_rows }], "total" }`. A person is in no other list
+/// (`GET /v1/federation/peers` holds devices and services). Refusals in force
+/// only; a plain label is none. A store that can't answer is a 503, never an
+/// empty list: "nobody is blocked" would be a wrong comfort.
+async fn blocked(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    let owner = match require_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    if let Some(r) = require_verb(&owner, CapabilityVerb::ChatRead, "peer.block_delegation_denied") {
+        return r;
+    }
+    let node = match node_of(&st.engine).await {
+        Ok((_, pen)) => pen.iss,
+        Err(e) => return unavailable(format!("this node's key: {e}")),
+    };
+    let dir = st.engine.federation_directory();
+    let held = match refused_list(dir.as_ref(), &node).await {
+        Ok(m) => m,
+        Err(e) => return unavailable(format!("the refusals in force: {e}")),
+    };
+    st.rooms.names_ready().await;
+    let mut out: Vec<(u64, serde_json::Value)> = Vec::with_capacity(held.len());
+    for (peer, rows) in held {
+        // When it began: the oldest refusal that stands. 0: its row says none
+        // here (a legacy `refused_peers` set names no instant for one peer).
+        let mut since = 0u64;
+        for row in &rows {
+            if let Ok(ciris_persist::ask::rows::Loaded::Row(r)) = ciris_persist::ask::rows::load_row(dir.as_ref(), row).await {
+                let at = r.payload.as_ref().and_then(|p| p.get_text("asserted_at")).and_then(|v| v.as_u64()).unwrap_or(0);
+                since = if since == 0 { at } else { since.min(at) };
+            }
+        }
+        let at = i64::try_from(since).ok().filter(|n| *n > 0).and_then(chrono::DateTime::from_timestamp_millis);
+        out.push((
+            since,
+            serde_json::json!({
+                "key_id": peer,
+                "display_name": st.rooms.display_name(&owner.key_id, &peer),
+                "since": at.map(|t| t.to_rfc3339()),
+                "refusal_rows": hexes(&rows),
+            }),
+        ));
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    let list: Vec<serde_json::Value> = out.into_iter().map(|(_, v)| v).collect();
+    Json(serde_json::json!({ "blocked": list, "total": list.len() })).into_response()
+}
+
+/// The block routes, on the chat state (a block leaves rooms with the
+/// person's pen).
 pub(crate) fn routes() -> Router<ChatState> {
-    Router::new().route("/v1/federation/peers/{key_id}/trust", axum::routing::put(set_trust))
+    Router::new()
+        .route("/v1/federation/peers/{key_id}/trust", axum::routing::put(set_trust))
+        .route("/v1/self/blocked", axum::routing::get(blocked))
 }
 
 #[cfg(test)]

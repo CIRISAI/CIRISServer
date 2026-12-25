@@ -194,6 +194,16 @@ async fn a_block_refuses_the_peer_and_leaves_the_room_of_two_only() {
     assert_eq!(held.get(&bob.person).map(Vec::len), Some(1), "persist's refused_list: {held:?}");
     assert_eq!(json!(held[&bob.person][0]), rows[0], "the row persist reads is the row written");
 
+    // Bob is in the list of those blocked here, with when.
+    let (st, list) = alice.get("/v1/self/blocked").await;
+    assert_eq!(st.as_u16(), 200, "{list}");
+    assert_eq!(list["total"], json!(1), "{list}");
+    assert_eq!(list["blocked"][0]["key_id"], json!(bob.person), "{list}");
+    assert_eq!(list["blocked"][0]["refusal_rows"][0], rows[0], "{list}");
+    assert!(list["blocked"][0]["since"].as_str().is_some_and(|s| s.starts_with("20")), "{list}");
+    let (st, _) = rooms_support::call(&alice.chat, "GET", "/v1/self/blocked", None, None).await;
+    assert_eq!(st.as_u16(), 401, "the list is the owner's");
+
     // The room list no longer carries the chat of two; the other room stays.
     let (st, list) = alice.get("/v1/communities").await;
     assert_eq!(st.as_u16(), 200, "{list}");
@@ -226,6 +236,8 @@ async fn a_plain_block_is_the_label_only() {
     let (st, got) = put_body(&alice, &bob.person, json!({ "trust": "blocked", "refuse": false }), &alice.token).await;
     assert_eq!(st.as_u16(), 200, "{got}");
     assert!(refused(&alice).await.is_empty(), "refuse:false wrote a refusal");
+    let (_, list) = alice.get("/v1/self/blocked").await;
+    assert_eq!(list["total"], json!(0), "a label refuses nobody: {list}");
 }
 
 /// Unblocking withdraws a standing refusal whatever the body says; a plain
