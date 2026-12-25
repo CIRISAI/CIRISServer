@@ -1835,13 +1835,7 @@ impl MeshRuntime {
             let edge_done = tokio::time::timeout(deadline, h.shutdown(edge_share)).await.is_ok();
             let edge_ms = began.elapsed().as_millis() as u64;
             let rest = deadline.saturating_sub(began.elapsed());
-            // On a task of its own: the layer's stop holds the layer's runtime,
-            // and a stop that is let go half way drops that runtime here, in
-            // an async context, which panics. What came after the mesh in the
-            // node's own stop was then left out. Past the deadline the task
-            // goes on by itself.
-            let layer = Arc::clone(&self.layer);
-            let layer_done = tokio::time::timeout(rest, tokio::spawn(async move { layer.shutdown().await })).await.is_ok();
+            let layer_done = tokio::time::timeout(rest, self.layer.shutdown()).await.is_ok();
             let took_ms = began.elapsed().as_millis() as u64;
             if !edge_done || edge_ms >= edge_share.as_millis() as u64 {
                 tracing::warn!(
