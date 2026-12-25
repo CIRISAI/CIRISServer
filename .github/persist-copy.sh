@@ -8,6 +8,6 @@ python3 - <<'E'
 p='src/ask/key_grants/whole_room.rs'; s=open(p).read()
 old="            false => false,\n            true => match judge.is_open(dir, minter, epoch).await {"
 assert s.count(old)==1, s.count(old)
-open(p,'w').write(s.replace(old,"            false => false,\n            true if own && grants.is_empty() => true,\n            true => match judge.is_open(dir, minter, epoch).await {"))
+open(p,'w').write(s.replace(old,"            false => false,\n            true if own && !grants.iter().any(|g| g.author.as_ref() == Some(minter)) => true,\n            true => match judge.is_open(dir, minter, epoch).await {"))
 E
 git diff --stat
