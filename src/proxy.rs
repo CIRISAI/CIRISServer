@@ -164,7 +164,7 @@ async fn proxy(State(st): State<ProxyState>, req: Request) -> Response {
 
     let resp = match upstream_resp {
         Ok(r) => r,
-        Err(e) => return agent_not_answering(format!("upstream {url}: {e}")),
+        Err(e) => return agent_not_answering(not_reached(&st.upstream, &path, e)),
     };
 
     let status = resp.status();
@@ -218,6 +218,8 @@ async fn proxy_ws(st: ProxyState, req: Request) -> Response {
         st.upstream.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1),
         path_q
     );
+    // For a log line: the names of the query, never their values.
+    let asked = format!("{}{}", st.upstream, crate::http_log::shown(req.uri()));
     let headers = req.headers().clone();
     let (mut parts, _body) = req.into_parts();
     let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
@@ -226,7 +228,7 @@ async fn proxy_ws(st: ProxyState, req: Request) -> Response {
     };
     let mut up_req = match ws_url.as_str().into_client_request() {
         Ok(r) => r,
-        Err(e) => return agent_not_answering(format!("websocket upstream {ws_url}: {e}")),
+        Err(e) => return agent_not_answering(format!("websocket upstream {asked}: {e}")),
     };
     // The caller's credentials and the app's subprotocol go with it; the
     // handshake's own headers are the client library's to write.
@@ -238,7 +240,7 @@ async fn proxy_ws(st: ProxyState, req: Request) -> Response {
     up_req.headers_mut().insert(FORWARDED_BY, header::HeaderValue::from_static("node"));
     let upstream = match tokio_tungstenite::connect_async(up_req).await {
         Ok((s, _)) => s,
-        Err(e) => return agent_not_answering(format!("websocket upstream {ws_url}: {e}")),
+        Err(e) => return agent_not_answering(format!("websocket upstream {asked}: {e}")),
     };
     upgrade.on_upgrade(move |client| async move {
         use axum::extract::ws::Message as AMsg;
@@ -305,10 +307,36 @@ fn agent_answer_not_passed(cause: String) -> Response {
     )
 }
 
+/// Why the agent was not reached, for the log: the path that was asked and
+/// the cause. A query can carry a sign-in's code or a token, and a client
+/// error prints the whole address it asked, so both leave it out.
+fn not_reached(upstream: &str, path: &str, e: reqwest::Error) -> String {
+    format!("upstream {upstream}{path}: {}", e.without_url())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{routing::get, routing::post, Json};
+
+    /// The line about an agent that is not reached names the path and no
+    /// value of the query.
+    #[tokio::test]
+    async fn an_agent_not_reached_is_logged_without_the_query() {
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+            format!("http://{}", l.local_addr().expect("its address"))
+        };
+        let e = reqwest::Client::new()
+            .get(format!("{closed}/v1/auth/callback?code=SECRET"))
+            .send()
+            .await
+            .expect_err("nobody listens");
+        assert!(e.to_string().contains("SECRET"), "the client's own text no longer names the address: {e}");
+        let line = not_reached(&closed, "/v1/auth/callback", e);
+        assert!(line.starts_with(&format!("upstream {closed}/v1/auth/callback: ")), "{line}");
+        assert!(!line.contains("SECRET"), "{line}");
+    }
 
     // Spin a tiny upstream + the proxy in front of it, then drive a real request
     // through the proxy and assert it reached the upstream with path + body intact.

@@ -128,6 +128,23 @@ impl Drop for InFlight {
     }
 }
 
+/// An address as a log may hold it: the path, and of the query the names
+/// only. A query's values can be a sign-in's one-time code or a token.
+pub(crate) fn shown(uri: &axum::http::Uri) -> String {
+    let Some(q) = uri.query().filter(|q| !q.is_empty()) else {
+        return uri.path().to_owned();
+    };
+    let plain = |n: &str| !n.is_empty() && n.len() <= 40 && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    let names: Vec<String> = q
+        .split('&')
+        .map(|p| match p.split_once('=') {
+            Some((n, _)) if plain(n) => format!("{n}=…"),
+            _ => "…".to_owned(),
+        })
+        .collect();
+    format!("{}?{}", uri.path(), names.join("&"))
+}
+
 pub async fn log_error_responses(mut req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let uri = req.uri().clone();
@@ -204,13 +221,14 @@ pub async fn log_error_responses(mut req: Request, next: Next) -> Response {
         }
         return resp;
     }
+    let asked = shown(&uri);
     // Buffer the body so we can log it, then rebuild the response unchanged.
     let (parts, body) = resp.into_parts();
     let bytes = match to_bytes(body, MAX_LOG_BODY).await {
         Ok(b) => b,
         Err(e) => {
             tracing::error!(
-                %method, %uri, status = status.as_u16(),
+                %method, uri = %asked, status = status.as_u16(),
                 "request failed ({}); error body was unreadable: {e}", status.as_u16()
             );
             return Response::from_parts(parts, Body::empty());
@@ -219,12 +237,12 @@ pub async fn log_error_responses(mut req: Request, next: Next) -> Response {
     let body_str = String::from_utf8_lossy(&bytes);
     if status.is_server_error() {
         tracing::error!(
-            %method, %uri, status = status.as_u16(), body = %body_str,
+            %method, uri = %asked, status = status.as_u16(), body = %body_str,
             "request FAILED (5xx) — full error body above"
         );
     } else {
         tracing::warn!(
-            %method, %uri, status = status.as_u16(), body = %body_str,
+            %method, uri = %asked, status = status.as_u16(), body = %body_str,
             "request rejected (4xx) — full error body above"
         );
     }
@@ -246,6 +264,19 @@ mod tests {
             id: id.map(str::to_owned),
             answered,
         }
+    }
+
+    /// A failed request's address in the log: the names of its query, never
+    /// their values.
+    #[test]
+    fn a_logged_address_holds_no_value_of_its_query() {
+        let of = |s: &str| shown(&s.parse::<axum::http::Uri>().expect("an address"));
+        assert_eq!(of("/v1/chat?limit=50&before=abc"), "/v1/chat?limit=…&before=…");
+        assert_eq!(of("/v1/auth/oauth/google/callback?code=4/SECRET&state=SECRET"), "/v1/auth/oauth/google/callback?code=…&state=…");
+        assert_eq!(of("/v1/x?SECRET"), "/v1/x?…");
+        assert_eq!(of("/v1/x?SEC%20RET=1"), "/v1/x?…");
+        assert_eq!(of("/v1/x"), "/v1/x");
+        assert!(!include_str!("http_log.rs").contains(&["%", "uri,"].concat()), "a line logs the whole address");
     }
 
     /// The line of a caller who went away: the route, the call's id, how long,

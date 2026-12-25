@@ -1373,26 +1373,16 @@ impl HttpProviderClient {
         })
     }
 
-    /// Google native id_token verify — `_verify_google_id_token`: GET
-    /// `oauth2.googleapis.com/tokeninfo?id_token=…`, then validate aud (if any
-    /// configured audiences), iss ∈ google issuers, exp, and require `sub`.
+    /// Google native id_token verify — `_verify_google_id_token`: asks
+    /// `oauth2.googleapis.com/tokeninfo` ([`google_tokeninfo`]), then validates
+    /// aud (if any configured audiences), iss ∈ google issuers, exp, and
+    /// requires `sub`.
     async fn verify_google_native(
         &self,
         id_token: &str,
         allowed_audiences: &[String],
     ) -> Result<OAuthIdentity, String> {
-        let info: serde_json::Value = self
-            .http
-            .get("https://oauth2.googleapis.com/tokeninfo")
-            .query(&[("id_token", id_token)])
-            .send()
-            .await
-            .map_err(|e| format!("google tokeninfo: {e}"))?
-            .error_for_status()
-            .map_err(|_| "Google could not verify this ID token.".to_string())?
-            .json()
-            .await
-            .map_err(|e| format!("google tokeninfo decode: {e}"))?;
+        let info = google_tokeninfo(&self.http, GOOGLE_TOKENINFO_URL, id_token).await?;
 
         // aud — FAIL CLOSED. "No audiences configured" is not "any audience is
         // acceptable": skipping the check accepts an id_token minted for SOMEONE
@@ -2343,6 +2333,23 @@ fn redirect_refusal(uri: &str) -> Option<&'static str> {
 }
 
 /// [`redirect_refusal`] as a predicate (the unit tests read it this way).
+
+const GOOGLE_TOKENINFO_URL: &str = "https://oauth2.googleapis.com/tokeninfo";
+
+/// Google's reading of an ID token. It goes in the body, and no error names
+/// the address that was asked: an error's text reaches the answer and the log.
+async fn google_tokeninfo(http: &reqwest::Client, endpoint: &str, id_token: &str) -> Result<serde_json::Value, String> {
+    http.post(endpoint)
+        .form(&[("id_token", id_token)])
+        .send()
+        .await
+        .map_err(|e| format!("google tokeninfo: {}", e.without_url()))?
+        .error_for_status()
+        .map_err(|_| "Google could not verify this ID token.".to_string())?
+        .json()
+        .await
+        .map_err(|e| format!("google tokeninfo decode: {}", e.without_url()))
+}
 
 /// Google tokeninfo's `exp` (seconds, a string or a number): required, and
 /// in the future. The Apple path requires it the same way (jsonwebtoken's
@@ -4072,6 +4079,42 @@ mod tests {
             "provider exchange(s) {missing:?} do not send code_verifier — PKCE would be \
              advertised in the authorize URL and unenforced at the token endpoint"
         );
+    }
+
+    /// The ID token goes to Google in the body, and it is in no error: not
+    /// when Google can't be reached, and not when its answer doesn't decode.
+    #[tokio::test]
+    async fn an_id_token_is_in_no_address_and_in_no_error() {
+        use std::sync::{Arc, Mutex};
+        const TOKEN: &str = "eyJhbGciOi.SECRET-ID-TOKEN.c2ln";
+        let http = reqwest::Client::new();
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+            l.local_addr().expect("its address")
+        };
+        let e = google_tokeninfo(&http, &format!("http://{closed}/tokeninfo"), TOKEN).await.expect_err("nobody listens");
+        assert!(e.starts_with("google tokeninfo: "), "{e}");
+        assert!(!e.contains("SECRET"), "the token is in the error: {e}");
+
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let kept = Arc::clone(&seen);
+        let app = axum::Router::new().route(
+            "/tokeninfo",
+            axum::routing::post(move |uri: axum::http::Uri, body: String| async move {
+                kept.lock().unwrap().push((uri.to_string(), body));
+                "no json"
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let at = l.local_addr().expect("its address");
+        tokio::spawn(async move { axum::serve(l, app).await });
+        let e = google_tokeninfo(&http, &format!("http://{at}/tokeninfo"), TOKEN).await.expect_err("no json");
+        assert!(e.starts_with("google tokeninfo decode: "), "{e}");
+        assert!(!e.contains("SECRET"), "the token is in the error: {e}");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "asked once: {seen:?}");
+        assert_eq!(seen[0].0, "/tokeninfo", "the token is in the address");
+        assert!(seen[0].1.contains("SECRET-ID-TOKEN"), "Google never got the token: {}", seen[0].1);
     }
 
     #[test]
