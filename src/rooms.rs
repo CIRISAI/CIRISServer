@@ -340,42 +340,6 @@ fn voice_entries(cites: &[Digest32]) -> pr::VoiceEntries<'_> {
     }
 }
 
-/// The keys a mint is granted to by its holder's sweep ([`RoomsHost::reach_mint`]),
-/// from persist's `unreached` keys of the mint (CC 4.4.3.22):
-/// - never this node's own key (`own`), which holds it;
-/// - a mint of ANOTHER voice (`forward`): only keys of the holder's own voice
-///   (a voice forwards a key it holds to its own other keys, CC 3.3.2);
-/// - this voice's CURRENT epoch: every unreached key;
-/// - an EARLIER epoch of this voice: only keys of a voice that already holds
-///   it through another key (a member's later device), never a new member,
-///   one who came back under a new room key included (CC 4.4.3.16: "no
-///   earlier epoch's"). A voice holds it when one of its keys in the wrap set
-///   is not unreached, or is `own`. The same rule as persist's `owed_by`
-///   (`ask::owed`, `epoch_grants`), there with "current" read as the highest
-///   epoch held, here as the minter's open key.
-pub(crate) fn epoch_recipients(
-    unreached: Vec<seats::WrapTo>,
-    wrap: &[seats::WrapTo],
-    own: &str,
-    writer_voice: &str,
-    forward: bool,
-    is_current: bool,
-) -> Vec<seats::WrapTo> {
-    let unreached_keys: BTreeSet<&str> = unreached.iter().map(|t| t.key.as_str()).collect();
-    let holding: BTreeSet<&str> = wrap
-        .iter()
-        .filter(|t| t.key == own || !unreached_keys.contains(t.key.as_str()))
-        .map(|t| t.voice.as_str())
-        .collect();
-    unreached
-        .iter()
-        .filter(|t| t.key != own)
-        .filter(|t| !forward || t.voice == writer_voice)
-        .filter(|t| forward || is_current || holding.contains(t.voice.as_str()))
-        .cloned()
-        .collect()
-}
-
 fn store(e: impl std::fmt::Display) -> Refusal {
     Refusal::new(503, "chat.store_unavailable", e.to_string())
 }
@@ -4561,15 +4525,6 @@ impl RoomsHost {
                 return Ok(Vec::new());
             }
         }
-        // Every key of every seated voice but the one writing (this voice's
-        // other keys, a person's later devices, are recipients too).
-        let own = identity_ref(&w.pen.kid);
-        let wrap: Vec<seats::WrapTo> = self
-            .wrap_set(&room.group)
-            .await?
-            .into_iter()
-            .filter(|t| t.key != own)
-            .collect();
         // ONE KEY OF A VOICE MINTS. An epoch is named (the minting voice,
         // its number), and two keys of one voice (a person's two devices)
         // that each mint "epoch 1" make two different keys under one name:
@@ -4577,10 +4532,12 @@ impl RoomsHost {
         // device seals (harness 12-12: the contact read neither device of
         // the person). So a further key of a voice (a later device's own
         // room key) waits for the voice's key from the voice's first key,
-        // which reaches it by `reach_mint`; with the first key gone, the
+        // which reaches it by `grant_held`; with the first key gone, the
         // lowest key of the voice mints.
         if voice.of_voice.is_some() {
-            let siblings: Vec<&str> = wrap.iter().filter(|t| t.voice == minter).map(|t| t.key.as_str()).collect();
+            let own = identity_ref(&w.pen.kid);
+            let wrap = self.wrap_set(&room.group).await?;
+            let siblings: Vec<&str> = wrap.iter().filter(|t| t.key != own).filter(|t| t.voice == minter).map(|t| t.key.as_str()).collect();
             let first_live = siblings.iter().any(|k| *k == minter);
             let lower_live = siblings.iter().any(|k| *k < own.as_str());
             if first_live || lower_live {
@@ -4601,192 +4558,126 @@ impl RoomsHost {
             let e = g.k().next_epoch(&rid, &minter);
             g.k().mint(&rid, &minter, e, at).await.map_err(keys_err)?
         };
-        tracing::info!(room = %room.group, epoch = name.epoch, recipients = wrap.len(), "rooms: minted an epoch key");
-        self.grant(room, w, voice, &name, handle, &wrap).await
+        tracing::info!(room = %room.group, epoch = name.epoch, "rooms: minted an epoch key");
+        self.grant_held(room, w, voice, &[(name, handle)]).await
     }
 
-    /// Grant the key under `handle` to `recipients` (each a key of a seated
-    /// voice), one `key_grant:epoch:v1` row each.
-    async fn grant(
+    /// Grant each mint of `held` to every key of the room that may have it now
+    /// and does not: one `key_grant:epoch:v1` row each. Persist answers for all
+    /// of them in one reading of the room (`key_grants::grantable_all`):
+    /// - a mint of THIS voice: while it is open, every key it has not reached;
+    ///   once it is closed, only further keys of a voice that holds it (CC
+    ///   4.4.3.16: a new member gets "no earlier epoch's");
+    /// - a mint of ANOTHER voice: only further keys of this voice, so that a
+    ///   person's new device reads the room while the others are away.
+    ///
+    /// Until 0.7.9 every mint was asked about on its own, and each question
+    /// read the room's whole roster: a room of six took minutes (#1121).
+    ///
+    /// The answer: the keys whose record states no key to wrap to.
+    async fn grant_held(
         &self,
         room: &RoomView,
         w: &Writer,
         voice: &Voice,
-        name: &KeyName,
-        handle: ciris_edge::rooms::keys::KeyHandle,
-        recipients: &[seats::WrapTo],
+        held: &[(KeyName, ciris_edge::rooms::keys::KeyHandle)],
     ) -> Result<Vec<String>, Refusal> {
-        let head = self.head(&room.group).await?;
-        let vhead = voice.head().map_err(store)?;
-        // Persist 62.8.0: a grant concludes only where its SIGNING key is
-        // placed in the signer's voice in the row's own past, so the row
-        // names the heads of this voice's key roster that seat the signing
-        // key (empty for a voice's first key). And a grant of ANOTHER
-        // voice's mint, a holder's forward, concludes only where it cites
-        // the grant that entitles it: the concluding grant of that mint to
-        // this voice.
-        let own = identity_ref(&w.pen.kid);
-        let signer_roster: Vec<RowId> = self
-            .wrap_set(&room.group)
-            .await
-            .ok()
-            .and_then(|ws| ws.into_iter().find(|t| t.voice == w.iss() && t.key == own))
-            .map(|t| t.roster_heads)
-            .unwrap_or_default();
-        let entitling: Option<RowId> = if name.minter == w.iss() {
-            None
-        } else {
-            match self.entitling_grant(&room.group, w.iss(), name).await {
-                Some(row) => Some(row),
-                None => {
-                    tracing::debug!(room = %room.group, minter = %name.minter, epoch = name.epoch,
-                        "rooms: no concluding grant of this mint to this voice is held; nothing is forwarded yet");
-                    return Ok(Vec::new());
-                }
-            }
-        };
-        // CC 4.4.3.22 (Kernel `epoch::mint_covers`, `seal_under`): a mint is
-        // open only where EVERY grant row of it has every removal of the room
-        // in its past: removals, resignations, and the room keys evicted from
-        // the voice of a member who stays (`seats::room_removals`). A
-        // resignation is no head, and an eviction lives on its voice's own
-        // roster, so `refs.head` does not carry them: each grant cites those
-        // its head does not have in its past (round 5; Persist 63.4.0 reads a
-        // mint that does not cover them as closed: nobody new is owed it).
-        let removals = self.removals_to_cite(&room.group, &head).await;
+        use ciris_persist::ask::key_grants as kg;
         let mut excluded = Vec::new();
-        for r in recipients {
-            let Some(kem) = self.kem_of(&r.key).await? else {
-                excluded.push(r.key.clone());
-                continue;
-            };
-            let Ok(kem): Result<[u8; 1216], _> = kem.try_into() else {
-                excluded.push(r.key.clone());
-                continue;
-            };
-            let g = {
-                let kg = self.keys().await?;
-                kg.k().grant_to_room_key(&handle, &kem).await.map_err(keys_err)?
-            };
-            // CC rc23 3.3.2 (persist v62.3, #1323): addressed to the VOICE,
-            // `recipient_key` the one key the wrap is to, citing the heads of
-            // the voice's key roster that seat it.
-            let axis = GrantAxis::Epoch {
-                community: &room.group,
-                minter: &name.minter,
-                epoch: name.epoch,
-            };
-            let placement = GrantAt::PrivateRoom {
-                kind: GroupKind::Community,
-                id: &room.group,
-                head: &head,
-                voice: &vhead,
-            };
-            let mut cited = r.roster_heads.clone();
-            for x in &removals {
-                if !cited.contains(x) {
-                    cited.push(*x);
-                }
+        if held.is_empty() {
+            return Ok(excluded);
+        }
+        let dir = self.engine.federation_directory();
+        let own = identity_ref(&w.pen.kid);
+        let iss = w.iss().to_owned();
+        let asked: Vec<(String, u64)> = held.iter().map(|(n, _)| (n.minter.clone(), n.epoch)).collect();
+        let answer = kg::grantable_all(dir.as_ref(), &room.group, &asked, kg::GrantSigner { voice: &iss, key: &own })
+            .await
+            .map_err(|e| said(503, "community.undecided", "The room has no member list yet.", format!("persist key_grants::grantable_all({}): {e}", room.group)))?;
+        if !answer.signer_seated {
+            tracing::debug!(room = %room.group, "rooms: this device's key has no seat here yet; it grants nothing");
+            return Ok(excluded);
+        }
+        let vhead = voice.head().map_err(store)?;
+        for m in &answer.mints {
+            let Some((name, handle)) = held.iter().find(|(n, _)| n.minter == m.minter && n.epoch == m.epoch) else { continue };
+            if !m.waiting.is_empty() || !m.failed.is_empty() {
+                tracing::debug!(room = %room.group, minter = %m.minter, epoch = m.epoch, waits_on = m.waiting.len(), failed = ?m.failed,
+                    "rooms: who still needs this mint is not fully decided");
             }
-            let to = pr::GrantTo { voice: &r.voice, key: &r.key, roster: &cited };
-            let d = match &entitling {
-                None => pr::key_grant_signed(&w.pen, &signer_roster, &to, &axis, &placement, g.algorithm, &g.wrapped_dek, now_ms()),
-                Some(e) => pr::forward_grant(&w.pen, &signer_roster, &to, e, &axis, &placement, g.algorithm, &g.wrapped_dek, now_ms()),
+            let forwarded = m.minter != iss;
+            // A holder's forward concludes only where it cites the grant that
+            // entitles it (Persist 62.8.0).
+            if forwarded && m.entitling.is_none() {
+                continue;
             }
-            .map_err(|e| write_failed("key_grant", e))?;
-            self.sign_put(w, &d, "key_grant").await?;
+            // One mint that can't be handed on never stops the others.
+            match self.grant_mint(room, w, &vhead, &answer.signer_roster_heads, name, handle, m, &own).await {
+                Ok(none) => excluded.extend(none),
+                Err(e) => tracing::debug!(refusal = %e, room = %room.group, epoch = m.epoch, "rooms: a mint's reach waits"),
+            }
         }
         Ok(excluded)
     }
 
-    /// The room's removals (`seats::room_removals`) the roster head `head`
-    /// does not have in its past (`rows::past`): what a grant row of a mint
-    /// cites so the mint covers them. A read that fails cites every removal
-    /// held (a cite already in the past changes nothing).
-    async fn removals_to_cite(&self, group: &str, head: &Digest32) -> Vec<RowId> {
-        let Some(gid) = seats::group_id32(group) else { return Vec::new() };
-        let dir = self.engine.federation_directory();
-        let removals = match seats::room_removals(dir.as_ref(), &gid).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::info!(room = %group, error = %e, "rooms: the room's removals are not readable; a grant cites none");
-                return Vec::new();
-            }
-        };
-        if removals.is_empty() {
-            return removals;
-        }
-        let past = rows::past(dir.as_ref(), &BTreeSet::from([RowId(*head)])).await.unwrap_or_default();
-        removals.into_iter().filter(|r| !past.contains(r)).collect()
-    }
-
-    /// The grant that entitles this voice to forward `name`'s key: a
-    /// concluding `key_grant:epoch` of that mint (room, minter, epoch) to a
-    /// key of `voice` (the minter's own, or an earlier forward).
-    async fn entitling_grant(&self, group: &str, voice: &str, name: &KeyName) -> Option<RowId> {
-        let dir = self.engine.federation_directory();
-        let held = ciris_persist::ask::key_grants::concluded_grants_to(dir.as_ref(), &voice.to_owned()).await.ok()?;
-        for (row, _) in held {
-            let Ok(rows::Loaded::Row(r)) = rows::load_row(dir.as_ref(), &row).await else { continue };
-            let Some(p) = r.payload.as_ref() else { continue };
-            let same = text_of(p, "community").as_deref() == Some(group)
-                && text_of(p, "minter").as_deref() == Some(name.minter.as_str())
-                && p.get_text("epoch").and_then(Value::as_u64) == Some(name.epoch);
-            if same {
-                return Some(row);
-            }
-        }
-        None
-    }
-
-    /// Grant one mint of this voice to every key of the room it has not
-    /// reached (persist `key_grants::unreached`, CC 4.4.3.22): a member
-    /// seated since, or a later device of a seated person. This node's own
-    /// key is left out (it holds the key).
-    async fn reach_mint(
+    /// The grant rows of one mint, to the recipients Persist named.
+    #[allow(clippy::too_many_arguments)]
+    async fn grant_mint(
         &self,
         room: &RoomView,
         w: &Writer,
-        voice: &Voice,
+        vhead: &Digest32,
+        signer_roster: &[RowId],
         name: &KeyName,
-        handle: ciris_edge::rooms::keys::KeyHandle,
+        handle: &ciris_edge::rooms::keys::KeyHandle,
+        m: &ciris_persist::ask::key_grants::MintToGrant,
+        own: &str,
     ) -> Result<Vec<String>, Refusal> {
-        let dir = self.engine.federation_directory();
-        let own = identity_ref(&w.pen.kid);
-        // A mint of THIS voice goes to every key it has not reached. A mint
-        // of another voice that this node holds goes only to the keys of
-        // this node's own voice: the person's own later devices. The minter
-        // reaches them too when it is online; until then the person's
-        // device that holds the key forwards it to their new one, so a
-        // device added while the other member is away still reads the room.
-        let own_voice_only = name.minter != w.iss();
-        let unreached =
-            ciris_persist::ask::key_grants::unreached(dir.as_ref(), &room.group, &name.minter, name.epoch)
-                .await
-                .map_err(|e| said(503, "community.undecided", "The room has no member list yet.", format!("persist key_grants::unreached({}): {e}", room.group)))?;
-        // CC 4.4.3.16: a new member gets the CURRENT epoch only, "and no
-        // earlier epoch's". A mint of this voice that is not its open current
-        // epoch goes only to keys of a voice that already holds it (a
-        // member's later device); the wrap set says which voices hold it.
-        let is_current = own_voice_only || {
-            let g = self.keys().await?;
-            g.k().current_key(&RoomId(room.group.clone()), &name.minter).map(|(n, _)| n.epoch) == Some(name.epoch)
-        };
-        let wrap = if is_current { Vec::new() } else { self.wrap_set(&room.group).await? };
-        // TO BE REPLACED by one call when the server builds on the Persist
-        // revision with `ask::key_grants::grantable(dir, community, minter,
-        // epoch)` (its `unreached` = the keys that may be granted the mint
-        // now: a further key of a voice that already holds it, any other key
-        // only while the mint is open). `unreached` above, `is_current`, the
-        // wrap read and `epoch_recipients` then go; the own-key and
-        // own-voice-only filters of a forward stay.
-        let to = epoch_recipients(unreached, &wrap, &own, w.iss(), own_voice_only, is_current);
-        if to.is_empty() {
-            return Ok(Vec::new());
+        let mut excluded = Vec::new();
+        let mut sent = 0usize;
+        let mut later = 0usize;
+        for r in m.to.iter().filter(|r| r.to.key != own) {
+            // The recipient and the minter are seated under different heads
+            // (two people let in at the same moment): no grant can conclude
+            // before the heads are joined (#1124). Persist names it again.
+            let Some(head) = &r.head else {
+                later += 1;
+                continue;
+            };
+            let Some(kem) = r.kem_xwing_pubkey.as_ref().and_then(|k| <[u8; 1216]>::try_from(k.as_slice()).ok()) else {
+                excluded.push(r.to.key.clone());
+                continue;
+            };
+            let g = {
+                let keys = self.keys().await?;
+                keys.k().grant_to_room_key(handle, &kem).await.map_err(keys_err)?
+            };
+            // CC rc23 3.3.2 (persist v62.3, #1323): addressed to the VOICE,
+            // `recipient_key` the one key the wrap is to. It cites the heads
+            // of the voice's key roster that seat it, the room's other heads,
+            // and every removal no head has in its past (CC 4.4.3.22).
+            let mut cited = r.to.roster_heads.clone();
+            for x in &r.cite {
+                if !cited.contains(x) {
+                    cited.push(*x);
+                }
+            }
+            let axis = GrantAxis::Epoch { community: &room.group, minter: &name.minter, epoch: name.epoch };
+            let placement = GrantAt::PrivateRoom { kind: GroupKind::Community, id: &room.group, head: &head.0, voice: vhead };
+            let to = pr::GrantTo { voice: &r.to.voice, key: &r.to.key, roster: &cited };
+            let d = match &m.entitling {
+                None => pr::key_grant_signed(&w.pen, signer_roster, &to, &axis, &placement, g.algorithm, &g.wrapped_dek, now_ms()),
+                Some(e) => pr::forward_grant(&w.pen, signer_roster, &to, e, &axis, &placement, g.algorithm, &g.wrapped_dek, now_ms()),
+            }
+            .map_err(|e| write_failed("key_grant", e))?;
+            self.sign_put(w, &d, "key_grant").await?;
+            sent += 1;
         }
-        tracing::info!(room = %room.group, epoch = name.epoch, minter = %name.minter, keys = to.len(),
-            forwarded = own_voice_only, "rooms: granting a mint to keys it has not reached");
-        self.grant(room, w, voice, name, handle, &to).await
+        if sent + later > 0 {
+            tracing::info!(room = %room.group, epoch = name.epoch, minter = %name.minter, keys = sent, waiting_for_one_roster = later,
+                forwarded = m.entitling.is_some(), "rooms: granted a mint to keys it had not reached");
+        }
+        Ok(excluded)
     }
 
     /// Every mint this node holds in the room, each to the keys it has not
@@ -4830,16 +4721,11 @@ impl RoomsHost {
             let g = self.keys().await?;
             g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
             // Every key this node holds in the room: its own mints, and the
-            // mints of other voices, which `reach_mint` forwards only to this
-            // voice's own later keys.
+            // mints of other voices, which go only to this voice's own later
+            // keys.
             g.k().keys_of(&rid).into_iter().collect()
         };
-        for (name, handle) in mine {
-            if let Err(e) = self.reach_mint(room, &w, v, &name, handle).await {
-                tracing::debug!(refusal = %e, room = %room.group, epoch = name.epoch, "rooms: a mint's reach waits");
-            }
-        }
-        Ok(())
+        self.grant_held(room, &w, v, &mine).await.map(drop)
     }
 
     /// The wrap set: persist's `seats::wrap_set_to`, each key with its voice
@@ -8273,7 +8159,7 @@ impl RoomsHost {
                 // once its seat concludes (the admission sweep reaches it
                 // when it concludes later).
                 let _ = joiner;
-                self.reach_mint(&room, w, voice, &name, handle).await?;
+                self.grant_held(&room, w, voice, &[(name, handle)]).await?;
             }
             None => {
                 self.ensure_mint(room, w, voice).await?;
