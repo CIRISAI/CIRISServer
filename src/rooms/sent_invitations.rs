@@ -34,6 +34,10 @@ pub struct SentInvitation {
     /// When their yes was read here (0.7.10): from then on the members decide.
     #[serde(default)]
     pub accepted_ms: Option<u64>,
+    /// When it turned out that their yes can't be used: a new invitation is
+    /// needed.
+    #[serde(default)]
+    pub lapsed_ms: Option<u64>,
     /// When they were first seen in the room.
     #[serde(default)]
     pub joined_ms: Option<u64>,
@@ -58,6 +62,14 @@ impl SentInvitation {
         } else {
             Some("pending")
         }
+    }
+}
+
+impl SentInvitation {
+    /// They had said yes, are not in, and that yes can't be used any more.
+    #[must_use]
+    pub fn accepted_lapsed(&self, state: &str) -> bool {
+        self.lapsed_ms.is_some() && matches!(state, "pending" | "expired")
     }
 }
 
@@ -98,6 +110,7 @@ impl RoomsHost {
                 expires_ms,
                 declined_ms: None,
                 accepted_ms: None,
+                lapsed_ms: None,
                 joined_ms: None,
             };
             voices.put_sent_invitation(room, &i).await
@@ -123,23 +136,39 @@ impl RoomsHost {
     /// `invitee` said yes, with a key proven to be theirs, and is not in `room`
     /// yet.
     pub(super) async fn sent_invitation_accepted(&self, room: &str, invitee: &str) {
-        self.set_accepted(room, invitee, Some(now_ms())).await;
+        self.set_answer(room, invitee, |i| {
+            let new = i.accepted_ms.is_none();
+            if new {
+                (i.accepted_ms, i.lapsed_ms) = (Some(now_ms()), None);
+            }
+            new
+        })
+        .await;
     }
 
-    /// The yes of `invitee` led nowhere, and a new one is needed.
-    pub(super) async fn sent_invitation_open_again(&self, room: &str, invitee: &str) {
-        self.set_accepted(room, invitee, None).await;
+    /// The yes of `invitee` can't be used any more, and a new invitation is
+    /// needed. `theirs`: false where it was not shown to be theirs at all; then
+    /// only a yes that was in the list is taken back.
+    pub(super) async fn sent_invitation_lapsed(&self, room: &str, invitee: &str, theirs: bool) {
+        self.set_answer(room, invitee, |i| {
+            let was = theirs || i.accepted_ms.is_some();
+            if was {
+                (i.accepted_ms, i.lapsed_ms) = (None, Some(now_ms()));
+            }
+            was
+        })
+        .await;
     }
 
-    async fn set_accepted(&self, room: &str, invitee: &str, at_ms: Option<u64>) {
+    /// Change what is kept of the invitation; `change` answers whether it did.
+    async fn set_answer(&self, room: &str, invitee: &str, change: impl FnOnce(&mut SentInvitation) -> bool) {
         let Ok(voices) = self.voices().await else { return };
         let Ok(Some(mut i)) = voices.sent_invitation(room, invitee).await else { return };
-        if i.accepted_ms.is_some() == at_ms.is_some() {
+        if !change(&mut i) {
             return;
         }
-        i.accepted_ms = at_ms;
         if let Err(e) = voices.put_sent_invitation(room, &i).await {
-            tracing::warn!(room, error = %e, "rooms: that an invitation was accepted is not kept");
+            tracing::warn!(room, error = %e, "rooms: what became of a yes to an invitation is not kept");
         }
     }
 
@@ -184,6 +213,7 @@ mod tests {
             expires_ms: 100,
             declined_ms: None,
             accepted_ms: None,
+            lapsed_ms: None,
             joined_ms: None,
         }
     }
@@ -201,6 +231,10 @@ mod tests {
         assert_eq!(yes.state(false, 50), Some("accepted"));
         assert_eq!(yes.state(false, 500), Some("accepted"), "never expired after a yes");
         assert_eq!(yes.state(true, 500), Some("joined"));
+        let lapsed = SentInvitation { lapsed_ms: Some(30), ..sent() };
+        assert_eq!(lapsed.state(false, 50), Some("pending"));
+        assert!(lapsed.accepted_lapsed("pending") && lapsed.accepted_lapsed("expired"));
+        assert!(!lapsed.accepted_lapsed("joined") && !lapsed.accepted_lapsed("accepted") && !sent().accepted_lapsed("pending"));
         // Kept by 0.7.9, which had no such mark.
         let old: SentInvitation = serde_json::from_str(r#"{"proposal":"p","by":"a","invitee":"b","sent_ms":1,"expires_ms":9}"#).expect("reads");
         assert_eq!(old.state(false, 5), Some("pending"));
