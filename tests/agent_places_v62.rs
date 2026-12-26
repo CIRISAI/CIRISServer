@@ -310,8 +310,12 @@ async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
     let ferry = json!({"said": "it leaves at nine"});
     let read = until(60, || async { (b.says("notes/ferry").await? == ferry).then_some(()) }).await;
     assert!(read.is_some(), "B reads {:?}", b.says("notes/ferry").await);
-    let told = b.state.changes(seen);
-    assert!(told.nodes.iter().any(|n| n.node_id == "notes/ferry"), "{told:?}");
+    let told = b
+        .waits_for("the change its brain is told of", || async {
+            let told = b.state.changes(seen);
+            told.nodes.iter().any(|n| n.node_id == "notes/ferry").then_some(told)
+        })
+        .await;
     assert_eq!(told.about.agent, Some(a.key.clone()));
     assert_eq!(b.says("notes/harbour").await, Some(json!({"said": "nothing yet", "seen": "B"})));
     b.puts_again("notes/harbour").await;
@@ -394,7 +398,7 @@ async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
     // 9. The agent asks its owner from B, as the one agent it is. They answer
     // on A with their own key, and what follows on B is the agent's as well.
     let (reason, text) = ("11".repeat(32), "ab".repeat(32));
-    let asked = deferral::emit_deferral_request(&b.brain, "deferral-b", &reason, None).await.expect("B asks");
+    let asked = deferral::emit_deferral_request(&b.brain, "deferral-b", &reason).await.expect("B asks");
     b.node.mesh.as_ref().unwrap().store_changed().await;
     a.waits_for("what the agent asks on B", || async {
         let of = deferral::deferrals_of(&a.brain, None).await.ok()?;
@@ -471,6 +475,93 @@ async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
     let here = places::here(&fresh).await.expect("read").expect("an agent runs here");
     assert_eq!((here.agent.as_str(), here.owner.as_deref()), (b.key.as_str(), None), "nobody's, and nobody else's place");
     assert!(ends::load(&b.node.home).expect("read").is_empty(), "the ends have concluded there");
+
+    a.down().await;
+    b.down().await;
+}
+
+/// The home an agent BEGAN on is started over while the agent runs on another
+/// device of its owner's too. Its store is gone, the keys of the home are kept,
+/// and the person claims it once more with theirs. The agent there is the one it
+/// was, and it gets back what it had kept from the other place. What its brain
+/// wrote before it heard of that (every fresh home writes settings, and edits
+/// them) replaces nothing the agent knows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_home_an_agent_began_on_is_started_over() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,ciris_server::agent_state=info,ciris_server::agent_places=info,ciris_server::auth::ownership=info")
+        .with_ansi(false)
+        .try_init();
+    let al: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let bl: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let a = Home::up(rooms_support::node_with_agent("sta", 0x41, 0x42, Some((al, Vec::new())), true).await).await;
+    a.node.claimed.as_ref().expect("A is claimed");
+    let ada = a.node.person.clone();
+    a.waits_for("its owner", || async { (a.about() == (Some(a.key.clone()), 1, 0)).then_some(()) }).await;
+    a.keep("notes/harbour", json!({"said": "meet at the old harbour"})).await;
+    a.keep("notes/ferry", json!({"said": "it leaves at nine"})).await;
+    let b = Home::up(rooms_support::node_with_agent("stb", 0x43, 0x44, Some((bl, vec![al])), false).await).await;
+    add_device(&a.node, &b.node).await;
+    b.waits_for("its owner", || async { (b.about() == (Some(b.key.clone()), 1, 0)).then_some(()) }).await;
+    b.joins(&a.key).await;
+    let one = (Some(a.key.clone()), 2, 0);
+    for home in [&a, &b] {
+        home.waits_for("the one agent", || async { (home.about() == one).then_some(()) }).await;
+    }
+    b.waits_for("what A knew", || async { b.says("notes/ferry").await }).await;
+    assert!(b.brain.agent_graph_forget_node("notes/ferry", GraphScope::Local).await.expect("forgotten"));
+    b.keep("notes/mill", json!({"said": "bring the lamp"})).await;
+    a.waits_for("what B did", || async {
+        (a.says("notes/mill").await.is_some() && a.read("notes/ferry").await.is_none()).then_some(())
+    })
+    .await;
+
+    // The person starts A over: the node is nobody's, the agent stays theirs.
+    let end = ends::sign_ends(&a.node.engine, a.node.pen.signer(), &a.node.node_key).await.expect("signed").expect("an owner");
+    let agent = ends::sign_agent_ends(&a.brain, a.node.pen.signer(), &a.node.node_key).await;
+    assert!(matches!(agent, AgentEnds::RunsElsewhere), "the agent runs on B too");
+    ends::save(&a.node.home, &end).expect("kept in the home");
+    ends::note_ended(&end);
+    ends::put_all(&a.brain, &end).await;
+    a.node.mesh.as_ref().unwrap().store_changed().await;
+    let of_b = b.brain.federation_directory();
+    b.waits_for("the end of A as a device of Ada's", || async {
+        (ownership::nodes_owned_by(of_b.as_ref(), &ada).await.ok()? == [b.node.node_key.clone()]).then_some(())
+    })
+    .await;
+
+    // They claim it once more, with nobody else there. The brain writes what it
+    // writes on every fresh home, and changes some of it.
+    let away: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let a = Home::up(a.ends().await.started_over(0x41, 0x42, away, Vec::new()).await).await;
+    a.node.claimed.as_ref().expect("A is claimed again");
+    assert_eq!(a.node.person, ada);
+    a.waits_for("its owner", || async { (a.about() == (Some(a.key.clone()), 1, 0)).then_some(()) }).await;
+    assert_eq!(a.read("notes/harbour").await, None, "an empty store");
+    for said in ["a fresh start", "a fresh start, and changed at once", "a fresh start, and changed again"] {
+        a.keep("notes/harbour", json!({ "said": said })).await;
+        a.keep("notes/ferry", json!({ "said": said })).await;
+    }
+    a.keep("notes/tide", json!({"said": "low at noon"})).await;
+    b.keep("notes/harbour", json!({"said": "the harbour is closed"})).await;
+
+    // Then the two find each other again.
+    let a = Home::up(a.ends().await.started_again(al, vec![bl]).await).await;
+    for home in [&a, &b] {
+        home.waits_for("the one agent", || async { (home.about() == one).then_some(()) }).await;
+        home.waits_for("what the agent knows", || async {
+            let harbour = home.says("notes/harbour").await? == json!({"said": "the harbour is closed"});
+            let mill = home.says("notes/mill").await? == json!({"said": "bring the lamp"});
+            let tide = home.says("notes/tide").await? == json!({"said": "low at noon"});
+            (harbour && mill && tide && home.read("notes/ferry").await.is_none()).then_some(())
+        })
+        .await;
+    }
+    // What either writes from now on, the other reads.
+    a.keep("notes/harbour", json!({"said": "open again"})).await;
+    b.waits_for("what A wrote", || async { (b.says("notes/harbour").await? == json!({"said": "open again"})).then_some(()) }).await;
+    b.keep("notes/mill", json!({"said": "and the oil"})).await;
+    a.waits_for("what B wrote", || async { (a.says("notes/mill").await? == json!({"said": "and the oil"})).then_some(()) }).await;
 
     a.down().await;
     b.down().await;

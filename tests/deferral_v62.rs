@@ -21,7 +21,7 @@ async fn request_approved_response_amendment_read_back() {
     let reason = "11".repeat(32);
     let amendment = "ab".repeat(32);
 
-    let req = d::emit_deferral_request(&a.engine, "deferral-1", &reason, None)
+    let req = d::emit_deferral_request(&a.engine, "deferral-1", &reason)
         .await
         .unwrap_or_else(|e| panic!("request: {e}"));
     println!("request {req}");
@@ -40,7 +40,7 @@ async fn request_approved_response_amendment_read_back() {
     // A rejection carries no digest; a digest that is not hex64 is bad input.
     let bad = d::sign_deferral_response(&a.engine, &a.pen, &req, false, Some(&amendment)).await;
     assert!(matches!(bad, Err(d::AgentRowError::BadInput(_))), "{bad:?}");
-    let bad = d::emit_deferral_request(&a.engine, "deferral-2", "not-hex", None).await;
+    let bad = d::emit_deferral_request(&a.engine, "deferral-2", "not-hex").await;
     assert!(matches!(bad, Err(d::AgentRowError::BadInput(_))), "{bad:?}");
     // A response to a row that is not a request.
     let bad = d::sign_deferral_response(&a.engine, &a.pen, &resp, true, None).await;
@@ -98,10 +98,10 @@ async fn amendment_digest_is_bare_lowercase_hex_like_reason_digest() {
         String::new(),
     ];
     for bad in &bads {
-        let r = d::emit_deferral_request(&a.engine, "deferral-hex", bad, None).await;
+        let r = d::emit_deferral_request(&a.engine, "deferral-hex", bad).await;
         assert!(matches!(r, Err(d::AgentRowError::BadInput(_))), "reason_digest {bad:?}: {r:?}");
     }
-    let req = d::emit_deferral_request(&a.engine, "deferral-hex", &good, None).await.expect("request");
+    let req = d::emit_deferral_request(&a.engine, "deferral-hex", &good).await.expect("request");
     for bad in &bads {
         let r = d::sign_deferral_response(&a.engine, &a.pen, &req, true, Some(bad)).await;
         assert!(matches!(r, Err(d::AgentRowError::BadInput(_))), "response amendment_digest {bad:?}: {r:?}");

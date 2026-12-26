@@ -1,4 +1,4 @@
-//! **What an agent decides once for all the places it runs in** (0.7.10;
+//! **What an agent decides once for all the places it runs in** (0.7.11;
 //! CIRISAgent#840): its wakeup and its shutdown.
 //!
 //! Places that share a database agree through it. Places with stores of their
@@ -185,7 +185,7 @@ impl AgentState {
     }
 
     async fn ask_who_decides(&self, what: &str, asked_ms: i64) -> anyhow::Result<Who> {
-        if self.sync(false).await?.places < 2 {
+        if self.runs_here_alone().await? {
             return Ok(Who::Here);
         }
         let (me, name) = (self.engine.local_derived_key_id().await?, record_of(what));
@@ -215,7 +215,7 @@ impl AgentState {
     /// nor where it is said already, nor that a place gives up which never said
     /// that it was deciding.
     async fn say_decided(&self, what: &str, asked_ms: i64, says: &Says) -> anyhow::Result<bool> {
-        if self.sync(false).await?.places < 2 {
+        if self.runs_here_alone().await? {
             return Ok(false);
         }
         let (me, name) = (self.engine.local_derived_key_id().await?, record_of(what));
@@ -235,6 +235,17 @@ impl AgentState {
             }
         }
         anyhow::bail!("other places kept writing in between")
+    }
+
+    /// Whether the agent has no other place, by its rows as they are now. With no
+    /// agent, or none that keeps records, there is none.
+    async fn runs_here_alone(&self) -> anyhow::Result<bool> {
+        let now = self.sync(false).await?;
+        match now.places {
+            Some(places) => Ok(places < 2),
+            None if now.not_ready.is_some() => Ok(true),
+            None => anyhow::bail!("the agent's keys were not read"),
+        }
     }
 
     /// Whether another node of the owner's, where the agent can run too, is linked

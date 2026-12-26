@@ -230,7 +230,7 @@ async fn nothing_else_is_signed_or_taken() {
     let said = refused(&signed(&phone, ada, &one, &forged).await);
     assert!(said.contains("is an agent's"), "{said}");
     // A row that does not say whose a key is, and half of one.
-    let row = deferral::emit_deferral_request(&brain, "deferral-1", &"11".repeat(32), None).await.expect("the agent asks");
+    let row = deferral::emit_deferral_request(&brain, "deferral-1", &"11".repeat(32)).await.expect("the agent asks");
     let row = RowId(hex::decode(&row).unwrap().try_into().unwrap());
     let row = brain.federation_directory().edition2_voices(&row).await.expect("read").remove(0);
     for (bytes, why) in [(&row[..], "carries a row of"), (&row[1..], "a row the request carries")] {

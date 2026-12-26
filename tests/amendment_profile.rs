@@ -202,7 +202,7 @@ async fn real_rows_on_a_node() {
     let a = rooms_support::node("profile", 0x5e, None).await;
     a.claimed.as_ref().expect("the node is claimed");
     let amendment_digest = "cd".repeat(32);
-    let req = d::emit_deferral_request(&a.engine, "deferral-p", &"22".repeat(32), None).await.expect("request");
+    let req = d::emit_deferral_request(&a.engine, "deferral-p", &"22".repeat(32)).await.expect("request");
     let resp = d::sign_deferral_response(&a.engine, &a.pen, &req, true, Some(&amendment_digest))
         .await
         .expect("approval");
@@ -226,7 +226,7 @@ async fn real_rows_on_a_node() {
         &raw(&amendment_digest),
         &raw(&resp),
         Some(&raw(&am1)),
-        None,
+        ciris_persist::ask::produce::DeferralCell::Steward,
         u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap(),
     )
     .expect("draft");

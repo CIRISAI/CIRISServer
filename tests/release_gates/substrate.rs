@@ -12,9 +12,9 @@ use crate::ladder::{
 
 /// The substrate floor this cut ships on. Moving a release means moving these
 /// three deliberately, in one commit.
-pub const TARGET_VERIFY: &str = "v26.1.0";
-pub const TARGET_PERSIST: &str = "v63.4.2";
-pub const TARGET_EDGE: &str = "v47.8.0";
+pub const TARGET_VERIFY: &str = "v27.0.0";
+pub const TARGET_PERSIST: &str = "2695396b1e81777c8e43a23c797fbd18eae3844a";
+pub const TARGET_EDGE: &str = "863c57101998e5c7ae865fffd74ef41681d351c5";
 
 /// Every substrate repo we pin by git tag, and the crate names that come out of
 /// it. All crates from one repo MUST carry ONE tag.

@@ -745,9 +745,9 @@ fn agent_row_err(e: crate::agent_deferral::AgentRowError) -> PyErr {
 /// domain_hint=None, room_id=None) -> str` — the request's row id (hex).
 /// Signs `deferral:request:v1` with this engine's (the agent's) key, about
 /// itself. Persist 62's row carries only `deferral_id` and `reason_digest`:
-/// `task_id`, `thought_id` and `domain_hint` are accepted for the 0.5 call
-/// shape and stay with the agent (not written). `room_id` places the row in
-/// that room (`community_id`).
+/// `task_id`, `thought_id`, `domain_hint` and `room_id` are accepted for the
+/// 0.5 call shape and stay with the agent (not written): a deferral goes to the
+/// agent's steward, whatever room it came up in (CC 3.1.9).
 #[pyfunction]
 #[pyo3(signature = (deferral_id, task_id=None, thought_id=None, reason_digest=None, domain_hint=None, room_id=None))]
 fn emit_deferral_request(
@@ -759,11 +759,11 @@ fn emit_deferral_request(
     domain_hint: Option<String>,
     room_id: Option<String>,
 ) -> PyResult<String> {
-    let _ = (task_id, thought_id, domain_hint);
+    let _ = (task_id, thought_id, domain_hint, room_id);
     let engine = engine()?;
     let reason = reason_digest.ok_or_else(|| PyValueError::new_err("deferral.bad_input: reason_digest is required"))?;
     block(py, async move {
-        crate::agent_deferral::emit_deferral_request(&engine, &deferral_id, &reason, room_id.as_deref())
+        crate::agent_deferral::emit_deferral_request(&engine, &deferral_id, &reason)
             .await
             .map_err(agent_row_err)
     })

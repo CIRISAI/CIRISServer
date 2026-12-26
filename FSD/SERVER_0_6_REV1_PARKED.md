@@ -93,7 +93,7 @@ CIRISVerify v23.8.1 (ciris-kernel follows to kernel-v0.5.1).
 - `node_key::node_engine`: standalone (no split) is the engine itself. The
   split case is still `todo!` (no `Engine::from_shared_with_local` in v62).
 - `node_key::anchor_agent_to_owner_inner`: the standalone guards are ported;
-  the split-home anchor ceremony is skipped. (0.7.10: gone. The agent's key has an
+  the split-home anchor ceremony is skipped. (0.7.11: gone. The agent's key has an
   owner binding of its own, `src/agent_places.rs`; `publish_agent_occurrence` went
   with it.)
 - `--listen <host:port>` serve flag overrides `net.listen_addr` (the read API

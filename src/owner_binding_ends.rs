@@ -66,8 +66,8 @@
 //! `ownership::node_owner_in`), so the node cannot read as owned between the
 //! old binding's arrival and the end's conclusion at the door.
 //!
-//! **The agent of this home goes with it** (0.7.10, [`sign_agent_ends`]). Its
-//! key stays in the home as the node's does, and since 0.7.10 the owner's
+//! **The agent of this home goes with it** (0.7.11, [`sign_agent_ends`]). Its
+//! key stays in the home as the node's does, and since 0.7.11 the owner's
 //! binding of it is a row their other nodes hold: it would be that person's
 //! agent still, on a device somebody else claims. So the same act ends that
 //! binding, and the key's place in an agent that runs on other devices. They

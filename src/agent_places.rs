@@ -1,4 +1,4 @@
-//! **The places an agent runs in** (0.7.10; CC 3.3.6, CIRISAgent#840).
+//! **The places an agent runs in** (0.7.11; CC 3.3.6, CIRISAgent#840).
 //!
 //! An agent has one key for each home it runs in. The first is its identity;
 //! its owner adds each further one, and that key then signs as the agent

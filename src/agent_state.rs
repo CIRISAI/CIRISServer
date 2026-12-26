@@ -1,4 +1,4 @@
-//! **What an agent keeps, the same in every place it runs in** (0.7.10;
+//! **What an agent keeps, the same in every place it runs in** (0.7.11;
 //! CIRISAgent#840).
 //!
 //! The nodes and edges an agent keeps, and its other durable records, are
@@ -106,11 +106,13 @@ impl Seen {
                 self.whole_from = at;
             }
         }
+        // A pass that could not read the agent's keys leaves what was known.
+        let known = if out.not_ready.is_some() { (0, 0) } else { (self.about.places, self.about.keyless) };
         self.about = About {
             agent: out.agent.clone(),
             not_ready: out.not_ready,
-            places: out.places,
-            keyless: out.keyless,
+            places: out.places.unwrap_or(known.0),
+            keyless: out.keyless.unwrap_or(known.1),
         };
     }
 
@@ -302,6 +304,7 @@ impl AgentState {
                             full_at = Instant::now() + FULL_EVERY;
                         }
                         if out.failed > 0 {
+                            schedule.pass_failed();
                             full_at = full_at.min(Instant::now() + FULL_AFTER_FAILED);
                         }
                         out.more
@@ -444,7 +447,8 @@ mod tests {
         let some = |ids: &[&str]| AgentSync {
             agent: Some("urn:agent".into()),
             nodes: ids.iter().map(|id| node(id)).collect(),
-            places: 2,
+            places: Some(2),
+            keyless: Some(0),
             ..AgentSync::default()
         };
         seen.note(&some(&["a", "b", "a"]));
@@ -452,8 +456,10 @@ mod tests {
         assert_eq!((first.all, first.nodes), (false, vec![node("a"), node("b")]), "each once");
         assert_eq!((first.about.agent.as_deref(), first.about.places), (Some("urn:agent"), 2));
         assert_eq!(seen.since(first.next).nodes, []);
-        seen.note(&some(&["c"]));
+        // One pass wrote a node and could not read the agent's keys after that.
+        seen.note(&AgentSync { places: None, keyless: None, failed: 1, ..some(&["c"]) });
         assert_eq!(seen.since(first.next).nodes, [node("c")]);
+        assert_eq!(seen.about.places, 2, "as far as is known");
 
         let many: Vec<String> = (0..KEPT).map(|n| format!("n{n}")).collect();
         seen.note(&some(&many.iter().map(String::as_str).collect::<Vec<_>>()));
@@ -462,5 +468,8 @@ mod tests {
         assert!(!seen.since(seen.whole_from).all);
         // The node was started again: numbers from before it say nothing of it.
         assert!(Seen::new().since(first.next).all);
+        // An agent that nobody owns has no records, and so no places.
+        seen.note(&AgentSync { not_ready: Some("agent_without_owner"), ..AgentSync::default() });
+        assert_eq!((seen.about.agent.as_deref(), seen.about.places), (None, 0));
     }
 }

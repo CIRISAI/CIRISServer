@@ -1,4 +1,4 @@
-//! **An agent on a home where its owner's key is not** (0.7.10;
+//! **An agent on a home where its owner's key is not** (0.7.11;
 //! CIRISAgent#840).
 //!
 //! A managed agent is claimed from its owner's own device, and their key never

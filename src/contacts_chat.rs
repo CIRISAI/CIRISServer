@@ -2200,7 +2200,7 @@ pub fn router(
         .merge(crate::call_routes::routes())
         .merge(crate::emergency_compose::routes())
         .merge(crate::capacity_consent::routes())
-        // 0.7.10: the owner's agents and the places each runs in (CIRISAgent#840).
+        // 0.7.11: the owner's agents and the places each runs in (CIRISAgent#840).
         .merge(crate::agent_places::routes())
         .merge(crate::self_age::routes())
         .merge(crate::self_network::routes())

@@ -63,13 +63,13 @@ pub const KIND_COMMUNITY_TRUST: &str = "community_trust";
 pub const KIND_GRANT_ACCEPTANCE: &str = "grant_acceptance";
 /// The conformance feature word for [`KIND_GRANT_ACCEPTANCE`].
 pub const FEATURE_GRANT_ACCEPTANCE: &str = "owner-requests:grant-acceptance";
-/// The owner states that the agent that runs on this node is theirs (0.7.10,
+/// The owner states that the agent that runs on this node is theirs (0.7.11,
 /// CIRISAgent#840): an owner binding of the agent's key at `self`, answered by
 /// an edition-2 statement ([`crate::agent_requests`]). Without it a managed
 /// agent has no owner: what it keeps goes to none of the owner's devices.
 pub const KIND_AGENT_BINDING: &str = "agent_binding";
 /// The owner states the key this node's agent signs with as a key of their
-/// agent, with the content keys of this node's store (0.7.10, CC 3.3.6). For an
+/// agent, with the content keys of this node's store (0.7.11, CC 3.3.6). For an
 /// agent of its own that is what lets it read here what it wrote elsewhere; for
 /// a key added to another agent it makes this node a place of that agent.
 pub const KIND_AGENT_KEY: &str = "agent_key";
@@ -163,7 +163,7 @@ pub struct SignedOwnerRequests {
     #[serde(default)]
     pub rows: Vec<SignedRequestRow>,
     /// The requests answered by an edition-2 statement (0.7.7: a
-    /// `grant_acceptance`; 0.7.10: an `agent_binding`, an `agent_key`), signed.
+    /// `grant_acceptance`; 0.7.11: an `agent_binding`, an `agent_key`), signed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub statements: Vec<SignedRequestStatement>,
     /// Requests this device would not sign, and why.

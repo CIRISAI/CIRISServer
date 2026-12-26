@@ -877,6 +877,7 @@ async fn reset_account(
             "ownership": ownership.word(),
             "owner_bindings_ended": ownership.count(),
             "ownership_not_ended": ownership.not_ended(),
+            "process_ends": PROCESS_ENDS,
         }),
         ownership.agent(false),
     )
@@ -1126,6 +1127,11 @@ async fn end_ownership_with_pen(
     }
 }
 
+/// `process_ends` in both answers: the process this node runs in ends right
+/// after them ([`exit_after_response`]). On a phone that process is the app: it
+/// closes, and says so first instead of looking like a crash (CIRISServer#1144).
+const PROCESS_ENDS: bool = true;
+
 /// Schedule a clean process exit shortly after the current response flushes.
 ///
 /// A wipe clears the persist DB (and, for the key wipe, the signing keys) out
@@ -1244,6 +1250,7 @@ async fn wipe_signing_key(
             "ownership": ownership.word(),
             "owner_bindings_ended": ownership.count(),
             "ownership_not_ended": ownership.not_ended(),
+            "process_ends": PROCESS_ENDS,
             // What Erase everything does NOT reach and is really on this
             // device, by id (the app says each in the person's language;
             // CIRISServer#1092). Not the same as `not_removed` (files in

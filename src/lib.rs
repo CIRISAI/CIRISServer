@@ -397,15 +397,15 @@ mod py_adapter;
 /// 0.6 rev 20: an RNode LoRa radio joins the mesh when `net.radio.*` asks
 /// (leviculum's RNode interface through edge 47's Reticulum layer).
 pub mod radio;
-/// 0.7.10: what an agent decides once for all the places it runs in (CIRISAgent#840).
+/// 0.7.11: what an agent decides once for all the places it runs in (CIRISAgent#840).
 pub mod agent_decisions;
 /// 0.6 rev 10: the agent's deferral rows on persist 62's drafts.
 pub mod agent_deferral;
-/// 0.7.10: the places an agent runs in, which its owner states (CIRISAgent#840).
+/// 0.7.11: the places an agent runs in, which its owner states (CIRISAgent#840).
 pub mod agent_places;
-/// 0.7.10: what an agent's home asks its owner to sign on another device.
+/// 0.7.11: what an agent's home asks its owner to sign on another device.
 pub mod agent_requests;
-/// 0.7.10: what an agent keeps, the same in every place it runs in (CIRISAgent#840).
+/// 0.7.11: what an agent keeps, the same in every place it runs in (CIRISAgent#840).
 pub mod agent_state;
 /// 0.6 rev 15: an agent's amendment profile (kernel 0.6.2 `amendment::profile`).
 pub mod amendment_profile;

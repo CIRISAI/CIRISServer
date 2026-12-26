@@ -122,6 +122,19 @@ impl Node {
         self.mesh = Some(mesh);
         self
     }
+    /// The node of somebody's, whose mesh has been shut down, after "Start over":
+    /// the store is gone, every key of the home is kept, and the same person
+    /// claims it once more. `seed`, `agent`: the seeds it was made with.
+    #[allow(dead_code)]
+    pub async fn started_over(self, seed: u8, agent: u8, listen: SocketAddr, bootstrap: Vec<SocketAddr>) -> Node {
+        let Node { name, home, engine, agent: brain, .. } = self;
+        drop((engine, brain));
+        for file in ["ciris.db", "ciris.db-wal", "ciris.db-shm"] {
+            let _ = std::fs::remove_file(home.join(file));
+        }
+        let _ = std::fs::remove_dir_all(home.join("data"));
+        node_in(home, name, seed, Some((listen, bootstrap)), None, None, true, Some(agent)).await
+    }
     pub async fn delete(&self, path: &str) -> (StatusCode, Value) {
         call(&self.chat, "DELETE", path, Some(&self.token), None).await
     }
@@ -251,7 +264,21 @@ async fn node_inner(
     claim: bool,
     agent: Option<u8>,
 ) -> Node {
-    let home = temp_home(name);
+    node_in(temp_home(name), name, seed, mesh, call_ports, choices, claim, agent).await
+}
+
+/// [`node_inner`] in `home`, which may hold its person's key already.
+#[allow(clippy::too_many_arguments)]
+async fn node_in(
+    home: PathBuf,
+    name: &'static str,
+    seed: u8,
+    mesh: Option<(SocketAddr, Vec<SocketAddr>)>,
+    call_ports: Option<ciris_server::call_wire::CallPorts>,
+    choices: Option<(ciris_server::setup_options::SetupChoices, ciris_server::setup_options::NodeClass)>,
+    claim: bool,
+    agent: Option<u8>,
+) -> Node {
     std::env::set_var("CIRIS_HOME", &home);
     let seed_dir = home.join("user_seeds");
     std::fs::create_dir_all(&seed_dir).unwrap();
@@ -286,16 +313,18 @@ async fn node_inner(
             None,
         ));
     let owner_alias = format!("qa-{name}-owner");
-    let (st, minted) = call(
-        &setup,
-        "POST",
-        "/v1/self/identity",
-        None,
-        Some(json!({ "backend": "software", "key_id": owner_alias })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{name}: mint the person: {minted}");
-    let person = minted["key_id"].as_str().expect("key_id").to_owned();
+    let kept = ciris_server::identity::read_carried_key_record(&seed_dir, &owner_alias).expect("the home's keys");
+    if kept.is_none() {
+        let (st, minted) = call(
+            &setup,
+            "POST",
+            "/v1/self/identity",
+            None,
+            Some(json!({ "backend": "software", "key_id": owner_alias })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{name}: mint the person: {minted}");
+    }
     let person_signer = ciris_server::identity::hardware_user_local_signer(
         ciris_server::identity::UserIdentityBackend::Software,
         &owner_alias,
@@ -303,6 +332,9 @@ async fn node_inner(
     )
     .await
     .expect("re-open the person's key");
+    let (person, _) = ciris_server::auth::ownership::person_key_record(&engine, &person_signer, kept.as_deref())
+        .await
+        .expect("the person's own record is in the store");
     let scopes: Vec<String> = ciris_server::auth::ownership::OWNER_BINDING_INFRA_SCOPES
         .iter()
         .map(|s| s.to_string())

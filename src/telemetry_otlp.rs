@@ -178,7 +178,7 @@ fn edge_metrics(e: &EdgeReadings, now: u128, filter: &[(String, String)]) -> Vec
 /// `scans_shared`, `lineage_shared` and `contexts_shared` are the reads a kept
 /// result answered.
 #[must_use]
-pub fn persist_ask_counters() -> [(&'static str, u64); 16] {
+pub fn persist_ask_counters() -> [(&'static str, u64); 18] {
     let c = ciris_persist::ask::counters();
     [
         // The store generations the scan memo met: the denominator for
@@ -204,6 +204,10 @@ pub fn persist_ask_counters() -> [(&'static str, u64); 16] {
         // could not vouch for it, or too many rows had changed.
         ("scans_reread_unvouched", c.scans_reread_unvouched),
         ("scans_reread_many", c.scans_reread_many),
+        // persist 63.6.0: a set of a room's rows concluded in full, and how
+        // often a kept conclusion answered instead (CIRISServer#1121).
+        ("sets_concluded", c.sets_concluded),
+        ("sets_concluded_shared", c.sets_concluded_shared),
     ]
 }
 

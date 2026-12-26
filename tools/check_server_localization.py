@@ -733,7 +733,7 @@ def _server_message_texts_all(root: Path) -> Dict[str, List[str]]:
 # `src/operator_surface.rs`, on a surface that advertises `source_locale` and
 # could not honour it.
 KNOWN_UNLOCALIZED: Tuple[str, ...] = (
-    # QUEUED 0.7.10 (CIRISAgent#840): an agent that runs on several of its
+    # QUEUED 0.7.11 (CIRISAgent#840): an agent that runs on several of its
     # owner's devices (`/v1/self/agents`), and what a reset says of the agent
     # that ran on the device. No client has a screen for them yet; they are paid
     # at the client release that brings one.

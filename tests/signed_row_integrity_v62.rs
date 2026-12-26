@@ -177,7 +177,7 @@ async fn every_row_the_server_signs_verifies_and_a_tampered_copy_is_refused() {
     // amendment links.
     let reason = "11".repeat(32);
     let amendment = "ab".repeat(32);
-    let req = d::emit_deferral_request(&a.engine, "integrity-1", &reason, None).await.expect("request");
+    let req = d::emit_deferral_request(&a.engine, "integrity-1", &reason).await.expect("request");
     let resp = d::sign_deferral_response(&a.engine, &a.pen, &req, true, Some(&amendment))
         .await
         .expect("approved response");

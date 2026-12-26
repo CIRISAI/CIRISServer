@@ -405,7 +405,7 @@ Nothing changes in what you call. What changes underneath:
   ceremony for the agent with the human's own pen (`self_at_login`, the agent
   as an occurrence of the human, the node as the `server` device), so the fold
   finds the person behind the agent. No second owner-binding is written.
-  (Since 0.7.10 the agent is nobody's occurrence: its key has an owner binding
+  (Since 0.7.11 the agent is nobody's occurrence: its key has an owner binding
   of its own, see §7.)
 - **Earlier machine-authored grants are re-signed by the owner** at boot and
   after your author door, each new row naming the agent, policy carried off
@@ -543,13 +543,13 @@ What this means for you:
   production is unaffected.
 - Client-signed (2-phase) consent for hardware-custodied owners — CIRISServer#599 (open for that item).
 
-## 7. One agent on several devices: 0.7.10 (CIRISAgent#840, added 2026-12-26)
+## 7. One agent on several devices: 0.7.11 (CIRISAgent#840, added 2026-12-26)
 
 One agent can run on more than one of its owner's devices, each with a store of
 its own. What it keeps is the same in all of them, by the same road a person's
 own content takes between their devices: signed rows placed at `self`, which the
 node offers only to the nodes of the same person. Persist holds the rules
-(63.7.0, `ciris_persist::ask::{agent_keys, agent_records}`), Edge carries the
+(63.8.0, `ciris_persist::ask::{agent_keys, agent_records}`), Edge carries the
 rows with no change of its own, and the text is CC 3.3.6 and CC 3.1.3.4 on the
 Constitution's `feature/agent-occurrences`.
 

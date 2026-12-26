@@ -111,7 +111,7 @@ pub const LOOPS: [&str; 10] = [
     // signs its receipt for blobs kept before persist 63.3.1
     // (`registry_blobs::spawn`, CIRISServer#1074).
     "registry_blobs",
-    // 0.7.10: on a home that runs an agent, its graph is brought to its rows
+    // 0.7.11: on a home that runs an agent, its graph is brought to its rows
     // (`agent_state`, CIRISAgent#840). Rows that arrive bring a pass at once.
     "agent_state",
 ];
