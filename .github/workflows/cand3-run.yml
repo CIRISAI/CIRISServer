@@ -7,7 +7,7 @@ permissions:
   contents: read
   packages: read
 env:
-  EDGE: SET-ME
+  EDGE: 9548352a32ce7f4fc5e8e13f54f3d46ecefb88bb
   PERSIST: v63.6.0
 jobs:
   build:
