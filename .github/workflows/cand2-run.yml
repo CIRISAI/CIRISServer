@@ -1,14 +1,13 @@
-# TEST ONLY (never for main): a person's own second device.
-name: own-run
+name: cand2-run
 'on':
   push:
     branches:
-    - test/0710-own
+    - test/0710-cand2
 permissions:
   contents: read
   packages: read
 env:
-  EDGE: 10fcc093ec2a094d21af9b3276ecdb5a92fc5bd6
+  EDGE: e395df7f15bc8357ce2ef16540bdd743ad71cf26
   PERSIST: v63.6.0
 jobs:
   build:
@@ -57,7 +56,7 @@ jobs:
       matrix:
         include:
         - tool: main
-          name: rooms of 0.7.9 and own second device
+          name: own second device
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
@@ -83,9 +82,13 @@ jobs:
         '
     - env: {}
       shell: bash
-      run: 'for v in new new old; do echo "OWN SECOND DEVICE $v"; ciris-harness server own_device_presses --binary bin/$v --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/own-$v-$RANDOM" 2>&1 | grep -E ''own_device_presses:|Error|_NOT'' | cut -c1-500; done
+      run: 'bad=0
 
-        for s in call_second_device call_own_second_device call_decline_one_device; do echo "OWN SECOND DEVICE $s"; ciris-harness server $s --binary bin/new --work "$RUNNER_TEMP/w/$s" 2>&1 | grep -E ''"step": "(second|own_second|decline)|_NOT|Error'' | cut -c1-260; done
+        for v in new new new old; do echo "OWN SECOND DEVICE $v"; ciris-harness server own_device_presses --binary bin/$v --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/own-$v-$RANDOM" > out.txt 2>&1 || { [ $v = new ] && bad=1; }; grep -E ''own_device_presses:|Error|_NOT'' out.txt | cut -c1-500 || true; done
+
+        for s in call_second_device call_own_second_device call_decline_one_device; do echo "OWN SECOND DEVICE $s"; ciris-harness server $s --binary bin/new --work "$RUNNER_TEMP/w/$s" > out.txt 2>&1 || bad=1; grep -E ''"step": "(second|own_second|decline)|_NOT|Error'' out.txt | cut -c1-260 || true; done
+
+        exit $bad
 
         '
     - if: always()
@@ -108,14 +111,55 @@ jobs:
           cells: 4:audio,4:audio,4:audio,4:audio
           secs: 10
           once: '1'
-        - name: four at once 2
-          cells: 4:audio,4:audio,4:audio,4:audio
-          secs: 10
-          once: '1'
         - name: two at once
           cells: 2:audio,2:audio,2:audio,2:audio,2:audio,2:audio
           secs: 5
           once: '1'
+        - name: 10 Mbit, obeys
+          cells: 2:key120000x30000,2:key350000x85000
+          secs: 55
+          line: rate 10mbit delay 10ms limit 120
+          obey: '1'
+        - name: 10 Mbit, does not obey
+          cells: 2:key120000x30000,2:key350000x85000
+          secs: 55
+          line: rate 10mbit delay 10ms limit 120
+          obey: '0'
+        - name: 5 Mbit, obeys
+          cells: 2:key60000x10000,2:key350000x85000
+          secs: 55
+          line: rate 5mbit delay 15ms limit 80
+          obey: '1'
+        - name: 5 Mbit, does not obey
+          cells: 2:key60000x10000,2:key350000x85000
+          secs: 55
+          line: rate 5mbit delay 15ms limit 80
+          obey: '0'
+        - name: 25 Mbit, 1 percent lost, obeys
+          cells: 2:key60000x12000,2:key350000x85000
+          secs: 55
+          line: rate 25mbit delay 10ms loss 1% limit 250
+          obey: '1'
+        - name: 25 Mbit, 1 percent lost, does not obey
+          cells: 2:key60000x12000,2:key350000x85000
+          secs: 55
+          line: rate 25mbit delay 10ms loss 1% limit 250
+          obey: '0'
+        - name: 100 Mbit, 0.5 percent lost, obeys
+          cells: 2:key120000x30000,2:key350000x85000
+          secs: 55
+          line: rate 100mbit delay 5ms loss 0.5% limit 1000
+          obey: '1'
+        - name: 100 Mbit, 0.5 percent lost, does not obey
+          cells: 2:key120000x30000,2:key350000x85000
+          secs: 55
+          line: rate 100mbit delay 5ms loss 0.5% limit 1000
+          obey: '0'
+        - name: home network, obeys
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 900mbit delay 1ms limit 2000
+          obey: '1'
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
@@ -138,10 +182,16 @@ jobs:
 
         chmod +x bin/new bin/old; bin/old --version; bin/new --version
 
+
+        python .github/obey.py
+
         '
     - env: {}
       shell: bash
-      run: 'export HARNESS_SCALE_CELLS="${{ matrix.cells }}" HARNESS_SCALE_SECS="${{ matrix.secs || 30 }}" HARNESS_SCALE_WARM=5 HARNESS_SCALE_PACED=1 HARNESS_SCALE_SETTLE=120 HARNESS_SCALE_IDLE=4 HARNESS_SCALE_SOURCE=$PWD/vtest.avi
+      run: 'export HARNESS_OBEY="${{ matrix.obey || ''0'' }}"
+
+
+        export HARNESS_SCALE_CELLS="${{ matrix.cells }}" HARNESS_SCALE_SECS="${{ matrix.secs || 30 }}" HARNESS_SCALE_WARM=5 HARNESS_SCALE_PACED=1 HARNESS_SCALE_SETTLE=120 HARNESS_SCALE_IDLE=4 HARNESS_SCALE_SOURCE=$PWD/vtest.avi
 
         [ -n "${{ matrix.nodes }}" ] && export HARNESS_SCALE_NODES="${{ matrix.nodes }}"
 
