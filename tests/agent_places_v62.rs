@@ -245,7 +245,7 @@ async fn add_device(a: &Node, b: &Node) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter("warn,ciris_server::agent_state=info,ciris_server::agent_places=info,ciris_server::auth::ownership=info")
+        .with_env_filter("warn,ciris_server::agent_state=info,ciris_server::agent_decisions=info,ciris_server::agent_places=info,ciris_server::auth::ownership=info")
         .with_ansi(false)
         .try_init();
     let al: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
@@ -368,13 +368,46 @@ async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
     first.state.has_decided("shutdown", asked, None, None).await;
     assert_eq!(second.hears_who_decided("shutdown", asked).await, Who::Here);
 
-    // 8. B is switched off while it is deciding. A, which is started again too,
+    // 8. A place says it to the other as well as writing it. Nobody tells the
+    // mesh of the rows any more, so none crosses, and still one of them decides
+    // and the other hears at once what it came to. Asked anew, neither waits for
+    // what was said the time before.
+    for home in [&a, &b] {
+        let _ = home.stop.send(true);
+        home.waits_for("the end of its loop", || async { home.running.is_finished().then_some(()) }).await;
+    }
+    let mut rows_came = true;
+    for n in 0..5 {
+        let (what, asked, begun) = (format!("a rest, {n}"), now_ms(), std::time::Instant::now());
+        let (first, second) = one_decides(&a, &b, &what, asked).await;
+        println!("told directly, both knew who decides after {:?}", begun.elapsed());
+        first.state.has_decided(&what, asked, Some("rejected"), None).await;
+        let heard = second.state.who_decides(&what, asked).await;
+        assert!(decided_by(first, &heard, "rejected"), "{heard:?}");
+        let held = second.brain.agent_record_read(&format!("decides/{what}")).await.expect("the record is read");
+        for home in [second, first] {
+            let asked = now_ms();
+            assert_eq!(home.state.who_decides(&what, asked).await, Who::Here);
+            home.state.has_decided(&what, asked, Some("rejected"), None).await;
+        }
+        // The mesh looks at the store by itself every so often.
+        rows_came = held.heads.iter().any(|v| v.signer == first.key);
+        if !rows_came {
+            break;
+        }
+    }
+    assert!(!rows_came, "the rows crossed every time, so this shows nothing");
+
+    // 9. B is switched off while it is deciding. A, which is started again too,
     // waits to be linked and then decides alone. B comes on later, is asked at
     // once, and hears what A decided: it does not go on with what it had begun.
     // Where both are started together there is still one that decides.
     assert_eq!(b.state.who_decides("a stop", now_ms()).await, Who::Here);
-    a.waits_for("what B is about to do", || async {
-        matches!(a.state.who_decides("a stop", now_ms()).await, Who::Elsewhere { .. }).then_some(())
+    b.node.mesh.as_ref().unwrap().store_changed().await;
+    a.waits_for("what B is about to do, as a row", || async {
+        assert!(matches!(a.state.who_decides("a stop", now_ms()).await, Who::Elsewhere { .. }));
+        let held = a.brain.agent_record_read("decides/a stop").await.ok()?;
+        held.heads.iter().any(|v| v.signer == b.key).then_some(())
     })
     .await;
     let off = b.ends().await;
@@ -395,7 +428,7 @@ async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
     one_decides(&a, &b, "a start", now_ms()).await;
     println!("both, started together, knew who decides after {:?}", begun.elapsed());
 
-    // 9. The agent asks its owner from B, as the one agent it is. They answer
+    // 10. The agent asks its owner from B, as the one agent it is. They answer
     // on A with their own key, and what follows on B is the agent's as well.
     let (reason, text) = ("11".repeat(32), "ab".repeat(32));
     let asked = deferral::emit_deferral_request(&b.brain, "deferral-b", &reason).await.expect("B asks");
@@ -428,7 +461,7 @@ async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
         assert_eq!(profile["chain"], json!([amended]), "{}: {profile}", home.node.name);
     }
 
-    // 10. The person takes B's device out again, on A. B's agent is its own
+    // 11. The person takes B's device out again, on A. B's agent is its own
     // again, theirs, and what it writes as itself no longer reaches A's.
     let path = format!("/v1/self/agents/{}/places/{}/end", a.key, b.key);
     let (st, no) = a.ask("POST", &path, Some(json!({}))).await;
@@ -445,7 +478,7 @@ async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(a.says("notes/mill").await, Some(json!({"said": "bring the lamp"})));
 
-    // 11. Added once more, and then B is started over: its agent goes out of A's
+    // 12. Added once more, and then B is started over: its agent goes out of A's
     // and is nobody's, by one signed act of the owner's that both devices keep.
     b.joins(&a.key).await;
     let ready = until(90, || async { (a.about() == one && b.about() == one).then_some(()) }).await;
@@ -489,7 +522,7 @@ async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_home_an_agent_began_on_is_started_over() {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter("warn,ciris_server::agent_state=info,ciris_server::agent_places=info,ciris_server::auth::ownership=info")
+        .with_env_filter("warn,ciris_server::agent_state=info,ciris_server::agent_decisions=info,ciris_server::agent_places=info,ciris_server::auth::ownership=info")
         .with_ansi(false)
         .try_init();
     let al: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();

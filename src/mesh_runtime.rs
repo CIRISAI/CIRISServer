@@ -36,9 +36,10 @@ use anyhow::{anyhow, Context, Result};
 use ciris_edge::mesh::admit::AdmitConfig;
 use ciris_edge::mesh::dialer::{DialAnnounced, DialerConfig};
 use ciris_edge::mesh::driver::{Clock, DriverConfig, SystemClock};
+use ciris_edge::mesh::frame::Status;
 use ciris_edge::mesh::keys::{NodeLinkKeys, OwnRoute, StaticKeySource};
 use ciris_edge::mesh::link::LinkLayer;
-use ciris_edge::mesh::node::{MeshError, RequestSigner, WireConfig};
+use ciris_edge::mesh::node::{MeshError, PeerInfo, RequestSigner, WireConfig};
 use ciris_edge::mesh::peer::{LinkState, SessionConfig};
 use ciris_edge::mesh::request::{ProofVerifier, RequestDoorConfig};
 use ciris_edge::mesh::rns::{RnsConfig, RnsDirectConfig, RnsIdentity, RnsLink};
@@ -1222,6 +1223,15 @@ impl MeshRuntime {
                         max_pending: 4,
                     },
                 ));
+                // The places of one agent, while they settle which decides.
+                d.lanes.push((
+                    crate::agent_decisions::DECIDES_KIND,
+                    ciris_edge::mesh::request::LaneBudget {
+                        per_key_per_window: crate::agent_decisions::TOLD_PER_MINUTE,
+                        per_link_per_window: crate::agent_decisions::TOLD_PER_MINUTE,
+                        max_pending: 8,
+                    },
+                ));
                 d
             },
             admit: AdmitConfig::default(),
@@ -1482,6 +1492,22 @@ impl MeshRuntime {
     pub fn knows_peer(&self, peer: &str) -> bool {
         self.with_handle(|h| h.knows_peer(&PeerRef::new(peer)))
             .unwrap_or(false)
+    }
+
+    /// Ask `node`, which is linked, something of `kind`, and wait this long for
+    /// its answer. `None`: it gave none, or it is not linked any more.
+    pub(crate) async fn ask_linked(&self, node: &str, kind: u32, body: Vec<u8>, wait: Duration) -> Option<(Status, Vec<u8>)> {
+        let kid = ciris_verify_core::edition2::identity_ref_thumbprint(node)?;
+        let g = self.handle().await;
+        let h = g.as_ref()?;
+        let is_node = |p: &PeerInfo| p.peer.as_ref().is_some_and(|p| p.to_string() == node);
+        let destination = h.peers().into_iter().find(is_node)?.destination?;
+        let answer = tokio::select! {
+            answer = h.request(destination, &kid, kind, body, wait) => answer,
+            // The mesh stops only once nobody holds its handle, as this does.
+            () = crate::node_control::stopping() => return None,
+        };
+        answer.inspect_err(|e| tracing::debug!(node, kind, error = %e, "mesh: a linked node gave no answer")).ok()
     }
 
     /// Every keyed link, as JSON.

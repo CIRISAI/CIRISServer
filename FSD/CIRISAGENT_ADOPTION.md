@@ -603,13 +603,17 @@ record. Every call blocks and releases the GIL: not on an event loop.
 - `ciris_server.agent_who_decides(what, asked_ms)` and
   `ciris_server.agent_has_decided(what, asked_ms, outcome, why=None)`: what the
   agent decides once for all its places, its wakeup and its shutdown
-  (`src/agent_decisions.rs`). A place that is asked writes that it is deciding,
-  waits four seconds for what others wrote before it, and the earliest decides.
-  The answer is `here`, `elsewhere` (ask again) or `decided` with the outcome.
+  (`src/agent_decisions.rs`). A place that is asked writes that it is deciding
+  and tells the owner's linked nodes so, over the mesh's request door; each
+  answers with what its own place said, and the earliest decides. A linked node
+  that gives no answer is waited for eight seconds. The outcome is told in the
+  same way; the rows say the same and stay. The answer is `here`, `elsewhere`
+  (ask again) or `decided` with the outcome.
   `completed` holds for an hour in the other places; any other outcome answers
   only those who were waiting for it. It is no lock: places that cannot reach
-  each other each decide, and so does one that has waited five minutes. Nothing
-  is written, and nobody waits, where no other node of the owner's is linked.
+  each other each decide, and so does one that has waited five minutes. Nobody
+  waits where no other node of the owner's is linked; what was decided is written
+  all the same, for a place that is started later.
 
 ### 7c. What stays apart
 

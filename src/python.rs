@@ -885,8 +885,8 @@ fn agent_graph_changes(since: u64) -> PyResult<Option<String>> {
 /// `here` (this place does, and says so with `agent_has_decided`), `elsewhere`
 /// (`place` is deciding since `at_ms`: ask again) or `decided` (`outcome`, at
 /// `at_ms`, by `place`, and its `why` where it gave one). `None` where no loop
-/// keeps the agent's graph, as for `agent_graph_changes`. Blocks for some seconds
-/// where another place can be reached.
+/// keeps the agent's graph, as for `agent_graph_changes`. Blocks until the other
+/// nodes that are linked have answered, which can take seconds.
 #[pyfunction]
 fn agent_who_decides(py: Python<'_>, what: String, asked_ms: i64) -> PyResult<Option<String>> {
     let Some(agent) = crate::agent_state::current() else { return Ok(None) };

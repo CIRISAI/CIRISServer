@@ -32,6 +32,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::agent_decisions::Heard;
 use crate::agent_places;
 use crate::gone::persist::prelude::Engine;
 use crate::mesh_runtime::MeshRuntime;
@@ -173,6 +174,8 @@ pub struct AgentState {
     pub(crate) mesh: Option<Arc<MeshRuntime>>,
     /// When the node was started.
     pub(crate) begun: Instant,
+    /// What is decided once for all places ([`crate::agent_decisions`]).
+    pub(crate) heard: tokio::sync::Mutex<Heard>,
     seen: Mutex<Seen>,
 }
 
@@ -181,7 +184,7 @@ impl AgentState {
     /// own `mesh`.
     #[must_use]
     pub fn new(engine: Arc<Engine>, node: String, mesh: Option<Arc<MeshRuntime>>) -> Self {
-        Self { engine, node, mesh, begun: Instant::now(), seen: Mutex::new(Seen::new()) }
+        Self { engine, node, mesh, begun: Instant::now(), heard: Default::default(), seen: Mutex::new(Seen::new()) }
     }
 
     fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
@@ -193,6 +196,11 @@ impl AgentState {
     #[must_use]
     pub fn changes(&self, since: u64) -> Changes {
         self.seen().since(since)
+    }
+
+    /// What the last sync said of the agent.
+    pub(crate) fn about(&self) -> About {
+        self.seen().about.clone()
     }
 
     /// Bring this store's graph to the agent's rows.
@@ -254,6 +262,7 @@ impl AgentState {
     }
 
     async fn run(self: Arc<Self>, pens: PenSource, rooms: RoomsHost, mut stop: watch::Receiver<bool>) {
+        self.hear_others().await;
         tracing::info!(node = %self.node, "agent state loop started");
         let mut schedule = crate::loop_cadence::Cadence::new("agent_state", PERIOD);
         let mut poked = POKED.subscribe();
