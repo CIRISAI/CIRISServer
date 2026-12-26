@@ -195,6 +195,18 @@ async fn the_897_routes_are_retired_or_answer() {
     let (_, _, v) = reason(get("/v1/drive", true).send().await.unwrap()).await;
     assert_eq!(v["total"], serde_json::json!(0), "a withdrawn file leaves the drive: {v}");
 
+    // A photo as a phone takes it, with no room named: above the 2 MB a route
+    // takes that names no limit of its own (Client, 2026-12-26: 413 from
+    // 1.5 MB on, while the same photo went into a room).
+    let photo: Vec<u8> = (0..3_000_017u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &photo);
+    let r = http.post(format!("{base}/v1/files")).bearer_auth(&token);
+    let (st, why, v) = reason(r.json(&serde_json::json!({"name": "a.bin", "format": "application/octet-stream", "data_base64": data})).send().await.unwrap()).await;
+    assert_eq!(st, 201, "{why} {v}");
+    let photo_row = v["attestation_id"].as_str().unwrap().to_owned();
+    let (st, _, v) = reason(get(&format!("/v1/files/{photo_row}"), true).send().await.unwrap()).await;
+    assert!(st == 200 && v["data_base64"].as_str() == Some(data.as_str()), "it comes back as it was: {st} size {}", v["size"]);
+
     // HOUSEHOLDS, the decision inbox, invitation withdrawal and room
     // changes: not in the 0.6.0 cut, each answered by name.
     for (path, why) in [
