@@ -9,9 +9,9 @@
 //!
 //! This is no lock. Two places that do not reach each other both decide, and so
 //! does one that has waited [`LASTS`] for another, so only what may be decided
-//! twice is decided this way. Where no other place can be reached nothing is
-//! written and nobody waits, and where anything here fails the place that was
-//! asked decides.
+//! twice is decided this way. Where no other place can be reached nobody waits,
+//! and what was decided is written all the same: a place that is started later
+//! reads it. Where anything here fails the place that was asked decides.
 
 use std::time::Duration;
 
@@ -26,6 +26,13 @@ use crate::auth::ownership;
 /// nodes read each other's rows after about two seconds
 /// (`tests/agent_places_v62.rs`).
 const SETTLES: Duration = Duration::from_secs(4);
+/// How long after its own start a node waits to be linked to another of its
+/// owner's, before it holds that this place is alone. Two that are started
+/// together need five seconds or so: the first try fails where the other does not
+/// listen yet.
+const LINKS: Duration = Duration::from_secs(15);
+/// How often it looks meanwhile.
+const LOOKS: Duration = Duration::from_millis(250);
 /// How long a place that is deciding is waited for.
 const LASTS: Duration = Duration::from_secs(5 * 60);
 /// How long what the agent agreed to in one place holds for another that is
@@ -121,9 +128,10 @@ fn who_by(words: &[Word], me: &str, asked_ms: i64, now_ms: i64) -> Option<Who> {
             .then(|| Who::Decided { place: w.place.clone(), at_ms: w.at_ms, outcome, why })
     });
     decided.or_else(|| {
-        let deciding = words.iter().find(|w| {
-            w.says == Says::Deciding && within(w.at_ms, LASTS) && (w.place == me || within(asked_ms, LASTS))
-        })?;
+        // What this place said before it was asked is of another question: it
+        // may have been stopped in the middle of that one.
+        let waits = |w: &Word| if w.place == me { w.at_ms >= asked_ms } else { within(asked_ms, LASTS) };
+        let deciding = words.iter().find(|w| w.says == Says::Deciding && within(w.at_ms, LASTS) && waits(w))?;
         Some(if deciding.place == me {
             Who::Here
         } else {
@@ -143,7 +151,8 @@ fn now_ms() -> i64 {
 impl AgentState {
     /// **Who decides `what`** (`wakeup`, `shutdown`), which this place was asked
     /// at `asked_ms`: the same time at every call about the same question.
-    /// Takes [`SETTLES`] where this place is the first to say that it does.
+    /// Takes [`SETTLES`] where this place is the first to say that it does, and
+    /// after a start as long as it takes to be linked, [`LINKS`] at the most.
     pub async fn who_decides(&self, what: &str, asked_ms: i64) -> Who {
         match self.ask_who_decides(what, asked_ms).await {
             Ok(who) => {
@@ -176,13 +185,19 @@ impl AgentState {
     }
 
     async fn ask_who_decides(&self, what: &str, asked_ms: i64) -> anyhow::Result<Who> {
-        if !self.in_company().await? {
+        if self.sync(false).await?.places < 2 {
             return Ok(Who::Here);
         }
         let (me, name) = (self.engine.local_derived_key_id().await?, record_of(what));
         for _ in 0..ATTEMPTS {
             let held = self.engine.agent_record_read(&name).await?;
-            if let Some(who) = who_by(&words(&held.heads), &me, asked_ms, now_ms()) {
+            let who = who_by(&words(&held.heads), &me, asked_ms, now_ms());
+            // Another place has a say only where it can be heard.
+            let known = matches!(who, Some(Who::Here | Who::Decided { .. }));
+            if !known && !self.in_company().await? {
+                return Ok(Who::Here);
+            }
+            if let Some(who) = who {
                 return Ok(who);
             }
             let says = serde_json::to_vec(&Says::Deciding)?;
@@ -196,18 +211,21 @@ impl AgentState {
         Ok(Who::Here)
     }
 
-    /// Whether anything was written: nothing is where nobody could read it and
-    /// nobody waits, nor where it is said already.
+    /// Whether anything was written: nothing is where the agent runs here alone,
+    /// nor where it is said already, nor that a place gives up which never said
+    /// that it was deciding.
     async fn say_decided(&self, what: &str, asked_ms: i64, says: &Says) -> anyhow::Result<bool> {
+        if self.sync(false).await?.places < 2 {
+            return Ok(false);
+        }
         let (me, name) = (self.engine.local_derived_key_id().await?, record_of(what));
-        let company = self.in_company().await?;
         let content = serde_json::to_vec(says)?;
         for _ in 0..ATTEMPTS {
             let held = self.engine.agent_record_read(&name).await?;
             let mine: Vec<Word> = words(&held.heads).into_iter().filter(|w| w.place == me).collect();
             let waited_for = mine.iter().any(|w| w.says == Says::Deciding);
             let said = mine.iter().any(|w| w.says == *says && w.at_ms >= asked_ms);
-            if said || !(company || waited_for) {
+            if said || (*says == Says::GaveUp && !waited_for) {
                 return Ok(false);
             }
             match self.engine.agent_record_put(&name, &content, &held.head_ids()).await {
@@ -219,19 +237,23 @@ impl AgentState {
         anyhow::bail!("other places kept writing in between")
     }
 
-    /// Whether the agent runs in another place, and a node of its owner's is
-    /// linked to this one, where that can be.
+    /// Whether another node of the owner's, where the agent can run too, is linked
+    /// to this one. Just after a start it is waited for.
     async fn in_company(&self) -> anyhow::Result<bool> {
         let Some(mesh) = &self.mesh else { return Ok(false) };
-        if self.sync(false).await?.places < 2 {
-            return Ok(false);
-        }
         let dir = self.engine.federation_directory();
         let Some(owner) = ownership::owner_of(dir.as_ref(), &self.node).await? else {
             return Ok(false);
         };
-        let nodes = ownership::nodes_owned_by(dir.as_ref(), &owner).await?;
-        Ok(nodes.iter().any(|n| *n != self.node && mesh.knows_peer(n)))
+        let mut nodes = ownership::nodes_owned_by(dir.as_ref(), &owner).await?;
+        nodes.retain(|n| *n != self.node);
+        while !nodes.iter().any(|n| mesh.knows_peer(n)) {
+            if nodes.is_empty() || self.begun.elapsed() >= LINKS {
+                return Ok(false);
+            }
+            tokio::time::sleep(LOOKS).await;
+        }
+        Ok(true)
     }
 }
 
@@ -271,6 +293,10 @@ mod tests {
         assert_eq!(who_by(&gone, "a", NOW, NOW), None);
         let gone = [word("b", NOW - 5 * MIN, None), word("a", NOW - 4 * MIN, None)];
         assert_eq!(who_by(&gone, "a", NOW - 4 * MIN, NOW), Some(Who::Here));
+        // `a` was stopped while it was deciding, and is asked anew.
+        assert_eq!(who_by(&[word("a", NOW - MIN, None)], "a", NOW, NOW), None);
+        let there = Some(Who::Elsewhere { place: "b".into(), at_ms: NOW - 2_000 });
+        assert_eq!(who_by(&[word("a", NOW - MIN, None), word("b", NOW - 2_000, None)], "a", NOW, NOW), there);
         // By `b`'s clock it has just begun, and `a` has waited long enough.
         assert_eq!(who_by(&[word("b", NOW, None)], "a", NOW - 5 * MIN, NOW), None);
         // `b` could not decide, so `a` does.

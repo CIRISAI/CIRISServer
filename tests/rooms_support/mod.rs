@@ -112,6 +112,16 @@ impl Node {
     pub async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
         call(&self.chat, "POST", path, Some(&self.token), Some(body)).await
     }
+    /// The node of somebody's, whose mesh has been shut down, started again on
+    /// its home.
+    pub async fn started_again(mut self, listen: SocketAddr, bootstrap: Vec<SocketAddr>) -> Node {
+        let at = (listen, bootstrap);
+        let mesh =
+            start_mesh(self.name, &self.engine, &self.home, &self.node_key, at, true, &self.inbox, None, None).await;
+        (self.rooms, self.chat) = rooms_and_chat(&self.engine, &self.home, Some(&mesh), &self.inbox);
+        self.mesh = Some(mesh);
+        self
+    }
     pub async fn delete(&self, path: &str) -> (StatusCode, Value) {
         call(&self.chat, "DELETE", path, Some(&self.token), None).await
     }
@@ -173,6 +183,63 @@ pub async fn agent_engine(name: &str, seed: u8, dsn: &str) -> Arc<Engine> {
     let agent = Engine::with_signer(signer_of(seed, &format!("qa-{name}-agent")), dsn).await.expect("engine");
     agent.register_self_federation_key("agent", None, None).await.expect("the agent registers its key");
     Arc::new(agent)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_mesh(
+    name: &str,
+    engine: &Arc<Engine>,
+    home: &std::path::Path,
+    node_key: &str,
+    (listen, bootstrap): (SocketAddr, Vec<SocketAddr>),
+    owned: bool,
+    inbox: &Arc<ciris_server::rooms::Inbox>,
+    call_ports: Option<ciris_server::call_wire::CallPorts>,
+    choices: Option<(ciris_server::setup_options::SetupChoices, ciris_server::setup_options::NodeClass)>,
+) -> Arc<ciris_server::mesh_runtime::MeshRuntime> {
+    let start = ciris_server::mesh_runtime::MeshStart {
+        identity_dir: home.join("identity"),
+        data_dir: home.join("data"),
+        key_id: node_key.to_owned(),
+        listen: Some(listen),
+        bootstrap,
+        ws: Default::default(),
+        serve_nodes: Vec::new(),
+        announced: true,
+        owned,
+        mail_host: Some(Arc::clone(inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
+        call_ports,
+        choices,
+        interfaces: Vec::new(),
+        transport: false,
+        port_mapping: false,
+    };
+    ciris_server::mesh_runtime::MeshRuntime::start(Arc::clone(engine), start)
+        .await
+        .expect("mesh start step")
+        .unwrap_or_else(|| panic!("{name}: edge refused the mesh start (see the log)"))
+}
+
+fn rooms_and_chat(
+    engine: &Arc<Engine>,
+    home: &std::path::Path,
+    mesh: Option<&Arc<ciris_server::mesh_runtime::MeshRuntime>>,
+    inbox: &Arc<ciris_server::rooms::Inbox>,
+) -> (ciris_server::rooms::RoomsHost, axum::Router) {
+    let seed_dir = home.join("user_seeds");
+    let rooms =
+        ciris_server::rooms::RoomsHost::new(Arc::clone(engine), home.join("data"), mesh.cloned(), Arc::clone(inbox));
+    // Off on every real node; the suites keep the code of public rooms tested.
+    rooms.public_rooms_for_tests();
+    let chat = ciris_server::contacts_chat::router(
+        Arc::clone(engine),
+        Arc::new(ciris_server::gone::edge::identity::LocalSigner),
+        seed_dir.clone(),
+        rooms.clone(),
+    )
+    // The person's contact code (#921: a contact is added by code).
+    .merge(ciris_server::self_devices::router(Arc::clone(engine), seed_dir));
+    (rooms, chat)
 }
 
 async fn node_inner(
@@ -312,49 +379,9 @@ async fn node_inner(
     let inbox = ciris_server::rooms::Inbox::new();
     let mesh = match mesh {
         None => None,
-        Some((listen, bootstrap)) => {
-            let start = ciris_server::mesh_runtime::MeshStart {
-                identity_dir: home.join("identity"),
-                data_dir: home.join("data"),
-                key_id: node_key.clone(),
-                listen: Some(listen),
-                bootstrap,
-                ws: Default::default(),
-                serve_nodes: Vec::new(),
-                announced: true,
-                owned: claim,
-                mail_host: Some(Arc::clone(&inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
-                call_ports: call_ports.clone(),
-                choices,
-                interfaces: Vec::new(),
-                transport: false,
-                port_mapping: false,
-            };
-            Some(
-                ciris_server::mesh_runtime::MeshRuntime::start(Arc::clone(&engine), start)
-                    .await
-                    .expect("mesh start step")
-                    .unwrap_or_else(|| panic!("{name}: edge refused the mesh start (see the log)")),
-            )
-        }
+        Some(at) => Some(start_mesh(name, &engine, &home, &node_key, at, claim, &inbox, call_ports, choices).await),
     };
-    let rooms = ciris_server::rooms::RoomsHost::new(
-        Arc::clone(&engine),
-        home.join("data"),
-        mesh.clone(),
-        Arc::clone(&inbox),
-    );
-    // Off on every real node; the suites keep the code of public rooms tested.
-    rooms.public_rooms_for_tests();
-    let chat_rooms = rooms.clone();
-    let chat = ciris_server::contacts_chat::router(
-        Arc::clone(&engine),
-        Arc::new(ciris_server::gone::edge::identity::LocalSigner),
-        seed_dir.clone(),
-        chat_rooms,
-    )
-    // The person's contact code (#921: a contact is added by code).
-    .merge(ciris_server::self_devices::router(Arc::clone(&engine), seed_dir));
+    let (rooms, chat) = rooms_and_chat(&engine, &home, mesh.as_ref(), &inbox);
     Node {
         name,
         home,

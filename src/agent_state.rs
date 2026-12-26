@@ -169,6 +169,8 @@ pub struct AgentState {
     pub(crate) node: String,
     /// The node's mesh, where it has one.
     pub(crate) mesh: Option<Arc<MeshRuntime>>,
+    /// When the node was started.
+    pub(crate) begun: Instant,
     seen: Mutex<Seen>,
 }
 
@@ -177,7 +179,7 @@ impl AgentState {
     /// own `mesh`.
     #[must_use]
     pub fn new(engine: Arc<Engine>, node: String, mesh: Option<Arc<MeshRuntime>>) -> Self {
-        Self { engine, node, mesh, seen: Mutex::new(Seen::new()) }
+        Self { engine, node, mesh, begun: Instant::now(), seen: Mutex::new(Seen::new()) }
     }
 
     fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {

@@ -171,11 +171,17 @@ impl Home {
         .await
     }
 
-    async fn down(self) {
+    /// The home's process ends. What is left is what the next one starts with.
+    async fn ends(self) -> Node {
         let _ = self.stop.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(30), self.running).await;
         self.node.mesh.as_ref().expect("a mesh").shutdown(Duration::from_secs(5)).await;
-        let _ = std::fs::remove_dir_all(&self.node.home);
+        self.node
+    }
+
+    async fn down(self) {
+        let node = self.ends().await;
+        let _ = std::fs::remove_dir_all(&node.home);
     }
 }
 
@@ -185,6 +191,18 @@ fn now_ms() -> i64 {
 
 fn decided_by(place: &Home, who: &Who, what: &str) -> bool {
     matches!(who, Who::Decided { place: p, outcome, .. } if *p == place.key && outcome == what)
+}
+
+/// Both are asked the same at once: the one that decides, and the one that
+/// waits for it.
+async fn one_decides<'h>(a: &'h Home, b: &'h Home, what: &str, asked_ms: i64) -> (&'h Home, &'h Home) {
+    let (first, second, there) = match tokio::join!(a.state.who_decides(what, asked_ms), b.state.who_decides(what, asked_ms)) {
+        (Who::Here, Who::Elsewhere { place, .. }) => (a, b, place),
+        (Who::Elsewhere { place, .. }, Who::Here) => (b, a, place),
+        both => panic!("exactly one of them decides: {both:?}"),
+    };
+    assert_eq!(there, first.key);
+    (first, second)
 }
 
 /// Ada's person adds B's node as a device of theirs, through the routes.
@@ -320,13 +338,7 @@ async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
     // again after that wakes up again. A refusal to stop answers the place that
     // was waiting for the answer, and not one that is asked after it.
     let asked = now_ms();
-    let (by_a, by_b) = tokio::join!(a.state.who_decides("wakeup", asked), b.state.who_decides("wakeup", asked));
-    let (first, second, there) = match (&by_a, &by_b) {
-        (Who::Here, Who::Elsewhere { place, .. }) => (&a, &b, place),
-        (Who::Elsewhere { place, .. }, Who::Here) => (&b, &a, place),
-        both => panic!("exactly one of them wakes the agent up: {both:?}"),
-    };
-    assert_eq!(*there, first.key);
+    let (first, second) = one_decides(&a, &b, "wakeup", asked).await;
     first.state.has_decided("wakeup", asked, Some(COMPLETED), None).await;
     let heard = second.hears_who_decided("wakeup", asked).await;
     assert!(decided_by(first, &heard, COMPLETED), "{heard:?}");
@@ -352,7 +364,34 @@ async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
     first.state.has_decided("shutdown", asked, None, None).await;
     assert_eq!(second.hears_who_decided("shutdown", asked).await, Who::Here);
 
-    // 8. The agent asks its owner from B, as the one agent it is. They answer
+    // 8. B is switched off while it is deciding. A, which is started again too,
+    // waits to be linked and then decides alone. B comes on later, is asked at
+    // once, and hears what A decided: it does not go on with what it had begun.
+    // Where both are started together there is still one that decides.
+    assert_eq!(b.state.who_decides("a stop", now_ms()).await, Who::Here);
+    a.waits_for("what B is about to do", || async {
+        matches!(a.state.who_decides("a stop", now_ms()).await, Who::Elsewhere { .. }).then_some(())
+    })
+    .await;
+    let off = b.ends().await;
+    let a = Home::up(a.ends().await.started_again(al, Vec::new()).await).await;
+    let (begun, asked) = (std::time::Instant::now(), now_ms());
+    assert_eq!(a.state.who_decides("a stop", asked).await, Who::Here);
+    assert!(begun.elapsed() > Duration::from_secs(10), "it waits to be linked");
+    a.state.has_decided("a stop", asked, Some(COMPLETED), None).await;
+    let b = Home::up(off.started_again(bl, vec![al]).await).await;
+    let begun = std::time::Instant::now();
+    let heard = b.state.who_decides("a stop", now_ms()).await;
+    println!("B, started after A had decided, heard of it after {:?}", begun.elapsed());
+    assert!(decided_by(&a, &heard, COMPLETED), "{heard:?}");
+    let (off_a, off_b) = tokio::join!(a.ends(), b.ends());
+    let (a, b) = tokio::join!(off_a.started_again(al, Vec::new()), off_b.started_again(bl, vec![al]));
+    let (a, b) = (Home::up(a).await, Home::up(b).await);
+    let begun = std::time::Instant::now();
+    one_decides(&a, &b, "a start", now_ms()).await;
+    println!("both, started together, knew who decides after {:?}", begun.elapsed());
+
+    // 9. The agent asks its owner from B, as the one agent it is. They answer
     // on A with their own key, and what follows on B is the agent's as well.
     let (reason, text) = ("11".repeat(32), "ab".repeat(32));
     let asked = deferral::emit_deferral_request(&b.brain, "deferral-b", &reason, None).await.expect("B asks");
@@ -385,7 +424,7 @@ async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
         assert_eq!(profile["chain"], json!([amended]), "{}: {profile}", home.node.name);
     }
 
-    // 9. The person takes B's device out again, on A. B's agent is its own
+    // 10. The person takes B's device out again, on A. B's agent is its own
     // again, theirs, and what it writes as itself no longer reaches A's.
     let path = format!("/v1/self/agents/{}/places/{}/end", a.key, b.key);
     let (st, no) = a.ask("POST", &path, Some(json!({}))).await;
@@ -402,7 +441,7 @@ async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(a.says("notes/mill").await, Some(json!({"said": "bring the lamp"})));
 
-    // 10. Added once more, and then B is started over: its agent goes out of A's
+    // 11. Added once more, and then B is started over: its agent goes out of A's
     // and is nobody's, by one signed act of the owner's that both devices keep.
     b.joins(&a.key).await;
     let ready = until(90, || async { (a.about() == one && b.about() == one).then_some(()) }).await;
