@@ -1,8 +1,8 @@
-name: second-run
+name: groups-run
 'on':
   push:
     branches:
-    - test/0710-second
+    - test/0710-groups
 permissions:
   contents: read
   packages: read
@@ -18,10 +18,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-        - tool: main
-          name: second device 1
-        - tool: main
-          name: second device 2
+        - tool: test/call-scale
+          name: two let in at once, new 1
+          v: new
+        - tool: test/call-scale
+          name: two let in at once, new 2
+          v: new
+        - tool: test/call-scale
+          name: two let in at once, old 1
+          v: old
+        - tool: test/call-scale
+          name: two let in at once, old 2
+          v: old
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
@@ -51,13 +59,11 @@ jobs:
       shell: bash
       run: 'set +e
 
-        bad=0
+        ciris-harness server two_let_in --binary bin/${{ matrix.v }} --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/two" > out.txt 2>&1; e=$?
 
-        for v in new new; do echo "PRESSES $v"; ciris-harness server own_device_presses --binary bin/$v --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/own-$RANDOM" > out.txt 2>&1 || { echo "RED: own_device_presses"; bad=1; }; grep -E ''own_device_presses:.*(said|_NOT)|Error'' out.txt | cut -c1-300; done
+        grep -E ''two_let_in:[a-z_]+:[0-9]:said|_NOT|Error'' out.txt | cut -c1-900; tail -3 out.txt | cut -c1-300; echo "EXIT $e"
 
-        for s in call_second_device call_own_second_device call_decline_one_device; do echo "SCENARIO $s"; ciris-harness server $s --binary bin/new --work "$RUNNER_TEMP/w/$s" > out.txt 2>&1; e=$?; echo "SCENARIO $s: exit $e"; [ $e = 0 ] || bad=1; grep -E ''_NOT|Error|"verdict"'' out.txt | cut -c1-400; tail -3 out.txt | cut -c1-300; done
-
-        exit $bad
+        [ "${{ matrix.v }}" = old ] || exit $e
 
         '
     - if: always()
@@ -75,18 +81,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
-        - name: four, one other on 0.7.9, 1
-          who: non
-          cells: 4:audio,4:audio,4:audio,4:audio,4:audio
-        - name: four, one other on 0.7.9, 2
-          who: non
-          cells: 4:audio,4:audio,4:audio,4:audio,4:audio
-        - name: four, the caller on 0.7.9, 1
-          who: onn
-          cells: 4:audio,4:audio,4:audio,4:audio,4:audio
-        - name: four, the caller on 0.7.9, 2
-          who: onn
-          cells: 4:audio,4:audio,4:audio,4:audio,4:audio
+        - name: two call, 3 in the room
+          nodes: '3'
+          cells: 2:audio,2:audio,2:audio
+        - name: two call, 5 in the room
+          nodes: '5'
+          cells: 2:audio,2:audio,2:audio
+        - name: two call, 6 in the room
+          nodes: '6'
+          cells: 2:audio,2:audio,2:audio
+        - name: two call, 7 in the room
+          nodes: '7'
+          cells: 2:audio,2:audio,2:audio
+        - name: two call, 6 in the room, 0.7.9
+          nodes: '6'
+          who: ooo
+          bin: old
+          cells: 2:audio,2:audio,2:audio
       max-parallel: 14
     name: ${{ matrix.name }}
     steps:
@@ -114,6 +125,8 @@ jobs:
 
 
         python .github/obey.py
+
+        [ "${{ matrix.bin }}" != old ] || cp bin/old bin/new
 
         '
     - env: {}
