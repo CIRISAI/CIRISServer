@@ -18,7 +18,10 @@ def sub(name, pairs):
 sub("av_member.py", [
     ('        body = ms.HDR.pack(ms.MAGIC, ms.VERSION, kind, tag, i, now) + c["frames"][i % n]\n',
      '        frame, told = c["frames"][i % n], rec.get("told")\n'
-     '        if media != "audio" and told and os.environ.get("HARNESS_OBEY") == "1":\n'
+     '        obey = os.environ.get("HARNESS_OBEY")\n'
+     '        if media != "audio" and obey == "2" and not told:\n'
+     '            told = min(60000000, int(1500000 * 1.5 ** int((now - rec.setdefault("began", now)) / 3.5e9)))\n'
+     '        if media != "audio" and told and obey in ("1", "2"):\n'
      '            per = max(400, int((told - 80000) / 8 / c["fps"]))\n'
      '            frame = frame[:per * 4 if key else per]\n'
      '        body = ms.HDR.pack(ms.MAGIC, ms.VERSION, kind, tag, i, now) + frame\n'),

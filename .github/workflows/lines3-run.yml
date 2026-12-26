@@ -1,8 +1,8 @@
-name: groups3-run
+name: lines3-run
 'on':
   push:
     branches:
-    - test/0710-groups3
+    - test/0710-lines3
 permissions:
   contents: read
   packages: read
@@ -38,22 +38,55 @@ jobs:
       fail-fast: false
       matrix:
         include:
-        - name: 3 people, 10 Mbit each, obeys
-          cells: 3:key60000x10000,3:key120000x30000
+        - name: 5 Mbit, begins small
+          cells: 2:key350000x85000
           secs: 55
-          uplink: rate 10mbit delay 10ms limit 120
-          obey: '1'
-        - name: 4 people, 10 Mbit each, obeys
-          cells: 4:key60000x10000,4:key120000x30000
+          line: rate 5mbit delay 15ms limit 80
+          obey: '2'
+        - name: 5 Mbit, begins with all
+          cells: 2:key350000x85000
           secs: 55
-          uplink: rate 10mbit delay 10ms limit 120
+          line: rate 5mbit delay 15ms limit 80
           obey: '1'
-          nodes: '4'
-        - name: 2 people, 10 Mbit each, obeys
-          cells: 2:key120000x30000
+        - name: 10 Mbit, begins small
+          cells: 2:key350000x85000
           secs: 55
-          uplink: rate 10mbit delay 10ms limit 120
+          line: rate 10mbit delay 10ms limit 120
+          obey: '2'
+        - name: 10 Mbit, begins with all
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 10mbit delay 10ms limit 120
           obey: '1'
+        - name: 25 Mbit, 1 percent lost, begins small
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 25mbit delay 10ms loss 1% limit 250
+          obey: '2'
+        - name: 100 Mbit, 0.5 percent lost, begins small
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 100mbit delay 5ms loss 0.5% limit 1000
+          obey: '2'
+        - name: 100 Mbit, only 5 from second 30 to 55
+          cells: 2:key350000x85000
+          secs: 90
+          line: rate 100mbit delay 5ms limit 1000
+          obey: '2'
+          then: rate 5mbit delay 15ms limit 80
+          after: '30'
+        - name: 100 Mbit, only 10 from second 30 to 55
+          cells: 2:key350000x85000
+          secs: 90
+          line: rate 100mbit delay 5ms limit 1000
+          obey: '2'
+          then: rate 10mbit delay 10ms limit 120
+          after: '30'
+        - name: home network, begins small
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 900mbit delay 1ms limit 2000
+          obey: '2'
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
@@ -112,7 +145,7 @@ jobs:
 
         chmod +x bin/mix
 
-        if [ -n "${{ matrix.line }}" ]; then .github/lossy.sh "${{ matrix.line }}" > lossy.log 2>&1 & fi
+        if [ -n "${{ matrix.line }}" ]; then .github/lossy.sh "${{ matrix.line }}" "${{ matrix.then }}" "${{ matrix.after }}" > lossy.log 2>&1 & fi
 
         echo "VERSION new"; ciris-harness server call_scale --binary bin/mix --work "$RUNNER_TEMP/w" --rust-log info || echo "RUN FAILED"
 

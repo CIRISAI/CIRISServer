@@ -8,6 +8,7 @@ exec 9>/tmp/uplink.lock; flock 9
 if [ ! -e /tmp/uplink.n ]; then
   echo 0 > /tmp/uplink.n
   sudo ip link set lo mtu 1500
+  sudo ethtool -K lo gso off tso off gro off > /dev/null 2>&1 || echo "large pieces stay on"
   sudo tc qdisc replace dev lo root handle 1: prio bands 16 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
 fi
 if [ ! -d "/sys/fs/cgroup/line-$node" ]; then
