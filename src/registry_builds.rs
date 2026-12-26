@@ -35,15 +35,21 @@
 //! Every refusal body carries `refusal` (the token the tool prints) beside
 //! the server's `error` and `reason_id`.
 //!
-//! ## Limits (settled with edge and CC, 2026-12-13)
+//! ## Limits
 //!
-//! Every request costs its requester one permit: 60 a minute and 2,000 a day
-//! for an unknown address, 600 a minute for this device's own loopback
-//! callers (edge's `rate_limit::RateLimiter`, at most 4,096 addresses
-//! tracked). Behind this node's own proxy the address is the one the proxy
-//! wrote ([`crate::caller_address`]), and no caller through it is loopback. A denial is `429` with the CONSTANT `Retry-After: 60`, the same
-//! for every requester and both windows; no remaining-count or reset header
-//! is sent, so a limited party learns nothing of the limiter's state.
+//! Every request costs its requester one permit. An unknown address has 300
+//! reads a minute and 50,000 a day, and 60 of anything else a minute and
+//! 2,000 a day; this device's own loopback callers have 600 a minute (edge's
+//! `rate_limit::RateLimiter`, at most 4,096 addresses tracked). Until 0.7.10
+//! reads had the smaller numbers too (settled with edge and CC, 2026-12-13).
+//! The public nodes' logs of 2026-12-26 say what a read limit must hold: one
+//! assistant that is always on asks about 900 times a day, and a household, a
+//! school or a company is one address.
+//! Behind this node's own proxy the address is the one the proxy wrote
+//! ([`crate::caller_address`]), and no caller through it is loopback. A
+//! denial is `429` with the CONSTANT `Retry-After: 60`, the same for every
+//! requester and every window; no remaining-count or reset header is sent, so
+//! a limited party learns nothing of the limiter's state.
 //!
 //! ## A pipeline this node holds nothing about
 //!
@@ -299,36 +305,53 @@ impl PullBook {
     }
 }
 
-/// The two windows every requester is held to.
+/// The most addresses remembered at once.
+const MAX_ADDRESSES: usize = 4096;
+
+/// Who asks, and for what: each has its own allowance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asks {
+    /// This device's own caller, whatever it asks.
+    Own,
+    /// Another address, reading.
+    Read,
+    /// Another address, anything else: a draft, a row, a blob.
+    Write,
+}
+
+/// The allowances of the module header.
+///
+/// Each window rolls: it begins with a request and is over when its time is.
+/// Edge's base quota is not that. It refills only once a key has been QUIET
+/// for the whole window, which suits a log throttle, and here it shut out an
+/// address that asked every ten minutes: after 2,000 requests in all, for a
+/// whole day. So the base quota refuses nobody, and its short window is only
+/// how long an idle address is kept when the table is full.
 struct Limits {
-    minute: ciris_edge::rate_limit::RateLimiter<String>,
-    day: ciris_edge::rate_limit::RateLimiter<String>,
+    own: ciris_edge::rate_limit::RateLimiter<String>,
+    reads: ciris_edge::rate_limit::RateLimiter<String>,
+    writes: ciris_edge::rate_limit::RateLimiter<String>,
 }
 
 impl Limits {
     fn new() -> Self {
         use ciris_edge::rate_limit::{Policy, Quota, RateLimiter};
+        let rolling = |windows| RateLimiter::new(Policy::quota(u32::MAX, 60, MAX_ADDRESSES).with_long_windows(windows));
         Self {
-            minute: RateLimiter::new(Policy::tiered(Quota::new(60, 60), Quota::new(600, 60), 4096)),
-            day: RateLimiter::new(Policy::quota(2000, 86_400, 4096)),
+            own: rolling([Some(Quota::new(600, 60)), None]),
+            reads: rolling([Some(Quota::new(300, 60)), Some(Quota::new(50_000, 86_400))]),
+            writes: rolling([Some(Quota::new(60, 60)), Some(Quota::new(2000, 86_400))]),
         }
     }
 
-    /// One permit for `key`; `own` is this device's own caller.
-    fn allow(&mut self, key: &String, own: bool, now_secs: u64) -> bool {
-        use ciris_edge::rate_limit::Class;
-        // Promote ONCE: promotion clears what the key has spent, so promoting
-        // on every request would leave this device's callers with no limit
-        // at all (the unit test below caught exactly that).
-        if own && self.minute.class_of(key) != Class::Promoted {
-            self.minute.promote(key);
-        }
-        if !self.minute.check_from(key, Some(key.as_str()), now_secs).is_allowed() {
-            return false;
-        }
-        // The day window is for unknown addresses only.
-        self.minute.class_of(key) != Class::Default
-            || self.day.check_from(key, Some(key.as_str()), now_secs).is_allowed()
+    /// One permit for `key`.
+    fn allow(&mut self, key: &String, asks: Asks, now_secs: u64) -> bool {
+        let limiter = match asks {
+            Asks::Own => &mut self.own,
+            Asks::Read => &mut self.reads,
+            Asks::Write => &mut self.writes,
+        };
+        limiter.check_from(key, Some(key.as_str()), now_secs).is_allowed()
     }
 }
 
@@ -360,8 +383,13 @@ fn requester(headers: &axum::http::HeaderMap, ext: &axum::http::Extensions) -> (
 /// The limiter, in front of every registry route.
 async fn limit(State(st): State<BuildsState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let (key, own) = requester(req.headers(), req.extensions());
+    let asks = match *req.method() {
+        _ if own => Asks::Own,
+        axum::http::Method::GET | axum::http::Method::HEAD => Asks::Read,
+        _ => Asks::Write,
+    };
     let now_secs = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
-    let allowed = st.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).allow(&key, own, now_secs);
+    let allowed = st.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).allow(&key, asks, now_secs);
     if !allowed {
         let mut resp = refuse(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1147,15 +1175,65 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_address_gets_sixty_a_minute_and_this_device_six_hundred() {
+    fn a_minute_holds_sixty_uploads_three_hundred_reads_and_six_hundred_of_this_device() {
         let mut l = Limits::new();
         let stranger = "203.0.113.7".to_owned();
         let me = "127.0.0.1".to_owned();
         let now = 1_000_000;
-        assert_eq!((0..61).filter(|_| l.allow(&stranger, false, now)).count(), 60);
-        assert_eq!((0..601).filter(|_| l.allow(&me, true, now)).count(), 600);
+        assert_eq!((0..61).filter(|_| l.allow(&stranger, Asks::Write, now)).count(), 60);
+        // Reading is not charged for the uploads, nor the other way round.
+        assert_eq!((0..301).filter(|_| l.allow(&stranger, Asks::Read, now)).count(), 300);
+        assert_eq!((0..601).filter(|_| l.allow(&me, Asks::Own, now)).count(), 600);
         // Another unknown address is not charged for the first one.
-        assert!(l.allow(&"198.51.100.9".to_owned(), false, now));
+        assert!(l.allow(&"198.51.100.9".to_owned(), Asks::Read, now));
+        assert!(l.allow(&"198.51.100.9".to_owned(), Asks::Write, now));
+    }
+
+    /// How many of one address's requests are refused, one every `every`
+    /// seconds for `for_secs`.
+    fn refused(asks: Asks, every: u64, for_secs: u64) -> usize {
+        let mut l = Limits::new();
+        let who = "203.0.113.7".to_owned();
+        (0..for_secs / every).filter(|i| !l.allow(&who, asks, 1_000_000 + i * every)).count()
+    }
+
+    #[test]
+    fn who_asks_now_and_then_is_never_shut_out() {
+        for asks in [Asks::Read, Asks::Write] {
+            // Every ten minutes for thirty days: 4,320 requests, 144 a day.
+            assert_eq!(refused(asks, 600, 30 * 86_400), 0);
+            // Every ten seconds for an hour: six a minute.
+            assert_eq!(refused(asks, 10, 3600), 0);
+            // An assistant's first minutes, as the public nodes' logs of
+            // 2026-12-26 show them: 68 requests in about 150 seconds. The
+            // last eight were refused to every address that did it.
+            assert_eq!(refused(asks, 2, 136), 0);
+        }
+        // Forty assistants that are always on, behind one address: 36,000
+        // reads a day (one asks about 900 times). A read every two seconds is
+        // more than that, for a week.
+        assert_eq!(refused(Asks::Read, 2, 7 * 86_400), 0);
+    }
+
+    #[test]
+    fn a_days_allowance_is_new_the_next_day() {
+        let day = |l: &mut Limits, asks, every: u64, d: u64| {
+            let who = "203.0.113.7".to_owned();
+            (0..86_400 / every).filter(|i| l.allow(&who, asks, 1_000_000 + d * 86_400 + i * every)).count()
+        };
+        // An upload every thirty seconds is 2,880 a day, a read every second
+        // 86,400.
+        let mut l = Limits::new();
+        assert_eq!([0, 1, 2].map(|d| day(&mut l, Asks::Write, 30, d)), [2000; 3]);
+        assert_eq!([0, 1, 2].map(|d| day(&mut l, Asks::Read, 1, d)), [50_000; 3]);
+    }
+
+    #[test]
+    fn many_addresses_in_one_day_shut_out_no_new_one() {
+        let mut l = Limits::new();
+        // Ten thousand addresses, one request each, spread over a day.
+        let refused = (0..10_000_u64).filter(|i| !l.allow(&format!("a{i}"), Asks::Read, 1_000_000 + i * 8)).count();
+        assert_eq!(refused, 0);
     }
 
     #[test]
