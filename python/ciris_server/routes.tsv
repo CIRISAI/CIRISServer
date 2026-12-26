@@ -55,6 +55,7 @@ POST	/v1/auth/oauth/providers
 GET	/v1/auth/oauth/{agent_id}/{provider}/callback
 GET	/v1/auth/oauth/{agent_id}/{provider}/login
 GET	/v1/auth/oauth/{provider}/callback
+POST	/v1/auth/oauth/{provider}/callback
 GET	/v1/auth/oauth/{provider}/login
 GET	/v1/auth/owner-hint
 POST	/v1/auth/owner/challenge
