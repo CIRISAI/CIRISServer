@@ -219,7 +219,9 @@ pub enum Wire {
         room: String,
         call_id: [u8; 32],
         at_ms: u64,
-        shows: Vec<Show>,
+        /// `None`: the app has not said it. Sent all the same: the word itself
+        /// says that this node is no older one ([`crate::call_older`]).
+        shows: Option<Vec<Show>>,
     },
 }
 
@@ -332,7 +334,7 @@ impl Wire {
                     ("room", t(room)),
                     ("call_id", Value::Bytes(call_id.to_vec())),
                     ("at_ms", Value::Uint(*at_ms)),
-                    ("shows", Value::Array(shows.iter().map(each).collect())),
+                    ("shows", shows.as_ref().map_or(Value::Null, |s| Value::Array(s.iter().map(each).collect()))),
                 ]);
             }
         }
@@ -386,13 +388,17 @@ impl Wire {
                     .and_then(|b| b.try_into().ok()),
             },
             "shows" => {
-                let Some(Value::Array(said)) = v.get_text("shows") else { return None };
                 let each = |s: &Value| Show::new(&text_of(s, "codec")?, s.get_text("max_height")?.as_u64()?);
+                let shows = match v.get_text("shows")? {
+                    Value::Array(said) => Some(Show::tidy(said.iter().take(SHOWS_READ).filter_map(each))),
+                    Value::Null => None,
+                    _ => return None,
+                };
                 Self::Shows {
                     room,
                     call_id,
                     at_ms: v.get_text("at_ms").and_then(Value::as_u64)?,
-                    shows: Show::tidy(said.iter().take(SHOWS_READ).filter_map(each)),
+                    shows,
                 }
             }
             _ => return None,
@@ -886,7 +892,10 @@ impl Calls {
                     tracing::info!(room = %room, "call: a word on what a device can show, from none this one knows in its call");
                     return;
                 };
-                j.limits_changed(|l| l.heard(&node, at_ms, shows));
+                if let Some(shows) = shows {
+                    j.limits_changed(|l| l.heard(&node, at_ms, shows));
+                }
+                self.look_for_older(&j, |o| o.spoke(&node));
                 // Whoever says it wants to know it too.
                 self.say_what_this_shows(&j);
             }
@@ -1509,8 +1518,8 @@ impl Calls {
     }
 
     /// Tell every other device in the call that has not heard it yet what the app
-    /// of this one can show. An app that has not said it: nothing is sent, and
-    /// this device counts as silent there.
+    /// of this one can show, or that it has not said so: then this device counts
+    /// as silent there, and still as one that is not an older one.
     pub(crate) fn say_what_this_shows(&self, j: &Arc<crate::call_routes::Joined>) {
         let Some(me) = self.self_arc() else { return };
         if j.shows_untold().is_none() {
@@ -2028,14 +2037,16 @@ mod tests {
     #[test]
     fn what_a_device_can_show_is_a_word_of_its_own() {
         let from = From { voice: "v".into(), key: Some("k".into()), kem: vec![1, 2] };
-        let shows = vec![Show { codec: "h264", max_height: 2160 }, Show { codec: "av1", max_height: 720 }];
+        let shows = Some(vec![Show { codec: "h264", max_height: 2160 }, Show { codec: "av1", max_height: 720 }]);
         let w = Wire::Shows { room: "r".into(), call_id: [7; 32], at_ms: 9, shows };
         let (back, f) = Wire::decode(&w.encode(&from)).unwrap();
         assert_eq!((&back, f.address(), back.room()), (&w, "k", "r"));
         assert!(still_true(&w, Some("k"), Some(&[7; 32]), false));
         assert!(!still_true(&w, Some("k"), Some(&[8; 32]), false) && !still_true(&w, Some("k"), None, true), "said again in no other call");
-        let none = Wire::Shows { room: "r".into(), call_id: [7; 32], at_ms: 9, shows: vec![] };
-        assert_eq!(Wire::decode(&none.encode(&from)).unwrap().0, none, "it can show nothing: said, not silent");
+        for said in [Some(vec![]), None] {
+            let w = Wire::Shows { room: "r".into(), call_id: [7; 32], at_ms: 9, shows: said };
+            assert_eq!(Wire::decode(&w.encode(&from)).unwrap().0, w, "that it can show nothing is not the same as saying nothing");
+        }
         // From somebody else: more than one node would send, and what this one
         // has no word for.
         let entry = |c: &str, h: u64| crate::rooms::map(vec![("codec", t(c)), ("max_height", Value::Uint(h))]);
@@ -2046,7 +2057,7 @@ mod tests {
             ("from_voice", t("v")), ("from_kem", Value::Bytes(vec![1])), ("shows", shows),
         ]));
         let Some((Wire::Shows { shows, .. }, _)) = Wire::decode(&m(Value::Array(many))) else { panic!("it is read") };
-        assert_eq!(shows, vec![Show { codec: "h264", max_height: 114 }], "only the first ones are read");
+        assert_eq!(shows, Some(vec![Show { codec: "h264", max_height: 114 }]), "only the first ones are read");
         assert!(Wire::decode(&m(t("h264"))).is_none(), "no list");
     }
 
