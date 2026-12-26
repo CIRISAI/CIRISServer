@@ -160,6 +160,21 @@ jobs:
           secs: 55
           line: rate 900mbit delay 1ms limit 2000
           obey: '1'
+        - name: 3 people, 10 Mbit each, obeys
+          cells: 3:key60000x10000,3:key120000x30000
+          secs: 55
+          uplink: rate 10mbit delay 10ms limit 120
+          obey: '1'
+        - name: 4 people, 10 Mbit each, obeys
+          cells: 4:key60000x10000,4:key120000x30000
+          secs: 55
+          uplink: rate 10mbit delay 10ms limit 120
+          obey: '1'
+        - name: 2 people, 10 Mbit each, obeys
+          cells: 2:key120000x30000
+          secs: 55
+          uplink: rate 10mbit delay 10ms limit 120
+          obey: '1'
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
@@ -199,13 +214,33 @@ jobs:
 
         W="${{ matrix.who || ''nnn'' }}"; o=old; n=new; A=${W:0:1}; B=${W:1:1}; C=${W:2:1}
 
-        printf ''#!/bin/bash\nD=%s\ncase "$*" in */alice/*|*/p00/*) exec $D/%s "$@";; */bob/*|*/p01/*) exec $D/%s "$@";; */canonical/*) exec $D/%s "$@";; *) exec $D/new "$@";; esac\n'' "$PWD/bin" "${!A}" "${!B}" "${!C}" > bin/mix; chmod +x bin/mix
+        printf ''#!/bin/bash\nD=%s\ncase "$*" in */alice/*|*/p00/*) exec $D/%s "$@";; */bob/*|*/p01/*) exec $D/%s "$@";; */canonical/*) exec $D/%s "$@";; *) exec $D/new "$@";; esac\n'' "$PWD/bin" "${!A}" "${!B}" "${!C}" > bin/mix; if [ -n "${{ matrix.uplink }}" ]; then cat > bin/mix <<EOF
+
+        #!/bin/bash
+
+        port=\$(grep -oE -- ''--listen [0-9.]+:[0-9]+'' <<<"\$*" | grep -oE ''[0-9]+\$'')
+
+        node=\$(grep -oE ''/(p[0-9]+|alice|bob|canonical)/'' <<<"\$*" | head -1 | tr -d /)
+
+        [ -n "\$port" ] && [ -n "\$node" ] && { "$PWD/.github/uplink.sh" "\$node" "${{ matrix.uplink }}" "\$port" \$\$ 2>> /tmp/uplink.log || echo "no line for \$node" >> /tmp/uplink.log; }
+
+        exec "$PWD/bin/new" "\$@"
+
+        EOF
+
+        fi
+
+
+        chmod +x bin/mix
 
         if [ -n "${{ matrix.line }}" ]; then .github/lossy.sh "${{ matrix.line }}" > lossy.log 2>&1 & fi
 
         echo "VERSION new"; ciris-harness server call_scale --binary bin/mix --work "$RUNNER_TEMP/w" --rust-log info || echo "RUN FAILED"
 
         if [ -n "${{ matrix.line }}" ]; then cat lossy.log; sudo tc -s qdisc show dev lo; fi
+
+
+        if [ -n "${{ matrix.uplink }}" ]; then cat /tmp/uplink.log; sudo iptables -t mangle -L OUTPUT -v -n; sudo tc -s qdisc show dev lo; fi
 
         '
     - if: always()
