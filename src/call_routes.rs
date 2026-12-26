@@ -1410,9 +1410,37 @@ impl Calls {
         body: &JoinBody,
         extra_ring: Vec<(String, Vec<u8>)>,
     ) -> Result<serde_json::Value, CallRefusal> {
-        let (v, by_row) = self.join_once(room, person, body, extra_ring.clone(), true).await?;
-        let Some(opener) = by_row else { return Ok(v) };
-        let Some(probed) = self.current(room).map(|j| j.call_id) else { return Ok(v) };
+        // The room's last call by its row, and once more: one that was opened
+        // while this device stood before an empty one.
+        let mut newer_than = Some(0);
+        for last in [false, true] {
+            let (v, by_row) = self.join_once(room, person, body, extra_ring.clone(), newer_than).await?;
+            let Some((opener, at_ms)) = by_row else { return Ok(v) };
+            if let Some(v) = self.somebody_is_in_it(room, v, &opener).await {
+                return Ok(v);
+            }
+            // They said which call they are in: this device goes there. Opening
+            // one of its own beside it left a person's two devices in two calls
+            // (2026-12-26, both pressed in the same moment).
+            let there = self.current(room).and_then(|j| j.no_other());
+            let _ = self.leave_room(room, "empty").await;
+            if let Some(i) = there {
+                tracing::info!(room, "call: nobody is in the room's last call; a member named the one they are in, and this device goes there");
+                self.goes_to(room, i);
+                newer_than = None;
+                break;
+            }
+            tracing::info!(room, "call: nobody is in the room's last call; leaving it for a newer one, or opening one");
+            newer_than = (!last).then_some(at_ms);
+        }
+        Ok(self.join_once(room, person, body, extra_ring, newer_than).await?.0)
+    }
+
+    /// This device joined the room's last call by its row, which `opener`
+    /// signed: the answer to the join (`v`) once somebody says that they are in
+    /// it, or once this device is elsewhere. `None`: nobody is in it.
+    async fn somebody_is_in_it(&self, room: &str, v: serde_json::Value, opener: &str) -> Option<serde_json::Value> {
+        let Some(probed) = self.current(room).map(|j| j.call_id) else { return Some(v) };
         if let Some(j) = self.current(room) {
             j.probing.store(true, Ordering::Release);
             self.ask_who_is_in(room, &j).await;
@@ -1434,16 +1462,16 @@ impl Calls {
             // its join. [`Self::join`] answers with the call it lands in
             // (CIRISServer#1082).
             if self.give_ways.in_flight(room) {
-                return Ok(v);
+                return Some(v);
             }
             match self.current(room) {
                 // Left while the join was answering: nothing more to do.
-                None => return Ok(v),
+                None => return Some(v),
                 // Moved to another call meanwhile (a ring for it was heard
                 // and this node gave way to it): that call is not this
                 // probe's to judge (Client 12-18: both pressing call left
                 // two people in two calls).
-                Some(j) if j.call_id != probed => return Ok(self.join_view(&j, true).await),
+                Some(j) if j.call_id != probed => return Some(self.join_view(&j, true).await),
                 Some(j) if j.was_answered() => break Some(j),
                 // They said that they are in no call (`call_ring::NOT_IN`):
                 // nobody is in this one.
@@ -1456,15 +1484,11 @@ impl Calls {
                 Some(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
             }
         };
-        if let Some(j) = present {
-            if j.me().key.as_deref() != Some(opener.as_str()) {
-                self.tell_opener_joined(room, &j, &opener).await;
-            }
-            return Ok(v);
+        let j = present?;
+        if j.me().key.as_deref() != Some(opener) {
+            self.tell_opener_joined(room, &j, opener).await;
         }
-        tracing::info!(room, "call: nobody is in the room's last call; leaving it and opening a new one");
-        let _ = self.leave_room(room, "empty").await;
-        Ok(self.join_once(room, person, body, extra_ring, false).await?.0)
+        Some(v)
     }
 
     /// A join is under way on this node (in some room).
@@ -1511,16 +1535,17 @@ impl Calls {
 
     /// [`Self::join`] once. With the call joined through the room's call row
     /// (no ring heard), also the room key that signed the row (the opener's
-    /// device). `may_join_row`: whether the room's call row may be joined
-    /// (else, with no ring heard, a new call opens).
+    /// device) and the row's time. `newer_than`: the room's last call row may be
+    /// joined when it is newer than that; `None`, or no such row, and with no
+    /// ring heard a new call opens.
     async fn join_once(
         &self,
         room: &str,
         person: &Writer,
         body: &JoinBody,
         extra_ring: Vec<(String, Vec<u8>)>,
-        may_join_row: bool,
-    ) -> Result<(serde_json::Value, Option<String>), CallRefusal> {
+        newer_than: Option<u64>,
+    ) -> Result<(serde_json::Value, Option<(String, u64)>), CallRefusal> {
         if let Some(j) = self.current(room) {
             if let Some(said) = &body.shows {
                 self.app_shows_now(&j, said);
@@ -1604,25 +1629,26 @@ impl Calls {
             // who presses call in the window meets on the same id.
             None => {
                 let now = now_ms();
-                let rows = if may_join_row { slow_step(room, "call_rows", self.rooms.call_rows(&view)).await } else { Vec::new() };
+                let rows = if newer_than.is_some() { slow_step(room, "call_rows", self.rooms.call_rows(&view)).await } else { Vec::new() };
                 let live = rows
                     .into_iter()
                     .filter(|r| !r.withdrawn && now.saturating_sub(r.at_ms) <= JOIN_EXISTING_WINDOW_MS)
+                    .filter(|r| newer_than.is_some_and(|t| r.at_ms > t))
                     // A call this node left empty, declined or gave up on is
                     // not rejoined: the person pressing call again is
                     // starting one. A call it left while others were in it is
                     // not marked over, and is rejoined here.
                     .filter(|r| r.call_id.is_some_and(|id| !call_is_over(&id)))
                     .max_by_key(|r| r.at_ms);
-                match live.and_then(|r| r.call_id.map(|id| (id, r.author, r.key))) {
-                    Some((id, voice, opener)) => {
+                match live.and_then(|r| r.call_id.map(|id| (id, r.author, r.key, r.at_ms))) {
+                    Some((id, voice, opener, at_ms)) => {
                         // The device that opened it, also when it is this
                         // person's own other one.
                         if let Some(n) = book.node_of_key(room, &voice, &opener) {
                             attendees.insert(n);
                         }
                         tracing::info!(room, "call: joining the room's live call (no ring was heard)");
-                        by_row = Some(opener);
+                        by_row = Some((opener, at_ms));
                         (id, false)
                     }
                     None => {
@@ -1733,6 +1759,9 @@ impl Calls {
         lock(&self.joined).insert(room.to_owned(), Arc::clone(&j));
         crate::shared_read::changed();
         self.ensure_pump(wire.clone());
+        if answering.is_some() {
+            self.tell_who_rang_behind(room, &j).await;
+        }
         if !waits {
             // In the call's group at once (this node founded it, or was in it).
             self.stranded_input(&j, StrandedInput::JoinComplete);

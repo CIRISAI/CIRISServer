@@ -2567,7 +2567,8 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/v1/self/removal-requests/{request}/object", post(crate::device_removal::object))
         .route("/v1/notes", get(read_notes).post(write_note))
         .route("/v1/notes/{attestation_id}", axum::routing::put(update_note).delete(withdraw_row))
-        .route("/v1/files", post(write_file))
+        // As a room's own route: "Just me" takes the same photo (Client, 2026-12-26).
+        .route("/v1/files", post(write_file).layer(axum::extract::DefaultBodyLimit::max(UPLOAD_BODY_MAX)))
         .route(
             "/v1/files/{attestation_id}",
             get(read_file_by_row).put(file_revision_not_in_62).delete(withdraw_row),

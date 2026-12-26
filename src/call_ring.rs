@@ -1164,6 +1164,12 @@ impl Calls {
                     "declined".to_owned()
                 };
                 let state: &'static str = if reason == "busy" { "busy" } else { "declined" };
+                // In another call: not in the one they were asked about.
+                if live_call.is_some_and(|l| l != call_id) {
+                    if let Some(j) = self.current(&room).filter(|j| j.call_id() == call_id) {
+                        j.said_not_in(from.address());
+                    }
+                }
                 // What a person says on one device counts for all of theirs:
                 // the others stop ringing.
                 let (hit, quiet) = {
@@ -1260,6 +1266,7 @@ impl Calls {
             if me.current(&room).is_none_or(|j| j.call_id() != call_id) {
                 return;
             }
+            me.ask_own_devices(&room, call_id, video, &from).await;
             let mut to = me.ring_targets(&room, &from, false).await;
             for (v, kem) in extra {
                 if !to.iter().any(|d| d.voice == v) {
@@ -1547,6 +1554,42 @@ impl Calls {
         };
         if let Err(e) = self.send_ring(to.address(), &to.kem, &not_in, &me).await {
             tracing::info!(room = %room, error = %e, "call: could not tell the asker this node is in no call");
+        }
+    }
+
+    /// The next join in `room` goes to the call `i` names, as an answer to
+    /// whoever named it.
+    pub(crate) fn goes_to(&self, room: &str, i: Instead) {
+        let i = Incoming { call_id: i.to, caller: i.from, node: i.node, video: i.video, since_ms: i.since_ms, heard: Instant::now() };
+        lock(&self.ring.incoming).insert(room.to_owned(), i);
+    }
+
+    /// This device answered the older of two rings and is in `j`: whoever rang
+    /// for the younger one hears which call it is, and comes.
+    pub(crate) async fn tell_who_rang_behind(&self, room: &str, j: &crate::call_routes::Joined) {
+        let i = {
+            let mut behind = lock(&self.ring.behind);
+            if behind.get(room).is_some_and(|b| b.call_id > j.call_id()) { behind.remove(room) } else { None }
+        };
+        if let Some(i) = i {
+            self.tell_live_call(room, j, i.call_id, &i.caller).await;
+        }
+    }
+
+    /// This device opened `call_id`: is one of this person's others in a call of
+    /// the room? Each says which, and by [`crate::which_call`] they meet in one.
+    async fn ask_own_devices(&self, room: &str, call_id: [u8; 32], video: bool, from: &From) {
+        let ask = Wire::Ring {
+            room: room.to_owned(),
+            call_id,
+            video,
+            since_ms: chrono::Utc::now().timestamp_millis(),
+            alert: Alert::Notify.token().to_owned(),
+        };
+        for d in self.ring_targets(room, from, true).await.iter().filter(|d| d.voice == from.voice) {
+            if let Err(e) = self.send_ring(&d.key, &d.kem, &ask, from).await {
+                tracing::info!(room = %room, error = %e, "call: could not ask this person's other device whether it is in a call");
+            }
         }
     }
 
