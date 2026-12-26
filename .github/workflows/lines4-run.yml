@@ -1,14 +1,35 @@
-name: relay-run
+name: lines4-run
 'on':
   push:
     branches:
-    - test/0710-relay
+    - test/0710-lines4
 permissions:
   contents: read
-  actions: read
+  packages: read
 env:
-  FROM_RUN: '51898943004'
+  EDGE: 27c47be0c28cbb3e8a4e1651fb1e4a99a7b36a31
+  PERSIST: v63.6.0
 jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/harness-build-setup
+    - run: 'cargo update -p ciris-persist -p ciris-edge -p ciris-verify-core -p ciris-crypto -p ciris-keyring 2>&1 | tail -20
+
+        cargo build --profile harness --bin ciris-server --message-format short
+
+        target/harness/ciris-server --version
+
+        mkdir -p out && cp target/harness/ciris-server out/new && strip --strip-debug out/new
+
+        '
+    - uses: actions/upload-artifact@v4
+      with:
+        name: server-new
+        path: out/new
+        retention-days: 14
   calls:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -16,6 +37,55 @@ jobs:
       fail-fast: false
       matrix:
         include:
+        - name: 5 Mbit, begins small
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 5mbit delay 15ms limit 80
+          obey: '2'
+        - name: 5 Mbit, begins with all
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 5mbit delay 15ms limit 80
+          obey: '1'
+        - name: 10 Mbit, begins small
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 10mbit delay 10ms limit 120
+          obey: '2'
+        - name: 10 Mbit, begins with all
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 10mbit delay 10ms limit 120
+          obey: '1'
+        - name: 25 Mbit, 1 percent lost, begins small
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 25mbit delay 10ms loss 1% limit 250
+          obey: '2'
+        - name: 100 Mbit, 0.5 percent lost, begins small
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 100mbit delay 5ms loss 0.5% limit 1000
+          obey: '2'
+        - name: 100 Mbit, only 5 from second 30 to 55
+          cells: 2:key350000x85000
+          secs: 90
+          line: rate 100mbit delay 5ms limit 1000
+          obey: '2'
+          then: rate 5mbit delay 15ms limit 80
+          after: '30'
+        - name: 100 Mbit, only 10 from second 30 to 55
+          cells: 2:key350000x85000
+          secs: 90
+          line: rate 100mbit delay 5ms limit 1000
+          obey: '2'
+          then: rate 10mbit delay 10ms limit 120
+          after: '30'
+        - name: home network, begins small
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 900mbit delay 1ms limit 2000
+          obey: '2'
         - name: 2 people behind a relay, 10 Mbit each
           cells: 2:key120000x30000
           secs: 55
@@ -65,18 +135,35 @@ jobs:
           obey: '2'
           nodes: '3'
           relay: '0'
+        - name: 3 people behind a relay, one clock 2 s ahead
+          cells: 3:key60000x10000
+          secs: 40
+          uplink: rate 100mbit delay 5ms limit 1000
+          obey: '2'
+          nodes: '3'
+          relay: '1'
+          ahead: p01
+        - name: 3 people, the one who passes on is 2 s ahead
+          cells: 3:key60000x10000
+          secs: 40
+          uplink: rate 100mbit delay 5ms limit 1000
+          obey: '2'
+          nodes: '3'
+          relay: '0'
+          ahead: p00
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
     - uses: actions/setup-python@v5
       with:
         python-version: '3.12'
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-new
+        path: bin
     - env:
         GH_TOKEN: ${{ github.token }}
-      run: gh run download "$FROM_RUN" -R "$GITHUB_REPOSITORY" -n server-new -D bin
-    - env:
-        GH_TOKEN: ${{ github.token }}
-      run: 'sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
+      run: 'sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev faketime > /dev/null
 
         pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@${{ matrix.tool || ''test/call-scale'' }}"
 
@@ -116,6 +203,8 @@ jobs:
 
         [ -n "\$port" ] && [ -n "\$node" ] && [ "\$node" != canonical ] && { "$PWD/.github/uplink.sh" "\$node" "${{ matrix.uplink }}" "\$port" \$\$ 2>> /tmp/uplink.log || echo "no line for \$node" >> /tmp/uplink.log; }
 
+        [ "\$node" = "${{ matrix.ahead }}" ] && export LD_PRELOAD=\$(ls /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1) FAKETIME=+2s FAKETIME_DONT_FAKE_MONOTONIC=1 && echo "\$node: its clock is 2 s ahead" >> /tmp/uplink.log
+
         exec "$PWD/bin/new" "\$@"
 
         EOF
@@ -143,3 +232,4 @@ jobs:
         name: logs-${{ github.job }}-${{ strategy.job-index }}
         path: logs
         retention-days: 14
+    needs: build
