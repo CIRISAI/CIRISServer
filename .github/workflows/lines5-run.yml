@@ -1,13 +1,13 @@
-name: lines4-run
+name: lines5-run
 'on':
   push:
     branches:
-    - test/0710-lines4
+    - test/0710-lines5
 permissions:
   contents: read
   packages: read
 env:
-  EDGE: 655d0963ffb7cf5f4e35a8014ce762a2af00db2a
+  EDGE: 1d48380d42db9e6d7232d4cfd945cb6dae822736
   PERSIST: v63.6.0
 jobs:
   build:
@@ -51,11 +51,6 @@ jobs:
           obey: '2'
           then: rate 10mbit delay 10ms limit 120
           after: '30'
-        - name: 5 Mbit, begins with all
-          cells: 2:key350000x85000
-          secs: 55
-          line: rate 5mbit delay 15ms limit 80
-          obey: '1'
         - name: home network, begins small
           cells: 2:key350000x85000
           secs: 55
@@ -66,11 +61,11 @@ jobs:
           secs: 55
           line: rate 5mbit delay 15ms limit 80
           obey: '2'
-        - name: 10 Mbit, begins small
+        - name: 5 Mbit, begins with all
           cells: 2:key350000x85000
           secs: 55
-          line: rate 10mbit delay 10ms limit 120
-          obey: '2'
+          line: rate 5mbit delay 15ms limit 80
+          obey: '1'
         - name: 10 Mbit, begins with all
           cells: 2:key350000x85000
           secs: 55
@@ -81,11 +76,6 @@ jobs:
           secs: 55
           line: rate 25mbit delay 10ms loss 1% limit 250
           obey: '2'
-        - name: 100 Mbit, 0.5 percent lost, begins small
-          cells: 2:key350000x85000
-          secs: 55
-          line: rate 100mbit delay 5ms loss 0.5% limit 1000
-          obey: '2'
         - name: 2 people behind a relay, 10 Mbit each
           cells: 2:key120000x30000
           secs: 55
@@ -93,85 +83,94 @@ jobs:
           obey: '2'
           nodes: '2'
           relay: '1'
-        - name: 3 people behind a relay, 10 Mbit each
-          cells: 3:key60000x10000,3:key120000x30000
-          secs: 55
-          uplink: rate 10mbit delay 10ms limit 120
-          obey: '2'
-          nodes: '3'
-          relay: '1'
-        - name: 4 people behind a relay, 10 Mbit each
-          cells: 4:key60000x10000,4:key120000x30000
-          secs: 55
-          uplink: rate 10mbit delay 10ms limit 120
-          obey: '2'
-          nodes: '4'
-          relay: '1'
-        - name: 4 people behind a relay, 25 Mbit each
-          cells: 4:key60000x10000,4:key120000x30000
-          secs: 55
-          uplink: rate 25mbit delay 10ms limit 250
-          obey: '2'
-          nodes: '4'
-          relay: '1'
-        - name: 4 people behind a relay, 100 Mbit each
-          cells: 4:key120000x30000,4:key350000x85000
-          secs: 55
-          uplink: rate 100mbit delay 5ms limit 1000
-          obey: '2'
-          nodes: '4'
-          relay: '1'
-        - name: 6 people behind a relay, sound, 1 Mbit each
-          cells: 6:audio
-          secs: 55
-          uplink: rate 1mbit delay 15ms limit 60
-          obey: '2'
-          nodes: '6'
-          relay: '1'
-        - name: 3 people, one passes on for the others, 10 Mbit each
-          cells: 3:key60000x10000
-          secs: 55
-          uplink: rate 10mbit delay 10ms limit 120
-          obey: '2'
-          nodes: '3'
-          relay: '0'
-        - name: 3 people behind a relay, one clock 2 s ahead
-          cells: 3:key60000x10000
-          secs: 40
-          uplink: rate 100mbit delay 5ms limit 1000
-          obey: '2'
-          nodes: '3'
-          relay: '1'
-          ahead: p01
-        - name: 3 people, the one who passes on is 2 s ahead
-          cells: 3:key60000x10000
-          secs: 40
-          uplink: rate 100mbit delay 5ms limit 1000
-          obey: '2'
-          nodes: '3'
-          relay: '0'
-          ahead: p00
-        - name: 4 people behind a relay, sound, 1 Mbit each
+        - name: 4 people, sound, 1 Mbit each, behind a relay, new
           cells: 4:audio
           secs: 55
           uplink: rate 1mbit delay 15ms limit 60
           obey: '2'
           nodes: '4'
           relay: '1'
-        - name: 6 people behind a relay, sound, 3 Mbit each
-          cells: 6:audio
+          bin: new
+        - name: 4 people, sound, 1 Mbit each, behind a relay, 0.7.9
+          cells: 4:audio
           secs: 55
-          uplink: rate 3mbit delay 15ms limit 80
+          uplink: rate 1mbit delay 15ms limit 60
           obey: '2'
-          nodes: '6'
+          nodes: '4'
           relay: '1'
-        - name: 2 people behind a relay, sound, 0.3 Mbit each
-          cells: 2:audio
+          bin: old
+        - name: 3 people, sound, 1 Mbit each, behind a relay, new
+          cells: 3:audio
           secs: 55
-          uplink: rate 300kbit delay 40ms limit 40
+          uplink: rate 1mbit delay 15ms limit 60
           obey: '2'
-          nodes: '2'
+          nodes: '3'
           relay: '1'
+          bin: new
+        - name: 3 people, sound, 1 Mbit each, behind a relay, 0.7.9
+          cells: 3:audio
+          secs: 55
+          uplink: rate 1mbit delay 15ms limit 60
+          obey: '2'
+          nodes: '3'
+          relay: '1'
+          bin: old
+        - name: 4 people, sound, 2 Mbit each, behind a relay, new
+          cells: 4:audio
+          secs: 55
+          uplink: rate 2mbit delay 15ms limit 70
+          obey: '2'
+          nodes: '4'
+          relay: '1'
+          bin: new
+        - name: 4 people, sound, 2 Mbit each, behind a relay, 0.7.9
+          cells: 4:audio
+          secs: 55
+          uplink: rate 2mbit delay 15ms limit 70
+          obey: '2'
+          nodes: '4'
+          relay: '1'
+          bin: old
+        - name: 4 people, sound, 0.5 Mbit each, behind a relay, new
+          cells: 4:audio
+          secs: 55
+          uplink: rate 500kbit delay 20ms limit 50
+          obey: '2'
+          nodes: '4'
+          relay: '1'
+          bin: new
+        - name: 4 people, sound, 0.5 Mbit each, behind a relay, 0.7.9
+          cells: 4:audio
+          secs: 55
+          uplink: rate 500kbit delay 20ms limit 50
+          obey: '2'
+          nodes: '4'
+          relay: '1'
+          bin: old
+        - name: 4 people, sound, 5 Mbit each, behind a relay, new
+          cells: 4:audio
+          secs: 55
+          uplink: rate 5mbit delay 15ms limit 80
+          obey: '2'
+          nodes: '4'
+          relay: '1'
+          bin: new
+        - name: 4 people, sound, 2 Mbit each, one of them passes on, new
+          cells: 4:audio
+          secs: 55
+          uplink: rate 2mbit delay 15ms limit 70
+          obey: '2'
+          nodes: '4'
+          relay: '0'
+          bin: new
+        - name: 4 people, sound, 2 Mbit each, one of them passes on, 0.7.9
+          cells: 4:audio
+          secs: 55
+          uplink: rate 2mbit delay 15ms limit 70
+          obey: '2'
+          nodes: '4'
+          relay: '0'
+          bin: old
       max-parallel: 12
     name: ${{ matrix.name }}
     steps:
@@ -227,7 +226,7 @@ jobs:
 
         [ "\$node" = "${{ matrix.ahead }}" ] && export LD_PRELOAD=\$(ls /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1) FAKETIME=+2s FAKETIME_DONT_FAKE_MONOTONIC=1 && echo "\$node: its clock is 2 s ahead" >> /tmp/uplink.log
 
-        exec "$PWD/bin/new" "\$@"
+        exec "$PWD/bin/${{ matrix.bin || ''new'' }}" "\$@"
 
         EOF
 
@@ -238,7 +237,10 @@ jobs:
 
         if [ -n "${{ matrix.line }}" ]; then .github/lossy.sh "${{ matrix.line }}" "${{ matrix.then }}" "${{ matrix.after }}" > lossy.log 2>&1 & fi
 
-        echo "VERSION new"; ciris-harness server call_scale --binary bin/mix --work "$RUNNER_TEMP/w" --rust-log info || echo "RUN FAILED"
+        ( while sleep 1; do echo "$(date +%s.%N) $(sudo tc -s qdisc show dev lo | awk ''/netem/{h=$3} /Sent/&&h{print h $2 "/" $7; h=""}'' | tr -d , | tr ''\n'' '' '')"; done > bytes.txt ) &
+
+
+        echo "VERSION ${{ matrix.bin || ''new'' }}"; ciris-harness server call_scale --binary bin/mix --work "$RUNNER_TEMP/w" --rust-log info || echo "RUN FAILED"
 
         if [ -n "${{ matrix.line }}" ]; then cat lossy.log; sudo tc -s qdisc show dev lo; fi
 
@@ -247,7 +249,7 @@ jobs:
 
         '
     - if: always()
-      run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/node.log "$RUNNER_TEMP"/w/*/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$(dirname "$f")").log"; done; ls logs | wc -l
+      run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/node.log "$RUNNER_TEMP"/w/*/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$(dirname "$f")").log"; done; cp bytes.txt logs/ 2>/dev/null || true; ls logs | wc -l
     - uses: actions/upload-artifact@v4
       if: always()
       with:
