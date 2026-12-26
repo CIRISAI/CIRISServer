@@ -153,7 +153,7 @@ impl VideoLimits {
     }
 
     /// Every device in the call takes large frames.
-    fn large(&self) -> bool {
+    pub(crate) fn large(&self) -> bool {
         self.most.is_some_and(|m| m >= LARGE_FROM)
     }
     /// The largest frame that arrives with everybody, bytes.

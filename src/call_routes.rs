@@ -250,9 +250,11 @@ pub struct Joined {
     bitrate: StdMutex<Option<u64>>,
     /// What the app may send, said as one message ([`crate::video_limits`]).
     limits: StdMutex<crate::video_limits::VideoLimits>,
-    /// What this device's app can show and when it said so (`None`: it has not),
+    /// What this device's app can show (`None`: it has not said) and since when,
     /// and the nodes that were told this newest word.
-    shows: StdMutex<(Option<(u64, Vec<Show>)>, BTreeSet<String>)>,
+    shows: StdMutex<((u64, Option<Vec<Show>>), BTreeSet<String>)>,
+    /// Which of the others run an older node ([`crate::call_older`]).
+    older: StdMutex<crate::call_older::Older>,
     /// Edge's `mesh_media_refused_not_on_roster` count when this call was
     /// joined: a rise is a media link refused at open because its peer is not
     /// on the call's roster (edge reads persist's `room_member`).
@@ -345,27 +347,26 @@ impl Joined {
     /// The app says what it can show: everybody hears it again.
     fn app_shows(&self, shows: Vec<Show>, now_ms: u64) {
         let mut s = lock(&self.shows);
-        let at = s.0.as_ref().map_or(now_ms, |(t, _)| now_ms.max(t + 1));
-        *s = (Some((at, shows)), BTreeSet::new());
+        let at = now_ms.max(s.0 .0 + 1);
+        *s = ((at, Some(shows)), BTreeSet::new());
     }
 
     /// The other devices that have not heard what this one can show; `None`:
-    /// all have, or there is nothing to tell.
+    /// all have.
     pub(crate) fn shows_untold(&self) -> Option<BTreeSet<String>> {
         let others = self.other_devices();
         let s = lock(&self.shows);
-        s.0.as_ref()?;
         let left: BTreeSet<String> = others.difference(&s.1).cloned().collect();
         (!left.is_empty()).then_some(left)
     }
 
     /// The word for `node`, once: it counts as told from here on.
-    pub(crate) fn shows_for(&self, node: &str) -> Option<(u64, Vec<Show>)> {
+    pub(crate) fn shows_for(&self, node: &str) -> Option<(u64, Option<Vec<Show>>)> {
         if !self.other_devices().contains(node) {
             return None;
         }
         let mut s = lock(&self.shows);
-        let word = s.0.clone()?;
+        let word = s.0.clone();
         s.1.insert(node.to_owned()).then_some(word)
     }
 
@@ -459,7 +460,7 @@ impl Joined {
                 video: self.video,
                 relay: Some(self.relay),
                 alert: None,
-                shows: lock(&self.shows).0.as_ref().map(|(_, s)| s.iter().map(|s| json!({ "codec": s.codec, "max_height": s.max_height })).collect()),
+                shows: lock(&self.shows).0 .1.as_ref().map(|s| s.iter().map(|s| json!({ "codec": s.codec, "max_height": s.max_height })).collect()),
             },
         )
     }
@@ -1262,7 +1263,26 @@ impl Calls {
         let here = j.other_devices();
         lock(&j.shows).1.retain(|n| here.contains(n));
         j.limits_changed(|_| ());
+        self.look_for_older(j, |_| ());
         self.say_what_this_shows(j);
+    }
+
+    /// Something was heard of the others' nodes: the app is told of each that is
+    /// an older one, and of each that turns out not to be ([`crate::call_older`]).
+    pub(crate) fn look_for_older(&self, j: &Arc<Joined>, change: impl FnOnce(&mut crate::call_older::Older)) {
+        let all_new = lock(&j.limits).large();
+        let news = {
+            let mut o = lock(&j.older);
+            change(&mut o);
+            o.news(&j.other_devices(), all_new, std::time::Instant::now())
+        };
+        for (node, older) in news {
+            tracing::info!(target: "ciris_field", room = %crate::field_log::short(&j.room), %node, older, "call: a device in it runs an older node");
+            j.events.put(
+                Some(format!("older:{node}")),
+                json!({ "type": "member_older", "member": self.voice_of(&j.room, &node), "node": node, "older": older, "what": crate::call_older::WHAT }),
+            );
+        }
     }
 
     /// The app of this device says what it can show in the call it is in, as
@@ -1736,7 +1756,8 @@ impl Calls {
             waiting: StdMutex::new(None),
             bitrate: StdMutex::new(None),
             limits: StdMutex::default(),
-            shows: StdMutex::new((body.shows.as_ref().and_then(Show::list).map(|s| (now_ms(), s)), BTreeSet::new())),
+            shows: StdMutex::new(((now_ms(), body.shows.as_ref().and_then(Show::list)), BTreeSet::new())),
+            older: StdMutex::default(),
             media_refused_at_join,
             field: StdMutex::new(crate::field_log::CallLog::joined(room, &call_id, body.video, opened)),
             answered: AtomicBool::new(false),
@@ -2118,6 +2139,16 @@ impl Calls {
                     json!({ "type": "leg_up", "member": voice, "node": p, "path": path.as_str(), "opened_ms": opened_ms }),
                 );
                 j.limits_changed(|l| l.leg_up(&p, path.as_str()));
+                self.look_for_older(j, |o| o.leg_up(&p, std::time::Instant::now()));
+                if let Some(me) = self.self_arc() {
+                    let j = j.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(crate::call_older::WAIT + std::time::Duration::from_millis(500)).await;
+                        if me.current(j.room()).is_some_and(|c| Arc::ptr_eq(&c, &j)) {
+                            me.look_for_older(&j, |_| ());
+                        }
+                    });
+                }
                 // One that was away may have started afresh.
                 j.shows_not_told(&p);
                 self.say_what_this_shows(j);
@@ -2131,6 +2162,7 @@ impl Calls {
                             "member_linked": self.other_device_linked(room, j, &p, voice.as_deref()) }),
                 );
                 j.limits_changed(|l| l.leg_down(&p));
+                self.look_for_older(j, |o| o.leg_down(&p));
             }
             // Once per member and attendee list; they can still join later.
             CallEvent::PeerMustUpdate { peer } => {
