@@ -326,7 +326,7 @@ jobs:
           --test folded_health --test login_identifier --test setup_first_run
           --test chat_pair_two_node_v62 --test rooms_private_two_node_v62 --test public_invite_on_a_second_device
           --test connect_requests_v077 --test lists_are_read_once
-          --test accord_halt_status_v62 --test one_chat_v078 --test pictures_v0710
+          --test accord_halt_status_v62 --test one_chat_v078 --test pictures_v0710 --test messages_follow_v0710
           --test claim_split_home_v62 --test apple_browser_signin
       # The genesis-ceremony tool (CIRISServer#1045). On 2026-12-20 its tests
       # were run by hand before the sitting, and it pinned persist v63.2.0

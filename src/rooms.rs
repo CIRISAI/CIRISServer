@@ -559,6 +559,12 @@ fn ref_of(payload: &Value, role: &str) -> Option<RowId> {
     digest_of_ref(r).map(RowId)
 }
 
+/// The rows a payload names under a `refs` role that holds a set of them.
+fn refs_of(payload: &Value, role: &str) -> Vec<RowId> {
+    let set = payload.get_text("refs").and_then(|r| r.get_text(role)).and_then(Value::as_array);
+    set.into_iter().flatten().filter_map(digest_of_ref).map(RowId).collect()
+}
+
 fn digest_of_ref(v: &Value) -> Option<Digest32> {
     // A row reference is `[label, [-16, bytes32]]` or `[-16, bytes32]`.
     let a = v.as_array()?;
@@ -4985,12 +4991,13 @@ impl RoomsHost {
         let at = now_ms();
         let (body, vhead, excluded) = self.body_for(room, &w, voice.as_ref(), dimension, inner).await?;
         let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
+        let (prev, further_prev) = self.followed_by_the_next(&room.group, w.iss()).await;
         let facts = ContentFacts {
             kind: GroupKind::Community,
             group: &room.group,
             head: &head,
-            prev: None,
-            further_prev: &[],
+            prev: prev.as_ref().map(|r| &r.0),
+            further_prev: &further_prev,
             answers: answers.as_ref().map(|r| &r.0),
             voice: speaks.room_voice(),
             asserted_at_ms: at,
@@ -5066,12 +5073,18 @@ impl RoomsHost {
         let head = self.head(&room.group).await?;
         let (body, vhead, _) = self.body_for(room, &w, voice.as_ref(), &dimension, inner).await?;
         let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
+        // On a file `prev` says which file it is a new version of.
+        let (prev, further_prev) = if dimension == FILE_DIMENSION {
+            (None, Vec::new())
+        } else {
+            self.followed_by_the_next(&room.group, w.iss()).await
+        };
         let facts = ContentFacts {
             kind: GroupKind::Community,
             group: &room.group,
             head: &head,
-            prev: None,
-            further_prev: &[],
+            prev: prev.as_ref().map(|r| &r.0),
+            further_prev: &further_prev,
             answers: None,
             voice: speaks.room_voice(),
             asserted_at_ms: now_ms(),
@@ -9735,6 +9748,8 @@ impl RoomsHost {
             kind: GroupKind::Community,
             group: &room.group,
             head: &head,
+            // On a file `prev` says which file it is a new version of: a new one
+            // names none, and the next message ties it in (`content::follows`).
             prev: None,
             further_prev: &[],
             answers: None,
@@ -9835,6 +9850,8 @@ impl RoomsHost {
             kind: GroupKind::Community,
             group: &room.group,
             head: &head,
+            // On a file `prev` says which file it is a new version of: a new one
+            // names none, and the next message ties it in (`content::follows`).
             prev: None,
             further_prev: &[],
             answers: None,
