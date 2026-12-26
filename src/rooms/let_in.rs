@@ -411,10 +411,11 @@ impl RoomsHost {
         }
     }
 
-    async fn let_go(&self, w: &WaitingAnswer, why: &str) {
+    /// `theirs`: the yes was the invited person's, as far as can be told.
+    async fn let_go(&self, w: &WaitingAnswer, theirs: bool, why: &str) {
         let Ok(voices) = self.voices().await else { return };
         if let Some(from) = voices.offer(&w.room, &w.key).await.ok().flatten().and_then(|o| behind(&o).0) {
-            self.sent_invitation_open_again(&w.room, &from).await;
+            self.sent_invitation_lapsed(&w.room, &from, theirs).await;
         }
         let _ = voices.drop_turn(&w.room, &w.key).await;
         let _ = voices.drop_waiting_answer(&w.room, &w.key).await;
@@ -429,7 +430,7 @@ impl RoomsHost {
         for mut w in voices.waiting_answers().await.unwrap_or_default() {
             let now = now_ms();
             if now.saturating_sub(w.since_ms) > ANSWER_WAITS_MS {
-                self.let_go(&w, "its time is over; a new invitation can be answered").await;
+                self.let_go(&w, true, "its time is over; a new invitation can be answered").await;
                 continue;
             }
             let Ok(Some(offer)) = voices.offer(&w.room, &w.key).await else {
@@ -448,12 +449,12 @@ impl RoomsHost {
                     Err(r) if r.status == 503 => {}
                     Err(r) => {
                         self.note(format!("an answer for {} that waited is not acted on: {r}", w.room));
-                        self.let_go(&w, "it does not let its key in").await;
+                        self.let_go(&w, true, "it does not let its key in").await;
                     }
                 },
                 LetIn::No(why) => {
                     self.note(format!("an answer for {} that waited: {why}", w.room));
-                    self.let_go(&w, "it is not the invited person's").await;
+                    self.let_go(&w, false, "it is not the invited person's").await;
                 }
                 // The challenge may have been lost with its envelope: once more.
                 LetIn::WaitsForProof(_) if next_challenge_ms(w.asks).is_some_and(|ms| now.saturating_sub(w.asked_ms) > ms) => {
