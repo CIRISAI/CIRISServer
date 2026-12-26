@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import threading
 import time
 from typing import Any, Dict
@@ -18,6 +19,7 @@ from ciris_harness.server.scenarios import Ctx
 RINGS = [float(x) for x in os.environ.get("RINGS", "0.5,1.5,3,5,7,10,15,25").split(",")]
 TIMES = int(os.environ.get("RING_TIMES", "3"))
 #: The first call after which both nodes are started again (0: never).
+PROFILE_AT = {int(x) for x in os.environ.get("RING_PROFILE_AT", "0").split(",")}
 RESTART_AT = int(os.environ.get("RING_RESTART_AT", "0"))
 
 
@@ -57,6 +59,13 @@ def _measure(ctx: Ctx, a: Any, b: Any, room: str) -> Dict[str, Any]:
 
             ws = [threading.Thread(target=watch, args=(n,)) for n in (a, b)]
             [w.start() for w in ws]
+            probes = []
+            if nth in PROFILE_AT:
+                for n in (a, b):
+                    out_ = f"{os.environ.get('RUNNER_TEMP', '/tmp')}/perf-{nth}-{n.name}.data"
+                    probes.append(subprocess.Popen(["sudo", "perf", "record", "-q", "-F", "199", "-g", "--call-graph", "dwarf,24576", "-o", out_, "-p",
+                                                    str(n.proc.pid), "--", "sleep", "6"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                time.sleep(0.5)
             st2, _ = cs._join(ctx, b, room, None)
             answered = round(time.monotonic() - t1, 2)
             [w.join() for w in ws]
@@ -65,6 +74,7 @@ def _measure(ctx: Ctx, a: Any, b: Any, room: str) -> Dict[str, Any]:
             cpu1 = [sum(int(v) for v in open(f"/proc/{n.proc.pid}/stat").read().rsplit(")", 1)[1].split()[11:13]) for n in (a, b)]
             row.append([nth, ring, max(when.values()) if len(when) == 2 else None, [round((y - x) / os.sysconf("SC_CLK_TCK"), 1) for x, y in zip(cpu0, cpu1)]])
             out.setdefault(str(ring), []).append(max(when.values()) if len(when) == 2 else None)
+            [x.wait() for x in probes]
             cs._hang_up(ctx, b, room)
             cs._hang_up(ctx, a, room)
             time.sleep(4)

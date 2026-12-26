@@ -1,4 +1,4 @@
-name: ringing-run
+name: ringing-profile
 'on':
   push:
     branches:
@@ -19,29 +19,19 @@ jobs:
       matrix:
         include:
         - tool: test/call-scale
-          name: 40 calls, rang 1.5 s, new
+          name: profile, new
           v: new
           rings: '1.5'
-          times: '40'
-          restart: '31'
+          times: '30'
+          restart: '0'
+          profile: 8,29
         - tool: test/call-scale
-          name: 40 calls, rang 1.5 s, old
+          name: profile, old
           v: old
           rings: '1.5'
-          times: '40'
-          restart: '31'
-        - tool: test/call-scale
-          name: long first, new
-          v: new
-          rings: 25,10,5,1.5
-          times: '4'
+          times: '30'
           restart: '0'
-        - tool: test/call-scale
-          name: long and short in turn, new
-          v: new
-          rings: 15,1.5
-          times: '10'
-          restart: '0'
+          profile: 8,29
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
@@ -71,14 +61,9 @@ jobs:
         RINGS: ${{ matrix.rings }}
         RING_TIMES: ${{ matrix.times }}
         RING_RESTART_AT: ${{ matrix.restart }}
+        RING_PROFILE_AT: ${{ matrix.profile }}
       shell: bash
-      run: 'set +e
-
-        ciris-harness server ringing_time --binary bin/${{ matrix.v }} --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/ring" > out.txt 2>&1; e=$?
-
-        grep -E ''"step": "ringing|_NOT|Error'' out.txt | cut -c1-3000; tail -3 out.txt | cut -c1-300; echo "EXIT $e"; exit $e
-
-        '
+      run: "set +e\nsudo apt-get install -y -qq linux-tools-common linux-tools-$(uname -r) > /dev/null 2>&1; sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0; perf --version\nciris-harness server ringing_time --binary bin/${{ matrix.v }} --scenarios .github/scen0710 --work \"$RUNNER_TEMP/w/ring\" > out.txt 2>&1; e=$?\ngrep -E '\"step\": \"ringing:row|_NOT|Error' out.txt | cut -c1-3000; mkdir -p logs\nfor f in \"$RUNNER_TEMP\"/perf-*.data; do n=$(basename $f .data)\n  sudo perf report -i $f --no-children -g none --percent-limit 0.6 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -40 > logs/$n-self.txt\n  timeout 900 sudo perf report -i $f --children -g none --percent-limit 3 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -160 > logs/$n-with-children.txt\n  echo \"== $n\"; head -14 logs/$n-self.txt | cut -c1-200; done\nsudo chown -R $USER logs; echo \"EXIT $e\"; exit 0\n"
     - if: always()
       run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/node.log "$RUNNER_TEMP"/w/*/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$(dirname "$f")").log"; done; ls logs | wc -l
     - uses: actions/upload-artifact@v4
