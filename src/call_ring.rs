@@ -519,6 +519,9 @@ type RingLog = VecDeque<(Instant, [u8; 32])>;
 /// This node's ringing state (one per [`Calls`]).
 pub(crate) struct RingState {
     incoming: StdMutex<HashMap<String, Incoming>>,
+    /// A ring for a younger call of the room than the one that rings here: it
+    /// rings when that one is over with nobody in it.
+    behind: StdMutex<HashMap<String, Incoming>>,
     outgoing: StdMutex<HashMap<String, Outgoing>>,
     rate: StdMutex<HashMap<String, RingLog>>,
     /// The last calls that rang here and are over ([`Past`]), newest last.
@@ -530,6 +533,7 @@ impl Default for RingState {
     fn default() -> Self {
         Self {
             incoming: StdMutex::new(HashMap::new()),
+            behind: StdMutex::new(HashMap::new()),
             outgoing: StdMutex::new(HashMap::new()),
             rate: StdMutex::new(HashMap::new()),
             past: StdMutex::new(VecDeque::new()),
@@ -667,10 +671,47 @@ impl RingState {
 // ─── the wire: send and receive ──────────────────────────────────────────────
 
 impl Calls {
+    /// `i` rings on this device: said once, however often the ring comes.
+    fn ring_here(&self, room: &str, i: Incoming) {
+        let fresh = {
+            let mut map = lock(&self.ring.incoming);
+            let same = map.get(room).is_some_and(|o| o.call_id == i.call_id && o.caller == i.caller && o.node == i.node);
+            map.insert(room.to_owned(), i.clone());
+            !same
+        };
+        if !fresh {
+            return;
+        }
+        tracing::info!(room = %room, "call: ringing");
+        self.ring.publish(ringing_json(room, &i));
+        let (me, room) = (self.self_arc(), room.to_owned());
+        tokio::spawn(async move {
+            tokio::time::sleep(RING_STALE_AFTER).await;
+            if let Some(c) = me {
+                let _ = c.ring.end_incoming(&room, Some(&i.call_id), "timeout");
+            }
+        });
+    }
+
+    /// The address of the device with the room key `key`: that key. Except for
+    /// this person's own FIRST device, whose room key is the person's voice as
+    /// well: this node answers for the voice too, so the mailbox handed such a
+    /// letter to this very device, and the first one never heard it (measured
+    /// 2026-12-26: a person's second device asked who is in the call, got no
+    /// answer, and opened a second one). It is written to at its node.
+    fn address_for(&self, room: &str, key: &str, from: &From) -> String {
+        if key == from.voice && from.key.as_deref().is_some_and(|k| k != key) {
+            if let Some(n) = self.book().and_then(|b| b.node_of_key(room, &from.voice, key)).filter(|n| n != self.node()) {
+                return n;
+            }
+        }
+        key.to_owned()
+    }
+
     /// Seal `msg` to the room key `key` of one device (its `kem`) and hand it
     /// to the mailbox as a `RoomBody`. Returns the envelope id.
     pub(crate) async fn send_ring(&self, key: &str, kem: &[u8], msg: &Wire, from: &From) -> Result<[u8; 16], String> {
-        let rcpt = ciris_verify_core::edition2::identity_ref_thumbprint(key)
+        let rcpt = ciris_verify_core::edition2::identity_ref_thumbprint(&self.address_for(msg.room(), key, from))
             .ok_or_else(|| "the room key is not an identity reference".to_owned())?;
         let rk = RecipientKey::from_bytes(kem).map_err(|e| format!("room key: {e}"))?;
         let sealed = Rooms::seal_to(&rk, ROOM_WRAP_INFO.as_bytes(), &msg.encode(from)).map_err(|e| e.to_string())?;
@@ -801,14 +842,23 @@ impl Calls {
     /// One delivered envelope: open it as a ring under a voice held here, or
     /// leave it (an invitation is the rooms code's).
     pub(crate) async fn on_envelope(&self, rcpt: [u8; 32], bytes: &[u8]) {
-        let Some((group, sk, my_voice)) = self.rooms.voice_secret(&rcpt).await else {
-            return;
-        };
-        let Ok(pt) = Rooms::open_sealed(&sk, ROOM_WRAP_INFO.as_bytes(), bytes) else {
-            return;
+        let to_this_node = ciris_verify_core::edition2::identity_ref_thumbprint(self.node()) == Some(rcpt);
+        let (group, my_voice, my_kid, pt) = match self.rooms.voice_secret(&rcpt).await {
+            Some((group, sk, my_voice)) => match Rooms::open_sealed(&sk, ROOM_WRAP_INFO.as_bytes(), bytes) {
+                Ok(pt) => (group, my_voice, rcpt, pt.to_vec()),
+                Err(_) => return,
+            },
+            None if to_this_node => match self.rooms.opened_for_this_node(ROOM_WRAP_INFO.as_bytes(), bytes).await {
+                Some(opened) => opened,
+                None => return,
+            },
+            None => return,
         };
         let Some((msg, from)) = Wire::decode(&pt) else {
-            tracing::info!("call: a ring envelope did not decode");
+            // Much else comes to the node's address (invitations, answers).
+            if !to_this_node {
+                tracing::info!("call: a ring envelope did not decode");
+            }
             return;
         };
         if msg.room() != group {
@@ -828,7 +878,7 @@ impl Calls {
         // one. The ring itself names none and proves nothing.
         let node = self.node_of(&group, &from).await;
         // Which of this person's devices this is.
-        let my_key = ciris_verify_core::edition2::identity_ref(&rcpt);
+        let my_key = ciris_verify_core::edition2::identity_ref(&my_kid);
         match msg {
             Wire::Shows { room, call_id, at_ms, shows } => {
                 // Only from a device the room's own rows name, about this call.
@@ -1008,25 +1058,18 @@ impl Calls {
                     since_ms,
                     heard: Instant::now(),
                 };
-                let fresh = {
-                    let mut map = lock(&self.ring.incoming);
-                    let same = map
-                        .get(&room)
-                        .is_some_and(|o| o.call_id == i.call_id && o.caller == i.caller && o.node == i.node);
-                    map.insert(room.clone(), i.clone());
-                    !same
-                };
-                if fresh {
-                    tracing::info!(room = %room, "call: ringing");
-                    self.ring.publish(ringing_json(&room, &i));
-                    let me = self.self_arc();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(RING_STALE_AFTER).await;
-                        if let Some(c) = me {
-                            let _ = c.ring.end_incoming(&room, Some(&i.call_id), "timeout");
-                        }
-                    });
+                // Two calls of the room ring here: the older one stays
+                // ([`crate::which_call`]), and answering it leads to it. Its
+                // caller comes there as well.
+                {
+                    let map = lock(&self.ring.incoming);
+                    if map.get(&room).is_some_and(|o| o.call_id < i.call_id && o.heard.elapsed() < RING_STALE_AFTER) {
+                        lock(&self.ring.behind).insert(room.clone(), i);
+                        tracing::info!(room = %room, "call: rung for a younger call while the older one rings here");
+                        return;
+                    }
                 }
+                self.ring_here(&room, i);
             }
             Wire::End {
                 room,
@@ -1094,7 +1137,20 @@ impl Calls {
                     crate::call_routes::mark_call_over(call_id);
                 }
                 self.ring.note_past(call_id, Past::Ended);
-                let _ = self.ring.end_incoming(&room, Some(&call_id), why);
+                let ended = self.ring.end_incoming(&room, Some(&call_id), why).is_some();
+                // The ring that waited behind it: over itself, or its turn now.
+                let next = {
+                    let mut behind = lock(&self.ring.behind);
+                    let mine = behind.get(&room).is_some_and(|b| b.call_id == call_id);
+                    if mine || ended { behind.remove(&room).filter(|_| !mine) } else { None }
+                };
+                if let Some(i) = next.filter(|i| {
+                    !matches!(why, "answered" | "answered_elsewhere")
+                        && i.heard.elapsed() < RING_STALE_AFTER
+                        && !crate::call_routes::call_is_over(&i.call_id)
+                }) {
+                    self.ring_here(&room, i);
+                }
             }
             Wire::Decline {
                 room,
