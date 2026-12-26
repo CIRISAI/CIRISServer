@@ -790,6 +790,9 @@ async fn list_invites(State(st): State<ChatState>, headers: HeaderMap, Path(id):
                         "proposed_at": rfc3339(i.sent_ms),
                         "expires_at": rfc3339(i.expires_ms),
                         "state": state,
+                        // 0.7.10: they had said yes, and it can't be used any
+                        // more. They have to be invited again.
+                        "accepted_lapsed": i.accepted_lapsed(state),
                     })
                 })
                 .collect();
