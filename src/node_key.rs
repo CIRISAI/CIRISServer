@@ -1418,67 +1418,26 @@ async fn publish_node_occurrence(
     anyhow::bail!("node_key.occurrence_awaits_persist: the 0.5 occurrence publish takes a v62 producer (edition2::occurrence)")
 }
 
-/// CIRISServer#871 — on a split home, **the agent agrees, in its own hand, to be
-/// its owner's occurrence.** The login ceremony publishes the `{owner, agent}`
-/// anchor signed by the OWNER only, and persist counts an identity-signed
-/// anchor only once the occurrence itself has agreed to it (CIRISPersist#932).
-/// Without this row the agent resolves to itself, no owner stands behind it,
-/// and persist's seat rule refuses every owner-approved identity amendment
-/// (34/34 in RATCHET). The node's own agreement is [`publish_node_occurrence`];
-/// this is the same act for the agent, signed by the engine's (agent's) key.
+/// On a SPLIT home, the person who owns the node owns the agent too, and says
+/// so: what they have yet to state for it ([`crate::agent_places::owed`]) is
+/// stated with their pen, where it opens here. Without it the agent resolves to
+/// itself: no owner stands behind it, no consent of theirs reaches it
+/// (CIRISServer#601), and the amendments they approve are refused
+/// (CIRISServer#871).
 ///
-/// A no-op when the current signed row for the pair is already the agent's.
-pub async fn publish_agent_occurrence(
-    engine: &crate::gone::persist::prelude::Engine,
-    agent_key: &str,
-    owner: &str,
-) -> Result<bool> {
-    anyhow::bail!("node_key.occurrence_awaits_persist: the 0.5 occurrence publish takes a v62 producer (edition2::occurrence)")
-}
-
-/// Publish the agent's agreement, logging rather than failing: the anchor it
-/// completes has already been written.
-async fn reaffirm_agent_occurrence(
-    engine: &crate::gone::persist::prelude::Engine,
-    agent_key: &str,
-    owner: &str,
-) {
-    if let Err(e) = publish_agent_occurrence(engine, agent_key, owner).await {
-        tracing::warn!(
-            agent_key_id = %agent_key,
-            owner_key_id = %owner,
-            error = %format!("{e:#}"),
-            "split home: the agent's own occurrence agreement was NOT published — the agent \
-             resolves to itself, so its owner's Wise Authority approvals are refused \
-             (tracked: CIRISServer#871)"
-        );
-    }
-}
-
-/// On a SPLIT home, anchor the agent to the human: the login ceremony,
-/// `self_at_login(identity_signer: Some(human), agent: <engine key>)`, run with
-/// the same human whose owner-binding names the node (CIRISServer#601 items 7
-/// and 8; CIRISPersist#857 ask 1; persist `FSD/CONSENT_BY_HUMANS.md` §3).
-///
-/// Why it is load-bearing: the engine signs as the AGENT on a split home, so
-/// every consent read is keyed by the agent, and persist's by-principals fold
-/// finds the human's grant for it only if the human is a steward of the agent
-/// — which, for an agent, is the occurrence anchor this ceremony writes
-/// (`steward_bindings_of` clause 2). No second owner-binding is written (item
-/// 8). The `app` occurrence is this node's own key, `device_class: server`:
-/// the machine the human is on IS the node on a desktop install. With the
-/// engine's content-KEM pubkeys the occurrence publishes through the gated
-/// door, identity-signed, so a far cascade can wrap to it.
+/// The loop of [`crate::agent_state`] does the same by itself; this is for a
+/// door that goes on to something the agent's owner is read for.
 ///
 /// `Ok(None)` when: not a split home; the node is unowned; no user seed dir
-/// registered; the human already anchors the agent (idempotent). `Err` when the
-/// node IS owned and split and the ceremony fails.
+/// registered; nothing is owed. `Ok(Some)`: the first row written.
+///
+/// # Errors
+/// The node IS owned and split, something is owed, and it could not be stated.
 pub async fn anchor_agent_to_owner(
     engine: &crate::gone::persist::prelude::Engine,
 ) -> Result<Option<String>> {
     let anchored = anchor_agent_to_owner_inner(engine).await;
-    // AFTER the ceremony, on every path (fresh anchor, already anchored, or a
-    // ceremony error) — see [`reaffirm_node_occurrence`].
+    // AFTER it, on every path — see [`reaffirm_node_occurrence`].
     reaffirm_node_occurrence(engine).await;
     anchored
 }
@@ -1504,11 +1463,6 @@ pub async fn reaffirm_node_occurrence(engine: &crate::gone::persist::prelude::En
         .ok()
         .flatten();
         if let Some(owner) = owner {
-            if let Ok(agent_key) = engine.local_derived_key_id().await {
-                if agent_key != node_key {
-                    reaffirm_agent_occurrence(engine, &agent_key, &owner).await;
-                }
-            }
             if let Err(e) = publish_node_occurrence(engine, &node, &owner).await {
                 tracing::warn!(
                     node_key_id = %node_key,
@@ -1526,21 +1480,19 @@ pub async fn reaffirm_node_occurrence(engine: &crate::gone::persist::prelude::En
 async fn anchor_agent_to_owner_inner(
     engine: &crate::gone::persist::prelude::Engine,
 ) -> Result<Option<String>> {
-    // 0.6: the standalone guards are ported (no split, or the node key is the
-    // engine's: nothing to anchor). The split-home anchor ceremony built a
-    // v39 `SelfAtLoginOccurrence`, which is gone: still a port item.
-    let engine_key = engine
-        .local_derived_key_id()
-        .await
-        .map_err(|e| anyhow::anyhow!("resolve the engine's derived key_id: {e}"))?;
-    let Some(held) = held_node_signer() else {
+    let Some(node) = held_node_signer().map(|held| held.derived_key_id()) else {
         return Ok(None);
     };
-    if held.derived_key_id() == engine_key {
+    let Some(here) = crate::agent_places::here(engine).await? else {
+        return Ok(None);
+    };
+    if crate::agent_places::owed(engine, &node, &here).await?.is_empty() {
         return Ok(None);
     }
-    tracing::info!("0.6: split-home agent anchor to owner not ported");
-    Ok(None)
+    let Some(signer) = crate::peer::owner_consent_pen(engine, &node).await?.and_then(|pen| pen.signer) else {
+        return Ok(None);
+    };
+    Ok(crate::agent_places::settle(engine, &node, &signer).await?.into_iter().next())
 }
 
 /// Heal the OWNER's registration record if it predates persist #659
@@ -1891,18 +1843,17 @@ fn policy_of(
 /// exactly what the mesh already does (all 200 occurrence rows on the canonical
 /// are self-referential).
 ///
-/// Passing `Some(root)` is for the genuine multi-occurrence agent — scout is the
-/// only one — where several occurrences ARE one self and `signer_acts_for` should
-/// treat any active one as acting for it. That path has never run in production
-/// (zero non-self-referential rows exist), so it is exercised by test here rather
-/// than trusted.
+/// Passing `Some(root)` is refused: that several places run ONE agent is not a
+/// key's to say of itself. The agent's owner states it (CC 3.3.6), with
+/// `POST /v1/self/agents/{root}/places` on the node the key runs on
+/// ([`crate::agent_places::join`]).
 ///
-/// Idempotent: registration treats a matching row as success, and binding an
-/// occurrence that already exists is a no-op.
+/// Idempotent: registration treats a matching row as success.
 ///
 /// # Errors
 /// If the engine does not hold `actor_key_id` (we cannot prove possession of a key
-/// we do not have), or if registration or binding fails.
+/// we do not have), if `root_identity_key_id` names another key, or if
+/// registration fails.
 pub async fn register_actor_occurrence(
     engine: &crate::gone::persist::prelude::Engine,
     actor_key_id: &str,
@@ -1927,8 +1878,8 @@ pub async fn register_actor_occurrence(
     let identity_key_id = root_identity_key_id.unwrap_or(actor_key_id);
     anyhow::ensure!(
         identity_key_id == actor_key_id,
-        "node_key.occurrence_awaits_persist: binding {actor_key_id} under {identity_key_id} wrote a \
-         0.5 occurrence row, which persist 63 has no door for"
+        "node_key.occurrence_is_the_owners: {actor_key_id} is made a key of the agent {identity_key_id} \
+         by that agent's owner, signed in on this node: POST /v1/self/agents/{identity_key_id}/places"
     );
     engine
         .register_self_federation_key(identity_type::AGENT, crate::identity_ttl::valid_until(), None)

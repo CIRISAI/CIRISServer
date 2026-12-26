@@ -32,7 +32,9 @@ OK`` is a pass. What it checks:
 8. (rev 11) ``init_tracing`` is callable (called with a temp log dir);
 9. (rev 11) the deferral functions the agent imports exist with the agent's
    parameter names (``emit_deferral_request``, ``emit_deferral_response``,
-   ``emit_identity_amendment``, ``deferrals_of``, ``deferral_rows``);
+   ``emit_identity_amendment``, ``deferrals_of``, ``deferral_rows``), and
+   ``agent_graph_changes`` and ``agent_who_decides`` answer ``None`` where no
+   node runs;
 10. (rev 11) persist's module functions ``reset_engine`` and
     ``set_caller_scope`` are exposed (on ``ciris_server`` and on
     ``ciris_server.persist``);
@@ -195,6 +197,10 @@ def main() -> int:
         "deferral_rows": ["ids"],
         # CIRISServer#1091: the assistant checks its own files with it.
         "check_build": ["project", "version", "target", "root", "walk"],
+        # CIRISAgent#840: which nodes of its graph another place changed.
+        "agent_graph_changes": ["since"],
+        "agent_who_decides": ["what", "asked_ms"],
+        "agent_has_decided": ["what", "asked_ms", "outcome", "why"],
     }
     for name, params in want.items():
         fn = getattr(ciris_server, name, None)
@@ -203,6 +209,10 @@ def main() -> int:
         got = list(inspect.signature(fn).parameters)
         assert got == params, f"{name}{tuple(got)} != the agent's {tuple(params)}"
         print(f"{name}{inspect.signature(fn)}")
+
+    assert ciris_server.agent_graph_changes() is None, "no node runs here, so nothing keeps an agent's graph"
+    assert ciris_server.agent_who_decides("wakeup", 0) is None, "nor says who decides"
+    assert ciris_server.agent_has_decided("wakeup", 0, "completed") is None
 
     # 10. persist's module functions.
     import ciris_server.persist as persist_mod

@@ -29,6 +29,9 @@
 //! over each node's HTTP API). Delivering requests to the owner's devices over
 //! the mesh is the next step (CIRISPersist#1140); the request and bundle shapes
 //! stay the same.
+//!
+//! What the agent that runs on the node needs of its owner goes the same way
+//! ([`crate::agent_requests`]).
 
 use std::sync::Arc;
 
@@ -60,6 +63,19 @@ pub const KIND_COMMUNITY_TRUST: &str = "community_trust";
 pub const KIND_GRANT_ACCEPTANCE: &str = "grant_acceptance";
 /// The conformance feature word for [`KIND_GRANT_ACCEPTANCE`].
 pub const FEATURE_GRANT_ACCEPTANCE: &str = "owner-requests:grant-acceptance";
+/// The owner states that the agent that runs on this node is theirs (0.7.10,
+/// CIRISAgent#840): an owner binding of the agent's key at `self`, answered by
+/// an edition-2 statement ([`crate::agent_requests`]). Without it a managed
+/// agent has no owner: what it keeps goes to none of the owner's devices.
+pub const KIND_AGENT_BINDING: &str = "agent_binding";
+/// The owner states the key this node's agent signs with as a key of their
+/// agent, with the content keys of this node's store (0.7.10, CC 3.3.6). For an
+/// agent of its own that is what lets it read here what it wrote elsewhere; for
+/// a key added to another agent it makes this node a place of that agent.
+pub const KIND_AGENT_KEY: &str = "agent_key";
+/// The conformance feature word for both. A tool that carries a request hands
+/// it on as it got it, the members it does not know among them.
+pub const FEATURE_AGENT: &str = "owner-requests:agent";
 
 /// One thing the node needs its owner to sign. Its `id` is stable for as long
 /// as the need stands, so a client can de-duplicate across reads.
@@ -71,7 +87,8 @@ pub struct OwnerRequest {
     /// `owner_of(node)`: the self that must sign (or a roster key of it).
     pub owner_key_id: String,
     /// The key that acts on the node (the agent on a split home), named in a
-    /// capture grant's subjects.
+    /// capture grant's subjects. For an `agent_key`, the agent whose key it is
+    /// to be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_key_id: Option<String>,
     /// The root a `root_acceptance` is for.
@@ -80,7 +97,8 @@ pub struct OwnerRequest {
     /// The grant a `grant_acceptance` accepts (its row id, hex).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_row: Option<String>,
-    /// The key a `grant_acceptance`'s grant is about (the pipeline key).
+    /// The key a `grant_acceptance`'s grant is about (the pipeline key); the
+    /// key an `agent_key` states.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject_key_id: Option<String>,
     /// What the grant confers: its one scope.
@@ -89,8 +107,40 @@ pub struct OwnerRequest {
     /// The grant's projects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    /// Where an `agent_key` is placed, and the content keys it states.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_key: Option<crate::agent_requests::AgentKey>,
+    /// The signed rows the owner's device needs to judge the request, hex: it
+    /// has not heard of the agent yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<String>,
     /// One sentence a person reads before signing.
     pub why: String,
+}
+
+impl OwnerRequest {
+    /// A request of `kind` by the node `node` to its owner; `about` tells it
+    /// from another one of its kind.
+    pub(crate) fn new(kind: &str, node: &str, about: Option<&str>, owner: &str, why: &str) -> Self {
+        Self {
+            id: match about {
+                Some(a) => format!("{kind}:{node}:{a}"),
+                None => format!("{kind}:{node}"),
+            },
+            kind: kind.to_owned(),
+            node_key_id: node.to_owned(),
+            owner_key_id: owner.to_owned(),
+            agent_key_id: None,
+            root_key_id: None,
+            grant_row: None,
+            subject_key_id: None,
+            scope: None,
+            projects: Vec::new(),
+            agent_key: None,
+            rows: Vec::new(),
+            why: why.to_owned(),
+        }
+    }
 }
 
 /// What the owner's device hands back: one row per request it signed, the
@@ -113,7 +163,7 @@ pub struct SignedOwnerRequests {
     #[serde(default)]
     pub rows: Vec<SignedRequestRow>,
     /// The requests answered by an edition-2 statement (0.7.7: a
-    /// `grant_acceptance`), signed.
+    /// `grant_acceptance`; 0.7.10: an `agent_binding`, an `agent_key`), signed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub statements: Vec<SignedRequestStatement>,
     /// Requests this device would not sign, and why.
@@ -206,8 +256,16 @@ async fn roots_of_this_node(engine: &Engine) -> anyhow::Result<Vec<String>> {
 /// A directory read failed.
 pub async fn pending(engine: &Engine) -> anyhow::Result<Vec<OwnerRequest>> {
     let node = crate::node_key::this_node_id(engine).await?;
+    pending_on(engine, &node).await
+}
+
+/// [`pending`], on the node `node`.
+///
+/// # Errors
+/// As [`pending`].
+pub async fn pending_on(engine: &Engine, node: &str) -> anyhow::Result<Vec<OwnerRequest>> {
     let dir = engine.federation_directory();
-    let Some(owner) = owner_of(dir.as_ref(), &node)
+    let Some(owner) = owner_of(dir.as_ref(), node)
         .await
         .map_err(|e| anyhow::anyhow!("owner_of({node}): {e:#}"))?
     else {
@@ -217,25 +275,10 @@ pub async fn pending(engine: &Engine) -> anyhow::Result<Vec<OwnerRequest>> {
         .local_derived_key_id()
         .await
         .map_err(|e| anyhow::anyhow!("derive the agent's key id: {e}"))?;
-    let request = |kind: &str, suffix: Option<&str>, why: &str| OwnerRequest {
-        id: match suffix {
-            Some(s) => format!("{kind}:{node}:{s}"),
-            None => format!("{kind}:{node}"),
-        },
-        kind: kind.to_owned(),
-        node_key_id: node.clone(),
-        owner_key_id: owner.clone(),
-        agent_key_id: None,
-        root_key_id: None,
-        grant_row: None,
-        subject_key_id: None,
-        scope: None,
-        projects: Vec::new(),
-        why: why.to_owned(),
-    };
+    let request = |kind: &str, about: Option<&str>, why: &str| OwnerRequest::new(kind, node, about, &owner, why);
     let mut out = Vec::new();
 
-    if !crate::auth::ownership::owner_binding_is_announced(engine, &node, &owner)
+    if !crate::auth::ownership::owner_binding_is_announced(engine, node, &owner)
         .await
         .map_err(|e| anyhow::anyhow!("read the owner-binding: {e}"))?
     {
@@ -267,7 +310,7 @@ pub async fn pending(engine: &Engine) -> anyhow::Result<Vec<OwnerRequest>> {
     }
     if crate::gone::persist::federation::community_trust_consent::community_trust_consent_for(
         dir.as_ref(),
-        &node,
+        node,
     )
     .await
     .map_err(|e| anyhow::anyhow!("community_trust_consent_for({node}): {e}"))?
@@ -293,6 +336,14 @@ pub async fn pending(engine: &Engine) -> anyhow::Result<Vec<OwnerRequest>> {
         r.scope = Some(g.scope);
         r.projects = g.projects;
         out.push(r);
+    }
+    match crate::agent_requests::asked(engine, node, &owner).await {
+        Ok(asked) => out.extend(asked),
+        // What it is judged by is still on its way: the next read asks again.
+        Err(crate::agent_places::Refusal::Waiting(why)) => {
+            tracing::info!(why = %why, "owner requests: what the agent that runs here needs can't be said yet");
+        }
+        Err(e) => anyhow::bail!("the agent that runs here: {e}"),
     }
     Ok(out)
 }
@@ -477,6 +528,14 @@ pub async fn sign(
                 }),
                 Err(e) => out.refused.push(RequestOutcome::new(&r.id, "sign_failed", format!("{e:#}"))),
             },
+            KIND_AGENT_BINDING | KIND_AGENT_KEY => match crate::agent_requests::sign(engine, signer, r).await {
+                Ok(statement) => out.statements.push(SignedRequestStatement {
+                    request_id: r.id.clone(),
+                    kind: r.kind.clone(),
+                    statement: hex::encode(statement),
+                }),
+                Err(e) => out.refused.push(RequestOutcome::new(&r.id, "sign_failed", e.to_string())),
+            },
             other => out.refused.push(RequestOutcome::new(
                 &r.id,
                 "unknown_kind",
@@ -529,17 +588,28 @@ async fn community_trust_row(
 /// (`ciris_persist::ask::produce::grant_acceptance`).
 const ACCEPTANCE_DIMENSION: &str = "membership:acceptance:v1";
 
-/// One edition-2 statement of the bundle: a `grant_acceptance` whose `iss`
-/// is this node's owner, admitted through persist's voice door, which
+/// One edition-2 statement of the bundle. A `grant_acceptance` is one whose
+/// `iss` is this node's owner, admitted through persist's voice door, which
 /// verifies the signature under the owner's key and checks the acceptance
-/// against the grant and the key's owner binding.
+/// against the grant and the key's owner binding. What the owner stated of the
+/// agent that runs here is taken by [`crate::agent_requests::take`].
 async fn apply_statement(engine: &Engine, owner: &str, st: &SignedRequestStatement) -> RequestOutcome {
-    if st.kind != KIND_GRANT_ACCEPTANCE {
+    if ![KIND_GRANT_ACCEPTANCE, KIND_AGENT_BINDING, KIND_AGENT_KEY].contains(&st.kind.as_str()) {
         return RequestOutcome::new(&st.request_id, "refused", format!("{} is answered by no statement", st.kind));
     }
     let Ok(bytes) = hex::decode(st.statement.trim()) else {
         return RequestOutcome::new(&st.request_id, "refused", "the statement is not hex");
     };
+    if st.kind != KIND_GRANT_ACCEPTANCE {
+        return match crate::agent_requests::take(engine, owner, &st.kind, &bytes).await {
+            Ok(row) => {
+                crate::mesh_runtime::wake_store().await;
+                crate::agent_state::poke();
+                RequestOutcome::new(&st.request_id, "applied", row)
+            }
+            Err(e) => RequestOutcome::new(&st.request_id, "refused", e.to_string()),
+        };
+    }
     let row = match ciris_persist::ask::rows::decode_statement(&bytes) {
         Ok(r) => r,
         Err(e) => return RequestOutcome::new(&st.request_id, "refused", format!("the statement does not read: {e}")),
@@ -587,6 +657,19 @@ pub async fn apply(
     let node = crate::node_key::this_node_id(engine)
         .await
         .map_err(|e| ApplyRefusal::Directory(format!("{e:#}")))?;
+    apply_on(engine, &node, policy, bundle).await
+}
+
+/// [`apply`], on the node `node`.
+///
+/// # Errors
+/// As [`apply`].
+pub async fn apply_on(
+    engine: &Arc<Engine>,
+    node: &str,
+    policy: HybridPolicy,
+    bundle: &SignedOwnerRequests,
+) -> Result<Applied, ApplyRefusal> {
     if bundle.node_key_id != node {
         return Err(ApplyRefusal::WrongNode(format!(
             "signed for {}, and this node is {node}",
@@ -594,7 +677,7 @@ pub async fn apply(
         )));
     }
     let dir = engine.federation_directory();
-    let owner = owner_of(dir.as_ref(), &node)
+    let owner = owner_of(dir.as_ref(), node)
         .await
         .map_err(|e| ApplyRefusal::Directory(format!("owner_of({node}): {e:#}")))?
         .ok_or(ApplyRefusal::Unowned)?;
@@ -629,7 +712,7 @@ pub async fn apply(
             // The scope just checked to be `federation`, as the owner signed it.
             match crate::auth::ownership::apply_signed_owner_binding(
                 engine,
-                &node,
+                node,
                 &staged.cohort_scope,
                 policy,
                 binding,
@@ -693,7 +776,7 @@ pub async fn apply(
         "owner requests: what the owner signed on their own device was applied here"
     );
     Ok(Applied {
-        node_key_id: node,
+        node_key_id: node.to_owned(),
         owner_key_id: owner,
         outcomes,
     })

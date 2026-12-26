@@ -35,6 +35,22 @@ pub struct Node {
     pub pen: ciris_server::rooms::Writer,
     /// The claim's answer: `Err` names why the node has no owner.
     pub claimed: Result<(), String>,
+    /// The engine that signs as the agent, on a home that runs one
+    /// ([`node_with_agent`]). `engine` signs as the node either way.
+    pub agent: Option<Arc<Engine>>,
+}
+
+/// A composite signer from seeds, as a home's key files hold one.
+fn signer_of(seed: u8, alias: &str) -> Arc<LocalSigner> {
+    use ciris_keyring::MlDsa65SoftwareSigner;
+    use ed25519_dalek::SigningKey;
+    let pqc = MlDsa65SoftwareSigner::from_seed_bytes(&[seed ^ 0x55; 32], format!("{alias}-pqc")).expect("pqc seed");
+    Arc::new(LocalSigner::from_parts(
+        SigningKey::from_bytes(&[seed; 32]),
+        alias.to_owned(),
+        Some(Arc::new(pqc)),
+        Some(format!("{alias}-pqc")),
+    ))
 }
 
 pub fn temp_home(tag: &str) -> PathBuf {
@@ -127,14 +143,36 @@ pub async fn node_full(
     call_ports: Option<ciris_server::call_wire::CallPorts>,
     choices: Option<(ciris_server::setup_options::SetupChoices, ciris_server::setup_options::NodeClass)>,
 ) -> Node {
-    node_inner(name, seed, mesh, call_ports, choices, true).await
+    node_inner(name, seed, mesh, call_ports, choices, true, None).await
 }
 
 /// 0.6 rev 20: a node whose person is minted but which nobody claimed (a new
 /// device at first run): no owner binding, `claimed` is `Err`.
 #[allow(dead_code)]
 pub async fn node_unclaimed(name: &'static str, seed: u8, mesh: Option<(SocketAddr, Vec<SocketAddr>)>) -> Node {
-    node_inner(name, seed, mesh, None, None, false).await
+    node_inner(name, seed, mesh, None, None, false, None).await
+}
+
+/// A home that runs an agent, as an install with one is: the agent's engine
+/// opened the store and registered its key (`agent` its seed), and the node
+/// signs with its own. `claim`: whether its person has claimed it.
+#[allow(dead_code)]
+pub async fn node_with_agent(
+    name: &'static str,
+    seed: u8,
+    agent: u8,
+    mesh: Option<(SocketAddr, Vec<SocketAddr>)>,
+    claim: bool,
+) -> Node {
+    node_inner(name, seed, mesh, None, None, claim, Some(agent)).await
+}
+
+/// The engine an agent opens at a start: its key's record is in the store.
+#[allow(dead_code)]
+pub async fn agent_engine(name: &str, seed: u8, dsn: &str) -> Arc<Engine> {
+    let agent = Engine::with_signer(signer_of(seed, &format!("qa-{name}-agent")), dsn).await.expect("engine");
+    agent.register_self_federation_key("agent", None, None).await.expect("the agent registers its key");
+    Arc::new(agent)
 }
 
 async fn node_inner(
@@ -144,29 +182,26 @@ async fn node_inner(
     call_ports: Option<ciris_server::call_wire::CallPorts>,
     choices: Option<(ciris_server::setup_options::SetupChoices, ciris_server::setup_options::NodeClass)>,
     claim: bool,
+    agent: Option<u8>,
 ) -> Node {
     let home = temp_home(name);
     std::env::set_var("CIRIS_HOME", &home);
     let seed_dir = home.join("user_seeds");
     std::fs::create_dir_all(&seed_dir).unwrap();
 
-    use ciris_keyring::MlDsa65SoftwareSigner;
-    use ed25519_dalek::SigningKey;
-    let ed = SigningKey::from_bytes(&[seed; 32]);
-    let node_ed_b64 = base64::engine::general_purpose::STANDARD.encode(ed.verifying_key().to_bytes());
+    let node_ed = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+    let node_ed_b64 = base64::engine::general_purpose::STANDARD.encode(node_ed.verifying_key().to_bytes());
     let alias = format!("qa-{name}-node");
-    let pqc = Arc::new(
-        MlDsa65SoftwareSigner::from_seed_bytes(&[seed ^ 0x55; 32], format!("{alias}-pqc"))
-            .expect("pqc seed"),
-    );
-    let signer = Arc::new(LocalSigner::from_parts(
-        ed,
-        alias.clone(),
-        Some(pqc),
-        Some(format!("{alias}-pqc")),
-    ));
+    let signer = signer_of(seed, &alias);
     let dsn = format!("sqlite:///{}", home.join("ciris.db").display());
-    let engine = Arc::new(Engine::with_signer(signer, &dsn).await.expect("engine"));
+    let (engine, agent) = match agent {
+        None => (Arc::new(Engine::with_signer(signer, &dsn).await.expect("engine")), None),
+        Some(seed) => {
+            let agent = agent_engine(name, seed, &dsn).await;
+            let engine = agent.try_split_node_engine(signer).expect("the node's own engine on the store");
+            (Arc::new(engine), Some(agent))
+        }
+    };
     let node_key = engine.local_derived_key_id().await.expect("node id");
     let mut cfg = ciris_server::ServerConfig::defaults().expect("cfg");
     cfg.key_id = node_key.clone();
@@ -333,6 +368,7 @@ async fn node_inner(
         rooms,
         pen,
         claimed,
+        agent,
     }
 }
 

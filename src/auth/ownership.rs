@@ -976,7 +976,8 @@ pub async fn owners_repeat_claim(
 /// AGENT's engine adds its voice (`submit_owner_binding` voices exactly when
 /// the engine's key is the statement's `sub`).
 ///
-/// Refused unless `owner_signer` is a key of the person who owns this node.
+/// Refused unless `owner_signer` is a key of the person who owns this node: the
+/// person's own, or the key of a device of theirs.
 /// `Ok(false)`: nothing owed (no split, or the agent is already owned).
 ///
 /// # Errors
@@ -985,52 +986,111 @@ pub async fn ensure_agent_owned(
     agent_engine: &Engine,
     owner_signer: &LocalSigner,
 ) -> Result<bool, OwnershipError> {
+    let node = crate::node_key::this_node_id(agent_engine)
+        .await
+        .map_err(|e| OwnershipError::Persist(e.to_string()))?;
+    bind_agent(agent_engine, &node, owner_signer).await.map(|row| row.is_some())
+}
+
+/// [`ensure_agent_owned`] on the node `node`: the row that binds the agent,
+/// where one was written.
+///
+/// # Errors
+/// As [`ensure_agent_owned`].
+pub(crate) async fn bind_agent(
+    agent_engine: &Engine,
+    node: &str,
+    owner_signer: &LocalSigner,
+) -> Result<Option<String>, OwnershipError> {
     let agent = agent_engine
         .local_derived_key_id()
         .await
         .map_err(|e| OwnershipError::Persist(format!("the agent's key id: {e}")))?;
-    let node = crate::node_key::this_node_id(agent_engine)
-        .await
-        .map_err(|e| OwnershipError::Persist(e.to_string()))?;
     if agent == node {
-        return Ok(false);
+        return Ok(None);
     }
+    let dir = agent_engine.federation_directory();
     if node_owner(agent_engine, &agent).await.map_err(OwnershipError::Persist)?.is_some() {
-        return Ok(false);
+        return Ok(None);
     }
-    let owner = node_owner(agent_engine, &node)
+    let owner = node_owner(agent_engine, node)
         .await
         .map_err(OwnershipError::Persist)?
         .ok_or_else(|| OwnershipError::Validation("this node has no owner: claim it first".into()))?;
-    let (signer_ref, _) = person_key_of(owner_signer).await?;
-    if !crate::auth::verify::signer_is_owner(agent_engine, &signer_ref, &owner).await {
+    // A device added later signs as its person, with its own key.
+    let (kid, iss) = ciris_persist::federation::edition2::produce::signer_pen(dir.as_ref(), owner_signer, false)
+        .await
+        .map_err(|e| OwnershipError::Sign(format!("who the key signs as: {e}")))?;
+    if !crate::auth::verify::signer_is_owner(agent_engine, &iss, &owner).await {
         return Err(OwnershipError::Validation(format!(
-            "{signer_ref} is not a key of {owner}, the owner of this node: only the node's owner \
+            "{iss} is not a key of {owner}, the owner of this node: only the node's owner \
              states the ownership of its agent"
         )));
     }
+    let statement = agent_binding_statement(agent_engine, owner_signer, (kid, &iss), &agent).await?;
+    take_agent_binding(agent_engine, &agent, &statement).await.map(Some)
+}
+
+/// The owner's word that `agent` is theirs: an owner binding of its key at
+/// `self`, signed with `owner_signer` under the pen `(kid, iss)`. Nothing is
+/// stored: it counts once the agent's engine has added its own word
+/// ([`take_agent_binding`]).
+///
+/// # Errors
+/// The draft or the signature.
+pub(crate) async fn agent_binding_statement(
+    engine: &Engine,
+    owner_signer: &LocalSigner,
+    (kid, iss): ([u8; 32], &str),
+    agent: &str,
+) -> Result<Vec<u8>, OwnershipError> {
     let scopes: Vec<String> = OWNER_BINDING_INFRA_SCOPES.iter().map(|s| (*s).to_owned()).collect();
-    let binding =
-        build_signed_owner_binding(agent_engine, owner_signer, &agent, &scopes, cohort_scope::SELF).await?;
-    let statement = unhex("owner_binding.statement_hex", &binding.statement_hex)?;
+    let draft = engine
+        .owner_binding_draft(
+            agent,
+            &scopes,
+            iss,
+            &hex::encode(kid),
+            &binding_scope_of(cohort_scope::SELF)?,
+            None,
+            now_ms(),
+        )
+        .await
+        .map_err(|e| OwnershipError::Validation(format!("owner_binding_draft (agent key): {e}")))?;
+    let sig = owner_signer
+        .sign_composite(&draft.sig_structure)
+        .await
+        .map_err(|e| OwnershipError::Sign(e.to_string()))?;
+    Ok(draft.assemble(sig))
+}
+
+/// Put the owner's binding of `agent`, the key `agent_engine` signs with, and
+/// the agent's own word beside it. The row, once it counts.
+///
+/// # Errors
+/// The door's refusal; [`OwnershipError::Held`] for a row that is kept and does
+/// not count.
+pub(crate) async fn take_agent_binding(
+    agent_engine: &Engine,
+    agent: &str,
+    statement: &[u8],
+) -> Result<String, OwnershipError> {
+    use ciris_persist::federation::edition2::second_signer_voice::VoiceOutcome;
     let out = agent_engine
-        .submit_owner_binding(&statement)
+        .submit_owner_binding(statement)
         .await
         .map_err(|e| OwnershipError::Verify(format!("submit_owner_binding (agent key): {e}")))?;
     crate::mesh_runtime::wake_store().await;
-    if let ciris_persist::federation::edition2::second_signer_voice::VoiceOutcome::Waiting {
-        row_id,
-        reason,
-        detail,
-    } = &out
-    {
+    if let VoiceOutcome::Waiting { row_id, reason, detail } = &out {
         return Err(OwnershipError::Held {
             token: held_token_of(reason, detail),
             detail: format!("the owner binding {row_id} of the agent key is held, not seated ({reason}): {detail}"),
         });
     }
-    tracing::info!(owner = %owner, agent = %agent, row_id = %out.row_id(), "the node's owner owns its agent (owner binding of the agent key, voiced by the agent)");
-    Ok(true)
+    let owner = node_owner(agent_engine, agent).await.map_err(OwnershipError::Persist)?;
+    let row = out.row_id().to_string();
+    tracing::info!(owner = owner.as_deref().unwrap_or("nobody"), agent = %agent, row_id = %row, "the node's owner owns its agent (owner binding of the agent key, voiced by the agent)");
+    Ok(row)
 }
 
 /// v62.0.0: **who owns `node`**, the kernel's owner reading
@@ -1059,7 +1119,7 @@ pub async fn node_owner(engine: &Engine, node: &str) -> Result<Option<String>, S
         // unowned from then on, every owner route 403 (Client 12-06). The
         // owner this node last confirmed stands until the reading answers
         // again; `is_steward_bound` still checks revocations.
-        Err(e) if e.contains("owner_reading: waiting on") => match last_confirmed_owner::get(node) {
+        Err(e) if is_wait(&e) => match last_confirmed_owner::get(node) {
             Some(o) => {
                 if last_confirmed_owner::warn_now() {
                     tracing::warn!(node = %node, owner = %o, error = %e,
@@ -1091,27 +1151,109 @@ where
 /// reading names `person`. Replaces persist's retired
 /// `admission::nodes_owned_by` (Unsupported on 62).
 ///
+/// An AGENT of theirs is no node ([`agents_owned_by`]): its key has no route, no
+/// link and no rooms. Listed here it was "another device" of its owner's: a
+/// first device waited an hour for its chats.
+///
 /// # Errors
 /// A directory read, as `federation::Error::Backend`.
 pub async fn nodes_owned_by<D>(dir: &D, person: &str) -> Result<Vec<String>, crate::gone::persist::federation::Error>
 where
     D: crate::gone::persist::federation::FederationDirectory + ?Sized,
 {
+    owned_by(dir, person, Some(false)).await
+}
+
+/// Every agent key `person` owns (CC 3.3.6), by the same reading: one for each
+/// home an agent of theirs runs in. Which of them are one agent
+/// [`crate::agent_places::agents_of`] says.
+///
+/// # Errors
+/// As [`nodes_owned_by`].
+pub async fn agents_owned_by<D>(dir: &D, person: &str) -> Result<Vec<String>, crate::gone::persist::federation::Error>
+where
+    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
+{
+    owned_by(dir, person, Some(true)).await
+}
+
+/// Every key `person` owns: their nodes and their agents.
+///
+/// # Errors
+/// As [`nodes_owned_by`].
+pub async fn keys_owned_by<D>(dir: &D, person: &str) -> Result<Vec<String>, crate::gone::persist::federation::Error>
+where
+    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
+{
+    owned_by(dir, person, None).await
+}
+
+/// The keys `person` owns: their agents, their nodes, or both (`None`).
+async fn owned_by<D>(
+    dir: &D,
+    person: &str,
+    agents: Option<bool>,
+) -> Result<Vec<String>, crate::gone::persist::federation::Error>
+where
+    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
+{
     use crate::gone::persist::federation::Error as FedError;
     let subs = owner_binding_candidates(dir, person).await?;
     let mut out = Vec::new();
-    for node in subs {
-        if node_owner_in(dir, &node).await.map_err(FedError::Backend)?.as_deref() == Some(person) {
-            out.push(node);
+    for key in subs {
+        // Without a key's record this node cannot tell what it is, nor that it
+        // took part in the binding, and the owner reading of it waits. That
+        // failed the whole list: on a device just added, the binding of an agent
+        // on another device comes before the agent's key record. Such a key is
+        // in no list until its record is here.
+        let Some(is_agent) = agent_or_node(dir, &key).await? else {
+            continue;
+        };
+        if agents.is_some_and(|wanted| wanted != is_agent) {
+            continue;
+        }
+        if node_owner_in(dir, &key).await.map_err(FedError::Backend)?.as_deref() == Some(person) {
+            out.push(key);
         }
     }
     Ok(out)
 }
 
-/// The nodes a held owner binding signed by `person` NAMES: candidates only.
-/// Whether `person` owns one is persist's reading ([`nodes_owned_by`]), which
-/// can wait on a row this node does not hold yet; a caller that must go and
-/// get that row (by linking to the node) starts from these.
+/// Whether `key`'s record says it is an agent's and not a node's. A key whose
+/// record is not held is not known to be one.
+///
+/// # Errors
+/// A directory read.
+pub async fn is_agent_key<D>(dir: &D, key: &str) -> Result<bool, crate::gone::persist::federation::Error>
+where
+    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
+{
+    Ok(agent_or_node(dir, key).await?.unwrap_or(false))
+}
+
+/// The same; `None` where the key's record is not held.
+async fn agent_or_node<D>(dir: &D, key: &str) -> Result<Option<bool>, crate::gone::persist::federation::Error>
+where
+    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
+{
+    let record = dir.lookup_public_key(key).await?;
+    Ok(record.map(|r| {
+        let types = identity_type::parse_set(&r.identity_type);
+        types.contains(&identity_type::AGENT) && !types.contains(&identity_type::NODE)
+    }))
+}
+
+/// Whether the error of an owner reading ([`node_owner`], [`owner_of`]) says
+/// that rows it needs are still to come, and not that it failed.
+pub(crate) fn is_wait(error: &str) -> bool {
+    error.contains("owner_reading: waiting on")
+}
+
+/// The nodes and agents a held owner binding in `person`'s name NAMES,
+/// whichever of their keys signed it: candidates only. Whether `person` owns
+/// one is persist's reading ([`nodes_owned_by`]), which can wait on a row this
+/// node does not hold yet; a caller that must go and get that row (by linking
+/// to the node) starts from these.
 ///
 /// # Errors
 /// The directory read failed.
@@ -1124,13 +1266,14 @@ where
 {
     use crate::gone::persist::federation::Error as FedError;
     let family = ciris_verify_core::namespace_match::family_id(OWNERSHIP_FAMILY);
-    // By the store's index of who signed what (persist 62.7.0). Until 0.7.7
-    // this read a scan of the whole store, strangers' public rows included:
-    // every row read and decoded at the first ask after a start, and the scan
+    // By the store's index of who wrote what in a family. Until 0.7.7 this
+    // read a scan of the whole store, strangers' public rows included: every
+    // row read and decoded at the first ask after a start, and the scan
     // carried forward at every change, for a person's handful of bindings.
-    let signed = ciris_persist::ask::rows::rows_by_signer(dir, person)
-        .await
-        .map_err(|e| FedError::Backend(format!("rows_by_signer: {e}")))?;
+    // Then it read what the person's FIRST key signed, and a binding a further
+    // device of theirs signs in their name (an agent's, on a device added by
+    // code: `bind_agent`) was in no list.
+    let signed = dir.edition2_rows_authored_in_family(&family, person).await?;
     let heads = ciris_persist::ask::rows::heads(dir, &signed)
         .await
         .map_err(|e| FedError::Backend(format!("heads: {e}")))?;

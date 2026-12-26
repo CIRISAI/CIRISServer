@@ -621,10 +621,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // grants; `peer::emit_grant_row`/`emit_grant_supersedes` are stubs),
     // `heal_owner_key_record` (the 0.5 registration-record rebind of #606; a
     // persist 62 `key:record` is self-signed and binds its subject by
-    // construction), `anchor_agent_to_owner` (the split home, not ported) and
-    // `accept_roots_as_owner` (the 0.5 `delegates_to(owner → root)`; persist 62
-    // roots through the genesis bundle). Obsolete on 62; a claimed node's
-    // restart reaches none of them (`tests/claimed_node_restarts.rs`).
+    // construction) and `accept_roots_as_owner` (the 0.5 `delegates_to(owner →
+    // root)`; persist 62 roots through the genesis bundle). Obsolete on 62; a
+    // claimed node's restart reaches none of them
+    // (`tests/claimed_node_restarts.rs`). That the owner owns the split home's
+    // agent is stated by its own loop, below (`agent_state`).
     // CIRISServer#788 — a seated canonical must be announced by its owner, or no
     // fresh node can reach its KEX keys and signed route (CIRISEdge#682).
     match crate::node_key::ensure_seated_canonical_announced(&engine).await {
@@ -1164,6 +1165,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // events, on the running mesh (none without one).
     let add_device_rooms = rooms_host.clone();
     let withdrawal_sweep_rooms = rooms_host.clone();
+    let agent_state_rooms = rooms_host.clone();
     let add_device_host = match mesh.as_ref() {
         Some(m) => crate::add_device::AddDevice::install(rooms_host.clone(), Arc::clone(m)).await,
         None => None,
@@ -2090,6 +2092,18 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     let (registry_blobs_sd_tx, registry_blobs_sd_rx) = watch::channel(false);
     let registry_blobs_join =
         crate::registry_blobs::spawn(Arc::clone(&engine), Arc::clone(&registry_arrivals), registry_blobs_sd_rx);
+    // CIRISAgent#840: on a home that runs an agent, what it keeps is brought in
+    // step with its other places, and what its owner has yet to state for it is
+    // stated where their key opens here. SUPERVISED for the same reason.
+    let (agent_state_sd_tx, agent_state_sd_rx) = watch::channel(false);
+    let agent_state_join = (mesh_key != cfg.key_id).then(|| {
+        let agent = crate::agent_state::AgentState::new(Arc::clone(&engine), mesh_key.clone(), mesh.clone());
+        let owners_pen = crate::room_mail::PenSource::OwnedNode {
+            node_key: mesh_key.clone(),
+            seed_dir: crate::user_seed_dir(&cfg),
+        };
+        Arc::new(agent).spawn(owners_pen, agent_state_rooms, agent_state_sd_rx)
+    });
     // CIRISServer#1091: the first check of the node's own files waits until
     // the start is done, and never holds it.
     let (self_manifest_sd_tx, self_manifest_sd_rx) = watch::channel(false);
@@ -2160,6 +2174,10 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // Stops on the same signal; it tells edge's groups who a room seats.
     if let Some(j) = group_seats_join {
         stop_step("group seats loop", stop_by, j).await;
+    }
+    let _ = agent_state_sd_tx.send(true);
+    if let Some(j) = agent_state_join {
+        stop_step("agent state loop", stop_by, j).await;
     }
     // A device join in flight holds the mesh handle: it stops first.
     if let Some(a) = &add_device_host {

@@ -21,7 +21,8 @@
 //! record keep them. Both end the owner's bindings of this node before
 //! anything is removed, and remove nothing when that fails for any reason but
 //! the owner's key not being on this device (CIRISServer#1092,
-//! [`crate::owner_binding_ends`], [`FEATURE_RESET_ENDS_OWNERSHIP`]).
+//! [`crate::owner_binding_ends`], [`FEATURE_RESET_ENDS_OWNERSHIP`]). The agent
+//! that runs here is ended in the same act, or the answer says why not.
 //!
 //! Both wipes are **owner-gated** (SYSTEM_ADMIN + FullAccess). Deletion is
 //! file by file. What the running process holds open (on Windows the store
@@ -41,6 +42,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::config::ServerConfig;
+use crate::owner_binding_ends::AgentEnds;
 
 #[derive(Clone)]
 struct SystemDataState {
@@ -855,32 +857,38 @@ async fn reset_account(
         "Your data on this device was erased and its key was kept",
     );
     exit_after_response("data-only reset");
-    (
-        StatusCode::OK,
-        Json(json!({
-            "data": {
-                "success": success,
-                "message": message,
-                "signing_key_preserved": true,
-                // Asked to go and still on disk when this was answered,
-                // relative to the home (on Windows: the open store, an open
-                // log). Empty: all went.
-                "not_removed": cleared.not_removed,
-                // What is left is recorded and removed at the next start,
-                // before the node opens anything.
-                "finishes_on_restart": cleared.finishes_on_restart,
-                // CIRISServer#1092: `ended` (the owner's bindings of this
-                // node were ended: it stays unclaimed until somebody claims
-                // it), `unowned` (there was none), or `not_ended` (the
-                // owner's key is not on this device: the binding stands and
-                // the node may read as the same person's again).
-                "ownership": ownership.word(),
-                "owner_bindings_ended": ownership.count(),
-                "ownership_not_ended": ownership.not_ended(),
-            }
-        })),
+    answer(
+        json!({
+            "success": success,
+            "message": message,
+            "signing_key_preserved": true,
+            // Asked to go and still on disk when this was answered,
+            // relative to the home (on Windows: the open store, an open
+            // log). Empty: all went.
+            "not_removed": cleared.not_removed,
+            // What is left is recorded and removed at the next start,
+            // before the node opens anything.
+            "finishes_on_restart": cleared.finishes_on_restart,
+            // CIRISServer#1092: `ended` (the owner's bindings of this
+            // node were ended: it stays unclaimed until somebody claims
+            // it), `unowned` (there was none), or `not_ended` (the
+            // owner's key is not on this device: the binding stands and
+            // the node may read as the same person's again).
+            "ownership": ownership.word(),
+            "owner_bindings_ended": ownership.count(),
+            "ownership_not_ended": ownership.not_ended(),
+        }),
+        ownership.agent(false),
     )
-        .into_response()
+}
+
+/// The answer of both acts: `data`, and what became of the agent that ran here
+/// (`agent`: `ended`, `runs_elsewhere` or `not_ended`; absent where none did).
+fn answer(mut data: serde_json::Value, agent: serde_json::Map<String, serde_json::Value>) -> Response {
+    if let Some(said) = data.as_object_mut() {
+        said.extend(agent);
+    }
+    (StatusCode::OK, Json(json!({ "data": data }))).into_response()
 }
 
 /// The feature word (`features` of `GET /v1/federation/conformance`) of a node
@@ -916,10 +924,8 @@ async fn end_ownership_then_clear(
             why,
         ));
     }
-    let ended = match &ownership {
-        ResetOwnership::Ended(e) => Some(e.clone()),
-        _ => None,
-    };
+    // The node's first, then those of the agent that runs here.
+    let ended = ownership.ends();
     let refuse_kept = |why: String| {
         crate::auth::refusal::refuse_detail(
             StatusCode::CONFLICT,
@@ -934,7 +940,7 @@ async fn end_ownership_then_clear(
     // leaves the whole act owed, ends included.
     let earlier = match read_pending(&st.cfg.home) {
         Ok(e) => e.map(|(record, _)| record),
-        Err(e) if ended.is_some() => {
+        Err(e) if !ended.is_empty() => {
             return Err(refuse_kept(format!("an earlier record of an unfinished act cannot be read: {e}")))
         }
         // As before #1092: an unreadable earlier record is left to the start.
@@ -957,19 +963,17 @@ async fn end_ownership_then_clear(
             record.items.push(i.name().to_owned());
         }
     }
-    if let Some(e) = &ended {
-        record.ends.push(e.clone());
-    }
+    record.ends.extend(ended.iter().cloned());
     let committed = write_pending(&st.cfg.home, &record);
     if let Err(e) = &committed {
-        if ended.is_some() {
+        if !ended.is_empty() {
             return Err(refuse_kept(format!("the record that commits the act could not be written: {e}")));
         }
     }
     // The ends, also where the start reads them; the record still carries
     // them if this does not land.
     let mut ends_kept = true;
-    if let Some(e) = &ended {
+    for e in &ended {
         if let Err(err) = crate::owner_binding_ends::save(&st.cfg.home, e) {
             tracing::warn!(error = %err, "the signed ends are kept in the record only; the next start moves them");
             ends_kept = false;
@@ -992,8 +996,12 @@ async fn end_ownership_then_clear(
 enum ResetOwnership {
     /// The node read no owner.
     Unowned,
-    /// The owner's bindings were ended; the signed ends.
-    Ended(crate::owner_binding_ends::Ends),
+    /// The owner's bindings were ended; the signed ends, and what became of the
+    /// agent that runs here.
+    Ended {
+        node: crate::owner_binding_ends::Ends,
+        agent: AgentEnds,
+    },
     /// The owner's key is not on this device (no person key here, or one
     /// that is not the owner's): the act goes on, the ownership stands.
     KeyNotHere(String),
@@ -1005,15 +1013,54 @@ impl ResetOwnership {
     fn word(&self) -> &'static str {
         match self {
             Self::Unowned => "unowned",
-            Self::Ended(_) => "ended",
+            Self::Ended { .. } => "ended",
             Self::KeyNotHere(_) | Self::Failed(_) => "not_ended",
         }
     }
     fn count(&self) -> usize {
         match self {
-            Self::Ended(e) => e.bindings.len(),
+            Self::Ended { node, .. } => node.bindings.len(),
             _ => 0,
         }
+    }
+    /// Every end signed, one entry for each key.
+    fn ends(&self) -> Vec<crate::owner_binding_ends::Ends> {
+        match self {
+            Self::Ended { node, agent: AgentEnds::Ended(agent) } => vec![node.clone(), agent.clone()],
+            Self::Ended { node, .. } => vec![node.clone()],
+            _ => Vec::new(),
+        }
+    }
+    /// What the answer says of the agent that ran here. Empty where none of the
+    /// owner's did. `wiped`: its key went too.
+    fn agent(&self, wiped: bool) -> serde_json::Map<String, serde_json::Value> {
+        let mut said = serde_json::Map::new();
+        let Self::Ended { agent, .. } = self else { return said };
+        let word = match agent {
+            AgentEnds::Nobody => return said,
+            AgentEnds::Ended(_) => "ended",
+            AgentEnds::RunsElsewhere => "runs_elsewhere",
+            AgentEnds::NotEnded(_) => "not_ended",
+        };
+        said.insert("agent".to_owned(), word.into());
+        let (reason_id, text, detail) = match agent {
+            AgentEnds::RunsElsewhere if !wiped => (
+                "system_data.agent_runs_elsewhere", "Your AI assistant began on this device and also runs on your other devices. It stays yours there, and its identity stays on this device. Before you give this device to somebody else, choose Erase everything.",
+                None,
+            ),
+            AgentEnds::NotEnded(why) => (
+                "system_data.agent_not_ended", "Your data here was erased, but this device could not be taken out of the devices your AI assistant runs on. To do that, open CIRIS on another device of yours.",
+                Some(why),
+            ),
+            _ => return said,
+        };
+        let mut why = json!({ "error": text, "reason_id": reason_id });
+        if let Some(detail) = detail {
+            tracing::warn!(reason_id, detail = %detail, "the agent of this home was NOT ended");
+            why["detail"] = detail.as_str().into();
+        }
+        said.insert("agent_not_ended".to_owned(), why);
+        said
     }
     fn not_ended(&self) -> serde_json::Value {
         match self {
@@ -1067,7 +1114,12 @@ async fn end_ownership_with_pen(
         Ok(Some(ends)) => {
             tracing::warn!(node = %node, owner = %ends.owner, bindings = ends.bindings.len(),
                 "the owner's bindings of this node are ENDED (signed by the owner); it stays unclaimed until somebody claims it");
-            ResetOwnership::Ended(ends)
+            let agent = crate::owner_binding_ends::sign_agent_ends(engine, owner_signer, node).await;
+            if let AgentEnds::Ended(e) = &agent {
+                tracing::warn!(agent = %e.node, owner = %e.owner, ends = e.statements.len(),
+                    "the agent of this home is ENDED with it (signed by the owner): it is nobody's until somebody claims the device");
+            }
+            ResetOwnership::Ended { node: ends, agent }
         }
         Ok(None) => ResetOwnership::Unowned,
         Err(e) => ResetOwnership::Failed(e),
@@ -1179,32 +1231,29 @@ async fn wipe_signing_key(
     };
     let (success, message) = cleared.said(all, short);
     exit_after_response("data+keys");
-    (
-        StatusCode::OK,
-        Json(json!({
-            "data": {
-                "success": success,
-                "message": message,
-                "signing_key_destroyed": true,
-                // Kept for one release: clients before the wallet removal
-                // read it (as optional).
-                "wallet_access_destroyed": true,
-                "not_removed": cleared.not_removed,
-                "finishes_on_restart": cleared.finishes_on_restart,
-                "ownership": ownership.word(),
-                "owner_bindings_ended": ownership.count(),
-                "ownership_not_ended": ownership.not_ended(),
-                // What Erase everything does NOT reach and is really on this
-                // device, by id (the app says each in the person's language;
-                // CIRISServer#1092). Not the same as `not_removed` (files in
-                // use, removed at the next start): these stay. The node does
-                // not reach outside its own home or into the assistant's
-                // files; the assistant removes its own.
-                "not_removed_places": places.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
-            }
-        })),
+    answer(
+        json!({
+            "success": success,
+            "message": message,
+            "signing_key_destroyed": true,
+            // Kept for one release: clients before the wallet removal
+            // read it (as optional).
+            "wallet_access_destroyed": true,
+            "not_removed": cleared.not_removed,
+            "finishes_on_restart": cleared.finishes_on_restart,
+            "ownership": ownership.word(),
+            "owner_bindings_ended": ownership.count(),
+            "ownership_not_ended": ownership.not_ended(),
+            // What Erase everything does NOT reach and is really on this
+            // device, by id (the app says each in the person's language;
+            // CIRISServer#1092). Not the same as `not_removed` (files in
+            // use, removed at the next start): these stay. The node does
+            // not reach outside its own home or into the assistant's
+            // files; the assistant removes its own.
+            "not_removed_places": places.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
+        }),
+        ownership.agent(true),
     )
-        .into_response()
 }
 
 /// What Erase everything leaves on this device, by id, listing

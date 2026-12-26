@@ -93,7 +93,9 @@ CIRISVerify v23.8.1 (ciris-kernel follows to kernel-v0.5.1).
 - `node_key::node_engine`: standalone (no split) is the engine itself. The
   split case is still `todo!` (no `Engine::from_shared_with_local` in v62).
 - `node_key::anchor_agent_to_owner_inner`: the standalone guards are ported;
-  the split-home anchor ceremony is skipped.
+  the split-home anchor ceremony is skipped. (0.7.10: gone. The agent's key has an
+  owner binding of its own, `src/agent_places.rs`; `publish_agent_occurrence` went
+  with it.)
 - `--listen <host:port>` serve flag overrides `net.listen_addr` (the read API
   binds the next port), until `config set` is ported.
 
@@ -659,13 +661,11 @@ two jobs, with `CARGO_PROFILE_DEV_DEBUG=0`.
 - `stash_pending`: this function takes 0 arguments but 1 argument was supplied
 - `store_for`: no associated function or constant named ephemeral found for struct ScopeStateProvider in the current scope: associated function or 
 
-### `src/node_key.rs` (6)
+### `src/node_key.rs` (4)
 
-- `anchor_agent_to_owner_inner`: missing fields identity_key_id, occurrence_signer and transport in initializer of SelfAtLoginOccurrence: missing identity_key_id, oc
 - `held_node_edge_signer`: no associated function or constant named new found for struct edge::identity::LocalSigner in the current scope: associated function 
 - `move_owner_binding_to_node_key`: no associated function or constant named Strict found for struct persist::prelude::HybridPolicy in the current scope: associated fun
 - `node_engine`: no associated function or constant named from_shared_with_local found for struct ciris_persist::Engine in the current scope: associa
-- `publish_agent_occurrence`: this method takes 4 arguments but 3 arguments were supplied
 - `publish_node_occurrence`: this function takes 6 arguments but 5 arguments were supplied
 
 ### `src/owner_signer_capsule.rs` (1)

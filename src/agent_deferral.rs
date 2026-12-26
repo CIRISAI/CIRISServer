@@ -7,7 +7,10 @@
 //! - `deferral:request:v1`: the agent's own row about itself (`sub` = the
 //!   agent, signed by this engine's key, the agent's). Its members are
 //!   closed: `deferral_id` and `reason_digest` only (the reason text, the
-//!   task and the thought stay local to the agent).
+//!   task and the thought stay local to the agent). Where the agent runs in
+//!   more than one place ([`crate::agent_places`]), each signs with its own
+//!   key and all of them are the one agent; the request cites the row its
+//!   owner added the key by, so the answer and the amendment stand on it too.
 //! - `deferral:response:{approved|rejected}:v1`: the Wise Authority's answer,
 //!   signed by the WA's OWN key: on this node, the node owner's key through
 //!   an owner session (`owner_signer_capsule::acquire`). Never the node key,
@@ -30,6 +33,7 @@
 
 use std::sync::Arc;
 
+use ciris_persist::ask::party;
 use ciris_persist::ask::produce::{self as pr, DeferralAnswer, Pen};
 use ciris_persist::ask::rows;
 use ciris_persist::federation::edition2::emit::Draft;
@@ -138,7 +142,8 @@ fn nonempty(field: &str, v: &str) -> Result<(), AgentRowError> {
     }
 }
 
-/// This engine's pen: the agent's key (the engine the agent opened).
+/// This engine's pen: the agent's key (the engine the agent opened), and the
+/// agent it signs as: the one its owner added the key to, else itself.
 async fn engine_pen(engine: &Engine) -> Result<Pen, AgentRowError> {
     let signer = engine
         .composite_signer("agent_deferral")
@@ -147,7 +152,11 @@ async fn engine_pen(engine: &Engine) -> Result<Pen, AgentRowError> {
         .await
         .map_err(|e| AgentRowError::Store(format!("this engine's composite key: {e}")))?;
     let kid = thumbprint(&key);
-    Ok(Pen { kid, iss: identity_ref(&kid) })
+    let own = identity_ref(&kid);
+    let bound = party::bound_identity(engine.federation_directory().as_ref(), &own)
+        .await
+        .map_err(|e| AgentRowError::Store(format!("who {own} signs as: {e}")))?;
+    Ok(Pen { kid, iss: bound.unwrap_or(own) })
 }
 
 /// This engine's own identity reference (the agent's, on an agent install).
@@ -235,7 +244,13 @@ pub async fn emit_deferral_request(
     let reason = digest_hex("reason_digest", reason_digest)?;
     let room = room.map(str::trim).filter(|r| !r.is_empty());
     let pen = engine_pen(engine).await?;
-    let d = pr::deferral_request(&pen, deferral_id, &reason, room, now_ms())
+    let added_by: Vec<Digest32> = party::seating_cites(engine.federation_directory().as_ref(), &pen)
+        .await
+        .map_err(|e| AgentRowError::Store(format!("the row that adds this key to {}: {e}", pen.iss)))?
+        .iter()
+        .map(|r| r.0)
+        .collect();
+    let d = pr::deferral_request_citing(&pen, deferral_id, &reason, room, now_ms(), &added_by)
         .map_err(|e| AgentRowError::BadInput(format!("deferral_request: {e}")))?;
     let id = sign_as_engine(engine, &d, DEFERRAL_REQUEST).await?;
     tracing::info!(row = %row_hex(&id), agent = %pen.iss, deferral_id, "deferral:request:v1 signed");

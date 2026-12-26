@@ -58,7 +58,7 @@ use base64::Engine as _;
 use serde::Deserialize;
 
 use crate::gone::persist::federation::admission::is_owner_binding_envelope;
-use crate::auth::ownership::{nodes_owned_by, owner_of};
+use crate::auth::ownership::{keys_owned_by, nodes_owned_by, owner_of};
 use crate::gone::persist::federation::envelope::paths;
 use crate::gone::persist::federation::types::{attestation_type, cohort_scope, Attestation};
 use crate::gone::persist::prelude::Engine;
@@ -465,9 +465,10 @@ pub(crate) async fn evict_device(
     // (3) Make both halves cross now.
     report.replication_kicked = crate::compose::kick_replication("self:evict_device");
 
-    // (4) The witnesses, read back rather than assumed.
-    match nodes_owned_by(dir.as_ref(), owner).await {
-        Ok(still) => {
+    // (4) The witnesses, read back rather than assumed. On every key the owner
+    // still owns: `nodes` can name an agent's.
+    match (keys_owned_by(dir.as_ref(), owner).await, nodes_owned_by(dir.as_ref(), owner).await) {
+        (Ok(still), Ok(owned)) => {
             for node in nodes {
                 if report.bindings_pending_quorum.contains(node) {
                     continue; // held for the roster's quorum: still owned until it lands
@@ -482,9 +483,9 @@ pub(crate) async fn evict_device(
                     );
                 }
             }
-            report.nodes_owned_by = still;
+            report.nodes_owned_by = owned;
         }
-        Err(e) => report.fail(
+        (Err(e), _) | (_, Err(e)) => report.fail(
             "owner_binding_witness",
             owner,
             format!("nodes_owned_by: {e:#}"),
@@ -1163,9 +1164,9 @@ async fn label_occurrence(
         Err(e) => return store_unavailable(format!("list_identity_occurrences_for: {e:#}")),
     };
     let mine = mine
-        || match nodes_owned_by(dir.as_ref(), &caller.owner_key_id).await {
+        || match keys_owned_by(dir.as_ref(), &caller.owner_key_id).await {
             Ok(owned) => owned.iter().any(|n| n == &req.occurrence_key_id),
-            Err(e) => return store_unavailable(format!("nodes_owned_by: {e:#}")),
+            Err(e) => return store_unavailable(format!("keys_owned_by: {e:#}")),
         };
     if !mine {
         return refuse_with(

@@ -214,7 +214,26 @@ async fn real_rows_on_a_node() {
     assert_eq!(p["rows"][&am1]["answer"], "counted", "{p}");
     assert!(p["rows"][&am1]["reason"].is_null(), "{p}");
     assert_eq!(p["state"], "anchored", "{p}");
-    let got = d::deferral_rows(&a.engine, &[resp]).await.unwrap();
+    let got = d::deferral_rows(&a.engine, &[resp.clone()]).await.unwrap();
     println!("the approval as held: {}", got[0]);
+
+    // An amendment IN THE AGENT'S NAME by a key that is not the agent's (here
+    // its owner's) is not the agent's word, whatever the door does with it.
+    let raw = |hex: &str| <[u8; 32]>::try_from(hex::decode(hex).unwrap()).unwrap();
+    let forged = ciris_persist::ask::produce::Pen { kid: a.pen.pen.kid, iss: agent.clone() };
+    let draft = ciris_persist::ask::produce::identity_amendment(
+        &forged,
+        &raw(&amendment_digest),
+        &raw(&resp),
+        Some(&raw(&am1)),
+        None,
+        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap(),
+    )
+    .expect("draft");
+    let signed = a.pen.sign(&draft).await.expect("signed");
+    let put = a.engine.put_edition2_statement(&signed, None).await;
+    println!("an amendment by a key that is not the agent's: {put:?}");
+    let after = ciris_server::amendment_profile::amendment_profile(&a.engine, &agent).await.expect("profile");
+    assert_eq!(after, p, "nothing it says changes the agent's profile");
     let _ = std::fs::remove_dir_all(&a.home);
 }

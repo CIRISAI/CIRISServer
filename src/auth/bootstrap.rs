@@ -1385,11 +1385,11 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
             //
             // Spawned and never awaited: fire-and-forget per edge's contract, and
             // the claim response must not wait on a peer being reachable.
-            // 0.6 rev 16: the 0.5 claim-time one-shots (`anchor_agent_to_owner`,
-            // `accept_roots_as_owner`) are not run: both start at
-            // `admission::owner_of` (Unsupported on persist 62) and are 0.5
-            // planes (the split home; `delegates_to(owner → root)`). See
-            // compose.rs.
+            // 0.6 rev 16: the 0.5 claim-time `accept_roots_as_owner` is not run: it
+            // starts at `admission::owner_of` (Unsupported on persist 62) and is a
+            // 0.5 plane (`delegates_to(owner → root)`). See compose.rs. That the
+            // owner owns the agent of a split home is stated by its loop, which
+            // the poke above woke (`agent_state`).
             // SETUP COMPLETE (0.6): a home that held a 0.5 mesh keeps its
             // archive 30 days from now, then the sweep deletes it.
             if let Some(home) = st.claim_pin_file.as_ref().and_then(|p| p.parent()) {

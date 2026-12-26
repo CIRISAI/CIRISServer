@@ -189,9 +189,12 @@ pub fn wake() {
 /// Run a mail pass now: something the pass acts on changed outside the mail
 /// (the node was just claimed or announced, so the owner's pen opens and the
 /// person's device occurrence is due at `federation`). Without it the pass
-/// waits out its idle delay, up to [`MAX_IDLE_POLL`].
+/// waits out its idle delay, up to [`MAX_IDLE_POLL`]. The owner's words for
+/// the agent on this device are due at the same moments
+/// ([`crate::agent_state::poke`]).
 pub fn poke() {
     POKE.notify_one();
+    crate::agent_state::poke();
 }
 
 /// Between two looks for file receipts this node owes (each reads every file
