@@ -1,0 +1,78 @@
+name: ringing-run
+'on':
+  push:
+    branches:
+    - test/0710-ringing
+permissions:
+  contents: read
+  packages: read
+  actions: read
+env:
+  EDGE: v47.9.0
+  PERSIST: v63.6.0
+jobs:
+  rooms:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - tool: test/call-scale
+          name: ringing, new, direct
+          v: new
+          s: ringing_time
+        - tool: test/call-scale
+          name: ringing, new, through a relay
+          v: new
+          s: ringing_time_relay
+        - tool: test/call-scale
+          name: ringing, old, direct
+          v: old
+          s: ringing_time
+        - tool: test/call-scale
+          name: ringing, old, through a relay
+          v: old
+          s: ringing_time_relay
+    name: ${{ matrix.name }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-new
+        path: bin
+        run-id: '51975447612'
+        github-token: ${{ github.token }}
+    - env:
+        GH_TOKEN: ${{ github.token }}
+      run: 'sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
+
+        pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@${{ matrix.tool || ''test/call-scale'' }}"
+
+        curl -fsSL --retry 8 --retry-all-errors -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
+
+        gh release download v0.7.9 -R "$GITHUB_REPOSITORY" -p ''ciris-server-v0.7.9-x86_64-unknown-linux-gnu.tar.gz'' -O - | tar xzf - -C bin && mv bin/ciris-server bin/old
+
+        chmod +x bin/new bin/old; bin/old --version; bin/new --version
+
+        '
+    - env: {}
+      shell: bash
+      run: 'set +e
+
+        ciris-harness server ${{ matrix.s }} --binary bin/${{ matrix.v }} --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/ring" > out.txt 2>&1; e=$?
+
+        grep -E ''"step": "ringing|_NOT|Error'' out.txt | cut -c1-700; tail -3 out.txt | cut -c1-300; echo "EXIT $e"; exit $e
+
+        '
+    - if: always()
+      run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/node.log "$RUNNER_TEMP"/w/*/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$(dirname "$f")").log"; done; ls logs | wc -l
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: logs-${{ github.job }}-${{ strategy.job-index }}
+        path: logs
+        retention-days: 14
