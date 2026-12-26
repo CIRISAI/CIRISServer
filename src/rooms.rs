@@ -7852,8 +7852,7 @@ impl RoomsHost {
             // Accepting clears an earlier decline in this room.
             let _ = self.voices().await?.kv.delete(format!("inv_declined/{room}").as_bytes()).await;
         }
-        let rcpt = identity_ref_thumbprint(&inv.inviter)
-            .ok_or_else(|| store("the inviter is not an identity reference"))?;
+        let rcpts = self.answer_rcpts(room, &inv.inviter).await?;
         let kem = hex::decode(&inv.inviter_kem).map_err(store)?;
         let mut members = vec![
             ("t", t("answer")),
@@ -7983,7 +7982,7 @@ impl RoomsHost {
             members.push(("decliner", t(person.iss())));
             members.push(("decline", Value::Bytes(dec)));
         }
-        let id = self.send_envelope(rcpt, &kem, &cde::encode(&map(members))).await?;
+        let id = self.send_to_each(&rcpts, &kem, &cde::encode(&map(members))).await?;
         // Accepting a two-person chat's invitation: this person's pair room
         // with the inviter IS this room (Client 12-05: the invitee read
         // is_pair_room false, and their own "open chat" founded a second
@@ -8998,11 +8997,11 @@ impl RoomsHost {
             ("acceptance", Value::Bytes(acc)),
             ("record", Value::Bytes(hex::decode(&voice.record_statement).map_err(store)?)),
         ]));
-        let rcpt = identity_ref_thumbprint(&inviter).ok_or_else(|| store("the inviter is not an identity reference"))?;
+        let rcpts = self.answer_rcpts(&room, &inviter).await?;
         let kem = hex::decode(&inviter_kem).map_err(store)?;
         // The proposal is what the yes was for: only the acceptance may go again.
         voices.forget_sent("answer", &room, None).await;
-        self.send_envelope(rcpt, &kem, &pt).await?;
+        self.send_to_each(&rcpts, &kem, &pt).await?;
         voices.put_answered(&room, &pid).await.map_err(store)?;
         Ok(())
     }
@@ -9187,6 +9186,44 @@ impl RoomsHost {
             }
         }
         out
+    }
+
+    /// Where an answer to an invitation goes: to the inviter's room key and,
+    /// while this node can't place that key in the room, to the node its in-room
+    /// owner binding (carried in the invitation) names, as
+    /// [`Self::rcpts_for_key`]. A founder's key is placed by the founding. Any
+    /// other member's is not: the invitation carries neither the founder's key
+    /// record nor the rows that seated the inviter, so the answer waited for ever
+    /// and only the founder could invite (CIRISServer#1142). A node from 0.7.7
+    /// on opens mail to its node key with the room keys it holds.
+    ///
+    /// # Errors
+    /// The inviter is no identity reference.
+    async fn answer_rcpts(&self, room: &str, inviter: &str) -> Result<Vec<[u8; 32]>, Refusal> {
+        let to = self.rcpts_for_key(room, inviter).await;
+        if to.is_empty() {
+            return Err(store("the inviter is not an identity reference"));
+        }
+        Ok(to)
+    }
+
+    /// Send `pt`, sealed to `kem`, to each of `rcpts`. Answers the first
+    /// envelope's id.
+    ///
+    /// # Errors
+    /// No copy was sent.
+    async fn send_to_each(&self, rcpts: &[[u8; 32]], kem: &[u8], pt: &[u8]) -> Result<String, Refusal> {
+        let mut first: Option<String> = None;
+        let mut refused: Option<Refusal> = None;
+        for rcpt in rcpts {
+            match self.send_envelope(*rcpt, kem, pt).await {
+                Ok(id) => {
+                    first.get_or_insert(id);
+                }
+                Err(r) => refused = Some(r),
+            }
+        }
+        first.ok_or_else(|| refused.unwrap_or_else(|| store("a letter with no address")))
     }
 
     /// Send binding flows (`RoomSealed`) from this node's voice to a room key
