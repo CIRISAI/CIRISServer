@@ -265,7 +265,9 @@ async fn a_picture_taken_back_is_gone_on_both_sides() {
         let row = send(&a, &room, name, mime, bytes).await;
         let at = format!("/v1/chat/{room}/files/{row}/rendition?size=thumb");
         // The row comes first and its bytes after it: until then the app is
-        // told so, never handed something else.
+        // told so, never handed something else. Between the last piece and the
+        // whole file there is a moment; it is not to last.
+        let whole_since = std::sync::Mutex::new(None::<std::time::Instant>);
         let came = rooms_support::until(120, || async {
             let (st, _, body) = ask(&b, &at, true).await;
             assert!(st.as_u16() == 200 || !reason(&body).is_empty(), "{name}: {st}: {}", String::from_utf8_lossy(&body));
@@ -273,12 +275,19 @@ async fn a_picture_taken_back_is_gone_on_both_sides() {
             if let Some(received) = said["received"].as_u64() {
                 println!("{name}: {} {received} of {}", reason(&body), said["size"]);
                 assert_eq!(said["size"].as_u64(), Some(bytes.len() as u64), "{name}: {said}");
-                assert!(received < bytes.len() as u64, "{name}: all of it is here, and it is not shown: {said}");
+                assert!(received <= bytes.len() as u64, "{name}: more than there is: {said}");
+                if received == bytes.len() as u64 {
+                    let since = *whole_since.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+                    assert!(since.elapsed().as_secs() < 5, "{name}: all of it is here for {:?}, and it is not shown: {said}", since.elapsed());
+                }
             }
             (st.as_u16() == 200).then_some(())
         })
         .await;
         assert!(came.is_some(), "{name} never reached B");
+        if let Some(since) = *whole_since.lock().unwrap() {
+            println!("{name}: shown {:.1} s after the last piece was seen", since.elapsed().as_secs_f32());
+        }
         for n in [&a, &b] {
             let (st, hd, copy) = ask(n, &at, true).await;
             assert_eq!(st.as_u16(), 200, "{} {name}: {}", n.name, String::from_utf8_lossy(&copy));
