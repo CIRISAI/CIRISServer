@@ -15,6 +15,11 @@
 //! device places its key (`RoomsHost::place_device_room_key`), and that rests on
 //! the person's seat. 1. is for two devices of a person that both answered.
 //!
+//! One at a time (CIRISServer#1124): while another admission into the room waits
+//! for its count, the next answer waits too ([`RoomsHost::another_comes_in`]).
+//! Two admissions that name the same head leave the room with two, and those who
+//! came in by them never read each other.
+//!
 //! What cannot be told yet waits ([`LetIn::Waits`]): the answer is kept, asked
 //! again with every mail pass, and nobody is seated meanwhile. The invitation is
 //! a row of the room, so every member's node is served it; a joiner from 0.7.7
@@ -40,6 +45,9 @@ const WIDENING_DIMENSION: &str = "membership:widening:v1";
 const ANSWERS_WAITING: usize = 64;
 /// How long one waits: as long as the envelope it came in could have.
 const ANSWER_WAITS_MS: u64 = INVITE_TTL_S as u64 * 1000;
+/// How long an admission nobody agrees to holds up the next one. Shorter than an
+/// answer waits, so that the next one is still acted on.
+const ONE_AT_A_TIME_MS: u64 = ANSWER_WAITS_MS / 2;
 /// How far apart the clocks of one person's devices may be.
 const CLOCKS_APART_MS: u64 = 60_000;
 
@@ -90,6 +98,14 @@ fn is_newer(asked: &AdmittedRow, moved: &AdmittedRow) -> bool {
     asked.names.iter().any(|n| n.row == moved.row_id) || asked.asserted_at_ms > moved.asserted_at_ms
 }
 
+/// Whether the admission `row`, which waits for its count, holds up `joiner` at
+/// `now`: whom it lets in.
+fn holds_up(row: &AdmittedRow, joiner: &str, now: u64) -> Option<String> {
+    let member = text_of(&row.payload, "member")?;
+    let young = now.saturating_sub(row.asserted_at_ms) < ONE_AT_A_TIME_MS;
+    (member != joiner && young).then_some(member)
+}
+
 fn used(row: &RowId) -> String {
     format!("invite_used/{}", super::row_hex(row))
 }
@@ -130,10 +146,28 @@ impl RoomsHost {
         // person's rows with the challenge (`advance_bindings`).
         self.bindings.claim(&room.group, joiner, &person);
         match self.answered_by(room, joiner, &person, node).await {
-            InviterProof::Proven => LetIn::Yes,
+            InviterProof::Proven => match self.another_comes_in(&room.group, joiner).await {
+                Some(other) => LetIn::Waits(format!("{} is being let in, and the members have not agreed yet", short(&other))),
+                None => LetIn::Yes,
+            },
             InviterProof::Waiting(w) => LetIn::WaitsForProof(w),
             InviterProof::Unproven(w) => LetIn::No(w),
         }
+    }
+
+    /// The key, other than `joiner`, whose admission into `group` waits for its
+    /// count and was put less than [`ONE_AT_A_TIME_MS`] ago. A store that does not
+    /// answer holds nobody up.
+    async fn another_comes_in(&self, group: &str, joiner: &str) -> Option<String> {
+        let dir = self.engine.federation_directory();
+        for p in self.pending_rows(group).await.ok()?.into_iter().filter(|p| p.leaf == "widening") {
+            let held = dir.edition2_voices(&p.row).await.unwrap_or_default();
+            let Some(row) = held.iter().find_map(|st| rows::decode_statement(st).ok()) else { continue };
+            if let Some(member) = holds_up(&row, joiner, now_ms()) {
+                return Some(member);
+            }
+        }
+        None
     }
 
     /// Whether the room key `joiner` is `person`'s: the proof of an invitation's
@@ -467,6 +501,19 @@ mod tests {
             role: None,
             bytes: Vec::new(),
         }
+    }
+
+    /// One is let in at a time: an admission the members have not agreed to holds
+    /// up somebody else's, never its own, and not for longer than an answer waits.
+    #[test]
+    fn an_open_admission_holds_up_the_next_for_a_while() {
+        let open = row(1, WIDENING_DIMENSION, 10_000, Some("urn:carol"), &[]);
+        assert_eq!(holds_up(&open, "urn:dave", 10_000).as_deref(), Some("urn:carol"));
+        assert_eq!(holds_up(&open, "urn:carol", 10_000), None, "its own");
+        assert!(holds_up(&open, "urn:dave", 10_000 + ONE_AT_A_TIME_MS - 1).is_some());
+        assert_eq!(holds_up(&open, "urn:dave", 10_000 + ONE_AT_A_TIME_MS), None);
+        assert!(holds_up(&open, "urn:dave", 9_000).is_some(), "a clock that is behind");
+        assert!(ONE_AT_A_TIME_MS < ANSWER_WAITS_MS, "the next answer is still there by then");
     }
 
     /// An invitation counts only when it is newer than the last time the person

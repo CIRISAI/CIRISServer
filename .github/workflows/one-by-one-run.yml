@@ -1,0 +1,132 @@
+name: one-by-one-run
+'on':
+  push:
+    branches:
+    - test/0710-one-by-one
+permissions:
+  contents: read
+  packages: read
+  actions: read
+env:
+  EDGE: v47.9.0
+  PERSIST: v63.6.0
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/harness-build-setup
+    - run: 'cargo build --profile harness --bin ciris-server --message-format short
+
+        target/harness/ciris-server --version
+
+        mkdir -p out && cp target/harness/ciris-server out/new && strip --strip-debug out/new
+
+        '
+    - uses: actions/upload-artifact@v4
+      with:
+        name: server-new
+        path: out/new
+        retention-days: 14
+  rooms:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - tool: test/call-scale
+          name: let in one by one, new 1
+          a: new
+          b: new
+          c: new
+          d: new
+          must: 'yes'
+        - tool: test/call-scale
+          name: let in one by one, new 2
+          a: new
+          b: new
+          c: new
+          d: new
+          must: 'yes'
+        - tool: test/call-scale
+          name: let in one by one, new 3
+          a: new
+          b: new
+          c: new
+          d: new
+          must: 'yes'
+        - tool: test/call-scale
+          name: let in one by one, the invited on 0.7.9
+          a: new
+          b: new
+          c: old
+          d: old
+          must: 'no'
+        - tool: test/call-scale
+          name: let in one by one, the founder on 0.7.9
+          a: old
+          b: new
+          c: new
+          d: new
+          must: 'no'
+        - tool: test/call-scale
+          name: let in one by one, the member on 0.7.9
+          a: new
+          b: old
+          c: new
+          d: new
+          must: 'no'
+        - tool: test/call-scale
+          name: let in one by one, old
+          a: old
+          b: old
+          c: old
+          d: old
+          must: 'no'
+    name: ${{ matrix.name }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-new
+        path: bin
+    - env:
+        GH_TOKEN: ${{ github.token }}
+      run: 'sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
+
+        pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@${{ matrix.tool || ''test/call-scale'' }}"
+
+        curl -fsSL --retry 8 --retry-all-errors -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
+
+        gh release download v0.7.9 -R "$GITHUB_REPOSITORY" -p ''ciris-server-v0.7.9-x86_64-unknown-linux-gnu.tar.gz'' -O - | tar xzf - -C bin && mv bin/ciris-server bin/old
+
+        chmod +x bin/new bin/old; bin/old --version; bin/new --version
+
+        '
+    - env: {}
+      shell: bash
+      run: 'set +e
+
+        printf ''#!/bin/bash\nD=%s\ncase "$*" in */alice/*) exec $D/%s "$@";; */bob/*) exec $D/%s "$@";; */carol/*) exec $D/%s "$@";; */dave/*) exec $D/%s "$@";; *) exec $D/new "$@";; esac\n'' "$PWD/bin" ${{ matrix.a }} ${{ matrix.b }} ${{ matrix.c }} ${{ matrix.d }} > bin/mix; chmod +x bin/mix
+
+        ciris-harness server two_let_in --binary bin/mix --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/two" > out.txt 2>&1; e=$?
+
+        grep -E ''two_let_in:[a-z_]+:said|_NOT|Error'' out.txt | cut -c1-1000; tail -3 out.txt | cut -c1-300; echo "EXIT $e"
+
+        [ "${{ matrix.must }}" = no ] || exit $e
+
+        '
+    - if: always()
+      run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/node.log "$RUNNER_TEMP"/w/*/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$(dirname "$f")").log"; done; ls logs | wc -l
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: logs-${{ github.job }}-${{ strategy.job-index }}
+        path: logs
+        retention-days: 14
+    needs: build
