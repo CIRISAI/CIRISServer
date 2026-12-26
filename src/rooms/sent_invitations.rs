@@ -31,6 +31,9 @@ pub struct SentInvitation {
     /// When their signed no was read here.
     #[serde(default)]
     pub declined_ms: Option<u64>,
+    /// When their yes was read here (0.7.10): from then on the members decide.
+    #[serde(default)]
+    pub accepted_ms: Option<u64>,
     /// When they were first seen in the room.
     #[serde(default)]
     pub joined_ms: Option<u64>,
@@ -47,6 +50,9 @@ impl SentInvitation {
             None
         } else if self.declined_ms.is_some() {
             Some("declined")
+        } else if self.accepted_ms.is_some() {
+            // Their time was for the answer; it came.
+            Some("accepted")
         } else if now >= self.expires_ms {
             Some("expired")
         } else {
@@ -91,6 +97,7 @@ impl RoomsHost {
                 sent_ms,
                 expires_ms,
                 declined_ms: None,
+                accepted_ms: None,
                 joined_ms: None,
             };
             voices.put_sent_invitation(room, &i).await
@@ -110,6 +117,29 @@ impl RoomsHost {
         i.declined_ms = Some(now_ms());
         if let Err(e) = voices.put_sent_invitation(room, &i).await {
             tracing::warn!(room, error = %e, "rooms: that an invitation was declined is not kept");
+        }
+    }
+
+    /// `invitee` said yes, with a key proven to be theirs, and is not in `room`
+    /// yet.
+    pub(super) async fn sent_invitation_accepted(&self, room: &str, invitee: &str) {
+        self.set_accepted(room, invitee, Some(now_ms())).await;
+    }
+
+    /// The yes of `invitee` led nowhere, and a new one is needed.
+    pub(super) async fn sent_invitation_open_again(&self, room: &str, invitee: &str) {
+        self.set_accepted(room, invitee, None).await;
+    }
+
+    async fn set_accepted(&self, room: &str, invitee: &str, at_ms: Option<u64>) {
+        let Ok(voices) = self.voices().await else { return };
+        let Ok(Some(mut i)) = voices.sent_invitation(room, invitee).await else { return };
+        if i.accepted_ms.is_some() == at_ms.is_some() {
+            return;
+        }
+        i.accepted_ms = at_ms;
+        if let Err(e) = voices.put_sent_invitation(room, &i).await {
+            tracing::warn!(room, error = %e, "rooms: that an invitation was accepted is not kept");
         }
     }
 
@@ -153,6 +183,7 @@ mod tests {
             sent_ms: 10,
             expires_ms: 100,
             declined_ms: None,
+            accepted_ms: None,
             joined_ms: None,
         }
     }
@@ -165,6 +196,14 @@ mod tests {
         let no = SentInvitation { declined_ms: Some(20), ..sent() };
         assert_eq!(no.state(false, 50), Some("declined"));
         assert_eq!(no.state(false, 500), Some("declined"), "a no stays a no");
+        // Their yes came in time: what takes long now is the members' answer.
+        let yes = SentInvitation { accepted_ms: Some(20), ..sent() };
+        assert_eq!(yes.state(false, 50), Some("accepted"));
+        assert_eq!(yes.state(false, 500), Some("accepted"), "never expired after a yes");
+        assert_eq!(yes.state(true, 500), Some("joined"));
+        // Kept by 0.7.9, which had no such mark.
+        let old: SentInvitation = serde_json::from_str(r#"{"proposal":"p","by":"a","invitee":"b","sent_ms":1,"expires_ms":9}"#).expect("reads");
+        assert_eq!(old.state(false, 5), Some("pending"));
         // They came in later all the same, by another member's invitation.
         assert_eq!(no.state(true, 50), Some("joined"));
         let was_in = SentInvitation { joined_ms: Some(30), ..sent() };

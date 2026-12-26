@@ -45,8 +45,8 @@ const WIDENING_DIMENSION: &str = "membership:widening:v1";
 const ANSWERS_WAITING: usize = 64;
 /// How long one waits: as long as the envelope it came in could have.
 const ANSWER_WAITS_MS: u64 = INVITE_TTL_S as u64 * 1000;
-/// How long an admission nobody agrees to holds up the next one. Shorter than an
-/// answer waits, so that the next one is still acted on.
+/// How long an answer waits for its turn, at most. Shorter than an answer waits
+/// in all, here and on the joiner's side, so that it is still acted on.
 const ONE_AT_A_TIME_MS: u64 = ANSWER_WAITS_MS / 2;
 /// How far apart the clocks of one person's devices may be.
 const CLOCKS_APART_MS: u64 = 60_000;
@@ -59,6 +59,8 @@ pub(super) enum LetIn {
     Waits(String),
     /// They may come in once the key is proven to be theirs.
     WaitsForProof(String),
+    /// They may come in, after somebody else the members are deciding on.
+    WaitsForTurn(String),
     /// No.
     No(String),
 }
@@ -98,12 +100,9 @@ fn is_newer(asked: &AdmittedRow, moved: &AdmittedRow) -> bool {
     asked.names.iter().any(|n| n.row == moved.row_id) || asked.asserted_at_ms > moved.asserted_at_ms
 }
 
-/// Whether the admission `row`, which waits for its count, holds up `joiner` at
-/// `now`: whom it lets in.
-fn holds_up(row: &AdmittedRow, joiner: &str, now: u64) -> Option<String> {
-    let member = text_of(&row.payload, "member")?;
-    let young = now.saturating_sub(row.asserted_at_ms) < ONE_AT_A_TIME_MS;
-    (member != joiner && young).then_some(member)
+/// Whether an answer that waits for its turn since `since` goes on waiting.
+fn waits_its_turn(since: u64, now: u64) -> bool {
+    now.saturating_sub(since) < ONE_AT_A_TIME_MS
 }
 
 fn used(row: &RowId) -> String {
@@ -126,6 +125,20 @@ impl Voices {
     async fn drop_waiting_answer(&self, room: &str, key: &str) -> Result<()> {
         self.kv.delete(format!("answer_waits/{room}/{key}").as_bytes()).await.map_err(|e| anyhow!("{e}"))
     }
+
+    /// When `key` first had to wait for its turn in `room`.
+    async fn turn_since(&self, room: &str, key: &str) -> Result<Option<u64>> {
+        let v = self.kv.get(format!("answer_turn/{room}/{key}").as_bytes()).await.map_err(|e| anyhow!("{e}"))?;
+        Ok(v.and_then(|v| serde_json::from_slice(&v).ok()))
+    }
+
+    async fn put_turn_since(&self, room: &str, key: &str, at_ms: u64) -> Result<()> {
+        self.kv.put(format!("answer_turn/{room}/{key}").as_bytes(), &serde_json::to_vec(&at_ms)?).await.map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn drop_turn(&self, room: &str, key: &str) -> Result<()> {
+        self.kv.delete(format!("answer_turn/{room}/{key}").as_bytes()).await.map_err(|e| anyhow!("{e}"))
+    }
 }
 
 impl RoomsHost {
@@ -147,23 +160,43 @@ impl RoomsHost {
         self.bindings.claim(&room.group, joiner, &person);
         match self.answered_by(room, joiner, &person, node).await {
             InviterProof::Proven => match self.another_comes_in(&room.group, joiner).await {
-                Some(other) => LetIn::Waits(format!("{} is being let in, and the members have not agreed yet", short(&other))),
-                None => LetIn::Yes,
+                Some(other) if self.turn_still_waits(&room.group, joiner).await => {
+                    LetIn::WaitsForTurn(format!("{} is being let in, and the members have not agreed yet", short(&other)))
+                }
+                _ => LetIn::Yes,
             },
             InviterProof::Waiting(w) => LetIn::WaitsForProof(w),
             InviterProof::Unproven(w) => LetIn::No(w),
         }
     }
 
+    /// Whether `joiner` waits for its turn in `group` no longer than it may. The
+    /// time runs from the first time it had to; kept, so that an answer asked
+    /// again and again comes to its end.
+    async fn turn_still_waits(&self, group: &str, joiner: &str) -> bool {
+        let Ok(voices) = self.voices().await else { return false };
+        let since = match voices.turn_since(group, joiner).await {
+            Ok(Some(at)) => at,
+            Ok(None) => {
+                let now = now_ms();
+                if voices.put_turn_since(group, joiner, now).await.is_err() {
+                    return false;
+                }
+                now
+            }
+            Err(_) => return false,
+        };
+        waits_its_turn(since, now_ms())
+    }
+
     /// The key, other than `joiner`, whose admission into `group` waits for its
-    /// count and was put less than [`ONE_AT_A_TIME_MS`] ago. A store that does not
-    /// answer holds nobody up.
+    /// count. A store that does not answer holds nobody up.
     async fn another_comes_in(&self, group: &str, joiner: &str) -> Option<String> {
         let dir = self.engine.federation_directory();
         for p in self.pending_rows(group).await.ok()?.into_iter().filter(|p| p.leaf == "widening") {
             let held = dir.edition2_voices(&p.row).await.unwrap_or_default();
             let Some(row) = held.iter().find_map(|st| rows::decode_statement(st).ok()) else { continue };
-            if let Some(member) = holds_up(&row, joiner, now_ms()) {
+            if let Some(member) = text_of(&row.payload, "member").filter(|m| m != joiner) {
                 return Some(member);
             }
         }
@@ -333,6 +366,11 @@ impl RoomsHost {
         let from = behind(offer).0.unwrap_or_default();
         let answer = self.may_let_in(room, joiner, offer, None).await;
         let for_proof = matches!(answer, LetIn::WaitsForProof(_));
+        if matches!(answer, LetIn::Yes | LetIn::WaitsForTurn(_)) {
+            // It is theirs, and an invitation of theirs stands: said in the
+            // inviter's list, however long the members take.
+            self.sent_invitation_accepted(&room.group, &from).await;
+        }
         match answer {
             LetIn::Yes => {
                 let _ = voices.drop_waiting_answer(&room.group, joiner).await;
@@ -345,7 +383,7 @@ impl RoomsHost {
                 tracing::info!(target: requests::LOG_TARGET, "room {}: a yes from {} lets nobody in: {why}", short(&room.group), short(&from));
                 Err(refused(&room.group, joiner, &why))
             }
-            LetIn::Waits(why) | LetIn::WaitsForProof(why) => {
+            LetIn::Waits(why) | LetIn::WaitsForProof(why) | LetIn::WaitsForTurn(why) => {
                 // Once it can be told, the key is proposed anew: its holder
                 // accepts one proposal once.
                 let _ = voices.drop_sent_proposal(&room.group, joiner).await;
@@ -375,6 +413,10 @@ impl RoomsHost {
 
     async fn let_go(&self, w: &WaitingAnswer, why: &str) {
         let Ok(voices) = self.voices().await else { return };
+        if let Some(from) = voices.offer(&w.room, &w.key).await.ok().flatten().and_then(|o| behind(&o).0) {
+            self.sent_invitation_open_again(&w.room, &from).await;
+        }
+        let _ = voices.drop_turn(&w.room, &w.key).await;
         let _ = voices.drop_waiting_answer(&w.room, &w.key).await;
         let _ = voices.drop_offer(&w.room, &w.key).await;
         let _ = voices.drop_sent_proposal(&w.room, &w.key).await;
@@ -420,7 +462,7 @@ impl RoomsHost {
                     w.asks += 1;
                     let _ = voices.put_waiting_answer(&w).await;
                 }
-                LetIn::Waits(_) | LetIn::WaitsForProof(_) => {}
+                LetIn::Waits(_) | LetIn::WaitsForProof(_) | LetIn::WaitsForTurn(_) => {}
             }
         }
     }
@@ -440,6 +482,7 @@ impl RoomsHost {
             }
         }
         let _ = voices.drop_offer(room, joiner).await;
+        let _ = voices.drop_turn(room, joiner).await;
         let _ = voices.drop_waiting_answer(room, joiner).await;
         let _ = voices.drop_sent_proposal(room, joiner).await;
         voices.forget_sent("propose", room, Some(joiner)).await;
@@ -503,17 +546,14 @@ mod tests {
         }
     }
 
-    /// One is let in at a time: an admission the members have not agreed to holds
-    /// up somebody else's, never its own, and not for longer than an answer waits.
+    /// One is let in at a time, and a turn that does not come ends before the
+    /// answer's own time does.
     #[test]
-    fn an_open_admission_holds_up_the_next_for_a_while() {
-        let open = row(1, WIDENING_DIMENSION, 10_000, Some("urn:carol"), &[]);
-        assert_eq!(holds_up(&open, "urn:dave", 10_000).as_deref(), Some("urn:carol"));
-        assert_eq!(holds_up(&open, "urn:carol", 10_000), None, "its own");
-        assert!(holds_up(&open, "urn:dave", 10_000 + ONE_AT_A_TIME_MS - 1).is_some());
-        assert_eq!(holds_up(&open, "urn:dave", 10_000 + ONE_AT_A_TIME_MS), None);
-        assert!(holds_up(&open, "urn:dave", 9_000).is_some(), "a clock that is behind");
-        assert!(ONE_AT_A_TIME_MS < ANSWER_WAITS_MS, "the next answer is still there by then");
+    fn an_answer_waits_its_turn_for_a_while() {
+        assert!(waits_its_turn(10_000, 10_000) && waits_its_turn(10_000, 10_000 + ONE_AT_A_TIME_MS - 1));
+        assert!(!waits_its_turn(10_000, 10_000 + ONE_AT_A_TIME_MS));
+        assert!(waits_its_turn(10_000, 9_000), "a clock put back");
+        assert!(ONE_AT_A_TIME_MS < ANSWER_WAITS_MS, "it is still there when it goes ahead");
     }
 
     /// An invitation counts only when it is newer than the last time the person
