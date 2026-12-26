@@ -151,6 +151,27 @@ jobs:
           nodes: '3'
           relay: '0'
           ahead: p00
+        - name: 4 people behind a relay, sound, 1 Mbit each
+          cells: 4:audio
+          secs: 55
+          uplink: rate 1mbit delay 15ms limit 60
+          obey: '2'
+          nodes: '4'
+          relay: '1'
+        - name: 6 people behind a relay, sound, 3 Mbit each
+          cells: 6:audio
+          secs: 55
+          uplink: rate 3mbit delay 15ms limit 80
+          obey: '2'
+          nodes: '6'
+          relay: '1'
+        - name: 2 people behind a relay, sound, 0.3 Mbit each
+          cells: 2:audio
+          secs: 55
+          uplink: rate 300kbit delay 40ms limit 40
+          obey: '2'
+          nodes: '2'
+          relay: '1'
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
