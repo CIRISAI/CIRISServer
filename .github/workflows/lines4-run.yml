@@ -7,7 +7,7 @@ permissions:
   contents: read
   packages: read
 env:
-  EDGE: 27c47be0c28cbb3e8a4e1651fb1e4a99a7b36a31
+  EDGE: 655d0963ffb7cf5f4e35a8014ce762a2af00db2a
   PERSIST: v63.6.0
 jobs:
   build:
@@ -37,16 +37,35 @@ jobs:
       fail-fast: false
       matrix:
         include:
-        - name: 5 Mbit, begins small
+        - name: 100 Mbit, only 5 from second 30 to 55
           cells: 2:key350000x85000
-          secs: 55
-          line: rate 5mbit delay 15ms limit 80
+          secs: 90
+          line: rate 100mbit delay 5ms limit 1000
           obey: '2'
+          then: rate 5mbit delay 15ms limit 80
+          after: '30'
+        - name: 100 Mbit, only 10 from second 30 to 55
+          cells: 2:key350000x85000
+          secs: 90
+          line: rate 100mbit delay 5ms limit 1000
+          obey: '2'
+          then: rate 10mbit delay 10ms limit 120
+          after: '30'
         - name: 5 Mbit, begins with all
           cells: 2:key350000x85000
           secs: 55
           line: rate 5mbit delay 15ms limit 80
           obey: '1'
+        - name: home network, begins small
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 900mbit delay 1ms limit 2000
+          obey: '2'
+        - name: 5 Mbit, begins small
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 5mbit delay 15ms limit 80
+          obey: '2'
         - name: 10 Mbit, begins small
           cells: 2:key350000x85000
           secs: 55
@@ -66,25 +85,6 @@ jobs:
           cells: 2:key350000x85000
           secs: 55
           line: rate 100mbit delay 5ms loss 0.5% limit 1000
-          obey: '2'
-        - name: 100 Mbit, only 5 from second 30 to 55
-          cells: 2:key350000x85000
-          secs: 90
-          line: rate 100mbit delay 5ms limit 1000
-          obey: '2'
-          then: rate 5mbit delay 15ms limit 80
-          after: '30'
-        - name: 100 Mbit, only 10 from second 30 to 55
-          cells: 2:key350000x85000
-          secs: 90
-          line: rate 100mbit delay 5ms limit 1000
-          obey: '2'
-          then: rate 10mbit delay 10ms limit 120
-          after: '30'
-        - name: home network, begins small
-          cells: 2:key350000x85000
-          secs: 55
-          line: rate 900mbit delay 1ms limit 2000
           obey: '2'
         - name: 2 people behind a relay, 10 Mbit each
           cells: 2:key120000x30000
@@ -172,6 +172,7 @@ jobs:
           obey: '2'
           nodes: '2'
           relay: '1'
+      max-parallel: 12
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
