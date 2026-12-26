@@ -124,7 +124,6 @@ pub(crate) struct VideoLimits {
 
 impl VideoLimits {
     /// Edge's `FrameLimit`: it comes when it is known and at every change.
-    #[allow(dead_code)] // the event comes with Edge 47.9.0
     pub(crate) fn frame(&mut self, most_bytes: u64) {
         self.most = Some(most_bytes);
     }
