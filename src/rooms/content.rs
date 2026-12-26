@@ -15,7 +15,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::{family_of_dimension, first_statement, ref_of, rows, store, text_of, Refusal, RoomsHost, RowId};
+use super::{family_of_dimension, first_statement, ref_of, refs_of, rows, store, text_of, Refusal, RoomsHost, RowId};
 use super::{CHAT_DIMENSION, FILE_DIMENSION};
 use crate::shared_read::KeptReadings;
 
@@ -33,6 +33,8 @@ pub(super) struct Facts {
     target: Option<RowId>,
     /// Who wrote it.
     author: Option<Arc<str>>,
+    /// The rows it follows (`refs.prev`, then `refs.further_prev`).
+    follows: Box<[RowId]>,
 }
 
 impl Facts {
@@ -65,6 +67,36 @@ fn newest(rows: &[(RowId, Arc<Facts>)], now_ms: u64) -> Option<u64> {
         .max()
 }
 
+/// The most further rows a new one names beside the newest: 16 make a message
+/// some 600 bytes longer, and tie a chat of 1,000 loose messages together
+/// within 60 new ones.
+const FURTHER_MAX: usize = 16;
+
+/// What a new message or edit of `author` follows in a room (CC 3.1.3.2, "A
+/// room's content after a member's seat ends"): the newest of the author's rows
+/// there, and up to [`FURTHER_MAX`] more that none of the author's rows follows
+/// yet, the newest first. Those are what a second device wrote meanwhile, the
+/// author's files, and every message from before 0.7.10, which follow nothing.
+///
+/// When somebody's stay in a room ends, only what the end names and what lies
+/// behind it along these references stays in the room.
+///
+/// A NEW FILE FOLLOWS NOTHING: on a `file:v1` row `refs.prev` says which file it
+/// is a new version of (persist `ask::claims::file_heads`), so a file that
+/// followed the last one would take its place in the list. A retraction works
+/// whenever it is signed; it follows nothing and need not be followed.
+fn follows<'a>(rows: impl Iterator<Item = &'a (RowId, Arc<Facts>)> + Clone, author: &str) -> Vec<RowId> {
+    let own = rows.filter(|(_, f)| f.author.as_deref() == Some(author));
+    let followed: HashSet<RowId> = own.clone().flat_map(|(_, f)| f.follows.iter().copied()).collect();
+    let mut loose: Vec<(u64, RowId)> = own
+        .filter(|(id, f)| !followed.contains(id) && matches!(f.row_type.as_deref(), Some("scores" | "supersedes")))
+        .map(|(id, f)| (f.at_ms, *id))
+        .collect();
+    loose.sort_unstable_by(|a, b| b.cmp(a));
+    loose.truncate(FURTHER_MAX + 1);
+    loose.into_iter().map(|(_, id)| id).collect()
+}
+
 /// The most rows remembered (about 150 bytes each). A row past it is read
 /// again each time, as every row was before.
 const REMEMBERED_MAX: usize = 100_000;
@@ -93,6 +125,7 @@ impl Remembered {
                 dimension: text_of(&r.payload, ciris_persist::federation::envelope::paths::DIMENSION).map(|w| self.word(w)),
                 at_ms: r.asserted_at_ms,
                 target: ref_of(&r.payload, "target"),
+                follows: ref_of(&r.payload, "prev").into_iter().chain(refs_of(&r.payload, "further_prev")).collect(),
                 author: r.author.map(|w| self.word(w)),
                 row_type: Some(self.word(r.row_type)),
             },
@@ -156,6 +189,29 @@ impl RoomsHost {
         last
     }
 
+    /// The rows a new message or edit of `author` follows in `group`: `prev`,
+    /// then `further_prev` as a set in its order. None where the rows do not
+    /// read now: a message is written without them rather than not at all.
+    pub(super) async fn followed_by_the_next(&self, group: &str, author: &str) -> (Option<RowId>, Vec<[u8; 32]>) {
+        let mut families: Vec<String> = [CHAT_DIMENSION, FILE_DIMENSION].into_iter().filter_map(family_of_dimension).collect();
+        families.dedup();
+        let mut held = Vec::with_capacity(families.len());
+        for family in families {
+            match self.content_of(&family).await {
+                Ok(of_rooms) => held.push(of_rooms),
+                Err(e) => {
+                    tracing::warn!(refusal = %e, %family, "rooms: the author's earlier messages do not read now; the new one names none");
+                    return (None, Vec::new());
+                }
+            }
+        }
+        let mut found = follows(held.iter().filter_map(|h| h.get(group)).flatten(), author).into_iter();
+        let prev = found.next();
+        let mut further: Vec<[u8; 32]> = found.map(|r| r.0).collect();
+        further.sort_unstable();
+        (prev, further)
+    }
+
     async fn read_content_of(&self, family: &str) -> Result<Arc<ByRoom>, Refusal> {
         let dir = self.engine.federation_directory();
         let mut out = ByRoom::new();
@@ -187,6 +243,7 @@ mod tests {
             at_ms: 1,
             target,
             author: Some("ada".into()),
+            follows: Box::default(),
         }
     }
 
@@ -212,6 +269,47 @@ mod tests {
         rows.push(row(8, 9_999, said("scores", Some(CHAT_DIMENSION), None)));
         assert_eq!(newest(&rows, 1_000), Some(1_000), "a date to come counts as now");
         assert_eq!(newest(&[], 1_000), None);
+    }
+
+    #[test]
+    fn a_new_message_follows_the_authors_newest_and_ties_in_the_loose_ones() {
+        let id = |n: u16| {
+            let mut b = [0; 32];
+            b[..2].copy_from_slice(&n.to_be_bytes());
+            RowId(b)
+        };
+        let row = |n: u16, f: Facts| (id(n), Arc::new(Facts { at_ms: u64::from(n), ..f }));
+        let message = || said("scores", Some(CHAT_DIMENSION), None);
+        assert!(follows([].iter(), "ada").is_empty(), "the first message follows nothing");
+
+        // Forty messages from before 0.7.10: each follows nothing.
+        let mut rows: Vec<_> = (1..=40).map(|n| row(n, message())).collect();
+        rows.push(row(900, Facts { author: Some("eve".into()), ..message() }));
+        rows.push(row(901, said("withdraws", None, Some(id(3)))));
+        let first = follows(rows.iter(), "ada");
+        assert_eq!(first, (24..=40).rev().map(id).collect::<Vec<_>>(), "the newest and sixteen more, nobody else's, no retraction");
+
+        // Three messages later every one of them is behind the newest.
+        for n in 41..=43 {
+            let f = follows(rows.iter(), "ada");
+            assert!(f.len() <= FURTHER_MAX + 1);
+            rows.push(row(n, Facts { follows: f.into(), ..message() }));
+        }
+        assert_eq!(follows(rows.iter(), "ada"), vec![id(43)]);
+
+        // A second device wrote meanwhile, and a file was sent, which follows
+        // nothing: the next message ties both in, and the one after it only
+        // follows that one.
+        rows.push(row(44, Facts { follows: [id(43)].into(), ..message() }));
+        rows.push(row(45, Facts { follows: [id(43)].into(), ..message() }));
+        rows.push(row(46, said("scores", Some(FILE_DIMENSION), None)));
+        assert_eq!(follows(rows.iter(), "ada"), vec![id(46), id(45), id(44)]);
+        rows.push(row(47, Facts { follows: [id(46), id(45), id(44)].into(), ..message() }));
+        assert_eq!(follows(rows.iter(), "ada"), vec![id(47)]);
+
+        // Somebody else's row that names one of hers ties nothing in.
+        rows.push(row(902, Facts { author: Some("eve".into()), follows: [id(47)].into(), ..message() }));
+        assert_eq!(follows(rows.iter(), "ada"), vec![id(47)]);
     }
 
     #[test]
