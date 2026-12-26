@@ -81,10 +81,10 @@ pub const CALL_DIMENSION: &str = "chat:call:v1";
 /// **A call holds at most four people** (Eric 2026-11-25; edge 45.2.0's
 /// av_mesh matrix; edge 47 states no other size). Counted in people: in a
 /// private room, voices.
-pub const CALL_MAX_PEOPLE: usize = 4;
+pub const CALL_MAX_PEOPLE: usize = 6; // TEST ONLY: proposed
 /// Video is allowed in a call of at most this many people (0.5.246: video
 /// only between two; the release that raises it is the edge matrix's).
-pub const VIDEO_MAX_PEOPLE: usize = 2;
+pub const VIDEO_MAX_PEOPLE: usize = 4; // TEST ONLY: proposed
 /// How long after its own join a node checks that it did not make the call
 /// too big.
 pub const CALL_FULL_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);

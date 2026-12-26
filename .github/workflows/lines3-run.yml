@@ -87,6 +87,23 @@ jobs:
           secs: 55
           line: rate 900mbit delay 1ms limit 2000
           obey: '2'
+        - name: 3 people, 10 Mbit each, begins small
+          cells: 3:key60000x10000,3:key120000x30000
+          secs: 55
+          uplink: rate 10mbit delay 10ms limit 120
+          obey: '2'
+        - name: 4 people, 10 Mbit each, begins small
+          cells: 4:key60000x10000,4:key120000x30000
+          secs: 55
+          uplink: rate 10mbit delay 10ms limit 120
+          obey: '2'
+          nodes: '4'
+        - name: 6 people, sound, 1 Mbit each
+          cells: 6:audio
+          secs: 55
+          uplink: rate 1mbit delay 15ms limit 60
+          obey: '2'
+          nodes: '6'
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
