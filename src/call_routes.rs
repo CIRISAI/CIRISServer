@@ -432,9 +432,9 @@ impl Joined {
     /// Whether nobody is in this call, by what the `others` said: all of them
     /// that they are not, or some and then nobody the contrary for
     /// [`NOT_IN_SETTLES`] (a device that is off says nothing).
-    fn nobody_in_it(&self, others: &BTreeSet<String>) -> bool {
+    fn nobody_in_it(&self, others: &BTreeSet<String>, own: &BTreeSet<String>) -> bool {
         let n = lock(&self.not_in);
-        nobody_in_it(&n.1, others, n.0.map(|t| t.elapsed()))
+        nobody_in_it(&n.1, others, own, n.0.map(|t| t.elapsed()))
     }
 
     /// Joined from the room's row, and nobody said yet that they are in it.
@@ -1418,10 +1418,15 @@ impl Calls {
             self.ask_who_is_in(room, &j).await;
         }
         // Everybody who could be in it, this person's other devices too.
-        let others: BTreeSet<String> = match self.current(room) {
-            Some(j) => self.ring_targets(room, j.me(), true).await.into_iter().map(|d| d.key).collect(),
-            None => BTreeSet::new(),
-        };
+        let (mut others, mut own) = (BTreeSet::new(), BTreeSet::new());
+        if let Some(j) = self.current(room) {
+            for d in self.ring_targets(room, j.me(), true).await {
+                if d.voice == j.me().voice {
+                    own.insert(d.key.clone());
+                }
+                others.insert(d.key);
+            }
+        }
         let deadline = tokio::time::Instant::now() + ROW_JOIN_PROBE;
         let present = loop {
             // A give-way in flight moves this node to another call: that is
@@ -1442,7 +1447,7 @@ impl Calls {
                 Some(j) if j.was_answered() => break Some(j),
                 // They said that they are in no call (`call_ring::NOT_IN`):
                 // nobody is in this one.
-                Some(j) if j.nobody_in_it(&others) => {
+                Some(j) if j.nobody_in_it(&others, &own) => {
                     mark_call_over(probed);
                     break None;
                 }
@@ -1867,7 +1872,12 @@ impl Calls {
                 j.events.put(Some("waiting".into()), json!({ "type": "call_waiting", "cause": cause }));
             }
             WireEvent::Started { .. } => {
-                *lock(&j.waiting) = None;
+                // Whoever waited was let in, and only somebody in the call does
+                // that.
+                if lock(&j.waiting).take().is_some() {
+                    j.mark_answered();
+                    j.heard_inside();
+                }
                 j.events.put(Some("waiting".into()), json!({ "type": "call_started" }));
                 // Let into the call's group: this join is complete.
                 self.stranded_input(&j, StrandedInput::JoinComplete);
@@ -2598,8 +2608,11 @@ const NOT_IN_SETTLES: std::time::Duration = std::time::Duration::from_millis(150
 
 /// Whether nobody is in a call: `said` who are not in it, of `others` who could
 /// be; `since` the first said so.
-fn nobody_in_it(said: &BTreeSet<String>, others: &BTreeSet<String>, since: Option<std::time::Duration>) -> bool {
-    since.is_some_and(|s| others.is_subset(said) || s >= NOT_IN_SETTLES)
+/// While one of this person's `own` other devices has said nothing, that is not
+/// enough: up to 0.7.9 it does not hear the question, and it is the likeliest
+/// to be in the call. Being let in says so too, within the probe.
+fn nobody_in_it(said: &BTreeSet<String>, others: &BTreeSet<String>, own: &BTreeSet<String>, since: Option<std::time::Duration>) -> bool {
+    since.is_some_and(|s| others.is_subset(said) || (own.is_subset(said) && s >= NOT_IN_SETTLES))
 }
 
 /// How long a join through the room's call row waits for a leg to another
@@ -3691,12 +3704,15 @@ mod tests {
     fn a_call_is_empty_when_all_said_so_or_nobody_objects() {
         let set = |k: &[&str]| k.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<String>>();
         let ms = std::time::Duration::from_millis;
-        let both = set(&["friend", "own other"]);
-        assert!(!nobody_in_it(&set(&[]), &both, None), "nobody has said anything");
-        assert!(!nobody_in_it(&set(&["friend"]), &both, Some(ms(200))), "the own other device may be in it");
-        assert!(nobody_in_it(&both, &both, Some(ms(200))), "all have said so");
-        assert!(nobody_in_it(&set(&["friend"]), &both, Some(NOT_IN_SETTLES)), "the other one is off");
-        assert!(nobody_in_it(&set(&["friend"]), &set(&["friend"]), Some(ms(0))), "a chat with one device each: at once, as before");
+        let (both, own, none) = (set(&["friend", "own other"]), set(&["own other"]), set(&[]));
+        assert!(!nobody_in_it(&none, &both, &own, None), "nobody has said anything");
+        assert!(!nobody_in_it(&set(&["friend"]), &both, &own, Some(ms(200))), "the own other device may be in it");
+        assert!(!nobody_in_it(&set(&["friend"]), &both, &own, Some(NOT_IN_SETTLES)), "it has not spoken: the whole probe");
+        assert!(nobody_in_it(&both, &both, &own, Some(ms(200))), "all have said so");
+        let friends = set(&["phone", "laptop"]);
+        assert!(!nobody_in_it(&set(&["phone"]), &friends, &none, Some(ms(200))), "the friend's laptop may be in it");
+        assert!(nobody_in_it(&set(&["phone"]), &friends, &none, Some(NOT_IN_SETTLES)), "it is off");
+        assert!(nobody_in_it(&set(&["phone"]), &set(&["phone"]), &none, Some(ms(0))), "a chat with one device each: at once, as before");
     }
 
     #[test]

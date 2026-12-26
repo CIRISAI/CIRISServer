@@ -3308,6 +3308,19 @@ impl RoomsHost {
         None
     }
 
+    /// The room key held here that opens `bytes`, an envelope addressed to this
+    /// NODE: its room, its identity reference, its thumbprint and the text
+    /// ([`crate::call_ring`] writes to a person's own first device so).
+    pub(crate) async fn opened_for_this_node(&self, info: &[u8], bytes: &[u8]) -> Option<(String, String, [u8; 32], Vec<u8>)> {
+        for v in self.voices().await.ok()?.all().await.ok()? {
+            let (Ok(w), Ok(sk)) = (v.writer().await, v.xwing()) else { continue };
+            if let Ok(pt) = Rooms::open_sealed(&sk, info, bytes) {
+                return Some((v.group.clone(), w.pen.iss, w.pen.kid, pt.to_vec()));
+            }
+        }
+        None
+    }
+
     /// The person's voice in a private room held here, and its X-Wing
     /// public key. The voice is announced to the mailbox (so a ring to it
     /// is delivered here).

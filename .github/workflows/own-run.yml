@@ -1,9 +1,9 @@
-# TEST ONLY (branch test/0710-cand, never for main): everything 0.7.10 has to stand, on one state of Edge.
-name: cand-run
+# TEST ONLY (never for main): a person's own second device.
+name: own-run
 'on':
   push:
     branches:
-    - test/0710-cand
+    - test/0710-own
 permissions:
   contents: read
   packages: read
@@ -47,59 +47,7 @@ jobs:
         '
     - env:
         RUST_MIN_STACK: '8388608'
-      run: cargo test --no-fail-fast --features test-anchor --message-format short --lib --test accord_halt_status_v62 --test accord_reads --test add_device_v62 --test ceremony_pipeline --test ceremony_seat --test chat_pair_two_node_v62 --test claimed_node_restarts --test claim_keeps_one_first_key_record --test claim_split_home_v62 --test claim_v62 --test connect_requests_v077 --test contact_acceptance_v077 --test folded_health --test key_open_delay --test key_open_totals --test leaving_never_fails --test lists_are_read_once --test login_identifier --test memory_timeline --test mesh_stop_is_bounded --test oauth_surface_shapes --test one_chat_v078 --test owner_is_the_identity --test peer_block_gate_v62 --test peer_block_held_invitation_v62 --test peer_block_v62 --test pictures_v0710 --test public_invite_on_a_second_device --test registry_builds --test reset_ends_ownership --test room_moderation_v62 --test rooms_private_two_node_v62 --test routes_897_v62 --test self_manifest --test setup_first_run --test trust_root_shipped  --test calls_two_node_v62 --test rooms_private_binding_v62
-  groups:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        tool:
-        - main
-        who:
-        - ooo
-        - oon
-        - ono
-        - onn
-        - noo
-        - non
-        - nno
-        - nnn
-    name: groups ${{ matrix.who }}
-    steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
-    - uses: actions/download-artifact@v4
-      with:
-        name: server-new
-        path: bin
-    - env:
-        GH_TOKEN: ${{ github.token }}
-      run: 'sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
-
-        pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@${{ matrix.tool || ''test/call-scale'' }}"
-
-        curl -fsSL --retry 8 --retry-all-errors -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
-
-        gh release download v0.7.9 -R "$GITHUB_REPOSITORY" -p ''ciris-server-v0.7.9-x86_64-unknown-linux-gnu.tar.gz'' -O - | tar xzf - -C bin && mv bin/ciris-server bin/old
-
-        chmod +x bin/new bin/old; bin/old --version; bin/new --version
-
-        '
-    - env: {}
-      shell: bash
-      run: "W=\"${{ matrix.who }}\"; o=old; n=new; A=${W:0:1}; B=${W:1:1}; C=${W:2:1}\nprintf '#!/bin/bash\\nD=%s\\ncase \"$*\" in */alice/*|*/p00/*) exec $D/%s \"$@\";; */bob/*|*/p01/*) exec $D/%s \"$@\";; */canonical/*) exec $D/%s \"$@\";; *) exec $D/new \"$@\";; esac\\n' \"$PWD/bin\" \"${!A}\" \"${!B}\" \"${!C}\" > bin/mix; chmod +x bin/mix\nfor round in 1 2 3; do echo \"ALICE $A BOB $B CANONICAL $C ROUND $round\"\n  CIRIS_HARNESS_TIMES=6 ciris-harness server groups_in_a_row --binary bin/mix --scenarios .github/scen0710 --work \"$RUNNER_TEMP/w/$round\" --arrive-wait 150 > out.txt 2>&1 || true\n  L=$(grep -E '\"step\": \"groups:in_a_row\"' out.txt | cut -c1-600); [ -n \"$L\" ] && echo \"$L\" || { echo \"NOT FINISHED\"; tail -3 out.txt | cut -c1-400; }\ndone\n"
-    - if: always()
-      run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/node.log "$RUNNER_TEMP"/w/*/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$(dirname "$f")").log"; done; ls logs | wc -l
-    - uses: actions/upload-artifact@v4
-      if: always()
-      with:
-        name: logs-${{ github.job }}-${{ strategy.job-index }}
-        path: logs
-        retention-days: 14
+      run: cargo test --no-fail-fast --features test-anchor --message-format short --lib --test calls_two_node_v62 --test rooms_private_binding_v62 --test one_chat_v078 --test chat_pair_two_node_v62 --test claim_split_home_v62 --test routes_897_v62
   rooms:
     needs: build
     runs-on: ubuntu-latest
@@ -135,9 +83,9 @@ jobs:
         '
     - env: {}
       shell: bash
-      run: 'CIRIS_HARNESS_NEWER_BIN=$PWD/bin/new ciris-harness server rooms_from_before --binary bin/old --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/before" 2>&1 | grep -E ''"step": "rooms:|Error|_NOT'' | cut -c1-700
+      run: 'for v in new new old; do echo "OWN SECOND DEVICE $v"; ciris-harness server own_device_presses --binary bin/$v --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/own-$v-$RANDOM" 2>&1 | grep -E ''own_device_presses:|Error|_NOT'' | cut -c1-500; done
 
-        for v in new old; do echo "OWN SECOND DEVICE $v"; ciris-harness server own_device_presses --binary bin/$v --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/own-$v" 2>&1 | grep -E ''own_device_presses:|Error|_NOT'' | cut -c1-500; done
+        for s in call_second_device call_own_second_device call_decline_one_device; do echo "OWN SECOND DEVICE $s"; ciris-harness server $s --binary bin/new --work "$RUNNER_TEMP/w/$s" 2>&1 | grep -E ''"step": "(second|own_second|decline)|_NOT|Error'' | cut -c1-260; done
 
         '
     - if: always()
@@ -168,38 +116,6 @@ jobs:
           cells: 2:audio,2:audio,2:audio,2:audio,2:audio,2:audio
           secs: 5
           once: '1'
-        - name: sound 6
-          nodes: 6
-          cells: 6:audio,6:audio,6:audio
-        - name: video 4
-          nodes: 4
-          cells: 4:720p,4:1080p
-        - name: 4K
-          cells: 2:key350000x85000,2:key530000x165000,2:key1000000x85000
-          secs: 40
-        - name: 10 Mbit up
-          cells: 2:audio,2:key120000x30000,2:key350000x85000
-          secs: 40
-          line: rate 10mbit delay 10ms limit 120
-        - name: one on 0.7.9
-          who: non
-          cells: 2:720p,2:key100000x5000
-        - name: home network
-          cells: 2:key350000x85000,2:key530000x165000,2:key1000000x85000
-          secs: 40
-          line: rate 900mbit delay 1ms limit 2000
-        - name: 100 Mbit up, 0.1 percent lost
-          cells: 2:key350000x85000,2:key530000x165000
-          secs: 40
-          line: rate 100mbit delay 5ms loss 0.1% limit 1000
-        - name: 100 Mbit up, 0.5 percent lost
-          cells: 2:1080p5,2:key350000x85000
-          secs: 40
-          line: rate 100mbit delay 5ms loss 0.5% limit 1000
-        - name: 25 Mbit up, 1 percent lost
-          cells: 2:audio,2:1080p,2:key350000x85000
-          secs: 40
-          line: rate 25mbit delay 10ms loss 1% limit 250
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
