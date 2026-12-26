@@ -17,6 +17,8 @@ from ciris_harness.server.scenarios import Ctx
 
 RINGS = [float(x) for x in os.environ.get("RINGS", "0.5,1.5,3,5,7,10,15,25").split(",")]
 TIMES = int(os.environ.get("RING_TIMES", "3"))
+#: The first call after which both nodes are started again (0: never).
+RESTART_AT = int(os.environ.get("RING_RESTART_AT", "0"))
 
 
 def _in(n: Any, room: str) -> bool:
@@ -27,8 +29,16 @@ def _in(n: Any, room: str) -> bool:
 
 def _measure(ctx: Ctx, a: Any, b: Any, room: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
+    nth, row = 0, []
     for k in range(TIMES):
         for ring in RINGS:
+            nth += 1
+            if nth == RESTART_AT:
+                for n in (a, b):
+                    n.stop()
+                    n.start()
+                time.sleep(20)
+            cpu0 = [sum(int(v) for v in open(f"/proc/{n.proc.pid}/stat").read().rsplit(")", 1)[1].split()[11:13]) for n in (a, b)]
             t0 = time.monotonic()
             st, _ = cs._join(ctx, a, room)
             opened = round(time.monotonic() - t0, 2)
@@ -52,10 +62,14 @@ def _measure(ctx: Ctx, a: Any, b: Any, room: str) -> Dict[str, Any]:
             [w.join() for w in ws]
             ctx.step(f"ringing:{ring:g}:{k}", rang_s=ring, status=[st, st2], opened_s=opened, heard_s=heard, press_took_s=answered,
                      both_in_s=max(when.values()) if len(when) == 2 else None, each=when)
+            cpu1 = [sum(int(v) for v in open(f"/proc/{n.proc.pid}/stat").read().rsplit(")", 1)[1].split()[11:13]) for n in (a, b)]
+            row.append([nth, ring, max(when.values()) if len(when) == 2 else None, [round((y - x) / os.sysconf("SC_CLK_TCK"), 1) for x, y in zip(cpu0, cpu1)]])
             out.setdefault(str(ring), []).append(max(when.values()) if len(when) == 2 else None)
             cs._hang_up(ctx, b, room)
             cs._hang_up(ctx, a, room)
             time.sleep(4)
+    ctx.step("ringing:row", proves="every call in turn: which one, how long it rang, seconds until both are in, CPU seconds of caller and callee "
+             "from the press to then", calls=row)
     ctx.step("ringing:table", proves="seconds from the answer until both are in the call, by how long it rang", both_in_s=out)
     return {"both_in_s": out}
 

@@ -19,21 +19,29 @@ jobs:
       matrix:
         include:
         - tool: test/call-scale
-          name: ringing, new, direct
+          name: 40 calls, rang 1.5 s, new
           v: new
-          s: ringing_time
+          rings: '1.5'
+          times: '40'
+          restart: '31'
         - tool: test/call-scale
-          name: ringing, new, through a relay
+          name: 40 calls, rang 1.5 s, old
+          v: old
+          rings: '1.5'
+          times: '40'
+          restart: '31'
+        - tool: test/call-scale
+          name: long first, new
           v: new
-          s: ringing_time_relay
+          rings: 25,10,5,1.5
+          times: '4'
+          restart: '0'
         - tool: test/call-scale
-          name: ringing, old, direct
-          v: old
-          s: ringing_time
-        - tool: test/call-scale
-          name: ringing, old, through a relay
-          v: old
-          s: ringing_time_relay
+          name: long and short in turn, new
+          v: new
+          rings: 15,1.5
+          times: '10'
+          restart: '0'
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
@@ -59,13 +67,16 @@ jobs:
         chmod +x bin/new bin/old; bin/old --version; bin/new --version
 
         '
-    - env: {}
+    - env:
+        RINGS: ${{ matrix.rings }}
+        RING_TIMES: ${{ matrix.times }}
+        RING_RESTART_AT: ${{ matrix.restart }}
       shell: bash
       run: 'set +e
 
-        ciris-harness server ${{ matrix.s }} --binary bin/${{ matrix.v }} --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/ring" > out.txt 2>&1; e=$?
+        ciris-harness server ringing_time --binary bin/${{ matrix.v }} --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/ring" > out.txt 2>&1; e=$?
 
-        grep -E ''"step": "ringing|_NOT|Error'' out.txt | cut -c1-700; tail -3 out.txt | cut -c1-300; echo "EXIT $e"; exit $e
+        grep -E ''"step": "ringing|_NOT|Error'' out.txt | cut -c1-3000; tail -3 out.txt | cut -c1-300; echo "EXIT $e"; exit $e
 
         '
     - if: always()
