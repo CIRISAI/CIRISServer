@@ -1570,14 +1570,24 @@ async fn a_pipeline_no_seat_knows_is_refused_and_not_asked_about_again() {
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "a miss is not pulled again inside its lifetime");
 }
 
+/// What an unknown address may read in a minute (`Limits` in
+/// `src/registry_builds.rs`).
+const READS_A_MINUTE: usize = 300;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_sixty_first_request_in_a_minute_is_429_with_a_constant_retry_after() {
+async fn a_read_over_the_minutes_allowance_is_429_with_a_constant_retry_after() {
     let w = world().await;
+    // Uploads have an allowance of their own, the smaller one.
+    for i in 0..=60 {
+        let (st, _) = call(&w.app, post_json("/v1/builds/draft", &serde_json::json!({}))).await;
+        let want = if i < 60 { StatusCode::BAD_REQUEST } else { StatusCode::TOO_MANY_REQUESTS };
+        assert_eq!(st, want, "draft {} of the minute", i + 1);
+    }
     let read = format!("/v1/builds/{PROJECT}/{VERSION}?target={TARGET}");
     let mut last = None;
-    for i in 0..61 {
+    for i in 0..=READS_A_MINUTE {
         let resp = w.app.clone().oneshot(Request::get(&read).body(Body::empty()).unwrap()).await.expect("answer");
-        if i < 60 {
+        if i < READS_A_MINUTE {
             assert_eq!(resp.status(), StatusCode::OK, "request {} of the minute is served", i + 1);
         }
         last = Some(resp);
@@ -1613,8 +1623,8 @@ async fn callers_behind_the_nodes_proxy_are_limited_one_by_one() {
     };
     let gateway = "172.18.0.1";
     // One caller spends its minute, claiming a new address each time.
-    for i in 0..60 {
-        let h = vec![("x-forwarded-for", format!("198.51.100.{i}, 203.0.113.7")), ("cf-connecting-ip", format!("198.51.100.{i}"))];
+    for i in 0..READS_A_MINUTE {
+        let h = vec![("x-forwarded-for", format!("198.51.100.{}, 203.0.113.7", i % 250)), ("cf-connecting-ip", format!("198.51.100.{}", i % 250))];
         assert_eq!(ask(gateway, h).await, StatusCode::OK, "request {}", i + 1);
     }
     let spent = vec![("x-forwarded-for", "203.0.113.7".to_owned())];
@@ -1623,8 +1633,8 @@ async fn callers_behind_the_nodes_proxy_are_limited_one_by_one() {
     let other = vec![("x-forwarded-for", "203.0.113.8".to_owned())];
     assert_eq!(ask(gateway, other).await, StatusCode::OK);
     // A caller that reaches the node directly is its socket address, whatever it claims.
-    for i in 0..60 {
-        let h = vec![("x-forwarded-for", format!("198.51.100.{i}"))];
+    for i in 0..READS_A_MINUTE {
+        let h = vec![("x-forwarded-for", format!("198.51.100.{}", i % 250))];
         assert_eq!(ask("203.0.113.9", h).await, StatusCode::OK, "direct request {}", i + 1);
     }
     let claim = vec![("x-forwarded-for", "198.51.100.200".to_owned())];
