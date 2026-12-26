@@ -20,6 +20,10 @@ RINGS = [float(x) for x in os.environ.get("RINGS", "0.5,1.5,3,5,7,10,15,25").spl
 TIMES = int(os.environ.get("RING_TIMES", "3"))
 #: The first call after which both nodes are started again (0: never).
 PROFILE_AT = {int(x) for x in os.environ.get("RING_PROFILE_AT", "0").split(",")}
+#: Before this call both nodes ("ab"), or one, go on with the newer program (CIRIS_HARNESS_NEWER_BIN).
+SWITCH_AT, SWITCH_WHO = int(os.environ.get("RING_SWITCH_AT", "0")), os.environ.get("RING_SWITCH_WHO", "ab")
+#: The most seconds a join may take after the `BAR_FROM`th call.
+BAR_S, BAR_FROM = float(os.environ.get("RING_BAR_S", "0")), int(os.environ.get("RING_BAR_FROM", "3"))
 RESTART_AT = int(os.environ.get("RING_RESTART_AT", "0"))
 
 
@@ -35,6 +39,13 @@ def _measure(ctx: Ctx, a: Any, b: Any, room: str) -> Dict[str, Any]:
     for k in range(TIMES):
         for ring in RINGS:
             nth += 1
+            if nth == SWITCH_AT:
+                for n in (a, b):
+                    if n.name[0] in SWITCH_WHO:
+                        n.stop()
+                        n.binary = os.environ["CIRIS_HARNESS_NEWER_BIN"]
+                        n.start()
+                time.sleep(20)
             if nth == RESTART_AT:
                 for n in (a, b):
                     n.stop()
@@ -80,6 +91,9 @@ def _measure(ctx: Ctx, a: Any, b: Any, room: str) -> Dict[str, Any]:
             time.sleep(4)
     ctx.step("ringing:row", proves="every call in turn: which one, how long it rang, seconds until both are in, CPU seconds of caller and callee "
              "from the press to then", calls=row)
+    late = [c for c in row if c[0] >= BAR_FROM and (c[2] is None or c[2] > BAR_S)]
+    if BAR_S and late:
+        ctx.step.fail("ringing:slow_NOT", f"{len(late)} calls took longer than {BAR_S} s", [a, b], r"let_in|mls call", late=late[:12])
     ctx.step("ringing:table", proves="seconds from the answer until both are in the call, by how long it rang", both_in_s=out)
     return {"both_in_s": out}
 
