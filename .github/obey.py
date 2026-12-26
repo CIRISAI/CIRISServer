@@ -52,4 +52,10 @@ sub("ext/call_scale_scenarios.py", [
      '                            round(100 * sum(("v", x[1]) in have for x in vi) / max(1, len(vi))),\n'
      '                            round(sum(x[3] for x in vi) * 8 / 5e6, 1)])\n'
      '            row["by_5s"][tx.name + ">" + rx.name] = out\n')])
+sub("ext/call_scale_scenarios.py", [
+    ('TOPOLOGIES = {"scale-codes-only": {"nodes": [{"id": f"p{i:02d}"} for i in range(_need())]}}',
+     'TOPOLOGIES = {"scale-codes-only": {"nodes": [{"id": f"p{i:02d}"} for i in range(_need())]}}\n'
+     'if os.environ.get("HARNESS_SCALE_RELAY") == "1":\n'
+     '    TOPOLOGIES["scale-codes-only"]["nodes"] = [{"id": "canonical", "canonical": True, "claim": True}] + [\n'
+     '        {"id": f"p{i:02d}", "hidden": True} for i in range(_need())]\n')])
 print("the harness obeys now")

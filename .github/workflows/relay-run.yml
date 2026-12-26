@@ -1,119 +1,79 @@
-name: lines3-run
+name: relay-run
 'on':
   push:
     branches:
-    - test/0710-lines3
+    - test/0710-relay
 permissions:
   contents: read
-  packages: read
+  actions: read
 env:
-  EDGE: 27c47be0c28cbb3e8a4e1651fb1e4a99a7b36a31
-  PERSIST: v63.6.0
+  FROM_RUN: '51898943004'
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-    - uses: actions/checkout@v4
-    - uses: ./.github/actions/harness-build-setup
-    - run: 'cargo update -p ciris-persist -p ciris-edge -p ciris-verify-core -p ciris-crypto -p ciris-keyring 2>&1 | tail -20
-
-        cargo build --profile harness --bin ciris-server --message-format short
-
-        target/harness/ciris-server --version
-
-        mkdir -p out && cp target/harness/ciris-server out/new && strip --strip-debug out/new
-
-        '
-    - uses: actions/upload-artifact@v4
-      with:
-        name: server-new
-        path: out/new
-        retention-days: 14
   calls:
-    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-        - name: 5 Mbit, begins small
-          cells: 2:key350000x85000
+        - name: 2 people behind a relay, 10 Mbit each
+          cells: 2:key120000x30000
           secs: 55
-          line: rate 5mbit delay 15ms limit 80
+          uplink: rate 10mbit delay 10ms limit 120
           obey: '2'
-        - name: 5 Mbit, begins with all
-          cells: 2:key350000x85000
-          secs: 55
-          line: rate 5mbit delay 15ms limit 80
-          obey: '1'
-        - name: 10 Mbit, begins small
-          cells: 2:key350000x85000
-          secs: 55
-          line: rate 10mbit delay 10ms limit 120
-          obey: '2'
-        - name: 10 Mbit, begins with all
-          cells: 2:key350000x85000
-          secs: 55
-          line: rate 10mbit delay 10ms limit 120
-          obey: '1'
-        - name: 25 Mbit, 1 percent lost, begins small
-          cells: 2:key350000x85000
-          secs: 55
-          line: rate 25mbit delay 10ms loss 1% limit 250
-          obey: '2'
-        - name: 100 Mbit, 0.5 percent lost, begins small
-          cells: 2:key350000x85000
-          secs: 55
-          line: rate 100mbit delay 5ms loss 0.5% limit 1000
-          obey: '2'
-        - name: 100 Mbit, only 5 from second 30 to 55
-          cells: 2:key350000x85000
-          secs: 90
-          line: rate 100mbit delay 5ms limit 1000
-          obey: '2'
-          then: rate 5mbit delay 15ms limit 80
-          after: '30'
-        - name: 100 Mbit, only 10 from second 30 to 55
-          cells: 2:key350000x85000
-          secs: 90
-          line: rate 100mbit delay 5ms limit 1000
-          obey: '2'
-          then: rate 10mbit delay 10ms limit 120
-          after: '30'
-        - name: home network, begins small
-          cells: 2:key350000x85000
-          secs: 55
-          line: rate 900mbit delay 1ms limit 2000
-          obey: '2'
-        - name: 3 people, 10 Mbit each, begins small
+          nodes: '2'
+          relay: '1'
+        - name: 3 people behind a relay, 10 Mbit each
           cells: 3:key60000x10000,3:key120000x30000
           secs: 55
           uplink: rate 10mbit delay 10ms limit 120
           obey: '2'
-        - name: 4 people, 10 Mbit each, begins small
+          nodes: '3'
+          relay: '1'
+        - name: 4 people behind a relay, 10 Mbit each
           cells: 4:key60000x10000,4:key120000x30000
           secs: 55
           uplink: rate 10mbit delay 10ms limit 120
           obey: '2'
           nodes: '4'
-        - name: 6 people, sound, 1 Mbit each
+          relay: '1'
+        - name: 4 people behind a relay, 25 Mbit each
+          cells: 4:key60000x10000,4:key120000x30000
+          secs: 55
+          uplink: rate 25mbit delay 10ms limit 250
+          obey: '2'
+          nodes: '4'
+          relay: '1'
+        - name: 4 people behind a relay, 100 Mbit each
+          cells: 4:key120000x30000,4:key350000x85000
+          secs: 55
+          uplink: rate 100mbit delay 5ms limit 1000
+          obey: '2'
+          nodes: '4'
+          relay: '1'
+        - name: 6 people behind a relay, sound, 1 Mbit each
           cells: 6:audio
           secs: 55
           uplink: rate 1mbit delay 15ms limit 60
           obey: '2'
           nodes: '6'
+          relay: '1'
+        - name: 3 people, one passes on for the others, 10 Mbit each
+          cells: 3:key60000x10000
+          secs: 55
+          uplink: rate 10mbit delay 10ms limit 120
+          obey: '2'
+          nodes: '3'
+          relay: '0'
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
     - uses: actions/setup-python@v5
       with:
         python-version: '3.12'
-    - uses: actions/download-artifact@v4
-      with:
-        name: server-new
-        path: bin
+    - env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh run download "$FROM_RUN" -R "$GITHUB_REPOSITORY" -n server-new -D bin
     - env:
         GH_TOKEN: ${{ github.token }}
       run: 'sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
@@ -132,7 +92,10 @@ jobs:
         '
     - env: {}
       shell: bash
-      run: 'export HARNESS_OBEY="${{ matrix.obey || ''0'' }}"
+      run: 'export HARNESS_SCALE_RELAY="${{ matrix.relay || ''0'' }}"
+
+
+        export HARNESS_OBEY="${{ matrix.obey || ''0'' }}"
 
 
         export HARNESS_SCALE_CELLS="${{ matrix.cells }}" HARNESS_SCALE_SECS="${{ matrix.secs || 30 }}" HARNESS_SCALE_WARM=5 HARNESS_SCALE_PACED=1 HARNESS_SCALE_SETTLE=120 HARNESS_SCALE_IDLE=4 HARNESS_SCALE_SOURCE=$PWD/vtest.avi
@@ -151,7 +114,7 @@ jobs:
 
         node=\$(grep -oE ''/(p[0-9]+|alice|bob|canonical)/'' <<<"\$*" | head -1 | tr -d /)
 
-        [ -n "\$port" ] && [ -n "\$node" ] && { "$PWD/.github/uplink.sh" "\$node" "${{ matrix.uplink }}" "\$port" \$\$ 2>> /tmp/uplink.log || echo "no line for \$node" >> /tmp/uplink.log; }
+        [ -n "\$port" ] && [ -n "\$node" ] && [ "\$node" != canonical ] && { "$PWD/.github/uplink.sh" "\$node" "${{ matrix.uplink }}" "\$port" \$\$ 2>> /tmp/uplink.log || echo "no line for \$node" >> /tmp/uplink.log; }
 
         exec "$PWD/bin/new" "\$@"
 
