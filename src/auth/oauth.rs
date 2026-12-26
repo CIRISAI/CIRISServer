@@ -71,6 +71,10 @@ struct Pending {
     /// verifies the provider's answer and stops. Decided at `/login`, kept on
     /// the one-use entry, so a callback cannot be talked into the other mode.
     hold: bool,
+    /// The value Apple has to put into its signed token (OpenID `nonce`), when
+    /// this flow is an Apple one (CIRISServer#981). It ties the token to this
+    /// one sign-in: a token of any other, however genuine, is refused.
+    oidc_nonce: Option<String>,
 }
 
 /// What consuming a one-use CSRF state yields — everything the callback needs
@@ -86,6 +90,8 @@ struct ConsumedState {
     post_login_redirect: Option<String>,
     /// See [`Pending::hold`].
     hold: bool,
+    /// See [`Pending::oidc_nonce`].
+    oidc_nonce: Option<String>,
 }
 
 /// In-memory CSRF + PKCE state store (issue #847 — one-use token, 600s TTL).
@@ -156,9 +162,24 @@ impl CsrfStore {
                 app_nonce,
                 post_login_redirect,
                 hold,
+                oidc_nonce: None,
             },
         );
         (token, code_challenge)
+    }
+
+    /// [`Self::issue_with`] for Apple's browser sign-in: the state token and the
+    /// nonce its signed token must carry.
+    fn issue_for_apple(&mut self, app_nonce: Option<String>, post_login_redirect: Option<String>, hold: bool) -> (String, String) {
+        use base64::Engine as _;
+        let mut raw = [0u8; 32];
+        ciris_crypto::random::fill(&mut raw).expect("CSPRNG for the sign-in nonce");
+        let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        let (token, _) = self.issue_with(app_nonce, post_login_redirect, hold);
+        if let Some(p) = self.pending.get_mut(&token) {
+            p.oidc_nonce = Some(nonce.clone());
+        }
+        (token, nonce)
     }
 
     /// One-use consume: returns the PKCE verifier iff the token was issued and
@@ -172,6 +193,7 @@ impl CsrfStore {
             app_nonce: p.app_nonce,
             post_login_redirect: p.post_login_redirect,
             hold: p.hold,
+            oidc_nonce: p.oidc_nonce,
         })
     }
 
@@ -361,9 +383,69 @@ impl HoldStore {
     }
 }
 
-/// The providers a held sign-in is offered for (CIRISServer#980). Apple's
-/// browser flow is not served yet (CIRISServer#981).
-const HOLD_PROVIDERS: [&str; 1] = ["google"];
+/// The providers a held sign-in is offered for (CIRISServer#980, #981).
+const HOLD_PROVIDERS: [&str; 2] = ["google", "apple"];
+
+// ─── Apple in the browser (CIRISServer#981) ──────────────────────────────────
+//
+// Apple refuses a return address on this device: it has to be https, on a
+// domain. So it posts its answer to a page of ours, and that page sends the
+// browser on to `http://127.0.0.1:<port>/v1/auth/oauth/apple/callback` with the
+// same form (a 307; the page keeps nothing). It reads the port from `state`,
+// which is therefore `<port>.<token>`. Only a browser on this device gets here.
+//
+// The answer is a token Apple signed, for our Services ID, carrying the nonce
+// this node drew for this one sign-in. The `code` beside it is not used:
+// exchanging it needs a private key of ours at Apple, and no install has one.
+
+/// Our Services ID at Apple. It is in the same group as the iOS app, so a
+/// person is the same Apple user on their phone and here. Public.
+const APPLE_WEB_CLIENT_ID: &str = "ai.ciris.node.web";
+/// The page that sends Apple's answer on to this device.
+const APPLE_RETURN_URL: &str = "https://auth.ciris.ai/apple/callback";
+/// A state token as this node draws it: 32 bytes, base64url without padding.
+const STATE_TOKEN_LEN: usize = 43;
+/// Apple's form is some 2 kB.
+const APPLE_FORM_MAX: usize = 32 * 1024;
+
+/// The port the return page can reach this node at on `127.0.0.1`; `None`: it
+/// cannot (it takes 1024 and up).
+fn apple_return_port() -> Option<u16> {
+    let at = crate::node_control::bound_addr()?;
+    let v4_loopback = at.ip().is_unspecified() || at.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    (v4_loopback && at.port() >= 1024).then_some(at.port())
+}
+
+fn apple_authorize_url(port: u16, token: &str, nonce: &str) -> String {
+    let enc = |s: &str| urlencoding::encode(s).into_owned();
+    format!(
+        "https://appleid.apple.com/auth/authorize?client_id={}&redirect_uri={}&response_type={}\
+         &response_mode=form_post&scope={}&state={}&nonce={}",
+        enc(APPLE_WEB_CLIENT_ID),
+        enc(APPLE_RETURN_URL),
+        enc("code id_token"),
+        enc("name email"),
+        enc(&format!("{port}.{token}")),
+        enc(nonce),
+    )
+}
+
+/// The token in `<port>.<token>`.
+fn apple_state_token(state: &str) -> Option<&str> {
+    let (port, token) = state.split_once('.')?;
+    let ok = token.len() == STATE_TOKEN_LEN && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    (ok && port.parse::<u16>().is_ok()).then_some(token)
+}
+
+/// The name in Apple's `user` field, which it sends once, at the first sign-in,
+/// and does not sign: for showing only. The e-mail in it is not read.
+fn apple_name(user: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(user).ok()?;
+    let part = |k: &str| v["name"][k].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let name = [part("firstName"), part("lastName")].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let name: String = name.chars().filter(|c| !c.is_control()).take(100).collect();
+    (!name.is_empty()).then_some(name)
+}
 
 /// Is THIS caller on the loopback interface? An extractor over the one
 /// predicate the loopback gate uses, for handlers that also take a body or a
@@ -982,6 +1064,11 @@ pub trait ProviderClient: Send + Sync {
         id_token: &str,
         allowed_audiences: &[String],
     ) -> Result<OAuthIdentity, String>;
+    /// Verify the signed token a provider's browser sign-in answered with: made
+    /// out for `audience`, and for the sign-in this node drew `nonce` for.
+    async fn verify_browser_token(&self, provider: &str, _id_token: &str, _audience: &str, _nonce: &str) -> Result<OAuthIdentity, String> {
+        Err(format!("unsupported OAuth provider: {provider}"))
+    }
 }
 
 /// The real provider HTTP client (CIRISServer#9, gaps #2/#3). Reproduces the
@@ -1122,6 +1209,37 @@ impl ProviderClient for HttpProviderClient {
             other => Err(format!("unsupported native provider: {other}")),
         }
     }
+
+    async fn verify_browser_token(&self, provider: &str, id_token: &str, audience: &str, nonce: &str) -> Result<OAuthIdentity, String> {
+        if provider != "apple" {
+            return Err(format!("unsupported OAuth provider: {provider}"));
+        }
+        let claims = self.apple_claims(id_token, &[audience.to_owned()]).await?;
+        nonce_is(&claims, nonce)?;
+        apple_identity(&claims, id_token)
+    }
+}
+
+/// The token is for the sign-in that `nonce` was drawn for.
+fn nonce_is(claims: &serde_json::Value, nonce: &str) -> Result<(), String> {
+    match claims["nonce"].as_str() {
+        Some(n) if !nonce.is_empty() && n == nonce => Ok(()),
+        Some(_) => Err("Apple's token belongs to another sign-in (nonce mismatch).".into()),
+        None => Err("Apple's token names no sign-in (no nonce).".into()),
+    }
+}
+
+/// Who Apple's verified `claims` name.
+fn apple_identity(claims: &serde_json::Value, id_token: &str) -> Result<OAuthIdentity, String> {
+    let text = |k: &str| claims.get(k).and_then(|v| v.as_str()).map(str::to_owned);
+    Ok(OAuthIdentity {
+        // Apple's native credential is likewise the id_token.
+        id_token: Some(id_token.to_string()),
+        provider: "apple".into(),
+        external_id: text("sub").ok_or("Apple ID token missing user ID (sub claim).")?,
+        email: text("email"),
+        name: text("name"),
+    })
 }
 
 // Valid issuers / endpoints — pinned to match the agent (routes/auth.py).
@@ -1437,6 +1555,12 @@ impl HttpProviderClient {
         id_token: &str,
         allowed_audiences: &[String],
     ) -> Result<OAuthIdentity, String> {
+        apple_identity(&self.apple_claims(id_token, allowed_audiences).await?, id_token)
+    }
+
+    /// The claims of a token Apple signed for one of `allowed_audiences` and
+    /// that is in force.
+    async fn apple_claims(&self, id_token: &str, allowed_audiences: &[String]) -> Result<serde_json::Value, String> {
         use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 
         if allowed_audiences.is_empty() {
@@ -1502,25 +1626,7 @@ impl HttpProviderClient {
                 })?
                 .claims;
 
-        let sub = claims
-            .get("sub")
-            .and_then(|v| v.as_str())
-            .ok_or("Apple ID token missing user ID (sub claim).")?
-            .to_string();
-        Ok(OAuthIdentity {
-            // Apple's native credential is likewise the id_token.
-            id_token: Some(id_token.to_string()),
-            provider: "apple".into(),
-            external_id: sub,
-            email: claims
-                .get("email")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned),
-            name: claims
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned),
-        })
+        Ok(claims)
     }
 }
 
@@ -2093,10 +2199,14 @@ async fn oauth_login(
             .get(&provider)
             .and_then(|c| c.callback_url.clone())
     };
+    // Apple comes back by way of a page that knows only `127.0.0.1`, so it is
+    // for a browser on this device (CIRISServer#981).
+    let apple_port = apple_return_port().filter(|_| provider == "apple" && loopback);
     let client_id = {
         let store = st.providers.lock().unwrap();
         match store.by_provider.get(&provider) {
-            Some(c) if !c.client_id.trim().is_empty() => c.client_id.clone(),
+            _ if apple_port.is_some() => APPLE_WEB_CLIENT_ID.to_owned(),
+            Some(c) if provider != "apple" && !c.client_id.trim().is_empty() => c.client_id.clone(),
             // Configured-but-blank and absent are the same answer to the user
             // ("this node cannot sign you in with {provider}"), and still
             // deliberately not distinguished: which half of a credential a build
@@ -2246,10 +2356,15 @@ async fn oauth_login(
     // unanswerable HERE even though it is answerable at `/v1/auth/signin-state`,
     // where the caller connects directly.
     let post_login_redirect = Some(redirect_uri).filter(|r| r != "/" || q.app_nonce.is_none());
-    // The verifier stays in the store; only its S256 challenge goes to the browser.
+    // The verifier stays in the store; only its S256 challenge goes to the
+    // browser. For Apple the second value is the nonce its token must carry.
     let (state, code_challenge) = {
         let mut csrf = st.csrf.lock().unwrap();
-        csrf.issue_with(q.app_nonce.clone(), post_login_redirect, hold)
+        if apple_port.is_some() {
+            csrf.issue_for_apple(q.app_nonce.clone(), post_login_redirect, hold)
+        } else {
+            csrf.issue_with(q.app_nonce.clone(), post_login_redirect, hold)
+        }
     };
     // The flow now exists, so the hand-off poll can call its death by its name
     // (CIRISServer#868).
@@ -2257,6 +2372,9 @@ async fn oauth_login(
         if let Ok(mut h) = st.handoff.lock() {
             h.mark_issued(n, Instant::now());
         }
+    }
+    if let Some(port) = apple_port {
+        return axum::response::Redirect::temporary(&apple_authorize_url(port, &state, &code_challenge)).into_response();
     }
     // The provider redirect_uri is ALWAYS our registered callback — the
     // app-supplied post-login `redirect_uri` is a DIFFERENT axis (where the
@@ -2452,7 +2570,19 @@ async fn oauth_callback(
         app_nonce,
         post_login_redirect,
         hold,
+        oidc_nonce,
     } = consumed;
+    if oidc_nonce.is_some() {
+        // An Apple sign-in answers by its form, never here. Used up all the same.
+        return browser_refusal(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "auth.oauth.state_invalid",
+            "invalid or expired oauth state",
+            "This sign-in attempt has expired",
+            None,
+        );
+    }
     // ── THE RACE (CIRISServer#425): the one-use state is now GONE, and the
     // provider exchange below is a live network round trip. A hand-off poll in
     // that window would see no pending entry and no outcome and conclude
@@ -2551,15 +2681,95 @@ async fn oauth_callback(
             );
         }
     };
+    signed_in(&st, ident, hold, app_nonce, post_login_redirect, &headers).await
+}
+
+/// The provider's answer is verified: hold it for the app, or sign in.
+async fn signed_in(
+    st: &OAuthState,
+    ident: OAuthIdentity,
+    hold: bool,
+    app_nonce: Option<String>,
+    post_login_redirect: Option<String>,
+    headers: &HeaderMap,
+) -> Response {
     if hold {
         // CIRISServer#992: a held sign-in on a personal node with no owner yet
         // is the owner's, whether or not the app ever Applies it.
         if super::bootstrap::is_first_run(&st.engine).await && !crate::deployment::is_managed() {
             super::pending_owner::record(&ident.provider, &ident.external_id).await;
         }
-        return hold_finish(&st, ident, app_nonce, &headers);
+        return hold_finish(st, ident, app_nonce, headers);
     }
-    browser_finish(&st, ident, app_nonce, post_login_redirect, &headers).await
+    browser_finish(st, ident, app_nonce, post_login_redirect, headers).await
+}
+
+/// Apple's answer, as the return page passes it on. Everything in it but the
+/// signed token is anybody's word.
+#[derive(Deserialize)]
+struct AppleForm {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    id_token: Option<String>,
+    /// JSON, only at a person's first sign-in here.
+    #[serde(default)]
+    user: Option<String>,
+    /// Set when the person stopped at Apple (`user_cancelled_authorize`).
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// `POST /v1/auth/oauth/apple/callback` (CIRISServer#981): Apple's form, sent on
+/// by the return page. It comes from a browser that names no origin (`null`,
+/// after the redirect), so what makes it ours is the one-use state, and what
+/// makes it Apple's is the signature with this sign-in's nonce inside.
+async fn oauth_form_callback(
+    State(st): State<OAuthState>,
+    Path(provider): Path<String>,
+    headers: HeaderMap,
+    form: Result<axum::extract::Form<AppleForm>, axum::extract::rejection::FormRejection>,
+) -> Response {
+    let refuse = |code, reason: &'static str, text: &str, title: &str, back: Option<&str>| browser_refusal(&headers, code, reason, text, title, back);
+    if provider != "apple" {
+        return refuse(StatusCode::NOT_FOUND, "auth.oauth.provider_unavailable", NOT_A_PROVIDER_NAME, "No such sign-in provider", None);
+    }
+    let form: Option<AppleForm> = form.ok().map(|axum::extract::Form(f)| f);
+    let consumed = form.as_ref().and_then(|f| apple_state_token(&f.state)).and_then(|t| st.csrf.lock().unwrap().consume(t));
+    let (Some(form), Some(ConsumedState { oidc_nonce: Some(nonce), app_nonce, post_login_redirect, hold, .. })) = (form, consumed) else {
+        return refuse(StatusCode::BAD_REQUEST, "auth.oauth.state_invalid", "invalid or expired oauth state", "This sign-in attempt has expired", None);
+    };
+    // As in `oauth_callback`: the poll must not read "expired" while Apple's
+    // keys are being fetched.
+    if let Some(n) = &app_nonce {
+        if let Ok(mut h) = st.handoff.lock() {
+            h.begin_flight(n);
+        }
+    }
+    let answer = match (form.id_token.as_deref().filter(|t| !t.is_empty()), form.error.as_deref()) {
+        (Some(token), None) => st.client.verify_browser_token("apple", token, APPLE_WEB_CLIENT_ID, &nonce).await,
+        (_, Some(e)) => Err(format!("Apple answered: {}", e.chars().filter(|c| !c.is_control()).take(80).collect::<String>())),
+        (None, None) => Err("Apple's answer carried no token".to_owned()),
+    };
+    match answer {
+        Ok(mut ident) => {
+            if ident.name.is_none() {
+                ident.name = form.user.as_deref().and_then(apple_name);
+            }
+            signed_in(&st, ident, hold, app_nonce, post_login_redirect, &headers).await
+        }
+        Err(e) => {
+            tracing::warn!(upstream = %e, "apple browser sign-in not completed; the reason stays in this log");
+            let message = "the Apple sign-in could not be completed. Start it again from the app.";
+            if let Ok(mut h) = st.handoff.lock() {
+                h.park(
+                    app_nonce,
+                    HandoffOutcome::Failed { reason_id: "auth.oauth.exchange_failed", message: message.to_owned(), provider: "apple".to_owned() },
+                );
+            }
+            refuse(StatusCode::BAD_GATEWAY, "auth.oauth.exchange_failed", message, "Sign-in didn't complete", post_login_redirect.as_deref())
+        }
+    }
 }
 
 /// The callback's end for a HELD sign-in (CIRISServer#980): the provider's
@@ -3193,11 +3403,19 @@ async fn signin_state(State(st): State<OAuthState>, req: axum::extract::Request)
     };
     // A held sign-in is collected and redeemed on loopback, so it is offered
     // only to a caller that is on this machine.
+    let apple = loopback && apple_return_port().is_some();
     let web_hold: Vec<&str> = HOLD_PROVIDERS
         .iter()
         .copied()
-        .filter(|p| loopback && providers.iter().any(|c| c == p))
+        .filter(|p| if *p == "apple" { apple } else { loopback && providers.iter().any(|c| c == p) })
         .collect();
+    // The browser sign-ins THIS caller can complete here. `providers` only says
+    // that a client id is configured; Apple stood in it for its native one.
+    let web_login: Vec<&str> = {
+        let store = st.providers.lock().unwrap();
+        let ready = |p: &str| store.by_provider.get(p).is_some_and(|c| !c.client_id.trim().is_empty() && !c.client_secret.trim().is_empty());
+        ["google", "apple", "github", "discord"].into_iter().filter(|p| if *p == "apple" { apple } else { ready(p) }).collect()
+    };
 
     // The three arms of `resolve_oauth_user`, in its order, for an identity this
     // node has never seen.
@@ -3248,6 +3466,10 @@ async fn signin_state(State(st): State<OAuthState>, req: axum::extract::Request)
             // app_nonce=…&intent=hold`. Empty for a caller that is not on this
             // machine, and for a provider this node has no client for.
             "web_hold": web_hold,
+            // Which browser sign-ins this caller can complete here
+            // (CIRISServer#981): draw a button for these and for no other. The
+            // order says nothing.
+            "web_login": web_login,
             // HOW A SESSION REACHES *YOU*. The hand-off is loopback-gated
             // because it hands over a bearer for the asking; the exchange code
             // may cross the network because the code IS the authorisation. A
@@ -3906,7 +4128,9 @@ pub fn router_with_client(
         )
         .route(
             "/v1/auth/oauth/{provider}/callback",
-            axum::routing::get(oauth_callback),
+            axum::routing::get(oauth_callback)
+                .post(oauth_form_callback)
+                .layer(axum::extract::DefaultBodyLimit::max(APPLE_FORM_MAX)),
         )
         // ── DEFENCE IN DEPTH ONLY: `/v1/auth/oauth/{agent_id}/{provider}/…` ──
         //
@@ -4013,6 +4237,34 @@ mod tests {
         assert!(super::google_exp_in_force(&serde_json::json!({"exp": "999"}), now).is_err());
         assert!(super::google_exp_in_force(&serde_json::json!({}), now).is_err());
         assert!(super::google_exp_in_force(&serde_json::json!({"exp": "soon"}), now).is_err());
+    }
+
+    /// Apple's token counts only for the sign-in it was asked for.
+    #[test]
+    fn an_apple_token_is_bound_to_its_sign_in() {
+        assert!(nonce_is(&serde_json::json!({ "nonce": "n1" }), "n1").is_ok());
+        for claims in [serde_json::json!({ "nonce": "n2" }), serde_json::json!({ "nonce": "" }), serde_json::json!({}), serde_json::json!({ "nonce": 1 })] {
+            assert!(nonce_is(&claims, "n1").is_err() && nonce_is(&claims, "").is_err(), "{claims}");
+        }
+        let mut c = CsrfStore::default();
+        let ((t1, n1), (t2, n2)) = (c.issue_for_apple(None, None, true), c.issue_for_apple(None, None, true));
+        assert!(t1 != t2 && n1 != n2 && n1 != t1 && t1.len() == STATE_TOKEN_LEN);
+        assert_eq!(c.consume(&t1).unwrap().oidc_nonce, Some(n1));
+        let (google, _) = c.issue(None, None);
+        assert_eq!(c.consume(&google).unwrap().oidc_nonce, None, "a code flow has none, so Apple's form cannot use its state");
+    }
+
+    #[test]
+    fn apples_state_and_name_are_read_narrowly() {
+        let t = "A-_9".repeat(11)[..43].to_owned();
+        assert_eq!(apple_state_token(&format!("4243.{t}")), Some(t.as_str()));
+        for bad in [t.clone(), format!("70000.{t}"), format!("4243.{t}x"), format!("4243.{}", "/".repeat(43)), format!("4243.a.{}", &t[2..])] {
+            assert_eq!(apple_state_token(&bad), None, "{bad}");
+        }
+        assert_eq!(apple_name(r#"{"name":{"firstName":" Ada ","lastName":""}}"#).as_deref(), Some("Ada"));
+        assert_eq!(apple_name(r#"{"name":{"firstName":"A\u0000\u001bB"}}"#).as_deref(), Some("AB"));
+        assert_eq!(apple_name(&format!(r#"{{"name":{{"firstName":"{}"}}}}"#, "x".repeat(500))).unwrap().len(), 100);
+        assert!(apple_name("{}").is_none() && apple_name("no json").is_none() && apple_name(r#"{"name":"text"}"#).is_none());
     }
 
     #[test]
