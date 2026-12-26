@@ -18,6 +18,8 @@ from ciris_harness.server.scenarios import Ctx
 
 RINGS = [float(x) for x in os.environ.get("RINGS", "0.5,1.5,3,5,7,10,15,25").split(",")]
 TIMES = int(os.environ.get("RING_TIMES", "3"))
+#: Seconds between two calls, in turn.
+PAUSES = [float(x) for x in os.environ.get("RING_PAUSES", "4").split(",")]
 #: The first call after which both nodes are started again (0: never).
 PROFILE_AT = {int(x) for x in os.environ.get("RING_PROFILE_AT", "0").split(",")}
 #: Before this call both nodes ("ab"), or one, go on with the newer program (CIRIS_HARNESS_NEWER_BIN).
@@ -82,18 +84,24 @@ def _measure(ctx: Ctx, a: Any, b: Any, room: str) -> Dict[str, Any]:
             [w.join() for w in ws]
             ctx.step(f"ringing:{ring:g}:{k}", rang_s=ring, status=[st, st2], opened_s=opened, heard_s=heard, press_took_s=answered,
                      both_in_s=max(when.values()) if len(when) == 2 else None, each=when)
+            before = PAUSES[(nth - 1) % len(PAUSES)] if nth > 1 else None
             cpu1 = [sum(int(v) for v in open(f"/proc/{n.proc.pid}/stat").read().rsplit(")", 1)[1].split()[11:13]) for n in (a, b)]
-            row.append([nth, ring, max(when.values()) if len(when) == 2 else None, [round((y - x) / os.sysconf("SC_CLK_TCK"), 1) for x, y in zip(cpu0, cpu1)]])
+            row.append([nth, ring, max(when.values()) if len(when) == 2 else None, [round((y - x) / os.sysconf("SC_CLK_TCK"), 1) for x, y in zip(cpu0, cpu1)], before])
             out.setdefault(str(ring), []).append(max(when.values()) if len(when) == 2 else None)
             [x.wait() for x in probes]
             cs._hang_up(ctx, b, room)
             cs._hang_up(ctx, a, room)
-            time.sleep(4)
+            pause = PAUSES[nth % len(PAUSES)]
+            time.sleep(pause)
     ctx.step("ringing:row", proves="every call in turn: which one, how long it rang, seconds until both are in, CPU seconds of caller and callee "
              "from the press to then", calls=row)
     late = [c for c in row if c[0] >= BAR_FROM and (c[2] is None or c[2] > BAR_S)]
     if BAR_S and late:
         ctx.step.fail("ringing:slow_NOT", f"{len(late)} calls took longer than {BAR_S} s", [a, b], r"let_in|mls call", late=late[:12])
+    by: Dict[str, Any] = {}
+    for c in row[1:]:
+        by.setdefault(f"rang {c[1]:g} s after a pause of {c[4]:g} s", []).append(c[2])
+    ctx.step("ringing:pauses", proves="seconds until both are in, by the ringing time and the pause before", both_in_s=by)
     ctx.step("ringing:table", proves="seconds from the answer until both are in the call, by how long it rang", both_in_s=out)
     return {"both_in_s": out}
 
