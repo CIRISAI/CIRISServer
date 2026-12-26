@@ -1,0 +1,115 @@
+name: slowcalls-run
+'on':
+  push:
+    branches:
+    - test/079-slowcalls
+permissions:
+  contents: read
+  packages: read
+  actions: read
+env:
+  EDGE: v47.9.0
+  PERSIST: v63.6.0
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/harness-build-setup
+    - run: 'cargo update -p ciris-edge -p ciris-persist 2>&1 | tail -6
+
+        cargo build --profile harness --bin ciris-server --message-format short
+
+        target/harness/ciris-server --version
+
+        mkdir -p out && cp target/harness/ciris-server out/new && strip --strip-debug out/new
+
+        '
+      env:
+        RUSTFLAGS: -C force-frame-pointers=yes
+    - uses: actions/upload-artifact@v4
+      with:
+        name: server-new
+        path: out/new
+        retention-days: 14
+  rooms:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - tool: test/call-scale
+          name: 200 calls, new
+          v: new
+          rings: '0.3'
+          times: '200'
+          bar: '4'
+          profile: 5,190
+        - tool: test/call-scale
+          name: 40 on 0.7.9, then both new
+          v: old
+          rings: '0.3'
+          times: '70'
+          switch: '41'
+          sw: ab
+          bar: '4'
+          from: '44'
+        - tool: test/call-scale
+          name: 40 on 0.7.9, then only one new
+          v: old
+          rings: '0.3'
+          times: '60'
+          switch: '41'
+          sw: a
+          bar: '0'
+        - tool: test/call-scale
+          name: long rings, new
+          v: new
+          rings: 25,1.5,10
+          times: '10'
+          bar: '5'
+    name: ${{ matrix.name }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-new
+        path: bin
+    - env:
+        GH_TOKEN: ${{ github.token }}
+      run: 'sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
+
+        pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@${{ matrix.tool || ''test/call-scale'' }}"
+
+        curl -fsSL --retry 8 --retry-all-errors -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
+
+        gh release download v0.7.9 -R "$GITHUB_REPOSITORY" -p ''ciris-server-v0.7.9-x86_64-unknown-linux-gnu.tar.gz'' -O - | tar xzf - -C bin && mv bin/ciris-server bin/old
+
+        chmod +x bin/new bin/old; bin/old --version; bin/new --version
+
+        '
+    - env:
+        RINGS: ${{ matrix.rings }}
+        RING_TIMES: ${{ matrix.times }}
+        RING_SWITCH_AT: ${{ matrix.switch || '0' }}
+        RING_SWITCH_WHO: ${{ matrix.sw || 'ab' }}
+        RING_BAR_S: ${{ matrix.bar }}
+        RING_BAR_FROM: ${{ matrix.from || '3' }}
+        RING_PROFILE_AT: ${{ matrix.profile || '0' }}
+        RING_PERF_GRAPH: fp
+      shell: bash
+      run: "set +e\nexport CIRIS_HARNESS_NEWER_BIN=$PWD/bin/new\n[ -n \"${{ matrix.profile }}\" ] && { sudo apt-get install -y -qq linux-tools-common linux-tools-$(uname -r) > /dev/null 2>&1; sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0; }\nciris-harness server ringing_time --binary bin/${{ matrix.v }} --scenarios .github/scen0710 --work \"$RUNNER_TEMP/w/ring\" > out.txt 2>&1; e=$?\ngrep -E '\"step\": \"ringing:(row|slow)|_NOT|Error' out.txt | cut -c1-9000; mkdir -p logs; for f in \"$RUNNER_TEMP\"/perf-*.data; do [ -f \"$f\" ] || continue; n=$(basename $f .data)\n  sudo perf report -i $f --no-children -g none --percent-limit 0.5 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -60 > logs/$n-self.txt\n  timeout 900 sudo perf report -i $f --children -g none --percent-limit 1.5 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -260 > logs/$n-with-children.txt; done\nsudo chown -R $USER logs\necho \"EXIT $e\"; exit $e\n"
+    - if: always()
+      run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/node.log "$RUNNER_TEMP"/w/*/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$(dirname "$f")").log"; done; ls logs | wc -l
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: logs-${{ github.job }}-${{ strategy.job-index }}
+        path: logs
+        retention-days: 14
+    needs: build
