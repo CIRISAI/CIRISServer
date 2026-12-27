@@ -4735,9 +4735,9 @@ impl RoomsHost {
         let mut sent = 0usize;
         let mut later = 0usize;
         for r in m.to.iter().filter(|r| r.to.key != own) {
-            // The recipient and the minter are seated under different heads
-            // (two people let in at the same moment): no grant can conclude
-            // before the heads are joined (#1124). Persist names it again.
+            // The heads held here do not seat the recipient and the minter,
+            // not even together: no grant can conclude yet. Persist names it
+            // again.
             let Some(head) = &r.head else {
                 later += 1;
                 continue;
@@ -4761,7 +4761,10 @@ impl RoomsHost {
                 }
             }
             let axis = GrantAxis::Epoch { community: &room.group, minter: &name.minter, epoch: name.epoch };
-            let placement = GrantAt::PrivateRoom { kind: GroupKind::Community, id: &room.group, head: &head.0, voice: vhead };
+            // Two people let in at the same moment are seated by no one head:
+            // the grant names them all (persist 63.7.0, #1124).
+            let further: Vec<Digest32> = r.further_heads.iter().map(|h| h.0).collect();
+            let placement = GrantAt::PrivateRoom { kind: GroupKind::Community, id: &room.group, head: &head.0, further_heads: &further, voice: vhead };
             let to = pr::GrantTo { voice: &r.to.voice, key: &r.to.key, roster: &cited };
             let d = match &m.entitling {
                 None => pr::key_grant_signed(&w.pen, signer_roster, &to, &axis, &placement, g.algorithm, &g.wrapped_dek, now_ms()),
@@ -8198,6 +8201,9 @@ impl RoomsHost {
             group: &room.group,
             member: &joiner,
             head: &head,
+            // One head, as before: naming a room's other heads too, which
+            // joins them, is not done yet (#1124).
+            further_heads: &[],
             effective_at_ms: at,
             asserted_at_ms: at,
             voice: speaks.room_voice(),
@@ -9450,6 +9456,9 @@ impl RoomsHost {
             group: &room.group,
             member,
             head: &head,
+            // One head, as before: naming a room's other heads too, which
+            // joins them, is not done yet (#1124).
+            further_heads: &[],
             effective_at_ms: at,
             asserted_at_ms: at,
             voice: speaks.room_voice(),
