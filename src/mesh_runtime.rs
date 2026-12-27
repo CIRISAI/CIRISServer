@@ -501,9 +501,41 @@ pub async fn republish_own_route_after_announce(node_key_id: &str) {
     }
 }
 
+const SERVER_CLASS: &str = crate::gone::persist::federation::types::device_class::SERVER;
+
+/// Whether the entry of an ANNOUNCED node, which anybody reads, says that it is a
+/// phone or a laptop. Asked of the Constitution on 2026-12-27; until it answers
+/// such an entry says `server`, as every node's did, and gives nothing away.
+const CLASS_AT_FEDERATION: bool = false;
+
+/// What kind of device the node's own `identity:occurrence` states, on a host of
+/// class `host` where the row in force states `stated`.
+///
+/// CC 6.1.5.3: with no list of the owner's, a personal node takes every cohort
+/// of its owner and a server takes no `self`. From 0.6 to 0.7.9 every node
+/// stated `server`, a person's phone and laptop too; nothing read it. From
+/// persist 63.8.0 on it decides, so every device has to state the truth one
+/// version earlier.
+///
+/// It goes one way only, from `server` to a more exact word to a person's device,
+/// so a node changes it twice at most, however its home is started: the app names
+/// the class and a start by hand does not. Each change lengthens the chain of
+/// rows with which a node introduces itself to a stranger, and past 32 it
+/// can't any more (`route_admission_too_large`).
+fn class_to_state(host: &'static str, stated: Option<&str>) -> &'static str {
+    use crate::gone::persist::federation::types::device_class::{ALL, LAPTOP, PHONE, SERVER};
+    let exact = |c: &str| match c {
+        PHONE | LAPTOP => 2,
+        SERVER => 0,
+        _ => 1,
+    };
+    let kept = stated.filter(|s| exact(s) >= exact(host)).and_then(|s| ALL.into_iter().find(|c| *c == s));
+    kept.unwrap_or(host)
+}
+
 /// Put the node's route row in the store when the one in force is not ours
-/// (first boot, or new transport / transit keys). Persist produces and
-/// admits it; the server only supplies the terms.
+/// (first boot, new transport / transit keys, or another device class). Persist
+/// produces and admits it; the server only supplies the terms.
 ///
 /// The row carries NO `dial_hints`: an announced node's route sits at
 /// `federation`, where anybody reads it, so a hint there would publish the
@@ -522,15 +554,35 @@ async fn ensure_own_route(
     use ciris_persist::federation::edition2::occurrence::{publish_bind, BindTerms};
 
     let now = wall_now_ms();
+    let dir = engine.federation_directory();
+    let held = ciris_persist::ask::reads::node_routes(dir.as_ref(), key_id).await;
+    // v62.0.3: a route row STATES its cohort_scope (None is refused for
+    // every bind but a first-bundle seat). Federation where a live owner
+    // binding of this node sits at federation (announced), else self.
+    // Where that does not read, a route in force stays as it is: only a new one
+    // needs the answer.
+    let announced = ciris_persist::ask::occurrence_plan::own_route_scope(dir.as_ref(), &key_id.to_owned())
+        .await
+        .map(|scope| matches!(scope, ciris_persist::ask::produce::BindingScope::Federation));
+    let says_class = announced.as_ref().is_ok_and(|a| !a || CLASS_AT_FEDERATION);
+    let mut class = if says_class { crate::backend::host_device_class() } else { SERVER_CLASS };
     let prior = match store.node_route(me, now).await {
         Ok(RouteAnswer::Usable { route, .. }) => {
+            let stated = held.as_ref().ok().and_then(|h| h.iter().find(|r| r.row.0 == route.row_id.0));
+            let stated = stated.map(|r| r.route.device_class.as_str());
+            // A serve seat's row is cited in the trust bundle and stays as it is.
+            let seat = stated.is_some_and(|s| s != class_to_state(class, stated))
+                && held_serve_seats(engine).await.iter().any(|k| k == key_id);
+            if says_class {
+                class = class_to_state(if seat { SERVER_CLASS } else { class }, stated);
+            }
             let same = route.reticulum_x25519_pubkey[..] == transport.reticulum_x25519_pubkey[..]
                 && route.reticulum_ed25519_pubkey[..] == transport.reticulum_ed25519_pubkey[..]
                 && transport
                     .transit_xwing_pubkey
                     .as_deref()
                     .is_some_and(|t| t == &route.transit_xwing_pubkey[..]);
-            if same && !force {
+            if same && !force && (announced.is_err() || stated.is_none_or(|s| s == class)) {
                 tracing::info!(row = %hex::encode(route.row_id.0), "mesh: own route in force, kept");
                 return Ok(());
             }
@@ -545,7 +597,6 @@ async fn ensure_own_route(
             None
         }
     };
-    let dir = engine.federation_directory();
     // WHAT THE NEW ROW NAMES. With a route in force it names that row. With
     // none in force it names the node's roster head AND every route row the
     // node holds about itself (`refs.head` and `refs.further_heads`).
@@ -569,9 +620,12 @@ async fn ensure_own_route(
                     .map_err(|e| anyhow!("read the node's roster heads: {e}"))?
                     .ok_or_else(|| anyhow!("own key:record is not held (register_self_key first)"))?;
             let roster_tips = further.len() + 1;
-            match ciris_persist::ask::reads::node_routes(dir.as_ref(), key_id).await {
+            match held {
                 Ok(held) => {
                     for r in held {
+                        if says_class {
+                            class = class_to_state(class, Some(&r.route.device_class));
+                        }
                         if r.row != head && !further.contains(&r.row) {
                             further.push(r.row);
                         }
@@ -592,22 +646,17 @@ async fn ensure_own_route(
             (head, further)
         }
     };
-    // v62.0.3: a route row STATES its cohort_scope (None is refused for
-    // every bind but a first-bundle seat). Federation where a live owner
-    // binding of this node sits at federation (announced), else self.
-    let cohort_scope = match ciris_persist::ask::occurrence_plan::own_route_scope(dir.as_ref(), &key_id.to_owned())
-        .await
-        .map_err(|e| anyhow!("own route scope: {e}"))?
-    {
-        ciris_persist::ask::produce::BindingScope::Federation => "federation",
-        _ => "self",
+    let cohort_scope = match announced {
+        Ok(true) => "federation",
+        Ok(false) => "self",
+        Err(e) => return Err(anyhow!("own route scope: {e}")),
     };
     let terms = BindTerms {
         author: key_id.to_owned(),
         cohort_scope: Some(cohort_scope.into()),
         identity_key_id: key_id.to_owned(),
         occurrence_key_id: key_id.to_owned(),
-        device_class: "server".into(),
+        device_class: class.into(),
         asserted_at_ms: u64::try_from(now).unwrap_or(0),
         transport: Some(transport),
         head: Some(head),
@@ -621,7 +670,7 @@ async fn ensure_own_route(
     let out = publish_bind(dir.as_ref(), Some(signer), Some(signer), &terms)
         .await
         .map_err(|e| anyhow!("publish_bind (own route): {} / {e}", e.kind()))?;
-    tracing::info!(row = %out.row_id, landed = out.landed, cohort_scope, "mesh: own route published (publish_bind)");
+    tracing::info!(row = %out.row_id, landed = out.landed, cohort_scope, class, "mesh: own route published (publish_bind)");
     Ok(())
 }
 
@@ -2030,5 +2079,30 @@ mod direct_settings_tests {
         let named = direct_settings(false, None, &seats, Some("192.0.2.5:5000"), None, &seats).rns.unwrap();
         assert!(named.facilitators.is_empty(), "one named by hand stays the only one");
         assert!(direct_settings(false, None, &seats, Some("off"), None, &seats).rns.is_none());
+    }
+}
+
+#[cfg(test)]
+mod class_tests {
+    use super::class_to_state;
+
+    #[test]
+    fn a_node_states_what_it_is_and_a_persons_device_stays_one() {
+        assert_eq!(class_to_state("phone", None), "phone");
+        assert_eq!(class_to_state("server", None), "server");
+        assert_eq!(class_to_state("phone", Some("server")), "phone", "every node before 0.7.10 said so");
+        assert_eq!(class_to_state("laptop", Some("server")), "laptop");
+        assert_eq!(class_to_state("server", Some("laptop")), "laptop", "the same home started by hand");
+        assert_eq!(class_to_state("laptop", Some("phone")), "phone");
+        // Whatever the starts say, a node changes it twice at most.
+        for starts in [["server", "embedded", "server", "laptop", "server", "phone", "embedded", "laptop"], ["laptop", "server", "laptop", "phone", "server", "laptop", "phone", "server"]] {
+            let (mut stated, mut changes) = ("server", 0);
+            for host in starts {
+                let next = class_to_state(host, Some(stated));
+                changes += usize::from(next != stated);
+                stated = next;
+            }
+            assert!(changes <= 2 && stated == "laptop", "{starts:?}: {changes} changes, {stated}");
+        }
     }
 }
