@@ -141,25 +141,32 @@ pub fn video_max_people(said: usize) -> usize {
 }
 
 /// Whether there may be video among `people` people here at `now`, and in a call
-/// of how many at most. `own`, `others`: with how many this app does it and all
-/// the others do, `None` where that is not said. They have [`VIDEO_WORD_WAIT`]
-/// to say it, which `since` keeps; a number that is too small needs no waiting.
+/// of how many at most. `own`: with how many this app does it, if it has said
+/// so. `others`: the least any of the others has said, and whether all have; they
+/// have [`VIDEO_WORD_WAIT`] to say it, which `since` keeps. What is said counts at
+/// once: a number too small needs no waiting for the rest.
 fn video_among(
     people: usize,
     own: Option<usize>,
-    others: Option<usize>,
+    others: (usize, bool),
     since: &mut Option<std::time::Instant>,
     now: std::time::Instant,
 ) -> VideoNow {
-    let own_most = video_max_people(own.unwrap_or(crate::video_limits::VIDEO_PEOPLE_UNSAID));
-    let most = own_most.min(video_max_people(others.unwrap_or(crate::video_limits::VIDEO_PEOPLE_UNSAID)));
-    let cause = if own.is_none() || others.is_none() { VIDEO_ALL_MUST_UPDATE } else { VIDEO_DEVICE_LIMIT };
-    if people <= most || others.is_some() {
+    use crate::video_limits::VIDEO_PEOPLE_UNSAID;
+    let (least, all) = others;
+    let said = video_max_people(own.unwrap_or(VIDEO_PEOPLE_UNSAID).min(least));
+    let silent = !all && people > VIDEO_PEOPLE_UNSAID;
+    let silent = if silent {
+        now.duration_since(*since.get_or_insert(now)) >= VIDEO_WORD_WAIT
+    } else {
         *since = None;
-        return VideoNow { ok: people <= most, people, most, cause };
+        false
+    };
+    if silent {
+        return VideoNow { ok: false, people, most: VIDEO_PEOPLE_UNSAID, cause: VIDEO_ALL_MUST_UPDATE };
     }
-    let waits = now.duration_since(*since.get_or_insert(now)) < VIDEO_WORD_WAIT;
-    VideoNow { ok: waits && people <= own_most, people, most, cause }
+    let cause = if own.is_none() { VIDEO_ALL_MUST_UPDATE } else { VIDEO_DEVICE_LIMIT };
+    VideoNow { ok: people <= said, people, most: said, cause }
 }
 
 /// Whether there may be video in a call now.
@@ -3360,8 +3367,11 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
                 let said = (v.ok, (!v.ok).then_some((v.cause, v.most)));
                 if last_video != Some(said) {
                     last_video = Some(said);
-                    let m = json!({ "type": "video_allowed", "allowed": v.ok, "people": v.people,
-                                    "max_people": v.most, "reason_id": VIDEO_NOT_NOW, "cause": v.cause });
+                    let mut m = json!({ "type": "video_allowed", "allowed": v.ok, "people": v.people,
+                                        "max_people": v.most, "reason_id": VIDEO_NOT_NOW });
+                    if !v.ok {
+                        m["cause"] = json!(v.cause);
+                    }
                     if out_w.send(Message::Text(m.to_string().into())).await.is_err() {
                         break;
                     }
@@ -3941,19 +3951,23 @@ mod tests {
             assert_eq!(v.people, people);
             (v.ok, v.most, if v.cause == VIDEO_DEVICE_LIMIT { "device" } else { "update" })
         };
-        let (all, wait) = (Some(usize::MAX), VIDEO_WORD_WAIT);
-        assert_eq!(at(1, None, all, t), (true, 2, "update"));
-        assert_eq!(at(2, Some(4), None, t), (true, 2, "update"), "two people, one with an older app");
-        assert_eq!(at(3, None, Some(4), t), (false, 2, "update"), "this app is the older one: at once");
+        let (nobody, wait) = ((usize::MAX, true), VIDEO_WORD_WAIT);
+        assert_eq!(at(1, None, nobody, t), (true, 2, "update"));
+        assert!(at(2, Some(4), (usize::MAX, false), t + wait * 9).0, "two people, one with an older app");
+        assert_eq!(at(3, None, (4, true), t), (false, 2, "update"), "this app is the older one: at once");
         // A third joins, whose word has not come yet.
-        assert_eq!(at(3, Some(4), None, t), (true, 2, "update"));
-        assert_eq!(at(3, Some(4), Some(4), t + wait / 2), (true, 4, "device"), "it came");
-        assert_eq!(at(4, Some(4), None, t + wait), (true, 2, "update"), "the time counts anew for the fourth");
-        assert_eq!(at(4, Some(4), None, t + wait * 2), (false, 2, "update"), "who stays silent is an older one");
-        assert_eq!(at(4, Some(4), Some(4), t + wait * 3), (true, 4, "device"));
-        assert_eq!(at(4, Some(4), Some(3), t + wait * 3), (false, 3, "device"), "said: no waiting");
-        assert_eq!(at(3, Some(4), Some(3), t + wait * 3), (true, 3, "device"));
-        assert!(!at(5, Some(4), Some(4), t).0);
+        assert!(at(3, Some(4), (4, false), t).0);
+        assert_eq!(at(3, Some(4), (4, true), t + wait / 2), (true, 4, "device"), "it came");
+        assert!(at(4, Some(4), (4, false), t + wait).0, "the time counts anew for the fourth");
+        assert_eq!(at(4, Some(4), (4, false), t + wait * 2), (false, 2, "update"), "who stays silent is an older one");
+        assert_eq!(at(4, Some(4), (4, true), t + wait * 3), (true, 4, "device"));
+        assert_eq!(at(4, Some(4), (3, true), t + wait * 3), (false, 3, "device"), "said: no waiting");
+        assert_eq!(at(3, Some(4), (3, true), t + wait * 3), (true, 3, "device"));
+        assert!(!at(5, Some(4), (4, true), t + wait * 3).0);
+        // All say 2, and a third joins: the same reason before and after its word.
+        assert_eq!(at(3, Some(2), (2, false), t + wait * 4), (false, 2, "device"));
+        assert_eq!(at(3, Some(2), (2, true), t + wait * 4), (false, 2, "device"));
+        assert_eq!(at(3, Some(4), (2, false), t + wait * 4), (false, 2, "device"), "another one has said 2");
     }
 
     #[test]
