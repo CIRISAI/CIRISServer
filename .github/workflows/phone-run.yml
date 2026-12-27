@@ -19,66 +19,58 @@ jobs:
       max-parallel: 8
       matrix:
         include:
-        - name: 0.7.9, 0.6 Mbit, 30 and 200 kbit
-          cells: 2:key2500x250f15,2:key8000x1450f15,2:key8000x1450f15,2:key8000x1450f15
-          secs: 80
-          uplink: rate 600kbit delay 30ms limit 40
+        - name: 0.7.9, no limit, 200 300 400
+          cells: 2:key8000x1450f15,2:key12000x2170f15,2:key16000x3000f15
+          secs: 70
           obey: '0'
           nodes: '2'
           relay: '0'
           bin: old
-        - name: 0.7.9, 0.6 Mbit, 300 and 400 kbit
-          cells: 2:key12000x2170f15,2:key12000x2170f15,2:key16000x3000f15,2:key16000x3000f15
-          secs: 80
-          uplink: rate 600kbit delay 30ms limit 40
+          who: ooo
+        - name: 0.7.9, mobile, 8 Mbit, no loss, 200 300 400
+          cells: 2:key8000x1450f15,2:key12000x2170f15,2:key16000x3000f15
+          secs: 70
+          uplink: rate 8mbit delay 35ms 10ms limit 600
           obey: '0'
           nodes: '2'
           relay: '0'
           bin: old
-        - name: 0.7.10, 0.6 Mbit, 200 to 400 kbit
-          cells: 2:key8000x1450f15,2:key12000x2170f15,2:key16000x3000f15,2:key16000x3000f15
-          secs: 80
-          uplink: rate 600kbit delay 30ms limit 40
+        - name: 0.7.9, 2 Mbit, large buffer, 200 300 400
+          cells: 2:key8000x1450f15,2:key12000x2170f15,2:key16000x3000f15
+          secs: 70
+          uplink: rate 2mbit delay 15ms limit 600
           obey: '0'
           nodes: '2'
           relay: '0'
-          bin: new
-        - name: 0.7.9, 1 Mbit, 30 and 200 kbit
-          cells: 2:key2500x250f15,2:key8000x1450f15,2:key8000x1450f15,2:key8000x1450f15
-          secs: 80
+          bin: old
+        - name: 0.7.9, 1 Mbit, large buffer, 200 300 400
+          cells: 2:key8000x1450f15,2:key12000x2170f15,2:key16000x3000f15
+          secs: 70
+          uplink: rate 1mbit delay 20ms limit 400
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.9, 0.6 Mbit, large buffer, 100 200 300
+          cells: 2:key5000x690f15,2:key8000x1450f15,2:key12000x2170f15
+          secs: 70
+          uplink: rate 600kbit delay 30ms limit 300
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.9, 1 Mbit, 100 100 200
+          cells: 2:key5000x690f15,2:key5000x690f15,2:key8000x1450f15
+          secs: 70
           uplink: rate 1mbit delay 20ms limit 60
           obey: '0'
           nodes: '2'
           relay: '0'
           bin: old
-        - name: 0.7.9, 1 Mbit, 300 and 400 kbit
-          cells: 2:key12000x2170f15,2:key12000x2170f15,2:key16000x3000f15,2:key16000x3000f15
-          secs: 80
-          uplink: rate 1mbit delay 20ms limit 60
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-        - name: 0.7.10, 1 Mbit, 200 to 400 kbit
-          cells: 2:key8000x1450f15,2:key12000x2170f15,2:key16000x3000f15,2:key16000x3000f15
-          secs: 80
-          uplink: rate 1mbit delay 20ms limit 60
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: new
-        - name: 0.7.9, 2 Mbit, 400 kbit
-          cells: 2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
-          secs: 80
-          uplink: rate 2mbit delay 15ms limit 80
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-        - name: 0.7.9, mobile, 8 Mbit, 1 % lost, 400 kbit
-          cells: 2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
-          secs: 80
-          uplink: rate 8mbit delay 35ms 10ms loss 1% limit 200
+        - name: 0.7.9, 0.6 Mbit, 100
+          cells: 2:key5000x690f15,2:key5000x690f15,2:key5000x690f15
+          secs: 70
+          uplink: rate 600kbit delay 30ms limit 40
           obey: '0'
           nodes: '2'
           relay: '0'
