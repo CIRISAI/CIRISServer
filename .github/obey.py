@@ -58,4 +58,10 @@ sub("ext/call_scale_scenarios.py", [
      'if os.environ.get("HARNESS_SCALE_RELAY") == "1":\n'
      '    TOPOLOGIES["scale-codes-only"]["nodes"] = [{"id": "canonical", "canonical": True, "claim": True}] + [\n'
      '        {"id": f"p{i:02d}", "hidden": True} for i in range(_need())]\n')])
+sub("av_clip.py", [
+    ('        k, d = (int(x) for x in name[3:].split("x"))\n',
+     '        slow = name.endswith("f15")\n'
+     '        k, d = (int(x) for x in name[3:].removesuffix("f15").split("x"))\n'),
+    ('        return {"fps": 30, "frames": [blob[:k]] + [blob[:d]] * 59, "keys": {0}}\n',
+     '        return {"fps": 15 if slow else 30, "frames": [blob[:k]] + [blob[:d]] * (29 if slow else 59), "keys": {0}}\n')])
 print("the harness obeys now")

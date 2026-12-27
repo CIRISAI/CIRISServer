@@ -1,14 +1,14 @@
-name: four-run
+name: four-b
 'on':
   push:
     branches:
-    - test/0710-four
+    - test/0710-four-b
 permissions:
   contents: read
   packages: read
 env:
-  EDGE: 634470c8
-  PERSIST: v63.6.0
+  EDGE: 786a17e5
+  PERSIST: tag = "v63.6.1"
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -16,7 +16,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/harness-build-setup
-    - run: 'cargo update -p ciris-edge 2>&1 | tail -6
+    - run: 'cargo update -p ciris-edge -p ciris-persist 2>&1 | tail -6
 
         cargo build --profile harness --bin ciris-server --message-format short
 
@@ -35,65 +35,107 @@ jobs:
     timeout-minutes: 75
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 14
       matrix:
         include:
-        - name: 4 people, through a relay, 3 Mbit
-          cells: 4:key8000x1200,4:key8000x1200
-          secs: 150
-          uplink: rate 3mbit delay 15ms limit 80
-          obey: '2'
-          nodes: '4'
-          relay: '1'
-        - name: 4 people, through a relay, 5 Mbit
-          cells: 4:key8000x1200,4:key8000x1200,4:key20000x2200,4:key20000x2200
-          secs: 150
-          uplink: rate 5mbit delay 15ms limit 80
-          obey: '2'
-          nodes: '4'
-          relay: '1'
-        - name: 4 people, through a relay, 10 Mbit
-          cells: 4:key20000x2200,4:key20000x2200,4:key60000x10000,4:key60000x10000
-          secs: 150
-          uplink: rate 10mbit delay 10ms limit 120
-          obey: '2'
-          nodes: '4'
-          relay: '1'
-        - name: 3 people, through a relay, 5 Mbit
-          cells: 3:key8000x1200,3:key20000x2200
-          secs: 150
-          uplink: rate 5mbit delay 15ms limit 80
-          obey: '2'
-          nodes: '3'
-          relay: '1'
-        - name: 4 people, one passes on, 3 Mbit
-          cells: 4:key8000x1200,4:key8000x1200
-          secs: 150
-          uplink: rate 3mbit delay 15ms limit 80
-          obey: '2'
-          nodes: '4'
-          relay: '0'
-        - name: 4 people, one passes on, 5 Mbit
-          cells: 4:key8000x1200,4:key8000x1200,4:key20000x2200,4:key20000x2200
-          secs: 150
-          uplink: rate 5mbit delay 15ms limit 80
-          obey: '2'
-          nodes: '4'
-          relay: '0'
-        - name: 4 people, one passes on, 10 Mbit
-          cells: 4:key20000x2200,4:key20000x2200,4:key60000x10000,4:key60000x10000
-          secs: 150
+        - name: 4 people, one passes on, 10 Mbit, 500 kbit, 1
+          cells: 4:key20000x3620f15,4:key20000x3620f15,4:key20000x3620f15,4:key20000x3620f15,4:key20000x3620f15
+          secs: 180
           uplink: rate 10mbit delay 10ms limit 120
           obey: '2'
           nodes: '4'
           relay: '0'
-        - name: 3 people, one passes on, 5 Mbit
-          cells: 3:key8000x1200,3:key20000x2200
-          secs: 150
+        - name: 4 people, one passes on, 10 Mbit, 500 kbit, 2
+          cells: 4:key20000x3620f15,4:key20000x3620f15,4:key20000x3620f15,4:key20000x3620f15,4:key20000x3620f15
+          secs: 180
+          uplink: rate 10mbit delay 10ms limit 120
+          obey: '2'
+          nodes: '4'
+          relay: '0'
+        - name: 4 people, one passes on, 10 Mbit, 2.4 Mbit, 1
+          cells: 4:key60000x10000,4:key60000x10000,4:key60000x10000,4:key60000x10000,4:key60000x10000
+          secs: 180
+          uplink: rate 10mbit delay 10ms limit 120
+          obey: '2'
+          nodes: '4'
+          relay: '0'
+        - name: 4 people, one passes on, 10 Mbit, 2.4 Mbit, 2
+          cells: 4:key60000x10000,4:key60000x10000,4:key60000x10000,4:key60000x10000,4:key60000x10000
+          secs: 180
+          uplink: rate 10mbit delay 10ms limit 120
+          obey: '2'
+          nodes: '4'
+          relay: '0'
+        - name: 4 people, one passes on, 5 Mbit, 300 kbit
+          cells: 4:key12000x2170f15,4:key12000x2170f15,4:key12000x2170f15,4:key12000x2170f15,4:key12000x2170f15
+          secs: 180
+          uplink: rate 5mbit delay 15ms limit 80
+          obey: '2'
+          nodes: '4'
+          relay: '0'
+        - name: 4 people, one passes on, 5 Mbit, 500 kbit
+          cells: 4:key20000x3620f15,4:key20000x3620f15,4:key20000x3620f15,4:key20000x3620f15,4:key20000x3620f15
+          secs: 180
+          uplink: rate 5mbit delay 15ms limit 80
+          obey: '2'
+          nodes: '4'
+          relay: '0'
+        - name: 4 people, one passes on, 3 Mbit, 150 kbit
+          cells: 4:key6000x1080f15,4:key6000x1080f15,4:key6000x1080f15,4:key6000x1080f15,4:key6000x1080f15
+          secs: 180
+          uplink: rate 3mbit delay 15ms limit 80
+          obey: '2'
+          nodes: '4'
+          relay: '0'
+        - name: 4 people, one passes on, 3 Mbit, 300 kbit
+          cells: 4:key12000x2170f15,4:key12000x2170f15,4:key12000x2170f15,4:key12000x2170f15,4:key12000x2170f15
+          secs: 180
+          uplink: rate 3mbit delay 15ms limit 80
+          obey: '2'
+          nodes: '4'
+          relay: '0'
+        - name: 4 people, relay, 10 Mbit, 500 kbit
+          cells: 4:key20000x3620f15,4:key20000x3620f15,4:key20000x3620f15,4:key20000x3620f15,4:key20000x3620f15
+          secs: 180
+          uplink: rate 10mbit delay 10ms limit 120
+          obey: '2'
+          nodes: '4'
+          relay: '1'
+        - name: 4 people, relay, 10 Mbit, 2.4 Mbit
+          cells: 4:key60000x10000,4:key60000x10000,4:key60000x10000,4:key60000x10000,4:key60000x10000
+          secs: 180
+          uplink: rate 10mbit delay 10ms limit 120
+          obey: '2'
+          nodes: '4'
+          relay: '1'
+        - name: 4 people, relay, 5 Mbit, 300 kbit
+          cells: 4:key12000x2170f15,4:key12000x2170f15,4:key12000x2170f15,4:key12000x2170f15,4:key12000x2170f15
+          secs: 180
+          uplink: rate 5mbit delay 15ms limit 80
+          obey: '2'
+          nodes: '4'
+          relay: '1'
+        - name: 3 people, one passes on, 10 Mbit, 2.4 Mbit
+          cells: 3:key60000x10000,3:key60000x10000,3:key60000x10000,3:key60000x10000,3:key60000x10000
+          secs: 180
+          uplink: rate 10mbit delay 10ms limit 120
+          obey: '2'
+          nodes: '3'
+          relay: '0'
+        - name: 3 people, one passes on, 5 Mbit, 300 kbit
+          cells: 3:key12000x2170f15,3:key12000x2170f15,3:key12000x2170f15,3:key12000x2170f15,3:key12000x2170f15
+          secs: 180
           uplink: rate 5mbit delay 15ms limit 80
           obey: '2'
           nodes: '3'
           relay: '0'
+        - name: 4 people, one of them on 0.7.9, no limit, 500 kbit
+          cells: 4:key20000x3620f15,4:key20000x3620f15,4:key20000x3620f15
+          secs: 100
+          obey: '2'
+          nodes: '4'
+          relay: '0'
+          who: non
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
