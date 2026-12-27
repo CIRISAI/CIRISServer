@@ -266,6 +266,14 @@ impl RoomsHost {
         RowId::of_statement(statement).ok_or_else(|| write_failed("identity:occurrence", "no row id"))
     }
 
+    /// Put a statement about who another node of the person belongs to.
+    ///
+    /// # Errors
+    /// The door's.
+    pub(crate) async fn take_node_row(&self, st: &[u8]) -> Result<(), Refusal> {
+        self.put_kept(st, "who a node of the person belongs to").await.map(|_| ())
+    }
+
     /// **A**: put the device's voice of the occurrence row it was seated by.
     /// Refused unless it is a voice of `row` signed by `device`.
     ///

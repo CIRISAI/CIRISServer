@@ -393,6 +393,59 @@ async fn a_portable_keyset_is_created_with_its_first_record_and_claims_a_node() 
     assert_eq!(listing(&keys), made, "the claim wrote nothing to the keyset's folder");
 }
 
+/// **Two private nodes of one person learn of each other at a join.** A private
+/// binding is given only to a node known to be the person's, so two private nodes
+/// that hold only their own would wait for each other: a device added by code got
+/// nothing of the person's until one of them was announced. The join hands both
+/// over; and it takes nothing about any other node.
+#[tokio::test]
+async fn two_private_nodes_learn_of_each_other_from_the_rows_a_join_hands_over() {
+    let (dir, person, record) = minted_person().await;
+    let iref = ciris_server::auth::ownership::person_iref(&person).await.expect("iref");
+    let drafting = scratch(&dir).await;
+    person_key_record(&drafting, &person, Some(&record)).await.expect("the person's record");
+    let ((a, node_a), (b, node_b), (_, node_c)) = (node().await, node().await, node().await);
+    for (engine, node) in [(&a, &node_a), (&b, &node_b)] {
+        let binding = build_signed_owner_binding(&drafting, &person, node, &scopes(), "self").await.expect("private binding");
+        apply_signed_owner_binding(engine, node, "self", Default::default(), &binding).await.expect("bound");
+    }
+    assert_eq!(node_owner(&a, &node_b).await.expect("reading"), None, "the first node doesn't know the second one is theirs");
+
+    let rows_a = ciris_server::add_device::node_rows(&a, &node_a, &iref).await.expect("rows of the first");
+    let rows_b = ciris_server::add_device::node_rows(&b, &node_b, &iref).await.expect("rows of the second");
+    for (rows, engine) in [(&rows_a, &b), (&rows_b, &a)] {
+        for st in rows {
+            engine.put_edition2_statement(st, None).await.expect("the door takes it");
+        }
+    }
+    assert_eq!(node_owner(&a, &node_b).await.expect("reading"), Some(iref.clone()));
+    assert_eq!(node_owner(&b, &node_a).await.expect("reading"), Some(iref.clone()));
+
+    for st in &rows_b {
+        assert!(!ciris_server::add_device::is_node_row(st, &node_a, &iref), "a row of another node is not taken for this one");
+        assert!(!ciris_server::add_device::is_node_row(st, &node_c, &iref));
+    }
+    assert!(!ciris_server::add_device::is_node_row(&record, &node_b, &iref), "nor is the person's own record");
+}
+
+/// Both bindings of a new device's node go in one answer, and one answer over the
+/// mesh holds 8 KiB.
+#[tokio::test]
+async fn both_bindings_of_a_new_node_fit_in_one_answer() {
+    let (dir, person, record) = minted_person().await;
+    let iref = ciris_server::auth::ownership::person_iref(&person).await.expect("iref");
+    let drafting = scratch(&dir).await;
+    person_key_record(&drafting, &person, Some(&record)).await.expect("the person's record");
+    let (_, node) = node().await;
+    let mut made = Vec::new();
+    for scope in ["self", "federation"] {
+        let binding = build_signed_owner_binding(&drafting, &person, &node, &scopes(), scope).await.expect("binding");
+        made.push(hex::decode(&binding.statement_hex).expect("hex"));
+    }
+    let answer = ciris_server::add_device::owner_binding_answer(&made[0], &made[1], &iref);
+    assert!(answer.len() <= ciris_edge::mesh::frame::MAX_OPAQUE_PAYLOAD, "{} bytes", answer.len());
+}
+
 /// **The owner's claim DRAFTED again writes no second binding** (CIRISServer#1043;
 /// registry-us, 2026-12-20). The command-line claim drafts a new binding each
 /// time it runs (`build_signed_owner_binding`: a later `asserted_at`, so

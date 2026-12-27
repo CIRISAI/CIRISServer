@@ -88,6 +88,8 @@ pub const AWAIT_TTL: Duration = Duration::from_secs(15 * 60);
 /// What an answer may carry (edge's `MAX_OPAQUE_PAYLOAD` is 8 KiB; the rest
 /// is the map around it).
 const ANSWER_BUDGET: usize = 7_600;
+/// The most statements about its owner one node takes from another at a join.
+const NODE_ROWS_MAX: u64 = 16;
 /// A node asks its person's other nodes for the person's rooms this long
 /// after it starts, then this often (CIRISServer#976). A node whose key in a
 /// room becomes seated also tells them at once, so the timer is only for a
@@ -1145,7 +1147,7 @@ impl AddDevice {
                 // it takes one statement, and could not announce itself later.
                 Ok(st) if p.get_text("private_first").is_some() => (
                     Status::Ok,
-                    cde::encode(&crate::rooms::map(vec![("statement", b(&st.private)), ("public", b(&st.public)), ("person", s(&person))])),
+                    owner_binding_answer(&st.private, &st.public, &person),
                 ),
                 Ok(st) => (
                     Status::Ok,
@@ -1153,7 +1155,112 @@ impl AddDevice {
                 ),
                 Err(e) => said("add_device.owner_binding_unavailable", e),
             },
+            // Both nodes may be private, and a private binding goes only to a
+            // node that is known to be the person's: each would wait for the
+            // other's. So they are handed over here, one by one.
+            "node_rows" => match self.own_node_rows().await {
+                Ok(rows) => {
+                    let i = p.get_text("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).unwrap_or(usize::MAX);
+                    let mut m = vec![("count", Value::Uint(rows.len() as u64))];
+                    if let Some(st) = rows.get(i) {
+                        m.push(("statement", b(st)));
+                    }
+                    (Status::Ok, cde::encode(&crate::rooms::map(m)))
+                }
+                Err(e) => said("add_device.owner_binding_unavailable", e),
+            },
+            "node_row" => self.on_node_row(&p, &req.sender_key_id, &person).await,
             other => said("add_device.malformed_body", format!("unknown op {other}")),
+        }
+    }
+
+    /// [`node_rows`] of this node.
+    async fn own_node_rows(&self) -> Result<Vec<Vec<u8>>, String> {
+        let engine = &self.rooms.engine;
+        let me = engine.local_derived_key_id().await.map_err(|e| format!("this node's key id: {e}"))?;
+        let person = crate::auth::ownership::node_owner(engine, &me).await?.ok_or("this node has no owner")?;
+        node_rows(engine, &me, &person).await
+    }
+
+    /// Ask the seat door of another node of the person. It answers one request at
+    /// a time: `Busy` while the previous one is still in hand is a wait, not a
+    /// refusal.
+    async fn ask_own_node(&self, destination: [u8; 16], node_kid: &[u8; 32], p: &Value) -> Result<(Status, Vec<u8>), String> {
+        let body = cde::encode(p);
+        let mut tries = 0;
+        loop {
+            let g = self.mesh.handle().await;
+            let out = match g.as_ref() {
+                Some(h) => h.request(destination, node_kid, SEAT_KIND, body.clone(), SEAT_TIMEOUT).await.map_err(|e| format!("{e:?}")),
+                None => return Err(String::from("the mesh stopped")),
+            };
+            drop(g);
+            match out {
+                Ok((Status::Busy, _)) if tries < 20 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// B, once its node is the person's: take the other node's owner binding and
+    /// give it this one's. The join stands without it; the giving is made up for
+    /// later ([`Self::seat_in_rooms_at`]).
+    async fn exchange_node_rows(&self, target: &Target, device: &str) {
+        let other = ciris_verify_core::edition2::identity_ref(&target.node_kid);
+        let (mut taken, mut i, mut count) = (0usize, 0u64, 1u64);
+        while i < count.min(NODE_ROWS_MAX) {
+            let question = crate::rooms::map(vec![("op", s("node_rows")), ("device", s(device)), ("index", Value::Uint(i))]);
+            i += 1;
+            let Ok((Status::Ok, body)) = self.ask_own_node(target.destination, &target.node_kid, &question).await else {
+                // From before 0.7.10: it does not know the question, and gave a
+                // public binding, by which it learns of this node over the mesh.
+                tracing::info!(node = %other, "add-device: the other node gave no statement of its owner");
+                break;
+            };
+            let Ok(v) = cde::decode(&body) else { break };
+            count = v.get_text("count").and_then(Value::as_u64).unwrap_or(0);
+            let Some(st) = bytes_of(&v, "statement").filter(|st| is_node_row(st, &other, &target.person)) else { continue };
+            match self.rooms.take_node_row(&st).await {
+                Ok(()) => taken += 1,
+                Err(r) => tracing::warn!(node = %other, reason = r.reason, detail = %r.detail, "add-device: a statement of the other node's owner was not kept"),
+            }
+        }
+        let given = self.give_node_rows(target.destination, &target.node_kid, device).await;
+        tracing::info!(node = %other, taken, given, "add-device: the two nodes told each other that they are the person's");
+    }
+
+    /// Hand another node of the person what says that this one is theirs too.
+    async fn give_node_rows(&self, destination: [u8; 16], node_kid: &[u8; 32], device: &str) -> usize {
+        let own = match self.own_node_rows().await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %e, "add-device: this node's owner binding could not be read to hand it over");
+                return 0;
+            }
+        };
+        let mut given = 0;
+        for st in &own {
+            let row = crate::rooms::map(vec![("op", s("node_row")), ("device", s(device)), ("statement", b(st))]);
+            match self.ask_own_node(destination, node_kid, &row).await {
+                Ok((Status::Ok, _)) => given += 1,
+                other => tracing::info!(answer = ?other.map(|a| a.0), "add-device: the other node did not take a statement of this node's owner"),
+            }
+        }
+        given
+    }
+
+    /// A node says that it is this person's. The door reads the signatures; what
+    /// is about another node, or by somebody else, is not looked at.
+    async fn on_node_row(&self, p: &Value, sender: &str, person: &str) -> (Status, Vec<u8>) {
+        let Some(st) = bytes_of(p, "statement").filter(|st| is_node_row(st, sender, person)) else {
+            return said("add_device.malformed_body", String::from("not a statement that the sender's node is the person's"));
+        };
+        match self.rooms.take_node_row(&st).await {
+            Ok(()) => (Status::Ok, cde::encode(&crate::rooms::map(vec![]))),
+            Err(r) => said(seat_reason(r.reason), r.detail),
         }
     }
 
@@ -1468,6 +1575,12 @@ impl AddDevice {
                     // pass and with its own back-off, for this node; another
                     // node of the person does its own. Not signed twice.
                     tracing::debug!(node = %node, contact = %contact, "catch-up: an owner binding to a contact is owed (addressed by the contact pass)");
+                }
+                // Both are done, and not here: each device takes its own key in the
+                // person's rooms ([`Self::follow_person_rooms`]), and the keys of a
+                // room are handed on at the start of this pass.
+                other @ (ciris_persist::ask::owed::OwedAct::RoomSeat { .. } | ciris_persist::ask::owed::OwedAct::EpochGrant { .. }) => {
+                    tracing::debug!(duty = owed_act_name(other), "catch-up: owed, and done by another pass");
                 }
                 other => {
                     // A duty this catch-up does not do (persist adds new
@@ -1944,12 +2057,16 @@ impl AddDevice {
     /// word that the sender's rooms changed. Anything else is refused as a
     /// request no join waits for.
     async fn on_own_node(&self, op: &str, device: &str, p: &Value, sender: &str) -> (Status, Vec<u8>) {
-        if !matches!(op, "rooms" | "room_key" | "room_key_done" | "rooms_changed" | "address_contact" | "end_contact" | "occurrence_for" | "binding_for" | "invites" | "invite_part" | "invite_claim" | "voice_proof") {
+        if !matches!(op, "rooms" | "room_key" | "room_key_done" | "rooms_changed" | "address_contact" | "end_contact" | "occurrence_for" | "binding_for" | "invites" | "invite_part" | "invite_claim" | "voice_proof" | "node_row") {
             return said("add_device.not_awaiting", device);
         }
         let Some((person, nodes)) = self.own_other_nodes().await else {
             return said("add_device.not_awaiting", device);
         };
+        // A device whose join ended before this node had this: it says so again.
+        if op == "node_row" {
+            return self.on_node_row(p, sender, &person).await;
+        }
         if !nodes.iter().any(|n| n == sender) {
             return said("add_device.not_awaiting", device);
         }
@@ -2307,7 +2424,11 @@ impl AddDevice {
                         )
                         .await;
                     drop(g);
-                    self.bind_node(&target.person, a).await
+                    let bound = self.bind_node(&target.person, a).await;
+                    if matches!(bound.state.as_str(), "bound" | "already_owned") {
+                        self.exchange_node_rows(&target, &device).await;
+                    }
+                    bound
                 }
                 None => NodeOwner::refused("add_device.no_transport", String::from("the mesh stopped")),
             }
@@ -2390,28 +2511,7 @@ impl AddDevice {
         device: &str,
         at_join: bool,
     ) -> (usize, usize) {
-        // The owner's seat door answers one request at a time: `Busy` while
-        // the previous one is still in hand is a wait, not a refusal.
-        let ask = |p: Value| async move {
-            let body = cde::encode(&p);
-            let mut tries = 0;
-            loop {
-                let g = self.mesh.handle().await;
-                let out = match g.as_ref() {
-                    Some(h) => h.request(destination, node_kid, SEAT_KIND, body.clone(), SEAT_TIMEOUT).await
-                        .map_err(|e| format!("{e:?}")),
-                    None => return Err(String::from("the mesh stopped")),
-                };
-                drop(g);
-                match out {
-                    Ok((Status::Busy, _)) if tries < 20 => {
-                        tries += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
-                    other => return other,
-                }
-            }
-        };
+        let ask = |p: Value| async move { self.ask_own_node(destination, node_kid, &p).await };
         let mut name_seen: Option<String> = None;
         let mut speaks: Option<bool> = None;
         let list = match ask(crate::rooms::map(vec![("op", s("rooms")), ("device", s(device))])).await {
@@ -2463,6 +2563,11 @@ impl AddDevice {
                     // The other node may not read this node as its person's
                     // yet (an owner binding arriving statement by statement
                     // reads as no owner for a moment): asked again soon.
+                    // Or it never got what says so, when the join ended early.
+                    if matches!(&other, Ok((Status::Refused(t), _)) if t == "add_device.not_awaiting") {
+                        let given = self.give_node_rows(destination, node_kid, device).await;
+                        tracing::info!(person = %person, given, "add-device: another node of the person did not know this one is theirs; it was told again");
+                    }
                     self.follow_again.store(true, std::sync::atomic::Ordering::Relaxed);
                     tracing::debug!(person = %person, answer = ?other, "add-device: another node of the person did not list the person's rooms");
                 }
@@ -2816,6 +2921,42 @@ impl AddDevice {
             Err(e) => NodeOwner::refused("add_device.node_owner_refused", e),
         }
     }
+}
+
+/// What says that `node` is `person`'s: the statements of its owner binding held
+/// here and the node's own key record, in the order to put them.
+///
+/// # Errors
+/// The store's.
+pub async fn node_rows(engine: &ciris_persist::prelude::Engine, node: &str, person: &str) -> Result<Vec<Vec<u8>>, String> {
+    let dir = engine.federation_directory();
+    let set = ciris_persist::ask::hello::owner_binding_set(dir.as_ref(), &node.to_owned(), &std::collections::BTreeSet::new())
+        .await
+        .map_err(|e| format!("the owner binding of {node}: {e}"))?;
+    Ok(set.statements.into_iter().map(|i| i.bytes).filter(|st| is_node_row(st, node, person)).collect())
+}
+
+/// A's answer with both owner bindings of the new device's node.
+#[must_use]
+pub fn owner_binding_answer(private: &[u8], public: &[u8], person: &str) -> Vec<u8> {
+    cde::encode(&crate::rooms::map(vec![("statement", b(private)), ("public", b(public)), ("person", s(person))]))
+}
+
+/// Whether `st` says that `node` is `person`'s (their statement or the node's),
+/// or is the node's own key record. A room key's binding of the node is a room's
+/// row and none of these.
+#[must_use]
+pub fn is_node_row(st: &[u8], node: &str, person: &str) -> bool {
+    if crate::room_binding::in_room_binding_of(st).is_some() {
+        return false;
+    }
+    let Ok(r) = ciris_persist::ask::rows::decode_statement(st) else { return false };
+    if r.family == ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY {
+        return ciris_verify_core::edition2::identity_ref(&r.kid) == node && r.sub == node;
+    }
+    r.family == ciris_verify_core::namespace_match::family_id(crate::auth::ownership::OWNERSHIP_FAMILY)
+        && r.sub == node
+        && (r.iss == person || r.iss == node)
 }
 
 /// Where `carry` holds a `key:record` of `device` itself (its own key, the
